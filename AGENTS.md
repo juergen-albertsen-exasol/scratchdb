@@ -159,14 +159,17 @@ missing or contradictory instructions with file and line).
 
 ```
 Cargo.toml            # workspace root; shared lints and dependency versions
-crates/core/          # scratchdb-core: Database, Session, catalog, tables, DDL, settings, memory limit, naming, types, errors, Parquet (no I/O formatting)
+crates/core/          # scratchdb-core: Database, Session, prepared statements, catalog, tables, DDL, settings, memory limit, naming, types, errors, Parquet (no I/O formatting)
 crates/cli/           # scratchdb-cli: shell, -c/stdin runner, output formats
-crates/scratchdb/     # the single scratchdb binary: parses args, wires interface crates
+crates/pgwire/        # scratchdb-pgwire: Postgres wire server (auth, simple/extended query, type encoding, SQLSTATEs)
+crates/scratchdb/     # the single scratchdb binary: parses args (shell, -c, serve), wires interface crates
 xtask/                # developer tasks: cargo xtask gen-testdata
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
+tests/compat/         # client compatibility programs (psycopg, pgjdbc), run by just compat
 testdata/             # small, checked-in fixtures (regenerate: cargo xtask gen-testdata)
 scripts/check.sh      # the full verification gate (just check)
 scripts/check-docs.sh # mechanical doc-drift checks, part of the gate
+scripts/compat.sh     # client compatibility tests over the Postgres wire protocol (just compat)
 openspec/             # specs and changes (see above)
 ```
 
@@ -177,6 +180,9 @@ boundary. Don't split crates speculatively.
 
 Prerequisites: Rust stable, at least 1.95 (`rust-version` in `Cargo.toml`, set by arrow/DataFusion), [`just`](https://github.com/casey/just)
 (`brew install just`), `openspec` CLI (`npm install -g @fission-ai/openspec`).
+For `just compat` only: `psql` (`brew install libpq`), [`uv`](https://docs.astral.sh/uv/)
+(`brew install uv`) and a JDK (`brew install openjdk`), plus network access to
+fetch psycopg and the pgjdbc jar.
 
 Tasks live in the `justfile`; `just` lists them.
 
@@ -192,6 +198,7 @@ just release                # release build: Cargo defaults, stripped
 just dist                   # distribution build: fat LTO, stripped (slow: ~6 min)
 just install                # install crates/scratchdb from the release profile (location: install.root in ~/.cargo/config.toml)
 just testdata               # regenerate Parquet fixtures
+just compat                 # psql, psycopg and pgjdbc against scratchdb serve (not in check; run when crates/pgwire changes)
 cargo test -p <crate> <filter>   # focused run
 ```
 
@@ -203,6 +210,7 @@ cargo test -p <crate> <filter>   # focused run
 | Integration tests | `crates/<crate>/tests/*.rs` | Public crate APIs, cross-module behavior |
 | SQL logic tests | `tests/slt/<capability>/*.slt` | **Anything SQL-visible.** Default choice for spec scenarios |
 | Property tests | alongside unit/integration tests | Invariants: encode/decode round trips, operator equivalences |
+| Compatibility tests | `tests/compat/`, run by `just compat` | Real Postgres clients (psql, psycopg, pgjdbc) against `scratchdb serve` |
 | Benchmarks | `crates/<crate>/benches/` | Only when a spec states a performance contract |
 
 **SQL logic tests** use the
@@ -262,13 +270,23 @@ generated, never committed.
 ## DataFusion integration notes
 
 How a statement runs in `crates/core/src/session.rs`: split into statements
-(`sql.rs`) → scratchdb-only statements handled directly (`SET GLOBAL`, `SET`/`SHOW`
-of `memory_limit` and `datafusion.runtime.memory_limit`, and `SHOW ALL` in
-`settings.rs`; `DESCRIBE <source>`;
+(`sql.rs`) → scratchdb-only statements handled directly (transaction
+statements as no-ops in `statement.rs`; `SET GLOBAL`, `SET`/`SHOW`
+of `memory_limit`, `datafusion.runtime.memory_limit`, the read-only
+`pg_port` and the Postgres client settings `application_name` and
+`extra_float_digits` (`client_settings.rs`), and `SHOW ALL` in `settings.rs`; `DESCRIBE <source>`;
 `COPY ... TO` in `copy.rs`, which plans its source through the same rewrites
 and runs DataFusion's copy plan) → parse with DataFusion → AST rewrites (`naming.rs` column names,
 `info_schema.rs` `information_schema.columns`) → plan → `CREATE TABLE [AS]`
 intercepted (`ddl.rs`) → DataFusion executes everything else.
+
+Prepared statements (`prepared.rs`, used by the Postgres extended protocol)
+classify the statement the same way: statements scratchdb handles itself get a
+fixed result schema and run from their text through `execute_statement`;
+everything else is planned once, reports DataFusion's `$n` parameter types,
+and runs with `with_param_values` through the same `CREATE TABLE`
+interception. The Postgres simple protocol uses `execute_statement` directly,
+so it behaves exactly like the CLI.
 
 Pitfalls found so far (details in the archived `design.md` files):
 
@@ -297,6 +315,19 @@ Pitfalls found so far (details in the archived `design.md` files):
   `settings.rs` rejects it. Other `datafusion.runtime.*` settings rebuild the
   runtime but keep the pool. A failed query frees its memory asynchronously,
   as its aborted tasks wind down.
+- **Parameters:** `$n` placeholders in statements scratchdb intercepts (`SET`,
+  `SHOW`, `COPY`, ...) are rejected with `syntax`; text parameter values are
+  passed as `VARCHAR` and cast to the inferred type in `execute_prepared`, so
+  bad values are `type` errors. VARCHAR columns are Arrow `Utf8View`; compare
+  SQL type names (`types::sql_type_name`), not Arrow types, in tests.
+- **Postgres wire:** statements whose count travels in the command tag
+  (`INSERT`, `COPY`, `CREATE TABLE AS`) must describe no result columns, or
+  libpq clients report a row count of 0. Install signal handlers before
+  announcing that the server is ready (`tokio::signal::ctrl_c()` registers only
+  when polled). tokio-postgres hides server parameters and the transaction
+  status, so `crates/pgwire/tests/common` has a raw protocol client for those.
+  pgjdbc runs `SET extra_float_digits` and `SET application_name` right after
+  connecting and gives up if they fail; only `just compat` catches that.
 - **Upgrades:** DataFusion is pinned exactly; upgrade it in a change of its own,
   with the SQL logic tests as the regression net.
 

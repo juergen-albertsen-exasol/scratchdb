@@ -23,6 +23,14 @@ pub const CATALOG: &str = "scratchdb";
 /// Name of the default schema.
 pub const DEFAULT_SCHEMA: &str = "public";
 
+/// Values fixed when the process starts (command-line options), readable
+/// through SQL as read-only settings (sql-admin spec "Bootstrap settings").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Bootstrap {
+    /// Port of the Postgres wire listener; `None` when the process runs none.
+    pub pg_port: Option<u16>,
+}
+
 /// A scratchdb database. Cloning is cheap and yields a handle to the same
 /// database. Open sessions with [`Database::session`].
 ///
@@ -34,6 +42,7 @@ pub struct Database {
     catalog: Arc<ScratchCatalog>,
     pool: Arc<ScratchMemoryPool>,
     runtime: Arc<RuntimeEnv>,
+    bootstrap: Bootstrap,
 }
 
 impl std::fmt::Debug for Database {
@@ -51,8 +60,13 @@ impl Default for Database {
 }
 
 impl Database {
-    /// Create an empty database with the default schema.
+    /// Create an empty database with the default schema and no listener.
     pub fn new() -> Self {
+        Self::with_bootstrap(Bootstrap::default())
+    }
+
+    /// Create an empty database with the given bootstrap settings.
+    pub fn with_bootstrap(bootstrap: Bootstrap) -> Self {
         let catalog = Arc::new(ScratchCatalog::default());
         // A fresh catalog has no schemas, so registering cannot replace one.
         let _ = catalog.register_schema(DEFAULT_SCHEMA, Arc::new(MemorySchemaProvider::new()));
@@ -72,6 +86,7 @@ impl Database {
             catalog,
             pool,
             runtime,
+            bootstrap,
         }
     }
 
@@ -79,6 +94,11 @@ impl Database {
     /// views and schemas are shared.
     pub fn session(&self) -> Session {
         Session::open(self.clone())
+    }
+
+    /// The bootstrap settings this database was created with.
+    pub fn bootstrap(&self) -> Bootstrap {
+        self.bootstrap
     }
 
     /// The memory pool shared by tables and queries.

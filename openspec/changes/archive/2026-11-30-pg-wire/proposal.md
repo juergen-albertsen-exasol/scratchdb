@@ -29,6 +29,10 @@ localhost and protected by one password.
 - **Read-only bootstrap setting `pg_port`**: `SHOW pg_port` returns the port
   the server listens on (`NULL` outside `serve`); `SET pg_port` and `SET GLOBAL
   pg_port` fail with a hint to use `--pg-port`.
+- **Postgres client settings** `application_name` and `extra_float_digits`
+  as session settings (`SET`, `SHOW`, `SHOW ALL`), because pgjdbc sets them
+  with `SET` on every connection; startup parameters of the same names
+  initialize them. (Added during implementation, found by the JDBC check.)
 - **Transaction statements** `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`,
   `ROLLBACK` are accepted as no-ops on every interface, because Postgres drivers
   send them by default. Every statement still commits on its own; `ROLLBACK`
@@ -38,6 +42,7 @@ localhost and protected by one password.
   parameters, types) are tested by a new `just compat` recipe.
 
 SQL surface: the read-only setting `pg_port` (`SHOW`, `SHOW ALL`), the
+session settings `application_name` and `extra_float_digits`, the
 statements `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`. All other
 SQL is unchanged and reaches the server through the wire protocol. Bootstrap
 (`serve`, `--pg-port`, `SCRATCHDB_PASSWORD`) is command-line only, as AGENTS.md
@@ -66,7 +71,8 @@ deliberately is not.
   compatibility.
 
 ### Modified Capabilities
-- `sql-admin`: new requirement "Bootstrap settings" (read-only `pg_port`).
+- `sql-admin`: new requirements "Bootstrap settings" (read-only `pg_port`)
+  and "Postgres client settings" (`application_name`, `extra_float_digits`).
 - `query-execution`: new requirement "Transaction statements" (accepted as no-ops).
 
 ## Impact

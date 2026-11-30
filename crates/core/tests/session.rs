@@ -1,7 +1,10 @@
 //! Session-layer scenarios that SQL logic tests cannot express: column names,
 //! and isolation between sessions.
 
-use scratchdb_core::{Database, ErrorCategory, QueryResult, Session};
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::ScalarValue;
+use scratchdb_core::types::sql_type_name;
+use scratchdb_core::{Database, ErrorCategory, QueryResult, Session, StatementKind};
 
 fn column_names(result: &QueryResult) -> Vec<String> {
     result
@@ -180,4 +183,229 @@ async fn grouping_and_ordering_by_expressions_keep_names() {
         .await,
         ["x % 2", "count(*)"]
     );
+}
+
+// sql-admin — Bootstrap settings: Listed in SHOW ALL; port of a database
+// created with a listener port.
+#[tokio::test]
+async fn bootstrap_pg_port() {
+    let session = Database::new().session();
+    let all = one(&session, "SHOW ALL").await;
+    let names = string_column(&all, 0);
+    let values = string_column(&all, 1);
+    let pos = names.iter().position(|n| n == "pg_port");
+    assert_eq!(pos.map(|i| values[i].as_str()), Some("NULL"));
+
+    let db = Database::with_bootstrap(scratchdb_core::Bootstrap {
+        pg_port: Some(5433),
+    });
+    let shown = one(&db.session(), "SHOW pg_port").await;
+    assert_eq!(string_column(&shown, 1), vec!["5433"]);
+}
+
+/// Column names and SQL type names (VARCHAR may be Utf8 or Utf8View).
+fn field_list(schema: &datafusion::arrow::datatypes::SchemaRef) -> Vec<(String, String)> {
+    schema
+        .fields()
+        .iter()
+        .map(|f| (f.name().clone(), sql_type_name(f.data_type())))
+        .collect()
+}
+
+fn sql_types(types: &[Option<DataType>]) -> Vec<Option<String>> {
+    types
+        .iter()
+        .map(|t| t.as_ref().map(sql_type_name))
+        .collect()
+}
+
+// pg-wire — Extended query protocol (session-layer part, design D2):
+// parameter types and result columns before execution, for every kind.
+#[tokio::test]
+async fn prepare_reports_types_and_schema() {
+    let session = Database::new().session();
+    one(&session, "CREATE TABLE p (id INTEGER, name VARCHAR)").await;
+    one(&session, "INSERT INTO p VALUES (1, 'alice'), (2, 'bob')").await;
+
+    let q = session
+        .prepare("SELECT name FROM p WHERE id = $1")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(sql_types(q.parameter_types()), vec![Some("INTEGER".into())]);
+    assert_eq!(
+        field_list(&q.result_schema()),
+        vec![("name".into(), "VARCHAR".into())]
+    );
+    assert_eq!(q.kind(), &StatementKind::Query);
+
+    let ins = session
+        .prepare("INSERT INTO p VALUES ($1, $2)")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        sql_types(ins.parameter_types()),
+        vec![Some("INTEGER".into()), Some("VARCHAR".into())]
+    );
+    assert_eq!(ins.kind(), &StatementKind::Insert);
+    assert_eq!(
+        field_list(&ins.result_schema()),
+        vec![("count".into(), "BIGINT UNSIGNED".into())]
+    );
+
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let copy_sql = format!("COPY p TO '{}'", dir.path().join("p.csv").display());
+    let cases: &[(&str, Vec<&str>)] = &[
+        ("SHOW memory_limit", vec!["name", "value"]),
+        ("SHOW pg_port", vec!["name", "value"]),
+        ("SHOW ALL", vec!["name", "value"]),
+        (
+            "SHOW datafusion.execution.batch_size",
+            vec!["name", "value"],
+        ),
+        (
+            "DESCRIBE p",
+            vec!["column_name", "data_type", "is_nullable"],
+        ),
+        ("SET datafusion.execution.batch_size = 1024", vec![]),
+        ("SET GLOBAL memory_limit = '2GiB'", vec![]),
+        (copy_sql.as_str(), vec!["count"]),
+        ("BEGIN", vec![]),
+        ("CREATE TABLE p2 AS SELECT * FROM p", vec!["count"]),
+        ("CREATE TABLE p3 (id INTEGER)", vec![]),
+    ];
+    for (sql, columns) in cases {
+        let prepared = session
+            .prepare(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(prepared.parameter_types().is_empty(), "{sql}");
+        let names: Vec<String> = field_list(&prepared.result_schema())
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(names, *columns, "{sql}");
+        // Executing it yields exactly the described columns.
+        let result = session
+            .execute_prepared(&prepared, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let got: Vec<String> = column_names(&result);
+        assert_eq!(got, *columns, "{sql} executed");
+    }
+}
+
+#[tokio::test]
+async fn prepare_errors() {
+    let session = Database::new().session();
+    for sql in [
+        "SET datafusion.execution.batch_size = $1",
+        "SELECT 1; SELECT 2",
+        "SHOW $1",
+    ] {
+        let err = session.prepare(sql).await.err();
+        assert_eq!(
+            err.map(|e| e.category),
+            Some(ErrorCategory::Syntax),
+            "{sql}"
+        );
+    }
+}
+
+// pg-wire — Query with a parameter, statement reused, NULL parameter,
+// insert with parameters, unconvertible parameter (session-layer part).
+#[tokio::test]
+async fn execute_prepared_matches_literal_text() {
+    let session = Database::new().session();
+    one(&session, "CREATE TABLE p (id INTEGER, name VARCHAR)").await;
+    one(&session, "INSERT INTO p VALUES (1, 'alice'), (2, 'bob')").await;
+    let q = session
+        .prepare("SELECT name FROM p WHERE id = $1")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    for (id, expected) in [(1, vec!["alice"]), (2, vec!["bob"])] {
+        let r = session
+            .execute_prepared(&q, &[ScalarValue::Int32(Some(id))])
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(string_column(&r, 0), expected);
+        let literal = one(&session, &format!("SELECT name FROM p WHERE id = {id}")).await;
+        assert_eq!(column_names(&r), column_names(&literal));
+    }
+    let none = session
+        .execute_prepared(&q, &[ScalarValue::Int32(None)])
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(none.num_rows(), 0);
+
+    // Text values are converted to the parameter's type; failures are `type`.
+    let two = session
+        .execute_prepared(&q, &[ScalarValue::Utf8(Some("2".into()))])
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(string_column(&two, 0), vec!["bob"]);
+    let err = session
+        .execute_prepared(&q, &[ScalarValue::Utf8(Some("abc".into()))])
+        .await
+        .err();
+    assert_eq!(err.map(|e| e.category), Some(ErrorCategory::Type));
+
+    // Wrong number of values.
+    let err = session.execute_prepared(&q, &[]).await.err();
+    assert_eq!(err.map(|e| e.category), Some(ErrorCategory::Binding));
+
+    let ins = session
+        .prepare("INSERT INTO p VALUES ($1, $2)")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let r = session
+        .execute_prepared(
+            &ins,
+            &[
+                ScalarValue::Int32(Some(3)),
+                ScalarValue::Utf8(Some("carol".into())),
+            ],
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(string_column(&r, 0), vec!["1"]);
+    let carol = one(&session, "SELECT name FROM p WHERE id = 3").await;
+    assert_eq!(string_column(&carol, 0), vec!["carol"]);
+
+    // Untyped parameter: no inferred type.
+    let untyped = session
+        .prepare("SELECT $1 AS x")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(untyped.parameter_types(), &[None]);
+    let r = session
+        .execute_prepared(&untyped, &[ScalarValue::Utf8(Some("hi".into()))])
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(string_column(&r, 0), vec!["hi"]);
+}
+
+// sql-admin — Postgres client settings: Per session; Listed in SHOW ALL.
+#[tokio::test]
+async fn postgres_client_settings() {
+    let db = Database::new();
+    let a = db.session();
+    let b = db.session();
+    one(&a, "SET application_name = 'a'").await;
+    let in_a = one(&a, "SHOW application_name").await;
+    let in_b = one(&b, "SHOW application_name").await;
+    assert_eq!(string_column(&in_a, 1), vec!["a"]);
+    assert_eq!(string_column(&in_b, 1), vec![""]);
+
+    one(&a, "SET extra_float_digits = 3").await;
+    let all = one(&a, "SHOW ALL").await;
+    let names = string_column(&all, 0);
+    let values = string_column(&all, 1);
+    let value_of = |name: &str| {
+        names
+            .iter()
+            .position(|n| n == name)
+            .map(|i| values[i].clone())
+    };
+    assert_eq!(value_of("application_name").as_deref(), Some("a"));
+    assert_eq!(value_of("extra_float_digits").as_deref(), Some("3"));
 }

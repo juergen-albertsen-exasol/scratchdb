@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 scratchdb-core.workspace = true
 scratchdb-cli.workspace = true
+scratchdb-pgwire.workspace = true
 tokio.workspace = true
 clap.workspace = true
 
@@ -23,6 +24,8 @@ assert_cmd.workspace = true
 predicates.workspace = true
 serde_json.workspace = true
 datafusion.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
 
 [lints]
 workspace = true

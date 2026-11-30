@@ -28,6 +28,28 @@ SHOW memory_limit;
 SELECT * FROM scratchdb_memory();  -- memory_limit, used, used_by_tables, available (bytes)
 ```
 
+`scratchdb serve` runs a server that Postgres clients (psql, psycopg, JDBC, …)
+connect to. It listens on `127.0.0.1:5433` only (`--pg-port <port>`, `0` for
+any free port; `SHOW pg_port` reports it) and holds one in-memory database for
+all connections until Ctrl-C or SIGTERM. Connect as user `scratchdb` with the
+password from `SCRATCHDB_PASSWORD`; without it, a password is generated and
+printed to stderr with a ready-to-use `psql` command:
+
+```sh
+scratchdb serve
+# scratchdb 0.1.0 listening on 127.0.0.1:5433 (Postgres wire protocol)
+# connect with: psql "postgresql://scratchdb:<password>@127.0.0.1:5433/scratchdb"
+```
+
+Each connection is a session (`SET` is per connection, including the client
+settings `application_name` and `extra_float_digits` that drivers set; tables
+and `SET GLOBAL` are shared). Errors carry a SQLSTATE derived from their category (e.g.
+`binding` → `42704`). There are no multi-statement transactions: `BEGIN`,
+`COMMIT` and `ROLLBACK` are accepted so drivers work, but every statement
+commits on its own and `ROLLBACK` undoes nothing. No TLS, and anyone with the
+password can read and write files the process can access (users and
+permissions come later).
+
 ```sh
 just            # list tasks
 just test       # run tests

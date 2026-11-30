@@ -157,7 +157,9 @@ VIEW`, ...) or one (`SET`, `BEGIN`, `COMMIT`, `ROLLBACK`; `END` → `COMMIT`,
 `START TRANSACTION` → `BEGIN`). The CLI keeps showing the `count` result rows
 for `INSERT` (unchanged); over the wire the count travels in the tag, which is
 how Postgres clients read affected rows (`cursor.rowcount`,
-`executeUpdate()`).
+`executeUpdate()`). Describing such a statement therefore reports no result
+columns (found with psycopg: libpq computes `rowcount` from the rows it was
+told to expect, so a described `count` column made it 0).
 
 ### D7. Type mapping and encoding
 
@@ -171,7 +173,14 @@ literals with `NULL` and quoting). Binary format uses `postgres-types`
 encoders through `pgwire` (`DataRowEncoder`). One-dimensional arrays of mapped
 scalar types get array OIDs; anything else (structs, maps, nested lists,
 unions) is sent as `text` using Arrow's display formatter, the same one the
-CLI's CSV writer uses. Encoding is O(rows × columns), one pass per batch.
+CLI's table output uses (the CSV writer rejects nested types, found while
+implementing). Numeric values are taken from Arrow's decimal-to-string cast,
+which keeps the scale as Postgres does (`1.00`); the binary `numeric` encoding
+is computed from that string, so `DECIMAL` with precision above 38
+(`Decimal256`) works the same way. Text-format parameters are passed to the
+session as `VARCHAR` and cast there to the parameter type, so an invalid value
+is a `type` error (`22P02`); binary parameters are decoded by their Postgres
+type. Encoding is O(rows × columns), one pass per batch.
 
 ### D8. SQLSTATEs: one code per category
 
@@ -215,7 +224,10 @@ top-level `-c`/`--format` conflict with it, `--pg-port` exists only under
 port with --pg-port`, exit 1. The accept loop runs until
 `tokio::signal::ctrl_c()` or SIGTERM (`tokio::signal::unix`); then it stops
 accepting, drops connection tasks (closing their sockets) and returns, exit 0.
-Logging: plain `eprintln!` lines for startup, shutdown and per-connection
+Signal handlers are installed before the startup lines are printed
+(found while implementing: `tokio::signal::ctrl_c()` registers only when
+first polled, so a Ctrl-C right after startup killed the process instead of
+shutting it down). Logging: plain `eprintln!` lines for startup, shutdown and per-connection
 errors that are not statement errors; no logging crate yet. tokio gains the
 `net`, `signal` and `io-util` features.
 
@@ -247,6 +259,27 @@ Startup options are ignored except `client_encoding`, which must be UTF8.
   `java` is missing, so a green run means all three clients were tested. It is
   not part of `just check` because it needs external tools and network.
   Scripts live in `tests/compat/`.
+
+### D13. Postgres client settings in core (added during implementation)
+
+The JDBC check showed that pgjdbc runs `SET extra_float_digits = 3` and `SET
+application_name = 'PostgreSQL JDBC Driver'` right after connecting, and fails
+the connection when they error. Both become real session settings in core,
+so the same SQL works on every interface: `Session` keeps them in a small
+mutex-protected struct (no DataFusion config namespace fits a bare name), and
+`settings.rs` intercepts `SET`/`SHOW` of these names and adds them to `SHOW
+ALL`. `application_name` is stored for session monitoring later (step 7);
+`extra_float_digits` is validated (-15..3) but changes nothing, because
+float text is already the shortest exact form, what Postgres 12+ produces for
+values above 0. The wire server applies the startup parameters of the same
+names to the connection's session before its first statement (pgjdbc sends
+them that way with `assumeMinServerVersion` ≥ 9.0, psql sends
+`application_name`).
+
+Alternatives: swallowing the `SET`s in the wire server only (rejected: the
+same SQL would behave differently per interface); accepting a list of
+Postgres setting names as no-ops (rejected: `SET` that silently does nothing
+and cannot be read back).
 
 ## Risks / Trade-offs
 

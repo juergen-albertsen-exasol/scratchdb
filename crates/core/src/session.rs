@@ -29,6 +29,14 @@ pub struct QueryResult {
 }
 
 impl QueryResult {
+    /// The result of a statement without output: no columns, no rows.
+    pub fn empty() -> Self {
+        Self {
+            schema: Arc::new(Schema::empty()),
+            batches: vec![],
+        }
+    }
+
     /// Total number of rows.
     pub fn num_rows(&self) -> usize {
         self.batches.iter().map(RecordBatch::num_rows).sum()
@@ -45,6 +53,7 @@ impl QueryResult {
 pub struct Session {
     ctx: SessionContext,
     db: Database,
+    client: crate::client_settings::ClientSettings,
 }
 
 impl std::fmt::Debug for Session {
@@ -78,7 +87,11 @@ impl Session {
         );
         ctx.register_udf(version_udf());
         ctx.register_udf(ScalarUDF::from(TypeOf::new()));
-        Self { ctx, db }
+        Self {
+            ctx,
+            db,
+            client: crate::client_settings::ClientSettings::default(),
+        }
     }
 
     /// Execute all statements in `sql` in order. Stops at the first error.
@@ -93,6 +106,9 @@ impl Session {
     /// Execute a single statement (no `;` splitting).
     pub async fn execute_statement(&self, statement: &str) -> Result<QueryResult> {
         let tokens = significant_tokens(statement)?;
+        if let Some(accepted) = crate::statement::check_transaction(&tokens) {
+            return accepted.map(|()| QueryResult::empty());
+        }
         if crate::copy::is_copy(&tokens) {
             return crate::copy::execute(self, statement).await;
         }
@@ -136,6 +152,11 @@ impl Session {
         &self.db
     }
 
+    /// The Postgres client settings (`application_name`, `extra_float_digits`).
+    pub(crate) fn client_settings(&self) -> &crate::client_settings::ClientSettings {
+        &self.client
+    }
+
     /// The DataFusion context.
     pub(crate) fn context(&self) -> &SessionContext {
         &self.ctx
@@ -149,6 +170,12 @@ impl Session {
 
     async fn run_sql(&self, sql: &str) -> Result<QueryResult> {
         let plan = self.plan(sql).await?;
+        self.run_planned(plan).await
+    }
+
+    /// Run a plan from [`Session::plan`], with scratchdb's `CREATE TABLE`
+    /// handling.
+    pub(crate) async fn run_planned(&self, plan: LogicalPlan) -> Result<QueryResult> {
         if let LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(cmd)) = plan {
             return crate::ddl::create_table(&self.ctx, cmd).await;
         }

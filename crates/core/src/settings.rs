@@ -1,7 +1,8 @@
 //! Global settings and the statements scratchdb handles itself around them
 //! (sql-admin spec "Global settings", memory-management spec; memory-limit
 //! design D2): `SET GLOBAL`, `SET memory_limit`, `SHOW memory_limit`,
-//! `SHOW ALL`, and DataFusion's `datafusion.runtime.memory_limit`.
+//! `SHOW ALL`, DataFusion's `datafusion.runtime.memory_limit`, and the
+//! read-only bootstrap setting `pg_port`.
 
 use std::sync::Arc;
 
@@ -11,12 +12,32 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::sql::sqlparser::tokenizer::Token;
 
+use crate::client_settings;
 use crate::error::{Error, ErrorCategory, Result};
 use crate::memory::{MEMORY_LIMIT, format_size, parse_size};
 use crate::session::{QueryResult, Session};
 
 /// DataFusion's per-session memory limit, which would replace the shared pool.
 const DATAFUSION_MEMORY_LIMIT: &str = "datafusion.runtime.memory_limit";
+
+/// Read-only bootstrap setting: the Postgres wire port (sql-admin spec
+/// "Bootstrap settings").
+const PG_PORT: &str = "pg_port";
+
+fn read_only(name: &str) -> Error {
+    binding(format!(
+        "{name} is a read-only setting fixed at startup; start scratchdb serve with --pg-port \
+         <port> to change it"
+    ))
+}
+
+fn pg_port_value(session: &Session) -> Option<String> {
+    session
+        .database()
+        .bootstrap()
+        .pg_port
+        .map(|p| p.to_string())
+}
 
 fn is_word(token: &Token, word: &str) -> bool {
     matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
@@ -65,7 +86,17 @@ fn set(session: &Session, rest: &[Token]) -> Option<Result<QueryResult>> {
     {
         return Some(set_global(session, rest));
     }
-    let (name, _) = split_assignment(rest)?;
+    let (name, value) = split_assignment(rest)?;
+    if let Some(name) = client_settings::canonical(&name) {
+        let result = session
+            .client_settings()
+            .set(name, &value_text(value))
+            .map(|()| QueryResult::empty());
+        return Some(result);
+    }
+    if name.eq_ignore_ascii_case(PG_PORT) {
+        return Some(Err(read_only(PG_PORT)));
+    }
     if name.eq_ignore_ascii_case(MEMORY_LIMIT) {
         return Some(Err(binding(format!(
             "{MEMORY_LIMIT} is a global setting; change it with SET GLOBAL {MEMORY_LIMIT} = <size>"
@@ -87,6 +118,9 @@ fn set_global(session: &Session, rest: &[Token]) -> Result<QueryResult> {
             "expected SET GLOBAL <name> = <value>",
         ));
     };
+    if name.eq_ignore_ascii_case(PG_PORT) {
+        return Err(read_only(PG_PORT));
+    }
     if !name.eq_ignore_ascii_case(MEMORY_LIMIT) {
         return Err(if is_session_setting(session, &name) {
             binding(format!(
@@ -124,8 +158,26 @@ fn set_global(session: &Session, rest: &[Token]) -> Result<QueryResult> {
     })
 }
 
-/// Whether DataFusion knows `name` as a (session or runtime) setting.
+/// A setting value as text: a quoted string's contents, or the tokens as
+/// written (`3`, `-15`, `on`).
+fn value_text(tokens: &[Token]) -> String {
+    match tokens {
+        [Token::SingleQuotedString(s)] => s.clone(),
+        other => other
+            .iter()
+            .map(|t| match t {
+                Token::Word(w) => w.value.clone(),
+                t => t.to_string(),
+            })
+            .collect(),
+    }
+}
+
+/// Whether `name` is a session setting (DataFusion's or a client setting).
 fn is_session_setting(session: &Session, name: &str) -> bool {
+    if client_settings::canonical(name).is_some() {
+        return true;
+    }
     let state = session.context().state();
     state
         .config_options()
@@ -142,6 +194,16 @@ async fn show(session: &Session, rest: &[Token]) -> Option<Result<QueryResult>> 
         return Some(show_all(session).await);
     }
     let name = name_of(rest);
+    if let Some(name) = client_settings::canonical(&name) {
+        let value = session.client_settings().get(name);
+        return Some(name_value_rows(vec![(name.to_string(), value)]));
+    }
+    if name.eq_ignore_ascii_case(PG_PORT) {
+        return Some(name_value_rows(vec![(
+            PG_PORT.to_string(),
+            pg_port_value(session),
+        )]));
+    }
     if name.eq_ignore_ascii_case(MEMORY_LIMIT) {
         let value = format_size(session.database().pool().limit());
         return Some(name_value_rows(vec![(
@@ -179,6 +241,10 @@ async fn show_all(session: &Session) -> Result<QueryResult> {
         MEMORY_LIMIT.to_string(),
         Some(format_size(session.database().pool().limit())),
     ));
+    rows.push((PG_PORT.to_string(), pg_port_value(session)));
+    for name in client_settings::NAMES {
+        rows.push((name.to_string(), session.client_settings().get(name)));
+    }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     name_value_rows(rows)
 }

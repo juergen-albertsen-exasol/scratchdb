@@ -14,8 +14,9 @@ publish = false
 [workspace.dependencies]
 scratchdb-core = { path = "crates/core" }
 scratchdb-cli = { path = "crates/cli" }
+scratchdb-pgwire = { path = "crates/pgwire" }
 datafusion = "=56.0.0"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
 async-trait = "0.1.92"
 clap = { version = "4.6.10", features = ["derive"] }
 rustyline = "19.0.0"
@@ -26,6 +27,17 @@ assert_cmd = "2.2.2"
 predicates = "3.1.4"
 serde_json = "1.0.154"
 tempfile = "3.27.0"
+# Postgres wire protocol (pg-wire design D1); ring instead of aws-lc-rs for SCRAM.
+pgwire = { version = "=0.42.3", default-features = false, features = ["server-api-ring", "pg-type-chrono"] }
+postgres-types = { version = "0.2.14", features = ["with-chrono-0_4"] }
+chrono = { version = "0.4.45", default-features = false, features = ["std", "clock"] }
+bytes = "1.12.2"
+futures = "0.3.34"
+getrandom = "0.4.3"
+tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4"] }
+rust_decimal = { version = "1.43.0", features = ["db-tokio-postgres"] }
+postgres-protocol = "0.6.12"
+fallible-iterator = "0.2.0"
 sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }
 
 [workspace.lints.rust]

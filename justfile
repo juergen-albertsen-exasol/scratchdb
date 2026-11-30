@@ -43,6 +43,10 @@ fmt:
 check:
     scripts/check.sh
 
+# Client compatibility tests over the Postgres wire protocol (needs psql, uv, a JDK)
+compat:
+    scripts/compat.sh
+
 # Run scratchdb with arguments, e.g. `just run -c "SELECT 1"`
 run *args:
     cargo run -- "$@"

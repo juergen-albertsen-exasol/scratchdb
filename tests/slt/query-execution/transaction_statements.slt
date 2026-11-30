@@ -1,0 +1,69 @@
+# spec: openspec/specs/query-execution/spec.md — Transaction statements
+
+# Scenario: Statements are accepted
+statement ok
+BEGIN
+
+statement ok
+COMMIT
+
+statement ok
+START TRANSACTION
+
+statement ok
+END
+
+statement ok
+BEGIN WORK
+
+statement ok
+ROLLBACK
+
+statement ok
+begin transaction
+
+statement ok
+commit work
+
+statement ok
+COMMIT TRANSACTION
+
+statement ok
+ROLLBACK TRANSACTION
+
+statement ok
+ROLLBACK WORK
+
+# Scenario: ROLLBACK undoes nothing
+statement ok
+CREATE TABLE tx (id INTEGER)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO tx VALUES (1)
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) AS n FROM tx
+----
+1
+
+# Scenario: Transaction options are rejected
+statement error Error \[binding\]: .*transaction
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+statement error Error \[binding\]: .*transaction
+SAVEPOINT s
+
+statement error Error \[binding\]: .*transaction
+START TRANSACTION READ ONLY
+
+statement error Error \[binding\]: .*transaction
+ROLLBACK TO SAVEPOINT s
+
+statement error Error \[binding\]: .*transaction
+RELEASE SAVEPOINT s

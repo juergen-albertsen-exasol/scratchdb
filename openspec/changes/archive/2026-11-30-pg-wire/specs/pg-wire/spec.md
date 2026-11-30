@@ -57,7 +57,7 @@ write to stderr a ready-to-use command of the form `psql
 password comes from the environment, stderr SHALL show the same command
 without the password and SHALL NOT contain the password. A wrong password
 SHALL fail the connection with SQLSTATE `28P01` and a message containing
-`password`. A user name other than `scratchdb` SHALL fail the connection with
+`password authentication failed`. A user name other than `scratchdb` SHALL fail the connection with
 SQLSTATE `28000` and a message containing `scratchdb`. The database name given
 by the client SHALL be accepted whatever it is. The password SHALL NOT be
 readable through any SQL statement.
@@ -76,7 +76,7 @@ readable through any SQL statement.
 
 #### Scenario: Wrong password
 - **WHEN** a client connects as `scratchdb` with password `wrong`
-- **THEN** the connection fails with SQLSTATE `28P01` and a message containing `password`
+- **THEN** the connection fails with SQLSTATE `28P01` and a message containing `password authentication failed`
 
 #### Scenario: Unknown user
 - **WHEN** a client connects as user `postgres` with the correct password
@@ -193,13 +193,14 @@ in the format the client requests (text or binary). SQL types (as named by the
 → `timestamp`; `TIMESTAMP WITH TIME ZONE` → `timestamptz`; `INTERVAL` →
 `interval`; `<t>[]` → the Postgres array of `<t>`'s type when `<t>` is one of
 the types above and not itself an array. Every other type SHALL be sent as
-`text` with the same text that the CLI's CSV output shows. NULL SHALL be sent
+`text` with the same text that the CLI's table output shows (CSV cannot
+represent nested values). NULL SHALL be sent
 as SQL NULL for every type. Text-format values SHALL use Postgres' text
 formats (e.g. `t`/`f`, `{1,2}`, `2024-01-02 03:04:05`).
 
 #### Scenario: Scalar types in text format
 - **WHEN** a client sends the simple query `SELECT 1 AS i, CAST(2 AS BIGINT) AS b, 1.5 AS f, CAST(1.25 AS DECIMAL(5,2)) AS d, 'x' AS s, true AS t, DATE '2024-01-02' AS dt, TIMESTAMP '2024-01-02 03:04:05' AS ts`
-- **THEN** the column types are `int4`, `int8`, `float8`, `numeric`, `varchar`, `bool`, `date`, `timestamp` and the text values are `1`, `2`, `1.5`, `1.25`, `x`, `t`, `2024-01-02`, `2024-01-02 03:04:05`
+- **THEN** the column types are `int8` (integer literals are `BIGINT`), `int8`, `float8`, `numeric`, `varchar`, `bool`, `date`, `timestamp` and the text values are `1`, `2`, `1.5`, `1.25`, `x`, `t`, `2024-01-02`, `2024-01-02 03:04:05`
 
 #### Scenario: Binary format round trip
 - **WHEN** a client that requests binary results executes the same query through the extended protocol
@@ -211,11 +212,11 @@ formats (e.g. `t`/`f`, `{1,2}`, `2024-01-02 03:04:05`).
 
 #### Scenario: Arrays
 - **WHEN** a client executes `SELECT make_array(1, 2, NULL) AS a`
-- **THEN** the column type is `int4[]` and the text value is `{1,2,NULL}`
+- **THEN** the column type is `int8[]` (integer literals are `BIGINT`) and the text value is `{1,2,NULL}`
 
 #### Scenario: Unmapped type falls back to text
 - **WHEN** a client executes `SELECT named_struct('x', 1) AS s`
-- **THEN** the column type is `text` and the value equals the CSV output of `scratchdb -c` for the same query
+- **THEN** the column type is `text` and the value is `{x: 1}`, as in the table output of `scratchdb -c` for the same query
 
 ### Requirement: Command tags
 Each completed statement SHALL end with a Postgres command tag: `SELECT <n>`
@@ -251,10 +252,13 @@ After authentication the server SHALL report the parameters `server_version`
 (starting with `16.0 (scratchdb ` and the package version), `server_encoding`
 and `client_encoding` (`UTF8`), `DateStyle` (`ISO, MDY`),
 `integer_datetimes` (`on`), `standard_conforming_strings` (`on`) and
-`TimeZone` (`UTC`). Startup parameters sent by the client SHALL be ignored,
-except that a `client_encoding` other than `UTF8` (case-insensitive, also
-`UTF-8`) SHALL fail the connection with SQLSTATE `22023` and a message
-containing `UTF8`. The transaction status reported after each statement SHALL
+`TimeZone` (`UTC`). The startup parameters `application_name` and
+`extra_float_digits` SHALL initialize the connection's session settings of
+the same names (see the `sql-admin` spec "Postgres client settings"); an
+invalid `extra_float_digits` SHALL fail the connection with SQLSTATE `22P02`.
+A `client_encoding` other than `UTF8` (case-insensitive, also `UTF-8`) SHALL
+fail the connection with SQLSTATE `22023` and a message containing `UTF8`.
+Other startup parameters SHALL be ignored. The transaction status reported after each statement SHALL
 always be idle.
 
 #### Scenario: Reported parameters
@@ -265,9 +269,13 @@ always be idle.
 - **WHEN** a client connects with the startup parameter `client_encoding=LATIN1`
 - **THEN** the connection fails with SQLSTATE `22023` and a message containing `UTF8`
 
-#### Scenario: Application name is ignored
-- **WHEN** a client connects with the startup parameter `application_name=report`
-- **THEN** the connection succeeds
+#### Scenario: Application name from startup
+- **WHEN** a client connects with the startup parameter `application_name=report` and executes `SHOW application_name`
+- **THEN** the result is the single row `('application_name', 'report')`
+
+#### Scenario: Other startup parameters are ignored
+- **WHEN** a client connects with the startup parameter `search_path=analytics`
+- **THEN** the connection succeeds and `SELECT 1 AS a` returns the single row `1`
 
 ### Requirement: Client compatibility
 The following clients SHALL work against `scratchdb serve`, tested by `just
@@ -275,7 +283,9 @@ compat`: `psql` executes queries and prints their results; psycopg 3 and the
 pgjdbc JDBC driver connect with user and password, run queries, run
 parameterized queries, read `INTEGER`, `BIGINT`, `DOUBLE`, `DECIMAL`,
 `VARCHAR`, `BOOLEAN`, `DATE`, `TIMESTAMP` and NULL values with their native
-types, and see errors with the SQLSTATEs above. psycopg's default
+types, and see errors with the SQLSTATEs above, with the drivers' default
+connection settings (pgjdbc sends `SET extra_float_digits` and `SET
+application_name` after connecting). psycopg's default
 (non-autocommit) mode and pgjdbc's `setAutoCommit(false)` with `commit()`
 SHALL work.
 
