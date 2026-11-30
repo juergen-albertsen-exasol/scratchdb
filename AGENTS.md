@@ -343,7 +343,11 @@ Pitfalls found so far (details in the archived `design.md` files):
   datafusion.runtime.memory_limit` would replace the session's pool, so
   `settings.rs` rejects it. Other `datafusion.runtime.*` settings rebuild the
   runtime but keep the pool. A failed query frees its memory asynchronously,
-  as its aborted tasks wind down.
+  as its aborted tasks wind down. Loads (`INSERT`, `CREATE TABLE AS`) go
+  through `ScratchTable::insert_stream`, which reserves its input batch by
+  batch while reading and hands the bytes to the table at publish; collecting
+  first and reserving afterwards let a load larger than RAM crash the process
+  before the limit was checked.
 - **Parameters:** `$n` placeholders in statements scratchdb intercepts (`SET`,
   `SHOW`, `COPY`, ...) are rejected with `syntax`; text parameter values are
   passed as `VARCHAR` and cast to the inferred type in `execute_prepared`, so

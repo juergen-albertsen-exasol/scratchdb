@@ -17,13 +17,19 @@ use datafusion::datasource::TableType;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::sink::{DataSink, DataSinkExec};
 use datafusion::error::{DataFusionError, Result};
-use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::dml::InsertOp;
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, common};
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan};
+use futures::StreamExt;
 
 use crate::error::ConstraintViolation;
+
+/// Prefix of the memory consumer that holds rows read for a load until they
+/// are published (never `memory::TABLE_CONSUMER_PREFIX`: the rows are not
+/// table data yet).
+const LOAD_CONSUMER_PREFIX: &str = "load:";
 
 /// A key constraint: column indices and kind.
 #[derive(Debug, Clone)]
@@ -60,6 +66,8 @@ struct TableInner {
     /// (memory-management spec; memory-limit design D7). Resized only under
     /// the writer lock; released when the table is dropped.
     reservation: MemoryReservation,
+    /// The pool `reservation` belongs to; loads reserve their input in it.
+    pool: Arc<dyn MemoryPool>,
 }
 
 /// An in-memory table (a DataFusion `TableProvider`).
@@ -141,6 +149,7 @@ impl ScratchTable {
             data: RwLock::new(Arc::new(Vec::new())),
             writer: Mutex::new(KeyState { converters, keys }),
             reservation,
+            pool: Arc::clone(pool),
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -159,7 +168,16 @@ impl ScratchTable {
 
     /// See [`TableInner::append`].
     pub(crate) fn append(&self, batches: Vec<RecordBatch>, overwrite: bool) -> Result<u64> {
-        self.inner.append(batches, overwrite)
+        self.inner.append(batches, overwrite, None)
+    }
+
+    /// See [`TableInner::insert_stream`].
+    pub(crate) async fn insert_stream(
+        &self,
+        stream: SendableRecordBatchStream,
+        overwrite: bool,
+    ) -> Result<u64> {
+        self.inner.insert_stream(stream, overwrite).await
     }
 }
 
@@ -170,9 +188,39 @@ impl TableInner {
         Arc::clone(&guard)
     }
 
+    /// Read `stream` and publish its rows atomically, as [`Self::append`].
+    ///
+    /// The rows are reserved in the memory pool batch by batch while they are
+    /// read, so a load beyond the memory limit fails with `resources` as soon
+    /// as it crosses the limit, before the rest of the input is read (and
+    /// before it can exhaust physical memory). `append` hands the reserved
+    /// bytes over to the table, so the rows are never counted twice.
+    pub(crate) async fn insert_stream(
+        &self,
+        mut stream: SendableRecordBatchStream,
+        overwrite: bool,
+    ) -> Result<u64> {
+        let buffer = MemoryConsumer::new(format!("{LOAD_CONSUMER_PREFIX}{}", self.name))
+            .register(&self.pool);
+        let mut batches = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let batch = batch?;
+            buffer.try_grow(batch.get_array_memory_size())?;
+            batches.push(batch);
+        }
+        self.append(batches, overwrite, Some(buffer))
+    }
+
     /// Validate and publish `batches` atomically. With `overwrite`, they
-    /// replace the current rows. Returns the number of rows added.
-    pub(crate) fn append(&self, batches: Vec<RecordBatch>, overwrite: bool) -> Result<u64> {
+    /// replace the current rows. `buffer`, if given, holds the batches'
+    /// memory while they were read; it is released just before the table
+    /// reserves the same rows. Returns the number of rows added.
+    pub(crate) fn append(
+        &self,
+        batches: Vec<RecordBatch>,
+        overwrite: bool,
+        buffer: Option<MemoryReservation>,
+    ) -> Result<u64> {
         let batches = batches
             .into_iter()
             .filter(|b| b.num_rows() > 0)
@@ -197,6 +245,8 @@ impl TableInner {
         }
 
         // Reserve memory for the rows the table will hold; the last check.
+        // The load buffer goes first, so the rows are not counted twice.
+        drop(buffer);
         let added: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
         let held = if overwrite {
             added
@@ -409,8 +459,7 @@ impl DataSink for InsertSink {
         data: SendableRecordBatchStream,
         _context: &Arc<TaskContext>,
     ) -> Result<u64> {
-        let batches = common::collect(data).await?;
-        self.table.append(batches, self.overwrite)
+        self.table.insert_stream(data, self.overwrite).await
     }
 }
 
@@ -420,7 +469,9 @@ mod tests {
     use datafusion::arrow::array::Int32Array;
     use datafusion::arrow::datatypes::DataType;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool};
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use datafusion::prelude::SessionContext;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn int_table(constraints: Constraints) -> ScratchTable {
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
@@ -537,5 +588,72 @@ mod tests {
         assert_eq!(pool.reserved(), three_size);
         drop(table);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// `count` batches of 1000 integers each, as a stream that counts how
+    /// many batches were pulled from it.
+    fn counted_stream(
+        table: &ScratchTable,
+        count: usize,
+        pulled: &Arc<AtomicUsize>,
+    ) -> SendableRecordBatchStream {
+        let batches: Vec<RecordBatch> = (0..count)
+            .map(|_| batch(table, (0..1000).map(Some).collect()))
+            .collect();
+        let pulled = Arc::clone(pulled);
+        let stream = futures::stream::iter(batches).map(move |b| {
+            pulled.fetch_add(1, Ordering::SeqCst);
+            Ok(b)
+        });
+        Box::pin(RecordBatchStreamAdapter::new(table.schema(), stream))
+    }
+
+    fn limited_table(limit: usize) -> (ScratchTable, Arc<dyn MemoryPool>) {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let table = ScratchTable::try_new("t", schema, Constraints::default(), vec![], &pool)
+            .unwrap_or_else(|e| panic!("{e}"));
+        (table, pool)
+    }
+
+    // memory-management — Table data counts against the limit: a load beyond
+    // the limit fails when it crosses the limit, not after reading all input.
+    #[tokio::test]
+    async fn load_beyond_the_memory_limit_stops_reading() {
+        let (table, pool) = limited_table(16 * 1024);
+        let one = batch(&table, (0..1000).map(Some).collect()).get_array_memory_size();
+        let fits = 16 * 1024 / one;
+        let pulled = Arc::new(AtomicUsize::new(0));
+
+        let stream = counted_stream(&table, 100, &pulled);
+        let err = table.insert_stream(stream, false).await.err();
+
+        assert!(
+            matches!(err, Some(DataFusionError::ResourcesExhausted(_))),
+            "{err:?}"
+        );
+        assert_eq!(pulled.load(Ordering::SeqCst), fits + 1);
+        assert_eq!(rows(&table.snapshot()), 0);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    // memory-management — Table data counts against the limit: rows read for
+    // a load are counted once, so a load of more than half the limit fits.
+    #[tokio::test]
+    async fn load_within_the_limit_is_counted_once() {
+        let probe = limited_table(usize::MAX).0;
+        let size = 10 * batch(&probe, (0..1000).map(Some).collect()).get_array_memory_size();
+        let (table, pool) = limited_table(size * 3 / 2);
+        let pulled = Arc::new(AtomicUsize::new(0));
+
+        let stream = counted_stream(&table, 10, &pulled);
+        let added = table
+            .insert_stream(stream, false)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        assert_eq!(added, 10_000);
+        assert_eq!(rows(&table.snapshot()), 10_000);
+        assert_eq!(pool.reserved(), size);
     }
 }

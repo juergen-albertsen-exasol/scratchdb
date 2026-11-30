@@ -99,10 +99,10 @@ pub(crate) async fn create_table(
         &pool,
     )?;
     let rows = if is_query {
-        let batches = DataFrame::new(ctx.state(), Arc::unwrap_or_clone(input))
-            .collect()
+        let stream = DataFrame::new(ctx.state(), Arc::unwrap_or_clone(input))
+            .execute_stream()
             .await?;
-        table.append(batches, false)?
+        table.insert_stream(stream, false).await?
     } else {
         0
     };
