@@ -12,11 +12,11 @@ Each step is one OpenSpec change. Update this file when a change is proposed
 | 2b | In-memory tables | `CREATE TABLE` (NOT NULL, DEFAULT, PRIMARY KEY, UNIQUE), `INSERT`, `CREATE TABLE AS`, `DROP TABLE`, `CREATE VIEW`, `CREATE SCHEMA`, `information_schema.columns` with SQL types | done ([archive](openspec/changes/archive/2026-11-30-in-memory-tables/)) |
 | 2c | Export | `COPY (query \| table) TO '<path>' [(FORMAT ..., OVERWRITE, HEADER, DELIMITER)]` | in progress ([change](openspec/changes/export-copy/)) |
 | 2d | Memory limit | `SET GLOBAL` (global settings), `memory_limit` | planned |
-| 3 | HTTP+JSON and MCP | system tables for sessions and running queries, `KILL QUERY` | planned |
-| 4 | Postgres wire protocol | none new | planned |
-| 5 | Users and permissions (before any interface listens beyond localhost) | `CREATE USER`, `GRANT`, `REVOKE`, file-access policy as settings | planned |
-| 6 | Iceberg spike, then persistence and DML | `UPDATE`, `DELETE`, `MERGE`, `ATTACH ... (TYPE iceberg)`, `CHECKPOINT` | planned |
-| 7 | S3 / object storage | `CREATE SECRET` for credentials, `s3://` paths wherever paths are accepted | planned |
+| 3 | Postgres wire protocol | none new | planned |
+| 4 | Users and permissions (before any interface listens beyond localhost) | `CREATE USER`, `GRANT`, `REVOKE`, file-access policy as settings | planned |
+| 5 | Iceberg spike, then persistence and DML | `UPDATE`, `DELETE`, `MERGE`, `ATTACH ... (TYPE iceberg)`, `CHECKPOINT` | planned |
+| 6 | S3 / object storage | `CREATE SECRET` for credentials, `s3://` paths wherever paths are accepted | planned |
+| 7 | HTTP+JSON and MCP | system tables for sessions and running queries, `KILL QUERY` | planned |
 | 8 | Scale-out | system tables for nodes, `ALTER SYSTEM` for cluster membership | planned |
 
 ## Open questions
@@ -26,9 +26,9 @@ change's `design.md` and remove it here.
 
 | Question | Options | Decide by |
 |---|---|---|
-| File access over HTTP/MCP before step 5: `read_parquet`, Parquet paths and `COPY` reach any path the process can | restrict reads and writes to the data directory; allow only on localhost; leave open until step 5 | step 3 |
-| Default CLI output format when stdout is not a terminal (today `table`) | keep `table`; `csv`; `json` for agents | step 3 |
-| Iceberg write-path maturity in `iceberg-rust` | Iceberg; fall back to Delta Lake (`delta-rs`) | step 6 spike |
+| File access over the Postgres wire protocol before step 4 (users and permissions): `read_parquet`, Parquet paths and `COPY` reach any path the process can | restrict reads and writes to the data directory; allow only on localhost; leave open until step 4 | step 3 |
+| Default CLI output format when stdout is not a terminal (today `table`) | keep `table`; `csv`; `json` for agents | step 7 |
+| Iceberg write-path maturity in `iceberg-rust` | Iceberg; fall back to Delta Lake (`delta-rs`) | step 5 spike |
 
 ## Decided, not yet in a change
 
