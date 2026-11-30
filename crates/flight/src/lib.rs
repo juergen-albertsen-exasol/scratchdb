@@ -5,13 +5,16 @@
 //! `scratchdb` and returns a bearer token; each token has its own
 //! [`Session`](scratchdb_core::Session) of one shared [`Database`].
 //! Statements run through the session layer; query results stream as Arrow
-//! batches over `DoGet`, and errors become gRPC status codes derived from the
+//! batches over `DoGet`; metadata calls list the shared catalog, and bulk
+//! ingest loads Arrow batches into tables; errors become gRPC status codes derived from the
 //! error category. The server listens on 127.0.0.1 only and has no TLS. The
 //! protocol (gRPC, Flight SQL commands, Arrow IPC) comes from `arrow-flight`
 //! and `tonic`.
 
 mod close_session;
 mod errors;
+mod ingest;
+mod metadata;
 mod service;
 mod sessions;
 mod types;
@@ -31,6 +34,10 @@ use crate::sessions::Sessions;
 
 /// Default port of the Flight SQL listener.
 pub const DEFAULT_PORT: u16 = 50051;
+
+/// Largest gRPC message the server decodes: one Arrow batch of an ingest
+/// stream arrives as one message (flight-sql-metadata-ingest design D7).
+const MAX_MESSAGE_SIZE: usize = 256 * 1024 * 1024;
 
 /// How long open calls may continue after shutdown was requested.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
@@ -53,7 +60,7 @@ pub async fn serve(
     let service = ScratchFlightSql::new(Sessions::new(db, password));
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = tonic::transport::Server::builder()
-        .add_service(FlightServiceServer::new(service))
+        .add_service(FlightServiceServer::new(service).max_decoding_message_size(MAX_MESSAGE_SIZE))
         .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
             let _ = stopped.await;
         });

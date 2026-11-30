@@ -14,15 +14,16 @@ use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::sql::{
     ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest,
     ActionCreatePreparedStatementResult, CommandPreparedStatementQuery,
-    CommandPreparedStatementUpdate, CommandStatementQuery, CommandStatementUpdate,
-    DoPutUpdateResult, ProstMessageExt,
+    CommandPreparedStatementUpdate, CommandStatementIngest, CommandStatementQuery,
+    CommandStatementUpdate, DoPutUpdateResult, ProstMessageExt, TableDefinitionOptions,
+    TableExistsOption, TableNotExistOption,
 };
 use arrow_flight::{Action, FlightDescriptor, FlightInfo, HandshakeRequest, IpcMessage, Ticket};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use futures::{StreamExt, TryStreamExt, stream};
 use prost::Message;
@@ -265,6 +266,41 @@ impl Client {
         Ok(count)
     }
 
+    /// Run a metadata command: `GetFlightInfo`, then redeem its ticket.
+    pub async fn metadata(
+        &mut self,
+        cmd: impl ProstMessageExt,
+    ) -> Result<Vec<RecordBatch>, Status> {
+        let info = self.flight_info(cmd).await?;
+        self.fetch(&info).await
+    }
+
+    /// `DoPut` with an ingest command: the schema message, then `batches`.
+    pub async fn ingest(
+        &mut self,
+        cmd: CommandStatementIngest,
+        schema: SchemaRef,
+        batches: Vec<RecordBatch>,
+    ) -> Result<i64, Status> {
+        let descriptor = FlightDescriptor::new_cmd(cmd.as_any().encode_to_vec());
+        let data: Vec<_> = FlightDataEncoderBuilder::new()
+            .with_flight_descriptor(Some(descriptor))
+            .with_schema(schema)
+            .build(stream::iter(batches.into_iter().map(Ok)))
+            .try_collect()
+            .await
+            .map_err(to_status)?;
+        let request = self.request(stream::iter(data));
+        let mut results = self.inner.do_put(request).await?.into_inner();
+        let mut count = 0;
+        while let Some(result) = results.message().await? {
+            if let Ok(update) = DoPutUpdateResult::decode(&*result.app_metadata) {
+                count = update.record_count;
+            }
+        }
+        Ok(count)
+    }
+
     pub async fn action(&mut self, kind: &str, body: Vec<u8>) -> Result<Vec<Vec<u8>>, Status> {
         let request = self.request(Action {
             r#type: kind.to_string(),
@@ -354,6 +390,30 @@ pub struct Prepared {
     pub handle: Vec<u8>,
     pub dataset_schema: Schema,
     pub parameter_schema: Schema,
+}
+
+/// An ingest command for `table` in an ADBC mode (`create`, `append`,
+/// `replace`, `create_append`).
+pub fn ingest_command(table: &str, mode: &str) -> CommandStatementIngest {
+    let (missing, exists) = match mode {
+        "create" => (TableNotExistOption::Create, TableExistsOption::Fail),
+        "append" => (TableNotExistOption::Fail, TableExistsOption::Append),
+        "replace" => (TableNotExistOption::Create, TableExistsOption::Replace),
+        "create_append" => (TableNotExistOption::Create, TableExistsOption::Append),
+        other => panic!("unknown mode {other}"),
+    };
+    CommandStatementIngest {
+        table_definition_options: Some(TableDefinitionOptions {
+            if_not_exist: missing as i32,
+            if_exists: exists as i32,
+        }),
+        table: table.to_string(),
+        schema: None,
+        catalog: None,
+        temporary: false,
+        transaction_id: None,
+        options: Default::default(),
+    }
 }
 
 pub fn first_ticket(info: &FlightInfo) -> Result<Ticket, Status> {

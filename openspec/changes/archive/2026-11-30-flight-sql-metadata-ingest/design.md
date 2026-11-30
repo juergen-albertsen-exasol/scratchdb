@@ -56,15 +56,20 @@ pub struct CatalogObject {
     pub kind: ObjectKind,
 }
 impl Session {
-    pub fn schema_names(&self) -> Vec<String>;              // sorted
+    pub fn schema_names(&self) -> Result<Vec<String>>;      // sorted
     pub async fn catalog_objects(&self) -> Result<Vec<CatalogObject>>; // sorted by (schema, name)
     pub async fn object_schema(&self, schema: &str, name: &str) -> Result<Option<SchemaRef>>;
     pub async fn primary_key(&self, schema: &str, name: &str) -> Result<Option<Vec<String>>>;
 }
 ```
 
-All four read `ctx.catalog(CATALOG)` from the session's `SessionContext`, so
-`information_schema` is included as SQL sees it. Classification:
+All four read `ctx.catalog(CATALOG)` from the session's `SessionContext`.
+
+Found in implementation: `ctx.catalog()` returns the registered
+`ScratchCatalog` without `information_schema`. DataFusion adds that schema
+only while it resolves names in a query. So the listing adds the name itself
+and serves it with DataFusion's `InformationSchemaProvider` over the
+session's catalog list, which is the provider SQL uses. Classification:
 - every object in `information_schema` or `pg_catalog` is `System`;
 - otherwise `TableProvider::table_type()`: `View` is `View`, everything else
   (`Base`, `Temporary`) is `Table`.
@@ -108,17 +113,19 @@ Per command:
   `column_name` Utf8; `key_name` nullable Utf8; `key_sequence` Int32).
   Without a schema, it searches every schema in name order.
 - `GetExportedKeys`, `GetImportedKeys`, `GetCrossReference`: an empty batch
-  with the 14-column foreign-key schema from `FlightSql.proto`, defined once.
+  with the 13-column foreign-key schema from `FlightSql.proto`, defined once.
 
 Pattern matching:
-- The arrow-flight builders apply the catalog filter and the SQL `LIKE`
-  patterns themselves: they build a filter over the collected rows with
-  arrow's `like` kernel.
-- Task 1.1 confirms two things:
-  - that the builders' matching honors `\` escapes, as the spec requires;
-  - that the builders' sort order matches the spec.
-- If either differs, the Flight crate filters and sorts itself with a small
-  `like_match(pattern, name)` (% , _, `\`), covered by unit tests.
+- The arrow-flight builders apply the SQL `LIKE` patterns themselves: they
+  build a filter over the collected rows with arrow's `like` kernel.
+  - That kernel honors `\` escapes and is case-sensitive (task 1.1).
+  - The builders sort by catalog, schema, table name and table type in byte
+    order, which is the spec's order.
+- The catalog is filtered by the Flight crate, not by the builders.
+  - The builders compare the catalog for equality, so `""` would match
+    nothing (found in task 1.1).
+  - Instead, a catalog other than absent, `""` or `scratchdb` appends no rows,
+    and the builder gets `None`.
 
 Empty strings: Flight SQL treats an empty catalog as "objects without a
 catalog". The spec makes empty and absent both match `scratchdb`, because
@@ -144,8 +151,8 @@ with one `XdbcTypeInfo` per spec row:
   date and time types;
 - `local_type_name` equal to `type_name`.
 
-The builder sorts by `data_type`, and `XdbcTypeInfoData::record_batch` filters
-by code. Task 1.1 checks that ties sort by name.
+The builder sorts by `data_type`, then `type_name` (task 1.1), and
+`XdbcTypeInfoData::record_batch` filters by code.
 
 The list is the scalar types of the `sql-types` spec that `CREATE TABLE`
 accepts. Unsigned types and lists are left out: XDBC has no codes for them,
@@ -230,20 +237,40 @@ all-or-nothing decision: a failure halfway through would leave half the rows.
 
 Each field's type becomes the Arrow type that `CREATE TABLE` gives the
 field's SQL type name:
-1. take `sql_type_name(field.data_type())` (sql-types spec);
-2. parse it as a SQL data type and convert it with DataFusion's SQL planner
-   (`SqlToRel`'s data type conversion, the code path `CREATE TABLE` uses);
-3. if parsing or conversion fails (structs, maps, unions, durations,
-   `Float16`, `Null`: types whose name falls back to the Arrow name), fail
-   with `type` "column 'x' has type <arrow type>, which a table cannot store".
+1. check the Arrow type against an allow-list of types a column can hold
+   (`ingest::storable`: the scalar types of the sql-types spec, and lists,
+   dictionaries and run-end encodings of them). Anything else (structs,
+   maps, unions, durations, `Float16`, `Null`) fails with `type` "column 'x'
+   has type <arrow type>, which a table cannot store";
+2. take `sql_type_name(field.data_type())` (sql-types spec);
+3. convert the name the way `CREATE TABLE` does, by planning `SELECT
+   CAST(NULL AS <name>)` and reading the result type. DataFusion's
+   `convert_data_type_to_field` is `pub(crate)`. The `CAST` path uses the
+   same conversion, as task 1.2 checked against `CREATE TABLE`. The
+   allow-list guarantees that only scratchdb's own type names reach the
+   parser, never an Arrow fallback name.
 
 So `Utf8`/`LargeUtf8` become `VARCHAR` (`Utf8View`), `Date64` becomes
 `DATE` (`Date32`), `Timestamp(µs)` becomes `TIMESTAMP` (DataFusion's unit)
 and `Decimal32/64` become `DECIMAL(p,s)`. Reusing the SQL path means
 `DESCRIBE`, `information_schema` and later `INSERT`s treat an ingested table
-exactly like one created with SQL. Task 1.2 checks the conversion for every
-`sql_type_name` arm, including `VARCHAR[]`, `TIME` and `INTERVAL`, and
-records the results here.
+exactly like one created with SQL.
+
+Found in task 1.2 (DataFusion 56):
+- `VARCHAR[]` → `List(Utf8View)`, `TIME` → `Time64(ns)`, `INTERVAL` →
+  `Interval(MonthDayNano)`, `BYTEA` → `Binary`, `DECIMAL(50,2)` →
+  `Decimal256`, `TIMESTAMP` → `Timestamp(ns)`, and the `UNSIGNED` names → the
+  `UInt` types.
+- `NULL`, `Float16` and `Duration(...)` fail with "Unsupported SQL type".
+  Struct and map names (`Struct(...)`, `Map(...)`) fail to parse. Both are
+  turned into the `type` error above.
+- `TIMESTAMP WITH TIME ZONE` converts to `Timestamp(ns)` *without* a zone
+  unless the session sets `datafusion.execution.time_zone`. A tz-aware
+  field would silently lose its zone, so it is the one exception: it becomes
+  `Timestamp(ns, <the field's zone>)` (spec "Bulk ingest").
+- `PRIMARY KEY (a, b)` keeps key order in `Constraint::PrimaryKey`, since
+  `get_constraint_column_indices` maps the listed columns in order.
+  `primary_key` (D1) can use the indices directly.
 
 The batches are then cast to the table's types (D6). Values out of the
 target type's range (for example timestamps beyond the nanosecond range)
@@ -326,17 +353,26 @@ Task 1.3 confirms this.
   plus a failing `create`.
 
 `tests/compat/FlightJdbcTest.java` gains `DatabaseMetaData`: `getCatalogs`,
-`getSchemas`, `getTables`, `getColumns`, `getPrimaryKeys`, `getTypeInfo`.
+`getSchemas`, `getTables`, `getColumns`, `getPrimaryKeys`.
+
+Found in `just compat`: the Flight SQL JDBC driver (20.0.0) does not call
+`GetXdbcTypeInfo`.
+- `ArrowDatabaseMetadata` does not override `getTypeInfo`, so Avatica's
+  default answers it with no rows, whatever the server offers.
+- The JDBC scenario therefore no longer checks `getTypeInfo()`.
+- `GetXdbcTypeInfo` stays (D3) for clients that ask for it, and the
+  integration tests cover it.
 The Flight SQL JDBC driver has no ingest API. Both run against the existing
 `serve --listen pg=off,flight=0` sections of `scripts/compat.sh`.
 
 ## Risks / Trade-offs
 
 - **[ADBC's Flight SQL driver may not use `CommandStatementIngest`]** →
-  Older `adbc-driver-flightsql` versions emulate ingest with prepared
-  `INSERT`s or reject it. Task 1.3 runs `adbc_ingest` against a stub first,
-  records the driver version that sends `CommandStatementIngest`, and
-  `scripts/compat.sh` pins at least that version.
+  Checked in task 1.3. `adbc-driver-flightsql` 1.13.0 sends
+  `CommandStatementIngest` for all four modes (`FlightSQL.BulkIngest.Execute`).
+  `adbc_get_objects` starts with `GetDbSchemas`, and `adbc_get_table_types`
+  calls `GetTableTypes`. `scripts/compat.sh` pins `>=1.13`, the version
+  tested.
 - **[Builder filtering or sorting differs from the spec]** → Task 1.1. The
   fallback is our own filter (D2).
 - **[DataFusion's primary key indices may lose key order]** → If `Constraint::PrimaryKey`

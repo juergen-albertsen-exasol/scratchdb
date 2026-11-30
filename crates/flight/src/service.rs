@@ -37,6 +37,7 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::close_session::{CLOSE_SESSION, CloseSessionRequest, CloseSessionResult};
 use crate::errors::{not_found, status, unsupported};
+use crate::metadata;
 use crate::sessions::{
     AUTHORIZATION, Pending, SessionState, Sessions, bearer_value, decode_id, encode_id,
 };
@@ -149,6 +150,30 @@ impl ScratchFlightSql {
             .map_err(|e| status(&e))?;
         Ok(record_count(prepared.kind(), &result))
     }
+}
+
+/// `FlightInfo` for a metadata command: its result schema and one endpoint
+/// whose ticket is the command itself (flight-sql-metadata-ingest design D2).
+fn metadata_info(
+    command: &impl ProstMessageExt,
+    schema: &Schema,
+    descriptor: FlightDescriptor,
+) -> Result<Response<FlightInfo>, Status> {
+    let endpoint = FlightEndpoint::new().with_ticket(Ticket::new(command.as_any().encode_to_vec()));
+    let info = FlightInfo::new()
+        .try_with_schema(schema)
+        .map_err(|e| Status::internal(format!("cannot encode a schema: {e}")))?
+        .with_endpoint(endpoint)
+        .with_descriptor(descriptor);
+    Ok(Response::new(info))
+}
+
+/// A `DoGet` reply carrying one batch.
+fn reply(batch: RecordBatch) -> Result<Response<DoGetStream>, Status> {
+    Ok(Response::new(encode(
+        batch.schema(),
+        stream::iter([Ok(batch)]),
+    )))
 }
 
 /// `count` of INSERT, CREATE TABLE AS and COPY; 0 for other statements.
@@ -528,88 +553,177 @@ impl FlightSqlService for ScratchFlightSql {
         Err(unsupported(&message.type_url))
     }
 
-    // Unsupported calls (spec "Unsupported commands", design D10).
+    // Catalog metadata (spec "Catalog metadata", "Type information", "Keys";
+    // flight-sql-metadata-ingest design D2, D3). The ticket is the command.
 
     async fn get_flight_info_catalogs(
         &self,
-        _query: CommandGetCatalogs,
+        query: CommandGetCatalogs,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
         self.session(&request)?;
-        Err(unsupported("GetCatalogs"))
+        let schema = query.into_builder().schema();
+        metadata_info(&query, &schema, request.into_inner())
+    }
+
+    async fn do_get_catalogs(
+        &self,
+        query: CommandGetCatalogs,
+        request: Request<Ticket>,
+    ) -> Result<Response<DoGetStream>, Status> {
+        self.session(&request)?;
+        reply(metadata::catalogs(query)?)
     }
 
     async fn get_flight_info_schemas(
         &self,
-        _query: CommandGetDbSchemas,
+        query: CommandGetDbSchemas,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
         self.session(&request)?;
-        Err(unsupported("GetDbSchemas"))
+        let schema = metadata::schemas_builder(&query).schema();
+        metadata_info(&query, &schema, request.into_inner())
+    }
+
+    async fn do_get_schemas(
+        &self,
+        query: CommandGetDbSchemas,
+        request: Request<Ticket>,
+    ) -> Result<Response<DoGetStream>, Status> {
+        let state = self.session(&request)?;
+        reply(metadata::schemas(&state.session, &query)?)
     }
 
     async fn get_flight_info_tables(
         &self,
-        _query: CommandGetTables,
+        query: CommandGetTables,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
         self.session(&request)?;
-        Err(unsupported("GetTables"))
+        let schema = metadata::tables_builder(&query).schema();
+        metadata_info(&query, &schema, request.into_inner())
+    }
+
+    async fn do_get_tables(
+        &self,
+        query: CommandGetTables,
+        request: Request<Ticket>,
+    ) -> Result<Response<DoGetStream>, Status> {
+        let state = self.session(&request)?;
+        reply(metadata::tables(&state.session, &query).await?)
     }
 
     async fn get_flight_info_table_types(
         &self,
+        query: CommandGetTableTypes,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        self.session(&request)?;
+        let schema = metadata::table_types_builder().schema();
+        metadata_info(&query, &schema, request.into_inner())
+    }
+
+    async fn do_get_table_types(
+        &self,
         _query: CommandGetTableTypes,
-        request: Request<FlightDescriptor>,
-    ) -> Result<Response<FlightInfo>, Status> {
+        request: Request<Ticket>,
+    ) -> Result<Response<DoGetStream>, Status> {
         self.session(&request)?;
-        Err(unsupported("GetTableTypes"))
-    }
-
-    async fn get_flight_info_primary_keys(
-        &self,
-        _query: CommandGetPrimaryKeys,
-        request: Request<FlightDescriptor>,
-    ) -> Result<Response<FlightInfo>, Status> {
-        self.session(&request)?;
-        Err(unsupported("GetPrimaryKeys"))
-    }
-
-    async fn get_flight_info_exported_keys(
-        &self,
-        _query: CommandGetExportedKeys,
-        request: Request<FlightDescriptor>,
-    ) -> Result<Response<FlightInfo>, Status> {
-        self.session(&request)?;
-        Err(unsupported("GetExportedKeys"))
-    }
-
-    async fn get_flight_info_imported_keys(
-        &self,
-        _query: CommandGetImportedKeys,
-        request: Request<FlightDescriptor>,
-    ) -> Result<Response<FlightInfo>, Status> {
-        self.session(&request)?;
-        Err(unsupported("GetImportedKeys"))
-    }
-
-    async fn get_flight_info_cross_reference(
-        &self,
-        _query: CommandGetCrossReference,
-        request: Request<FlightDescriptor>,
-    ) -> Result<Response<FlightInfo>, Status> {
-        self.session(&request)?;
-        Err(unsupported("GetCrossReference"))
+        reply(metadata::table_types()?)
     }
 
     async fn get_flight_info_xdbc_type_info(
         &self,
-        _query: CommandGetXdbcTypeInfo,
+        query: CommandGetXdbcTypeInfo,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
         self.session(&request)?;
-        Err(unsupported("GetXdbcTypeInfo"))
+        let schema = query.into_builder(metadata::xdbc_types()?).schema();
+        metadata_info(&query, &schema, request.into_inner())
     }
+
+    async fn do_get_xdbc_type_info(
+        &self,
+        query: CommandGetXdbcTypeInfo,
+        request: Request<Ticket>,
+    ) -> Result<Response<DoGetStream>, Status> {
+        self.session(&request)?;
+        reply(metadata::xdbc_type_info(query)?)
+    }
+
+    async fn get_flight_info_primary_keys(
+        &self,
+        query: CommandGetPrimaryKeys,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        self.session(&request)?;
+        metadata_info(&query, &metadata::PRIMARY_KEYS_SCHEMA, request.into_inner())
+    }
+
+    async fn do_get_primary_keys(
+        &self,
+        query: CommandGetPrimaryKeys,
+        request: Request<Ticket>,
+    ) -> Result<Response<DoGetStream>, Status> {
+        let state = self.session(&request)?;
+        reply(metadata::primary_keys(&state.session, &query).await?)
+    }
+
+    async fn get_flight_info_exported_keys(
+        &self,
+        query: CommandGetExportedKeys,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        self.session(&request)?;
+        metadata_info(&query, &metadata::FOREIGN_KEYS_SCHEMA, request.into_inner())
+    }
+
+    async fn do_get_exported_keys(
+        &self,
+        _query: CommandGetExportedKeys,
+        request: Request<Ticket>,
+    ) -> Result<Response<DoGetStream>, Status> {
+        self.session(&request)?;
+        reply(metadata::no_foreign_keys())
+    }
+
+    async fn get_flight_info_imported_keys(
+        &self,
+        query: CommandGetImportedKeys,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        self.session(&request)?;
+        metadata_info(&query, &metadata::FOREIGN_KEYS_SCHEMA, request.into_inner())
+    }
+
+    async fn do_get_imported_keys(
+        &self,
+        _query: CommandGetImportedKeys,
+        request: Request<Ticket>,
+    ) -> Result<Response<DoGetStream>, Status> {
+        self.session(&request)?;
+        reply(metadata::no_foreign_keys())
+    }
+
+    async fn get_flight_info_cross_reference(
+        &self,
+        query: CommandGetCrossReference,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        self.session(&request)?;
+        metadata_info(&query, &metadata::FOREIGN_KEYS_SCHEMA, request.into_inner())
+    }
+
+    async fn do_get_cross_reference(
+        &self,
+        _query: CommandGetCrossReference,
+        request: Request<Ticket>,
+    ) -> Result<Response<DoGetStream>, Status> {
+        self.session(&request)?;
+        reply(metadata::no_foreign_keys())
+    }
+
+    // Unsupported calls (spec "Unsupported commands", design D10).
 
     async fn get_flight_info_substrait_plan(
         &self,
@@ -638,14 +752,18 @@ impl FlightSqlService for ScratchFlightSql {
         Err(unsupported("Substrait plans"))
     }
 
+    // Bulk ingest (spec "Bulk ingest"; flight-sql-metadata-ingest design D7).
+
     async fn do_put_statement_ingest(
         &self,
-        _command: CommandStatementIngest,
+        command: CommandStatementIngest,
         request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
-        self.session(&request)?;
-        Err(unsupported("CommandStatementIngest"))
+        let state = self.session(&request)?;
+        crate::ingest::ingest(&state.session, command, request).await
     }
+
+    // Unsupported calls, continued.
 
     async fn do_action_begin_transaction(
         &self,

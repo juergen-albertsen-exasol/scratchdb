@@ -88,8 +88,14 @@ Over Flight SQL:
 - query results stream as they are produced;
 - errors are gRPC status codes, and the message starts with
   `Error [<category>]:`;
-- metadata calls such as `GetTables`, and bulk ingest, come in the next step.
-  Until then, use SQL (`information_schema`, `INSERT`).
+- metadata calls list catalogs, schemas (including `information_schema` and
+  `pg_catalog`), tables and views with their Arrow schemas, table types, SQL
+  types and primary keys. This covers ADBC `adbc_get_objects` and
+  `adbc_get_table_schema`, and JDBC `DatabaseMetaData`;
+- bulk ingest (ADBC `cursor.adbc_ingest(table, data, mode=...)`) loads
+  Arrow data in the modes `create`, `append`, `replace` and `create_append`.
+  It is all-or-nothing like `INSERT`, and the data counts against
+  `memory_limit`. Created tables take their columns from the Arrow schema.
 
 ADBC warns "Cannot disable autocommit": every statement commits on its own.
 

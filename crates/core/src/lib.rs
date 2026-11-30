@@ -10,17 +10,21 @@
 //! `scratchdb_memory()`), read-only bootstrap settings (`pg_port`, `flight_port`), transaction
 //! statements as no-ops, prepared statements with parameters for interfaces
 //! that need result types before execution (Postgres wire, Flight SQL),
-//! streamed results, shared credentials (`auth`), and a read-only
-//! Postgres `pg_catalog` for Postgres clients such as psql.
+//! streamed results, shared credentials (`auth`), a read-only
+//! Postgres `pg_catalog` for Postgres clients such as psql, a catalog listing
+//! for protocol metadata calls, and all-or-nothing bulk ingest of Arrow
+//! batches (Flight SQL).
 //! Behavior is specified in `openspec/specs/`.
 
 pub mod auth;
+mod catalog_info;
 mod client_settings;
 mod copy;
 mod database;
 mod ddl;
 mod error;
 mod info_schema;
+mod ingest;
 mod memory;
 mod naming;
 mod parquet;
@@ -33,8 +37,10 @@ mod statement;
 mod table;
 pub mod types;
 
+pub use catalog_info::{CatalogObject, ObjectKind};
 pub use database::{Bootstrap, CATALOG, DEFAULT_SCHEMA, Database};
 pub use error::{Error, ErrorCategory, Result};
+pub use ingest::{IfExists, IfMissing, IngestTarget};
 pub use prepared::Prepared;
 pub use session::{QueryResult, ResultStream, Session};
 pub use statement::StatementKind;

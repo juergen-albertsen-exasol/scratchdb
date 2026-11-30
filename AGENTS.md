@@ -163,7 +163,7 @@ the layout, `just` recipes missing from the build section.
 
 ```
 Cargo.toml            # workspace root; shared lints and dependency versions
-crates/core/          # scratchdb-core: Database, Session (collected and streamed results), prepared statements, credentials (auth), catalog, pg_catalog, tables, DDL, settings, memory limit, naming, types, errors, Parquet (no I/O formatting)
+crates/core/          # scratchdb-core: Database, Session (collected and streamed results), prepared statements, credentials (auth), catalog, catalog listing, bulk ingest, pg_catalog, tables, DDL, settings, memory limit, naming, types, errors, Parquet (no I/O formatting)
 crates/cli/           # scratchdb-cli: shell, -c/stdin runner, output formats
 crates/pgwire/        # scratchdb-pgwire: Postgres wire server (auth, simple/extended query, type encoding, SQLSTATEs)
 crates/flight/        # scratchdb-flight: Arrow Flight SQL server (handshake and tokens, statements, prepared statements, streamed DoGet, gRPC status)
@@ -305,6 +305,18 @@ sends batches as DataFusion produces them. Other statements run before
 streaming versions plus a collect, so every interface shares one execution
 path.
 
+Flight SQL metadata calls read the session's catalog through
+`catalog_info.rs` (`Session::schema_names`, `catalog_objects`,
+`object_schema`, `primary_key`). Their tickets are the command itself, and
+the catalog is read at `DoGet`. Bulk ingest (`CommandStatementIngest`) runs
+`Session::ingest` (`ingest.rs`), which works in this order:
+1. resolves the target before reading the stream;
+2. buffers the batches under an `ingest` memory reservation;
+3. casts them to the table's columns with one `DataFrame` projection over an
+   unregistered `MemTable`, the same casts as `INSERT`;
+4. publishes them with `ScratchTable::append`, registering a new or
+   replacing table only after that succeeded.
+
 Pitfalls found so far (details in the archived `design.md` files):
 
 - **Spans:** sqlparser 0.63 ends function-call spans before the closing `)`;
@@ -367,6 +379,17 @@ Pitfalls found so far (details in the archived `design.md` files):
     `FlightData` with an empty header before decoding.
   - tonic's graceful shutdown waits for open streams, so `serve` cuts them off
     after a grace period.
+  - tonic decodes at most 4 MiB per message by default, and ADBC sends an
+    ingest batch as one message; `serve` raises the limit to 256 MiB.
+  - arrow-flight's metadata builders compare the catalog filter for equality
+    (`""` matches nothing), so the catalog is filtered before the builder.
+  - `ctx.catalog()` does not include `information_schema`; DataFusion adds
+    it only during name resolution, so `catalog_info.rs` uses
+    `InformationSchemaProvider` itself.
+  - SQL `TIMESTAMP WITH TIME ZONE` has no zone unless the session sets
+    `datafusion.execution.time_zone`; ingest keeps an Arrow field's zone.
+  - The Flight SQL JDBC driver answers `getTypeInfo()` itself, with no rows,
+    without calling `GetXdbcTypeInfo`.
   - The Flight SQL JDBC driver needs `--add-opens=java.base/java.nio=ALL-UNNAMED`,
     `--sun-misc-unsafe-memory-access=allow` (JDK 23+) and `-Duser.timezone=UTC`
     (it shifts naive timestamps by the JVM offset).

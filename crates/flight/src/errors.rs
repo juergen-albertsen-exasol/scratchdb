@@ -29,6 +29,11 @@ pub(crate) fn unsupported(command: &str) -> Status {
     Status::unimplemented(format!("{command} is not supported by scratchdb"))
 }
 
+/// A request this server cannot carry out, with the reason.
+pub(crate) fn unsupported_because(reason: &str) -> Status {
+    Status::unimplemented(reason.to_string())
+}
+
 /// A ticket or prepared-statement handle that is unknown in this session.
 pub(crate) fn not_found(what: &str) -> Status {
     Status::not_found(format!(

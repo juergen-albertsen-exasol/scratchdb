@@ -184,6 +184,8 @@ Creating a table (`CREATE`, and `REPLACE`):
   Arrow type (see the `sql-types` spec), so that `DESCRIBE` and
   `information_schema.columns` show the same type a `CREATE TABLE` with that
   type would;
+- timestamps with a time zone SHALL keep their time zone, so the column is
+  `TIMESTAMP WITH TIME ZONE` whatever the session's time zone setting is;
 - non-nullable fields SHALL become `NOT NULL` columns;
 - the table SHALL have no other constraints and no defaults;
 - `REPLACE` SHALL drop the old table with its constraints and defaults, and
@@ -369,5 +371,5 @@ ADBC SHALL also load a pyarrow table with `adbc_ingest` in each of the modes
 - **THEN** it reads `1`, `alice`, `1.5`, `1.25`, `true`, `2024-01-02`, `2024-01-02 03:04:05.0` and `null`, and executing `SELECT foo` throws a `SQLException` whose message contains `Error [binding]:`
 
 #### Scenario: JDBC DatabaseMetaData
-- **WHEN** the Java program executes `CREATE TABLE k (id INTEGER PRIMARY KEY, note VARCHAR NOT NULL)` and calls `DatabaseMetaData.getCatalogs()`, `getSchemas()`, `getTables(null, "public", "%", new String[] {"TABLE"})`, `getColumns(null, "public", "k", "%")`, `getPrimaryKeys(null, "public", "k")` and `getTypeInfo()`
-- **THEN** the catalogs are `scratchdb`; the schemas include `public` and `pg_catalog`; the tables are `k` and `p`; the columns of `k` are `id` and `note`, both reported as not nullable; the primary key is `id` with `KEY_SEQ` 1; and the type info includes `INTEGER` and `VARCHAR`
+- **WHEN** the Java program executes `CREATE TABLE k (id INTEGER PRIMARY KEY, note VARCHAR NOT NULL)` and calls `DatabaseMetaData.getCatalogs()`, `getSchemas()`, `getTables(null, "public", "%", new String[] {"TABLE"})`, `getColumns(null, "public", "k", "%")` and `getPrimaryKeys(null, "public", "k")`
+- **THEN** the catalogs are `scratchdb`; the schemas include `public` and `pg_catalog`; the tables are `k` and `p`; the columns of `k` are `id` and `note`, both reported as not nullable; and the primary key is `id` with `KEY_SEQ` 1

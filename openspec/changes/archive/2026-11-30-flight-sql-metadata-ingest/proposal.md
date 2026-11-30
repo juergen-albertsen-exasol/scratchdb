@@ -23,7 +23,8 @@ there for it.
     optionally with each table's Arrow schema.
   - `GetTableTypes`: `SYSTEM TABLE`, `TABLE`, `VIEW`.
   - `GetXdbcTypeInfo`: scratchdb's SQL types with their XDBC type codes (for
-    JDBC `getTypeInfo`).
+    clients that ask for type information; the Arrow Flight SQL JDBC driver
+    does not).
   - `GetPrimaryKeys`: the declared primary key of a table.
   - `GetExportedKeys`, `GetImportedKeys`, `GetCrossReference`: empty results
     (scratchdb has no foreign keys).

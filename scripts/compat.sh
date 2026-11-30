@@ -111,7 +111,7 @@ java -cp "$jar" tests/compat/JdbcTest.java "$port" "$PASSWORD"
 
 echo "==> ADBC (Flight SQL)"
 start_server flight
-uv run --quiet --no-project --with adbc-driver-flightsql --with pyarrow \
+uv run --quiet --no-project --with 'adbc-driver-flightsql>=1.13' --with pyarrow \
   python -W "ignore:Cannot disable autocommit" tests/compat/adbc_test.py "$port" "$PASSWORD"
 
 echo "==> Flight SQL JDBC"

@@ -7,23 +7,23 @@ user can observe and are done without an OpenSpec change; what they reveal
 (missing SQL, performance contracts) becomes regular steps. The architecture behind the order is in
 [`AGENTS.md`](AGENTS.md#architecture-in-one-page).
 
-| # | Step | SQL surface it adds | Status |
+| # | Step | Description | Status |
 |---|---|---|---|
-| 1 | Walking skeleton | `SELECT`, Parquet by path, `read_parquet`, `SET`/`SHOW`, `information_schema`, `DESCRIBE`, `version()` | done ([archive](openspec/changes/archive/2026-11-30-walking-skeleton/)) |
-| 2a | Naming and types | SQL-text names for unaliased columns, SQL type names in `DESCRIBE`, `typeof()`, `DESCRIBE <table>` | done ([archive](openspec/changes/archive/2026-11-30-naming-and-types/)) |
-| 2b | In-memory tables | `CREATE TABLE` (NOT NULL, DEFAULT, PRIMARY KEY, UNIQUE), `INSERT`, `CREATE TABLE AS`, `DROP TABLE`, `CREATE VIEW`, `CREATE SCHEMA`, `information_schema.columns` with SQL types | done ([archive](openspec/changes/archive/2026-11-30-in-memory-tables/)) |
-| 2c | Export | `COPY (query \| table) TO '<path>' [(FORMAT ..., OVERWRITE, HEADER, DELIMITER)]` | done ([archive](openspec/changes/archive/2026-11-30-export-copy/)) |
-| 2d | Memory limit | `SET GLOBAL` (global settings), `memory_limit`, `scratchdb_memory()`, error category `resources` | done ([archive](openspec/changes/archive/2026-11-30-memory-limit/)) |
-| 3a | Postgres wire protocol | `scratchdb serve`; read-only bootstrap setting `pg_port`; error SQLSTATEs; transaction statements as no-ops; `application_name`, `extra_float_digits` | done ([archive](openspec/changes/archive/2026-11-30-pg-wire/)) |
-| 3b | Postgres catalog for psql | `pg_catalog` subset for psql `\dt` and `\d <table>`; `current_database()`, `current_schema()`, `current_user` | done ([archive](openspec/changes/archive/2026-11-30-pg-catalog/)) |
-| 3c | Arrow Flight SQL server | `scratchdb serve` also listens for Flight SQL (ADBC, Flight SQL JDBC): statements, prepared statements, streamed results, `GetSqlInfo`; `--listen` replaces `--pg-port`; read-only bootstrap setting `flight_port` | done ([archive](openspec/changes/archive/2026-11-30-flight-sql/)) |
-| 3d | Flight SQL metadata and bulk ingest | `GetCatalogs`, `GetDbSchemas`, `GetTables`, `GetTableTypes`, `GetXdbcTypeInfo`, `GetPrimaryKeys`; bulk ingest (`CommandStatementIngest`, ADBC `adbc_ingest`) | in progress ([change](openspec/changes/flight-sql-metadata-ingest/)) |
-| 3e | Benchmark baseline (*tooling*): comparison with DuckDB, ClickHouse and Exasol before storage changes in steps 5, 6 and 8; ClickBench and TPC-H-derived SF10 over Parquet and in-memory tables, `datafusion-cli` as the engine baseline, queries through Flight SQL; generated data, not committed | none | planned |
-| 4 | Users and permissions (before any interface listens beyond localhost, through `--listen` addresses); extends step 3a's `scratchdb` user and password instead of replacing them | `CREATE USER`, `GRANT`, `REVOKE`, file-access policy as settings | planned |
-| 5 | Iceberg spike, then persistence and DML | `UPDATE`, `DELETE`, `MERGE`, `ATTACH ... (TYPE iceberg)`, `CHECKPOINT` | planned |
-| 6 | S3 / object storage | `CREATE SECRET` for credentials, `s3://` paths wherever paths are accepted | planned |
-| 7 | MCP | system tables for sessions and running queries, `KILL QUERY` | planned |
-| 8 | Scale-out | system tables for nodes, `ALTER SYSTEM` for cluster membership | planned |
+| 1 | Walking skeleton | Query Parquet files by path or with `read_parquet`; settings with `SET`/`SHOW`; introspection through `information_schema`, `DESCRIBE` and `version()` | done ([archive](openspec/changes/archive/2026-11-30-walking-skeleton/)) |
+| 2a | Naming and types | Results read like SQL, not Arrow: unaliased columns are named after their SQL text, and `DESCRIBE`, `DESCRIBE <table>` and `typeof()` show SQL type names | done ([archive](openspec/changes/archive/2026-11-30-naming-and-types/)) |
+| 2b | In-memory tables | Tables held in memory: `CREATE TABLE` with NOT NULL, DEFAULT, PRIMARY KEY and UNIQUE, `INSERT`, `CREATE TABLE AS`, `DROP TABLE`; views and schemas; `information_schema.columns` with SQL types | done ([archive](openspec/changes/archive/2026-11-30-in-memory-tables/)) |
+| 2c | Export | Write a query or table to a file: `COPY (query \| table) TO '<path>'` with format, overwrite, header and delimiter options | done ([archive](openspec/changes/archive/2026-11-30-export-copy/)) |
+| 2d | Memory limit | One memory limit for the process, changeable at runtime (`SET GLOBAL memory_limit`); tables and queries share it, queries spill or fail with category `resources`; usage in `scratchdb_memory()` | done ([archive](openspec/changes/archive/2026-11-30-memory-limit/)) |
+| 3a | Postgres wire protocol | `scratchdb serve` accepts Postgres clients (psql, psycopg, pgjdbc) with password auth; errors carry SQLSTATEs; transaction statements are no-ops; read-only setting `pg_port` | done ([archive](openspec/changes/archive/2026-11-30-pg-wire/)) |
+| 3b | Postgres catalog for psql | A `pg_catalog` subset so psql `\dt` and `\d <table>` work; `current_database()`, `current_schema()`, `current_user` | done ([archive](openspec/changes/archive/2026-11-30-pg-catalog/)) |
+| 3c | Arrow Flight SQL server | The main programmatic interface: ADBC and Flight SQL JDBC clients run statements and prepared statements with streamed results; `--listen` replaces `--pg-port`; read-only setting `flight_port` | done ([archive](openspec/changes/archive/2026-11-30-flight-sql/)) |
+| 3d | Flight SQL metadata and bulk ingest | Drivers can list catalogs, schemas, tables, types and primary keys, and load Arrow data into tables (ADBC `adbc_ingest`) | done ([archive](openspec/changes/archive/2026-11-30-flight-sql-metadata-ingest/)) |
+| 4 | Users and permissions | Required before any interface listens beyond localhost (`--listen` addresses); extends step 3a's `scratchdb` user instead of replacing it: `CREATE USER`, `GRANT`, `REVOKE`, file-access policy as settings | next |
+| 5 | Persistence and DML | Iceberg spike first (Delta Lake as fallback), then tables that survive restarts and full DML: `UPDATE`, `DELETE`, `MERGE`, `ATTACH ... (TYPE iceberg)`, `CHECKPOINT` | planned |
+| 6 | Benchmark baseline (*tooling*) | Compare with DuckDB, ClickHouse and Exasol once persistence is in place, before S3 and scale-out change storage: ClickBench and TPC-H-derived SF10 over Parquet, in-memory and persisted tables, `datafusion-cli` as the engine baseline, queries through Flight SQL; data generated, not committed | planned |
+| 7 | S3 / object storage | Data on object storage: `s3://` paths wherever paths are accepted, credentials with `CREATE SECRET` | planned |
+| 8 | MCP | An MCP server for tool-calling agents; system tables for sessions and running queries; `KILL QUERY` | planned |
+| 9 | Scale-out | Several nodes over shared storage running distributed plans; system tables for nodes, `ALTER SYSTEM` for cluster membership | planned |
 
 ## Open questions
 
@@ -32,7 +32,7 @@ change's `design.md` and remove it here.
 
 | Question | Options | Decide by |
 |---|---|---|
-| Introspection surface: `scratchdb_*()` table functions (as `scratchdb_memory()` in 2d) or views in a system schema | keep table functions; system schema with views; both | step 7 |
+| Introspection surface: `scratchdb_*()` table functions (as `scratchdb_memory()` in 2d) or views in a system schema | keep table functions; system schema with views; both | step 8 |
 | Iceberg write-path maturity in `iceberg-rust` | Iceberg; fall back to Delta Lake (`delta-rs`) | step 5 spike |
 
 ## Decided, not yet in a change
@@ -42,5 +42,5 @@ Decisions from exploration that a planned change must pick up in its
 
 | Decision | For step |
 |---|---|
-| CLI output format stays `table` whether or not stdout is a terminal (same output on screen and in a pipe; agents read tables well; CSV blurs NULL and empty string, JSON is token-heavy and drops NULLs). Agents that parse output pass `--format csv\|json` (listed in `scratchdb --help`); no `--json`/`--csv` shortcuts | 7 |
-| No HTTP+JSON interface: agents that run code use Flight SQL through ADBC or the CLI, tool-calling agents use MCP; the remaining niche (HTTP without shell or MCP) does not justify another transport to maintain and secure | 7 |
+| CLI output format stays `table` whether or not stdout is a terminal (same output on screen and in a pipe; agents read tables well; CSV blurs NULL and empty string, JSON is token-heavy and drops NULLs). Agents that parse output pass `--format csv\|json` (listed in `scratchdb --help`); no `--json`/`--csv` shortcuts | 8 |
+| No HTTP+JSON interface: agents that run code use Flight SQL through ADBC or the CLI, tool-calling agents use MCP; the remaining niche (HTTP without shell or MCP) does not justify another transport to maintain and secure | 8 |

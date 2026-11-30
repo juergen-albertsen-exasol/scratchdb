@@ -4,8 +4,8 @@
 mod common;
 
 use arrow_flight::sql::{
-    ActionBeginTransactionRequest, CommandGetCatalogs, CommandGetSqlInfo, ProstMessageExt, SqlInfo,
-    SqlSupportedTransaction,
+    ActionBeginTransactionRequest, CommandGetSqlInfo, CommandStatementSubstraitPlan,
+    ProstMessageExt, SqlInfo, SqlSupportedTransaction, SubstraitPlan,
 };
 use common::{Client, Must, Server, assert_status, column};
 use datafusion::arrow::array::{Array, AsArray, UnionArray};
@@ -135,15 +135,22 @@ async fn all_information() {
     assert_eq!(version.1, scratchdb_core::VERSION);
 }
 
-// Scenario: Metadata call
+// Scenario: Substrait plan
 #[tokio::test]
-async fn metadata_call() {
+async fn substrait_plan() {
     let server = Server::start().await;
     let mut client = server.login().await;
+    let plan = CommandStatementSubstraitPlan {
+        plan: Some(SubstraitPlan {
+            plan: vec![0u8].into(),
+            version: "0.1".into(),
+        }),
+        transaction_id: None,
+    };
     assert_status(
-        client.flight_info(CommandGetCatalogs {}).await,
+        client.flight_info(plan).await,
         Code::Unimplemented,
-        "GetCatalogs",
+        "Substrait",
     );
     let batches = client.query("SELECT 1 AS a").await.must();
     assert_eq!(column(&batches, 0), ["1"]);
