@@ -20,9 +20,14 @@ an earlier conversation. In a fresh session:
    `design.md` files under `openspec/changes/archive/`. Archives are history:
    never edit them, and trust `ROADMAP.md` over plans written in them.
 
-Before a session ends, everything it decided goes into the repository:
-decisions for planned steps into `ROADMAP.md`, decisions for a change into its
-`design.md`, new conventions into this file. Nothing lives only in chat.
+Before a session ends, everything it decided or learned goes into the
+repository, so that a new session can continue from the repository alone:
+decisions for planned steps into `ROADMAP.md`; decisions for a change, and
+anything implementation revealed (spec corrections, pitfalls), into its
+`design.md` and delta specs; progress into `tasks.md` (ticked boxes, and a
+note under the first open task when work stopped on a blocker or a question);
+new conventions, tools and prerequisites into this file (see "Keeping docs
+current"). Nothing lives only in chat.
 
 ## Architecture in one page
 
