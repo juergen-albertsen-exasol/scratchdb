@@ -2,10 +2,12 @@
 //! D3–D6): a DataFusion memory pool whose limit can change at runtime, shared
 //! by table data and queries, plus parsing and formatting of sizes.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use datafusion::arrow::array::{ArrayRef, Int64Array};
+use datafusion::arrow::array::{Array, ArrayData, ArrayRef, Int64Array};
+use datafusion::arrow::buffer::Buffer;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::{TableFunctionArgs, TableFunctionImpl, TableProvider};
@@ -344,6 +346,62 @@ pub(crate) fn table_reservation(pool: &Arc<dyn MemoryPool>, name: &str) -> Memor
     MemoryConsumer::new(format!("{TABLE_CONSUMER_PREFIX}{name}")).register(pool)
 }
 
+/// Memory held by record batches, counting each underlying allocation once.
+///
+/// `RecordBatch::get_array_memory_size` reports the whole allocation behind
+/// every array, so batches that are slices of one large batch (as a scan
+/// re-slices stored data to the session's batch size) would each count the
+/// full buffer. The counter remembers allocations by their start address and
+/// counts only what a batch adds.
+#[derive(Debug, Default)]
+pub(crate) struct BufferCounter {
+    /// Bytes counted so far per allocation (keyed by its start address).
+    seen: HashMap<usize, usize>,
+}
+
+impl BufferCounter {
+    /// Bytes `batch` holds that earlier batches did not.
+    pub(crate) fn add(&mut self, batch: &RecordBatch) -> usize {
+        let mut added = 0;
+        for column in batch.columns() {
+            self.visit(&column.to_data(), &mut added);
+        }
+        added
+    }
+
+    /// Bytes held by `batches`, each allocation counted once.
+    pub(crate) fn size_of(batches: &[RecordBatch]) -> usize {
+        let mut counter = Self::default();
+        batches.iter().map(|b| counter.add(b)).sum()
+    }
+
+    fn visit(&mut self, data: &ArrayData, added: &mut usize) {
+        for buffer in data.buffers() {
+            self.count(buffer, added);
+        }
+        if let Some(nulls) = data.nulls() {
+            self.count(nulls.buffer(), added);
+        }
+        for child in data.child_data() {
+            self.visit(child, added);
+        }
+    }
+
+    fn count(&mut self, buffer: &Buffer, added: &mut usize) {
+        // The allocation's capacity; buffers owned elsewhere (e.g. decoded
+        // IPC messages) report none, so use the extent this slice proves.
+        let size = buffer.capacity().max(buffer.ptr_offset() + buffer.len());
+        let counted = self
+            .seen
+            .entry(buffer.data_ptr().as_ptr() as usize)
+            .or_insert(0);
+        if size > *counted {
+            *added += size - *counted;
+            *counted = size;
+        }
+    }
+}
+
 /// Name of the table function reporting memory usage.
 pub(crate) const SCRATCHDB_MEMORY: &str = "scratchdb_memory";
 
@@ -609,5 +667,50 @@ mod tests {
         let sizes: usize = reservations.iter().map(MemoryReservation::size).sum();
         assert!(sizes <= 1000 && sizes > 1000 - 7, "{sizes}");
         assert_eq!(usage(&pool).used, sizes);
+    }
+}
+
+#[cfg(test)]
+mod buffer_counter_tests {
+    use super::*;
+
+    fn batch(values: Vec<i64>) -> RecordBatch {
+        let column: ArrayRef = Arc::new(Int64Array::from(values));
+        RecordBatch::try_from_iter([("v", column)]).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn slices_of_one_batch_count_once() {
+        let whole = batch((0..100_000).collect());
+        let full = BufferCounter::size_of(std::slice::from_ref(&whole));
+        assert!(full >= 800_000, "{full}");
+        let slices: Vec<RecordBatch> = (0..10).map(|i| whole.slice(i * 10_000, 10_000)).collect();
+        assert_eq!(BufferCounter::size_of(&slices), full);
+        assert!(
+            slices
+                .iter()
+                .map(RecordBatch::get_array_memory_size)
+                .sum::<usize>()
+                > 5 * full
+        );
+    }
+
+    #[test]
+    fn separate_batches_add_up() {
+        let a = batch((0..1000).collect());
+        let b = batch((0..1000).collect());
+        let one = BufferCounter::size_of(std::slice::from_ref(&a));
+        assert_eq!(BufferCounter::size_of(&[a, b]), 2 * one);
+    }
+
+    #[test]
+    fn null_buffers_count() {
+        let with_nulls: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), None]));
+        let without: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+        let size = |a: ArrayRef| {
+            let b = RecordBatch::try_from_iter([("v", a)]).unwrap_or_else(|e| panic!("{e}"));
+            BufferCounter::size_of(&[b])
+        };
+        assert!(size(with_nulls) > size(without));
     }
 }

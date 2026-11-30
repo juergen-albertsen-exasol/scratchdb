@@ -349,10 +349,14 @@ Pitfalls found so far (details in the archived `design.md` files):
   batch while reading and hands the bytes to the table at publish; collecting
   first and reserving afterwards let a load larger than RAM crash the process
   before the limit was checked.
-  Memory is counted with `get_array_memory_size`, which reports a slice's
-  whole underlying buffer. A plan that re-slices a large batch to the
-  session's batch size makes every slice count the full buffer, so
-  `ingest.rs` converts batch by batch rather than through a `DataFrame`.
+  `get_array_memory_size` reports a slice's whole underlying buffer, and
+  scans re-slice a large stored batch to the session's batch size, so loads
+  count memory with `memory::BufferCounter`, which counts each allocation
+  once per load. Tables that share buffers (`CREATE TABLE b AS SELECT *
+  FROM a`) are still counted separately, because dropping one does not free
+  the other's rows. `ingest.rs` also converts batch by batch rather than
+  through a `DataFrame`, so it does not create the slices in the first
+  place.
 - **Parameters:** `$n` placeholders in statements scratchdb intercepts (`SET`,
   `SHOW`, `COPY`, ...) are rejected with `syntax`; text parameter values are
   passed as `VARCHAR` and cast to the inferred type in `execute_prepared`, so

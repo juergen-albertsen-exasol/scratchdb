@@ -249,4 +249,3 @@ async fn ingest_larger_than_half_the_limit_fits() {
     let r = one(&s, "SELECT count(*) FROM half").await;
     assert_eq!(strings(&r, 0), ["5000000"]);
 }
-

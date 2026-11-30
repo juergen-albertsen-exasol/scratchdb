@@ -21,6 +21,7 @@ use futures::{Stream, StreamExt};
 use crate::catalog_info::is_system_schema;
 use crate::database::{CATALOG, DEFAULT_SCHEMA};
 use crate::error::{Error, ErrorCategory, Result};
+use crate::memory::BufferCounter;
 use crate::session::Session;
 use crate::table::ScratchTable;
 use crate::types::sql_type_name;
@@ -219,10 +220,11 @@ impl Session {
         let pool = Arc::clone(&self.context().runtime_env().memory_pool);
         let reservation = MemoryConsumer::new(INGEST_CONSUMER).register(&pool);
         let mut buffered = Vec::new();
+        let mut counter = BufferCounter::default();
         let mut batches = std::pin::pin!(batches);
         while let Some(batch) = batches.next().await {
             let batch = batch?;
-            reservation.try_grow(batch.get_array_memory_size())?;
+            reservation.try_grow(counter.add(&batch))?;
             buffered.push(batch);
         }
 

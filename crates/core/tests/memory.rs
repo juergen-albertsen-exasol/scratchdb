@@ -231,3 +231,50 @@ async fn query_that_cannot_spill_fails_and_releases_memory() {
     }
     assert_eq!(used, tables);
 }
+
+/// One table holding a single batch of 5,000,000 BIGINT values (about 40 MB),
+/// loaded by bulk ingest: SQL loads produce batches of the session's batch
+/// size, so only ingest stores one large batch.
+async fn one_large_batch(s: &Session, table: &str) {
+    use std::sync::Arc;
+    let values: Vec<i64> = (0..5_000_000).collect();
+    let batch = datafusion::arrow::record_batch::RecordBatch::try_from_iter([(
+        "v",
+        Arc::new(Int64Array::from(values)) as datafusion::arrow::array::ArrayRef,
+    )])
+    .unwrap_or_else(|e| panic!("{e}"));
+    let target = scratchdb_core::IngestTarget {
+        schema: None,
+        table: table.into(),
+    };
+    s.ingest(
+        target,
+        scratchdb_core::IfMissing::Create,
+        scratchdb_core::IfExists::Fail,
+        batch.schema(),
+        futures::stream::iter([Ok(batch)]),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// memory-management spec, "Table data counts against the limit": a load
+/// counts each buffer once, even when the scan that feeds it re-slices one
+/// large stored batch into many batches sharing that buffer.
+#[tokio::test]
+async fn copying_a_large_batch_counts_its_buffer_once() {
+    let s = Database::new().session();
+    one_large_batch(&s, "src").await;
+    one(&s, "SET GLOBAL memory_limit = '128MiB'").await;
+    one(&s, "CREATE TABLE dst AS SELECT * FROM src").await;
+    one(&s, "CREATE TABLE ins (v BIGINT)").await;
+    one(&s, "INSERT INTO ins SELECT v FROM src").await;
+    assert_eq!(int_value(&s, "SELECT count(*) FROM dst").await, 5_000_000);
+    assert_eq!(int_value(&s, "SELECT count(*) FROM ins").await, 5_000_000);
+    // Three tables of about 40 MB each: the limit still sees all of them.
+    let tables = int_value(&s, "SELECT used_by_tables FROM scratchdb_memory()").await;
+    assert!(
+        (100_000_000..=128 * 1024 * 1024).contains(&tables),
+        "used_by_tables {tables}"
+    );
+}

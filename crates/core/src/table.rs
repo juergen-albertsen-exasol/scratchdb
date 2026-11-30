@@ -25,6 +25,7 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan};
 use futures::StreamExt;
 
 use crate::error::ConstraintViolation;
+use crate::memory::BufferCounter;
 
 /// Prefix of the memory consumer that holds rows read for a load until they
 /// are published (never `memory::TABLE_CONSUMER_PREFIX`: the rows are not
@@ -217,9 +218,10 @@ impl TableInner {
         let buffer = MemoryConsumer::new(format!("{LOAD_CONSUMER_PREFIX}{}", self.name))
             .register(&self.pool);
         let mut batches = Vec::new();
+        let mut counter = BufferCounter::default();
         while let Some(batch) = stream.next().await {
             let batch = batch?;
-            buffer.try_grow(batch.get_array_memory_size())?;
+            buffer.try_grow(counter.add(&batch))?;
             batches.push(batch);
         }
         self.append(batches, overwrite, Some(buffer))
@@ -261,7 +263,7 @@ impl TableInner {
         // Reserve memory for the rows the table will hold; the last check.
         // The load buffer goes first, so the rows are not counted twice.
         drop(buffer);
-        let added: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+        let added = BufferCounter::size_of(&batches);
         let held = if overwrite {
             added
         } else {
@@ -575,7 +577,7 @@ mod tests {
         let table = ScratchTable::try_new("t", schema, constraints, vec![], &pool)
             .unwrap_or_else(|e| panic!("{e}"));
         let small = batch(&table, vec![Some(1)]);
-        let small_size = small.get_array_memory_size();
+        let small_size = BufferCounter::size_of(std::slice::from_ref(&small));
         table
             .append(vec![small], false)
             .unwrap_or_else(|e| panic!("{e}"));
@@ -595,7 +597,7 @@ mod tests {
 
         // Overwrite holds only the new rows; dropping the table frees them.
         let three = batch(&table, vec![Some(3)]);
-        let three_size = three.get_array_memory_size();
+        let three_size = BufferCounter::size_of(std::slice::from_ref(&three));
         table
             .append(vec![three], true)
             .unwrap_or_else(|e| panic!("{e}"));
@@ -635,7 +637,7 @@ mod tests {
     #[tokio::test]
     async fn load_beyond_the_memory_limit_stops_reading() {
         let (table, pool) = limited_table(16 * 1024);
-        let one = batch(&table, (0..1000).map(Some).collect()).get_array_memory_size();
+        let one = BufferCounter::size_of(&[batch(&table, (0..1000).map(Some).collect())]);
         let fits = 16 * 1024 / one;
         let pulled = Arc::new(AtomicUsize::new(0));
 
@@ -656,7 +658,7 @@ mod tests {
     #[tokio::test]
     async fn load_within_the_limit_is_counted_once() {
         let probe = limited_table(usize::MAX).0;
-        let size = 10 * batch(&probe, (0..1000).map(Some).collect()).get_array_memory_size();
+        let size = 10 * BufferCounter::size_of(&[batch(&probe, (0..1000).map(Some).collect())]);
         let (table, pool) = limited_table(size * 3 / 2);
         let pulled = Arc::new(AtomicUsize::new(0));
 
