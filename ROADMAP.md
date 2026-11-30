@@ -9,8 +9,9 @@ Each step is one OpenSpec change. Update this file when a change is proposed
 |---|---|---|---|
 | 1 | Walking skeleton | `SELECT`, Parquet by path, `read_parquet`, `SET`/`SHOW`, `information_schema`, `DESCRIBE`, `version()` | done ([archive](openspec/changes/archive/2026-11-30-walking-skeleton/)) |
 | 2a | Naming and types | SQL-text names for unaliased columns, SQL type names in `DESCRIBE`, `typeof()`, `DESCRIBE <table>` | done ([archive](openspec/changes/archive/2026-11-30-naming-and-types/)) |
-| 2b | In-memory tables | `CREATE TABLE`, `INSERT`, `CREATE TABLE AS`, `DROP TABLE`, `CREATE VIEW`, `CREATE SCHEMA`, `COPY ... TO` (export) | next |
-| 2c | Memory limit | `SET GLOBAL` (global settings), `memory_limit` | planned |
+| 2b | In-memory tables | `CREATE TABLE` (NOT NULL, DEFAULT, PRIMARY KEY, UNIQUE), `INSERT`, `CREATE TABLE AS`, `DROP TABLE`, `CREATE VIEW`, `CREATE SCHEMA`, `information_schema.columns` with SQL types | done ([archive](openspec/changes/archive/2026-11-30-in-memory-tables/)) |
+| 2c | Export | `COPY (query \| table) TO '<path>' [(FORMAT ..., OVERWRITE)]` | next |
+| 2d | Memory limit | `SET GLOBAL` (global settings), `memory_limit` | planned |
 | 3 | HTTP+JSON and MCP | system tables for sessions and running queries, `KILL QUERY` | planned |
 | 4 | Postgres wire protocol | none new | planned |
 | 5 | Users and permissions (before any interface listens beyond localhost) | `CREATE USER`, `GRANT`, `REVOKE`, file-access policy as settings | planned |
@@ -35,9 +36,5 @@ Decisions from exploration that a planned change must pick up in its
 
 | Decision | For step |
 |---|---|
-| Created tables use scratchdb's own `TableProvider` holding Arrow batches (not DataFusion's `MemTable`), so persistence, DML, statistics and memory accounting can be added later | 2b |
-| One shared `Database` per process owns the catalog (`scratchdb`, default schema `public`, `CREATE SCHEMA`); sessions are opened from it; settings stay per session | 2b |
-| Each statement is atomic and every query reads a snapshot of the tables as of its start; no `BEGIN`/`COMMIT` before Iceberg (step 6) | 2b |
-| `COPY (query \| table) TO '<path>'` writes Parquet, CSV or JSON (format from extension or `FORMAT` option) and fails if the target exists unless `OVERWRITE` is given | 2b |
-| SQL type names (from step 2a's `sql_type_name`) in `information_schema.columns`, which then lists user tables | 2b |
-| One process-wide memory limit (default 80% of RAM) covers tables and queries; set with `SET GLOBAL memory_limit = '<size>'`; inserts beyond it fail, queries spill where DataFusion can | 2c |
+| `COPY (query \| table) TO '<path>'` writes Parquet, CSV or JSON (format from extension or `FORMAT` option) and fails if the target exists unless `OVERWRITE` is given | 2c |
+| One process-wide memory limit (default 80% of RAM) covers tables and queries; set with `SET GLOBAL memory_limit = '<size>'`; inserts beyond it fail, queries spill where DataFusion can | 2d |

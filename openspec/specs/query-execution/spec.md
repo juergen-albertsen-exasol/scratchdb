@@ -47,9 +47,9 @@ ignore NULL inputs.
 
 ### Requirement: Categorized errors
 Every failed statement SHALL produce an error with exactly one category from
-`syntax`, `binding`, `type`, `execution`, `io`, `internal`, and a message.
-Messages that concern a named object (table, column, file) SHALL contain that
-name. A failed statement SHALL NOT return a partial result.
+`syntax`, `binding`, `type`, `execution`, `io`, `constraint`, `internal`, and a
+message. Messages that concern a named object (table, column, file) SHALL
+contain that name. A failed statement SHALL NOT return a partial result.
 
 #### Scenario: Syntax error
 - **WHEN** the statement `SELEC 1` is executed
@@ -70,6 +70,10 @@ name. A failed statement SHALL NOT return a partial result.
 #### Scenario: Division by zero
 - **WHEN** the query `SELECT x / 0 FROM (VALUES (1)) AS t(x)` is executed
 - **THEN** an error with category `execution` is returned and its message contains `zero` (case-insensitive)
+
+#### Scenario: Constraint violation
+- **WHEN** `CREATE TABLE t (id INTEGER NOT NULL)` and then `INSERT INTO t VALUES (NULL)` are executed
+- **THEN** the insert fails with category `constraint` and its message contains `id`
 
 ### Requirement: Shared session layer
 All interfaces SHALL execute SQL through one session layer, so that the same

@@ -1,0 +1,14 @@
+# spec: openspec/specs/table-storage/spec.md — Atomic statements
+# (concurrent inserts: crates/core/tests/tables.rs)
+
+# Scenario: Evaluation error inserts nothing
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement error Error \[execution\]:
+INSERT INTO t SELECT 10 / (x - 3) FROM (VALUES (1), (2), (3)) AS v(x)
+
+query I
+SELECT count(*) FROM t
+----
+0

@@ -1,0 +1,23 @@
+# spec: openspec/specs/table-storage/spec.md — Create a table from a query
+
+# Scenario: Table from a Parquet file
+query I
+CREATE TABLE people AS SELECT * FROM 'testdata/people.parquet'
+----
+3
+
+query TT
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'people' ORDER BY ordinal_position
+----
+id INTEGER
+name VARCHAR
+age INTEGER
+
+# Scenario: Expression column names carry over
+statement ok
+CREATE TABLE t AS SELECT 1 + 1, upper('a')
+
+query IT
+SELECT "1 + 1", "upper('a')" FROM t
+----
+2 A

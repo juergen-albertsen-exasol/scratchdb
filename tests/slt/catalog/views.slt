@@ -1,0 +1,41 @@
+# spec: openspec/specs/catalog/spec.md — Views
+
+# Scenario: View reflects later inserts
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+CREATE VIEW big AS SELECT a FROM t WHERE a > 10
+
+statement ok
+INSERT INTO t VALUES (5), (50)
+
+query I
+SELECT a FROM big
+----
+50
+
+# Scenario: View metadata
+statement ok
+CREATE VIEW v AS SELECT a, a * 2 FROM t
+
+query TTT
+DESCRIBE v
+----
+a INTEGER YES
+a * 2 BIGINT YES
+
+query T
+SELECT table_type FROM information_schema.tables WHERE table_name = 'v'
+----
+VIEW
+
+# Scenario: Drop a view
+statement ok
+CREATE VIEW v2 AS SELECT 1 AS one
+
+statement ok
+DROP VIEW v2
+
+statement error Error \[binding\]: .*v2
+SELECT * FROM v2

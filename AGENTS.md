@@ -13,9 +13,9 @@ horizontal scaling.
 
 ```
  CLI  ─┐
- HTTP ─┤
- MCP  ─┼─► scratchdb-core::Session ─► DataFusion ─► catalog / tables / Parquet files
- PG   ─┘
+ HTTP ─┤                                         ┌─► shared catalog: schemas, tables, views
+ MCP  ─┼─► Session ─► DataFusion (per session) ──┤
+ PG   ─┘   (opened from one Database per process) └─► Parquet files
 ```
 
 1. **Engine: Apache DataFusion.** We don't write a parser, planner or executor;

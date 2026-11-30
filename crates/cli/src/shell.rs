@@ -4,6 +4,8 @@
 use std::io::Write;
 use std::process::ExitCode;
 
+#[cfg(test)]
+use scratchdb_core::Database;
 use scratchdb_core::{Session, sql::is_complete};
 use tokio::runtime::Runtime;
 
@@ -176,7 +178,7 @@ mod tests {
 
     fn run(lines: &[&'static str]) -> Outcome {
         let runtime = Runtime::new().unwrap_or_else(|e| panic!("{e}"));
-        let session = Session::new();
+        let session = Database::new().session();
         let mut script = Script {
             lines: lines.iter().copied().collect(),
             prompts: Vec::new(),

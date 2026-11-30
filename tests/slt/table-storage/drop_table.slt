@@ -1,0 +1,18 @@
+# spec: openspec/specs/table-storage/spec.md — Drop a table
+
+# Scenario: Drop and re-query
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+DROP TABLE t
+
+statement error Error \[binding\]: .*t
+SELECT * FROM t
+
+# Scenario: Drop unknown table
+statement error Error \[binding\]: .*nope
+DROP TABLE nope
+
+statement ok
+DROP TABLE IF EXISTS nope

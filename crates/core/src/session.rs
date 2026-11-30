@@ -5,15 +5,16 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ArrayRef, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::catalog::{DynamicFileCatalog, UrlTableFactory};
 use datafusion::common::ScalarValue;
-use datafusion::execution::SessionStateBuilder;
-use datafusion::logical_expr::{ColumnarValue, ScalarUDF, Volatility, create_udf};
+use datafusion::logical_expr::{
+    ColumnarValue, DdlStatement, LogicalPlan, ScalarUDF, Volatility, create_udf,
+};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::sqlparser::tokenizer::Token;
 
+use crate::database::{CATALOG, DEFAULT_SCHEMA, Database};
 use crate::error::{Error, ErrorCategory, Result};
-use crate::parquet::{ParquetUrlTableFactory, READ_PARQUET, ReadParquet};
+use crate::parquet::{READ_PARQUET, ReadParquet};
 use crate::sql::{significant_tokens, split_statements};
 use crate::types::{TypeOf, sql_type_name};
 
@@ -39,7 +40,8 @@ impl QueryResult {
     }
 }
 
-/// A scratchdb session. Settings changed with `SET` apply to this session only.
+/// A scratchdb session, opened with [`Database::session`]. Settings changed
+/// with `SET` apply to this session only.
 pub struct Session {
     ctx: SessionContext,
 }
@@ -52,26 +54,21 @@ impl std::fmt::Debug for Session {
     }
 }
 
-impl Default for Session {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Session {
-    /// Create a session with default settings.
-    pub fn new() -> Self {
-        let config = SessionConfig::new().with_information_schema(true);
-        let base = SessionContext::new_with_config(config);
-        let catalog_list = Arc::new(DynamicFileCatalog::new(
-            Arc::clone(base.state().catalog_list()),
-            Arc::new(ParquetUrlTableFactory) as Arc<dyn UrlTableFactory>,
-        ));
-        let ctx: SessionContext = SessionStateBuilder::new_from_existing(base.state())
-            .with_catalog_list(catalog_list)
-            .build()
-            .into();
+    pub(crate) fn open(db: Database) -> Self {
+        let config = SessionConfig::new()
+            .with_information_schema(true)
+            .with_create_default_catalog_and_schema(false)
+            .with_default_catalog_and_schema(CATALOG, DEFAULT_SCHEMA);
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_catalog(CATALOG, db.catalog());
         ctx.register_udtf(READ_PARQUET, Arc::new(ReadParquet));
+        ctx.register_udtf(
+            crate::info_schema::COLUMNS_FUNCTION,
+            Arc::new(crate::info_schema::ColumnsFunction {
+                catalog: db.catalog(),
+            }),
+        );
         ctx.register_udf(version_udf());
         ctx.register_udf(ScalarUDF::from(TypeOf::new()));
         Self { ctx }
@@ -107,8 +104,27 @@ impl Session {
         let dialect = state.config().options().sql_parser.dialect;
         let mut statement = state.sql_to_statement(sql, &dialect)?;
         crate::naming::name_columns(&mut statement, sql);
+        crate::info_schema::rewrite_columns_view(&mut statement);
         let plan = state.statement_to_plan(statement).await?;
-        let df = self.ctx.execute_logical_plan(plan).await?;
+        if let LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(cmd)) = plan {
+            return crate::ddl::create_table(&self.ctx, cmd).await;
+        }
+        // DataFusion reports missing or conflicting catalog objects in DDL as
+        // execution errors; to users they are name-resolution (binding) errors.
+        let is_ddl = matches!(plan, LogicalPlan::Ddl(_));
+        let as_binding_if_ddl = |e: datafusion::error::DataFusionError| {
+            let err = Error::from(e);
+            if is_ddl && err.category == ErrorCategory::Execution {
+                Error::new(ErrorCategory::Binding, err.message)
+            } else {
+                err
+            }
+        };
+        let df = self
+            .ctx
+            .execute_logical_plan(plan)
+            .await
+            .map_err(as_binding_if_ddl)?;
         let schema = Arc::clone(df.schema().inner());
         let batches = df.collect().await?;
         Ok(QueryResult { schema, batches })
@@ -117,7 +133,15 @@ impl Session {
     /// `DESCRIBE <source>`: one row per column of `SELECT * FROM <source>`.
     async fn describe(&self, source: &str) -> Result<QueryResult> {
         let df = self.ctx.sql(&format!("SELECT * FROM {source}")).await?;
-        let fields = df.schema().fields();
+        let mut fields: Vec<_> = df.schema().fields().iter().cloned().collect();
+        // A table name: report nullability as declared (NOT NULL columns).
+        let is_name = !source.starts_with('\'') && !source.contains('(');
+        if is_name && let Ok(provider) = self.ctx.table_provider(source).await {
+            let declared = crate::table::declared_schema(provider.as_ref());
+            if declared.fields().len() == fields.len() {
+                fields = declared.fields().iter().cloned().collect();
+            }
+        }
         let names: StringArray = fields.iter().map(|f| Some(f.name().clone())).collect();
         let types: StringArray = fields
             .iter()

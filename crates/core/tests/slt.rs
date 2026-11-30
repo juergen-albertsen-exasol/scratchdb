@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use datafusion::arrow::array::Array;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
-use scratchdb_core::{Error, Session};
+use scratchdb_core::{Database, Error, Session};
 use sqllogictest::{AsyncDB, DBOutput, DefaultColumnType, Runner};
 
 struct SltSession(Session);
@@ -127,7 +127,7 @@ fn main() {
     };
     let mut failures = 0;
     for file in &files {
-        let mut runner = Runner::new(|| async { Ok(SltSession(Session::new())) });
+        let mut runner = Runner::new(|| async { Ok(SltSession(Database::new().session())) });
         match runtime.block_on(runner.run_file_async(file)) {
             Ok(()) => println!("ok      {}", file.display()),
             Err(e) => {

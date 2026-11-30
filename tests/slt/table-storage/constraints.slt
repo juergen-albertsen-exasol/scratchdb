@@ -1,0 +1,56 @@
+# spec: openspec/specs/table-storage/spec.md — Constraints are enforced
+
+# Scenario: NOT NULL
+statement ok
+CREATE TABLE t1 (id INTEGER NOT NULL, v VARCHAR)
+
+statement error Error \[constraint\]: .*id
+INSERT INTO t1 (v) VALUES ('x')
+
+query I
+SELECT count(*) FROM t1
+----
+0
+
+# Scenario: Duplicate primary key against existing rows
+statement ok
+CREATE TABLE t2 (id INTEGER PRIMARY KEY, v VARCHAR)
+
+statement ok
+INSERT INTO t2 VALUES (1, 'a')
+
+statement error Error \[constraint\]: .*id
+INSERT INTO t2 VALUES (2, 'b'), (1, 'c')
+
+query IT
+SELECT id, v FROM t2
+----
+1 a
+
+# Scenario: Duplicate key within one insert
+statement ok
+CREATE TABLE t3 (id INTEGER PRIMARY KEY)
+
+statement error Error \[constraint\]:
+INSERT INTO t3 VALUES (1), (1)
+
+query I
+SELECT count(*) FROM t3
+----
+0
+
+# Scenario: Primary key implies NOT NULL
+statement error Error \[constraint\]:
+INSERT INTO t3 VALUES (NULL)
+
+# Scenario: Composite unique key with NULLs
+statement ok
+CREATE TABLE t4 (a INTEGER, b INTEGER, UNIQUE (a, b))
+
+query I
+INSERT INTO t4 VALUES (1, NULL), (1, NULL), (1, 2)
+----
+3
+
+statement error Error \[constraint\]: .*a.*b
+INSERT INTO t4 VALUES (1, 2)

@@ -1,0 +1,49 @@
+# spec: openspec/specs/table-storage/spec.md — Create a table
+
+# Scenario: Columns, types and nullability
+statement ok
+CREATE TABLE items (id INTEGER NOT NULL, name VARCHAR, price DECIMAL(10,2) DEFAULT 0)
+
+query TTT
+DESCRIBE items
+----
+id INTEGER NO
+name VARCHAR YES
+price DECIMAL(10,2) YES
+
+# Scenario: Name already exists
+statement error Error \[binding\]: .*items
+CREATE TABLE items (id INTEGER)
+
+# Scenario: IF NOT EXISTS and OR REPLACE
+statement ok
+CREATE TABLE t (a INTEGER)
+
+query I
+INSERT INTO t VALUES (1)
+----
+1
+
+statement ok
+CREATE TABLE IF NOT EXISTS t (b VARCHAR)
+
+query I
+SELECT * FROM t
+----
+1
+
+statement ok
+CREATE OR REPLACE TABLE t (b VARCHAR)
+
+query T
+SELECT * FROM t
+----
+
+query TTT
+DESCRIBE t
+----
+b VARCHAR YES
+
+# Scenario: Unknown type
+statement error Error \[binding\]: .*(?i:foobar)
+CREATE TABLE u (a FOOBAR)

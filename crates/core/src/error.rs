@@ -20,6 +20,8 @@ pub enum ErrorCategory {
     Execution,
     /// A file or object could not be found, read or decoded.
     Io,
+    /// A write would violate a NOT NULL, PRIMARY KEY or UNIQUE constraint.
+    Constraint,
     /// A bug or an unexpected condition inside scratchdb or DataFusion.
     Internal,
 }
@@ -33,6 +35,7 @@ impl ErrorCategory {
             Self::Type => "type",
             Self::Execution => "execution",
             Self::Io => "io",
+            Self::Constraint => "constraint",
             Self::Internal => "internal",
         }
     }
@@ -52,6 +55,18 @@ pub struct Error {
     pub category: ErrorCategory,
     /// Human-readable message.
     pub message: String,
+}
+
+/// A constraint violation raised inside DataFusion execution (e.g. by an
+/// insert sink); reported with category `constraint`.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct ConstraintViolation(pub(crate) String);
+
+impl ConstraintViolation {
+    pub(crate) fn into_datafusion(self) -> DataFusionError {
+        DataFusionError::External(Box::new(self))
+    }
 }
 
 /// Result type of the session layer.
@@ -106,7 +121,9 @@ fn categorize(err: &DataFusionError) -> ErrorCategory {
 }
 
 fn external_category(err: &(dyn std::error::Error + Send + Sync + 'static)) -> ErrorCategory {
-    if let Some(df) = err.downcast_ref::<DataFusionError>() {
+    if err.downcast_ref::<ConstraintViolation>().is_some() {
+        ErrorCategory::Constraint
+    } else if let Some(df) = err.downcast_ref::<DataFusionError>() {
         categorize(df)
     } else if err.downcast_ref::<std::io::Error>().is_some() {
         ErrorCategory::Io
@@ -175,6 +192,16 @@ mod tests {
         .into();
         assert_eq!(e.category, ErrorCategory::Syntax);
         assert_eq!(e.message, "Expected: x");
+    }
+
+    #[test]
+    fn constraint_violations_have_their_own_category() {
+        let e: Error = ConstraintViolation("NULL in NOT NULL column id".into())
+            .into_datafusion()
+            .context("wrapped")
+            .into();
+        assert_eq!(e.category, ErrorCategory::Constraint);
+        assert_eq!(e.message, "NULL in NOT NULL column id");
     }
 
     #[test]

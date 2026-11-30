@@ -19,3 +19,10 @@ SELECT CAST('abc' AS INTEGER)
 # Scenario: Division by zero
 query error Error \[execution\]: .*(?i:zero)
 SELECT x / 0 FROM (VALUES (1)) AS t(x)
+
+# Scenario: Constraint violation
+statement ok
+CREATE TABLE t (id INTEGER NOT NULL)
+
+statement error Error \[constraint\]: .*id
+INSERT INTO t VALUES (NULL)

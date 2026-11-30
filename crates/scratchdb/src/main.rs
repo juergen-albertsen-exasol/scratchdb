@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use scratchdb_cli::Format;
-use scratchdb_core::Session;
+use scratchdb_core::Database;
 
 /// In-memory columnar SQL analytics database.
 ///
@@ -33,7 +33,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let session = Session::new();
+    let session = Database::new().session();
 
     let sql = match args.command {
         Some(sql) => sql,

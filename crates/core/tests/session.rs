@@ -1,7 +1,7 @@
 //! Session-layer scenarios that SQL logic tests cannot express: column names,
 //! and isolation between sessions.
 
-use scratchdb_core::{ErrorCategory, QueryResult, Session};
+use scratchdb_core::{Database, ErrorCategory, QueryResult, Session};
 
 fn column_names(result: &QueryResult) -> Vec<String> {
     result
@@ -39,7 +39,7 @@ fn string_column(result: &QueryResult, col: usize) -> Vec<String> {
 // query-execution — Empty result keeps its columns
 #[tokio::test]
 async fn empty_result_keeps_columns() {
-    let s = Session::new();
+    let s = Database::new().session();
     let r = one(&s, "SELECT 1 AS x WHERE false").await;
     assert_eq!(column_names(&r), ["x"]);
     assert_eq!(r.num_rows(), 0);
@@ -50,7 +50,7 @@ async fn empty_result_keeps_columns() {
 async fn empty_parquet_file_keeps_columns() {
     std::env::set_current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
         .unwrap_or_else(|e| panic!("{e}"));
-    let s = Session::new();
+    let s = Database::new().session();
     let r = one(&s, "SELECT id, name FROM 'testdata/empty.parquet'").await;
     assert_eq!(column_names(&r), ["id", "name"]);
     assert_eq!(r.num_rows(), 0);
@@ -59,8 +59,8 @@ async fn empty_parquet_file_keeps_columns() {
 // sql-admin — Settings are per session
 #[tokio::test]
 async fn settings_are_per_session() {
-    let a = Session::new();
-    let b = Session::new();
+    let a = Database::new().session();
+    let b = Database::new().session();
     let default = string_column(&one(&b, "SHOW datafusion.execution.batch_size").await, 1);
     assert_ne!(default, ["1024"], "test needs a non-1024 default");
     one(&a, "SET datafusion.execution.batch_size = 1024").await;
@@ -73,7 +73,7 @@ async fn settings_are_per_session() {
 // sql-admin — Set and show a setting (column names)
 #[tokio::test]
 async fn show_returns_name_and_value() {
-    let s = Session::new();
+    let s = Database::new().session();
     let r = one(&s, "SHOW datafusion.execution.batch_size").await;
     assert_eq!(column_names(&r), ["name", "value"]);
 }
@@ -81,7 +81,7 @@ async fn show_returns_name_and_value() {
 // sql-admin — List all settings
 #[tokio::test]
 async fn show_all_lists_settings() {
-    let s = Session::new();
+    let s = Database::new().session();
     let r = one(&s, "SHOW ALL").await;
     let names = column_names(&r);
     assert_eq!(&names[..2], ["name", "value"]);
@@ -91,7 +91,7 @@ async fn show_all_lists_settings() {
 // sql-admin — SHOW TABLES columns
 #[tokio::test]
 async fn show_tables_columns() {
-    let s = Session::new();
+    let s = Database::new().session();
     let r = one(&s, "SHOW TABLES").await;
     assert_eq!(
         column_names(&r),
@@ -104,7 +104,7 @@ async fn show_tables_columns() {
 async fn describe_columns() {
     std::env::set_current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
         .unwrap_or_else(|e| panic!("{e}"));
-    let s = Session::new();
+    let s = Database::new().session();
     let r = one(&s, "DESCRIBE 'testdata/people.parquet'").await;
     assert_eq!(
         column_names(&r),
@@ -115,7 +115,7 @@ async fn describe_columns() {
 // query-execution — every category is produced; spot-check the API shape
 #[tokio::test]
 async fn execute_stops_at_first_error() {
-    let s = Session::new();
+    let s = Database::new().session();
     let err = s
         .execute("SELECT 1; SELEC 2; SELECT 3")
         .await
@@ -127,7 +127,7 @@ async fn execute_stops_at_first_error() {
 // query-execution — Result column names
 
 async fn names_of(sql: &str) -> Vec<String> {
-    let s = Session::new();
+    let s = Database::new().session();
     column_names(&one(&s, sql).await)
 }
 

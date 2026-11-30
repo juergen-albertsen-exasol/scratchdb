@@ -169,7 +169,7 @@ fn binding_error_message() {
 #[test]
 fn same_result_as_session_api() {
     let runtime = tokio::runtime::Runtime::new().unwrap_or_else(|e| panic!("{e}"));
-    let session = scratchdb_core::Session::new();
+    let session = scratchdb_core::Database::new().session();
     let results = runtime
         .block_on(session.execute("SELECT 1 + 2 AS three"))
         .unwrap_or_else(|e| panic!("{e}"));
