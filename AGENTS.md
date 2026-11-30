@@ -128,11 +128,7 @@ change, check each row that applies:
 
 `scripts/check-docs.sh` (part of `just check`) fails when the mechanical parts
 drift: capabilities missing from either capability list, crates missing from
-the layout, `just` recipes missing from the build section. Wording that has
-gone stale cannot be checked mechanically: after each roadmap step, have an
-agent with no prior context read the repository and report gaps and
-contradictions (the prompt: resume from the repo alone; list stale,
-missing or contradictory instructions with file and line).
+the layout, `just` recipes missing from the build section.
 
 ### Rules
 
