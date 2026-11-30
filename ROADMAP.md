@@ -2,8 +2,8 @@
 
 Each step is one OpenSpec change. Update this file when a change is proposed
 (status → `in progress`, link the change) and when it is archived
-(status → `done`, link the archive). Steps marked *tooling* change nothing a
-user can observe and are done without an OpenSpec change; what they reveal
+(status → `done`, link the archive). Steps marked *tooling* or *spike* change
+nothing a user can observe and are done without an OpenSpec change; what they reveal
 (missing SQL, performance contracts) becomes regular steps. The architecture behind the order is in
 [`AGENTS.md`](AGENTS.md#architecture-in-one-page).
 
@@ -19,7 +19,10 @@ user can observe and are done without an OpenSpec change; what they reveal
 | 3c | Arrow Flight SQL server | The main programmatic interface: ADBC and Flight SQL JDBC clients run statements and prepared statements with streamed results; `--listen` replaces `--pg-port`; read-only setting `flight_port` | done ([archive](openspec/changes/archive/2026-11-30-flight-sql/)) |
 | 3d | Flight SQL metadata and bulk ingest | Drivers can list catalogs, schemas, tables, types and primary keys, and load Arrow data into tables (ADBC `adbc_ingest`) | done ([archive](openspec/changes/archive/2026-11-30-flight-sql-metadata-ingest/)) |
 | 4 | Users and permissions | Required before any interface listens beyond localhost (`--listen` addresses); extends step 3a's `scratchdb` user instead of replacing it: `CREATE USER`, `GRANT`, `REVOKE`, file-access policy as settings | next |
-| 5 | Persistence and DML | Iceberg spike first (Delta Lake as fallback), then tables that survive restarts and full DML: `UPDATE`, `DELETE`, `MERGE`, `ATTACH ... (TYPE iceberg)`, `CHECKPOINT` | planned |
+| 5a | Table format spike (*spike*) | Prove that `iceberg-rust` can create, append to, delete from and atomically commit a table on local disk under DataFusion; decide Iceberg or Delta Lake (`delta-rs`) | planned |
+| 5b | Persistent tables | Tables survive restarts: they are written to the data directory in the chosen format and loaded back into memory at startup; `ATTACH ... (TYPE iceberg)`, `CHECKPOINT` | planned |
+| 5c | Larger-than-memory tables | Table data lives in files and memory caches it: queries read through the cache, loads stream to disk and commit atomically, and `memory_limit` sizes the cache instead of capping table data | planned |
+| 5d | DML | `UPDATE`, `DELETE`, `MERGE` on persistent tables | planned |
 | 6 | Benchmark baseline (*tooling*) | Compare with DuckDB, ClickHouse and Exasol once persistence is in place, before S3 and scale-out change storage: ClickBench and TPC-H-derived SF10 over Parquet, in-memory and persisted tables, `datafusion-cli` as the engine baseline, queries through Flight SQL; data generated, not committed | planned |
 | 7 | S3 / object storage | Data on object storage: `s3://` paths wherever paths are accepted, credentials with `CREATE SECRET` | planned |
 | 8 | MCP | An MCP server for tool-calling agents; system tables for sessions and running queries; `KILL QUERY` | planned |
@@ -33,7 +36,7 @@ change's `design.md` and remove it here.
 | Question | Options | Decide by |
 |---|---|---|
 | Introspection surface: `scratchdb_*()` table functions (as `scratchdb_memory()` in 2d) or views in a system schema | keep table functions; system schema with views; both | step 8 |
-| Iceberg write-path maturity in `iceberg-rust` | Iceberg; fall back to Delta Lake (`delta-rs`) | step 5 spike |
+| Iceberg write-path maturity in `iceberg-rust` | Iceberg; fall back to Delta Lake (`delta-rs`) | step 5a |
 
 ## Decided, not yet in a change
 

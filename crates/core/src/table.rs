@@ -166,9 +166,23 @@ impl ScratchTable {
         Arc::clone(&self.inner.declared)
     }
 
-    /// See [`TableInner::append`].
+    /// See [`TableInner::append`]; loads use [`Self::insert_stream`] or
+    /// [`Self::append_loaded`], which also account for the loaded rows.
+    #[cfg(test)]
     pub(crate) fn append(&self, batches: Vec<RecordBatch>, overwrite: bool) -> Result<u64> {
         self.inner.append(batches, overwrite, None)
+    }
+
+    /// [`Self::append`] for rows whose memory `buffer` holds while they were
+    /// loaded (bulk ingest); the reservation is released just before the
+    /// table reserves the same rows, so they are not counted twice.
+    pub(crate) fn append_loaded(
+        &self,
+        batches: Vec<RecordBatch>,
+        overwrite: bool,
+        buffer: MemoryReservation,
+    ) -> Result<u64> {
+        self.inner.append(batches, overwrite, Some(buffer))
     }
 
     /// See [`TableInner::insert_stream`].

@@ -231,3 +231,22 @@ async fn duplicate_field_names() {
     assert_eq!(err.category, ErrorCategory::Binding);
     assert!(err.message.contains("more than once"), "{}", err.message);
 }
+
+/// memory-management spec, "Table data counts against the limit": the
+/// buffered rows are handed to the table at publish, not counted twice, so a
+/// load larger than half the limit still fits.
+#[tokio::test]
+async fn ingest_larger_than_half_the_limit_fits() {
+    let s = Database::new().session();
+    one(&s, "SET GLOBAL memory_limit = '64MiB'").await;
+    // 5,000,000 BIGINT values: about 40 MB, more than half of 64 MiB.
+    let values: Vec<i64> = (0..5_000_000).collect();
+    let b = batch(vec![("v", Arc::new(Int64Array::from(values)) as ArrayRef)]);
+    let rows = ingest(&s, "half", IfMissing::Create, IfExists::Fail, vec![b])
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(rows, 5_000_000);
+    let r = one(&s, "SELECT count(*) FROM half").await;
+    assert_eq!(strings(&r, 0), ["5000000"]);
+}
+

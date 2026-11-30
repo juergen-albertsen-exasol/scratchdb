@@ -312,10 +312,11 @@ the catalog is read at `DoGet`. Bulk ingest (`CommandStatementIngest`) runs
 `Session::ingest` (`ingest.rs`), which works in this order:
 1. resolves the target before reading the stream;
 2. buffers the batches under an `ingest` memory reservation;
-3. casts them to the table's columns with one `DataFrame` projection over an
-   unregistered `MemTable`, the same casts as `INSERT`;
-4. publishes them with `ScratchTable::append`, registering a new or
-   replacing table only after that succeeded.
+3. casts them to the table's columns batch by batch, with physical
+   expressions (the same casts as `INSERT`);
+4. publishes them with `ScratchTable::append_loaded`, which takes over the
+   `ingest` reservation, as `insert_stream` does; a new or replacing table is
+   registered only after that succeeded.
 
 Pitfalls found so far (details in the archived `design.md` files):
 
@@ -348,6 +349,10 @@ Pitfalls found so far (details in the archived `design.md` files):
   batch while reading and hands the bytes to the table at publish; collecting
   first and reserving afterwards let a load larger than RAM crash the process
   before the limit was checked.
+  Memory is counted with `get_array_memory_size`, which reports a slice's
+  whole underlying buffer. A plan that re-slices a large batch to the
+  session's batch size makes every slice count the full buffer, so
+  `ingest.rs` converts batch by batch rather than through a `DataFrame`.
 - **Parameters:** `$n` placeholders in statements scratchdb intercepts (`SET`,
   `SHOW`, `COPY`, ...) are rejected with `syntax`; text parameter values are
   passed as `VARCHAR` and cast to the inferred type in `execute_prepared`, so

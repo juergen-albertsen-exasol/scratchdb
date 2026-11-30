@@ -10,10 +10,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
-use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::catalog::{SchemaProvider, TableProvider};
-use datafusion::common::{Column, Constraints, ScalarValue};
-use datafusion::datasource::{MemTable, TableType};
+use datafusion::common::{Column, Constraints, DFSchema, ScalarValue};
+use datafusion::datasource::TableType;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::logical_expr::{Expr, cast, lit};
 use futures::{Stream, StreamExt};
@@ -227,7 +227,7 @@ impl Session {
         }
 
         // 4. Convert to the table's column types, as INSERT casts.
-        let converted = self.convert(&table, &schema, buffered).await?;
+        let converted = self.convert(&table, &schema, buffered)?;
 
         // 5. Publish: recheck the catalog, then append atomically.
         let current = existing_table(provider.as_ref(), &table_name, &qualified).await?;
@@ -241,41 +241,64 @@ impl Session {
                 "table '{qualified}' was changed by another session during the load"
             )));
         }
-        let rows = table.append(converted, false)?;
+        // The buffer's reservation is handed to the table, which releases it
+        // just before reserving the same rows, so they are not counted twice.
+        let rows = table.append_loaded(converted, false, reservation)?;
         if created {
             if current.is_some() {
                 provider.deregister_table(&table_name)?;
             }
             provider.register_table(table_name, Arc::new(table))?;
         }
-        drop(reservation);
         Ok(rows)
     }
 
-    /// Project `batches` onto the columns of `table` (design D6).
-    async fn convert(
+    /// Project `batches` onto the columns of `table` (design D6), one output
+    /// batch per input batch.
+    ///
+    /// The expressions are evaluated batch by batch, not through a
+    /// `DataFrame`: a plan re-slices large batches to the session's batch
+    /// size, and every slice reports the memory of the whole buffer it shares,
+    /// so the table would reserve the data many times over.
+    fn convert(
         &self,
         table: &ScratchTable,
         schema: &SchemaRef,
         batches: Vec<RecordBatch>,
     ) -> Result<Vec<RecordBatch>> {
         let declared = table.declared_schema();
+        let input = DFSchema::try_from(Arc::clone(schema))?;
         let mut exprs = Vec::with_capacity(declared.fields().len());
+        let mut fields = Vec::with_capacity(declared.fields().len());
         for field in declared.fields() {
             let name = field.name();
             let ty = field.data_type().clone();
             let expr = if schema.field_with_name(name).is_ok() {
-                cast(Expr::Column(Column::new_unqualified(name)), ty)
+                cast(Expr::Column(Column::new_unqualified(name)), ty.clone())
             } else if let Some(default) = table.get_column_default(name) {
-                cast(default.clone(), ty)
+                cast(default.clone(), ty.clone())
             } else {
                 lit(ScalarValue::try_from(&ty)?)
             };
-            exprs.push(expr.alias(name));
+            exprs.push(self.context().create_physical_expr(expr, &input)?);
+            fields.push(Field::new(name, ty, true));
         }
-        let source = MemTable::try_new(Arc::clone(schema), vec![batches])?;
-        let frame = self.context().read_table(Arc::new(source))?;
-        Ok(frame.select(exprs)?.collect().await?)
+        let output = Arc::new(Schema::new(fields));
+        batches
+            .into_iter()
+            .map(|batch| {
+                let rows = batch.num_rows();
+                let columns = exprs
+                    .iter()
+                    .map(|e| e.evaluate(&batch)?.into_array(rows))
+                    .collect::<datafusion::common::Result<Vec<_>>>()?;
+                Ok(RecordBatch::try_new_with_options(
+                    Arc::clone(&output),
+                    columns,
+                    &RecordBatchOptions::new().with_row_count(Some(rows)),
+                )?)
+            })
+            .collect()
     }
 }
 
