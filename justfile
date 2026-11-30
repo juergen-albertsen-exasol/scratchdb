@@ -11,6 +11,10 @@ default:
 build:
     cargo build
 
+# Remove build output (target/); the next build starts from scratch
+clean:
+    cargo clean
+
 # Release build: stripped (target/release/scratchdb)
 release:
     cargo build --release
