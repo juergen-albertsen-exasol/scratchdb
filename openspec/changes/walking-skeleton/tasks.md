@@ -1,6 +1,6 @@
 ## 1. Workspace and project docs
 
-- [x] 1.1 Replace `crates/scratchdb` with `crates/core` (`scratchdb-core`, lib) and the `scratchdb` binary as root package (`src/`); add `xtask` crate and `.cargo/config.toml` alias `xtask`
+- [x] 1.1 Replace `crates/scratchdb` with `crates/core` (`scratchdb-core`, lib) `crates/cli` (`scratchdb-cli`, lib) and `crates/scratchdb` (`scratchdb`, bin); add `xtask` crate and `.cargo/config.toml` alias `xtask`
 - [x] 1.2 Add dependencies from design D10 to `[workspace.dependencies]`, pinned; `cargo build` passes
 - [x] 1.3 Update `openspec/config.yaml`: context (DataFusion foundation, F1–F6), capability naming rule (user-facing capabilities: query-execution, parquet-reader, sql-admin, cli-shell, catalog, table-storage, http-api, mcp-server, pg-wire, …), and a proposal/specs rule that every feature specifies its SQL surface (F6)
 - [x] 1.4 Update `AGENTS.md`: architecture summary with F1–F6 and roadmap table, crate layout, `cargo xtask gen-testdata`
@@ -21,7 +21,7 @@
 - [x] 3.6 `tests/slt/parquet-reader/read_failures.slt`: missing file by path and via read_parquet, file not Parquet
 - [x] 3.7 `tests/slt/sql-admin/settings.slt`: set/show, show all, unknown setting; per-session isolation as a `scratchdb-core` integration test with two sessions
 - [x] 3.8 `tests/slt/sql-admin/introspection.slt`: information_schema views, SHOW TABLES columns, routines, DESCRIBE file/glob/missing file, version()
-- [x] 3.9 `tests/cli.rs` (assert_cmd): version, unknown option, `-c` single/several statements, stdin, error stops execution, table/csv/json output, JSON empty result, binding error message, same result as session API
+- [x] 3.9 `crates/scratchdb/tests/cli.rs` (assert_cmd): version, unknown option, `-c` single/several statements, stdin, error stops execution, table/csv/json output, JSON empty result, binding error message, same result as session API
 - [x] 3.10 Unit tests for the shell loop with scripted input: multi-line statement, error continues, `.help`/`.quit`, unknown meta command, Ctrl-D exits
 
 ## 4. Core implementation (`scratchdb-core`)

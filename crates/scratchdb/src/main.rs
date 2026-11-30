@@ -1,16 +1,12 @@
-//! The `scratchdb` binary: interactive SQL shell and non-interactive runner.
-
-mod output;
-mod run;
-mod shell;
+//! The `scratchdb` binary. It parses the command line and hands off to an
+//! interface crate; today that is the CLI (`scratchdb-cli`).
 
 use std::io::{IsTerminal, Read};
 use std::process::ExitCode;
 
 use clap::Parser;
+use scratchdb_cli::Format;
 use scratchdb_core::Session;
-
-use crate::output::Format;
 
 /// In-memory columnar SQL analytics database.
 ///
@@ -42,7 +38,7 @@ fn main() -> ExitCode {
     let sql = match args.command {
         Some(sql) => sql,
         None if std::io::stdin().is_terminal() => {
-            return shell::run_interactive(&runtime, &session, args.format);
+            return scratchdb_cli::run_interactive(&runtime, &session, args.format);
         }
         None => {
             let mut sql = String::new();
@@ -56,7 +52,7 @@ fn main() -> ExitCode {
 
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
-    let ok = run::run_sql(
+    let ok = scratchdb_cli::run_sql(
         &runtime,
         &session,
         &sql,

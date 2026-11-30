@@ -99,7 +99,8 @@ Without Claude Code, the same steps are available from the CLI:
 ```
 Cargo.toml            # workspace root; shared lints and dependency versions
 crates/core/          # scratchdb-core: Session, errors, Parquet functions (no I/O formatting)
-src/                  # scratchdb binary (root package): CLI shell, output formats
+crates/cli/           # scratchdb-cli: shell, -c/stdin runner, output formats
+crates/scratchdb/     # the single scratchdb binary: parses args, wires interface crates
 xtask/                # developer tasks: cargo xtask gen-testdata
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
 testdata/             # small, checked-in fixtures (regenerate: cargo xtask gen-testdata)
@@ -112,20 +113,22 @@ boundary. Don't split crates speculatively.
 
 ## Building and testing
 
-Prerequisites: Rust stable (see `rust-toolchain.toml`), `openspec` CLI
-(`npm install -g @fission-ai/openspec`).
+Prerequisites: Rust stable (see `rust-toolchain.toml`), [`just`](https://github.com/casey/just)
+(`brew install just`), `openspec` CLI (`npm install -g @fission-ai/openspec`).
+
+Tasks live in the `justfile`; `just` lists them.
 
 ```sh
-cargo build                          # debug build
-cargo test --workspace               # all unit + integration tests
-cargo test -p <crate> <filter>       # focused run
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all
-cargo test -p scratchdb-core --test slt    # SQL logic tests only
-cargo run -- -c "SELECT 1"           # run the binary
-cargo install --path .               # build release + install scratchdb (location: install.root in ~/.cargo/config.toml)
-cargo xtask gen-testdata             # regenerate Parquet fixtures
-scripts/check.sh                     # everything CI-equivalent; run before calling work done
+just build                  # debug build
+just test                   # all unit + integration + SQL logic tests
+just slt [filter]           # SQL logic tests only, optionally by path substring
+just run -c "SELECT 1"      # run the binary
+just fmt                    # format
+just check                  # full gate (fmt, clippy, tests, openspec); run before calling work done
+just dist                   # stripped, LTO release build (slow: ~6 min)
+just install                # release build + install crates/scratchdb (location: install.root in ~/.cargo/config.toml)
+just testdata               # regenerate Parquet fixtures
+cargo test -p <crate> <filter>   # focused run
 ```
 
 ### Test layers

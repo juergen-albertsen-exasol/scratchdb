@@ -1,0 +1,27 @@
+[package]
+name = "scratchdb"
+description = "In-memory columnar SQL analytics database."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The single scratchdb binary: wires the interface crates together.
+[[bin]]
+name = "scratchdb"
+path = "src/main.rs"
+
+[dependencies]
+scratchdb-core.workspace = true
+scratchdb-cli.workspace = true
+tokio.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
+serde_json.workspace = true
+datafusion.workspace = true
+
+[lints]
+workspace = true

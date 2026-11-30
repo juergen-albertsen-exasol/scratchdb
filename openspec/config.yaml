@@ -20,7 +20,7 @@ context: |
   Using established crates from the Rust ecosystem is allowed.
 
   Tech stack: Rust (stable, edition 2024), Cargo workspace (crates/core,
-  root package = scratchdb binary, xtask), DataFusion, tokio.
+  crates/cli, crates/scratchdb = the binary, xtask), DataFusion, tokio.
   Tests: cargo test (unit + integration), SQL logic tests (.slt files under
   tests/slt/), Parquet fixtures under testdata/.
 

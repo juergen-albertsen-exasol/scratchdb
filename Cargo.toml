@@ -1,36 +1,7 @@
-# The root package is the `scratchdb` binary, so plain `cargo install` works
-# from the repository root. Libraries live in crates/, dev tooling in xtask/.
-[package]
-name = "scratchdb"
-description = "In-memory columnar SQL analytics database."
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-publish.workspace = true
-
-[[bin]]
-name = "scratchdb"
-path = "src/main.rs"
-
-[dependencies]
-scratchdb-core.workspace = true
-datafusion.workspace = true
-tokio.workspace = true
-clap.workspace = true
-rustyline.workspace = true
-
-[dev-dependencies]
-assert_cmd.workspace = true
-predicates.workspace = true
-serde_json.workspace = true
-
-[lints]
-workspace = true
-
 [workspace]
 resolver = "3"
-members = [".", "crates/*", "xtask"]
-default-members = [".", "crates/*"]
+members = ["crates/*", "xtask"]
+default-members = ["crates/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -40,6 +11,7 @@ publish = false
 
 [workspace.dependencies]
 scratchdb-core = { path = "crates/core" }
+scratchdb-cli = { path = "crates/cli" }
 datafusion = "=56.0.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
 async-trait = "0.1.92"

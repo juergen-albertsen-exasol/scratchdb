@@ -95,13 +95,17 @@ readable through SQL.
 - `crates/core` (package `scratchdb-core`): `Session`, `QueryResult`,
   `Error`/`ErrorCategory`, `read_parquet`, file-path table resolution.
   No I/O formatting, no terminal code.
-- Root package `scratchdb` (binary `scratchdb`, sources in `src/`) so that
-  plain `cargo install` works from the repository root: argument parsing,
-  shell, output formatting.
+- `crates/cli` (package `scratchdb-cli`, lib): shell, `-c`/stdin runner,
+  output formatting.
+- `crates/scratchdb` (package `scratchdb`, binary `scratchdb`): argument
+  parsing; wires the interface crates into the single binary. Later interfaces
+  (`crates/http`, `crates/mcp`, `crates/pgwire`) plug in here the same way.
 - `xtask`: developer tasks, starting with `cargo xtask gen-testdata`.
 - The placeholder `crates/scratchdb` is removed.
-- Alternative: one crate with a binary target. Rejected because HTTP/MCP/PG
-  will be separate crates depending on `scratchdb-core` without CLI dependencies.
+- Alternatives: one crate with a binary target (rejected: HTTP/MCP/PG will be
+  separate crates depending on `scratchdb-core` without CLI dependencies);
+  binary as root package for a plain `cargo install` (rejected: Cargo no
+  longer supports bare `cargo install`; `just install` covers it).
 
 **D2. Session API.** `Session::new(config)` wraps a DataFusion
 `SessionContext`. `Session::execute(sql) -> Result<Vec<QueryResult>, Error>`

@@ -2855,9 +2855,20 @@ dependencies = [
  "clap",
  "datafusion",
  "predicates",
- "rustyline",
+ "scratchdb-cli",
  "scratchdb-core",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "scratchdb-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "datafusion",
+ "rustyline",
+ "scratchdb-core",
  "tokio",
 ]
 

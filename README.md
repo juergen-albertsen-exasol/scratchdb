@@ -8,6 +8,8 @@ Reads Parquet files natively.
 - What's in flight: [openspec/changes/](openspec/changes/)
 
 ```sh
-cargo test --workspace   # run tests
-scripts/check.sh         # full verification gate
+just            # list tasks
+just test       # run tests
+just check      # full verification gate
+just install    # install the scratchdb binary
 ```
