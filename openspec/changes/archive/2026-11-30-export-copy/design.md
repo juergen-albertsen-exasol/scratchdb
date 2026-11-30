@@ -71,17 +71,13 @@ query text otherwise. It runs through the same steps as any query (`naming.rs`
 column names, `info_schema.rs` rewrite, `statement_to_plan`), so file column
 names equal result column names. `copy.rs` then builds
 `LogicalPlanBuilder::copy_to(input, temp_url, file_type, options, vec![])` with
-the file type from `format_as_file_type` over the format's factory and the
-options DataFusion understands:
-
-| Our option | DataFusion option |
-|---|---|
-| `HEADER` | `format.has_header` |
-| `DELIMITER` | `format.delimiter` |
+the file type from `format_as_file_type` over the format's factory; `HEADER`
+and `DELIMITER` become `CsvOptions::has_header` and `CsvOptions::delimiter`.
 
 The plan executes through `SessionContext::execute_logical_plan`; the returned
 `count` batch is passed through unchanged (`UInt64`, shown as
-`BIGINT UNSIGNED`, identical to `INSERT`).
+`BIGINT UNSIGNED`, identical to `INSERT`). The file keeps the result's nullability: a column of literals is written as
+non-nullable, as `DESCRIBE` of the query result reports it.
 
 ### D3. Format and target checks happen before execution
 
@@ -102,19 +98,20 @@ fine because nothing has been written yet.
 ### D4. Atomic write: temporary file plus rename
 
 The plan writes to a temporary file in the target's directory, named
-`.<file name>.scratchdb-<pid>-<counter>.<format extension>`. The leading dot
-hides it from directory listings; the format extension makes DataFusion treat
-the URL as a single file rather than a directory (DataFusion decides by
-extension); same directory means `std::fs::rename` is atomic on POSIX file
-systems and replaces an existing target on overwrite. On any error (planning,
-execution, rename) the temporary file is removed and the error returned.
+`.<file name>.scratchdb-<pid>-<counter>.<format>`. The leading dot hides it
+from directory listings. The copy plan sets DataFusion's `single_file_output`
+sink option to `true`, so the URL is always written as one file, whatever its
+extension (by default DataFusion decides file vs directory by extension). The
+same directory means `std::fs::rename` is atomic on POSIX file systems and
+replaces an existing target on overwrite. On any error (planning, execution,
+rename) the temporary file is removed and the error returned.
 
 Without `OVERWRITE`, the existence check in D3 races with a concurrent writer
 creating the target in between. Before renaming, `copy.rs` checks again and
 fails with `already exists` if the target appeared; the remaining window is
 between that check and `rename`. Closing it needs `renameat2(RENAME_NOREPLACE)`
 or a hard-link trick that is not portable; with one local process and no
-concurrent writers to the same path expected before step 6, the window is
+concurrent writers to the same path expected before step 5, the window is
 accepted and recorded here.
 
 *Alternative:* write directly and delete on failure. Rejected: readers could
@@ -133,9 +130,9 @@ be observable, which is why the omission is specified rather than left open.
 
 - SQL logic tests in `tests/slt/data-export/` for everything checkable by
   reading results back through SQL (Parquet round trips, `count`, errors).
-  The runner enables sqllogictest's `__TEST_DIR__` substitution
-  (`control substitution on` in each file, temp dir per file); the spec's `D` is
-  `__TEST_DIR__`.
+  Each file turns on sqllogictest's substitution (`control substitution on`);
+  the spec's `D` is `$__TEST_DIR__` (note the `$`), a temporary directory per
+  file that the runner creates and removes. The runner itself needs no change.
 - Rust integration tests in `crates/core/tests/copy.rs` for what SQL cannot
   observe: exact CSV/JSON file contents, directory listings ("no file", "no
   temporary files", "D is empty"), missing-parent and directory targets (SQL
@@ -149,8 +146,8 @@ be observable, which is why the omission is specified rather than left open.
   JSON nulls] → the SQL logic and Rust tests pin file contents; upgrades are their
   own change (AGENTS.md).
 - [Rename race without `OVERWRITE`, D4] → accepted until concurrent writers
-  exist; revisit with step 6 or 7.
+  exist; revisit with step 5 or 6.
 - [Any path is writable] → only the local CLI exists today; step 3 decides
-  file access over HTTP/MCP (open question in `ROADMAP.md`).
+  file access over the Postgres wire protocol (open question in `ROADMAP.md`).
 - [Large exports are buffered?] → no: DataFusion's sinks stream batches to the
   file; memory stays bounded by the query plan.

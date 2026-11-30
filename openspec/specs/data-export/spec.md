@@ -1,5 +1,13 @@
-## ADDED Requirements
+# data-export Specification
 
+## Purpose
+Writing a table or query result to one local Parquet, CSV or JSON file with
+`COPY ... TO`: syntax, options (`FORMAT`, `OVERWRITE`, `HEADER`, `DELIMITER`),
+format selection, overwrite protection, atomic writes, result and errors.
+
+Relative paths are resolved against the process's working directory. Which
+paths may be written is not restricted yet (see `ROADMAP.md`).
+## Requirements
 ### Requirement: Copy a query or table to a file
 The system SHALL accept `COPY <table> TO '<path>'` and `COPY (<query>) TO
 '<path>'`, optionally followed by `[WITH] (<option>, ...)`, and write the rows of
@@ -99,9 +107,10 @@ name; a NULL value SHALL be written by leaving its key out of that row's object.
 ### Requirement: CSV options
 The system SHALL accept `HEADER [boolean]` and `DELIMITER '<char>'` for CSV
 targets. `HEADER` without a value means `HEADER true`; the default is `true`.
-`DELIMITER` takes a string of exactly one character; the default is `,`. Either
-option on a Parquet or JSON target SHALL be a `binding` error naming the option.
-A `DELIMITER` that is not exactly one character SHALL be a `binding` error.
+`DELIMITER` takes a quoted string of exactly one ASCII character; the default
+is `,`. Either option on a Parquet or JSON target SHALL be a `binding` error
+naming the option. A `DELIMITER` that is not exactly one ASCII character SHALL
+be a `binding` error.
 
 #### Scenario: No header, semicolon delimiter
 - **WHEN** `COPY (SELECT id, name FROM people WHERE id = 1) TO 'D/e.csv' (HEADER false, DELIMITER ';')` is executed
@@ -204,3 +213,4 @@ Readers SHALL never observe a partially written target.
 #### Scenario: Failing overwrite keeps the old file
 - **WHEN** `COPY (SELECT 1 AS a) TO 'D/s.parquet'` and then `COPY (SELECT 1 / x AS a FROM (VALUES (0)) AS t(x)) TO 'D/s.parquet' (OVERWRITE)` are executed
 - **THEN** the second fails with category `execution`, `SELECT a FROM 'D/s.parquet'` returns `(1)`, and `D` contains only `s.parquet`
+

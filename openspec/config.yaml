@@ -44,7 +44,7 @@ rules:
     - Note any new crate dependency.
     - State the SQL surface the change adds (statements, functions, settings, system tables); a feature without a SQL surface needs an explicit justification.
   specs:
-    - Name capabilities after user-facing areas, e.g. query-execution, parquet-reader, sql-admin, sql-types, cli-shell, catalog, table-storage, http-api, mcp-server, pg-wire.
+    - Name capabilities after user-facing areas, e.g. query-execution, parquet-reader, sql-admin, sql-types, cli-shell, catalog, table-storage, data-export, http-api, mcp-server, pg-wire.
     - Specify behavior as SQL in and results out wherever possible, so it holds on every interface.
     - Every requirement has at least one scenario with concrete SQL and concrete expected results (table or values).
     - Cover NULLs, empty inputs, type mismatches and error cases in scenarios, not only the happy path.

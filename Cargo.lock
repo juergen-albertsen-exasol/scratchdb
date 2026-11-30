@@ -2880,6 +2880,7 @@ dependencies = [
  "datafusion",
  "glob",
  "sqllogictest",
+ "tempfile",
  "thiserror",
  "tokio",
 ]

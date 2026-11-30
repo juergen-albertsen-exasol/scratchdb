@@ -1,0 +1,38 @@
+# spec: openspec/specs/data-export/spec.md — Options are validated
+
+control substitution on
+
+# Unknown option
+statement error Error \[binding\]: .*COMPRESSION.*FORMAT, OVERWRITE, HEADER, DELIMITER
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/i.parquet' (COMPRESSION zstd)
+
+# Repeated option
+statement error Error \[binding\]: .*HEADER
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/j.csv' (HEADER true, HEADER false)
+
+# options are case-insensitive
+query I
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/j2.csv' (header FALSE, format CSV)
+----
+1
+
+# Invalid boolean
+statement error Error \[binding\]: .*maybe
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/k.csv' (HEADER maybe)
+
+# DataFusion syntax is rejected
+statement error Error \[syntax\]:
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/l.csv' STORED AS CSV
+
+statement error Error \[syntax\]:
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/l.csv' PARTITIONED BY (a)
+
+statement error Error \[syntax\]:
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/l.csv' OPTIONS ('format.has_header' 'false')
+
+# Missing target
+statement error Error \[syntax\]:
+COPY people TO
+
+statement error Error \[syntax\]:
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/l2.csv' (FORMAT csv

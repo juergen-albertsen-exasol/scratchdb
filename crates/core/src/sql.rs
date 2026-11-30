@@ -6,7 +6,7 @@ use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::error::{Error, ErrorCategory, Result};
 
-fn tokenize(sql: &str) -> Result<Vec<Token>> {
+pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
     Tokenizer::new(&GenericDialect {}, sql)
         .tokenize()
         .map_err(|e| Error::new(ErrorCategory::Syntax, e.to_string()))

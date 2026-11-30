@@ -151,7 +151,7 @@ missing or contradictory instructions with file and line).
   system tables) in its specs, and is specified as SQL in, results out.
 - **Capability names** are user-facing areas: `query-execution`,
   `parquet-reader`, `sql-admin`, `sql-types`, `cli-shell`, `catalog`, `table-storage`,
-  `http-api`, `mcp-server`, `pg-wire`, …
+  `data-export`, `http-api`, `mcp-server`, `pg-wire`, …
 - Useful commands: `openspec list`, `openspec list --specs`, `openspec show <item>`,
   `openspec view`, `openspec validate --all --strict`.
 
@@ -260,8 +260,9 @@ generated, never committed.
 ## DataFusion integration notes
 
 How a statement runs in `crates/core/src/session.rs`: split into statements
-(`sql.rs`) → scratchdb-only statements handled directly (`DESCRIBE <source>`)
-→ parse with DataFusion → AST rewrites (`naming.rs` column names,
+(`sql.rs`) → scratchdb-only statements handled directly (`DESCRIBE <source>`;
+`COPY ... TO` in `copy.rs`, which plans its source through the same rewrites
+and runs DataFusion's copy plan) → parse with DataFusion → AST rewrites (`naming.rs` column names,
 `info_schema.rs` `information_schema.columns`) → plan → `CREATE TABLE [AS]`
 intercepted (`ddl.rs`) → DataFusion executes everything else.
 
@@ -282,6 +283,9 @@ Pitfalls found so far (details in the archived `design.md` files):
   lookups are resolved without awaiting (`info_schema::now`).
 - **Snapshots** are taken when the physical scan is planned, so snapshot tests
   plan a scan directly (`table.rs` tests) rather than going through `Session`.
+- **COPY:** DataFusion writes a directory instead of a file when the target has
+  no extension; `copy.rs` sets the `single_file_output` sink option. Its JSON
+  writer leaves NULL values out of the object and cannot be told otherwise.
 - **Upgrades:** DataFusion is pinned exactly; upgrade it in a change of its own,
   with the SQL logic tests as the regression net.
 

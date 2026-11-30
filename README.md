@@ -9,6 +9,14 @@ Reads Parquet files natively.
 - What's next: [ROADMAP.md](ROADMAP.md)
 
 ```sh
+scratchdb -c "SELECT name, age FROM 'testdata/people.parquet' WHERE age > 30"
+scratchdb -c "COPY (SELECT * FROM 'testdata/people.parquet') TO 'people.csv' (HEADER true)"
+```
+
+`COPY (query | table) TO '<path>'` writes Parquet, CSV or JSON (from the
+extension or `FORMAT`); add `OVERWRITE` to replace an existing file.
+
+```sh
 just            # list tasks
 just test       # run tests
 just check      # full verification gate

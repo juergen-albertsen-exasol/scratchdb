@@ -86,6 +86,9 @@ impl Session {
     /// Execute a single statement (no `;` splitting).
     pub async fn execute_statement(&self, statement: &str) -> Result<QueryResult> {
         let tokens = significant_tokens(statement)?;
+        if crate::copy::is_copy(&tokens) {
+            return crate::copy::execute(self, statement).await;
+        }
         if let Some(source) = describe_source(&tokens) {
             return self.describe(&source).await;
         }
@@ -99,13 +102,27 @@ impl Session {
         }
     }
 
-    async fn run_sql(&self, sql: &str) -> Result<QueryResult> {
+    /// Parse and plan one statement with scratchdb's AST rewrites
+    /// (result column names, `information_schema.columns`).
+    pub(crate) async fn plan(&self, sql: &str) -> Result<LogicalPlan> {
         let state = self.ctx.state();
         let dialect = state.config().options().sql_parser.dialect;
         let mut statement = state.sql_to_statement(sql, &dialect)?;
         crate::naming::name_columns(&mut statement, sql);
         crate::info_schema::rewrite_columns_view(&mut statement);
-        let plan = state.statement_to_plan(statement).await?;
+        Ok(state.statement_to_plan(statement).await?)
+    }
+
+    /// Execute a logical plan and collect its result.
+    pub(crate) async fn run_plan(&self, plan: LogicalPlan) -> Result<QueryResult> {
+        let df = self.ctx.execute_logical_plan(plan).await?;
+        let schema = Arc::clone(df.schema().inner());
+        let batches = df.collect().await?;
+        Ok(QueryResult { schema, batches })
+    }
+
+    async fn run_sql(&self, sql: &str) -> Result<QueryResult> {
+        let plan = self.plan(sql).await?;
         if let LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(cmd)) = plan {
             return crate::ddl::create_table(&self.ctx, cmd).await;
         }

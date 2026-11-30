@@ -43,12 +43,12 @@ None.
 ## Non-goals
 
 - Writing directories of files, partitioned output (`PARTITIONED BY`), or
-  object storage targets (step 7).
+  object storage targets (step 6).
 - Parquet writer options (compression, row group size), CSV options beyond
   `HEADER` and `DELIMITER` (quote, escape, NULL string), JSON arrays.
 - `COPY ... FROM` (importing into a table).
 - Restricting which paths may be written; that is decided in step 3 (file access
-  over HTTP/MCP) and step 5 (permissions).
+  over the Postgres wire protocol) and step 4 (permissions).
 - `~` expansion or environment variables in paths.
 
 ## Impact

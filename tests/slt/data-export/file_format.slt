@@ -1,0 +1,38 @@
+# spec: openspec/specs/data-export/spec.md — File format
+# Exact CSV and JSON file contents are checked in crates/core/tests/copy.rs.
+
+control substitution on
+
+# extensions are matched case-insensitively
+query I
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/a.PARQUET'
+----
+1
+
+query I
+SELECT a FROM read_parquet('$__TEST_DIR__/a.PARQUET')
+----
+1
+
+# FORMAT decides for an unrecognized extension
+query I
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/a.txt' (FORMAT csv)
+----
+1
+
+query I
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/b.out' WITH (FORMAT 'JSON')
+----
+1
+
+# FORMAT contradicts the extension
+statement error Error \[binding\]: .*\.csv
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/c.csv' (FORMAT parquet)
+
+# No format
+statement error Error \[binding\]: .*FORMAT
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/noext'
+
+# Unknown format
+statement error Error \[binding\]: .*xml
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/d.out' (FORMAT xml)

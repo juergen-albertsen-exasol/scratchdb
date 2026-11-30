@@ -4,9 +4,11 @@
 //! through a [`Session`] opened from it, which wraps a DataFusion
 //! `SessionContext` and adds scratchdb's own behavior: in-memory tables with
 //! enforced constraints, SQL-text column names, SQL type names, categorized
-//! errors, Parquet access by path and `read_parquet`, and SQL introspection.
+//! errors, Parquet access by path and `read_parquet`, export with `COPY ... TO`,
+//! and SQL introspection.
 //! Behavior is specified in `openspec/specs/`.
 
+mod copy;
 mod database;
 mod ddl;
 mod error;

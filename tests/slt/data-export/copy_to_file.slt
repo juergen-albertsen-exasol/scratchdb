@@ -1,0 +1,103 @@
+# spec: openspec/specs/data-export/spec.md — Copy a query or table to a file
+
+control substitution on
+
+statement ok
+CREATE TABLE people (id INTEGER NOT NULL, name VARCHAR, age INTEGER)
+
+statement ok
+INSERT INTO people VALUES (1, 'alice', 34), (2, 'bob', NULL), (3, 'carol', 27)
+
+# Copy a query result to Parquet
+query I
+COPY (SELECT id, name FROM people WHERE age IS NOT NULL) TO '$__TEST_DIR__/out.parquet'
+----
+2
+
+query IT
+SELECT id, name FROM '$__TEST_DIR__/out.parquet' ORDER BY id
+----
+1 alice
+3 carol
+
+# Copy a table
+query I
+COPY people TO '$__TEST_DIR__/people.parquet'
+----
+3
+
+query ITI
+SELECT id, name, age FROM '$__TEST_DIR__/people.parquet' ORDER BY id
+----
+1 alice 34
+2 bob NULL
+3 carol 27
+
+# Copy a schema-qualified table and a view
+statement ok
+CREATE SCHEMA s
+
+statement ok
+CREATE TABLE s.t AS SELECT 1 AS x
+
+statement ok
+CREATE VIEW v AS SELECT name FROM people WHERE id = 2
+
+query I
+COPY s.t TO '$__TEST_DIR__/t.parquet'
+----
+1
+
+query I
+COPY v TO '$__TEST_DIR__/v.parquet'
+----
+1
+
+query I
+SELECT x FROM '$__TEST_DIR__/t.parquet'
+----
+1
+
+query T
+SELECT name FROM '$__TEST_DIR__/v.parquet'
+----
+bob
+
+# Column names follow result naming
+query I
+COPY (SELECT id + 1, upper(name) FROM people WHERE id = 1) TO '$__TEST_DIR__/named.parquet'
+----
+1
+
+query TTT
+DESCRIBE '$__TEST_DIR__/named.parquet'
+----
+id + 1 BIGINT YES
+upper(name) VARCHAR YES
+
+# Column types are preserved in Parquet
+query I
+COPY (SELECT CAST(1 AS BIGINT) AS b, CAST('2024-01-02' AS DATE) AS d, CAST(1.50 AS DECIMAL(10,2)) AS m) TO '$__TEST_DIR__/types.parquet'
+----
+1
+
+query TTT
+DESCRIBE '$__TEST_DIR__/types.parquet'
+----
+b BIGINT NO
+d DATE NO
+m DECIMAL(10,2) NO
+
+# Empty result
+query I
+COPY (SELECT id, name FROM people WHERE false) TO '$__TEST_DIR__/empty.parquet'
+----
+0
+
+query IT
+SELECT id, name FROM '$__TEST_DIR__/empty.parquet'
+----
+
+# Unknown source table (that no file is created: crates/core/tests/copy.rs)
+statement error Error \[binding\]: .*nosuch
+COPY nosuch TO '$__TEST_DIR__/x.parquet'

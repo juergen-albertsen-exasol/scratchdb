@@ -1,0 +1,28 @@
+# spec: openspec/specs/data-export/spec.md — CSV options
+# File contents for HEADER and DELIMITER are checked in crates/core/tests/copy.rs.
+
+control substitution on
+
+query I
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/e.csv' (HEADER false, DELIMITER ';')
+----
+1
+
+query I
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/f.csv' (HEADER)
+----
+1
+
+# CSV option on another format
+statement error Error \[binding\]: .*HEADER
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/g.parquet' (HEADER false)
+
+statement error Error \[binding\]: .*DELIMITER
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/g.json' (DELIMITER ';')
+
+# Invalid delimiter
+statement error Error \[binding\]: .*DELIMITER
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/h.csv' (DELIMITER ';;')
+
+statement error Error \[binding\]: .*DELIMITER
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/h.csv' (DELIMITER '')
