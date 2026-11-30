@@ -1,0 +1,21 @@
+# spec: openspec/specs/query-execution/spec.md — Categorized errors
+
+# Scenario: Syntax error
+statement error Error \[syntax\]:
+SELEC 1
+
+# Scenario: Unknown column
+query error Error \[binding\]: .*foo
+SELECT foo
+
+# Scenario: Unknown table
+query error Error \[binding\]: .*missing_table
+SELECT * FROM missing_table
+
+# Scenario: Invalid cast
+query error Error \[type\]: .*abc
+SELECT CAST('abc' AS INTEGER)
+
+# Scenario: Division by zero
+query error Error \[execution\]: .*(?i:zero)
+SELECT x / 0 FROM (VALUES (1)) AS t(x)

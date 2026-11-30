@@ -1,0 +1,26 @@
+# spec: openspec/specs/parquet-reader/spec.md — Query a Parquet file by path
+
+# Scenario: Select all rows
+query ITI
+SELECT id, name, age FROM 'testdata/people.parquet' ORDER BY id
+----
+1 alice 34
+2 bob NULL
+3 carol 27
+
+# Scenario: Filter on a nullable column
+query T
+SELECT name FROM 'testdata/people.parquet' WHERE age IS NULL
+----
+bob
+
+# Scenario: Expressions on file columns
+query TI
+SELECT upper(name) AS n, age + 1 AS next FROM 'testdata/people.parquet' WHERE id = 1
+----
+ALICE 35
+
+# Scenario: Empty file
+query IT
+SELECT id, name FROM 'testdata/empty.parquet'
+----

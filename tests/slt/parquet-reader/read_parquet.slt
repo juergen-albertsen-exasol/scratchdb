@@ -1,0 +1,22 @@
+# spec: openspec/specs/parquet-reader/spec.md — read_parquet table function
+
+# Scenario: Single file
+query I
+SELECT COUNT(*) AS n FROM read_parquet('testdata/people.parquet')
+----
+3
+
+# Scenario: Glob over several files
+query TI
+SELECT region, SUM(amount) AS total FROM read_parquet('testdata/sales/*.parquet') GROUP BY region ORDER BY region
+----
+eu 15
+us 20
+
+# Scenario: Glob matches no files
+query error Error \[io\]: .*testdata/nothing/\*\.parquet
+SELECT * FROM read_parquet('testdata/nothing/*.parquet')
+
+# Scenario: Wrong argument type
+query error Error \[binding\]: .*read_parquet
+SELECT * FROM read_parquet(42)

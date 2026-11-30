@@ -1,0 +1,61 @@
+schema: spec-driven
+
+# Project context: injected into every artifact's instructions.
+context: |
+  scratchdb is a relational, SQL, in-memory, columnar analytics database written
+  in Rust. It reads Parquet files natively. Product goals: easy to use for agents
+  and humans, rich SQL, single binary, everything operable through SQL, and a
+  path to compute/storage separation and horizontal scaling.
+
+  Foundation (see archived change walking-skeleton, design.md):
+  - Engine: Apache DataFusion (SQL, planning, vectorized Arrow execution).
+    scratchdb owns interfaces, catalog, table storage, persistence, distribution.
+  - Interfaces: CLI, HTTP+JSON, MCP, Postgres wire; all thin transports over the
+    session layer in crates/core (scratchdb-core).
+  - Storage: tables in memory, persisted as Parquet (local, later S3).
+  - Writes: full DML via Apache Iceberg (Delta Lake as fallback).
+  - Everything through SQL: every capability is reachable via SQL statements,
+    functions or system tables. Only process bootstrap (start, data dir, ports)
+    uses command-line options, and their values are readable via SQL.
+  Using established crates from the Rust ecosystem is allowed.
+
+  Tech stack: Rust (stable, edition 2024), Cargo workspace (crates/core,
+  root package = scratchdb binary, xtask), DataFusion, tokio.
+  Tests: cargo test (unit + integration), SQL logic tests (.slt files under
+  tests/slt/), Parquet fixtures under testdata/.
+
+  Workload: read-heavy analytical queries (scans, filters, joins, aggregations)
+  over large columnar data held in memory. OLTP concerns (row-level locking,
+  durable WAL, high-concurrency point writes) are out of scope unless a change
+  explicitly brings them in.
+
+  Guiding principles:
+  - Correctness first, then performance. Every behavior is specified and tested.
+  - SQL semantics follow the SQL standard; where engines differ, prefer the
+    behavior of PostgreSQL and call out deviations explicitly in the spec.
+  - NULL semantics (three-valued logic) are part of every spec that touches
+    expressions, predicates, aggregates or joins.
+  - Small, reviewable changes. A change implements one capability slice end to end.
+
+rules:
+  proposal:
+    - State which capabilities (specs/<capability>/) are added or modified.
+    - List explicit non-goals so scope stays small.
+    - Note any new crate dependency.
+    - State the SQL surface the change adds (statements, functions, settings, system tables); a feature without a SQL surface needs an explicit justification.
+  specs:
+    - Name capabilities after user-facing areas, e.g. query-execution, parquet-reader, sql-admin, cli-shell, catalog, table-storage, http-api, mcp-server, pg-wire.
+    - Specify behavior as SQL in and results out wherever possible, so it holds on every interface.
+    - Every requirement has at least one scenario with concrete SQL and concrete expected results (table or values).
+    - Cover NULLs, empty inputs, type mismatches and error cases in scenarios, not only the happy path.
+    - Errors are specified by error category and a stable message fragment, not by full text.
+    - Every scenario must be testable; tasks.md maps scenarios to tests.
+  design:
+    - Describe data layout and DataFusion extension points used (TableProvider, table functions, optimizer rules, ...) when storage or execution is touched.
+    - For each new external crate, state what it is used for and confirm it is maintained and permissively licensed (MIT/Apache-2.0/BSD).
+    - Note complexity and expected performance characteristics of new algorithms.
+    - Record alternatives considered and why they were rejected.
+  tasks:
+    - Start with tests derived from the spec scenarios (SQL logic tests preferred for SQL-visible behavior), then implementation.
+    - Each task is small enough to finish and verify in one sitting.
+    - The last task group is always verification - scripts/check.sh passes and openspec validate --strict passes for the change.

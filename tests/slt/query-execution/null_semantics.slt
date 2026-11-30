@@ -1,0 +1,19 @@
+# spec: openspec/specs/query-execution/spec.md — NULL semantics
+
+# Scenario: Comparison with NULL
+query ??I
+SELECT NULL = NULL AS eq, NULL IS NULL AS isnull, 1 + NULL AS sum
+----
+NULL true NULL
+
+# Scenario: Aggregates ignore NULL
+query III
+SELECT COUNT(x) AS c, COUNT(*) AS n, SUM(x) AS s FROM (VALUES (1), (NULL), (2)) AS t(x)
+----
+2 3 3
+
+# Scenario: Aggregate over only NULLs
+query I
+SELECT SUM(x) AS s FROM (VALUES (CAST(NULL AS INTEGER))) AS t(x)
+----
+NULL

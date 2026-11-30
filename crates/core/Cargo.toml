@@ -1,0 +1,27 @@
+[package]
+name = "scratchdb-core"
+description = "scratchdb session layer on top of DataFusion."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+datafusion.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+glob.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+sqllogictest.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+datafusion.workspace = true
+
+[[test]]
+name = "slt"
+harness = false
+
+[lints]
+workspace = true

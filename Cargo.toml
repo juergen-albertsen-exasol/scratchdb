@@ -1,0 +1,77 @@
+# The root package is the `scratchdb` binary, so plain `cargo install` works
+# from the repository root. Libraries live in crates/, dev tooling in xtask/.
+[package]
+name = "scratchdb"
+description = "In-memory columnar SQL analytics database."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "scratchdb"
+path = "src/main.rs"
+
+[dependencies]
+scratchdb-core.workspace = true
+datafusion.workspace = true
+tokio.workspace = true
+clap.workspace = true
+rustyline.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
+
+[workspace]
+resolver = "3"
+members = [".", "crates/*", "xtask"]
+default-members = [".", "crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+scratchdb-core = { path = "crates/core" }
+datafusion = "=56.0.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+async-trait = "0.1.92"
+clap = { version = "4.6.10", features = ["derive"] }
+rustyline = "19.0.0"
+glob = "0.3.4"
+thiserror = "2.0.21"
+sqllogictest = "0.29.1"
+assert_cmd = "2.2.2"
+predicates = "3.1.4"
+serde_json = "1.0.154"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+# macOS ld warns about large unwind tables in debug builds; not actionable.
+linker_messages = "allow"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+# `cargo install` uses this profile.
+[profile.release]
+debug = false
+strip = true
+# Whole-program optimization: smaller binary, equal or better runtime speed,
+# at the cost of slower release builds.
+lto = "fat"
+codegen-units = 1
+
+[profile.bench]
+debug = true

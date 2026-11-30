@@ -1,0 +1,43 @@
+# spec: openspec/specs/sql-admin/spec.md — Catalog introspection, Describe, Version
+
+# Scenario: information_schema lists its own views
+query T
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'information_schema' AND table_name IN ('tables', 'columns') ORDER BY table_name
+----
+columns
+tables
+
+# Scenario: SHOW TABLES columns (column names checked in crates/core/tests/session.rs)
+statement ok
+SHOW TABLES
+
+# Scenario: Functions are discoverable
+query T
+SELECT DISTINCT routine_name FROM information_schema.routines WHERE routine_name = 'upper'
+----
+upper
+
+# Scenario: Describe a file
+query T?T
+DESCRIBE 'testdata/people.parquet'
+----
+id <slt:ignore> NO
+name <slt:ignore> YES
+age <slt:ignore> YES
+
+# Scenario: Describe a glob
+query T?T
+DESCRIBE read_parquet('testdata/sales/*.parquet')
+----
+region <slt:ignore> YES
+amount <slt:ignore> YES
+
+# Scenario: Describe a missing file
+query error Error \[io\]: .*does_not_exist\.parquet
+DESCRIBE 'testdata/does_not_exist.parquet'
+
+# Scenario: Version function (exact version match in crates/cli/tests/cli.rs)
+query T
+SELECT version() LIKE 'scratchdb %DataFusion%' AS ok
+----
+true

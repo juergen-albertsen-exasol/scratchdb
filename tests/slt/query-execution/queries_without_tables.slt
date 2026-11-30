@@ -1,0 +1,26 @@
+# spec: openspec/specs/query-execution/spec.md — Execute SQL queries without tables
+
+# Scenario: Literal expressions with aliases
+query IT
+SELECT 1 + 2 AS three, 'a' || 'b' AS s
+----
+3 ab
+
+# Scenario: Integer and decimal division
+query IR
+SELECT 7 / 2 AS i, 7.0 / 2 AS d
+----
+3 3.5
+
+# Scenario: CTE with window function
+query II
+WITH t(x) AS (VALUES (1), (2), (3)) SELECT x, SUM(x) OVER (ORDER BY x) AS running FROM t ORDER BY x
+----
+1 1
+2 3
+3 6
+
+# Scenario: Empty result keeps its columns (column check in crates/core/tests/session.rs)
+query I
+SELECT 1 AS x WHERE false
+----
