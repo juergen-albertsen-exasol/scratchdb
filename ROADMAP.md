@@ -38,4 +38,4 @@ Decisions from exploration that a planned change must pick up in its
 
 | Decision | For step |
 |---|---|
-| Compatibility targets for 3b: psql `\dt`, `\d <table>`, one BI tool such as DBeaver or Metabase browsing schemas and tables (3a covers psql queries, psycopg and pgjdbc in `just compat`); `datafusion-pg-catalog` 0.19 requires DataFusion 55 and does not fit 56, re-check for 3b | 3b |
+| Compatibility targets for 3b: psql `\dt`, `\d <table>`, one BI tool such as DBeaver or Metabase browsing schemas and tables (3a covers psql queries, psycopg and pgjdbc in `just compat`); `datafusion-pg-catalog`: the latest release (0.19.0, 2026-10-20) requires DataFusion 55; upstream `main` moved to DataFusion 56 / arrow 60 on 2026-11-26 (datafusion-contrib/datafusion-postgres#462) but is unreleased as of 2026-11-30. Decided: depend on it as a git dependency pinned to rev `9972f6ef7756e9d0662aa582a653bd332c79e1e5` (the DataFusion 56 commit), and switch to the crates.io release once one supports DataFusion 56 | 3b |
