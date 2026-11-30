@@ -26,6 +26,9 @@ change's `design.md` and remove it here.
 
 | Question | Options | Decide by |
 |---|---|---|
+| What does DataFusion's native `COPY ... TO` (reachable today, unspecified) do, and does scratchdb replace or wrap it? | spec it or block it in 2c | step 2c |
+| `COPY` result, options and output shape: row count returned? CSV/JSON options (header, delimiter)? single file vs directory of files? | decide in 2c's design | step 2c |
+| Path safety for `COPY` (and `read_parquet`) before the file-access policy of step 5 | local CLI only until step 5; or restrict to working directory | step 2c |
 | Default CLI output format when stdout is not a terminal (today `table`) | keep `table`; `csv`; `json` for agents | step 3 |
 | Iceberg write-path maturity in `iceberg-rust` | Iceberg; fall back to Delta Lake (`delta-rs`) | step 6 spike |
 

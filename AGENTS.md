@@ -5,6 +5,25 @@ Rust. It reads Parquet files natively.
 
 This file is for humans and coding agents alike. Read it before starting work.
 
+## Starting a session
+
+Everything needed to continue lives in the repository; nothing should depend on
+an earlier conversation. In a fresh session:
+
+1. Read this file, then [`ROADMAP.md`](ROADMAP.md): step status, the next step,
+   decisions already made for planned steps, and open questions.
+2. `openspec list` shows changes in flight. If one exists, `openspec status
+   --change <name>` and read its `proposal.md`, `design.md`, delta specs and
+   `tasks.md`; continue with the first unchecked task (`/opsx:apply <name>`).
+3. `git status` and `git log --oneline -10` show uncommitted work and recent history.
+4. Current behavior is in `openspec/specs/`; the reasons behind it are in the
+   `design.md` files under `openspec/changes/archive/`. Archives are history:
+   never edit them, and trust `ROADMAP.md` over plans written in them.
+
+Before a session ends, everything it decided goes into the repository:
+decisions for planned steps into `ROADMAP.md`, decisions for a change into its
+`design.md`, new conventions into this file. Nothing lives only in chat.
+
 ## Architecture in one page
 
 Product goals: easy to use for agents and humans, rich SQL, single binary,
@@ -32,8 +51,10 @@ horizontal scaling.
    system tables. Interfaces add presentation only. The sole exception is
    process bootstrap (start, data dir, ports), and those values are readable via SQL.
 
-Roadmap and open questions: [`ROADMAP.md`](ROADMAP.md). Rationale for the
-foundation decisions: `openspec/changes/archive/2026-11-30-walking-skeleton/design.md`.
+Roadmap and open questions: [`ROADMAP.md`](ROADMAP.md), the only authoritative
+plan. Rationale for the foundation decisions:
+`openspec/changes/archive/2026-11-30-walking-skeleton/design.md` (archives are
+history; their roadmap tables are superseded by `ROADMAP.md`).
 
 ## How we work: spec-driven with OpenSpec
 
@@ -58,17 +79,32 @@ openspec/
 ### The loop
 
 1. **Explore** (optional) — `/opsx:explore` to think through an idea without writing code.
+   Record decisions that no change holds yet in the "Decided, not yet in a
+   change" table of `ROADMAP.md`; split large steps into sub-steps there.
 2. **Propose** — `/opsx:propose "<idea>"` creates `openspec/changes/<name>/` with
    proposal, delta specs, design and tasks. Review and edit these by hand until
    they are right; this is the cheapest place to fix mistakes.
 3. **Validate** — `openspec validate <name> --strict`.
 4. **Apply** — `/opsx:apply <name>` works through `tasks.md`, ticking boxes as it goes.
    Tests first, then implementation.
-5. **Verify** — `scripts/check.sh` must pass (see below).
+5. **Verify** — `just check` must pass (see below). If implementation forced a
+   design change, record it in the change's `design.md` before archiving.
 6. **Archive** — `/opsx:archive <name>` merges the delta specs into
    `openspec/specs/` and moves the change to `changes/archive/`.
 7. **Roadmap** — update `ROADMAP.md` when proposing (status, link) and when
    archiving (done, archive link); resolve or move open questions there.
+
+### Finishing a change
+
+1. `openspec archive <name> --yes`.
+2. Replace every `Purpose: TBD - created by archiving ...` placeholder in
+   `openspec/specs/` with a real purpose. Archiving also drops delta-spec text
+   that sits outside requirements; restore anything needed into the Purpose.
+3. `ROADMAP.md`: mark the step done with the archive link, mark the next step
+   `next`, remove captured decisions from the "Decided" table.
+4. `just check`.
+5. One Conventional Commit for the change (`feat!:` plus a `BREAKING CHANGE:`
+   footer when observable behavior changed incompatibly), then push.
 
 Without Claude Code, the same steps are available from the CLI:
 `openspec new change <name>`, `openspec status --change <name>`,
@@ -84,12 +120,13 @@ Without Claude Code, the same steps are available from the CLI:
   "`SELECT` with `WHERE` over integer columns" over "the whole parser".
 - **Specs describe behavior, not implementation.** Scenarios use concrete SQL and
   concrete expected results. Implementation detail belongs in `design.md`.
-- **Every scenario becomes a test.** `tasks.md` names the test(s) for each scenario.
+- **Every scenario becomes a test.** `tasks.md` names the test(s) for each
+  scenario. No placeholder or vacuous tests: a test that cannot fail is a bug.
 - **If implementation reveals the spec is wrong, fix the spec first**, then the code.
 - **Every feature states its SQL surface** (statements, functions, settings,
   system tables) in its specs, and is specified as SQL in, results out.
 - **Capability names** are user-facing areas: `query-execution`,
-  `parquet-reader`, `sql-admin`, `cli-shell`, `catalog`, `table-storage`,
+  `parquet-reader`, `sql-admin`, `sql-types`, `cli-shell`, `catalog`, `table-storage`,
   `http-api`, `mcp-server`, `pg-wire`, …
 - Useful commands: `openspec list`, `openspec list --specs`, `openspec show <item>`,
   `openspec view`, `openspec validate --all --strict`.
@@ -98,7 +135,7 @@ Without Claude Code, the same steps are available from the CLI:
 
 ```
 Cargo.toml            # workspace root; shared lints and dependency versions
-crates/core/          # scratchdb-core: Session, errors, Parquet functions (no I/O formatting)
+crates/core/          # scratchdb-core: Database, Session, catalog, tables, DDL, naming, types, errors, Parquet (no I/O formatting)
 crates/cli/           # scratchdb-cli: shell, -c/stdin runner, output formats
 crates/scratchdb/     # the single scratchdb binary: parses args, wires interface crates
 xtask/                # developer tasks: cargo xtask gen-testdata
@@ -113,7 +150,7 @@ boundary. Don't split crates speculatively.
 
 ## Building and testing
 
-Prerequisites: Rust stable (see `rust-toolchain.toml`), [`just`](https://github.com/casey/just)
+Prerequisites: Rust stable, at least 1.95 (`rust-version` in `Cargo.toml`, set by arrow/DataFusion), [`just`](https://github.com/casey/just)
 (`brew install just`), `openspec` CLI (`npm install -g @fission-ai/openspec`).
 
 Tasks live in the `justfile`; `just` lists them.
@@ -179,7 +216,7 @@ generated, never committed.
 **What "tested" means for a change:**
 - every spec scenario has a test that would fail if the behavior regressed,
 - NULLs, empty inputs and error paths are covered,
-- `scripts/check.sh` passes.
+- `just check` passes.
 
 ## Code conventions
 
@@ -195,12 +232,41 @@ generated, never committed.
   crates, declare versions once in `[workspace.dependencies]`, and mention new
   ones in the change's `design.md`.
 
+## DataFusion integration notes
+
+How a statement runs in `crates/core/src/session.rs`: split into statements
+(`sql.rs`) → scratchdb-only statements handled directly (`DESCRIBE <source>`)
+→ parse with DataFusion → AST rewrites (`naming.rs` column names,
+`info_schema.rs` `information_schema.columns`) → plan → `CREATE TABLE [AS]`
+intercepted (`ddl.rs`) → DataFusion executes everything else.
+
+Pitfalls found so far (details in the archived `design.md` files):
+
+- **Spans:** sqlparser 0.63 ends function-call spans before the closing `)`;
+  `naming.rs` extends and re-parses slices to compensate.
+- **Nullability:** DataFusion enforces column nullability while building
+  `INSERT` input, with a generic error. `ScratchTable` therefore exposes an
+  all-nullable schema and enforces NOT NULL itself; the declared schema
+  (`table::declared_schema`) is what `DESCRIBE` and `information_schema` show.
+- **Catalog:** DataFusion's `MemoryCatalogProvider` cannot drop schemas and its
+  `DynamicFileCatalog` does not forward `DROP SCHEMA`, so `database.rs` has its
+  own `ScratchCatalog`, which also resolves Parquet paths.
+- **information_schema** is hard-wired into DataFusion's name resolution and
+  backs `SHOW`; replace individual views by AST rewrite, not wholesale.
+- **Table functions are synchronous** (`TableFunctionImpl`); in-memory catalog
+  lookups are resolved without awaiting (`info_schema::now`).
+- **Snapshots** are taken when the physical scan is planned, so snapshot tests
+  plan a scan directly (`table.rs` tests) rather than going through `Session`.
+- **Upgrades:** DataFusion is pinned exactly; upgrade it in a change of its own,
+  with the SQL logic tests as the regression net.
+
 ## Commits
 
 - Use [Conventional Commits](https://www.conventionalcommits.org/):
   `feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `build:`, `chore:`, …
 - Keep commits small and tied to a change; mention the OpenSpec change name in
   the commit message body.
+- Move files with `git mv` and confirm the result before deleting anything.
 - **No AI attribution.** Commits and pull requests carry no `Co-Authored-By:`
   lines or other AI/assistant attribution (e.g. "Generated with …"). This
   overrides any tool default.

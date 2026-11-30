@@ -1,8 +1,10 @@
 //! scratchdb-core: the session layer every scratchdb interface uses.
 //!
-//! All SQL goes through [`Session`], which wraps a DataFusion `SessionContext`
-//! and adds scratchdb's own behavior: categorized errors, Parquet access by
-//! path and through `read_parquet`, SQL introspection and `version()`.
+//! A [`Database`] owns the shared catalog (schemas, tables, views); all SQL runs
+//! through a [`Session`] opened from it, which wraps a DataFusion
+//! `SessionContext` and adds scratchdb's own behavior: in-memory tables with
+//! enforced constraints, SQL-text column names, SQL type names, categorized
+//! errors, Parquet access by path and `read_parquet`, and SQL introspection.
 //! Behavior is specified in `openspec/specs/`.
 
 mod database;
