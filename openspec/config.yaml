@@ -10,7 +10,7 @@ context: |
   Foundation (see openspec/changes/archive/2026-11-30-walking-skeleton/design.md):
   - Engine: Apache DataFusion (SQL, planning, vectorized Arrow execution).
     scratchdb owns interfaces, catalog, table storage, persistence, distribution.
-  - Interfaces: CLI, HTTP+JSON, MCP, Postgres wire; all thin transports over the
+  - Interfaces: CLI, HTTP+JSON, MCP, Postgres wire, Arrow Flight SQL; all thin transports over the
     session layer in crates/core (scratchdb-core).
   - Storage: tables in memory, persisted as Parquet (local, later S3).
   - Writes: full DML via Apache Iceberg (Delta Lake as fallback).

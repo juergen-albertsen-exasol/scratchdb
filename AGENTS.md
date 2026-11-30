@@ -36,17 +36,20 @@ everything operable through SQL, and a path to compute/storage separation and
 horizontal scaling.
 
 ```
- CLI  ─┐
- HTTP ─┤                                         ┌─► shared catalog: schemas, tables, views
- MCP  ─┼─► Session ─► DataFusion (per session) ──┤
- PG   ─┘   (opened from one Database per process) └─► Parquet files
+ CLI    ─┐
+ HTTP   ─┤
+ MCP    ─┤                                         ┌─► shared catalog: schemas, tables, views
+ PG     ─┼─► Session ─► DataFusion (per session) ──┤
+ Flight ─┘   (opened from one Database per process) └─► Parquet files
 ```
 
 1. **Engine: Apache DataFusion.** We don't write a parser, planner or executor;
    we extend DataFusion (table providers, table functions, settings) and own
    everything around it.
-2. **Interfaces:** CLI, HTTP+JSON, MCP, Postgres wire, all thin transports over
-   one session layer (`crates/core`).
+2. **Interfaces:** CLI, HTTP+JSON, MCP, Postgres wire, Arrow Flight SQL, all
+   thin transports over one session layer (`crates/core`). Flight SQL (through
+   ADBC) is the main programmatic interface; Postgres wire is for reach (psql,
+   drivers) with Postgres emulation kept to what a named client needs.
 3. **Storage:** tables in memory, persisted as Parquet (local disk, later S3).
 4. **Writes:** full DML via Apache Iceberg (Delta Lake as fallback).
 5. **Scale-out later:** object storage + Iceberg as shared storage, then
