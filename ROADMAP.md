@@ -45,5 +45,7 @@ Decisions from exploration that a planned change must pick up in its
 
 | Decision | For step |
 |---|---|
+| The table data cache holds Parquet bytes (compressed, as on disk), not decoded Arrow: a caching layer under DataFusion's file access (`ObjectStore`), counted against `memory_limit` and scanned by DataFusion's Parquet reader, so cached data keeps row-group and page pruning; the same layer later fronts S3 (step 7). A decoded Arrow tier only if the step 6 benchmark shows decoding is the bottleneck. In-memory tables stay uncompressed until 5c replaces them | 5c |
+| Parquet write settings serve the 5c cache: dictionary encoding, page index, row groups sized for pruning, LZ4 or low-level ZSTD; consider sorting (clustering) on load | 5b |
 | CLI output format stays `table` whether or not stdout is a terminal (same output on screen and in a pipe; agents read tables well; CSV blurs NULL and empty string, JSON is token-heavy and drops NULLs). Agents that parse output pass `--format csv\|json` (listed in `scratchdb --help`); no `--json`/`--csv` shortcuts | 8 |
 | No HTTP+JSON interface: agents that run code use Flight SQL through ADBC or the CLI, tool-calling agents use MCP; the remaining niche (HTTP without shell or MCP) does not justify another transport to maintain and secure | 8 |

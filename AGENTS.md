@@ -49,7 +49,10 @@ horizontal scaling.
    thin transports over one session layer (`crates/core`). Flight SQL (through
    ADBC) is the main programmatic interface; Postgres wire is for reach (psql,
    drivers) with Postgres emulation kept to what a named client needs.
-3. **Storage:** tables in memory, persisted as Parquet (local disk, later S3).
+3. **Storage:** table data lives in Parquet files under a table format
+   (Iceberg; local disk, later S3), and memory is a cache of Parquet bytes, so
+   tables can be larger than memory. Until step 5c ships, tables are held
+   entirely in memory.
 4. **Writes:** full DML via Apache Iceberg (Delta Lake as fallback).
 5. **Scale-out later:** object storage + Iceberg as shared storage, then
    distributed DataFusion plans. Don't assume one process owns the data.
