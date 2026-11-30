@@ -6,6 +6,7 @@ Reads Parquet files natively.
 - How we work and test: [AGENTS.md](AGENTS.md)
 - What the system does: [openspec/specs/](openspec/specs/)
 - What's in flight: [openspec/changes/](openspec/changes/)
+- What's next: [ROADMAP.md](ROADMAP.md)
 
 ```sh
 just            # list tasks

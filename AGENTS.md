@@ -32,10 +32,8 @@ horizontal scaling.
    system tables. Interfaces add presentation only. The sole exception is
    process bootstrap (start, data dir, ports), and those values are readable via SQL.
 
-Roadmap, one OpenSpec change each: walking skeleton → in-memory tables →
-HTTP+JSON and MCP → Postgres wire → users and permissions → Iceberg persistence
-and DML → S3 → scale-out. Details:
-`openspec/changes/archive/2026-11-30-walking-skeleton/design.md`.
+Roadmap and open questions: [`ROADMAP.md`](ROADMAP.md). Rationale for the
+foundation decisions: `openspec/changes/archive/2026-11-30-walking-skeleton/design.md`.
 
 ## How we work: spec-driven with OpenSpec
 
@@ -69,6 +67,8 @@ openspec/
 5. **Verify** — `scripts/check.sh` must pass (see below).
 6. **Archive** — `/opsx:archive <name>` merges the delta specs into
    `openspec/specs/` and moves the change to `changes/archive/`.
+7. **Roadmap** — update `ROADMAP.md` when proposing (status, link) and when
+   archiving (done, archive link); resolve or move open questions there.
 
 Without Claude Code, the same steps are available from the CLI:
 `openspec new change <name>`, `openspec status --change <name>`,
