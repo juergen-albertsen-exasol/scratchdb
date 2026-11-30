@@ -6,9 +6,11 @@
 //! Behavior is specified in `openspec/specs/`.
 
 mod error;
+mod naming;
 mod parquet;
 mod session;
 pub mod sql;
+pub mod types;
 
 pub use error::{Error, ErrorCategory, Result};
 pub use session::{QueryResult, Session};

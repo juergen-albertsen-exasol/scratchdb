@@ -8,13 +8,14 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::{DynamicFileCatalog, UrlTableFactory};
 use datafusion::common::ScalarValue;
 use datafusion::execution::SessionStateBuilder;
-use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+use datafusion::logical_expr::{ColumnarValue, ScalarUDF, Volatility, create_udf};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::sqlparser::tokenizer::Token;
 
 use crate::error::{Error, ErrorCategory, Result};
 use crate::parquet::{ParquetUrlTableFactory, READ_PARQUET, ReadParquet};
 use crate::sql::{significant_tokens, split_statements};
+use crate::types::{TypeOf, sql_type_name};
 
 /// The result of one statement: a schema and zero or more batches.
 /// Statements without output (e.g. `SET`) have a schema with no fields.
@@ -72,6 +73,7 @@ impl Session {
             .into();
         ctx.register_udtf(READ_PARQUET, Arc::new(ReadParquet));
         ctx.register_udf(version_udf());
+        ctx.register_udf(ScalarUDF::from(TypeOf::new()));
         Self { ctx }
     }
 
@@ -101,7 +103,12 @@ impl Session {
     }
 
     async fn run_sql(&self, sql: &str) -> Result<QueryResult> {
-        let df = self.ctx.sql(sql).await?;
+        let state = self.ctx.state();
+        let dialect = state.config().options().sql_parser.dialect;
+        let mut statement = state.sql_to_statement(sql, &dialect)?;
+        crate::naming::name_columns(&mut statement, sql);
+        let plan = state.statement_to_plan(statement).await?;
+        let df = self.ctx.execute_logical_plan(plan).await?;
         let schema = Arc::clone(df.schema().inner());
         let batches = df.collect().await?;
         Ok(QueryResult { schema, batches })
@@ -114,7 +121,7 @@ impl Session {
         let names: StringArray = fields.iter().map(|f| Some(f.name().clone())).collect();
         let types: StringArray = fields
             .iter()
-            .map(|f| Some(f.data_type().to_string()))
+            .map(|f| Some(sql_type_name(f.data_type())))
             .collect();
         let nullable: StringArray = fields
             .iter()
@@ -138,8 +145,9 @@ fn is_word(token: &Token, word: &str) -> bool {
     matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
 }
 
-/// Recognize `DESCRIBE '<path>'` and `DESCRIBE read_parquet(...)`, which
-/// DataFusion does not support, and return the `FROM` source to describe.
+/// Recognize `DESCRIBE '<path>'`, `DESCRIBE read_parquet(...)` and
+/// `DESCRIBE [schema.]name`, and return the `FROM` source to describe.
+/// scratchdb handles these itself so `data_type` uses SQL type names.
 fn describe_source(tokens: &[Token]) -> Option<String> {
     let (first, rest) = tokens.split_first()?;
     if !(is_word(first, "DESCRIBE") || is_word(first, "DESC")) {
@@ -153,8 +161,28 @@ fn describe_source(tokens: &[Token]) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join(" "),
         ),
+        names if is_qualified_name(names) => Some(
+            names
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .concat(),
+        ),
         _ => None,
     }
+}
+
+/// `a`, `a.b` or `a.b.c`, where each part is an identifier (quoted or not).
+fn is_qualified_name(tokens: &[Token]) -> bool {
+    !tokens.is_empty()
+        && tokens.len() % 2 == 1
+        && tokens.iter().enumerate().all(|(i, t)| {
+            if i % 2 == 0 {
+                matches!(t, Token::Word(_))
+            } else {
+                *t == Token::Period
+            }
+        })
 }
 
 /// For `SET <name> = <value>` / `SET <name> TO <value>`, the setting name.
@@ -174,7 +202,7 @@ fn set_variable_name(tokens: &[Token]) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-fn version_udf() -> datafusion::logical_expr::ScalarUDF {
+fn version_udf() -> ScalarUDF {
     let version = format!(
         "scratchdb {} (DataFusion {})",
         crate::VERSION,

@@ -1,0 +1,28 @@
+# spec: openspec/specs/query-execution/spec.md — Result column names
+# (column names themselves are asserted in crates/core/tests/session.rs;
+#  this file checks values and that queries using the names run)
+
+# Scenario: Expressions are named after their text (values)
+query ITI
+SELECT 1 + 2, upper('a'), count(*) FROM (VALUES (1)) AS t(x)
+----
+3 A 1
+
+# Scenario: Repeated expression names get suffixes (query runs)
+query III
+SELECT 1 + 1, 1 + 1, 1 + 1
+----
+2 2 2
+
+# Scenario: Inner names can be referenced
+query I
+SELECT "x + 1" FROM (SELECT x + 1 FROM (VALUES (1)) AS t(x)) AS s
+----
+2
+
+# Scenario: Grouping and ordering by expressions still work
+query II
+SELECT x % 2, count(*) FROM (VALUES (1), (2), (3)) AS t(x) GROUP BY x % 2 ORDER BY x % 2
+----
+0 1
+1 2

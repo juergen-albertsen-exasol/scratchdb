@@ -123,3 +123,61 @@ async fn execute_stops_at_first_error() {
         .unwrap_or_else(|| panic!("expected an error"));
     assert_eq!(err.category, ErrorCategory::Syntax);
 }
+
+// query-execution — Result column names
+
+async fn names_of(sql: &str) -> Vec<String> {
+    let s = Session::new();
+    column_names(&one(&s, sql).await)
+}
+
+#[tokio::test]
+async fn expressions_are_named_after_their_text() {
+    assert_eq!(
+        names_of("SELECT 1 + 2, upper('a'), count(*) FROM (VALUES (1)) AS t(x)").await,
+        ["1 + 2", "upper('a')", "count(*)"]
+    );
+}
+
+#[tokio::test]
+async fn text_is_kept_as_written_whitespace_collapsed() {
+    assert_eq!(
+        names_of("SELECT UPPER(  'a'  ),  1\n  +   2").await,
+        ["UPPER( 'a' )", "1 + 2"]
+    );
+}
+
+#[tokio::test]
+async fn aliases_and_column_references_keep_their_names() {
+    assert_eq!(
+        names_of("SELECT x, t.y, x + 1 AS z FROM (VALUES (1, 2)) AS t(x, y)").await,
+        ["x", "y", "z"]
+    );
+}
+
+#[tokio::test]
+async fn repeated_expression_names_get_suffixes() {
+    assert_eq!(
+        names_of("SELECT 1 + 1, 1 + 1, 1 + 1").await,
+        ["1 + 1", "1 + 1_1", "1 + 1_2"]
+    );
+}
+
+#[tokio::test]
+async fn inner_names_can_be_referenced() {
+    assert_eq!(
+        names_of("SELECT \"x + 1\" FROM (SELECT x + 1 FROM (VALUES (1)) AS t(x)) AS s").await,
+        ["x + 1"]
+    );
+}
+
+#[tokio::test]
+async fn grouping_and_ordering_by_expressions_keep_names() {
+    assert_eq!(
+        names_of(
+            "SELECT x % 2, count(*) FROM (VALUES (1), (2), (3)) AS t(x) GROUP BY x % 2 ORDER BY x % 2"
+        )
+        .await,
+        ["x % 2", "count(*)"]
+    );
+}

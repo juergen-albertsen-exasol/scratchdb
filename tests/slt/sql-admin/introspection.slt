@@ -1,4 +1,4 @@
-# spec: openspec/specs/sql-admin/spec.md — Catalog introspection, Describe, Version
+# spec: openspec/specs/sql-admin/spec.md — Catalog introspection, Describe a Parquet source, Describe a table by name, Version
 
 # Scenario: information_schema lists its own views
 query T
@@ -18,23 +18,36 @@ SELECT DISTINCT routine_name FROM information_schema.routines WHERE routine_name
 upper
 
 # Scenario: Describe a file
-query T?T
+query TTT
 DESCRIBE 'testdata/people.parquet'
 ----
-id <slt:ignore> NO
-name <slt:ignore> YES
-age <slt:ignore> YES
+id INTEGER NO
+name VARCHAR YES
+age INTEGER YES
 
 # Scenario: Describe a glob
-query T?T
+query TTT
 DESCRIBE read_parquet('testdata/sales/*.parquet')
 ----
-region <slt:ignore> YES
-amount <slt:ignore> YES
+region VARCHAR YES
+amount INTEGER YES
 
 # Scenario: Describe a missing file
 query error Error \[io\]: .*does_not_exist\.parquet
 DESCRIBE 'testdata/does_not_exist.parquet'
+
+# Scenario: Describe an information_schema view
+query TTT rowsort
+DESCRIBE information_schema.tables
+----
+table_catalog VARCHAR <slt:ignore>
+table_name VARCHAR <slt:ignore>
+table_schema VARCHAR <slt:ignore>
+table_type VARCHAR <slt:ignore>
+
+# Scenario: Describe an unknown table
+query error Error \[binding\]: .*no_such_table
+DESCRIBE no_such_table
 
 # Scenario: Version function (exact version match in crates/cli/tests/cli.rs)
 query T
