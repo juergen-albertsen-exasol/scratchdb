@@ -18,7 +18,7 @@ Each step is one OpenSpec change. Update this file when a change is proposed
 | 4 | Users and permissions (before any interface listens beyond localhost); extends step 3a's `scratchdb` user and password instead of replacing them | `CREATE USER`, `GRANT`, `REVOKE`, file-access policy as settings | planned |
 | 5 | Iceberg spike, then persistence and DML | `UPDATE`, `DELETE`, `MERGE`, `ATTACH ... (TYPE iceberg)`, `CHECKPOINT` | planned |
 | 6 | S3 / object storage | `CREATE SECRET` for credentials, `s3://` paths wherever paths are accepted | planned |
-| 7 | HTTP+JSON and MCP | system tables for sessions and running queries, `KILL QUERY` | planned |
+| 7 | MCP | system tables for sessions and running queries, `KILL QUERY` | planned |
 | 8 | Scale-out | system tables for nodes, `ALTER SYSTEM` for cluster membership | planned |
 
 ## Open questions
@@ -39,4 +39,5 @@ Decisions from exploration that a planned change must pick up in its
 
 | Decision | For step |
 |---|---|
+| No HTTP+JSON interface: agents that run code use Flight SQL through ADBC or the CLI, tool-calling agents use MCP; the remaining niche (HTTP without shell or MCP) does not justify another transport to maintain and secure | 7 |
 | Interface strategy: pg-wire stays for reach (psql, drivers) with capped Postgres emulation; Arrow Flight SQL becomes the main programmatic interface (agents, Python/Go/Java/R through ADBC, Arrow results without row encoding, metadata through typed calls instead of an emulated catalog). Server side with the `arrow-flight` crate, as a thin transport over `Session` like pg-wire; same password and localhost-only rule as 3a until step 4 | 3c |

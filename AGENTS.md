@@ -37,7 +37,6 @@ horizontal scaling.
 
 ```
  CLI    ─┐
- HTTP   ─┤
  MCP    ─┤                                         ┌─► shared catalog: schemas, tables, views
  PG     ─┼─► Session ─► DataFusion (per session) ──┤
  Flight ─┘   (opened from one Database per process) └─► Parquet files
@@ -46,7 +45,7 @@ horizontal scaling.
 1. **Engine: Apache DataFusion.** We don't write a parser, planner or executor;
    we extend DataFusion (table providers, table functions, settings) and own
    everything around it.
-2. **Interfaces:** CLI, HTTP+JSON, MCP, Postgres wire, Arrow Flight SQL, all
+2. **Interfaces:** CLI, MCP, Postgres wire, Arrow Flight SQL, all
    thin transports over one session layer (`crates/core`). Flight SQL (through
    ADBC) is the main programmatic interface; Postgres wire is for reach (psql,
    drivers) with Postgres emulation kept to what a named client needs.
@@ -155,7 +154,7 @@ the layout, `just` recipes missing from the build section.
   system tables) in its specs, and is specified as SQL in, results out.
 - **Capability names** are user-facing areas: `query-execution`,
   `parquet-reader`, `sql-admin`, `sql-types`, `cli-shell`, `catalog`, `table-storage`,
-  `data-export`, `memory-management`, `http-api`, `mcp-server`, `pg-wire`, …
+  `data-export`, `memory-management`, `mcp-server`, `pg-wire`, …
 - Useful commands: `openspec list`, `openspec list --specs`, `openspec show <item>`,
   `openspec view`, `openspec validate --all --strict`.
 

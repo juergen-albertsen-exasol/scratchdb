@@ -10,7 +10,7 @@ context: |
   Foundation (see openspec/changes/archive/2026-11-30-walking-skeleton/design.md):
   - Engine: Apache DataFusion (SQL, planning, vectorized Arrow execution).
     scratchdb owns interfaces, catalog, table storage, persistence, distribution.
-  - Interfaces: CLI, HTTP+JSON, MCP, Postgres wire, Arrow Flight SQL; all thin transports over the
+  - Interfaces: CLI, MCP, Postgres wire, Arrow Flight SQL; all thin transports over the
     session layer in crates/core (scratchdb-core).
   - Storage: tables in memory, persisted as Parquet (local, later S3).
   - Writes: full DML via Apache Iceberg (Delta Lake as fallback).
@@ -44,7 +44,7 @@ rules:
     - Note any new crate dependency.
     - State the SQL surface the change adds (statements, functions, settings, system tables); a feature without a SQL surface needs an explicit justification.
   specs:
-    - Name capabilities after user-facing areas, e.g. query-execution, parquet-reader, sql-admin, sql-types, cli-shell, catalog, table-storage, data-export, memory-management, http-api, mcp-server, pg-wire.
+    - Name capabilities after user-facing areas, e.g. query-execution, parquet-reader, sql-admin, sql-types, cli-shell, catalog, table-storage, data-export, memory-management, mcp-server, pg-wire.
     - Specify behavior as SQL in and results out wherever possible, so it holds on every interface.
     - Every requirement has at least one scenario with concrete SQL and concrete expected results (table or values).
     - Cover NULLs, empty inputs, type mismatches and error cases in scenarios, not only the happy path.
