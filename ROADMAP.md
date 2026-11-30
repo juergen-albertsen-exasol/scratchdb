@@ -28,7 +28,6 @@ change's `design.md` and remove it here.
 
 | Question | Options | Decide by |
 |---|---|---|
-| Default CLI output format when stdout is not a terminal (today `table`) | keep `table`; `csv`; `json` for agents | step 7 |
 | Introspection surface: `scratchdb_*()` table functions (as `scratchdb_memory()` in 2d) or views in a system schema | keep table functions; system schema with views; both | step 7 |
 | Iceberg write-path maturity in `iceberg-rust` | Iceberg; fall back to Delta Lake (`delta-rs`) | step 5 spike |
 
@@ -39,5 +38,6 @@ Decisions from exploration that a planned change must pick up in its
 
 | Decision | For step |
 |---|---|
+| CLI output format stays `table` whether or not stdout is a terminal (same output on screen and in a pipe; agents read tables well; CSV blurs NULL and empty string, JSON is token-heavy and drops NULLs). Agents that parse output pass `--format csv\|json` (listed in `scratchdb --help`); no `--json`/`--csv` shortcuts | 7 |
 | No HTTP+JSON interface: agents that run code use Flight SQL through ADBC or the CLI, tool-calling agents use MCP; the remaining niche (HTTP without shell or MCP) does not justify another transport to maintain and secure | 7 |
 | Interface strategy: pg-wire stays for reach (psql, drivers) with capped Postgres emulation; Arrow Flight SQL becomes the main programmatic interface (agents, Python/Go/Java/R through ADBC, Arrow results without row encoding, metadata through typed calls instead of an emulated catalog). Server side with the `arrow-flight` crate, as a thin transport over `Session` like pg-wire; same password and localhost-only rule as 3a until step 4 | 3c |
