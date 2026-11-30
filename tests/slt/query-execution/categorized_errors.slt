@@ -26,3 +26,10 @@ CREATE TABLE t (id INTEGER NOT NULL)
 
 statement error Error \[constraint\]: .*id
 INSERT INTO t VALUES (NULL)
+
+# Scenario: Memory limit exceeded
+statement ok
+SET GLOBAL memory_limit = '8MiB'
+
+query error Error \[resources\]: .*memory limit
+SELECT array_length(array_agg(value)) FROM generate_series(1, 5000000)

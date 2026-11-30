@@ -1,0 +1,44 @@
+# spec: openspec/specs/sql-admin/spec.md — Global settings
+# (shared across sessions and per database: crates/core/tests/memory.rs)
+
+# Scenario: Session setting with SET GLOBAL
+query TT
+SHOW datafusion.execution.batch_size
+----
+datafusion.execution.batch_size 8192
+
+statement error Error \[binding\]: .*datafusion\.execution\.batch_size.*not a global setting
+SET GLOBAL datafusion.execution.batch_size = 1024
+
+query TT
+SHOW datafusion.execution.batch_size
+----
+datafusion.execution.batch_size 8192
+
+# Scenario: Unknown global setting
+statement error Error \[binding\]: .*nope\.missing
+SET GLOBAL nope.missing = 1
+
+# Scenario: Global setting without GLOBAL
+statement ok
+SET GLOBAL memory_limit = '2GiB'
+
+statement error Error \[binding\]: .*SET GLOBAL
+SET memory_limit = '1GiB'
+
+statement error Error \[binding\]: .*SET GLOBAL
+SET memory_limit TO '1GiB'
+
+query TT
+SHOW memory_limit
+----
+memory_limit 2.0 GiB
+
+# SET GLOBAL ... TO and case-insensitive names
+statement ok
+SET GLOBAL MEMORY_LIMIT TO '3GiB'
+
+query TT
+SHOW memory_limit
+----
+memory_limit 3.0 GiB

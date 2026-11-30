@@ -109,7 +109,9 @@ operators can spill to temporary files (sorting, grouped aggregation, joins)
 SHALL spill instead of failing when it reaches the limit. A query that needs
 more memory than is available and cannot spill SHALL fail with category
 `resources` and a message containing `memory limit`; the failure SHALL NOT
-change any table.
+change any table, and the memory the query held SHALL be released once its
+execution has wound down (asynchronously, after the error is returned), so
+that later statements can use it.
 
 #### Scenario: Grouped aggregation spills under a small limit
 - **WHEN** `SET GLOBAL memory_limit = '16MiB'` and `SELECT count(*) FROM (SELECT value % 2500000 AS k, count(*) FROM generate_series(1, 5000000) GROUP BY k)` are executed
@@ -120,12 +122,12 @@ change any table.
 - **THEN** the result has 5000000 rows, the first is `5000000` and the last is `1`
 
 #### Scenario: Query that cannot spill fails
-- **WHEN** `SET GLOBAL memory_limit = '8MiB'` and `SELECT array_length(array_agg(value)) FROM generate_series(1, 5000000)` are executed
+- **WHEN** `SET GLOBAL memory_limit = '16MiB'` and `SELECT array_length(array_agg(value)) FROM generate_series(1, 5000000)` are executed
 - **THEN** the query fails with category `resources` and a message containing `memory limit`
 
 #### Scenario: Recovery after a failed query
-- **WHEN** the query in "Query that cannot spill fails" has failed and `SELECT used FROM scratchdb_memory()` is executed
-- **THEN** the value equals `used_by_tables` (no memory is left held by the failed query)
+- **WHEN** the query in "Query that cannot spill fails" has failed, and then the query in "Grouped aggregation spills under a small limit" is executed under the same limit
+- **THEN** the second query returns `2500000`, and once no statement is running, `SELECT used = used_by_tables FROM scratchdb_memory()` returns `true` (no memory is left held by the failed query)
 
 ### Requirement: Lowering the limit
 `SET GLOBAL memory_limit` to a value below the memory held by table data SHALL

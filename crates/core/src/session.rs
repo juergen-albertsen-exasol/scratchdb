@@ -44,6 +44,7 @@ impl QueryResult {
 /// with `SET` apply to this session only.
 pub struct Session {
     ctx: SessionContext,
+    db: Database,
 }
 
 impl std::fmt::Debug for Session {
@@ -60,7 +61,7 @@ impl Session {
             .with_information_schema(true)
             .with_create_default_catalog_and_schema(false)
             .with_default_catalog_and_schema(CATALOG, DEFAULT_SCHEMA);
-        let ctx = SessionContext::new_with_config(config);
+        let ctx = SessionContext::new_with_config_rt(config, db.runtime());
         ctx.register_catalog(CATALOG, db.catalog());
         ctx.register_udtf(READ_PARQUET, Arc::new(ReadParquet));
         ctx.register_udtf(
@@ -69,9 +70,15 @@ impl Session {
                 catalog: db.catalog(),
             }),
         );
+        ctx.register_udtf(
+            crate::memory::SCRATCHDB_MEMORY,
+            Arc::new(crate::memory::ScratchdbMemory {
+                pool: Arc::clone(db.pool()),
+            }),
+        );
         ctx.register_udf(version_udf());
         ctx.register_udf(ScalarUDF::from(TypeOf::new()));
-        Self { ctx }
+        Self { ctx, db }
     }
 
     /// Execute all statements in `sql` in order. Stops at the first error.
@@ -88,6 +95,9 @@ impl Session {
         let tokens = significant_tokens(statement)?;
         if crate::copy::is_copy(&tokens) {
             return crate::copy::execute(self, statement).await;
+        }
+        if let Some(result) = crate::settings::intercept(self, &tokens).await {
+            return result;
         }
         if let Some(source) = describe_source(&tokens) {
             return self.describe(&source).await;
@@ -119,6 +129,22 @@ impl Session {
         let schema = Arc::clone(df.schema().inner());
         let batches = df.collect().await?;
         Ok(QueryResult { schema, batches })
+    }
+
+    /// The database this session belongs to.
+    pub(crate) fn database(&self) -> &Database {
+        &self.db
+    }
+
+    /// The DataFusion context.
+    pub(crate) fn context(&self) -> &SessionContext {
+        &self.ctx
+    }
+
+    /// Run `sql` through the normal pipeline, without scratchdb's statement
+    /// interception (used to extend DataFusion's own results).
+    pub(crate) async fn run_datafusion(&self, sql: &str) -> Result<QueryResult> {
+        self.run_sql(sql).await
     }
 
     async fn run_sql(&self, sql: &str) -> Result<QueryResult> {

@@ -22,6 +22,8 @@ pub enum ErrorCategory {
     Io,
     /// A write would violate a NOT NULL, PRIMARY KEY or UNIQUE constraint.
     Constraint,
+    /// The statement would exceed the memory limit (memory-management spec).
+    Resources,
     /// A bug or an unexpected condition inside scratchdb or DataFusion.
     Internal,
 }
@@ -36,6 +38,7 @@ impl ErrorCategory {
             Self::Execution => "execution",
             Self::Io => "io",
             Self::Constraint => "constraint",
+            Self::Resources => "resources",
             Self::Internal => "internal",
         }
     }
@@ -108,9 +111,8 @@ fn categorize(err: &DataFusionError) -> ErrorCategory {
             ArrowError::ExternalError(inner) => external_category(inner.as_ref()),
             _ => ErrorCategory::Execution,
         },
-        E::Execution(_) | E::ExecutionJoin(_) | E::ResourcesExhausted(_) => {
-            ErrorCategory::Execution
-        }
+        E::Execution(_) | E::ExecutionJoin(_) => ErrorCategory::Execution,
+        E::ResourcesExhausted(_) => ErrorCategory::Resources,
         E::IoError(_) | E::ObjectStore(_) | E::ParquetError(_) => ErrorCategory::Io,
         E::External(inner) => external_category(inner.as_ref()),
         E::Context(_, inner) | E::Diagnostic(_, inner) => categorize(inner),
@@ -202,6 +204,32 @@ mod tests {
             .into();
         assert_eq!(e.category, ErrorCategory::Constraint);
         assert_eq!(e.message, "NULL in NOT NULL column id");
+    }
+
+    #[test]
+    fn resource_errors_have_their_own_category() {
+        let plain = DataFusionError::ResourcesExhausted("memory limit of 1.0 MiB exceeded".into());
+        let wrapped = [
+            DataFusionError::ResourcesExhausted("memory limit of 1.0 MiB exceeded".into()),
+            plain.context("spilling"),
+            DataFusionError::Shared(std::sync::Arc::new(DataFusionError::ResourcesExhausted(
+                "memory limit of 1.0 MiB exceeded".into(),
+            ))),
+            DataFusionError::External(Box::new(DataFusionError::ResourcesExhausted(
+                "memory limit of 1.0 MiB exceeded".into(),
+            ))),
+            DataFusionError::ArrowError(
+                Box::new(ArrowError::ExternalError(Box::new(
+                    DataFusionError::ResourcesExhausted("memory limit of 1.0 MiB exceeded".into()),
+                ))),
+                None,
+            ),
+        ];
+        for err in wrapped {
+            let e: Error = err.into();
+            assert_eq!(e.category, ErrorCategory::Resources, "{e}");
+            assert_eq!(e.message, "memory limit of 1.0 MiB exceeded");
+        }
     }
 
     #[test]

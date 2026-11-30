@@ -151,7 +151,7 @@ missing or contradictory instructions with file and line).
   system tables) in its specs, and is specified as SQL in, results out.
 - **Capability names** are user-facing areas: `query-execution`,
   `parquet-reader`, `sql-admin`, `sql-types`, `cli-shell`, `catalog`, `table-storage`,
-  `data-export`, `http-api`, `mcp-server`, `pg-wire`, …
+  `data-export`, `memory-management`, `http-api`, `mcp-server`, `pg-wire`, …
 - Useful commands: `openspec list`, `openspec list --specs`, `openspec show <item>`,
   `openspec view`, `openspec validate --all --strict`.
 
@@ -159,7 +159,7 @@ missing or contradictory instructions with file and line).
 
 ```
 Cargo.toml            # workspace root; shared lints and dependency versions
-crates/core/          # scratchdb-core: Database, Session, catalog, tables, DDL, naming, types, errors, Parquet (no I/O formatting)
+crates/core/          # scratchdb-core: Database, Session, catalog, tables, DDL, settings, memory limit, naming, types, errors, Parquet (no I/O formatting)
 crates/cli/           # scratchdb-cli: shell, -c/stdin runner, output formats
 crates/scratchdb/     # the single scratchdb binary: parses args, wires interface crates
 xtask/                # developer tasks: cargo xtask gen-testdata
@@ -228,7 +228,8 @@ SELECT x / 0 FROM (VALUES (1)) AS t(x)
 
 Name `.slt` files after the requirement they cover, and put a comment at the top
 linking to the spec (`# spec: openspec/specs/<capability>/spec.md — <Requirement>`).
-The runner (`crates/core/tests/slt.rs`) gives each file a fresh session with the
+The runner (`crates/core/tests/slt.rs`) gives each file a fresh session of a
+fresh database (so `SET GLOBAL` does not leak between files), with the
 repository root as working directory. Errors are rendered as
 `Error [<category>]: <message>`, so every error expectation also pins the category.
 Type letters: `I` integer, `R` float/decimal, `T` text, `?` anything else; NULL prints as `NULL`, an empty string as `(empty)`.
@@ -250,7 +251,8 @@ generated, never committed.
   that exercises it. Prefer safe code until a benchmark proves the need.
 - No `unwrap()`/`expect()` on user-influenced paths; return typed errors. Panics
   are bugs.
-- Errors carry a category (syntax, binding, type, execution, io, …) and a
+- Errors carry a category (syntax, binding, type, execution, io, constraint,
+  resources, internal) and a
   message; specs reference the category and a stable message fragment.
 - Dependencies: established crates are welcome (e.g. for Parquet decoding or SQL
   parsing). Prefer well-maintained, permissively licensed (MIT/Apache-2.0/BSD)
@@ -260,7 +262,9 @@ generated, never committed.
 ## DataFusion integration notes
 
 How a statement runs in `crates/core/src/session.rs`: split into statements
-(`sql.rs`) → scratchdb-only statements handled directly (`DESCRIBE <source>`;
+(`sql.rs`) → scratchdb-only statements handled directly (`SET GLOBAL`, `SET`/`SHOW`
+of `memory_limit` and `datafusion.runtime.memory_limit`, and `SHOW ALL` in
+`settings.rs`; `DESCRIBE <source>`;
 `COPY ... TO` in `copy.rs`, which plans its source through the same rewrites
 and runs DataFusion's copy plan) → parse with DataFusion → AST rewrites (`naming.rs` column names,
 `info_schema.rs` `information_schema.columns`) → plan → `CREATE TABLE [AS]`
@@ -286,6 +290,13 @@ Pitfalls found so far (details in the archived `design.md` files):
 - **COPY:** DataFusion writes a directory instead of a file when the target has
   no extension; `copy.rs` sets the `single_file_output` sink option. Its JSON
   writer leaves NULL values out of the object and cannot be told otherwise.
+- **Memory:** all sessions of a `Database` share one `RuntimeEnv` whose pool
+  (`memory.rs`, `ScratchMemoryPool`) enforces `memory_limit`; tables reserve
+  their data in it. DataFusion's built-in pools have a fixed size, and `SET
+  datafusion.runtime.memory_limit` would replace the session's pool, so
+  `settings.rs` rejects it. Other `datafusion.runtime.*` settings rebuild the
+  runtime but keep the pool. A failed query frees its memory asynchronously,
+  as its aborted tasks wind down.
 - **Upgrades:** DataFusion is pinned exactly; upgrade it in a change of its own,
   with the SQL logic tests as the regression net.
 

@@ -90,7 +90,14 @@ pub(crate) async fn create_table(
         );
     }
     let schema = Arc::new(schema);
-    let table = ScratchTable::try_new(table_name.clone(), schema, constraints, column_defaults)?;
+    let pool = Arc::clone(&ctx.runtime_env().memory_pool);
+    let table = ScratchTable::try_new(
+        table_name.clone(),
+        schema,
+        constraints,
+        column_defaults,
+        &pool,
+    )?;
     let rows = if is_query {
         let batches = DataFrame::new(ctx.state(), Arc::unwrap_or_clone(input))
             .collect()

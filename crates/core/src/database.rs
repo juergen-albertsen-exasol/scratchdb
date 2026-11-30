@@ -11,6 +11,9 @@ use datafusion::catalog::{
 };
 use datafusion::common::plan_err;
 use datafusion::error::Result as DfResult;
+use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+
+use crate::memory::ScratchMemoryPool;
 
 use crate::parquet::ParquetUrlTableFactory;
 use crate::session::Session;
@@ -22,9 +25,15 @@ pub const DEFAULT_SCHEMA: &str = "public";
 
 /// A scratchdb database. Cloning is cheap and yields a handle to the same
 /// database. Open sessions with [`Database::session`].
+///
+/// A database also owns the DataFusion runtime that all its sessions share,
+/// with the memory pool that enforces `memory_limit` (memory-management
+/// spec). Global settings (`SET GLOBAL`) are per database.
 #[derive(Clone)]
 pub struct Database {
     catalog: Arc<ScratchCatalog>,
+    pool: Arc<ScratchMemoryPool>,
+    runtime: Arc<RuntimeEnv>,
 }
 
 impl std::fmt::Debug for Database {
@@ -47,13 +56,39 @@ impl Database {
         let catalog = Arc::new(ScratchCatalog::default());
         // A fresh catalog has no schemas, so registering cannot replace one.
         let _ = catalog.register_schema(DEFAULT_SCHEMA, Arc::new(MemorySchemaProvider::new()));
-        Self { catalog }
+        let pool = Arc::new(ScratchMemoryPool::new(crate::memory::total_memory()));
+        // Building fails only for disk-manager settings scratchdb does not
+        // use; the fallback still enforces the limit.
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()
+            .unwrap_or_else(|_| {
+                Arc::new(RuntimeEnv {
+                    memory_pool: Arc::clone(&pool) as _,
+                    ..RuntimeEnv::default()
+                })
+            });
+        Self {
+            catalog,
+            pool,
+            runtime,
+        }
     }
 
     /// Open a new session on this database. Settings are per session; tables,
     /// views and schemas are shared.
     pub fn session(&self) -> Session {
         Session::open(self.clone())
+    }
+
+    /// The memory pool shared by tables and queries.
+    pub(crate) fn pool(&self) -> &Arc<ScratchMemoryPool> {
+        &self.pool
+    }
+
+    /// The DataFusion runtime shared by all sessions.
+    pub(crate) fn runtime(&self) -> Arc<RuntimeEnv> {
+        Arc::clone(&self.runtime)
     }
 
     /// The shared catalog.

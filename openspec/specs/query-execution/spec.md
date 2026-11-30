@@ -47,9 +47,12 @@ ignore NULL inputs.
 
 ### Requirement: Categorized errors
 Every failed statement SHALL produce an error with exactly one category from
-`syntax`, `binding`, `type`, `execution`, `io`, `constraint`, `internal`, and a
-message. Messages that concern a named object (table, column, file) SHALL
-contain that name. A failed statement SHALL NOT return a partial result.
+`syntax`, `binding`, `type`, `execution`, `io`, `constraint`, `resources`,
+`internal`, and a message. Messages that concern a named object (table, column,
+file) SHALL contain that name. A failed statement SHALL NOT return a partial
+result. The category `resources` SHALL be used when a statement fails because
+the memory limit would be exceeded (see the `memory-management` spec), with a
+message containing `memory limit`.
 
 #### Scenario: Syntax error
 - **WHEN** the statement `SELEC 1` is executed
@@ -74,6 +77,10 @@ contain that name. A failed statement SHALL NOT return a partial result.
 #### Scenario: Constraint violation
 - **WHEN** `CREATE TABLE t (id INTEGER NOT NULL)` and then `INSERT INTO t VALUES (NULL)` are executed
 - **THEN** the insert fails with category `constraint` and its message contains `id`
+
+#### Scenario: Memory limit exceeded
+- **WHEN** `SET GLOBAL memory_limit = '8MiB'` and `SELECT array_length(array_agg(value)) FROM generate_series(1, 5000000)` are executed
+- **THEN** an error with category `resources` is returned and its message contains `memory limit`
 
 ### Requirement: Shared session layer
 All interfaces SHALL execute SQL through one session layer, so that the same

@@ -1,0 +1,15 @@
+# spec: openspec/specs/memory-management/spec.md — Show the memory limit
+# (SHOW ALL contents: crates/core/tests/memory.rs, since SHOW ALL cannot be filtered in SQL)
+
+# Scenario: DataFusion's runtime limit is not shown
+statement error Error \[binding\]: .*memory_limit
+SHOW datafusion.runtime.memory_limit
+
+# spec: openspec/specs/memory-management/spec.md — Process-wide memory limit
+# Scenario: DataFusion's runtime limit is rejected
+statement error Error \[binding\]: .*SET GLOBAL memory_limit
+SET datafusion.runtime.memory_limit = '1G'
+
+# Other runtime settings still work
+statement ok
+SET datafusion.runtime.max_temp_directory_size = '10G'

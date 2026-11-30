@@ -13,6 +13,7 @@ tokio.workspace = true
 async-trait.workspace = true
 glob.workspace = true
 thiserror.workspace = true
+sysinfo.workspace = true
 
 [dev-dependencies]
 sqllogictest.workspace = true
@@ -20,6 +21,7 @@ tempfile.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
 datafusion.workspace = true
+sysinfo.workspace = true
 
 [[test]]
 name = "slt"

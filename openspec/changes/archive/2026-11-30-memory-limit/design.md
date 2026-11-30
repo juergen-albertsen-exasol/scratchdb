@@ -51,7 +51,7 @@ create several databases in one process and must not share settings.
 ### D2. Statement interception
 
 `Session::execute_statement` already routes statements by their significant
-tokens (`COPY`, `DESCRIBE`). It gains, before DataFusion sees the statement:
+tokens (`COPY`, `DESCRIBE`). It gains (in `settings.rs`), before DataFusion sees the statement:
 
 | Tokens | Handling |
 |---|---|
@@ -76,7 +76,7 @@ make `SET` (session) work, which D1 forbids.
 
 ### D3. Resizable fair-spill pool (`memory.rs`)
 
-A new `ScratchMemoryPool` implements `MemoryPool` with the policy of
+A new `ScratchMemoryPool` (`memory.rs`) implements `MemoryPool` with the policy of
 DataFusion's `FairSpillPool`, but with the limit in an `AtomicUsize` instead of
 a fixed `pool_size`:
 
@@ -94,8 +94,8 @@ a fixed `pool_size`:
 - State (`unspillable`, `spillable`, `num_spill`) is behind one
   `parking_lot`/`std` `Mutex`, as in DataFusion's pool; the limit is read under
   the same lock so `set_limit` and `try_grow` are serialized.
-- The pool tracks table bytes separately (a counter updated through the table
-  reservation, identified by a consumer name prefix `table:`), which
+- The pool tracks table bytes separately (a counter updated for reservations
+  whose consumer name starts with `table:`), which
   `scratchdb_memory().used_by_tables` and D5 need.
 - `try_grow` failures return `DataFusionError::ResourcesExhausted` with a
   message of the form `memory limit of 4.0 GiB exceeded: failed to allocate
@@ -153,7 +153,8 @@ support and cgroup handling would be ours to maintain.
 ### D7. Table data accounting
 
 `TableInner` gets a `MemoryReservation` registered with the database pool as
-consumer `table:<schema>.<name>` (unspillable). `append`:
+consumer `table:<name>` (unspillable). `ddl::create_table` takes the pool from
+the session's `RuntimeEnv`, which is the database's shared runtime. `append`:
 
 1. conforms batches and checks keys as today (nothing published yet);
 2. computes the new data size: for append, current size + size of the new
@@ -175,8 +176,7 @@ pinned until the query ends). This undercount is bounded by the snapshots in
 flight and accepted (copy-on-write snapshots, table-storage spec).
 
 `CREATE TABLE ... AS` already appends before registering the table, so a
-failed reservation leaves no table. `CREATE TABLE` needs the pool:
-`ddl::create_table` gets it from the session's `Database` handle.
+failed reservation leaves no table.
 
 ### D8. `scratchdb_memory()`
 
@@ -215,6 +215,16 @@ is already stripped. Breaking for anyone matching on `execution`; commit as
 - [`get_array_memory_size` overcounts sliced batches] → errs on the safe side.
 - [Replaced snapshots are not counted while queries still read them] → bounded,
   accepted (D7).
+- [A failed query's memory is released asynchronously] → found during
+  implementation: when a query fails, DataFusion drops the result stream,
+  which aborts the query's spawned partition tasks; each task frees its
+  reservations when it is next polled, after the error has been returned
+  (immediately visible on a multi-threaded runtime within milliseconds; on a
+  single-threaded runtime only after the caller awaits again). The spec
+  therefore requires the memory to be released once execution has wound down
+  and that the next statement can use it, not that `used` drops before the
+  error is returned. Making release synchronous would need per-query consumer
+  tracking, which belongs with step 7's running-query system tables.
 - [Token-level `SET` interception misses unusual spellings, e.g. `SET GLOBAL
   memory_limit TO ...`] → both `=` and `TO` are handled and tested; anything
   else reaches DataFusion and fails there.

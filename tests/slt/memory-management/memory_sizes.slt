@@ -1,0 +1,88 @@
+# spec: openspec/specs/memory-management/spec.md — Memory sizes
+# (Percentage: crates/core/tests/memory.rs)
+
+# Scenario: Binary units
+statement ok
+SET GLOBAL memory_limit = '4GiB'
+
+query TT
+SHOW memory_limit
+----
+memory_limit 4.0 GiB
+
+# Scenario: Decimal units
+statement ok
+SET GLOBAL memory_limit = '1gb'
+
+query I
+SELECT memory_limit FROM scratchdb_memory()
+----
+1000000000
+
+query TT
+SHOW memory_limit
+----
+memory_limit 953.7 MiB
+
+# Scenario: Bytes as an integer
+statement ok
+SET GLOBAL memory_limit = 268435456
+
+query TT
+SHOW memory_limit
+----
+memory_limit 256.0 MiB
+
+# Scenario: Decimal number with a unit
+statement ok
+SET GLOBAL memory_limit = '1.5 GiB'
+
+query I
+SELECT memory_limit FROM scratchdb_memory()
+----
+1610612736
+
+# Scenario: SHOW output is accepted by SET
+statement ok
+SET GLOBAL memory_limit = '1gb'
+
+statement ok
+SET GLOBAL memory_limit = '953.7 MiB'
+
+query TT
+SHOW memory_limit
+----
+memory_limit 953.7 MiB
+
+# Scenario: Invalid sizes
+statement ok
+SET GLOBAL memory_limit = '2GiB'
+
+statement error Error \[type\]: .*lots
+SET GLOBAL memory_limit = 'lots'
+
+statement error Error \[type\]: .*4XB
+SET GLOBAL memory_limit = '4XB'
+
+statement error Error \[type\]: .*-1GB
+SET GLOBAL memory_limit = '-1GB'
+
+statement error Error \[type\]: .*'0'
+SET GLOBAL memory_limit = '0'
+
+statement error Error \[type\]: .*512KiB
+SET GLOBAL memory_limit = '512KiB'
+
+statement error Error \[type\]: .*0%
+SET GLOBAL memory_limit = '0%'
+
+statement error Error \[type\]: .*101%
+SET GLOBAL memory_limit = '101%'
+
+statement error Error \[type\]: .*NULL
+SET GLOBAL memory_limit = NULL
+
+query TT
+SHOW memory_limit
+----
+memory_limit 2.0 GiB

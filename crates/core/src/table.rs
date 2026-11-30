@@ -17,6 +17,7 @@ use datafusion::datasource::TableType;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::sink::{DataSink, DataSinkExec};
 use datafusion::error::{DataFusionError, Result};
+use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::dml::InsertOp;
@@ -55,6 +56,10 @@ struct TableInner {
     data: RwLock<Arc<Vec<RecordBatch>>>,
     /// Serializes writers and holds key sets.
     writer: Mutex<KeyState>,
+    /// Memory held by the published rows, counted against the memory limit
+    /// (memory-management spec; memory-limit design D7). Resized only under
+    /// the writer lock; released when the table is dropped.
+    reservation: MemoryReservation,
 }
 
 /// An in-memory table (a DataFusion `TableProvider`).
@@ -73,13 +78,16 @@ impl fmt::Debug for ScratchTable {
 }
 
 impl ScratchTable {
-    /// Create an empty table. Primary key columns become NOT NULL.
+    /// Create an empty table whose data is counted in `pool`. Primary key
+    /// columns become NOT NULL.
     pub(crate) fn try_new(
         name: impl Into<String>,
         schema: SchemaRef,
         constraints: Constraints,
         defaults: Vec<(String, Expr)>,
+        pool: &Arc<dyn MemoryPool>,
     ) -> Result<Self> {
+        let name = name.into();
         let key_constraints: Vec<KeyConstraint> = constraints
             .iter()
             .map(|c| match c {
@@ -122,8 +130,9 @@ impl ScratchTable {
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let keys = vec![HashSet::new(); key_constraints.len()];
+        let reservation = crate::memory::table_reservation(pool, &name);
         let inner = TableInner {
-            name: name.into(),
+            name,
             declared,
             schema,
             constraints,
@@ -131,6 +140,7 @@ impl ScratchTable {
             defaults: defaults.into_iter().collect(),
             data: RwLock::new(Arc::new(Vec::new())),
             writer: Mutex::new(KeyState { converters, keys }),
+            reservation,
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -185,6 +195,15 @@ impl TableInner {
                 &batches,
             )?);
         }
+
+        // Reserve memory for the rows the table will hold; the last check.
+        let added: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+        let held = if overwrite {
+            added
+        } else {
+            self.reservation.size() + added
+        };
+        self.reservation.try_resize(held)?;
 
         // All checks passed: nothing below can fail, so the write is atomic.
         for (i, keys) in new_keys.into_iter().enumerate() {
@@ -400,11 +419,14 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::Int32Array;
     use datafusion::arrow::datatypes::DataType;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool};
     use datafusion::prelude::SessionContext;
 
     fn int_table(constraints: Constraints) -> ScratchTable {
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
-        ScratchTable::try_new("t", schema, constraints, vec![]).unwrap_or_else(|e| panic!("{e}"))
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        ScratchTable::try_new("t", schema, constraints, vec![], &pool)
+            .unwrap_or_else(|e| panic!("{e}"))
     }
 
     fn batch(table: &ScratchTable, values: Vec<Option<i32>>) -> RecordBatch {
@@ -478,5 +500,42 @@ mod tests {
         assert_eq!(rows(&table.snapshot()), 1);
         let two = batch(&table, vec![Some(2)]);
         assert!(table.append(vec![two], false).is_ok());
+    }
+
+    #[test]
+    fn append_beyond_the_memory_limit_publishes_nothing() {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        let constraints = Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0])]);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
+        let table = ScratchTable::try_new("t", schema, constraints, vec![], &pool)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let small = batch(&table, vec![Some(1)]);
+        let small_size = small.get_array_memory_size();
+        table
+            .append(vec![small], false)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(pool.reserved(), small_size);
+
+        let big = batch(&table, (2..2000).map(Some).collect());
+        let err = table.append(vec![big], false).err();
+        assert!(
+            matches!(err, Some(DataFusionError::ResourcesExhausted(_))),
+            "{err:?}"
+        );
+        assert_eq!(rows(&table.snapshot()), 1);
+        assert_eq!(pool.reserved(), small_size);
+        // The rejected keys were not recorded.
+        let two = batch(&table, vec![Some(2)]);
+        assert!(table.append(vec![two], false).is_ok());
+
+        // Overwrite holds only the new rows; dropping the table frees them.
+        let three = batch(&table, vec![Some(3)]);
+        let three_size = three.get_array_memory_size();
+        table
+            .append(vec![three], true)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(pool.reserved(), three_size);
+        drop(table);
+        assert_eq!(pool.reserved(), 0);
     }
 }
