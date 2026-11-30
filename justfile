@@ -11,11 +11,15 @@ default:
 build:
     cargo build
 
-# Optimized, stripped release build (target/release/scratchdb)
-dist:
+# Release build: stripped (target/release/scratchdb)
+release:
     cargo build --release
 
-# Build release and install scratchdb (location: install.root in ~/.cargo/config.toml)
+# Distribution build: fat LTO, stripped, slow (target/dist/scratchdb)
+dist:
+    cargo build --profile dist -p scratchdb
+
+# Install scratchdb from the release profile (location: install.root in ~/.cargo/config.toml)
 install:
     cargo install --path crates/scratchdb --locked
 

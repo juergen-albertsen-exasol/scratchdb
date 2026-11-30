@@ -37,11 +37,17 @@ dbg_macro = "warn"
 todo = "warn"
 
 # `cargo install` uses this profile.
+# Local release builds (`cargo build --release`, `just install`): Cargo's
+# defaults plus stripping. Cross-crate LTO is reserved for `dist`; thin LTO
+# was measured and gave no size benefit here.
 [profile.release]
 debug = false
 strip = true
-# Whole-program optimization: smaller binary, equal or better runtime speed,
-# at the cost of slower release builds.
+
+# Binaries we ship (`just dist`, CI later): whole-program optimization for the
+# smallest, fastest binary, at the cost of slow builds (~6 min).
+[profile.dist]
+inherits = "release"
 lto = "fat"
 codegen-units = 1
 

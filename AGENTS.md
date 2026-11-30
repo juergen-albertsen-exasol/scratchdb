@@ -125,8 +125,9 @@ just slt [filter]           # SQL logic tests only, optionally by path substring
 just run -c "SELECT 1"      # run the binary
 just fmt                    # format
 just check                  # full gate (fmt, clippy, tests, openspec); run before calling work done
-just dist                   # stripped, LTO release build (slow: ~6 min)
-just install                # release build + install crates/scratchdb (location: install.root in ~/.cargo/config.toml)
+just release                # release build: Cargo defaults, stripped
+just dist                   # distribution build: fat LTO, stripped (slow: ~6 min)
+just install                # install crates/scratchdb from the release profile (location: install.root in ~/.cargo/config.toml)
 just testdata               # regenerate Parquet fixtures
 cargo test -p <crate> <filter>   # focused run
 ```
