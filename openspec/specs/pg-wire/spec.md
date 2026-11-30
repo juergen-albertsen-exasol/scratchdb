@@ -7,8 +7,9 @@ authenticated with SCRAM-SHA-256 as the single user `scratchdb`. Each
 connection is a session of one shared in-memory database; statements run
 through the same session layer as the CLI, with results as Postgres types,
 Postgres command tags, and SQLSTATEs derived from the error category. Like
-every interface, it only transports SQL; catalog browsing for BI tools
-(`pg_catalog`) and users and permissions come later.
+every interface, it only transports SQL: psql's `\dt` and `\d` work through
+the `pg_catalog` schema of the `pg-catalog` capability, which every interface
+has. Catalog browsing for BI tools and users and permissions come later.
 ## Requirements
 ### Requirement: Serve command
 `scratchdb serve` SHALL start a server in the foreground that holds one
@@ -289,7 +290,9 @@ always be idle.
 
 ### Requirement: Client compatibility
 The following clients SHALL work against `scratchdb serve`, tested by `just
-compat`: `psql` executes queries and prints their results; psycopg 3 and the
+compat`: `psql` executes queries and prints their results, lists tables with
+`\dt` and describes a table with `\d <table>` (through the `pg-catalog`
+capability); psycopg 3 and the
 pgjdbc JDBC driver connect with user and password, run queries, run
 parameterized queries, read `INTEGER`, `BIGINT`, `DOUBLE`, `DECIMAL`,
 `VARCHAR`, `BOOLEAN`, `DATE`, `TIMESTAMP` and NULL values with their native
@@ -302,6 +305,22 @@ SHALL work.
 #### Scenario: psql runs a query
 - **WHEN** `psql "postgresql://scratchdb:<pw>@127.0.0.1:<p>/scratchdb" -c "SELECT 1 + 2 AS three"` is run against a running server
 - **THEN** psql exits with code 0 and its output contains `three` and `3`
+
+#### Scenario: psql lists tables
+- **WHEN** `CREATE TABLE t (id INTEGER NOT NULL, name VARCHAR)`, `CREATE VIEW v AS SELECT id FROM t`, `CREATE SCHEMA s` and `CREATE TABLE s.u (a INTEGER)` have been executed and `psql ... -c "\dt"` is run
+- **THEN** psql exits with code 0 and its output contains a row `public | t | table | scratchdb`, and contains neither `v` as a row nor `s.u` (views are listed by `\dv`, and `s` is not on the search path)
+
+#### Scenario: psql lists tables of an empty database
+- **WHEN** `psql ... -c "\dt"` is run against a new server
+- **THEN** psql exits with code 0 and its output contains `Did not find any` (psql 18 continues `tables.`, older versions `relations.`)
+
+#### Scenario: psql describes a table
+- **WHEN** the table `t` above exists and `psql ... -c "\d t"` is run
+- **THEN** psql exits with code 0 and its output contains `Table "public.t"`, a row for `id` with type `integer` and `not null`, and a row for `name` with type `character varying`
+
+#### Scenario: psql describes an unknown table
+- **WHEN** `psql ... -c "\d nope"` is run
+- **THEN** psql's output contains `Did not find any relation named "nope"`
 
 #### Scenario: psycopg
 - **WHEN** a Python script connects with psycopg 3 (default mode), creates `CREATE TABLE p (id INTEGER, name VARCHAR)`, inserts `(1, 'alice')` with `%s` parameters, calls `commit()`, and fetches `SELECT id, name, CAST(1.5 AS DOUBLE), CAST(1.25 AS DECIMAL(5,2)), true, DATE '2024-01-02', TIMESTAMP '2024-01-02 03:04:05', CAST(NULL AS INTEGER) FROM p WHERE id = %s` with `1`

@@ -315,6 +315,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrow-pg"
+version = "0.16.0"
+source = "git+https://github.com/datafusion-contrib/datafusion-postgres?rev=9972f6ef7756e9d0662aa582a653bd332c79e1e5#9972f6ef7756e9d0662aa582a653bd332c79e1e5"
+dependencies = [
+ "arrow-schema",
+ "bytes",
+ "chrono",
+ "datafusion",
+ "futures",
+ "pg_interval",
+ "pgwire",
+ "postgres-types",
+ "rust_decimal",
+]
+
+[[package]]
 name = "arrow-row"
 version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1393,6 +1409,20 @@ dependencies = [
  "recursive",
  "regex",
  "regex-syntax",
+]
+
+[[package]]
+name = "datafusion-pg-catalog"
+version = "0.19.0"
+source = "git+https://github.com/datafusion-contrib/datafusion-postgres?rev=9972f6ef7756e9d0662aa582a653bd332c79e1e5#9972f6ef7756e9d0662aa582a653bd332c79e1e5"
+dependencies = [
+ "arrow-pg",
+ "async-trait",
+ "datafusion",
+ "futures",
+ "log",
+ "postgres-types",
+ "tokio",
 ]
 
 [[package]]
@@ -2744,8 +2774,10 @@ dependencies = [
  "postgres-types",
  "rand 0.10.4",
  "ring",
+ "rust_decimal",
  "rustls-pki-types",
  "ryu",
+ "serde",
  "serde_json",
  "smol_str",
  "stringprep",
@@ -2854,6 +2886,8 @@ dependencies = [
  "chrono",
  "fallible-iterator",
  "postgres-protocol",
+ "serde_core",
+ "serde_json",
 ]
 
 [[package]]
@@ -3281,7 +3315,9 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "datafusion",
+ "datafusion-pg-catalog",
  "glob",
+ "postgres-types",
  "sqllogictest",
  "sysinfo",
  "tempfile",

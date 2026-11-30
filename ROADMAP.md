@@ -13,8 +13,8 @@ Each step is one OpenSpec change. Update this file when a change is proposed
 | 2c | Export | `COPY (query \| table) TO '<path>' [(FORMAT ..., OVERWRITE, HEADER, DELIMITER)]` | done ([archive](openspec/changes/archive/2026-11-30-export-copy/)) |
 | 2d | Memory limit | `SET GLOBAL` (global settings), `memory_limit`, `scratchdb_memory()`, error category `resources` | done ([archive](openspec/changes/archive/2026-11-30-memory-limit/)) |
 | 3a | Postgres wire protocol | `scratchdb serve`; read-only bootstrap setting `pg_port`; error SQLSTATEs; transaction statements as no-ops; `application_name`, `extra_float_digits` | done ([archive](openspec/changes/archive/2026-11-30-pg-wire/)) |
-| 3b | Postgres catalog for psql | `pg_catalog` subset for psql `\dt` and `\d <table>`; `current_database()`, `current_schema()`, `current_user` | in progress ([change](openspec/changes/pg-catalog/)) |
-| 3c | Arrow Flight SQL | `scratchdb serve` also listens for Flight SQL (ADBC, Flight SQL JDBC); read-only bootstrap setting `flight_port` | planned |
+| 3b | Postgres catalog for psql | `pg_catalog` subset for psql `\dt` and `\d <table>`; `current_database()`, `current_schema()`, `current_user` | done ([archive](openspec/changes/archive/2026-11-30-pg-catalog/)) |
+| 3c | Arrow Flight SQL | `scratchdb serve` also listens for Flight SQL (ADBC, Flight SQL JDBC); read-only bootstrap setting `flight_port` | next |
 | 4 | Users and permissions (before any interface listens beyond localhost); extends step 3a's `scratchdb` user and password instead of replacing them | `CREATE USER`, `GRANT`, `REVOKE`, file-access policy as settings | planned |
 | 5 | Iceberg spike, then persistence and DML | `UPDATE`, `DELETE`, `MERGE`, `ATTACH ... (TYPE iceberg)`, `CHECKPOINT` | planned |
 | 6 | S3 / object storage | `CREATE SECRET` for credentials, `s3://` paths wherever paths are accepted | planned |

@@ -38,6 +38,9 @@ tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4"] }
 rust_decimal = { version = "1.43.0", features = ["db-tokio-postgres"] }
 postgres-protocol = "0.6.12"
 fallible-iterator = "0.2.0"
+# Postgres system catalog (pg-catalog design D1). Git rev: the first commit on
+# DataFusion 56 / arrow 60; switch to a crates.io release once one supports it.
+datafusion-pg-catalog = { git = "https://github.com/datafusion-contrib/datafusion-postgres", rev = "9972f6ef7756e9d0662aa582a653bd332c79e1e5", default-features = false }
 sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }
 
 [workspace.lints.rust]

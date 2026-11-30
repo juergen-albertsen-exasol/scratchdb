@@ -24,7 +24,7 @@ SHALL work.
 
 #### Scenario: psql lists tables of an empty database
 - **WHEN** `psql ... -c "\dt"` is run against a new server
-- **THEN** psql exits with code 0 and its output contains `Did not find any relations`
+- **THEN** psql exits with code 0 and its output contains `Did not find any` (psql 18 continues `tables.`, older versions `relations.`)
 
 #### Scenario: psql describes a table
 - **WHEN** the table `t` above exists and `psql ... -c "\d t"` is run

@@ -50,6 +50,13 @@ commits on its own and `ROLLBACK` undoes nothing. No TLS, and anyone with the
 password can read and write files the process can access (users and
 permissions come later).
 
+psql's `\dt` and `\d <table>` work: a read-only `pg_catalog` schema
+(`pg_namespace`, `pg_class`, `pg_attribute`, `pg_type`, …) and functions such
+as `current_user`, `current_schema()` and `format_type()` describe the
+database the way Postgres does, in every interface, not only over the wire.
+It shows tables and views with their columns and Postgres types; defaults,
+indexes and constraints are not shown.
+
 ```sh
 just            # list tasks
 just test       # run tests

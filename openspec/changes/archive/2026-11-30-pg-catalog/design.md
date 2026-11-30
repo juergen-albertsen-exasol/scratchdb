@@ -199,6 +199,38 @@ NULL, `'unknown (OID=<n>)'` otherwise (as Postgres), and
 - `scripts/compat.sh`: real psql runs `\dt`, `\d t`, `\d nope` and an empty
   `\dt` against `scratchdb serve`.
 
+## Found during implementation
+
+- **Static tables are not empty.** The crate's `pg_index`, `pg_constraint`,
+  ... hold stock Postgres's rows for its own system tables (`pg_index` has
+  164). The spec first said such tables were empty; it now says they have no
+  rows for scratchdb's objects, and the scenario joins on `pg_class`.
+- **`current_user` and `session_user` collided.** The crate rewrites
+  `current_user` to `session_user()`, so `SELECT current_user, session_user`
+  had two columns with the same name. `pg_catalog::parse` first aliases
+  unaliased `current_user`, `session_user`, `current_catalog` and `user` in
+  select lists to their own name (as Postgres names them), re-serializes, then
+  runs the crate's parser.
+- **`current_schemas`** from the crate returns `[public, information_schema,
+  pg_catalog]` and ignores NULL and all rows but the first; scratchdb has its
+  own (`[pg_catalog, public]` / `[public]`, NULL for NULL, per row).
+- **More crate functions than D5 listed:** psql's `\d` foreign-key query
+  calls `pg_get_constraintdef`; `register` now installs every function
+  `setup_pg_catalog` does (`pg_get_constraintdef`, `pg_partition_ancestors`,
+  `pg_relation_size`, `pg_total_relation_size`, `pg_stat_get_numscans`
+  included). `pg_get_constraintdef` was added to the spec's list.
+- **Wire bug from 3a:** a column of Arrow type `Null` (`SELECT NULL`, or a
+  scalar subquery over no rows, which `\d` uses for defaults and collations)
+  was sent as the text `NULL`, because `NullArray` has no null buffer and
+  `Array::is_null` is false. `column_values` now uses logical nulls (unit test
+  `null_typed_column_is_null`).
+- **psql 18** prints `Did not find any tables.` for an empty `\dt` (older
+  versions: `relations.`); the spec and `compat.sh` accept both.
+- **DataFusion 56** has no `as_any` on `SchemaProvider`, `TableProvider` or
+  `ScalarUDFImpl`, and `TableProvider::scan` takes `Option<&[usize]>`.
+- The recorded psql queries (`crates/pgwire/tests/data/psql_queries.sql`)
+  are the 11 statements psql 18 sends for `\dt`, `\d t` and `\d nope`.
+
 ## Risks / Trade-offs
 
 - [Git dependency on an unreleased commit] → pinned by rev, so builds are

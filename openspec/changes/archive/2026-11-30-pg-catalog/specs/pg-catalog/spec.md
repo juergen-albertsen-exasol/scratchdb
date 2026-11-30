@@ -9,9 +9,10 @@ objects (see the following requirements); the other tables (among them
 `pg_constraint`, `pg_description`, `pg_policy`, `pg_inherits`,
 `pg_statistic_ext`, `pg_publication`, `pg_publication_namespace`,
 `pg_publication_rel`, `pg_tables`, `pg_views`, `pg_roles`, `pg_database`)
-SHALL hold the rows of a stock Postgres for built-in objects (types, access
-methods, functions, collations) or no rows where scratchdb has no such
-objects. `pg_namespace` SHALL list `pg_catalog` (OID `11`), `public` (OID
+SHALL hold the rows of a stock Postgres for its built-in objects (types,
+access methods, functions, collations, the indexes of its system tables) and
+no rows for scratchdb's objects (scratchdb has no indexes, constraints,
+defaults, comments, policies, inheritance or publications in `pg_catalog`). `pg_namespace` SHALL list `pg_catalog` (OID `11`), `public` (OID
 `2200`), `information_schema` and every schema created with `CREATE SCHEMA`.
 The tables of `pg_catalog` SHALL be listed in `information_schema.tables` and
 `SHOW TABLES` with `table_schema = 'pg_catalog'`, and SHALL NOT be listed in
@@ -29,8 +30,8 @@ The tables of `pg_catalog` SHALL be listed in `information_schema.tables` and
 - **WHEN** `SELECT typname FROM pg_catalog.pg_type WHERE oid IN (23, 1043) ORDER BY oid` is executed
 - **THEN** the rows are `('int4')`, `('varchar')`
 
-#### Scenario: Tables without scratchdb objects are empty
-- **WHEN** `CREATE TABLE t (id INTEGER PRIMARY KEY)` and `SELECT count(*) AS n FROM pg_catalog.pg_index` are executed
+#### Scenario: No rows for scratchdb objects
+- **WHEN** `CREATE TABLE t (id INTEGER PRIMARY KEY)` and `SELECT count(*) AS n FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indrelid WHERE c.relname = 't'` are executed
 - **THEN** the result is the single row `0`
 
 #### Scenario: Listed in information_schema.tables
@@ -170,7 +171,7 @@ callable qualified as `pg_catalog.<name>`:
 | `format_type(type_oid, typmod)` | the Postgres name of the type, as in "Columns in pg_attribute" |
 | `has_table_privilege`, `has_schema_privilege`, `has_database_privilege`, `has_any_column_privilege` | `true` (there is one user, who may do everything, until users and permissions exist) |
 
-`pg_get_expr`, `quote_ident`, `pg_encoding_to_char`,
+`pg_get_expr`, `pg_get_constraintdef`, `quote_ident`, `pg_encoding_to_char`,
 `pg_relation_is_publishable`, `pg_get_statisticsobjdef_columns`,
 `array_upper` and `array_lower` SHALL be accepted with Postgres's arguments.
 A `NULL` argument SHALL yield `NULL` for `pg_get_userbyid`,

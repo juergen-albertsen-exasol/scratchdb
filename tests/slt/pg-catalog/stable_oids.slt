@@ -1,0 +1,28 @@
+# spec: openspec/specs/pg-catalog/spec.md — Stable OIDs
+# "Same OID across sessions" is in crates/core/tests/pg_catalog.rs.
+
+# Scenario: Distinct OIDs
+statement ok
+CREATE TABLE t1 (a INTEGER)
+
+statement ok
+CREATE TABLE t2 (a INTEGER)
+
+statement ok
+CREATE SCHEMA s
+
+query I
+SELECT count(DISTINCT oid) AS n FROM (SELECT oid FROM pg_catalog.pg_class UNION ALL SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = 's') AS x
+----
+3
+
+query B
+SELECT min(oid) >= 16384 FROM (SELECT oid FROM pg_catalog.pg_class UNION ALL SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = 's') AS x
+----
+true
+
+# Same OID in every statement
+query B
+SELECT (SELECT oid FROM pg_catalog.pg_class WHERE relname = 't1') = (SELECT oid FROM pg_catalog.pg_class WHERE relname = 't1')
+----
+true

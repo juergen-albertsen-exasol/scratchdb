@@ -10,6 +10,7 @@ use datafusion::logical_expr::{
     ColumnarValue, DdlStatement, LogicalPlan, ScalarUDF, Volatility, create_udf,
 };
 use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion::sql::parser::Statement as DFStatement;
 use datafusion::sql::sqlparser::tokenizer::Token;
 
 use crate::database::{CATALOG, DEFAULT_SCHEMA, Database};
@@ -87,6 +88,7 @@ impl Session {
         );
         ctx.register_udf(version_udf());
         ctx.register_udf(ScalarUDF::from(TypeOf::new()));
+        crate::pg_catalog::register(&ctx, db.oids());
         Self {
             ctx,
             db,
@@ -130,11 +132,29 @@ impl Session {
 
     /// Parse and plan one statement with scratchdb's AST rewrites
     /// (result column names, `information_schema.columns`).
+    ///
+    /// Statements that mention the Postgres catalog are parsed as Postgres SQL
+    /// with the rewrites of `datafusion-pg-catalog` and keep DataFusion's
+    /// column names (pg-catalog spec "Postgres syntax in catalog statements",
+    /// design D4).
     pub(crate) async fn plan(&self, sql: &str) -> Result<LogicalPlan> {
         let state = self.ctx.state();
-        let dialect = state.config().options().sql_parser.dialect;
-        let mut statement = state.sql_to_statement(sql, &dialect)?;
-        crate::naming::name_columns(&mut statement, sql);
+        let mut statement = if crate::pg_catalog::is_catalog_statement(&significant_tokens(sql)?) {
+            let mut statements =
+                crate::pg_catalog::parse(sql).map_err(|e| Error::new(ErrorCategory::Syntax, e))?;
+            if statements.len() != 1 {
+                return Err(Error::new(
+                    ErrorCategory::Syntax,
+                    format!("expected one statement, found {}", statements.len()),
+                ));
+            }
+            DFStatement::Statement(Box::new(statements.remove(0)))
+        } else {
+            let dialect = state.config().options().sql_parser.dialect;
+            let mut statement = state.sql_to_statement(sql, &dialect)?;
+            crate::naming::name_columns(&mut statement, sql);
+            statement
+        };
         crate::info_schema::rewrite_columns_view(&mut statement);
         Ok(state.statement_to_plan(statement).await?)
     }

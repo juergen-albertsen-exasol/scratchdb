@@ -117,7 +117,15 @@ impl TableFunctionImpl for ColumnsFunction {
         let mut nullables = StringBuilder::new();
         let mut types = StringBuilder::new();
 
-        let mut schema_names = self.catalog.schema_names();
+        // `pg_catalog` is left out: its tables are built asynchronously, and
+        // Postgres clients read its columns from `pg_attribute` (pg-catalog
+        // spec "The pg_catalog schema", design D2).
+        let mut schema_names: Vec<String> = self
+            .catalog
+            .schema_names()
+            .into_iter()
+            .filter(|name| name != crate::pg_catalog::PG_CATALOG)
+            .collect();
         schema_names.sort();
         for schema_name in schema_names {
             let Some(schema_provider) = self.catalog.schema(&schema_name) else {

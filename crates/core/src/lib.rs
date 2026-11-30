@@ -8,8 +8,9 @@
 //! names, categorized errors, Parquet access by path and `read_parquet`, export
 //! with `COPY ... TO`, `SET GLOBAL`, and SQL introspection (including
 //! `scratchdb_memory()`), read-only bootstrap settings (`pg_port`), transaction
-//! statements as no-ops, and prepared statements with parameters for
-//! interfaces that need result types before execution (Postgres wire).
+//! statements as no-ops, prepared statements with parameters for interfaces
+//! that need result types before execution (Postgres wire), and a read-only
+//! Postgres `pg_catalog` for Postgres clients such as psql.
 //! Behavior is specified in `openspec/specs/`.
 
 mod client_settings;
@@ -21,6 +22,7 @@ mod info_schema;
 mod memory;
 mod naming;
 mod parquet;
+mod pg_catalog;
 mod prepared;
 mod session;
 mod settings;

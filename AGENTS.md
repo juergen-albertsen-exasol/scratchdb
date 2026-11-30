@@ -154,7 +154,7 @@ the layout, `just` recipes missing from the build section.
   system tables) in its specs, and is specified as SQL in, results out.
 - **Capability names** are user-facing areas: `query-execution`,
   `parquet-reader`, `sql-admin`, `sql-types`, `cli-shell`, `catalog`, `table-storage`,
-  `data-export`, `memory-management`, `mcp-server`, `pg-wire`, …
+  `data-export`, `memory-management`, `mcp-server`, `pg-wire`, `pg-catalog`, …
 - Useful commands: `openspec list`, `openspec list --specs`, `openspec show <item>`,
   `openspec view`, `openspec validate --all --strict`.
 
@@ -162,7 +162,7 @@ the layout, `just` recipes missing from the build section.
 
 ```
 Cargo.toml            # workspace root; shared lints and dependency versions
-crates/core/          # scratchdb-core: Database, Session, prepared statements, catalog, tables, DDL, settings, memory limit, naming, types, errors, Parquet (no I/O formatting)
+crates/core/          # scratchdb-core: Database, Session, prepared statements, catalog, pg_catalog, tables, DDL, settings, memory limit, naming, types, errors, Parquet (no I/O formatting)
 crates/cli/           # scratchdb-cli: shell, -c/stdin runner, output formats
 crates/pgwire/        # scratchdb-pgwire: Postgres wire server (auth, simple/extended query, type encoding, SQLSTATEs)
 crates/scratchdb/     # the single scratchdb binary: parses args (shell, -c, serve), wires interface crates
@@ -281,7 +281,11 @@ of `memory_limit`, `datafusion.runtime.memory_limit`, the read-only
 `COPY ... TO` in `copy.rs`, which plans its source through the same rewrites
 and runs DataFusion's copy plan) → parse with DataFusion → AST rewrites (`naming.rs` column names,
 `info_schema.rs` `information_schema.columns`) → plan → `CREATE TABLE [AS]`
-intercepted (`ddl.rs`) → DataFusion executes everything else.
+intercepted (`ddl.rs`) → DataFusion executes everything else. Statements that
+mention the Postgres catalog (`pg_catalog`, a `pg_catalog` table name,
+`current_user`, `::regclass`, ...; `pg_catalog::is_catalog_statement`) are
+parsed instead as Postgres SQL with `datafusion-pg-catalog`'s rewrites and
+skip `naming.rs`.
 
 Prepared statements (`prepared.rs`, used by the Postgres extended protocol)
 classify the statement the same way: statements scratchdb handles itself get a
@@ -331,6 +335,17 @@ Pitfalls found so far (details in the archived `design.md` files):
   status, so `crates/pgwire/tests/common` has a raw protocol client for those.
   pgjdbc runs `SET extra_float_digits` and `SET application_name` right after
   connecting and gives up if they fail; only `just compat` catches that.
+- **pg_catalog:** one `ScratchPgCatalog` per `Database`, served by
+  `ScratchCatalog` but never in its schema map (read-only, cannot be dropped).
+  It builds `pg_namespace`, `pg_class` and `pg_attribute` itself (OIDs from the
+  shared `Oids`, types from `types::pg_type`, the same mapping the wire uses,
+  `NOT NULL` from `declared_schema`) and delegates other tables to the crate.
+  `setup_pg_catalog()` is not used: it creates a provider per session, so OIDs
+  would differ between connections. `information_schema.columns` skips
+  `pg_catalog`. `datafusion-pg-catalog` is a git dependency pinned by rev until
+  a crates.io release supports our DataFusion.
+- **Null-typed columns:** `NullArray` has no null buffer, so `is_null` is
+  false; use `logical_nulls()` when converting values (pgwire `column_values`).
 - **Upgrades:** DataFusion is pinned exactly; upgrade it in a change of its own,
   with the SQL logic tests as the regression net.
 

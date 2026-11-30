@@ -1,0 +1,57 @@
+# spec: openspec/specs/pg-catalog/spec.md — Session and catalog functions
+
+# Scenario: Session information
+query TTTT
+SELECT current_database(), current_schema(), current_user, session_user
+----
+scratchdb public scratchdb scratchdb
+
+query TT
+SELECT pg_catalog.current_database(), pg_catalog.current_schema()
+----
+scratchdb public
+
+# Scenario: Schemas on the search path
+query ??
+SELECT current_schemas(true), current_schemas(false)
+----
+[pg_catalog, public] [public]
+
+query ?
+SELECT current_schemas(NULL)
+----
+NULL
+
+# Scenario: Visibility
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+CREATE SCHEMA s
+
+statement ok
+CREATE TABLE s.u (a INTEGER)
+
+query TBT
+SELECT c.relname, pg_catalog.pg_table_is_visible(c.oid), pg_catalog.pg_get_userbyid(c.relowner) FROM pg_catalog.pg_class c ORDER BY 1
+----
+t true scratchdb
+u false scratchdb
+
+# Scenario: Unknown OID and NULL arguments
+query BBTT
+SELECT pg_table_is_visible(1), pg_table_is_visible(NULL), format_type(NULL, NULL), pg_get_userbyid(NULL)
+----
+NULL NULL NULL NULL
+
+# Scenario: Type names by OID
+query TTTT
+SELECT format_type(23, -1), format_type(1043, -1), format_type(1700, 655366), format_type(1114, -1)
+----
+integer character varying numeric(10,2) timestamp without time zone
+
+# Scenario: Privileges
+query BB
+SELECT has_table_privilege('t', 'SELECT'), has_schema_privilege('public', 'USAGE')
+----
+true true

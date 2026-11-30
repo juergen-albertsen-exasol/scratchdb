@@ -18,71 +18,9 @@ use pgwire::api::Type;
 use pgwire::types::ToSqlText;
 use pgwire::types::format::FormatOptions;
 use postgres_types::{IsNull, ToSql, to_sql_checked};
+pub(crate) use scratchdb_core::types::pg_type;
 
 type BoxError = Box<dyn StdError + Sync + Send>;
-
-/// The Postgres type a column of `data_type` is sent as.
-pub(crate) fn pg_type(data_type: &DataType) -> Type {
-    if let Some(scalar) = scalar_type(data_type) {
-        return scalar;
-    }
-    match data_type {
-        DataType::List(f)
-        | DataType::LargeList(f)
-        | DataType::ListView(f)
-        | DataType::LargeListView(f)
-        | DataType::FixedSizeList(f, _) => scalar_type(f.data_type())
-            .and_then(|t| array_of(&t))
-            .unwrap_or(Type::TEXT),
-        _ => Type::TEXT,
-    }
-}
-
-/// Postgres type for a scalar Arrow type; `None` for nested and unmapped types.
-fn scalar_type(data_type: &DataType) -> Option<Type> {
-    use DataType as D;
-    Some(match data_type {
-        D::Boolean => Type::BOOL,
-        D::Int8 | D::Int16 | D::UInt8 => Type::INT2,
-        D::Int32 | D::UInt16 => Type::INT4,
-        D::Int64 | D::UInt32 => Type::INT8,
-        D::UInt64 | D::Decimal32(..) | D::Decimal64(..) | D::Decimal128(..) | D::Decimal256(..) => {
-            Type::NUMERIC
-        }
-        D::Float16 | D::Float32 => Type::FLOAT4,
-        D::Float64 => Type::FLOAT8,
-        D::Utf8 | D::LargeUtf8 | D::Utf8View => Type::VARCHAR,
-        D::Binary | D::LargeBinary | D::BinaryView | D::FixedSizeBinary(_) => Type::BYTEA,
-        D::Date32 | D::Date64 => Type::DATE,
-        D::Time32(_) | D::Time64(_) => Type::TIME,
-        D::Timestamp(_, None) => Type::TIMESTAMP,
-        D::Timestamp(_, Some(_)) => Type::TIMESTAMPTZ,
-        D::Interval(_) => Type::INTERVAL,
-        D::Dictionary(_, value) => return scalar_type(value),
-        D::RunEndEncoded(_, value) => return scalar_type(value.data_type()),
-        _ => return None,
-    })
-}
-
-fn array_of(element: &Type) -> Option<Type> {
-    Some(match *element {
-        Type::BOOL => Type::BOOL_ARRAY,
-        Type::INT2 => Type::INT2_ARRAY,
-        Type::INT4 => Type::INT4_ARRAY,
-        Type::INT8 => Type::INT8_ARRAY,
-        Type::NUMERIC => Type::NUMERIC_ARRAY,
-        Type::FLOAT4 => Type::FLOAT4_ARRAY,
-        Type::FLOAT8 => Type::FLOAT8_ARRAY,
-        Type::VARCHAR => Type::VARCHAR_ARRAY,
-        Type::BYTEA => Type::BYTEA_ARRAY,
-        Type::DATE => Type::DATE_ARRAY,
-        Type::TIME => Type::TIME_ARRAY,
-        Type::TIMESTAMP => Type::TIMESTAMP_ARRAY,
-        Type::TIMESTAMPTZ => Type::TIMESTAMPTZ_ARRAY,
-        Type::INTERVAL => Type::INTERVAL_ARRAY,
-        _ => return None,
-    })
-}
 
 /// The Arrow type a parameter of Postgres type `ty` is read as, for client-
 /// declared parameter types the query does not imply.
@@ -139,7 +77,11 @@ fn convert_err(what: &str, e: impl std::fmt::Display) -> BoxError {
 /// The values of `array` as `ty` (from [`pg_type`] of the array's type).
 pub(crate) fn column_values(array: &ArrayRef, ty: &Type) -> Result<Vec<PgValue>, BoxError> {
     let canonical = |dt: DataType| cast(array, &dt).map_err(|e| convert_err(&ty.to_string(), e));
-    let nulls = |i: usize| array.is_null(i);
+    // Logical nulls: a `Null`-typed column (`SELECT NULL`, an empty scalar
+    // subquery) has no null buffer, so `is_null` would report its values as
+    // present.
+    let logical_nulls = array.logical_nulls();
+    let nulls = |i: usize| logical_nulls.as_ref().is_some_and(|n| n.is_null(i));
     let len = array.len();
     let values: Vec<PgValue> = match *ty {
         Type::BOOL => {
@@ -565,6 +507,15 @@ fn encode_numeric(text: &str, out: &mut BytesMut) -> Result<(), BoxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A Null-typed column (`SELECT NULL`) is sent as SQL NULL, not the text `NULL`.
+    #[test]
+    fn null_typed_column_is_null() {
+        let array: ArrayRef = Arc::new(datafusion::arrow::array::NullArray::new(2));
+        let ty = pg_type(array.data_type());
+        let values = column_values(&array, &ty).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(values, vec![PgValue::Null, PgValue::Null]);
+    }
     use datafusion::arrow::array::{Int32Array, ListArray};
     use datafusion::arrow::datatypes::Int32Type as I32;
 

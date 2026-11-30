@@ -67,7 +67,7 @@ appear in `information_schema.tables` and `SHOW TABLES`, as in Postgres.
 - Schema `pg_catalog` with the tables listed above (read-only).
 - Functions: `current_database()`, `current_schema()`, `current_schemas(bool)`,
   `current_user`, `session_user`, `pg_get_userbyid`, `pg_table_is_visible`,
-  `format_type`, `pg_get_expr`, `has_table_privilege`,
+  `format_type`, `pg_get_expr`, `pg_get_constraintdef`, `has_table_privilege`,
   `has_schema_privilege`, `has_database_privilege`,
   `has_any_column_privilege`, `quote_ident`, `pg_encoding_to_char`,
   `pg_relation_is_publishable`, `pg_get_statisticsobjdef_columns`,

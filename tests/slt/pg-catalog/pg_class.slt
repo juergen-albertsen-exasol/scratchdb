@@ -1,0 +1,45 @@
+# spec: openspec/specs/pg-catalog/spec.md — Relations in pg_class
+
+# Scenario: Empty database
+query I
+SELECT count(*) AS n FROM pg_catalog.pg_class
+----
+0
+
+# Scenario: Tables and views
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+CREATE VIEW v AS SELECT a FROM t
+
+statement ok
+CREATE SCHEMA s
+
+statement ok
+CREATE TABLE s.u (b INTEGER, c VARCHAR)
+
+query TTTI
+SELECT n.nspname, c.relname, c.relkind, c.relnatts FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ORDER BY 1, 2
+----
+public t r 1
+public v v 1
+s u r 2
+
+# Postgres values for a plain table (no indexes, rules, triggers, policies, partitions)
+query IBBBBBBTTI
+SELECT relowner, relhasindex, relhasrules, relhastriggers, relrowsecurity, relforcerowsecurity, relispartition, relpersistence, relreplident, relchecks FROM pg_catalog.pg_class WHERE relname = 't'
+----
+10 false false false false false false p d 0
+
+# Scenario: Dropped table
+statement ok
+DROP VIEW v
+
+statement ok
+DROP TABLE t
+
+query I
+SELECT count(*) AS n FROM pg_catalog.pg_class WHERE relname IN ('t', 'v')
+----
+0

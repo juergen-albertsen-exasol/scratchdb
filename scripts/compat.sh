@@ -59,6 +59,26 @@ echo "==> psql"
 start_server
 out=$(psql "postgresql://scratchdb:$PASSWORD@127.0.0.1:$port/scratchdb" -c "SELECT 1 + 2 AS three")
 grep -q three <<<"$out" && grep -q " 3" <<<"$out" || { echo "compat: unexpected psql output: $out" >&2; exit 1; }
+
+# pg-catalog: \dt and \d (pg-wire spec "Client compatibility").
+url="postgresql://scratchdb:$PASSWORD@127.0.0.1:$port/scratchdb"
+expect() { # expect <description> <output> <extended regex>...
+  local what=$1 out=$2; shift 2
+  for pattern in "$@"; do
+    grep -Eq -- "$pattern" <<<"$out" || { echo "compat: psql $what: no match for '$pattern' in:" >&2; echo "$out" >&2; exit 1; }
+  done
+}
+out=$(psql "$url" -c '\dt' 2>&1)
+expect '\dt (empty)' "$out" 'Did not find any (tables|relations)'
+psql "$url" -q -c "CREATE TABLE t (id INTEGER NOT NULL, name VARCHAR)" -c "CREATE VIEW v AS SELECT id FROM t" \
+  -c "CREATE SCHEMA s" -c "CREATE TABLE s.u (a INTEGER)"
+out=$(psql "$url" -c '\dt')
+expect '\dt' "$out" '^ *public *\| *t *\| *table *\| *scratchdb *$'
+if grep -Eq '\| *(v|u) *\|' <<<"$out"; then echo "compat: psql \\dt lists v or s.u:" >&2; echo "$out" >&2; exit 1; fi
+out=$(psql "$url" -c '\d t')
+expect '\d t' "$out" 'Table "public\.t"' '^ *id *\| *integer *\| *\| *not null' '^ *name *\| *character varying *\|'
+out=$(psql "$url" -c '\d nope' 2>&1 || true)
+expect '\d nope' "$out" 'Did not find any relation named "nope"'
 echo "psql: ok"
 
 echo "==> psycopg"
