@@ -5,6 +5,9 @@ cd "$(dirname "$0")/.."
 
 step() { printf '\n==> %s\n' "$*"; }
 
+step "docs"
+scripts/check-docs.sh
+
 step "cargo fmt --check"
 cargo fmt --all -- --check
 

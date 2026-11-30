@@ -102,13 +102,37 @@ openspec/
    that sits outside requirements; restore anything needed into the Purpose.
 3. `ROADMAP.md`: mark the step done with the archive link, mark the next step
    `next`, remove captured decisions from the "Decided" table.
-4. `just check`.
-5. One Conventional Commit for the change (`feat!:` plus a `BREAKING CHANGE:`
+4. Go through "Keeping docs current" below and update what the change affected.
+5. `just check`.
+6. One Conventional Commit for the change (`feat!:` plus a `BREAKING CHANGE:`
    footer when observable behavior changed incompatibly), then push.
 
 Without Claude Code, the same steps are available from the CLI:
 `openspec new change <name>`, `openspec status --change <name>`,
 `openspec instructions <artifact> --change <name>`, `openspec archive <name>`.
+
+### Keeping docs current
+
+Docs fall behind when nobody is prompted to update them. Before finishing a
+change, check each row that applies:
+
+| When a change… | Update |
+|---|---|
+| adds, moves or removes a crate or module | "Repository layout" below and the crate's `lib.rs`/`main.rs` doc comment |
+| adds or renames a capability | capability names under "Rules" and the naming rule in `openspec/config.yaml` |
+| changes how statements flow, or hits a DataFusion pitfall | "DataFusion integration notes" |
+| adds a `just` recipe, tool or prerequisite | `justfile`, "Building and testing", prerequisites |
+| makes, defers or raises a decision | `ROADMAP.md` ("Decided" table, open questions) |
+| changes user-facing usage | `README.md` |
+| establishes a new convention | this file |
+
+`scripts/check-docs.sh` (part of `just check`) fails when the mechanical parts
+drift: capabilities missing from either capability list, crates missing from
+the layout, `just` recipes missing from the build section. Wording that has
+gone stale cannot be checked mechanically: after each roadmap step, have an
+agent with no prior context read the repository and report gaps and
+contradictions (the prompt: resume from the repo alone; list stale,
+missing or contradictory instructions with file and line).
 
 ### Rules
 
@@ -141,7 +165,8 @@ crates/scratchdb/     # the single scratchdb binary: parses args, wires interfac
 xtask/                # developer tasks: cargo xtask gen-testdata
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
 testdata/             # small, checked-in fixtures (regenerate: cargo xtask gen-testdata)
-scripts/check.sh      # the full verification gate
+scripts/check.sh      # the full verification gate (just check)
+scripts/check-docs.sh # mechanical doc-drift checks, part of the gate
 openspec/             # specs and changes (see above)
 ```
 
