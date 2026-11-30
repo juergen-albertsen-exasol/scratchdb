@@ -34,8 +34,8 @@ horizontal scaling.
 
 Roadmap, one OpenSpec change each: walking skeleton → in-memory tables →
 HTTP+JSON and MCP → Postgres wire → users and permissions → Iceberg persistence
-and DML → S3 → scale-out. Details: `design.md` of the `walking-skeleton` change
-(in `openspec/changes/archive/` once archived).
+and DML → S3 → scale-out. Details:
+`openspec/changes/archive/2026-11-30-walking-skeleton/design.md`.
 
 ## How we work: spec-driven with OpenSpec
 

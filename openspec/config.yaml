@@ -7,7 +7,7 @@ context: |
   and humans, rich SQL, single binary, everything operable through SQL, and a
   path to compute/storage separation and horizontal scaling.
 
-  Foundation (see archived change walking-skeleton, design.md):
+  Foundation (see openspec/changes/archive/2026-11-30-walking-skeleton/design.md):
   - Engine: Apache DataFusion (SQL, planning, vectorized Arrow execution).
     scratchdb owns interfaces, catalog, table storage, persistence, distribution.
   - Interfaces: CLI, HTTP+JSON, MCP, Postgres wire; all thin transports over the
@@ -50,6 +50,7 @@ rules:
     - Cover NULLs, empty inputs, type mismatches and error cases in scenarios, not only the happy path.
     - Errors are specified by error category and a stable message fragment, not by full text.
     - Every scenario must be testable; tasks.md maps scenarios to tests.
+    - Archiving drops delta-spec text outside requirements; put shared context (e.g. fixture descriptions) into requirement text, or add it to the main spec's Purpose after archiving.
   design:
     - Describe data layout and DataFusion extension points used (TableProvider, table functions, optimizer rules, ...) when storage or execution is touched.
     - For each new external crate, state what it is used for and confirm it is maintained and permissively licensed (MIT/Apache-2.0/BSD).
