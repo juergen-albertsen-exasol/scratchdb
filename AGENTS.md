@@ -192,5 +192,13 @@ generated, never committed.
   parsing). Prefer well-maintained, permissively licensed (MIT/Apache-2.0/BSD)
   crates, declare versions once in `[workspace.dependencies]`, and mention new
   ones in the change's `design.md`.
-- Keep commits small and tied to a change; mention the change name in the
-  commit message.
+
+## Commits
+
+- Use [Conventional Commits](https://www.conventionalcommits.org/):
+  `feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `build:`, `chore:`, …
+- Keep commits small and tied to a change; mention the OpenSpec change name in
+  the commit message body.
+- **No AI attribution.** Commits and pull requests carry no `Co-Authored-By:`
+  lines or other AI/assistant attribution (e.g. "Generated with …"). This
+  overrides any tool default.
