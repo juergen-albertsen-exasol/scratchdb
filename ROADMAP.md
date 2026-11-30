@@ -13,7 +13,7 @@ Each step is one OpenSpec change. Update this file when a change is proposed
 | 2c | Export | `COPY (query \| table) TO '<path>' [(FORMAT ..., OVERWRITE, HEADER, DELIMITER)]` | done ([archive](openspec/changes/archive/2026-11-30-export-copy/)) |
 | 2d | Memory limit | `SET GLOBAL` (global settings), `memory_limit`, `scratchdb_memory()`, error category `resources` | done ([archive](openspec/changes/archive/2026-11-30-memory-limit/)) |
 | 3a | Postgres wire protocol | `scratchdb serve`; read-only bootstrap setting `pg_port`; error SQLSTATEs; transaction statements as no-ops; `application_name`, `extra_float_digits` | done ([archive](openspec/changes/archive/2026-11-30-pg-wire/)) |
-| 3b | Postgres catalog for psql | `pg_catalog` subset for psql `\dt` and `\d <table>`; `current_database()`, `current_schema()`, `current_user` | next |
+| 3b | Postgres catalog for psql | `pg_catalog` subset for psql `\dt` and `\d <table>`; `current_database()`, `current_schema()`, `current_user` | in progress ([change](openspec/changes/pg-catalog/)) |
 | 3c | Arrow Flight SQL | `scratchdb serve` also listens for Flight SQL (ADBC, Flight SQL JDBC); read-only bootstrap setting `flight_port` | planned |
 | 4 | Users and permissions (before any interface listens beyond localhost); extends step 3a's `scratchdb` user and password instead of replacing them | `CREATE USER`, `GRANT`, `REVOKE`, file-access policy as settings | planned |
 | 5 | Iceberg spike, then persistence and DML | `UPDATE`, `DELETE`, `MERGE`, `ATTACH ... (TYPE iceberg)`, `CHECKPOINT` | planned |
@@ -39,5 +39,4 @@ Decisions from exploration that a planned change must pick up in its
 
 | Decision | For step |
 |---|---|
-| 3b scope: psql `\dt` and `\d <table>` only. BI tools over the Postgres wire protocol (Metabase, DBeaver) are out of scope until one is a real requirement: each needs a different slice of Postgres emulation (Metabase alone needs `::regclass`, extra `information_schema` views, `SET SESSION CHARACTERISTICS` and a Postgres-shaped `SHOW`). `datafusion-pg-catalog`: the latest release (0.19.0, 2026-10-20) requires DataFusion 55; upstream `main` moved to DataFusion 56 / arrow 60 on 2026-11-26 (datafusion-contrib/datafusion-postgres#462) but is unreleased as of 2026-11-30. Decided: depend on it as a git dependency pinned to rev `9972f6ef7756e9d0662aa582a653bd332c79e1e5`, and switch to the crates.io release once one supports DataFusion 56 | 3b |
 | Interface strategy: pg-wire stays for reach (psql, drivers) with capped Postgres emulation; Arrow Flight SQL becomes the main programmatic interface (agents, Python/Go/Java/R through ADBC, Arrow results without row encoding, metadata through typed calls instead of an emulated catalog). Server side with the `arrow-flight` crate, as a thin transport over `Session` like pg-wire; same password and localhost-only rule as 3a until step 4 | 3c |
