@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
-# Client compatibility tests for the Postgres wire server (pg-wire spec,
-# "Client compatibility"): psql, psycopg 3, pgjdbc. Not part of `just check`:
-# needs psql, uv and a JDK, and network access for psycopg and the JDBC jar.
+# Client compatibility tests (pg-wire and flight-sql specs, "Client
+# compatibility"): psql, psycopg 3 and pgjdbc over the Postgres wire protocol;
+# ADBC (Python) and the Arrow Flight SQL JDBC driver over Flight SQL. Not part
+# of `just check`: needs psql, uv and a JDK, and network access for the Python
+# packages and the JDBC jars.
 # A missing tool is a failure, so a green run means every client was tested.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 PGJDBC_VERSION=42.7.15
 PGJDBC_SHA256=9776fca62dfc84f312d5c1aff9791f6f3cf56d518a8eca4a3a8dca7a95ef8881
+# Arrow Flight SQL JDBC driver; Maven publishes SHA-1 only, this is the
+# SHA-256 of the jar whose SHA-1 matched Maven's.
+FLIGHT_JDBC_VERSION=20.0.0
+FLIGHT_JDBC_SHA256=dcab7a551324d02bda3ebf2e4e5e29ec62f40d12eb561b8991e144a6bcc7a2a9
 PASSWORD=compat-pw
 
 missing=0
@@ -28,6 +34,14 @@ if [[ ! -f "$jar" ]]; then
 fi
 echo "$PGJDBC_SHA256  $jar" | shasum -a 256 -c --status || { echo "compat: checksum mismatch for $jar" >&2; rm -f "$jar"; exit 1; }
 
+flight_jar="$work/flight-sql-jdbc-driver-$FLIGHT_JDBC_VERSION.jar"
+if [[ ! -f "$flight_jar" ]]; then
+  curl -sfL -o "$flight_jar.part" \
+    "https://repo1.maven.org/maven2/org/apache/arrow/flight-sql-jdbc-driver/$FLIGHT_JDBC_VERSION/flight-sql-jdbc-driver-$FLIGHT_JDBC_VERSION.jar"
+  mv "$flight_jar.part" "$flight_jar"
+fi
+echo "$FLIGHT_JDBC_SHA256  $flight_jar" | shasum -a 256 -c --status || { echo "compat: checksum mismatch for $flight_jar" >&2; rm -f "$flight_jar"; exit 1; }
+
 pid=
 port=
 stop_server() {
@@ -39,14 +53,20 @@ stop_server() {
 }
 trap stop_server EXIT
 
-# Start a fresh server (each client gets an empty database) and set $port.
+# Start a fresh server (each client gets an empty database) for one protocol
+# (pg or flight; default pg) and set $port.
 start_server() {
   stop_server
+  local protocol=${1:-pg} label listen
+  case $protocol in
+    pg) label="Postgres wire protocol"; listen="pg=0,flight=off" ;;
+    flight) label="Arrow Flight SQL"; listen="pg=off,flight=0" ;;
+  esac
   local log="$work/serve.log"
-  SCRATCHDB_PASSWORD=$PASSWORD target/debug/scratchdb serve --pg-port 0 2>"$log" &
+  SCRATCHDB_PASSWORD=$PASSWORD target/debug/scratchdb serve --listen "$listen" 2>"$log" &
   pid=$!
   for _ in $(seq 1 100); do
-    port=$(sed -n 's/.*listening on 127\.0\.0\.1:\([0-9]*\).*/\1/p' "$log")
+    port=$(sed -n "s/.*listening on 127\.0\.0\.1:\([0-9]*\) ($label).*/\1/p" "$log")
     [[ -n "$port" ]] && return 0
     sleep 0.1
   done
@@ -88,6 +108,25 @@ uv run --quiet --no-project --with 'psycopg[binary]>=3.2' python tests/compat/ps
 echo "==> pgjdbc"
 start_server
 java -cp "$jar" tests/compat/JdbcTest.java "$port" "$PASSWORD"
+
+echo "==> ADBC (Flight SQL)"
+start_server flight
+uv run --quiet --no-project --with adbc-driver-flightsql --with pyarrow \
+  python -W "ignore:Cannot disable autocommit" tests/compat/adbc_test.py "$port" "$PASSWORD"
+
+echo "==> Flight SQL JDBC"
+start_server flight
+# Arrow Java needs java.nio opened (JDK 17+) and sun.misc.Unsafe allowed
+# (refused by default on recent JDKs; the flag exists from JDK 23). The driver
+# shifts timestamps without time zone by the JVM's offset, so run in UTC
+# (flight-sql design D11).
+java_flags=(--add-opens=java.base/java.nio=ALL-UNNAMED -Duser.timezone=UTC
+  -Djava.util.logging.config.file=/dev/null)
+java_major=$(java -XshowSettings:properties -version 2>&1 | sed -n 's/.*java.specification.version = \([0-9]*\).*/\1/p')
+if (( ${java_major:-0} >= 23 )); then
+  java_flags+=(--sun-misc-unsafe-memory-access=allow)
+fi
+java "${java_flags[@]}" -cp "$flight_jar" tests/compat/FlightJdbcTest.java "$port" "$PASSWORD"
 
 echo
 echo "All compatibility checks passed."

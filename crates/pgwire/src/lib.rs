@@ -24,10 +24,9 @@ use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use pgwire::api::{ClientInfo, ErrorHandler, PgWireServerHandlers};
 use pgwire::error::PgWireError;
 use scratchdb_core::Database;
+use scratchdb_core::auth::USER;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
-
-pub use auth::USER;
 
 use crate::auth::Startup;
 use crate::handler::Backend;
@@ -35,28 +34,6 @@ use crate::handler::Backend;
 /// Bind the listener on `127.0.0.1:<port>`; port 0 picks a free port.
 pub async fn bind(port: u16) -> io::Result<TcpListener> {
     TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await
-}
-
-/// Length of a generated password.
-pub const PASSWORD_LENGTH: usize = 24;
-
-/// A random password of [`PASSWORD_LENGTH`] characters from `[A-Za-z0-9]`,
-/// drawn from the operating system's random source.
-pub fn generate_password() -> io::Result<String> {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    // 62 * 4 = 248: bytes >= 248 are rejected so every character is equally likely.
-    const LIMIT: u8 = 248;
-    let mut password = String::with_capacity(PASSWORD_LENGTH);
-    let mut buf = [0u8; 64];
-    while password.len() < PASSWORD_LENGTH {
-        getrandom::fill(&mut buf).map_err(io::Error::other)?;
-        for byte in buf {
-            if byte < LIMIT && password.len() < PASSWORD_LENGTH {
-                password.push(char::from(ALPHABET[usize::from(byte % 62)]));
-            }
-        }
-    }
-    Ok(password)
 }
 
 /// The handlers of one connection.
@@ -142,18 +119,4 @@ pub async fn serve(
     }
     connections.shutdown().await;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn generated_passwords() {
-        let a = generate_password().unwrap_or_default();
-        let b = generate_password().unwrap_or_default();
-        assert_eq!(a.len(), PASSWORD_LENGTH);
-        assert!(a.chars().all(|c| c.is_ascii_alphanumeric()), "{a}");
-        assert_ne!(a, b);
-    }
 }

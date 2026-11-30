@@ -154,7 +154,8 @@ the layout, `just` recipes missing from the build section.
   system tables) in its specs, and is specified as SQL in, results out.
 - **Capability names** are user-facing areas: `query-execution`,
   `parquet-reader`, `sql-admin`, `sql-types`, `cli-shell`, `catalog`, `table-storage`,
-  `data-export`, `memory-management`, `mcp-server`, `pg-wire`, `pg-catalog`, …
+  `data-export`, `memory-management`, `mcp-server`, `server`, `pg-wire`, `pg-catalog`,
+  `flight-sql`, …
 - Useful commands: `openspec list`, `openspec list --specs`, `openspec show <item>`,
   `openspec view`, `openspec validate --all --strict`.
 
@@ -162,17 +163,18 @@ the layout, `just` recipes missing from the build section.
 
 ```
 Cargo.toml            # workspace root; shared lints and dependency versions
-crates/core/          # scratchdb-core: Database, Session, prepared statements, catalog, pg_catalog, tables, DDL, settings, memory limit, naming, types, errors, Parquet (no I/O formatting)
+crates/core/          # scratchdb-core: Database, Session (collected and streamed results), prepared statements, credentials (auth), catalog, pg_catalog, tables, DDL, settings, memory limit, naming, types, errors, Parquet (no I/O formatting)
 crates/cli/           # scratchdb-cli: shell, -c/stdin runner, output formats
 crates/pgwire/        # scratchdb-pgwire: Postgres wire server (auth, simple/extended query, type encoding, SQLSTATEs)
-crates/scratchdb/     # the single scratchdb binary: parses args (shell, -c, serve), wires interface crates
+crates/flight/        # scratchdb-flight: Arrow Flight SQL server (handshake and tokens, statements, prepared statements, streamed DoGet, gRPC status)
+crates/scratchdb/     # the single scratchdb binary: parses args (shell, -c, serve --listen), wires interface crates
 xtask/                # developer tasks: cargo xtask gen-testdata
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
-tests/compat/         # client compatibility programs (psycopg, pgjdbc), run by just compat
+tests/compat/         # client compatibility programs (psycopg, pgjdbc, ADBC, Flight SQL JDBC), run by just compat
 testdata/             # small, checked-in fixtures (regenerate: cargo xtask gen-testdata)
 scripts/check.sh      # the full verification gate (just check)
 scripts/check-docs.sh # mechanical doc-drift checks, part of the gate
-scripts/compat.sh     # client compatibility tests over the Postgres wire protocol (just compat)
+scripts/compat.sh     # client compatibility tests over Postgres wire and Flight SQL (just compat)
 openspec/             # specs and changes (see above)
 ```
 
@@ -185,7 +187,7 @@ Prerequisites: Rust stable, at least 1.95 (`rust-version` in `Cargo.toml`, set b
 (`brew install just`), `openspec` CLI (`npm install -g @fission-ai/openspec`).
 For `just compat` only: `psql` (`brew install libpq`), [`uv`](https://docs.astral.sh/uv/)
 (`brew install uv`) and a JDK (`brew install openjdk`), plus network access to
-fetch psycopg and the pgjdbc jar.
+fetch psycopg, ADBC, pyarrow and the pgjdbc and Flight SQL JDBC jars.
 
 Tasks live in the `justfile`; `just` lists them.
 
@@ -201,7 +203,7 @@ just release                # release build: Cargo defaults, stripped
 just dist                   # distribution build: fat LTO, stripped (slow: ~6 min)
 just install                # install crates/scratchdb from the release profile (location: install.root in ~/.cargo/config.toml)
 just testdata               # regenerate Parquet fixtures
-just compat                 # psql, psycopg and pgjdbc against scratchdb serve (not in check; run when crates/pgwire changes)
+just compat                 # psql, psycopg, pgjdbc, ADBC and Flight SQL JDBC against scratchdb serve (not in check; run when crates/pgwire or crates/flight changes)
 cargo test -p <crate> <filter>   # focused run
 ```
 
@@ -213,7 +215,7 @@ cargo test -p <crate> <filter>   # focused run
 | Integration tests | `crates/<crate>/tests/*.rs` | Public crate APIs, cross-module behavior |
 | SQL logic tests | `tests/slt/<capability>/*.slt` | **Anything SQL-visible.** Default choice for spec scenarios |
 | Property tests | alongside unit/integration tests | Invariants: encode/decode round trips, operator equivalences |
-| Compatibility tests | `tests/compat/`, run by `just compat` | Real Postgres clients (psql, psycopg, pgjdbc) against `scratchdb serve` |
+| Compatibility tests | `tests/compat/`, run by `just compat` | Real clients (psql, psycopg, pgjdbc; ADBC, Flight SQL JDBC) against `scratchdb serve` |
 | Benchmarks | `crates/<crate>/benches/` | Only when a spec states a performance contract |
 
 **SQL logic tests** use the
@@ -276,7 +278,7 @@ How a statement runs in `crates/core/src/session.rs`: split into statements
 (`sql.rs`) → scratchdb-only statements handled directly (transaction
 statements as no-ops in `statement.rs`; `SET GLOBAL`, `SET`/`SHOW`
 of `memory_limit`, `datafusion.runtime.memory_limit`, the read-only
-`pg_port` and the Postgres client settings `application_name` and
+`pg_port` and `flight_port` and the Postgres client settings `application_name` and
 `extra_float_digits` (`client_settings.rs`), and `SHOW ALL` in `settings.rs`; `DESCRIBE <source>`;
 `COPY ... TO` in `copy.rs`, which plans its source through the same rewrites
 and runs DataFusion's copy plan) → parse with DataFusion → AST rewrites (`naming.rs` column names,
@@ -294,6 +296,14 @@ everything else is planned once, reports DataFusion's `$n` parameter types,
 and runs with `with_param_values` through the same `CREATE TABLE`
 interception. The Postgres simple protocol uses `execute_statement` directly,
 so it behaves exactly like the CLI.
+
+Flight SQL (`crates/flight`) prepares every statement the same way, after
+numbering `?` placeholders as `$n` (`sql::number_placeholders`). Queries run
+when their ticket is redeemed, through `execute_prepared_stream`, so `DoGet`
+sends batches as DataFusion produces them. Other statements run before
+`GetFlightInfo` returns. `execute_statement` and `execute_prepared` are the
+streaming versions plus a collect, so every interface shares one execution
+path.
 
 Pitfalls found so far (details in the archived `design.md` files):
 
@@ -346,8 +356,24 @@ Pitfalls found so far (details in the archived `design.md` files):
   a crates.io release supports our DataFusion.
 - **Null-typed columns:** `NullArray` has no null buffer, so `is_null` is
   false; use `logical_nulls()` when converting values (pgwire `column_values`).
+- **Flight SQL:** results are sent without view types (`Utf8View` →
+  `Utf8`, `BinaryView` → `Binary`, also nested) for clients such as the
+  Arrow JDBC driver.
+  - Basic credentials must be decoded with or without base64 padding, because
+    ADBC's Go client sends them unpadded.
+  - arrow-flight 60 has no `CloseSession` messages; they are declared in
+    `close_session.rs`.
+  - A `DoPut` without parameters is one descriptor-only message, so skip
+    `FlightData` with an empty header before decoding.
+  - tonic's graceful shutdown waits for open streams, so `serve` cuts them off
+    after a grace period.
+  - The Flight SQL JDBC driver needs `--add-opens=java.base/java.nio=ALL-UNNAMED`,
+    `--sun-misc-unsafe-memory-access=allow` (JDK 23+) and `-Duser.timezone=UTC`
+    (it shifts naive timestamps by the JVM offset).
 - **Upgrades:** DataFusion is pinned exactly; upgrade it in a change of its own,
-  with the SQL logic tests as the regression net.
+  with the SQL logic tests as the regression net. `arrow-flight` (and the
+  `tonic` it requires) is pinned to the arrow version DataFusion uses; upgrade
+  it together with DataFusion.
 
 ## Commits
 

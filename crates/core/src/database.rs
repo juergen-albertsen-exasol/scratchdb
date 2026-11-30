@@ -30,6 +30,8 @@ pub const DEFAULT_SCHEMA: &str = "public";
 pub struct Bootstrap {
     /// Port of the Postgres wire listener; `None` when the process runs none.
     pub pg_port: Option<u16>,
+    /// Port of the Arrow Flight SQL listener; `None` when the process runs none.
+    pub flight_port: Option<u16>,
 }
 
 /// A scratchdb database. Cloning is cheap and yields a handle to the same

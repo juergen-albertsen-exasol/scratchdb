@@ -1,15 +1,23 @@
-//! The `scratchdb` binary. It parses the command line and hands off to an
-//! interface crate: the CLI (`scratchdb-cli`) by default, or the Postgres
-//! wire server (`scratchdb-pgwire`) for `scratchdb serve`.
+//! The `scratchdb` binary. It parses the command line and hands off to the
+//! interface crates: the CLI (`scratchdb-cli`) by default, or, for
+//! `scratchdb serve`, the Postgres wire server (`scratchdb-pgwire`) and the
+//! Arrow Flight SQL server (`scratchdb-flight`) on one shared database.
+
+mod listen;
 
 use std::future::Future;
 use std::io::{IsTerminal, Read};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use listen::Protocol;
 use scratchdb_cli::Format;
 use scratchdb_core::{Bootstrap, Database};
+use tokio::net::TcpListener;
+use tokio::task::JoinSet;
 
 /// In-memory columnar SQL analytics database.
 ///
@@ -32,14 +40,21 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run a server that clients connect to over the Postgres wire protocol,
-    /// on 127.0.0.1, until Ctrl-C or SIGTERM. Connect as user `scratchdb`
-    /// with the password from SCRATCHDB_PASSWORD, or the generated one printed
-    /// at startup.
+    /// Run a server on 127.0.0.1 until Ctrl-C or SIGTERM. Clients connect
+    /// over the Postgres wire protocol (port 5433) and Arrow Flight SQL
+    /// (port 50051), as user `scratchdb` with the password from
+    /// SCRATCHDB_PASSWORD, or the generated one printed at startup.
     Serve {
-        /// Port of the Postgres wire listener (0 picks a free port).
-        #[arg(long, value_name = "PORT", default_value_t = 5433)]
-        pg_port: u16,
+        /// Change where protocols listen: comma-separated entries
+        /// `name[=[127.0.0.1:]port]` or `name=off`, with name `pg` (default
+        /// port 5433) or `flight` (50051). Protocols not listed keep their
+        /// default port; 0 picks a free port. Example: `--listen pg=off`.
+        #[arg(long, value_name = "LIST", value_parser = listen::parse)]
+        listen: Option<listen::Listeners>,
+
+        /// Removed; use `--listen pg=<port>`.
+        #[arg(long, value_name = "PORT", hide = true)]
+        pg_port: Option<String>,
     },
 }
 
@@ -55,8 +70,17 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Some(Command::Serve { pg_port }) = args.command {
-        return runtime.block_on(serve(pg_port));
+    if let Some(Command::Serve { listen, pg_port }) = args.command {
+        if let Some(port) = pg_port {
+            Args::command()
+                .error(
+                    clap::error::ErrorKind::UnknownArgument,
+                    format!("--pg-port was removed; use --listen pg={port}"),
+                )
+                .exit();
+        }
+        let listeners = listen.unwrap_or_default();
+        return runtime.block_on(serve(listeners));
     }
     let session = Database::new().session();
 
@@ -92,29 +116,37 @@ fn main() -> ExitCode {
     }
 }
 
-/// `scratchdb serve` (pg-wire spec "Serve command", design D10).
-async fn serve(port: u16) -> ExitCode {
-    let listener = match scratchdb_pgwire::bind(port).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!(
-                "Error [io]: cannot listen on 127.0.0.1:{port}: {e}; choose another port with \
-                 --pg-port"
-            );
-            return ExitCode::FAILURE;
+/// `scratchdb serve` (server spec; flight-sql design D2): bind every
+/// listener first, then serve all protocols on one database until a signal.
+async fn serve(listeners: listen::Listeners) -> ExitCode {
+    let mut bound = Vec::new();
+    for listener in listeners.iter() {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, listener.port));
+        match TcpListener::bind(addr).await {
+            Ok(socket) => bound.push((listener.protocol, socket)),
+            Err(e) => {
+                eprintln!(
+                    "Error [io]: cannot listen on {addr}: {e}; choose another port with --listen"
+                );
+                return ExitCode::FAILURE;
+            }
         }
-    };
-    let port = match listener.local_addr() {
-        Ok(addr) => addr.port(),
-        Err(e) => {
-            eprintln!("Error [io]: cannot read the listening address: {e}");
-            return ExitCode::FAILURE;
+    }
+    let mut ports = Vec::new();
+    for (protocol, socket) in &bound {
+        match socket.local_addr() {
+            Ok(addr) => ports.push((*protocol, addr.port())),
+            Err(e) => {
+                eprintln!("Error [io]: cannot read the listening address: {e}");
+                return ExitCode::FAILURE;
+            }
         }
-    };
+    }
+    let port_of = |protocol| ports.iter().find(|(p, _)| *p == protocol).map(|(_, n)| *n);
     let from_env = std::env::var(PASSWORD_VAR).ok().filter(|p| !p.is_empty());
     let password = match &from_env {
         Some(p) => p.clone(),
-        None => match scratchdb_pgwire::generate_password() {
+        None => match scratchdb_core::auth::generate_password() {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("Error [internal]: cannot generate a password: {e}");
@@ -122,7 +154,7 @@ async fn serve(port: u16) -> ExitCode {
             }
         },
     };
-    let shutdown = match shutdown_signal() {
+    let signal = match shutdown_signal() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Error [internal]: cannot install signal handlers: {e}");
@@ -130,23 +162,70 @@ async fn serve(port: u16) -> ExitCode {
         }
     };
     let db = Database::with_bootstrap(Bootstrap {
-        pg_port: Some(port),
+        pg_port: port_of(Protocol::Pg),
+        flight_port: port_of(Protocol::Flight),
     });
-    let user = scratchdb_pgwire::USER;
-    eprintln!(
-        "scratchdb {} listening on 127.0.0.1:{port} (Postgres wire protocol)",
-        scratchdb_core::VERSION
-    );
-    if from_env.is_some() {
-        eprintln!("connect with: psql \"postgresql://{user}@127.0.0.1:{port}/scratchdb\"");
-        eprintln!("password: taken from {PASSWORD_VAR}");
-    } else {
+    for (protocol, port) in &ports {
         eprintln!(
-            "connect with: psql \"postgresql://{user}:{password}@127.0.0.1:{port}/scratchdb\""
+            "scratchdb {} listening on 127.0.0.1:{port} ({})",
+            scratchdb_core::VERSION,
+            protocol.label()
         );
     }
-    if let Err(e) = scratchdb_pgwire::serve(listener, db, &password, shutdown).await {
-        eprintln!("Error [io]: server failed: {e}");
+    let user = scratchdb_core::auth::USER;
+    for (protocol, port) in &ports {
+        match (protocol, &from_env) {
+            (Protocol::Pg, Some(_)) => {
+                eprintln!("connect with: psql \"postgresql://{user}@127.0.0.1:{port}/scratchdb\"")
+            }
+            (Protocol::Pg, None) => eprintln!(
+                "connect with: psql \"postgresql://{user}:{password}@127.0.0.1:{port}/scratchdb\""
+            ),
+            (Protocol::Flight, Some(_)) => eprintln!(
+                "connect with: grpc://127.0.0.1:{port} (user {user}, password from {PASSWORD_VAR})"
+            ),
+            (Protocol::Flight, None) => eprintln!(
+                "connect with: grpc://127.0.0.1:{port} (user {user}, password {password})"
+            ),
+        }
+    }
+
+    // One shutdown for all servers: the signal, or the first server failure.
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let stop = Arc::new(stop);
+    let on_signal = Arc::clone(&stop);
+    tokio::spawn(async move {
+        signal.await;
+        let _ = on_signal.send(true);
+    });
+    let mut servers = JoinSet::new();
+    for (protocol, socket) in bound {
+        let db = db.clone();
+        let password = password.clone();
+        let mut stopped = stopped.clone();
+        let shutdown = async move {
+            let _ = stopped.wait_for(|stop| *stop).await;
+        };
+        servers.spawn(async move {
+            let result = match protocol {
+                Protocol::Pg => scratchdb_pgwire::serve(socket, db, &password, shutdown).await,
+                Protocol::Flight => scratchdb_flight::serve(socket, db, &password, shutdown).await,
+            };
+            (protocol, result)
+        });
+    }
+    let mut failed = false;
+    while let Some(joined) = servers.join_next().await {
+        let error = match joined {
+            Ok((_, Ok(()))) => continue,
+            Ok((protocol, Err(e))) => format!("{} server failed: {e}", protocol.label()),
+            Err(e) => format!("server task failed: {e}"),
+        };
+        eprintln!("Error [io]: {error}");
+        failed = true;
+        let _ = stop.send(true);
+    }
+    if failed {
         return ExitCode::FAILURE;
     }
     eprintln!("scratchdb: shut down");

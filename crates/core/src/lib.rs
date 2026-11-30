@@ -7,12 +7,14 @@
 //! in-memory tables with enforced constraints, SQL-text column names, SQL type
 //! names, categorized errors, Parquet access by path and `read_parquet`, export
 //! with `COPY ... TO`, `SET GLOBAL`, and SQL introspection (including
-//! `scratchdb_memory()`), read-only bootstrap settings (`pg_port`), transaction
+//! `scratchdb_memory()`), read-only bootstrap settings (`pg_port`, `flight_port`), transaction
 //! statements as no-ops, prepared statements with parameters for interfaces
-//! that need result types before execution (Postgres wire), and a read-only
+//! that need result types before execution (Postgres wire, Flight SQL),
+//! streamed results, shared credentials (`auth`), and a read-only
 //! Postgres `pg_catalog` for Postgres clients such as psql.
 //! Behavior is specified in `openspec/specs/`.
 
+pub mod auth;
 mod client_settings;
 mod copy;
 mod database;
@@ -34,7 +36,7 @@ pub mod types;
 pub use database::{Bootstrap, CATALOG, DEFAULT_SCHEMA, Database};
 pub use error::{Error, ErrorCategory, Result};
 pub use prepared::Prepared;
-pub use session::{QueryResult, Session};
+pub use session::{QueryResult, ResultStream, Session};
 pub use statement::StatementKind;
 
 /// Version of scratchdb.

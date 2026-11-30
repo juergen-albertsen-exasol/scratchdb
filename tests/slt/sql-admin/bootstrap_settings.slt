@@ -1,5 +1,5 @@
 # spec: openspec/specs/sql-admin/spec.md — Bootstrap settings
-# ("Listed in SHOW ALL" and "Port of the running server": crates/core/tests/session.rs
+# ("Listed in SHOW ALL" and "Ports of the running server": crates/core/tests/session.rs
 # and crates/scratchdb/tests/serve.rs, since SHOW ALL cannot be filtered in SQL)
 
 # Scenario: No listener
@@ -8,17 +8,33 @@ SHOW pg_port
 ----
 pg_port NULL
 
+query TT
+SHOW flight_port
+----
+flight_port NULL
+
 # Scenario: Read-only
-statement error Error \[binding\]: .*pg_port.*read-only.*--pg-port
+statement error Error \[binding\]: .*pg_port.*read-only.*--listen
 SET pg_port = 6000
 
-statement error Error \[binding\]: .*pg_port.*read-only.*--pg-port
+statement error Error \[binding\]: .*pg_port.*read-only.*--listen
 SET GLOBAL pg_port = 6000
 
-statement error Error \[binding\]: .*pg_port.*read-only.*--pg-port
+statement error Error \[binding\]: .*pg_port.*read-only.*--listen
 SET pg_port TO 6000
+
+statement error Error \[binding\]: .*flight_port.*read-only.*--listen
+SET flight_port = 6000
+
+statement error Error \[binding\]: .*flight_port.*read-only.*--listen
+SET GLOBAL flight_port = 6000
 
 query TT
 SHOW pg_port
 ----
 pg_port NULL
+
+query TT
+SHOW flight_port
+----
+flight_port NULL

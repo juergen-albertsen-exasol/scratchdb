@@ -11,7 +11,7 @@ use datafusion::logical_expr::LogicalPlan;
 use datafusion::sql::sqlparser::tokenizer::Token;
 
 use crate::error::{Error, ErrorCategory, Result};
-use crate::session::{QueryResult, Session};
+use crate::session::{QueryResult, ResultStream, Session};
 use crate::sql::{significant_tokens, split_statements};
 use crate::statement::{StatementKind, classify};
 
@@ -153,6 +153,19 @@ impl Session {
         prepared: &Prepared,
         params: &[ScalarValue],
     ) -> Result<QueryResult> {
+        self.execute_prepared_stream(prepared, params)
+            .await?
+            .collect()
+            .await
+    }
+
+    /// [`Session::execute_prepared`], with the result's batches arriving as
+    /// the statement produces them.
+    pub async fn execute_prepared_stream(
+        &self,
+        prepared: &Prepared,
+        params: &[ScalarValue],
+    ) -> Result<ResultStream> {
         if params.len() != prepared.parameter_types.len() {
             return Err(Error::new(
                 ErrorCategory::Binding,
@@ -164,10 +177,10 @@ impl Session {
             ));
         }
         let Some(plan) = &prepared.plan else {
-            return self.execute_statement(&prepared.sql).await;
+            return self.execute_stream(&prepared.sql).await;
         };
         if params.is_empty() {
-            return self.run_planned(plan.clone()).await;
+            return self.run_planned_stream(plan.clone()).await;
         }
         let values = params
             .iter()
@@ -184,7 +197,7 @@ impl Session {
             })
             .collect::<Result<Vec<_>>>()?;
         let plan = plan.clone().with_param_values(ParamValues::from(values))?;
-        self.run_planned(plan).await
+        self.run_planned_stream(plan).await
     }
 }
 

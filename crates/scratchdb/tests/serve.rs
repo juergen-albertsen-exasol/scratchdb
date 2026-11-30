@@ -1,16 +1,33 @@
-//! pg-wire spec "Serve command", "Listen on localhost only", "Password
-//! authentication" (generated and environment passwords), and sql-admin
-//! "Bootstrap settings" (port of the running server), against the binary.
+//! server spec ("Serve command", "Listener selection", "Listen on localhost
+//! only", "Server password") and sql-admin "Bootstrap settings" (ports of the
+//! running server), against the binary.
 
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use arrow_flight::flight_service_client::FlightServiceClient;
+use arrow_flight::sql::client::FlightSqlServiceClient;
+use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt};
+use arrow_flight::{FlightDescriptor, HandshakeRequest};
 use assert_cmd::cargo::cargo_bin;
+use datafusion::arrow::array::{Array, AsArray};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::DataType;
+use futures::TryStreamExt;
+use prost::Message;
 use tokio_postgres::{Client, NoTls};
+use tonic::transport::Channel;
+
+fn encode(cmd: impl ProstMessageExt) -> Vec<u8> {
+    cmd.as_any().encode_to_vec()
+}
+
+const PG: &str = "(Postgres wire protocol)";
+const FLIGHT: &str = "(Arrow Flight SQL)";
 
 /// A spawned `scratchdb serve`, with its stderr lines.
 struct Serve {
@@ -48,8 +65,11 @@ impl Serve {
         }
     }
 
-    /// Wait for a stderr line containing `needle`.
+    /// Wait for a stderr line containing `needle` (also among lines seen).
     fn wait_for(&mut self, needle: &str) -> String {
+        if let Some(line) = self.stderr.iter().find(|l| l.contains(needle)) {
+            return line.clone();
+        }
         loop {
             match self.lines.recv_timeout(Duration::from_secs(20)) {
                 Ok(line) => {
@@ -63,22 +83,29 @@ impl Serve {
         }
     }
 
-    /// Port and password (if printed) from the startup lines.
-    fn started(&mut self) -> (u16, Option<String>) {
-        let listening = self.wait_for("listening on 127.0.0.1:");
-        let port = listening
-            .split("127.0.0.1:")
-            .nth(1)
-            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
-            .and_then(|p| p.parse().ok())
-            .unwrap_or_else(|| panic!("no port in {listening:?}"));
-        let connect = self.wait_for("psql \"postgresql://scratchdb");
-        let password = connect
-            .split("postgresql://scratchdb:")
+    /// The port of the `listening on` line for `protocol` (PG or FLIGHT).
+    fn port(&mut self, protocol: &str) -> u16 {
+        let line = self.wait_for(protocol);
+        port_after(&line, "listening on 127.0.0.1:")
+    }
+
+    /// Wait until the server printed its last startup line (the hints come
+    /// after all `listening on` lines).
+    fn ready(&mut self) {
+        self.wait_for("connect with:");
+        // Collect the remaining startup lines.
+        while let Ok(line) = self.lines.recv_timeout(Duration::from_millis(300)) {
+            self.stderr.push(line);
+        }
+    }
+
+    /// The password in the psql hint, if printed.
+    fn psql_password(&mut self) -> Option<String> {
+        let hint = self.wait_for("psql \"postgresql://scratchdb");
+        hint.split("postgresql://scratchdb:")
             .nth(1)
             .and_then(|rest| rest.split('@').next())
-            .map(str::to_string);
-        (port, password)
+            .map(str::to_string)
     }
 
     fn signal(&self, name: &str) {
@@ -115,11 +142,57 @@ impl Drop for Serve {
     }
 }
 
+fn port_after(line: &str, prefix: &str) -> u16 {
+    line.split(prefix)
+        .nth(1)
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("no port in {line:?}"))
+}
+
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Runtime::new().unwrap_or_else(|e| panic!("{e}"))
 }
 
-async fn connect(port: u16, password: &str) -> Result<Client, tokio_postgres::Error> {
+/// Run `scratchdb <args>` to completion.
+fn run(args: &[&str]) -> Output {
+    Command::new(cargo_bin("scratchdb"))
+        .args(args)
+        .stdin(Stdio::null())
+        .env_remove("SCRATCHDB_PASSWORD")
+        .output()
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Assert exit code 2 and that stderr contains each fragment.
+#[track_caller]
+fn usage_error(args: &[&str], fragments: &[&str]) {
+    let out = run(args);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+    for fragment in fragments {
+        assert!(stderr.contains(fragment), "{args:?}: {stderr}");
+    }
+}
+
+/// Held by tests that use the default ports, so they do not run at once.
+static DEFAULT_PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn default_ports() -> std::sync::MutexGuard<'static, ()> {
+    DEFAULT_PORTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Fail clearly when a scenario's default port is in use on this machine.
+fn require_free(port: u16) {
+    match std::net::TcpListener::bind(("127.0.0.1", port)) {
+        Ok(probe) => drop(probe),
+        Err(e) => panic!("port {port} is taken on this machine ({e}); free it to run this test"),
+    }
+}
+
+async fn pg(port: u16, password: &str) -> Result<Client, tokio_postgres::Error> {
     let conn =
         format!("host=127.0.0.1 port={port} user=scratchdb password={password} dbname=scratchdb");
     let (client, connection) = tokio_postgres::connect(&conn, NoTls).await?;
@@ -129,65 +202,172 @@ async fn connect(port: u16, password: &str) -> Result<Client, tokio_postgres::Er
     Ok(client)
 }
 
-async fn select_one(client: &Client) -> i64 {
-    let row = client
-        .query_one("SELECT 1 AS a", &[])
+async fn pg_text(client: &Client, sql: &str) -> Vec<Vec<Option<String>>> {
+    let messages = client
+        .simple_query(sql)
         .await
-        .unwrap_or_else(|e| panic!("{e}"));
-    row.get(0)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    messages
+        .into_iter()
+        .filter_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(row) => Some(
+                (0..row.len())
+                    .map(|i| row.get(i).map(str::to_string))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect()
 }
 
-// Scenario: Start on a free port; Generated password; Port of the running server
+async fn flight(port: u16, password: &str) -> Result<FlightSqlServiceClient<Channel>, String> {
+    let channel = Channel::from_shared(format!("http://127.0.0.1:{port}"))
+        .map_err(|e| e.to_string())?
+        .connect()
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut client = FlightSqlServiceClient::new(channel);
+    client
+        .handshake("scratchdb", password)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(client)
+}
+
+/// Rows of a Flight SQL query, as text (`None` for NULL).
+async fn flight_text(
+    client: &mut FlightSqlServiceClient<Channel>,
+    sql: &str,
+) -> Vec<Vec<Option<String>>> {
+    let info = client
+        .execute(sql.to_string(), None)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let ticket = info.endpoint[0]
+        .ticket
+        .clone()
+        .unwrap_or_else(|| panic!("no ticket"));
+    let batches: Vec<_> = client
+        .do_get(ticket)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .try_collect()
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let mut rows = Vec::new();
+    for batch in batches {
+        let columns: Vec<_> = batch
+            .columns()
+            .iter()
+            .map(|c| cast(c, &DataType::Utf8).unwrap_or_else(|e| panic!("{e}")))
+            .collect();
+        for i in 0..batch.num_rows() {
+            rows.push(
+                columns
+                    .iter()
+                    .map(|c| {
+                        let s = c.as_string::<i32>();
+                        (!s.is_null(i)).then(|| s.value(i).to_string())
+                    })
+                    .collect(),
+            );
+        }
+    }
+    rows
+}
+
+fn row(values: &[&str]) -> Vec<Vec<Option<String>>> {
+    vec![values.iter().map(|v| Some(v.to_string())).collect()]
+}
+
+fn setting(name: &str, value: Option<String>) -> Vec<Vec<Option<String>>> {
+    vec![vec![Some(name.to_string()), value]]
+}
+
+// Scenario: Start with the default listeners
 #[test]
-fn start_on_a_free_port_with_generated_password() {
-    let mut serve = Serve::spawn(&["--pg-port", "0"], None);
-    let (port, password) = serve.started();
-    assert_ne!(port, 0);
-    let password = password.unwrap_or_else(|| panic!("no password printed"));
-    assert_eq!(password.len(), 24, "{password}");
-    assert!(password.chars().all(|c| c.is_ascii_alphanumeric()));
+fn start_with_the_default_listeners() {
+    let _ports = default_ports();
+    require_free(5433);
+    require_free(50051);
+    let mut serve = Serve::spawn(&[], Some("default-pw"));
+    assert_eq!(serve.port(PG), 5433);
+    assert_eq!(serve.port(FLIGHT), 50051);
+    serve.ready();
     runtime().block_on(async {
-        let client = connect(port, &password)
+        let client = pg(5433, "default-pw")
             .await
             .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(select_one(&client).await, 1);
-        let shown = client
-            .query_one("SHOW pg_port", &[])
+        assert_eq!(pg_text(&client, "SELECT 1 AS a").await, row(&["1"]));
+        let mut client = flight(50051, "default-pw")
             .await
             .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(shown.get::<_, String>(1), port.to_string());
+        assert_eq!(flight_text(&mut client, "SELECT 1 AS a").await, row(&["1"]));
     });
 }
 
-// Scenario: Start on the default port
+// Scenario: Both protocols serve one database; sql-admin Bootstrap settings:
+// Ports of the running server
 #[test]
-fn start_on_the_default_port() {
-    // The scenario needs port 5433; fail clearly if this machine uses it.
-    match std::net::TcpListener::bind(("127.0.0.1", 5433)) {
-        Ok(probe) => drop(probe),
-        Err(e) => panic!("port 5433 is taken on this machine ({e}); free it to run this test"),
-    }
-    let mut serve = Serve::spawn(&[], Some("default-port-pw"));
-    let (port, _) = serve.started();
-    assert_eq!(port, 5433);
+fn both_protocols_serve_one_database() {
+    let mut serve = Serve::spawn(&["--listen", "pg=0,flight=0"], Some("shared-pw"));
+    let (p, f) = (serve.port(PG), serve.port(FLIGHT));
+    assert_ne!(p, 0);
+    assert_ne!(f, 0);
+    serve.ready();
     runtime().block_on(async {
-        let client = connect(5433, "default-port-pw")
+        let client = pg(p, "shared-pw").await.unwrap_or_else(|e| panic!("{e}"));
+        pg_text(&client, "CREATE TABLE shared (id INTEGER)").await;
+        pg_text(&client, "INSERT INTO shared VALUES (1), (2)").await;
+        let mut fl = flight(f, "shared-pw")
             .await
             .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(select_one(&client).await, 1);
+        assert_eq!(
+            flight_text(&mut fl, "SELECT count(*) AS n FROM shared").await,
+            row(&["2"])
+        );
+        for (name, port) in [("pg_port", p), ("flight_port", f)] {
+            let expected = setting(name, Some(port.to_string()));
+            assert_eq!(pg_text(&client, &format!("SHOW {name}")).await, expected);
+            assert_eq!(
+                flight_text(&mut fl, &format!("SHOW {name}")).await,
+                expected
+            );
+        }
     });
 }
 
 // Scenario: Stop with a signal
 #[test]
 fn stop_with_a_signal() {
-    let mut serve = Serve::spawn(&["--pg-port", "0"], Some("signal-pw"));
-    let (port, _) = serve.started();
+    let mut serve = Serve::spawn(&["--listen", "pg=0,flight=0"], Some("signal-pw"));
+    let (p, f) = (serve.port(PG), serve.port(FLIGHT));
+    serve.ready();
     let rt = runtime();
-    let client = rt.block_on(async {
-        connect(port, "signal-pw")
-            .await
+    let (client, mut raw, authorization) = rt.block_on(async {
+        let client = pg(p, "signal-pw").await.unwrap_or_else(|e| panic!("{e}"));
+        let channel = Channel::from_shared(format!("http://127.0.0.1:{f}"))
             .unwrap_or_else(|e| panic!("{e}"))
+            .connect()
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut raw = FlightServiceClient::new(channel);
+        let mut request = tonic::Request::new(futures::stream::iter([HandshakeRequest::default()]));
+        let basic = base64_basic("scratchdb", "signal-pw");
+        request.metadata_mut().insert(
+            "authorization",
+            basic.parse().unwrap_or_else(|e| panic!("{e}")),
+        );
+        let response = raw
+            .handshake(request)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let authorization = response
+            .metadata()
+            .get("authorization")
+            .cloned()
+            .unwrap_or_else(|| panic!("no token"));
+        (client, raw, authorization)
     });
     serve.signal("TERM");
     let status = serve.wait();
@@ -195,27 +375,42 @@ fn stop_with_a_signal() {
     rt.block_on(async {
         assert!(client.simple_query("SELECT 1").await.is_err());
         assert!(client.is_closed());
+        let cmd = CommandStatementQuery {
+            query: "SELECT 1".into(),
+            transaction_id: None,
+        };
+        let mut request = tonic::Request::new(FlightDescriptor::new_cmd(encode(cmd)));
+        request
+            .metadata_mut()
+            .insert("authorization", authorization);
+        match raw.get_flight_info(request).await {
+            Ok(_) => panic!("the server still answers"),
+            Err(s) => assert_eq!(s.code(), tonic::Code::Unavailable, "{s}"),
+        }
     });
+}
+
+fn base64_basic(user: &str, password: &str) -> String {
+    use base64::Engine;
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
+    )
 }
 
 // Scenario: Stop with a signal (Ctrl-C)
 #[test]
 fn stop_with_sigint() {
-    let mut serve = Serve::spawn(&["--pg-port", "0"], Some("signal-pw"));
-    serve.started();
+    let mut serve = Serve::spawn(&["--listen", "pg=0,flight=0"], Some("signal-pw"));
+    serve.ready();
     serve.signal("INT");
     assert_eq!(serve.wait().code(), Some(0));
 }
 
-// Scenario: Port option without serve
+// Scenario: Listen option without serve
 #[test]
-fn port_option_without_serve() {
-    let out = Command::new(cargo_bin("scratchdb"))
-        .args(["--pg-port", "6000", "-c", "SELECT 1"])
-        .output()
-        .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("Usage"));
+fn listen_option_without_serve() {
+    usage_error(&["--listen", "pg=6000", "-c", "SELECT 1"], &["Usage"]);
 }
 
 // Scenario: Command option with serve
@@ -226,53 +421,182 @@ fn command_option_with_serve() {
         vec!["-c", "SELECT 1", "serve"],
         vec!["serve", "--format", "csv"],
     ] {
-        let out = Command::new(cargo_bin("scratchdb"))
-            .args(&args)
-            .output()
-            .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(out.status.code(), Some(2), "{args:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("Usage"),
-            "{args:?}"
-        );
+        usage_error(&args, &["Usage"]);
     }
+}
+
+// Scenario: Turn one protocol off
+#[test]
+fn turn_one_protocol_off() {
+    let _ports = default_ports();
+    require_free(50051);
+    let mut serve = Serve::spawn(&["--listen", "pg=off"], Some("only-pw"));
+    assert_eq!(serve.port(FLIGHT), 50051);
+    serve.ready();
+    assert!(
+        !serve.stderr.iter().any(|l| l.contains(PG)),
+        "{:?}",
+        serve.stderr
+    );
+    runtime().block_on(async {
+        let mut client = flight(50051, "only-pw")
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            flight_text(&mut client, "SHOW pg_port").await,
+            setting("pg_port", None)
+        );
+    });
+}
+
+// Scenario: Only Postgres wire on a chosen port
+#[test]
+fn only_postgres_wire() {
+    let mut serve = Serve::spawn(&["--listen", "pg=0,flight=off"], Some("only-pw"));
+    let p = serve.port(PG);
+    assert_ne!(p, 0);
+    serve.ready();
+    assert!(
+        !serve.stderr.iter().any(|l| l.contains(FLIGHT)),
+        "{:?}",
+        serve.stderr
+    );
+    runtime().block_on(async {
+        let client = pg(p, "only-pw").await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            pg_text(&client, "SHOW flight_port").await,
+            setting("flight_port", None)
+        );
+    });
+}
+
+// Scenario: Unlisted protocols keep their defaults
+#[test]
+fn unlisted_protocols_keep_their_defaults() {
+    let _ports = default_ports();
+    require_free(5433);
+    let mut serve = Serve::spawn(&["--listen", "flight=0"], Some("default-pw"));
+    assert_ne!(serve.port(FLIGHT), 0);
+    assert_eq!(serve.port(PG), 5433);
+}
+
+// Scenario: Default port for an entry without a port
+#[test]
+fn default_port_for_an_entry_without_a_port() {
+    let _ports = default_ports();
+    require_free(50051);
+    let mut serve = Serve::spawn(&["--listen", "pg=off,flight"], Some("default-pw"));
+    assert_eq!(serve.port(FLIGHT), 50051);
+    serve.ready();
+    assert!(
+        !serve.stderr.iter().any(|l| l.contains(PG)),
+        "{:?}",
+        serve.stderr
+    );
+}
+
+// Scenario: Every protocol off
+#[test]
+fn every_protocol_off() {
+    usage_error(
+        &["serve", "--listen", "pg=off,flight=off"],
+        &["at least one"],
+    );
+}
+
+// Scenario: Unknown protocol name
+#[test]
+fn unknown_protocol_name() {
+    usage_error(
+        &["serve", "--listen", "http=8080"],
+        &["http", "pg", "flight"],
+    );
+}
+
+// Scenario: Duplicate protocol
+#[test]
+fn duplicate_protocol() {
+    usage_error(&["serve", "--listen", "pg=0,pg=off"], &["pg"]);
+}
+
+// Scenario: Bad port
+#[test]
+fn bad_port() {
+    usage_error(&["serve", "--listen", "pg=70000"], &["pg=70000"]);
+    usage_error(&["serve", "--listen", "flight=abc"], &["flight=abc"]);
+}
+
+// Scenario: Empty entry
+#[test]
+fn empty_entry() {
+    usage_error(&["serve", "--listen", "pg=0,"], &[]);
+    usage_error(&["serve", "--listen", ""], &[]);
+}
+
+// Scenario: Removed pg-port option
+#[test]
+fn removed_pg_port_option() {
+    usage_error(&["serve", "--pg-port", "6000"], &["--listen pg=6000"]);
+}
+
+// Scenario: Explicit localhost host
+#[test]
+fn explicit_localhost_host() {
+    let mut serve = Serve::spawn(&["--listen", "pg=off,flight=127.0.0.1:0"], Some("host-pw"));
+    assert_ne!(serve.port(FLIGHT), 0);
+}
+
+// Scenario: Other host rejected
+#[test]
+fn other_host_rejected() {
+    usage_error(&["serve", "--listen", "pg=0.0.0.0:5433"], &["127.0.0.1"]);
+    usage_error(&["serve", "--listen", "flight=localhost:0"], &["127.0.0.1"]);
+}
+
+/// Assert that `scratchdb serve --listen <listen>` fails to bind `port`.
+#[track_caller]
+fn bind_fails(listen: &str, port: u16) {
+    let out = run(&["serve", "--listen", listen]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("Error [io]:"), "{stderr}");
+    assert!(stderr.contains(&port.to_string()), "{stderr}");
+    assert!(stderr.contains("--listen"), "{stderr}");
+    assert!(!stderr.contains("listening on"), "{stderr}");
 }
 
 // Scenario: Port already taken
 #[test]
 fn port_already_taken() {
     let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap_or_else(|e| panic!("{e}"));
-    let port = taken
-        .local_addr()
-        .unwrap_or_else(|e| panic!("{e}"))
-        .port()
-        .to_string();
-    let out = Command::new(cargo_bin("scratchdb"))
-        .args(["serve", "--pg-port", &port])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|e| panic!("{e}"));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("Error [io]:"), "{stderr}");
-    assert!(stderr.contains(&port), "{stderr}");
-    assert!(stderr.contains("--pg-port"), "{stderr}");
+    let port = taken.local_addr().unwrap_or_else(|e| panic!("{e}")).port();
+    bind_fails(&format!("pg=0,flight={port}"), port);
+}
+
+// Scenario: Same port for both protocols
+#[test]
+fn same_port_for_both_protocols() {
+    let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap_or_else(|e| panic!("{e}"));
+    let port = probe.local_addr().unwrap_or_else(|e| panic!("{e}")).port();
+    drop(probe);
+    bind_fails(&format!("pg={port},flight={port}"), port);
 }
 
 // Scenario: Not reachable on other addresses
 #[test]
 fn not_reachable_on_other_addresses() {
-    let mut serve = Serve::spawn(&["--pg-port", "0"], Some("addr-pw"));
-    let (port, _) = serve.started();
-    let reachable = |ip: std::net::IpAddr| {
+    let mut serve = Serve::spawn(&["--listen", "pg=0,flight=0"], Some("addr-pw"));
+    let ports = [serve.port(PG), serve.port(FLIGHT)];
+    let reachable = |ip: std::net::IpAddr, port: u16| {
         // Refused or timed out: either way nothing listens there.
         std::net::TcpStream::connect_timeout(&(ip, port).into(), Duration::from_secs(2)).is_ok()
     };
-    assert!(reachable(std::net::Ipv4Addr::LOCALHOST.into()));
-    // Not bound on IPv6 loopback, nor on other local addresses.
-    assert!(!reachable(std::net::Ipv6Addr::LOCALHOST.into()));
-    if let Some(ip) = non_loopback_ipv4() {
-        assert!(!reachable(ip.into()), "{ip}");
+    for port in ports {
+        assert!(reachable(std::net::Ipv4Addr::LOCALHOST.into(), port));
+        assert!(!reachable(std::net::Ipv6Addr::LOCALHOST.into(), port));
+        if let Some(ip) = non_loopback_ipv4() {
+            assert!(!reachable(ip.into(), port), "{ip}");
+        }
     }
 }
 
@@ -287,24 +611,62 @@ fn non_loopback_ipv4() -> Option<std::net::Ipv4Addr> {
     }
 }
 
-// Scenario: Password from the environment
+// Scenario: Generated password
 #[test]
-fn password_from_the_environment() {
-    let mut serve = Serve::spawn(&["--pg-port", "0"], Some("s3cret-pw"));
-    let (port, printed) = serve.started();
-    assert_eq!(printed, None);
+fn generated_password() {
+    let mut serve = Serve::spawn(&["--listen", "pg=0,flight=0"], None);
+    let (p, f) = (serve.port(PG), serve.port(FLIGHT));
+    let password = serve
+        .psql_password()
+        .unwrap_or_else(|| panic!("no password printed"));
+    assert_eq!(password.len(), 24, "{password}");
+    assert!(password.chars().all(|c| c.is_ascii_alphanumeric()));
+    let hint = serve.wait_for("grpc://");
     assert!(
-        serve.stderr.iter().any(|l| l.contains(&format!(
-            "psql \"postgresql://scratchdb@127.0.0.1:{port}/scratchdb\""
-        ))),
-        "{:?}",
-        serve.stderr
+        hint.contains(&format!(
+            "grpc://127.0.0.1:{f} (user scratchdb, password {password})"
+        )),
+        "{hint}"
     );
     runtime().block_on(async {
-        let client = connect(port, "s3cret-pw")
+        let client = pg(p, &password).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(pg_text(&client, "SELECT 1 AS a").await, row(&["1"]));
+        let mut fl = flight(f, &password).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(flight_text(&mut fl, "SELECT 1 AS a").await, row(&["1"]));
+    });
+}
+
+// Scenario: Password from the environment; Password not in settings
+#[test]
+fn password_from_the_environment() {
+    let mut serve = Serve::spawn(&["--listen", "pg=0,flight=0"], Some("s3cret-pw"));
+    let (p, f) = (serve.port(PG), serve.port(FLIGHT));
+    assert_eq!(serve.psql_password(), None);
+    serve.ready();
+    for hint in [
+        format!("psql \"postgresql://scratchdb@127.0.0.1:{p}/scratchdb\""),
+        format!("grpc://127.0.0.1:{f} (user scratchdb, password from SCRATCHDB_PASSWORD)"),
+    ] {
+        assert!(
+            serve.stderr.iter().any(|l| l.contains(&hint)),
+            "{hint} not in {:?}",
+            serve.stderr
+        );
+    }
+    runtime().block_on(async {
+        let client = pg(p, "s3cret-pw").await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(pg_text(&client, "SELECT 1 AS a").await, row(&["1"]));
+        let mut fl = flight(f, "s3cret-pw")
             .await
             .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(select_one(&client).await, 1);
+        let all = flight_text(&mut fl, "SHOW ALL").await;
+        assert!(!all.is_empty());
+        for r in all {
+            for value in r.into_iter().flatten() {
+                assert!(!value.contains("password"), "{value}");
+                assert!(!value.contains("s3cret-pw"), "{value}");
+            }
+        }
     });
     serve.signal("TERM");
     serve.wait();
@@ -314,11 +676,18 @@ fn password_from_the_environment() {
 // Scenario: Empty password variable
 #[test]
 fn empty_password_variable() {
-    let mut serve = Serve::spawn(&["--pg-port", "0"], Some(""));
-    let (port, password) = serve.started();
-    let password = password.unwrap_or_else(|| panic!("no generated password"));
-    assert_eq!(password.len(), 24);
+    let mut serve = Serve::spawn(&["--listen", "pg=off,flight=0"], Some(""));
+    let f = serve.port(FLIGHT);
+    let hint = serve.wait_for("grpc://");
+    let password = hint
+        .split("password ")
+        .nth(1)
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or_else(|| panic!("no password in {hint}"))
+        .to_string();
+    assert_eq!(password.len(), 24, "{password}");
+    assert!(password.chars().all(|c| c.is_ascii_alphanumeric()));
     runtime().block_on(async {
-        assert!(connect(port, &password).await.is_ok());
+        assert!(flight(f, &password).await.is_ok());
     });
 }

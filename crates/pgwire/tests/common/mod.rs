@@ -57,6 +57,7 @@ impl Server {
         let port = listener.local_addr().must().port();
         let db = Database::with_bootstrap(Bootstrap {
             pg_port: Some(port),
+            flight_port: None,
         });
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {

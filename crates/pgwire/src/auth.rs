@@ -17,8 +17,7 @@ use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 
 use crate::errors::fatal_error;
 
-/// The only user in step 3a; it becomes the built-in admin in step 4.
-pub const USER: &str = "scratchdb";
+use scratchdb_core::auth::USER;
 
 const ITERATIONS: usize = 4096;
 

@@ -16,6 +16,8 @@ thiserror.workspace = true
 sysinfo.workspace = true
 datafusion-pg-catalog.workspace = true
 postgres-types.workspace = true
+getrandom.workspace = true
+futures.workspace = true
 
 [dev-dependencies]
 sqllogictest.workspace = true
@@ -24,6 +26,7 @@ tokio.workspace = true
 async-trait.workspace = true
 datafusion.workspace = true
 sysinfo.workspace = true
+futures.workspace = true
 
 [[test]]
 name = "slt"

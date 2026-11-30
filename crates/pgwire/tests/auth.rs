@@ -1,6 +1,7 @@
-//! pg-wire spec: "Password authentication" (in-process parts) and "Server
-//! parameters". Generated and environment passwords are tested with the
-//! binary in crates/scratchdb/tests/serve.rs.
+//! pg-wire spec: "Password authentication" and "Server parameters"; server
+//! spec "Server password" (password not in settings, over the Postgres wire).
+//! Generated and environment passwords are tested with the binary in
+//! crates/scratchdb/tests/serve.rs.
 
 mod common;
 
@@ -45,7 +46,7 @@ async fn any_database_name() {
     assert_eq!(row.get::<_, i64>(0), 1);
 }
 
-// Scenario: Password not in settings
+// server spec — Scenario: Password not in settings
 #[tokio::test]
 async fn password_not_in_settings() {
     let server = Server::start().await;

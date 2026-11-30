@@ -2,7 +2,7 @@
 //! (sql-admin spec "Global settings", memory-management spec; memory-limit
 //! design D2): `SET GLOBAL`, `SET memory_limit`, `SHOW memory_limit`,
 //! `SHOW ALL`, DataFusion's `datafusion.runtime.memory_limit`, and the
-//! read-only bootstrap setting `pg_port`.
+//! read-only bootstrap settings `pg_port` and `flight_port`.
 
 use std::sync::Arc;
 
@@ -20,23 +20,35 @@ use crate::session::{QueryResult, Session};
 /// DataFusion's per-session memory limit, which would replace the shared pool.
 const DATAFUSION_MEMORY_LIMIT: &str = "datafusion.runtime.memory_limit";
 
-/// Read-only bootstrap setting: the Postgres wire port (sql-admin spec
+/// Read-only bootstrap settings: the listener ports (sql-admin spec
 /// "Bootstrap settings").
 const PG_PORT: &str = "pg_port";
+const FLIGHT_PORT: &str = "flight_port";
+const BOOTSTRAP: [&str; 2] = [FLIGHT_PORT, PG_PORT];
+
+/// The bootstrap setting `name` stands for, if any.
+fn bootstrap_setting(name: &str) -> Option<&'static str> {
+    BOOTSTRAP
+        .into_iter()
+        .find(|setting| setting.eq_ignore_ascii_case(name))
+}
 
 fn read_only(name: &str) -> Error {
+    let protocol = if name == FLIGHT_PORT { "flight" } else { "pg" };
     binding(format!(
-        "{name} is a read-only setting fixed at startup; start scratchdb serve with --pg-port \
-         <port> to change it"
+        "{name} is a read-only setting fixed at startup; start scratchdb serve with --listen \
+         {protocol}=<port> to change it"
     ))
 }
 
-fn pg_port_value(session: &Session) -> Option<String> {
-    session
-        .database()
-        .bootstrap()
-        .pg_port
-        .map(|p| p.to_string())
+fn bootstrap_value(session: &Session, name: &str) -> Option<String> {
+    let bootstrap = session.database().bootstrap();
+    let port = if name == FLIGHT_PORT {
+        bootstrap.flight_port
+    } else {
+        bootstrap.pg_port
+    };
+    port.map(|p| p.to_string())
 }
 
 fn is_word(token: &Token, word: &str) -> bool {
@@ -94,8 +106,8 @@ fn set(session: &Session, rest: &[Token]) -> Option<Result<QueryResult>> {
             .map(|()| QueryResult::empty());
         return Some(result);
     }
-    if name.eq_ignore_ascii_case(PG_PORT) {
-        return Some(Err(read_only(PG_PORT)));
+    if let Some(name) = bootstrap_setting(&name) {
+        return Some(Err(read_only(name)));
     }
     if name.eq_ignore_ascii_case(MEMORY_LIMIT) {
         return Some(Err(binding(format!(
@@ -118,8 +130,8 @@ fn set_global(session: &Session, rest: &[Token]) -> Result<QueryResult> {
             "expected SET GLOBAL <name> = <value>",
         ));
     };
-    if name.eq_ignore_ascii_case(PG_PORT) {
-        return Err(read_only(PG_PORT));
+    if let Some(name) = bootstrap_setting(&name) {
+        return Err(read_only(name));
     }
     if !name.eq_ignore_ascii_case(MEMORY_LIMIT) {
         return Err(if is_session_setting(session, &name) {
@@ -198,10 +210,10 @@ async fn show(session: &Session, rest: &[Token]) -> Option<Result<QueryResult>> 
         let value = session.client_settings().get(name);
         return Some(name_value_rows(vec![(name.to_string(), value)]));
     }
-    if name.eq_ignore_ascii_case(PG_PORT) {
+    if let Some(name) = bootstrap_setting(&name) {
         return Some(name_value_rows(vec![(
-            PG_PORT.to_string(),
-            pg_port_value(session),
+            name.to_string(),
+            bootstrap_value(session, name),
         )]));
     }
     if name.eq_ignore_ascii_case(MEMORY_LIMIT) {
@@ -241,7 +253,9 @@ async fn show_all(session: &Session) -> Result<QueryResult> {
         MEMORY_LIMIT.to_string(),
         Some(format_size(session.database().pool().limit())),
     ));
-    rows.push((PG_PORT.to_string(), pg_port_value(session)));
+    for name in BOOTSTRAP {
+        rows.push((name.to_string(), bootstrap_value(session, name)));
+    }
     for name in client_settings::NAMES {
         rows.push((name.to_string(), session.client_settings().get(name)));
     }

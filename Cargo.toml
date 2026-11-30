@@ -15,6 +15,7 @@ publish = false
 scratchdb-core = { path = "crates/core" }
 scratchdb-cli = { path = "crates/cli" }
 scratchdb-pgwire = { path = "crates/pgwire" }
+scratchdb-flight = { path = "crates/flight" }
 datafusion = "=56.0.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
 async-trait = "0.1.92"
@@ -41,6 +42,13 @@ fallible-iterator = "0.2.0"
 # Postgres system catalog (pg-catalog design D1). Git rev: the first commit on
 # DataFusion 56 / arrow 60; switch to a crates.io release once one supports it.
 datafusion-pg-catalog = { git = "https://github.com/datafusion-contrib/datafusion-postgres", rev = "9972f6ef7756e9d0662aa582a653bd332c79e1e5", default-features = false }
+# Arrow Flight SQL server (flight-sql design D1). arrow-flight must match the
+# arrow version DataFusion uses; upgrade them together.
+arrow-flight = { version = "=60.2.0", features = ["flight-sql"] }
+tonic = { version = "=0.14.9", features = ["transport"] }
+prost = "0.14.1"
+tokio-stream = { version = "0.1", features = ["net"] }
+base64 = "0.23"
 sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }
 
 [workspace.lints.rust]

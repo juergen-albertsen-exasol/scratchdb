@@ -1,89 +1,26 @@
 # pg-wire Specification
 
 ## Purpose
-The Postgres wire protocol interface: `scratchdb serve` runs a server on
-127.0.0.1 that psql, Postgres drivers (psycopg, pgjdbc) and tools connect to,
-authenticated with SCRAM-SHA-256 as the single user `scratchdb`. Each
-connection is a session of one shared in-memory database; statements run
-through the same session layer as the CLI, with results as Postgres types,
-Postgres command tags, and SQLSTATEs derived from the error category. Like
-every interface, it only transports SQL: psql's `\dt` and `\d` work through
-the `pg_catalog` schema of the `pg-catalog` capability, which every interface
-has. Catalog browsing for BI tools and users and permissions come later.
+The Postgres wire protocol interface of `scratchdb serve` (see the `server`
+capability for starting, listeners and the password): psql, Postgres drivers
+(psycopg, pgjdbc) and tools connect to it, authenticated with SCRAM-SHA-256 as
+the single user `scratchdb`. Each connection is a session of the server's one
+shared in-memory database. Statements run through the same session layer as
+the CLI, with results as Postgres types, Postgres command tags, and SQLSTATEs
+derived from the error category. Like every interface, it only transports SQL:
+psql's `\dt` and `\d` work through the `pg_catalog` schema of the `pg-catalog`
+capability, which every interface has. Catalog browsing for BI tools, and
+users and permissions, come later.
+
 ## Requirements
-### Requirement: Serve command
-`scratchdb serve` SHALL start a server in the foreground that holds one
-database for the lifetime of the process and accepts Postgres wire protocol
-connections until it receives SIGINT (Ctrl-C) or SIGTERM. It SHALL then stop
-accepting connections, close open connections and exit with code 0. On
-startup it SHALL write to stderr a line containing `listening on
-127.0.0.1:<port>` with the actual port. `serve` SHALL accept the option
-`--pg-port <port>` (default `5433`; `0` picks a free port chosen by the
-operating system). `--pg-port` without `serve`, and `-c` or `--format` with
-`serve`, SHALL fail with a usage message on stderr and exit code 2. Without
-`serve`, the binary SHALL behave as before (shell, `-c`, stdin), with its own
-database and no listener.
-
-#### Scenario: Start on the default port
-- **WHEN** `scratchdb serve` is started and port 5433 is free
-- **THEN** stderr contains `listening on 127.0.0.1:5433` and a client can connect to `127.0.0.1:5433` and execute `SELECT 1 AS a`, receiving the single row `1`
-
-#### Scenario: Start on a free port
-- **WHEN** `scratchdb serve --pg-port 0` is started
-- **THEN** stderr contains `listening on 127.0.0.1:<p>` for some port `p` other than 0, and a client can connect on port `p`
-
-#### Scenario: Stop with a signal
-- **WHEN** a running `scratchdb serve` with one open client connection receives SIGTERM
-- **THEN** the process exits with code 0 and the client's connection is closed
-
-#### Scenario: Port option without serve
-- **WHEN** `scratchdb --pg-port 6000 -c "SELECT 1"` is run
-- **THEN** a usage message is written to stderr and the exit code is 2
-
-#### Scenario: Command option with serve
-- **WHEN** `scratchdb serve -c "SELECT 1"` is run
-- **THEN** a usage message is written to stderr and the exit code is 2
-
-### Requirement: Listen on localhost only
-The server SHALL listen on `127.0.0.1` only, never on other addresses. If the
-port cannot be bound, `serve` SHALL write `Error [io]: ` followed by a message
-containing the port number and `--pg-port` to stderr and exit with code 1
-before accepting any connection.
-
-#### Scenario: Port already taken
-- **WHEN** another process listens on `127.0.0.1:<p>` and `scratchdb serve --pg-port <p>` is started
-- **THEN** stderr contains `Error [io]:`, the number `<p>` and `--pg-port`, and the exit code is 1
-
-#### Scenario: Not reachable on other addresses
-- **WHEN** `scratchdb serve --pg-port 0` listens on port `p`
-- **THEN** the listening socket's local address is `127.0.0.1:<p>`, not `0.0.0.0` or `::`
-
 ### Requirement: Password authentication
 Clients SHALL authenticate with SCRAM-SHA-256 as the user `scratchdb` and the
-server's password. The password SHALL be the value of the environment variable
-`SCRATCHDB_PASSWORD` when it is set and not empty. Otherwise `serve` SHALL
-generate a random password of 24 characters from `[A-Za-z0-9]` at startup and
-write to stderr a ready-to-use command of the form `psql
-"postgresql://scratchdb:<password>@127.0.0.1:<port>/scratchdb"`. When the
-password comes from the environment, stderr SHALL show the same command
-without the password and SHALL NOT contain the password. A wrong password
+server password (see the `server` spec "Server password"). A wrong password
 SHALL fail the connection with SQLSTATE `28P01` and a message containing
-`password authentication failed`. A user name other than `scratchdb` SHALL fail the connection with
-SQLSTATE `28000` and a message containing `scratchdb`. The database name given
-by the client SHALL be accepted whatever it is. The password SHALL NOT be
-readable through any SQL statement.
-
-#### Scenario: Generated password
-- **WHEN** `scratchdb serve --pg-port 0` is started without `SCRATCHDB_PASSWORD`
-- **THEN** stderr contains `psql "postgresql://scratchdb:<pw>@127.0.0.1:<p>/scratchdb"` where `<pw>` is 24 characters from `[A-Za-z0-9]`, and a client connecting as `scratchdb` with `<pw>` succeeds
-
-#### Scenario: Password from the environment
-- **WHEN** `scratchdb serve --pg-port 0` is started with `SCRATCHDB_PASSWORD=s3cret-pw`
-- **THEN** a client connecting as `scratchdb` with `s3cret-pw` succeeds, stderr contains `psql "postgresql://scratchdb@127.0.0.1:<p>/scratchdb"`, and stderr does not contain `s3cret-pw`
-
-#### Scenario: Empty password variable
-- **WHEN** `scratchdb serve --pg-port 0` is started with `SCRATCHDB_PASSWORD` set to the empty string
-- **THEN** a password is generated and printed as in "Generated password"
+`password authentication failed`. A user name other than `scratchdb` SHALL
+fail the connection with SQLSTATE `28000` and a message containing
+`scratchdb`. The database name given by the client SHALL be accepted whatever
+it is.
 
 #### Scenario: Wrong password
 - **WHEN** a client connects as `scratchdb` with password `wrong`
@@ -96,10 +33,6 @@ readable through any SQL statement.
 #### Scenario: Any database name
 - **WHEN** a client connects as `scratchdb` with the correct password to the database `analytics`
 - **THEN** the connection succeeds and `SELECT 1 AS a` returns the single row `1`
-
-#### Scenario: Password not in settings
-- **WHEN** the server was started with `SCRATCHDB_PASSWORD=s3cret-pw` and a client executes `SHOW ALL`
-- **THEN** no row's `name` or `value` contains `password` or `s3cret-pw`
 
 #### Scenario: No TLS
 - **WHEN** a client connects with `sslmode=require`

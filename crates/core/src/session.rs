@@ -12,6 +12,7 @@ use datafusion::logical_expr::{
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::parser::Statement as DFStatement;
 use datafusion::sql::sqlparser::tokenizer::Token;
+use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 
 use crate::database::{CATALOG, DEFAULT_SCHEMA, Database};
 use crate::error::{Error, ErrorCategory, Result};
@@ -46,6 +47,43 @@ impl QueryResult {
     /// Whether the statement produced a result set (has at least one column).
     pub fn has_columns(&self) -> bool {
         !self.schema.fields().is_empty()
+    }
+}
+
+/// The result of one statement whose batches arrive as the statement
+/// produces them (flight-sql design D6). Errors in the stream are already
+/// categorized.
+pub struct ResultStream {
+    /// Column names and types.
+    pub schema: SchemaRef,
+    /// Result rows, in order; an error ends the stream.
+    pub batches: BoxStream<'static, Result<RecordBatch>>,
+}
+
+impl std::fmt::Debug for ResultStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResultStream")
+            .field("schema", &self.schema)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResultStream {
+    /// A stream over an already collected result.
+    pub fn from_result(result: QueryResult) -> Self {
+        Self {
+            schema: result.schema,
+            batches: stream::iter(result.batches.into_iter().map(Ok)).boxed(),
+        }
+    }
+
+    /// Collect all batches; fails with the stream's first error.
+    pub async fn collect(self) -> Result<QueryResult> {
+        let batches = self.batches.try_collect().await?;
+        Ok(QueryResult {
+            schema: self.schema,
+            batches,
+        })
     }
 }
 
@@ -105,22 +143,35 @@ impl Session {
         Ok(results)
     }
 
-    /// Execute a single statement (no `;` splitting).
+    /// Execute a single statement (no `;` splitting) and collect its result.
     pub async fn execute_statement(&self, statement: &str) -> Result<QueryResult> {
+        self.execute_stream(statement).await?.collect().await
+    }
+
+    /// Execute a single statement (no `;` splitting); the result's batches
+    /// arrive as the statement produces them. Statements scratchdb handles
+    /// itself (`SET`, `SHOW`, `DESCRIBE`, `COPY`, ...) complete before this
+    /// returns.
+    pub async fn execute_stream(&self, statement: &str) -> Result<ResultStream> {
         let tokens = significant_tokens(statement)?;
         if let Some(accepted) = crate::statement::check_transaction(&tokens) {
-            return accepted.map(|()| QueryResult::empty());
+            return accepted.map(|()| ResultStream::from_result(QueryResult::empty()));
         }
         if crate::copy::is_copy(&tokens) {
-            return crate::copy::execute(self, statement).await;
+            return crate::copy::execute(self, statement)
+                .await
+                .map(ResultStream::from_result);
         }
         if let Some(result) = crate::settings::intercept(self, &tokens).await {
-            return result;
+            return result.map(ResultStream::from_result);
         }
         if let Some(source) = describe_source(&tokens) {
-            return self.describe(&source).await;
+            return self.describe(&source).await.map(ResultStream::from_result);
         }
-        let result = self.run_sql(statement).await;
+        let result = match self.plan(statement).await {
+            Ok(plan) => self.run_planned_stream(plan).await,
+            Err(e) => Err(e),
+        };
         match (result, set_variable_name(&tokens)) {
             (Err(err), Some(name)) if err.category == ErrorCategory::Binding => Err(Error::new(
                 ErrorCategory::Binding,
@@ -194,10 +245,18 @@ impl Session {
     }
 
     /// Run a plan from [`Session::plan`], with scratchdb's `CREATE TABLE`
-    /// handling.
+    /// handling, and collect its result.
     pub(crate) async fn run_planned(&self, plan: LogicalPlan) -> Result<QueryResult> {
+        self.run_planned_stream(plan).await?.collect().await
+    }
+
+    /// Run a plan from [`Session::plan`], with scratchdb's `CREATE TABLE`
+    /// handling, streaming its result.
+    pub(crate) async fn run_planned_stream(&self, plan: LogicalPlan) -> Result<ResultStream> {
         if let LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(cmd)) = plan {
-            return crate::ddl::create_table(&self.ctx, cmd).await;
+            return crate::ddl::create_table(&self.ctx, cmd)
+                .await
+                .map(ResultStream::from_result);
         }
         // DataFusion reports missing or conflicting catalog objects in DDL as
         // execution errors; to users they are name-resolution (binding) errors.
@@ -216,8 +275,12 @@ impl Session {
             .await
             .map_err(as_binding_if_ddl)?;
         let schema = Arc::clone(df.schema().inner());
-        let batches = df.collect().await?;
-        Ok(QueryResult { schema, batches })
+        let batches = df
+            .execute_stream()
+            .await?
+            .map(|batch| batch.map_err(Error::from))
+            .boxed();
+        Ok(ResultStream { schema, batches })
     }
 
     /// `DESCRIBE <source>`: one row per column of `SELECT * FROM <source>`.

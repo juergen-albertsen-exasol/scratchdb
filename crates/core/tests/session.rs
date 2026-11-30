@@ -185,22 +185,27 @@ async fn grouping_and_ordering_by_expressions_keep_names() {
     );
 }
 
-// sql-admin — Bootstrap settings: Listed in SHOW ALL; port of a database
-// created with a listener port.
+// sql-admin — Bootstrap settings: Listed in SHOW ALL; ports of a database
+// created with listener ports.
 #[tokio::test]
-async fn bootstrap_pg_port() {
+async fn bootstrap_ports() {
     let session = Database::new().session();
     let all = one(&session, "SHOW ALL").await;
     let names = string_column(&all, 0);
     let values = string_column(&all, 1);
-    let pos = names.iter().position(|n| n == "pg_port");
-    assert_eq!(pos.map(|i| values[i].as_str()), Some("NULL"));
+    for setting in ["pg_port", "flight_port"] {
+        let pos = names.iter().position(|n| n == setting);
+        assert_eq!(pos.map(|i| values[i].as_str()), Some("NULL"), "{setting}");
+    }
 
     let db = Database::with_bootstrap(scratchdb_core::Bootstrap {
         pg_port: Some(5433),
+        flight_port: Some(50051),
     });
     let shown = one(&db.session(), "SHOW pg_port").await;
     assert_eq!(string_column(&shown, 1), vec!["5433"]);
+    let shown = one(&db.session(), "SHOW flight_port").await;
+    assert_eq!(string_column(&shown, 1), vec!["50051"]);
 }
 
 /// Column names and SQL type names (VARCHAR may be Utf8 or Utf8View).
@@ -408,4 +413,108 @@ async fn postgres_client_settings() {
     };
     assert_eq!(value_of("application_name").as_deref(), Some("a"));
     assert_eq!(value_of("extra_float_digits").as_deref(), Some("3"));
+}
+
+// flight-sql design D6 — streamed execution yields the same results as
+// collected execution, for queries and for statements scratchdb handles itself.
+#[tokio::test]
+async fn execute_stream_matches_execute_statement() {
+    let s = Database::new().session();
+    one(&s, "CREATE TABLE st (id INTEGER)").await;
+    for sql in [
+        "INSERT INTO st VALUES (1), (2)",
+        "SELECT id FROM st ORDER BY id",
+        "SHOW memory_limit",
+        "SET datafusion.execution.batch_size = 1024",
+        "SELECT 1 AS a WHERE false",
+    ] {
+        let streamed = match s.execute_stream(sql).await {
+            Ok(stream) => stream.collect().await,
+            Err(e) => Err(e),
+        };
+        let streamed = streamed.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let collected = one(&s, sql).await;
+        // Run the INSERT once more through execute_statement above: compare
+        // shapes rather than table contents for it.
+        assert_eq!(streamed.schema, collected.schema, "{sql}");
+        assert_eq!(streamed.num_rows(), collected.num_rows(), "{sql}");
+        if !sql.starts_with("INSERT") {
+            for col in 0..streamed.schema.fields().len() {
+                assert_eq!(
+                    string_column(&streamed, col),
+                    string_column(&collected, col),
+                    "{sql}"
+                );
+            }
+        }
+    }
+}
+
+// flight-sql — Streamed results: Error after the first rows (session layer).
+#[tokio::test]
+async fn stream_yields_batches_then_a_categorized_error() {
+    use futures::StreamExt;
+    let s = Database::new().session();
+    let mut stream = match s
+        .execute_stream("SELECT 1 / (value - 100000) AS x FROM generate_series(1, 200000)")
+        .await
+    {
+        Ok(stream) => stream,
+        Err(e) => panic!("{e}"),
+    };
+    let mut rows = 0;
+    let mut error = None;
+    while let Some(item) = stream.batches.next().await {
+        match item {
+            Ok(batch) => rows += batch.num_rows(),
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
+        }
+    }
+    assert!(rows > 0, "no rows before the error");
+    assert!(rows < 100000, "{rows} rows before the error");
+    let error = error.unwrap_or_else(|| panic!("no error"));
+    assert_eq!(error.category, ErrorCategory::Execution, "{error}");
+}
+
+// flight-sql design D5/D6 — typed parameters through the streaming prepared
+// path: Int64 for an Int32 parameter, NULL, overflow and text are type errors.
+#[tokio::test]
+async fn execute_prepared_stream_with_typed_parameters() {
+    let s = Database::new().session();
+    one(&s, "CREATE TABLE pp (id INTEGER, name VARCHAR)").await;
+    one(&s, "INSERT INTO pp VALUES (1, 'alice'), (2, 'bob')").await;
+    let prepared = match s.prepare("SELECT name FROM pp WHERE id = $1").await {
+        Ok(p) => p,
+        Err(e) => panic!("{e}"),
+    };
+    let run = |value: ScalarValue| {
+        let s = &s;
+        let prepared = &prepared;
+        async move {
+            match s.execute_prepared_stream(prepared, &[value]).await {
+                Ok(stream) => stream.collect().await,
+                Err(e) => Err(e),
+            }
+        }
+    };
+    let bob = run(ScalarValue::Int64(Some(2)))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(string_column(&bob, 0), ["bob"]);
+    let none = run(ScalarValue::Int64(None))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(none.num_rows(), 0);
+    for bad in [
+        ScalarValue::Int64(Some(i64::MAX)),
+        ScalarValue::Utf8(Some("abc".into())),
+    ] {
+        match run(bad.clone()).await {
+            Err(e) => assert_eq!(e.category, ErrorCategory::Type, "{bad}: {e}"),
+            Ok(_) => panic!("{bad} was accepted"),
+        }
+    }
 }
