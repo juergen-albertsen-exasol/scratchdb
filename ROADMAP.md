@@ -18,13 +18,13 @@ nothing a user can observe and are done without an OpenSpec change; what they re
 | 3b | Postgres catalog for psql | A `pg_catalog` subset so psql `\dt` and `\d <table>` work; `current_database()`, `current_schema()`, `current_user` | done ([archive](openspec/changes/archive/2026-11-30-pg-catalog/)) |
 | 3c | Arrow Flight SQL server | The main programmatic interface: ADBC and Flight SQL JDBC clients run statements and prepared statements with streamed results; `--listen` replaces `--pg-port`; read-only setting `flight_port` | done ([archive](openspec/changes/archive/2026-11-30-flight-sql/)) |
 | 3d | Flight SQL metadata and bulk ingest | Drivers can list catalogs, schemas, tables, types and primary keys, and load Arrow data into tables (ADBC `adbc_ingest`) | done ([archive](openspec/changes/archive/2026-11-30-flight-sql-metadata-ingest/)) |
-| 4 | Users and permissions | Required before any interface listens beyond localhost (`--listen` addresses); extends step 3a's `scratchdb` user instead of replacing it: `CREATE USER`, `GRANT`, `REVOKE`, file-access policy as settings | next |
-| 5a | Table format spike (*spike*) | Prove that `iceberg-rust` can create, append to, delete from and atomically commit a table on local disk under DataFusion; decide Iceberg or Delta Lake (`delta-rs`) | planned |
-| 5b | Persistent tables | Tables survive restarts: they are written to the data directory in the chosen format and loaded back into memory at startup; `ATTACH ... (TYPE iceberg)`, `CHECKPOINT` | planned |
-| 5c | Larger-than-memory tables | Table data lives in files and memory caches it: queries read through the cache, loads stream to disk and commit atomically, and `memory_limit` sizes the cache instead of capping table data | planned |
-| 5d | DML | `UPDATE`, `DELETE`, `MERGE` on persistent tables | planned |
-| 6 | Benchmark baseline (*tooling*) | Compare with DuckDB, ClickHouse and Exasol once persistence is in place, before S3 and scale-out change storage: ClickBench and TPC-H-derived SF10 over Parquet, in-memory and persisted tables, `datafusion-cli` as the engine baseline, queries through Flight SQL; data generated, not committed | planned |
-| 7 | Column compression | scratchdb picks each column's Parquet encoding and codec from its data (dictionary for low-cardinality columns, codec by type); settings override them per table and per column through SQL; defaults set from the step 6 measurements | planned |
+| 4a | Table format spike (*spike*) | Prove that `iceberg-rust` can create, append to, delete from and atomically commit a table on local disk under DataFusion; decide Iceberg or Delta Lake (`delta-rs`) | next |
+| 4b | Persistent tables | Tables survive restarts: they are written to the data directory in the chosen format and loaded back into memory at startup; `ATTACH ... (TYPE iceberg)`, `CHECKPOINT` | planned |
+| 4c | Larger-than-memory tables | Table data lives in files and memory caches it: queries read through the cache, loads stream to disk and commit atomically, and `memory_limit` sizes the cache instead of capping table data | planned |
+| 4d | DML | `UPDATE`, `DELETE`, `MERGE` on persistent tables | planned |
+| 5 | Benchmark baseline (*tooling*) | Compare with DuckDB, ClickHouse and Exasol once persistence is in place, before S3 and scale-out change storage: ClickBench and TPC-H-derived SF10 over Parquet, in-memory and persisted tables, `datafusion-cli` as the engine baseline, queries through Flight SQL; data generated, not committed | planned |
+| 6 | Column compression | scratchdb picks each column's Parquet encoding and codec from its data (dictionary for low-cardinality columns, codec by type); settings override them per table and per column through SQL; defaults set from the step 5 measurements | planned |
+| 7 | Users and permissions | Required before any interface listens beyond localhost (`--listen` addresses); extends step 3a's `scratchdb` user instead of replacing it: `CREATE USER`, `GRANT`, `REVOKE`, file-access policy as settings | planned |
 | 8 | S3 / object storage | Data on object storage: `s3://` paths wherever paths are accepted, credentials with `CREATE SECRET` | planned |
 | 9 | MCP | An MCP server for tool-calling agents; system tables for sessions and running queries; `KILL QUERY` | planned |
 | 10 | Scale-out | Several nodes over shared storage running distributed plans; system tables for nodes, `ALTER SYSTEM` for cluster membership | planned |
@@ -37,7 +37,7 @@ change's `design.md` and remove it here.
 | Question | Options | Decide by |
 |---|---|---|
 | Introspection surface: `scratchdb_*()` table functions (as `scratchdb_memory()` in 2d) or views in a system schema | keep table functions; system schema with views; both | step 9 |
-| Iceberg write-path maturity in `iceberg-rust` | Iceberg; fall back to Delta Lake (`delta-rs`) | step 5a |
+| Iceberg write-path maturity in `iceberg-rust` | Iceberg; fall back to Delta Lake (`delta-rs`) | step 4a |
 
 ## Decided, not yet in a change
 
@@ -46,7 +46,7 @@ Decisions from exploration that a planned change must pick up in its
 
 | Decision | For step |
 |---|---|
-| The table data cache holds Parquet bytes (compressed, as on disk), not decoded Arrow: a caching layer under DataFusion's file access (`ObjectStore`), counted against `memory_limit` and scanned by DataFusion's Parquet reader, so cached data keeps row-group and page pruning; the same layer later fronts S3 (step 8). A decoded Arrow tier only if the step 6 benchmark shows decoding is the bottleneck. In-memory tables stay uncompressed until 5c replaces them | 5c |
-| Parquet write settings serve the 5c cache: fixed defaults for all columns (dictionary encoding, page index, row groups sized for pruning, LZ4 or low-level ZSTD); per-column choice and SQL overrides come with step 7; consider sorting (clustering) on load | 5b |
+| The table data cache holds Parquet bytes (compressed, as on disk), not decoded Arrow: a caching layer under DataFusion's file access (`ObjectStore`), counted against `memory_limit` and scanned by DataFusion's Parquet reader, so cached data keeps row-group and page pruning; the same layer later fronts S3 (step 8). A decoded Arrow tier only if the step 5 benchmark shows decoding is the bottleneck. In-memory tables stay uncompressed until 4c replaces them | 4c |
+| Parquet write settings serve the 4c cache: fixed defaults for all columns (dictionary encoding, page index, row groups sized for pruning, LZ4 or low-level ZSTD); per-column choice and SQL overrides come with step 6; consider sorting (clustering) on load | 4b |
 | CLI output format stays `table` whether or not stdout is a terminal (same output on screen and in a pipe; agents read tables well; CSV blurs NULL and empty string, JSON is token-heavy and drops NULLs). Agents that parse output pass `--format csv\|json` (listed in `scratchdb --help`); no `--json`/`--csv` shortcuts | 9 |
 | No HTTP+JSON interface: agents that run code use Flight SQL through ADBC or the CLI, tool-calling agents use MCP; the remaining niche (HTTP without shell or MCP) does not justify another transport to maintain and secure | 9 |

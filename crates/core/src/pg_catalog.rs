@@ -60,7 +60,7 @@ use crate::types::{pg_type, pg_typmod};
 pub(crate) const PG_CATALOG: &str = "pg_catalog";
 /// Postgres's `information_schema`, listed in `pg_namespace` only.
 const INFORMATION_SCHEMA: &str = "information_schema";
-/// The one user (pg-wire design D5); step 4 makes this the session's user.
+/// The one user (pg-wire design D5); step 7 makes this the session's user.
 pub(crate) const USER: &str = "scratchdb";
 /// OID of the bootstrap superuser in Postgres, the owner of every object.
 const OWNER_OID: i32 = 10;

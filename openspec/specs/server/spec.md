@@ -12,7 +12,7 @@ share:
 - the single user `scratchdb` and its server password.
 
 The ports are readable through SQL (`sql-admin` "Bootstrap settings"); the
-password is not. Other addresses, users and permissions come with step 4.
+password is not. Other addresses, users and permissions come with step 7.
 
 ## Requirements
 ### Requirement: Serve command

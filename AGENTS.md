@@ -51,7 +51,7 @@ horizontal scaling.
    drivers) with Postgres emulation kept to what a named client needs.
 3. **Storage:** table data lives in Parquet files under a table format
    (Iceberg; local disk, later S3), and memory is a cache of Parquet bytes, so
-   tables can be larger than memory. Until step 5c ships, tables are held
+   tables can be larger than memory. Until step 4c ships, tables are held
    entirely in memory.
 4. **Writes:** full DML via Apache Iceberg (Delta Lake as fallback).
 5. **Scale-out later:** object storage + Iceberg as shared storage, then

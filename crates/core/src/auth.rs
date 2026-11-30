@@ -4,7 +4,7 @@
 
 use std::io;
 
-/// The only user until users and permissions exist (step 4).
+/// The only user until users and permissions exist (step 7).
 pub const USER: &str = "scratchdb";
 
 /// Length of a generated password.
