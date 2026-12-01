@@ -2,7 +2,7 @@
 
 scratchdb is a relational, SQL, in-memory, columnar analytics database written
 in Zig, from scratch: our own parser, planner, vectorized executor and Parquet
-reader, in one small, statically linked binary for every platform.
+reader, in one small binary for Linux and macOS.
 
 The target behavior is specified in `openspec/reference/`, and the SQL logic
 tests in `tests/slt/` run against the engine.
@@ -305,9 +305,12 @@ rm -rf zig-out .zig-cache         # start from scratch
 output and fails the step. The docs check and `zig build compat` are bash
 scripts, so they need a Unix shell.
 
-Release targets (`zig build dist`, not part of the gate): `x86_64-linux-musl`,
-`aarch64-linux-musl`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`.
-Linux builds are static.
+Release targets (`zig build dist`, not part of the gate):
+`x86_64-linux-gnu.2.28`, `aarch64-linux-gnu.2.28`, `x86_64-macos`,
+`aarch64-macos`. Linux builds link glibc 2.28 dynamically, so extensions
+load through `dlopen` (static builds cannot load libraries); Zig
+cross-compiles against that glibc version without a sysroot. Windows is
+not a target: Windows users run the Linux build in WSL.
 
 ### Test layers
 
@@ -496,9 +499,6 @@ Pitfalls:
   changed; to see test counts, change an input (e.g. `-Dbatch-size=2047`).
 - **No `**` operator:** Zig 0.17 has no array repetition operator (`"ab" ** 3`
   is a syntax error); build repeated strings with a comptime loop.
-- **Windows console calls:** std reaches the console through internal driver
-  ioctls and exports no `GetConsoleMode`/`SetConsoleMode`;
-  `src/cli/terminal.zig` declares the few `kernel32` functions it needs.
 - **The interactive shell on a real terminal:** `zig build test` drives the
   shell and editor through readers and writers; to try raw mode by hand
   without a terminal, run the binary on a pseudo-terminal with `script`

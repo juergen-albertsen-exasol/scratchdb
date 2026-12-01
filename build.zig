@@ -5,12 +5,13 @@ const std = @import("std");
 const zon = @import("build.zig.zon");
 
 /// Release targets built by `zig build dist` (on demand, not part of `check`).
+/// Linux builds link glibc 2.28 dynamically, so extensions can be loaded
+/// with `dlopen`; Windows users run the Linux build in WSL.
 const dist_targets = [_][]const u8{
-    "x86_64-linux-musl",
-    "aarch64-linux-musl",
+    "x86_64-linux-gnu.2.28",
+    "aarch64-linux-gnu.2.28",
     "x86_64-macos",
     "aarch64-macos",
-    "x86_64-windows",
 };
 
 /// Parquet fixtures unit tests embed (`@embedFile("fixtures/<name>")`);
@@ -216,11 +217,14 @@ fn addScratchdb(
     options: *std.Build.Step.Options,
 ) Scratchdb {
     const strip = optimize != .debug;
+    // glibc targets link libc dynamically (no static glibc binaries).
+    const link_libc: ?bool = if (target.result.isGnuLibC()) true else null;
     const lib = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
+        .link_libc = link_libc,
     });
     lib.addOptions("build_options", options);
     for (unit_fixtures) |name| {
@@ -233,6 +237,7 @@ fn addScratchdb(
             .target = target,
             .optimize = optimize,
             .strip = strip,
+            .link_libc = link_libc,
             .imports = &.{.{ .name = "scratchdb", .module = lib }},
         }),
     });
