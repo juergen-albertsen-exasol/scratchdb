@@ -31,6 +31,12 @@ else
   fail "just not found; install with: brew install just"
 fi
 
+# Every exact-version or git-rev pin in a Cargo.toml has a row under
+# "Pinned dependencies" in AGENTS.md.
+for crate in $(grep -hE '^[A-Za-z0-9_-]+ *= *(\{.*(version *= *"=|rev *=)|"=)' Cargo.toml crates/*/Cargo.toml xtask/Cargo.toml | sed -E 's/ *=.*//' | sort -u); do
+  grep -q "^| \`$crate\` |" AGENTS.md || fail "pinned dependency '$crate' missing from 'Pinned dependencies' in AGENTS.md"
+done
+
 if (( missing )); then
   echo "docs: update the files above (see 'Keeping docs current' in AGENTS.md)" >&2
   exit 1

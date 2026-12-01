@@ -132,13 +132,15 @@ change, check each row that applies:
 | adds or renames a capability | capability names under "Rules" and the naming rule in `openspec/config.yaml` |
 | changes how statements flow, or hits a DataFusion pitfall | "DataFusion integration notes" |
 | adds a `just` recipe, tool or prerequisite | `justfile`, "Building and testing", prerequisites |
+| pins a dependency (exact version or git rev) | "Pinned dependencies" |
 | makes, defers or raises a decision | `ROADMAP.md` ("Decided" table, open questions) |
 | changes user-facing usage | `README.md` |
 | establishes a new convention | this file |
 
 `scripts/check-docs.sh` (part of `just check`) fails when the mechanical parts
 drift: capabilities missing from either capability list, crates missing from
-the layout, `just` recipes missing from the build section.
+the layout, `just` recipes missing from the build section, pinned
+dependencies missing from "Pinned dependencies".
 
 ### Rules
 
@@ -275,6 +277,23 @@ generated, never committed.
   crates, declare versions once in `[workspace.dependencies]`, and mention new
   ones in the change's `design.md`.
 
+### Pinned dependencies
+
+Every exact version (`"=x.y.z"`) and git revision (`rev = "..."`) in a
+`Cargo.toml` has a row here: why it is pinned and when the pin can go.
+`scripts/check-docs.sh` fails when one is missing. A git pin on `main` must be
+a commit merged into the upstream repository's default branch; commits from
+pull requests or forks are allowed only on branches that are never merged
+(spikes), because they can be force-pushed away.
+
+| Crate | Pinned to | Why | Unpin when |
+|---|---|---|---|
+| `datafusion` | `=56.0.0` | The engine; minor releases change plans and SQL behavior | Never: upgrade deliberately, in a change of its own, with the SQL logic tests as the regression net |
+| `arrow-flight` | `=60.2.0` | Must use the arrow version DataFusion uses | Never: upgrade together with DataFusion |
+| `tonic` | `=0.14.9` | The version `arrow-flight` requires | Never: upgrade together with `arrow-flight` |
+| `pgwire` | `=0.42.3` | Pre-1.0; its handler traits change between releases | Never: upgrade deliberately and run `just compat` |
+| `datafusion-pg-catalog` | git rev `9972f6e` | First commit on DataFusion 56 / arrow 60; no crates.io release on them | A crates.io release supports our DataFusion |
+
 ## DataFusion integration notes
 
 How a statement runs in `crates/core/src/session.rs`: split into statements
@@ -409,10 +428,8 @@ Pitfalls found so far (details in the archived `design.md` files):
   - The Flight SQL JDBC driver needs `--add-opens=java.base/java.nio=ALL-UNNAMED`,
     `--sun-misc-unsafe-memory-access=allow` (JDK 23+) and `-Duser.timezone=UTC`
     (it shifts naive timestamps by the JVM offset).
-- **Upgrades:** DataFusion is pinned exactly; upgrade it in a change of its own,
-  with the SQL logic tests as the regression net. `arrow-flight` (and the
-  `tonic` it requires) is pinned to the arrow version DataFusion uses; upgrade
-  it together with DataFusion.
+- **Upgrades:** DataFusion, `arrow-flight` and `tonic` move together; every
+  pin and its exit condition is listed under "Pinned dependencies".
 
 ## Commits
 
