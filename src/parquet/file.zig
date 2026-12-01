@@ -1442,6 +1442,11 @@ test "files that are not Parquet or are corrupt" {
     try expectOpenError(bytes, "outside the file");
 }
 
+/// Mutates one fixture and reads one of its columns. Input: byte 0 picks
+/// the fixture (bits 0-1) and the step (bit 2: 2,048 rows, else 7), byte 1
+/// the column among the supported ones, then (3-byte position, value)
+/// quadruples each overwrite one byte. One column per run keeps a run cheap
+/// on the 27-column fixtures; the fuzzer reaches every column across runs.
 fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
     const sources = [_][]const u8{
         @embedFile("fixtures/people.parquet"),
@@ -1449,14 +1454,14 @@ fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
         @embedFile("fixtures/encodings.parquet"),
         @embedFile("fixtures/encodings_v2.parquet"),
     };
-    var mutations: [64]u8 = undefined;
+    var mutations: [66]u8 = undefined;
     const m = mutations[0..smith.slice(&mutations)];
-    if (m.len == 0) return;
-    const source = sources[m[0] % sources.len];
+    if (m.len < 2) return;
+    const source = sources[m[0] & 3];
+    const step: u32 = if (m[0] & 4 != 0) 2048 else 7;
     const bytes = try testing.allocator.dupe(u8, source);
     defer testing.allocator.free(bytes);
-    // Each (3-byte position, value) quadruple overwrites one byte.
-    var i: usize = 1;
+    var i: usize = 2;
     while (i + 4 <= m.len) : (i += 4) {
         const pos = std.mem.readInt(u24, m[i..][0..3], .little) % bytes.len;
         bytes[pos] = m[i + 3];
@@ -1473,23 +1478,33 @@ fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
         },
     };
     defer t.deinit();
+    var rows: u64 = 0;
+    for (t.file.row_groups) |rg| rows += @intCast(rg.num_rows);
+    if (rows > 1 << 16) return; // mutated row counts: avoid huge buffers
+    var supported: usize = 0;
+    for (t.file.columns) |c| supported += @intFromBool(c.kind == .supported);
+    if (supported == 0) return;
+    var pick = m[1] % supported;
     for (t.file.columns, 0..) |c, ci| {
         if (c.kind != .supported) continue;
-        var rows: u64 = 0;
-        for (t.file.row_groups) |rg| rows += @intCast(rg.num_rows);
-        if (rows > 1 << 16) return; // mutated row counts: avoid huge buffers
-        _ = t.readAll(ci, 2) catch |err| switch (err) {
-            error.Sql => continue,
+        if (pick > 0) {
+            pick -= 1;
+            continue;
+        }
+        _ = t.readAll(ci, step) catch |err| switch (err) {
+            error.Sql => {},
             else => |e| return e,
         };
+        return;
     }
 }
 
 test "fuzz: opening and reading mutated files never panics or leaks" {
     try testing.fuzz({}, fuzzOne, .{ .corpus = &.{
-        &.{ 0, 0x10, 0x00, 0x00, 0x00 },
-        &.{ 1, 0x20, 0x01, 0x00, 0xff, 0x40, 0x00, 0x00, 0x15 },
-        &.{ 2, 0x00, 0x10, 0x00, 0x07 },
-        &.{ 3, 0x00, 0x20, 0x01, 0x00 },
+        &.{ 0, 1, 0x10, 0x00, 0x00, 0x00 },
+        &.{ 5, 7, 0x20, 0x01, 0x00, 0xff, 0x40, 0x00, 0x00, 0x15 },
+        &.{ 2, 13, 0x00, 0x10, 0x00, 0x07 },
+        &.{ 7, 20, 0x00, 0x20, 0x01, 0x00 },
+        &.{ 3, 26, 0x00, 0x18, 0x00, 0x00 },
     } });
 }
