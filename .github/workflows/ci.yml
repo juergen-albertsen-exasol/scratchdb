@@ -1,0 +1,47 @@
+# The full gate on every push and pull request; fuzzing nightly and on demand.
+# Zig's version comes from minimum_zig_version in build.zig.zon.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "Fuzz iterations per fuzz test (zig build unit --fuzz=<n>)"
+        default: "200K"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - name: Install the openspec CLI
+        run: npm install -g @fission-ai/openspec@1.4.0
+      - name: zig build check
+        run: zig build check
+
+  fuzz:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - name: zig build unit --fuzz
+        env:
+          ITERATIONS: ${{ inputs.iterations || '200K' }}
+        run: zig build unit --fuzz="$ITERATIONS"

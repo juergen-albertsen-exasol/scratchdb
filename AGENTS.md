@@ -261,6 +261,7 @@ scripts/check-docs.sh # mechanical doc-drift checks, part of zig build check
 scripts/fixtures.py   # writes the Parquet fixtures in testdata/ (zig build fixtures)
 scripts/compat.sh     # client compatibility tests over Flight SQL (zig build compat)
 openspec/             # specs, reference specs and changes (see above)
+.github/workflows/    # CI: zig build check on every push, fuzzing nightly (see "Building and testing")
 ```
 
 Directories under `src/` are introduced by an OpenSpec change whose
@@ -304,6 +305,15 @@ rm -rf zig-out .zig-cache         # start from scratch
 `zig build check` runs its parts in parallel; a failing part prints its
 output and fails the step. The docs check and `zig build compat` are bash
 scripts, so they need a Unix shell.
+
+**CI** (`.github/workflows/ci.yml`, GitHub Actions): every push to `main`
+and every pull request runs `zig build check` on Linux and macOS; fuzzing
+runs nightly and on demand (Actions → CI → "Run workflow", with the
+number of iterations), on Linux. Zig is installed by `mlugg/setup-zig`
+(MIT, pinned by commit; it reads `minimum_zig_version` from
+`build.zig.zon` and verifies the download), the `openspec` CLI by npm at a
+pinned version. Actions are pinned by commit hash; a new action, like any
+tool, needs the owner's confirmation.
 
 Release targets (`zig build dist`, not part of the gate):
 `x86_64-linux-gnu.2.28`, `aarch64-linux-gnu.2.28`, `x86_64-macos`,
@@ -366,8 +376,11 @@ root as working directory. Errors are rendered as `Error [<category>]:
 `NULL`, an empty string as `(empty)`.
 
 **Fuzzing.** `zig build unit --fuzz=200K` runs the fuzz tests (tokenizer,
-splitter and parser) for that many iterations; plain test runs use only
-their seed inputs.
+splitter, parser, Parquet decoders, codecs and mutated files) for that many
+iterations; plain test runs, `zig build check` included, use only their
+seed inputs. Long fuzz runs belong to CI (nightly), not to local work: a
+local run of 200K iterations takes well over 30 minutes and prints
+nothing until it ends.
 
 **Pending scenarios.** The `.slt` files were written ahead of the engine, so some
 records need features the Zig engine doesn't have yet. Such a record carries
