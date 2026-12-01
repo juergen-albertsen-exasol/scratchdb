@@ -70,7 +70,7 @@ rules:
     - Archiving drops delta-spec text outside requirements; put shared context (e.g. fixture descriptions) into requirement text, or add it to the main spec's Purpose after archiving.
   design:
     - Describe data layout, memory ownership (which allocator, who frees) and the operators or kernels involved when storage or execution is touched.
-    - For each new C library, state what it is used for, why writing our own makes no sense, its binary-size cost, and confirm it is maintained and permissively licensed (MIT/Apache-2.0/BSD/zlib).
+    - For each new library or build-time tool (Zig or C), state what it is used for, why writing our own makes no sense, its binary-size cost, that the project owner confirmed it, and that it is maintained and permissively licensed (MIT/Apache-2.0/BSD/zlib/public domain).
     - Note complexity and expected performance characteristics of new algorithms.
     - Record alternatives considered and why they were rejected.
   tasks:

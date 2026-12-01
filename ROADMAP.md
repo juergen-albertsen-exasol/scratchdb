@@ -15,7 +15,7 @@ reference" below); their target behavior is in `openspec/reference/` and the
 
 | # | Step | Description | Reference | Status |
 |---|---|---|---|---|
-| Z1 | Walking skeleton | SQL core without tables: SLT runner with `onlyif` labels, non-interactive CLI (`-c`, stdin, `--format`), tokenizer and parser, Arrow-layout column vectors, vectorized evaluation of `SELECT`/`VALUES` with one derived table in `FROM` and `WHERE` (expressions, NULL semantics, `CASE`, casts, categorized errors, result column names) | query-execution, cli-shell | next |
+| Z1 | Walking skeleton | SQL core without tables: SLT runner with `onlyif` labels, non-interactive CLI (`-c`, stdin, `--format`), tokenizer and parser, Arrow-layout column vectors, vectorized evaluation of `SELECT`/`VALUES` with one derived table in `FROM` and `WHERE` (expressions, NULL semantics, `CASE`, casts, categorized errors, result column names) | query-execution, cli-shell | in progress ([change](openspec/changes/zig-walking-skeleton/)) |
 | Z1b | Interactive shell | `scratchdb` without `-c` on a terminal: prompt, multi-line statements, line editing, history, `.help`, `.quit` | cli-shell | planned |
 | Z2 | Parquet reader | `SELECT ... FROM '<file>.parquet'`, globs and `read_parquet`; Thrift metadata, PLAIN/dictionary/RLE/delta encodings, Snappy and zstd decompression; projection and row-group pruning | parquet-reader | planned |
 | Z3 | Relational operators | `WHERE`, `GROUP BY` with aggregates, `ORDER BY`, `LIMIT`, joins (hash join), subqueries, CTEs, window functions | query-execution | planned |
