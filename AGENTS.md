@@ -382,7 +382,11 @@ splitter, parser, Parquet decoders, codecs and mutated files) for that many
 iterations; plain test runs, `zig build check` included, use only their
 seed inputs. Long fuzz runs belong to CI (nightly), not to local work: a
 local run of 200K iterations takes well over 30 minutes and prints
-nothing until it ends.
+nothing until it ends. So a change's `tasks.md` asks for new fuzz tests
+with seed inputs, never for a long local fuzz run; the next nightly CI run
+counts instead, and a finding there is fixed like any failing test. A
+short run (`--fuzz=5K`, about 30 seconds) is fine as a quick look after
+writing a decoder.
 
 **Pending scenarios.** The `.slt` files were written ahead of the engine, so some
 records need features the Zig engine doesn't have yet. Such a record carries
