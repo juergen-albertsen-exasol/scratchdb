@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mechanical documentation checks (run by scripts/check.sh).
+# Mechanical documentation checks (run by `zig build check`).
 # Catches docs that fall behind the code; judgement-based staleness is covered
 # by the "Keeping docs current" table in AGENTS.md.
 set -euo pipefail
@@ -23,15 +23,10 @@ for dir in src/*/; do
   grep -q "^${dir}" AGENTS.md || fail "source directory '$dir' missing from the repository layout in AGENTS.md"
 done
 
-# Every just recipe (except the default listing) is documented in AGENTS.md.
-if command -v just >/dev/null 2>&1; then
-  for recipe in $(just --summary); do
-    [[ "$recipe" == default ]] && continue
-    grep -Eq "^just ${recipe}( |$)" AGENTS.md || fail "just recipe '$recipe' missing from the build section in AGENTS.md"
-  done
-else
-  fail "just not found; install with: brew install just"
-fi
+# Every `zig build` step defined in build.zig is documented in AGENTS.md.
+for step in $(grep -oE 'b\.step\("[a-z-]+"' build.zig | sed -E 's/.*"([a-z-]+)"/\1/'); do
+  grep -Eq "^zig build ${step}( |$)" AGENTS.md || fail "build step '$step' missing from the build section in AGENTS.md"
+done
 
 # Every dependency in build.zig.zon has a row under "Dependencies" in AGENTS.md.
 for dep in $(sed -n '/^    \.dependencies = \.{/,/^    },/p' build.zig.zon | grep -oE '^        \.[A-Za-z0-9_]+ = ' | sed -E 's/^ *\.([A-Za-z0-9_]+).*/\1/' | sort -u); do

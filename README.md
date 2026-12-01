@@ -14,12 +14,12 @@ The Rust version's behavior is the target.
 - What's in flight: [openspec/changes/](openspec/changes/)
 - What's next: [ROADMAP.md](ROADMAP.md)
 
-Building needs Zig 0.17.1 (`brew install zig`) and `just`.
+Building needs Zig 0.17.1 (`brew install zig`).
 
 ```sh
-just            # list tasks
-just test       # run tests
-just check      # full verification gate
-just dist       # release binaries for every target, with their sizes
-just install    # install the scratchdb binary to ~/.local/bin
+zig build -l                                  # list tasks
+zig build test                                # run tests
+zig build check                               # full verification gate
+zig build dist                                # release binaries for every target
+zig build -Doptimize=small --prefix ~/.local  # install scratchdb to ~/.local/bin
 ```

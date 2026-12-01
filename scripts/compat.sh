@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Client compatibility tests (flight-sql spec, "Client compatibility"): ADBC
 # (Python) and the Arrow Flight SQL JDBC driver over Flight SQL. Not part of
-# `just check`: needs uv and a JDK, and network access for the Python packages
+# `zig build check`: needs uv and a JDK, and network access for the Python packages
 # and the JDBC jar.
 # A missing tool is a failure, so a green run means every client was tested.
 set -euo pipefail

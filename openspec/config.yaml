@@ -28,7 +28,7 @@ context: |
   - Dependencies: Zig's standard library first; small, vetted, permissively
     licensed C libraries built from source when writing our own makes no sense.
 
-  Tech stack: Zig 0.17.1, zig build (build.zig), just. Tests: Zig test blocks
+  Tech stack: Zig 0.17.1, zig build (build.zig; every task is a build step). Tests: Zig test blocks
   (unit, fuzz), SQL logic tests (.slt files under tests/slt/, run in-process by
   a Zig runner; records needing a later feature carry onlyif <label>), Parquet
   fixtures under testdata/.
@@ -69,4 +69,4 @@ rules:
     - Start with tests derived from the spec scenarios (SQL logic tests preferred for SQL-visible behavior), then implementation.
     - When a feature with an onlyif label is implemented, add the label to the SLT runner's supported labels.
     - Each task is small enough to finish and verify in one sitting.
-    - The last task group is always verification - `just check` passes and openspec validate --strict passes for the change.
+    - The last task group is always verification - `zig build check` passes and openspec validate --strict passes for the change.

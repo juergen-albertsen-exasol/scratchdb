@@ -74,7 +74,7 @@ compute/storage separation and horizontal scaling.
    process bootstrap (start, data dir, ports), and those values are readable via SQL.
 8. **Small and portable.** Zig's standard library first; small, vetted C
    libraries where writing our own makes no sense (see "Dependencies"). Every
-   release target in `just dist` must keep building.
+   release target in `zig build dist` must keep building.
 
 Roadmap and open questions: [`ROADMAP.md`](ROADMAP.md), the only authoritative
 plan.
@@ -119,7 +119,7 @@ openspec/
 3. **Validate** — `openspec validate <name> --strict`.
 4. **Apply** — `/opsx:apply <name>` works through `tasks.md`, ticking boxes as it goes.
    Tests first, then implementation.
-5. **Verify** — `just check` must pass (see below). If implementation forced a
+5. **Verify** — `zig build check` must pass (see below). If implementation forced a
    design change, record it in the change's `design.md` before archiving.
 6. **Archive** — `/opsx:archive <name>` merges the delta specs into
    `openspec/specs/` and moves the change to `changes/archive/`.
@@ -135,7 +135,7 @@ openspec/
 3. `ROADMAP.md`: mark the step done with the archive link, mark the next step
    `next`, remove captured decisions from the "Decided" table.
 4. Go through "Keeping docs current" below and update what the change affected.
-5. `just check`.
+5. `zig build check`.
 6. One Conventional Commit for the change (`feat!:` plus a `BREAKING CHANGE:`
    footer when observable behavior changed incompatibly), then push.
 
@@ -153,16 +153,16 @@ change, check each row that applies:
 | adds, moves or removes a source directory or module | "Repository layout" below and the module's top-level `//!` doc comment |
 | adds or renames a capability | capability names under "Rules" and the naming rule in `openspec/config.yaml` |
 | changes how statements flow, or hits a pitfall (Zig, a client, a format) | "Engine notes" or "Client protocol notes" |
-| adds a `just` recipe, tool or prerequisite | `justfile`, "Building and testing", prerequisites |
+| adds a `zig build` step, tool or prerequisite | `build.zig`, "Building and testing", prerequisites |
 | adds a dependency to `build.zig.zon`, or upgrades Zig | "Dependencies" |
 | implements a feature an `onlyif` label stands for | the runner's supported labels, and remove the label's entry under "Building and testing" when it is no longer pending |
 | makes, defers or raises a decision | `ROADMAP.md` ("Decided" table, open questions) |
 | changes user-facing usage | `README.md` |
 | establishes a new convention | this file |
 
-`scripts/check-docs.sh` (part of `just check`) fails when the mechanical parts
+`scripts/check-docs.sh` (part of `zig build check`) fails when the mechanical parts
 drift: capabilities missing from either capability list, source directories
-missing from the layout, `just` recipes missing from the build section,
+missing from the layout, `zig build` steps missing from the build section,
 dependencies missing from "Dependencies".
 
 ### Rules
@@ -194,11 +194,10 @@ build.zig.zon         # package manifest: Zig version, dependencies
 src/root.zig          # scratchdb library: engine and session layer
 src/main.zig          # the single scratchdb binary: argument parsing, hands off to the library
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
-tests/compat/         # client compatibility programs (ADBC, Flight SQL JDBC), run by just compat
+tests/compat/         # client compatibility programs (ADBC, Flight SQL JDBC), run by zig build compat
 testdata/             # small, checked-in fixtures (see testdata/README.md)
-scripts/check.sh      # the full verification gate (just check)
-scripts/check-docs.sh # mechanical doc-drift checks, part of the gate
-scripts/compat.sh     # client compatibility tests over Flight SQL (just compat)
+scripts/check-docs.sh # mechanical doc-drift checks, part of zig build check
+scripts/compat.sh     # client compatibility tests over Flight SQL (zig build compat)
 openspec/             # specs, reference specs and changes (see above)
 ```
 
@@ -208,30 +207,34 @@ Directories under `src/` are introduced by an OpenSpec change whose
 ## Building and testing
 
 Prerequisites: Zig 0.17.1 exactly (`brew install zig`; `minimum_zig_version`
-in `build.zig.zon`), [`just`](https://github.com/casey/just) (`brew install
-just`), `openspec` CLI (`npm install -g @fission-ai/openspec`). For `just
-compat` only: [`uv`](https://docs.astral.sh/uv/) (`brew install uv`) and a
+in `build.zig.zon`) and the `openspec` CLI (`npm install -g
+@fission-ai/openspec`). For `zig build compat` only: [`uv`](https://docs.astral.sh/uv/) (`brew install uv`) and a
 JDK (`brew install openjdk`), plus network access to fetch ADBC, pyarrow and
-the Flight SQL JDBC jar. `just
+the Flight SQL JDBC jar. `zig build
 compat` needs `scratchdb serve`, which the Zig engine does not have yet.
 
-Tasks live in the `justfile`; `just` lists them.
+Every task is a `zig build` step, defined in `build.zig`; `zig build -l`
+lists them. There is no other task runner, so the same commands work on every
+platform.
 
 ```sh
-just build                  # debug build (zig-out/bin/scratchdb)
-just test                   # all tests
-just run -c "SELECT 1"      # run the binary
-just fmt                    # format
-just check                  # full gate (docs, fmt, tests, cross-compile, openspec); run before calling work done
-just clean                  # remove zig-out/ and .zig-cache/
-just release                # release build: optimized for size, stripped
-just dist                   # release builds for every target into zig-out/dist/<target>/, with sizes
-just install                # install the release build to ~/.local/bin
-just compat                 # ADBC and Flight SQL JDBC against scratchdb serve (not in check)
-zig build test --summary all     # every test with its result
+zig build                         # debug build (zig-out/bin/scratchdb)
+zig build test                    # all tests (--summary all: every test with its result)
+zig build run -- -c "SELECT 1"    # run the binary
+zig build fmt                     # format
+zig build check                   # full gate (docs, fmt, tests, every dist target, openspec); run before calling work done
+zig build dist                    # size-optimized, stripped release builds for every target into zig-out/dist/<target>/bin/
+zig build compat                  # ADBC and Flight SQL JDBC against scratchdb serve (not in check)
+zig build -Doptimize=small        # native release build
+zig build -Doptimize=small --prefix ~/.local    # install the release build to ~/.local/bin
+rm -rf zig-out .zig-cache         # start from scratch
 ```
 
-Release targets (`just dist` and the gate): `x86_64-linux-musl`,
+`zig build check` runs its parts in parallel; a failing part prints its
+output and fails the step. The docs check and `zig build compat` are bash
+scripts, so they need a Unix shell.
+
+Release targets (`zig build dist` and the gate): `x86_64-linux-musl`,
 `aarch64-linux-musl`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`.
 Linux builds are static.
 
@@ -243,7 +246,7 @@ Linux builds are static.
 | SQL logic tests | `tests/slt/<capability>/*.slt` | **Anything SQL-visible.** Default choice for spec scenarios |
 | Fuzz tests | `std.testing.fuzz` next to the code | Parsers and decoders that read untrusted input (SQL, Parquet, wire messages) |
 | Differential tests | against the Rust build from `main`, or DuckDB | Query results where the SLT suite is thin |
-| Compatibility tests | `tests/compat/`, run by `just compat` | Real clients (ADBC, Flight SQL JDBC) against `scratchdb serve` |
+| Compatibility tests | `tests/compat/`, run by `zig build compat` | Real clients (ADBC, Flight SQL JDBC) against `scratchdb serve` |
 | Benchmarks | next to the code, run explicitly | Only when a spec states a performance contract |
 
 Unit tests use `std.testing.allocator`, which fails a test that leaks.
@@ -295,7 +298,7 @@ regenerated. Large benchmark data is generated, never committed.
 **What "tested" means for a change:**
 - every spec scenario has a test that would fail if the behavior regressed,
 - NULLs, empty inputs and error paths are covered,
-- `just check` passes.
+- `zig build check` passes.
 
 ## Code conventions
 
