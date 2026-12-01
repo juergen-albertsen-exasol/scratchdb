@@ -8,13 +8,11 @@ context: |
   should still become a shippable product. Goals (AGENTS.md "Goals"): speed;
   a small binary without bloat; ease of use, especially the SQL dialect (a
   friendlier dialect is a reason to deviate from strict standard SQL, recorded
-  in the spec); and, kept from the Rust version, everything operable through
+  in the spec); everything operable through
   SQL, one binary that runs anywhere, easy for agents and humans, and a path to
   compute/storage separation and horizontal scaling.
 
-  This is a rewrite of the Rust version (branch main, built on DataFusion).
-  openspec/reference/ holds the Rust version's specs: the target behavior,
-  read-only. A change implementing reference behavior copies those requirements
+  openspec/reference/ holds the target behavior's specs, read-only. A change implementing reference behavior copies those requirements
   into its delta specs as ADDED, adapted where the Zig engine deliberately
   differs. openspec/specs/ is what the Zig engine does today.
 
@@ -23,7 +21,7 @@ context: |
     executor over columnar batches in Arrow's memory layout. No SQL engine library.
   - Interfaces: CLI, MCP, Arrow Flight SQL; all thin transports over one
     session layer. No Postgres wire protocol and no Postgres catalog emulation
-    (the Rust version had both; ROADMAP.md "Dropped from the reference").
+    (ROADMAP.md "Dropped from the reference").
   - Storage: tables in memory, persisted as Parquet under a table format we
     implement (local, later S3).
   - Everything through SQL: every capability is reachable via SQL statements,

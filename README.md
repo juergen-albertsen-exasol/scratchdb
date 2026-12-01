@@ -7,8 +7,7 @@ It is an experiment in how well an analytics database can be built from
 scratch, aiming at speed, a small binary and an easy SQL dialect, and meant
 to become a shippable product.
 
-This is a rewrite of the Rust version (branch `main`, built on Apache
-DataFusion), whose behavior is the target. It is at the beginning: queries
+Its target behavior is specified in `openspec/reference/`. It is at the beginning: queries
 without tables work (`SELECT` and `VALUES`, one derived table, `WHERE`,
 expressions); tables, Parquet and the server come with the next roadmap
 steps.
