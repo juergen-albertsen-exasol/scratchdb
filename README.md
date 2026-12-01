@@ -8,8 +8,33 @@ scratch, aiming at speed, a small binary and an easy SQL dialect, and meant
 to become a shippable product.
 
 This is a rewrite of the Rust version (branch `main`, built on Apache
-DataFusion) and is at the very beginning: the binary only prints its version.
-The Rust version's behavior is the target.
+DataFusion), whose behavior is the target. It is at the beginning: queries
+without tables work (`SELECT` and `VALUES`, one derived table, `WHERE`,
+expressions); tables, Parquet and the server come with the next roadmap
+steps.
+
+```sh
+scratchdb -c "SELECT 1 + 2 AS three, 'a' || 'b' AS s"
+echo "SELECT x, x / 3 AS third FROM (VALUES (1), (2)) AS t(x);" | scratchdb --format csv
+scratchdb -c "SELECT 1 AS a; SELECT 2 AS b" --format json
+```
+
+Without `-c`, SQL is read from stdin. Output formats are `table` (default),
+`csv` and `json`; errors go to stderr as `Error [<category>]: <message>`, with
+a `Hint:` line when there is one. Exit codes: 0 success, 1 a statement
+failed, 2 a usage error.
+
+The SQL dialect aims to do what people and agents expect:
+- decimal literals are exact: `0.1 + 0.2 = 0.3` is true;
+- `/` never truncates (`7 / 2` is `3.500000`, a decimal); `//` is integer
+  division (`7 // 2` is `3`);
+- integer arithmetic is 64-bit, so 32-bit columns do not overflow at 2^31;
+- division by zero and overflow are errors whose hint says how to avoid
+  them (`x / NULLIF(y, 0)`);
+- quoted literals adapt to their context (`1 = '1'`, `1 + '5'`), while
+  values of different types never convert silently;
+- names match case-insensitively and keep their spelling
+  (`SELECT customerid` finds `CustomerID`).
 
 - How we work and test: [AGENTS.md](AGENTS.md)
 - What the Zig engine does today: [openspec/specs/](openspec/specs/)

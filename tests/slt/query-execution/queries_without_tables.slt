@@ -1,4 +1,5 @@
 # spec: openspec/specs/query-execution/spec.md — Execute SQL queries without tables
+# (column names and types: Zig tests in src/session/)
 
 # Scenario: Literal expressions with aliases
 query IT
@@ -6,21 +7,76 @@ SELECT 1 + 2 AS three, 'a' || 'b' AS s
 ----
 3 ab
 
-# Scenario: Integer and decimal division
-query IR
-SELECT 7 / 2 AS i, 7.0 / 2 AS d
+# Scenario: VALUES statement
+query IT
+VALUES (1, 'a'), (2, 'b')
 ----
-3 3.5
+1 a
+2 b
 
-# Scenario: CTE with window function
+# Scenario: Derived table with a column list
+query TI
+SELECT y, x FROM (VALUES (1, 'a'), (2, 'b')) AS t(x, y)
+----
+a 1
+b 2
+
+# Scenario: Derived table without a column list
+query T
+SELECT column2 FROM (VALUES (1, 'a')) t
+----
+a
+
+# Scenario: Subquery as derived table
+query I
+SELECT s.z * 10 AS w FROM (SELECT x + 1 AS z FROM (VALUES (1), (2)) AS t(x)) AS s
+----
+20
+30
+
+# Scenario: Star and qualified star
+query IT
+SELECT * FROM (VALUES (1, 'a')) AS t(x, y)
+----
+1 a
+
+query ITI
+SELECT t.*, 0 AS z FROM (VALUES (1, 'a')) AS t(x, y)
+----
+1 a 0
+
+# Scenario: WHERE filters rows
+query I
+SELECT x FROM (VALUES (1), (2), (3)) AS t(x) WHERE x > 1
+----
+2
+3
+
+# Scenario: Empty result keeps its columns
+query I
+SELECT 1 AS x WHERE false
+----
+
+# Scenario: VALUES rows of different lengths
+statement error Error \[syntax\]: .*VALUES
+VALUES (1, 2), (3)
+
+# Scenario: Too many column aliases
+query error Error \[binding\]: .*"t"
+SELECT * FROM (VALUES (1)) AS t(x, y)
+
+# Scenario: Star without FROM
+query error Error \[binding\]: .*\*
+SELECT *
+
+# Scenario: CTE with window function (reference scenario, for Z3)
+onlyif cte
+onlyif window
+onlyif aggregates
+onlyif order_by
 query II
 WITH t(x) AS (VALUES (1), (2), (3)) SELECT x, SUM(x) OVER (ORDER BY x) AS running FROM t ORDER BY x
 ----
 1 1
 2 3
 3 6
-
-# Scenario: Empty result keeps its columns (column check in crates/core/tests/session.rs)
-query I
-SELECT 1 AS x WHERE false
-----

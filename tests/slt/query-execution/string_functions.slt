@@ -1,0 +1,23 @@
+# spec: openspec/specs/query-execution/spec.md — String functions
+
+# Scenario: Case and length
+query TTIT
+SELECT upper('aBc') AS u, LOWER('aBc') AS l, length('héllo') AS n, upper(NULL) AS z
+----
+ABC abc 5 NULL
+
+# Scenario: Only ASCII letters change case
+query T
+SELECT upper('é') AS u
+----
+é
+
+# Scenario: Unknown function and wrong arguments
+query error Error \[binding\]: .*nosuchfn
+SELECT nosuchfn(1)
+
+query error Error \[binding\]: .*upper
+SELECT upper('a', 'b')
+
+query error Error \[type\]:
+SELECT upper(1)

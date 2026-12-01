@@ -54,7 +54,9 @@ Zig errors carry no payload. Every fallible engine function returns
 message, hint }` owned by the statement. `error.OutOfMemory` becomes category
 `resources` ("out of memory") at the session boundary. Messages name the SQL
 text of the failing expression using the tokenizer's byte spans (`division
-by zero in x / y`). A defect detected at run time (an impossible state) is
+by zero in x / y`), and put names of objects in double quotes (`column
+"foo" does not exist`, `derived table "t" has 1 column`), as PostgreSQL does,
+so tests can match a name exactly. A defect detected at run time (an impossible state) is
 `internal`; panics remain bugs. The CLI writes `Error [<category>]:
 <message>` and, when present, `Hint: <hint>` on the next line; the SLT runner
 matches error regexes against the same text with the line break replaced by
@@ -212,15 +214,44 @@ Column names are not part of sqllogictest; the "Result column names" and
 "Name matching" scenarios that check names are Zig tests against the
 `Session` API (`src/session/`).
 
-### D12. Release build mode (open question due by Z1)
+### D12. Release build mode (speed measured; decision left to the owner)
 
-Measured at the end of Z1, on the dist targets: binary size of `small`
-vs `safe`, and the time of a kernel benchmark (arithmetic and filter over
-10 million values, as a Zig test-only benchmark). Candidates: `small`;
-`safe`; `safe` with hot kernels marked `@setRuntimeSafety(false)`. The result
-and the decision go into this file and `ROADMAP.md`. Overflow checks on user
-data stay in every mode (D8), so the choice concerns bounds checks and
-internal invariants only.
+Z1 measures speed only. Binary sizes are not measured during development:
+the project owner checks sizes now and then and decides the release mode
+with them (ROADMAP open question). Until then `zig build dist` and the
+install command keep `small`. Overflow checks on user data stay in every mode
+(D8), so the choice concerns bounds checks and internal invariants only.
+
+`zig build bench -Doptimize=<mode>` evaluates expressions over 5,000 batches
+of 2,048 values (about 10 million) through the real kernels. One run on an
+Apple M-series Mac, 2026-12-01, ns per value (noisy; repeat before relying
+on single numbers):
+
+| Expression | small | safe | fast |
+|---|---|---|---|
+| `x * 2 + 1` (BIGINT) | 3.3 | 7.7 | 3.5 |
+| `x % 3 = 0` (BIGINT) | 5.3 | 4.4 | 3.6 |
+| `x * 1.25` (DECIMAL(12,2)) | 3.2 | 4.4 | 3.5 |
+| `x / 3 + 0.5` (DOUBLE) | 3.3 | 3.6 | 3.5 |
+
+`safe` costs up to about 2× on plain integer arithmetic and little
+elsewhere. The kernels are not tuned yet (constant vectors are read through
+a per-row slot check, results through `Vector.set`), so these numbers
+compare modes, not engines.
+
+### D14. Pitfalls found while implementing
+
+- Zig 0.17.1 crashes (SEGV in the compiler, release modes only) when the
+  modules of one executable have different `strip` settings. Every module
+  in `build.zig` sets `strip = optimize != .debug`.
+- `std.Io.File.writer`/`reader` use positional I/O; for stdin, stdout and
+  stderr use `writerStreaming`/`readerStreaming`, or processes sharing an
+  output file overwrite each other's output.
+- Reporting out of memory must not allocate: the failure uses static
+  strings (`Session.execute`).
+- Working vectors are not allocated once per pipeline as D5 first said: each
+  stage has an arena that is reset with retained capacity per batch, which
+  has the same effect with less bookkeeping.
 
 ### D13. Decisions made while writing the specs (for review)
 
@@ -275,3 +306,25 @@ These were not discussed explicitly; each follows PostgreSQL or DuckDB
 ## Open Questions
 
 - Release build mode: decided by the D12 measurement within this change.
+
+## Decisions taken over from ROADMAP.md
+
+These rows of the roadmap's "Decided, not yet in a change" table were
+decided while exploring Z1 (with how other databases behave) and are now
+implemented by this change; they were moved here when it was archived.
+
+| Decision | For step |
+|---|---|
+| Rewrite in Zig, from scratch, on branch `zig-rewrite`; the Rust code is removed here and stays on `main` as reference and differential-test oracle | Z1 |
+| Z1 SQL scope: `SELECT` and `VALUES`; one derived table in `FROM` (`(VALUES ...) [AS] t[(cols)]` or a subquery); `WHERE`; expressions (arithmetic, comparison, `AND`/`OR`/`NOT`, `IS [NOT] NULL`, `CASE`, `CAST`/`::`, `\|\|`); types `BOOLEAN`, `INTEGER`, `BIGINT`, `DOUBLE`, `DECIMAL(p,s)`, `VARCHAR`; a few functions (`upper`, `lower`, `length`, `nullif`, `coalesce`). Records needing later features (aggregates, `ORDER BY`, `LIMIT`, CTEs, windows, tables, ...) wait behind `onlyif` labels. The interactive shell is step Z1b; in Z1, `scratchdb` without `-c` reads SQL from stdin until end of input | Z1 |
+| Strings and numbers mix by the PostgreSQL rule: a quoted literal takes the type its context needs, in comparisons and arithmetic alike (`1 = '1'` is true, `1 + '5'` is 6, `1 = 'abc'` is a `type` error naming `'abc'`); typed values never convert implicitly, so `int_col = text_col` is a `type` error that suggests a `CAST`. Deviates from the Rust version, which converted columns in comparisons but not literals in arithmetic (as DuckDB 2.0 does) | Z1 |
+| Zig 0.17.1, pinned exactly (`minimum_zig_version`); upgrades are changes of their own | Z1 |
+| The SLT runner is written in Zig and calls the engine in-process (fresh database per file); the `.slt` files stay in sqllogictest format, and records needing a later feature carry `onlyif <label>`; the runner reports records waiting per label | Z1 |
+| `DECIMAL(p,s)` is a scaled integer: 64-bit for p ≤ 18, 128-bit for p ≤ 38; p > 38 is a `type` error; overflow is an `execution` error. As in Spark; the 38-digit ceiling matches DuckDB (16/32/64/128-bit widths, tested 2.0.1), Snowflake and BigQuery `NUMERIC`. Two widths halve the decimal kernels compared with DuckDB. Rejected: 256-bit (ClickHouse, BigQuery `BIGNUMERIC`) and arbitrary precision (PostgreSQL `numeric`, variable-length, slow in vectorized kernels) | Z1 |
+| Division: `/` never truncates. Integer and decimal operands divide as `DECIMAL` with result scale `max(s1, min(s1 + 6, 12))` (Snowflake's rule; SQL Server is similar), so `7 / 2` = `3.500000`, `1.0 / 3` = `0.3333333`, and `0.3 / 3 = 0.1` is true; precision follows from the operands, capped at 38. `//` is truncating integer division (`7 // 2` = 3), as in DuckDB. Deviates from PostgreSQL, SQL Server and SQLite (`7 / 2` = 3) for ease of use (the `sum(x) / count(*)` trap), as DuckDB, MySQL, Oracle, Snowflake, Spark and ClickHouse do; unlike DuckDB (tested 2.0.1: `/` returns `DOUBLE`, `0.3 / 3 = 0.1` is false) it keeps decimals exact. With a `DOUBLE` operand the result is `DOUBLE` | Z1 |
+| Division by zero (`/`, `//`, `%`, every numeric type, `DOUBLE` included) is an `execution` error that names the expression and says how to get `NULL` instead (`x / NULLIF(y, 0)`), as DuckDB's message does for `//` and `%` (tested 2.0.1, which also suggests `TRY(...)`). As in PostgreSQL, SQL Server, Oracle, Snowflake and Spark 4. Rejected: `NULL` (SQLite tested, MySQL, Spark before 4.0), which hides bad data; `inf`/`nan` (DuckDB and ClickHouse for `/`), which only exists for `DOUBLE`. A `TRY(...)` function may come later | Z1 |
+| Names (columns, tables, schemas, aliases) match case-insensitively, quoted or not, and keep their spelling as written (`SELECT 1 AS MyCol` returns column `MyCol`), as in DuckDB and SQLite (both tested), SQL Server, BigQuery and MySQL columns. If several names differ only in case, an exact-case match wins; otherwise the reference is a `binding` error listing the candidates (DuckDB 2.0.1 silently picks one, tested). Deviates from PostgreSQL (folds unquoted names to lower case) and the SQL standard, Oracle and Snowflake (fold to upper case), which force quotes on mixed-case Parquet and CSV columns; ClickHouse is case-sensitive | Z1 |
+| Integers: integer literals are `BIGINT` (too large for 64 bits: `DECIMAL(p,0)`); `+ - *` on smaller integer types (`INTEGER`, later `SMALLINT`, `TINYINT`) widen to `BIGINT`, so `int_col + int_col` cannot overflow at 2^31; comparisons do not widen the result type. 64-bit overflow is an `execution` error naming the expression and suggesting `CAST(... AS DECIMAL(38,0))`. As in MySQL and BigQuery (64-bit integer arithmetic); ClickHouse widens too but wraps silently. Deviates from PostgreSQL and DuckDB (tested 2.0.1: `1` is `INTEGER`, `2147483647 + 1` is an overflow error); rejected Snowflake's `NUMBER(38,0)` for every integer (128-bit arithmetic everywhere) and SQLite's silent switch to floating point (tested) | Z1 |
+| Value text (CLI, SLT runner, `CAST(... AS VARCHAR)`): `DECIMAL` keeps its scale (`1.50`, `7 / 2` → `3.500000`), as in PostgreSQL, DuckDB (tested), Snowflake and SQL Server, not trimmed as in ClickHouse; `DOUBLE` uses the shortest text that reads back exactly, with `.0` on whole numbers and exponent form for very large or small values (`3.0`, `0.30000000000000004`, `1e+20`, `1e-07`), as in DuckDB and SQLite (both tested), where PostgreSQL and ClickHouse print `3`; `BOOLEAN` is `true`/`false`, as in DuckDB (tested) and ClickHouse, not PostgreSQL's `t`/`f` or SQLite's and MySQL's `1`/`0`. In `--format json`, decimals are JSON numbers with their exact digits (DuckDB writes strings, tested) | Z1 |
+| Arrow's memory layout for column vectors, so Flight SQL sends batches without conversion | Z1 |
+| Memory accounting from the start: allocations that count against `memory_limit` go through one accounting allocator, even before Z8 enforces a limit | Z1 |

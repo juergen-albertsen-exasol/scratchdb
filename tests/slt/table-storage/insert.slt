@@ -1,14 +1,18 @@
 # spec: openspec/specs/table-storage/spec.md — Insert rows
 
 # Scenario: Insert values with defaults
+onlyif tables
 statement ok
 CREATE TABLE items (id INTEGER NOT NULL, name VARCHAR, price DECIMAL(10,2) DEFAULT 0)
 
+onlyif tables
 query I
 INSERT INTO items (id) VALUES (1), (2)
 ----
 2
 
+onlyif order_by
+onlyif tables
 query ITR
 SELECT id, name, price FROM items ORDER BY id
 ----
@@ -16,19 +20,25 @@ SELECT id, name, price FROM items ORDER BY id
 2 NULL 0.00
 
 # Scenario: Insert from a query
+onlyif tables
 statement ok
 CREATE TABLE people (id INTEGER, name VARCHAR, age INTEGER)
 
+onlyif parquet
+onlyif tables
 query I
 INSERT INTO people SELECT * FROM 'testdata/people.parquet'
 ----
 3
 
+onlyif aggregates
+onlyif tables
 query I
 SELECT count(*) FROM people
 ----
 3
 
 # Scenario: Unknown table
+onlyif tables
 statement error Error \[binding\]: .*nowhere
 INSERT INTO nowhere VALUES (1)

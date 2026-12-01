@@ -1,0 +1,249 @@
+//! `scratchdb` command-line handling (cli-shell spec): `--version`,
+//! `--help`, `-c <sql>`, SQL from stdin, `--format table|csv|json`. Exit
+//! codes: 0 success, 1 a statement failed, 2 a usage error.
+const std = @import("std");
+const session = @import("../session.zig");
+const output = @import("output.zig");
+const root = @import("../root.zig");
+
+pub const usage =
+    \\usage: scratchdb [-c <sql>] [--format table|csv|json]
+    \\
+    \\Runs SQL given with -c, or read from stdin, and prints each result.
+    \\
+    \\options:
+    \\  -c <sql>          SQL to run; several statements are separated by ;
+    \\  --format <f>      output format: table (default), csv or json
+    \\  --version         print the version
+    \\  --help            print this help
+    \\
+;
+
+pub const Io = struct {
+    stdin: *std.Io.Reader,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+};
+
+/// Runs the command line `args` (without the program name) and returns the
+/// exit code. Output goes to `io`; the caller flushes.
+pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
+    var command: ?[]const u8 = null;
+    var format: output.Format = .table;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--version")) {
+            try io.stdout.print("scratchdb {s}\n", .{root.version});
+            return 0;
+        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            try io.stdout.writeAll(usage);
+            return 0;
+        } else if (std.mem.eql(u8, arg, "-c")) {
+            i += 1;
+            if (i == args.len) return usageError(io, "option -c needs a value", .{});
+            command = args[i];
+        } else if (std.mem.eql(u8, arg, "--format") or std.mem.startsWith(u8, arg, "--format=")) {
+            const value = if (std.mem.startsWith(u8, arg, "--format=")) arg["--format=".len..] else blk: {
+                i += 1;
+                if (i == args.len) return usageError(io, "option --format needs a value", .{});
+                break :blk args[i];
+            };
+            format = std.meta.stringToEnum(output.Format, value) orelse
+                return usageError(io, "unknown format '{s}' (use table, csv or json)", .{value});
+        } else {
+            return usageError(io, "unknown option '{s}'", .{arg});
+        }
+    }
+
+    var script_owned: ?[]u8 = null;
+    defer if (script_owned) |s| gpa.free(s);
+    const script = command orelse blk: {
+        script_owned = io.stdin.allocRemaining(gpa, .unlimited) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try io.stderr.writeAll("scratchdb: cannot read stdin\n");
+                return 1;
+            },
+        };
+        break :blk script_owned.?;
+    };
+    return runScript(gpa, script, format, io);
+}
+
+fn usageError(io: Io, comptime fmt: []const u8, args: anytype) !u8 {
+    try io.stderr.print("scratchdb: " ++ fmt ++ "\n\n", args);
+    try io.stderr.writeAll(usage);
+    return 2;
+}
+
+/// Runs the statements of `script` in order; stops at the first failure.
+pub fn runScript(gpa: std.mem.Allocator, script: []const u8, format: output.Format, io: Io) !u8 {
+    var db = session.Database.init(gpa);
+    defer db.deinit();
+    var s = db.session();
+    const statements = try session.splitScript(gpa, script);
+    defer gpa.free(statements);
+    for (statements, 0..) |statement, n| {
+        var outcome = try s.execute(statement.text(script));
+        defer outcome.deinit();
+        switch (outcome) {
+            .failure => |*f| {
+                try io.stderr.print("{f}\n", .{f});
+                return 1;
+            },
+            .result => |*r| {
+                if (n > 0) try io.stdout.writeByte('\n');
+                try output.write(gpa, io.stdout, r, format);
+            },
+        }
+    }
+    return 0;
+}
+
+// Tests ------------------------------------------------------------------
+
+const testing = std.testing;
+
+const Captured = struct {
+    code: u8,
+    stdout: std.Io.Writer.Allocating,
+    stderr: std.Io.Writer.Allocating,
+
+    fn deinit(c: *Captured) void {
+        c.stdout.deinit();
+        c.stderr.deinit();
+    }
+};
+
+fn runCaptured(args: []const []const u8, stdin: []const u8) !Captured {
+    var c: Captured = .{ .code = 0, .stdout = .init(testing.allocator), .stderr = .init(testing.allocator) };
+    errdefer c.deinit();
+    var in: std.Io.Reader = .fixed(stdin);
+    c.code = try run(testing.allocator, args, .{ .stdin = &in, .stdout = &c.stdout.writer, .stderr = &c.stderr.writer });
+    return c;
+}
+
+fn expectRun(args: []const []const u8, stdin: []const u8, code: u8, stdout: []const u8) !void {
+    var c = try runCaptured(args, stdin);
+    defer c.deinit();
+    if (c.code != code) std.debug.print("stderr: {s}\n", .{c.stderr.written()});
+    try testing.expectEqual(code, c.code);
+    try testing.expectEqualStrings(stdout, c.stdout.written());
+}
+
+fn contains(haystack: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, haystack, needle) != null;
+}
+
+test "version and help" {
+    try expectRun(&.{"--version"}, "", 0, "scratchdb " ++ root.version ++ "\n");
+    var c = try runCaptured(&.{"--help"}, "");
+    defer c.deinit();
+    try testing.expectEqual(0, c.code);
+    for ([_][]const u8{ "-c", "--format", "table", "csv", "json" }) |word| try testing.expect(contains(c.stdout.written(), word));
+}
+
+test "usage errors exit with 2" {
+    var c = try runCaptured(&.{"--no-such-flag"}, "");
+    defer c.deinit();
+    try testing.expectEqual(2, c.code);
+    try testing.expect(contains(c.stderr.written(), "--no-such-flag"));
+    try testing.expect(contains(c.stderr.written(), "usage:"));
+
+    var f = try runCaptured(&.{ "-c", "SELECT 1", "--format", "xml" }, "");
+    defer f.deinit();
+    try testing.expectEqual(2, f.code);
+    try testing.expect(contains(f.stderr.written(), "xml"));
+    try testing.expectEqualStrings("", f.stdout.written());
+
+    var m = try runCaptured(&.{"-c"}, "");
+    defer m.deinit();
+    try testing.expectEqual(2, m.code);
+}
+
+test "statements from -c and stdin" {
+    try expectRun(&.{ "-c", "SELECT 1 AS a", "--format", "csv" }, "", 0, "a\n1\n");
+    try expectRun(&.{ "-c", "SELECT 1 AS a; SELECT 2 AS b", "--format", "csv" }, "", 0, "a\n1\n\nb\n2\n");
+    try expectRun(&.{ "-c", "SELECT 'x;y' AS s; -- a; comment", "--format", "csv" }, "", 0, "s\nx;y\n");
+    try expectRun(&.{ "--format", "csv" }, "SELECT 1 AS a;", 0, "a\n1\n");
+    try expectRun(&.{"--format=csv"}, "SELECT 1 AS a;\n", 0, "a\n1\n");
+    try expectRun(&.{}, "", 0, "");
+}
+
+test "an error stops execution" {
+    var c = try runCaptured(&.{ "-c", "SELECT 1 AS a; SELEC 2; SELECT 3 AS c", "--format", "csv" }, "");
+    defer c.deinit();
+    try testing.expectEqual(1, c.code);
+    try testing.expectEqualStrings("a\n1\n", c.stdout.written());
+    try testing.expect(contains(c.stderr.written(), "Error [syntax]:"));
+}
+
+test "table output" {
+    try expectRun(&.{ "-c", "SELECT 10 AS a, 'x' AS name, NULL AS b" }, "", 0,
+        \\+----+------+------+
+        \\|  a | name | b    |
+        \\+----+------+------+
+        \\| 10 | x    | NULL |
+        \\+----+------+------+
+        \\
+    );
+    try expectRun(&.{ "-c", "SELECT 1 AS x WHERE false" }, "", 0,
+        \\+---+
+        \\| x |
+        \\+---+
+        \\+---+
+        \\
+    );
+    // Widths count code points, not bytes.
+    try expectRun(&.{ "-c", "SELECT 'héllo' AS s" }, "", 0,
+        \\+-------+
+        \\| s     |
+        \\+-------+
+        \\| héllo |
+        \\+-------+
+        \\
+    );
+}
+
+test "CSV output" {
+    try expectRun(&.{ "-c", "SELECT 'x,y' AS s, CAST(NULL AS INTEGER) AS n, '' AS e, 'say \"hi\"' AS q", "--format", "csv" }, "", 0, "s,n,e,q\n\"x,y\",,\"\",\"say \"\"hi\"\"\"\n");
+    try expectRun(&.{ "-c", "SELECT ' padded' AS p, 7 / 2 AS d, true AS b", "--format", "csv" }, "", 0, "p,d,b\n\" padded\",3.500000,true\n");
+}
+
+test "JSON output" {
+    try expectRun(&.{ "-c", "SELECT x AS id, y AS amount, z AS ok FROM (VALUES (1, 1.50, true), (2, NULL, false)) AS t(x, y, z)", "--format", "json" }, "", 0, "[{\"id\":1,\"amount\":1.50,\"ok\":true},{\"id\":2,\"amount\":null,\"ok\":false}]\n");
+    try expectRun(&.{ "-c", "SELECT 1 AS x WHERE false", "--format", "json" }, "", 0, "[]\n");
+    try expectRun(&.{ "-c", "SELECT 'a\"b' AS \"k\"\"\", CAST(1e16 AS DOUBLE) AS d", "--format", "json" }, "", 0, "[{\"k\\\"\":\"a\\\"b\",\"d\":1e+16}]\n");
+}
+
+test "error output with category and hint" {
+    var c = try runCaptured(&.{ "-c", "SELECT foo" }, "");
+    defer c.deinit();
+    try testing.expectEqual(1, c.code);
+    try testing.expect(contains(c.stderr.written(), "Error [binding]:"));
+    try testing.expect(contains(c.stderr.written(), "foo"));
+
+    var h = try runCaptured(&.{ "-c", "SELECT 1 / 0" }, "");
+    defer h.deinit();
+    try testing.expectEqual(1, h.code);
+    const err = h.stderr.written();
+    try testing.expect(contains(err, "Error [execution]:"));
+    try testing.expect(contains(err, "division by zero"));
+    try testing.expect(contains(err, "\nHint: "));
+    try testing.expect(contains(err, "NULLIF"));
+}
+
+test "same result through the library and the CLI" {
+    var db = session.Database.init(testing.allocator);
+    defer db.deinit();
+    var s = db.session();
+    var outcome = try s.execute("SELECT 1 + 2 AS three");
+    defer outcome.deinit();
+    const r = &outcome.result;
+    try testing.expectEqualStrings("three", r.columns[0].name);
+    var it = r.rows();
+    try testing.expect(it.next());
+    try testing.expectEqual(session.Result.Rows.value(&it, 0), @import("../types.zig").Value{ .int = 3 });
+    try expectRun(&.{ "-c", "SELECT 1 + 2 AS three", "--format", "csv" }, "", 0, "three\n3\n");
+}

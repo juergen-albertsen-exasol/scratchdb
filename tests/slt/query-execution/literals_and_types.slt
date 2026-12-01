@@ -1,0 +1,34 @@
+# spec: openspec/specs/query-execution/spec.md — Literals and their types
+# (invalid UTF-8 in SQL text: tokenizer unit tests in src/sql/)
+
+# Scenario: Numeric literal types
+query TTTTTT
+SELECT typeof(1), typeof(9223372036854775808), typeof(1.5), typeof(0.3), typeof(123.456), typeof(1e20)
+----
+BIGINT DECIMAL(19,0) DECIMAL(2,1) DECIMAL(2,1) DECIMAL(6,3) DOUBLE
+
+# Scenario: Other literal types
+query TTTT
+SELECT typeof(true), typeof('a'), typeof(NULL), typeof(CAST(1 AS INTEGER))
+----
+BOOLEAN VARCHAR NULL INTEGER
+
+# Scenario: Decimal literals are exact
+query ?R
+SELECT 0.1 + 0.2 = 0.3 AS eq, 0.1 + 0.2 AS s
+----
+true 0.3
+
+# Scenario: Literal with too many digits
+query error Error \[type\]: .*123456789012345678901234567890123456789
+SELECT 123456789012345678901234567890123456789
+
+# Scenario: Quotes inside strings
+query TI
+SELECT 'it''s' AS s, length('it''s') AS n
+----
+it's 4
+
+# Scenario: typeof needs one argument
+query error Error \[binding\]: .*typeof
+SELECT typeof(1, 2)

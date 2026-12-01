@@ -3,36 +3,45 @@
 control substitution on
 
 # Unknown option
+onlyif copy
 statement error Error \[binding\]: .*COMPRESSION.*FORMAT, OVERWRITE, HEADER, DELIMITER
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/i.parquet' (COMPRESSION zstd)
 
 # Repeated option
+onlyif copy
 statement error Error \[binding\]: .*HEADER
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/j.csv' (HEADER true, HEADER false)
 
 # options are case-insensitive
+onlyif copy
 query I
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/j2.csv' (header FALSE, format CSV)
 ----
 1
 
 # Invalid boolean
+onlyif copy
 statement error Error \[binding\]: .*maybe
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/k.csv' (HEADER maybe)
 
 # DataFusion syntax is rejected
+onlyif copy
 statement error Error \[syntax\]:
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/l.csv' STORED AS CSV
 
+onlyif copy
 statement error Error \[syntax\]:
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/l.csv' PARTITIONED BY (a)
 
+onlyif copy
 statement error Error \[syntax\]:
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/l.csv' OPTIONS ('format.has_header' 'false')
 
 # Missing target
+onlyif copy
 statement error Error \[syntax\]:
 COPY people TO
 
+onlyif copy
 statement error Error \[syntax\]:
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/l2.csv' (FORMAT csv

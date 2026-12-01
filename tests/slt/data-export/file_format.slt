@@ -1,38 +1,45 @@
 # spec: openspec/specs/data-export/spec.md — File format
-# Exact CSV and JSON file contents are checked in crates/core/tests/copy.rs.
+# Exact CSV and JSON file contents are checked in a Zig test (added with the step that implements it).
 
 control substitution on
 
 # extensions are matched case-insensitively
+onlyif copy
 query I
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/a.PARQUET'
 ----
 1
 
+onlyif parquet
 query I
 SELECT a FROM read_parquet('$__TEST_DIR__/a.PARQUET')
 ----
 1
 
 # FORMAT decides for an unrecognized extension
+onlyif copy
 query I
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/a.txt' (FORMAT csv)
 ----
 1
 
+onlyif copy
 query I
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/b.out' WITH (FORMAT 'JSON')
 ----
 1
 
 # FORMAT contradicts the extension
+onlyif copy
 statement error Error \[binding\]: .*\.csv
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/c.csv' (FORMAT parquet)
 
 # No format
+onlyif copy
 statement error Error \[binding\]: .*FORMAT
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/noext'
 
 # Unknown format
+onlyif copy
 statement error Error \[binding\]: .*xml
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/d.out' (FORMAT xml)

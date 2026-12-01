@@ -1,13 +1,16 @@
 # spec: openspec/specs/parquet-reader/spec.md — Parquet read failures
 
 # Scenario: Missing file
+onlyif parquet
 query error Error \[io\]: .*does_not_exist\.parquet
 SELECT * FROM 'testdata/does_not_exist.parquet'
 
 # Scenario: Missing file through read_parquet
+onlyif parquet
 query error Error \[io\]: .*does_not_exist\.parquet
 SELECT * FROM read_parquet('testdata/does_not_exist.parquet')
 
 # Scenario: File is not Parquet
+onlyif parquet
 query error Error \[io\]: .*(?i:parquet)
 SELECT * FROM read_parquet('testdata/not_parquet.parquet')

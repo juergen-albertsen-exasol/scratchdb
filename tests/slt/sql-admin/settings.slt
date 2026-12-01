@@ -1,15 +1,18 @@
 # spec: openspec/specs/sql-admin/spec.md — Session settings through SQL
-# (SHOW ALL and per-session isolation: crates/core/tests/session.rs)
+# (SHOW ALL and per-session isolation: a Zig test (added with the step that implements it))
 
 # Scenario: Set and show a setting
+onlyif settings
 statement ok
 SET datafusion.execution.batch_size = 1024
 
+onlyif settings
 query TT
 SHOW datafusion.execution.batch_size
 ----
 datafusion.execution.batch_size 1024
 
 # Scenario: Unknown setting
+onlyif settings
 statement error Error \[binding\]: .*nope\.missing
 SET nope.missing = 1

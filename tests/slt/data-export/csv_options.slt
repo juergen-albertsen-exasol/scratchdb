@@ -1,28 +1,34 @@
 # spec: openspec/specs/data-export/spec.md — CSV options
-# File contents for HEADER and DELIMITER are checked in crates/core/tests/copy.rs.
+# File contents for HEADER and DELIMITER are checked in a Zig test (added with the step that implements it).
 
 control substitution on
 
+onlyif copy
 query I
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/e.csv' (HEADER false, DELIMITER ';')
 ----
 1
 
+onlyif copy
 query I
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/f.csv' (HEADER)
 ----
 1
 
 # CSV option on another format
+onlyif copy
 statement error Error \[binding\]: .*HEADER
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/g.parquet' (HEADER false)
 
+onlyif copy
 statement error Error \[binding\]: .*DELIMITER
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/g.json' (DELIMITER ';')
 
 # Invalid delimiter
+onlyif copy
 statement error Error \[binding\]: .*DELIMITER
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/h.csv' (DELIMITER ';;')
 
+onlyif copy
 statement error Error \[binding\]: .*DELIMITER
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/h.csv' (DELIMITER '')

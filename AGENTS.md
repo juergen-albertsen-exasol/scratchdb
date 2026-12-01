@@ -20,8 +20,9 @@ analytics database be written from scratch? It should still become a
 
 1. **Speed.** Fast analytical queries over data in memory.
 2. **Small binary.** No bloat: every feature and dependency is weighed
-   against its size. Size is checked by occasional spot checks
-   (`zig build dist`), not on every build, so development stays fast.
+   against its size. The project owner checks sizes in occasional spot
+   checks (`zig build dist`); development work, including agents, only
+   compiles, benchmarks and tests, and does not measure sizes.
 3. **Ease of use, especially the SQL dialect.** SQL that reads naturally and
    does what humans and agents expect, with clear error messages. Where a
    friendlier dialect and strict standard SQL pull apart, ease of use is a
@@ -184,7 +185,7 @@ change, check each row that applies:
 | changes how statements flow, or hits a pitfall (Zig, a client, a format) | "Engine notes" or "Client protocol notes" |
 | adds a `zig build` step, tool or prerequisite | `build.zig`, "Building and testing", prerequisites |
 | adds a dependency to `build.zig.zon`, or upgrades Zig | "Dependencies" |
-| implements a feature an `onlyif` label stands for | the runner's supported labels, and remove the label's entry under "Building and testing" when it is no longer pending |
+| implements a feature an `onlyif` label stands for | `SessionEngine.supported` in `src/slt.zig`, the `onlyif` lines, and the label list under "Building and testing" |
 | makes, defers or raises a decision | `ROADMAP.md` ("Decided" table, open questions) |
 | changes user-facing usage | `README.md` |
 | establishes a new convention | this file |
@@ -220,8 +221,15 @@ dependencies missing from "Dependencies".
 ```
 build.zig             # build graph: library module, binary, test step
 build.zig.zon         # package manifest: Zig version, dependencies
-src/root.zig          # scratchdb library: engine and session layer
-src/main.zig          # the single scratchdb binary: argument parsing, hands off to the library
+src/root.zig          # scratchdb library: public API (Database, Session, Result)
+src/main.zig          # the single scratchdb binary: calls cli.run
+src/types/            # SQL types, decimal arithmetic, value text, scalar casts (imports: std)
+src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
+src/plan/             # binder: names, types, coercion, column names; bound plans (imports: types, sql)
+src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines (imports: types, plan)
+src/session/          # Database, Session, Result, diagnostics, accounting allocator (imports: all above)
+src/cli/              # argument parsing, output formats, cli.run (imports: session, types)
+src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
 tests/compat/         # client compatibility programs (ADBC, Flight SQL JDBC), run by zig build compat
 testdata/             # small, checked-in fixtures (see testdata/README.md)
@@ -232,6 +240,10 @@ openspec/             # specs, reference specs and changes (see above)
 
 Directories under `src/` are introduced by an OpenSpec change whose
 `design.md` explains the boundary, and listed here. Don't split speculatively.
+Each directory `src/<name>/` has a root file `src/<name>.zig` (the Zig
+standard library's convention) with the `//!` doc comment and the exports.
+Imports point one way: `types` ← `sql` ← `plan` ← `exec` ← `session` ←
+`cli`/`slt`.
 
 ## Building and testing
 
@@ -248,7 +260,10 @@ platform.
 
 ```sh
 zig build                         # debug build (zig-out/bin/scratchdb)
-zig build test                    # all tests (--summary all: every test with its result)
+zig build test                    # all tests: unit tests and SQL logic tests (--summary all: every test with its result)
+zig build unit                    # unit tests only (library, binary, SLT runner)
+zig build slt                     # SQL logic tests; zig build slt -- <path substring> runs matching files
+zig build bench -Doptimize=safe   # kernel benchmark over ~10 million values (compare build modes)
 zig build run -- -c "SELECT 1"    # run the binary
 zig build fmt                     # format
 zig build check                   # full gate (docs, fmt, tests, openspec); run before calling work done
@@ -303,22 +318,31 @@ SELECT x / 0 FROM (VALUES (1)) AS t(x)
 
 Name `.slt` files after the requirement they cover, and put a comment at the top
 linking to the spec (`# spec: openspec/specs/<capability>/spec.md — <Requirement>`).
-The runner is written in Zig and calls the engine in-process (it arrives with
-the walking skeleton change). It gives each file a fresh session of a fresh
+The runner (`src/slt/`, executable `scratchdb-slt`) is written in Zig and
+calls the session layer in-process. It gives each file a fresh session of a fresh
 database (so `SET GLOBAL` does not leak between files), with the repository
 root as working directory. Errors are rendered as `Error [<category>]:
 <message>`, so every error expectation also pins the category. Type letters:
 `I` integer, `R` float/decimal, `T` text, `?` anything else; NULL prints as
 `NULL`, an empty string as `(empty)`.
 
+**Fuzzing.** `zig build unit --fuzz=200K` runs the fuzz tests (tokenizer,
+splitter and parser) for that many iterations; plain test runs use only
+their seed inputs.
+
 **Pending scenarios.** The `.slt` files came from the Rust version, so some
 records need features the Zig engine doesn't have yet. Such a record carries
 `onlyif <label>` (standard sqllogictest syntax), where the label names the
 missing feature (`tables`, `parquet`, `window`, `memory_limit`, ...). The
-runner declares the labels the engine supports, runs only matching records,
-and reports how many records wait on each missing label. A change that
-implements a feature adds its label to the runner. Remove the `onlyif` lines
-once a label is supported everywhere.
+runner runs only records whose labels the engine supports and reports how
+many records wait on each missing label. All labels, with the step that
+implements each, are in `known_labels` (`src/slt/runner.zig`); an unknown
+label fails the run. A change that implements a feature adds its label to
+`SessionEngine.supported` (`src/slt.zig`). Remove the `onlyif` lines once a
+label is supported. Labels: `parquet` (Z2); `aggregates`, `order_by`,
+`limit`, `cte`, `window`, `joins` (Z3); `types` (Z4); `settings`,
+`introspection` (Z5); `tables`, `transactions` (Z6); `copy` (Z7);
+`memory_limit` (Z8); `server` (Z9).
 
 **Fixtures:** keep files in `testdata/` small (KBs, not MBs). Record how each
 Parquet fixture was produced in `testdata/README.md`, so it can be
@@ -367,12 +391,46 @@ SQL logic tests as the regression net.
 
 ## Engine notes
 
-Pitfalls and how statements flow through the engine. Empty until the walking
-skeleton change; record each pitfall here as it is found.
+How a statement runs (`src/session/session.zig`, `Session.execute`):
+1. Interfaces split a script with `session.splitScript` (the tokenizer
+   finds `;` outside strings, quoted names and comments).
+2. `sql/parser.zig` parses one statement into an AST whose nodes keep byte
+   spans of their text (column names and error messages quote it).
+3. `plan/binder.zig` resolves names (case-insensitive, exact spelling wins),
+   types every expression, adapts quoted literals to their context, makes
+   conversions explicit `cast` nodes, and names output columns.
+4. `exec/pipeline.zig` runs the bound plan as a push pipeline: a source
+   (`VALUES` or one empty row) pushes batches of at most 2,048 rows through
+   filter (selection vector) and projection stages into a sink; derived
+   tables add stages to the same pipeline.
+5. `exec/eval.zig` evaluates expressions per batch: typed loops for
+   arithmetic and comparisons, row by row through `types/value.zig` for
+   casts and functions; `CASE` and `coalesce` evaluate a branch only on the
+   rows that reach it.
+6. The session's result sink copies batches into the `Result`'s arena; the
+   statement's arena is freed. Errors fill a `types.Diagnostic` (category,
+   message, hint) and return `error.Sql`; the session turns it into a
+   `Failure`.
+
+Pitfalls:
 
 - **Zig 0.17 build API:** optimize modes are lower-case (`.debug`, `.safe`,
   `.fast`, `.small`; `-Doptimize=small`), and `main` takes a
   `std.process.Init` that provides the allocator, arguments and `io`.
+- **Mixed `strip` settings crash the compiler:** Zig 0.17.1 segfaults in
+  release modes when the modules of one executable differ in `strip`. Every
+  module in `build.zig` sets `strip = optimize != .debug`.
+- **Standard streams need streaming I/O:** `std.Io.File.writer`/`reader`
+  are positional; for stdin, stdout and stderr use `writerStreaming` and
+  `readerStreaming`, or processes sharing one output file overwrite each
+  other's output.
+- **Out of memory is reported without allocating:** the failure uses static
+  strings; anything else would fail too.
+- **Comptime floats:** `0.1 + 0.2` written as constants is computed at
+  compile time in higher precision (`0.3`); tests of floating-point
+  behavior need runtime values (`var a: f64 = 0.1; _ = &a;`).
+- **Test runs are cached:** `zig build unit` reports `cached` when nothing
+  changed; to see test counts, change an input (e.g. `-Dbatch-size=2047`).
 
 ## Client protocol notes
 

@@ -1,13 +1,17 @@
 # spec: openspec/specs/table-storage/spec.md — Atomic statements
-# (concurrent inserts: crates/core/tests/tables.rs)
+# (concurrent inserts: a Zig test (added with the step that implements it))
 
 # Scenario: Evaluation error inserts nothing
+onlyif tables
 statement ok
 CREATE TABLE t (a INTEGER)
 
+onlyif tables
 statement error Error \[execution\]:
 INSERT INTO t SELECT 10 / (x - 3) FROM (VALUES (1), (2), (3)) AS v(x)
 
+onlyif aggregates
+onlyif tables
 query I
 SELECT count(*) FROM t
 ----

@@ -1,0 +1,19 @@
+# spec: openspec/specs/query-execution/spec.md — Value text
+
+# Scenario: Numbers as text
+query TTTT
+SELECT CAST(1.50 AS VARCHAR) AS a, CAST(-0.5 AS VARCHAR) AS b, CAST(CAST(3 AS DOUBLE) AS VARCHAR) AS c, CAST(CAST(0.1 AS DOUBLE) + CAST(0.2 AS DOUBLE) AS VARCHAR) AS d
+----
+1.50 -0.5 3.0 0.30000000000000004
+
+# Scenario: Exponent notation
+query TTTT
+SELECT CAST(1e15 AS VARCHAR) AS a, CAST(1e16 AS VARCHAR) AS b, CAST(0.0001e0 AS VARCHAR) AS c, CAST(1e-5 AS VARCHAR) AS d
+----
+1000000000000000.0 1e+16 0.0001 1e-05
+
+# Scenario: Booleans as text
+query TT
+SELECT CAST(true AS VARCHAR) AS a, 'is ' || false AS b
+----
+true is false

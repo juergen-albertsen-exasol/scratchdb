@@ -1,0 +1,144 @@
+//! Abstract syntax tree of the SQL the parser accepts. Every node keeps the
+//! byte span of its source text: column names and error messages quote it.
+const std = @import("std");
+
+pub const Span = struct {
+    start: u32,
+    end: u32,
+
+    pub fn text(s: Span, source: []const u8) []const u8 {
+        return source[s.start..s.end];
+    }
+
+    pub fn join(a: Span, b: Span) Span {
+        return .{ .start = @min(a.start, b.start), .end = @max(a.end, b.end) };
+    }
+};
+
+/// A name as written: `value` has quotes removed; `quoted` tells whether it
+/// was written in double quotes.
+pub const Name = struct {
+    value: []const u8,
+    quoted: bool,
+    span: Span,
+};
+
+pub const UnaryOp = enum { neg, plus, not };
+
+pub const BinaryOp = enum {
+    add,
+    sub,
+    mul,
+    div,
+    int_div,
+    mod,
+    concat,
+    eq,
+    neq,
+    lt,
+    le,
+    gt,
+    ge,
+    @"and",
+    @"or",
+
+    /// The operator as written in SQL, for messages.
+    pub fn symbol(op: BinaryOp) []const u8 {
+        return switch (op) {
+            .add => "+",
+            .sub => "-",
+            .mul => "*",
+            .div => "/",
+            .int_div => "//",
+            .mod => "%",
+            .concat => "||",
+            .eq => "=",
+            .neq => "<>",
+            .lt => "<",
+            .le => "<=",
+            .gt => ">",
+            .ge => ">=",
+            .@"and" => "AND",
+            .@"or" => "OR",
+        };
+    }
+};
+
+/// A type name as written in `CAST` or `::`; resolved by the binder.
+pub const TypeName = struct {
+    /// Upper-cased words, joined by one space: `DOUBLE PRECISION`.
+    name: []const u8,
+    params: []const u32,
+    span: Span,
+};
+
+pub const When = struct {
+    condition: *const Expr,
+    result: *const Expr,
+};
+
+pub const Expr = struct {
+    span: Span,
+    kind: Kind,
+
+    pub const Kind = union(enum) {
+        /// Literal digits; typed by the binder.
+        integer: []const u8,
+        decimal: []const u8,
+        float: []const u8,
+        /// The string's value (quotes removed).
+        string: []const u8,
+        boolean: bool,
+        null,
+        column: struct { qualifier: ?Name, name: Name },
+        unary: struct { op: UnaryOp, operand: *const Expr },
+        binary: struct { op: BinaryOp, left: *const Expr, right: *const Expr },
+        is_null: struct { operand: *const Expr, negated: bool },
+        case: struct { operand: ?*const Expr, whens: []const When, else_result: ?*const Expr },
+        cast: struct { operand: *const Expr, type_name: TypeName },
+        call: struct { name: Name, args: []const *const Expr, star: bool },
+    };
+};
+
+pub const SelectItem = union(enum) {
+    expr: struct { expr: *const Expr, alias: ?Name },
+    star: Span,
+    qualified_star: struct { qualifier: Name, span: Span },
+};
+
+pub const Values = struct {
+    rows: []const []const *const Expr,
+    span: Span,
+};
+
+pub const TableRef = struct {
+    kind: union(enum) {
+        values: Values,
+        subquery: *const Query,
+        /// A named table; none exist in Z1.
+        table: Name,
+        /// `name(args)` in FROM.
+        function: struct { name: Name, args: []const *const Expr },
+        /// A quoted path in FROM: `'data.parquet'`.
+        path: []const u8,
+    },
+    alias: ?Name,
+    columns: []const Name,
+    span: Span,
+};
+
+pub const Select = struct {
+    items: []const SelectItem,
+    from: ?TableRef,
+    where: ?*const Expr,
+    span: Span,
+};
+
+pub const Query = union(enum) {
+    select: Select,
+    values: Values,
+};
+
+pub const Statement = union(enum) {
+    query: Query,
+};

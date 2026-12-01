@@ -1,50 +1,63 @@
 # spec: openspec/specs/catalog/spec.md — Default catalog and schema, Schemas
 
 # Scenario: Qualified and unqualified names
+onlyif tables
 statement ok
 CREATE TABLE t (a INTEGER)
 
+onlyif tables
 statement ok
 INSERT INTO public.t VALUES (1)
 
+onlyif tables
 query I
 SELECT a FROM scratchdb.public.t
 ----
 1
 
 # Scenario: Listed in information_schema.tables
+onlyif introspection
 query TTTT
 SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables WHERE table_name = 't'
 ----
 scratchdb public t BASE TABLE
 
 # Scenario: Table in a new schema
+onlyif tables
 statement ok
 CREATE SCHEMA sales
 
+onlyif tables
 statement ok
 CREATE TABLE sales.orders (id INTEGER)
 
+onlyif tables
 statement ok
 INSERT INTO sales.orders VALUES (7)
 
+onlyif tables
 query I
 SELECT id FROM sales.orders
 ----
 7
 
 # Scenario: Dropping a non-empty schema
+onlyif tables
 statement ok
 CREATE SCHEMA s
 
+onlyif tables
 statement ok
 CREATE TABLE s.t (a INTEGER)
 
+onlyif tables
 statement error Error \[binding\]: .*s
 DROP SCHEMA s
 
+onlyif tables
 statement ok
 DROP SCHEMA s CASCADE
 
+onlyif tables
 statement error Error \[binding\]:
 SELECT * FROM s.t

@@ -1,0 +1,55 @@
+# spec: openspec/specs/query-execution/spec.md — Comparison, boolean logic and NULL semantics
+
+# Scenario: Comparison with NULL
+query ??I
+SELECT NULL = NULL AS eq, NULL IS NULL AS isnull, 1 + NULL AS sum
+----
+NULL true NULL
+
+# Scenario: Three-valued logic
+query ?????
+SELECT NULL AND false AS a, NULL AND true AS b, NULL OR true AS c, NULL OR false AS d, NOT CAST(NULL AS BOOLEAN) AS e
+----
+false NULL true NULL NULL
+
+# Scenario: WHERE drops NULL conditions
+query I
+SELECT x FROM (VALUES (1), (NULL), (3)) AS t(x) WHERE x <> 3
+----
+1
+
+# Scenario: Numbers compare numerically across types
+query ???
+SELECT 1.50 = 1.5 AS a, 2 < 2.5 AS b, CAST(0.5 AS DOUBLE) = 0.5 AS c
+----
+true true true
+
+# Scenario: Strings compare by code point
+query ???
+SELECT 'B' < 'a' AS a, 'abc' < 'abd' AS b, 'ab' < 'abc' AS c
+----
+true true true
+
+# Scenario: Precedence
+query IIT?
+SELECT 1 + 2 * 3 AS a, -2 * 3 AS b, 'x' || 1 + 2 AS c, NOT 1 = 2 AND 2 = 2 AS d
+----
+7 -6 x3 true
+
+# Scenario: Non-boolean WHERE
+query error Error \[type\]:
+SELECT 1 WHERE 1
+
+# Scenario: Aggregates ignore NULL (reference scenario, for Z3)
+onlyif aggregates
+query III
+SELECT COUNT(x) AS c, COUNT(*) AS n, SUM(x) AS s FROM (VALUES (1), (NULL), (2)) AS t(x)
+----
+2 3 3
+
+# Scenario: Aggregate over only NULLs (reference scenario, for Z3)
+onlyif aggregates
+query I
+SELECT SUM(x) AS s FROM (VALUES (CAST(NULL AS INTEGER))) AS t(x)
+----
+NULL

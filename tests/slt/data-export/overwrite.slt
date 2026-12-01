@@ -1,58 +1,69 @@
 # spec: openspec/specs/data-export/spec.md — Existing targets and OVERWRITE
-# A directory as target is checked in crates/core/tests/copy.rs.
+# A directory as target is checked in a Zig test (added with the step that implements it).
 
 control substitution on
 
 # Target exists
+onlyif copy
 query I
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/m.parquet'
 ----
 1
 
+onlyif copy
 statement error Error \[io\]: .*already exists
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/m.parquet'
 
+onlyif parquet
 query I
 SELECT a FROM '$__TEST_DIR__/m.parquet'
 ----
 1
 
 # OVERWRITE replaces the file
+onlyif copy
 query I
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/n.parquet'
 ----
 1
 
+onlyif copy
 query I
 COPY (SELECT 2 AS a) TO '$__TEST_DIR__/n.parquet' (OVERWRITE)
 ----
 1
 
+onlyif parquet
 query I
 SELECT a FROM '$__TEST_DIR__/n.parquet'
 ----
 2
 
+onlyif copy
 query I
 COPY (SELECT 3 AS a) TO '$__TEST_DIR__/n.parquet' (OVERWRITE true)
 ----
 1
 
+onlyif parquet
 query I
 SELECT a FROM '$__TEST_DIR__/n.parquet'
 ----
 3
 
 # OVERWRITE false
+onlyif copy
 query I
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/o.parquet'
 ----
 1
 
+onlyif copy
 statement error Error \[io\]: .*already exists
 COPY (SELECT 2 AS a) TO '$__TEST_DIR__/o.parquet' (OVERWRITE false)
 
 # OVERWRITE without a file is fine
+onlyif copy
 query I
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/p.parquet' (OVERWRITE)
 ----

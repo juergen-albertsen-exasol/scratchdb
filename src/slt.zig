@@ -1,0 +1,161 @@
+//! SQL logic test runner: `.slt` file parser, regex matcher and the runner
+//! behind `zig build slt`. Compiled into its own executable, not into the
+//! scratchdb binary.
+//! Imports: the `scratchdb` library module.
+//!
+//! Usage: `scratchdb-slt <directory> [path filter]` runs every `.slt` file
+//! under the directory whose path contains the filter, prints failures and a
+//! summary, and exits with 1 if any record failed.
+const std = @import("std");
+const scratchdb = @import("scratchdb");
+
+pub const regex = @import("slt/regex.zig");
+pub const parser = @import("slt/parser.zig");
+pub const runner = @import("slt/runner.zig");
+
+pub fn main(init: std.process.Init) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+
+    var out_buffer: [4096]u8 = undefined;
+    var out_file = std.Io.File.stdout().writerStreaming(io, &out_buffer);
+    const out = &out_file.interface;
+    defer out.flush() catch {};
+
+    if (args.len < 2 or args.len > 3) {
+        try out.writeAll("usage: scratchdb-slt <directory> [path filter]\n");
+        return 2;
+    }
+    const filter = if (args.len == 3) args[2] else "";
+
+    var engine_state: SessionEngine = .{ .gpa = gpa };
+    defer engine_state.deinit();
+    var r: runner.Runner = .{ .gpa = gpa, .io = io, .engine = engine_state.engine(), .out = out };
+    try runDirectory(&r, args[1], filter);
+    try runner.writeSummary(r.stats, out);
+    return if (r.stats.failed == 0 and r.stats.files > 0) 0 else 1;
+}
+
+/// Runs every `.slt` file under `path` whose path contains `filter`, in path
+/// order, each with its own temporary directory for `$__TEST_DIR__`.
+fn runDirectory(r: *runner.Runner, path: []const u8, filter: []const u8) !void {
+    const io = r.io;
+    var arena_state = std.heap.ArenaAllocator.init(r.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    var files: std.ArrayList([]const u8) = .empty;
+    var walker = try dir.walk(arena);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".slt")) continue;
+        if (std.mem.indexOf(u8, entry.path, filter) == null) continue;
+        try files.append(arena, try arena.dupe(u8, entry.path));
+    }
+    std.mem.sort([]const u8, files.items, {}, lessThan);
+
+    const tmp_root = ".zig-cache/slt-tmp";
+    for (files.items, 0..) |file, i| {
+        const source = try dir.readFileAlloc(io, file, arena, .unlimited);
+        const test_dir = try std.fmt.allocPrint(arena, "{s}/{d}", .{ tmp_root, i });
+        std.Io.Dir.cwd().deleteTree(io, test_dir) catch {};
+        try std.Io.Dir.cwd().createDirPath(io, test_dir);
+        defer std.Io.Dir.cwd().deleteTree(io, test_dir) catch {};
+        const name = try std.fmt.allocPrint(arena, "{s}/{s}", .{ path, file });
+        try r.runSource(name, source, test_dir);
+    }
+}
+
+fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// The engine: a fresh `Database` per file, one `Session`.
+const SessionEngine = struct {
+    gpa: std.mem.Allocator,
+    db: ?*scratchdb.Database = null,
+
+    /// Labels of features the engine supports (see `runner.known_labels`).
+    const supported = [_][]const u8{};
+
+    fn engine(e: *SessionEngine) runner.Engine {
+        return .{ .ctx = e, .vtable = &.{ .reset = reset, .execute = execute, .supports = supports } };
+    }
+
+    fn deinit(e: *SessionEngine) void {
+        if (e.db) |db| {
+            db.deinit();
+            e.gpa.destroy(db);
+        }
+    }
+
+    fn reset(ctx: *anyopaque) anyerror!void {
+        const e: *SessionEngine = @ptrCast(@alignCast(ctx));
+        e.deinit();
+        const db = try e.gpa.create(scratchdb.Database);
+        db.* = .init(e.gpa);
+        e.db = db;
+    }
+
+    fn execute(ctx: *anyopaque, arena: std.mem.Allocator, sql: []const u8) anyerror!runner.Outcome {
+        const e: *SessionEngine = @ptrCast(@alignCast(ctx));
+        var session = e.db.?.session();
+        const statements = try scratchdb.session.splitScript(arena, sql);
+        if (statements.len == 0) return .{ .failure = "Error [syntax]: empty statement" };
+        var last: runner.Outcome = undefined;
+        for (statements) |statement| {
+            var outcome = try session.execute(statement.text(sql));
+            defer outcome.deinit();
+            switch (outcome) {
+                .failure => |*f| {
+                    var text: std.Io.Writer.Allocating = .init(arena);
+                    try text.writer.print("{f}", .{f});
+                    std.mem.replaceScalar(u8, text.written(), '\n', ' ');
+                    return .{ .failure = text.written() };
+                },
+                .result => |*r| last = try copyResult(arena, r),
+            }
+        }
+        return last;
+    }
+
+    fn supports(_: *anyopaque, label: []const u8) bool {
+        for (supported) |s| {
+            if (std.mem.eql(u8, s, label)) return true;
+        }
+        return false;
+    }
+
+    fn copyResult(arena: std.mem.Allocator, r: *const scratchdb.Result) !runner.Outcome {
+        const columns = try arena.alloc(runner.ColumnClass, r.columns.len);
+        for (columns, r.columns) |*class, c| class.* = switch (c.type) {
+            .integer, .bigint => .integer,
+            .decimal, .double => .real,
+            .varchar => .text,
+            .boolean, .null => .other,
+        };
+        const rows = try arena.alloc([]const runner.Cell, r.row_count);
+        var it = r.rows();
+        var i: usize = 0;
+        while (it.next()) : (i += 1) {
+            const row = try arena.alloc(runner.Cell, r.columns.len);
+            for (row, r.columns, 0..) |*cell, c, ci| {
+                const v = it.value(ci);
+                cell.* = if (v == .null) null else try scratchdb.types.value.toText(arena, v, c.type);
+                // Strings point into the result; copy them before it is freed.
+                if (cell.*) |text| cell.* = try arena.dupe(u8, text);
+            }
+            rows[i] = row;
+        }
+        return .{ .rows = .{ .columns = columns, .rows = rows } };
+    }
+};
+
+test {
+    _ = regex;
+    _ = parser;
+    _ = runner;
+}

@@ -1,0 +1,551 @@
+//! Expression evaluation over batches (design D8).
+//!
+//! `eval` computes a bound expression for the given rows of an input batch
+//! and returns a dense vector with one value per row (or a constant vector).
+//! Arithmetic and comparisons run as typed loops; casts and string functions
+//! go row by row through the scalar conversions in `types`. `CASE` and
+//! `coalesce` evaluate a branch only on the rows that reach it, so a branch
+//! that would fail (`x / y` where `y = 0`) does not fail for rows that take
+//! another branch.
+const std = @import("std");
+const types = @import("../types.zig");
+const bound = @import("../plan/bound.zig");
+const vector = @import("vector.zig");
+const Vector = vector.Vector;
+const Batch = vector.Batch;
+const Rows = vector.Rows;
+const SqlType = types.SqlType;
+const Value = types.Value;
+const Diagnostic = types.Diagnostic;
+const decimal = types.decimal;
+
+pub const Error = error{ Sql, OutOfMemory };
+
+pub const Context = struct {
+    /// Allocations for this batch; reset by the caller between batches.
+    arena: std.mem.Allocator,
+    d: *Diagnostic,
+    /// The statement's SQL text, which expression spans point into.
+    text: []const u8,
+
+    fn exprText(ctx: *const Context, e: *const bound.Expr) []const u8 {
+        return e.span.text(ctx.text);
+    }
+
+    fn divisionByZero(ctx: *const Context, e: *const bound.Expr) Error {
+        const a = e.kind.arith;
+        return ctx.d.failHint(.execution, "division by zero in {s}", .{ctx.exprText(e)}, "to get NULL instead, write {s} {s} NULLIF({s}, 0)", .{ ctx.exprText(a.left), a.op.symbol(), ctx.exprText(a.right) });
+    }
+
+    fn overflow(ctx: *const Context, e: *const bound.Expr) Error {
+        return ctx.d.failHint(.execution, "overflow in {s}: the result does not fit {f}", .{ ctx.exprText(e), e.type }, "CAST an operand to a wider type, e.g. CAST(... AS DECIMAL(38,0))", .{});
+    }
+};
+
+pub fn eval(ctx: *const Context, e: *const bound.Expr, input: *const Batch, rows: Rows) Error!Vector {
+    const n = rows.count;
+    switch (e.kind) {
+        .constant => |v| return Vector.initConstant(ctx.arena, e.type, v, n),
+        .column => |i| return gather(ctx.arena, &input.columns[i], rows),
+        .arith => |a| {
+            const l = try eval(ctx, a.left, input, rows);
+            const r = try eval(ctx, a.right, input, rows);
+            return arith(ctx, e, a.op, &l, &r, n);
+        },
+        .compare => |c| {
+            const l = try eval(ctx, c.left, input, rows);
+            const r = try eval(ctx, c.right, input, rows);
+            return compare(ctx, c.op, &l, &r, n);
+        },
+        .logic => |lg| {
+            const l = try eval(ctx, lg.left, input, rows);
+            const r = try eval(ctx, lg.right, input, rows);
+            var out = try Vector.init(ctx.arena, .boolean, n);
+            for (0..n) |ii| {
+                const i: u32 = @intCast(ii);
+                const lv = l.get(i);
+                const rv = r.get(i);
+                // SQL three-valued logic: false wins for AND, true wins for OR.
+                const decisive = !lg.is_and;
+                const result: Value = if ((lv == .boolean and lv.boolean == decisive) or (rv == .boolean and rv.boolean == decisive))
+                    .{ .boolean = decisive }
+                else if (lv == .null or rv == .null)
+                    .null
+                else
+                    .{ .boolean = !decisive };
+                try out.set(ctx.arena, i, result);
+            }
+            return out;
+        },
+        .not => |operand| {
+            const v = try eval(ctx, operand, input, rows);
+            var out = try Vector.init(ctx.arena, .boolean, n);
+            for (0..n) |ii| {
+                const i: u32 = @intCast(ii);
+                const x = v.get(i);
+                try out.set(ctx.arena, i, if (x == .null) .null else .{ .boolean = !x.boolean });
+            }
+            return out;
+        },
+        .is_null => |isn| {
+            const v = try eval(ctx, isn.operand, input, rows);
+            var out = try Vector.init(ctx.arena, .boolean, n);
+            for (0..n) |ii| {
+                const i: u32 = @intCast(ii);
+                try out.set(ctx.arena, i, .{ .boolean = v.isValid(i) == isn.negated });
+            }
+            return out;
+        },
+        .neg => |operand| {
+            const v = try eval(ctx, operand, input, rows);
+            var out = try Vector.init(ctx.arena, e.type, n);
+            for (0..n) |ii| {
+                const i: u32 = @intCast(ii);
+                const x = v.get(i);
+                const result: Value = switch (x) {
+                    .null => .null,
+                    .int => |iv| .{ .int = std.math.negate(iv) catch return ctx.overflow(e) },
+                    .decimal => |dv| .{ .decimal = -dv },
+                    .double => |dv| .{ .double = -dv },
+                    else => unreachable,
+                };
+                try out.set(ctx.arena, i, result);
+            }
+            return out;
+        },
+        .concat => |c| {
+            const l = try eval(ctx, c.left, input, rows);
+            const r = try eval(ctx, c.right, input, rows);
+            var out = try Vector.init(ctx.arena, .varchar, n);
+            for (0..n) |ii| {
+                const i: u32 = @intCast(ii);
+                const lv = l.get(i);
+                const rv = r.get(i);
+                if (lv == .null or rv == .null) continue;
+                const joined = try std.mem.concat(ctx.arena, u8, &.{ lv.varchar, rv.varchar });
+                try out.set(ctx.arena, i, .{ .varchar = joined });
+            }
+            return out;
+        },
+        .cast => |operand| {
+            const v = try eval(ctx, operand, input, rows);
+            var out = try Vector.init(ctx.arena, e.type, n);
+            for (0..n) |ii| {
+                const i: u32 = @intCast(ii);
+                const x = v.get(i);
+                const converted = types.value.convert(ctx.arena, x, operand.type, e.type) catch |err| {
+                    const shown = try types.value.toText(ctx.arena, x, operand.type);
+                    return switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        error.OutOfRange => ctx.d.fail(.type, "{s} is out of range for {f}", .{ shown, e.type }),
+                        error.InvalidText => ctx.d.fail(.type, "'{s}' is not a valid {f}", .{ shown, e.type }),
+                    };
+                };
+                try out.set(ctx.arena, i, converted);
+            }
+            return out;
+        },
+        .case => |c| return caseExpr(ctx, e, c.whens, c.else_result, input, rows),
+        .call => |c| return call(ctx, e, c.function, c.args, input, rows),
+    }
+}
+
+/// The rows of `src` as a dense vector: `src` itself when all rows are taken
+/// in order, otherwise a copy of the selected rows.
+fn gather(a: std.mem.Allocator, src: *const Vector, rows: Rows) Error!Vector {
+    const sel = rows.sel orelse return src.*;
+    if (src.constant) {
+        var c = src.*;
+        c.len = rows.count;
+        return c;
+    }
+    var out = try Vector.init(a, src.type, rows.count);
+    for (sel, 0..) |from, to| {
+        const valid = src.isValid(from);
+        out.setValid(@intCast(to), valid);
+        if (!valid) continue;
+        switch (src.data) {
+            .none => {},
+            .boolean => |d| out.data.boolean[to] = d[from],
+            .i32 => |d| out.data.i32[to] = d[from],
+            .i64 => |d| out.data.i64[to] = d[from],
+            .i128 => |d| out.data.i128[to] = d[from],
+            .f64 => |d| out.data.f64[to] = d[from],
+            // Views may point into the source's storage, which outlives the batch.
+            .string => |d| out.data.string[to] = d[from],
+        }
+    }
+    return out;
+}
+
+fn slot(v: *const Vector, i: u32) u32 {
+    return if (v.constant) 0 else i;
+}
+
+fn decimalAt(v: *const Vector, i: u32) i128 {
+    return switch (v.data) {
+        .i64 => |d| d[slot(v, i)],
+        .i128 => |d| d[slot(v, i)],
+        else => unreachable,
+    };
+}
+
+fn arith(ctx: *const Context, e: *const bound.Expr, op: bound.ArithOp, l: *const Vector, r: *const Vector, n: u32) Error!Vector {
+    var out = try Vector.init(ctx.arena, e.type, n);
+    switch (e.type) {
+        .bigint => {
+            const ld = l.data.i64;
+            const rd = r.data.i64;
+            for (0..n) |ii| {
+                const i: u32 = @intCast(ii);
+                if (!l.isValid(i) or !r.isValid(i)) continue;
+                const x = ld[slot(l, i)];
+                const y = rd[slot(r, i)];
+                const result: i64 = switch (op) {
+                    .add => std.math.add(i64, x, y) catch return ctx.overflow(e),
+                    .sub => std.math.sub(i64, x, y) catch return ctx.overflow(e),
+                    .mul => std.math.mul(i64, x, y) catch return ctx.overflow(e),
+                    .int_div => blk: {
+                        if (y == 0) return ctx.divisionByZero(e);
+                        break :blk std.math.divTrunc(i64, x, y) catch return ctx.overflow(e);
+                    },
+                    .mod => blk: {
+                        if (y == 0) return ctx.divisionByZero(e);
+                        break :blk if (y == -1) 0 else @rem(x, y);
+                    },
+                    .div => unreachable,
+                };
+                out.setValid(i, true);
+                out.data.i64[i] = result;
+            }
+        },
+        .double => {
+            const ld = l.data.f64;
+            const rd = r.data.f64;
+            for (0..n) |ii| {
+                const i: u32 = @intCast(ii);
+                if (!l.isValid(i) or !r.isValid(i)) continue;
+                const x = ld[slot(l, i)];
+                const y = rd[slot(r, i)];
+                const result: f64 = switch (op) {
+                    .add => x + y,
+                    .sub => x - y,
+                    .mul => x * y,
+                    .div => if (y == 0) return ctx.divisionByZero(e) else x / y,
+                    .mod => if (y == 0) return ctx.divisionByZero(e) else @rem(x, y),
+                    .int_div => unreachable,
+                };
+                if (std.math.isInf(result) or std.math.isNan(result)) return ctx.overflow(e);
+                out.setValid(i, true);
+                out.data.f64[i] = result;
+            }
+        },
+        .decimal => |rt| {
+            const ls = l.type.decimal.scale;
+            const rs = r.type.decimal.scale;
+            for (0..n) |ii| {
+                const i: u32 = @intCast(ii);
+                if (!l.isValid(i) or !r.isValid(i)) continue;
+                const x = decimalAt(l, i);
+                const y = decimalAt(r, i);
+                const result = switch (op) {
+                    .add => decimal.add(x, ls, y, rs, rt),
+                    .sub => decimal.sub(x, ls, y, rs, rt),
+                    .mul => decimal.mul(x, y, rt),
+                    .div => decimal.div(x, ls, y, rs, rt),
+                    .mod => decimal.mod(x, ls, y, rs, rt),
+                    .int_div => unreachable,
+                } catch |err| return switch (err) {
+                    error.DivisionByZero => ctx.divisionByZero(e),
+                    error.Overflow => ctx.overflow(e),
+                };
+                out.setValid(i, true);
+                switch (out.data) {
+                    .i64 => |d| d[i] = @intCast(result),
+                    .i128 => |d| d[i] = result,
+                    else => unreachable,
+                }
+            }
+        },
+        else => unreachable,
+    }
+    return out;
+}
+
+fn compare(ctx: *const Context, op: bound.CompareOp, l: *const Vector, r: *const Vector, n: u32) Error!Vector {
+    var out = try Vector.init(ctx.arena, .boolean, n);
+    for (0..n) |ii| {
+        const i: u32 = @intCast(ii);
+        if (!l.isValid(i) or !r.isValid(i)) continue;
+        const ord: std.math.Order = switch (l.data) {
+            .none => continue,
+            .boolean => |d| std.math.order(d[slot(l, i)], r.data.boolean[slot(r, i)]),
+            .i32 => |d| std.math.order(d[slot(l, i)], r.data.i32[slot(r, i)]),
+            .i64 => |d| std.math.order(d[slot(l, i)], r.data.i64[slot(r, i)]),
+            .i128 => |d| std.math.order(d[slot(l, i)], r.data.i128[slot(r, i)]),
+            .f64 => |d| std.math.order(d[slot(l, i)], r.data.f64[slot(r, i)]),
+            .string => |d| d[slot(l, i)].order(&r.data.string[slot(r, i)]),
+        };
+        const result = switch (op) {
+            .eq => ord == .eq,
+            .neq => ord != .eq,
+            .lt => ord == .lt,
+            .le => ord != .gt,
+            .gt => ord == .gt,
+            .ge => ord != .lt,
+        };
+        out.setValid(i, true);
+        out.data.boolean[i] = @intFromBool(result);
+    }
+    return out;
+}
+
+/// Evaluates `e` on the rows of `rows` listed in `subset` (positions within
+/// `rows`) and writes the results into `out` at those positions.
+fn evalInto(ctx: *const Context, e: *const bound.Expr, input: *const Batch, rows: Rows, subset: []const u16, out: *Vector) Error!void {
+    if (subset.len == 0) return;
+    const sel = try ctx.arena.alloc(u16, subset.len);
+    for (subset, sel) |pos, *s| s.* = @intCast(rows.index(pos));
+    const v = try eval(ctx, e, input, .{ .count = @intCast(subset.len), .sel = sel });
+    for (subset, 0..) |pos, j| try out.set(ctx.arena, pos, v.get(@intCast(j)));
+}
+
+fn caseExpr(ctx: *const Context, e: *const bound.Expr, whens: []const bound.When, else_result: ?*const bound.Expr, input: *const Batch, rows: Rows) Error!Vector {
+    var out = try Vector.init(ctx.arena, e.type, rows.count);
+    // Positions (within `rows`) not yet decided by an earlier WHEN.
+    var remaining: std.ArrayList(u16) = .empty;
+    for (0..rows.count) |i| try remaining.append(ctx.arena, @intCast(i));
+    for (whens) |w| {
+        if (remaining.items.len == 0) break;
+        const sel = try ctx.arena.alloc(u16, remaining.items.len);
+        for (remaining.items, sel) |pos, *s| s.* = @intCast(rows.index(pos));
+        const cond = try eval(ctx, w.condition, input, .{ .count = @intCast(sel.len), .sel = sel });
+        var taken: std.ArrayList(u16) = .empty;
+        var rest: std.ArrayList(u16) = .empty;
+        for (remaining.items, 0..) |pos, j| {
+            const c = cond.get(@intCast(j));
+            if (c == .boolean and c.boolean) try taken.append(ctx.arena, pos) else try rest.append(ctx.arena, pos);
+        }
+        try evalInto(ctx, w.result, input, rows, taken.items, &out);
+        remaining = rest;
+    }
+    if (else_result) |er| try evalInto(ctx, er, input, rows, remaining.items, &out);
+    return out;
+}
+
+fn call(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []const *const bound.Expr, input: *const Batch, rows: Rows) Error!Vector {
+    const n = rows.count;
+    var out = try Vector.init(ctx.arena, e.type, n);
+    switch (f) {
+        .upper, .lower => {
+            const v = try eval(ctx, args[0], input, rows);
+            for (0..n) |ii| {
+                const i: u32 = @intCast(ii);
+                const x = v.get(i);
+                if (x == .null) continue;
+                const changed = try ctx.arena.alloc(u8, x.varchar.len);
+                // ASCII letters only (design D13).
+                for (x.varchar, changed) |c, *o| o.* = if (f == .upper) std.ascii.toUpper(c) else std.ascii.toLower(c);
+                try out.set(ctx.arena, i, .{ .varchar = changed });
+            }
+        },
+        .length => {
+            const v = try eval(ctx, args[0], input, rows);
+            for (0..n) |ii| {
+                const i: u32 = @intCast(ii);
+                const x = v.get(i);
+                if (x == .null) continue;
+                const count = std.unicode.utf8CountCodepoints(x.varchar) catch x.varchar.len;
+                try out.set(ctx.arena, i, .{ .int = @intCast(count) });
+            }
+        },
+        .coalesce => {
+            var remaining: std.ArrayList(u16) = .empty;
+            for (0..n) |i| try remaining.append(ctx.arena, @intCast(i));
+            for (args) |arg| {
+                if (remaining.items.len == 0) break;
+                try evalInto(ctx, arg, input, rows, remaining.items, &out);
+                var rest: std.ArrayList(u16) = .empty;
+                for (remaining.items) |pos| {
+                    if (!out.isValid(pos)) try rest.append(ctx.arena, pos);
+                }
+                remaining = rest;
+            }
+        },
+        .nullif => {
+            const a = try eval(ctx, args[0], input, rows);
+            const b = try eval(ctx, args[1], input, rows);
+            const eq = try compare(ctx, .eq, &a, &b, n);
+            for (0..n) |ii| {
+                const i: u32 = @intCast(ii);
+                const same = eq.get(i);
+                try out.set(ctx.arena, i, if (same == .boolean and same.boolean) .null else a.get(i));
+            }
+        },
+    }
+    return out;
+}
+
+// Tests: bind real SQL over a one-row input and evaluate the first column.
+
+const testing = std.testing;
+const parser = @import("../sql/parser.zig");
+const binder = @import("../plan/binder.zig");
+
+const Evaluated = struct {
+    arena: std.heap.ArenaAllocator,
+    d: Diagnostic,
+    result: ?[]Value,
+
+    fn deinit(self: *Evaluated) void {
+        self.arena.deinit();
+        testing.allocator.destroy(self);
+    }
+};
+
+/// Evaluates the projections of a `SELECT` without `FROM`, or of `SELECT ...
+/// FROM (VALUES ...)`, row by row, returning the first column's values.
+fn evalSql(sql: []const u8) !*Evaluated {
+    const r = try testing.allocator.create(Evaluated);
+    r.* = .{ .arena = .init(testing.allocator), .d = undefined, .result = null };
+    const a = r.arena.allocator();
+    r.d = .{ .arena = a };
+    var failure: parser.Failure = .{};
+    const statement = try parser.parse(a, sql, &failure);
+    const plan = try binder.bind(a, sql, statement, &r.d);
+    const q = plan.query;
+    // Build the input batch from VALUES rows (constants), or one empty row.
+    var input: Batch = .{ .len = 1, .columns = &.{} };
+    const empty: Batch = .{ .len = 1, .columns = &.{} };
+    const ctx: Context = .{ .arena = a, .d = &r.d, .text = sql };
+    if (q.source == .values) {
+        const vrows = q.source.values;
+        input.len = @intCast(vrows.len);
+        input.columns = try a.alloc(Vector, q.source_types.len);
+        for (input.columns, q.source_types, 0..) |*col, t, c| {
+            col.* = try Vector.init(a, t, input.len);
+            for (vrows, 0..) |row, ri| {
+                const v = eval(&ctx, row[c], &empty, .{ .count = 1 }) catch |err| {
+                    if (err == error.Sql) return r;
+                    return err;
+                };
+                try col.set(a, @intCast(ri), v.get(0));
+            }
+        }
+    }
+    const out = eval(&ctx, q.projections[0], &input, .{ .count = input.len }) catch |err| {
+        if (err == error.Sql) return r;
+        return err;
+    };
+    const values = try a.alloc(Value, input.len);
+    for (values, 0..) |*v, i| v.* = out.get(@intCast(i));
+    r.result = values;
+    return r;
+}
+
+fn expectValues(sql: []const u8, expected: []const []const u8) !void {
+    const r = try evalSql(sql);
+    defer r.deinit();
+    const values = r.result orelse {
+        std.debug.print("{s}: {s}\n", .{ sql, r.d.message });
+        return error.TestUnexpectedResult;
+    };
+    try testing.expectEqual(expected.len, values.len);
+    var failure: parser.Failure = .{};
+    const a = r.arena.allocator();
+    const statement = try parser.parse(a, sql, &failure);
+    var d: Diagnostic = .{ .arena = a };
+    const plan = try binder.bind(a, sql, statement, &d);
+    const t = plan.query.columns[0].type;
+    for (expected, values) |want, got| {
+        const text = if (got == .null) "NULL" else try types.value.toText(a, got, t);
+        try testing.expectEqualStrings(want, text);
+    }
+}
+
+fn expectFailure(sql: []const u8, category: types.Category, fragment: []const u8) !void {
+    const r = try evalSql(sql);
+    defer r.deinit();
+    if (r.result != null) return error.TestExpectedError;
+    try testing.expectEqual(category, r.d.category);
+    const full = try std.mem.concat(r.arena.allocator(), u8, &.{ r.d.message, " ", r.d.hint orelse "" });
+    if (std.mem.indexOf(u8, full, fragment) == null) {
+        std.debug.print("'{s}' not in '{s}'\n", .{ fragment, full });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "arithmetic kernels" {
+    try expectValues("SELECT 1 + 2 * 3", &.{"7"});
+    try expectValues("SELECT 7 / 2", &.{"3.500000"});
+    try expectValues("SELECT 7.0 / 2", &.{"3.5000000"});
+    try expectValues("SELECT 1.0 / 3", &.{"0.3333333"});
+    try expectValues("SELECT 7 // 2", &.{"3"});
+    try expectValues("SELECT -7 // 2", &.{"-3"});
+    try expectValues("SELECT -7 % 2", &.{"-1"});
+    try expectValues("SELECT 7.5 % 2", &.{"1.5"});
+    try expectValues("SELECT 1.5 * 2.25", &.{"3.375"});
+    try expectValues("SELECT 1.50 + 1", &.{"2.50"});
+    try expectValues("SELECT CAST(2147483647 AS INTEGER) + CAST(1 AS INTEGER)", &.{"2147483648"});
+    try expectValues("SELECT CAST(1 AS DOUBLE) / 4", &.{"0.25"});
+    try expectValues("SELECT 1 + NULL", &.{"NULL"});
+    try expectValues("SELECT x * 2 FROM (VALUES (1), (NULL), (3)) AS t(x)", &.{ "2", "NULL", "6" });
+    try expectValues("SELECT -x FROM (VALUES (1.5), (-2)) AS t(x)", &.{ "-1.5", "2.0" });
+}
+
+test "arithmetic errors name the expression" {
+    try expectFailure("SELECT x / 0 FROM (VALUES (1)) AS t(x)", .execution, "division by zero in x / 0");
+    try expectFailure("SELECT x / 0 FROM (VALUES (1)) AS t(x)", .execution, "x / NULLIF(0, 0)");
+    try expectFailure("SELECT 5 % y FROM (VALUES (0)) AS t(y)", .execution, "5 % NULLIF(y, 0)");
+    try expectFailure("SELECT 5 % 0", .execution, "division by zero");
+    try expectFailure("SELECT 5 // 0", .execution, "division by zero");
+    try expectFailure("SELECT CAST(1 AS DOUBLE) / 0", .execution, "division by zero");
+    try expectFailure("SELECT 9223372036854775807 + 1", .execution, "overflow in 9223372036854775807 + 1");
+    try expectFailure("SELECT 9223372036854775807 + 1", .execution, "CAST");
+    try expectFailure("SELECT -x FROM (VALUES (-9223372036854775807 - 1)) AS t(x)", .execution, "overflow");
+    try expectFailure("SELECT CAST(1e300 AS DOUBLE) * 1e300", .execution, "overflow");
+    try expectFailure("SELECT 99999999999999999999999999999999999999 + 1", .execution, "overflow");
+}
+
+test "comparison and three-valued logic" {
+    try expectValues("SELECT NULL = NULL", &.{"NULL"});
+    try expectValues("SELECT 1.50 = 1.5", &.{"true"});
+    try expectValues("SELECT 2 < 2.5", &.{"true"});
+    try expectValues("SELECT 'B' < 'a'", &.{"true"});
+    try expectValues("SELECT 'ab' < 'abc'", &.{"true"});
+    try expectValues("SELECT 'a long string here' = 'a long string here'", &.{"true"});
+    try expectValues("SELECT NULL AND false", &.{"false"});
+    try expectValues("SELECT NULL AND true", &.{"NULL"});
+    try expectValues("SELECT NULL OR true", &.{"true"});
+    try expectValues("SELECT NULL OR false", &.{"NULL"});
+    try expectValues("SELECT NOT CAST(NULL AS BOOLEAN)", &.{"NULL"});
+    try expectValues("SELECT x IS NULL FROM (VALUES (1), (NULL)) AS t(x)", &.{ "false", "true" });
+    try expectValues("SELECT x IS NOT NULL FROM (VALUES (1), (NULL)) AS t(x)", &.{ "true", "false" });
+}
+
+test "strings, casts, functions" {
+    try expectValues("SELECT 'a' || 'b'", &.{"ab"});
+    try expectValues("SELECT 'v' || 1.50", &.{"v1.50"});
+    try expectValues("SELECT 'is ' || false", &.{"is false"});
+    try expectValues("SELECT NULL || 'x'", &.{"NULL"});
+    try expectValues("SELECT upper('aBc')", &.{"ABC"});
+    try expectValues("SELECT lower('aBc')", &.{"abc"});
+    try expectValues("SELECT upper('é')", &.{"é"});
+    try expectValues("SELECT length('héllo')", &.{"5"});
+    try expectValues("SELECT CAST(x AS INTEGER) FROM (VALUES (2.5), (-2.5)) AS t(x)", &.{ "3", "-3" });
+    try expectValues("SELECT CAST(x AS VARCHAR) FROM (VALUES (CAST(3 AS DOUBLE))) AS t(x)", &.{"3.0"});
+    try expectValues("SELECT coalesce(NULL, NULL, 3)", &.{"3"});
+    try expectValues("SELECT nullif(1, 1)", &.{"NULL"});
+    try expectValues("SELECT nullif(1, 2)", &.{"1"});
+    try expectValues("SELECT typeof(7 / 2)", &.{"DECIMAL(25,6)"});
+    try expectFailure("SELECT CAST(x AS INTEGER) FROM (VALUES ('abc')) AS t(x)", .type, "'abc' is not a valid INTEGER");
+    try expectFailure("SELECT CAST(x AS INTEGER) FROM (VALUES (3000000000)) AS t(x)", .type, "3000000000 is out of range");
+}
+
+test "CASE and coalesce evaluate branches only where needed" {
+    try expectValues("SELECT CASE WHEN x > 1 THEN 'big' ELSE 'small' END FROM (VALUES (1), (2)) AS t(x)", &.{ "small", "big" });
+    try expectValues("SELECT CASE x WHEN 1 THEN 'one' END FROM (VALUES (1), (2)) AS t(x)", &.{ "one", "NULL" });
+    try expectValues("SELECT CASE WHEN y = 0 THEN NULL ELSE x / y END FROM (VALUES (1, 0), (4, 2)) AS t(x, y)", &.{ "NULL", "2.000000" });
+    try expectValues("SELECT coalesce(x, 10 // y) FROM (VALUES (1, 0), (NULL, 5)) AS t(x, y)", &.{ "1", "2" });
+    try expectValues("SELECT CASE WHEN true THEN 1 ELSE 2.5 END", &.{"1.0"});
+}

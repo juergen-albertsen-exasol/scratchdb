@@ -1,0 +1,756 @@
+//! Binds a parsed statement into a typed plan (design D7): resolves names
+//! case-insensitively with exact-spelling preference, types every expression,
+//! adapts quoted literals to their context, inserts implicit conversions and
+//! names the output columns. Errors fill the diagnostic and return
+//! `error.Sql` (categories `binding` and `type`).
+const std = @import("std");
+const types = @import("../types.zig");
+const ast = @import("../sql/ast.zig");
+const bound = @import("bound.zig");
+const SqlType = types.SqlType;
+const Value = types.Value;
+const Diagnostic = types.Diagnostic;
+const decimal = types.decimal;
+
+pub const Error = error{ Sql, OutOfMemory };
+
+pub fn bind(arena: std.mem.Allocator, text: []const u8, statement: ast.Statement, d: *Diagnostic) Error!bound.Plan {
+    var b: Binder = .{ .arena = arena, .text = text, .d = d };
+    return .{ .query = try b.query(statement.query), .text = text };
+}
+
+const ScopeColumn = struct {
+    name: []const u8,
+    qualifier: ?[]const u8,
+    type: SqlType,
+};
+
+const Scope = struct {
+    columns: []const ScopeColumn,
+    has_from: bool,
+};
+
+const Binder = struct {
+    arena: std.mem.Allocator,
+    text: []const u8,
+    d: *Diagnostic,
+
+    fn newExpr(b: *Binder, e: bound.Expr) Error!*const bound.Expr {
+        const p = try b.arena.create(bound.Expr);
+        p.* = e;
+        return p;
+    }
+
+    fn spanText(b: *const Binder, span: ast.Span) []const u8 {
+        return span.text(b.text);
+    }
+
+    // Queries -----------------------------------------------------------
+
+    fn query(b: *Binder, q: ast.Query) Error!bound.Query {
+        return switch (q) {
+            .select => |s| b.select(s),
+            .values => |v| b.valuesQuery(v),
+        };
+    }
+
+    const BoundValues = struct {
+        rows: []const []const *const bound.Expr,
+        types: []const SqlType,
+    };
+
+    fn values(b: *Binder, v: ast.Values) Error!BoundValues {
+        const empty: Scope = .{ .columns = &.{}, .has_from = false };
+        const width = v.rows[0].len;
+        const rows = try b.arena.alloc([]*const bound.Expr, v.rows.len);
+        for (v.rows, rows) |row, *out| {
+            out.* = try b.arena.alloc(*const bound.Expr, width);
+            for (row, out.*) |e, *o| o.* = try b.expr(e, empty);
+        }
+        const column_types = try b.arena.alloc(SqlType, width);
+        const column = try b.arena.alloc(*const bound.Expr, rows.len);
+        for (0..width) |c| {
+            for (rows, column) |row, *e| e.* = row[c];
+            column_types[c] = try b.unify(column, "VALUES column");
+            for (rows) |row| row[c] = try b.coerce(row[c], column_types[c]);
+        }
+        return .{ .rows = @ptrCast(rows), .types = column_types };
+    }
+
+    fn valuesQuery(b: *Binder, v: ast.Values) Error!bound.Query {
+        const bv = try b.values(v);
+        const projections = try b.arena.alloc(*const bound.Expr, bv.types.len);
+        const columns = try b.arena.alloc(bound.Column, bv.types.len);
+        for (bv.types, 0..) |t, i| {
+            projections[i] = try b.newExpr(.{ .type = t, .span = v.span, .kind = .{ .column = @intCast(i) } });
+            columns[i] = .{ .name = try std.fmt.allocPrint(b.arena, "column{d}", .{i + 1}), .type = t };
+        }
+        return .{ .source = .{ .values = bv.rows }, .source_types = bv.types, .filter = null, .projections = projections, .columns = columns };
+    }
+
+    fn select(b: *Binder, s: ast.Select) Error!bound.Query {
+        var source: bound.Source = .one_row;
+        var scope: Scope = .{ .columns = &.{}, .has_from = false };
+        if (s.from) |from| {
+            const derived = try b.tableRef(from);
+            source = derived.source;
+            scope = .{ .columns = derived.columns, .has_from = true };
+        }
+        const source_types = try b.arena.alloc(SqlType, scope.columns.len);
+        for (scope.columns, source_types) |c, *t| t.* = c.type;
+
+        var filter: ?*const bound.Expr = null;
+        if (s.where) |w| {
+            const condition = try b.booleanOperand(try b.expr(w, scope));
+            if (condition.type != .boolean) {
+                return b.d.fail(.type, "WHERE condition must be BOOLEAN, not {f}", .{condition.type});
+            }
+            filter = condition;
+        }
+
+        var projections: std.ArrayList(*const bound.Expr) = .empty;
+        var columns: std.ArrayList(bound.Column) = .empty;
+        for (s.items) |item| switch (item) {
+            .star => |span| {
+                if (!scope.has_from) return b.d.fail(.binding, "SELECT * needs a FROM clause", .{});
+                for (scope.columns, 0..) |c, i| try b.addColumnRef(&projections, &columns, c, i, span);
+            },
+            .qualified_star => |qs| {
+                var any = false;
+                for (scope.columns, 0..) |c, i| {
+                    if (c.qualifier) |q| if (std.ascii.eqlIgnoreCase(q, qs.qualifier.value)) {
+                        try b.addColumnRef(&projections, &columns, c, i, qs.span);
+                        any = true;
+                    };
+                }
+                if (!any) return b.d.fail(.binding, "table \"{s}\" is not in FROM", .{qs.qualifier.value});
+            },
+            .expr => |e| {
+                var bound_expr = try b.expr(e.expr, scope);
+                if (bound_expr.untyped) bound_expr = try b.coerce(bound_expr, .varchar);
+                const name = if (e.alias) |alias|
+                    alias.value
+                else if (e.expr.kind == .column)
+                    scope.columns[bound_expr.kind.column].name
+                else
+                    try b.expressionName(e.expr.span, columns.items);
+                try projections.append(b.arena, bound_expr);
+                try columns.append(b.arena, .{ .name = name, .type = bound_expr.type });
+            },
+        };
+        return .{
+            .source = source,
+            .source_types = source_types,
+            .filter = filter,
+            .projections = projections.items,
+            .columns = columns.items,
+        };
+    }
+
+    fn addColumnRef(b: *Binder, projections: *std.ArrayList(*const bound.Expr), columns: *std.ArrayList(bound.Column), c: ScopeColumn, i: usize, span: ast.Span) Error!void {
+        try projections.append(b.arena, try b.newExpr(.{ .type = c.type, .span = span, .kind = .{ .column = @intCast(i) } }));
+        try columns.append(b.arena, .{ .name = c.name, .type = c.type });
+    }
+
+    /// The expression's text as written, whitespace runs collapsed to one
+    /// space; `_1`, `_2`, ... when it repeats an earlier output name.
+    fn expressionName(b: *Binder, span: ast.Span, earlier: []const bound.Column) Error![]const u8 {
+        var name: std.ArrayList(u8) = .empty;
+        var in_space = false;
+        for (b.spanText(span)) |c| {
+            if (std.ascii.isWhitespace(c)) {
+                in_space = true;
+                continue;
+            }
+            if (in_space and name.items.len > 0) try name.append(b.arena, ' ');
+            in_space = false;
+            try name.append(b.arena, c);
+        }
+        var candidate: []const u8 = name.items;
+        var suffix: usize = 0;
+        while (taken(earlier, candidate)) {
+            suffix += 1;
+            candidate = try std.fmt.allocPrint(b.arena, "{s}_{d}", .{ name.items, suffix });
+        }
+        return candidate;
+    }
+
+    fn taken(columns: []const bound.Column, name: []const u8) bool {
+        for (columns) |c| {
+            if (std.mem.eql(u8, c.name, name)) return true;
+        }
+        return false;
+    }
+
+    const Derived = struct {
+        source: bound.Source,
+        columns: []const ScopeColumn,
+    };
+
+    fn tableRef(b: *Binder, ref: ast.TableRef) Error!Derived {
+        var source: bound.Source = undefined;
+        var names: std.ArrayList([]const u8) = .empty;
+        var column_types: std.ArrayList(SqlType) = .empty;
+        switch (ref.kind) {
+            .values => |v| {
+                const bv = try b.values(v);
+                source = .{ .values = bv.rows };
+                for (bv.types, 0..) |t, i| {
+                    try names.append(b.arena, try std.fmt.allocPrint(b.arena, "column{d}", .{i + 1}));
+                    try column_types.append(b.arena, t);
+                }
+            },
+            .subquery => |q| {
+                const inner = try b.arena.create(bound.Query);
+                inner.* = try b.query(q.*);
+                source = .{ .query = inner };
+                for (inner.columns) |c| {
+                    try names.append(b.arena, c.name);
+                    try column_types.append(b.arena, c.type);
+                }
+            },
+            .table => |n| return b.d.fail(.binding, "table \"{s}\" does not exist", .{n.value}),
+            .function => |f| return b.d.fail(.binding, "table function \"{s}\" does not exist", .{f.name.value}),
+            .path => |p| return b.d.fail(.binding, "reading files is not supported yet: \"{s}\"", .{p}),
+        }
+        const alias: ?[]const u8 = if (ref.alias) |a| a.value else null;
+        if (ref.columns.len > names.items.len) {
+            return b.d.fail(.binding, "derived table \"{s}\" has {d} column{s} but {d} names were given", .{
+                alias orelse "",
+                names.items.len,
+                if (names.items.len == 1) "" else "s",
+                ref.columns.len,
+            });
+        }
+        for (ref.columns, 0..) |c, i| names.items[i] = c.value;
+        const columns = try b.arena.alloc(ScopeColumn, names.items.len);
+        for (columns, names.items, column_types.items) |*c, n, t| c.* = .{ .name = n, .qualifier = alias, .type = t };
+        return .{ .source = source, .columns = columns };
+    }
+
+    // Names -------------------------------------------------------------
+
+    fn resolveColumn(b: *Binder, qualifier: ?ast.Name, name: ast.Name, scope: Scope) Error!u32 {
+        var candidates: std.ArrayList(u32) = .empty;
+        var qualifier_known = qualifier == null;
+        for (scope.columns, 0..) |c, i| {
+            if (qualifier) |q| {
+                const cq = c.qualifier orelse continue;
+                if (!std.ascii.eqlIgnoreCase(cq, q.value)) continue;
+                qualifier_known = true;
+            }
+            if (std.ascii.eqlIgnoreCase(c.name, name.value)) try candidates.append(b.arena, @intCast(i));
+        }
+        if (!qualifier_known) return b.d.fail(.binding, "table \"{s}\" is not in FROM", .{qualifier.?.value});
+        var exact: ?u32 = null;
+        var exact_count: usize = 0;
+        for (candidates.items) |i| {
+            if (std.mem.eql(u8, scope.columns[i].name, name.value)) {
+                exact = i;
+                exact_count += 1;
+            }
+        }
+        if (exact_count == 1) return exact.?;
+        if (exact_count > 1) return b.d.fail(.binding, "column reference \"{s}\" is ambiguous", .{name.value});
+        if (candidates.items.len == 1) return candidates.items[0];
+        if (candidates.items.len > 1) {
+            var list: std.ArrayList(u8) = .empty;
+            for (candidates.items, 0..) |i, n| {
+                try list.print(b.arena, "{s}\"{s}\"", .{ if (n == 0) "" else ", ", scope.columns[i].name });
+            }
+            return b.d.failHint(.binding, "column reference \"{s}\" matches {s}", .{ name.value, list.items }, "write the name with its exact spelling in double quotes", .{});
+        }
+        return b.d.fail(.binding, "column \"{s}\" does not exist", .{name.value});
+    }
+
+    // Expressions -------------------------------------------------------
+
+    fn expr(b: *Binder, e: *const ast.Expr, scope: Scope) Error!*const bound.Expr {
+        const span = e.span;
+        switch (e.kind) {
+            .integer => |digits| return b.integerLiteral(digits, span),
+            .decimal => |digits| return b.decimalLiteral(digits, span),
+            .float => |digits| {
+                const v = types.cast.parseDouble(digits) catch
+                    return b.d.fail(.type, "literal {s} is out of range for DOUBLE", .{digits});
+                return b.constant(.double, .{ .double = v }, span);
+            },
+            .string => |s| return b.newExpr(.{ .type = .varchar, .span = span, .kind = .{ .constant = .{ .varchar = s } }, .untyped = true }),
+            .boolean => |v| return b.constant(.boolean, .{ .boolean = v }, span),
+            .null => return b.constant(.null, .null, span),
+            .column => |c| {
+                const i = try b.resolveColumn(c.qualifier, c.name, scope);
+                return b.newExpr(.{ .type = scope.columns[i].type, .span = span, .kind = .{ .column = i } });
+            },
+            .unary => |u| {
+                const operand = try b.expr(u.operand, scope);
+                switch (u.op) {
+                    .not => {
+                        const o = try b.booleanOperand(operand);
+                        if (o.type != .boolean) return b.d.fail(.type, "NOT needs a BOOLEAN operand, not {f}", .{o.type});
+                        return b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .not = o } });
+                    },
+                    .neg, .plus => {
+                        var o = operand;
+                        if (o.type == .null) o = try b.coerce(o, .bigint);
+                        if (o.type.family() != .numeric) {
+                            return b.d.fail(.type, "operator {s} cannot be applied to {f}", .{ if (u.op == .neg) "-" else "+", o.type });
+                        }
+                        if (o.type == .integer) o = try b.coerce(o, .bigint);
+                        if (u.op == .plus) return o;
+                        return b.newExpr(.{ .type = o.type, .span = span, .kind = .{ .neg = o } });
+                    },
+                }
+            },
+            .binary => |bin| {
+                const left = try b.expr(bin.left, scope);
+                const right = try b.expr(bin.right, scope);
+                return switch (bin.op) {
+                    .add => b.arith(.add, left, right, span),
+                    .sub => b.arith(.sub, left, right, span),
+                    .mul => b.arith(.mul, left, right, span),
+                    .div => b.arith(.div, left, right, span),
+                    .int_div => b.arith(.int_div, left, right, span),
+                    .mod => b.arith(.mod, left, right, span),
+                    .eq => b.compare(.eq, left, right, span),
+                    .neq => b.compare(.neq, left, right, span),
+                    .lt => b.compare(.lt, left, right, span),
+                    .le => b.compare(.le, left, right, span),
+                    .gt => b.compare(.gt, left, right, span),
+                    .ge => b.compare(.ge, left, right, span),
+                    .@"and", .@"or" => b.logic(bin.op == .@"and", left, right, span),
+                    .concat => b.concat(left, right, span),
+                };
+            },
+            .is_null => |n| {
+                const operand = try b.expr(n.operand, scope);
+                return b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .is_null = .{ .operand = operand, .negated = n.negated } } });
+            },
+            .case => |c| return b.caseExpr(c.operand, c.whens, c.else_result, scope, span),
+            .cast => |c| {
+                const target = try b.resolveType(c.type_name);
+                return b.explicitCast(try b.expr(c.operand, scope), target, span);
+            },
+            .call => |c| return b.call(c.name, c.args, c.star, scope, span),
+        }
+    }
+
+    fn constant(b: *Binder, t: SqlType, v: Value, span: ast.Span) Error!*const bound.Expr {
+        return b.newExpr(.{ .type = t, .span = span, .kind = .{ .constant = v } });
+    }
+
+    fn integerLiteral(b: *Binder, digits: []const u8, span: ast.Span) Error!*const bound.Expr {
+        if (types.cast.parseInt(i64, digits)) |v| {
+            return b.constant(.bigint, .{ .int = v }, span);
+        } else |_| {}
+        return b.decimalLiteral(digits, span);
+    }
+
+    fn decimalLiteral(b: *Binder, digits: []const u8, span: ast.Span) Error!*const bound.Expr {
+        const parsed = types.cast.parseDecimal(digits) catch
+            return b.d.fail(.type, "literal {s} has more than 38 digits", .{digits});
+        return b.constant(.{ .decimal = parsed.type }, .{ .decimal = parsed.value }, span);
+    }
+
+    /// Fixes the type of an untyped literal next to a value of type `other`:
+    /// it is read as a literal of `other`'s kind (a decimal keeps the digits
+    /// it has). Other expressions are returned unchanged.
+    fn adaptTo(b: *Binder, e: *const bound.Expr, other: SqlType) Error!*const bound.Expr {
+        if (!e.untyped) return e;
+        const s = e.kind.constant.varchar;
+        return switch (other) {
+            .null, .varchar => b.coerce(e, .varchar),
+            .decimal => blk: {
+                const parsed = types.cast.parseDecimal(s) catch |err| break :blk b.literalError(s, other, err);
+                break :blk b.constant(.{ .decimal = parsed.type }, .{ .decimal = parsed.value }, e.span);
+            },
+            else => b.coerce(e, other),
+        };
+    }
+
+    fn literalError(b: *Binder, s: []const u8, t: SqlType, err: anyerror) Error {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.OutOfRange => b.d.fail(.type, "'{s}' is out of range for {f}", .{ s, t }),
+            else => b.d.fail(.type, "'{s}' is not a valid {f}", .{ s, t }),
+        };
+    }
+
+    /// Converts `e` to `target`: adapts untyped literals and NULL, inserts a
+    /// cast node for numeric widening. Callers ensure the families fit.
+    fn coerce(b: *Binder, e: *const bound.Expr, target: SqlType) Error!*const bound.Expr {
+        if (e.type.eql(target) and !e.untyped) return e;
+        if (e.untyped or e.kind == .constant) {
+            const v = types.value.convert(b.arena, e.kind.constant, e.type, target) catch |err|
+                return b.literalError(e.kind.constant.varchar, target, err);
+            return b.constant(target, v, e.span);
+        }
+        return b.newExpr(.{ .type = target, .span = e.span, .kind = .{ .cast = e } });
+    }
+
+    /// The common type of several values; untyped literals adapt to the
+    /// typed ones, and a group of only literals is `VARCHAR`.
+    fn unify(b: *Binder, exprs: []*const bound.Expr, what: []const u8) Error!SqlType {
+        var common: SqlType = .null;
+        var any_untyped = false;
+        for (exprs) |e| {
+            if (e.untyped) {
+                any_untyped = true;
+                continue;
+            }
+            common = types.sql_type.commonType(common, e.type) orelse
+                return b.d.failHint(.type, "{s} has values of types {f} and {f}", .{ what, common, e.type }, "convert them to one type with CAST", .{});
+        }
+        if (any_untyped) {
+            if (common == .null) common = .varchar;
+            for (exprs) |*e| {
+                if (!e.*.untyped) continue;
+                e.* = try b.adaptTo(e.*, common);
+                common = types.sql_type.commonType(common, e.*.type).?;
+            }
+        }
+        return common;
+    }
+
+    fn booleanOperand(b: *Binder, e: *const bound.Expr) Error!*const bound.Expr {
+        if (e.untyped or e.type == .null) return b.coerce(e, .boolean);
+        return e;
+    }
+
+    fn arith(b: *Binder, op: bound.ArithOp, left_in: *const bound.Expr, right_in: *const bound.Expr, span: ast.Span) Error!*const bound.Expr {
+        var left = try b.adaptTo(left_in, if (right_in.untyped) .varchar else right_in.type);
+        var right = try b.adaptTo(right_in, left.type);
+        if (left.type == .null and right.type == .null) {
+            left = try b.coerce(left, .bigint);
+            right = try b.coerce(right, .bigint);
+        } else if (left.type == .null) {
+            left = try b.coerce(left, right.type);
+        } else if (right.type == .null) {
+            right = try b.coerce(right, left.type);
+        }
+        if (left.type.family() != .numeric or right.type.family() != .numeric) {
+            return b.d.fail(.type, "operator {s} cannot be applied to {f} and {f}", .{ op.symbol(), left.type, right.type });
+        }
+        var result: SqlType = undefined;
+        if (op == .int_div) {
+            if (!left.type.isInteger() or !right.type.isInteger()) {
+                return b.d.fail(.type, "operator // needs integer operands, not {f} and {f}", .{ left.type, right.type });
+            }
+            result = .bigint;
+        } else if (left.type == .double or right.type == .double) {
+            result = .double;
+        } else if (op == .div or left.type == .decimal or right.type == .decimal) {
+            const ld = left.type.asDecimal().?;
+            const rd = right.type.asDecimal().?;
+            const rt = switch (op) {
+                .add, .sub => decimal.addType(ld, rd),
+                .mul => decimal.mulType(ld, rd) catch
+                    return b.d.fail(.type, "the result of {s} would have more than 38 decimal places", .{b.spanText(span)}),
+                .div => decimal.divType(ld, rd),
+                .mod => decimal.modType(ld, rd),
+                .int_div => unreachable,
+            };
+            left = try b.coerce(left, .{ .decimal = ld });
+            right = try b.coerce(right, .{ .decimal = rd });
+            return b.newExpr(.{ .type = .{ .decimal = rt }, .span = span, .kind = .{ .arith = .{ .op = op, .left = left, .right = right } } });
+        } else {
+            result = .bigint;
+        }
+        left = try b.coerce(left, result);
+        right = try b.coerce(right, result);
+        return b.newExpr(.{ .type = result, .span = span, .kind = .{ .arith = .{ .op = op, .left = left, .right = right } } });
+    }
+
+    fn compare(b: *Binder, op: bound.CompareOp, left_in: *const bound.Expr, right_in: *const bound.Expr, span: ast.Span) Error!*const bound.Expr {
+        var left = try b.adaptTo(left_in, if (right_in.untyped) .varchar else right_in.type);
+        var right = try b.adaptTo(right_in, left.type);
+        const common = types.sql_type.commonType(left.type, right.type) orelse
+            return b.d.failHint(.type, "cannot compare {f} and {f}", .{ left.type, right.type }, "convert one side with CAST, e.g. CAST({s} AS {f})", .{ b.spanText(right.span), left.type });
+        const t: SqlType = if (common == .null) .boolean else common;
+        left = try b.coerce(left, t);
+        right = try b.coerce(right, t);
+        return b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .compare = .{ .op = op, .left = left, .right = right } } });
+    }
+
+    fn logic(b: *Binder, is_and: bool, left_in: *const bound.Expr, right_in: *const bound.Expr, span: ast.Span) Error!*const bound.Expr {
+        const left = try b.booleanOperand(left_in);
+        const right = try b.booleanOperand(right_in);
+        if (left.type != .boolean or right.type != .boolean) {
+            return b.d.fail(.type, "{s} needs BOOLEAN operands, not {f} and {f}", .{ if (is_and) "AND" else "OR", left.type, right.type });
+        }
+        return b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .logic = .{ .is_and = is_and, .left = left, .right = right } } });
+    }
+
+    fn concat(b: *Binder, left_in: *const bound.Expr, right_in: *const bound.Expr, span: ast.Span) Error!*const bound.Expr {
+        if (left_in.type != .varchar and right_in.type != .varchar) {
+            return b.d.fail(.type, "operator || needs a VARCHAR operand, not {f} and {f}", .{ left_in.type, right_in.type });
+        }
+        const left = try b.toVarchar(left_in);
+        const right = try b.toVarchar(right_in);
+        return b.newExpr(.{ .type = .varchar, .span = span, .kind = .{ .concat = .{ .left = left, .right = right } } });
+    }
+
+    /// Any value as `VARCHAR` (its value text), for `||`.
+    fn toVarchar(b: *Binder, e: *const bound.Expr) Error!*const bound.Expr {
+        if (e.untyped or e.type == .null or e.kind == .constant) return b.coerce(e, .varchar);
+        if (e.type == .varchar) return e;
+        return b.newExpr(.{ .type = .varchar, .span = e.span, .kind = .{ .cast = e } });
+    }
+
+    fn caseExpr(b: *Binder, operand: ?*const ast.Expr, whens: []const ast.When, else_ast: ?*const ast.Expr, scope: Scope, span: ast.Span) Error!*const bound.Expr {
+        const bound_operand = if (operand) |o| try b.expr(o, scope) else null;
+        const results = try b.arena.alloc(*const bound.Expr, whens.len + @intFromBool(else_ast != null));
+        const conditions = try b.arena.alloc(*const bound.Expr, whens.len);
+        for (whens, 0..) |w, i| {
+            const c = try b.expr(w.condition, scope);
+            if (bound_operand) |o| {
+                conditions[i] = try b.compare(.eq, o, c, w.condition.span);
+            } else {
+                conditions[i] = try b.booleanOperand(c);
+                if (conditions[i].type != .boolean) {
+                    return b.d.fail(.type, "CASE WHEN condition must be BOOLEAN, not {f}", .{conditions[i].type});
+                }
+            }
+            results[i] = try b.expr(w.result, scope);
+        }
+        if (else_ast) |e| results[whens.len] = try b.expr(e, scope);
+        const t = try b.unify(results, "CASE");
+        const out = try b.arena.alloc(bound.When, whens.len);
+        for (out, conditions, 0..) |*w, c, i| w.* = .{ .condition = c, .result = try b.coerce(results[i], t) };
+        const else_result = if (else_ast != null) try b.coerce(results[whens.len], t) else null;
+        return b.newExpr(.{ .type = t, .span = span, .kind = .{ .case = .{ .whens = out, .else_result = else_result } } });
+    }
+
+    fn resolveType(b: *Binder, tn: ast.TypeName) Error!SqlType {
+        const n = tn.name;
+        const eq = std.mem.eql;
+        const simple: ?SqlType = if (eq(u8, n, "BOOLEAN") or eq(u8, n, "BOOL"))
+            .boolean
+        else if (eq(u8, n, "INTEGER") or eq(u8, n, "INT") or eq(u8, n, "INT4"))
+            .integer
+        else if (eq(u8, n, "BIGINT") or eq(u8, n, "INT8"))
+            .bigint
+        else if (eq(u8, n, "DOUBLE") or eq(u8, n, "DOUBLE PRECISION") or eq(u8, n, "FLOAT8") or eq(u8, n, "FLOAT"))
+            .double
+        else if (eq(u8, n, "VARCHAR") or eq(u8, n, "TEXT") or eq(u8, n, "STRING"))
+            .varchar
+        else
+            null;
+        if (simple) |t| {
+            // A length on VARCHAR is accepted and ignored, as DuckDB does.
+            if (tn.params.len > 0 and t != .varchar) return b.d.fail(.type, "type {s} takes no parameters", .{n});
+            return t;
+        }
+        if (eq(u8, n, "DECIMAL") or eq(u8, n, "NUMERIC")) {
+            const p: u32 = if (tn.params.len > 0) tn.params[0] else 18;
+            const s: u32 = if (tn.params.len > 1) tn.params[1] else if (tn.params.len == 1) 0 else 3;
+            if (tn.params.len > 2 or p < 1 or p > types.sql_type.max_decimal_precision or s > p) {
+                return b.d.fail(.type, "{s} must have a precision from 1 to 38 and a scale from 0 to the precision", .{b.spanText(tn.span)});
+            }
+            return types.sql_type.decimal(@intCast(p), @intCast(s));
+        }
+        return b.d.fail(.binding, "type \"{s}\" does not exist", .{b.spanText(tn.span)});
+    }
+
+    fn explicitCast(b: *Binder, operand: *const bound.Expr, target: SqlType, span: ast.Span) Error!*const bound.Expr {
+        if (operand.untyped or operand.type == .null) {
+            const e = try b.coerce(operand, target);
+            return b.newExpr(.{ .type = target, .span = span, .kind = e.kind });
+        }
+        if (operand.type.eql(target)) return operand;
+        return b.newExpr(.{ .type = target, .span = span, .kind = .{ .cast = operand } });
+    }
+
+    fn call(b: *Binder, name: ast.Name, args_ast: []const *const ast.Expr, star: bool, scope: Scope, span: ast.Span) Error!*const bound.Expr {
+        const fname = name.value;
+        const aggregates = [_][]const u8{ "count", "sum", "avg", "min", "max", "array_agg" };
+        for (aggregates) |a| {
+            if (std.ascii.eqlIgnoreCase(fname, a)) return b.d.fail(.binding, "aggregate function {s} is not supported yet", .{fname});
+        }
+        const Known = struct { name: []const u8, f: ?bound.Function, min: usize, max: usize };
+        const known = [_]Known{
+            .{ .name = "upper", .f = .upper, .min = 1, .max = 1 },
+            .{ .name = "lower", .f = .lower, .min = 1, .max = 1 },
+            .{ .name = "length", .f = .length, .min = 1, .max = 1 },
+            .{ .name = "coalesce", .f = .coalesce, .min = 1, .max = std.math.maxInt(usize) },
+            .{ .name = "nullif", .f = .nullif, .min = 2, .max = 2 },
+            .{ .name = "typeof", .f = null, .min = 1, .max = 1 },
+        };
+        const k = for (known) |k| {
+            if (std.ascii.eqlIgnoreCase(fname, k.name)) break k;
+        } else return b.d.fail(.binding, "function \"{s}\" does not exist", .{fname});
+        if (star or args_ast.len < k.min or args_ast.len > k.max) {
+            if (k.min == k.max) return b.d.fail(.binding, "function {s} takes {d} argument{s}", .{ k.name, k.min, if (k.min == 1) "" else "s" });
+            return b.d.fail(.binding, "function {s} takes at least {d} argument", .{ k.name, k.min });
+        }
+        const args = try b.arena.alloc(*const bound.Expr, args_ast.len);
+        for (args_ast, args) |a, *o| o.* = try b.expr(a, scope);
+
+        const f = k.f orelse {
+            // typeof: the argument's type name, known at bind time.
+            const t: SqlType = if (args[0].untyped) .varchar else args[0].type;
+            return b.constant(.varchar, .{ .varchar = try std.fmt.allocPrint(b.arena, "{f}", .{t}) }, span);
+        };
+        switch (f) {
+            .upper, .lower, .length => {
+                if (args[0].type != .varchar and args[0].type != .null) {
+                    return b.d.fail(.type, "function {s} needs a VARCHAR argument, not {f}", .{ k.name, args[0].type });
+                }
+                args[0] = try b.coerce(args[0], .varchar);
+                const result: SqlType = if (f == .length) .bigint else .varchar;
+                return b.newExpr(.{ .type = result, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+            },
+            .coalesce, .nullif => {
+                const t = try b.unify(args, k.name);
+                for (args) |*a| a.* = try b.coerce(a.*, t);
+                return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+            },
+        }
+    }
+};
+
+// Tests ------------------------------------------------------------------
+
+const testing = std.testing;
+const parser = @import("../sql/parser.zig");
+
+const Bound = struct {
+    arena: std.heap.ArenaAllocator,
+    plan: ?bound.Plan,
+    d: Diagnostic,
+
+    fn deinit(self: *Bound) void {
+        self.arena.deinit();
+    }
+
+    fn columnNames(self: *const Bound) ![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        for (self.plan.?.query.columns, 0..) |c, i| {
+            if (i > 0) try out.appendSlice(self.arena.child_allocator, " | ");
+            try out.appendSlice(self.arena.child_allocator, c.name);
+        }
+        return out.toOwnedSlice(self.arena.child_allocator);
+    }
+};
+
+fn bindSql(sql: []const u8) !*Bound {
+    const result = try testing.allocator.create(Bound);
+    result.* = .{ .arena = .init(testing.allocator), .plan = null, .d = undefined };
+    const arena = result.arena.allocator();
+    result.d = .{ .arena = arena };
+    var failure: parser.Failure = .{};
+    const statement = parser.parse(arena, sql, &failure) catch |err| {
+        std.debug.print("parse failed: {s}\n", .{failure.message});
+        return err;
+    };
+    result.plan = bind(arena, sql, statement, &result.d) catch |err| switch (err) {
+        error.Sql => null,
+        else => |e| return e,
+    };
+    return result;
+}
+
+fn freeBound(r: *Bound) void {
+    r.deinit();
+    testing.allocator.destroy(r);
+}
+
+fn expectColumns(sql: []const u8, expected_names: []const u8, expected_types: []const u8) !void {
+    const r = try bindSql(sql);
+    defer freeBound(r);
+    if (r.plan == null) {
+        std.debug.print("bind failed: {s}\n", .{r.d.message});
+        return error.TestUnexpectedResult;
+    }
+    const names = try r.columnNames();
+    defer testing.allocator.free(names);
+    try testing.expectEqualStrings(expected_names, names);
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    for (r.plan.?.query.columns, 0..) |c, i| try w.print("{s}{f}", .{ if (i == 0) "" else " | ", c.type });
+    try testing.expectEqualStrings(expected_types, w.buffered());
+}
+
+fn expectError(sql: []const u8, category: types.Category, fragments: []const []const u8) !void {
+    const r = try bindSql(sql);
+    defer freeBound(r);
+    if (r.plan != null) {
+        std.debug.print("expected an error for {s}\n", .{sql});
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(category, r.d.category);
+    for (fragments) |f| {
+        const in_message = std.mem.indexOf(u8, r.d.message, f) != null;
+        const in_hint = if (r.d.hint) |h| std.mem.indexOf(u8, h, f) != null else false;
+        if (!in_message and !in_hint) {
+            std.debug.print("'{s}' not in: {s} / {?s}\n", .{ f, r.d.message, r.d.hint });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "output column names" {
+    try expectColumns("SELECT 1 + 2, upper('a'), x * 2 FROM (VALUES (1)) AS t(x)", "1 + 2 | upper('a') | x * 2", "BIGINT | VARCHAR | BIGINT");
+    try expectColumns("SELECT UPPER(  'a'  ),  1\n+   2", "UPPER( 'a' ) | 1 + 2", "VARCHAR | BIGINT");
+    try expectColumns("SELECT x, t.y, x + 1 AS z FROM (VALUES (1, 2)) AS t(x, y)", "x | y | z", "BIGINT | BIGINT | BIGINT");
+    try expectColumns("SELECT 1 + 1, 1 + 1, 1 + 1", "1 + 1 | 1 + 1_1 | 1 + 1_2", "BIGINT | BIGINT | BIGINT");
+    try expectColumns("SELECT \"x + 1\" FROM (SELECT x + 1 FROM (VALUES (1)) AS t(x)) AS s", "x + 1", "BIGINT");
+    try expectColumns("SELECT customerid, CUSTOMERID AS c FROM (SELECT 1 AS CustomerID) AS t", "CustomerID | c", "BIGINT | BIGINT");
+    try expectColumns("VALUES (1, 'a'), (2, 'b')", "column1 | column2", "BIGINT | VARCHAR");
+    try expectColumns("SELECT * FROM (VALUES (1, 'a')) AS t(x, y)", "x | y", "BIGINT | VARCHAR");
+    try expectColumns("SELECT t.*, 0 AS z FROM (VALUES (1, 'a')) AS t(x, y)", "x | y | z", "BIGINT | VARCHAR | BIGINT");
+    try expectColumns("SELECT column2 FROM (VALUES (1, 'a')) t", "column2", "VARCHAR");
+    try expectColumns("SELECT 1 AS x WHERE false", "x", "BIGINT");
+    try expectColumns("SELECT 'a' AS s, NULL AS n", "s | n", "VARCHAR | NULL");
+}
+
+test "result types" {
+    try expectColumns("SELECT 7 / 2 AS a, 7.0 / 2 AS b, 1.5 * 2.25 AS c, 1.50 + 1 AS d", "a | b | c | d", "DECIMAL(25,6) | DECIMAL(8,7) | DECIMAL(5,3) | DECIMAL(22,2)");
+    try expectColumns("SELECT 7 // 2 AS a, 7.5 % 2 AS b, CAST(1 AS DOUBLE) / 4 AS c, CAST(1 AS INTEGER) * 2 AS d", "a | b | c | d", "BIGINT | DECIMAL(20,1) | DOUBLE | BIGINT");
+    try expectColumns("SELECT 1 = '1' AS a, 1 + '5' AS b, 1.5 + '2.25' AS c, true = 'yes' AS d", "a | b | c | d", "BOOLEAN | BIGINT | DECIMAL(4,2) | BOOLEAN");
+    try expectColumns("SELECT x + 1 AS y FROM (VALUES (1), ('2')) AS t(x)", "y", "BIGINT");
+    try expectColumns("SELECT CASE WHEN true THEN 1 ELSE 2.5 END AS v", "v", "DECIMAL(20,1)");
+    try expectColumns("SELECT coalesce(NULL, NULL, 3) AS a, coalesce(NULL, 'x') AS b, nullif(1, 2) AS c", "a | b | c", "BIGINT | VARCHAR | BIGINT");
+    try expectColumns("SELECT 'a' || 1 AS a, length('x') AS b, -CAST(1 AS INTEGER) AS c, 1 + NULL AS d", "a | b | c | d", "VARCHAR | BIGINT | BIGINT | BIGINT");
+    try expectColumns("SELECT typeof(1) AS a, CAST('2.50' AS DECIMAL(4,2)) AS b, CAST(1 AS DECIMAL) AS c", "a | b | c", "VARCHAR | DECIMAL(4,2) | DECIMAL(18,3)");
+    try expectColumns("SELECT 9223372036854775808 AS a, 1e20 AS b", "a | b", "DECIMAL(19,0) | DOUBLE");
+}
+
+test "name resolution errors" {
+    try expectError("SELECT foo", .binding, &.{"\"foo\""});
+    try expectError("SELECT * FROM missing_table", .binding, &.{"missing_table"});
+    try expectError("SELECT *", .binding, &.{"*"});
+    try expectError("SELECT * FROM (VALUES (1)) AS t(x, y)", .binding, &.{"\"t\""});
+    try expectError("SELECT aA FROM (SELECT 1 AS \"Aa\", 2 AS \"AA\") AS t", .binding, &.{ "\"Aa\"", "\"AA\"" });
+    try expectError("SELECT x FROM (SELECT 1 AS x, 2 AS x) AS t", .binding, &.{"ambiguous"});
+    try expectError("SELECT s.x FROM (VALUES (1)) AS t(x)", .binding, &.{"\"s\""});
+    try expectError("SELECT nosuchfn(1)", .binding, &.{"nosuchfn"});
+    try expectError("SELECT upper('a', 'b')", .binding, &.{"upper"});
+    try expectError("SELECT typeof(1, 2)", .binding, &.{"typeof"});
+    try expectError("SELECT CAST(1 AS WHATEVER)", .binding, &.{"WHATEVER"});
+    try expectError("SELECT count(*) FROM (VALUES (1)) AS t(x)", .binding, &.{"count"});
+}
+
+test "exact spelling wins" {
+    const r = try bindSql("SELECT a, \"A\" FROM (SELECT 1 AS a, 2 AS \"A\") AS t");
+    defer freeBound(r);
+    const p = r.plan.?.query.projections;
+    try testing.expectEqual(0, p[0].kind.column);
+    try testing.expectEqual(1, p[1].kind.column);
+}
+
+test "type errors" {
+    try expectError("SELECT x + 1 FROM (VALUES ('a')) AS t(x)", .type, &.{ "+", "VARCHAR", "BIGINT" });
+    try expectError("SELECT x = s FROM (VALUES (1, '1')) AS t(x, s)", .type, &.{ "BIGINT", "VARCHAR", "CAST" });
+    try expectError("SELECT 1 = 'abc'", .type, &.{"abc"});
+    try expectError("SELECT CAST('abc' AS INTEGER)", .type, &.{"abc"});
+    try expectError("SELECT CAST('3000000000' AS INTEGER)", .type, &.{"3000000000"});
+    try expectError("SELECT 1.5 // 0", .type, &.{"//"});
+    try expectError("SELECT 1 WHERE 1", .type, &.{"WHERE"});
+    try expectError("SELECT CASE WHEN true THEN 1 ELSE x END FROM (VALUES ('a')) AS t(x)", .type, &.{});
+    try expectError("SELECT upper(1)", .type, &.{"upper"});
+    try expectError("SELECT 123456789012345678901234567890123456789", .type, &.{"123456789012345678901234567890123456789"});
+    try expectError("SELECT 1 || 2", .type, &.{"||"});
+    try expectError("SELECT CAST(1 AS DECIMAL(39,0))", .type, &.{});
+    try expectError("VALUES (1), (true)", .type, &.{ "BIGINT", "BOOLEAN" });
+}

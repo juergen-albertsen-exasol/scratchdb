@@ -1,0 +1,31 @@
+# spec: openspec/specs/query-execution/spec.md — Casts
+
+# Scenario: Casts from text
+query IRR?
+SELECT CAST(' 42 ' AS INTEGER) AS a, '2.50'::DECIMAL(4,2) AS b, CAST('1e3' AS DOUBLE) AS c, CAST('Yes' AS BOOLEAN) AS d
+----
+42 2.50 1000.0 true
+
+# Scenario: Rounding casts
+query IIIIR
+SELECT CAST(CAST(2.5 AS DOUBLE) AS INTEGER) AS a, CAST(CAST(3.5 AS DOUBLE) AS INTEGER) AS b, CAST(2.5 AS INTEGER) AS c, CAST(-2.5 AS INTEGER) AS d, CAST(1.25 AS DECIMAL(3,1)) AS e
+----
+2 4 3 -3 1.3
+
+# Scenario: Invalid cast
+query error Error \[type\]: .*abc
+SELECT CAST('abc' AS INTEGER)
+
+# Scenario: Out of range
+query error Error \[type\]: .*3000000000
+SELECT CAST(3000000000 AS INTEGER)
+
+# Scenario: NULL casts and DECIMAL default
+query ITT
+SELECT CAST(NULL AS INTEGER) AS a, typeof(CAST(NULL AS INTEGER)) AS t, typeof(CAST(1 AS DECIMAL)) AS u
+----
+NULL INTEGER DECIMAL(18,3)
+
+# Scenario: Unknown type
+query error Error \[binding\]: .*WHATEVER
+SELECT CAST(1 AS WHATEVER)

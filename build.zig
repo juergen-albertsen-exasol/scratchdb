@@ -2,6 +2,7 @@
 //! the single `scratchdb` binary (src/main.zig), and every project task as a
 //! `zig build` step (`zig build -l` lists them).
 const std = @import("std");
+const zon = @import("build.zig.zon");
 
 /// Release targets built by `zig build dist` (on demand, not part of `check`).
 const dist_targets = [_][]const u8{
@@ -19,8 +20,14 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // Engine constants fixed at build time (design D4 of zig-walking-skeleton).
+    const batch_size = b.option(u16, "batch-size", "Rows per batch (default 2048)") orelse 2048;
+    const options = b.addOptions();
+    options.addOption(u16, "batch_size", batch_size);
+    options.addOption([]const u8, "version", zon.version);
+
     // zig build / zig build run
-    const native = addScratchdb(b, target, optimize);
+    const native = addScratchdb(b, target, optimize, options);
     const exe = native.exe;
     b.installArtifact(exe);
 
@@ -29,10 +36,74 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     b.step("run", "Run scratchdb with arguments after --").dependOn(&run_cmd.step);
 
-    // zig build test
-    const test_step = b.step("test", "Run all tests");
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native.lib })).step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.root_module })).step);
+    // The SQL logic test runner: its own executable over the library module.
+    const slt_exe = b.addExecutable(.{
+        .name = "scratchdb-slt",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/slt.zig"),
+            .target = target,
+            .optimize = optimize,
+            // Every module of an executable needs the same strip setting:
+            // Zig 0.17.1 crashes compiling mixed settings in release modes.
+            .strip = optimize != .debug,
+            .imports = &.{.{ .name = "scratchdb", .module = native.lib }},
+        }),
+    });
+
+    // zig build unit: unit tests of the library, the binary and the runner.
+    const unit_step = b.step("unit", "Run unit tests only");
+    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native.lib })).step);
+    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.root_module })).step);
+    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = slt_exe.root_module })).step);
+
+    // Checks that run the real binary: exit codes and stdin (cli-shell spec).
+    const version_check = b.addRunArtifact(exe);
+    version_check.addArg("--version");
+    version_check.expectStdOutEqual("scratchdb " ++ zon.version ++ "\n");
+    unit_step.dependOn(&version_check.step);
+    const stdin_check = b.addRunArtifact(exe);
+    stdin_check.addArgs(&.{ "--format", "csv" });
+    stdin_check.setStdIn(.{ .bytes = "SELECT 1 AS a;\n" });
+    stdin_check.expectStdOutEqual("a\n1\n");
+    stdin_check.expectExitCode(0);
+    unit_step.dependOn(&stdin_check.step);
+    const error_check = b.addRunArtifact(exe);
+    error_check.addArgs(&.{ "-c", "SELECT 1 AS a; SELEC 2", "--format", "csv" });
+    error_check.expectStdOutEqual("a\n1\n");
+    error_check.addCheck(.{ .expect_stderr_match = "Error [syntax]:" });
+    error_check.expectExitCode(1);
+    unit_step.dependOn(&error_check.step);
+    const usage_check = b.addRunArtifact(exe);
+    usage_check.addArg("--no-such-flag");
+    usage_check.addCheck(.{ .expect_stderr_match = "--no-such-flag" });
+    usage_check.expectExitCode(2);
+    unit_step.dependOn(&usage_check.step);
+
+    // zig build slt [-- <path filter>]: SQL logic tests under tests/slt/.
+    const slt_run = b.addRunArtifact(slt_exe);
+    slt_run.setCwd(b.path("."));
+    slt_run.addArg("tests/slt");
+    slt_run.addPassthruArgs();
+    const slt_step = b.step("slt", "Run SQL logic tests (tests/slt), optionally filtered by path after --");
+    slt_step.dependOn(&slt_run.step);
+
+    // zig build bench: kernel benchmark; pass -Doptimize to compare modes.
+    const bench_exe = b.addExecutable(.{
+        .name = "scratchdb-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = optimize != .debug, // see scratchdb-slt
+            .imports = &.{.{ .name = "scratchdb", .module = native.lib }},
+        }),
+    });
+    b.step("bench", "Run the kernel benchmark (use -Doptimize=small|safe|fast)").dependOn(&b.addRunArtifact(bench_exe).step);
+
+    // zig build test: everything.
+    const test_step = b.step("test", "Run all tests: unit tests and SQL logic tests");
+    test_step.dependOn(unit_step);
+    test_step.dependOn(slt_step);
 
     // zig build fmt
     var fmt_lazy: [fmt_paths.len]std.Build.LazyPath = undefined;
@@ -44,7 +115,7 @@ pub fn build(b: *std.Build) void {
     for (dist_targets) |triple| {
         const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch
             std.debug.panic("invalid dist target '{s}'", .{triple});
-        const dist_exe = addScratchdb(b, b.resolveTargetQuery(query), .small).exe;
+        const dist_exe = addScratchdb(b, b.resolveTargetQuery(query), .small, options).exe;
         const install = b.addInstallArtifact(dist_exe, .{
             .dest_dir = .{ .override = .{ .custom = b.fmt("dist/{s}/bin", .{triple}) } },
         });
@@ -77,6 +148,7 @@ fn addScratchdb(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
+    options: *std.Build.Step.Options,
 ) Scratchdb {
     const strip = optimize != .debug;
     const lib = b.createModule(.{
@@ -85,6 +157,7 @@ fn addScratchdb(
         .optimize = optimize,
         .strip = strip,
     });
+    lib.addOptions("build_options", options);
     const exe = b.addExecutable(.{
         .name = "scratchdb",
         .root_module = b.createModule(.{

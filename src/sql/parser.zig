@@ -1,0 +1,729 @@
+//! Recursive-descent parser for one statement, with a Pratt parser for
+//! expressions (design D6). Operator precedence, from tightest: `::`, unary
+//! `-`/`+`, `* / // %`, `+ -`, `||`, comparisons, `IS [NOT] NULL`, `NOT`,
+//! `AND`, `OR`. Keywords match case-insensitively; reserved words cannot be
+//! unquoted names. The AST is allocated in the arena passed to `parse`.
+const std = @import("std");
+const ast = @import("ast.zig");
+const tokenizer = @import("tokenizer.zig");
+const Token = tokenizer.Token;
+const Kind = tokenizer.Kind;
+
+pub const Failure = struct {
+    position: u32 = 0,
+    /// Allocated in the parse arena (or static).
+    message: []const u8 = "",
+};
+
+pub const Error = error{ SyntaxError, OutOfMemory };
+
+/// Parses exactly one statement (without a trailing `;`).
+pub fn parse(arena: std.mem.Allocator, source: []const u8, failure: *Failure) Error!ast.Statement {
+    var tokens: std.ArrayList(Token) = .empty;
+    var tf: tokenizer.Failure = .{};
+    var t = tokenizer.Tokenizer.init(source, &tf) catch return tokenizerFailure(failure, tf);
+    while (true) {
+        const token = t.next(&tf) catch return tokenizerFailure(failure, tf);
+        try tokens.append(arena, token);
+        if (token.kind == .eof) break;
+    }
+    var p: Parser = .{ .arena = arena, .source = source, .tokens = tokens.items, .failure = failure };
+    return p.statement();
+}
+
+fn tokenizerFailure(failure: *Failure, tf: tokenizer.Failure) Error {
+    failure.* = .{ .position = tf.position, .message = tf.message };
+    return error.SyntaxError;
+}
+
+/// Words that cannot be unquoted names. Includes keywords of clauses that
+/// later steps add, so that adding them does not change what parses.
+const reserved = [_][]const u8{
+    "all",     "and",       "as",    "between", "by",     "case",   "cast",  "create",
+    "cross",   "distinct",  "drop",  "else",    "end",    "except", "false", "fetch",
+    "for",     "from",      "full",  "group",   "having", "ilike",  "in",    "inner",
+    "insert",  "intersect", "into",  "is",      "join",   "left",   "like",  "limit",
+    "natural", "not",       "null",  "offset",  "on",     "or",     "order", "outer",
+    "qualify", "returning", "right", "select",  "then",   "true",   "union", "using",
+    "values",  "when",      "where", "window",  "with",
+};
+
+/// Statements and clauses later roadmap steps add; reported as "not
+/// supported yet" rather than as a bare syntax error.
+const later_statements = [_][]const u8{
+    "create",   "insert", "update",     "delete", "drop", "alter",    "copy",      "set",     "show",  "reset",
+    "describe", "begin",  "start",      "commit", "end",  "rollback", "savepoint", "release", "abort", "with",
+    "explain",  "attach", "checkpoint",
+};
+const later_clauses = [_][]const u8{
+    "group",   "order", "limit",     "offset", "having", "join",    "inner", "left",     "right", "full",  "cross",
+    "natural", "union", "intersect", "except", "window", "qualify", "fetch", "distinct", "on",    "using",
+};
+
+fn isOneOf(word: []const u8, list: []const []const u8) bool {
+    for (list) |w| {
+        if (std.ascii.eqlIgnoreCase(word, w)) return true;
+    }
+    return false;
+}
+
+const Parser = struct {
+    arena: std.mem.Allocator,
+    source: []const u8,
+    tokens: []const Token,
+    i: usize = 0,
+    failure: *Failure,
+
+    fn peek(p: *const Parser) Token {
+        return p.tokens[p.i];
+    }
+
+    fn peekAt(p: *const Parser, offset: usize) Token {
+        return p.tokens[@min(p.i + offset, p.tokens.len - 1)];
+    }
+
+    fn advance(p: *Parser) Token {
+        const token = p.tokens[p.i];
+        if (token.kind != .eof) p.i += 1;
+        return token;
+    }
+
+    fn previousEnd(p: *const Parser) u32 {
+        return if (p.i == 0) 0 else p.tokens[p.i - 1].end;
+    }
+
+    fn isKeyword(p: *const Parser, token: Token, word: []const u8) bool {
+        return token.kind == .identifier and std.ascii.eqlIgnoreCase(token.text(p.source), word);
+    }
+
+    fn atKeyword(p: *const Parser, word: []const u8) bool {
+        return p.isKeyword(p.peek(), word);
+    }
+
+    fn eatKeyword(p: *Parser, word: []const u8) bool {
+        if (p.atKeyword(word)) {
+            _ = p.advance();
+            return true;
+        }
+        return false;
+    }
+
+    fn eat(p: *Parser, kind: Kind) bool {
+        if (p.peek().kind == kind) {
+            _ = p.advance();
+            return true;
+        }
+        return false;
+    }
+
+    fn expect(p: *Parser, kind: Kind) Error!Token {
+        if (p.peek().kind == kind) return p.advance();
+        return p.unexpected();
+    }
+
+    fn expectKeyword(p: *Parser, word: []const u8) Error!void {
+        if (!p.eatKeyword(word)) return p.unexpected();
+    }
+
+    fn fail(p: *Parser, position: u32, comptime fmt: []const u8, args: anytype) Error {
+        p.failure.* = .{ .position = position, .message = try std.fmt.allocPrint(p.arena, fmt, args) };
+        return error.SyntaxError;
+    }
+
+    /// A syntax error at the current token.
+    fn unexpected(p: *Parser) Error {
+        const token = p.peek();
+        if (token.kind == .eof) return p.fail(token.start, "syntax error at end of input", .{});
+        const word = token.text(p.source);
+        if (token.kind == .identifier and isOneOf(word, &later_clauses)) {
+            return p.fail(token.start, "{s} is not supported yet", .{upper(p.arena, word) catch word});
+        }
+        return p.fail(token.start, "syntax error at or near \"{s}\"", .{word});
+    }
+
+    fn statement(p: *Parser) Error!ast.Statement {
+        const first = p.peek();
+        if (first.kind == .identifier and isOneOf(first.text(p.source), &later_statements)) {
+            return p.fail(first.start, "{s} statements are not supported yet", .{try upper(p.arena, first.text(p.source))});
+        }
+        const q = try p.query();
+        if (p.peek().kind != .eof) return p.unexpected();
+        return .{ .query = q };
+    }
+
+    fn query(p: *Parser) Error!ast.Query {
+        if (p.atKeyword("select")) return .{ .select = try p.select() };
+        if (p.atKeyword("values")) return .{ .values = try p.values() };
+        return p.unexpected();
+    }
+
+    fn select(p: *Parser) Error!ast.Select {
+        const start = p.advance().start;
+        var items: std.ArrayList(ast.SelectItem) = .empty;
+        while (true) {
+            try items.append(p.arena, try p.selectItem());
+            if (!p.eat(.comma)) break;
+        }
+        var from: ?ast.TableRef = null;
+        if (p.eatKeyword("from")) from = try p.tableRef();
+        var where: ?*const ast.Expr = null;
+        if (p.eatKeyword("where")) where = try p.expr(0);
+        return .{
+            .items = items.items,
+            .from = from,
+            .where = where,
+            .span = .{ .start = start, .end = p.previousEnd() },
+        };
+    }
+
+    fn selectItem(p: *Parser) Error!ast.SelectItem {
+        const token = p.peek();
+        if (token.kind == .star) {
+            _ = p.advance();
+            return .{ .star = .{ .start = token.start, .end = token.end } };
+        }
+        if ((token.kind == .identifier or token.kind == .quoted_identifier) and
+            p.peekAt(1).kind == .dot and p.peekAt(2).kind == .star)
+        {
+            const qualifier = try p.name();
+            _ = p.advance();
+            const star = p.advance();
+            return .{ .qualified_star = .{ .qualifier = qualifier, .span = .{ .start = token.start, .end = star.end } } };
+        }
+        const e = try p.expr(0);
+        return .{ .expr = .{ .expr = e, .alias = try p.optionalAlias() } };
+    }
+
+    /// `[AS] name`; without `AS`, only a non-reserved name.
+    fn optionalAlias(p: *Parser) Error!?ast.Name {
+        if (p.eatKeyword("as")) return try p.name();
+        const token = p.peek();
+        if (token.kind == .quoted_identifier) return try p.name();
+        if (token.kind == .identifier and !isOneOf(token.text(p.source), &reserved)) return try p.name();
+        return null;
+    }
+
+    fn name(p: *Parser) Error!ast.Name {
+        const token = p.peek();
+        switch (token.kind) {
+            .identifier => {
+                if (isOneOf(token.text(p.source), &reserved)) return p.unexpected();
+                _ = p.advance();
+                return .{ .value = token.text(p.source), .quoted = false, .span = .{ .start = token.start, .end = token.end } };
+            },
+            .quoted_identifier => {
+                _ = p.advance();
+                return .{
+                    .value = try tokenizer.unquote(p.arena, token.text(p.source)),
+                    .quoted = true,
+                    .span = .{ .start = token.start, .end = token.end },
+                };
+            },
+            else => return p.unexpected(),
+        }
+    }
+
+    fn values(p: *Parser) Error!ast.Values {
+        const start = p.advance().start;
+        var rows: std.ArrayList([]const *const ast.Expr) = .empty;
+        while (true) {
+            const open = try p.expect(.lparen);
+            var row: std.ArrayList(*const ast.Expr) = .empty;
+            while (true) {
+                try row.append(p.arena, try p.expr(0));
+                if (!p.eat(.comma)) break;
+            }
+            _ = try p.expect(.rparen);
+            if (rows.items.len > 0 and row.items.len != rows.items[0].len) {
+                return p.fail(open.start, "VALUES lists must all be the same length", .{});
+            }
+            try rows.append(p.arena, row.items);
+            if (!p.eat(.comma)) break;
+        }
+        return .{ .rows = rows.items, .span = .{ .start = start, .end = p.previousEnd() } };
+    }
+
+    fn tableRef(p: *Parser) Error!ast.TableRef {
+        const start = p.peek().start;
+        var ref: ast.TableRef = .{ .kind = undefined, .alias = null, .columns = &.{}, .span = undefined };
+        const token = p.peek();
+        if (token.kind == .lparen) {
+            _ = p.advance();
+            if (p.atKeyword("values")) {
+                ref.kind = .{ .values = try p.values() };
+            } else if (p.atKeyword("select")) {
+                const q = try p.arena.create(ast.Query);
+                q.* = .{ .select = try p.select() };
+                ref.kind = .{ .subquery = q };
+            } else return p.unexpected();
+            _ = try p.expect(.rparen);
+        } else if (token.kind == .string) {
+            _ = p.advance();
+            ref.kind = .{ .path = try tokenizer.unquote(p.arena, token.text(p.source)) };
+        } else {
+            const n = try p.name();
+            if (p.eat(.lparen)) {
+                var args: std.ArrayList(*const ast.Expr) = .empty;
+                if (!p.eat(.rparen)) {
+                    while (true) {
+                        try args.append(p.arena, try p.expr(0));
+                        if (!p.eat(.comma)) break;
+                    }
+                    _ = try p.expect(.rparen);
+                }
+                ref.kind = .{ .function = .{ .name = n, .args = args.items } };
+            } else {
+                // Qualified names (schema.table) arrive with catalogs.
+                if (p.peek().kind == .dot) return p.unexpected();
+                ref.kind = .{ .table = n };
+            }
+        }
+        if (try p.optionalAlias()) |alias| {
+            ref.alias = alias;
+            if (p.eat(.lparen)) {
+                var columns: std.ArrayList(ast.Name) = .empty;
+                while (true) {
+                    try columns.append(p.arena, try p.name());
+                    if (!p.eat(.comma)) break;
+                }
+                _ = try p.expect(.rparen);
+                ref.columns = columns.items;
+            }
+        }
+        ref.span = .{ .start = start, .end = p.previousEnd() };
+        return ref;
+    }
+
+    fn newExpr(p: *Parser, span: ast.Span, kind: ast.Expr.Kind) Error!*const ast.Expr {
+        const e = try p.arena.create(ast.Expr);
+        e.* = .{ .span = span, .kind = kind };
+        return e;
+    }
+
+    const Infix = struct { bp: u8, op: ?ast.BinaryOp };
+
+    /// Binding power of the operator at the current token, if any.
+    fn infix(p: *const Parser) ?Infix {
+        const token = p.peek();
+        return switch (token.kind) {
+            .double_colon => .{ .bp = 10, .op = null },
+            .star => .{ .bp = 8, .op = .mul },
+            .slash => .{ .bp = 8, .op = .div },
+            .slash_slash => .{ .bp = 8, .op = .int_div },
+            .percent => .{ .bp = 8, .op = .mod },
+            .plus => .{ .bp = 7, .op = .add },
+            .minus => .{ .bp = 7, .op = .sub },
+            .concat => .{ .bp = 6, .op = .concat },
+            .eq => .{ .bp = 5, .op = .eq },
+            .neq => .{ .bp = 5, .op = .neq },
+            .lt => .{ .bp = 5, .op = .lt },
+            .le => .{ .bp = 5, .op = .le },
+            .gt => .{ .bp = 5, .op = .gt },
+            .ge => .{ .bp = 5, .op = .ge },
+            .identifier => if (p.isKeyword(token, "is"))
+                .{ .bp = 4, .op = null }
+            else if (p.isKeyword(token, "and"))
+                .{ .bp = 2, .op = .@"and" }
+            else if (p.isKeyword(token, "or"))
+                .{ .bp = 1, .op = .@"or" }
+            else
+                null,
+            else => null,
+        };
+    }
+
+    /// Parses an expression whose operators bind at least `min_bp`.
+    fn expr(p: *Parser, min_bp: u8) Error!*const ast.Expr {
+        var left = try p.prefix();
+        while (p.infix()) |op| {
+            if (op.bp < min_bp) break;
+            const token = p.advance();
+            if (token.kind == .double_colon) {
+                const type_name = try p.typeName();
+                left = try p.newExpr(.{ .start = left.span.start, .end = type_name.span.end }, .{ .cast = .{ .operand = left, .type_name = type_name } });
+            } else if (op.op) |binary| {
+                const right = try p.expr(op.bp + 1);
+                left = try p.newExpr(left.span.join(right.span), .{ .binary = .{ .op = binary, .left = left, .right = right } });
+            } else {
+                // IS [NOT] NULL
+                const negated = p.eatKeyword("not");
+                const null_token = p.peek();
+                try p.expectKeyword("null");
+                left = try p.newExpr(.{ .start = left.span.start, .end = null_token.end }, .{ .is_null = .{ .operand = left, .negated = negated } });
+            }
+        }
+        return left;
+    }
+
+    fn prefix(p: *Parser) Error!*const ast.Expr {
+        const token = p.peek();
+        const span: ast.Span = .{ .start = token.start, .end = token.end };
+        switch (token.kind) {
+            .integer, .decimal, .float => {
+                _ = p.advance();
+                const digits = token.text(p.source);
+                return p.newExpr(span, switch (token.kind) {
+                    .integer => .{ .integer = digits },
+                    .decimal => .{ .decimal = digits },
+                    else => .{ .float = digits },
+                });
+            },
+            .string => {
+                _ = p.advance();
+                return p.newExpr(span, .{ .string = try tokenizer.unquote(p.arena, token.text(p.source)) });
+            },
+            .minus, .plus => {
+                _ = p.advance();
+                const operand = try p.expr(9);
+                return p.newExpr(span.join(operand.span), .{ .unary = .{ .op = if (token.kind == .minus) .neg else .plus, .operand = operand } });
+            },
+            .lparen => {
+                _ = p.advance();
+                if (p.atKeyword("select") or p.atKeyword("values")) {
+                    return p.fail(token.start, "subqueries in expressions are not supported yet", .{});
+                }
+                const inner = try p.expr(0);
+                const close = try p.expect(.rparen);
+                // The parenthesized expression's text includes the parentheses.
+                const e = try p.arena.create(ast.Expr);
+                e.* = .{ .span = .{ .start = token.start, .end = close.end }, .kind = inner.kind };
+                return e;
+            },
+            .quoted_identifier => return p.columnOrCall(),
+            .identifier => {
+                const word = token.text(p.source);
+                if (std.ascii.eqlIgnoreCase(word, "null")) {
+                    _ = p.advance();
+                    return p.newExpr(span, .null);
+                }
+                if (std.ascii.eqlIgnoreCase(word, "true") or std.ascii.eqlIgnoreCase(word, "false")) {
+                    _ = p.advance();
+                    return p.newExpr(span, .{ .boolean = std.ascii.eqlIgnoreCase(word, "true") });
+                }
+                if (std.ascii.eqlIgnoreCase(word, "not")) {
+                    _ = p.advance();
+                    const operand = try p.expr(3);
+                    return p.newExpr(span.join(operand.span), .{ .unary = .{ .op = .not, .operand = operand } });
+                }
+                if (std.ascii.eqlIgnoreCase(word, "case")) return p.caseExpr();
+                if (std.ascii.eqlIgnoreCase(word, "cast")) return p.castExpr();
+                return p.columnOrCall();
+            },
+            else => return p.unexpected(),
+        }
+    }
+
+    fn columnOrCall(p: *Parser) Error!*const ast.Expr {
+        const first = try p.name();
+        if (p.peek().kind == .lparen and !first.quoted) {
+            _ = p.advance();
+            var args: std.ArrayList(*const ast.Expr) = .empty;
+            var star = false;
+            if (p.peek().kind == .star and p.peekAt(1).kind == .rparen) {
+                _ = p.advance();
+                star = true;
+            } else if (p.peek().kind != .rparen) {
+                while (true) {
+                    try args.append(p.arena, try p.expr(0));
+                    if (!p.eat(.comma)) break;
+                }
+            }
+            const close = try p.expect(.rparen);
+            return p.newExpr(.{ .start = first.span.start, .end = close.end }, .{ .call = .{ .name = first, .args = args.items, .star = star } });
+        }
+        if (p.eat(.dot)) {
+            const column = try p.name();
+            return p.newExpr(first.span.join(column.span), .{ .column = .{ .qualifier = first, .name = column } });
+        }
+        return p.newExpr(first.span, .{ .column = .{ .qualifier = null, .name = first } });
+    }
+
+    fn caseExpr(p: *Parser) Error!*const ast.Expr {
+        const start = p.advance().start;
+        var operand: ?*const ast.Expr = null;
+        if (!p.atKeyword("when")) operand = try p.expr(0);
+        var whens: std.ArrayList(ast.When) = .empty;
+        while (p.eatKeyword("when")) {
+            const condition = try p.expr(0);
+            try p.expectKeyword("then");
+            try whens.append(p.arena, .{ .condition = condition, .result = try p.expr(0) });
+        }
+        if (whens.items.len == 0) return p.unexpected();
+        var else_result: ?*const ast.Expr = null;
+        if (p.eatKeyword("else")) else_result = try p.expr(0);
+        const end_token = p.peek();
+        try p.expectKeyword("end");
+        return p.newExpr(.{ .start = start, .end = end_token.end }, .{ .case = .{ .operand = operand, .whens = whens.items, .else_result = else_result } });
+    }
+
+    fn castExpr(p: *Parser) Error!*const ast.Expr {
+        const start = p.advance().start;
+        _ = try p.expect(.lparen);
+        const operand = try p.expr(0);
+        try p.expectKeyword("as");
+        const type_name = try p.typeName();
+        const close = try p.expect(.rparen);
+        return p.newExpr(.{ .start = start, .end = close.end }, .{ .cast = .{ .operand = operand, .type_name = type_name } });
+    }
+
+    fn typeName(p: *Parser) Error!ast.TypeName {
+        const first = p.peek();
+        if (first.kind != .identifier) return p.unexpected();
+        _ = p.advance();
+        var words: std.ArrayList(u8) = .empty;
+        try words.appendSlice(p.arena, first.text(p.source));
+        // The one two-word type name of Z1.
+        if (std.ascii.eqlIgnoreCase(first.text(p.source), "double") and p.atKeyword("precision")) {
+            _ = p.advance();
+            try words.appendSlice(p.arena, " PRECISION");
+        }
+        for (words.items) |*c| c.* = std.ascii.toUpper(c.*);
+        var params: std.ArrayList(u32) = .empty;
+        if (p.eat(.lparen)) {
+            while (true) {
+                const number = try p.expect(.integer);
+                const value = std.fmt.parseInt(u32, number.text(p.source), 10) catch
+                    return p.fail(number.start, "type parameter {s} is too large", .{number.text(p.source)});
+                try params.append(p.arena, value);
+                if (!p.eat(.comma)) break;
+            }
+            _ = try p.expect(.rparen);
+        }
+        return .{ .name = words.items, .params = params.items, .span = .{ .start = first.start, .end = p.previousEnd() } };
+    }
+};
+
+fn upper(arena: std.mem.Allocator, word: []const u8) error{OutOfMemory}![]const u8 {
+    const out = try arena.alloc(u8, word.len);
+    for (word, out) |c, *o| o.* = std.ascii.toUpper(c);
+    return out;
+}
+
+const testing = std.testing;
+
+/// Renders an expression as a fully parenthesized string, to test structure.
+fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) !void {
+    switch (e.kind) {
+        .integer, .decimal, .float => |digits| try w.writeAll(digits),
+        .string => |s| try w.print("'{s}'", .{s}),
+        .boolean => |b| try w.writeAll(if (b) "TRUE" else "FALSE"),
+        .null => try w.writeAll("NULL"),
+        .column => |c| {
+            if (c.qualifier) |q| try w.print("{s}.", .{q.value});
+            try w.writeAll(c.name.value);
+        },
+        .unary => |u| {
+            try w.print("({s} ", .{@tagName(u.op)});
+            try render(w, source, u.operand);
+            try w.writeByte(')');
+        },
+        .binary => |b| {
+            try w.writeByte('(');
+            try render(w, source, b.left);
+            try w.print(" {s} ", .{b.op.symbol()});
+            try render(w, source, b.right);
+            try w.writeByte(')');
+        },
+        .is_null => |n| {
+            try w.writeByte('(');
+            try render(w, source, n.operand);
+            try w.writeAll(if (n.negated) " IS NOT NULL)" else " IS NULL)");
+        },
+        .case => |c| {
+            try w.writeAll("(CASE");
+            if (c.operand) |o| {
+                try w.writeByte(' ');
+                try render(w, source, o);
+            }
+            for (c.whens) |wh| {
+                try w.writeAll(" WHEN ");
+                try render(w, source, wh.condition);
+                try w.writeAll(" THEN ");
+                try render(w, source, wh.result);
+            }
+            if (c.else_result) |e2| {
+                try w.writeAll(" ELSE ");
+                try render(w, source, e2);
+            }
+            try w.writeAll(" END)");
+        },
+        .cast => |c| {
+            try w.writeAll("CAST(");
+            try render(w, source, c.operand);
+            try w.print(" AS {s}", .{c.type_name.name});
+            for (c.type_name.params, 0..) |param, i| try w.print("{s}{d}", .{ if (i == 0) "(" else ",", param });
+            if (c.type_name.params.len > 0) try w.writeByte(')');
+            try w.writeByte(')');
+        },
+        .call => |c| {
+            try w.print("{s}(", .{c.name.value});
+            if (c.star) try w.writeByte('*');
+            for (c.args, 0..) |arg, i| {
+                if (i > 0) try w.writeAll(", ");
+                try render(w, source, arg);
+            }
+            try w.writeByte(')');
+        },
+    }
+}
+
+fn parseSelect(arena: std.mem.Allocator, source: []const u8) !ast.Select {
+    var failure: Failure = .{};
+    const statement = parse(arena, source, &failure) catch |err| {
+        std.debug.print("parse failed: {s}\n", .{failure.message});
+        return err;
+    };
+    return statement.query.select;
+}
+
+fn expectExpr(sql_expr: []const u8, expected: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source = try std.fmt.allocPrint(arena, "SELECT {s}", .{sql_expr});
+    const s = try parseSelect(arena, source);
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try render(&w, source, s.items[0].expr.expr);
+    try testing.expectEqualStrings(expected, w.buffered());
+}
+
+fn expectSyntaxError(source: []const u8, message: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var failure: Failure = .{};
+    try testing.expectError(error.SyntaxError, parse(arena_state.allocator(), source, &failure));
+    try testing.expectEqualStrings(message, failure.message);
+}
+
+test "precedence" {
+    try expectExpr("1 + 2 * 3", "(1 + (2 * 3))");
+    try expectExpr("-2 * 3", "((neg 2) * 3)");
+    try expectExpr("'x' || 1 + 2", "('x' || (1 + 2))");
+    try expectExpr("NOT 1 = 2 AND 2 = 2", "((not (1 = 2)) AND (2 = 2))");
+    try expectExpr("a OR b AND c", "(a OR (b AND c))");
+    try expectExpr("1 - 2 - 3", "((1 - 2) - 3)");
+    try expectExpr("7 // 2 % 3", "((7 // 2) % 3)");
+    try expectExpr("x = 1 IS NULL", "((x = 1) IS NULL)");
+    try expectExpr("x IS NOT NULL OR y", "((x IS NOT NULL) OR y)");
+    try expectExpr("-x::INT", "(neg CAST(x AS INT))");
+    try expectExpr("1 <> 2 AND 3 != 4", "((1 <> 2) AND (3 <> 4))");
+    try expectExpr("(1 + 2) * 3", "((1 + 2) * 3)");
+}
+
+test "literals, names and calls" {
+    try expectExpr("1.5", "1.5");
+    try expectExpr("1e20", "1e20");
+    try expectExpr("'it''s'", "'it's'");
+    try expectExpr("TRUE", "TRUE");
+    try expectExpr("null", "NULL");
+    try expectExpr("t.x", "t.x");
+    try expectExpr("\"x + 1\"", "x + 1");
+    try expectExpr("upper('a')", "upper('a')");
+    try expectExpr("count(*)", "count(*)");
+    try expectExpr("coalesce(NULL, 1, x)", "coalesce(NULL, 1, x)");
+    try expectExpr("f()", "f()");
+}
+
+test "CASE and CAST" {
+    try expectExpr("CASE WHEN x > 1 THEN 'a' ELSE 'b' END", "(CASE WHEN (x > 1) THEN 'a' ELSE 'b' END)");
+    try expectExpr("CASE x WHEN 1 THEN 'one' END", "(CASE x WHEN 1 THEN 'one' END)");
+    try expectExpr("CAST(x AS decimal(4, 2))", "CAST(x AS DECIMAL(4,2))");
+    try expectExpr("CAST(x AS double precision)", "CAST(x AS DOUBLE PRECISION)");
+    try expectExpr("'2.50'::DECIMAL(4,2)", "CAST('2.50' AS DECIMAL(4,2))");
+    try expectExpr("CAST(1 AS whatever)", "CAST(1 AS WHATEVER)");
+}
+
+test "select forms" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const s1 = try parseSelect(arena, "SELECT *, t.*, x AS a, y b, \"z\" FROM (VALUES (1, 'a')) AS t(x, y) WHERE x > 1");
+    try testing.expectEqual(5, s1.items.len);
+    try testing.expect(s1.items[0] == .star);
+    try testing.expectEqualStrings("t", s1.items[1].qualified_star.qualifier.value);
+    try testing.expectEqualStrings("a", s1.items[2].expr.alias.?.value);
+    try testing.expectEqualStrings("b", s1.items[3].expr.alias.?.value);
+    try testing.expect(s1.items[4].expr.alias == null);
+    const from = s1.from.?;
+    try testing.expectEqual(1, from.kind.values.rows.len);
+    try testing.expectEqualStrings("t", from.alias.?.value);
+    try testing.expectEqual(2, from.columns.len);
+    try testing.expect(s1.where != null);
+
+    const s2 = try parseSelect(arena, "SELECT column2 FROM (VALUES (1, 'a')) t");
+    try testing.expectEqualStrings("t", s2.from.?.alias.?.value);
+
+    const s3 = try parseSelect(arena, "SELECT s.z FROM (SELECT x + 1 AS z FROM (VALUES (1)) AS t(x)) AS s");
+    try testing.expect(s3.from.?.kind == .subquery);
+
+    const s4 = try parseSelect(arena, "SELECT * FROM missing_table");
+    try testing.expectEqualStrings("missing_table", s4.from.?.kind.table.value);
+
+    const s5 = try parseSelect(arena, "SELECT * FROM 'testdata/people.parquet'");
+    try testing.expectEqualStrings("testdata/people.parquet", s5.from.?.kind.path);
+
+    const s6 = try parseSelect(arena, "SELECT * FROM read_parquet('x')");
+    try testing.expectEqualStrings("read_parquet", s6.from.?.kind.function.name.value);
+
+    var failure: Failure = .{};
+    const v = try parse(arena, "VALUES (1, 'a'), (2, 'b')", &failure);
+    try testing.expectEqual(2, v.query.values.rows.len);
+}
+
+test "spans cover the text as written" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const source = "SELECT UPPER(  'a'  ),  1\n+   2, (x)";
+    const s = try parseSelect(arena_state.allocator(), source);
+    try testing.expectEqualStrings("UPPER(  'a'  )", s.items[0].expr.expr.span.text(source));
+    try testing.expectEqualStrings("1\n+   2", s.items[1].expr.expr.span.text(source));
+    try testing.expectEqualStrings("(x)", s.items[2].expr.expr.span.text(source));
+}
+
+test "syntax errors" {
+    try expectSyntaxError("SELEC 1", "syntax error at or near \"SELEC\"");
+    try expectSyntaxError("SELECT", "syntax error at end of input");
+    try expectSyntaxError("SELECT 1 +", "syntax error at end of input");
+    try expectSyntaxError("SELECT (1", "syntax error at end of input");
+    try expectSyntaxError("SELECT 'abc", "unterminated string");
+    try expectSyntaxError("VALUES (1, 2), (3)", "VALUES lists must all be the same length");
+    try expectSyntaxError("SELECT 1 FROM", "syntax error at end of input");
+    try expectSyntaxError("SELECT x FROM (VALUES (1)) AS t ORDER BY x", "ORDER is not supported yet");
+    try expectSyntaxError("CREATE TABLE t (a INTEGER)", "CREATE statements are not supported yet");
+    try expectSyntaxError("SELECT CASE END", "syntax error at or near \"END\"");
+    try expectSyntaxError("SELECT 1 AS select", "syntax error at or near \"select\"");
+    try expectSyntaxError("SELECT (SELECT 1)", "subqueries in expressions are not supported yet");
+    try expectSyntaxError("SELECT 1 2", "syntax error at or near \"2\"");
+    try expectSyntaxError("SELECT x IS 1", "syntax error at or near \"1\"");
+}
+
+const split = @import("split.zig");
+
+fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
+    var buf: [512]u8 = undefined;
+    const input = buf[0..smith.slice(&buf)];
+    // Splitting and parsing arbitrary text must fail cleanly, never panic or leak.
+    const statements = try split.split(testing.allocator, input);
+    defer testing.allocator.free(statements);
+    for (statements) |s| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var failure: Failure = .{};
+        _ = parse(arena_state.allocator(), s.text(input), &failure) catch |err| switch (err) {
+            error.SyntaxError => continue,
+            else => |e| return e,
+        };
+    }
+}
+
+test "fuzz: splitting and parsing never panic or leak" {
+    try testing.fuzz({}, fuzzOne, .{ .corpus = &.{
+        "SELECT 1 + 2 AS three, 'a' || 'b' AS s",
+        "SELECT x FROM (VALUES (1), (2)) AS t(x) WHERE x > 1; VALUES (1, 'a')",
+        "SELECT CASE WHEN x THEN CAST(1 AS DECIMAL(4,2)) ELSE 2::INT END FROM (SELECT 1 AS x) s",
+        "SELECT \"a\"\"b\", 'it''s', 1e20, .5, -- c\n /* d */ 7 // 2 % 3",
+        "SELECT 'unterminated",
+    } });
+}

@@ -1,43 +1,53 @@
 # spec: openspec/specs/sql-admin/spec.md — Global settings
-# (shared across sessions and per database: crates/core/tests/memory.rs)
+# (shared across sessions and per database: a Zig test (added with the step that implements it))
 
 # Scenario: Session setting with SET GLOBAL
+onlyif settings
 query TT
 SHOW datafusion.execution.batch_size
 ----
 datafusion.execution.batch_size 8192
 
+onlyif settings
 statement error Error \[binding\]: .*datafusion\.execution\.batch_size.*not a global setting
 SET GLOBAL datafusion.execution.batch_size = 1024
 
+onlyif settings
 query TT
 SHOW datafusion.execution.batch_size
 ----
 datafusion.execution.batch_size 8192
 
 # Scenario: Unknown global setting
+onlyif settings
 statement error Error \[binding\]: .*nope\.missing
 SET GLOBAL nope.missing = 1
 
 # Scenario: Global setting without GLOBAL
+onlyif memory_limit
 statement ok
 SET GLOBAL memory_limit = '2GiB'
 
+onlyif memory_limit
 statement error Error \[binding\]: .*SET GLOBAL
 SET memory_limit = '1GiB'
 
+onlyif memory_limit
 statement error Error \[binding\]: .*SET GLOBAL
 SET memory_limit TO '1GiB'
 
+onlyif memory_limit
 query TT
 SHOW memory_limit
 ----
 memory_limit 2.0 GiB
 
 # SET GLOBAL ... TO and case-insensitive names
+onlyif memory_limit
 statement ok
 SET GLOBAL MEMORY_LIMIT TO '3GiB'
 
+onlyif memory_limit
 query TT
 SHOW memory_limit
 ----

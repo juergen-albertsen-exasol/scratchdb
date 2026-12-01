@@ -1,69 +1,91 @@
 # spec: openspec/specs/query-execution/spec.md — Transaction statements
 
 # Scenario: Statements are accepted
+onlyif transactions
 statement ok
 BEGIN
 
+onlyif transactions
 statement ok
 COMMIT
 
+onlyif transactions
 statement ok
 START TRANSACTION
 
+onlyif transactions
 statement ok
 END
 
+onlyif transactions
 statement ok
 BEGIN WORK
 
+onlyif transactions
 statement ok
 ROLLBACK
 
+onlyif transactions
 statement ok
 begin transaction
 
+onlyif transactions
 statement ok
 commit work
 
+onlyif transactions
 statement ok
 COMMIT TRANSACTION
 
+onlyif transactions
 statement ok
 ROLLBACK TRANSACTION
 
+onlyif transactions
 statement ok
 ROLLBACK WORK
 
 # Scenario: ROLLBACK undoes nothing
+onlyif tables
 statement ok
 CREATE TABLE tx (id INTEGER)
 
+onlyif transactions
 statement ok
 BEGIN
 
+onlyif tables
 statement ok
 INSERT INTO tx VALUES (1)
 
+onlyif transactions
 statement ok
 ROLLBACK
 
+onlyif aggregates
+onlyif tables
 query I
 SELECT count(*) AS n FROM tx
 ----
 1
 
 # Scenario: Transaction options are rejected
+onlyif transactions
 statement error Error \[binding\]: .*transaction
 BEGIN ISOLATION LEVEL SERIALIZABLE
 
+onlyif transactions
 statement error Error \[binding\]: .*transaction
 SAVEPOINT s
 
+onlyif transactions
 statement error Error \[binding\]: .*transaction
 START TRANSACTION READ ONLY
 
+onlyif transactions
 statement error Error \[binding\]: .*transaction
 ROLLBACK TO SAVEPOINT s
 
+onlyif transactions
 statement error Error \[binding\]: .*transaction
 RELEASE SAVEPOINT s

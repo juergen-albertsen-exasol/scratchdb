@@ -1,0 +1,22 @@
+# spec: openspec/specs/query-execution/spec.md — Name matching
+# (result column names: Zig tests in src/session/)
+
+# Scenario: Case-insensitive match keeps the spelling
+query II
+SELECT customerid, CUSTOMERID AS c FROM (SELECT 1 AS CustomerID) AS t
+----
+1 1
+
+# Scenario: Exact spelling wins
+query II
+SELECT a, "A" FROM (SELECT 1 AS a, 2 AS "A") AS t
+----
+1 2
+
+# Scenario: No exact match among case variants
+query error Error \[binding\]: .*Aa.*AA
+SELECT aA FROM (SELECT 1 AS "Aa", 2 AS "AA") AS t
+
+# Scenario: Ambiguous name
+query error Error \[binding\]: .*ambiguous
+SELECT x FROM (SELECT 1 AS x, 2 AS x) AS t

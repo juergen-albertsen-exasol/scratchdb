@@ -1,6 +1,8 @@
 # spec: openspec/specs/parquet-reader/spec.md — Query a Parquet file by path
 
 # Scenario: Select all rows
+onlyif parquet
+onlyif order_by
 query ITI
 SELECT id, name, age FROM 'testdata/people.parquet' ORDER BY id
 ----
@@ -9,18 +11,21 @@ SELECT id, name, age FROM 'testdata/people.parquet' ORDER BY id
 3 carol 27
 
 # Scenario: Filter on a nullable column
+onlyif parquet
 query T
 SELECT name FROM 'testdata/people.parquet' WHERE age IS NULL
 ----
 bob
 
 # Scenario: Expressions on file columns
+onlyif parquet
 query TI
 SELECT upper(name) AS n, age + 1 AS next FROM 'testdata/people.parquet' WHERE id = 1
 ----
 ALICE 35
 
 # Scenario: Empty file
+onlyif parquet
 query IT
 SELECT id, name FROM 'testdata/empty.parquet'
 ----

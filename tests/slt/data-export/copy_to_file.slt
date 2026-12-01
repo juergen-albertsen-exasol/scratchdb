@@ -2,18 +2,24 @@
 
 control substitution on
 
+onlyif tables
 statement ok
 CREATE TABLE people (id INTEGER NOT NULL, name VARCHAR, age INTEGER)
 
+onlyif tables
 statement ok
 INSERT INTO people VALUES (1, 'alice', 34), (2, 'bob', NULL), (3, 'carol', 27)
 
 # Copy a query result to Parquet
+onlyif copy
+onlyif tables
 query I
 COPY (SELECT id, name FROM people WHERE age IS NOT NULL) TO '$__TEST_DIR__/out.parquet'
 ----
 2
 
+onlyif parquet
+onlyif order_by
 query IT
 SELECT id, name FROM '$__TEST_DIR__/out.parquet' ORDER BY id
 ----
@@ -21,11 +27,14 @@ SELECT id, name FROM '$__TEST_DIR__/out.parquet' ORDER BY id
 3 carol
 
 # Copy a table
+onlyif copy
 query I
 COPY people TO '$__TEST_DIR__/people.parquet'
 ----
 3
 
+onlyif parquet
+onlyif order_by
 query ITI
 SELECT id, name, age FROM '$__TEST_DIR__/people.parquet' ORDER BY id
 ----
@@ -34,41 +43,52 @@ SELECT id, name, age FROM '$__TEST_DIR__/people.parquet' ORDER BY id
 3 carol 27
 
 # Copy a schema-qualified table and a view
+onlyif tables
 statement ok
 CREATE SCHEMA s
 
+onlyif tables
 statement ok
 CREATE TABLE s.t AS SELECT 1 AS x
 
+onlyif tables
 statement ok
 CREATE VIEW v AS SELECT name FROM people WHERE id = 2
 
+onlyif copy
 query I
 COPY s.t TO '$__TEST_DIR__/t.parquet'
 ----
 1
 
+onlyif copy
 query I
 COPY v TO '$__TEST_DIR__/v.parquet'
 ----
 1
 
+onlyif parquet
 query I
 SELECT x FROM '$__TEST_DIR__/t.parquet'
 ----
 1
 
+onlyif parquet
 query T
 SELECT name FROM '$__TEST_DIR__/v.parquet'
 ----
 bob
 
 # Column names follow result naming
+onlyif copy
+onlyif tables
 query I
 COPY (SELECT id + 1, upper(name) FROM people WHERE id = 1) TO '$__TEST_DIR__/named.parquet'
 ----
 1
 
+onlyif parquet
+onlyif introspection
 query TTT
 DESCRIBE '$__TEST_DIR__/named.parquet'
 ----
@@ -76,11 +96,15 @@ id + 1 BIGINT YES
 upper(name) VARCHAR YES
 
 # Column types are preserved in Parquet
+onlyif copy
+onlyif types
 query I
 COPY (SELECT CAST(1 AS BIGINT) AS b, CAST('2024-01-02' AS DATE) AS d, CAST(1.50 AS DECIMAL(10,2)) AS m) TO '$__TEST_DIR__/types.parquet'
 ----
 1
 
+onlyif parquet
+onlyif introspection
 query TTT
 DESCRIBE '$__TEST_DIR__/types.parquet'
 ----
@@ -89,15 +113,19 @@ d DATE NO
 m DECIMAL(10,2) NO
 
 # Empty result
+onlyif copy
+onlyif tables
 query I
 COPY (SELECT id, name FROM people WHERE false) TO '$__TEST_DIR__/empty.parquet'
 ----
 0
 
+onlyif parquet
 query IT
 SELECT id, name FROM '$__TEST_DIR__/empty.parquet'
 ----
 
-# Unknown source table (that no file is created: crates/core/tests/copy.rs)
+# Unknown source table (that no file is created: a Zig test (added with the step that implements it))
+onlyif copy
 statement error Error \[binding\]: .*nosuch
 COPY nosuch TO '$__TEST_DIR__/x.parquet'

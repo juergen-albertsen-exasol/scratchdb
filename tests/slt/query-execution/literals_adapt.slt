@@ -1,0 +1,28 @@
+# spec: openspec/specs/query-execution/spec.md — Literals adapt to their context
+
+# Scenario: Literal adapts in comparison and arithmetic
+query ?IR?
+SELECT 1 = '1' AS a, 1 + '5' AS b, 1.5 + '2.25' AS c, true = 'yes' AS d
+----
+true 6 3.75 true
+
+# Scenario: Literals in a VALUES column
+query IT
+SELECT x + 1 AS y, typeof(x) AS t FROM (VALUES (1), ('2')) AS t(x)
+----
+2 BIGINT
+3 BIGINT
+
+# Scenario: Invalid literal for its context
+query error Error \[type\]: .*abc
+SELECT 1 = 'abc'
+
+# Scenario: Typed values do not convert
+query error Error \[type\]: .*BIGINT.*VARCHAR.*CAST
+SELECT x = s FROM (VALUES (1, '1')) AS t(x, s)
+
+# Scenario: Concatenation with a number
+query TTT
+SELECT 'a' || 1 AS a, 'v' || 1.50 AS b, NULL || 'x' AS c
+----
+a1 v1.50 NULL

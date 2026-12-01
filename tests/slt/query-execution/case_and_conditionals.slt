@@ -1,0 +1,24 @@
+# spec: openspec/specs/query-execution/spec.md — CASE and conditional functions
+
+# Scenario: Searched and simple CASE
+query TT
+SELECT CASE WHEN x > 1 THEN 'big' ELSE 'small' END AS a, CASE x WHEN 1 THEN 'one' END AS b FROM (VALUES (1), (2)) AS t(x)
+----
+small one
+big NULL
+
+# Scenario: CASE result type is the common type
+query TR
+SELECT typeof(CASE WHEN true THEN 1 ELSE 2.5 END) AS t, CASE WHEN true THEN 1 ELSE 2.5 END AS v
+----
+DECIMAL(20,1) 1.0
+
+# Scenario: coalesce and nullif
+query ITII
+SELECT coalesce(NULL, NULL, 3) AS a, coalesce(NULL, 'x') AS b, nullif(1, 1) AS c, nullif(1, 2) AS d
+----
+3 x NULL 1
+
+# Scenario: Branches of different type families
+query error Error \[type\]:
+SELECT CASE WHEN true THEN 1 ELSE x END FROM (VALUES ('a')) AS t(x)

@@ -1,10 +1,33 @@
 //! scratchdb library: the engine and the session layer that every interface
-//! (CLI, Flight SQL, MCP) drives. Empty until the walking
-//! skeleton change adds the SQL core.
+//! (CLI, Flight SQL, MCP) drives. The public API is `Database`, `Session` and
+//! `Result` (from `session`).
 const std = @import("std");
 
-/// Version reported by `scratchdb --version` and, later, `version()`.
-pub const version = "0.0.0";
+pub const types = @import("types.zig");
+pub const sql = @import("sql.zig");
+pub const plan = @import("plan.zig");
+pub const exec = @import("exec.zig");
+pub const session = @import("session.zig");
+pub const cli = @import("cli.zig");
+
+pub const Database = session.Database;
+pub const Session = session.Session;
+pub const Result = session.Result;
+pub const Failure = session.Failure;
+pub const Outcome = session.Outcome;
+
+/// Version reported by `scratchdb --version` and, later, `version()`; set in
+/// `build.zig.zon`.
+pub const version: []const u8 = @import("build_options").version;
+
+test {
+    _ = types;
+    _ = sql;
+    _ = plan;
+    _ = exec;
+    _ = session;
+    _ = cli;
+}
 
 test "version is a semantic version" {
     var parts = std.mem.splitScalar(u8, version, '.');

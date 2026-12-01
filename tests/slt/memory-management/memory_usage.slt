@@ -1,20 +1,24 @@
 # spec: openspec/specs/memory-management/spec.md — Memory usage through SQL
 
 # Scenario: Columns and consistency
+onlyif memory_limit
 statement ok
 SET GLOBAL memory_limit = '1GiB'
 
+onlyif memory_limit
 query I??
 SELECT memory_limit, used >= used_by_tables, available = memory_limit - used FROM scratchdb_memory()
 ----
 1073741824 true true
 
 # Scenario: Types
+onlyif memory_limit
 query TTTT
 SELECT typeof(memory_limit), typeof(used), typeof(used_by_tables), typeof(available) FROM scratchdb_memory()
 ----
 BIGINT BIGINT BIGINT BIGINT
 
 # Scenario: Arguments are rejected
+onlyif memory_limit
 statement error Error \[binding\]: .*scratchdb_memory
 SELECT * FROM scratchdb_memory(1)

@@ -1,0 +1,26 @@
+//! SQL types and their physical representation, decimal arithmetic (scale
+//! rules, rounding, overflow), value text, scalar values and casts, and the
+//! error diagnostic every layer fills.
+//! Imports: std only.
+
+pub const sql_type = @import("types/sql_type.zig");
+pub const decimal = @import("types/decimal.zig");
+pub const text = @import("types/text.zig");
+pub const cast = @import("types/cast.zig");
+pub const value = @import("types/value.zig");
+pub const diagnostic = @import("types/diagnostic.zig");
+
+pub const SqlType = sql_type.SqlType;
+pub const Decimal = sql_type.Decimal;
+pub const Value = value.Value;
+pub const Diagnostic = diagnostic.Diagnostic;
+pub const Category = diagnostic.Category;
+
+test {
+    _ = sql_type;
+    _ = decimal;
+    _ = text;
+    _ = cast;
+    _ = value;
+    _ = diagnostic;
+}

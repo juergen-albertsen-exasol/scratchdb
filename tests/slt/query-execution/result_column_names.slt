@@ -1,12 +1,12 @@
 # spec: openspec/specs/query-execution/spec.md — Result column names
-# (column names themselves are asserted in crates/core/tests/session.rs;
+# (column names themselves are asserted in Zig tests in src/session/;
 #  this file checks values and that queries using the names run)
 
 # Scenario: Expressions are named after their text (values)
 query ITI
-SELECT 1 + 2, upper('a'), count(*) FROM (VALUES (1)) AS t(x)
+SELECT 1 + 2, upper('a'), x * 2 FROM (VALUES (1)) AS t(x)
 ----
-3 A 1
+3 A 2
 
 # Scenario: Repeated expression names get suffixes (query runs)
 query III
@@ -20,7 +20,9 @@ SELECT "x + 1" FROM (SELECT x + 1 FROM (VALUES (1)) AS t(x)) AS s
 ----
 2
 
-# Scenario: Grouping and ordering by expressions still work
+# Scenario: Grouping and ordering by expressions still work (reference scenario, for Z3)
+onlyif aggregates
+onlyif order_by
 query II
 SELECT x % 2, count(*) FROM (VALUES (1), (2), (3)) AS t(x) GROUP BY x % 2 ORDER BY x % 2
 ----

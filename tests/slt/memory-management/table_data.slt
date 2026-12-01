@@ -1,83 +1,111 @@
 # spec: openspec/specs/memory-management/spec.md — Table data counts against the limit
 
 # Scenario: Empty table holds no memory
+onlyif tables
 statement ok
 CREATE TABLE e (x BIGINT)
 
+onlyif memory_limit
 query I
 SELECT used_by_tables FROM scratchdb_memory()
 ----
 0
 
 # Scenario: Dropping a table releases its memory
+onlyif tables
+onlyif types
 statement ok
 CREATE TABLE d AS SELECT value FROM generate_series(1, 100000)
 
+onlyif memory_limit
 query ?
 SELECT used_by_tables >= 800000 FROM scratchdb_memory()
 ----
 true
 
+onlyif tables
 statement ok
 DROP TABLE d
 
+onlyif memory_limit
 query I
 SELECT used_by_tables FROM scratchdb_memory()
 ----
 0
 
 # DROP SCHEMA ... CASCADE and CREATE OR REPLACE also release memory
+onlyif tables
 statement ok
 CREATE SCHEMA s
 
+onlyif tables
+onlyif types
 statement ok
 CREATE TABLE s.d AS SELECT value FROM generate_series(1, 100000)
 
+onlyif tables
 statement ok
 DROP SCHEMA s CASCADE
 
+onlyif memory_limit
 query I
 SELECT used_by_tables FROM scratchdb_memory()
 ----
 0
 
+onlyif tables
+onlyif types
 statement ok
 CREATE TABLE r AS SELECT value FROM generate_series(1, 100000)
 
+onlyif tables
 statement ok
 CREATE OR REPLACE TABLE r (x BIGINT)
 
+onlyif memory_limit
 query I
 SELECT used_by_tables FROM scratchdb_memory()
 ----
 0
 
+onlyif tables
 statement ok
 DROP TABLE r
 
 # Scenario: Insert beyond the limit
+onlyif memory_limit
 statement ok
 SET GLOBAL memory_limit = '8MiB'
 
+onlyif tables
 statement ok
 CREATE TABLE t (x BIGINT)
 
+onlyif tables
+onlyif types
 query I
 INSERT INTO t SELECT value FROM generate_series(1, 100000)
 ----
 100000
 
+onlyif tables
+onlyif types
 statement error Error \[resources\]: .*memory limit
 INSERT INTO t SELECT value FROM generate_series(1, 2000000)
 
+onlyif aggregates
+onlyif tables
 query I
 SELECT count(*) FROM t
 ----
 100000
 
 # Scenario: Create table as beyond the limit
+onlyif tables
+onlyif types
 statement error Error \[resources\]: .*memory limit
 CREATE TABLE big AS SELECT value FROM generate_series(1, 2000000)
 
+onlyif tables
 statement error Error \[binding\]: .*big
 SELECT * FROM big

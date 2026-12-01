@@ -1,12 +1,17 @@
 # spec: openspec/specs/parquet-reader/spec.md — read_parquet table function
 
 # Scenario: Single file
+onlyif parquet
+onlyif aggregates
 query I
 SELECT COUNT(*) AS n FROM read_parquet('testdata/people.parquet')
 ----
 3
 
 # Scenario: Glob over several files
+onlyif parquet
+onlyif aggregates
+onlyif order_by
 query TI
 SELECT region, SUM(amount) AS total FROM read_parquet('testdata/sales/*.parquet') GROUP BY region ORDER BY region
 ----
@@ -14,9 +19,11 @@ eu 15
 us 20
 
 # Scenario: Glob matches no files
+onlyif parquet
 query error Error \[io\]: .*testdata/nothing/\*\.parquet
 SELECT * FROM read_parquet('testdata/nothing/*.parquet')
 
 # Scenario: Wrong argument type
+onlyif parquet
 query error Error \[binding\]: .*read_parquet
 SELECT * FROM read_parquet(42)

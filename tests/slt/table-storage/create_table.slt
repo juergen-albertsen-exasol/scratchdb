@@ -1,9 +1,11 @@
 # spec: openspec/specs/table-storage/spec.md — Create a table
 
 # Scenario: Columns, types and nullability
+onlyif tables
 statement ok
 CREATE TABLE items (id INTEGER NOT NULL, name VARCHAR, price DECIMAL(10,2) DEFAULT 0)
 
+onlyif introspection
 query TTT
 DESCRIBE items
 ----
@@ -12,38 +14,47 @@ name VARCHAR YES
 price DECIMAL(10,2) YES
 
 # Scenario: Name already exists
+onlyif tables
 statement error Error \[binding\]: .*items
 CREATE TABLE items (id INTEGER)
 
 # Scenario: IF NOT EXISTS and OR REPLACE
+onlyif tables
 statement ok
 CREATE TABLE t (a INTEGER)
 
+onlyif tables
 query I
 INSERT INTO t VALUES (1)
 ----
 1
 
+onlyif tables
 statement ok
 CREATE TABLE IF NOT EXISTS t (b VARCHAR)
 
+onlyif tables
 query I
 SELECT * FROM t
 ----
 1
 
+onlyif tables
 statement ok
 CREATE OR REPLACE TABLE t (b VARCHAR)
 
+onlyif tables
 query T
 SELECT * FROM t
 ----
 
+onlyif introspection
 query TTT
 DESCRIBE t
 ----
 b VARCHAR YES
 
 # Scenario: Unknown type
+onlyif tables
 statement error Error \[binding\]: .*(?i:foobar)
 CREATE TABLE u (a FOOBAR)
