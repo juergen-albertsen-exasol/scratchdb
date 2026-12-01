@@ -15,7 +15,8 @@ reference" below); their target behavior is in `openspec/reference/` and the
 
 | # | Step | Description | Reference | Status |
 |---|---|---|---|---|
-| Z1 | Walking skeleton | SQL core without tables: SLT runner with `onlyif` labels, CLI with `-c`/stdin and table output, tokenizer and parser, Arrow-layout column vectors, vectorized evaluation of `SELECT` over literals and `VALUES` (expressions, NULL semantics, `CASE`, casts, categorized errors, result column names) | query-execution, cli-shell | next |
+| Z1 | Walking skeleton | SQL core without tables: SLT runner with `onlyif` labels, non-interactive CLI (`-c`, stdin, `--format`), tokenizer and parser, Arrow-layout column vectors, vectorized evaluation of `SELECT`/`VALUES` with one derived table in `FROM` and `WHERE` (expressions, NULL semantics, `CASE`, casts, categorized errors, result column names) | query-execution, cli-shell | next |
+| Z1b | Interactive shell | `scratchdb` without `-c` on a terminal: prompt, multi-line statements, line editing, history, `.help`, `.quit` | cli-shell | planned |
 | Z2 | Parquet reader | `SELECT ... FROM '<file>.parquet'`, globs and `read_parquet`; Thrift metadata, PLAIN/dictionary/RLE/delta encodings, Snappy and zstd decompression; projection and row-group pruning | parquet-reader | planned |
 | Z3 | Relational operators | `WHERE`, `GROUP BY` with aggregates, `ORDER BY`, `LIMIT`, joins (hash join), subqueries, CTEs, window functions | query-execution | planned |
 | Z4 | Types and naming | SQL type names in results, `typeof()`, casts between all supported types, dates, timestamps and decimals | sql-types, query-execution | planned |
@@ -42,7 +43,6 @@ change's `design.md` and remove it here.
 
 | Question | Options | Decide by |
 |---|---|---|
-| Z1 scope (a first draft, not reviewed): `SELECT`/`VALUES` with one derived table in `FROM` and `WHERE`; types `BOOLEAN`, `INTEGER`, `BIGINT`, `DOUBLE`, `VARCHAR`; functions `upper`, `lower`, `length`; CLI `-c`, stdin, `--format`; aggregates, `ORDER BY`, CTEs, windows left to Z3 behind `onlyif` labels; the interactive shell split into its own step Z1b. Also open: implicit string↔number coercion (`1 = '1'`), which the ease-of-use goal bears on | as drafted; narrower; wider | Z1 |
 | Release build mode: `small` drops Zig's runtime safety checks (bounds, overflow, null unwraps become undefined behavior), `safe` keeps them at some size and speed cost. Measure both on the Z1 binary | `small`; `safe`; `safe` with hot kernels marked `@setRuntimeSafety(false)` | Z1 |
 | Regenerating Parquet fixtures: the generator was the Rust `xtask` on `main`; the checked-in files stay valid | our own Parquet writer once Z7 has one; a pyarrow script run with `uv`; keep generating on `main` | Z2 |
 | Snappy and zstd: Zig's std decompresses zstd but has no Snappy and no zstd encoder | own Snappy (small, simple); C `zstd` for encoding at Z7; own zstd encoder | Z2 (decode), Z7 (encode) |
@@ -72,6 +72,9 @@ Decisions from exploration that a planned change must pick up in its
 | Decision | For step |
 |---|---|
 | Rewrite in Zig, from scratch, on branch `zig-rewrite`; the Rust code is removed here and stays on `main` as reference and differential-test oracle | Z1 |
+| Z1 SQL scope: `SELECT` and `VALUES`; one derived table in `FROM` (`(VALUES ...) [AS] t[(cols)]` or a subquery); `WHERE`; expressions (arithmetic, comparison, `AND`/`OR`/`NOT`, `IS [NOT] NULL`, `CASE`, `CAST`/`::`, `\|\|`); types `BOOLEAN`, `INTEGER`, `BIGINT`, `DOUBLE`, `DECIMAL(p,s)`, `VARCHAR`; a few string functions (`upper`, `lower`, `length`). Records needing later features (aggregates, `ORDER BY`, `LIMIT`, CTEs, windows, tables, ...) wait behind `onlyif` labels. The interactive shell is step Z1b; in Z1, `scratchdb` without `-c` reads SQL from stdin until end of input | Z1 |
+| Decimal literals (`1.5`, `0.1`) are exact `DECIMAL(p,s)`, as in PostgreSQL and DuckDB: `0.1 + 0.2 = 0.3` is true. Deviates from the reference, where they were `DOUBLE` (`sql-types`: `typeof(1.5)` is `DOUBLE`; `query-execution`: `7.0 / 2`), for ease of use | Z1, Z4 |
+| Strings and numbers mix by the PostgreSQL rule: a quoted literal takes the type its context needs, in comparisons and arithmetic alike (`1 = '1'` is true, `1 + '5'` is 6, `1 = 'abc'` is a `type` error naming `'abc'`); typed values never convert implicitly, so `int_col = text_col` is a `type` error that suggests a `CAST`. Deviates from the Rust version, which converted columns in comparisons but not literals in arithmetic (as DuckDB 2.0 does) | Z1 |
 | No Postgres compatibility: no Postgres wire protocol, no `pg_catalog`; Flight SQL is the only network protocol. SQL semantics still follow PostgreSQL where engines differ, unless a friendlier dialect serves ease of use | all |
 | Zig 0.17.1, pinned exactly (`minimum_zig_version`); upgrades are changes of their own | Z1 |
 | Dependencies: the database itself is our own code; well-established Zig or C libraries and tools that help (general-purpose work, or helpers such as a parser generator) may be used, each confirmed by the project owner first and recorded in AGENTS.md "Dependencies" with its binary-size cost | all |
