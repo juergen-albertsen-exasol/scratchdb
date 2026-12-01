@@ -3,10 +3,14 @@ schema: spec-driven
 # Project context: injected into every artifact's instructions.
 context: |
   scratchdb is a relational, SQL, in-memory, columnar analytics database written
-  from scratch in Zig. It reads Parquet files natively. Product goals: easy to
-  use for agents and humans, rich SQL, a single small binary that runs anywhere,
-  everything operable through SQL, and a path to compute/storage separation and
-  horizontal scaling.
+  from scratch in Zig. It reads Parquet files natively. It is first an
+  experiment in writing an in-memory analytics database from scratch, and
+  should still become a shippable product. Goals (AGENTS.md "Goals"): speed;
+  a small binary without bloat; ease of use, especially the SQL dialect (a
+  friendlier dialect is a reason to deviate from strict standard SQL, recorded
+  in the spec); and, kept from the Rust version, everything operable through
+  SQL, one binary that runs anywhere, easy for agents and humans, and a path to
+  compute/storage separation and horizontal scaling.
 
   This is a rewrite of the Rust version (branch main, built on DataFusion).
   openspec/reference/ holds the Rust version's specs: the target behavior,
@@ -25,8 +29,9 @@ context: |
   - Everything through SQL: every capability is reachable via SQL statements,
     functions or system tables. Only process bootstrap (start, data dir, ports)
     uses command-line options, and their values are readable via SQL.
-  - Dependencies: Zig's standard library first; small, vetted, permissively
-    licensed C libraries built from source when writing our own makes no sense.
+  - Dependencies: everything database-related is our own code. General-purpose
+    work (command-line parsing, terminal output, general parsers, compression,
+    TLS, HTTP/2) may use mature, widely used Zig or C libraries.
 
   Tech stack: Zig 0.17.1, zig build (build.zig; every task is a build step). Tests: Zig test blocks
   (unit, fuzz), SQL logic tests (.slt files under tests/slt/, run in-process by
@@ -41,7 +46,8 @@ context: |
   Guiding principles:
   - Correctness first, then performance. Every behavior is specified and tested.
   - SQL semantics follow the SQL standard; where engines differ, prefer the
-    behavior of PostgreSQL and call out deviations explicitly in the spec.
+    behavior of PostgreSQL, unless a friendlier dialect serves ease of use.
+    Call out deviations explicitly in the spec.
   - NULL semantics (three-valued logic) are part of every spec that touches
     expressions, predicates, aggregates or joins.
   - Small, reviewable changes. A change implements one capability slice end to end.
@@ -50,7 +56,7 @@ rules:
   proposal:
     - State which capabilities (specs/<capability>/) are added or modified.
     - List explicit non-goals so scope stays small.
-    - Note any new dependency (C library) and its binary-size cost.
+    - Note any new dependency (Zig or C library) and its binary-size cost; database-related code is never a dependency.
     - State the SQL surface the change adds (statements, functions, settings, system tables); a feature without a SQL surface needs an explicit justification.
   specs:
     - Name capabilities after user-facing areas, e.g. query-execution, parquet-reader, sql-admin, sql-types, cli-shell, catalog, table-storage, data-export, memory-management, mcp-server, server, flight-sql.

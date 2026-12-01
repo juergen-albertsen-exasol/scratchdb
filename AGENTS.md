@@ -11,6 +11,33 @@ Zig engine.
 
 This file is for humans and coding agents alike. Read it before starting work.
 
+## Goals
+
+scratchdb (Zig) is first of all an **experiment**: how well can an in-memory
+analytics database be written from scratch? It should still become a
+**shippable product**, so experiments that work are finished properly
+(specified, tested, documented), not left as prototypes.
+
+1. **Speed.** Fast analytical queries over data in memory.
+2. **Small binary.** No bloat: every feature and dependency is weighed
+   against its size, and the binary stays small enough that size is visible
+   in every release (`zig build dist`).
+3. **Ease of use, especially the SQL dialect.** SQL that reads naturally and
+   does what humans and agents expect, with clear error messages. Where a
+   friendlier dialect and strict standard SQL pull apart, ease of use is a
+   reason to deviate; record the deviation in the spec.
+4. **Kept from the Rust version:** everything operable through SQL
+   (SQL-first), one binary that runs anywhere, easy for agents and humans,
+   and a path to compute/storage separation and horizontal scaling.
+
+**What we build ourselves, and what we don't.** Everything database-related
+is our own code, written for these goals: SQL parsing, binding, planning,
+execution, column formats, Parquet, the table format, and the Flight SQL
+protocol layer. For general-purpose work we use convenience libraries (Zig or
+C) when they are mature and widely used: command-line parsing, terminal
+output and line editing, general parsers (JSON and the like), compression,
+TLS, HTTP/2. See "Dependencies" under "Code conventions".
+
 ## Starting a session
 
 Everything needed to continue lives in the repository; nothing should depend on
@@ -41,9 +68,7 @@ current"). Nothing lives only in chat.
 
 ## Architecture in one page
 
-Product goals: easy to use for agents and humans, rich SQL, a single small
-binary that runs anywhere, everything operable through SQL, and a path to
-compute/storage separation and horizontal scaling.
+Goals: see [Goals](#goals) above.
 
 ```
  CLI    ─┐                                                      ┌─► shared catalog: schemas, tables, views
@@ -72,8 +97,8 @@ compute/storage separation and horizontal scaling.
    users, monitoring, cluster) is reachable via SQL statements, functions or
    system tables. Interfaces add presentation only. The sole exception is
    process bootstrap (start, data dir, ports), and those values are readable via SQL.
-8. **Small and portable.** Zig's standard library first; small, vetted C
-   libraries where writing our own makes no sense (see "Dependencies"). Every
+8. **Small and portable.** Database code is our own; general-purpose work may
+   use mature convenience libraries (see "Goals" and "Dependencies"). Every
    release target in `zig build dist` must keep building.
 
 Roadmap and open questions: [`ROADMAP.md`](ROADMAP.md), the only authoritative
@@ -316,12 +341,14 @@ regenerated. Large benchmark data is generated, never committed.
 - **Integer arithmetic on user data is checked** (`std.math.add`, `@addWithOverflow`,
   ...), so overflow is an `execution` error in every build mode, not undefined
   behavior in release builds.
-- **Dependencies:** Zig's standard library first. A C library is allowed when
-  writing our own makes no sense (e.g. a zstd encoder): small, maintained,
-  permissively licensed (MIT/Apache-2.0/BSD/zlib), built from source by
-  `build.zig` for every target, declared in `build.zig.zon` with a hash,
-  listed under "Dependencies" with its binary-size cost, and justified in the
-  change's `design.md`.
+- **Dependencies:** everything database-related is our own code (see
+  "Goals"). For general-purpose work (command-line parsing, terminal output,
+  general parsers, compression, TLS, HTTP/2), prefer Zig's standard library,
+  then a convenience library in Zig or C that is mature, widely used,
+  maintained and permissively licensed (MIT/Apache-2.0/BSD/zlib). A library
+  is built from source by `build.zig` for every release target, declared in
+  `build.zig.zon` with a hash, listed under "Dependencies" with its
+  binary-size cost, and justified in the change's `design.md`.
 
 ## Dependencies
 

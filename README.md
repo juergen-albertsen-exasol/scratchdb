@@ -3,6 +3,9 @@
 A relational, in-memory, columnar SQL database for analytics, written from
 scratch in Zig: its own parser, planner, vectorized executor and Parquet
 reader, in one small, statically linked binary for Linux, macOS and Windows.
+It is an experiment in how well an analytics database can be built from
+scratch, aiming at speed, a small binary and an easy SQL dialect, and meant
+to become a shippable product.
 
 This is a rewrite of the Rust version (branch `main`, built on Apache
 DataFusion) and is at the very beginning: the binary only prints its version.

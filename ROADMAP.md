@@ -42,6 +42,7 @@ change's `design.md` and remove it here.
 
 | Question | Options | Decide by |
 |---|---|---|
+| Z1 scope (a first draft, not reviewed): `SELECT`/`VALUES` with one derived table in `FROM` and `WHERE`; types `BOOLEAN`, `INTEGER`, `BIGINT`, `DOUBLE`, `VARCHAR`; functions `upper`, `lower`, `length`; CLI `-c`, stdin, `--format`; aggregates, `ORDER BY`, CTEs, windows left to Z3 behind `onlyif` labels; the interactive shell split into its own step Z1b. Also open: implicit string↔number coercion (`1 = '1'`), which the ease-of-use goal bears on | as drafted; narrower; wider | Z1 |
 | Release build mode: `small` drops Zig's runtime safety checks (bounds, overflow, null unwraps become undefined behavior), `safe` keeps them at some size and speed cost. Measure both on the Z1 binary | `small`; `safe`; `safe` with hot kernels marked `@setRuntimeSafety(false)` | Z1 |
 | Regenerating Parquet fixtures: the generator was the Rust `xtask` on `main`; the checked-in files stay valid | our own Parquet writer once Z7 has one; a pyarrow script run with `uv`; keep generating on `main` | Z2 |
 | Snappy and zstd: Zig's std decompresses zstd but has no Snappy and no zstd encoder | own Snappy (small, simple); C `zstd` for encoding at Z7; own zstd encoder | Z2 (decode), Z7 (encode) |
@@ -71,9 +72,9 @@ Decisions from exploration that a planned change must pick up in its
 | Decision | For step |
 |---|---|
 | Rewrite in Zig, from scratch, on branch `zig-rewrite`; the Rust code is removed here and stays on `main` as reference and differential-test oracle | Z1 |
-| No Postgres compatibility: no Postgres wire protocol, no `pg_catalog`; Flight SQL is the only network protocol. SQL semantics still follow PostgreSQL where engines differ | all |
+| No Postgres compatibility: no Postgres wire protocol, no `pg_catalog`; Flight SQL is the only network protocol. SQL semantics still follow PostgreSQL where engines differ, unless a friendlier dialect serves ease of use | all |
 | Zig 0.17.1, pinned exactly (`minimum_zig_version`); upgrades are changes of their own | Z1 |
-| Dependencies: Zig std first, plus small vetted C libraries built from source when writing our own makes no sense; each recorded in AGENTS.md "Dependencies" with its binary-size cost | all |
+| Dependencies: everything database-related is our own code; general-purpose work (command-line parsing, terminal output, general parsers, compression, TLS, HTTP/2) may use mature, widely used Zig or C libraries, each recorded in AGENTS.md "Dependencies" with its binary-size cost | all |
 | The SLT runner is written in Zig and calls the engine in-process (fresh database per file); the `.slt` files stay in sqllogictest format, and records needing a later feature carry `onlyif <label>`; the runner reports records waiting per label | Z1 |
 | Specs restart: the Rust version's specs are `openspec/reference/` (read-only target); Zig changes copy requirements from there into delta specs as `ADDED` | all |
 | Arrow's memory layout for column vectors, so Flight SQL sends batches without conversion | Z1 |
