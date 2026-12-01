@@ -1,0 +1,29 @@
+# 4a table format spike: standalone, never merged into main (see ROADMAP.md).
+[package]
+name = "table-format-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Not part of the scratchdb workspace.
+[workspace]
+
+[dependencies]
+datafusion = "=56.0.0"
+# iceberg-rust rev pinned by apache/datafusion-iceberg ef8b51f (DataFusion 56, arrow 60).
+iceberg = { git = "https://github.com/apache/iceberg-rust", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07" }
+iceberg-datafusion = { git = "https://github.com/apache/datafusion-iceberg", rev = "ef8b51f" }
+parquet = "60"
+object_store = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs"] }
+futures = "0.3"
+async-trait = "0.1"
+uuid = { version = "1", features = ["v7"] }
+url = "2"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+typetag = "0.2"
+bytes = "1"
+
+[dev-dependencies]
+tempfile = "3"
