@@ -119,6 +119,12 @@ pub fn splitScript(gpa: std.mem.Allocator, script: []const u8) error{OutOfMemory
     return sql.split.split(gpa, script);
 }
 
+/// For the interactive shell: the offset just past the last complete
+/// statement in `text` (see `sql.split.complete`), 0 if there is none.
+pub fn completeScript(text: []const u8) usize {
+    return sql.split.complete(text);
+}
+
 pub const Session = struct {
     db: *Database,
 

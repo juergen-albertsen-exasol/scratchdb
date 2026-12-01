@@ -51,6 +51,9 @@ pub const Token = struct {
 pub const Failure = struct {
     position: u32 = 0,
     message: []const u8 = "",
+    /// The text ended inside a string, quoted name or block comment: more
+    /// input could make it valid (the interactive shell keeps reading).
+    incomplete: bool = false,
 };
 
 pub const Error = error{SyntaxError};
@@ -163,7 +166,7 @@ pub const Tokenizer = struct {
             }
             t.pos += 1;
         }
-        return fail(failure, start, message);
+        return failIncomplete(failure, start, message);
     }
 
     fn skipSpaceAndComments(t: *Tokenizer, failure: *Failure) Error!void {
@@ -177,7 +180,7 @@ pub const Tokenizer = struct {
             } else if (c == '/' and t.pos + 1 < s.len and s[t.pos + 1] == '*') {
                 const start = t.pos;
                 const end = std.mem.indexOfPos(u8, s, t.pos + 2, "*/") orelse
-                    return fail(failure, start, "unterminated comment");
+                    return failIncomplete(failure, start, "unterminated comment");
                 t.pos = @intCast(end + 2);
             } else break;
         }
@@ -190,6 +193,11 @@ fn isIdentChar(c: u8) bool {
 
 fn fail(failure: *Failure, position: u32, message: []const u8) Error {
     failure.* = .{ .position = position, .message = message };
+    return error.SyntaxError;
+}
+
+fn failIncomplete(failure: *Failure, position: u32, message: []const u8) Error {
+    failure.* = .{ .position = position, .message = message, .incomplete = true };
     return error.SyntaxError;
 }
 
@@ -216,6 +224,14 @@ fn expectKinds(source: []const u8, expected: []const Kind) !void {
 }
 
 fn expectFailure(source: []const u8, position: u32, message: []const u8) !void {
+    try expectFailureKind(source, position, message, false);
+}
+
+fn expectIncomplete(source: []const u8, position: u32, message: []const u8) !void {
+    try expectFailureKind(source, position, message, true);
+}
+
+fn expectFailureKind(source: []const u8, position: u32, message: []const u8, incomplete: bool) !void {
     var failure: Failure = .{};
     const result = blk: {
         var t = Tokenizer.init(source, &failure) catch |err| break :blk err;
@@ -227,6 +243,7 @@ fn expectFailure(source: []const u8, position: u32, message: []const u8) !void {
     try testing.expectEqual(error.SyntaxError, result);
     try testing.expectEqual(position, failure.position);
     try testing.expectEqualStrings(message, failure.message);
+    try testing.expectEqual(incomplete, failure.incomplete);
 }
 
 test "identifiers, keywords and quoted names" {
@@ -270,9 +287,9 @@ test "comments and whitespace" {
 }
 
 test "syntax errors" {
-    try expectFailure("SELECT 'abc", 7, "unterminated string");
-    try expectFailure("SELECT \"abc", 7, "unterminated quoted name");
-    try expectFailure("SELECT /* x", 7, "unterminated comment");
+    try expectIncomplete("SELECT 'abc", 7, "unterminated string");
+    try expectIncomplete("SELECT \"abc", 7, "unterminated quoted name");
+    try expectIncomplete("SELECT /* x", 7, "unterminated comment");
     try expectFailure("SELECT 1 ? 2", 9, "unexpected character");
     try expectFailure("SELECT \"\"", 7, "empty quoted name");
     try expectFailure("SELECT 'a\xffb'", 9, "invalid UTF-8 in SQL text");

@@ -1,8 +1,13 @@
 //! Command-line interface: argument parsing, output formats (table, CSV,
-//! JSON) and `run`, the entry point `main.zig` calls.
+//! JSON), `run` (the entry point `main.zig` calls), and the interactive
+//! shell with its line editor and terminal layer (raw mode, width; the only
+//! platform code here).
 //! Imports: `session`, `types`.
 
 pub const output = @import("cli/output.zig");
+pub const shell = @import("cli/shell.zig");
+pub const editor = @import("cli/editor.zig");
+pub const terminal = @import("cli/terminal.zig");
 const run_impl = @import("cli/run.zig");
 
 pub const run = run_impl.run;
@@ -11,5 +16,8 @@ pub const usage = run_impl.usage;
 
 test {
     _ = output;
+    _ = shell;
+    _ = editor;
+    _ = terminal;
     _ = run_impl;
 }

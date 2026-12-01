@@ -56,6 +56,33 @@ pub fn split(gpa: std.mem.Allocator, script: []const u8) error{OutOfMemory}![]St
     return statements.toOwnedSlice(gpa);
 }
 
+/// For the interactive shell: the byte offset just past the last `;` that
+/// ends a statement in `text`, or 0 if there is none. Text that ends inside
+/// a string, quoted name or block comment is incomplete, so only `;` before
+/// it count. Other tokenizer errors do not hide the `;` after them; the
+/// error is reported when that statement runs. Text that is not valid UTF-8
+/// counts as complete when it ends with `;`, so it runs and fails.
+pub fn complete(text: []const u8) usize {
+    var failure: tokenizer.Failure = .{};
+    var t = tokenizer.Tokenizer.init(text, &failure) catch {
+        const trimmed = std.mem.trimEnd(u8, text, " \t\r\n");
+        return if (std.mem.endsWith(u8, trimmed, ";")) trimmed.len else 0;
+    };
+    var end: usize = 0;
+    while (true) {
+        const token = t.next(&failure) catch {
+            if (failure.incomplete) return end;
+            // The tokenizer has moved past the bad token; go on from there.
+            continue;
+        };
+        switch (token.kind) {
+            .eof => return end,
+            .semicolon => end = token.end,
+            else => {},
+        }
+    }
+}
+
 const testing = std.testing;
 
 fn expectSplit(script: []const u8, expected: []const []const u8) !void {
@@ -86,4 +113,36 @@ test "untokenizable rest becomes the last statement" {
     try expectSplit("SELECT 1 AS a; SELECT 'abc; SELECT 3", &.{ "SELECT 1 AS a", "SELECT 'abc; SELECT 3" });
     try expectSplit("SELECT 1; SELEC 2; SELECT 3", &.{ "SELECT 1", "SELEC 2", "SELECT 3" });
     try expectSplit("SELECT \xff", &.{"SELECT \xff"});
+}
+
+test "complete finds the end of the last complete statement" {
+    try testing.expectEqual(0, complete(""));
+    try testing.expectEqual(0, complete("SELECT 1"));
+    try testing.expectEqual(9, complete("SELECT 1;"));
+    try testing.expectEqual(9, complete("SELECT 1; SELECT 2"));
+    try testing.expectEqual(19, complete("SELECT 1; SELECT 2;  \n"));
+    try testing.expectEqual(1, complete(";"));
+}
+
+test "complete ignores semicolons in strings, quoted names and comments" {
+    try testing.expectEqual(0, complete("SELECT 'a;b'"));
+    try testing.expectEqual(0, complete("SELECT 1 AS \"a;b\""));
+    try testing.expectEqual(0, complete("SELECT 1 -- ;"));
+    try testing.expectEqual(0, complete("SELECT 1 /* ; */"));
+    try testing.expectEqual(13, complete("SELECT 'a;b';"));
+}
+
+test "complete stops before unterminated input" {
+    try testing.expectEqual(9, complete("SELECT 1; SELECT 'x;"));
+    try testing.expectEqual(9, complete("SELECT 1; SELECT \"x;"));
+    try testing.expectEqual(9, complete("SELECT 1; /* x;"));
+    try testing.expectEqual(0, complete("SELECT 'x;\ny"));
+    try testing.expectEqual(15, complete("SELECT 'x;\ny' ;"));
+}
+
+test "complete counts semicolons after other tokenizer errors" {
+    try testing.expectEqual(13, complete("SELECT 1 ? 2;"));
+    try testing.expectEqual(10, complete("SELECT \"\";"));
+    try testing.expectEqual(9, complete("SELECT \xff;"));
+    try testing.expectEqual(0, complete("SELECT \xff"));
 }

@@ -1,4 +1,5 @@
-//! The single scratchdb binary: hands the command line to `cli.run`.
+//! The single scratchdb binary: hands the command line, and the terminal
+//! when stdin is one, to `cli.run`.
 const std = @import("std");
 const scratchdb = @import("scratchdb");
 
@@ -16,10 +17,21 @@ pub fn main(init: std.process.Init) !u8 {
     const args = try init.arena.allocator().alloc([]const u8, argv.len - 1);
     for (args, argv[1..]) |*a, arg| a.* = arg;
 
+    // With stdin a terminal, the shell reads lines through the editor.
+    var interactive = try scratchdb.cli.terminal.Interactive.init(
+        init.gpa,
+        io,
+        &stdin.interface,
+        &stdout.interface,
+        init.environ_map.get("TERM"),
+    );
+    defer if (interactive) |*i| i.deinit();
+
     const code = try scratchdb.cli.run(init.gpa, args, .{
         .stdin = &stdin.interface,
         .stdout = &stdout.interface,
         .stderr = &stderr.interface,
+        .lines = if (interactive) |*i| i.source() else null,
     });
     stdout.interface.flush() catch {};
     stderr.interface.flush() catch {};

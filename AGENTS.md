@@ -254,7 +254,7 @@ src/sql/              # tokenizer, statement splitter, AST, parser (imports: std
 src/plan/             # binder: names, types, coercion, column names; bound plans (imports: types, sql)
 src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines (imports: types, plan)
 src/session/          # Database, Session, Result, diagnostics, accounting allocator (imports: all above)
-src/cli/              # argument parsing, output formats, cli.run (imports: session, types)
+src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
 tests/compat/         # client compatibility programs (ADBC, Flight SQL JDBC), run by zig build compat
@@ -457,6 +457,17 @@ Pitfalls:
   behavior need runtime values (`var a: f64 = 0.1; _ = &a;`).
 - **Test runs are cached:** `zig build unit` reports `cached` when nothing
   changed; to see test counts, change an input (e.g. `-Dbatch-size=2047`).
+- **No `**` operator:** Zig 0.17 has no array repetition operator (`"ab" ** 3`
+  is a syntax error); build repeated strings with a comptime loop.
+- **Windows console calls:** std reaches the console through internal driver
+  ioctls and exports no `GetConsoleMode`/`SetConsoleMode`;
+  `src/cli/terminal.zig` declares the few `kernel32` functions it needs.
+- **The interactive shell on a real terminal:** `zig build test` drives the
+  shell and editor through readers and writers; to try raw mode by hand
+  without a terminal, run the binary on a pseudo-terminal with `script`
+  (`(sleep 0.5; printf 'SELECT 1 AS a;\r.quit\r') | TERM=xterm script -q
+  /dev/null zig-out/bin/scratchdb`), and always end the input with `.quit`,
+  or the shell waits for more.
 
 ## Client protocol notes
 

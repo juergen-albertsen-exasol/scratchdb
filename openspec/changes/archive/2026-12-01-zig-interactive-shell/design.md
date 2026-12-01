@@ -42,9 +42,10 @@ multi-line editing, query cancellation, wide-character widths).
 
 `cli.run` decides the mode: `-c` → script; no `-c` and stdin not a terminal
 → script from stdin (as today); otherwise the shell. `cli.Io` gains an
-optional `terminal` field (stdin/stdout handles plus `std.Io`) that
-`main.zig` fills; tests leave it `null` and drive the shell through a fake
-`LineSource`, which keeps `run`'s existing tests unchanged.
+optional `lines: ?LineSource` that `main.zig` fills when stdin is a terminal
+(through `terminal.Interactive`, which picks the editor or the plain reader);
+tests leave it `null`, or set a scripted `LineSource`, which keeps `run`'s
+existing tests unchanged.
 
 No new source directory: these files belong to `src/cli/`, whose `//!` doc
 comment is extended.
@@ -72,7 +73,9 @@ acceptable on a terminal that cannot edit lines anyway).
 The shell keeps a `pending` buffer. Each line is appended (with `\n` between
 lines). A new function `sql.split.complete(text) -> usize` returns the byte
 offset just past the last `;` token that ends a statement, or 0 when there is
-none; it runs the same tokenizer as `split`. A tokenizer failure caused by
+none; it runs the same tokenizer as `split`. `cli` reaches it as
+`session.completeScript`, next to `session.splitScript`, so `cli` keeps
+importing only `session` and `types`. A tokenizer failure caused by
 unterminated input at the end of the text (an open string, quoted name or
 block comment) means "incomplete, keep reading"; the tokenizer's `Failure`
 gains a flag `incomplete` set for exactly these three failures (today they
@@ -108,8 +111,14 @@ offset, always on a code-point boundary), `history` (ring of at most 1,000
 owned lines, newest last), `history_index`, and `saved` (the line being
 typed when the user first pressed Up, restored when Down passes the newest
 entry). Movement steps over a whole code point by skipping UTF-8
-continuation bytes (`10xxxxxx`); invalid UTF-8 bytes count as one character
-each, so the editor never panics on bad input.
+continuation bytes (`10xxxxxx`). Input that is not valid UTF-8 (a stray
+continuation byte, a cut-off or overlong sequence) is inserted as U+FFFD, so
+the buffer is always valid UTF-8 and every cursor position is a code-point
+boundary. (Found by the fuzz test while implementing: keeping invalid bytes
+as one character each let a character typed before a stray continuation
+byte merge with it, leaving the cursor inside a character.) A terminal in a
+non-UTF-8 encoding therefore sends `�` instead of failing with "invalid
+UTF-8 in SQL text"; such terminals are rare and the query fails either way.
 
 Key decoding reads bytes from stdin: control bytes (`0x01`–`0x1f`, `0x7f`),
 `ESC [` / `ESC O` sequences for arrows, Home/End (`ESC [H`, `ESC [F`, `ESC

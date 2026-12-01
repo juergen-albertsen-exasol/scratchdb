@@ -19,7 +19,31 @@ echo "SELECT x, x / 3 AS third FROM (VALUES (1), (2)) AS t(x);" | scratchdb --fo
 scratchdb -c "SELECT 1 AS a; SELECT 2 AS b" --format json
 ```
 
-Without `-c`, SQL is read from stdin. Output formats are `table` (default),
+Without `-c`, SQL is read from stdin; when stdin is a terminal, an
+interactive shell starts instead:
+
+```
+$ scratchdb
+scratchdb 0.1.0
+Enter ".help" for usage hints.
+scratchdb> SELECT 1
+     -> AS a;
++---+
+| a |
++---+
+| 1 |
++---+
+
+scratchdb> .quit
+```
+
+Statements end with `;` and may span several lines. The line can be edited
+(arrow keys, Home/End, Backspace/Delete, Ctrl-A/E/K/U/W, Ctrl-L), ↑/↓
+recall earlier lines of the session, Ctrl-C discards the statement being
+typed, and Ctrl-D or `.quit` exits. `.help` lists the meta commands;
+everything else is SQL.
+
+Output formats are `table` (default),
 `csv` and `json`; errors go to stderr as `Error [<category>]: <message>`, with
 a `Hint:` line when there is one. Exit codes: 0 success, 1 a statement
 failed, 2 a usage error.

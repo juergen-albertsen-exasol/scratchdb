@@ -1,15 +1,18 @@
 //! `scratchdb` command-line handling (cli-shell spec): `--version`,
-//! `--help`, `-c <sql>`, SQL from stdin, `--format table|csv|json`. Exit
-//! codes: 0 success, 1 a statement failed, 2 a usage error.
+//! `--help`, `-c <sql>`, SQL from stdin or the interactive shell,
+//! `--format table|csv|json`. Exit codes: 0 success, 1 a statement failed,
+//! 2 a usage error.
 const std = @import("std");
 const session = @import("../session.zig");
 const output = @import("output.zig");
+const shell = @import("shell.zig");
 const root = @import("../root.zig");
 
 pub const usage =
     \\usage: scratchdb [-c <sql>] [--format table|csv|json]
     \\
     \\Runs SQL given with -c, or read from stdin, and prints each result.
+    \\Without -c and with stdin a terminal, an interactive shell starts.
     \\
     \\options:
     \\  -c <sql>          SQL to run; several statements are separated by ;
@@ -23,6 +26,9 @@ pub const Io = struct {
     stdin: *std.Io.Reader,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
+    /// Set by the caller when stdin is a terminal: the lines the
+    /// interactive shell reads. Without it, stdin is read as a script.
+    lines: ?shell.LineSource = null,
 };
 
 /// Runs the command line `args` (without the program name) and returns the
@@ -54,6 +60,10 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
         } else {
             return usageError(io, "unknown option '{s}'", .{arg});
         }
+    }
+
+    if (command == null) {
+        if (io.lines) |lines| return shell.run(gpa, lines, format, io.stdout, io.stderr);
     }
 
     var script_owned: ?[]u8 = null;
@@ -141,7 +151,7 @@ test "version and help" {
     var c = try runCaptured(&.{"--help"}, "");
     defer c.deinit();
     try testing.expectEqual(0, c.code);
-    for ([_][]const u8{ "-c", "--format", "table", "csv", "json" }) |word| try testing.expect(contains(c.stdout.written(), word));
+    for ([_][]const u8{ "-c", "--format", "table", "csv", "json", "interactive" }) |word| try testing.expect(contains(c.stdout.written(), word));
 }
 
 test "usage errors exit with 2" {
@@ -246,4 +256,22 @@ test "same result through the library and the CLI" {
     try testing.expect(it.next());
     try testing.expectEqual(session.Result.Rows.value(&it, 0), @import("../types.zig").Value{ .int = 3 });
     try expectRun(&.{ "-c", "SELECT 1 + 2 AS three", "--format", "csv" }, "", 0, "three\n3\n");
+}
+
+test "-c with a terminal on stdin runs no shell" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err.deinit();
+    var in: std.Io.Reader = .fixed("");
+    var sc: shell.Script = .{ .reads = &.{.{ .line = "SELECT 2 AS b;" }}, .out = &out.writer };
+    const io: Io = .{ .stdin = &in, .stdout = &out.writer, .stderr = &err.writer, .lines = sc.source() };
+    try testing.expectEqual(0, try run(testing.allocator, &.{ "-c", "SELECT 1 AS a", "--format", "csv" }, io));
+    try testing.expectEqualStrings("a\n1\n", out.written());
+    try testing.expectEqual(0, sc.next);
+
+    // Without -c, the same terminal starts the shell.
+    out.clearRetainingCapacity();
+    try testing.expectEqual(0, try run(testing.allocator, &.{ "--format", "csv" }, io));
+    try testing.expect(std.mem.endsWith(u8, out.written(), "scratchdb> b\n2\n\nscratchdb> "));
 }

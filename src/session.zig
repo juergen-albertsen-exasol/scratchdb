@@ -13,6 +13,7 @@ pub const Outcome = session_impl.Outcome;
 pub const Column = session_impl.Column;
 pub const Statement = session_impl.Statement;
 pub const splitScript = session_impl.splitScript;
+pub const completeScript = session_impl.completeScript;
 
 test {
     _ = accounting;
