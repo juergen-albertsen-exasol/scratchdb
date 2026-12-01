@@ -1,4 +1,5 @@
-# The full gate on every push and pull request; fuzzing nightly and on demand.
+# The full gate on Linux for every push and pull request; on macOS, and
+# fuzzing, nightly and on demand (Actions -> CI -> "Run workflow").
 # Zig's version comes from minimum_zig_version in build.zig.zon.
 name: CI
 
@@ -20,12 +21,21 @@ permissions:
 jobs:
   check:
     if: github.event_name != 'schedule'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - name: Install the openspec CLI
+        run: npm install -g @fission-ai/openspec@1.4.0
+      - name: zig build check
+        run: zig build check
+
+  # macOS runners queue long; local work already runs the gate on a Mac.
+  check-macos:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1

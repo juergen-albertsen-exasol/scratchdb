@@ -261,7 +261,7 @@ scripts/check-docs.sh # mechanical doc-drift checks, part of zig build check
 scripts/fixtures.py   # writes the Parquet fixtures in testdata/ (zig build fixtures)
 scripts/compat.sh     # client compatibility tests over Flight SQL (zig build compat)
 openspec/             # specs, reference specs and changes (see above)
-.github/workflows/    # CI: zig build check on every push, fuzzing nightly (see "Building and testing")
+.github/workflows/    # CI: zig build check on Linux on every push; macOS and fuzzing nightly (see "Building and testing")
 ```
 
 Directories under `src/` are introduced by an OpenSpec change whose
@@ -307,9 +307,10 @@ output and fails the step. The docs check and `zig build compat` are bash
 scripts, so they need a Unix shell.
 
 **CI** (`.github/workflows/ci.yml`, GitHub Actions): every push to `main`
-and every pull request runs `zig build check` on Linux and macOS; fuzzing
-runs nightly and on demand (Actions → CI → "Run workflow", with the
-number of iterations), on Linux. Zig is installed by `mlugg/setup-zig`
+and every pull request runs `zig build check` on Linux. Nightly and on
+demand (Actions → CI → "Run workflow", with the number of fuzz
+iterations) it also runs on macOS, where runners queue long and local work
+already runs the gate, and the fuzz tests run on Linux. Zig is installed by `mlugg/setup-zig`
 (MIT, pinned by commit; it reads `minimum_zig_version` from
 `build.zig.zon` and verifies the download), the `openspec` CLI by npm at a
 pinned version. Actions are pinned by commit hash; a new action, like any
