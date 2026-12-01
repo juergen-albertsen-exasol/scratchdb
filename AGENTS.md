@@ -540,9 +540,8 @@ What real clients do, independent of the engine. Details in the archived `design
 
 ## Commits
 
-- **Branch:** the Zig rewrite lives on `zig-rewrite` (tracking
-  `origin/zig-rewrite`). Commit and push there; `main` is not touched
-  from this branch.
+- **Branch:** commit and push to `main`. The earlier Rust implementation
+  is abandoned; its last commit is tagged `rust-final`.
 - Use [Conventional Commits](https://www.conventionalcommits.org/):
   `feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `build:`, `chore:`, …
 - Keep commits small and tied to a change; mention the OpenSpec change name in
