@@ -45,6 +45,9 @@ meta command).
 
 ## Non-goals
 
+These come with roadmap step Z10 ("Shell comforts"), except query
+cancellation and further meta commands.
+
 - History saved across sessions (a history file), reverse search (Ctrl-R),
   tab completion, syntax highlighting.
 - Editing a multi-line statement as one unit; each line is edited on its own
