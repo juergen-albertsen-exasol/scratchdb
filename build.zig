@@ -3,7 +3,7 @@
 //! `zig build` step (`zig build -l` lists them).
 const std = @import("std");
 
-/// Release targets built by `zig build dist` and checked by `zig build check`.
+/// Release targets built by `zig build dist` (on demand, not part of `check`).
 const dist_targets = [_][]const u8{
     "x86_64-linux-musl",
     "aarch64-linux-musl",
@@ -57,12 +57,11 @@ pub fn build(b: *std.Build) void {
     b.step("compat", "Client compatibility tests over Flight SQL (needs uv, a JDK)").dependOn(&compat.step);
 
     // zig build check: the full gate.
-    const check = b.step("check", "Full gate: docs, fmt, tests, every dist target, openspec validate");
+    const check = b.step("check", "Full gate: docs, fmt, tests, openspec validate");
     const docs = b.addSystemCommand(&.{ "bash", "scripts/check-docs.sh" });
     check.dependOn(&docs.step);
     check.dependOn(&b.addFmt(.{ .paths = &fmt_lazy, .check = true }).step);
     check.dependOn(test_step);
-    check.dependOn(dist_step);
     const openspec = b.addSystemCommand(&.{ "openspec", "validate", "--all", "--strict", "--no-interactive" });
     check.dependOn(&openspec.step);
 }

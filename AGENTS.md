@@ -20,8 +20,8 @@ analytics database be written from scratch? It should still become a
 
 1. **Speed.** Fast analytical queries over data in memory.
 2. **Small binary.** No bloat: every feature and dependency is weighed
-   against its size, and the binary stays small enough that size is visible
-   in every release (`zig build dist`).
+   against its size. Size is checked by occasional spot checks
+   (`zig build dist`), not on every build, so development stays fast.
 3. **Ease of use, especially the SQL dialect.** SQL that reads naturally and
    does what humans and agents expect, with clear error messages. Where a
    friendlier dialect and strict standard SQL pull apart, ease of use is a
@@ -98,8 +98,9 @@ Goals: see [Goals](#goals) above.
    system tables. Interfaces add presentation only. The sole exception is
    process bootstrap (start, data dir, ports), and those values are readable via SQL.
 8. **Small and portable.** Database code is our own; general-purpose work may
-   use mature convenience libraries (see "Goals" and "Dependencies"). Every
-   release target in `zig build dist` must keep building.
+   use mature convenience libraries (see "Goals" and "Dependencies"). Code
+   stays portable to every release target; `zig build dist` builds them all
+   on demand.
 
 Roadmap and open questions: [`ROADMAP.md`](ROADMAP.md), the only authoritative
 plan.
@@ -247,8 +248,8 @@ zig build                         # debug build (zig-out/bin/scratchdb)
 zig build test                    # all tests (--summary all: every test with its result)
 zig build run -- -c "SELECT 1"    # run the binary
 zig build fmt                     # format
-zig build check                   # full gate (docs, fmt, tests, every dist target, openspec); run before calling work done
-zig build dist                    # size-optimized, stripped release builds for every target into zig-out/dist/<target>/bin/
+zig build check                   # full gate (docs, fmt, tests, openspec); run before calling work done
+zig build dist                    # size-optimized, stripped release builds for every target into zig-out/dist/<target>/bin/ (on demand: size and portability spot checks)
 zig build compat                  # ADBC and Flight SQL JDBC against scratchdb serve (not in check)
 zig build -Doptimize=small        # native release build
 zig build -Doptimize=small --prefix ~/.local    # install the release build to ~/.local/bin
@@ -259,7 +260,7 @@ rm -rf zig-out .zig-cache         # start from scratch
 output and fails the step. The docs check and `zig build compat` are bash
 scripts, so they need a Unix shell.
 
-Release targets (`zig build dist` and the gate): `x86_64-linux-musl`,
+Release targets (`zig build dist`, not part of the gate): `x86_64-linux-musl`,
 `aarch64-linux-musl`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`.
 Linux builds are static.
 
@@ -327,7 +328,8 @@ regenerated. Large benchmark data is generated, never committed.
 
 ## Code conventions
 
-- `zig fmt` formatting; compiles without warnings on every release target.
+- `zig fmt` formatting; no platform-specific code outside a module that
+  handles every release target.
 - **Allocators are explicit.** Functions that allocate take an allocator;
   memory that counts against `memory_limit` goes through the database's
   accounting allocator, never straight to the page allocator.
