@@ -310,7 +310,8 @@ scripts, so they need a Unix shell.
 and every pull request runs `zig build check` on Linux. Nightly and on
 demand (Actions → CI → "Run workflow", with the number of fuzz
 iterations) it also runs on macOS, where runners queue long and local work
-already runs the gate, and the fuzz tests run on Linux. Zig is installed by `mlugg/setup-zig`
+already runs the gate, and the fuzz tests run on Linux; a nightly run is
+skipped when `main` is still at the commit of the last successful one. Zig is installed by `mlugg/setup-zig`
 (MIT, pinned by commit; it reads `minimum_zig_version` from
 `build.zig.zon` and verifies the download), the `openspec` CLI by npm at a
 pinned version. Actions are pinned by commit hash; a new action, like any

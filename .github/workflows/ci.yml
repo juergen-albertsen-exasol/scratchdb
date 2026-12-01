@@ -31,9 +31,34 @@ jobs:
       - name: zig build check
         run: zig build check
 
+  # Nightly runs are skipped when main is still at the commit of the last
+  # successful nightly run; runs started by hand always run.
+  changed:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.last.outputs.run }}
+    steps:
+      - id: last
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          last=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=schedule&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // ""')
+          if [ "$last" = "$SHA" ]; then
+            echo "No commits since the last successful nightly run ($last)."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
   # macOS runners queue long; local work already runs the gate on a Mac.
   check-macos:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: changed
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && needs.changed.outputs.run != 'false')) }}
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -45,7 +70,8 @@ jobs:
         run: zig build check
 
   fuzz:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: changed
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && needs.changed.outputs.run != 'false')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
