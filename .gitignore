@@ -1,4 +1,4 @@
-/target
-*.profraw
+/zig-out
+/.zig-cache
 .DS_Store
 .claude/settings.local.json

@@ -22,8 +22,8 @@ command -v uv >/dev/null 2>&1 || { echo "compat: uv not found (brew install uv)"
 java -version >/dev/null 2>&1 || { echo "compat: no Java runtime found (brew install openjdk)" >&2; missing=1; }
 (( missing )) && exit 1
 
-cargo build -q -p scratchdb
-work=target/compat
+zig build
+work=zig-out/compat
 mkdir -p "$work"
 
 jar="$work/postgresql-$PGJDBC_VERSION.jar"
@@ -63,7 +63,7 @@ start_server() {
     flight) label="Arrow Flight SQL"; listen="pg=off,flight=0" ;;
   esac
   local log="$work/serve.log"
-  SCRATCHDB_PASSWORD=$PASSWORD target/debug/scratchdb serve --listen "$listen" 2>"$log" &
+  SCRATCHDB_PASSWORD=$PASSWORD zig-out/bin/scratchdb serve --listen "$listen" 2>"$log" &
   pid=$!
   for _ in $(seq 1 100); do
     port=$(sed -n "s/.*listening on 127\.0\.0\.1:\([0-9]*\) ($label).*/\1/p" "$log")

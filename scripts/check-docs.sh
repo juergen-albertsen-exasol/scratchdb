@@ -11,14 +11,16 @@ fail() { echo "docs: $*" >&2; missing=1; }
 # Every capability in openspec/specs is named in both capability lists.
 naming_rule=$(grep -m1 "Name capabilities after" openspec/config.yaml || true)
 for dir in openspec/specs/*/; do
+  [[ -d "$dir" ]] || continue
   cap=$(basename "$dir")
   grep -q "\`$cap\`" AGENTS.md || fail "capability '$cap' missing from the capability names in AGENTS.md"
   [[ "$naming_rule" == *"$cap"* ]] || fail "capability '$cap' missing from the naming rule in openspec/config.yaml"
 done
 
-# Every crate appears in the repository layout in AGENTS.md.
-for dir in crates/*/ xtask/; do
-  grep -q "^${dir}" AGENTS.md || fail "crate directory '$dir' missing from the repository layout in AGENTS.md"
+# Every directory under src/ appears in the repository layout in AGENTS.md.
+for dir in src/*/; do
+  [[ -d "$dir" ]] || continue
+  grep -q "^${dir}" AGENTS.md || fail "source directory '$dir' missing from the repository layout in AGENTS.md"
 done
 
 # Every just recipe (except the default listing) is documented in AGENTS.md.
@@ -31,10 +33,9 @@ else
   fail "just not found; install with: brew install just"
 fi
 
-# Every exact-version or git-rev pin in a Cargo.toml has a row under
-# "Pinned dependencies" in AGENTS.md.
-for crate in $(grep -hE '^[A-Za-z0-9_-]+ *= *(\{.*(version *= *"=|rev *=)|"=)' Cargo.toml crates/*/Cargo.toml xtask/Cargo.toml | sed -E 's/ *=.*//' | sort -u); do
-  grep -q "^| \`$crate\` |" AGENTS.md || fail "pinned dependency '$crate' missing from 'Pinned dependencies' in AGENTS.md"
+# Every dependency in build.zig.zon has a row under "Dependencies" in AGENTS.md.
+for dep in $(sed -n '/^    \.dependencies = \.{/,/^    },/p' build.zig.zon | grep -oE '^        \.[A-Za-z0-9_]+ = ' | sed -E 's/^ *\.([A-Za-z0-9_]+).*/\1/' | sort -u); do
+  grep -q "^| \`$dep\` |" AGENTS.md || fail "dependency '$dep' missing from 'Dependencies' in AGENTS.md"
 done
 
 if (( missing )); then

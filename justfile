@@ -3,54 +3,54 @@
 # Pass recipe arguments to the shell as "$@" so quoting survives.
 set positional-arguments
 
+# Targets built by `just dist`.
+dist_targets := "x86_64-linux-musl aarch64-linux-musl x86_64-macos aarch64-macos x86_64-windows"
+
 # List available tasks
 default:
     @just --list
 
-# Debug build
+# Debug build (zig-out/bin/scratchdb)
 build:
-    cargo build
+    zig build
 
-# Remove build output (target/); the next build starts from scratch
+# Remove build output and the build cache; the next build starts from scratch
 clean:
-    cargo clean
+    rm -rf zig-out .zig-cache
 
-# Release build: stripped (target/release/scratchdb)
+# Release build, optimized for size and stripped (zig-out/bin/scratchdb)
 release:
-    cargo build --release
+    zig build -Doptimize=small
 
-# Distribution build: fat LTO, stripped, slow (target/dist/scratchdb)
+# Release builds for every supported target (zig-out/dist/<target>/bin/)
 dist:
-    cargo build --profile dist -p scratchdb
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for t in {{dist_targets}}; do
+      zig build -Doptimize=small -Dtarget="$t" --prefix "zig-out/dist/$t"
+    done
+    find zig-out/dist -type f -path '*/bin/*' -exec ls -l {} \; | awk '{print $5, $9}'
 
-# Install scratchdb from the release profile (location: install.root in ~/.cargo/config.toml)
+# Install the release build to ~/.local/bin
 install:
-    cargo install --path crates/scratchdb --locked
+    zig build -Doptimize=small --prefix "$HOME/.local"
 
 # Run all tests
 test:
-    cargo test --workspace
-
-# Run SQL logic tests only, optionally filtered by path substring
-slt *filter:
-    cargo test -p scratchdb-core --test slt -- "$@"
+    zig build test --summary failures
 
 # Format code
 fmt:
-    cargo fmt --all
+    zig fmt build.zig build.zig.zon src
 
-# Full verification gate: fmt, clippy, tests, openspec validate
+# Full verification gate: docs, formatting, tests, cross-compilation, openspec validate
 check:
     scripts/check.sh
 
-# Client compatibility tests over the Postgres wire protocol (needs psql, uv, a JDK)
+# Client compatibility tests over Postgres wire and Flight SQL (needs psql, uv, a JDK)
 compat:
     scripts/compat.sh
 
 # Run scratchdb with arguments, e.g. `just run -c "SELECT 1"`
 run *args:
-    cargo run -- "$@"
-
-# Regenerate Parquet fixtures in testdata/
-testdata:
-    cargo xtask gen-testdata
+    zig build run -- "$@"

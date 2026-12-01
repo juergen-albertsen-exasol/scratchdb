@@ -3,26 +3,34 @@ schema: spec-driven
 # Project context: injected into every artifact's instructions.
 context: |
   scratchdb is a relational, SQL, in-memory, columnar analytics database written
-  in Rust. It reads Parquet files natively. Product goals: easy to use for agents
-  and humans, rich SQL, single binary, everything operable through SQL, and a
-  path to compute/storage separation and horizontal scaling.
+  from scratch in Zig. It reads Parquet files natively. Product goals: easy to
+  use for agents and humans, rich SQL, a single small binary that runs anywhere,
+  everything operable through SQL, and a path to compute/storage separation and
+  horizontal scaling.
 
-  Foundation (see openspec/changes/archive/2026-11-30-walking-skeleton/design.md):
-  - Engine: Apache DataFusion (SQL, planning, vectorized Arrow execution).
-    scratchdb owns interfaces, catalog, table storage, persistence, distribution.
-  - Interfaces: CLI, MCP, Postgres wire, Arrow Flight SQL; all thin transports over the
-    session layer in crates/core (scratchdb-core).
-  - Storage: tables in memory, persisted as Parquet (local, later S3).
-  - Writes: full DML via Apache Iceberg (Delta Lake as fallback).
+  This is a rewrite of the Rust version (branch main, built on DataFusion).
+  openspec/reference/ holds the Rust version's specs: the target behavior,
+  read-only. A change implementing reference behavior copies those requirements
+  into its delta specs as ADDED, adapted where the Zig engine deliberately
+  differs. openspec/specs/ is what the Zig engine does today.
+
+  Foundation (see AGENTS.md "Architecture in one page" and ROADMAP.md):
+  - Engine: our own tokenizer, parser, binder, planner/optimizer and vectorized
+    executor over columnar batches in Arrow's memory layout. No SQL engine library.
+  - Interfaces: CLI, MCP, Postgres wire, Arrow Flight SQL; all thin transports
+    over one session layer.
+  - Storage: tables in memory, persisted as Parquet under a table format we
+    implement (local, later S3).
   - Everything through SQL: every capability is reachable via SQL statements,
     functions or system tables. Only process bootstrap (start, data dir, ports)
     uses command-line options, and their values are readable via SQL.
-  Using established crates from the Rust ecosystem is allowed.
+  - Dependencies: Zig's standard library first; small, vetted, permissively
+    licensed C libraries built from source when writing our own makes no sense.
 
-  Tech stack: Rust (stable, edition 2024), Cargo workspace (crates/core,
-  crates/cli, crates/scratchdb = the binary, xtask), DataFusion, tokio.
-  Tests: cargo test (unit + integration), SQL logic tests (.slt files under
-  tests/slt/), Parquet fixtures under testdata/.
+  Tech stack: Zig 0.17.1, zig build (build.zig), just. Tests: Zig test blocks
+  (unit, fuzz), SQL logic tests (.slt files under tests/slt/, run in-process by
+  a Zig runner; records needing a later feature carry onlyif <label>), Parquet
+  fixtures under testdata/.
 
   Workload: read-heavy analytical queries (scans, filters, joins, aggregations)
   over large columnar data held in memory. OLTP concerns (row-level locking,
@@ -41,7 +49,7 @@ rules:
   proposal:
     - State which capabilities (specs/<capability>/) are added or modified.
     - List explicit non-goals so scope stays small.
-    - Note any new crate dependency.
+    - Note any new dependency (C library) and its binary-size cost.
     - State the SQL surface the change adds (statements, functions, settings, system tables); a feature without a SQL surface needs an explicit justification.
   specs:
     - Name capabilities after user-facing areas, e.g. query-execution, parquet-reader, sql-admin, sql-types, cli-shell, catalog, table-storage, data-export, memory-management, mcp-server, server, pg-wire, pg-catalog, flight-sql.
@@ -52,11 +60,12 @@ rules:
     - Every scenario must be testable; tasks.md maps scenarios to tests.
     - Archiving drops delta-spec text outside requirements; put shared context (e.g. fixture descriptions) into requirement text, or add it to the main spec's Purpose after archiving.
   design:
-    - Describe data layout and DataFusion extension points used (TableProvider, table functions, optimizer rules, ...) when storage or execution is touched.
-    - For each new external crate, state what it is used for and confirm it is maintained and permissively licensed (MIT/Apache-2.0/BSD).
+    - Describe data layout, memory ownership (which allocator, who frees) and the operators or kernels involved when storage or execution is touched.
+    - For each new C library, state what it is used for, why writing our own makes no sense, its binary-size cost, and confirm it is maintained and permissively licensed (MIT/Apache-2.0/BSD/zlib).
     - Note complexity and expected performance characteristics of new algorithms.
     - Record alternatives considered and why they were rejected.
   tasks:
     - Start with tests derived from the spec scenarios (SQL logic tests preferred for SQL-visible behavior), then implementation.
+    - When a feature with an onlyif label is implemented, add the label to the SLT runner's supported labels.
     - Each task is small enough to finish and verify in one sitting.
     - The last task group is always verification - `just check` passes and openspec validate --strict passes for the change.
