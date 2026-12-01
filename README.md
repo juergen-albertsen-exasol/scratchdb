@@ -1,4 +1,4 @@
-# scratchdb (Zig)
+# ScratchDB
 
 A relational, in-memory, columnar SQL database for analytics, written from
 scratch in Zig: its own parser, planner, vectorized executor and Parquet
@@ -7,13 +7,14 @@ It is an experiment in how well an analytics database can be built from
 scratch, aiming at speed, a small binary and an easy SQL dialect, and meant
 to become a shippable product.
 
-Its target behavior is specified in `openspec/reference/`. It is at the beginning: queries
-without tables work (`SELECT` and `VALUES`, one derived table, `WHERE`,
-expressions); tables, Parquet and the server come with the next roadmap
-steps.
+Its target behavior is specified in `openspec/reference/`. It is at the beginning:
+`SELECT` and `VALUES` with `WHERE` and expressions over literals, one derived
+table, or one Parquet file; aggregates, joins, tables and the server come
+with the next roadmap steps.
 
 ```sh
 scratchdb -c "SELECT 1 + 2 AS three, 'a' || 'b' AS s"
+scratchdb -c "SELECT name, age + 1 AS next FROM 'testdata/people.parquet' WHERE age IS NOT NULL"
 echo "SELECT x, x / 3 AS third FROM (VALUES (1), (2)) AS t(x);" | scratchdb --format csv
 scratchdb -c "SELECT 1 AS a; SELECT 2 AS b" --format json
 ```
@@ -41,6 +42,14 @@ Statements end with `;` and may span several lines. The line can be edited
 recall earlier lines of the session, Ctrl-C discards the statement being
 typed, and Ctrl-D or `.quit` exits. `.help` lists the meta commands;
 everything else is SQL.
+
+A quoted path ending in `.parquet` in `FROM` reads that file (relative
+paths from the working directory); the table is named after the file
+(`people`) unless aliased. Columns of type `BOOLEAN`, `INTEGER`, `BIGINT`,
+`DOUBLE`, `DECIMAL` and strings are read, from files with plain (not
+dictionary) encoding, uncompressed or Snappy-compressed; other column types
+are an error only when a query uses them, and other encodings and codecs
+come with the next steps.
 
 Output formats are `table` (default),
 `csv` and `json`; errors go to stderr as `Error [<category>]: <message>`, with

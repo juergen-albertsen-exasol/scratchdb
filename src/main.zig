@@ -28,6 +28,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer if (interactive) |*i| i.deinit();
 
     const code = try scratchdb.cli.run(init.gpa, args, .{
+        .system = io,
         .stdin = &stdin.interface,
         .stdout = &stdout.interface,
         .stderr = &stderr.interface,

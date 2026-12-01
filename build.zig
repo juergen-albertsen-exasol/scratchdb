@@ -13,6 +13,21 @@ const dist_targets = [_][]const u8{
     "x86_64-windows",
 };
 
+/// Parquet fixtures unit tests embed (`@embedFile("fixtures/<name>")`);
+/// only tests reference them, so the binary does not contain them.
+const unit_fixtures = [_][]const u8{
+    "people.parquet",
+    "empty.parquet",
+    "types.parquet",
+    "events.parquet",
+    "bad_utf8.parquet",
+    "many_rows.parquet",
+    "people_dictionary.parquet",
+    "people_brotli.parquet",
+    "people_uncompressed.parquet",
+    "corrupt.parquet",
+};
+
 /// Files `zig fmt` formats and checks.
 const fmt_paths = [_][]const u8{ "build.zig", "build.zig.zon", "src" };
 
@@ -127,6 +142,12 @@ pub fn build(b: *std.Build) void {
     compat.step.dependOn(b.getInstallStep());
     b.step("compat", "Client compatibility tests over Flight SQL (needs uv, a JDK)").dependOn(&compat.step);
 
+    // zig build fixtures: regenerate the Parquet fixtures in testdata/ (needs
+    // uv; not in check, the generated files are committed).
+    const fixtures = b.addSystemCommand(&.{ "uv", "run", "--quiet", "--script", "scripts/fixtures.py", "testdata" });
+    fixtures.setCwd(b.path("."));
+    b.step("fixtures", "Regenerate the Parquet test fixtures in testdata/ (needs uv)").dependOn(&fixtures.step);
+
     // zig build check: the full gate.
     const check = b.step("check", "Full gate: docs, fmt, tests, openspec validate");
     const docs = b.addSystemCommand(&.{ "bash", "scripts/check-docs.sh" });
@@ -158,6 +179,9 @@ fn addScratchdb(
         .strip = strip,
     });
     lib.addOptions("build_options", options);
+    for (unit_fixtures) |name| {
+        lib.addAnonymousImport(b.fmt("fixtures/{s}", .{name}), .{ .root_source_file = b.path(b.fmt("testdata/{s}", .{name})) });
+    }
     const exe = b.addExecutable(.{
         .name = "scratchdb",
         .root_module = b.createModule(.{

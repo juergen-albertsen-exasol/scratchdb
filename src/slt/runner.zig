@@ -11,10 +11,10 @@ const Regex = @import("regex.zig").Regex;
 /// Every label a record may carry, with the roadmap step that implements it.
 /// An unknown label fails the run, so typos do not silently skip records.
 pub const known_labels = [_][]const u8{
-    "parquet",  "aggregates",    "order_by", "limit",
-    "cte",      "window",        "joins",    "types",
-    "settings", "introspection", "tables",   "transactions",
-    "copy",     "memory_limit",  "server",
+    "parquet",      "parquet_files", "aggregates",    "order_by",
+    "limit",        "cte",           "window",        "joins",
+    "types",        "settings",      "introspection", "tables",
+    "transactions", "copy",          "memory_limit",  "server",
 };
 
 /// How a result column is checked against a type letter: `I` integer types,

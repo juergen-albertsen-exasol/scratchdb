@@ -80,3 +80,10 @@ WITH t(x) AS (VALUES (1), (2), (3)) SELECT x, SUM(x) OVER (ORDER BY x) AS runnin
 1 1
 2 3
 3 6
+
+# Scenario: Parquet file as table reference
+query I
+SELECT t.x FROM 'testdata/people.parquet' AS t(x) WHERE t.x > 1
+----
+2
+3

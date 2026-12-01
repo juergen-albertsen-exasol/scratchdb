@@ -9,12 +9,14 @@ pub const text = @import("types/text.zig");
 pub const cast = @import("types/cast.zig");
 pub const value = @import("types/value.zig");
 pub const diagnostic = @import("types/diagnostic.zig");
+pub const string_view = @import("types/string_view.zig");
 
 pub const SqlType = sql_type.SqlType;
 pub const Decimal = sql_type.Decimal;
 pub const Value = value.Value;
 pub const Diagnostic = diagnostic.Diagnostic;
 pub const Category = diagnostic.Category;
+pub const StringView = string_view.StringView;
 
 test {
     _ = sql_type;
@@ -23,4 +25,5 @@ test {
     _ = cast;
     _ = value;
     _ = diagnostic;
+    _ = string_view;
 }

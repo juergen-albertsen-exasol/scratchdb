@@ -7,6 +7,7 @@ const std = @import("std");
 const types = @import("../types.zig");
 const ast = @import("../sql/ast.zig");
 const bound = @import("bound.zig");
+const parquet = @import("../parquet.zig");
 const SqlType = types.SqlType;
 const Value = types.Value;
 const Diagnostic = types.Diagnostic;
@@ -14,8 +15,13 @@ const decimal = types.decimal;
 
 pub const Error = error{ Sql, OutOfMemory };
 
-pub fn bind(arena: std.mem.Allocator, text: []const u8, statement: ast.Statement, d: *Diagnostic) Error!bound.Plan {
-    var b: Binder = .{ .arena = arena, .text = text, .d = d };
+/// What binding needs from outside: file access for Parquet paths.
+pub const Env = struct {
+    io: std.Io,
+};
+
+pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast.Statement, d: *Diagnostic) Error!bound.Plan {
+    var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
     return .{ .query = try b.query(statement.query), .text = text };
 }
 
@@ -23,6 +29,9 @@ const ScopeColumn = struct {
     name: []const u8,
     qualifier: ?[]const u8,
     type: SqlType,
+    /// For a Parquet column of a type scratchdb cannot read: the Parquet
+    /// type. Using the column is an error.
+    unsupported: ?[]const u8 = null,
 };
 
 const Scope = struct {
@@ -30,8 +39,43 @@ const Scope = struct {
     has_from: bool,
 };
 
+/// Marks the source columns `e` references.
+fn markColumns(e: *const bound.Expr, read: []bool) void {
+    switch (e.kind) {
+        .constant => {},
+        .column => |i| read[i] = true,
+        .neg, .not, .cast => |o| markColumns(o, read),
+        .arith => |x| {
+            markColumns(x.left, read);
+            markColumns(x.right, read);
+        },
+        .compare => |x| {
+            markColumns(x.left, read);
+            markColumns(x.right, read);
+        },
+        .logic => |x| {
+            markColumns(x.left, read);
+            markColumns(x.right, read);
+        },
+        .concat => |x| {
+            markColumns(x.left, read);
+            markColumns(x.right, read);
+        },
+        .is_null => |x| markColumns(x.operand, read),
+        .case => |x| {
+            for (x.whens) |w| {
+                markColumns(w.condition, read);
+                markColumns(w.result, read);
+            }
+            if (x.else_result) |r| markColumns(r, read);
+        },
+        .call => |x| for (x.args) |arg| markColumns(arg, read),
+    }
+}
+
 const Binder = struct {
     arena: std.mem.Allocator,
+    env: Env,
     text: []const u8,
     d: *Diagnostic,
 
@@ -138,6 +182,14 @@ const Binder = struct {
                 try columns.append(b.arena, .{ .name = name, .type = bound_expr.type });
             },
         };
+        if (source == .parquet) {
+            // Only the columns the query uses are read.
+            const read = try b.arena.alloc(bool, scope.columns.len);
+            @memset(read, false);
+            if (filter) |f| markColumns(f, read);
+            for (projections.items) |p| markColumns(p, read);
+            source.parquet.read = read;
+        }
         return .{
             .source = source,
             .source_types = source_types,
@@ -148,6 +200,7 @@ const Binder = struct {
     }
 
     fn addColumnRef(b: *Binder, projections: *std.ArrayList(*const bound.Expr), columns: *std.ArrayList(bound.Column), c: ScopeColumn, i: usize, span: ast.Span) Error!void {
+        try b.checkSupported(c);
         try projections.append(b.arena, try b.newExpr(.{ .type = c.type, .span = span, .kind = .{ .column = @intCast(i) } }));
         try columns.append(b.arena, .{ .name = c.name, .type = c.type });
     }
@@ -191,6 +244,8 @@ const Binder = struct {
         var source: bound.Source = undefined;
         var names: std.ArrayList([]const u8) = .empty;
         var column_types: std.ArrayList(SqlType) = .empty;
+        var unsupported: std.ArrayList(struct { index: usize, type: []const u8 }) = .empty;
+        var default_alias: ?[]const u8 = null;
         switch (ref.kind) {
             .values => |v| {
                 const bv = try b.values(v);
@@ -211,11 +266,25 @@ const Binder = struct {
             },
             .table => |n| return b.d.fail(.binding, "table \"{s}\" does not exist", .{n.value}),
             .function => |f| return b.d.fail(.binding, "table function \"{s}\" does not exist", .{f.name.value}),
-            .path => |p| return b.d.fail(.binding, "reading files is not supported yet: \"{s}\"", .{p}),
+            .path => |p| {
+                const file = try b.openParquet(p);
+                source = .{ .parquet = .{ .file = file, .read = &.{} } };
+                for (file.columns) |c| {
+                    try names.append(b.arena, c.name);
+                    switch (c.kind) {
+                        .supported => |s| try column_types.append(b.arena, s.type),
+                        .unsupported => |u| {
+                            try column_types.append(b.arena, .null);
+                            try unsupported.append(b.arena, .{ .index = names.items.len - 1, .type = u });
+                        },
+                    }
+                }
+                default_alias = std.fs.path.stem(p);
+            },
         }
-        const alias: ?[]const u8 = if (ref.alias) |a| a.value else null;
+        const alias: ?[]const u8 = if (ref.alias) |a| a.value else default_alias;
         if (ref.columns.len > names.items.len) {
-            return b.d.fail(.binding, "derived table \"{s}\" has {d} column{s} but {d} names were given", .{
+            return b.d.fail(.binding, "table \"{s}\" has {d} column{s} but {d} names were given", .{
                 alias orelse "",
                 names.items.len,
                 if (names.items.len == 1) "" else "s",
@@ -225,7 +294,32 @@ const Binder = struct {
         for (ref.columns, 0..) |c, i| names.items[i] = c.value;
         const columns = try b.arena.alloc(ScopeColumn, names.items.len);
         for (columns, names.items, column_types.items) |*c, n, t| c.* = .{ .name = n, .qualifier = alias, .type = t };
+        for (unsupported.items) |u| columns[u.index].unsupported = u.type;
         return .{ .source = source, .columns = columns };
+    }
+
+    /// Reads the whole file at `path` into the statement arena and opens it
+    /// (design D2, D4 of zig-parquet-one-file).
+    fn openParquet(b: *Binder, path: []const u8) Error!*const parquet.File {
+        if (!std.ascii.endsWithIgnoreCase(path, ".parquet")) {
+            return b.d.fail(.binding, "cannot read \"{s}\": only .parquet files can be queried", .{path});
+        }
+        const bytes = std.Io.Dir.cwd().readFileAlloc(b.env.io, path, b.arena, .unlimited) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FileNotFound => return b.d.fail(.io, "could not read \"{s}\": file not found", .{path}),
+            error.AccessDenied, error.PermissionDenied => return b.d.fail(.io, "could not read \"{s}\": permission denied", .{path}),
+            error.IsDir => return b.d.fail(.io, "could not read \"{s}\": it is a directory", .{path}),
+            else => return b.d.fail(.io, "could not read \"{s}\": {s}", .{ path, @errorName(err) }),
+        };
+        const file = try b.arena.create(parquet.File);
+        file.* = try parquet.File.open(b.arena, path, bytes, b.d);
+        return file;
+    }
+
+    fn checkSupported(b: *Binder, c: ScopeColumn) Error!void {
+        if (c.unsupported) |t| {
+            return b.d.fail(.binding, "column \"{s}\" has Parquet type {s}, which is not supported yet", .{ c.name, t });
+        }
     }
 
     // Names -------------------------------------------------------------
@@ -280,6 +374,7 @@ const Binder = struct {
             .null => return b.constant(.null, .null, span),
             .column => |c| {
                 const i = try b.resolveColumn(c.qualifier, c.name, scope);
+                try b.checkSupported(scope.columns[i]);
                 return b.newExpr(.{ .type = scope.columns[i].type, .span = span, .kind = .{ .column = i } });
             },
             .unary => |u| {
@@ -643,7 +738,7 @@ fn bindSql(sql: []const u8) !*Bound {
         std.debug.print("parse failed: {s}\n", .{failure.message});
         return err;
     };
-    result.plan = bind(arena, sql, statement, &result.d) catch |err| switch (err) {
+    result.plan = bind(arena, .{ .io = testing.io }, sql, statement, &result.d) catch |err| switch (err) {
         error.Sql => null,
         else => |e| return e,
     };

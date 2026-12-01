@@ -369,7 +369,7 @@ fn shellOutput(keys: []const u8) ![]u8 {
     var err: Writer.Allocating = .init(testing.allocator);
     defer err.deinit();
     var src: Source = .{ .editor = &e, .in = &in, .out = &out.writer };
-    _ = try shell.run(testing.allocator, src.source(), .csv, &out.writer, &err.writer);
+    _ = try shell.run(testing.allocator, testing.io, src.source(), .csv, &out.writer, &err.writer);
     return out.toOwnedSlice();
 }
 

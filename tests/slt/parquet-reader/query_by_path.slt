@@ -1,7 +1,14 @@
 # spec: openspec/specs/parquet-reader/spec.md — Query a Parquet file by path
 
-# Scenario: Select all rows
-onlyif parquet
+# Scenario: Select all rows in file order
+query ITI
+SELECT id, name, age FROM 'testdata/people.parquet'
+----
+1 alice 34
+2 bob NULL
+3 carol 27
+
+# The reference scenario, with ORDER BY
 onlyif order_by
 query ITI
 SELECT id, name, age FROM 'testdata/people.parquet' ORDER BY id
@@ -10,22 +17,49 @@ SELECT id, name, age FROM 'testdata/people.parquet' ORDER BY id
 2 bob NULL
 3 carol 27
 
+# Scenario: Star expands to the file's columns
+query ITI
+SELECT * FROM 'testdata/people.parquet' WHERE id = 3
+----
+3 carol 27
+
 # Scenario: Filter on a nullable column
-onlyif parquet
 query T
 SELECT name FROM 'testdata/people.parquet' WHERE age IS NULL
 ----
 bob
 
 # Scenario: Expressions on file columns
-onlyif parquet
 query TI
 SELECT upper(name) AS n, age + 1 AS next FROM 'testdata/people.parquet' WHERE id = 1
 ----
 ALICE 35
 
 # Scenario: Empty file
-onlyif parquet
 query IT
 SELECT id, name FROM 'testdata/empty.parquet'
 ----
+
+# Scenario: Table named after the file
+query T
+SELECT people.name FROM 'testdata/people.parquet' WHERE people.id = 2
+----
+bob
+
+# Scenario: Alias and column list
+query IT
+SELECT p.k, p.name FROM 'testdata/people.parquet' AS p(k) WHERE p.k = 1
+----
+1 alice
+
+# Scenario: Column names match case-insensitively
+query T
+SELECT NAME FROM 'testdata/people.parquet' WHERE ID = 1
+----
+alice
+
+# Scenario: Extension compared case-insensitively
+query T
+SELECT name FROM 'testdata/upper_ext.PARQUET' WHERE id = 1
+----
+alice

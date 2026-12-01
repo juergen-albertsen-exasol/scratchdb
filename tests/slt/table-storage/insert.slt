@@ -24,7 +24,6 @@ onlyif tables
 statement ok
 CREATE TABLE people (id INTEGER, name VARCHAR, age INTEGER)
 
-onlyif parquet
 onlyif tables
 query I
 INSERT INTO people SELECT * FROM 'testdata/people.parquet'

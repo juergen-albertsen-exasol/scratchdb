@@ -1,7 +1,6 @@
 # spec: openspec/specs/table-storage/spec.md — Create a table from a query
 
 # Scenario: Table from a Parquet file
-onlyif parquet
 onlyif tables
 query I
 CREATE TABLE people AS SELECT * FROM 'testdata/people.parquet'

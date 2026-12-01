@@ -8,7 +8,8 @@ decimals, `/` that never truncates, 64-bit integer arithmetic, quoted
 literals that adapt to their context, case-insensitive names); and errors
 with a stable category (`syntax`, `binding`, `type`, `execution`, `io`,
 `constraint`, `resources`, `internal`) and an optional hint, reported the
-same way by every interface. Z1 covers queries without stored tables;
+same way by every interface. Queries read literals, derived tables or one Parquet file
+(capability `parquet-reader`), but no stored tables yet;
 `openspec/reference/query-execution` holds the rest of the target.
 ## Requirements
 ### Requirement: Execute SQL queries without tables
@@ -16,14 +17,16 @@ The system SHALL execute `SELECT` and `VALUES` statements that do not
 reference a stored table and SHALL return every result as named, typed
 columns and rows. A `SELECT` SHALL consist of a select list (expressions, `*`,
 `t.*`, each expression optionally aliased with or without `AS`), an optional
-`FROM` with exactly one derived table, and an optional `WHERE`. A derived table
-SHALL be `(VALUES ...)` or `(SELECT ...)`, optionally followed by `[AS] alias`
-and an optional column list `alias(c1, c2, ...)`. Without a column list, the
+`FROM` with exactly one table reference, and an optional `WHERE`. A table
+reference SHALL be a derived table, `(VALUES ...)` or `(SELECT ...)`, or a
+quoted Parquet file path (capability `parquet-reader`), optionally followed by
+`[AS] alias` and an optional column list `alias(c1, c2, ...)` that renames
+the leading columns. Without a column list, the
 columns of a `VALUES` list SHALL be named `column1`, `column2`, ...; a `VALUES`
 statement on its own SHALL return the same columns. All rows of a `VALUES`
 list SHALL have the same number of values, otherwise the statement SHALL fail
 with category `syntax` and a message containing `VALUES`. A column list
-naming more columns than the derived table has SHALL fail with category
+naming more columns than the table reference has SHALL fail with category
 `binding` and a message containing the alias. `*` without `FROM` SHALL fail
 with category `binding` and a message containing `*`.
 
@@ -70,6 +73,10 @@ with category `binding` and a message containing `*`.
 #### Scenario: Star without FROM
 - **WHEN** the query `SELECT *` is executed
 - **THEN** an error with category `binding` is returned and its message contains `*`
+
+#### Scenario: Parquet file as table reference
+- **WHEN** the query `SELECT t.x FROM 'testdata/people.parquet' AS t(x) WHERE t.x > 1` is executed
+- **THEN** the result is one column `x` with the rows `2`, `3` in that order
 
 ### Requirement: Literals and their types
 The system SHALL support the types `BOOLEAN`, `INTEGER` (32-bit), `BIGINT`

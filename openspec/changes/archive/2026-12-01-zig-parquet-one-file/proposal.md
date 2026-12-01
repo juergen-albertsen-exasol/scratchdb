@@ -37,7 +37,7 @@ default.
 - Parquet fixtures are regenerated, and new ones made, by a pyarrow script
   (`scripts/fixtures.py`, run with `uv`; decided in `ROADMAP.md`) behind a new
   `zig build fixtures` step. The existing fixtures were dictionary-encoded
-  by the Rust `xtask`; they are rewritten with `PLAIN` and Snappy.
+  by an earlier generator; they are rewritten with `PLAIN` and Snappy.
 - The `.slt` label `parquet` now means Z2a; records that use `read_parquet`
   move to a new label `parquet_files` (Z2c). Records needing only Z2a run.
 - **BREAKING** (library API): `Database.init` takes a `std.Io` for file access.

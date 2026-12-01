@@ -17,7 +17,7 @@ query only when the query uses it; unsupported encodings, codecs and page
 types are `io` errors, unsupported column types `binding` errors.
 
 The existing fixtures (`people.parquet`, `empty.parquet`, `sales/`) were
-written by the Rust `xtask` with dictionary encoding, uncompressed, so Z2a
+written by an earlier generator with dictionary encoding, uncompressed, so Z2a
 could not read them as they are.
 
 ## Goals / Non-Goals
@@ -234,6 +234,36 @@ needs no label of its own: no inherited record depends on its encodings; it
 flips the unsupported-encoding scenarios instead. Reference scenarios that
 need `ORDER BY` keep their `onlyif order_by` record next to the Z2a variant
 without `ORDER BY`.
+
+## Implementation notes
+
+What implementing changed or revealed (recorded before archiving):
+
+- **`StringView` moved to `types`** (`types/string_view.zig`, re-exported
+  by `exec/vector.zig`), so `parquet` can build string views without
+  importing `exec` (D1). `ColumnReader` lives in `parquet/file.zig` and
+  fills a `parquet.Output` (validity bitmap + typed arrays mirroring
+  `Vector.Data`); `exec/scan.zig` maps vectors onto it.
+- **The CLI's stream struct** (`cli.Io`) gained `system: std.Io`, and
+  `shell.run` takes it, so both pass it to `Database.init` (D3).
+- **Unit tests embed fixtures**: `build.zig` adds the files listed in
+  `unit_fixtures` as anonymous imports of the library module
+  (`@embedFile("fixtures/people.parquet")`), so parquet unit tests need no
+  file access or working directory; only tests reference them, so the
+  binary does not contain them (D11).
+- **Labels** (D12): records in `data-export/` that read files written by
+  `COPY` were gated only by `parquet`; they now carry `onlyif copy` instead,
+  since `parquet` alone would run them before `COPY` exists.
+- **Spec correction**: the "Several row groups and pages" scenario expected
+  `'value 2999 with a long tail'`, but 2999 is not a multiple of 3; the
+  scenario now expects `'value 2999'`.
+- **Error messages** as implemented (D10): `could not read "<path>": file
+  not found`, `"<path>" is not a Parquet file`, `"<path>" is not a valid
+  Parquet file: <detail>`, `"<path>": column "<c>" uses <feature>, which is
+  not supported yet` (the dictionary fixture reports `a dictionary page
+  (DICTIONARY_PAGE)`), `column "<c>" has Parquet type <type>, which is not
+  supported yet` (binding), and `cannot read "<path>": only .parquet files
+  can be queried` (binding).
 
 ## Risks / Trade-offs
 

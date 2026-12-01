@@ -1,7 +1,7 @@
 # spec: openspec/specs/parquet-reader/spec.md — read_parquet table function
 
 # Scenario: Single file
-onlyif parquet
+onlyif parquet_files
 onlyif aggregates
 query I
 SELECT COUNT(*) AS n FROM read_parquet('testdata/people.parquet')
@@ -9,7 +9,7 @@ SELECT COUNT(*) AS n FROM read_parquet('testdata/people.parquet')
 3
 
 # Scenario: Glob over several files
-onlyif parquet
+onlyif parquet_files
 onlyif aggregates
 onlyif order_by
 query TI
@@ -19,11 +19,11 @@ eu 15
 us 20
 
 # Scenario: Glob matches no files
-onlyif parquet
+onlyif parquet_files
 query error Error \[io\]: .*testdata/nothing/\*\.parquet
 SELECT * FROM read_parquet('testdata/nothing/*.parquet')
 
 # Scenario: Wrong argument type
-onlyif parquet
+onlyif parquet_files
 query error Error \[binding\]: .*read_parquet
 SELECT * FROM read_parquet(42)

@@ -1,7 +1,7 @@
 //! Push pipelines (design D3): a source pushes batches through a chain of
-//! operators into a sink. In Z1 a query is one pipeline: a `VALUES` or
-//! single-row source, then per query level a filter (selection vector) and a
-//! projection. A derived table does not break the pipeline: its stage pushes
+//! operators into a sink. A query is one pipeline: a source (`VALUES`, a
+//! single row, or a Parquet scan in `scan.zig`), then per query level a
+//! filter (selection vector) and a projection. A derived table does not break the pipeline: its stage pushes
 //! into the stage of the query around it.
 //!
 //! Memory: each stage has an arena that is reset (keeping its capacity) at
@@ -13,6 +13,7 @@ const types = @import("../types.zig");
 const bound = @import("../plan/bound.zig");
 const vector = @import("vector.zig");
 const eval_mod = @import("eval.zig");
+const scan = @import("scan.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Diagnostic = types.Diagnostic;
@@ -41,6 +42,7 @@ fn runQuery(gpa: std.mem.Allocator, q: *const bound.Query, text: []const u8, d: 
         },
         .values => |rows| try pushValues(gpa, rows, q.source_types, text, d, sink),
         .query => |inner| try runQuery(gpa, inner, text, d, sink),
+        .parquet => |p| try scan.push(gpa, p.file, p.read, q.source_types, d, .{ .ctx = sink.ctx, .push = sink.push }),
     }
 }
 
@@ -160,7 +162,7 @@ fn runSql(r: *Run, sql: []const u8) !void {
     r.d = .{ .arena = a };
     var failure: parser.Failure = .{};
     const statement = try parser.parse(a, sql, &failure);
-    const plan = try binder.bind(a, sql, statement, &r.d);
+    const plan = try binder.bind(a, .{ .io = testing.io }, sql, statement, &r.d);
     r.sink = .{ .arena = a, .types = plan.query.columns };
     r.ok = true;
     // The pipeline allocates from the testing allocator, so leaks fail the test.
@@ -181,7 +183,7 @@ test "VALUES over more than one batch" {
     try runSql(&r, sql.items);
     defer r.arena.deinit();
     try testing.expect(r.ok);
-    try testing.expectEqual(2, r.sink.batches);
+    try testing.expectEqual((n + vector.batch_size - 1) / vector.batch_size, r.sink.batches);
     try testing.expectEqual((n + 1) / 2, r.sink.rows.items.len);
     try testing.expectEqualStrings("0", r.sink.rows.items[0]);
     try testing.expectEqualStrings("4", r.sink.rows.items[1]);

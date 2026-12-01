@@ -5,6 +5,7 @@ const std = @import("std");
 
 pub const types = @import("types.zig");
 pub const sql = @import("sql.zig");
+pub const parquet = @import("parquet.zig");
 pub const plan = @import("plan.zig");
 pub const exec = @import("exec.zig");
 pub const session = @import("session.zig");
@@ -23,6 +24,7 @@ pub const version: []const u8 = @import("build_options").version;
 test {
     _ = types;
     _ = sql;
+    _ = parquet;
     _ = plan;
     _ = exec;
     _ = session;

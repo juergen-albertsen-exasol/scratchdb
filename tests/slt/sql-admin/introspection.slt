@@ -22,7 +22,6 @@ SELECT DISTINCT routine_name FROM information_schema.routines WHERE routine_name
 upper
 
 # Scenario: Describe a file
-onlyif parquet
 onlyif introspection
 query TTT
 DESCRIBE 'testdata/people.parquet'
@@ -32,7 +31,7 @@ name VARCHAR YES
 age INTEGER YES
 
 # Scenario: Describe a glob
-onlyif parquet
+onlyif parquet_files
 onlyif introspection
 query TTT
 DESCRIBE read_parquet('testdata/sales/*.parquet')
@@ -41,7 +40,6 @@ region VARCHAR YES
 amount INTEGER YES
 
 # Scenario: Describe a missing file
-onlyif parquet
 onlyif introspection
 query error Error \[io\]: .*does_not_exist\.parquet
 DESCRIBE 'testdata/does_not_exist.parquet'

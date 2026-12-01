@@ -1,16 +1,27 @@
 # spec: openspec/specs/parquet-reader/spec.md — Parquet read failures
 
 # Scenario: Missing file
-onlyif parquet
 query error Error \[io\]: .*does_not_exist\.parquet
 SELECT * FROM 'testdata/does_not_exist.parquet'
 
 # Scenario: Missing file through read_parquet
-onlyif parquet
+onlyif parquet_files
 query error Error \[io\]: .*does_not_exist\.parquet
 SELECT * FROM read_parquet('testdata/does_not_exist.parquet')
 
 # Scenario: File is not Parquet
-onlyif parquet
+query error Error \[io\]: .*not_parquet\.parquet.*Parquet
+SELECT * FROM 'testdata/not_parquet.parquet'
+
+# The reference scenario, through read_parquet
+onlyif parquet_files
 query error Error \[io\]: .*(?i:parquet)
 SELECT * FROM read_parquet('testdata/not_parquet.parquet')
+
+# Scenario: Corrupt file metadata
+query error Error \[io\]: .*corrupt\.parquet
+SELECT * FROM 'testdata/corrupt.parquet'
+
+# Scenario: Other file extension
+query error Error \[binding\]: .*people\.csv
+SELECT * FROM 'testdata/people.csv'

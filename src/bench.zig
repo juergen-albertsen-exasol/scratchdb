@@ -33,7 +33,7 @@ pub fn main(init: std.process.Init) !void {
         var d: types.Diagnostic = .{ .arena = a };
         var failure: sql.parser.Failure = .{};
         const statement = try sql.parser.parse(a, case.sql, &failure);
-        const p = try plan.binder.bind(a, case.sql, statement, &d);
+        const p = try plan.binder.bind(a, .{ .io = io }, case.sql, statement, &d);
         const expr = p.query.projections[0];
 
         // One input batch of distinct values, reused for every iteration.

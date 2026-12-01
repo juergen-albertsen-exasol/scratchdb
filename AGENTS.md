@@ -248,8 +248,9 @@ src/root.zig          # scratchdb library: public API (Database, Session, Result
 src/main.zig          # the single scratchdb binary: calls cli.run
 src/types/            # SQL types, decimal arithmetic, value text, scalar casts (imports: std)
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
-src/plan/             # binder: names, types, coercion, column names; bound plans (imports: types, sql)
-src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines (imports: types, plan)
+src/parquet/          # Parquet reader: Thrift compact protocol, metadata and type mapping, Snappy, levels, column readers (imports: types)
+src/plan/             # binder: names, types, coercion, column names, Parquet paths; bound plans (imports: types, sql, parquet)
+src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines, Parquet scan (imports: types, parquet, plan)
 src/session/          # Database, Session, Result, diagnostics, accounting allocator (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
@@ -257,6 +258,7 @@ tests/slt/            # SQL logic tests (*.slt) — the main behavioral test sui
 tests/compat/         # client compatibility programs (ADBC, Flight SQL JDBC), run by zig build compat
 testdata/             # small, checked-in fixtures (see testdata/README.md)
 scripts/check-docs.sh # mechanical doc-drift checks, part of zig build check
+scripts/fixtures.py   # writes the Parquet fixtures in testdata/ (zig build fixtures)
 scripts/compat.sh     # client compatibility tests over Flight SQL (zig build compat)
 openspec/             # specs, reference specs and changes (see above)
 ```
@@ -265,14 +267,15 @@ Directories under `src/` are introduced by an OpenSpec change whose
 `design.md` explains the boundary, and listed here. Don't split speculatively.
 Each directory `src/<name>/` has a root file `src/<name>.zig` (the Zig
 standard library's convention) with the `//!` doc comment and the exports.
-Imports point one way: `types` ← `sql` ← `plan` ← `exec` ← `session` ←
-`cli`/`slt`.
+Imports point one way: `types` ← `sql`, `parquet` ← `plan` ← `exec` ←
+`session` ← `cli`/`slt`.
 
 ## Building and testing
 
 Prerequisites: Zig 0.17.1 exactly (`brew install zig`; `minimum_zig_version`
 in `build.zig.zon`) and the `openspec` CLI (`npm install -g
-@fission-ai/openspec`). For `zig build compat` only: [`uv`](https://docs.astral.sh/uv/) (`brew install uv`) and a
+@fission-ai/openspec`). For `zig build fixtures` and `zig build compat` only: [`uv`](https://docs.astral.sh/uv/)
+(`brew install uv`); for `zig build compat` also a
 JDK (`brew install openjdk`), plus network access to fetch ADBC, pyarrow and
 the Flight SQL JDBC jar. `zig build
 compat` needs `scratchdb serve`, which the Zig engine does not have yet.
@@ -289,6 +292,7 @@ zig build slt                     # SQL logic tests; zig build slt -- <path subs
 zig build bench -Doptimize=safe   # kernel benchmark over ~10 million values (compare build modes)
 zig build run -- -c "SELECT 1"    # run the binary
 zig build fmt                     # format
+zig build fixtures                # regenerate the Parquet fixtures in testdata/ (needs uv; commit the result)
 zig build check                   # full gate (docs, fmt, tests, openspec); run before calling work done
 zig build dist                    # size-optimized, stripped release builds for every target into zig-out/dist/<target>/bin/ (on demand: size and portability spot checks)
 zig build compat                  # ADBC and Flight SQL JDBC against scratchdb serve (not in check)
@@ -363,14 +367,17 @@ many records wait on each missing label. All labels, with the step that
 implements each, are in `known_labels` (`src/slt/runner.zig`); an unknown
 label fails the run. A change that implements a feature adds its label to
 `SessionEngine.supported` (`src/slt.zig`). Remove the `onlyif` lines once a
-label is supported. Labels: `parquet` (Z2a–Z2c, to be split by Z2a); `aggregates`, `order_by`,
+label is supported. Labels: `parquet_files` (Z2c: `read_parquet`, globs); `aggregates`, `order_by`,
 `limit`, `cte`, `window`, `joins` (Z3); `types` (Z4); `settings`,
 `introspection` (Z5); `tables`, `transactions` (Z6); `copy` (Z7);
 `memory_limit` (Z8); `server` (Z9).
 
-**Fixtures:** keep files in `testdata/` small (KBs, not MBs). Record how each
-Parquet fixture was produced in `testdata/README.md`, so it can be
-regenerated. Large benchmark data is generated, never committed.
+**Fixtures:** keep files in `testdata/` small (KBs, not MBs). Parquet
+fixtures are written by `scripts/fixtures.py` (`zig build fixtures`); add a
+new one there and describe it in `testdata/README.md`. Unit tests embed the
+fixtures listed in `unit_fixtures` in `build.zig` with
+`@embedFile("fixtures/<name>")`, so they need no file access. Large
+benchmark data is generated, never committed.
 
 **What "tested" means for a change:**
 - every spec scenario has a test that would fail if the behavior regressed,
@@ -422,11 +429,15 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    spans of their text (column names and error messages quote it).
 3. `plan/binder.zig` resolves names (case-insensitive, exact spelling wins),
    types every expression, adapts quoted literals to their context, makes
-   conversions explicit `cast` nodes, and names output columns.
+   conversions explicit `cast` nodes, and names output columns. A Parquet
+   path in `FROM` is read whole into the statement arena here (through the
+   `Database`'s `std.Io`) and opened with `parquet.File.open`; the bound
+   source records which file columns the query uses.
 4. `exec/pipeline.zig` runs the bound plan as a push pipeline: a source
-   (`VALUES` or one empty row) pushes batches of at most 2,048 rows through
-   filter (selection vector) and projection stages into a sink; derived
-   tables add stages to the same pipeline.
+   (`VALUES`, one empty row, or the Parquet scan in `exec/scan.zig`) pushes
+   batches of at most 2,048 rows through filter (selection vector) and
+   projection stages into a sink; derived tables add stages to the same
+   pipeline. The scan decodes only used columns, one row group at a time.
 5. `exec/eval.zig` evaluates expressions per batch: typed loops for
    arithmetic and comparisons, row by row through `types/value.zig` for
    casts and functions; `CASE` and `coalesce` evaluate a branch only on the
@@ -450,6 +461,13 @@ Pitfalls:
   other's output.
 - **Out of memory is reported without allocating:** the failure uses static
   strings; anything else would fail too.
+- **Parquet strings point into page bytes:** string views from the scan
+  reference the file buffer or a column reader's decompressed page, which is
+  freed after the batch has been pushed (`ColumnReader.releaseRetired`).
+  Anything that keeps strings beyond a push copies them, as sinks do.
+- **Parquet files from pyarrow:** an empty table is written as one row group
+  of 0 rows whose column chunks have `data_page_offset` 0; the reader skips
+  chunks without values instead of checking their offsets.
 - **Comptime floats:** `0.1 + 0.2` written as constants is computed at
   compile time in higher precision (`0.3`); tests of floating-point
   behavior need runtime values (`var a: f64 = 0.1; _ = &a;`).

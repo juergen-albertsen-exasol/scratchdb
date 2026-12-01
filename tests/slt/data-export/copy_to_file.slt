@@ -18,7 +18,7 @@ COPY (SELECT id, name FROM people WHERE age IS NOT NULL) TO '$__TEST_DIR__/out.p
 ----
 2
 
-onlyif parquet
+onlyif copy
 onlyif order_by
 query IT
 SELECT id, name FROM '$__TEST_DIR__/out.parquet' ORDER BY id
@@ -33,7 +33,7 @@ COPY people TO '$__TEST_DIR__/people.parquet'
 ----
 3
 
-onlyif parquet
+onlyif copy
 onlyif order_by
 query ITI
 SELECT id, name, age FROM '$__TEST_DIR__/people.parquet' ORDER BY id
@@ -67,13 +67,13 @@ COPY v TO '$__TEST_DIR__/v.parquet'
 ----
 1
 
-onlyif parquet
+onlyif copy
 query I
 SELECT x FROM '$__TEST_DIR__/t.parquet'
 ----
 1
 
-onlyif parquet
+onlyif copy
 query T
 SELECT name FROM '$__TEST_DIR__/v.parquet'
 ----
@@ -87,7 +87,7 @@ COPY (SELECT id + 1, upper(name) FROM people WHERE id = 1) TO '$__TEST_DIR__/nam
 ----
 1
 
-onlyif parquet
+onlyif copy
 onlyif introspection
 query TTT
 DESCRIBE '$__TEST_DIR__/named.parquet'
@@ -103,7 +103,7 @@ COPY (SELECT CAST(1 AS BIGINT) AS b, CAST('2024-01-02' AS DATE) AS d, CAST(1.50 
 ----
 1
 
-onlyif parquet
+onlyif copy
 onlyif introspection
 query TTT
 DESCRIBE '$__TEST_DIR__/types.parquet'
@@ -120,7 +120,7 @@ COPY (SELECT id, name FROM people WHERE false) TO '$__TEST_DIR__/empty.parquet'
 ----
 0
 
-onlyif parquet
+onlyif copy
 query IT
 SELECT id, name FROM '$__TEST_DIR__/empty.parquet'
 ----

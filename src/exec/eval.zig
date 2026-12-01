@@ -412,7 +412,7 @@ fn evalSql(sql: []const u8) !*Evaluated {
     r.d = .{ .arena = a };
     var failure: parser.Failure = .{};
     const statement = try parser.parse(a, sql, &failure);
-    const plan = try binder.bind(a, sql, statement, &r.d);
+    const plan = try binder.bind(a, .{ .io = testing.io }, sql, statement, &r.d);
     const q = plan.query;
     // Build the input batch from VALUES rows (constants), or one empty row.
     var input: Batch = .{ .len = 1, .columns = &.{} };
@@ -455,7 +455,7 @@ fn expectValues(sql: []const u8, expected: []const []const u8) !void {
     const a = r.arena.allocator();
     const statement = try parser.parse(a, sql, &failure);
     var d: Diagnostic = .{ .arena = a };
-    const plan = try binder.bind(a, sql, statement, &d);
+    const plan = try binder.bind(a, .{ .io = testing.io }, sql, statement, &d);
     const t = plan.query.columns[0].type;
     for (expected, values) |want, got| {
         const text = if (got == .null) "NULL" else try types.value.toText(a, got, t);

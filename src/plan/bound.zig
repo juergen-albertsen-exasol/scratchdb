@@ -4,6 +4,7 @@
 const std = @import("std");
 const types = @import("../types.zig");
 const ast = @import("../sql/ast.zig");
+const parquet = @import("../parquet.zig");
 const SqlType = types.SqlType;
 const Value = types.Value;
 
@@ -81,6 +82,9 @@ pub const Source = union(enum) {
     values: []const []const *const Expr,
     /// The output of another query.
     query: *const Query,
+    /// A Parquet file's columns; `read` marks those the query uses (the
+    /// others are never read and come out as NULL).
+    parquet: struct { file: *const parquet.File, read: []const bool },
 };
 
 pub const Query = struct {

@@ -1,0 +1,40 @@
+# spec: openspec/specs/parquet-reader/spec.md — Parquet type mapping
+
+# Scenario: Every supported type
+query ?IIRTRRR
+SELECT b, i, l, d, s, d1, d2, d3 FROM 'testdata/types.parquet'
+----
+true -2147483648 -9223372036854775808 -1.5 (empty) -999.99 -12345678901234.5678 -1234567890123456789012345678.0123456789
+false 2147483647 9223372036854775807 2.25 a string longer than twelve bytes 123.45 0.0001 0.0000000001
+NULL NULL NULL NULL NULL NULL NULL NULL
+
+# Scenario: Integer columns keep their width
+query I
+SELECT i * 2 AS twice FROM 'testdata/types.parquet' WHERE NOT b
+----
+4294967294
+
+# Scenario: Decimal columns keep precision and scale
+query RT
+SELECT d1 * 2 AS d12, CAST(d2 AS VARCHAR) AS d2s FROM 'testdata/types.parquet' WHERE NOT b
+----
+246.90 0.0001
+
+# Scenario: Unsupported column not used
+query I
+SELECT id FROM 'testdata/events.parquet'
+----
+1
+2
+
+# Scenario: Unsupported column used
+query error Error \[binding\]: .*ts.*TIMESTAMP
+SELECT ts FROM 'testdata/events.parquet'
+
+# Scenario: Unsupported column through star
+query error Error \[binding\]: .*ts
+SELECT * FROM 'testdata/events.parquet'
+
+# Scenario: Invalid UTF-8 in a string column
+query error Error \[io\]: .*"s".*UTF-8
+SELECT s FROM 'testdata/bad_utf8.parquet'

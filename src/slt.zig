@@ -29,7 +29,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
     const filter = if (args.len == 3) args[2] else "";
 
-    var engine_state: SessionEngine = .{ .gpa = gpa };
+    var engine_state: SessionEngine = .{ .gpa = gpa, .io = io };
     defer engine_state.deinit();
     var r: runner.Runner = .{ .gpa = gpa, .io = io, .engine = engine_state.engine(), .out = out };
     try runDirectory(&r, args[1], filter);
@@ -76,10 +76,11 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
 /// The engine: a fresh `Database` per file, one `Session`.
 const SessionEngine = struct {
     gpa: std.mem.Allocator,
+    io: std.Io,
     db: ?*scratchdb.Database = null,
 
     /// Labels of features the engine supports (see `runner.known_labels`).
-    const supported = [_][]const u8{};
+    const supported = [_][]const u8{"parquet"};
 
     fn engine(e: *SessionEngine) runner.Engine {
         return .{ .ctx = e, .vtable = &.{ .reset = reset, .execute = execute, .supports = supports } };
@@ -96,7 +97,7 @@ const SessionEngine = struct {
         const e: *SessionEngine = @ptrCast(@alignCast(ctx));
         e.deinit();
         const db = try e.gpa.create(scratchdb.Database);
-        db.* = .init(e.gpa);
+        db.* = .init(e.gpa, e.io);
         e.db = db;
     }
 

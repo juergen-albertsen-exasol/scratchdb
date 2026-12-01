@@ -8,7 +8,7 @@ onlyif copy
 statement error Error \[execution\]:
 COPY (SELECT 1 / x FROM (VALUES (1), (0)) AS t(x)) TO '$__TEST_DIR__/r.parquet'
 
-onlyif parquet
+onlyif copy
 statement error Error \[io\]:
 SELECT * FROM '$__TEST_DIR__/r.parquet'
 
@@ -23,7 +23,7 @@ onlyif copy
 statement error Error \[execution\]:
 COPY (SELECT 1 / x AS a FROM (VALUES (0)) AS t(x)) TO '$__TEST_DIR__/s.parquet' (OVERWRITE)
 
-onlyif parquet
+onlyif copy
 query I
 SELECT a FROM '$__TEST_DIR__/s.parquet'
 ----

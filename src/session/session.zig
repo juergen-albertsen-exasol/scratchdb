@@ -21,10 +21,13 @@ pub const Category = types.Category;
 
 pub const Database = struct {
     accounting: AccountingAllocator,
+    /// File access (Parquet files in `FROM`).
+    io: std.Io,
 
     /// `backing` provides all memory; the database counts what it uses.
-    pub fn init(backing: std.mem.Allocator) Database {
-        return .{ .accounting = .init(backing) };
+    /// `io` is used to read files.
+    pub fn init(backing: std.mem.Allocator, io: std.Io) Database {
+        return .{ .accounting = .init(backing), .io = io };
     }
 
     pub fn deinit(db: *Database) void {
@@ -141,7 +144,7 @@ pub const Session = struct {
         var ok = false;
         defer if (!ok) result.deinit();
 
-        runStatement(gpa, a, text, &d, &result) catch |err| switch (err) {
+        runStatement(gpa, a, s.db.io, text, &d, &result) catch |err| switch (err) {
             error.Sql => return fail(gpa, d.category, d.message, d.hint),
             // Reporting must not allocate: memory has just run out.
             error.OutOfMemory => return .{ .failure = .{ .arena = .init(gpa), .category = .resources, .message = "out of memory", .hint = null } },
@@ -160,13 +163,13 @@ fn fail(gpa: std.mem.Allocator, category: Category, message: []const u8, hint: ?
     return .{ .failure = f };
 }
 
-fn runStatement(gpa: std.mem.Allocator, a: std.mem.Allocator, text: []const u8, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+fn runStatement(gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, text: []const u8, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
     var failure: sql.parser.Failure = .{};
     const statement = sql.parser.parse(a, text, &failure) catch |err| switch (err) {
         error.SyntaxError => return d.fail(.syntax, "{s}", .{failure.message}),
         error.OutOfMemory => return error.OutOfMemory,
     };
-    const p = try plan.binder.bind(a, text, statement, d);
+    const p = try plan.binder.bind(a, .{ .io = io }, text, statement, d);
     const ra = result.arena.allocator();
     const columns = try ra.alloc(Column, p.query.columns.len);
     for (columns, p.query.columns) |*c, src| c.* = .{ .name = try ra.dupe(u8, src.name), .type = src.type };
@@ -229,7 +232,7 @@ fn expectColumns(s: *Session, text: []const u8, expected: []const u8) !void {
 }
 
 test "results have named, typed columns and rows" {
-    var db = Database.init(testing.allocator);
+    var db = Database.init(testing.allocator, testing.io);
     defer db.deinit();
     var s = db.session();
     var outcome = try s.execute("SELECT y, x FROM (VALUES (1, 'a'), (2, 'a string longer than twelve')) AS t(x, y)");
@@ -246,7 +249,7 @@ test "results have named, typed columns and rows" {
 }
 
 test "column names and types through the session API" {
-    var db = Database.init(testing.allocator);
+    var db = Database.init(testing.allocator, testing.io);
     defer db.deinit();
     var s = db.session();
     // query-execution: Empty result keeps its columns
@@ -266,7 +269,7 @@ test "column names and types through the session API" {
 }
 
 test "failures carry category, message and hint" {
-    var db = Database.init(testing.allocator);
+    var db = Database.init(testing.allocator, testing.io);
     defer db.deinit();
     var s = db.session();
     const cases = [_]struct { text: []const u8, category: Category, fragment: []const u8, hint: ?[]const u8 }{
@@ -292,7 +295,7 @@ test "failures carry category, message and hint" {
 }
 
 test "statement memory is released" {
-    var db = Database.init(testing.allocator);
+    var db = Database.init(testing.allocator, testing.io);
     defer db.deinit();
     var s = db.session();
     try testing.expectEqual(0, db.bytesUsed());
@@ -313,7 +316,7 @@ test "running out of memory is a resources failure" {
     var saw_resources = false;
     while (fail_index < 200) : (fail_index += 7) {
         var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
-        var db = Database.init(failing.allocator());
+        var db = Database.init(failing.allocator(), testing.io);
         var s = db.session();
         var outcome = s.execute("SELECT x * 2 FROM (VALUES (1), (2), (3)) AS t(x)") catch continue;
         defer outcome.deinit();

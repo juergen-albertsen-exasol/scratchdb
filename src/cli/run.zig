@@ -23,6 +23,8 @@ pub const usage =
 ;
 
 pub const Io = struct {
+    /// File access for the database (Parquet files in `FROM`).
+    system: std.Io,
     stdin: *std.Io.Reader,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
@@ -63,7 +65,7 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
     }
 
     if (command == null) {
-        if (io.lines) |lines| return shell.run(gpa, lines, format, io.stdout, io.stderr);
+        if (io.lines) |lines| return shell.run(gpa, io.system, lines, format, io.stdout, io.stderr);
     }
 
     var script_owned: ?[]u8 = null;
@@ -89,7 +91,7 @@ fn usageError(io: Io, comptime fmt: []const u8, args: anytype) !u8 {
 
 /// Runs the statements of `script` in order; stops at the first failure.
 pub fn runScript(gpa: std.mem.Allocator, script: []const u8, format: output.Format, io: Io) !u8 {
-    var db = session.Database.init(gpa);
+    var db = session.Database.init(gpa, io.system);
     defer db.deinit();
     var s = db.session();
     const statements = try session.splitScript(gpa, script);
@@ -130,7 +132,7 @@ fn runCaptured(args: []const []const u8, stdin: []const u8) !Captured {
     var c: Captured = .{ .code = 0, .stdout = .init(testing.allocator), .stderr = .init(testing.allocator) };
     errdefer c.deinit();
     var in: std.Io.Reader = .fixed(stdin);
-    c.code = try run(testing.allocator, args, .{ .stdin = &in, .stdout = &c.stdout.writer, .stderr = &c.stderr.writer });
+    c.code = try run(testing.allocator, args, .{ .system = testing.io, .stdin = &in, .stdout = &c.stdout.writer, .stderr = &c.stderr.writer });
     return c;
 }
 
@@ -245,7 +247,7 @@ test "error output with category and hint" {
 }
 
 test "same result through the library and the CLI" {
-    var db = session.Database.init(testing.allocator);
+    var db = session.Database.init(testing.allocator, testing.io);
     defer db.deinit();
     var s = db.session();
     var outcome = try s.execute("SELECT 1 + 2 AS three");
@@ -265,7 +267,7 @@ test "-c with a terminal on stdin runs no shell" {
     defer err.deinit();
     var in: std.Io.Reader = .fixed("");
     var sc: shell.Script = .{ .reads = &.{.{ .line = "SELECT 2 AS b;" }}, .out = &out.writer };
-    const io: Io = .{ .stdin = &in, .stdout = &out.writer, .stderr = &err.writer, .lines = sc.source() };
+    const io: Io = .{ .system = testing.io, .stdin = &in, .stdout = &out.writer, .stderr = &err.writer, .lines = sc.source() };
     try testing.expectEqual(0, try run(testing.allocator, &.{ "-c", "SELECT 1 AS a", "--format", "csv" }, io));
     try testing.expectEqualStrings("a\n1\n", out.written());
     try testing.expectEqual(0, sc.next);
