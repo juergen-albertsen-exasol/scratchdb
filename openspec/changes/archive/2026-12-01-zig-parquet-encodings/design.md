@@ -325,3 +325,61 @@ with the proposal):
 - LZ4_RAW (written by DuckDB and arrow-rs on request) stays unsupported;
   an own decoder would be small (~100 lines, like Snappy), and can be
   proposed as its own step if files need it.
+
+## Implementation notes
+
+What implementation changed or settled (tasks 3.1 to 6.4):
+
+- **Codec API (D2).** `codec.decompress(gpa, codec, src, len)` returns a
+  new buffer of exactly `len` bytes instead of filling a caller's `dst`:
+  zstd needs headroom past the output. std's zstd in direct mode writes into
+  a fixed writer and needs `min(window, zstd.block_size_max)` free bytes
+  after the current position for every block, so the buffer is allocated
+  with 128 KiB headroom and shrunk (`resize`, or copy) afterwards;
+  `window_len` is std's default 8 MiB (larger windows: corrupt);
+  `verify_checksum` must stay false (std panics with "TODO" otherwise).
+  gzip needs no headroom. Contrary to D2, std's flate does **not** check the
+  gzip trailer (it only stores CRC32 and size): `codec.zig` checks both per
+  member. Before building on std, `codec.decompress` was run on 3 million
+  randomly mutated gzip and zstd inputs in `ReleaseSafe` (asserts on):
+  no panic, hang or leak; plus the fuzz test in `codec.zig`.
+- **v2 repetition levels (D3).** `rle_boolean_encoding` stores 2 bytes of
+  repetition levels (`00 00`, empty runs) for a flat column. They are
+  skipped, not rejected, as old writers' `BIT_PACKED` repetition-level
+  encodings are ignored in v1 (D7); Arrow C++ and DuckDB read the file.
+- **Byte-array decoders (D5, D6).** No per-page length arrays and no
+  page-wide rebuilt `DELTA_BYTE_ARRAY` buffer: both let a tiny crafted page
+  (bit width 0, a huge declared count, prefixes reusing long values) demand
+  allocations far beyond its size. `delta.LengthDecoder` and
+  `delta.PrefixDecoder` read the lengths twice instead (once to check and
+  find where the bytes start, once to hand out values); the prefix decoder
+  rebuilds only the current value in a buffer bounded by the page's suffix
+  bytes. Strings longer than a `StringView`'s 12 inline bytes are copied
+  into 64 KiB buffers of the reader, retired after the batch like
+  decompressed pages; short strings and decimals need no copy.
+- **Dictionary (D1, D4).** `dictionary.zig` holds only the index decoder;
+  the dictionary is decoded in `file.zig` by the same `PLAIN` path as data
+  pages, into `file.Values` (the former anonymous `Output.data` union, now
+  named). A dictionary page may declare at most 8 values per byte of page,
+  so its allocation stays bounded by the page. `levels.zig` did not need a
+  bulk `readBatch`: the per-value decoder serves indices and `RLE` booleans
+  (step 5's benchmark decides on run-based decoding).
+- **`BYTE_STREAM_SPLIT` count.** The number of encoded values must equal the
+  page's non-NULL count; checked when the page's last slot is read, like
+  v2's `num_nulls`.
+- **Invalid physical type.** `PARQUET-1481` has a schema leaf whose physical
+  type id is out of range; Z2a mapped it to an unsupported column
+  (`binding`), the spec asks for `io`: `mapSchema` now reports it as a
+  corrupt file.
+- **Facts about the `parquet-testing` files** (corrections to the proposal):
+  `concatenated_gzip_members` is one data page **v2** (its test decompresses
+  the values section, after the levels); `page_v2_empty_compressed` was
+  written by Arrow C++ 14, `int32_with_null_pages` and
+  `datapage_v2_empty_datapage` by parquet-mr (`testdata/README.md` lists
+  writers from `created_by`).
+- **Tests.** Hand-made one-column files (`handMade` in `file.zig`, a small
+  Thrift writer) cover every framing and placement error, wrong encodings
+  for a physical type, and `BYTE_STREAM_SPLIT` size mismatches; a fuzz test
+  feeds arbitrary bodies through such pages for every encoding and both
+  page versions. The `parquet-testing` tests live in
+  `src/parquet/conformance.zig`.

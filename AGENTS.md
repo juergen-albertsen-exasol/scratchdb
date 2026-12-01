@@ -248,7 +248,7 @@ src/root.zig          # scratchdb library: public API (Database, Session, Result
 src/main.zig          # the single scratchdb binary: calls cli.run
 src/types/            # SQL types, decimal arithmetic, value text, scalar casts (imports: std)
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
-src/parquet/          # Parquet reader: Thrift compact protocol, metadata and type mapping, Snappy, levels, column readers (imports: types)
+src/parquet/          # Parquet reader: Thrift compact protocol, metadata and type mapping, codecs (Snappy, gzip, zstd), levels, dictionary and delta decoders, column readers (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet paths; bound plans (imports: types, sql, parquet)
 src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines, Parquet scan (imports: types, parquet, plan)
 src/session/          # Database, Session, Result, diagnostics, accounting allocator (imports: all above)
@@ -462,9 +462,30 @@ Pitfalls:
 - **Out of memory is reported without allocating:** the failure uses static
   strings; anything else would fail too.
 - **Parquet strings point into page bytes:** string views from the scan
-  reference the file buffer or a column reader's decompressed page, which is
-  freed after the batch has been pushed (`ColumnReader.releaseRetired`).
-  Anything that keeps strings beyond a push copies them, as sinks do.
+  reference the file buffer, a column reader's decompressed page or its
+  copies of long `DELTA_BYTE_ARRAY` strings, which are freed after the batch
+  has been pushed (`ColumnReader.releaseRetired`), or its dictionary page,
+  freed with the reader. Anything that keeps strings beyond a push copies
+  them, as sinks do.
+- **What the Parquet reader reads:** data pages v1 and v2, a dictionary page
+  per chunk (decoded once, then indexed), and every current value encoding,
+  each chosen per page (`ValueDecoder` in `src/parquet/file.zig`); codecs in
+  `src/parquet/codec.zig`. Nothing is allocated in proportion to counts a
+  page header declares: delta byte arrays are decoded in two streaming
+  passes (check, then read).
+- **std decompressors:** `std.compress.zstd.Decompress` in direct mode needs
+  `min(window, 128 KiB)` free bytes after the output in its writer, so zstd
+  pages are decoded into a buffer with that headroom and shrunk;
+  `verify_checksum = true` panics (not implemented in std). `std.compress.flate`
+  reads but does not check the gzip trailer: `codec.zig` checks CRC32 and
+  length of every member.
+- **Parquet page quirks of real writers:** v2 pages keep levels outside the
+  compressed section, and a compressed section may be empty (not a valid
+  Snappy stream: do not decompress it). Old Impala and parquet-mr files name
+  `BIT_PACKED` as the repetition-level encoding (and for required columns
+  the definition-level one), where no levels exist: ignored. Some v2 pages
+  of flat columns carry a few bytes of repetition levels anyway
+  (`rle_boolean_encoding`): skipped. `dictionary_page_offset` 0 means none.
 - **Parquet files from pyarrow:** an empty table is written as one row group
   of 0 rows whose column chunks have `data_page_offset` 0; the reader skips
   chunks without values instead of checking their offsets.

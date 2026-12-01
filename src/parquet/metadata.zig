@@ -72,9 +72,17 @@ pub const Encoding = enum(i32) {
     delta_byte_array = 7,
     rle_dictionary = 8,
     byte_stream_split = 9,
+    alp = 10,
     _,
 
-    pub fn name(e: Encoding) []const u8 {
+    /// The encoding's name, or `encoding <n>` for one this reader does not
+    /// know.
+    pub fn format(e: Encoding, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (e.name()) |n| return w.writeAll(n);
+        return w.print("encoding {d}", .{@backingInt(e)});
+    }
+
+    pub fn name(e: Encoding) ?[]const u8 {
         return switch (e) {
             .plain => "PLAIN",
             .plain_dictionary => "PLAIN_DICTIONARY",
@@ -85,7 +93,8 @@ pub const Encoding = enum(i32) {
             .delta_byte_array => "DELTA_BYTE_ARRAY",
             .rle_dictionary => "RLE_DICTIONARY",
             .byte_stream_split => "BYTE_STREAM_SPLIT",
-            _ => "unknown",
+            .alp => "ALP",
+            _ => null,
         };
     }
 };
@@ -180,11 +189,28 @@ pub const DataPageHeader = struct {
     definition_level_encoding: Encoding,
 };
 
+pub const DictionaryPageHeader = struct {
+    num_values: i32,
+    encoding: Encoding,
+};
+
+pub const DataPageHeaderV2 = struct {
+    num_values: i32,
+    num_nulls: i32,
+    num_rows: i32,
+    encoding: Encoding,
+    definition_levels_byte_length: i32,
+    repetition_levels_byte_length: i32,
+    is_compressed: bool = true,
+};
+
 pub const PageHeader = struct {
     type: PageType,
     uncompressed_page_size: i32,
     compressed_page_size: i32,
     data_page: ?DataPageHeader = null,
+    dictionary_page: ?DictionaryPageHeader = null,
+    data_page_v2: ?DataPageHeaderV2 = null,
 };
 
 // Decoding ---------------------------------------------------------------
@@ -470,6 +496,8 @@ pub fn decodePageHeader(r: *Reader) thrift.Error!PageHeader {
     var uncompressed: ?i32 = null;
     var compressed: ?i32 = null;
     var data_page: ?DataPageHeader = null;
+    var dictionary_page: ?DictionaryPageHeader = null;
+    var data_page_v2: ?DataPageHeaderV2 = null;
     try r.beginStruct();
     while (try r.nextField()) |f| switch (f.id) {
         1 => {
@@ -488,6 +516,14 @@ pub fn decodePageHeader(r: *Reader) thrift.Error!PageHeader {
             try r.expect(f, .@"struct");
             data_page = try decodeDataPageHeader(r);
         },
+        7 => {
+            try r.expect(f, .@"struct");
+            dictionary_page = try decodeDictionaryPageHeader(r);
+        },
+        8 => {
+            try r.expect(f, .@"struct");
+            data_page_v2 = try decodeDataPageHeaderV2(r);
+        },
         else => try r.skip(f.type, false),
     };
     const h: PageHeader = .{
@@ -495,6 +531,8 @@ pub fn decodePageHeader(r: *Reader) thrift.Error!PageHeader {
         .uncompressed_page_size = uncompressed orelse return missing(r),
         .compressed_page_size = compressed orelse return missing(r),
         .data_page = data_page,
+        .dictionary_page = dictionary_page,
+        .data_page_v2 = data_page_v2,
     };
     if (h.uncompressed_page_size < 0 or h.compressed_page_size < 0) return r.fail("negative page size");
     return h;
@@ -529,6 +567,54 @@ fn decodeDataPageHeader(r: *Reader) thrift.Error!DataPageHeader {
     const n = num_values orelse return missing(r);
     if (n < 0) return r.fail("negative number of values in a page");
     return .{ .num_values = n, .encoding = encoding orelse return missing(r), .definition_level_encoding = def orelse return missing(r) };
+}
+
+fn decodeDictionaryPageHeader(r: *Reader) thrift.Error!DictionaryPageHeader {
+    var num_values: ?i32 = null;
+    var encoding: ?Encoding = null;
+    try r.beginStruct();
+    while (try r.nextField()) |f| switch (f.id) {
+        1 => {
+            try r.expect(f, .i32);
+            num_values = try r.readI32();
+        },
+        2 => {
+            try r.expect(f, .i32);
+            encoding = @fromBackingInt(@intCast(try r.readI32()));
+        },
+        else => try r.skip(f.type, false),
+    };
+    const n = num_values orelse return missing(r);
+    if (n < 0) return r.fail("negative number of values in a dictionary page");
+    return .{ .num_values = n, .encoding = encoding orelse return missing(r) };
+}
+
+fn decodeDataPageHeaderV2(r: *Reader) thrift.Error!DataPageHeaderV2 {
+    var fields: [6]?i32 = @splat(null);
+    var is_compressed = true;
+    try r.beginStruct();
+    while (try r.nextField()) |f| switch (f.id) {
+        1...6 => {
+            try r.expect(f, .i32);
+            fields[@intCast(f.id - 1)] = try r.readI32();
+        },
+        7 => is_compressed = try f.boolean(),
+        else => try r.skip(f.type, false),
+    };
+    var v: [6]i32 = undefined;
+    for (fields, &v) |field, *x| {
+        x.* = field orelse return missing(r);
+        if (x.* < 0) return r.fail("a negative count or length in a data page header");
+    }
+    return .{
+        .num_values = v[0],
+        .num_nulls = v[1],
+        .num_rows = v[2],
+        .encoding = @fromBackingInt(v[3]),
+        .definition_levels_byte_length = v[4],
+        .repetition_levels_byte_length = v[5],
+        .is_compressed = is_compressed,
+    };
 }
 
 // Schema mapping -----------------------------------------------------------
@@ -587,6 +673,10 @@ pub fn mapSchema(a: std.mem.Allocator, r: *Reader, schema: []const SchemaElement
         leaves = std.math.add(u32, leaves, 1) catch return r.fail("too many columns");
         i += 1;
         const physical = e.type orelse return r.fail("a schema leaf has no type");
+        switch (physical) {
+            _ => return r.fail("a schema leaf has an invalid physical type"),
+            else => {},
+        }
         const rep = e.repetition orelse .required;
         if (rep == .repeated) {
             c.kind = .{ .unsupported = try std.fmt.allocPrint(a, "repeated {s}", .{physical.name()}) };

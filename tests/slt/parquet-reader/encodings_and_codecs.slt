@@ -27,9 +27,159 @@ query I
 SELECT n FROM 'testdata/many_rows.parquet' WHERE (s IS NULL) <> (n % 7 = 0)
 ----
 
+# Scenario: Dictionary encoding
+query ITI
+SELECT id, name, age FROM 'testdata/people_dictionary.parquet'
+----
+1 alice 34
+2 bob NULL
+3 carol 27
+
+# Scenario: Dictionary chunk that falls back to plain pages
+query I
+SELECT n FROM 'testdata/dictionary_fallback.parquet' WHERE s <> 'unique string number ' || CAST(n AS VARCHAR)
+----
+
+query T
+SELECT s FROM 'testdata/dictionary_fallback.parquet' WHERE n = 0 OR n = 2999
+----
+unique string number 0
+unique string number 2999
+
+# Scenario: Dictionary encoding of every type over several pages
+query IIIRTTRR
+SELECT n, i_dict, l_dict, d_dict, s_dict, r_dict, x_dict, y_dict FROM 'testdata/encodings.parquet' WHERE n = 1 OR n = 3 OR n = 5 OR n = 999
+----
+1 -2147483648 -9223372036854775808 -99.75 customer-00000-x us -9999999999999999999999999999.9999999999 -9999999.99
+3 -6259 -6259000043813 -99.25 customer-00001 eu -772716042428.2716042351 -62.59
+5 9579 9579000067053 -98.75 customer-00001-with a tail beyond twelve bytes NULL 1182592581949.2592581831 95.79
+999 -3269 -3269000022883 149.75 customer-00333 eu -403580243281.3580243241 -32.69
+
+# Scenario: Delta-encoded integers and decimals
+query IIIR
+SELECT n, i_delta, l_delta, y_delta FROM 'testdata/encodings.parquet' WHERE n <= 3 OR n = 999
+----
+0 NULL NULL NULL
+1 -2147483648 -9223372036854775808 -9999999.99
+2 2147483647 9223372036854775807 9999999.99
+3 -6259 -6259000043813 -62.59
+999 -3269 -3269000022883 -32.69
+
+# Scenario: Delta-encoded strings and fixed-length decimals
+query ITTR
+SELECT n, s_dlba, s_dba, x_dba FROM 'testdata/encodings.parquet' WHERE (n >= 1 AND n <= 4) OR n = 7 OR n = 999
+----
+1 customer-00000-x customer-00000-x -9999999999999999999999999999.9999999999
+2 customer-00000-with a tail beyond twelve bytes customer-00000-with a tail beyond twelve bytes 9999999999999999999999999999.9999999999
+3 customer-00001 customer-00001 -772716042428.2716042351
+4 (empty) (empty) 204938269760.4938269740
+7 NULL NULL 667407401400.7407401334
+999 customer-00333 customer-00333 -403580243281.3580243241
+
+# Scenario: Byte-stream-split values
+query IRIIRR
+SELECT n, d_bss, i_bss, l_bss, x_bss, y_bss FROM 'testdata/encodings.parquet' WHERE n = 1 OR n = 2 OR n = 17 OR n = 999
+----
+1 -99.75 -2147483648 -9223372036854775808 -9999999999999999999999999999.9999999999 -9999999.99
+2 -99.5 2147483647 9223372036854775807 9999999999999999999999999999.9999999999 9999999.99
+17 NULL 4552 4552000031864 561975303584.1975303528 45.52
+999 149.75 -3269 -3269000022883 -403580243281.3580243241 -32.69
+
+# Scenario: RLE-encoded booleans
+query I?
+SELECT n, b_rle FROM 'testdata/encodings.parquet' WHERE n >= 1 AND n <= 5
+----
+1 false
+2 false
+3 true
+4 false
+5 NULL
+
+# Scenario: Every encoding agrees with PLAIN
+query I
+SELECT n FROM 'testdata/encodings.parquet' WHERE i_delta <> i OR i_bss <> i OR i_dict <> i OR l_delta <> l OR l_bss <> l OR l_dict <> l OR d_bss <> d OR d_dict <> d OR s_dlba <> s OR s_dba <> s OR s_dict <> s OR b_rle <> b OR x_bss <> x OR x_dba <> x OR x_dict <> x OR y_delta <> y OR y_bss <> y OR y_dict <> y OR (i IS NULL) <> (i_delta IS NULL OR i_bss IS NULL OR i_dict IS NULL OR x_bss IS NULL OR x_dba IS NULL OR x_dict IS NULL OR y_delta IS NULL OR y_bss IS NULL OR y_dict IS NULL) OR (l IS NULL) <> (l_delta IS NULL OR l_bss IS NULL OR l_dict IS NULL) OR (d IS NULL) <> (d_bss IS NULL OR d_dict IS NULL) OR (s IS NULL) <> (s_dlba IS NULL OR s_dba IS NULL OR s_dict IS NULL) OR (b IS NULL) <> (b_rle IS NULL)
+----
+
+# Scenario: Dictionary encoding of every type over several pages (Data page version 2 with zstd)
+query IIIRTTRR
+SELECT n, i_dict, l_dict, d_dict, s_dict, r_dict, x_dict, y_dict FROM 'testdata/encodings_v2.parquet' WHERE n = 1 OR n = 3 OR n = 5 OR n = 999
+----
+1 -2147483648 -9223372036854775808 -99.75 customer-00000-x us -9999999999999999999999999999.9999999999 -9999999.99
+3 -6259 -6259000043813 -99.25 customer-00001 eu -772716042428.2716042351 -62.59
+5 9579 9579000067053 -98.75 customer-00001-with a tail beyond twelve bytes NULL 1182592581949.2592581831 95.79
+999 -3269 -3269000022883 149.75 customer-00333 eu -403580243281.3580243241 -32.69
+
+# Scenario: Delta-encoded integers and decimals (Data page version 2 with zstd)
+query IIIR
+SELECT n, i_delta, l_delta, y_delta FROM 'testdata/encodings_v2.parquet' WHERE n <= 3 OR n = 999
+----
+0 NULL NULL NULL
+1 -2147483648 -9223372036854775808 -9999999.99
+2 2147483647 9223372036854775807 9999999.99
+3 -6259 -6259000043813 -62.59
+999 -3269 -3269000022883 -32.69
+
+# Scenario: Delta-encoded strings and fixed-length decimals (Data page version 2 with zstd)
+query ITTR
+SELECT n, s_dlba, s_dba, x_dba FROM 'testdata/encodings_v2.parquet' WHERE (n >= 1 AND n <= 4) OR n = 7 OR n = 999
+----
+1 customer-00000-x customer-00000-x -9999999999999999999999999999.9999999999
+2 customer-00000-with a tail beyond twelve bytes customer-00000-with a tail beyond twelve bytes 9999999999999999999999999999.9999999999
+3 customer-00001 customer-00001 -772716042428.2716042351
+4 (empty) (empty) 204938269760.4938269740
+7 NULL NULL 667407401400.7407401334
+999 customer-00333 customer-00333 -403580243281.3580243241
+
+# Scenario: Byte-stream-split values (Data page version 2 with zstd)
+query IRIIRR
+SELECT n, d_bss, i_bss, l_bss, x_bss, y_bss FROM 'testdata/encodings_v2.parquet' WHERE n = 1 OR n = 2 OR n = 17 OR n = 999
+----
+1 -99.75 -2147483648 -9223372036854775808 -9999999999999999999999999999.9999999999 -9999999.99
+2 -99.5 2147483647 9223372036854775807 9999999999999999999999999999.9999999999 9999999.99
+17 NULL 4552 4552000031864 561975303584.1975303528 45.52
+999 149.75 -3269 -3269000022883 -403580243281.3580243241 -32.69
+
+# Scenario: RLE-encoded booleans (Data page version 2 with zstd)
+query I?
+SELECT n, b_rle FROM 'testdata/encodings_v2.parquet' WHERE n >= 1 AND n <= 5
+----
+1 false
+2 false
+3 true
+4 false
+5 NULL
+
+# Scenario: Every encoding agrees with PLAIN (Data page version 2 with zstd)
+query I
+SELECT n FROM 'testdata/encodings_v2.parquet' WHERE i_delta <> i OR i_bss <> i OR i_dict <> i OR l_delta <> l OR l_bss <> l OR l_dict <> l OR d_bss <> d OR d_dict <> d OR s_dlba <> s OR s_dba <> s OR s_dict <> s OR b_rle <> b OR x_bss <> x OR x_dba <> x OR x_dict <> x OR y_delta <> y OR y_bss <> y OR y_dict <> y OR (i IS NULL) <> (i_delta IS NULL OR i_bss IS NULL OR i_dict IS NULL OR x_bss IS NULL OR x_dba IS NULL OR x_dict IS NULL OR y_delta IS NULL OR y_bss IS NULL OR y_dict IS NULL) OR (l IS NULL) <> (l_delta IS NULL OR l_bss IS NULL OR l_dict IS NULL) OR (d IS NULL) <> (d_bss IS NULL OR d_dict IS NULL) OR (s IS NULL) <> (s_dlba IS NULL OR s_dba IS NULL OR s_dict IS NULL) OR (b IS NULL) <> (b_rle IS NULL)
+----
+
+# Scenario: Gzip and zstd pages
+query ITI
+SELECT id, name, age FROM 'testdata/people_gzip.parquet'
+----
+1 alice 34
+2 bob NULL
+3 carol 27
+
+query ITI
+SELECT id, name, age FROM 'testdata/people_zstd.parquet'
+----
+1 alice 34
+2 bob NULL
+3 carol 27
+
 # Scenario: Unsupported encoding
-query error Error \[io\]: .*people_dictionary\.parquet.*DICTIONARY
-SELECT name FROM 'testdata/people_dictionary.parquet'
+query error Error \[io\]: .*unknown_encoding\.parquet.*ALP
+SELECT name FROM 'testdata/unknown_encoding.parquet'
+
+# Scenario: Unsupported encoding in a column the query does not use
+query II
+SELECT id, age FROM 'testdata/unknown_encoding.parquet'
+----
+1 34
+2 NULL
+3 27
 
 # Scenario: Unsupported codec
 query error Error \[io\]: .*people_brotli\.parquet.*BROTLI

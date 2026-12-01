@@ -18,6 +18,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 D = decimal.Decimal
+# Negating the 38-digit extremes must not round them.
+decimal.getcontext().prec = 80
 
 PLAIN = dict(
     use_dictionary=False,
@@ -97,6 +99,131 @@ def sales(rows) -> pa.Table:
     )
 
 
+def encodings() -> tuple[pa.Table, dict]:
+    """The `encodings` table and its write options: every column with a
+    suffix uses the encoding the suffix names (see testdata/README.md)."""
+    rows = range(1000)
+
+    def i_of(n):
+        if n % 11 == 0:
+            return None
+        return {1: -(2**31), 2: 2**31 - 1}.get(n, (n * 7919) % 20011 - 10005)
+
+    def l_of(n):
+        if n % 13 == 0:
+            return None
+        return {1: -(2**63), 2: 2**63 - 1}.get(n, ((n * 7919) % 20011 - 10005) * 1000000007)
+
+    def s_of(n):
+        if n % 7 == 0:
+            return None
+        if n == 4:
+            return ""
+        return f"customer-{n // 3:05d}" + ["", "-x", "-with a tail beyond twelve bytes"][n % 3]
+
+    def x_of(n):
+        i = i_of(n)
+        if i is None:
+            return None
+        big = D("9999999999999999999999999999.9999999999")
+        return {1: -big, 2: big}.get(n, i * D("123456789.0123456789"))
+
+    def y_of(n):
+        i = i_of(n)
+        if i is None:
+            return None
+        return {1: D("-9999999.99"), 2: D("9999999.99")}.get(n, D(i) / 100)
+
+    stems = {
+        "i": (pa.int32(), i_of, ["delta", "bss", "dict"]),
+        "l": (pa.int64(), l_of, ["delta", "bss", "dict"]),
+        "d": (pa.float64(), lambda n: None if n % 17 == 0 else n * 0.25 - 100, ["bss", "dict"]),
+        "s": (pa.string(), s_of, ["dlba", "dba", "dict"]),
+        "b": (pa.bool_(), lambda n: None if n % 5 == 0 else n % 3 == 0, ["rle"]),
+        "x": (pa.decimal128(38, 10), x_of, ["bss", "dba", "dict"]),
+        "y": (pa.decimal128(9, 2), y_of, ["delta", "bss", "dict"]),
+    }
+    names = {
+        "delta": "DELTA_BINARY_PACKED",
+        "dlba": "DELTA_LENGTH_BYTE_ARRAY",
+        "dba": "DELTA_BYTE_ARRAY",
+        "bss": "BYTE_STREAM_SPLIT",
+        "rle": "RLE",
+    }
+    fields = [pa.field("n", pa.int64(), nullable=False)]
+    columns = {"n": list(rows)}
+    dictionary = []
+    encoding = {"n": "PLAIN"}
+    for stem, (t, f, suffixes) in stems.items():
+        values = [f(n) for n in rows]
+        for suffix in [None, *suffixes]:
+            name = stem if suffix is None else f"{stem}_{suffix}"
+            fields.append(pa.field(name, t))
+            columns[name] = values
+            if suffix == "dict":
+                dictionary.append(name)
+            else:
+                encoding[name] = names.get(suffix, "PLAIN")
+    r_values = [None if n % 5 == 0 else ["eu", "us", "apac"][n % 3] for n in rows]
+    fields.append(pa.field("r_dict", pa.string()))
+    columns["r_dict"] = r_values
+    dictionary.append("r_dict")
+    options = dict(
+        use_dictionary=dictionary,
+        column_encoding=encoding,
+        row_group_size=600,
+        data_page_size=4096,
+        write_batch_size=128,
+        write_statistics=False,
+    )
+    return pa.table(columns, schema=pa.schema(fields)), options
+
+
+def dictionary_fallback() -> pa.Table:
+    n = list(range(3000))
+    schema = pa.schema([pa.field("n", pa.int64(), nullable=False), pa.field("s", pa.string(), nullable=False)])
+    return pa.table({"n": n, "s": [f"unique string number {i}" for i in n]}, schema=schema)
+
+
+def thrift_varint(b: bytes, pos: int) -> tuple[int, int]:
+    result = shift = 0
+    while True:
+        byte = b[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        shift += 7
+        if byte & 0x80 == 0:
+            return result, pos
+
+
+def unknown_encoding(source: bytes, offset: int) -> bytes:
+    """`source` with the value encoding of the data page header at `offset`
+    rewritten from PLAIN (zigzag 0) to ALP (10, zigzag 20)."""
+    pos, field = offset, 0
+    path = []  # field ids of the enclosing structs
+    while True:
+        header = source[pos]
+        pos += 1
+        if header == 0:  # end of struct
+            field = path.pop()
+            continue
+        delta, ftype = header >> 4, header & 0x0F
+        if delta == 0:
+            raise ValueError("long-form field header")
+        field += delta
+        if ftype == 12:  # struct
+            path.append(field)
+            field = 0
+            continue
+        if ftype not in (5, 6):  # i32, i64 varints only before the encoding
+            raise ValueError(f"unexpected field type {ftype}")
+        if path == [5] and field == 2:  # DataPageHeader.encoding
+            if source[pos] != 0:
+                raise ValueError("the page is not PLAIN")
+            return source[:pos] + bytes([20]) + source[pos + 1 :]
+        _, pos = thrift_varint(source, pos)
+
+
 def corrupt() -> bytes:
     # Magic at both ends; the footer starts a FileMetaData (field 1, version
     # = 1; field 2, a list of 4 schema elements) and then ends.
@@ -116,6 +243,22 @@ def main() -> None:
     write(out, "people_uncompressed.parquet", people(), compression="none")
     write(out, "people_dictionary.parquet", people(), use_dictionary=True)
     write(out, "people_brotli.parquet", people(), compression="brotli")
+    write(out, "people_gzip.parquet", people(), compression="gzip")
+    write(out, "people_zstd.parquet", people(), compression="zstd")
+    table, options = encodings()
+    write(out, "encodings.parquet", table, **options)
+    write(out, "encodings_v2.parquet", table, **{**options, "data_page_version": "2.0", "compression": "zstd"})
+    write(
+        out,
+        "dictionary_fallback.parquet",
+        dictionary_fallback(),
+        use_dictionary=["s"],
+        dictionary_pagesize_limit=2048,
+        row_group_size=10000,
+    )
+    uncompressed = out / "people_uncompressed.parquet"
+    offset = pq.ParquetFile(uncompressed).metadata.row_group(0).column(1).data_page_offset
+    (out / "unknown_encoding.parquet").write_bytes(unknown_encoding(uncompressed.read_bytes(), offset))
     write(out, "types.parquet", types())
     write(out, "events.parquet", events())
     write(out, "bad_utf8.parquet", bad_utf8())

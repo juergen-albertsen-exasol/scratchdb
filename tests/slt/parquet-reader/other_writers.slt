@@ -1,0 +1,278 @@
+# spec: openspec/specs/parquet-reader/spec.md — Parquet files from other writers
+#
+# The scenario "Damaged files never end the process" is a unit test in
+# src/parquet/conformance.zig, which reads every column of every file.
+
+# Scenario: Delta-encoded integers from parquet-mr
+query IIIII
+SELECT bitwidth0, bitwidth1, bitwidth63, bitwidth64, int_value FROM 'testdata/parquet-testing/delta_binary_packed.parquet' WHERE int_value = -2070986743 OR int_value = 697406929
+----
+6374628540732951412 0 0 0 -2070986743
+6374628540732951412 -104 5110441496851123501 -204551969942868992 697406929
+
+# Scenario: Delta-encoded strings from parquet-mr
+query T
+SELECT FRUIT FROM 'testdata/parquet-testing/delta_length_byte_array.parquet' WHERE FRUIT = 'apple_banana_mango0' OR FRUIT = 'apple_banana_mango998001'
+----
+apple_banana_mango0
+apple_banana_mango998001
+
+query TTTT
+SELECT c_customer_id, c_salutation, c_login, c_email_address FROM 'testdata/parquet-testing/delta_byte_array.parquet' WHERE c_customer_id = 'AAAAAAAAIODAAAAA' OR c_customer_id = 'AAAAAAAABAAAAAAA'
+----
+AAAAAAAAIODAAAAA Sir NULL Mark.Bailey@rg9qCNVJ0s7qeY.com
+AAAAAAAABAAAAAAA Mr. NULL Javier.Lewis@VFAxlnZEvOx.org
+
+# Scenario: Delta encodings in optional and required columns
+query IITT
+SELECT c_customer_sk, c_birth_year, c_first_name, c_email_address FROM 'testdata/parquet-testing/delta_encoding_optional_column.parquet' WHERE c_customer_sk = 100 OR c_customer_sk = 1
+----
+100 1958 Jeannette Jeannette.Johnson@8BvSqgp.com
+1 1936 Javier Javier.Lewis@VFAxlnZEvOx.org
+
+query IIT
+SELECT "c_customer_sk:", "c_birth_year:", "c_first_name:" FROM 'testdata/parquet-testing/delta_encoding_required_column.parquet' WHERE "c_customer_sk:" = 100 OR "c_customer_sk:" = 1
+----
+100 1958 Jeannette
+1 1936 Javier
+
+# Scenario: Byte-stream-split columns agree with plain ones
+query RIIR
+SELECT double_plain, int32_plain, int64_plain, decimal_plain FROM 'testdata/parquet-testing/byte_stream_split_extended.gzip.parquet' WHERE double_byte_stream_split <> double_plain OR int32_byte_stream_split <> int32_plain OR int64_byte_stream_split <> int64_plain OR decimal_byte_stream_split <> decimal_plain OR int32_plain = 24191 OR int32_plain = 10300
+----
+9.82038858616854 24191 293650000000 1003.858
+8.225037940357872 10300 836245000000 1079.493
+
+# Scenario: Byte-stream-split doubles with zstd
+query R
+SELECT f64 FROM 'testdata/parquet-testing/byte_stream_split.zstd.parquet' WHERE f64 > 2.3 OR f64 < -2.5
+----
+-2.659172237996741
+-2.7396771671895563
+2.4124536795437486
+-2.655619092974933
+2.6962240525635797
+-2.5591846663440965
+-3.0461430547999266
+
+# Scenario: RLE-encoded booleans with gzip
+query ?
+SELECT datatype_boolean FROM 'testdata/parquet-testing/rle_boolean_encoding.parquet'
+----
+true
+false
+NULL
+true
+true
+false
+false
+true
+true
+true
+false
+false
+true
+true
+false
+NULL
+true
+true
+false
+false
+true
+true
+false
+NULL
+true
+true
+false
+false
+true
+true
+true
+false
+false
+false
+false
+true
+true
+false
+NULL
+true
+true
+false
+false
+true
+true
+true
+false
+false
+NULL
+true
+true
+false
+false
+true
+true
+true
+false
+true
+true
+false
+NULL
+true
+true
+false
+false
+true
+true
+true
+
+# Scenario: Impala files with dictionary encoding
+query I?IIIR
+SELECT id, bool_col, tinyint_col, int_col, bigint_col, double_col FROM 'testdata/parquet-testing/alltypes_plain.parquet'
+----
+4 true 0 0 0 0.0
+5 false 1 1 10 10.1
+6 true 0 0 0 0.0
+7 false 1 1 10 10.1
+2 true 0 0 0 0.0
+3 false 1 1 10 10.1
+0 true 0 0 0 0.0
+1 false 1 1 10 10.1
+
+query I?IIIR
+SELECT id, bool_col, tinyint_col, int_col, bigint_col, double_col FROM 'testdata/parquet-testing/alltypes_dictionary.parquet'
+----
+0 true 0 0 0 0.0
+1 false 1 1 10 10.1
+
+# Scenario: Data page version 2 from parquet-mr
+query TIR?
+SELECT a, b, c, d FROM 'testdata/parquet-testing/datapage_v2.snappy.parquet'
+----
+abc 1 2.0 true
+abc 2 3.0 true
+abc 3 4.0 true
+NULL 4 5.0 false
+abc 5 2.0 true
+
+# Scenario: Empty pages
+query I
+SELECT int64 FROM 'testdata/parquet-testing/empty_data_pages_v1.parquet'
+----
+1
+2
+3
+
+query I
+SELECT int64 FROM 'testdata/parquet-testing/empty_data_pages_v2.parquet'
+----
+1
+2
+3
+
+query I
+SELECT integer_column FROM 'testdata/parquet-testing/page_v2_empty_compressed.parquet'
+----
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+
+# Scenario: Pages of only NULLs
+query I
+SELECT int32_field FROM 'testdata/parquet-testing/int32_with_null_pages.parquet' WHERE int32_field = -2136906554 OR int32_field = 2145722375
+----
+-2136906554
+2145722375
+
+# Scenario: Dictionary page offset of zero
+query I
+SELECT l_partkey FROM 'testdata/parquet-testing/dict-page-offset-zero.parquet'
+----
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+1552
+
+# Scenario: Decimals from Spark
+query R
+SELECT value FROM 'testdata/parquet-testing/int32_decimal.parquet' WHERE value = 1 OR value = 24
+----
+1.00
+24.00
+
+query R
+SELECT value FROM 'testdata/parquet-testing/int64_decimal.parquet' WHERE value = 1 OR value = 24
+----
+1.00
+24.00
+
+query R
+SELECT value FROM 'testdata/parquet-testing/fixed_length_decimal.parquet' WHERE value = 1 OR value = 24
+----
+1.00
+24.00
+
+query R
+SELECT value FROM 'testdata/parquet-testing/fixed_length_decimal_legacy.parquet' WHERE value = 1 OR value = 24
+----
+1.00
+24.00
+
+# Scenario: Truncated data page metadata from an old writer
+query II
+SELECT nation_key, region_key FROM 'testdata/parquet-testing/nation.dict-malformed.parquet' WHERE nation_key = 0 OR nation_key = 24
+----
+0 0
+24 1
+
+# Scenario: Struct column from another writer
+query error Error \[binding\]: .*b_struct
+SELECT * FROM 'testdata/parquet-testing/nulls.snappy.parquet'
+
+# Scenario: Corrupt file metadata from another writer
+query error Error \[io\]: .*PARQUET-1481\.parquet
+SELECT * FROM 'testdata/parquet-testing/bad_data/PARQUET-1481.parquet'

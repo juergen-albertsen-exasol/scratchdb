@@ -1,16 +1,19 @@
 //! An opened Parquet file and its column readers (design D2, D7, D10).
 //!
 //! `File.open` checks the magic bytes, decodes the footer and maps the
-//! schema; a `ColumnReader` walks one column chunk's pages and decodes
-//! `PLAIN` values (data page v1, uncompressed or Snappy) into arrays the
-//! caller provides. Everything the file says is checked before use; errors
+//! schema; a `ColumnReader` walks one column chunk's pages (data page v1
+//! and v2, dictionary pages; uncompressed, Snappy, gzip or zstd) and decodes
+//! their values in any supported encoding into arrays the caller provides
+//! (design D3 to D6 of zig-parquet-encodings). Everything the file says is checked before use; errors
 //! fill the diagnostic with category `io`.
 const std = @import("std");
 const types = @import("../types.zig");
 const thrift = @import("thrift.zig");
 const metadata = @import("metadata.zig");
-const snappy = @import("snappy.zig");
+const codec = @import("codec.zig");
 const levels = @import("levels.zig");
+const delta = @import("delta.zig");
+const dictionary = @import("dictionary.zig");
 const Diagnostic = types.Diagnostic;
 const StringView = types.StringView;
 const Allocator = std.mem.Allocator;
@@ -73,19 +76,21 @@ fn corrupt(d: *Diagnostic, path: []const u8, detail: []const u8) Error {
     return d.fail(.io, "\"{s}\" is not a valid Parquet file: {s}", .{ path, detail });
 }
 
+/// Values in an SQL type's physical layout (`SqlType.physical`).
+pub const Values = union(enum) {
+    boolean: []u8,
+    i32: []i32,
+    i64: []i64,
+    i128: []i128,
+    f64: []f64,
+    string: []StringView,
+};
+
 /// Where a column reader puts values: a validity bitmap (bits set for
-/// present values; the caller clears it) and the values in the SQL type's
-/// physical layout (`SqlType.physical`).
+/// present values; the caller clears it) and the values.
 pub const Output = struct {
     validity: []u64,
-    data: union(enum) {
-        boolean: []u8,
-        i32: []i32,
-        i64: []i64,
-        i128: []i128,
-        f64: []f64,
-        string: []StringView,
-    },
+    data: Values,
 };
 
 /// How values are decoded: physical type × output layout.
@@ -101,6 +106,76 @@ const Kind = enum {
     int64_dec128,
     flba_dec64,
     flba_dec128,
+
+    fn physical(k: Kind) metadata.PhysicalType {
+        return switch (k) {
+            .boolean => .boolean,
+            .int32, .int32_dec64, .int32_dec128 => .int32,
+            .int64, .int64_dec64, .int64_dec128 => .int64,
+            .double => .double,
+            .string => .byte_array,
+            .flba_dec64, .flba_dec128 => .fixed_len_byte_array,
+        };
+    }
+
+    /// The `Values` field values of this kind go to.
+    fn field(k: Kind) std.meta.Tag(Values) {
+        return switch (k) {
+            .boolean => .boolean,
+            .int32 => .i32,
+            .int64, .int32_dec64, .int64_dec64, .flba_dec64 => .i64,
+            .int32_dec128, .int64_dec128, .flba_dec128 => .i128,
+            .double => .f64,
+            .string => .string,
+        };
+    }
+};
+
+/// The element type of a `Values` field.
+fn Elem(comptime field: std.meta.Tag(Values)) type {
+    return std.meta.Elem(@FieldType(Values, @tagName(field)));
+}
+
+/// A physical type's values as decoded, before conversion to the output.
+fn Raw(comptime p: metadata.PhysicalType) type {
+    return switch (p) {
+        .boolean => bool,
+        .int32 => i32,
+        .int64 => i64,
+        .double => f64,
+        else => []const u8,
+    };
+}
+
+/// How the current page's values are encoded (design D6).
+const ValueDecoder = union(enum) {
+    plain,
+    dictionary: dictionary.Indices,
+    rle_boolean: levels.Decoder,
+    delta_binary: delta.BinaryDecoder,
+    delta_length: delta.LengthDecoder,
+    delta_byte_array: delta.PrefixDecoder,
+    byte_stream_split: struct { n: usize, index: usize = 0, width: usize },
+};
+
+/// Whether a value decoder applies to a physical type (design D5).
+fn applies(tag: std.meta.Tag(ValueDecoder), p: metadata.PhysicalType) bool {
+    return switch (tag) {
+        .plain, .dictionary => true,
+        .rle_boolean => p == .boolean,
+        .delta_binary => p == .int32 or p == .int64,
+        .delta_length => p == .byte_array,
+        .delta_byte_array => p == .byte_array or p == .fixed_len_byte_array,
+        .byte_stream_split => p == .int32 or p == .int64 or p == .double or p == .fixed_len_byte_array,
+    };
+}
+
+/// A column chunk's dictionary: its values decoded once, in the output
+/// layout, and the decompressed page they may point into.
+const Dictionary = struct {
+    values: Values,
+    len: u32,
+    page: ?[]u8,
 };
 
 /// Reads one column chunk of one row group, page by page.
@@ -118,15 +193,32 @@ pub const ColumnReader = struct {
     pos: usize,
     end: usize,
     chunk_values_left: i64,
-    /// Values (NULLs included) left in the current page.
+    /// Whether a data page has been read (a dictionary page must come first).
+    seen_data_page: bool = false,
+    dictionary: ?Dictionary = null,
+    /// The current page: values (NULLs included) left and in total, present
+    /// values read, and the NULL count a v2 header declares.
     page_left: u32 = 0,
+    page_values: u32 = 0,
+    page_present: u32 = 0,
+    page_nulls: ?u32 = null,
+    /// Whether the current page has definition levels (optional columns).
+    has_levels: bool = false,
     def_levels: levels.Decoder = undefined,
     values: []const u8 = &.{},
     value_pos: usize = 0,
+    decoder: ValueDecoder = .plain,
     /// The current page's decompressed bytes, owned.
     page_buf: ?[]u8 = null,
-    /// Finished pages whose bytes batches may still reference.
+    /// Long `DELTA_BYTE_ARRAY` strings, copied so they outlive the page
+    /// (`rebuilt_used` bytes of `rebuilt` are taken).
+    rebuilt: ?[]u8 = null,
+    rebuilt_used: usize = 0,
+    /// Buffers batches may still reference: finished pages and full
+    /// `rebuilt` buffers.
     retired: std.ArrayList([]u8) = .empty,
+    /// One `FIXED_LEN_BYTE_ARRAY` value gathered from `BYTE_STREAM_SPLIT`.
+    gathered: [16]u8 = undefined,
 
     pub fn init(file: *const File, column: usize, row_group: usize, gpa: Allocator, d: *Diagnostic) Error!ColumnReader {
         const col = file.columns[column];
@@ -149,7 +241,7 @@ pub const ColumnReader = struct {
         };
         if (s.type == .decimal) r.decimal_limit = std.math.pow(i128, 10, s.type.decimal.precision);
         if (chunk.num_values == 0) return r;
-        if (chunk.codec != .uncompressed and chunk.codec != .snappy) {
+        if (!codec.supported(chunk.codec)) {
             return r.failUnsupported("compression codec {s}", .{chunk.codec.name()});
         }
         r.pos = @intCast(chunkStart(chunk));
@@ -158,10 +250,16 @@ pub const ColumnReader = struct {
     }
 
     pub fn deinit(r: *ColumnReader) void {
+        r.endPage() catch {};
+        if (r.rebuilt) |b| r.gpa.free(b);
+        r.rebuilt = null;
         r.releaseRetired();
         r.retired.deinit(r.gpa);
-        if (r.page_buf) |b| r.gpa.free(b);
-        r.page_buf = null;
+        if (r.dictionary) |dict| {
+            freeValues(r.gpa, dict.values);
+            if (dict.page) |p| r.gpa.free(p);
+        }
+        r.dictionary = null;
     }
 
     /// Frees pages finished before the last `read`; call once nothing
@@ -187,18 +285,46 @@ pub const ColumnReader = struct {
             if (r.page_left == 0) try r.nextPage();
             const count = @min(n - done, r.page_left);
             switch (r.kind) {
-                inline else => |k| try r.decode(k, count, out, at + done),
+                inline else => |k| switch (r.decoder) {
+                    inline else => |_, tag| try r.decode(k, tag, count, out, at + done),
+                },
             }
             done += count;
             r.page_left -= count;
+            if (r.page_left == 0) try r.finishPage();
+        }
+    }
+
+    /// Releases the current page: its buffer is retired (batches may point
+    /// into it), its decoder's state freed.
+    fn endPage(r: *ColumnReader) Allocator.Error!void {
+        switch (r.decoder) {
+            .delta_byte_array => |*p| p.deinit(r.gpa),
+            else => {},
+        }
+        r.decoder = .plain;
+        if (r.page_buf) |b| {
+            r.page_buf = null;
+            r.retired.append(r.gpa, b) catch |err| {
+                r.gpa.free(b);
+                return err;
+            };
+        }
+    }
+
+    /// Checks what can only be checked once a page's values are read.
+    fn finishPage(r: *ColumnReader) Error!void {
+        if (r.page_nulls) |nulls| {
+            if (r.page_values - r.page_present != nulls) return r.failCorrupt("a page's number of NULLs differs from its header");
+        }
+        switch (r.decoder) {
+            .byte_stream_split => |b| if (b.index != b.n) return r.failCorrupt("a page holds more values than it declares"),
+            else => {},
         }
     }
 
     fn nextPage(r: *ColumnReader) Error!void {
-        if (r.page_buf) |b| {
-            try r.retired.append(r.gpa, b);
-            r.page_buf = null;
-        }
+        try r.endPage();
         while (true) {
             if (r.chunk_values_left <= 0 or r.pos >= r.end) return r.failCorrupt("fewer values in pages than the column chunk declares");
             var tr: thrift.Reader = .init(r.file.bytes[r.pos..r.end]);
@@ -209,47 +335,174 @@ pub const ColumnReader = struct {
             const body = r.file.bytes[body_start..][0..size];
             r.pos = body_start + size;
             switch (h.type) {
-                .data_page => {},
-                .index_page => continue,
-                .dictionary_page => return r.failUnsupported("a dictionary page (DICTIONARY_PAGE)", .{}),
-                .data_page_v2 => return r.failUnsupported("data page version 2 (DATA_PAGE_V2)", .{}),
+                .data_page => if (try r.startPageV1(h, body)) return,
+                .data_page_v2 => if (try r.startPageV2(h, body)) return,
+                .dictionary_page => try r.readDictionary(h, body),
+                .index_page => {},
                 _ => return r.failUnsupported("page type {d}", .{@backingInt(h.type)}),
             }
-            const dp = h.data_page orelse return r.failCorrupt("a data page has no data page header");
-            if (dp.encoding != .plain) return r.failUnsupported("encoding {s}", .{dp.encoding.name()});
-            if (dp.num_values > r.chunk_values_left) return r.failCorrupt("more values in pages than the column chunk declares");
-            if (dp.num_values == 0) continue;
-
-            var data: []const u8 = body;
-            if (r.codec == .snappy) {
-                const len: usize = @intCast(h.uncompressed_page_size);
-                const declared = snappy.decodedLen(body) catch return r.failCorrupt("invalid Snappy data");
-                if (declared != len) return r.failCorrupt("Snappy data does not match the page size");
-                const buf = try r.gpa.alloc(u8, len);
-                r.page_buf = buf;
-                snappy.decode(buf, body) catch return r.failCorrupt("invalid Snappy data");
-                data = buf;
-            }
-            if (r.column.optional) {
-                if (dp.definition_level_encoding != .rle) {
-                    return r.failUnsupported("definition level encoding {s}", .{dp.definition_level_encoding.name()});
-                }
-                if (data.len < 4) return r.failCorrupt("a page is too short for its definition levels");
-                const len = std.mem.readInt(u32, data[0..4], .little);
-                if (len > data.len - 4) return r.failCorrupt("definition levels extend beyond their page");
-                r.def_levels = levels.Decoder.init(data[4..][0..len], 1) catch return r.failCorrupt("invalid definition levels");
-                data = data[4 + len ..];
-            }
-            r.values = data;
-            r.value_pos = 0;
-            r.page_left = @intCast(dp.num_values);
-            r.chunk_values_left -= dp.num_values;
-            return;
         }
     }
 
+    /// `src` decompressed to `len` bytes; the buffer is stored in `slot`.
+    fn decompress(r: *ColumnReader, src: []const u8, len: usize, slot: *?[]u8) Error![]const u8 {
+        if (r.codec == .uncompressed) return src;
+        const buf = codec.decompress(r.gpa, r.codec, src, len) catch |err| switch (err) {
+            error.Corrupt => {
+                const detail = try std.fmt.allocPrint(r.d.arena, "invalid {s} data", .{r.codec.name()});
+                return r.failCorrupt(detail);
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        slot.* = buf;
+        return buf;
+    }
+
+    /// A data page of format version 1 (design D3); false for a page
+    /// without values.
+    fn startPageV1(r: *ColumnReader, h: metadata.PageHeader, body: []const u8) Error!bool {
+        const dp = h.data_page orelse return r.failCorrupt("a data page has no data page header");
+        if (dp.num_values > r.chunk_values_left) return r.failCorrupt("more values in pages than the column chunk declares");
+        r.seen_data_page = true;
+        if (dp.num_values == 0) return false;
+        var data = try r.decompress(body, @intCast(h.uncompressed_page_size), &r.page_buf);
+        r.has_levels = r.column.optional;
+        if (r.column.optional) {
+            // Repetition levels never occur (flat columns), so their
+            // encoding is ignored; old writers name BIT_PACKED there.
+            if (dp.definition_level_encoding != .rle) {
+                return r.failUnsupported("definition level encoding {f}", .{dp.definition_level_encoding});
+            }
+            if (data.len < 4) return r.failCorrupt("a page is too short for its definition levels");
+            const len = std.mem.readInt(u32, data[0..4], .little);
+            if (len > data.len - 4) return r.failCorrupt("definition levels extend beyond their page");
+            r.def_levels = levels.Decoder.init(data[4..][0..len], 1) catch return r.failCorrupt("invalid definition levels");
+            data = data[4 + len ..];
+        }
+        try r.startValues(dp.encoding, data, @intCast(dp.num_values), null);
+        return true;
+    }
+
+    /// A data page of format version 2 (design D3): levels before the
+    /// values, outside compression.
+    fn startPageV2(r: *ColumnReader, h: metadata.PageHeader, body: []const u8) Error!bool {
+        const v = h.data_page_v2 orelse return r.failCorrupt("a data page has no data page header");
+        if (v.num_values > r.chunk_values_left) return r.failCorrupt("more values in pages than the column chunk declares");
+        r.seen_data_page = true;
+        if (v.num_values == 0) return false;
+        if (v.num_rows != v.num_values) return r.failCorrupt("a data page's number of rows differs from its number of values");
+        if (v.num_nulls > v.num_values) return r.failCorrupt("a data page has more NULLs than values");
+        // Flat columns have no repetition levels; some writers still store
+        // a few bytes of them (rle_boolean_encoding), which are skipped.
+        const rep_len: usize = @intCast(v.repetition_levels_byte_length);
+        const def_len: usize = @intCast(v.definition_levels_byte_length);
+        const levels_len = rep_len + def_len;
+        if (levels_len > body.len or levels_len > h.uncompressed_page_size) return r.failCorrupt("levels extend beyond their page");
+        const section = body[levels_len..];
+        const values_size: usize = @as(usize, @intCast(h.uncompressed_page_size)) - levels_len;
+        const data: []const u8 = if (!v.is_compressed or r.codec == .uncompressed)
+            section
+        else if (section.len == 0) blk: {
+            // An empty compressed section is not decompressed (it is not
+            // a valid stream for every codec).
+            if (values_size != 0) return r.failCorrupt("a page has no values section");
+            break :blk &.{};
+        } else try r.decompress(section, values_size, &r.page_buf);
+        r.has_levels = r.column.optional;
+        if (r.column.optional) {
+            r.def_levels = levels.Decoder.init(body[rep_len..levels_len], 1) catch return r.failCorrupt("invalid definition levels");
+        }
+        try r.startValues(v.encoding, data, @intCast(v.num_values), @intCast(v.num_nulls));
+        return true;
+    }
+
+    fn startValues(r: *ColumnReader, encoding: metadata.Encoding, data: []const u8, num_values: u32, nulls: ?u32) Error!void {
+        r.values = data;
+        r.value_pos = 0;
+        r.decoder = try r.valueDecoder(encoding, data, num_values);
+        r.page_left = num_values;
+        r.page_values = num_values;
+        r.page_present = 0;
+        r.page_nulls = nulls;
+        r.chunk_values_left -= num_values;
+    }
+
+    /// The decoder for a page's values (design D5).
+    fn valueDecoder(r: *ColumnReader, encoding: metadata.Encoding, data: []const u8, num_values: u32) Error!ValueDecoder {
+        const p = r.column.physical;
+        const tag: std.meta.Tag(ValueDecoder) = switch (encoding) {
+            .plain => .plain,
+            .plain_dictionary, .rle_dictionary => .dictionary,
+            .rle => .rle_boolean,
+            .delta_binary_packed => .delta_binary,
+            .delta_length_byte_array => .delta_length,
+            .delta_byte_array => .delta_byte_array,
+            .byte_stream_split => .byte_stream_split,
+            else => return r.failUnsupported("encoding {f}", .{encoding}),
+        };
+        if (!applies(tag, p)) return r.failUnsupported("encoding {f} for {s}", .{ encoding, p.name() });
+        const bad = "invalid encoded values";
+        return switch (tag) {
+            .plain => .plain,
+            .dictionary => {
+                const dict = r.dictionary orelse return r.failCorrupt("a dictionary-encoded page without a dictionary page");
+                return .{ .dictionary = dictionary.Indices.init(data, dict.len) catch return r.failCorrupt("invalid dictionary indices") };
+            },
+            .rle_boolean => {
+                if (data.len < 4) return r.failCorrupt("a page is too short for its values");
+                const len = std.mem.readInt(u32, data[0..4], .little);
+                if (len > data.len - 4) return r.failCorrupt("values extend beyond their page");
+                return .{ .rle_boolean = levels.Decoder.init(data[4..][0..len], 1) catch return r.failCorrupt(bad) };
+            },
+            .delta_binary => {
+                const dec = delta.BinaryDecoder.init(data) catch return r.failCorrupt(bad);
+                if (dec.count() > num_values) return r.failCorrupt(bad);
+                return .{ .delta_binary = dec };
+            },
+            .delta_length => .{ .delta_length = delta.LengthDecoder.init(data, num_values) catch return r.failCorrupt(bad) },
+            .delta_byte_array => .{ .delta_byte_array = delta.PrefixDecoder.init(data, num_values) catch return r.failCorrupt(bad) },
+            .byte_stream_split => {
+                const width: usize = switch (p) {
+                    .int32 => 4,
+                    .int64, .double => 8,
+                    else => r.column.type_length,
+                };
+                if (width == 0 or data.len % width != 0) return r.failCorrupt("byte-stream-split values do not fill their page");
+                return .{ .byte_stream_split = .{ .n = data.len / width, .width = width } };
+            },
+        };
+    }
+
+    /// The chunk's dictionary page (design D4): decoded once, with the
+    /// `PLAIN` decoder, into the output layout.
+    fn readDictionary(r: *ColumnReader, h: metadata.PageHeader, body: []const u8) Error!void {
+        if (r.dictionary != null or r.seen_data_page) return r.failCorrupt("a dictionary page that is not the column chunk's first page");
+        const dp = h.dictionary_page orelse return r.failCorrupt("a dictionary page has no dictionary page header");
+        if (dp.encoding != .plain and dp.encoding != .plain_dictionary) {
+            return r.failUnsupported("dictionary encoding {f}", .{dp.encoding});
+        }
+        var page: ?[]u8 = null;
+        errdefer if (page) |b| r.gpa.free(b);
+        const data = try r.decompress(body, @intCast(h.uncompressed_page_size), &page);
+        const n: u32 = @intCast(dp.num_values);
+        // Every value takes at least one bit: no allocation beyond the page.
+        if (n > data.len * 8) return r.failCorrupt("a dictionary page has fewer values than it declares");
+        const values = try allocValues(r.gpa, r.kind.field(), n);
+        errdefer freeValues(r.gpa, values);
+        const validity = try r.gpa.alloc(u64, (n + 63) / 64);
+        defer r.gpa.free(validity);
+        r.values = data;
+        r.value_pos = 0;
+        r.has_levels = false;
+        r.decoder = .plain;
+        switch (r.kind) {
+            inline else => |k| try r.decode(k, .plain, n, .{ .validity = validity, .data = values }, 0),
+        }
+        r.dictionary = .{ .values = values, .len = n, .page = page };
+    }
+
     fn present(r: *ColumnReader) Error!bool {
-        if (!r.column.optional) return true;
+        if (!r.has_levels) return true;
         const level = r.def_levels.next() catch return r.failCorrupt("invalid definition levels");
         return level == 1;
     }
@@ -266,39 +519,133 @@ pub const ColumnReader = struct {
         return v;
     }
 
-    fn decode(r: *ColumnReader, comptime kind: Kind, n: u32, out: Output, at: u32) Error!void {
+    fn decode(r: *ColumnReader, comptime kind: Kind, comptime tag: std.meta.Tag(ValueDecoder), n: u32, out: Output, at: u32) Error!void {
+        const field = comptime kind.field();
+        if (out.data != field) return r.failCorrupt("internal: output of the wrong type");
+        const dst = @field(out.data, @tagName(field));
         for (at..at + n) |slot| {
             if (!try r.present()) continue;
+            r.page_present += 1;
             out.validity[slot / 64] |= @as(u64, 1) << @intCast(slot % 64);
-            switch (kind) {
+            dst[slot] = if (tag == .dictionary) try r.fromDictionary(kind) else try r.convert(kind, try r.raw(kind.physical(), tag));
+        }
+    }
+
+    fn fromDictionary(r: *ColumnReader, comptime kind: Kind) Error!Elem(kind.field()) {
+        const i = r.decoder.dictionary.next() catch return r.failCorrupt("invalid dictionary indices");
+        const dict = r.dictionary orelse return r.failCorrupt("a dictionary-encoded page without a dictionary page");
+        if (dict.values != kind.field()) return r.failCorrupt("internal: dictionary of the wrong type");
+        return @field(dict.values, @tagName(kind.field()))[i];
+    }
+
+    /// The next value as its physical type stores it.
+    fn raw(r: *ColumnReader, comptime p: metadata.PhysicalType, comptime tag: std.meta.Tag(ValueDecoder)) Error!Raw(p) {
+        if (comptime !applies(tag, p)) return r.failCorrupt("internal: encoding for the wrong type");
+        const fewer = "a page has fewer values than it declares";
+        switch (tag) {
+            .plain => return switch (p) {
                 .boolean => {
                     // Bit-packed, LSB first; value_pos counts bits here.
                     const byte = r.value_pos / 8;
-                    if (byte >= r.values.len) return r.failCorrupt("a page has fewer values than it declares");
-                    out.data.boolean[slot] = @intFromBool((r.values[byte] >> @intCast(r.value_pos % 8)) & 1 == 1);
+                    if (byte >= r.values.len) return r.failCorrupt(fewer);
+                    const bit = (r.values[byte] >> @intCast(r.value_pos % 8)) & 1 == 1;
                     r.value_pos += 1;
+                    return bit;
                 },
-                .int32 => out.data.i32[slot] = std.mem.readInt(i32, (try r.bytesOf(4))[0..4], .little),
-                .int64 => out.data.i64[slot] = std.mem.readInt(i64, (try r.bytesOf(8))[0..8], .little),
-                .double => out.data.f64[slot] = @bitCast(std.mem.readInt(u64, (try r.bytesOf(8))[0..8], .little)),
-                .string => {
+                .int32 => std.mem.readInt(i32, (try r.bytesOf(4))[0..4], .little),
+                .int64 => std.mem.readInt(i64, (try r.bytesOf(8))[0..8], .little),
+                .double => @bitCast(std.mem.readInt(u64, (try r.bytesOf(8))[0..8], .little)),
+                .byte_array => {
                     const len = std.mem.readInt(u32, (try r.bytesOf(4))[0..4], .little);
-                    const bytes = try r.bytesOf(len);
-                    if (!std.unicode.utf8ValidateSlice(bytes)) {
-                        return r.d.fail(.io, "\"{s}\": column \"{s}\" contains a string that is not valid UTF-8", .{ r.file.path, r.name });
-                    }
-                    out.data.string[slot] = StringView.init(bytes);
+                    return r.bytesOf(len);
                 },
-                .int32_dec64 => out.data.i64[slot] = @intCast(try r.checkDecimal(std.mem.readInt(i32, (try r.bytesOf(4))[0..4], .little))),
-                .int32_dec128 => out.data.i128[slot] = try r.checkDecimal(std.mem.readInt(i32, (try r.bytesOf(4))[0..4], .little)),
-                .int64_dec64 => out.data.i64[slot] = @intCast(try r.checkDecimal(std.mem.readInt(i64, (try r.bytesOf(8))[0..8], .little))),
-                .int64_dec128 => out.data.i128[slot] = try r.checkDecimal(std.mem.readInt(i64, (try r.bytesOf(8))[0..8], .little)),
-                .flba_dec64 => out.data.i64[slot] = @intCast(try r.checkDecimal(bigEndian(try r.bytesOf(r.column.type_length)))),
-                .flba_dec128 => out.data.i128[slot] = try r.checkDecimal(bigEndian(try r.bytesOf(r.column.type_length))),
-            }
+                else => r.bytesOf(r.column.type_length),
+            },
+            .rle_boolean => return (r.decoder.rle_boolean.next() catch return r.failCorrupt(fewer)) == 1,
+            .delta_binary => {
+                const v = r.decoder.delta_binary.next() catch return r.failCorrupt(fewer);
+                return if (p == .int32) @bitCast(@as(u32, @truncate(v))) else @bitCast(v);
+            },
+            .delta_length => return r.decoder.delta_length.next() catch r.failCorrupt(fewer),
+            .delta_byte_array => {
+                const v = r.decoder.delta_byte_array.next(r.gpa) catch |err| switch (err) {
+                    error.Invalid => return r.failCorrupt(fewer),
+                    error.OutOfMemory => return error.OutOfMemory,
+                };
+                // The decoder reuses its buffer: long strings are copied
+                // into one that outlives the batch.
+                if (p == .byte_array and v.len > StringView.max_inline) return r.keep(v);
+                return v;
+            },
+            .byte_stream_split => {
+                const b = &r.decoder.byte_stream_split;
+                if (b.index >= b.n) return r.failCorrupt(fewer);
+                const i = b.index;
+                b.index += 1;
+                if (p == .fixed_len_byte_array) {
+                    for (r.gathered[0..b.width], 0..) |*g, j| g.* = r.values[j * b.n + i];
+                    return r.gathered[0..b.width];
+                }
+                var v: u64 = 0;
+                for (0..b.width) |j| v |= @as(u64, r.values[j * b.n + i]) << @intCast(j * 8);
+                return switch (p) {
+                    .int32 => @bitCast(@as(u32, @truncate(v))),
+                    .int64 => @bitCast(v),
+                    else => @bitCast(v),
+                };
+            },
+            .dictionary => return r.failCorrupt("internal: dictionary indices read as values"),
         }
     }
+
+    /// Copies `v` into the reader's buffer of kept strings.
+    fn keep(r: *ColumnReader, v: []const u8) Error![]const u8 {
+        if (r.rebuilt == null or r.rebuilt.?.len - r.rebuilt_used < v.len) {
+            if (r.rebuilt) |b| try r.retired.append(r.gpa, b[0..r.rebuilt_used]);
+            r.rebuilt = null;
+            r.rebuilt = try r.gpa.alloc(u8, @max(64 * 1024, v.len));
+            r.rebuilt_used = 0;
+        }
+        const dst = r.rebuilt.?[r.rebuilt_used..][0..v.len];
+        @memcpy(dst, v);
+        r.rebuilt_used += v.len;
+        return dst;
+    }
+
+    /// A physical value converted to the output layout, with the checks
+    /// the column's SQL type needs.
+    fn convert(r: *ColumnReader, comptime kind: Kind, v: Raw(kind.physical())) Error!Elem(kind.field()) {
+        return switch (kind) {
+            .boolean => @intFromBool(v),
+            .int32, .int64, .double => v,
+            .string => {
+                if (!std.unicode.utf8ValidateSlice(v)) {
+                    return r.d.fail(.io, "\"{s}\": column \"{s}\" contains a string that is not valid UTF-8", .{ r.file.path, r.name });
+                }
+                return StringView.init(v);
+            },
+            .int32_dec64, .int64_dec64 => @intCast(try r.checkDecimal(v)),
+            .int32_dec128, .int64_dec128 => try r.checkDecimal(v),
+            .flba_dec64, .flba_dec128 => {
+                if (v.len != r.column.type_length) return r.failCorrupt("a value's length differs from its column's");
+                const d = try r.checkDecimal(bigEndian(v));
+                return if (kind == .flba_dec64) @intCast(d) else d;
+            },
+        };
+    }
 };
+
+fn allocValues(gpa: Allocator, field: std.meta.Tag(Values), n: usize) Allocator.Error!Values {
+    return switch (field) {
+        inline else => |t| @unionInit(Values, @tagName(t), try gpa.alloc(Elem(t), n)),
+    };
+}
+
+fn freeValues(gpa: Allocator, v: Values) void {
+    switch (v) {
+        inline else => |s| gpa.free(s),
+    }
+}
 
 /// A big-endian two's complement integer of 1 to 16 bytes.
 fn bigEndian(bytes: []const u8) i128 {
@@ -509,9 +856,553 @@ fn expectReadError(fixture: []const u8, bytes: []const u8, column: []const u8, f
 }
 
 test "unsupported encodings and codecs, invalid UTF-8" {
-    try expectReadError("people_dictionary.parquet", @embedFile("fixtures/people_dictionary.parquet"), "name", &.{ "people_dictionary.parquet", "\"name\"", "DICTIONARY" });
+    try expectReadError("unknown_encoding.parquet", @embedFile("fixtures/unknown_encoding.parquet"), "name", &.{ "unknown_encoding.parquet", "\"name\"", "ALP" });
     try expectReadError("people_brotli.parquet", @embedFile("fixtures/people_brotli.parquet"), "name", &.{ "people_brotli.parquet", "BROTLI" });
     try expectReadError("bad_utf8.parquet", @embedFile("fixtures/bad_utf8.parquet"), "s", &.{ "\"s\"", "UTF-8" });
+    // The other columns of unknown_encoding.parquet read.
+    var t: TestFile = undefined;
+    try openFixture(&t, "unknown_encoding.parquet", @embedFile("fixtures/unknown_encoding.parquet"));
+    defer t.deinit();
+    const age = try t.readAll(2, 2048);
+    try testing.expectEqualSlices(bool, &.{ true, false, true }, age.valid);
+}
+
+test "encoding names" {
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("ALP", try std.fmt.bufPrint(&buf, "{f}", .{metadata.Encoding.alp}));
+    try testing.expectEqualStrings("RLE_DICTIONARY", try std.fmt.bufPrint(&buf, "{f}", .{metadata.Encoding.rle_dictionary}));
+    try testing.expectEqualStrings("encoding 42", try std.fmt.bufPrint(&buf, "{f}", .{@as(metadata.Encoding, @fromBackingInt(42))}));
+}
+
+/// The page headers of one column chunk, for tests.
+fn pageHeaders(f: *const File, column: usize, row_group: usize, out: []metadata.PageHeader) ![]metadata.PageHeader {
+    const chunk = f.row_groups[row_group].columns[f.columns[column].kind.supported.leaf];
+    var pos: usize = chunkStart(chunk);
+    const end = pos + @as(usize, @intCast(chunk.total_compressed_size));
+    var n: usize = 0;
+    while (pos < end) : (n += 1) {
+        var tr: thrift.Reader = .init(f.bytes[pos..end]);
+        out[n] = try metadata.decodePageHeader(&tr);
+        pos += tr.pos + @as(usize, @intCast(out[n].compressed_page_size));
+    }
+    return out[0..n];
+}
+
+test "page headers: v1, v2 and dictionary pages of the fixtures" {
+    var buf: [64]metadata.PageHeader = undefined;
+    var t: TestFile = undefined;
+    try openFixture(&t, "encodings.parquet", @embedFile("fixtures/encodings.parquet"));
+    var pages = pageHeaders(&t.file, columnIndex(&t.file, "i_dict"), 0, &buf) catch |err| {
+        t.deinit();
+        return err;
+    };
+    try testing.expectEqual(metadata.PageType.dictionary_page, pages[0].type);
+    try testing.expectEqual(metadata.Encoding.plain, pages[0].dictionary_page.?.encoding);
+    try testing.expect(pages.len >= 2);
+    for (pages[1..]) |h| {
+        try testing.expectEqual(metadata.PageType.data_page, h.type);
+        try testing.expectEqual(metadata.Encoding.rle_dictionary, h.data_page.?.encoding);
+    }
+    pages = try pageHeaders(&t.file, columnIndex(&t.file, "s_dba"), 1, &buf);
+    try testing.expectEqual(metadata.Encoding.delta_byte_array, pages[0].data_page.?.encoding);
+    t.deinit();
+
+    try openFixture(&t, "encodings_v2.parquet", @embedFile("fixtures/encodings_v2.parquet"));
+    defer t.deinit();
+    try testing.expectEqual(metadata.Codec.zstd, t.file.row_groups[0].columns[0].codec);
+    pages = try pageHeaders(&t.file, columnIndex(&t.file, "i_bss"), 0, &buf);
+    var values: i32 = 0;
+    var nulls: i32 = 0;
+    for (pages) |h| {
+        try testing.expectEqual(metadata.PageType.data_page_v2, h.type);
+        const v = h.data_page_v2.?;
+        try testing.expectEqual(metadata.Encoding.byte_stream_split, v.encoding);
+        try testing.expectEqual(v.num_values, v.num_rows);
+        try testing.expectEqual(0, v.repetition_levels_byte_length);
+        try testing.expect(v.definition_levels_byte_length > 0);
+        values += v.num_values;
+        nulls += v.num_nulls;
+    }
+    // Rows 0..599: NULL where n % 11 = 0.
+    try testing.expectEqual(600, values);
+    try testing.expectEqual(55, nulls);
+}
+
+test "gzip and zstd pages" {
+    for ([_][]const u8{ @embedFile("fixtures/people_gzip.parquet"), @embedFile("fixtures/people_zstd.parquet") }) |bytes| {
+        var t: TestFile = undefined;
+        try openFixture(&t, "people.parquet", bytes);
+        defer t.deinit();
+        const name = try t.readAll(1, 2);
+        try testing.expectEqualStrings("alice", name.out.data.string[0].slice());
+        try testing.expectEqualStrings("carol", name.out.data.string[2].slice());
+        const age = try t.readAll(2, 1);
+        try testing.expectEqualSlices(bool, &.{ true, false, true }, age.valid);
+    }
+}
+
+test "dictionary pages: people_dictionary.parquet" {
+    var t: TestFile = undefined;
+    try openFixture(&t, "people_dictionary.parquet", @embedFile("fixtures/people_dictionary.parquet"));
+    defer t.deinit();
+    const id = try t.readAll(0, 2048);
+    try testing.expectEqualSlices(i32, &.{ 1, 2, 3 }, id.out.data.i32);
+    const name = try t.readAll(1, 1);
+    try testing.expectEqualStrings("bob", name.out.data.string[1].slice());
+    const age = try t.readAll(2, 2);
+    try testing.expectEqualSlices(bool, &.{ true, false, true }, age.valid);
+    try testing.expectEqual(27, age.out.data.i32[2]);
+}
+
+test "dictionary_fallback.parquet: a dictionary chunk that falls back to PLAIN" {
+    var t: TestFile = undefined;
+    try openFixture(&t, "dictionary_fallback.parquet", @embedFile("fixtures/dictionary_fallback.parquet"));
+    defer t.deinit();
+    var buf: [256]metadata.PageHeader = undefined;
+    const pages = try pageHeaders(&t.file, 1, 0, &buf);
+    try testing.expectEqual(metadata.PageType.dictionary_page, pages[0].type);
+    try testing.expectEqual(metadata.Encoding.rle_dictionary, pages[1].data_page.?.encoding);
+    try testing.expectEqual(metadata.Encoding.plain, pages[pages.len - 1].data_page.?.encoding);
+    for ([_]u32{ 1, 2048 }) |step| {
+        const s = try t.readAll(1, step);
+        var text: [64]u8 = undefined;
+        for (s.out.data.string, 0..) |*v, i| {
+            try testing.expectEqualStrings(try std.fmt.bufPrint(&text, "unique string number {d}", .{i}), v.slice());
+        }
+    }
+}
+
+/// Every column with a suffix equals the column of its stem (values and
+/// NULLs), read in steps of `step`.
+fn expectEncodingsAgree(bytes: []const u8, step: u32) !void {
+    var t: TestFile = undefined;
+    try openFixture(&t, "encodings.parquet", bytes);
+    defer t.deinit();
+    const f = &t.file;
+    try testing.expectEqual(27, f.columns.len);
+    var compared: usize = 0;
+    for (f.columns, 0..) |c, ci| {
+        const underscore = std.mem.indexOfScalar(u8, c.name, '_') orelse continue;
+        if (std.mem.eql(u8, c.name, "r_dict")) continue;
+        const plain = try t.readAll(columnIndex(f, c.name[0..underscore]), 2048);
+        const other = try t.readAll(ci, step);
+        try testing.expectEqualSlices(bool, plain.valid, other.valid);
+        switch (plain.out.data) {
+            .string => |p| for (p, other.out.data.string, plain.valid) |*a, *b, v| {
+                if (v) try testing.expectEqualStrings(a.slice(), b.slice());
+            },
+            inline else => |p, tag| for (p, @field(other.out.data, @tagName(tag)), plain.valid) |a, b, v| {
+                if (v) try testing.expectEqual(a, b);
+            },
+        }
+        compared += 1;
+    }
+    try testing.expectEqual(18, compared);
+}
+
+test "encodings.parquet: every encoding agrees with PLAIN (v1 Snappy, v2 zstd)" {
+    for ([_]u32{ 1, 7, 2048 }) |step| {
+        try expectEncodingsAgree(@embedFile("fixtures/encodings.parquet"), step);
+        try expectEncodingsAgree(@embedFile("fixtures/encodings_v2.parquet"), step);
+    }
+}
+
+test "encodings.parquet: values of the extremes and of each stem" {
+    var t: TestFile = undefined;
+    try openFixture(&t, "encodings_v2.parquet", @embedFile("fixtures/encodings_v2.parquet"));
+    defer t.deinit();
+    const f = &t.file;
+    const i = try t.readAll(columnIndex(f, "i_delta"), 2048);
+    try testing.expectEqualSlices(i32, &.{ std.math.minInt(i32), std.math.maxInt(i32), -6259 }, i.out.data.i32[1..4]);
+    try testing.expect(!i.valid[0] and !i.valid[11]);
+    const l = try t.readAll(columnIndex(f, "l_bss"), 2048);
+    try testing.expectEqualSlices(i64, &.{ std.math.minInt(i64), std.math.maxInt(i64), -6259000043813 }, l.out.data.i64[1..4]);
+    const x = try t.readAll(columnIndex(f, "x_bss"), 2048);
+    try testing.expectEqual(-99999999999999999999999999999999999999, x.out.data.i128[1]);
+    try testing.expectEqual(5619753035841975303528, x.out.data.i128[17]);
+    const y = try t.readAll(columnIndex(f, "y_delta"), 2048);
+    try testing.expectEqualSlices(i64, &.{ -999999999, 999999999, -6259 }, y.out.data.i64[1..4]);
+    const b = try t.readAll(columnIndex(f, "b_rle"), 3);
+    try testing.expectEqualSlices(bool, &.{ false, true, true, true, true, false }, b.valid[0..6]);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 1, 0 }, b.out.data.boolean[1..5]);
+    const r = try t.readAll(columnIndex(f, "r_dict"), 2048);
+    try testing.expectEqualStrings("apac", r.out.data.string[998].slice());
+    const s = try t.readAll(columnIndex(f, "s_dba"), 5);
+    try testing.expectEqualStrings("customer-00000-with a tail beyond twelve bytes", s.out.data.string[2].slice());
+    try testing.expectEqualStrings("", s.out.data.string[4].slice());
+}
+
+// Hand-made files ----------------------------------------------------------
+
+/// A Thrift compact protocol writer for hand-made test files.
+const ThriftWriter = struct {
+    buf: [1024]u8 = undefined,
+    len: usize = 0,
+    last: [8]i16 = @splat(0),
+    depth: usize = 0,
+
+    fn byte(t: *ThriftWriter, b: u8) void {
+        t.buf[t.len] = b;
+        t.len += 1;
+    }
+    fn varint(t: *ThriftWriter, v: u64) void {
+        var x = v;
+        while (x >= 0x80) : (x >>= 7) t.byte(@as(u8, @truncate(x)) | 0x80);
+        t.byte(@truncate(x));
+    }
+    fn zigzag(t: *ThriftWriter, v: i64) void {
+        t.varint(@bitCast((v << 1) ^ (v >> 63)));
+    }
+    fn field(t: *ThriftWriter, id: i16, ty: u8) void {
+        t.byte(@as(u8, @intCast(id - t.last[t.depth])) << 4 | ty);
+        t.last[t.depth] = id;
+    }
+    fn int(t: *ThriftWriter, id: i16, v: i64) void {
+        t.field(id, 5);
+        t.zigzag(v);
+    }
+    fn long(t: *ThriftWriter, id: i16, v: i64) void {
+        t.field(id, 6);
+        t.zigzag(v);
+    }
+    fn boolean(t: *ThriftWriter, id: i16, v: bool) void {
+        t.field(id, if (v) 1 else 2);
+    }
+    fn binary(t: *ThriftWriter, id: i16, v: []const u8) void {
+        t.field(id, 8);
+        t.varint(v.len);
+        for (v) |b| t.byte(b);
+    }
+    fn begin(t: *ThriftWriter, id: i16) void {
+        t.field(id, 12);
+        t.depth += 1;
+        t.last[t.depth] = 0;
+    }
+    fn list(t: *ThriftWriter, id: i16, n: u8) void {
+        t.field(id, 9);
+        t.byte(n << 4 | 12);
+    }
+    /// Starts a struct element of a list.
+    fn element(t: *ThriftWriter) void {
+        t.depth += 1;
+        t.last[t.depth] = 0;
+    }
+    fn end(t: *ThriftWriter) void {
+        t.byte(0);
+        t.depth -= 1;
+    }
+    fn bytes(t: *const ThriftWriter) []const u8 {
+        return t.buf[0..t.len];
+    }
+};
+
+const PageSpec = union(enum) {
+    v1: struct { values: u32, encoding: metadata.Encoding, def: metadata.Encoding = .rle },
+    v2: struct { values: u32, nulls: u32, rows: ?u32 = null, encoding: metadata.Encoding, def_len: u32, rep_len: u32 = 0, compressed: bool = true, uncompressed: ?u32 = null },
+    dictionary: struct { values: u32, encoding: metadata.Encoding = .plain },
+};
+
+const HandPage = struct { spec: PageSpec, body: []const u8 };
+
+const HandColumn = struct {
+    physical: metadata.PhysicalType,
+    optional: bool = false,
+    /// UTF8 for strings, DECIMAL(4,0) for FIXED_LEN_BYTE_ARRAY(2).
+    converted: ?metadata.ConvertedType = null,
+    codec: metadata.Codec = .uncompressed,
+};
+
+/// A file of one column "c" and one row group of `rows` rows.
+fn handMade(buf: []u8, col: HandColumn, rows: u32, pages: []const HandPage) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    w.writeAll("PAR1") catch unreachable; // test helper
+    for (pages) |page| {
+        var t: ThriftWriter = .{};
+        switch (page.spec) {
+            .v1 => |v| {
+                t.int(1, 0);
+                t.int(2, @intCast(page.body.len));
+                t.int(3, @intCast(page.body.len));
+                t.begin(5);
+                t.int(1, v.values);
+                t.int(2, @backingInt(v.encoding));
+                t.int(3, @backingInt(v.def));
+                t.int(4, @backingInt(metadata.Encoding.bit_packed));
+                t.end();
+            },
+            .v2 => |v| {
+                t.int(1, 3);
+                t.int(2, v.uncompressed orelse @intCast(page.body.len));
+                t.int(3, @intCast(page.body.len));
+                t.begin(8);
+                t.int(1, v.values);
+                t.int(2, v.nulls);
+                t.int(3, v.rows orelse v.values);
+                t.int(4, @backingInt(v.encoding));
+                t.int(5, v.def_len);
+                t.int(6, v.rep_len);
+                t.boolean(7, v.compressed);
+                t.end();
+            },
+            .dictionary => |v| {
+                t.int(1, 2);
+                t.int(2, @intCast(page.body.len));
+                t.int(3, @intCast(page.body.len));
+                t.begin(7);
+                t.int(1, v.values);
+                t.int(2, @backingInt(v.encoding));
+                t.end();
+            },
+        }
+        t.byte(0);
+        w.writeAll(t.bytes()) catch unreachable; // test helper
+        w.writeAll(page.body) catch unreachable; // test helper
+    }
+    const data_end = w.end;
+    var t: ThriftWriter = .{};
+    t.int(1, 2);
+    t.list(2, 2);
+    t.element();
+    t.binary(4, "schema");
+    t.int(5, 1);
+    t.end();
+    t.element();
+    t.int(1, @backingInt(col.physical));
+    if (col.physical == .fixed_len_byte_array) t.int(2, 2);
+    t.int(3, if (col.optional) 1 else 0);
+    t.binary(4, "c");
+    if (col.converted) |c| {
+        t.int(6, @backingInt(c));
+        if (c == .decimal) {
+            t.int(7, 0);
+            t.int(8, 4);
+        }
+    }
+    t.end();
+    t.long(3, rows);
+    t.list(4, 1);
+    t.element();
+    t.list(1, 1);
+    t.element();
+    t.begin(3);
+    t.int(1, @backingInt(col.physical));
+    t.int(4, @backingInt(col.codec));
+    t.long(5, rows);
+    t.long(7, @intCast(data_end - 4));
+    t.long(9, 4);
+    t.end();
+    t.end();
+    t.long(3, rows);
+    t.end();
+    t.byte(0);
+    w.writeAll(t.bytes()) catch unreachable; // test helper
+    w.writeInt(u32, @intCast(t.len), .little) catch unreachable; // test helper
+    w.writeAll("PAR1") catch unreachable; // test helper
+    return w.buffered();
+}
+
+fn expectHandError(col: HandColumn, rows: u32, pages: []const HandPage, fragment: []const u8) !void {
+    var buf: [4096]u8 = undefined;
+    try expectReadError("hand.parquet", handMade(&buf, col, rows, pages), "c", &.{ "hand.parquet", fragment });
+}
+
+fn readHand(col: HandColumn, rows: u32, pages: []const HandPage, step: u32) !ReadColumn {
+    var buf: [4096]u8 = undefined;
+    var t: TestFile = undefined;
+    try openFixture(&t, "hand.parquet", handMade(&buf, col, rows, pages));
+    const c = try t.readAll(0, step);
+    // The arena holds the result; leak-free because `hand_arena` owns it.
+    const a = hand_arena.allocator();
+    const out: ReadColumn = .{
+        .valid = try a.dupe(bool, c.valid),
+        .out = .{ .validity = try a.dupe(u64, c.out.validity), .data = switch (c.out.data) {
+            .string => |v| blk: {
+                const copy = try a.alloc(StringView, v.len);
+                for (copy, v) |*dst, *src| dst.* = StringView.init(try a.dupe(u8, src.slice()));
+                break :blk .{ .string = copy };
+            },
+            inline else => |v, tag| @unionInit(Values, @tagName(tag), try a.dupe(std.meta.Elem(@TypeOf(v)), v)),
+        } },
+    };
+    t.deinit();
+    return out;
+}
+
+var hand_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+
+const i32x2 = "\x01\x00\x00\x00\x02\x00\x00\x00";
+
+test "hand-made pages: the builder reads back" {
+    const r = try readHand(.{ .physical = .int32 }, 2, &.{.{ .spec = .{ .v1 = .{ .values = 2, .encoding = .plain } }, .body = i32x2 }}, 1);
+    try testing.expectEqualSlices(i32, &.{ 1, 2 }, r.out.data.i32);
+}
+
+test "data page v1 framing: level encodings" {
+    // Required column: BIT_PACKED level encodings are ignored.
+    const ok = try readHand(.{ .physical = .int32 }, 2, &.{.{ .spec = .{ .v1 = .{ .values = 2, .encoding = .plain, .def = .bit_packed } }, .body = i32x2 }}, 2048);
+    try testing.expectEqualSlices(i32, &.{ 1, 2 }, ok.out.data.i32);
+    // Optional column: BIT_PACKED definition levels are not supported.
+    try expectHandError(.{ .physical = .int32, .optional = true }, 2, &.{.{ .spec = .{ .v1 = .{ .values = 2, .encoding = .plain, .def = .bit_packed } }, .body = "\x00\x00\x00\x00" ++ i32x2 }}, "definition level encoding BIT_PACKED");
+}
+
+test "data page v2 framing" {
+    const opt: HandColumn = .{ .physical = .int32, .optional = true };
+    // Levels: RLE run of 2 x 1 (bit width 1), then the values.
+    const levels_2 = "\x04\x01";
+    const page: PageSpec = .{ .v2 = .{ .values = 2, .nulls = 0, .encoding = .plain, .def_len = 2 } };
+    const ok = try readHand(opt, 2, &.{.{ .spec = page, .body = levels_2 ++ i32x2 }}, 1);
+    try testing.expectEqualSlices(i32, &.{ 1, 2 }, ok.out.data.i32);
+    // Repetition levels of a flat column are skipped.
+    var with_rep = page;
+    with_rep.v2.rep_len = 2;
+    const rep = try readHand(opt, 2, &.{.{ .spec = with_rep, .body = "\x00\x00" ++ levels_2 ++ i32x2 }}, 2048);
+    try testing.expectEqualSlices(i32, &.{ 1, 2 }, rep.out.data.i32);
+    // Values not compressed although the chunk is Snappy.
+    var raw = page;
+    raw.v2.compressed = false;
+    const plain = try readHand(.{ .physical = .int32, .optional = true, .codec = .snappy }, 2, &.{.{ .spec = raw, .body = levels_2 ++ i32x2 }}, 2048);
+    try testing.expectEqualSlices(i32, &.{ 1, 2 }, plain.out.data.i32);
+    // Snappy chunk whose page has an empty compressed section, all NULL.
+    const nulls = try readHand(.{ .physical = .int32, .optional = true, .codec = .snappy }, 2, &.{.{ .spec = .{ .v2 = .{ .values = 2, .nulls = 2, .encoding = .plain, .def_len = 2, .uncompressed = 2 } }, .body = "\x04\x00" }}, 2048);
+    try testing.expectEqualSlices(bool, &.{ false, false }, nulls.valid);
+
+    var wrong_nulls = page;
+    wrong_nulls.v2.nulls = 1;
+    try expectHandError(opt, 2, &.{.{ .spec = wrong_nulls, .body = levels_2 ++ i32x2 }}, "number of NULLs");
+    var wrong_rows = page;
+    wrong_rows.v2.rows = 1;
+    try expectHandError(opt, 2, &.{.{ .spec = wrong_rows, .body = levels_2 ++ i32x2 }}, "number of rows");
+    var long_levels = page;
+    long_levels.v2.def_len = 20;
+    try expectHandError(opt, 2, &.{.{ .spec = long_levels, .body = levels_2 ++ i32x2 }}, "levels extend beyond their page");
+    try expectHandError(.{ .physical = .int32, .optional = true, .codec = .snappy }, 2, &.{.{ .spec = .{ .v2 = .{ .values = 2, .nulls = 0, .encoding = .plain, .def_len = 2, .uncompressed = 10 } }, .body = levels_2 }}, "no values section");
+    var too_many = page;
+    too_many.v2.nulls = 3;
+    try expectHandError(opt, 2, &.{.{ .spec = too_many, .body = levels_2 ++ i32x2 }}, "more NULLs than values");
+}
+
+test "dictionary pages: placement, indices and encodings" {
+    const col: HandColumn = .{ .physical = .int32 };
+    const dict: HandPage = .{ .spec = .{ .dictionary = .{ .values = 2 } }, .body = i32x2 };
+    // Bit width 1, RLE run of 3 x index 1.
+    const data: HandPage = .{ .spec = .{ .v1 = .{ .values = 3, .encoding = .rle_dictionary } }, .body = "\x01\x06\x01" };
+    const ok = try readHand(col, 3, &.{ dict, data }, 2);
+    try testing.expectEqualSlices(i32, &.{ 2, 2, 2 }, ok.out.data.i32);
+    // The dictionary page's old name for PLAIN is accepted too.
+    const old: HandPage = .{ .spec = .{ .dictionary = .{ .values = 2, .encoding = .plain_dictionary } }, .body = i32x2 };
+    _ = try readHand(col, 3, &.{ old, data }, 2048);
+
+    const first: HandPage = .{ .spec = .{ .v1 = .{ .values = 1, .encoding = .plain } }, .body = i32x2[0..4] };
+    const two: HandPage = .{ .spec = .{ .v1 = .{ .values = 2, .encoding = .rle_dictionary } }, .body = "\x01\x04\x01" };
+    try expectHandError(col, 3, &.{ first, dict, two }, "not the column chunk's first page");
+    try expectHandError(col, 3, &.{ dict, dict, data }, "not the column chunk's first page");
+    try expectHandError(col, 3, &.{data}, "without a dictionary page");
+    try expectHandError(col, 3, &.{ dict, .{ .spec = data.spec, .body = "\x02\x06\x02" } }, "invalid dictionary indices");
+    try expectHandError(col, 3, &.{ dict, .{ .spec = data.spec, .body = "\x21\x06\x01" } }, "invalid dictionary indices");
+    try expectHandError(col, 3, &.{ .{ .spec = .{ .dictionary = .{ .values = 2, .encoding = .rle } }, .body = i32x2 }, data }, "dictionary encoding RLE");
+    try expectHandError(col, 3, &.{ .{ .spec = .{ .dictionary = .{ .values = 3 } }, .body = "\x01" }, data }, "fewer values than it declares");
+}
+
+test "byte-stream-split pages whose sizes do not match" {
+    const col: HandColumn = .{ .physical = .int32 };
+    // Streams of 2 values: bytes 01 02 | 00 00 | 00 00 | 00 00 -> 1, 2.
+    const bss = "\x01\x02\x00\x00\x00\x00\x00\x00";
+    const ok = try readHand(col, 2, &.{.{ .spec = .{ .v1 = .{ .values = 2, .encoding = .byte_stream_split } }, .body = bss }}, 1);
+    try testing.expectEqualSlices(i32, &.{ 1, 2 }, ok.out.data.i32);
+    try expectHandError(col, 2, &.{.{ .spec = .{ .v1 = .{ .values = 2, .encoding = .byte_stream_split } }, .body = bss[0..7] }}, "do not fill their page");
+    try expectHandError(col, 3, &.{.{ .spec = .{ .v1 = .{ .values = 3, .encoding = .byte_stream_split } }, .body = bss }}, "fewer values than it declares");
+    try expectHandError(col, 1, &.{.{ .spec = .{ .v1 = .{ .values = 1, .encoding = .byte_stream_split } }, .body = bss }}, "more values than it declares");
+}
+
+test "encodings on physical types they do not apply to" {
+    const page = struct {
+        fn of(comptime e: metadata.Encoding) []const HandPage {
+            return &.{.{ .spec = .{ .v1 = .{ .values = 1, .encoding = e } }, .body = "\x00\x00\x00\x00\x00\x00\x00\x00" }};
+        }
+    };
+    try expectHandError(.{ .physical = .double }, 1, page.of(.delta_binary_packed), "encoding DELTA_BINARY_PACKED for DOUBLE");
+    try expectHandError(.{ .physical = .byte_array, .converted = .utf8 }, 1, page.of(.byte_stream_split), "encoding BYTE_STREAM_SPLIT for BYTE_ARRAY");
+    try expectHandError(.{ .physical = .int32 }, 1, page.of(.rle), "encoding RLE for INT32");
+    try expectHandError(.{ .physical = .fixed_len_byte_array, .converted = .decimal }, 1, page.of(.delta_length_byte_array), "encoding DELTA_LENGTH_BYTE_ARRAY for FIXED_LEN_BYTE_ARRAY");
+    try expectHandError(.{ .physical = .boolean }, 1, page.of(.delta_byte_array), "encoding DELTA_BYTE_ARRAY for BOOLEAN");
+    try expectHandError(.{ .physical = .int64 }, 1, page.of(.bit_packed), "encoding BIT_PACKED");
+    try expectHandError(.{ .physical = .int64 }, 1, page.of(@fromBackingInt(42)), "encoding 42");
+}
+
+test "delta byte array pages with invalid prefix lengths" {
+    // Prefix lengths [0, 3] (delta 3, width 0), suffixes "ab", "c": the
+    // second value would take 3 bytes of a 2-byte value.
+    const prefixes = "\x80\x01\x04\x02\x00\x06\x00\x00\x00\x00";
+    const suffix_lengths = "\x80\x01\x04\x02\x04\x01\x00\x00\x00\x00";
+    const col: HandColumn = .{ .physical = .byte_array, .converted = .utf8 };
+    try expectHandError(col, 2, &.{.{ .spec = .{ .v1 = .{ .values = 2, .encoding = .delta_byte_array } }, .body = prefixes ++ suffix_lengths ++ "abc" }}, "invalid encoded values");
+    // Prefix lengths [0, 2] read: "ab", "abc".
+    const good = "\x80\x01\x04\x02\x00\x04\x00\x00\x00\x00";
+    const r = try readHand(col, 2, &.{.{ .spec = .{ .v1 = .{ .values = 2, .encoding = .delta_byte_array } }, .body = good ++ suffix_lengths ++ "abc" }}, 1);
+    try testing.expectEqualStrings("ab", r.out.data.string[0].slice());
+    try testing.expectEqualStrings("abc", r.out.data.string[1].slice());
+}
+
+fn fuzzPage(_: void, smith: *testing.Smith) anyerror!void {
+    var input_buf: [256]u8 = undefined;
+    const input = input_buf[0..smith.slice(&input_buf)];
+    if (input.len < 4) return;
+    const columns = [_]HandColumn{
+        .{ .physical = .boolean, .optional = true },
+        .{ .physical = .int32 },
+        .{ .physical = .int64, .optional = true },
+        .{ .physical = .double },
+        .{ .physical = .byte_array, .converted = .utf8, .optional = true },
+        .{ .physical = .fixed_len_byte_array, .converted = .decimal },
+        .{ .physical = .int32, .optional = true, .codec = .zstd },
+        .{ .physical = .byte_array, .converted = .utf8, .codec = .gzip },
+    };
+    const encodings = [_]metadata.Encoding{ .plain, .rle_dictionary, .rle, .delta_binary_packed, .delta_length_byte_array, .delta_byte_array, .byte_stream_split };
+    const col = columns[input[0] % columns.len];
+    const encoding = encodings[input[1] % encodings.len];
+    const values: u32 = input[2] % 40;
+    const body = input[4..];
+    var pages: [2]HandPage = undefined;
+    var n: usize = 0;
+    if (encoding == .rle_dictionary) {
+        const split = @min(body.len, input[3] % 32);
+        pages[0] = .{ .spec = .{ .dictionary = .{ .values = input[3] % 5 } }, .body = body[0..split] };
+        pages[1] = .{ .spec = .{ .v1 = .{ .values = values, .encoding = encoding } }, .body = body[split..] };
+        n = 2;
+    } else if (input[3] & 1 == 0) {
+        pages[0] = .{ .spec = .{ .v1 = .{ .values = values, .encoding = encoding } }, .body = body };
+        n = 1;
+    } else {
+        const def_len = @min(body.len, (input[3] >> 1) % 16);
+        pages[0] = .{ .spec = .{ .v2 = .{ .values = values, .nulls = (input[3] >> 5) % 4, .encoding = encoding, .def_len = def_len, .compressed = input[3] & 0x10 != 0 } }, .body = body };
+        n = 1;
+    }
+    var buf: [4096]u8 = undefined;
+    var t: TestFile = undefined;
+    openFixture(&t, "fuzz.parquet", handMade(&buf, col, values, pages[0..n])) catch |err| {
+        t.deinit();
+        return if (err == error.Sql) {} else err;
+    };
+    defer t.deinit();
+    for ([_]u32{ 1, 2048 }) |step| _ = t.readAll(0, step) catch |err| switch (err) {
+        error.Sql => {},
+        else => |e| return e,
+    };
+}
+
+test "fuzz: hand-made pages of every encoding never panic" {
+    try testing.fuzz({}, fuzzPage, .{
+        .corpus = &.{
+            // INT32 byte-stream-split, 2 values.
+            &.{ 1, 6, 2, 0, 1, 2, 0, 0, 0, 0, 0, 0 },
+            // INT32 dictionary: 2 entries, 3 indices.
+            &.{ 1, 1, 3, 8, 1, 0, 0, 0, 2, 0, 0, 0, 1, 6, 1 },
+            // Optional INT64 in a v2 page, levels "\x04\x01".
+            &.{ 2, 0, 2, 5, 4, 1, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0 },
+            // Strings, delta byte array "ab", "abc".
+            &.{ 4, 5, 2, 0, 0x80, 0x01, 0x04, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x80, 0x01, 0x04, 0x02, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 'a', 'b', 'c' },
+        },
+    });
 }
 
 test "events.parquet: unsupported column described" {
@@ -552,18 +1443,23 @@ test "files that are not Parquet or are corrupt" {
 }
 
 fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
-    const sources = [_][]const u8{ @embedFile("fixtures/people.parquet"), @embedFile("fixtures/types.parquet") };
+    const sources = [_][]const u8{
+        @embedFile("fixtures/people.parquet"),
+        @embedFile("fixtures/types.parquet"),
+        @embedFile("fixtures/encodings.parquet"),
+        @embedFile("fixtures/encodings_v2.parquet"),
+    };
     var mutations: [64]u8 = undefined;
     const m = mutations[0..smith.slice(&mutations)];
     if (m.len == 0) return;
     const source = sources[m[0] % sources.len];
     const bytes = try testing.allocator.dupe(u8, source);
     defer testing.allocator.free(bytes);
-    // Each (2-byte position, value) triple overwrites one byte.
+    // Each (3-byte position, value) quadruple overwrites one byte.
     var i: usize = 1;
-    while (i + 3 <= m.len) : (i += 3) {
-        const pos = std.mem.readInt(u16, m[i..][0..2], .little) % bytes.len;
-        bytes[pos] = m[i + 2];
+    while (i + 4 <= m.len) : (i += 4) {
+        const pos = std.mem.readInt(u24, m[i..][0..3], .little) % bytes.len;
+        bytes[pos] = m[i + 3];
     }
     var t: TestFile = undefined;
     openFixture(&t, "fuzz.parquet", bytes) catch |err| switch (err) {
@@ -591,7 +1487,9 @@ fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
 
 test "fuzz: opening and reading mutated files never panics or leaks" {
     try testing.fuzz({}, fuzzOne, .{ .corpus = &.{
-        &.{ 0, 0x10, 0x00, 0x00 },
-        &.{ 1, 0x20, 0x01, 0xff, 0x40, 0x00, 0x15 },
+        &.{ 0, 0x10, 0x00, 0x00, 0x00 },
+        &.{ 1, 0x20, 0x01, 0x00, 0xff, 0x40, 0x00, 0x00, 0x15 },
+        &.{ 2, 0x00, 0x10, 0x00, 0x07 },
+        &.{ 3, 0x00, 0x20, 0x01, 0x00 },
     } });
 }

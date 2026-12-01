@@ -46,10 +46,12 @@ everything else is SQL.
 A quoted path ending in `.parquet` in `FROM` reads that file (relative
 paths from the working directory); the table is named after the file
 (`people`) unless aliased. Columns of type `BOOLEAN`, `INTEGER`, `BIGINT`,
-`DOUBLE`, `DECIMAL` and strings are read, from files with plain (not
-dictionary) encoding, uncompressed or Snappy-compressed; other column types
-are an error only when a query uses them, and other encodings and codecs
-come with the next steps.
+`DOUBLE`, `DECIMAL` and strings are read, in data pages of version 1 or 2,
+with every current Parquet encoding (`PLAIN`, dictionary, `RLE` booleans,
+`DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`,
+`BYTE_STREAM_SPLIT`), uncompressed or compressed with Snappy, gzip or zstd.
+Other column types are an error only when a query uses them; Brotli, LZ4,
+LZO and the `ALP` encoding are not read.
 
 Output formats are `table` (default),
 `csv` and `json`; errors go to stderr as `Error [<category>]: <message>`, with
