@@ -34,9 +34,13 @@ pub async fn replace_files(
     added: Vec<DataFile>,
 ) -> Result<Table> {
     let metadata = table.metadata();
-    if metadata.format_version() != FormatVersion::V2 {
-        return Err(Error::new(ErrorKind::FeatureUnsupported, "spike supports format v2 only"));
-    }
+    let v3 = match metadata.format_version() {
+        FormatVersion::V2 => false,
+        FormatVersion::V3 => true,
+        FormatVersion::V1 => {
+            return Err(Error::new(ErrorKind::FeatureUnsupported, "format v1"));
+        }
+    };
     let snapshot_id = new_snapshot_id(table);
     let sequence_number = metadata.next_sequence_number();
     let parent = metadata.current_snapshot();
@@ -72,13 +76,13 @@ pub async fn replace_files(
                 .partition_spec_by_id(manifest_file.partition_spec_id)
                 .ok_or_else(|| Error::new(ErrorKind::DataInvalid, "unknown partition spec"))?;
             let output = table.file_io().new_output(next_manifest_path())?;
-            let mut writer = ManifestWriterBuilder::new(
+            let writer = ManifestWriterBuilder::new(
                 output,
                 Some(snapshot_id),
                 schema.clone(),
                 spec.as_ref().clone(),
-            )
-            .build_v2_data();
+            );
+            let mut writer = if v3 { writer.build_v3_data() } else { writer.build_v2_data() };
             for entry in manifest.entries().iter().filter(|e| e.is_alive()) {
                 let data_file = entry.data_file().clone();
                 let seq = entry.sequence_number().unwrap_or(0);
@@ -103,13 +107,13 @@ pub async fn replace_files(
     // unpartitioned files only).
     if !added.is_empty() {
         let output = table.file_io().new_output(next_manifest_path())?;
-        let mut writer = ManifestWriterBuilder::new(
+        let writer = ManifestWriterBuilder::new(
             output,
             Some(snapshot_id),
             schema.clone(),
             metadata.default_partition_spec().as_ref().clone(),
-        )
-        .build_v2_data();
+        );
+        let mut writer = if v3 { writer.build_v3_data() } else { writer.build_v2_data() };
         for file in &added {
             writer.add_file(file.clone(), sequence_number)?;
         }
@@ -117,13 +121,17 @@ pub async fn replace_files(
     }
 
     let manifest_list_path = format!("{metadata_dir}/snap-{snapshot_id}-1-{commit_uuid}.avro");
-    let mut list_writer = ManifestListWriter::v2(
-        table.file_io().new_output(&manifest_list_path)?.writer().await?,
-        snapshot_id,
-        parent.map(|p| p.snapshot_id()),
-        sequence_number,
-    );
+    let output = table.file_io().new_output(&manifest_list_path)?.writer().await?;
+    let parent_id = parent.map(|p| p.snapshot_id());
+    // v3 row lineage: new rows get ids from the table's next row id on.
+    let first_row_id = metadata.next_row_id();
+    let mut list_writer = if v3 {
+        ManifestListWriter::v3(output, snapshot_id, parent_id, sequence_number, Some(first_row_id))
+    } else {
+        ManifestListWriter::v2(output, snapshot_id, parent_id, sequence_number)
+    };
     list_writer.add_manifests(manifests.into_iter())?;
+    let next_row_id = list_writer.next_row_id();
     list_writer.close().await?;
 
     let operation = match (removed.is_empty(), added.is_empty()) {
@@ -139,8 +147,11 @@ pub async fn replace_files(
         .with_timestamp_ms(now_ms())
         .with_manifest_list(manifest_list_path)
         .with_summary(summary)
-        .with_schema_id(metadata.current_schema_id())
-        .build();
+        .with_schema_id(metadata.current_schema_id());
+    let snapshot = match next_row_id {
+        Some(next) => snapshot.with_row_range(first_row_id, next - first_row_id).build(),
+        None => snapshot.build(),
+    };
     // iceberg keeps `main`'s retention when it commits; the refs are not
     // public, so this resets it to the default. scratchdb never sets one.
     let retention = SnapshotRetention::branch(None, None, None);

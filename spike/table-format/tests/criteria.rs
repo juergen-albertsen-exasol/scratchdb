@@ -11,7 +11,7 @@ use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::SessionContext;
 use iceberg::arrow::schema_to_arrow_schema;
-use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
+use iceberg::spec::{FormatVersion, Literal, NestedField, PrimitiveType, Schema, Type};
 use iceberg::{Catalog, ErrorKind, NamespaceIdent, TableCreation, TableIdent};
 use iceberg_datafusion::IcebergCatalogTableProvider;
 use table_format_spike::catalog::FileCatalog;
@@ -47,10 +47,19 @@ async fn fixture(props: &[(&str, &str)]) -> Fixture {
         .name("t".into())
         .schema(schema)
         .properties(props.iter().map(|(k, v)| (k.to_string(), v.to_string())))
+        .format_version(format_version())
         .build();
     catalog.create_table(&ns, creation).await.unwrap();
     let ident = TableIdent::new(ns, "t".into());
     Fixture { _dir: dir, warehouse, catalog, counting, ident }
+}
+
+/// SPIKE_FORMAT=3 runs every criterion on format v3 tables.
+fn format_version() -> FormatVersion {
+    match std::env::var("SPIKE_FORMAT").as_deref() {
+        Ok("3") => FormatVersion::V3,
+        _ => FormatVersion::V2,
+    }
 }
 
 /// A session with the table as `a` (read path a) and `b` (read path b).
@@ -417,4 +426,58 @@ async fn reopen_after_restart() {
     let ctx = session(&g).await;
     assert_eq!(count(&ctx, "a").await, 150);
     assert_eq!(count(&ctx, "b").await, 150);
+}
+
+// v3 only: nanosecond timestamps and column defaults, through both read
+// paths and through DataFusion INSERT.
+#[tokio::test]
+async fn v3_nanosecond_timestamps_and_defaults() {
+    let dir = TempDir::new().unwrap();
+    let catalog = Arc::new(FileCatalog::new(dir.path()).unwrap());
+    let ns = NamespaceIdent::new("s".into());
+    catalog.create_namespace(&ns, HashMap::new()).await.unwrap();
+    let schema = Schema::builder()
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::optional(2, "ts", Type::Primitive(PrimitiveType::TimestampNs)).into(),
+            NestedField::optional(3, "n", Type::Primitive(PrimitiveType::Long))
+                .with_initial_default(Literal::long(7))
+                .with_write_default(Literal::long(7))
+                .into(),
+        ])
+        .build()
+        .unwrap();
+    let creation = TableCreation::builder()
+        .name("t".into())
+        .schema(schema)
+        .format_version(FormatVersion::V3)
+        .build();
+    catalog.create_table(&ns, creation).await.unwrap();
+    let f = Fixture {
+        _dir: dir,
+        warehouse: std::path::PathBuf::new(),
+        catalog: catalog.clone(),
+        counting: CountingStorageFactory::default(),
+        ident: TableIdent::new(ns, "t".into()),
+    };
+    let ctx = session(&f).await;
+    for t in ["a", "b"] {
+        println!("{t} schema: {:?}", ctx.table(t).await.unwrap().schema().field(1).data_type());
+    }
+    query(&ctx, "INSERT INTO a VALUES (1, TIMESTAMP '2026-12-01 10:00:00.123456789', 1)").await;
+    let ins = ctx.sql("INSERT INTO a (id, ts) VALUES (2, NULL)").await;
+    match ins {
+        Ok(df) => match df.collect().await {
+            Ok(_) => println!("INSERT without n: ok"),
+            Err(e) => println!("INSERT without n failed at execution: {e}"),
+        },
+        Err(e) => println!("INSERT without n failed at planning: {e}"),
+    }
+    for t in ["a", "b"] {
+        let out = query(&ctx, &format!("SELECT id, CAST(ts AS VARCHAR) AS ts, n FROM {t} ORDER BY id")).await;
+        println!("{t}:\n{out}");
+        assert!(out.contains("2026-12-01T10:00:00.123456789"), "{t}: {out}");
+    }
+    let table = catalog.load_table(&f.ident).await.unwrap();
+    println!("next-row-id {}", table.metadata().next_row_id());
 }

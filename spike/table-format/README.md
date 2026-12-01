@@ -79,3 +79,22 @@ Delta Lake was not tested, because Iceberg passed.
    before the filters reach the provider, but a DELETE predicate parsed on its
    own must go through `ExprSimplifier` first. Otherwise every file becomes a
    candidate for rewriting.
+
+## Format v3 (added while deciding 4b)
+
+`SPIKE_FORMAT=3 cargo test` runs every criterion on format v3 tables;
+`SPIKE_FORMAT=3 ./interop.sh` writes a v3 table with a nanosecond timestamp
+column. All pass:
+
+- `replace_files` supports v3: v3 manifests, and row lineage (`first_row_id`
+  from the table's `next-row-id`, and the snapshot's row range).
+- `TimestampNs` round-trips nanoseconds on both read paths
+  (`v3_nanosecond_timestamps_and_defaults`). DataFusion's `TIMESTAMP` is
+  nanoseconds, so no rounding is needed.
+- pyiceberg 0.12.0 (`timestamp[ns]`) and DuckDB 2.0.1 (`TIMESTAMP_NS`) read
+  the v3 table, including our overwrite snapshot, with nanoseconds intact.
+- Column defaults (`initial-default`, `write-default`) are stored, but
+  `datafusion-iceberg`'s `INSERT` ignores `write-default`: an omitted column
+  becomes NULL. scratchdb applies `DEFAULT` itself (`ddl.rs`), so the v3
+  default matters only to other engines that write the table.
+- v3 still has no TINYINT, SMALLINT, unsigned integer or INTERVAL type.
