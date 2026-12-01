@@ -1,5 +1,5 @@
 //! scratchdb library: the engine and the session layer that every interface
-//! (CLI, Postgres wire, Flight SQL, MCP) drives. Empty until the walking
+//! (CLI, Flight SQL, MCP) drives. Empty until the walking
 //! skeleton change adds the SQL core.
 const std = @import("std");
 

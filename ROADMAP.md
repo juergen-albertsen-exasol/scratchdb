@@ -7,9 +7,10 @@ nothing a user can observe and are done without an OpenSpec change; what they re
 (missing SQL, performance contracts) becomes regular steps. The architecture behind the order is in
 [`AGENTS.md`](AGENTS.md#architecture-in-one-page).
 
-This is the Zig rewrite. Steps Z1–Z11 rebuild what the Rust version (branch
-`main`) does; their target behavior is in `openspec/reference/` and the
-`.slt` files in `tests/slt/`. Steps after Z11 carry over from the Rust roadmap.
+This is the Zig rewrite. Steps Z1–Z9 rebuild what the Rust version (branch
+`main`) does, without its Postgres compatibility (see "Dropped from the
+reference" below); their target behavior is in `openspec/reference/` and the
+`.slt` files in `tests/slt/`. Steps after Z9 carry over from the Rust roadmap.
 "Reference" names the capabilities a step takes from `openspec/reference/`.
 
 | # | Step | Description | Reference | Status |
@@ -22,9 +23,7 @@ This is the Zig rewrite. Steps Z1–Z11 rebuild what the Rust version (branch
 | Z6 | In-memory tables | `CREATE TABLE` with NOT NULL, DEFAULT, PRIMARY KEY and UNIQUE, `INSERT`, `CREATE TABLE AS`, `DROP TABLE`; views and schemas; transaction statements as no-ops | catalog, table-storage | planned |
 | Z7 | Export | `COPY (query \| table) TO '<path>'`: Parquet, CSV and JSON writers with format, overwrite, header and delimiter options | data-export | planned |
 | Z8 | Memory limit | One accounting allocator for the process enforcing `memory_limit` (`SET GLOBAL`); sorts, aggregations and joins spill; `scratchdb_memory()` | memory-management | planned |
-| Z9 | Postgres wire protocol | `scratchdb serve`, password auth, simple and extended protocol, SQLSTATEs, `pg_port`, `--listen` | server, pg-wire | planned |
-| Z10 | Postgres catalog for psql | `pg_catalog` subset for `\dt` and `\d`, `current_database()`, `current_schema()`, `current_user` | pg-catalog | planned |
-| Z11 | Arrow Flight SQL | HTTP/2, gRPC and protobuf, Arrow IPC; statements, prepared statements, streamed results, metadata calls, bulk ingest, `flight_port` | flight-sql | planned |
+| Z9 | Arrow Flight SQL | `scratchdb serve` with password auth and `--listen`; HTTP/2, gRPC and protobuf, Arrow IPC; statements, prepared statements, streamed results, metadata calls, bulk ingest, `flight_port` | server, flight-sql | planned |
 | 4a | Table format spike (*spike*) | Implement the minimum of the chosen table format: create, append, delete rows, replace, atomic commit with conflict detection, reopen after restart | — | planned |
 | 4b | Persistent tables | Tables survive restarts: they are written to the data directory in the chosen format and loaded back into memory at startup; `ATTACH`, `CHECKPOINT` | — | planned |
 | 4c | Larger-than-memory tables | Table data lives in files and memory caches it: queries read through the cache, loads stream to disk and commit atomically, and `memory_limit` sizes the cache instead of capping table data | — | planned |
@@ -46,9 +45,23 @@ change's `design.md` and remove it here.
 | Release build mode: `small` drops Zig's runtime safety checks (bounds, overflow, null unwraps become undefined behavior), `safe` keeps them at some size and speed cost. Measure both on the Z1 binary | `small`; `safe`; `safe` with hot kernels marked `@setRuntimeSafety(false)` | Z1 |
 | Regenerating Parquet fixtures: the generator was the Rust `xtask` on `main`; the checked-in files stay valid | our own Parquet writer once Z7 has one; a pyarrow script run with `uv`; keep generating on `main` | Z2 |
 | Snappy and zstd: Zig's std decompresses zstd but has no Snappy and no zstd encoder | own Snappy (small, simple); C `zstd` for encoding at Z7; own zstd encoder | Z2 (decode), Z7 (encode) |
-| HTTP/2 and gRPC for Flight SQL | own HTTP/2 + HPACK + protobuf; C `nghttp2` | Z11 |
+| HTTP/2 and gRPC for Flight SQL | own HTTP/2 + HPACK + protobuf; C `nghttp2` | Z9 |
+| Transaction statements (`BEGIN`, `COMMIT`, `ROLLBACK` as no-ops) existed so Postgres drivers work; ADBC and JDBC may still send them | keep as no-ops; drop until real transactions | Z6 |
+| `--listen` syntax with a single protocol: `name=port` entries were for choosing among Postgres wire and Flight SQL | keep `--listen flight=<port>` (room for MCP over HTTP later); a plain `--port` | Z9 |
 | Table format, now that we implement it ourselves: Iceberg needs Avro manifests and JSON metadata; Delta Lake needs a JSON log and Parquet checkpoints | Iceberg; Delta Lake | 4a |
 | Introspection surface: `scratchdb_*()` table functions (as `scratchdb_memory()`) or views in a system schema | keep table functions; system schema with views; both | 9 |
+
+## Dropped from the reference
+
+`openspec/reference/` describes the Rust version. These parts of it are not
+rebuilt; changes skip them when copying requirements, and `.slt` records for
+them were removed. The `pg-wire` and `pg-catalog` reference capabilities and
+their tests are deleted.
+
+| Dropped | Where it still appears in the reference |
+|---|---|
+| Postgres wire protocol (`pg` listener, `pg_port`, SQLSTATEs, Postgres client settings `application_name` and `extra_float_digits`) | `server` (Serve command, Listener selection, Server password: the `pg` parts and `psql` hints), `sql-admin` (Bootstrap settings: `pg_port`; Postgres client settings) |
+| Postgres catalog (`pg_catalog` schema, `current_user`, `::regclass`, Postgres-syntax statements) | `flight-sql` (metadata scenarios list `pg_catalog` among schemas; ingest into `pg_catalog`) |
 
 ## Decided, not yet in a change
 
@@ -58,6 +71,7 @@ Decisions from exploration that a planned change must pick up in its
 | Decision | For step |
 |---|---|
 | Rewrite in Zig, from scratch, on branch `zig-rewrite`; the Rust code is removed here and stays on `main` as reference and differential-test oracle | Z1 |
+| No Postgres compatibility: no Postgres wire protocol, no `pg_catalog`; Flight SQL is the only network protocol. SQL semantics still follow PostgreSQL where engines differ | all |
 | Zig 0.17.1, pinned exactly (`minimum_zig_version`); upgrades are changes of their own | Z1 |
 | Dependencies: Zig std first, plus small vetted C libraries built from source when writing our own makes no sense; each recorded in AGENTS.md "Dependencies" with its binary-size cost | all |
 | The SLT runner is written in Zig and calls the engine in-process (fresh database per file); the `.slt` files stay in sqllogictest format, and records needing a later feature carry `onlyif <label>`; the runner reports records waiting per label | Z1 |

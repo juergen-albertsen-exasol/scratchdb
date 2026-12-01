@@ -4,35 +4,16 @@
 
 # Scenario: No listener
 query TT
-SHOW pg_port
-----
-pg_port NULL
-
-query TT
 SHOW flight_port
 ----
 flight_port NULL
 
 # Scenario: Read-only
-statement error Error \[binding\]: .*pg_port.*read-only.*--listen
-SET pg_port = 6000
-
-statement error Error \[binding\]: .*pg_port.*read-only.*--listen
-SET GLOBAL pg_port = 6000
-
-statement error Error \[binding\]: .*pg_port.*read-only.*--listen
-SET pg_port TO 6000
-
 statement error Error \[binding\]: .*flight_port.*read-only.*--listen
 SET flight_port = 6000
 
 statement error Error \[binding\]: .*flight_port.*read-only.*--listen
 SET GLOBAL flight_port = 6000
-
-query TT
-SHOW pg_port
-----
-pg_port NULL
 
 query TT
 SHOW flight_port

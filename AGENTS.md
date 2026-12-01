@@ -47,8 +47,7 @@ compute/storage separation and horizontal scaling.
 
 ```
  CLI    ─┐                                                      ┌─► shared catalog: schemas, tables, views
- MCP    ─┤                                                      │
- PG     ─┼─► Session ─► parse ─► bind ─► optimize ─► execute ───┤
+ MCP    ─┼─► Session ─► parse ─► bind ─► optimize ─► execute ───┤
  Flight ─┘   (opened from one Database per process)             └─► Parquet files
 ```
 
@@ -58,10 +57,10 @@ compute/storage separation and horizontal scaling.
 2. **Column format:** Arrow's memory layout (validity bitmaps, offsets,
    dictionaries), implemented by us, so Flight SQL and ADBC clients receive
    batches without conversion.
-3. **Interfaces:** CLI, MCP, Postgres wire, Arrow Flight SQL, all thin
-   transports over one session layer. Flight SQL (through ADBC) is the main
-   programmatic interface; Postgres wire is for reach (psql, drivers) with
-   Postgres emulation kept to what a named client needs.
+3. **Interfaces:** CLI, MCP and Arrow Flight SQL, all thin transports over
+   one session layer. Flight SQL (through ADBC, or the Flight SQL JDBC driver)
+   is the programmatic interface. No Postgres wire protocol and no Postgres
+   catalog emulation: the Rust version had both, the Zig version drops them.
 4. **Storage:** table data lives in Parquet files under a table format (local
    disk, later S3), and memory is a cache of Parquet bytes, so tables can be
    larger than memory. Until then, tables are held entirely in memory.
@@ -183,8 +182,7 @@ dependencies missing from "Dependencies".
   system tables) in its specs, and is specified as SQL in, results out.
 - **Capability names** are user-facing areas: `query-execution`,
   `parquet-reader`, `sql-admin`, `sql-types`, `cli-shell`, `catalog`, `table-storage`,
-  `data-export`, `memory-management`, `mcp-server`, `server`, `pg-wire`, `pg-catalog`,
-  `flight-sql`, …
+  `data-export`, `memory-management`, `mcp-server`, `server`, `flight-sql`, …
 - Useful commands: `openspec list`, `openspec list --specs`, `openspec show <item>`,
   `openspec view`, `openspec validate --all --strict`.
 
@@ -196,11 +194,11 @@ build.zig.zon         # package manifest: Zig version, dependencies
 src/root.zig          # scratchdb library: engine and session layer
 src/main.zig          # the single scratchdb binary: argument parsing, hands off to the library
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
-tests/compat/         # client compatibility programs (psycopg, pgjdbc, ADBC, Flight SQL JDBC), run by just compat
+tests/compat/         # client compatibility programs (ADBC, Flight SQL JDBC), run by just compat
 testdata/             # small, checked-in fixtures (see testdata/README.md)
 scripts/check.sh      # the full verification gate (just check)
 scripts/check-docs.sh # mechanical doc-drift checks, part of the gate
-scripts/compat.sh     # client compatibility tests over Postgres wire and Flight SQL (just compat)
+scripts/compat.sh     # client compatibility tests over Flight SQL (just compat)
 openspec/             # specs, reference specs and changes (see above)
 ```
 
@@ -212,9 +210,9 @@ Directories under `src/` are introduced by an OpenSpec change whose
 Prerequisites: Zig 0.17.1 exactly (`brew install zig`; `minimum_zig_version`
 in `build.zig.zon`), [`just`](https://github.com/casey/just) (`brew install
 just`), `openspec` CLI (`npm install -g @fission-ai/openspec`). For `just
-compat` only: `psql` (`brew install libpq`), [`uv`](https://docs.astral.sh/uv/)
-(`brew install uv`) and a JDK (`brew install openjdk`), plus network access to
-fetch psycopg, ADBC, pyarrow and the pgjdbc and Flight SQL JDBC jars. `just
+compat` only: [`uv`](https://docs.astral.sh/uv/) (`brew install uv`) and a
+JDK (`brew install openjdk`), plus network access to fetch ADBC, pyarrow and
+the Flight SQL JDBC jar. `just
 compat` needs `scratchdb serve`, which the Zig engine does not have yet.
 
 Tasks live in the `justfile`; `just` lists them.
@@ -229,7 +227,7 @@ just clean                  # remove zig-out/ and .zig-cache/
 just release                # release build: optimized for size, stripped
 just dist                   # release builds for every target into zig-out/dist/<target>/, with sizes
 just install                # install the release build to ~/.local/bin
-just compat                 # psql, psycopg, pgjdbc, ADBC and Flight SQL JDBC against scratchdb serve (not in check)
+just compat                 # ADBC and Flight SQL JDBC against scratchdb serve (not in check)
 zig build test --summary all     # every test with its result
 ```
 
@@ -245,7 +243,7 @@ Linux builds are static.
 | SQL logic tests | `tests/slt/<capability>/*.slt` | **Anything SQL-visible.** Default choice for spec scenarios |
 | Fuzz tests | `std.testing.fuzz` next to the code | Parsers and decoders that read untrusted input (SQL, Parquet, wire messages) |
 | Differential tests | against the Rust build from `main`, or DuckDB | Query results where the SLT suite is thin |
-| Compatibility tests | `tests/compat/`, run by `just compat` | Real clients (psql, psycopg, pgjdbc; ADBC, Flight SQL JDBC) against `scratchdb serve` |
+| Compatibility tests | `tests/compat/`, run by `just compat` | Real clients (ADBC, Flight SQL JDBC) against `scratchdb serve` |
 | Benchmarks | next to the code, run explicitly | Only when a spec states a performance contract |
 
 Unit tests use `std.testing.allocator`, which fails a test that leaks.
@@ -345,12 +343,8 @@ skeleton change; record each pitfall here as it is found.
 What real clients do, found while building the Rust version; independent of
 the engine. Details in the archived `design.md` files.
 
-- **Postgres wire:** statements whose count travels in the command tag
-  (`INSERT`, `COPY`, `CREATE TABLE AS`) must describe no result columns, or
-  libpq clients report a row count of 0. Install signal handlers before
-  announcing that the server is ready. pgjdbc runs `SET extra_float_digits`
-  and `SET application_name` right after connecting and gives up if they
-  fail; only `just compat` catches that.
+- **Server:** install signal handlers before announcing that the server is
+  ready, or a signal sent right after the announcement is lost.
 - **Flight SQL:**
   - Send results without view types (`Utf8View` → `Utf8`, `BinaryView` →
     `Binary`, also nested), for clients such as the Arrow JDBC driver.

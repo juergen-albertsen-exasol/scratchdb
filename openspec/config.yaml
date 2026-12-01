@@ -17,8 +17,9 @@ context: |
   Foundation (see AGENTS.md "Architecture in one page" and ROADMAP.md):
   - Engine: our own tokenizer, parser, binder, planner/optimizer and vectorized
     executor over columnar batches in Arrow's memory layout. No SQL engine library.
-  - Interfaces: CLI, MCP, Postgres wire, Arrow Flight SQL; all thin transports
-    over one session layer.
+  - Interfaces: CLI, MCP, Arrow Flight SQL; all thin transports over one
+    session layer. No Postgres wire protocol and no Postgres catalog emulation
+    (the Rust version had both; ROADMAP.md "Dropped from the reference").
   - Storage: tables in memory, persisted as Parquet under a table format we
     implement (local, later S3).
   - Everything through SQL: every capability is reachable via SQL statements,
@@ -52,7 +53,7 @@ rules:
     - Note any new dependency (C library) and its binary-size cost.
     - State the SQL surface the change adds (statements, functions, settings, system tables); a feature without a SQL surface needs an explicit justification.
   specs:
-    - Name capabilities after user-facing areas, e.g. query-execution, parquet-reader, sql-admin, sql-types, cli-shell, catalog, table-storage, data-export, memory-management, mcp-server, server, pg-wire, pg-catalog, flight-sql.
+    - Name capabilities after user-facing areas, e.g. query-execution, parquet-reader, sql-admin, sql-types, cli-shell, catalog, table-storage, data-export, memory-management, mcp-server, server, flight-sql.
     - Specify behavior as SQL in and results out wherever possible, so it holds on every interface.
     - Every requirement has at least one scenario with concrete SQL and concrete expected results (table or values).
     - Cover NULLs, empty inputs, type mismatches and error cases in scenarios, not only the happy path.

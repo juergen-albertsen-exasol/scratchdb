@@ -47,7 +47,7 @@ fmt:
 check:
     scripts/check.sh
 
-# Client compatibility tests over Postgres wire and Flight SQL (needs psql, uv, a JDK)
+# Client compatibility tests over Flight SQL (needs uv, a JDK)
 compat:
     scripts/compat.sh
 

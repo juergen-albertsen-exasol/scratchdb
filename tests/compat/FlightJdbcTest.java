@@ -41,7 +41,7 @@ public class FlightJdbcTest {
         List<String> catalogs = strings(md.getCatalogs(), "TABLE_CAT");
         check(catalogs.equals(List.of("scratchdb")), "getCatalogs " + catalogs);
         List<String> schemas = strings(md.getSchemas(), "TABLE_SCHEM");
-        check(schemas.contains("public") && schemas.contains("pg_catalog"), "getSchemas " + schemas);
+        check(schemas.contains("public"), "getSchemas " + schemas);
         List<String> tables = strings(md.getTables(null, "public", "%", new String[] {"TABLE"}), "TABLE_NAME");
         check(tables.equals(List.of("k", "p")), "getTables " + tables);
         List<String> columns = new ArrayList<>();
