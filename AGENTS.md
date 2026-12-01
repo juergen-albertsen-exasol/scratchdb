@@ -365,7 +365,7 @@ many records wait on each missing label. All labels, with the step that
 implements each, are in `known_labels` (`src/slt/runner.zig`); an unknown
 label fails the run. A change that implements a feature adds its label to
 `SessionEngine.supported` (`src/slt.zig`). Remove the `onlyif` lines once a
-label is supported. Labels: `parquet` (Z2); `aggregates`, `order_by`,
+label is supported. Labels: `parquet` (Z2a–Z2c, to be split by Z2a); `aggregates`, `order_by`,
 `limit`, `cte`, `window`, `joins` (Z3); `types` (Z4); `settings`,
 `introspection` (Z5); `tables`, `transactions` (Z6); `copy` (Z7);
 `memory_limit` (Z8); `server` (Z9).
