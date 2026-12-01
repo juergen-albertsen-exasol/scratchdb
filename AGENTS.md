@@ -312,6 +312,14 @@ load through `dlopen` (static builds cannot load libraries); Zig
 cross-compiles against that glibc version without a sysroot. Windows is
 not a target: Windows users run the Linux build in WSL.
 
+To run Linux builds on a Mac, use Podman (`brew install podman`; `podman
+machine start` once), not Docker: cross-compile with `zig build
+-Dtarget=aarch64-linux-gnu.2.28`, then run the binary in a container with
+the oldest supported glibc, e.g. `podman run --rm -v
+"$PWD/zig-out/bin:/x:ro" docker.io/library/debian:10 /x/scratchdb -c
+"SELECT 1"` (Debian 10 has glibc 2.28; add `--platform linux/amd64` for
+the x86_64 build).
+
 ### Test layers
 
 | Layer | Where | Use for |
