@@ -74,7 +74,7 @@ Decisions from exploration that a planned change must pick up in its
 | Rewrite in Zig, from scratch, on branch `zig-rewrite`; the Rust code is removed here and stays on `main` as reference and differential-test oracle | Z1 |
 | No Postgres compatibility: no Postgres wire protocol, no `pg_catalog`; Flight SQL is the only network protocol. SQL semantics still follow PostgreSQL where engines differ, unless a friendlier dialect serves ease of use | all |
 | Zig 0.17.1, pinned exactly (`minimum_zig_version`); upgrades are changes of their own | Z1 |
-| Dependencies: everything database-related is our own code; general-purpose work (command-line parsing, terminal output, general parsers, compression, TLS, HTTP/2) may use mature, widely used Zig or C libraries, each recorded in AGENTS.md "Dependencies" with its binary-size cost | all |
+| Dependencies: the database itself is our own code; well-established Zig or C libraries and tools that help (general-purpose work, or helpers such as a parser generator) may be used, each confirmed by the project owner first and recorded in AGENTS.md "Dependencies" with its binary-size cost | all |
 | The SLT runner is written in Zig and calls the engine in-process (fresh database per file); the `.slt` files stay in sqllogictest format, and records needing a later feature carry `onlyif <label>`; the runner reports records waiting per label | Z1 |
 | Specs restart: the Rust version's specs are `openspec/reference/` (read-only target); Zig changes copy requirements from there into delta specs as `ADDED` | all |
 | Arrow's memory layout for column vectors, so Flight SQL sends batches without conversion | Z1 |

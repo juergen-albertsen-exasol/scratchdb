@@ -30,13 +30,16 @@ analytics database be written from scratch? It should still become a
    (SQL-first), one binary that runs anywhere, easy for agents and humans,
    and a path to compute/storage separation and horizontal scaling.
 
-**What we build ourselves, and what we don't.** Everything database-related
-is our own code, written for these goals: SQL parsing, binding, planning,
-execution, column formats, Parquet, the table format, and the Flight SQL
-protocol layer. For general-purpose work we use convenience libraries (Zig or
-C) when they are mature and widely used: command-line parsing, terminal
-output and line editing, general parsers (JSON and the like), compression,
-TLS, HTTP/2. See "Dependencies" under "Code conventions".
+**What we build ourselves, and what we don't.** The database itself is our
+own code, written for these goals: SQL parsing, binding, planning, execution,
+column formats, Parquet, the table format, and the Flight SQL protocol layer.
+Well-established libraries and tools (Zig or C) that *help* us are welcome:
+for general-purpose work (command-line parsing, terminal output and line
+editing, JSON, compression, TLS, HTTP/2), and as helpers for building
+database parts (e.g. a parser or lexer generator). **Every library or tool
+needs the project owner's confirmation before it is used:** propose it with
+what it does for us, how established it is, and its size cost, then wait for
+a yes. See "Dependencies" under "Code conventions".
 
 ## Starting a session
 
@@ -343,12 +346,13 @@ regenerated. Large benchmark data is generated, never committed.
 - **Integer arithmetic on user data is checked** (`std.math.add`, `@addWithOverflow`,
   ...), so overflow is an `execution` error in every build mode, not undefined
   behavior in release builds.
-- **Dependencies:** everything database-related is our own code (see
-  "Goals"). For general-purpose work (command-line parsing, terminal output,
-  general parsers, compression, TLS, HTTP/2), prefer Zig's standard library,
-  then a convenience library in Zig or C that is mature, widely used,
-  maintained and permissively licensed (MIT/Apache-2.0/BSD/zlib). A library
-  is built from source by `build.zig` for every release target, declared in
+- **Dependencies:** the database itself is our own code (see "Goals").
+  Zig's standard library is always fine. Any other library or build-time
+  tool (Zig or C) must be well established, maintained and permissively
+  licensed (MIT/Apache-2.0/BSD/zlib/public domain), and **confirmed by the
+  project owner before it is added**: ask first, with what it does for us,
+  alternatives, and its binary-size cost. Once confirmed, it is built from
+  source by `build.zig` for every release target, declared in
   `build.zig.zon` with a hash, listed under "Dependencies" with its
   binary-size cost, and justified in the change's `design.md`.
 

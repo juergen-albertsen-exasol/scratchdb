@@ -29,9 +29,11 @@ context: |
   - Everything through SQL: every capability is reachable via SQL statements,
     functions or system tables. Only process bootstrap (start, data dir, ports)
     uses command-line options, and their values are readable via SQL.
-  - Dependencies: everything database-related is our own code. General-purpose
-    work (command-line parsing, terminal output, general parsers, compression,
-    TLS, HTTP/2) may use mature, widely used Zig or C libraries.
+  - Dependencies: the database itself is our own code. Well-established Zig or
+    C libraries and tools that help (general-purpose work such as command-line
+    parsing, terminal output, JSON, compression, TLS, HTTP/2; or helpers such
+    as a parser generator) may be used, but each one needs the project
+    owner's confirmation before it is added.
 
   Tech stack: Zig 0.17.1, zig build (build.zig; every task is a build step). Tests: Zig test blocks
   (unit, fuzz), SQL logic tests (.slt files under tests/slt/, run in-process by
@@ -56,7 +58,7 @@ rules:
   proposal:
     - State which capabilities (specs/<capability>/) are added or modified.
     - List explicit non-goals so scope stays small.
-    - Note any new dependency (Zig or C library) and its binary-size cost; database-related code is never a dependency.
+    - Note any new dependency (library or build-time tool) and its binary-size cost, and confirm it was approved by the project owner.
     - State the SQL surface the change adds (statements, functions, settings, system tables); a feature without a SQL surface needs an explicit justification.
   specs:
     - Name capabilities after user-facing areas, e.g. query-execution, parquet-reader, sql-admin, sql-types, cli-shell, catalog, table-storage, data-export, memory-management, mcp-server, server, flight-sql.
