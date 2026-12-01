@@ -143,6 +143,7 @@ openspec/
 1. **Explore** (optional) — `/opsx:explore` to think through an idea without writing code.
    Record decisions that no change holds yet in the "Decided, not yet in a
    change" table of `ROADMAP.md`; split large steps into sub-steps there.
+   See "Making decisions" below for how to put a decision to the owner.
 2. **Propose** — `/opsx:propose "<idea>"` creates `openspec/changes/<name>/` with
    proposal, delta specs, design and tasks. Review and edit these by hand until
    they are right; this is the cheapest place to fix mistakes.
@@ -156,6 +157,28 @@ openspec/
 7. **Roadmap** — update `ROADMAP.md` when proposing (status, link) and when
    archiving (done, archive link); resolve or move open questions there.
 
+### Making decisions
+
+Design and SQL-dialect decisions belong to the project owner. Put them like
+this:
+
+- **One decision at a time**, short, with a recommended option.
+- **Explain the concept** with a concrete example first.
+- **Say how other databases do it:** always PostgreSQL and DuckDB, plus
+  others where known (SQLite, ClickHouse, MySQL, Snowflake, HyPer/Umbra,
+  ...). Test locally where possible (`duckdb` and `sqlite3` are installed);
+  mark answers from documentation as such. Don't use the Rust version of
+  scratchdb as a comparison.
+- **Make each question self-contained:** name the databases that use each
+  option inside the option itself, since a question dialog may hide the
+  surrounding text.
+- Record the decision with its reasons and the comparison in `ROADMAP.md`
+  ("Decided" table) or the change's `design.md`.
+
+Ask before starting a new roadmap step or a new change, even when an
+earlier answer seemed to cover it: a "yes" to a question that bundles
+several next steps approves only the first.
+
 ### Finishing a change
 
 1. `openspec archive <name> --yes`.
@@ -168,6 +191,9 @@ openspec/
 5. `zig build check`.
 6. One Conventional Commit for the change (`feat!:` plus a `BREAKING CHANGE:`
    footer when observable behavior changed incompatibly), then push.
+   Checkpoint commits made while applying (`wip(<change>): ...`) are
+   squashed into that one commit (`git reset --soft` to the commit before
+   them) before pushing; the proposal commit stays separate.
 
 Without Claude Code, the same steps are available from the CLI:
 `openspec new change <name>`, `openspec status --change <name>`,
@@ -459,6 +485,9 @@ the engine. Details in the archived `design.md` files.
 
 ## Commits
 
+- **Branch:** the Zig rewrite lives on `zig-rewrite` (tracking
+  `origin/zig-rewrite`). Commit and push there; `main` holds the Rust
+  version and is not touched from this branch.
 - Use [Conventional Commits](https://www.conventionalcommits.org/):
   `feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `build:`, `chore:`, …
 - Keep commits small and tied to a change; mention the OpenSpec change name in
