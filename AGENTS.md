@@ -53,7 +53,7 @@ horizontal scaling.
    (Iceberg; local disk, later S3), and memory is a cache of Parquet bytes, so
    tables can be larger than memory. Until step 4c ships, tables are held
    entirely in memory.
-4. **Writes:** full DML via Apache Iceberg (Delta Lake as fallback).
+4. **Writes:** full DML via Apache Iceberg, copy-on-write (decided by the 4a spike; see `ROADMAP.md`).
 5. **Scale-out later:** object storage + Iceberg as shared storage, then
    distributed DataFusion plans. Don't assume one process owns the data.
 6. **Everything through SQL.** Every capability (data, settings, introspection,
