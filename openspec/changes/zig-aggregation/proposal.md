@@ -45,10 +45,13 @@ its registry to extensions, Z3b opens this one too.
   function through the host table. It declares a fixed state size and
   `init`, `update`, `finalize` and an optional `destroy` callback (state +
   callbacks, decided with the owner; like DuckDB's C API and PostgreSQL's
-  `CREATE AGGREGATE`). The `scratchdb-extension` Zig wrapper gains a
-  matching helper. The test extension `hello.sdbx` gains
-  `longest(VARCHAR) → VARCHAR`. Extension aggregates work with `DISTINCT`
-  and `GROUP BY` like built-in ones.
+  `CREATE AGGREGATE`). Rows with a NULL argument are skipped, as for
+  built-in aggregates, unless the function asks for them when it
+  registers. The `scratchdb-extension` Zig wrapper gains a matching
+  helper. The test extension `hello.sdbx` gains `longest(VARCHAR) →
+  VARCHAR` and `null_count(VARCHAR) → VARCHAR` (which asks for NULL rows).
+  Extension aggregates work with `DISTINCT` and `GROUP BY` like built-in
+  ones.
 - **Hash aggregation** is the second pipeline breaker. It holds its groups in
   the session's accounting allocator.
 

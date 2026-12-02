@@ -4,11 +4,12 @@
 An extension SHALL be able to register aggregate functions in addition to
 scalar functions. Such a function SHALL be callable wherever a built-in
 aggregate is. That includes `DISTINCT` before its argument (the function
-then sees each distinct value once, NULL included). It follows the rules of
-the `query-execution` requirements "Aggregate functions", "GROUP BY",
-"HAVING" and "Grouped queries", except one: unlike the built-in aggregates,
-it SHALL receive rows whose argument is NULL and decides itself what they
-mean. Its name follows "Function name conflicts" and matches
+then sees each distinct value once). It follows the rules of the
+`query-execution` requirements "Aggregate functions", "GROUP BY", "HAVING"
+and "Grouped queries". Like a built-in aggregate, it SHALL NOT see rows
+whose argument is NULL, unless the extension asks to receive them when it
+registers the function. Then it SHALL see every row, and with `DISTINCT`,
+NULL once as one of the distinct values. Its name follows "Function name conflicts" and matches
 case-insensitively. Its arguments are checked like those of extension
 scalar functions (`VARCHAR` only in this version). A result over a group
 without rows SHALL be whatever the function returns for a group it has
@@ -20,7 +21,10 @@ The test extension `hello.sdbx` also registers the aggregate
 `longest(VARCHAR) -> VARCHAR`. It returns the longest non-NULL string of
 the group; among strings of the same length it returns the smallest by
 code point. It returns NULL when the group has no non-NULL string, and
-reports the error `value must not be empty` for an empty string.
+reports the error `value must not be empty` for an empty string. It does
+not ask for NULL rows. `hello.sdbx` also registers
+`null_count(VARCHAR) -> VARCHAR`, which asks for NULL rows and returns the
+number of NULL arguments in the group as text (`'0'` for none).
 
 #### Scenario: Aggregate over rows and groups
 - **WHEN** after loading `hello.sdbx`, `SELECT longest(x) AS l FROM (VALUES ('a'), ('ccc'), (NULL), ('bb')) AS t(x)` and `SELECT k, LONGEST(s) AS l FROM (VALUES (1, 'ab'), (1, 'b'), (2, 'zz'), (2, 'yy'), (3, NULL)) AS t(k, s) GROUP BY k ORDER BY k` are executed
@@ -29,6 +33,10 @@ reports the error `value must not be empty` for an empty string.
 #### Scenario: No rows, DISTINCT and HAVING
 - **WHEN** after loading `hello.sdbx`, `SELECT longest(x) AS l FROM (VALUES ('a')) AS t(x) WHERE x = 'b'`, `SELECT longest(DISTINCT x) AS l FROM (VALUES ('a'), ('a'), ('bb')) AS t(x)` and `SELECT k FROM (VALUES (1, 'a'), (2, 'bbb')) AS t(k, s) GROUP BY k HAVING longest(s) = 'bbb'` are executed
 - **THEN** they return `NULL`, `bb` and `2`
+
+#### Scenario: An aggregate that asks for NULL rows
+- **WHEN** after loading `hello.sdbx`, `SELECT k, null_count(s) AS n FROM (VALUES (1, 'a'), (1, NULL), (1, NULL), (2, 'b')) AS t(k, s) GROUP BY k ORDER BY k` and `SELECT null_count(DISTINCT s) AS n FROM (VALUES (NULL), (NULL), ('a')) AS t(s)` are executed
+- **THEN** the first returns `(1, '2')`, `(2, '0')` in that order, and the second `'1'`
 
 #### Scenario: Long strings across batches
 - **WHEN** after loading `hello.sdbx`, `SELECT longest(s) AS l, count(*) AS n FROM 'testdata/many_rows.parquet'` is executed

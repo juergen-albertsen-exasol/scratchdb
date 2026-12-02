@@ -31,10 +31,10 @@
 
 ## 5. Extension aggregates
 
-- [ ] 5.1 `abi.zig`: `AggregateFns` and `HostApi.register_aggregate` (design D6); `functions.ExternalFunction` gains a scalar or aggregate kind; registration validation (formats, non-null callbacks, alignment, size, name conflicts) with unit tests
-- [ ] 5.2 `session/extensions.zig`: the host side of `register_aggregate`; `exec/external.zig`: `update` per batch with a state pointer per row, `finalize` per output batch, `destroy` on every path (success, `update` error, `finalize` error, out of memory)
-- [ ] 5.3 `wrapper.zig`: `Loader.aggregate` with a comptime `State` and typed `update`/`finalize`/`deinit`; unit tests of the C shims
-- [ ] 5.4 `tests/extensions/hello.zig`: `longest` (owned copy of the best string, `deinit` frees it, error for an empty string); a unit test that loads it with `std.testing.allocator` and checks for leaks after success and after an error; 1.6 passes
+- [ ] 5.1 `abi.zig`: `AggregateFns` (with `flags`) and `HostApi.register_aggregate` (design D6); `functions.ExternalFunction` gains a scalar or aggregate kind; registration validation (formats, non-null callbacks, alignment, size, unknown flags, name conflicts) with unit tests
+- [ ] 5.2 `session/extensions.zig`: the host side of `register_aggregate`; `exec/external.zig`: `update` per batch with a state pointer per row, NULL rows dropped before `update` unless `receive_nulls`, `finalize` per output batch, `destroy` on every path (success, `update` error, `finalize` error, out of memory)
+- [ ] 5.3 `wrapper.zig`: `Loader.aggregate` with a comptime `State` and typed `update`/`finalize`/`deinit` and `receive_nulls`; unit tests of the C shims
+- [ ] 5.4 `tests/extensions/hello.zig`: `longest` (owned copy of the best string, `deinit` frees it, error for an empty string) and `null_count` (`receive_nulls`); a unit test that loads it with `std.testing.allocator` and checks for leaks after success and after an error; 1.6 passes
 
 ## 6. Labels and pending records
 

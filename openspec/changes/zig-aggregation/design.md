@@ -92,31 +92,54 @@ databases are from their documentation.
    - Deferring extension aggregates to Z5b: reverses the roadmap
      decision.
 
-Recommendations made with the proposal, for review (not asked separately;
-all tested in PostgreSQL and DuckDB unless noted):
+Decided with the owner on 2026-12-02 after the proposal (first written as
+recommendations; all tested in PostgreSQL and DuckDB unless noted):
 
-5. **Ungrouped columns are a binding error**, as in PostgreSQL and DuckDB.
-   SQLite and MySQL (without `ONLY_FULL_GROUP_BY`) pick a value from an
-   arbitrary row. The message names the column and `GROUP BY`; the hint
-   suggests adding the column to `GROUP BY` or wrapping it in an
-   aggregate. DuckDB's hint suggests `any_value`, which scratchdb does not
-   have yet.
-6. **`DISTINCT` works in every aggregate** (`sum(DISTINCT x)`,
-   `avg(DISTINCT x)`), as in PostgreSQL and DuckDB.
-7. **`min` and `max` accept `BOOLEAN`** (DuckDB; PostgreSQL has
-   `bool_and`/`bool_or` instead and refuses `min(boolean)`). `sum`/`avg`
-   of `BOOLEAN` is a type error, as in PostgreSQL (DuckDB sums booleans).
-8. **`count()` is a binding error**, as in PostgreSQL ("count(*) must be
-   used"); DuckDB accepts it. `sum('1')` is a type error, as in both:
-   PostgreSQL says "not unique", DuckDB "could not choose a best
-   candidate".
-9. **`DISTINCT` in a scalar call is a binding error**, as in PostgreSQL
-   ("DISTINCT specified, but upper is not an aggregate function").
-10. **Extension aggregates see NULL arguments.** Built-in aggregates skip
-    NULLs; an extension decides for itself, so a function that counts
-    NULLs or treats them as values can be written. DuckDB's C API has a
-    setting for this (from documentation); one rule keeps the boundary
-    smaller.
+5. **Ungrouped columns are a binding error.** PostgreSQL, DuckDB and
+   ClickHouse refuse them (tested), and so does MySQL 8 by default
+   (documentation). SQLite returns a value from some row of the group
+   (tested), as does MySQL with `ONLY_FULL_GROUP_BY` off. The message
+   names the column and `GROUP BY`; the hint suggests adding the column
+   to `GROUP BY` or wrapping it in an aggregate. DuckDB's hint suggests
+   `any_value`, which scratchdb does not have yet. Rejected: a value from
+   an arbitrary row (silently wrong when the group's values differ).
+6. **`DISTINCT` works in every aggregate**, extension aggregates included
+   (`sum(DISTINCT x)`, `avg(DISTINCT x)`), as in PostgreSQL and DuckDB;
+   SQLite allows it in any one-argument aggregate (documentation).
+   Rejected: `count(DISTINCT ...)` only.
+7. **`min` and `max` accept `BOOLEAN`; `sum` and `avg` do not.** DuckDB
+   (tested) accepts all four, and sums true as 1. PostgreSQL (tested)
+   refuses all four and offers `bool_and`/`bool_or` instead. `max(b)`
+   answers "is any true"; a boolean sum is better written as `sum(CASE
+   ...)` or, from Z4b, `count(*) FILTER (WHERE b)`. Rejected: DuckDB's
+   boolean sums; PostgreSQL's refusal of `min`/`max`.
+8. **`count()` is a binding error**, with a hint to write `count(*)`.
+   PostgreSQL ("count(*) must be used to call a parameterless aggregate
+   function") refuses it; DuckDB accepts it (both tested), as does
+   ClickHouse (documentation). Rejected: `count()` as `count(*)` (one
+   spelling only). Not asked, because both databases agree: `sum('1')` is
+   a type error (PostgreSQL "not unique", DuckDB "could not choose a best
+   candidate").
+9. **`DISTINCT` or `ALL` in a scalar call is a binding error.** PostgreSQL
+   ("DISTINCT specified, but upper is not an aggregate function") and
+   DuckDB ("only applicable to window and aggregate functions") refuse it
+   (both tested). Rejected: ignoring it, as SQLite does (tested: `upper(DISTINCT 'a')` gives `A`).
+10. **Extension aggregates skip NULL rows by default, with an opt-in.** The
+    host drops rows whose argument is NULL before `update`, as for
+    built-in aggregates, unless the function sets the flag
+    `receive_nulls` when it registers (D6). DuckDB's C API skips NULLs
+    unless `duckdb_aggregate_function_set_special_handling` is set;
+    PostgreSQL skips them for a `STRICT` state function; ClickHouse skips
+    them unless a function opts out (all from documentation). Rejected:
+    - always passing NULL rows (every aggregate must remember to skip
+      them);
+    - always skipping them (no extension could give NULL a meaning).
+11. **`combine` comes later, and will then be required** (D6). DuckDB's C
+    API and ClickHouse require it; PostgreSQL makes `COMBINEFUNC` optional
+    and then runs without parallelism (from documentation). Rejected:
+    - adding it now (no caller in Z3b, so only a direct unit test could
+      cover it);
+    - adding it later as optional (two execution paths to keep working).
 
 ## Decisions
 
@@ -251,8 +274,9 @@ memory of the kept strings.
 
 `DISTINCT` aggregates get a second `GroupTable` per aggregate, keyed on
 (group id, argument). A row updates the state only when it inserts a new
-entry. NULL arguments are skipped before the probe; for extension
-aggregates, NULL takes part like a value (decision 10).
+entry. NULL arguments are skipped before the probe, except for an
+extension aggregate registered with `receive_nulls`, where NULL takes part
+like a value (decision 10).
 
 Output: `finish` walks the groups in insertion order, in batches of at
 most `batch_size`. It builds the key vectors from the stored chunks and
@@ -283,9 +307,12 @@ usual `resources` error. Spilling comes with Z8.
 pub const AggregateFns = extern struct {
     state_size: u32,
     state_align: u32,
+    /// Bit 0 (`receive_nulls`): `update` also gets rows whose argument is
+    /// NULL. Otherwise the host drops them first. Other bits must be 0.
+    flags: u32,
     /// Optional: states arrive zeroed; init may set them up further.
     init: ?*const fn (data: ?*anyopaque, ctx: *Context, states: [*]const *anyopaque, count: u64) callconv(.c) Status,
-    /// states[i] is the state of row i's group; NULL rows included.
+    /// states[i] is the state of row i's group (see `flags` for NULL rows).
     update: *const fn (data: ?*anyopaque, ctx: *Context, args: [*]const ArrowArray, arg_count: u32,
                        rows: i64, states: [*]const *anyopaque) callconv(.c) Status,
     /// Fills `out` (zeroed by the host) with one result per state.
@@ -306,24 +333,25 @@ existing export) and a state pointer per row. It calls `finalize` once per
 output batch and imports the result like a scalar result.
 `register_aggregate` copies `AggregateFns`. Registration is validated like
 scalars: the name must not clash, the formats must be `vu`, `update` and
-`finalize` must be non-null, `state_align` a power of two at most 16, and
-`state_size` at most 1 MiB.
+`finalize` must be non-null, `state_align` a power of two at most 16,
+`state_size` at most 1 MiB, and unknown `flags` bits are rejected. Without
+`receive_nulls`, the host compacts each batch to the rows whose arguments
+are all non-NULL before exporting it.
 
 `functions.ExternalFunction` gains a kind: `scalar` (the `ScalarFn`) or
 `aggregate` (the copied `AggregateFns`). The binder routes an aggregate
 kind into D2's aggregate list, and a scalar call with `DISTINCT` fails
 (decision 9).
 
-**No `combine` yet.** The owner's choice listed `combine` for later
-parallelism and spilling. Nothing in Z3b merges two states, so a
-`combine` callback would go uncalled and untested. Since the build-id
+**No `combine` yet** (decision 11). Nothing in Z3b merges two states, so
+a `combine` callback would go uncalled and untested. Since the build-id
 check means the ABI promises no stability, `combine` joins
-`AggregateFns` in the step that first merges states (parallel
-aggregation, or spilling in Z8). That step also gives `longest` its
-`combine`.
+`AggregateFns` as a required callback in the step that first merges
+states (parallel aggregation, or spilling in Z8). That step also gives
+`longest` and `null_count` their `combine`.
 
 **Zig wrapper.** `Loader.aggregate(name, arg_types, result_type, State,
-.{ .update, .finalize, .deinit })` takes a Zig `State` type. Its size and
+.{ .update, .finalize, .deinit, .receive_nulls = false })` takes a Zig `State` type. Its size and
 alignment come from `State` at comptime; zero-initialized states must be
 valid `State` values. The callbacks are typed:
 
@@ -337,9 +365,13 @@ The wrapper exports the C shims. `Call.allocator()` gives memory from the
 database (host `alloc`/`free`), which states may own across calls and free
 in `deinit`.
 
-**Test extension.** `hello.zig` gains `longest`. Its state holds an owned
-copy of the current best string (host memory), which `deinit` frees, so
-`destroy` is exercised on every query. A unit test runs it through the
+**Test extension.** `hello.zig` gains two aggregates:
+- `longest` (default: NULL rows are skipped). Its state holds an owned
+  copy of the current best string (host memory), which `deinit` frees,
+  so `destroy` is exercised on every query.
+- `null_count` (`receive_nulls`). It returns the number of NULL arguments
+  as text, so a host that drops NULL rows despite the flag fails its
+  test. A unit test runs it through the
 host with `std.testing.allocator` to catch leaks, including after an
 error in `update`.
 
