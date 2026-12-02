@@ -111,10 +111,12 @@ pub fn build(b: *std.Build) void {
     });
 
     // zig build unit: unit tests of the library, the binary and the runner.
+    // LLVM always: Zig's own x86_64 backend (the debug default on x86_64)
+    // ignores -ffuzz, so `--fuzz` would run without coverage instrumentation.
     const unit_step = b.step("unit", "Run unit tests only");
-    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native.lib })).step);
-    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.root_module })).step);
-    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = slt_exe.root_module })).step);
+    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native.lib, .use_llvm = true })).step);
+    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.root_module, .use_llvm = true })).step);
+    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = slt_exe.root_module, .use_llvm = true })).step);
 
     // Checks that run the real binary: exit codes and stdin (cli-shell spec).
     const version_check = b.addRunArtifact(exe);

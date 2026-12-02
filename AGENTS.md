@@ -522,6 +522,11 @@ Pitfalls:
 - **Comptime floats:** `0.1 + 0.2` written as constants is computed at
   compile time in higher precision (`0.3`); tests of floating-point
   behavior need runtime values (`var a: f64 = 0.1; _ = &a;`).
+- **Fuzzing needs LLVM:** Zig's own x86_64 backend, the debug default on
+  x86_64, ignores `-ffuzz`: the test binary has no coverage instrumentation,
+  the fuzzer runs blind, and the report fails with `corrupted coverage
+  file ...: pcs_len was zero`. So the unit tests in `build.zig` set
+  `use_llvm = true`. aarch64 uses LLVM by default, so a Mac does not show it.
 - **Test runs are cached:** `zig build unit` reports `cached` when nothing
   changed; to see test counts, change an input (e.g. `-Dbatch-size=2047`).
 - **No `**` operator:** Zig 0.17 has no array repetition operator (`"ab" ** 3`
