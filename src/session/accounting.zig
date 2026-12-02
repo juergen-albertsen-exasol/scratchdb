@@ -1,6 +1,6 @@
 //! An allocator that counts the bytes it hands out (design D5). Every
 //! allocation that counts against the memory limit goes through the
-//! database's accounting allocator; Z8 adds the limit itself.
+//! database's accounting allocator; step 13 adds the limit itself.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;

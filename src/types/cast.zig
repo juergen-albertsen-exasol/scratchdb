@@ -122,7 +122,7 @@ pub fn parseDecimalAs(input: []const u8, target: Decimal) Error!i128 {
 }
 
 /// Text to `DOUBLE`: decimal or exponent notation. `NaN` and `Infinity` are
-/// not accepted (no Z1 operation produces them).
+/// not accepted (no step 1.1 operation produces them).
 pub fn parseDouble(input: []const u8) Error!f64 {
     const s = trim(input);
     if (s.len == 0) return error.InvalidText;

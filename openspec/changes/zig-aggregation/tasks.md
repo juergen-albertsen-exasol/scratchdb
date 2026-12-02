@@ -45,7 +45,7 @@
 
 - [ ] 7.1 `AGENTS.md`: engine notes (the grouped query level, the binder's rewrite, hash aggregation memory, extension aggregates in the `LOAD` note), label list
 - [ ] 7.2 `README.md`: `GROUP BY`, `HAVING` and aggregate functions in the SQL section; extension aggregates where extensions are described
-- [ ] 7.3 `ROADMAP.md`: Z3b in progress when proposing; when archiving, Z3b done and Z3c next
+- [ ] 7.3 `ROADMAP.md`: step 4.2 in progress when proposing; when archiving, step 4.2 done and step 4.3 next
 - [ ] 7.4 Record in `design.md` anything implementation changed
 
 ## 8. Verification

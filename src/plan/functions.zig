@@ -9,7 +9,7 @@ const SqlType = types.SqlType;
 
 /// Built-in scalar functions (the binder's table must match).
 pub const scalar_names = [_][]const u8{ "upper", "lower", "length", "coalesce", "nullif", "typeof" };
-/// Aggregate functions, reported as not supported yet until Z3.
+/// Aggregate functions, reported as not supported yet until step 4.
 pub const aggregate_names = [_][]const u8{ "count", "sum", "avg", "min", "max", "array_agg" };
 /// Every name of a built-in function, compared case-insensitively.
 pub const builtin_names = scalar_names ++ aggregate_names;

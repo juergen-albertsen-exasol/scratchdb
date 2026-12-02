@@ -1,6 +1,6 @@
 ## Context
 
-After Z3a, one query level is
+After step 4.1, one query level is
 `filter → project (+ hidden sort keys) → [distinct] → [sort | top-N] →
 [offset/limit]` (`src/exec/pipeline.zig`). The sort is the only pipeline
 breaker. `src/exec/hash.zig` already hashes and compares vector values
@@ -12,7 +12,7 @@ register scalar functions over `VARCHAR` through `HostApi.register_scalar`
 (`src/extension/abi.zig`). The Zig wrapper (`wrapper.zig`) hides the C
 boundary.
 
-Z3b adds the second breaker, hash aggregation, and the aggregate registry
+Step 4.2 adds the second breaker, hash aggregation, and the aggregate registry
 it calls into. The roadmap decision "Extension points grow with the engine"
 requires this registry to be open to extensions from the start.
 
@@ -23,15 +23,15 @@ requires this registry to be open to extensions from the start.
   `DISTINCT`), as specified, over `VALUES`, derived tables and Parquet.
 - One aggregation operator that serves built-in and extension aggregates,
   shaped so that later steps can parallelize it (morsel-driven) and spill
-  it (Z8) without a redesign.
+  it (step 13) without a redesign.
 - Typed per-batch kernels for the built-in aggregates. No per-row `Value`
   boxing on the hot path.
 
 **Non-Goals:**
 - Grouping sets, `FILTER`, ordered-set aggregates, more aggregate
-  functions (Z4b and later).
+  functions (step 9 and later).
 - Answering aggregates from Parquet statistics.
-- Spilling and parallelism (Z8 and later), and with them the extension
+- Spilling and parallelism (step 13 and later), and with them the extension
   `combine` callback (D6).
 
 ## Behavior decisions
@@ -57,7 +57,7 @@ databases are from their documentation.
    Rejected:
    - `BIGINT` with an overflow error (SQLite's behavior): sums over large
      `BIGINT` columns fail.
-   - Adding `HUGEINT` now: a new SQL type ahead of Z4.
+   - Adding `HUGEINT` now: a new SQL type ahead of step 5.
 2. **`avg` is `DOUBLE` for every numeric input**, as in DuckDB and
    ClickHouse (tested). PostgreSQL (tested) returns `numeric`, e.g.
    `1.5000000000000000`. Rejected: `DECIMAL` for decimal input (exact, but
@@ -79,7 +79,7 @@ databases are from their documentation.
    First decided as "aliases everywhere" on a wrong description of DuckDB.
    Corrected with the owner the same day: such keys are almost never
    useful, because the select item behind the alias is then not grouped.
-   This matches Z3a's `ORDER BY` rule, where aliases also count only where
+   This matches step 4.1's `ORDER BY` rule, where aliases also count only where
    an input column of that name does not exist.
 4. **Extension aggregates use state and callbacks.** The state has a fixed
    size; the callbacks are `init`, `update`, `finalize` and an optional
@@ -89,7 +89,7 @@ databases are from their documentation.
    `IAggregateFunction` (all from documentation). Rejected:
    - Whole group per call (Spark and pandas grouped UDFs): holds every
      value in memory and cannot stream.
-   - Deferring extension aggregates to Z5b: reverses the roadmap
+   - Deferring extension aggregates to step 12: reverses the roadmap
      decision.
 
 Decided with the owner on 2026-12-02 after the proposal (first written as
@@ -111,7 +111,7 @@ recommendations; all tested in PostgreSQL and DuckDB unless noted):
    (tested) accepts all four, and sums true as 1. PostgreSQL (tested)
    refuses all four and offers `bool_and`/`bool_or` instead. `max(b)`
    answers "is any true"; a boolean sum is better written as `sum(CASE
-   ...)` or, from Z4b, `count(*) FILTER (WHERE b)`. Rejected: DuckDB's
+   ...)` or, from step 9, `count(*) FILTER (WHERE b)`. Rejected: DuckDB's
    boolean sums; PostgreSQL's refusal of `min`/`max`.
 8. **`count()` is a binding error**, with a hint to write `count(*)`.
    PostgreSQL ("count(*) must be used to call a parameterless aggregate
@@ -137,7 +137,7 @@ recommendations; all tested in PostgreSQL and DuckDB unless noted):
 11. **`combine` comes later, and will then be required** (D6). DuckDB's C
     API and ClickHouse require it; PostgreSQL makes `COMBINEFUNC` optional
     and then runs without parallelism (from documentation). Rejected:
-    - adding it now (no caller in Z3b, so only a direct unit test could
+    - adding it now (no caller in step 4.2, so only a direct unit test could
       cover it);
     - adding it later as optional (two execution paths to keep working).
 
@@ -193,7 +193,7 @@ and Parquet column marking would get more complicated.
    - any other expression is bound in the input scope without aliases.
      A name that fails to resolve but is an alias gets a hint: "aliases
      can be used only as a whole GROUP BY key".
-3. Bind `HAVING` as an expression over input columns plus aliases (Z3a's
+3. Bind `HAVING` as an expression over input columns plus aliases (step 4.1's
    `ORDER BY` scope), with aggregates allowed. Bind `ORDER BY` as today,
    with aggregates allowed.
 4. The level is grouped if it has `GROUP BY` or `HAVING`, or if step 1
@@ -297,7 +297,7 @@ happens on success and on error, and it calls the extension `destroy`
 first (D6). Per-batch work (evaluated keys and arguments, the group-id
 array, output batches) lives in batch arenas reset with
 `retain_capacity`, like the other stages. Running out of memory is the
-usual `resources` error. Spilling comes with Z8.
+usual `resources` error. Spilling comes with step 13.
 
 ### D6. Extension aggregates across the C boundary
 
@@ -343,11 +343,11 @@ are all non-NULL before exporting it.
 kind into D2's aggregate list, and a scalar call with `DISTINCT` fails
 (decision 9).
 
-**No `combine` yet** (decision 11). Nothing in Z3b merges two states, so
+**No `combine` yet** (decision 11). Nothing in step 4.2 merges two states, so
 a `combine` callback would go uncalled and untested. Since the build-id
 check means the ABI promises no stability, `combine` joins
 `AggregateFns` as a required callback in the step that first merges
-states (parallel aggregation, or spilling in Z8). That step also gives
+states (parallel aggregation, or spilling in step 13). That step also gives
 `longest` and `null_count` their `combine`.
 
 **Zig wrapper.** `Loader.aggregate(name, arg_types, result_type, State,
@@ -387,7 +387,7 @@ error in `update`.
 ## Risks / Trade-offs
 
 - [No spilling: many groups can exhaust memory] → `resources` error
-  through the accounting allocator; Z8 adds spilling.
+  through the accounting allocator; step 13 adds spilling.
 - [Floating-point sums depend on input order and batch boundaries] →
   plain left-to-right summation, as DuckDB's `sum` does (from
   documentation). Tests use exactly representable values.

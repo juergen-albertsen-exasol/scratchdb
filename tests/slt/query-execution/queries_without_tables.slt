@@ -69,7 +69,7 @@ SELECT * FROM (VALUES (1)) AS t(x, y)
 query error Error \[binding\]: .*\*
 SELECT *
 
-# Scenario: CTE with window function (reference scenario, for Z3)
+# Scenario: CTE with window function (reference scenario, for step 4)
 onlyif cte
 onlyif window
 onlyif aggregates

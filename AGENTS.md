@@ -66,7 +66,8 @@ an earlier conversation. In a fresh session:
    history: never edit them, and trust `ROADMAP.md` over plans written in
    them. Archives up to `2026-11-30-*` describe an earlier
    implementation; their behavior decisions still hold, their implementation
-   decisions do not.
+   decisions do not. Archives and older commits use earlier step numbers
+   (`Z3b`, `4b`, ...); "Earlier step numbers" in `ROADMAP.md` maps them.
 
 Before a session ends, everything it decided or learned goes into the
 repository, so that a new session can continue from the repository alone:
@@ -425,10 +426,10 @@ many records wait on each missing label. All labels, with the step that
 implements each, are in `known_labels` (`src/slt/runner.zig`); an unknown
 label fails the run. A change that implements a feature adds its label to
 `SessionEngine.supported` (`src/slt.zig`). Remove the `onlyif` lines once a
-label is supported. Labels: `order_by`, `limit` (Z3a);
-`aggregates` (Z3b); `joins` (Z3c); `cte` (Z3d); `window` (Z3e); `types` (Z4); `settings`,
-`introspection` (Z5); `tables`, `transactions` (Z6); `copy` (Z7);
-`memory_limit` (Z8); `server` (Z9).
+label is supported. Labels: `order_by`, `limit` (step 4.1);
+`aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4); `window` (step 4.5); `types` (step 5); `settings`,
+`introspection` (step 11); `tables`, `transactions` (step 6); `copy` (step 7);
+`memory_limit` (step 13); `server` (step 15).
 
 **Fixtures:** keep files in `testdata/` small (KBs, not MBs). Parquet
 fixtures are written by `scripts/fixtures.py` (`zig build fixtures`); add a

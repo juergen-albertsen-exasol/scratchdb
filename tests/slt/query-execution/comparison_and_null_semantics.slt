@@ -46,14 +46,14 @@ true true true false
 query error Error \[type\]:
 SELECT 1 WHERE 1
 
-# Scenario: Aggregates ignore NULL (reference scenario, for Z3)
+# Scenario: Aggregates ignore NULL (reference scenario, for step 4)
 onlyif aggregates
 query III
 SELECT COUNT(x) AS c, COUNT(*) AS n, SUM(x) AS s FROM (VALUES (1), (NULL), (2)) AS t(x)
 ----
 2 3 3
 
-# Scenario: Aggregate over only NULLs (reference scenario, for Z3)
+# Scenario: Aggregate over only NULLs (reference scenario, for step 4)
 onlyif aggregates
 query I
 SELECT SUM(x) AS s FROM (VALUES (CAST(NULL AS INTEGER))) AS t(x)

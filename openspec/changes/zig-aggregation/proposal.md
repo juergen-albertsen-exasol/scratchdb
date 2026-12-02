@@ -3,10 +3,10 @@
 Queries can filter, sort and page, but cannot summarize: there is no
 `GROUP BY`, no `HAVING` and no aggregate function, so even `SELECT count(*)`
 fails. Aggregation is the core of analytical SQL and the most common
-operation over Parquet data. This is roadmap step Z3b, the second sub-step
-of Z3. It brings the second pipeline breaker (hash aggregation), and with it
+operation over Parquet data. This is roadmap step 4.2, the second sub-step
+of step 4. It brings the second pipeline breaker (hash aggregation), and with it
 the aggregate-function registry. Following the decision that each step opens
-its registry to extensions, Z3b opens this one too.
+its registry to extensions, step 4.2 opens this one too.
 
 ## What Changes
 
@@ -88,15 +88,15 @@ their `onlyif aggregates`; there is no delta.
 
 - `GROUPING SETS`, `ROLLUP`, `CUBE`, `GROUP BY ALL`, `GROUP BY ()`, the
   aggregate `FILTER (WHERE ...)`, ordered-set aggregates and `string_agg`
-  (Z4b); `array_agg` (Z4c, lists); `any_value`, `bool_and`/`bool_or`,
+  (step 9); `array_agg` (step 10, lists); `any_value`, `bool_and`/`bool_or`,
   statistics aggregates (`stddev`, `variance`) (later function library).
-- Window functions (Z3e). Aggregates over joins come with joins (Z3c).
+- Window functions (step 4.5). Aggregates over joins come with joins (step 4.3).
 - Answering `count(*)` or `min`/`max` from Parquet statistics without
   reading data. That is a later optimization; it changes no results.
-- Spilling to disk (Z8). Parallel aggregation, and with it a `combine`
+- Spilling to disk (step 13). Parallel aggregation, and with it a `combine`
   callback for extension aggregates (see design D6).
 - Extension aggregates over types other than `VARCHAR`. The boundary
-  carries only `VARCHAR` until Z4 and Z5b widen it.
+  carries only `VARCHAR` until steps 5 and 12 widen it.
 
 ## Impact
 

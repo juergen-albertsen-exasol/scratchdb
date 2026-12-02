@@ -154,7 +154,7 @@ const Parser = struct {
         return .{ .query = q };
     }
 
-    /// `LOAD '<path>'`; loading by name comes later (Z5b).
+    /// `LOAD '<path>'`; loading by name comes later (step 12).
     fn load(p: *Parser) Error!ast.Load {
         const first = p.advance();
         const token = p.peek();
@@ -619,7 +619,7 @@ const Parser = struct {
         _ = p.advance();
         var words: std.ArrayList(u8) = .empty;
         try words.appendSlice(p.arena, first.text(p.source));
-        // The one two-word type name of Z1.
+        // The one two-word type name of step 1.1.
         if (std.ascii.eqlIgnoreCase(first.text(p.source), "double") and p.atKeyword("precision")) {
             _ = p.advance();
             try words.appendSlice(p.arena, " PRECISION");

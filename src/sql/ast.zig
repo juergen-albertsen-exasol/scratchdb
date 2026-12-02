@@ -119,7 +119,7 @@ pub const TableRef = struct {
     kind: union(enum) {
         values: Values,
         subquery: *const Query,
-        /// A named table; none exist in Z1.
+        /// A named table; none exist in step 1.1.
         table: Name,
         /// `name(args)` in FROM.
         function: struct { name: Name, args: []const *const Expr },

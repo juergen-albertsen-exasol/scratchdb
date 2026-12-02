@@ -74,11 +74,11 @@ Left out on purpose: encrypted files, files with only nested, timestamp or
 | File (`data/` in the source) | Writer (`created_by`; — if none) | Covers |
 |---|---|---|
 | `alltypes_plain.parquet`, `alltypes_plain.snappy.parquet`, `alltypes_dictionary.parquet` | Impala | `PLAIN_DICTIONARY` dictionary pages, `BIT_PACKED` repetition-level encoding, uncompressed and Snappy |
-| `byte_stream_split.zstd.parquet` | Arrow C++ | `BYTE_STREAM_SPLIT` `DOUBLE` (`f64`) and `FLOAT` (`f32`, Z4), zstd |
+| `byte_stream_split.zstd.parquet` | Arrow C++ | `BYTE_STREAM_SPLIT` `DOUBLE` (`f64`) and `FLOAT` (`f32`, step 5), zstd |
 | `byte_stream_split_extended.gzip.parquet` | Arrow C++ | `BYTE_STREAM_SPLIT` and `PLAIN` columns side by side for every physical type, gzip |
-| `concatenated_gzip_members.parquet` | — | one page of several gzip members (`UINT_64`, readable in SQL after Z4) |
+| `concatenated_gzip_members.parquet` | — | one page of several gzip members (`UINT_64`, readable in SQL after step 5) |
 | `datapage_v2.snappy.parquet` | parquet-mr | data page v2, Snappy, dictionary and `RLE` booleans |
-| `datapage_v2_empty_datapage.snappy.parquet` | parquet-mr | a v2 page whose compressed section is empty (`FLOAT`, Z4) |
+| `datapage_v2_empty_datapage.snappy.parquet` | parquet-mr | a v2 page whose compressed section is empty (`FLOAT`, step 5) |
 | `delta_binary_packed.parquet` + `_expect.csv` | parquet-mr | `DELTA_BINARY_PACKED` with bit widths 0 to 64 |
 | `delta_length_byte_array.parquet` | — | `DELTA_LENGTH_BYTE_ARRAY` |
 | `delta_byte_array.parquet` + `_expect.csv` | parquet-mr | `DELTA_BYTE_ARRAY` |

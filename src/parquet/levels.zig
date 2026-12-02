@@ -1,5 +1,5 @@
 //! The `RLE`/bit-packed hybrid encoding Parquet uses for definition and
-//! repetition levels (and, from Z2b, dictionary indices): a sequence of
+//! repetition levels (and, from step 2.2, dictionary indices): a sequence of
 //! runs, each either one value repeated (RLE) or groups of 8 values packed
 //! LSB first. Bit widths 0 to 32. Input is untrusted: running out of input
 //! is `error.Invalid`.

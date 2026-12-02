@@ -7,7 +7,7 @@ a terminal, non-interactive execution from `-c` or stdin otherwise, output
 as table, CSV or JSON, and consistent error output and exit codes. Like
 every interface, it only transports SQL; meta commands (`.help`, `.quit`)
 are client-side conveniences. More shell comforts (multi-line editing, a
-history file, completion) are roadmap step Z10.
+history file, completion) are roadmap step 16.
 ## Requirements
 ### Requirement: Single binary
 The system SHALL ship as one executable named `scratchdb`. `scratchdb
