@@ -382,8 +382,11 @@ root as working directory. Errors are rendered as `Error [<category>]:
 splitter, parser, Parquet decoders, codecs and mutated files) for that many
 iterations; plain test runs, `zig build check` included, use only their
 seed inputs. Long fuzz runs belong to CI (nightly), not to local work: a
-local run of 200K iterations takes well over 30 minutes and prints
-nothing until it ends. So a change's `tasks.md` asks for new fuzz tests
+run of 200K iterations takes about 10 minutes on the CI runner, keeps a
+core busy and prints nothing until it ends. The fuzz tests share one test
+binary and are fuzzed as one run; its report names only the first test,
+but its run count and coverage cover them all, and CI keeps the
+coverage between runs in its cache. So a change's `tasks.md` asks for new fuzz tests
 with seed inputs, never for a long local fuzz run; the next nightly CI run
 counts instead, and a finding there is fixed like any failing test. A
 short run (`--fuzz=5K`, about 30 seconds) is fine as a quick look after
