@@ -62,7 +62,7 @@ pub fn push(
             _ = prune_state.reset(.retain_capacity);
             var rows: u64 = 0;
             for (f.file.row_groups) |rg| rows += @intCast(rg.num_rows);
-            fileStats(f, source, stats, rows);
+            fileStats(f, stats, rows);
             if (prune.canSkip(prune_state.allocator(), flt, .{ .columns = stats, .rows = rows })) continue;
         }
         var file: ?fs.File = null;
@@ -85,9 +85,12 @@ pub fn push(
                 if (r.*) |*cr| cr.deinit();
                 if (c) |buf| gpa.free(buf);
             };
-            for (source.read, readers, chunks, f.columns, 0..) |wanted, *r, *chunk, fc, c| {
+            for (source.read, readers, chunks, f.columns, 0..) |wanted, *r, *chunk, fill, c| {
                 if (!wanted) continue;
-                const file_column = fc orelse continue;
+                const file_column = switch (fill) {
+                    .file => |i| i,
+                    .constant => continue,
+                };
                 const range = f.file.chunkRange(g, file_column);
                 const bytes: []const u8 = switch (reader) {
                     .io => blk: {
@@ -106,14 +109,17 @@ pub fn push(
                 const a = arena_state.allocator();
                 const n: u32 = @intCast(@min(left, vector.batch_size));
                 const columns = try a.alloc(Vector, column_types.len);
-                for (columns, column_types, readers, 0..) |*col, t, *r, c| {
+                for (columns, column_types, readers, f.columns) |*col, t, *r, fill| {
                     if (r.*) |*cr| {
                         col.* = try Vector.init(a, t, n);
                         try cr.read(n, output(col), 0);
-                    } else if (source.filename != null and source.filename.? == c) {
-                        col.* = try Vector.initConstant(a, t, .{ .varchar = f.path }, n);
                     } else {
-                        col.* = try Vector.initConstant(a, t, .null, n);
+                        // Constants, and file columns the query does not use.
+                        const v: types.Value = switch (fill) {
+                            .constant => |v| v,
+                            .file => .null,
+                        };
+                        col.* = try Vector.initConstant(a, t, v, n);
                     }
                 }
                 const batch: Batch = .{ .len = n, .columns = columns };
@@ -125,27 +131,31 @@ pub fn push(
     }
 }
 
-/// What is known of a whole file: `filename`, and columns it lacks (all
-/// NULL).
-fn fileStats(f: bound.ParquetFile, source: bound.Parquet, stats: []?prune.ColumnStats, rows: u64) void {
-    for (stats, f.columns, 0..) |*st, fc, c| {
-        st.* = if (source.filename != null and source.filename.? == c)
-            .{ .min = .{ .varchar = f.path }, .max = .{ .varchar = f.path }, .null_count = 0 }
-        else if (fc == null)
-            .{ .null_count = rows }
-        else
-            null;
+/// What is known of a whole file: its constant columns (`filename`,
+/// partition values, columns it lacks).
+fn fileStats(f: bound.ParquetFile, stats: []?prune.ColumnStats, rows: u64) void {
+    for (stats, f.columns) |*st, fill| {
+        st.* = switch (fill) {
+            .file => null,
+            .constant => |v| if (v == .null)
+                .{ .null_count = rows }
+            else
+                .{ .min = v, .max = v, .null_count = 0 },
+        };
     }
 }
 
 /// The statistics of row group `g`, converted to the source columns' types.
 fn rowGroupStats(a: std.mem.Allocator, f: bound.ParquetFile, g: usize, source: bound.Parquet, column_types: []const types.SqlType, stats: []?prune.ColumnStats) Error!void {
     const rg = f.file.row_groups[g];
-    fileStats(f, source, stats, @intCast(rg.num_rows));
-    for (stats, f.columns, column_types, source.read) |*st, fc, t, wanted| {
+    fileStats(f, stats, @intCast(rg.num_rows));
+    for (stats, f.columns, column_types, source.read) |*st, fill, t, wanted| {
         // Columns of the filter are among those read.
         if (!wanted) continue;
-        const file_column = fc orelse continue;
+        const file_column = switch (fill) {
+            .file => |i| i,
+            .constant => continue,
+        };
         const s = switch (f.file.columns[file_column].kind) {
             .supported => |x| x,
             .unsupported => continue,
@@ -202,8 +212,8 @@ const CountingSink = struct {
 fn memorySource(a: std.mem.Allocator, path: []const u8, bytes: []const u8, read: []const bool, d: *Diagnostic) !bound.Parquet {
     const file = try a.create(parquet.File);
     file.* = try parquet.File.openWhole(a, path, bytes, d);
-    const columns = try a.alloc(?u32, file.columns.len);
-    for (columns, 0..) |*c, i| c.* = @intCast(i);
+    const columns = try a.alloc(bound.Fill, file.columns.len);
+    for (columns, 0..) |*c, i| c.* = .{ .file = @intCast(i) };
     const files = try a.alloc(bound.ParquetFile, 1);
     files[0] = .{ .path = path, .file = file, .columns = columns };
     return .{ .files = files, .read = read, .filename = null };

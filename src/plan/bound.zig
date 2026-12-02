@@ -92,8 +92,20 @@ pub const Parquet = struct {
     /// Per source column: whether the query uses it (the others are never
     /// read and come out as NULL).
     read: []const bool,
-    /// The source column that is the virtual `filename` column, if any.
+    /// The source column that is the virtual `filename` column, if any
+    /// (naming only: its values are in each file's `columns`).
     filename: ?u32,
+};
+
+/// Where a source column's values come from in one file.
+pub const Fill = union(enum) {
+    /// The file's column with this index. Its type is the source column's
+    /// type or one that widens to it losslessly.
+    file: u32,
+    /// The same value in every row, of the source column's type: NULL for a
+    /// column the file lacks, the path for `filename`, the partition value
+    /// for a partition column.
+    constant: Value,
 };
 
 pub const ParquetFile = struct {
@@ -101,10 +113,8 @@ pub const ParquetFile = struct {
     path: []const u8,
     /// The footer, read at bind time.
     file: *const parquet.File,
-    /// Per source column: the file's column, or null where the file does
-    /// not have it (all NULL). A file column's type is the source column's
-    /// type or one that widens to it losslessly.
-    columns: []const ?u32,
+    /// Per source column: where its values come from in this file.
+    columns: []const Fill,
 };
 
 pub const Query = struct {

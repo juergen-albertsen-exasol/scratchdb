@@ -477,11 +477,12 @@ const Binder = struct {
             if (std.ascii.eqlIgnoreCase(c.name, "filename")) filename = null;
         }
         // Each file's map from source columns (`filename` included, never
-        // in a file) to its columns.
+        // in a file) to its columns or constants.
         for (files, schema.maps.items) |*f, map| {
-            const columns = try b.arena.alloc(?u32, width + @intFromBool(filename != null));
-            @memset(columns, null);
-            for (map, 0..) |t, c| columns[t] = @intCast(c);
+            const columns = try b.arena.alloc(bound.Fill, width + @intFromBool(filename != null));
+            @memset(columns, .{ .constant = .null });
+            for (map, 0..) |t, c| columns[t] = .{ .file = @intCast(c) };
+            if (filename) |i| columns[i] = .{ .constant = .{ .varchar = f.path } };
             f.columns = columns;
         }
         b.table_columns = schema.columns;
