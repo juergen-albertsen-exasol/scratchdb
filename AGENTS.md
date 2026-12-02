@@ -328,20 +328,21 @@ skipped when `main` is still at the commit of the last successful one. Zig is in
 pinned version. Actions are pinned by commit hash; a new action, like any
 tool, needs the owner's confirmation.
 
-Release targets (`zig build dist`, not part of the gate):
-`x86_64-linux-gnu.2.28`, `aarch64-linux-gnu.2.28`, `x86_64-macos`,
-`aarch64-macos`. Linux builds link glibc 2.28 dynamically, so extensions
+Release targets (`zig build dist`, not part of the gate), for now:
+`x86_64-linux-gnu.2.28` and `aarch64-macos`. Linux arm64 and Windows
+x86_64 are later targets, Intel Macs are none (see "Platforms" in
+`ROADMAP.md`); until Windows is a target, Windows users run the Linux
+build in WSL. Linux builds link glibc 2.28 dynamically, so extensions
 load through `dlopen` (static builds cannot load libraries); Zig
-cross-compiles against that glibc version without a sysroot. Windows is
-not a target: Windows users run the Linux build in WSL.
+cross-compiles against that glibc version without a sysroot.
 
-To run Linux builds on a Mac, use Podman (`brew install podman`; `podman
+To run Linux code on a Mac, use Podman (`brew install podman`; `podman
 machine start` once), not Docker: cross-compile with `zig build
--Dtarget=aarch64-linux-gnu.2.28`, then run the binary in a container with
-the oldest supported glibc, e.g. `podman run --rm -v
-"$PWD/zig-out/bin:/x:ro" docker.io/library/debian:10 /x/scratchdb -c
-"SELECT 1"` (Debian 10 has glibc 2.28; add `--platform linux/amd64` for
-the x86_64 build).
+-Dtarget=aarch64-linux-gnu.2.28` (native in Podman's arm64 VM, though not
+a release target yet), then run the binary in a container with the oldest
+supported glibc, e.g. `podman run --rm -v "$PWD/zig-out/bin:/x:ro"
+docker.io/library/debian:10 /x/scratchdb -c "SELECT 1"` (Debian 10 has
+glibc 2.28). The x86_64 build is checked on CI, not under emulation.
 
 ### Test layers
 

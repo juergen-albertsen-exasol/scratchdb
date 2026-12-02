@@ -4,13 +4,13 @@
 const std = @import("std");
 const zon = @import("build.zig.zon");
 
-/// Release targets built by `zig build dist` (on demand, not part of `check`).
-/// Linux builds link glibc 2.28 dynamically, so extensions can be loaded
-/// with `dlopen`; Windows users run the Linux build in WSL.
+/// Release targets built by `zig build dist` (on demand, not part of `check`):
+/// for now Linux x86_64 and macOS arm64; Linux arm64 and Windows x86_64
+/// come later, Intel Macs never (see "Platforms" in ROADMAP.md). Linux
+/// builds link glibc 2.28 dynamically, so extensions can be loaded with
+/// `dlopen`.
 const dist_targets = [_][]const u8{
     "x86_64-linux-gnu.2.28",
-    "aarch64-linux-gnu.2.28",
-    "x86_64-macos",
     "aarch64-macos",
 };
 

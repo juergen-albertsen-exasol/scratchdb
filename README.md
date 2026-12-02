@@ -2,7 +2,8 @@
 
 A relational, in-memory, columnar SQL database for analytics, written from
 scratch in Zig: its own parser, planner, vectorized executor and Parquet
-reader, in one small binary for Linux and macOS (on Windows, through WSL).
+reader, in one small binary for Linux (x86_64) and macOS (Apple silicon);
+on Windows, through WSL for now.
 It is an experiment in how well an analytics database can be built from
 scratch, aiming at speed, a small binary and an easy SQL dialect, and meant
 to become a shippable product.
