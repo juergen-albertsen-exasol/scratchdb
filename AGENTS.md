@@ -40,6 +40,15 @@ needs the project owner's confirmation before it is used:** propose it with
 what it does for us, how established it is, and its size cost, then wait for
 a yes. See "Dependencies" under "Code conventions".
 
+**Core or extension.** Core is what a typical user of an analytical SQL
+database expects without asking: common SQL syntax and functions, Parquet,
+CSV and JSON, our table format, Flight SQL, users. Common SQL never becomes
+an extension. Dynamically loaded extensions are for domains (geospatial,
+vector search), external systems (object storage, other databases, MCP) and
+heavy third-party code. When the extension architecture cannot express such
+an extension, the architecture grows rather than the feature moving into
+core. Extension points and which roadmap items are extensions: `ROADMAP.md`.
+
 ## Starting a session
 
 Everything needed to continue lives in the repository; nothing should depend on
@@ -85,11 +94,12 @@ Goals: see [Goals](#goals) above.
    dictionaries), implemented by us, so Flight SQL and ADBC clients receive
    batches without conversion.
 3. **Interfaces:** CLI, MCP and Arrow Flight SQL, all thin transports over
-   one session layer. Flight SQL (through ADBC, or the Flight SQL JDBC driver)
+   one session layer. CLI and Flight SQL are core; the MCP server is an
+   extension. Flight SQL (through ADBC, or the Flight SQL JDBC driver)
    is the programmatic interface. No Postgres wire protocol and no Postgres
    catalog emulation.
 4. **Storage:** table data lives in Parquet files under a table format (local
-   disk, later S3), and memory is a cache of Parquet bytes, so tables can be
+   disk, later S3 through the remote-files extension), and memory is a cache of Parquet bytes, so tables can be
    larger than memory. Until then, tables are held entirely in memory.
 5. **Writes:** full DML through a table format we implement (Iceberg or Delta
    Lake; see `ROADMAP.md`).
