@@ -1,7 +1,7 @@
 //! Recursive-descent parser for one statement, with a Pratt parser for
 //! expressions (design D6). Operator precedence, from tightest: `::`, unary
-//! `-`/`+`, `* / // %`, `+ -`, `||`, comparisons, `IS [NOT] NULL`, `NOT`,
-//! `AND`, `OR`. Keywords match case-insensitively; reserved words cannot be
+//! `-`/`+`, `* / // %`, `+ -`, `||`, `[NOT] BETWEEN` and `[NOT] IN`,
+//! comparisons, `IS [NOT] NULL`, `NOT`, `AND`, `OR`. Keywords match case-insensitively; reserved words cannot be
 //! unquoted names. The AST is allocated in the arena passed to `parse`.
 const std = @import("std");
 const ast = @import("ast.zig");
@@ -13,6 +13,8 @@ pub const Failure = struct {
     position: u32 = 0,
     /// Allocated in the parse arena (or static).
     message: []const u8 = "",
+    /// How to fix it, if there is a likely fix.
+    hint: ?[]const u8 = null,
 };
 
 pub const Error = error{ SyntaxError, OutOfMemory };
@@ -56,8 +58,8 @@ const later_statements = [_][]const u8{
     "explain",  "attach", "checkpoint",
 };
 const later_clauses = [_][]const u8{
-    "group",   "order", "limit",     "offset", "having", "join",    "inner", "left",     "right", "full",  "cross",
-    "natural", "union", "intersect", "except", "window", "qualify", "fetch", "distinct", "on",    "using",
+    "group",   "having", "join",      "inner",  "left",   "right",   "full", "cross",
+    "natural", "union",  "intersect", "except", "window", "qualify", "on",   "using",
 };
 
 fn isOneOf(word: []const u8, list: []const []const u8) bool {
@@ -164,14 +166,102 @@ const Parser = struct {
         return .{ .path = try tokenizer.unquote(p.arena, token.text(p.source)), .span = .{ .start = first.start, .end = token.end } };
     }
 
+    /// A `SELECT` or `VALUES` and the clauses after it: `ORDER BY`, then
+    /// `LIMIT` and `OFFSET` in either order, or `OFFSET ... FETCH ...`
+    /// (design D1).
     fn query(p: *Parser) Error!ast.Query {
-        if (p.atKeyword("select")) return .{ .select = try p.select() };
-        if (p.atKeyword("values")) return .{ .values = try p.values() };
-        return p.unexpected();
+        var q: ast.Query = .{ .body = if (p.atKeyword("select"))
+            .{ .select = try p.select() }
+        else if (p.atKeyword("values"))
+            .{ .values = try p.values() }
+        else
+            return p.unexpected() };
+        if (p.atKeyword("order") and p.isKeyword(p.peekAt(1), "by")) {
+            _ = p.advance();
+            _ = p.advance();
+            var items: std.ArrayList(ast.OrderItem) = .empty;
+            while (true) {
+                try items.append(p.arena, try p.orderItem());
+                if (!p.eat(.comma)) break;
+            }
+            q.order_by = items.items;
+        }
+        var limit_seen = false;
+        var fetch_seen = false;
+        while (true) {
+            const token = p.peek();
+            if (p.isKeyword(token, "limit")) {
+                if (limit_seen) return p.fail(token.start, "LIMIT is given twice", .{});
+                if (fetch_seen) return p.fail(token.start, "LIMIT and FETCH cannot be used together", .{});
+                limit_seen = true;
+                _ = p.advance();
+                if (p.eatKeyword("all")) {
+                    q.limit_all = true;
+                } else {
+                    const count = try p.expr(0);
+                    if (p.peek().kind == .comma) {
+                        p.failure.* = .{
+                            .position = p.peek().start,
+                            .message = "LIMIT takes one number; LIMIT <offset>, <count> is not supported",
+                            .hint = try std.fmt.allocPrint(p.arena, "write LIMIT <count> OFFSET <offset>, e.g. LIMIT {s} OFFSET {s}", .{ p.peekText(1), count.span.text(p.source) }),
+                        };
+                        return error.SyntaxError;
+                    }
+                    q.limit = count;
+                }
+            } else if (p.isKeyword(token, "offset")) {
+                if (q.offset != null) return p.fail(token.start, "OFFSET is given twice", .{});
+                _ = p.advance();
+                q.offset = try p.expr(0);
+                if (!p.eatKeyword("rows")) _ = p.eatKeyword("row");
+            } else if (p.isKeyword(token, "fetch")) {
+                if (fetch_seen) return p.fail(token.start, "FETCH is given twice", .{});
+                if (limit_seen) return p.fail(token.start, "LIMIT and FETCH cannot be used together", .{});
+                fetch_seen = true;
+                _ = p.advance();
+                if (!p.eatKeyword("first") and !p.eatKeyword("next")) return p.unexpected();
+                if (p.atKeyword("row") or p.atKeyword("rows")) {
+                    const one = p.peek();
+                    q.limit = try p.newExpr(.{ .start = one.start, .end = one.start }, .{ .integer = "1" });
+                } else {
+                    q.limit = try p.expr(0);
+                }
+                if (!p.eatKeyword("rows") and !p.eatKeyword("row")) return p.unexpected();
+                if (p.atKeyword("with")) return p.fail(p.peek().start, "FETCH ... WITH TIES is not supported", .{});
+                try p.expectKeyword("only");
+            } else break;
+        }
+        return q;
+    }
+
+    /// The text of the token `offset` tokens ahead.
+    fn peekText(p: *const Parser, offset: usize) []const u8 {
+        return p.peekAt(offset).text(p.source);
+    }
+
+    fn orderItem(p: *Parser) Error!ast.OrderItem {
+        const e = try p.expr(0);
+        var item: ast.OrderItem = .{ .expr = e, .descending = false, .nulls_first = null, .span = e.span };
+        if (p.eatKeyword("desc")) {
+            item.descending = true;
+        } else _ = p.eatKeyword("asc");
+        if (p.eatKeyword("nulls")) {
+            if (p.eatKeyword("first")) {
+                item.nulls_first = true;
+            } else if (p.eatKeyword("last")) {
+                item.nulls_first = false;
+            } else return p.unexpected();
+        }
+        item.span.end = p.previousEnd();
+        return item;
     }
 
     fn select(p: *Parser) Error!ast.Select {
         const start = p.advance().start;
+        var distinct = false;
+        if (p.eatKeyword("distinct")) {
+            distinct = true;
+        } else _ = p.eatKeyword("all");
         var items: std.ArrayList(ast.SelectItem) = .empty;
         while (true) {
             try items.append(p.arena, try p.selectItem());
@@ -182,6 +272,7 @@ const Parser = struct {
         var where: ?*const ast.Expr = null;
         if (p.eatKeyword("where")) where = try p.expr(0);
         return .{
+            .distinct = distinct,
             .items = items.items,
             .from = from,
             .where = where,
@@ -262,13 +353,16 @@ const Parser = struct {
         const token = p.peek();
         if (token.kind == .lparen) {
             _ = p.advance();
-            if (p.atKeyword("values")) {
-                ref.kind = .{ .values = try p.values() };
-            } else if (p.atKeyword("select")) {
-                const q = try p.arena.create(ast.Query);
-                q.* = .{ .select = try p.select() };
-                ref.kind = .{ .subquery = q };
-            } else return p.unexpected();
+            if (!p.atKeyword("values") and !p.atKeyword("select")) return p.unexpected();
+            const q = try p.query();
+            const plain = q.order_by.len == 0 and q.limit == null and q.offset == null and !q.limit_all;
+            if (q.body == .values and plain) {
+                ref.kind = .{ .values = q.body.values };
+            } else {
+                const copy = try p.arena.create(ast.Query);
+                copy.* = q;
+                ref.kind = .{ .subquery = copy };
+            }
             _ = try p.expect(.rparen);
         } else if (token.kind == .string) {
             _ = p.advance();
@@ -315,25 +409,35 @@ const Parser = struct {
 
     const Infix = struct { bp: u8, op: ?ast.BinaryOp };
 
+    /// Binding powers. `BETWEEN` bounds are parsed above `between`, so the
+    /// `AND` after the lower bound belongs to `BETWEEN`.
+    const bp_cast = 11;
+    const bp_unary = 10;
+    const bp_between = 6;
+    const bp_not = 3;
+
     /// Binding power of the operator at the current token, if any.
     fn infix(p: *const Parser) ?Infix {
         const token = p.peek();
         return switch (token.kind) {
-            .double_colon => .{ .bp = 10, .op = null },
-            .star => .{ .bp = 8, .op = .mul },
-            .slash => .{ .bp = 8, .op = .div },
-            .slash_slash => .{ .bp = 8, .op = .int_div },
-            .percent => .{ .bp = 8, .op = .mod },
-            .plus => .{ .bp = 7, .op = .add },
-            .minus => .{ .bp = 7, .op = .sub },
-            .concat => .{ .bp = 6, .op = .concat },
+            .double_colon => .{ .bp = bp_cast, .op = null },
+            .star => .{ .bp = 9, .op = .mul },
+            .slash => .{ .bp = 9, .op = .div },
+            .slash_slash => .{ .bp = 9, .op = .int_div },
+            .percent => .{ .bp = 9, .op = .mod },
+            .plus => .{ .bp = 8, .op = .add },
+            .minus => .{ .bp = 8, .op = .sub },
+            .concat => .{ .bp = 7, .op = .concat },
             .eq => .{ .bp = 5, .op = .eq },
             .neq => .{ .bp = 5, .op = .neq },
             .lt => .{ .bp = 5, .op = .lt },
             .le => .{ .bp = 5, .op = .le },
             .gt => .{ .bp = 5, .op = .gt },
             .ge => .{ .bp = 5, .op = .ge },
-            .identifier => if (p.isKeyword(token, "is"))
+            .identifier => if (p.isKeyword(token, "between") or p.isKeyword(token, "in") or
+                (p.isKeyword(token, "not") and (p.isKeyword(p.peekAt(1), "between") or p.isKeyword(p.peekAt(1), "in"))))
+                .{ .bp = bp_between, .op = null }
+            else if (p.isKeyword(token, "is"))
                 .{ .bp = 4, .op = null }
             else if (p.isKeyword(token, "and"))
                 .{ .bp = 2, .op = .@"and" }
@@ -351,7 +455,9 @@ const Parser = struct {
         while (p.infix()) |op| {
             if (op.bp < min_bp) break;
             const token = p.advance();
-            if (token.kind == .double_colon) {
+            if (op.bp == bp_between) {
+                left = try p.betweenOrIn(left, token);
+            } else if (token.kind == .double_colon) {
                 const type_name = try p.typeName();
                 left = try p.newExpr(.{ .start = left.span.start, .end = type_name.span.end }, .{ .cast = .{ .operand = left, .type_name = type_name } });
             } else if (op.op) |binary| {
@@ -366,6 +472,34 @@ const Parser = struct {
             }
         }
         return left;
+    }
+
+    /// The rest of `[NOT] BETWEEN ...` or `[NOT] IN (...)` after `first`
+    /// (`NOT`, `BETWEEN` or `IN`, already consumed).
+    fn betweenOrIn(p: *Parser, operand: *const ast.Expr, first: Token) Error!*const ast.Expr {
+        const negated = p.isKeyword(first, "not");
+        const word = if (negated) p.advance() else first;
+        if (p.isKeyword(word, "between")) {
+            if (p.atKeyword("symmetric") or p.atKeyword("asymmetric")) {
+                return p.fail(p.peek().start, "BETWEEN {s} is not supported", .{try upper(p.arena, p.peekText(0))});
+            }
+            const low = try p.expr(bp_between + 1);
+            try p.expectKeyword("and");
+            const high = try p.expr(bp_between + 1);
+            return p.newExpr(operand.span.join(high.span), .{ .between = .{ .operand = operand, .low = low, .high = high, .negated = negated } });
+        }
+        const open = try p.expect(.lparen);
+        if (p.peek().kind == .rparen) return p.fail(open.start, "IN needs at least one value in its list", .{});
+        if (p.atKeyword("select") or p.atKeyword("values")) {
+            return p.fail(p.peek().start, "subqueries in IN are not supported yet", .{});
+        }
+        var items: std.ArrayList(*const ast.Expr) = .empty;
+        while (true) {
+            try items.append(p.arena, try p.expr(0));
+            if (!p.eat(.comma)) break;
+        }
+        const close = try p.expect(.rparen);
+        return p.newExpr(.{ .start = operand.span.start, .end = close.end }, .{ .in_list = .{ .operand = operand, .items = items.items, .negated = negated } });
     }
 
     fn prefix(p: *Parser) Error!*const ast.Expr {
@@ -387,7 +521,7 @@ const Parser = struct {
             },
             .minus, .plus => {
                 _ = p.advance();
-                const operand = try p.expr(9);
+                const operand = try p.expr(bp_unary);
                 return p.newExpr(span.join(operand.span), .{ .unary = .{ .op = if (token.kind == .minus) .neg else .plus, .operand = operand } });
             },
             .lparen => {
@@ -415,7 +549,7 @@ const Parser = struct {
                 }
                 if (std.ascii.eqlIgnoreCase(word, "not")) {
                     _ = p.advance();
-                    const operand = try p.expr(3);
+                    const operand = try p.expr(bp_not);
                     return p.newExpr(span.join(operand.span), .{ .unary = .{ .op = .not, .operand = operand } });
                 }
                 if (std.ascii.eqlIgnoreCase(word, "case")) return p.caseExpr();
@@ -577,7 +711,35 @@ fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) !void {
             }
             try w.writeByte(')');
         },
+        .between => |b| {
+            try w.writeByte('(');
+            try render(w, source, b.operand);
+            try w.writeAll(if (b.negated) " NOT BETWEEN " else " BETWEEN ");
+            try render(w, source, b.low);
+            try w.writeAll(" AND ");
+            try render(w, source, b.high);
+            try w.writeByte(')');
+        },
+        .in_list => |l| {
+            try w.writeByte('(');
+            try render(w, source, l.operand);
+            try w.writeAll(if (l.negated) " NOT IN [" else " IN [");
+            for (l.items, 0..) |item, i| {
+                if (i > 0) try w.writeAll(", ");
+                try render(w, source, item);
+            }
+            try w.writeAll("])");
+        },
     }
+}
+
+fn parseQuery(arena: std.mem.Allocator, source: []const u8) !ast.Query {
+    var failure: Failure = .{};
+    const statement = parse(arena, source, &failure) catch |err| {
+        std.debug.print("parse failed: {s}\n", .{failure.message});
+        return err;
+    };
+    return statement.query;
 }
 
 fn parseSelect(arena: std.mem.Allocator, source: []const u8) !ast.Select {
@@ -586,7 +748,7 @@ fn parseSelect(arena: std.mem.Allocator, source: []const u8) !ast.Select {
         std.debug.print("parse failed: {s}\n", .{failure.message});
         return err;
     };
-    return statement.query.select;
+    return statement.query.body.select;
 }
 
 fn expectExpr(sql_expr: []const u8, expected: []const u8) !void {
@@ -682,7 +844,7 @@ test "select forms" {
 
     var failure: Failure = .{};
     const v = try parse(arena, "VALUES (1, 'a'), (2, 'b')", &failure);
-    try testing.expectEqual(2, v.query.values.rows.len);
+    try testing.expectEqual(2, v.query.body.values.rows.len);
 }
 
 test "spans cover the text as written" {
@@ -703,13 +865,109 @@ test "syntax errors" {
     try expectSyntaxError("SELECT 'abc", "unterminated string");
     try expectSyntaxError("VALUES (1, 2), (3)", "VALUES lists must all be the same length");
     try expectSyntaxError("SELECT 1 FROM", "syntax error at end of input");
-    try expectSyntaxError("SELECT x FROM (VALUES (1)) AS t ORDER BY x", "ORDER is not supported yet");
+    try expectSyntaxError("SELECT x FROM (VALUES (1)) AS t GROUP BY x", "GROUP is not supported yet");
     try expectSyntaxError("CREATE TABLE t (a INTEGER)", "CREATE statements are not supported yet");
     try expectSyntaxError("SELECT CASE END", "syntax error at or near \"END\"");
     try expectSyntaxError("SELECT 1 AS select", "syntax error at or near \"select\"");
     try expectSyntaxError("SELECT (SELECT 1)", "subqueries in expressions are not supported yet");
     try expectSyntaxError("SELECT 1 2", "syntax error at or near \"2\"");
     try expectSyntaxError("SELECT x IS 1", "syntax error at or near \"1\"");
+}
+
+test "BETWEEN and IN: precedence and forms" {
+    try expectExpr("x BETWEEN 1 AND 2 AND y", "((x BETWEEN 1 AND 2) AND y)");
+    try expectExpr("x NOT BETWEEN 1 + 1 AND 2 * 3", "(x NOT BETWEEN (1 + 1) AND (2 * 3))");
+    try expectExpr("x BETWEEN 0 AND 2 = true", "((x BETWEEN 0 AND 2) = TRUE)");
+    try expectExpr("1 = x BETWEEN 0 AND 2", "(1 = (x BETWEEN 0 AND 2))");
+    try expectExpr("NOT x IN (1, 2)", "(not (x IN [1, 2]))");
+    try expectExpr("x NOT IN (1)", "(x NOT IN [1])");
+    try expectExpr("a || b IN ('xa')", "((a || b) IN ['xa'])");
+    try expectExpr("x + 1 IN (y, 10) OR z", "(((x + 1) IN [y, 10]) OR z)");
+    try expectExpr("x IN (1) IS NULL", "((x IN [1]) IS NULL)");
+    try expectExpr("'a' || 'b' BETWEEN 'a' || 'a' AND 'b'", "(('a' || 'b') BETWEEN ('a' || 'a') AND 'b')");
+    try expectSyntaxError("SELECT 1 IN ()", "IN needs at least one value in its list");
+    try expectSyntaxError("SELECT 1 BETWEEN SYMMETRIC 2 AND 0", "BETWEEN SYMMETRIC is not supported");
+    try expectSyntaxError("SELECT 1 BETWEEN 2", "syntax error at end of input");
+    try expectSyntaxError("SELECT 1 IN 2", "syntax error at or near \"2\"");
+    try expectSyntaxError("SELECT 1 IN (SELECT 1)", "subqueries in IN are not supported yet");
+}
+
+test "ORDER BY, LIMIT, OFFSET, FETCH, DISTINCT" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const q1 = try parseQuery(arena, "SELECT x FROM t ORDER BY x DESC NULLS FIRST, y, 2 ASC NULLS LAST LIMIT 5 OFFSET 2");
+    try testing.expectEqual(3, q1.order_by.len);
+    try testing.expect(q1.order_by[0].descending);
+    try testing.expectEqual(true, q1.order_by[0].nulls_first.?);
+    try testing.expectEqualStrings("x DESC NULLS FIRST", q1.order_by[0].span.text("SELECT x FROM t ORDER BY x DESC NULLS FIRST, y, 2 ASC NULLS LAST LIMIT 5 OFFSET 2"));
+    try testing.expect(!q1.order_by[1].descending);
+    try testing.expectEqual(null, q1.order_by[1].nulls_first);
+    try testing.expectEqual(false, q1.order_by[2].nulls_first.?);
+    try testing.expectEqualStrings("5", q1.limit.?.kind.integer);
+    try testing.expectEqualStrings("2", q1.offset.?.kind.integer);
+
+    const q2 = try parseQuery(arena, "SELECT x FROM t OFFSET 1 LIMIT 2");
+    try testing.expectEqualStrings("2", q2.limit.?.kind.integer);
+    try testing.expectEqualStrings("1", q2.offset.?.kind.integer);
+
+    const q3 = try parseQuery(arena, "VALUES (1) OFFSET 1 ROWS FETCH FIRST 2 ROWS ONLY");
+    try testing.expect(q3.body == .values);
+    try testing.expectEqualStrings("2", q3.limit.?.kind.integer);
+    const q4 = try parseQuery(arena, "VALUES (1) FETCH NEXT ROW ONLY");
+    try testing.expectEqualStrings("1", q4.limit.?.kind.integer);
+    try testing.expect(q4.offset == null);
+    const q5 = try parseQuery(arena, "SELECT 1 LIMIT ALL");
+    try testing.expect(q5.limit_all and q5.limit == null);
+    const q6 = try parseQuery(arena, "SELECT 1 OFFSET 3 ROW");
+    try testing.expectEqualStrings("3", q6.offset.?.kind.integer);
+
+    const d = try parseSelect(arena, "SELECT DISTINCT x FROM t");
+    try testing.expect(d.distinct);
+    const all = try parseSelect(arena, "SELECT ALL x FROM t");
+    try testing.expect(!all.distinct);
+
+    // Clauses inside a derived table belong to it.
+    const q7 = try parseQuery(arena, "SELECT y FROM (VALUES (3), (1) ORDER BY 1 LIMIT 1) AS t ORDER BY y");
+    const inner = q7.body.select.from.?.kind.subquery;
+    try testing.expectEqual(1, inner.order_by.len);
+    try testing.expect(inner.limit != null);
+    try testing.expectEqual(1, q7.order_by.len);
+    try testing.expect(q7.limit == null);
+    // A plain VALUES in parentheses stays a VALUES table reference.
+    const q8 = try parseSelect(arena, "SELECT * FROM (VALUES (1)) AS t");
+    try testing.expect(q8.from.?.kind == .values);
+
+    // Context keywords are not reserved.
+    const s = try parseSelect(arena, "SELECT 1 AS first, 2 AS rows, 3 last, 4 AS nulls, 5 AS asc, 6 desc, 7 AS only, 8 next, 9 row");
+    try testing.expectEqualStrings("first", s.items[0].expr.alias.?.value);
+    try testing.expectEqualStrings("rows", s.items[1].expr.alias.?.value);
+    try testing.expectEqualStrings("last", s.items[2].expr.alias.?.value);
+    try testing.expectEqualStrings("desc", s.items[5].expr.alias.?.value);
+    try testing.expectEqualStrings("row", s.items[8].expr.alias.?.value);
+}
+
+test "ORDER BY and LIMIT syntax errors" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var failure: Failure = .{};
+    try testing.expectError(error.SyntaxError, parse(arena_state.allocator(), "SELECT x FROM t LIMIT 1, 2", &failure));
+    try testing.expect(std.mem.indexOf(u8, failure.message, "LIMIT") != null);
+    try testing.expectEqualStrings("write LIMIT <count> OFFSET <offset>, e.g. LIMIT 2 OFFSET 1", failure.hint.?);
+
+    try expectSyntaxError("SELECT x FROM t LIMIT 50%", "syntax error at end of input");
+    try expectSyntaxError("SELECT x FROM t LIMIT 50% OFFSET 1", "syntax error at or near \"OFFSET\"");
+    try expectSyntaxError("SELECT x FROM t FETCH FIRST 2 ROWS WITH TIES", "FETCH ... WITH TIES is not supported");
+    try expectSyntaxError("SELECT x FROM t LIMIT 1 FETCH FIRST 1 ROW ONLY", "LIMIT and FETCH cannot be used together");
+    try expectSyntaxError("SELECT x FROM t FETCH FIRST 1 ROW ONLY LIMIT 1", "LIMIT and FETCH cannot be used together");
+    try expectSyntaxError("SELECT x FROM t LIMIT 1 LIMIT 2", "LIMIT is given twice");
+    try expectSyntaxError("SELECT x FROM t OFFSET 1 OFFSET 2", "OFFSET is given twice");
+    try expectSyntaxError("SELECT x FROM t FETCH FIRST 1 ROWS", "syntax error at end of input");
+    try expectSyntaxError("SELECT x FROM t ORDER BY x LIMIT 1 ORDER BY x", "syntax error at or near \"ORDER\"");
+    try expectSyntaxError("SELECT x FROM t ORDER BY", "syntax error at end of input");
+    try expectSyntaxError("SELECT x FROM t ORDER BY x NULLS", "syntax error at end of input");
+    try expectSyntaxError("SELECT x FROM t ORDER x", "syntax error at or near \"ORDER\"");
 }
 
 test "LOAD statements" {
@@ -761,5 +1019,9 @@ test "fuzz: splitting and parsing never panic or leak" {
         "SELECT 'unterminated",
         "LOAD 'x'",
         "LOAD x",
+        "SELECT DISTINCT x, y FROM (VALUES (1, 'a') ORDER BY 1 DESC NULLS FIRST LIMIT 2) AS t ORDER BY y ASC NULLS LAST, 1 LIMIT ALL OFFSET 1",
+        "VALUES (1) OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY",
+        "SELECT x FROM t WHERE x NOT BETWEEN 1 AND 2 AND y IN (1, 'a', NULL) OR NOT z NOT IN (3)",
+        "SELECT 1 LIMIT 1, 2; SELECT 1 IN (); SELECT 1 BETWEEN SYMMETRIC 1 AND 2",
     } });
 }

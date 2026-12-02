@@ -9,13 +9,16 @@ scratch, aiming at speed, a small binary and an easy SQL dialect, and meant
 to become a shippable product.
 
 Its target behavior is specified in `openspec/reference/`. It is at the beginning:
-`SELECT` and `VALUES` with `WHERE` and expressions over literals, one derived
-table, or Parquet files, and functions from extensions loaded with `LOAD`; aggregates, joins, tables and the server come
-with the next roadmap steps.
+`SELECT` and `VALUES` with `WHERE`, `SELECT DISTINCT`, `ORDER BY`, `LIMIT`
+and `OFFSET`, expressions over literals (including `BETWEEN` and `IN`
+lists), one derived table, or Parquet files, and functions from extensions
+loaded with `LOAD`; aggregates, joins, tables and the server come with the
+next roadmap steps.
 
 ```sh
 scratchdb -c "SELECT 1 + 2 AS three, 'a' || 'b' AS s"
 scratchdb -c "SELECT name, age + 1 AS next FROM 'testdata/people.parquet' WHERE age IS NOT NULL"
+scratchdb -c "SELECT n, s FROM 'testdata/many_rows.parquet' WHERE n BETWEEN 10 AND 99 ORDER BY s DESC LIMIT 3"
 echo "SELECT x, x / 3 AS third FROM (VALUES (1), (2)) AS t(x);" | scratchdb --format csv
 scratchdb -c "SELECT 1 AS a; SELECT 2 AS b" --format json
 ```
@@ -61,7 +64,9 @@ directories become columns: `key=value` directories in a path
 and `VARCHAR` otherwise; `__HIVE_DEFAULT_PARTITION__` is NULL and `%XX`
 escapes are decoded. Only the column chunks a query uses are read, and
 files whose partition values, and row groups whose statistics, rule out the
-`WHERE` condition are skipped. Columns of type `BOOLEAN`, `INTEGER`, `BIGINT`,
+`WHERE` condition are skipped (also for `BETWEEN` and `IN` lists of
+constants); a `LIMIT` without `ORDER BY` stops reading once it has its
+rows. Columns of type `BOOLEAN`, `INTEGER`, `BIGINT`,
 `DOUBLE`, `DECIMAL` and strings are read, in data pages of version 1 or 2,
 with every current Parquet encoding (`PLAIN`, dictionary, `RLE` booleans,
 `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`,
@@ -101,7 +106,16 @@ The SQL dialect aims to do what people and agents expect:
 - quoted literals adapt to their context (`1 = '1'`, `1 + '5'`), while
   values of different types never convert silently;
 - names match case-insensitively and keep their spelling
-  (`SELECT customerid` finds `CustomerID`).
+  (`SELECT customerid` finds `CustomerID`);
+- `ORDER BY` puts NULLs last in both directions (`NULLS FIRST` changes
+  that), sorts strings by code point, and takes positions (`ORDER BY 2`),
+  output names, or expressions that may use select-list aliases
+  (`SELECT price * qty AS revenue ... ORDER BY revenue / 1000 DESC`);
+- `LIMIT n OFFSET m` (in either order) and the standard `OFFSET m ROWS
+  FETCH FIRST n ROWS ONLY` take constant expressions; MySQL's `LIMIT m, n`
+  is an error whose hint shows the `OFFSET` form;
+- `x BETWEEN a AND b` includes both bounds, and `x IN (...)` compares like
+  `=`; `SELECT DISTINCT` treats NULLs as equal.
 
 - How we work and test: [AGENTS.md](AGENTS.md)
 - What the Zig engine does today: [openspec/specs/](openspec/specs/)

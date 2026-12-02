@@ -36,6 +36,12 @@ SELECT 1 + 2 * 3 AS a, -2 * 3 AS b, 'x' || 1 + 2 AS c, NOT 1 = 2 AND 2 = 2 AS d
 ----
 7 -6 x3 true
 
+# Scenario: Precedence of BETWEEN and IN
+query ????
+SELECT 1 BETWEEN 0 AND 2 = true AS a, 'x' || 'a' IN ('xa') AS b, NOT 5 IN (1, 2) AS c, 2 BETWEEN 1 AND 3 AND false AS d
+----
+true true true false
+
 # Scenario: Non-boolean WHERE
 query error Error \[type\]:
 SELECT 1 WHERE 1

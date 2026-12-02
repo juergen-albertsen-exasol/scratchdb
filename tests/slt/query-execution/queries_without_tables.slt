@@ -73,13 +73,19 @@ SELECT *
 onlyif cte
 onlyif window
 onlyif aggregates
-onlyif order_by
 query II
 WITH t(x) AS (VALUES (1), (2), (3)) SELECT x, SUM(x) OVER (ORDER BY x) AS running FROM t ORDER BY x
 ----
 1 1
 2 3
 3 6
+
+# Scenario: DISTINCT, ORDER BY and LIMIT on a derived table
+query I
+SELECT DISTINCT y FROM (SELECT x % 2 AS y FROM (VALUES (1), (2), (3), (4)) AS t(x) ORDER BY x LIMIT 3) AS s ORDER BY y DESC
+----
+1
+0
 
 # Scenario: Parquet file as table reference
 query I

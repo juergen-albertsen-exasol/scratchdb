@@ -24,7 +24,6 @@ SELECT COUNT(*) AS n FROM read_parquet('testdata/people.parquet')
 
 # Scenario: Aggregate over a glob
 onlyif aggregates
-onlyif order_by
 query TI
 SELECT region, SUM(amount) AS total FROM read_parquet('testdata/sales/*.parquet') GROUP BY region ORDER BY region
 ----

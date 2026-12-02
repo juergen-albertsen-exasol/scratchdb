@@ -1,0 +1,120 @@
+# spec: openspec/specs/query-execution/spec.md — LIMIT and OFFSET
+
+# Scenario: Limits and offsets
+query I
+SELECT x FROM (VALUES (1), (2), (3), (4)) AS t(x) ORDER BY x LIMIT 2
+----
+1
+2
+
+query I
+SELECT x FROM (VALUES (1), (2), (3), (4)) AS t(x) ORDER BY x LIMIT 2 OFFSET 1
+----
+2
+3
+
+query I
+SELECT x FROM (VALUES (1), (2), (3), (4)) AS t(x) ORDER BY x OFFSET 1 LIMIT 2
+----
+2
+3
+
+query I
+SELECT x FROM (VALUES (1), (2), (3), (4)) AS t(x) ORDER BY x OFFSET 3
+----
+4
+
+query I
+SELECT x FROM (VALUES (1), (2), (3), (4)) AS t(x) ORDER BY x OFFSET 1 ROWS FETCH FIRST 2 ROWS ONLY
+----
+2
+3
+
+query I
+SELECT x FROM (VALUES (1), (2), (3), (4)) AS t(x) ORDER BY x FETCH NEXT ROW ONLY
+----
+1
+
+# Scenario: No limit and empty results
+query I
+SELECT x FROM (VALUES (1), (2)) AS t(x) LIMIT ALL
+----
+1
+2
+
+query I
+SELECT x FROM (VALUES (1), (2)) AS t(x) LIMIT NULL
+----
+1
+2
+
+query I
+SELECT x FROM (VALUES (1), (2)) AS t(x) LIMIT 0
+----
+
+query I
+SELECT x FROM (VALUES (1), (2)) AS t(x) OFFSET 5
+----
+
+# Scenario: Limits are constant expressions
+query I
+SELECT x FROM (VALUES (1), (2), (3), (4)) AS t(x) ORDER BY x LIMIT 1 + 1
+----
+1
+2
+
+query I
+SELECT x FROM (VALUES (1), (2), (3), (4)) AS t(x) ORDER BY x LIMIT 2.5
+----
+1
+2
+3
+
+query I
+SELECT x FROM (VALUES (1), (2), (3), (4)) AS t(x) ORDER BY x LIMIT '2'
+----
+1
+2
+
+# Scenario: LIMIT without ORDER BY keeps input order
+query I
+VALUES (3), (1), (2) LIMIT 2
+----
+3
+1
+
+# Scenario: LIMIT in a derived table
+query I
+SELECT x * 10 AS y FROM (SELECT x FROM (VALUES (3), (1), (2)) AS t(x) ORDER BY x DESC LIMIT 2) AS s ORDER BY y
+----
+20
+30
+
+# Scenario: Invalid limits
+statement error Error \[binding\]: .*LIMIT
+SELECT x FROM (VALUES (1)) AS t(x) LIMIT -1
+
+statement error Error \[binding\]: .*OFFSET
+SELECT x FROM (VALUES (1)) AS t(x) OFFSET -1
+
+statement error Error \[binding\]: .*x
+SELECT x FROM (VALUES (1)) AS t(x) LIMIT x
+
+statement error Error \[type\]: .*abc
+SELECT x FROM (VALUES (1)) AS t(x) LIMIT 'abc'
+
+statement error Error \[syntax\]: .*Hint: .*OFFSET
+SELECT x FROM (VALUES (1)) AS t(x) LIMIT 1, 2
+
+statement error Error \[syntax\]:
+SELECT x FROM (VALUES (1)) AS t(x) LIMIT 50%
+
+statement error Error \[syntax\]:
+SELECT x FROM (VALUES (1)) AS t(x) LIMIT 1 FETCH FIRST 1 ROW ONLY
+
+# A limit larger than the input, and an offset with a top-N sort
+query I
+SELECT x FROM (VALUES (3), (1), (2)) AS t(x) ORDER BY x DESC LIMIT 10 OFFSET 1
+----
+2
+1

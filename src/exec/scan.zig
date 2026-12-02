@@ -4,7 +4,8 @@
 //! file and per row group it first asks `prune` whether the statistics rule
 //! out every row; otherwise it reads the byte ranges of the column chunks
 //! the query uses, opens a column reader over each, and pushes batches of up
-//! to `batch_size` rows; batches never span row groups. Columns the query
+//! to `batch_size` rows; batches never span row groups. When the sink
+//! returns `stop`, the scan ends before reading anything more. Columns the query
 //! does not use, and columns a file does not have, are constant NULL
 //! vectors; `filename` is a constant vector of the file's path.
 //!
@@ -25,10 +26,8 @@ const Diagnostic = types.Diagnostic;
 
 pub const Error = error{ Sql, OutOfMemory };
 
-pub const Sink = struct {
-    ctx: *anyopaque,
-    push: *const fn (ctx: *anyopaque, batch: *const Batch) Error!void,
-};
+pub const Sink = vector.Sink;
+const Flow = vector.Flow;
 
 /// Where the scan gets chunk bytes: files on disk, or (tests) files held
 /// in memory.
@@ -123,7 +122,8 @@ pub fn push(
                     }
                 }
                 const batch: Batch = .{ .len = n, .columns = columns };
-                try sink.push(sink.ctx, &batch);
+                // A stop ends the scan before the next row group or file.
+                if (try sink.send(&batch) == .stop) return;
                 for (readers) |*r| if (r.*) |*cr| cr.releaseRetired();
                 left -= n;
             }
@@ -195,7 +195,9 @@ const CountingSink = struct {
     sum: i64 = 0,
     nulls: usize = 0,
 
-    fn pushBatch(ctx: *anyopaque, batch: *const Batch) Error!void {
+    stop_after: ?usize = null,
+
+    fn pushBatch(ctx: *anyopaque, batch: *const Batch) Error!Flow {
         const s: *CountingSink = @ptrCast(@alignCast(ctx));
         if (batch.len > vector.batch_size) return error.Sql;
         s.batches += 1;
@@ -205,6 +207,8 @@ const CountingSink = struct {
             s.sum += batch.columns[0].get(i).int;
             if (batch.columns[1].get(i) == .null) s.nulls += 1;
         }
+        if (s.stop_after) |n| if (s.batches >= n) return .stop;
+        return .more;
     }
 };
 
@@ -272,4 +276,28 @@ test "a pruned row group is never read" {
     sink = .{};
     try testing.expectError(error.Sql, push(testing.allocator, .{ .memory = &.{bytes} }, source, &column_types, null, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch }));
     try testing.expectEqual(types.Category.io, d.category);
+}
+
+test "a stop from the sink ends the scan before the next row group" {
+    // pruning.parquet: the second row group's chunks are garbage, so
+    // reading it would fail.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    const bytes = @embedFile("fixtures/pruning.parquet");
+    const read = [_]bool{ true, true, false, false, false, false };
+    const source = try memorySource(a, "pruning.parquet", bytes, &read, &d);
+    const column_types = [_]types.SqlType{ .bigint, .varchar, .double, types.sql_type.decimal(38, 10), .boolean, .integer };
+    var sink: CountingSink = .{ .stop_after = 1 };
+    try push(testing.allocator, .{ .memory = &.{bytes} }, source, &column_types, null, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch });
+    try testing.expectEqual(1, sink.batches);
+    try testing.expectEqual(@min(1000, vector.batch_size), sink.rows);
+    // Over two files, a stop in the first one never reads the second.
+    const two = try a.alloc(bound.ParquetFile, 2);
+    two[0] = source.files[0];
+    two[1] = source.files[0];
+    var stops: CountingSink = .{ .stop_after = 1 };
+    try push(testing.allocator, .{ .memory = &.{ bytes, bytes } }, .{ .files = two, .read = &read, .filename = null }, &column_types, null, &d, .{ .ctx = &stops, .push = CountingSink.pushBatch });
+    try testing.expectEqual(1, stops.batches);
 }

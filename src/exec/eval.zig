@@ -12,6 +12,7 @@ const types = @import("../types.zig");
 const bound = @import("../plan/bound.zig");
 const vector = @import("vector.zig");
 const external = @import("external.zig");
+const hash = @import("hash.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Rows = vector.Rows;
@@ -154,12 +155,91 @@ pub fn eval(ctx: *const Context, e: *const bound.Expr, input: *const Batch, rows
             for (c.args, args) |arg, *v| v.* = try eval(ctx, arg, input, rows);
             return external.call(ctx.arena, ctx.d, c.function, args, n);
         },
+        .in_list => |l| return inList(ctx, l.operand, l.items, l.negated, input, rows),
+    }
+}
+
+/// Lists longer than this, of constants only, are probed through a hash
+/// set (design D6).
+pub const in_hash_threshold = 16;
+
+/// `x [NOT] IN (items)` with three-valued logic: true if some item equals
+/// `x`, else NULL if `x` or some item is NULL, else false.
+fn inList(ctx: *const Context, operand: *const bound.Expr, items: []const *const bound.Expr, negated: bool, input: *const Batch, rows: Rows) Error!Vector {
+    const n = rows.count;
+    const x = try eval(ctx, operand, input, rows);
+    var out = try Vector.init(ctx.arena, .boolean, n);
+    const all_constant = for (items) |item| {
+        if (item.kind != .constant) break false;
+    } else true;
+    if (all_constant and items.len > in_hash_threshold) {
+        try inHashSet(ctx, &x, items, &out, n);
+    } else {
+        // 0: false so far, 1: NULL so far, 2: true.
+        const state = try ctx.arena.alloc(u8, n);
+        @memset(state, 0);
+        for (items) |item| {
+            const v = try eval(ctx, item, input, rows);
+            const eq = try compare(ctx, .eq, &x, &v, n);
+            for (state, 0..) |*st, ii| {
+                const i: u32 = @intCast(ii);
+                if (!eq.isValid(i)) {
+                    st.* = @max(st.*, 1);
+                } else if (eq.data.boolean[i] != 0) st.* = 2;
+            }
+        }
+        for (state, 0..) |st, ii| {
+            const i: u32 = @intCast(ii);
+            if (st == 1) continue;
+            out.setValid(i, true);
+            out.data.boolean[i] = @intFromBool(st == 2);
+        }
+    }
+    if (negated) {
+        for (0..n) |ii| {
+            const i: u32 = @intCast(ii);
+            if (out.isValid(i)) out.data.boolean[i] ^= 1;
+        }
+    }
+    return out;
+}
+
+/// The hash-set path of `inList` for constant items: the items go into an
+/// open-addressing table, built per batch, and each row probes it.
+fn inHashSet(ctx: *const Context, x: *const Vector, items: []const *const bound.Expr, out: *Vector, n: u32) Error!void {
+    var values = try Vector.init(ctx.arena, x.type, @intCast(items.len));
+    var any_null = false;
+    for (items, 0..) |item, i| {
+        const v = item.kind.constant;
+        if (v == .null) any_null = true;
+        try values.set(ctx.arena, @intCast(i), v);
+    }
+    const size = hash.tableSize(items.len);
+    const table = try ctx.arena.alloc(u32, size);
+    @memset(table, 0);
+    for (0..items.len) |ii| {
+        const i: u32 = @intCast(ii);
+        if (!values.isValid(i)) continue;
+        var pos = hash.hashValue(&values, i, 0) & (size - 1);
+        while (table[pos] != 0) pos = (pos + 1) & (size - 1);
+        table[pos] = i + 1;
+    }
+    for (0..n) |ii| {
+        const i: u32 = @intCast(ii);
+        if (!x.isValid(i)) continue;
+        var pos = hash.hashValue(x, i, 0) & (size - 1);
+        const found = while (table[pos] != 0) : (pos = (pos + 1) & (size - 1)) {
+            if (hash.equalAt(x, i, &values, table[pos] - 1)) break true;
+        } else false;
+        if (!found and any_null) continue;
+        out.setValid(i, true);
+        out.data.boolean[i] = @intFromBool(found);
     }
 }
 
 /// The rows of `src` as a dense vector: `src` itself when all rows are taken
 /// in order, otherwise a copy of the selected rows.
-fn gather(a: std.mem.Allocator, src: *const Vector, rows: Rows) Error!Vector {
+pub fn gather(a: std.mem.Allocator, src: *const Vector, rows: Rows) Error!Vector {
     const sel = rows.sel orelse return src.*;
     if (src.constant) {
         var c = src.*;
@@ -310,7 +390,7 @@ fn compare(ctx: *const Context, op: bound.CompareOp, l: *const Vector, r: *const
 /// Orders doubles totally, as PostgreSQL and DuckDB do: NaN equals NaN and
 /// sorts above every other value, -0.0 equals +0.0. (`std.math.order`
 /// reaches `unreachable` on NaN, which a Parquet file can hold.)
-fn orderDouble(x: f64, y: f64) std.math.Order {
+pub fn orderDouble(x: f64, y: f64) std.math.Order {
     const x_nan = std.math.isNan(x);
     const y_nan = std.math.isNan(y);
     if (x_nan or y_nan) return std.math.order(@intFromBool(x_nan), @intFromBool(y_nan));
@@ -570,6 +650,48 @@ test "comparing NaN: equal to itself, above every number" {
         const out = try compare(&ctx, c.op, &l, &r, n);
         for (c.want, 0..) |want, i| try testing.expectEqual(Value{ .boolean = want }, out.get(@intCast(i)));
     }
+}
+
+test "IN lists: three-valued logic on both paths" {
+    try expectValues("SELECT x IN (1, NULL) FROM (VALUES (1), (2), (NULL)) AS t(x)", &.{ "true", "NULL", "NULL" });
+    try expectValues("SELECT x NOT IN (1, NULL) FROM (VALUES (1), (2), (NULL)) AS t(x)", &.{ "false", "NULL", "NULL" });
+    try expectValues("SELECT x IN (1, 3) FROM (VALUES (1), (2), (NULL)) AS t(x)", &.{ "true", "false", "NULL" });
+    try expectValues("SELECT x IN (y, 3) FROM (VALUES (1, 1), (2, NULL), (3, 0)) AS t(x, y)", &.{ "true", "NULL", "true" });
+    // More than 16 constant items: the hash-set path.
+    const long = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17";
+    try expectValues("SELECT x IN (" ++ long ++ ") FROM (VALUES (1), (17), (18), (NULL)) AS t(x)", &.{ "true", "true", "false", "NULL" });
+    try expectValues("SELECT x NOT IN (" ++ long ++ ") FROM (VALUES (1), (18), (NULL)) AS t(x)", &.{ "false", "true", "NULL" });
+    try expectValues("SELECT x IN (" ++ long ++ ", NULL) FROM (VALUES (1), (18)) AS t(x)", &.{ "true", "NULL" });
+    try expectValues("SELECT x NOT IN (" ++ long ++ ", NULL) FROM (VALUES (1), (18)) AS t(x)", &.{ "false", "NULL" });
+    const strings = "'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'a string longer than twelve'";
+    try expectValues("SELECT s IN (" ++ strings ++ ") FROM (VALUES ('p'), ('a string longer than twelve'), ('z')) AS t(s)", &.{ "true", "true", "false" });
+    // Decimals of different scales compare in one type.
+    try expectValues("SELECT x IN (1.5, 2.25, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17) FROM (VALUES (1.50), (2.2)) AS t(x)", &.{ "true", "false" });
+}
+
+test "IN lists over doubles: NaN and signed zeros on the hash path" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    const ctx: Context = .{ .arena = a, .d = &d, .text = "" };
+    const nan = std.math.nan(f64);
+    var x = try Vector.init(a, .double, 3);
+    try x.set(a, 0, .{ .double = nan });
+    try x.set(a, 1, .{ .double = -0.0 });
+    try x.set(a, 2, .{ .double = 99 });
+    var items: [17]*const bound.Expr = undefined;
+    var storage: [17]bound.Expr = undefined;
+    for (&storage, &items, 0..) |*e, *p, i| {
+        const v: f64 = if (i == 0) nan else if (i == 1) 0.0 else @floatFromInt(i);
+        e.* = .{ .type = .double, .span = .{ .start = 0, .end = 0 }, .kind = .{ .constant = .{ .double = v } } };
+        p.* = e;
+    }
+    var out = try Vector.init(a, .boolean, 3);
+    try inHashSet(&ctx, &x, &items, &out, 3);
+    try testing.expectEqual(Value{ .boolean = true }, out.get(0));
+    try testing.expectEqual(Value{ .boolean = true }, out.get(1));
+    try testing.expectEqual(Value{ .boolean = false }, out.get(2));
 }
 
 test "strings, casts, functions" {

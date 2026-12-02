@@ -48,6 +48,14 @@ const ScopeColumn = struct {
 const Scope = struct {
     columns: []const ScopeColumn,
     has_from: bool,
+    /// Select-list aliases usable in `ORDER BY` expressions, for names no
+    /// column of `columns` has (design D2).
+    aliases: []const Alias = &.{},
+};
+
+const Alias = struct {
+    name: []const u8,
+    expr: *const bound.Expr,
 };
 
 /// Marks the source columns `e` references.
@@ -82,7 +90,90 @@ fn markColumns(e: *const bound.Expr, read: []bool) void {
         },
         .call => |x| for (x.args) |arg| markColumns(arg, read),
         .external_call => |x| for (x.args) |arg| markColumns(arg, read),
+        .in_list => |x| {
+            markColumns(x.operand, read);
+            for (x.items) |item| markColumns(item, read);
+        },
     }
+}
+
+/// The first column reference in `e`, if any.
+fn firstColumn(e: *const ast.Expr) ?*const ast.Expr {
+    return switch (e.kind) {
+        .integer, .decimal, .float, .string, .boolean, .null => null,
+        .column => e,
+        .unary => |u| firstColumn(u.operand),
+        .binary => |x| firstColumn(x.left) orelse firstColumn(x.right),
+        .is_null => |x| firstColumn(x.operand),
+        .cast => |x| firstColumn(x.operand),
+        .case => |x| blk: {
+            if (x.operand) |o| if (firstColumn(o)) |c| break :blk c;
+            for (x.whens) |w| {
+                if (firstColumn(w.condition) orelse firstColumn(w.result)) |c| break :blk c;
+            }
+            break :blk if (x.else_result) |r| firstColumn(r) else null;
+        },
+        .call => |x| firstOf(x.args),
+        .between => |x| firstColumn(x.operand) orelse firstColumn(x.low) orelse firstColumn(x.high),
+        .in_list => |x| firstColumn(x.operand) orelse firstOf(x.items),
+    };
+}
+
+fn firstOf(exprs: []const *const ast.Expr) ?*const ast.Expr {
+    for (exprs) |e| {
+        if (firstColumn(e)) |c| return c;
+    }
+    return null;
+}
+
+/// Whether two bound expressions compute the same thing (spans aside).
+fn sameExpr(x: *const bound.Expr, y: *const bound.Expr) bool {
+    if (!x.type.eql(y.type)) return false;
+    if (std.meta.activeTag(x.kind) != std.meta.activeTag(y.kind)) return false;
+    return switch (x.kind) {
+        .constant => |v| sameValue(v, y.kind.constant),
+        .column => |i| i == y.kind.column,
+        .neg => |o| sameExpr(o, y.kind.neg),
+        .not => |o| sameExpr(o, y.kind.not),
+        .cast => |o| sameExpr(o, y.kind.cast),
+        .arith => |a| a.op == y.kind.arith.op and sameExpr(a.left, y.kind.arith.left) and sameExpr(a.right, y.kind.arith.right),
+        .compare => |c| c.op == y.kind.compare.op and sameExpr(c.left, y.kind.compare.left) and sameExpr(c.right, y.kind.compare.right),
+        .logic => |l| l.is_and == y.kind.logic.is_and and sameExpr(l.left, y.kind.logic.left) and sameExpr(l.right, y.kind.logic.right),
+        .concat => |c| sameExpr(c.left, y.kind.concat.left) and sameExpr(c.right, y.kind.concat.right),
+        .is_null => |n| n.negated == y.kind.is_null.negated and sameExpr(n.operand, y.kind.is_null.operand),
+        .case => |c| blk: {
+            const o = y.kind.case;
+            if (c.whens.len != o.whens.len) break :blk false;
+            for (c.whens, o.whens) |a, b| {
+                if (!sameExpr(a.condition, b.condition) or !sameExpr(a.result, b.result)) break :blk false;
+            }
+            if (c.else_result == null or o.else_result == null) break :blk c.else_result == null and o.else_result == null;
+            break :blk sameExpr(c.else_result.?, o.else_result.?);
+        },
+        .call => |c| c.function == y.kind.call.function and sameExprs(c.args, y.kind.call.args),
+        .external_call => |c| c.function == y.kind.external_call.function and sameExprs(c.args, y.kind.external_call.args),
+        .in_list => |l| l.negated == y.kind.in_list.negated and sameExpr(l.operand, y.kind.in_list.operand) and sameExprs(l.items, y.kind.in_list.items),
+    };
+}
+
+fn sameExprs(xs: []const *const bound.Expr, ys: []const *const bound.Expr) bool {
+    if (xs.len != ys.len) return false;
+    for (xs, ys) |x, y| {
+        if (!sameExpr(x, y)) return false;
+    }
+    return true;
+}
+
+fn sameValue(x: Value, y: Value) bool {
+    if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
+    return switch (x) {
+        .null => true,
+        .boolean => |v| v == y.boolean,
+        .int => |v| v == y.int,
+        .decimal => |v| v == y.decimal,
+        .double => |v| @as(u64, @bitCast(v)) == @as(u64, @bitCast(y.double)),
+        .varchar => |v| std.mem.eql(u8, v, y.varchar),
+    };
 }
 
 /// A column of a table read from Parquet files.
@@ -244,10 +335,29 @@ const Binder = struct {
     // Queries -----------------------------------------------------------
 
     fn query(b: *Binder, q: ast.Query) Error!bound.Query {
-        return switch (q) {
-            .select => |s| b.select(s),
-            .values => |v| b.valuesQuery(v),
+        var result = switch (q.body) {
+            .select => |s| try b.select(s, q.order_by),
+            .values => |v| try b.valuesQuery(v, q.order_by),
         };
+        if (q.limit) |e| result.limit = try b.limitValue(e, "LIMIT");
+        if (q.offset) |e| result.offset = try b.limitValue(e, "OFFSET");
+        return result;
+    }
+
+    /// A `LIMIT` or `OFFSET` value: a constant expression without columns,
+    /// converted as by `CAST(... AS BIGINT)` (design D2). The executor
+    /// evaluates it once and checks its sign.
+    fn limitValue(b: *Binder, e: *const ast.Expr, clause: []const u8) Error!*const bound.Expr {
+        if (firstColumn(e)) |c| {
+            return b.d.fail(.binding, "{s} must be a constant, but {s} is a column reference", .{ clause, b.spanText(c.span) });
+        }
+        const empty: Scope = .{ .columns = &.{}, .has_from = false };
+        const v = try b.expr(e, empty);
+        switch (v.type) {
+            .null, .integer, .bigint, .decimal, .double, .varchar => {},
+            else => return b.d.fail(.type, "{s} must be a number, not {f}", .{ clause, v.type }),
+        }
+        return b.explicitCast(v, .bigint, e.span);
     }
 
     const BoundValues = struct {
@@ -273,18 +383,107 @@ const Binder = struct {
         return .{ .rows = @ptrCast(rows), .types = column_types };
     }
 
-    fn valuesQuery(b: *Binder, v: ast.Values) Error!bound.Query {
+    fn valuesQuery(b: *Binder, v: ast.Values, order_by: []const ast.OrderItem) Error!bound.Query {
         const bv = try b.values(v);
-        const projections = try b.arena.alloc(*const bound.Expr, bv.types.len);
-        const columns = try b.arena.alloc(bound.Column, bv.types.len);
-        for (bv.types, 0..) |t, i| {
-            projections[i] = try b.newExpr(.{ .type = t, .span = v.span, .kind = .{ .column = @intCast(i) } });
-            columns[i] = .{ .name = try std.fmt.allocPrint(b.arena, "column{d}", .{i + 1}), .type = t };
+        var projections: std.ArrayList(*const bound.Expr) = .empty;
+        var columns: std.ArrayList(bound.Column) = .empty;
+        const scope_columns = try b.arena.alloc(ScopeColumn, bv.types.len);
+        for (bv.types, scope_columns, 0..) |t, *sc, i| {
+            try projections.append(b.arena, try b.newExpr(.{ .type = t, .span = v.span, .kind = .{ .column = @intCast(i) } }));
+            const name = try std.fmt.allocPrint(b.arena, "column{d}", .{i + 1});
+            try columns.append(b.arena, .{ .name = name, .type = t });
+            sc.* = .{ .name = name, .qualifier = null, .type = t };
         }
-        return .{ .source = .{ .values = bv.rows }, .source_types = bv.types, .filter = null, .projections = projections, .columns = columns };
+        const visible = columns.items.len;
+        const order = try b.orderBy(order_by, .{ .columns = scope_columns, .has_from = true }, &projections, columns.items, false);
+        return .{
+            .source = .{ .values = bv.rows },
+            .source_types = bv.types,
+            .filter = null,
+            .projections = projections.items,
+            .columns = columns.items,
+            .order = order,
+            .hidden = @intCast(projections.items.len - visible),
+        };
     }
 
-    fn select(b: *Binder, s: ast.Select) Error!bound.Query {
+    /// Resolves the `ORDER BY` keys of a query level (design D2): an
+    /// integer literal is a position, a bare name an output column,
+    /// anything else an expression over the input columns with the
+    /// select list's aliases as a fallback. Keys that are not output
+    /// columns are appended to `projections` as hidden columns.
+    fn orderBy(b: *Binder, items: []const ast.OrderItem, scope: Scope, projections: *std.ArrayList(*const bound.Expr), columns: []const bound.Column, distinct: bool) Error![]const bound.SortKey {
+        if (items.len == 0) return &.{};
+        const visible = columns.len;
+        const keys = try b.arena.alloc(bound.SortKey, items.len);
+        for (items, keys) |item, *key| {
+            key.* = .{ .column = undefined, .descending = item.descending, .nulls_first = item.nulls_first orelse false };
+            const e = item.expr;
+            switch (e.kind) {
+                .integer => |digits| {
+                    const position = std.fmt.parseInt(u64, digits, 10) catch std.math.maxInt(u64);
+                    if (position < 1 or position > visible) {
+                        return b.d.fail(.binding, "ORDER BY position {s} is not in the select list, which has {d} column{s}", .{ digits, visible, if (visible == 1) "" else "s" });
+                    }
+                    key.column = @intCast(position - 1);
+                    continue;
+                },
+                .decimal, .float, .string, .boolean, .null => return b.d.failHint(.binding, "non-integer constant {s} in ORDER BY", .{b.spanText(e.span)}, "write a column position, such as ORDER BY 1, or an expression", .{}),
+                .column => |c| if (c.qualifier == null) {
+                    if (try b.outputColumn(c.name, projections.items[0..visible], columns)) |i| {
+                        key.column = i;
+                        continue;
+                    }
+                },
+                else => {},
+            }
+            var bound_key = try b.expr(e, scope);
+            if (bound_key.untyped) bound_key = try b.coerce(bound_key, .varchar);
+            for (projections.items, 0..) |p, i| {
+                if (sameExpr(p, bound_key)) {
+                    key.column = @intCast(i);
+                    break;
+                }
+            } else {
+                if (distinct) {
+                    return b.d.failHint(.binding, "for SELECT DISTINCT, ORDER BY expressions must appear in the select list: {s}", .{b.spanText(e.span)}, "add {s} to the select list", .{b.spanText(e.span)});
+                }
+                key.column = @intCast(projections.items.len);
+                try projections.append(b.arena, bound_key);
+            }
+        }
+        return keys;
+    }
+
+    /// The output column a bare name in `ORDER BY` names, as in "Name
+    /// matching": the same spelling first, else case-insensitively. Several
+    /// matches are fine when they are the same expression.
+    fn outputColumn(b: *Binder, name: ast.Name, projections: []const *const bound.Expr, columns: []const bound.Column) Error!?u32 {
+        var exact: ?u32 = null;
+        var any: ?u32 = null;
+        var exact_ambiguous = false;
+        var any_ambiguous = false;
+        for (columns, 0..) |c, ii| {
+            const i: u32 = @intCast(ii);
+            if (!std.ascii.eqlIgnoreCase(c.name, name.value)) continue;
+            if (std.mem.eql(u8, c.name, name.value)) {
+                if (exact) |first| {
+                    if (!sameExpr(projections[first], projections[i])) exact_ambiguous = true;
+                } else exact = i;
+            }
+            if (any) |first| {
+                if (!sameExpr(projections[first], projections[i])) any_ambiguous = true;
+            } else any = i;
+        }
+        if (exact) |i| {
+            if (exact_ambiguous) return b.d.fail(.binding, "ORDER BY \"{s}\" is ambiguous: several output columns have that name", .{name.value});
+            return i;
+        }
+        if (any_ambiguous) return b.d.failHint(.binding, "ORDER BY \"{s}\" is ambiguous: several output columns match it", .{name.value}, "write the name with its exact spelling in double quotes", .{});
+        return any;
+    }
+
+    fn select(b: *Binder, s: ast.Select, order_by: []const ast.OrderItem) Error!bound.Query {
         var source: bound.Source = .one_row;
         var scope: Scope = .{ .columns = &.{}, .has_from = false };
         if (s.from) |from| {
@@ -306,6 +505,7 @@ const Binder = struct {
 
         var projections: std.ArrayList(*const bound.Expr) = .empty;
         var columns: std.ArrayList(bound.Column) = .empty;
+        var aliases: std.ArrayList(Alias) = .empty;
         for (s.items) |item| switch (item) {
             .star => |span| {
                 if (!scope.has_from) return b.d.fail(.binding, "SELECT * needs a FROM clause", .{});
@@ -335,8 +535,13 @@ const Binder = struct {
                     try b.expressionName(e.expr.span, columns.items);
                 try projections.append(b.arena, bound_expr);
                 try columns.append(b.arena, .{ .name = name, .type = bound_expr.type });
+                if (e.alias) |alias| try aliases.append(b.arena, .{ .name = alias.value, .expr = bound_expr });
             },
         };
+        const visible = columns.items.len;
+        var order_scope = scope;
+        order_scope.aliases = aliases.items;
+        const order = try b.orderBy(order_by, order_scope, &projections, columns.items, s.distinct);
         if (source == .parquet) {
             // Only the columns the query uses are read.
             const read = try b.arena.alloc(bool, scope.columns.len);
@@ -351,6 +556,9 @@ const Binder = struct {
             .filter = filter,
             .projections = projections.items,
             .columns = columns.items,
+            .distinct = s.distinct,
+            .order = order,
+            .hidden = @intCast(projections.items.len - visible),
         };
     }
 
@@ -655,6 +863,9 @@ const Binder = struct {
             .boolean => |v| return b.constant(.boolean, .{ .boolean = v }, span),
             .null => return b.constant(.null, .null, span),
             .column => |c| {
+                if (c.qualifier == null and !hasColumn(scope, c.name.value)) {
+                    if (try b.resolveAlias(c.name, scope.aliases)) |alias| return alias;
+                }
                 const i = try b.resolveColumn(c.qualifier, c.name, scope);
                 try b.checkSupported(scope.columns[i]);
                 return b.newExpr(.{ .type = scope.columns[i].type, .span = span, .kind = .{ .column = i } });
@@ -709,7 +920,69 @@ const Binder = struct {
                 return b.explicitCast(try b.expr(c.operand, scope), target, span);
             },
             .call => |c| return b.call(c.name, c.args, c.star, scope, span),
+            .between => |x| {
+                // x >= low AND x <= high (design D2).
+                const operand = try b.expr(x.operand, scope);
+                const low = try b.compare(.ge, operand, try b.expr(x.low, scope), span);
+                const high = try b.compare(.le, operand, try b.expr(x.high, scope), span);
+                const both = try b.logic(true, low, high, span);
+                if (!x.negated) return both;
+                return b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .not = both } });
+            },
+            .in_list => |x| return b.inList(x.operand, x.items, x.negated, scope, span),
         }
+    }
+
+    /// The select-list alias a name means (as in "Name matching": the same
+    /// spelling first, else case-insensitively; several are fine when they
+    /// stand for the same expression).
+    fn resolveAlias(b: *Binder, name: ast.Name, aliases: []const Alias) Error!?*const bound.Expr {
+        for ([_]bool{ true, false }) |exact| {
+            var found: ?*const bound.Expr = null;
+            for (aliases) |alias| {
+                const match = if (exact) std.mem.eql(u8, alias.name, name.value) else std.ascii.eqlIgnoreCase(alias.name, name.value);
+                if (!match) continue;
+                if (found) |f| {
+                    if (!sameExpr(f, alias.expr)) return b.d.fail(.binding, "\"{s}\" in ORDER BY is ambiguous: several select-list aliases have that name", .{name.value});
+                } else found = alias.expr;
+            }
+            if (found) |f| return f;
+        }
+        return null;
+    }
+
+    fn hasColumn(scope: Scope, name: []const u8) bool {
+        for (scope.columns) |c| {
+            if (std.ascii.eqlIgnoreCase(c.name, name)) return true;
+        }
+        return false;
+    }
+
+    /// `x IN (items)`: each item is compared as `x = item` would be; with
+    /// one comparison type for all, an `in_list`, otherwise an `OR` chain
+    /// of `=` (design D2).
+    fn inList(b: *Binder, operand_ast: *const ast.Expr, items_ast: []const *const ast.Expr, negated: bool, scope: Scope, span: ast.Span) Error!*const bound.Expr {
+        const operand = try b.expr(operand_ast, scope);
+        const comparisons = try b.arena.alloc(*const bound.Expr, items_ast.len);
+        var one_type = true;
+        for (items_ast, comparisons) |item, *c| {
+            c.* = try b.compare(.eq, operand, try b.expr(item, scope), item.span);
+            if (!c.*.kind.compare.left.type.eql(comparisons[0].kind.compare.left.type)) one_type = false;
+        }
+        var result: *const bound.Expr = undefined;
+        if (one_type) {
+            const items = try b.arena.alloc(*const bound.Expr, comparisons.len);
+            for (comparisons, items) |c, *item| item.* = c.kind.compare.right;
+            return b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .in_list = .{
+                .operand = comparisons[0].kind.compare.left,
+                .items = items,
+                .negated = negated,
+            } } });
+        }
+        result = comparisons[0];
+        for (comparisons[1..]) |c| result = try b.logic(false, result, c, span);
+        if (!negated) return result;
+        return b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .not = result } });
     }
 
     fn constant(b: *Binder, t: SqlType, v: Value, span: ast.Span) Error!*const bound.Expr {
@@ -1156,6 +1429,120 @@ test "type errors" {
     try expectError("SELECT 1 || 2", .type, &.{"||"});
     try expectError("SELECT CAST(1 AS DECIMAL(39,0))", .type, &.{});
     try expectError("VALUES (1), (true)", .type, &.{ "BIGINT", "BOOLEAN" });
+}
+
+test "BETWEEN binds as >= AND <=; IN as one list or an OR chain" {
+    const r = try bindSql("SELECT x BETWEEN 1 AND '3', x NOT BETWEEN 1 AND 2, x IN ('1', 2), 1 IN (1.0, 2), x IN (1.5, 2.25) FROM (VALUES (1)) AS t(x)");
+    defer freeBound(r);
+    const p = r.plan.?.query.projections;
+    // BETWEEN: AND of >= and <=, the literal adapted to BIGINT.
+    const between = p[0].kind.logic;
+    try testing.expect(between.is_and);
+    try testing.expectEqual(bound.CompareOp.ge, between.left.kind.compare.op);
+    try testing.expectEqual(bound.CompareOp.le, between.right.kind.compare.op);
+    try testing.expectEqual(Value{ .int = 3 }, between.right.kind.compare.right.kind.constant);
+    try testing.expect(p[1].kind == .not);
+    // IN with one comparison type: an in_list of BIGINT items.
+    const list = p[2].kind.in_list;
+    try testing.expect(!list.negated);
+    try testing.expectEqual(2, list.items.len);
+    try testing.expectEqual(SqlType.bigint, list.items[0].type);
+    try testing.expectEqual(Value{ .int = 1 }, list.items[0].kind.constant);
+    // Different comparison types (DECIMAL(20,1) and BIGINT): an OR chain.
+    try testing.expect(p[3].kind == .logic and !p[3].kind.logic.is_and);
+    // Decimals of different scales: also an OR chain, each compared as = would.
+    try testing.expect(p[4].kind == .logic);
+    try expectError("SELECT x IN (1, 'abc') FROM (VALUES (1)) AS t(x)", .type, &.{"abc"});
+    try expectError("SELECT x BETWEEN 'a' AND 2 FROM (VALUES (1)) AS t(x)", .type, &.{"'a'"});
+    try expectError("SELECT x IN (s) FROM (VALUES (1, 'a')) AS t(x, s)", .type, &.{ "BIGINT", "VARCHAR" });
+}
+
+fn expectOrder(sql: []const u8, expected: []const bound.SortKey, hidden: u32) !void {
+    const r = try bindSql(sql);
+    defer freeBound(r);
+    const q = (r.plan orelse {
+        std.debug.print("bind failed: {s}\n", .{r.d.message});
+        return error.TestUnexpectedResult;
+    }).query;
+    try testing.expectEqualSlices(bound.SortKey, expected, q.order);
+    try testing.expectEqual(hidden, q.hidden);
+    try testing.expectEqual(q.columns.len + hidden, q.projections.len);
+}
+
+test "ORDER BY keys: positions, output names, expressions, hidden keys" {
+    const asc: bound.SortKey = .{ .column = 0, .descending = false, .nulls_first = false };
+    // Positions and output names, directions and NULL placement.
+    try expectOrder("SELECT x AS k, y FROM (VALUES (1, 2)) AS t(x, y) ORDER BY 2 DESC, k NULLS FIRST", &.{
+        .{ .column = 1, .descending = true, .nulls_first = false },
+        .{ .column = 0, .descending = false, .nulls_first = true },
+    }, 0);
+    // A bare name is the output column, even when an input column has it.
+    try expectOrder("SELECT -x AS x FROM (VALUES (1)) AS t(x) ORDER BY x", &.{asc}, 0);
+    // Inside an expression the input column wins: a hidden key.
+    try expectOrder("SELECT -x AS x FROM (VALUES (1)) AS t(x) ORDER BY x + 0", &.{.{ .column = 1, .descending = false, .nulls_first = false }}, 1);
+    // An alias no input column has stands for its expression.
+    try expectOrder("SELECT x * 10 AS r FROM (VALUES (1)) AS t(x) ORDER BY r % 3", &.{.{ .column = 1, .descending = false, .nulls_first = false }}, 1);
+    // A key equal to a select-list expression reuses its column.
+    try expectOrder("SELECT x + 1 AS a FROM (VALUES (1)) AS t(x) ORDER BY x + 1", &.{asc}, 0);
+    // Input columns outside the select list; the same key twice is one column.
+    try expectOrder("SELECT x FROM (VALUES (1, 'b')) AS t(x, y) ORDER BY y, y DESC", &.{
+        .{ .column = 1, .descending = false, .nulls_first = false },
+        .{ .column = 1, .descending = true, .nulls_first = false },
+    }, 1);
+    // Repeated output names of one expression; case-insensitive names.
+    try expectOrder("SELECT x, x FROM (VALUES (1)) AS t(x) ORDER BY X", &.{asc}, 0);
+    // VALUES: positions and column names.
+    try expectOrder("VALUES (1, 2) ORDER BY column2, 1", &.{ .{ .column = 1, .descending = false, .nulls_first = false }, asc }, 0);
+    // A constant expression that is not a literal sorts by a constant.
+    try expectOrder("SELECT 1 AS a ORDER BY 1 + 0", &.{.{ .column = 1, .descending = false, .nulls_first = false }}, 1);
+
+    try expectError("SELECT x FROM (VALUES (1)) AS t(x) ORDER BY 3", .binding, &.{ "3", "1 column" });
+    try expectError("SELECT x FROM (VALUES (1)) AS t(x) ORDER BY 0", .binding, &.{"0"});
+    try expectError("SELECT x FROM (VALUES (1)) AS t(x) ORDER BY 99999999999999999999", .binding, &.{"99999999999999999999"});
+    try expectError("SELECT x FROM (VALUES (1)) AS t(x) ORDER BY 'a'", .binding, &.{"ORDER BY"});
+    try expectError("SELECT x FROM (VALUES (1)) AS t(x) ORDER BY NULL", .binding, &.{"ORDER BY"});
+    try expectError("SELECT x FROM (VALUES (1)) AS t(x) ORDER BY 1.5", .binding, &.{"ORDER BY"});
+    try expectError("SELECT x FROM (VALUES (1)) AS t(x) ORDER BY nope", .binding, &.{"nope"});
+    try expectError("SELECT x AS a, y AS a FROM (VALUES (1, 2)) AS t(x, y) ORDER BY a", .binding, &.{"ambiguous"});
+    try expectError("SELECT x AS a, y AS a FROM (VALUES (1, 2)) AS t(x, y) ORDER BY a + 0", .binding, &.{ "\"a\"", "ambiguous" });
+    // Aliases follow name matching: the exact spelling wins.
+    const r = try bindSql("SELECT x AS a, y AS A FROM (VALUES (1, 2)) AS t(x, y) ORDER BY \"A\" + 0, a + 0");
+    defer freeBound(r);
+    const p = r.plan.?.query.projections;
+    try testing.expectEqual(1, p[2].kind.arith.left.kind.column);
+    try testing.expectEqual(0, p[3].kind.arith.left.kind.column);
+}
+
+test "DISTINCT: ORDER BY keys must be in the select list" {
+    try expectOrder("SELECT DISTINCT x + 1 AS a FROM (VALUES (1)) AS t(x) ORDER BY x + 1 DESC", &.{.{ .column = 0, .descending = true, .nulls_first = false }}, 0);
+    try expectOrder("SELECT DISTINCT x, y FROM (VALUES (1, 2)) AS t(x, y) ORDER BY 2, x", &.{
+        .{ .column = 1, .descending = false, .nulls_first = false },
+        .{ .column = 0, .descending = false, .nulls_first = false },
+    }, 0);
+    try expectError("SELECT DISTINCT x FROM (VALUES (1, 3)) AS t(x, y) ORDER BY y", .binding, &.{"DISTINCT"});
+    try expectError("SELECT DISTINCT x FROM (VALUES (1)) AS t(x) ORDER BY x + 1", .binding, &.{ "DISTINCT", "x + 1" });
+    const r = try bindSql("SELECT DISTINCT x FROM (VALUES (1)) AS t(x)");
+    defer freeBound(r);
+    try testing.expect(r.plan.?.query.distinct);
+}
+
+test "LIMIT and OFFSET: constant BIGINT expressions" {
+    const r = try bindSql("SELECT x FROM (VALUES (1)) AS t(x) LIMIT 2.5 OFFSET '1'");
+    defer freeBound(r);
+    const q = r.plan.?.query;
+    try testing.expectEqual(SqlType.bigint, q.limit.?.type);
+    try testing.expect(q.limit.?.kind == .cast);
+    try testing.expectEqual(Value{ .int = 1 }, q.offset.?.kind.constant);
+    const n = try bindSql("SELECT 1 LIMIT NULL");
+    defer freeBound(n);
+    try testing.expectEqual(Value.null, n.plan.?.query.limit.?.kind.constant);
+    const all = try bindSql("SELECT 1 LIMIT ALL");
+    defer freeBound(all);
+    try testing.expect(all.plan.?.query.limit == null);
+    try expectError("SELECT x FROM (VALUES (1)) AS t(x) LIMIT x", .binding, &.{ "LIMIT", "x" });
+    try expectError("SELECT x FROM (VALUES (1)) AS t(x) OFFSET 1 + x", .binding, &.{ "OFFSET", "x" });
+    try expectError("SELECT 1 LIMIT 'abc'", .type, &.{"abc"});
+    try expectError("SELECT 1 LIMIT true", .type, &.{ "LIMIT", "BOOLEAN" });
 }
 
 /// Combines the schemas of files given as column lists.

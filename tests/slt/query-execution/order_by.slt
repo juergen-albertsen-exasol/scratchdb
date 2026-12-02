@@ -1,0 +1,191 @@
+# spec: openspec/specs/query-execution/spec.md — ORDER BY
+
+# Scenario: NULLs sort last in both directions
+query I
+SELECT x FROM (VALUES (2), (NULL), (1)) AS t(x) ORDER BY x
+----
+1
+2
+NULL
+
+query I
+SELECT x FROM (VALUES (2), (NULL), (1)) AS t(x) ORDER BY x DESC
+----
+2
+1
+NULL
+
+# Scenario: NULLS FIRST and NULLS LAST
+query I
+SELECT x FROM (VALUES (2), (NULL), (1)) AS t(x) ORDER BY x NULLS FIRST
+----
+NULL
+1
+2
+
+query I
+SELECT x FROM (VALUES (2), (NULL), (1)) AS t(x) ORDER BY x DESC NULLS FIRST
+----
+NULL
+2
+1
+
+query I
+SELECT x FROM (VALUES (2), (NULL), (1)) AS t(x) ORDER BY x ASC NULLS LAST
+----
+1
+2
+NULL
+
+# Scenario: Several keys
+query IT
+SELECT x, y FROM (VALUES (1, 'b'), (2, 'a'), (1, 'a')) AS t(x, y) ORDER BY x DESC, y
+----
+2 a
+1 a
+1 b
+
+# Scenario: Order of each type
+query T
+SELECT s FROM (VALUES ('b'), ('B'), ('a'), ('ä'), ('10'), ('9')) AS t(s) ORDER BY s
+----
+10
+9
+B
+a
+b
+ä
+
+query ?
+VALUES (true), (NULL), (false) ORDER BY 1
+----
+false
+true
+NULL
+
+query I
+SELECT id FROM 'testdata/nan.parquet' ORDER BY d DESC
+----
+2
+1
+3
+
+# Decimals of different scales and doubles sort numerically
+query R
+SELECT x FROM (VALUES (1.5), (-2), (0.25), (10)) AS t(x) ORDER BY x
+----
+-2.00
+0.25
+1.50
+10.00
+
+query R
+SELECT CAST(x AS DOUBLE) AS d FROM (VALUES (1.5), (-2), (0.25)) AS t(x) ORDER BY d DESC
+----
+1.5
+0.25
+-2.0
+
+# Scenario: Positions and output names
+query IT
+SELECT x AS k, y FROM (VALUES (1, 'b'), (2, 'a')) AS t(x, y) ORDER BY 2
+----
+2 a
+1 b
+
+query IT
+SELECT x AS k, y FROM (VALUES (1, 'b'), (2, 'a')) AS t(x, y) ORDER BY k DESC
+----
+2 a
+1 b
+
+# Scenario: Aliases inside key expressions
+query I
+SELECT x * 10 AS r FROM (VALUES (1), (3), (2)) AS t(x) ORDER BY r % 3
+----
+30
+10
+20
+
+# Scenario: An alias and an input column of the same name
+query I
+SELECT -x AS x FROM (VALUES (1), (2), (3)) AS t(x) ORDER BY x
+----
+-3
+-2
+-1
+
+query I
+SELECT -x AS x FROM (VALUES (1), (2), (3)) AS t(x) ORDER BY x + 0
+----
+-1
+-2
+-3
+
+# Scenario: Keys outside the select list
+query I
+SELECT x FROM (VALUES (1, 'b'), (2, 'a')) AS t(x, y) ORDER BY y
+----
+2
+1
+
+# Scenario: Repeated output names
+query II
+SELECT x, x FROM (VALUES (1), (2)) AS t(x) ORDER BY x DESC
+----
+2 2
+1 1
+
+statement error Error \[binding\]: .*ambiguous
+SELECT x AS a, y AS a FROM (VALUES (1, 2)) AS t(x, y) ORDER BY a
+
+# Scenario: Invalid keys
+statement error Error \[binding\]: .*3
+SELECT x FROM (VALUES (1)) AS t(x) ORDER BY 3
+
+statement error Error \[binding\]: .*ORDER BY
+SELECT x FROM (VALUES (1)) AS t(x) ORDER BY 'a'
+
+statement error Error \[binding\]: .*nope
+SELECT x FROM (VALUES (1)) AS t(x) ORDER BY nope
+
+# Scenario: A failing key
+statement error Error \[execution\]:
+SELECT x FROM (VALUES (1), (2)) AS t(x) ORDER BY 10 / (x - 1)
+
+# Scenario: Sorting VALUES and derived tables
+query I
+VALUES (2), (1) ORDER BY 1
+----
+1
+2
+
+query I
+SELECT column1 * 10 AS y FROM (VALUES (3), (1), (2) ORDER BY 1 DESC LIMIT 2) AS t ORDER BY y
+----
+20
+30
+
+# Scenario: Sorting across batches and row groups
+query I
+SELECT n FROM 'testdata/many_rows.parquet' ORDER BY n % 2500 DESC, n LIMIT 4
+----
+2499
+4999
+2498
+4998
+
+# A full sort of strings across row groups: the first and last rows
+query IT
+SELECT n, s FROM 'testdata/many_rows.parquet' WHERE n % 7 <> 0 ORDER BY s DESC, n LIMIT 2
+----
+999 value 999 with a long tail
+998 value 998
+
+# A constant key that is not an integer literal sorts by nothing
+query I
+SELECT x FROM (VALUES (2), (1), (3)) AS t(x) ORDER BY 1 + 0, x
+----
+1
+2
+3

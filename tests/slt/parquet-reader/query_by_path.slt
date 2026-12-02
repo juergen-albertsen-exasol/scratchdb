@@ -9,7 +9,6 @@ SELECT id, name, age FROM 'testdata/people.parquet'
 3 carol 27
 
 # The reference scenario, with ORDER BY
-onlyif order_by
 query ITI
 SELECT id, name, age FROM 'testdata/people.parquet' ORDER BY id
 ----

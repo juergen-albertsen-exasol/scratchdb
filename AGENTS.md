@@ -484,7 +484,9 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
 1. Interfaces split a script with `session.splitScript` (the tokenizer
    finds `;` outside strings, quoted names and comments).
 2. `sql/parser.zig` parses one statement into an AST whose nodes keep byte
-   spans of their text (column names and error messages quote it).
+   spans of their text (column names and error messages quote it). A
+   query is a body (`SELECT` or `VALUES`) plus its `ORDER BY`, `LIMIT`,
+   `OFFSET` and `FETCH` clauses, also inside a derived table.
 3. `plan/binder.zig` resolves names (case-insensitive, exact spelling wins),
    types every expression, adapts quoted literals to their context, makes
    conversions explicit `cast` nodes, and names output columns. A Parquet
@@ -499,11 +501,23 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    gets a `bound.Fill` per table column: one of its columns, or a
    constant (its partition value, its path, or NULL where it lacks the
    column); the bound source records which columns the query uses.
+   `BETWEEN` becomes `>= AND <=`; `IN` an `in_list` with one comparison
+   type (or an `OR` chain of `=`). `ORDER BY` keys become column indexes
+   into the projections: a key that is no output column is appended as a
+   hidden projection (`bound.Query.hidden`). `LIMIT` and `OFFSET` stay
+   constant `BIGINT` expressions, evaluated once when the query starts.
 4. `exec/pipeline.zig` runs the bound plan as a push pipeline: a source
    (`VALUES`, one empty row, or the Parquet scan in `exec/scan.zig`) pushes
-   batches of at most 2,048 rows through filter (selection vector) and
-   projection stages into a sink; derived tables add stages to the same
-   pipeline. The scan opens one file at a time; per file and per row
+   batches of at most 2,048 rows through each query level's operators,
+   filter (selection vector) → projection → distinct (`exec/distinct.zig`)
+   → sort (`exec/sort.zig`) → offset/limit, into a sink; derived tables add
+   their operators to the same pipeline. The sort is the one breaker: it
+   copies every row it gets (top-N with a `LIMIT`: only `limit + offset`
+   rows in a heap), and when the source has ended, `finish` pushes the
+   sorted rows on without the hidden keys. Every push returns a `Flow`;
+   `stop` (from a reached `LIMIT`) travels upstream and ends the source.
+   Sort and distinct hold their rows in the session's accounting
+   allocator until the level is done. The scan opens one file at a time; per file and per row
    group, `exec/prune.zig` first checks the query's filter against the
    footer's statistics (and the file's constants: partition values,
    `filename`) and skips what cannot match. It
@@ -513,7 +527,8 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
 5. `exec/eval.zig` evaluates expressions per batch: typed loops for
    arithmetic and comparisons, row by row through `types/value.zig` for
    casts and functions; `CASE` and `coalesce` evaluate a branch only on the
-   rows that reach it.
+   rows that reach it. `IN` lists compare item by item, or, for more than
+   16 constant items, probe a hash set (`exec/hash.zig`, built per batch).
 6. The session's result sink copies batches into the `Result`'s arena; the
    statement's arena is freed.
 7. `LOAD '<path>'` is not bound: `session/extensions.zig` opens the file

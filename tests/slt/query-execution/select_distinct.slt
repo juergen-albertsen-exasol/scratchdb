@@ -1,0 +1,65 @@
+# spec: openspec/specs/query-execution/spec.md — SELECT DISTINCT
+
+# Scenario: Duplicates and NULLs
+query I
+SELECT DISTINCT x FROM (VALUES (1), (NULL), (1), (NULL), (2)) AS t(x) ORDER BY x
+----
+1
+2
+NULL
+
+# Scenario: Several columns
+query IT
+SELECT DISTINCT x, y FROM (VALUES (1, 'a'), (1, 'b'), (1, 'a')) AS t(x, y) ORDER BY y
+----
+1 a
+1 b
+
+query I
+SELECT ALL x FROM (VALUES (1), (1)) AS t(x)
+----
+1
+1
+
+# Scenario: Zeros of both signs are one row
+query ?
+SELECT x = 0 AS z FROM (SELECT DISTINCT x FROM (VALUES (CAST('0' AS DOUBLE)), (CAST('-0' AS DOUBLE))) AS t(x)) AS s
+----
+true
+
+# Scenario: ORDER BY with DISTINCT
+query I
+SELECT DISTINCT x + 1 AS a FROM (VALUES (1), (2), (1)) AS t(x) ORDER BY x + 1 DESC
+----
+3
+2
+
+statement error Error \[binding\]: .*DISTINCT
+SELECT DISTINCT x FROM (VALUES (1, 3), (2, 2), (1, 1)) AS t(x, y) ORDER BY y
+
+# DISTINCT over strings (long and short), decimals and booleans, from Parquet
+query T rowsort
+SELECT DISTINCT s FROM (VALUES ('a string longer than twelve'), ('b'), ('a string longer than twelve'), ('b')) AS t(s)
+----
+a string longer than twelve
+b
+
+query I
+SELECT m FROM (SELECT DISTINCT n % 3 AS m FROM 'testdata/many_rows.parquet') AS d ORDER BY 1
+----
+0
+1
+2
+
+query R rowsort
+SELECT DISTINCT x FROM (VALUES (1.50), (1.5), (2)) AS t(x)
+----
+1.50
+2.00
+
+# DISTINCT with LIMIT
+query I
+SELECT DISTINCT x FROM (VALUES (1), (1), (2), (3)) AS t(x) ORDER BY x LIMIT 2
+----
+1
+2

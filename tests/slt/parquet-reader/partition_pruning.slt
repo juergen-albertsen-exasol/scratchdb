@@ -21,6 +21,21 @@ SELECT n FROM 'testdata/hive/garbage/*/*.parquet' WHERE 2024 >= year AND n > 1
 2
 3
 
+# Scenario: BETWEEN and IN on partition columns skip files
+query I
+SELECT n FROM 'testdata/hive/garbage/*/*.parquet' WHERE year BETWEEN 2020 AND 2024
+----
+1
+2
+3
+
+query I
+SELECT n FROM 'testdata/hive/garbage/*/*.parquet' WHERE year IN (2024, 2030)
+----
+1
+2
+3
+
 # Scenario: NULL partition values skip files
 query I
 SELECT n FROM 'testdata/hive/garbage/*/*.parquet' WHERE year IS NULL AND year IS NOT NULL
@@ -45,3 +60,6 @@ SELECT n FROM 'testdata/hive/garbage/*/*.parquet' WHERE NOT (year <> 2024)
 
 query error Error \[io\]: .*broken\.parquet
 SELECT n FROM 'testdata/hive/garbage/*/*.parquet'
+
+query error Error \[io\]: .*broken\.parquet
+SELECT n FROM 'testdata/hive/garbage/*/*.parquet' WHERE year IN (2024, 2025)

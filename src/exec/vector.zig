@@ -133,6 +133,22 @@ pub const Batch = struct {
     columns: []Vector,
 };
 
+/// What a sink tells its source after a push (design D3 of
+/// zig-filters-sorting-limits): go on, or stop because nothing more is
+/// needed (a `LIMIT` was reached).
+pub const Flow = enum { more, stop };
+
+/// Where a pipeline part pushes its batches. A batch is valid only during
+/// the push; sinks copy what they keep.
+pub const Sink = struct {
+    ctx: *anyopaque,
+    push: *const fn (ctx: *anyopaque, batch: *const Batch) error{ Sql, OutOfMemory }!Flow,
+
+    pub fn send(s: Sink, batch: *const Batch) error{ Sql, OutOfMemory }!Flow {
+        return s.push(s.ctx, batch);
+    }
+};
+
 const testing = std.testing;
 
 test "flat vectors with validity" {

@@ -70,6 +70,9 @@ pub const Expr = struct {
         call: struct { function: Function, args: []const *const Expr },
         /// A function of a loaded extension; arguments have its argument types.
         external_call: struct { function: *const functions.ExternalFunction, args: []const *const Expr },
+        /// `operand [NOT] IN (items)`: the operand and every item have the
+        /// same type, the one `=` compares them in.
+        in_list: struct { operand: *const Expr, items: []const *const Expr, negated: bool },
     };
 };
 
@@ -120,14 +123,34 @@ pub const ParquetFile = struct {
     columns: []const Fill,
 };
 
+/// One key of `ORDER BY`, over the projected columns.
+pub const SortKey = struct {
+    column: u32,
+    descending: bool,
+    nulls_first: bool,
+};
+
 pub const Query = struct {
     source: Source,
     /// Types of the source's columns, which `column` expressions index.
     source_types: []const SqlType,
     filter: ?*const Expr,
-    /// One expression per output column, over the source's columns.
+    /// One expression per output column, over the source's columns,
+    /// followed by `hidden` sort keys that are not output columns.
     projections: []const *const Expr,
+    /// The output columns (without the hidden keys).
     columns: []const Column,
+    /// `SELECT DISTINCT` over the output columns (never with hidden keys).
+    distinct: bool = false,
+    /// `ORDER BY`, empty for none.
+    order: []const SortKey = &.{},
+    /// Number of trailing projections that are only sort keys.
+    hidden: u32 = 0,
+    /// `LIMIT` and `OFFSET`: constant `BIGINT` expressions without
+    /// columns, evaluated once before the query runs (NULL means no limit,
+    /// or offset 0). Null when not written.
+    limit: ?*const Expr = null,
+    offset: ?*const Expr = null,
 };
 
 pub const Plan = struct {

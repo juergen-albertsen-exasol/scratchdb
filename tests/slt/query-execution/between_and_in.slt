@@ -1,0 +1,71 @@
+# spec: openspec/specs/query-execution/spec.md — BETWEEN and IN lists
+
+# Scenario: BETWEEN includes its bounds
+query I
+SELECT x FROM (VALUES (1), (2), (3), (4), (NULL)) AS t(x) WHERE x BETWEEN 2 AND 3
+----
+2
+3
+
+query I
+SELECT x FROM (VALUES (1), (2), (3), (4), (NULL)) AS t(x) WHERE x NOT BETWEEN 2 AND 3
+----
+1
+4
+
+# Scenario: BETWEEN with NULL and reversed bounds
+query ????
+SELECT 2 BETWEEN 3 AND 1 AS a, NULL BETWEEN 1 AND 2 AS b, 1 BETWEEN NULL AND 0 AS c, 1 BETWEEN NULL AND 2 AS d
+----
+false NULL false NULL
+
+# Scenario: IN with NULLs
+query ?????
+SELECT 2 IN (1, NULL) AS a, 1 IN (1, NULL) AS b, 2 NOT IN (1, NULL) AS c, NULL IN (1) AS d, 3 NOT IN (1, 2) AS e
+----
+NULL true NULL NULL true
+
+# Scenario: IN items are compared like =
+query ??
+SELECT 1 IN (1.0, 2) AS a, x IN ('2', '3') AS b FROM (VALUES (2)) AS t(x)
+----
+true true
+
+# Scenario: IN items are expressions
+query I
+SELECT x FROM (VALUES (1, 2), (3, 5)) AS t(x, y) WHERE x + 1 IN (y, 10)
+----
+1
+
+# Scenario: Long IN lists
+query I
+SELECT x FROM (VALUES (5), (17), (40), (NULL)) AS t(x) WHERE x IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)
+----
+5
+17
+
+query I
+SELECT x FROM (VALUES (5), (17), (40), (NULL)) AS t(x) WHERE x NOT IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, NULL)
+----
+
+# Long lists of strings, and a long list whose items are not all constants
+query T
+SELECT s FROM (VALUES ('a'), ('q'), ('zz')) AS t(s) WHERE s IN ('a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r')
+----
+a
+q
+
+query I
+SELECT x FROM (VALUES (5, 40), (17, 0)) AS t(x, y) WHERE x + 35 IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, y)
+----
+5
+
+# Scenario: Invalid IN and BETWEEN
+statement error Error \[syntax\]:
+SELECT 1 IN ()
+
+statement error Error \[syntax\]:
+SELECT 1 BETWEEN SYMMETRIC 2 AND 0
+
+statement error Error \[type\]: .*abc
+SELECT x IN (1, 'abc') FROM (VALUES (1)) AS t(x)

@@ -1,34 +1,43 @@
 //! Push pipelines (design D3): a source pushes batches through a chain of
 //! operators into a sink. A query is one pipeline: a source (`VALUES`, a
-//! single row, or a Parquet scan in `scan.zig`), then per query level a
-//! filter (selection vector) and a projection. A derived table does not break the pipeline: its stage pushes
-//! into the stage of the query around it.
+//! single row, or a Parquet scan in `scan.zig`), then per query level
+//!
+//!     filter → project (+ hidden sort keys) → [distinct] → [sort | top-N] → [offset/limit]
+//!
+//! (design D3 of zig-filters-sorting-limits). A derived table does not
+//! break the pipeline: its last operator pushes into the first one of the
+//! query around it. The sort is the one breaker: a sink for the level's
+//! input, whose `finish` then pushes the sorted rows on.
+//!
+//! Every push returns a `Flow`: `stop` once a `LIMIT` has its rows. Each
+//! operator passes it upstream, and sources stop producing (the Parquet scan
+//! before its next row group or file).
 //!
 //! Memory: each stage has an arena that is reset (keeping its capacity) at
 //! the start of every batch, so working vectors are reused across batches.
 //! A batch pushed downstream is valid only during the push; sinks copy what
-//! they keep.
+//! they keep. Sort and distinct hold their rows in the allocator given to
+//! `run` (the session's accounting allocator).
 const std = @import("std");
 const types = @import("../types.zig");
 const bound = @import("../plan/bound.zig");
 const vector = @import("vector.zig");
 const eval_mod = @import("eval.zig");
 const scan = @import("scan.zig");
+const sort_mod = @import("sort.zig");
+const distinct_mod = @import("distinct.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Diagnostic = types.Diagnostic;
 
 pub const Error = eval_mod.Error;
+pub const Sink = vector.Sink;
+pub const Flow = vector.Flow;
 
 /// What execution needs from outside: file access for Parquet scans
 /// (design D4 of zig-parquet-file-sets).
 pub const Env = struct {
     io: std.Io,
-};
-
-pub const Sink = struct {
-    ctx: *anyopaque,
-    push: *const fn (ctx: *anyopaque, batch: *const Batch) Error!void,
 };
 
 /// Runs `plan`, pushing its result batches into `sink`. On error the sink
@@ -38,18 +47,65 @@ pub fn run(gpa: std.mem.Allocator, env: Env, plan: *const bound.Plan, d: *Diagno
 }
 
 fn runQuery(gpa: std.mem.Allocator, env: Env, q: *const bound.Query, text: []const u8, d: *Diagnostic, downstream: Sink) Error!void {
-    var stage: Stage = .{ .arena = .init(gpa), .query = q, .text = text, .d = d, .downstream = downstream };
+    const limit = try countValue(gpa, q.limit, "LIMIT", text, d);
+    const offset = (try countValue(gpa, q.offset, "OFFSET", text, d)) orelse 0;
+
+    var limit_stage: Limit = .{ .arena = .init(gpa), .downstream = downstream, .limit = limit, .offset = offset };
+    defer limit_stage.arena.deinit();
+    const tail = if (limit != null or offset > 0) limit_stage.asSink() else downstream;
+
+    const projected = try gpa.alloc(types.SqlType, q.projections.len);
+    defer gpa.free(projected);
+    for (projected, q.projections) |*t, p| t.* = p.type;
+
+    var sort: ?sort_mod.Sort = null;
+    defer if (sort) |*so| so.deinit();
+    var head = tail;
+    if (q.order.len > 0) {
+        // Top-N keeps limit + offset rows; without a limit, every row.
+        const keep: ?u64 = if (limit) |n| std.math.add(u64, n, offset) catch null else null;
+        sort = .init(gpa, projected, q.order, q.columns.len, keep);
+        head = sort.?.sink();
+    }
+    var distinct: ?distinct_mod.Distinct = null;
+    defer if (distinct) |*di| di.deinit();
+    if (q.distinct) {
+        distinct = .init(gpa, projected, head);
+        head = distinct.?.sink();
+    }
+
+    var stage: Stage = .{ .arena = .init(gpa), .query = q, .text = text, .d = d, .downstream = head };
     defer stage.arena.deinit();
     const sink = stage.asSink();
     switch (q.source) {
         .one_row => {
             const batch: Batch = .{ .len = 1, .columns = &.{} };
-            try sink.push(sink.ctx, &batch);
+            _ = try sink.send(&batch);
         },
         .values => |rows| try pushValues(gpa, rows, q.source_types, text, d, sink),
         .query => |inner| try runQuery(gpa, env, inner, text, d, sink),
-        .parquet => |p| try scan.push(gpa, .{ .io = env.io }, p, q.source_types, q.filter, d, .{ .ctx = sink.ctx, .push = sink.push }),
+        .parquet => |p| try scan.push(gpa, .{ .io = env.io }, p, q.source_types, q.filter, d, sink),
     }
+    if (sort) |*so| try so.finish(tail);
+}
+
+/// The value of a `LIMIT` or `OFFSET` expression (constant, `BIGINT`);
+/// null for none or NULL.
+fn countValue(gpa: std.mem.Allocator, e: ?*const bound.Expr, clause: []const u8, text: []const u8, d: *Diagnostic) Error!?u64 {
+    const expr = e orelse return null;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const ctx: eval_mod.Context = .{ .arena = arena_state.allocator(), .d = d, .text = text };
+    const one: Batch = .{ .len = 1, .columns = &.{} };
+    const v = (try eval_mod.eval(&ctx, expr, &one, .{ .count = 1 })).get(0);
+    return switch (v) {
+        .null => null,
+        .int => |i| if (i < 0)
+            d.fail(.binding, "{s} must not be negative, not {d}", .{ clause, i })
+        else
+            @intCast(i),
+        else => d.fail(.internal, "{s} is not a BIGINT", .{clause}),
+    };
 }
 
 /// Evaluates the constant rows of a `VALUES` list and pushes them in
@@ -74,7 +130,7 @@ fn pushValues(gpa: std.mem.Allocator, rows: []const []const *const bound.Expr, c
             }
         }
         const batch: Batch = .{ .len = len, .columns = columns };
-        try sink.push(sink.ctx, &batch);
+        if (try sink.send(&batch) == .stop) return;
         start = end;
     }
 }
@@ -91,7 +147,7 @@ const Stage = struct {
         return .{ .ctx = s, .push = push };
     }
 
-    fn push(ctx: *anyopaque, input: *const Batch) Error!void {
+    fn push(ctx: *anyopaque, input: *const Batch) Error!Flow {
         const s: *Stage = @ptrCast(@alignCast(ctx));
         _ = s.arena.reset(.retain_capacity);
         const a = s.arena.allocator();
@@ -110,13 +166,62 @@ const Stage = struct {
                     n += 1;
                 }
             }
-            if (n == 0) return;
+            if (n == 0) return .more;
             if (n < input.len) rows = .{ .count = n, .sel = sel[0..n] };
         }
         const columns = try a.alloc(Vector, s.query.projections.len);
         for (columns, s.query.projections) |*col, p| col.* = try eval_mod.eval(&ec, p, input, rows);
         const output: Batch = .{ .len = rows.count, .columns = columns };
-        try s.downstream.push(s.downstream.ctx, &output);
+        return s.downstream.send(&output);
+    }
+};
+
+/// `OFFSET` and `LIMIT` of one query level: skips the first `offset` rows,
+/// passes at most `limit` of the rest (cutting batches with a selection),
+/// and returns `stop` once it has them (design D3).
+const Limit = struct {
+    arena: std.heap.ArenaAllocator,
+    downstream: Sink,
+    limit: ?u64,
+    offset: u64,
+    skipped: u64 = 0,
+    passed: u64 = 0,
+
+    fn asSink(l: *Limit) Sink {
+        return .{ .ctx = l, .push = push };
+    }
+
+    fn done(l: *const Limit) bool {
+        const n = l.limit orelse return false;
+        return l.passed >= n;
+    }
+
+    fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
+        const l: *Limit = @ptrCast(@alignCast(ctx));
+        if (l.done()) return .stop;
+        var start: u32 = 0;
+        if (l.skipped < l.offset) {
+            start = @intCast(@min(l.offset - l.skipped, batch.len));
+            l.skipped += start;
+        }
+        if (start == batch.len) return .more;
+        var take: u32 = batch.len - start;
+        if (l.limit) |n| take = @intCast(@min(take, n - l.passed));
+        l.passed += take;
+        const flow = if (start == 0 and take == batch.len)
+            try l.downstream.send(batch)
+        else blk: {
+            _ = l.arena.reset(.retain_capacity);
+            const a = l.arena.allocator();
+            const sel = try a.alloc(u16, take);
+            for (sel, 0..) |*x, i| x.* = @intCast(start + i);
+            const columns = try a.alloc(Vector, batch.columns.len);
+            for (columns, batch.columns) |*dst, *src| dst.* = try eval_mod.gather(a, src, .{ .count = take, .sel = sel });
+            const cut: Batch = .{ .len = take, .columns = columns };
+            break :blk try l.downstream.send(&cut);
+        };
+        if (flow == .stop or l.done()) return .stop;
+        return .more;
     }
 };
 
@@ -138,7 +243,7 @@ const TextSink = struct {
         return .{ .ctx = t, .push = push };
     }
 
-    fn push(ctx: *anyopaque, batch: *const Batch) Error!void {
+    fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
         const t: *TextSink = @ptrCast(@alignCast(ctx));
         t.batches += 1;
         std.debug.assert(batch.len <= vector.batch_size);
@@ -152,6 +257,7 @@ const TextSink = struct {
             }
             try t.rows.append(t.arena, line.items);
         }
+        return .more;
     }
 };
 

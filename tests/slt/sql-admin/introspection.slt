@@ -2,7 +2,6 @@
 
 # Scenario: information_schema lists its own views
 onlyif introspection
-onlyif order_by
 query T
 SELECT table_name FROM information_schema.tables WHERE table_schema = 'information_schema' AND table_name IN ('tables', 'columns') ORDER BY table_name
 ----

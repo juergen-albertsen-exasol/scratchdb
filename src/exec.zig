@@ -1,6 +1,6 @@
 //! Execution: vectors and batches, kernels, the expression evaluator, push
-//! pipelines and their operators, the Parquet scan and its pruning, calls
-//! of functions from loaded extensions.
+//! pipelines and their operators (sort, distinct, limit), hashing, the
+//! Parquet scan and its pruning, calls of functions from loaded extensions.
 //! Imports: `types`, `parquet`, `fs`, `plan`, `extension`.
 
 pub const vector = @import("exec/vector.zig");
@@ -9,6 +9,9 @@ pub const pipeline = @import("exec/pipeline.zig");
 pub const scan = @import("exec/scan.zig");
 pub const prune = @import("exec/prune.zig");
 pub const external = @import("exec/external.zig");
+pub const hash = @import("exec/hash.zig");
+pub const sort = @import("exec/sort.zig");
+pub const distinct = @import("exec/distinct.zig");
 
 test {
     _ = vector;
@@ -17,4 +20,7 @@ test {
     _ = scan;
     _ = prune;
     _ = external;
+    _ = hash;
+    _ = sort;
+    _ = distinct;
 }

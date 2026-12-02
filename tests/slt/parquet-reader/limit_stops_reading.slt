@@ -1,0 +1,45 @@
+# spec: openspec/specs/parquet-reader/spec.md — LIMIT stops reading
+#
+# The second row group of pruning.parquet (n 1000 to 1999) is garbage: a
+# query that reads it fails.
+
+# Scenario: LIMIT stops before a broken row group
+query I
+SELECT n FROM 'testdata/pruning.parquet' LIMIT 3
+----
+0
+1
+2
+
+query I
+SELECT n FROM 'testdata/pruning.parquet' OFFSET 998 LIMIT 2
+----
+998
+999
+
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE n % 100 = 0 LIMIT 10
+----
+0
+100
+200
+300
+400
+500
+600
+700
+800
+900
+
+query I
+SELECT n * 2 AS m FROM (SELECT n FROM 'testdata/pruning.parquet' LIMIT 2) AS s
+----
+0
+2
+
+# Scenario: Reading past the limit's rows fails
+query error Error \[io\]:
+SELECT n FROM 'testdata/pruning.parquet' LIMIT 1001
+
+query error Error \[io\]:
+SELECT n FROM 'testdata/pruning.parquet' ORDER BY n LIMIT 3

@@ -155,16 +155,20 @@ Recommendations made with the proposal, for review (not asked separately):
   PostgreSQL); otherwise a binding error with a hint to add it to the
   select list.
 - **`LIMIT`/`OFFSET`** are bound with no columns in scope (a column
-  reference is a binding error), then evaluated once at bind time and
-  converted as by `CAST(... AS BIGINT)` (so `2.5` → 3, `'2'` → 2, `'abc'`
-  fails with category `type`). NULL and `ALL` mean no limit; a NULL
-  offset means 0; a negative value fails with category `binding` and a
-  message containing `LIMIT` or `OFFSET`. `FETCH FIRST ROW ONLY` without
-  a count means 1.
+  reference is a binding error naming the column, found in the AST before
+  binding) and converted as by `CAST(... AS BIGINT)` (so `2.5` → 3, `'2'`
+  → 2, `'abc'` fails with category `type`). They stay bound constant
+  expressions, which the executor evaluates once when the query level
+  starts (changed during implementation: evaluating `1 + 1` needs
+  `exec/eval.zig`, and `plan` must not import `exec`). NULL and `ALL` mean
+  no limit; a NULL offset means 0; a negative value fails (in the
+  executor) with category `binding` and a message containing `LIMIT` or
+  `OFFSET`. `FETCH FIRST ROW ONLY` without a count means 1 (the parser
+  puts a literal `1` there).
 - `bound.Query` gains `distinct: bool`, `order: []const SortKey` (`{
   column: u32, descending, nulls_first }` over the projected columns
   including hidden ones), `hidden: u32` (number of trailing hidden
-  columns), `limit: ?u64`, `offset: u64`.
+  columns), `limit: ?*const Expr`, `offset: ?*const Expr`.
 
 ### D3. Pipeline: breakers and the stop signal
 
@@ -249,6 +253,35 @@ equality functions (they go into `src/exec/hash.zig`).
 
 `sort.zig`, `distinct.zig` and `hash.zig` live in `src/exec/` (no new
 directory). `src/exec.zig` exports them for unit tests only.
+
+### Implementation notes
+
+Found or decided while implementing:
+
+- **Aliases in `ORDER BY` expressions follow "Name matching"**: the same
+  spelling first, else case-insensitively; two aliases of that name for
+  different expressions are a binding error containing `ambiguous`.
+- **An `ORDER BY` expression equal to a select-list expression reuses its
+  column** (with or without `DISTINCT`), so `SELECT x + 1 ... ORDER BY x +
+  1` computes it once; a key repeated in `ORDER BY` is one hidden column.
+- **`IN` with decimal items of different scales** (`x IN (1.5, 2.25)`)
+  becomes the `OR` chain: `=` compares each in a different `DECIMAL`
+  type, so there is no single comparison type.
+- **The hash set of a long `IN` list is built per batch**, not per
+  statement: expressions have no state across batches yet, and building
+  it is O(items) per batch of up to 2,048 rows.
+- **Stored rows are addressed as (chunk, row) pairs**, not one `u32` row
+  id; chunks have varying lengths (filtered batches).
+- **Sort and distinct copy values through `Vector.get`/`set`** (a type
+  switch per value, long strings duplicated); typed copy loops can come
+  with a benchmark.
+- **`ORDER BY ... LIMIT 0` still reads its input** (the top-N keeps no
+  rows), in line with "a query that sorts reads every row group".
+- **Syntax errors can carry a hint**: `parser.Failure` gained `hint`, which
+  the session passes on (`LIMIT 1, 2` → "write LIMIT <count> OFFSET
+  <offset>, e.g. LIMIT 2 OFFSET 1").
+- `ORDER`, `LIMIT`, `OFFSET`, `FETCH` and `DISTINCT` left the parser's list
+  of "not supported yet" clauses; misplaced ones are plain syntax errors.
 
 ## Risks / Trade-offs
 

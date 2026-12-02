@@ -97,6 +97,10 @@ pub const Expr = struct {
         case: struct { operand: ?*const Expr, whens: []const When, else_result: ?*const Expr },
         cast: struct { operand: *const Expr, type_name: TypeName },
         call: struct { name: Name, args: []const *const Expr, star: bool },
+        /// `operand [NOT] BETWEEN low AND high`.
+        between: struct { operand: *const Expr, low: *const Expr, high: *const Expr, negated: bool },
+        /// `operand [NOT] IN (items)`; at least one item.
+        in_list: struct { operand: *const Expr, items: []const *const Expr, negated: bool },
     };
 };
 
@@ -128,15 +132,38 @@ pub const TableRef = struct {
 };
 
 pub const Select = struct {
+    /// `SELECT DISTINCT`; `SELECT ALL` is the default.
+    distinct: bool = false,
     items: []const SelectItem,
     from: ?TableRef,
     where: ?*const Expr,
     span: Span,
 };
 
-pub const Query = union(enum) {
+pub const Body = union(enum) {
     select: Select,
     values: Values,
+};
+
+/// One key of `ORDER BY`.
+pub const OrderItem = struct {
+    expr: *const Expr,
+    descending: bool,
+    /// `NULLS FIRST` (true), `NULLS LAST` (false), or not written.
+    nulls_first: ?bool,
+    span: Span,
+};
+
+/// A `SELECT` or `VALUES` with the clauses that may follow it.
+pub const Query = struct {
+    body: Body,
+    order_by: []const OrderItem = &.{},
+    /// `LIMIT n`, or the count of `FETCH FIRST n ROWS ONLY` (a literal 1
+    /// when the count is left out). Null for no limit.
+    limit: ?*const Expr = null,
+    offset: ?*const Expr = null,
+    /// `LIMIT ALL` was written (no limit).
+    limit_all: bool = false,
 };
 
 /// `LOAD '<path>'`: loads an extension file (extensions spec).

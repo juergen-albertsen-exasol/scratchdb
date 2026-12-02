@@ -22,7 +22,6 @@ SELECT typeof(make_array(1, 2))
 BIGINT[]
 
 # Scenario: Strings read from Parquet
-onlyif limit
 query T
 SELECT typeof(name) FROM 'testdata/people.parquet' LIMIT 1
 ----

@@ -6,7 +6,9 @@
 //! Handled: `AND` (either side skips), `OR` (both sides skip); a column,
 //! possibly under widening casts, compared with a constant (`=`, `<>`, `<`,
 //! `<=`, `>`, `>=`, either side); `IS [NOT] NULL`; constants that are false
-//! or NULL; and any comparison on a column whose values are all NULL.
+//! or NULL; any comparison on a column whose values are all NULL; and
+//! `IN` lists of constants, which skip when every non-NULL item skips as
+//! `=` would. `BETWEEN` arrives as `>= AND <=`; `NOT` forms prune nothing.
 //! `DOUBLE` columns skip only for `=`, `<` and `<=`: writers leave NaN out of
 //! their statistics, and NaN sorts above every number in PostgreSQL and
 //! DuckDB, so bounds do not prove `>`, `>=` or `<>` false.
@@ -61,24 +63,38 @@ fn skip(a: std.mem.Allocator, e: *const bound.Expr, s: Stats) bool {
             }
             const col = columnOf(col_side) orelse return false;
             const k = constantOf(a, const_side) orelse return false;
-            if (k == .null) return true;
-            const st = s.columns[col.index] orelse return false;
-            // Every value NULL: no comparison is true.
-            if (st.null_count) |n| if (n == s.rows) return true;
-            if (col.base == .double and (op == .gt or op == .ge or op == .neq)) return false;
-            const min = if (st.min) |m| convertBound(a, m, col) else null;
-            const max = if (st.max) |m| convertBound(a, m, col) else null;
-            return switch (op) {
-                .eq => (min != null and less(k, min.?)) or (max != null and less(max.?, k)),
-                .lt => min != null and !less(min.?, k) and comparable(min.?, k),
-                .le => min != null and less(k, min.?),
-                .gt => max != null and !less(k, max.?) and comparable(max.?, k),
-                .ge => max != null and less(max.?, k),
-                .neq => min != null and max != null and equal(min.?, k) and equal(max.?, k),
-            };
+            return skipCompare(a, op, col, k, s);
+        },
+        .in_list => |l| {
+            if (l.negated) return false;
+            const col = columnOf(l.operand) orelse return false;
+            for (l.items) |item| {
+                const k = constantOf(a, item) orelse return false;
+                if (!skipCompare(a, .eq, col, k, s)) return false;
+            }
+            return true;
         },
         else => return false,
     }
+}
+
+/// Whether `column op k` is false or NULL for every row.
+fn skipCompare(a: std.mem.Allocator, op: bound.CompareOp, col: ColumnRef, k: Value, s: Stats) bool {
+    if (k == .null) return true;
+    const st = s.columns[col.index] orelse return false;
+    // Every value NULL: no comparison is true.
+    if (st.null_count) |n| if (n == s.rows) return true;
+    if (col.base == .double and (op == .gt or op == .ge or op == .neq)) return false;
+    const min = if (st.min) |m| convertBound(a, m, col) else null;
+    const max = if (st.max) |m| convertBound(a, m, col) else null;
+    return switch (op) {
+        .eq => (min != null and less(k, min.?)) or (max != null and less(max.?, k)),
+        .lt => min != null and !less(min.?, k) and comparable(min.?, k),
+        .le => min != null and less(k, min.?),
+        .gt => max != null and !less(k, max.?) and comparable(max.?, k),
+        .ge => max != null and less(max.?, k),
+        .neq => min != null and max != null and equal(min.?, k) and equal(max.?, k),
+    };
 }
 
 fn flip(op: bound.CompareOp) bound.CompareOp {
@@ -210,6 +226,9 @@ const T = struct {
     }
     fn not(e: *const bound.Expr) *const bound.Expr {
         return new(.{ .type = .boolean, .span = .{ .start = 0, .end = 0 }, .kind = .{ .not = e } });
+    }
+    fn in(e: *const bound.Expr, items: []const *const bound.Expr, negated: bool) *const bound.Expr {
+        return new(.{ .type = .boolean, .span = .{ .start = 0, .end = 0 }, .kind = .{ .in_list = .{ .operand = e, .items = items, .negated = negated } } });
     }
 };
 
@@ -347,4 +366,33 @@ test "strings and booleans" {
     const falses: Stats = .{ .columns = &.{.{ .min = .{ .boolean = false }, .max = .{ .boolean = false }, .null_count = 0 }}, .rows = 10 };
     try expectSkip(true, T.cmp(.eq, b, T.k(.{ .boolean = true }, .boolean)), falses);
     try expectSkip(false, T.cmp(.eq, b, T.k(.{ .boolean = false }, .boolean)), falses);
+}
+
+test "IN lists of constants" {
+    T.n = 0;
+    const n = T.col(0, .bigint);
+    const c = struct {
+        fn of(i: i64) *const bound.Expr {
+            return T.k(.{ .int = i }, .bigint);
+        }
+    };
+    const nul = T.k(.null, .bigint);
+    // Over 10..20: every item outside skips; one inside does not.
+    try expectSkip(true, T.in(n, &.{ c.of(1), c.of(2) }, false), ints);
+    try expectSkip(false, T.in(n, &.{ c.of(1), c.of(15) }, false), ints);
+    // NULL items never match: they do not prevent skipping.
+    try expectSkip(true, T.in(n, &.{ c.of(1), nul }, false), ints);
+    try expectSkip(true, T.in(n, &.{nul}, false), ints);
+    // NOT IN, and items that are not constants, never skip.
+    try expectSkip(false, T.in(n, &.{ c.of(1), c.of(2) }, true), ints);
+    try expectSkip(false, T.in(n, &.{ c.of(1), n }, false), ints);
+    // A widened column, and an all-NULL column.
+    const z = T.col(0, .integer);
+    try expectSkip(true, T.in(T.cast(z, .bigint), &.{c.of(30)}, false), ints);
+    try expectSkip(true, T.in(z, &.{T.k(.{ .int = 15 }, .integer)}, false), .{ .columns = &.{.{ .null_count = 5 }}, .rows = 5 });
+    // A double column: = skips, NaN constants never do.
+    const d = T.col(0, .double);
+    const doubles: Stats = .{ .columns = &.{.{ .min = .{ .double = 1 }, .max = .{ .double = 2 }, .null_count = 0 }}, .rows = 10 };
+    try expectSkip(true, T.in(d, &.{T.k(.{ .double = 5 }, .double)}, false), doubles);
+    try expectSkip(false, T.in(d, &.{T.k(.{ .double = std.math.nan(f64) }, .double)}, false), doubles);
 }

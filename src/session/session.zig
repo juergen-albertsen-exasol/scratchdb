@@ -173,7 +173,10 @@ fn runStatement(db: *Database, a: std.mem.Allocator, text: []const u8, d: *types
     const io = db.io;
     var failure: sql.parser.Failure = .{};
     const statement = sql.parser.parse(a, text, &failure) catch |err| switch (err) {
-        error.SyntaxError => return d.fail(.syntax, "{s}", .{failure.message}),
+        error.SyntaxError => return if (failure.hint) |h|
+            d.failHint(.syntax, "{s}", .{failure.message}, "{s}", .{h})
+        else
+            d.fail(.syntax, "{s}", .{failure.message}),
         error.OutOfMemory => return error.OutOfMemory,
     };
     switch (statement) {
@@ -201,7 +204,7 @@ const ResultSink = struct {
         return .{ .ctx = s, .push = push };
     }
 
-    fn push(ctx: *anyopaque, batch: *const Batch) exec.pipeline.Error!void {
+    fn push(ctx: *anyopaque, batch: *const Batch) exec.pipeline.Error!exec.pipeline.Flow {
         const s: *ResultSink = @ptrCast(@alignCast(ctx));
         const ra = s.result.arena.allocator();
         const columns = try ra.alloc(Vector, batch.columns.len);
@@ -214,6 +217,7 @@ const ResultSink = struct {
         }
         try s.batches.append(ra, .{ .len = batch.len, .columns = columns });
         s.result.row_count += batch.len;
+        return .more;
     }
 };
 

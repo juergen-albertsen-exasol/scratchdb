@@ -56,6 +56,64 @@ SELECT n FROM 'testdata/pruning.parquet' WHERE z IS NOT NULL AND n > 997
 998
 999
 
+# Scenario: BETWEEN and IN skip a row group
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE n BETWEEN 5 AND 7
+----
+5
+6
+7
+
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE n IN (2, 1)
+----
+1
+2
+
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE n IN (1, NULL)
+----
+1
+
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE n IN (NULL)
+----
+
+# A long IN list of constants skips too
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE n IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+
+# Scenario: Negated and partial BETWEEN and IN read every row group
+query error Error \[io\]:
+SELECT n FROM 'testdata/pruning.parquet' WHERE n NOT BETWEEN 5 AND 1999
+
+query error Error \[io\]:
+SELECT n FROM 'testdata/pruning.parquet' WHERE n IN (1, 1500)
+
+query error Error \[io\]:
+SELECT n FROM 'testdata/pruning.parquet' WHERE n NOT IN (1000, 1999)
+
 # Scenario: A widened column skips a row group
 query I
 SELECT n FROM 'testdata/pruning.parquet' WHERE n < 2.5

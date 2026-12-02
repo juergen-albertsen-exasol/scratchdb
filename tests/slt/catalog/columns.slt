@@ -6,7 +6,6 @@ statement ok
 CREATE TABLE items (id INTEGER NOT NULL, name VARCHAR, price DECIMAL(10,2))
 
 onlyif introspection
-onlyif order_by
 query TTT
 SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_name = 'items' ORDER BY ordinal_position
 ----

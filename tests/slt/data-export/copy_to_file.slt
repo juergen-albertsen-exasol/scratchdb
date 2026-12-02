@@ -19,7 +19,6 @@ COPY (SELECT id, name FROM people WHERE age IS NOT NULL) TO '$__TEST_DIR__/out.p
 2
 
 onlyif copy
-onlyif order_by
 query IT
 SELECT id, name FROM '$__TEST_DIR__/out.parquet' ORDER BY id
 ----
@@ -34,7 +33,6 @@ COPY people TO '$__TEST_DIR__/people.parquet'
 3
 
 onlyif copy
-onlyif order_by
 query ITI
 SELECT id, name, age FROM '$__TEST_DIR__/people.parquet' ORDER BY id
 ----
