@@ -1,0 +1,38 @@
+# spec: openspec/specs/parquet-reader/spec.md — Source file column
+
+# Scenario: Source file of each row
+query TT
+SELECT f, filename FROM read_parquet('testdata/glob/[ab].parquet')
+----
+a testdata/glob/a.parquet
+b testdata/glob/b.parquet
+
+# Scenario: Filter on the source file
+query TI
+SELECT region, amount FROM 'testdata/sales/*.parquet' WHERE filename = 'testdata/sales/part-1.parquet'
+----
+eu 5
+
+# Scenario: Single file
+query T
+SELECT p.filename FROM 'testdata/people.parquet' AS p WHERE id = 1
+----
+testdata/people.parquet
+
+# Used in an expression, under its table name
+query T
+SELECT upper(read_parquet.filename) FROM read_parquet('testdata/glob/sub/s.parquet')
+----
+TESTDATA/GLOB/SUB/S.PARQUET
+
+# Scenario: Not part of star
+query T
+SELECT * FROM read_parquet('testdata/glob/a.parquet')
+----
+a
+
+# Scenario: A real column named filename wins
+query T
+SELECT filename FROM 'testdata/filename_column.parquet'
+----
+inside

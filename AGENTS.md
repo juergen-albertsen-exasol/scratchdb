@@ -248,9 +248,10 @@ src/root.zig          # scratchdb library: public API (Database, Session, Result
 src/main.zig          # the single scratchdb binary: calls cli.run
 src/types/            # SQL types, decimal arithmetic, value text, scalar casts (imports: std)
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
-src/parquet/          # Parquet reader: Thrift compact protocol, metadata and type mapping, codecs (Snappy, gzip, zstd), levels, dictionary and delta decoders, column readers (imports: types)
-src/plan/             # binder: names, types, coercion, column names, Parquet paths; bound plans (imports: types, sql, parquet)
-src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines, Parquet scan (imports: types, parquet, plan)
+src/parquet/          # Parquet reader: Thrift compact protocol, metadata, statistics and type mapping, codecs (Snappy, gzip, zstd), levels, dictionary and delta decoders, column readers (imports: types)
+src/fs/               # file access: positional reads of byte ranges, glob matching and expansion (imports: types)
+src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema; bound plans (imports: types, sql, parquet, fs)
+src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines, Parquet scan and row-group pruning (imports: types, parquet, fs, plan)
 src/session/          # Database, Session, Result, diagnostics, accounting allocator (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
@@ -268,8 +269,8 @@ Directories under `src/` are introduced by an OpenSpec change whose
 `design.md` explains the boundary, and listed here. Don't split speculatively.
 Each directory `src/<name>/` has a root file `src/<name>.zig` (the Zig
 standard library's convention) with the `//!` doc comment and the exports.
-Imports point one way: `types` ← `sql`, `parquet` ← `plan` ← `exec` ←
-`session` ← `cli`/`slt`.
+Imports point one way: `types` ← `sql`, `parquet`, `fs` ← `plan` ← `exec`
+← `session` ← `cli`/`slt`.
 
 ## Building and testing
 
@@ -397,7 +398,7 @@ many records wait on each missing label. All labels, with the step that
 implements each, are in `known_labels` (`src/slt/runner.zig`); an unknown
 label fails the run. A change that implements a feature adds its label to
 `SessionEngine.supported` (`src/slt.zig`). Remove the `onlyif` lines once a
-label is supported. Labels: `parquet_files` (Z2c: `read_parquet`, globs); `aggregates`, `order_by`,
+label is supported. Labels: `aggregates`, `order_by`,
 `limit`, `cte`, `window`, `joins` (Z3); `types` (Z4); `settings`,
 `introspection` (Z5); `tables`, `transactions` (Z6); `copy` (Z7);
 `memory_limit` (Z8); `server` (Z9).
@@ -460,14 +461,24 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
 3. `plan/binder.zig` resolves names (case-insensitive, exact spelling wins),
    types every expression, adapts quoted literals to their context, makes
    conversions explicit `cast` nodes, and names output columns. A Parquet
-   path in `FROM` is read whole into the statement arena here (through the
-   `Database`'s `std.Io`) and opened with `parquet.File.open`; the bound
-   source records which file columns the query uses.
+   path or `read_parquet(...)` in `FROM` is expanded here (`fs.glob`, if
+   it is a pattern) into files; of each, only the footer is read (the
+   last 64 KiB, a second read if the footer is longer; through the
+   `Database`'s `std.Io`) and decoded by `parquet.File.open`. The files'
+   schemas combine into one table (by name, lossless widening), each file
+   gets a map from table columns to its columns, and a virtual `filename`
+   column is added; the bound source records which columns the query
+   uses.
 4. `exec/pipeline.zig` runs the bound plan as a push pipeline: a source
    (`VALUES`, one empty row, or the Parquet scan in `exec/scan.zig`) pushes
    batches of at most 2,048 rows through filter (selection vector) and
    projection stages into a sink; derived tables add stages to the same
-   pipeline. The scan decodes only used columns, one row group at a time.
+   pipeline. The scan opens one file at a time; per file and per row
+   group, `exec/prune.zig` first checks the query's filter against the
+   footer's statistics (and `filename`) and skips what cannot match. It
+   then reads the byte ranges of the used column chunks (`fs.File.readAt`),
+   decodes them into the table's types (widening `INTEGER` and decimals),
+   and frees the chunk buffers after the row group.
 5. `exec/eval.zig` evaluates expressions per batch: typed loops for
    arithmetic and comparisons, row by row through `types/value.zig` for
    casts and functions; `CASE` and `coalesce` evaluate a branch only on the

@@ -176,7 +176,7 @@ fn runStatement(gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, text: 
     result.columns = columns;
 
     var sink: ResultSink = .{ .result = result };
-    try exec.pipeline.run(gpa, &p, d, sink.asSink());
+    try exec.pipeline.run(gpa, .{ .io = io }, &p, d, sink.asSink());
     result.batches = sink.batches.items;
 }
 

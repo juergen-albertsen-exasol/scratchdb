@@ -1,0 +1,101 @@
+# spec: openspec/specs/parquet-reader/spec.md — Row-group pruning
+#
+# The second row group of pruning.parquet and the column chunk of
+# garbage/broken.parquet are garbage: a query that reads them fails.
+
+# Scenario: Comparisons skip a row group
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE n < 3
+----
+0
+1
+2
+
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE 3 > n
+----
+0
+1
+2
+
+# Scenario: Ranges skip a row group
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE n >= 5 AND n <= 7
+----
+5
+6
+7
+
+# Scenario: Every column type skips a row group
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE s < 'v00002'
+----
+0
+1
+
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE d <= 0.5
+----
+0
+1
+
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE x = 1
+----
+1
+
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE b = true AND n > 997
+----
+998
+999
+
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE z IS NOT NULL AND n > 997
+----
+998
+999
+
+# Scenario: A widened column skips a row group
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE n < 2.5
+----
+0
+1
+2
+
+# Scenario: OR skips only when every branch does
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE n < 2 OR n > 1000000
+----
+0
+1
+
+query error Error \[io\]:
+SELECT n FROM 'testdata/pruning.parquet' WHERE n < 2 OR n = 1500
+
+# Scenario: Other conditions read every row group
+query error Error \[io\]:
+SELECT n FROM 'testdata/pruning.parquet' WHERE n + 0 < 3
+
+query error Error \[io\]:
+SELECT n FROM 'testdata/pruning.parquet' WHERE NOT (n >= 3)
+
+query error Error \[io\]:
+SELECT n FROM 'testdata/pruning.parquet' WHERE n = 1500
+
+# A NULL constant never matches, so nothing is read
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE n = NULL
+----
+
+# Scenario: A condition on filename skips files
+query I
+SELECT n FROM read_parquet('testdata/garbage/*.parquet') WHERE filename = 'testdata/garbage/good.parquet'
+----
+1
+2
+3
+
+query error Error \[io\]: .*broken\.parquet
+SELECT n FROM read_parquet('testdata/garbage/*.parquet')

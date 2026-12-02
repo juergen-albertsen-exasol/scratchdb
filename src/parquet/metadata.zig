@@ -169,6 +169,21 @@ pub const ColumnChunk = struct {
     data_page_offset: i64,
     dictionary_page_offset: ?i64,
     total_compressed_size: i64,
+    statistics: Statistics = .{},
+};
+
+/// A column chunk's statistics (design D8 of zig-parquet-file-sets); byte
+/// slices point into the footer. Absent fields are null. Values are
+/// encoded as the physical type stores them; `bounds` decodes them.
+pub const Statistics = struct {
+    /// Deprecated, in an order some writers got wrong: used only for
+    /// `BOOLEAN`, `INT32` and `INT64` (fields 2 and 1).
+    min: ?[]const u8 = null,
+    max: ?[]const u8 = null,
+    null_count: ?i64 = null,
+    /// Fields 6 and 5.
+    min_value: ?[]const u8 = null,
+    max_value: ?[]const u8 = null,
 };
 
 pub const RowGroup = struct {
@@ -452,6 +467,7 @@ fn decodeColumnMetaData(r: *Reader) thrift.Error!ColumnChunk {
     var total_compressed_size: ?i64 = null;
     var data_page_offset: ?i64 = null;
     var dictionary_page_offset: ?i64 = null;
+    var statistics: Statistics = .{};
     try r.beginStruct();
     while (try r.nextField()) |f| switch (f.id) {
         1 => {
@@ -478,6 +494,9 @@ fn decodeColumnMetaData(r: *Reader) thrift.Error!ColumnChunk {
             try r.expect(f, .i64);
             dictionary_page_offset = try r.readI64();
         },
+        12 => if (f.type == .@"struct") {
+            statistics = try decodeStatistics(r);
+        } else try r.skip(f.type, false),
         else => try r.skip(f.type, false),
     };
     return .{
@@ -487,7 +506,95 @@ fn decodeColumnMetaData(r: *Reader) thrift.Error!ColumnChunk {
         .total_compressed_size = total_compressed_size orelse return missing(r),
         .data_page_offset = data_page_offset orelse return missing(r),
         .dictionary_page_offset = dictionary_page_offset,
+        .statistics = statistics,
     };
+}
+
+/// Statistics are an optimization: fields of an unexpected type are
+/// skipped as if absent.
+fn decodeStatistics(r: *Reader) thrift.Error!Statistics {
+    var st: Statistics = .{};
+    try r.beginStruct();
+    while (try r.nextField()) |f| switch (f.id) {
+        1, 2, 5, 6 => if (f.type == .binary) {
+            const v = try r.readBinary();
+            switch (f.id) {
+                1 => st.max = v,
+                2 => st.min = v,
+                5 => st.max_value = v,
+                else => st.min_value = v,
+            }
+        } else try r.skip(f.type, false),
+        3 => if (f.type == .i64) {
+            const n = try r.readI64();
+            st.null_count = if (n >= 0) n else null;
+        } else try r.skip(f.type, false),
+        else => try r.skip(f.type, false),
+    };
+    return st;
+}
+
+/// A column chunk's bounds, decoded for its SQL type; absent where the
+/// statistics do not give them or give them malformed.
+pub const Bounds = struct {
+    min: ?types.Value = null,
+    max: ?types.Value = null,
+    null_count: ?u64 = null,
+};
+
+/// The bounds of a chunk of column `s`: `min_value`/`max_value`, else the
+/// deprecated `min`/`max` for `BOOLEAN`, `INT32` and `INT64`. A NaN bound
+/// means no bounds.
+pub fn bounds(st: Statistics, s: Column.Supported) Bounds {
+    var b: Bounds = .{ .null_count = if (st.null_count) |n| @intCast(n) else null };
+    // One pair or the other, never mixed.
+    const legacy = s.physical == .boolean or s.physical == .int32 or s.physical == .int64;
+    const current = st.min_value != null or st.max_value != null;
+    const min_bytes = if (current) st.min_value else if (legacy) st.min else null;
+    const max_bytes = if (current) st.max_value else if (legacy) st.max else null;
+    b.min = if (min_bytes) |m| boundValue(m, s) else null;
+    b.max = if (max_bytes) |m| boundValue(m, s) else null;
+    if (b.min) |v| if (v == .double and std.math.isNan(v.double)) {
+        b.min = null;
+        b.max = null;
+    };
+    if (b.max) |v| if (v == .double and std.math.isNan(v.double)) {
+        b.min = null;
+        b.max = null;
+    };
+    return b;
+}
+
+fn boundValue(bytes: []const u8, s: Column.Supported) ?types.Value {
+    switch (s.type) {
+        .boolean => return if (bytes.len == 1 and bytes[0] <= 1) .{ .boolean = bytes[0] == 1 } else null,
+        .integer => return if (bytes.len == 4) .{ .int = std.mem.readInt(i32, bytes[0..4], .little) } else null,
+        .bigint => return if (bytes.len == 8) .{ .int = std.mem.readInt(i64, bytes[0..8], .little) } else null,
+        .double => return if (bytes.len == 8) .{ .double = @bitCast(std.mem.readInt(u64, bytes[0..8], .little)) } else null,
+        .varchar => return .{ .varchar = bytes },
+        .decimal => |d| {
+            const v: i128 = switch (s.physical) {
+                .int32 => if (bytes.len == 4) std.mem.readInt(i32, bytes[0..4], .little) else return null,
+                .int64 => if (bytes.len == 8) std.mem.readInt(i64, bytes[0..8], .little) else return null,
+                .fixed_len_byte_array => if (bytes.len == s.type_length and bytes.len >= 1 and bytes.len <= 16) bigEndian(bytes) else return null,
+                else => return null,
+            };
+            const limit = std.math.pow(i128, 10, d.precision);
+            if (v >= limit or v <= -limit) return null;
+            return .{ .decimal = v };
+        },
+        .null => return null,
+    }
+}
+
+/// A big-endian two's complement integer of 1 to 16 bytes.
+pub fn bigEndian(bytes: []const u8) i128 {
+    var v: u128 = 0;
+    for (bytes) |b| v = (v << 8) | b;
+    const bits: u8 = @intCast(bytes.len * 8);
+    if (bits == 128) return @bitCast(v);
+    const shift: u7 = @intCast(128 - @as(u16, bits));
+    return @as(i128, @bitCast(v << shift)) >> shift;
 }
 
 /// Decodes a page header; `r.pos` ends just after it.

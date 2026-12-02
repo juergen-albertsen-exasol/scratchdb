@@ -82,9 +82,29 @@ pub const Source = union(enum) {
     values: []const []const *const Expr,
     /// The output of another query.
     query: *const Query,
-    /// A Parquet file's columns; `read` marks those the query uses (the
-    /// others are never read and come out as NULL).
-    parquet: struct { file: *const parquet.File, read: []const bool },
+    /// Parquet files read as one table (design D2 of zig-parquet-file-sets).
+    parquet: Parquet,
+};
+
+pub const Parquet = struct {
+    /// In read order.
+    files: []const ParquetFile,
+    /// Per source column: whether the query uses it (the others are never
+    /// read and come out as NULL).
+    read: []const bool,
+    /// The source column that is the virtual `filename` column, if any.
+    filename: ?u32,
+};
+
+pub const ParquetFile = struct {
+    /// The path as matched, as written (`filename`, messages).
+    path: []const u8,
+    /// The footer, read at bind time.
+    file: *const parquet.File,
+    /// Per source column: the file's column, or null where the file does
+    /// not have it (all NULL). A file column's type is the source column's
+    /// type or one that widens to it losslessly.
+    columns: []const ?u32,
 };
 
 pub const Query = struct {

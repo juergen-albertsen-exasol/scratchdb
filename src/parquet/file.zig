@@ -1,7 +1,10 @@
-//! An opened Parquet file and its column readers (design D2, D7, D10).
+//! An opened Parquet file and its column readers (design D2, D7, D10; D3
+//! and D5 of zig-parquet-file-sets).
 //!
-//! `File.open` checks the magic bytes, decodes the footer and maps the
-//! schema; a `ColumnReader` walks one column chunk's pages (data page v1
+//! `File.open` checks the magic bytes, decodes the footer from the file's
+//! last bytes and maps the schema; the file's data stays where it is, and
+//! `File.chunkRange` says which bytes a column chunk takes. A
+//! `ColumnReader` walks one column chunk's pages, given the chunk's bytes (data page v1
 //! and v2, dictionary pages; uncompressed, Snappy, gzip or zstd) and decodes
 //! their values in any supported encoding into arrays the caller provides
 //! (design D3 to D6 of zig-parquet-encodings). Everything the file says is checked before use; errors
@@ -23,25 +26,50 @@ pub const Error = error{ Sql, OutOfMemory };
 pub const Column = metadata.Column;
 pub const RowGroup = metadata.RowGroup;
 
+/// The byte range of a column chunk in its file.
+pub const Range = struct {
+    offset: u64,
+    len: usize,
+};
+
+/// How many of a file's last bytes are read first: footers are usually
+/// smaller, so one read gets them (design D3 of zig-parquet-file-sets).
+pub const tail_size = 64 * 1024;
+
 pub const File = struct {
     /// The path as written in SQL, for messages.
     path: []const u8,
-    /// The whole file.
-    bytes: []const u8,
+    size: u64,
     columns: []const Column,
     row_groups: []const RowGroup,
 
-    /// Opens a file from its bytes. `a` holds the metadata; `path` and
-    /// `bytes` must outlive the file.
-    pub fn open(a: Allocator, path: []const u8, bytes: []const u8, d: *Diagnostic) Error!File {
+    /// How many bytes at the end of a file of `size` bytes hold the
+    /// footer, its length and the magic, read from `tail`, the file's last
+    /// bytes (at least 8).
+    pub fn footerSize(path: []const u8, tail: []const u8, size: u64, d: *Diagnostic) Error!u64 {
         const magic = "PAR1";
-        if (bytes.len < 12 or !std.mem.eql(u8, bytes[0..4], magic) or !std.mem.eql(u8, bytes[bytes.len - 4 ..], magic)) {
+        if (size < 12 or tail.len < 8 or !std.mem.eql(u8, tail[tail.len - 4 ..], magic)) {
             return d.fail(.io, "\"{s}\" is not a Parquet file", .{path});
         }
-        const footer_len = std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little);
-        if (footer_len > bytes.len - 12) return corrupt(d, path, "footer length out of range");
-        const data_end = bytes.len - 8 - footer_len;
-        var r: thrift.Reader = .init(bytes[data_end .. bytes.len - 8]);
+        const footer_len = std.mem.readInt(u32, tail[tail.len - 8 ..][0..4], .little);
+        if (footer_len > size - 12) return corrupt(d, path, "footer length out of range");
+        return @as(u64, footer_len) + 8;
+    }
+
+    /// Opens a file of `size` bytes from `tail`, its last bytes, which must
+    /// include the whole footer (`footerSize`). `a` holds the metadata,
+    /// which points into `tail`; `path` and `tail` must outlive the file.
+    pub fn open(a: Allocator, path: []const u8, tail: []const u8, size: u64, d: *Diagnostic) Error!File {
+        const magic = "PAR1";
+        const footer_size = try footerSize(path, tail, size, d);
+        if (footer_size > tail.len or tail.len > size) return corrupt(d, path, "the footer was not read completely");
+        // The leading magic is checked when the bytes include it; chunk
+        // offsets must lie after it in any case.
+        if (tail.len == size and !std.mem.eql(u8, tail[0..4], magic)) {
+            return d.fail(.io, "\"{s}\" is not a Parquet file", .{path});
+        }
+        const data_end = size - footer_size;
+        var r: thrift.Reader = .init(tail[tail.len - footer_size .. tail.len - 8]);
         const meta = metadata.decodeFileMetaData(a, &r) catch |err| switch (err) {
             error.Invalid => return corrupt(d, path, r.why),
             error.OutOfMemory => return error.OutOfMemory,
@@ -58,16 +86,37 @@ pub const File = struct {
                 if (c.num_values < 0) return corrupt(d, path, "negative number of values");
                 if (c.num_values == 0) continue;
                 const start = chunkStart(c);
-                if (start < 4 or c.total_compressed_size < 0 or c.total_compressed_size > data_end or start > data_end - @as(usize, @intCast(c.total_compressed_size))) {
+                if (start < 4 or c.total_compressed_size < 0 or c.total_compressed_size > data_end or start > data_end - @as(u64, @intCast(c.total_compressed_size))) {
                     return corrupt(d, path, "a column chunk lies outside the file");
                 }
+                if (std.math.cast(usize, c.total_compressed_size) == null) return corrupt(d, path, "a column chunk is too large");
             }
         }
-        return .{ .path = path, .bytes = bytes, .columns = columns, .row_groups = meta.row_groups };
+        return .{ .path = path, .size = size, .columns = columns, .row_groups = meta.row_groups };
+    }
+
+    /// Opens a file held completely in memory (tests, fuzzing).
+    pub fn openWhole(a: Allocator, path: []const u8, bytes: []const u8, d: *Diagnostic) Error!File {
+        return open(a, path, bytes, bytes.len, d);
+    }
+
+    /// The bytes of column `column`'s chunk in `row_group`; empty for a
+    /// chunk without values (never read). Checked against the file size
+    /// by `open`.
+    pub fn chunkRange(f: *const File, row_group: usize, column: usize) Range {
+        const chunk = f.row_groups[row_group].columns[f.columns[column].kind.supported.leaf];
+        if (chunk.num_values <= 0) return .{ .offset = 0, .len = 0 };
+        return .{ .offset = chunkStart(chunk), .len = @intCast(chunk.total_compressed_size) };
+    }
+
+    /// The bytes of a chunk sliced out of the whole file (tests, fuzzing).
+    pub fn chunkOf(f: *const File, bytes: []const u8, row_group: usize, column: usize) []const u8 {
+        const range = f.chunkRange(row_group, column);
+        return bytes[@intCast(range.offset)..][0..range.len];
     }
 };
 
-fn chunkStart(c: metadata.ColumnChunk) usize {
+fn chunkStart(c: metadata.ColumnChunk) u64 {
     if (c.dictionary_page_offset) |o| if (o >= 4 and o < c.data_page_offset) return @intCast(o);
     return if (c.data_page_offset < 0) 0 else @intCast(c.data_page_offset);
 }
@@ -98,6 +147,8 @@ const Kind = enum {
     boolean,
     int32,
     int64,
+    /// `INT32` values in a `BIGINT` table column.
+    int32_int64,
     double,
     string,
     int32_dec64,
@@ -110,7 +161,7 @@ const Kind = enum {
     fn physical(k: Kind) metadata.PhysicalType {
         return switch (k) {
             .boolean => .boolean,
-            .int32, .int32_dec64, .int32_dec128 => .int32,
+            .int32, .int32_int64, .int32_dec64, .int32_dec128 => .int32,
             .int64, .int64_dec64, .int64_dec128 => .int64,
             .double => .double,
             .string => .byte_array,
@@ -123,7 +174,7 @@ const Kind = enum {
         return switch (k) {
             .boolean => .boolean,
             .int32 => .i32,
-            .int64, .int32_dec64, .int64_dec64, .flba_dec64 => .i64,
+            .int64, .int32_int64, .int32_dec64, .int64_dec64, .flba_dec64 => .i64,
             .int32_dec128, .int64_dec128, .flba_dec128 => .i128,
             .double => .f64,
             .string => .string,
@@ -186,10 +237,16 @@ pub const ColumnReader = struct {
     kind: Kind,
     /// 10^precision for decimals: values must be smaller in magnitude.
     decimal_limit: i128 = 0,
+    /// For decimals read into a table column of a larger scale: 10^(scale
+    /// difference), multiplied into every value.
+    scale_factor: i128 = 1,
     codec: metadata.Codec,
     gpa: Allocator,
     d: *Diagnostic,
-    /// Next page header and the end of the chunk, in `file.bytes`.
+    /// The chunk's bytes (`File.chunkRange`); the caller keeps them alive
+    /// while the reader and the values read from it are used.
+    chunk: []const u8,
+    /// Next page header and the end of the chunk, in `chunk`.
     pos: usize,
     end: usize,
     chunk_values_left: i64,
@@ -220,33 +277,49 @@ pub const ColumnReader = struct {
     /// One `FIXED_LEN_BYTE_ARRAY` value gathered from `BYTE_STREAM_SPLIT`.
     gathered: [16]u8 = undefined,
 
-    pub fn init(file: *const File, column: usize, row_group: usize, gpa: Allocator, d: *Diagnostic) Error!ColumnReader {
+    /// A reader of column `column` in `row_group` over `chunk`, the bytes
+    /// `File.chunkRange` names, producing values of type `output`: the
+    /// column's own type, or a wider one (`BIGINT` for `INTEGER`, a decimal
+    /// with at least as many integer digits and as large a scale).
+    pub fn init(file: *const File, column: usize, row_group: usize, chunk: []const u8, output: types.SqlType, gpa: Allocator, d: *Diagnostic) Error!ColumnReader {
         const col = file.columns[column];
         const s = col.kind.supported;
         const rg = file.row_groups[row_group];
-        const chunk = rg.columns[s.leaf];
-        if (chunk.type != s.physical) return corrupt(d, file.path, "a column chunk's type differs from the schema");
-        if (chunk.num_values != rg.num_rows) return corrupt(d, file.path, "a column chunk's number of values differs from its row group's");
+        const meta = rg.columns[s.leaf];
+        if (meta.type != s.physical) return corrupt(d, file.path, "a column chunk's type differs from the schema");
+        if (meta.num_values != rg.num_rows) return corrupt(d, file.path, "a column chunk's number of values differs from its row group's");
+        const kind = kindOf(s, output) orelse
+            return d.fail(.internal, "column \"{s}\" of \"{s}\" cannot be read as {f}", .{ col.name, file.path, output });
         var r: ColumnReader = .{
             .file = file,
             .name = col.name,
             .column = s,
-            .kind = kindOf(s),
-            .codec = chunk.codec,
+            .kind = kind,
+            .codec = meta.codec,
             .gpa = gpa,
             .d = d,
+            .chunk = chunk,
             .pos = 0,
             .end = 0,
-            .chunk_values_left = chunk.num_values,
+            .chunk_values_left = meta.num_values,
         };
-        if (s.type == .decimal) r.decimal_limit = std.math.pow(i128, 10, s.type.decimal.precision);
-        if (chunk.num_values == 0) return r;
-        if (!codec.supported(chunk.codec)) {
-            return r.failUnsupported("compression codec {s}", .{chunk.codec.name()});
+        if (s.type == .decimal) {
+            r.decimal_limit = std.math.pow(i128, 10, s.type.decimal.precision);
+            r.scale_factor = std.math.pow(i128, 10, output.decimal.scale - s.type.decimal.scale);
         }
-        r.pos = @intCast(chunkStart(chunk));
-        r.end = r.pos + @as(usize, @intCast(chunk.total_compressed_size));
+        if (meta.num_values == 0) return r;
+        if (!codec.supported(meta.codec)) {
+            return r.failUnsupported("compression codec {s}", .{meta.codec.name()});
+        }
+        if (chunk.len != @as(u64, @intCast(meta.total_compressed_size))) return corrupt(d, file.path, "internal: a column chunk of the wrong size");
+        r.end = chunk.len;
         return r;
+    }
+
+    /// A reader over a file held completely in memory, producing the
+    /// column's own type (tests, fuzzing).
+    pub fn initWhole(file: *const File, bytes: []const u8, column: usize, row_group: usize, gpa: Allocator, d: *Diagnostic) Error!ColumnReader {
+        return init(file, column, row_group, file.chunkOf(bytes, row_group, column), file.columns[column].kind.supported.type, gpa, d);
     }
 
     pub fn deinit(r: *ColumnReader) void {
@@ -327,12 +400,12 @@ pub const ColumnReader = struct {
         try r.endPage();
         while (true) {
             if (r.chunk_values_left <= 0 or r.pos >= r.end) return r.failCorrupt("fewer values in pages than the column chunk declares");
-            var tr: thrift.Reader = .init(r.file.bytes[r.pos..r.end]);
+            var tr: thrift.Reader = .init(r.chunk[r.pos..r.end]);
             const h = metadata.decodePageHeader(&tr) catch return r.failCorrupt(tr.why);
             const body_start = r.pos + tr.pos;
             const size: usize = @intCast(h.compressed_page_size);
             if (size > r.end - body_start) return r.failCorrupt("a page extends beyond its column chunk");
-            const body = r.file.bytes[body_start..][0..size];
+            const body = r.chunk[body_start..][0..size];
             r.pos = body_start + size;
             switch (h.type) {
                 .data_page => if (try r.startPageV1(h, body)) return,
@@ -514,9 +587,14 @@ pub const ColumnReader = struct {
         return bytes;
     }
 
+    /// A decimal checked against the file column's precision, rescaled to
+    /// the output's scale. The output type has room for the scale factor
+    /// (design D5 of zig-parquet-file-sets); the multiplication is checked
+    /// all the same.
     fn checkDecimal(r: *ColumnReader, v: i128) Error!i128 {
         if (v >= r.decimal_limit or v <= -r.decimal_limit) return r.failCorrupt("a decimal value exceeds its precision");
-        return v;
+        if (r.scale_factor == 1) return v;
+        return std.math.mul(i128, v, r.scale_factor) catch r.failCorrupt("internal: a rescaled decimal overflows");
     }
 
     fn decode(r: *ColumnReader, comptime kind: Kind, comptime tag: std.meta.Tag(ValueDecoder), n: u32, out: Output, at: u32) Error!void {
@@ -618,6 +696,7 @@ pub const ColumnReader = struct {
         return switch (kind) {
             .boolean => @intFromBool(v),
             .int32, .int64, .double => v,
+            .int32_int64 => v,
             .string => {
                 if (!std.unicode.utf8ValidateSlice(v)) {
                     return r.d.fail(.io, "\"{s}\": column \"{s}\" contains a string that is not valid UTF-8", .{ r.file.path, r.name });
@@ -647,29 +726,36 @@ fn freeValues(gpa: Allocator, v: Values) void {
     }
 }
 
-/// A big-endian two's complement integer of 1 to 16 bytes.
-fn bigEndian(bytes: []const u8) i128 {
-    var v: u128 = 0;
-    for (bytes) |b| v = (v << 8) | b;
-    const bits: u8 = @intCast(bytes.len * 8);
-    if (bits == 128) return @bitCast(v);
-    const shift: u7 = @intCast(128 - @as(u16, bits));
-    return @as(i128, @bitCast(v << shift)) >> shift;
-}
+const bigEndian = metadata.bigEndian;
 
-fn kindOf(s: Column.Supported) Kind {
-    const wide = s.type.physical() == .i128;
-    return switch (s.type) {
-        .decimal => switch (s.physical) {
-            .int32 => if (wide) .int32_dec128 else .int32_dec64,
-            .int64 => if (wide) .int64_dec128 else .int64_dec64,
-            else => if (wide) .flba_dec128 else .flba_dec64,
-        },
+/// How a column of the file is decoded into values of type `output`; null
+/// if `output` is not the column's type or a lossless widening of it.
+fn kindOf(s: Column.Supported, output: types.SqlType) ?Kind {
+    if (s.type.eql(output)) return switch (s.type) {
+        .decimal => |dec| decimalKind(s.physical, dec),
         .boolean => .boolean,
         .integer => .int32,
         .bigint => .int64,
         .double => .double,
-        else => .string,
+        .varchar => .string,
+        .null => null,
+    };
+    if (s.type == .integer and output == .bigint) return .int32_int64;
+    if (s.type == .decimal and output == .decimal) {
+        const from = s.type.decimal;
+        const to = output.decimal;
+        if (to.scale < from.scale or to.integerDigits() < from.integerDigits()) return null;
+        return decimalKind(s.physical, to);
+    }
+    return null;
+}
+
+fn decimalKind(physical: metadata.PhysicalType, output: types.Decimal) Kind {
+    const wide = output.precision > types.sql_type.max_small_decimal_precision;
+    return switch (physical) {
+        .int32 => if (wide) .int32_dec128 else .int32_dec64,
+        .int64 => if (wide) .int64_dec128 else .int64_dec64,
+        else => if (wide) .flba_dec128 else .flba_dec64,
     };
 }
 
@@ -697,6 +783,7 @@ const TestFile = struct {
     arena_state: std.heap.ArenaAllocator,
     d: Diagnostic,
     file: File,
+    bytes: []const u8,
 
     fn deinit(t: *TestFile) void {
         t.arena_state.deinit();
@@ -725,7 +812,7 @@ const TestFile = struct {
         for (0..t.file.row_groups.len) |g| {
             // Pages are freed as the reader goes; strings of Snappy pages must
             // be copied before that, so tests keep retired pages until the end.
-            var r: ColumnReader = try .init(&t.file, c, g, testing.allocator, &t.d);
+            var r: ColumnReader = try .initWhole(&t.file, t.bytes, c, g, testing.allocator, &t.d);
             defer r.deinit();
             var left: u32 = @intCast(t.file.row_groups[g].num_rows);
             while (left > 0) {
@@ -751,7 +838,8 @@ const TestFile = struct {
 fn openFixture(t: *TestFile, path: []const u8, bytes: []const u8) Error!void {
     t.arena_state = .init(testing.allocator);
     t.d = .{ .arena = t.arena_state.allocator() };
-    t.file = try File.open(t.arena_state.allocator(), path, bytes, &t.d);
+    t.bytes = bytes;
+    t.file = try File.openWhole(t.arena_state.allocator(), path, bytes, &t.d);
 }
 
 fn columnIndex(f: *const File, name: []const u8) usize {
@@ -875,13 +963,12 @@ test "encoding names" {
 }
 
 /// The page headers of one column chunk, for tests.
-fn pageHeaders(f: *const File, column: usize, row_group: usize, out: []metadata.PageHeader) ![]metadata.PageHeader {
-    const chunk = f.row_groups[row_group].columns[f.columns[column].kind.supported.leaf];
-    var pos: usize = chunkStart(chunk);
-    const end = pos + @as(usize, @intCast(chunk.total_compressed_size));
+fn pageHeaders(t: *const TestFile, column: usize, row_group: usize, out: []metadata.PageHeader) ![]metadata.PageHeader {
+    const chunk = t.file.chunkOf(t.bytes, row_group, column);
+    var pos: usize = 0;
     var n: usize = 0;
-    while (pos < end) : (n += 1) {
-        var tr: thrift.Reader = .init(f.bytes[pos..end]);
+    while (pos < chunk.len) : (n += 1) {
+        var tr: thrift.Reader = .init(chunk[pos..]);
         out[n] = try metadata.decodePageHeader(&tr);
         pos += tr.pos + @as(usize, @intCast(out[n].compressed_page_size));
     }
@@ -892,7 +979,7 @@ test "page headers: v1, v2 and dictionary pages of the fixtures" {
     var buf: [64]metadata.PageHeader = undefined;
     var t: TestFile = undefined;
     try openFixture(&t, "encodings.parquet", @embedFile("fixtures/encodings.parquet"));
-    var pages = pageHeaders(&t.file, columnIndex(&t.file, "i_dict"), 0, &buf) catch |err| {
+    var pages = pageHeaders(&t, columnIndex(&t.file, "i_dict"), 0, &buf) catch |err| {
         t.deinit();
         return err;
     };
@@ -903,14 +990,14 @@ test "page headers: v1, v2 and dictionary pages of the fixtures" {
         try testing.expectEqual(metadata.PageType.data_page, h.type);
         try testing.expectEqual(metadata.Encoding.rle_dictionary, h.data_page.?.encoding);
     }
-    pages = try pageHeaders(&t.file, columnIndex(&t.file, "s_dba"), 1, &buf);
+    pages = try pageHeaders(&t, columnIndex(&t.file, "s_dba"), 1, &buf);
     try testing.expectEqual(metadata.Encoding.delta_byte_array, pages[0].data_page.?.encoding);
     t.deinit();
 
     try openFixture(&t, "encodings_v2.parquet", @embedFile("fixtures/encodings_v2.parquet"));
     defer t.deinit();
     try testing.expectEqual(metadata.Codec.zstd, t.file.row_groups[0].columns[0].codec);
-    pages = try pageHeaders(&t.file, columnIndex(&t.file, "i_bss"), 0, &buf);
+    pages = try pageHeaders(&t, columnIndex(&t.file, "i_bss"), 0, &buf);
     var values: i32 = 0;
     var nulls: i32 = 0;
     for (pages) |h| {
@@ -959,7 +1046,7 @@ test "dictionary_fallback.parquet: a dictionary chunk that falls back to PLAIN" 
     try openFixture(&t, "dictionary_fallback.parquet", @embedFile("fixtures/dictionary_fallback.parquet"));
     defer t.deinit();
     var buf: [256]metadata.PageHeader = undefined;
-    const pages = try pageHeaders(&t.file, 1, 0, &buf);
+    const pages = try pageHeaders(&t, 1, 0, &buf);
     try testing.expectEqual(metadata.PageType.dictionary_page, pages[0].type);
     try testing.expectEqual(metadata.Encoding.rle_dictionary, pages[1].data_page.?.encoding);
     try testing.expectEqual(metadata.Encoding.plain, pages[pages.len - 1].data_page.?.encoding);
@@ -1418,7 +1505,7 @@ fn expectOpenError(bytes: []const u8, fragment: []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var d: Diagnostic = .{ .arena = arena_state.allocator() };
-    try testing.expectError(error.Sql, File.open(arena_state.allocator(), "f.parquet", bytes, &d));
+    try testing.expectError(error.Sql, File.openWhole(arena_state.allocator(), "f.parquet", bytes, &d));
     try testing.expectEqual(types.Category.io, d.category);
     try testing.expect(std.mem.indexOf(u8, d.message, fragment) != null);
     try testing.expect(std.mem.indexOf(u8, d.message, "f.parquet") != null);
@@ -1507,4 +1594,157 @@ test "fuzz: opening and reading mutated files never panics or leaks" {
         &.{ 7, 20, 0x00, 0x20, 0x01, 0x00 },
         &.{ 3, 26, 0x00, 0x18, 0x00, 0x00 },
     } });
+}
+
+// Statistics -----------------------------------------------------------------
+
+fn boundsOf(t: *const TestFile, row_group: usize, name: []const u8) metadata.Bounds {
+    const c = t.file.columns[columnIndex(&t.file, name)].kind.supported;
+    return metadata.bounds(t.file.row_groups[row_group].columns[c.leaf].statistics, c);
+}
+
+test "statistics: pruning.parquet" {
+    var t: TestFile = undefined;
+    try openFixture(&t, "pruning.parquet", @embedFile("fixtures/pruning.parquet"));
+    defer t.deinit();
+    try testing.expectEqual(2, t.file.row_groups.len);
+    const n0 = boundsOf(&t, 0, "n");
+    try testing.expectEqual(0, n0.min.?.int);
+    try testing.expectEqual(999, n0.max.?.int);
+    try testing.expectEqual(0, n0.null_count.?);
+    try testing.expectEqual(1000, boundsOf(&t, 1, "n").min.?.int);
+    const s = boundsOf(&t, 1, "s");
+    try testing.expectEqualStrings("v01000", s.min.?.varchar);
+    try testing.expectEqualStrings("v01999", s.max.?.varchar);
+    const d = boundsOf(&t, 0, "d");
+    try testing.expectEqual(0.0, d.min.?.double); // written as -0.0
+    try testing.expectEqual(499.5, d.max.?.double);
+    const x = boundsOf(&t, 1, "x");
+    try testing.expectEqual(1000 * 10_000_000_000, x.min.?.decimal);
+    try testing.expectEqual(1999 * 10_000_000_000, x.max.?.decimal);
+    const b = boundsOf(&t, 1, "b");
+    try testing.expectEqual(false, b.min.?.boolean);
+    try testing.expectEqual(false, b.max.?.boolean);
+    // An all-NULL chunk: no bounds, every value NULL.
+    const z = boundsOf(&t, 1, "z");
+    try testing.expect(z.min == null and z.max == null);
+    try testing.expectEqual(1000, z.null_count.?);
+    // The chunk ranges of the damaged row group lie within the file.
+    const r = t.file.chunkRange(1, columnIndex(&t.file, "n"));
+    try testing.expect(r.offset > 4 and r.offset + r.len < t.bytes.len);
+    try testing.expectEqual(0xAB, t.bytes[@intCast(r.offset)]);
+}
+
+test "statistics: absent, and deprecated ones only where their order is right" {
+    var t: TestFile = undefined;
+    try openFixture(&t, "encodings.parquet", @embedFile("fixtures/encodings.parquet"));
+    const none = boundsOf(&t, 0, "i");
+    try testing.expect(none.min == null and none.max == null and none.null_count == null);
+    t.deinit();
+
+    // parquet-mr 1.8 writes only the deprecated min and max.
+    try openFixture(&t, "int32_decimal.parquet", @embedFile("fixtures/parquet-testing/int32_decimal.parquet"));
+    const st = t.file.row_groups[0].columns[0].statistics;
+    try testing.expect(st.min_value == null and st.min != null);
+    const i = boundsOf(&t, 0, "value");
+    try testing.expectEqual(100, i.min.?.decimal); // DECIMAL(4,2) 1.00
+    try testing.expectEqual(2400, i.max.?.decimal);
+    t.deinit();
+
+    try openFixture(&t, "fixed_length_decimal.parquet", @embedFile("fixtures/parquet-testing/fixed_length_decimal.parquet"));
+    defer t.deinit();
+    try testing.expect(t.file.row_groups[0].columns[0].statistics.min != null);
+    const flba = boundsOf(&t, 0, "value");
+    try testing.expect(flba.min == null and flba.max == null);
+}
+
+test "statistics: malformed bounds count as absent" {
+    const int32: Column.Supported = .{ .type = .integer, .physical = .int32, .type_length = 0, .optional = true, .leaf = 0 };
+    const three = metadata.bounds(.{ .min_value = "\x01\x00\x00", .max_value = "\x02\x00\x00\x00" }, int32);
+    try testing.expect(three.min == null);
+    try testing.expectEqual(2, three.max.?.int);
+    const negative_nulls = metadata.bounds(.{ .null_count = null }, int32);
+    try testing.expect(negative_nulls.null_count == null);
+    // A pair is never mixed: min_value with a deprecated max gives no max.
+    const mixed = metadata.bounds(.{ .min_value = "\x01\x00\x00\x00", .max = "\x09\x00\x00\x00" }, int32);
+    try testing.expect(mixed.max == null);
+    const double: Column.Supported = .{ .type = .double, .physical = .double, .type_length = 0, .optional = true, .leaf = 0 };
+    const nan: [8]u8 = @bitCast(std.mem.nativeToLittle(u64, @bitCast(std.math.nan(f64))));
+    const one: [8]u8 = @bitCast(std.mem.nativeToLittle(u64, @bitCast(@as(f64, 1))));
+    const with_nan = metadata.bounds(.{ .min_value = &one, .max_value = &nan }, double);
+    try testing.expect(with_nan.min == null and with_nan.max == null);
+    // Deprecated statistics of strings and doubles are ignored.
+    try testing.expect(metadata.bounds(.{ .min = &one, .max = &one }, double).min == null);
+    const string: Column.Supported = .{ .type = .varchar, .physical = .byte_array, .type_length = 0, .optional = true, .leaf = 0 };
+    try testing.expect(metadata.bounds(.{ .min = "a", .max = "b" }, string).min == null);
+    // Booleans: one byte, 0 or 1.
+    const boolean: Column.Supported = .{ .type = .boolean, .physical = .boolean, .type_length = 0, .optional = true, .leaf = 0 };
+    try testing.expect(metadata.bounds(.{ .min_value = "\x02", .max_value = "\x01" }, boolean).min == null);
+    // Decimals beyond their precision.
+    const dec: Column.Supported = .{ .type = types.sql_type.decimal(2, 0), .physical = .int32, .type_length = 0, .optional = true, .leaf = 0 };
+    try testing.expect(metadata.bounds(.{ .min_value = "\x64\x00\x00\x00", .max_value = "\x01\x00\x00\x00" }, dec).min == null);
+}
+
+// Widening -------------------------------------------------------------------
+
+test "reading into a wider table type: INT32 as BIGINT, decimals rescaled" {
+    var t: TestFile = undefined;
+    try openFixture(&t, "2024.parquet", @embedFile("fixtures/evolve/2024.parquet"));
+    defer t.deinit();
+    const a = t.arena_state.allocator();
+    const read = struct {
+        fn column(tf: *TestFile, c: usize, output: types.SqlType, out: Output) !void {
+            @memset(out.validity, 0);
+            var r: ColumnReader = try .init(&tf.file, c, 0, tf.file.chunkOf(tf.bytes, 0, c), output, testing.allocator, &tf.d);
+            defer r.deinit();
+            try r.read(2, out, 0);
+        }
+    };
+    var validity: [1]u64 = undefined;
+    const ids = try a.alloc(i64, 2);
+    try read.column(&t, 0, .bigint, .{ .validity = &validity, .data = .{ .i64 = ids } });
+    try testing.expectEqualSlices(i64, &.{ 1, 2 }, ids);
+    // DECIMAL(9,2) into DECIMAL(18,4) (i64) and DECIMAL(38,10) (i128).
+    const narrow = try a.alloc(i64, 2);
+    try read.column(&t, 2, types.sql_type.decimal(18, 4), .{ .validity = &validity, .data = .{ .i64 = narrow } });
+    try testing.expectEqualSlices(i64, &.{ 105000, 200000 }, narrow);
+    const wide = try a.alloc(i128, 2);
+    try read.column(&t, 2, types.sql_type.decimal(38, 10), .{ .validity = &validity, .data = .{ .i128 = wide } });
+    try testing.expectEqualSlices(i128, &.{ 105000000000, 200000000000 }, wide);
+    // Narrowing or another type is refused.
+    try testing.expectError(error.Sql, ColumnReader.init(&t.file, 2, 0, t.file.chunkOf(t.bytes, 0, 2), types.sql_type.decimal(18, 1), testing.allocator, &t.d));
+    try testing.expectError(error.Sql, ColumnReader.init(&t.file, 2, 0, t.file.chunkOf(t.bytes, 0, 2), types.sql_type.decimal(9, 4), testing.allocator, &t.d));
+    try testing.expectError(error.Sql, ColumnReader.init(&t.file, 0, 0, t.file.chunkOf(t.bytes, 0, 0), .double, testing.allocator, &t.d));
+}
+
+test "widened dictionary columns: the dictionary is converted once" {
+    var t: TestFile = undefined;
+    try openFixture(&t, "people_dictionary.parquet", @embedFile("fixtures/people_dictionary.parquet"));
+    defer t.deinit();
+    var validity: [1]u64 = .{0};
+    var out: [3]i64 = undefined;
+    var r: ColumnReader = try .init(&t.file, 2, 0, t.file.chunkOf(t.bytes, 0, 2), .bigint, testing.allocator, &t.d);
+    defer r.deinit();
+    try r.read(3, .{ .validity = &validity, .data = .{ .i64 = &out } }, 0);
+    try testing.expectEqual(0b101, validity[0]);
+    try testing.expectEqual(34, out[0]);
+    try testing.expectEqual(27, out[2]);
+    try testing.expect(r.dictionary.?.values == .i64);
+}
+
+test "a footer read from the tail; files whose footer is not complete" {
+    const people = @embedFile("fixtures/people.parquet");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    const need = try File.footerSize("p.parquet", people[people.len - 8 ..], people.len, &d);
+    const f = try File.open(a, "p.parquet", people[people.len - need ..], people.len, &d);
+    try testing.expectEqual(3, f.columns.len);
+    try testing.expectEqual(people.len, f.size);
+    try testing.expectError(error.Sql, File.open(a, "p.parquet", people[people.len - need + 1 ..], people.len, &d));
+    try testing.expect(std.mem.indexOf(u8, d.message, "p.parquet") != null);
+    // A size that does not fit the chunk offsets.
+    try testing.expectError(error.Sql, File.open(a, "p.parquet", people[people.len - need ..], need + 4, &d));
+    try testing.expect(std.mem.indexOf(u8, d.message, "outside the file") != null);
 }

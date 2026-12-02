@@ -31,7 +31,6 @@ name VARCHAR YES
 age INTEGER YES
 
 # Scenario: Describe a glob
-onlyif parquet_files
 onlyif introspection
 query TTT
 DESCRIBE read_parquet('testdata/sales/*.parquet')

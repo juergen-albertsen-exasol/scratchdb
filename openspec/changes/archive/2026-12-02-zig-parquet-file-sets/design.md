@@ -275,3 +275,58 @@ Implementation choices, accepted by the owner as designed:
 - A column whose type is unsupported in every file (the same type) stays a
   column that fails only when used; mixing it with another type is a bind
   error naming both files.
+
+## Implementation notes
+
+What implementing the change settled or changed against the decisions above:
+
+- **D2, bound source:** `bound.Source.parquet` is `bound.Parquet { files,
+  read, filename }` with `bound.ParquetFile { path, file, columns }`. There
+  is no `widen` array: the scan passes each table column's type to
+  `ColumnReader.init`, which derives the conversion. `columns` has one slot
+  per source column, `filename` included (always null), so it lines up with
+  `read` and the scan's column types.
+- **D2, column lists:** an alias column list renames table columns only;
+  the virtual `filename` does not count towards "has N columns".
+- **D3, footers:** `parquet.File.footerSize(path, tail, size)` reads the
+  footer length from the last 8 bytes; `File.open(a, path, tail, size)`
+  checks the leading `PAR1` only when the tail is the whole file (larger
+  files: chunk offsets must still lie after byte 4). `File.openWhole`,
+  `File.chunkOf` and `ColumnReader.initWhole` serve tests and fuzzing over
+  embedded files. A file whose size differs at scan time from bind time
+  fails with `io` ("the file changed while the query ran") before reading.
+- **D4:** `exec.scan.push` takes a `Reader` (`io`, or for unit tests files
+  in memory), the bound source and the query's filter.
+- **D5, messages:** both errors name the earlier file first: `column "a"
+  has type INTEGER in "…/1.parquet" but VARCHAR in "…/2.parquet"` (the
+  earlier file is the one that last widened the type), and `columns
+  "Amount" (from …) and "AMOUNT" (from …) both match column "amount" of
+  …`; both carry a hint. Matching considers only table columns of earlier
+  files, so a file's own case-variant columns stay separate.
+- **D7, details:** `?` and classes match one UTF-8 character (an invalid
+  byte counts as one); a `]` right after `[` or `[!` is a member; a `[`
+  without a closing `]` is an ordinary character; `**` as the last segment
+  matches no files (it matches directories); results are de-duplicated
+  (`**/**/x`). The expansion unit tests build the fixture tree, plus
+  symbolic links and a link cycle, in a temporary directory instead of
+  reading `testdata/glob/` (the SLT files cover that tree).
+- **D8, additions:** a chunk whose values are all NULL (`null_count` =
+  rows) skips every comparison, bounds or not; a column a file lacks counts
+  as all NULL, for files and row groups; constants under casts are
+  converted before comparing. **`DOUBLE` columns skip only for `=`, `<` and
+  `<=`:** writers leave NaN out of `min`/`max` (Arrow C++, parquet-mr), so
+  a chunk with bounds 1..5 may hold NaN, which `>`, `>=` and `<>` would
+  match once NaN sorts above all numbers (PostgreSQL, DuckDB); the spec's
+  scenarios use only `<=` on `d`.
+- **Pitfall found and fixed:** the comparison kernel used
+  `std.math.order`, which reaches `unreachable` for NaN, so a NaN read
+  from a Parquet `DOUBLE` column and compared panicked in safe builds. It
+  now orders doubles as PostgreSQL and DuckDB do: NaN equals NaN and sorts
+  above every number (also what the pruning rule for `DOUBLE` assumes),
+  -0.0 equals +0.0 (`orderDouble` in `exec/eval.zig`; delta spec
+  `query-execution`, fixture `nan.parquet`). DuckDB 2.0.1 gets the same
+  answers for NaN in `VALUES` or a table, but querying `nan.parquet`
+  directly it returns `false` for `NaN > 100` and `NaN <> 1.5`: it folds
+  the comparisons with the file's statistics (min = max = 1.5), which leave
+  NaN out. Z4 (types) adds NaN literals (`'NaN'::DOUBLE`) and its place in
+  `ORDER BY`.

@@ -80,7 +80,7 @@ const SessionEngine = struct {
     db: ?*scratchdb.Database = null,
 
     /// Labels of features the engine supports (see `runner.known_labels`).
-    const supported = [_][]const u8{"parquet"};
+    const supported = [_][]const u8{ "parquet", "parquet_files" };
 
     fn engine(e: *SessionEngine) runner.Engine {
         return .{ .ctx = e, .vtable = &.{ .reset = reset, .execute = execute, .supports = supports } };

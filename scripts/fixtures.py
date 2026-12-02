@@ -70,6 +70,10 @@ def types() -> pa.Table:
     )
 
 
+def nan() -> pa.Table:
+    return pa.table({"id": pa.array([1, 2, 3], pa.int32()), "d": pa.array([1.5, float("nan"), None], pa.float64())})
+
+
 def events() -> pa.Table:
     schema = pa.schema([pa.field("id", pa.int64(), nullable=False), pa.field("ts", pa.timestamp("us"))])
     return pa.table({"id": [1, 2], "ts": [pa.scalar(1704067200000000, pa.timestamp("us")).as_py(), None]}, schema=schema)
@@ -185,6 +189,87 @@ def dictionary_fallback() -> pa.Table:
     return pa.table({"n": n, "s": [f"unique string number {i}" for i in n]}, schema=schema)
 
 
+def one_column(name: str, values, t: pa.DataType, nullable: bool = True) -> pa.Table:
+    return pa.table({name: pa.array(values, t)}, schema=pa.schema([pa.field(name, t, nullable=nullable)]))
+
+
+GLOB = {
+    "a.parquet": "a",
+    "b.parquet": "b",
+    "9.parquet": "9",
+    "10.parquet": "10",
+    "C.PARQUET": "C",
+    ".hidden.parquet": "hidden",
+    "_tmp/t.parquet": "tmp",
+    ".dir/d.parquet": "dot dir",
+    "special/[x].parquet": "brackets",
+    "sub/s.parquet": "s",
+    "sub/deep/x.parquet": "x",
+}
+
+
+def evolve_2024() -> pa.Table:
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int32(), nullable=False),
+            pa.field("region", pa.string()),
+            pa.field("amount", pa.decimal128(9, 2)),
+        ]
+    )
+    return pa.table({"id": [1, 2], "region": ["eu", "us"], "amount": [D("10.50"), D("20.00")]}, schema=schema)
+
+
+def evolve_2025() -> pa.Table:
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False),
+            pa.field("Region", pa.string()),
+            pa.field("amount", pa.decimal128(18, 4)),
+            pa.field("currency", pa.string()),
+        ]
+    )
+    return pa.table({"id": [3], "Region": ["eu"], "amount": [D("5.1234")], "currency": ["EUR"]}, schema=schema)
+
+
+def pruning() -> pa.Table:
+    n = list(range(2000))
+    schema = pa.schema(
+        [
+            pa.field("n", pa.int64(), nullable=False),
+            pa.field("s", pa.string()),
+            pa.field("d", pa.float64()),
+            pa.field("x", pa.decimal128(38, 10)),
+            pa.field("b", pa.bool_()),
+            pa.field("z", pa.int32()),
+        ]
+    )
+    return pa.table(
+        {
+            "n": n,
+            "s": [f"v{i:05d}" for i in n],
+            "d": [i * 0.5 for i in n],
+            "x": [D(i) for i in n],
+            "b": [i < 1000 for i in n],
+            "z": [i if i < 1000 else None for i in n],
+        },
+        schema=schema,
+    )
+
+
+def damage_row_group(path: pathlib.Path, row_group: int) -> None:
+    """Overwrites the bytes of every column chunk of one row group with 0xAB;
+    the footer (and its statistics) stays intact."""
+    meta = pq.ParquetFile(path).metadata.row_group(row_group)
+    data = bytearray(path.read_bytes())
+    for c in range(meta.num_columns):
+        col = meta.column(c)
+        start = col.data_page_offset
+        if col.has_dictionary_page and col.dictionary_page_offset:
+            start = min(start, col.dictionary_page_offset)
+        data[start : start + col.total_compressed_size] = b"\xab" * col.total_compressed_size
+    path.write_bytes(bytes(data))
+
+
 def thrift_varint(b: bytes, pos: int) -> tuple[int, int]:
     result = shift = 0
     while True:
@@ -261,10 +346,31 @@ def main() -> None:
     (out / "unknown_encoding.parquet").write_bytes(unknown_encoding(uncompressed.read_bytes(), offset))
     write(out, "types.parquet", types())
     write(out, "events.parquet", events())
+    write(out, "nan.parquet", nan())
     write(out, "bad_utf8.parquet", bad_utf8())
     write(out, "many_rows.parquet", many_rows(), row_group_size=3000, data_page_size=1024, write_batch_size=128)
     write(out, "sales/part-0.parquet", sales([("eu", 10), ("us", 20)]))
     write(out, "sales/part-1.parquet", sales([("eu", 5)]))
+    for name, label in GLOB.items():
+        write(out, f"glob/{name}", one_column("f", [label], pa.string()))
+    write(out, "evolve/2024.parquet", evolve_2024())
+    write(out, "evolve/2025.parquet", evolve_2025())
+    write(out, "clash/1.parquet", one_column("a", [1], pa.int32()))
+    write(out, "clash/2.parquet", one_column("a", ["x"], pa.string()))
+    write(
+        out,
+        "ambiguous/1.parquet",
+        pa.table({"Amount": pa.array([1], pa.int32()), "AMOUNT": pa.array([2], pa.int32())}),
+    )
+    write(out, "ambiguous/2.parquet", one_column("amount", [3], pa.int32()))
+    write(out, "wide_decimal/1.parquet", one_column("x", [D(1)], pa.decimal128(38, 0)))
+    write(out, "wide_decimal/2.parquet", one_column("x", [D(2)], pa.decimal128(38, 10)))
+    write(out, "filename_column.parquet", one_column("filename", ["inside"], pa.string()))
+    write(out, "pruning.parquet", pruning(), compression="none", row_group_size=1000, write_statistics=True)
+    damage_row_group(out / "pruning.parquet", 1)
+    write(out, "garbage/good.parquet", one_column("n", [1, 2, 3], pa.int64()), write_statistics=True)
+    write(out, "garbage/broken.parquet", one_column("n", [4, 5, 6], pa.int64()), write_statistics=True)
+    damage_row_group(out / "garbage/broken.parquet", 0)
     (out / "not_parquet.parquet").write_bytes(b"this is plain text, not a Parquet file\n")
     (out / "corrupt.parquet").write_bytes(corrupt())
 

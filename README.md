@@ -9,7 +9,7 @@ to become a shippable product.
 
 Its target behavior is specified in `openspec/reference/`. It is at the beginning:
 `SELECT` and `VALUES` with `WHERE` and expressions over literals, one derived
-table, or one Parquet file; aggregates, joins, tables and the server come
+table, or Parquet files; aggregates, joins, tables and the server come
 with the next roadmap steps.
 
 ```sh
@@ -45,7 +45,17 @@ everything else is SQL.
 
 A quoted path ending in `.parquet` in `FROM` reads that file (relative
 paths from the working directory); the table is named after the file
-(`people`) unless aliased. Columns of type `BOOLEAN`, `INTEGER`, `BIGINT`,
+(`people`) unless aliased. `read_parquet('path')` reads a file of any name
+(the table is named `read_parquet`). Both take glob patterns and read the
+matched files as one table, in path order: `*` and `?` within a directory,
+`[a-z]` and `[!a-z]` classes, `**` for any number of directories, e.g.
+`SELECT * FROM 'sales/**/*.parquet'`; names starting with `.` or `_` are
+matched only when the pattern spells them out. Columns are matched by name
+across files; a file without a column gives NULL, and `INTEGER`/`BIGINT`
+and decimals widen to a common type. The virtual column `filename` holds
+each row's file (`WHERE filename = 'sales/2024.parquet'`). Only the column
+chunks a query uses are read, and row groups whose statistics rule out the
+`WHERE` condition are skipped. Columns of type `BOOLEAN`, `INTEGER`, `BIGINT`,
 `DOUBLE`, `DECIMAL` and strings are read, in data pages of version 1 or 2,
 with every current Parquet encoding (`PLAIN`, dictionary, `RLE` booleans,
 `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`,

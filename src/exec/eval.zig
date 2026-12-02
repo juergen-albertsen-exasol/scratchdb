@@ -283,7 +283,7 @@ fn compare(ctx: *const Context, op: bound.CompareOp, l: *const Vector, r: *const
             .i32 => |d| std.math.order(d[slot(l, i)], r.data.i32[slot(r, i)]),
             .i64 => |d| std.math.order(d[slot(l, i)], r.data.i64[slot(r, i)]),
             .i128 => |d| std.math.order(d[slot(l, i)], r.data.i128[slot(r, i)]),
-            .f64 => |d| std.math.order(d[slot(l, i)], r.data.f64[slot(r, i)]),
+            .f64 => |d| orderDouble(d[slot(l, i)], r.data.f64[slot(r, i)]),
             .string => |d| d[slot(l, i)].order(&r.data.string[slot(r, i)]),
         };
         const result = switch (op) {
@@ -298,6 +298,16 @@ fn compare(ctx: *const Context, op: bound.CompareOp, l: *const Vector, r: *const
         out.data.boolean[i] = @intFromBool(result);
     }
     return out;
+}
+
+/// Orders doubles totally, as PostgreSQL and DuckDB do: NaN equals NaN and
+/// sorts above every other value, -0.0 equals +0.0. (`std.math.order`
+/// reaches `unreachable` on NaN, which a Parquet file can hold.)
+fn orderDouble(x: f64, y: f64) std.math.Order {
+    const x_nan = std.math.isNan(x);
+    const y_nan = std.math.isNan(y);
+    if (x_nan or y_nan) return std.math.order(@intFromBool(x_nan), @intFromBool(y_nan));
+    return std.math.order(x, y);
 }
 
 /// Evaluates `e` on the rows of `rows` listed in `subset` (positions within
@@ -521,6 +531,38 @@ test "comparison and three-valued logic" {
     try expectValues("SELECT NOT CAST(NULL AS BOOLEAN)", &.{"NULL"});
     try expectValues("SELECT x IS NULL FROM (VALUES (1), (NULL)) AS t(x)", &.{ "false", "true" });
     try expectValues("SELECT x IS NOT NULL FROM (VALUES (1), (NULL)) AS t(x)", &.{ "true", "false" });
+}
+
+test "comparing NaN: equal to itself, above every number" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    const ctx: Context = .{ .arena = a, .d = &d, .text = "" };
+    const nan = std.math.nan(f64);
+    const inf = std.math.inf(f64);
+    const left = [_]f64{ nan, nan, nan, 1, -inf, -0.0 };
+    const right = [_]f64{ nan, inf, -1, nan, nan, 0.0 };
+    var l = try Vector.init(a, .double, left.len);
+    var r = try Vector.init(a, .double, right.len);
+    for (left, right, 0..) |x, y, i| {
+        try l.set(a, @intCast(i), .{ .double = x });
+        try r.set(a, @intCast(i), .{ .double = y });
+    }
+    const n: u32 = left.len;
+    const Case = struct { op: bound.CompareOp, want: [left.len]bool };
+    const cases = [_]Case{
+        .{ .op = .eq, .want = .{ true, false, false, false, false, true } },
+        .{ .op = .neq, .want = .{ false, true, true, true, true, false } },
+        .{ .op = .lt, .want = .{ false, false, false, true, true, false } },
+        .{ .op = .le, .want = .{ true, false, false, true, true, true } },
+        .{ .op = .gt, .want = .{ false, true, true, false, false, false } },
+        .{ .op = .ge, .want = .{ true, true, true, false, false, true } },
+    };
+    for (cases) |c| {
+        const out = try compare(&ctx, c.op, &l, &r, n);
+        for (c.want, 0..) |want, i| try testing.expectEqual(Value{ .boolean = want }, out.get(@intCast(i)));
+    }
 }
 
 test "strings, casts, functions" {

@@ -1,17 +1,24 @@
-//! The Parquet scan: a pipeline source that pushes a file's rows in batches
-//! (design D8 of zig-parquet-one-file). Per row group it opens a column
-//! reader for every column the query uses and pushes batches of up to
-//! `batch_size` rows; batches never span row groups. Columns the query does
-//! not use are constant NULL vectors and are never read.
+//! The Parquet scan: a pipeline source that pushes the rows of a set of
+//! files in batches (design D8 of zig-parquet-one-file; D3 to D8 of
+//! zig-parquet-file-sets). Files are read in order, one open at a time. Per
+//! file and per row group it first asks `prune` whether the statistics rule
+//! out every row; otherwise it reads the byte ranges of the column chunks
+//! the query uses, opens a column reader over each, and pushes batches of up
+//! to `batch_size` rows; batches never span row groups. Columns the query
+//! does not use, and columns a file does not have, are constant NULL
+//! vectors; `filename` is a constant vector of the file's path.
 //!
 //! Memory: vectors live in an arena reset for every batch. String views
-//! point into page bytes (the file buffer, or a reader's decompressed page);
-//! a reader frees the pages it finished only after the batch referencing
-//! them has been pushed.
+//! point into chunk buffers or a reader's decompressed pages; a reader frees
+//! the pages it finished only after the batch referencing them has been
+//! pushed, and chunk buffers are freed after the row group's last batch.
 const std = @import("std");
 const types = @import("../types.zig");
 const parquet = @import("../parquet.zig");
+const fs = @import("../fs.zig");
+const bound = @import("../plan/bound.zig");
 const vector = @import("vector.zig");
+const prune = @import("prune.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Diagnostic = types.Diagnostic;
@@ -23,43 +30,132 @@ pub const Sink = struct {
     push: *const fn (ctx: *anyopaque, batch: *const Batch) Error!void,
 };
 
+/// Where the scan gets chunk bytes: files on disk, or (tests) files held
+/// in memory.
+pub const Reader = union(enum) {
+    io: std.Io,
+    memory: []const []const u8,
+};
+
 pub fn push(
     gpa: std.mem.Allocator,
-    file: *const parquet.File,
-    read: []const bool,
+    reader: Reader,
+    source: bound.Parquet,
     column_types: []const types.SqlType,
+    filter: ?*const bound.Expr,
     d: *Diagnostic,
     sink: Sink,
 ) Error!void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    const readers = try gpa.alloc(?parquet.ColumnReader, file.columns.len);
+    var prune_state = std.heap.ArenaAllocator.init(gpa);
+    defer prune_state.deinit();
+    const readers = try gpa.alloc(?parquet.ColumnReader, column_types.len);
     defer gpa.free(readers);
-    for (file.row_groups, 0..) |rg, g| {
-        @memset(readers, null);
-        defer for (readers) |*r| if (r.*) |*cr| cr.deinit();
-        for (read, readers, 0..) |wanted, *r, c| {
-            if (wanted) r.* = try parquet.ColumnReader.init(file, c, g, gpa, d);
+    const chunks = try gpa.alloc(?[]u8, column_types.len);
+    defer gpa.free(chunks);
+    const stats = try gpa.alloc(?prune.ColumnStats, column_types.len);
+    defer gpa.free(stats);
+
+    for (source.files, 0..) |f, fi| {
+        if (filter) |flt| {
+            _ = prune_state.reset(.retain_capacity);
+            var rows: u64 = 0;
+            for (f.file.row_groups) |rg| rows += @intCast(rg.num_rows);
+            fileStats(f, source, stats, rows);
+            if (prune.canSkip(prune_state.allocator(), flt, .{ .columns = stats, .rows = rows })) continue;
         }
-        var left: u64 = @intCast(rg.num_rows);
-        while (left > 0) {
-            _ = arena_state.reset(.retain_capacity);
-            const a = arena_state.allocator();
-            const n: u32 = @intCast(@min(left, vector.batch_size));
-            const columns = try a.alloc(Vector, column_types.len);
-            for (columns, column_types, readers) |*col, t, *r| {
-                if (r.*) |*cr| {
-                    col.* = try Vector.init(a, t, n);
-                    try cr.read(n, output(col), 0);
-                } else {
-                    col.* = try Vector.initConstant(a, t, .null, n);
-                }
+        var file: ?fs.File = null;
+        defer if (file) |*h| h.close();
+        for (f.file.row_groups, 0..) |rg, g| {
+            const rows: u64 = @intCast(rg.num_rows);
+            if (filter) |flt| {
+                _ = prune_state.reset(.retain_capacity);
+                try rowGroupStats(prune_state.allocator(), f, g, source, column_types, stats);
+                if (prune.canSkip(prune_state.allocator(), flt, .{ .columns = stats, .rows = rows })) continue;
             }
-            const batch: Batch = .{ .len = n, .columns = columns };
-            try sink.push(sink.ctx, &batch);
-            for (readers) |*r| if (r.*) |*cr| cr.releaseRetired();
-            left -= n;
+            if (rows == 0) continue;
+            if (reader == .io and file == null) {
+                file = try fs.File.open(reader.io, f.path, d);
+                if (file.?.size != f.file.size) return d.fail(.io, "could not read \"{s}\": the file changed while the query ran", .{f.path});
+            }
+            @memset(readers, null);
+            @memset(chunks, null);
+            defer for (readers, chunks) |*r, c| {
+                if (r.*) |*cr| cr.deinit();
+                if (c) |buf| gpa.free(buf);
+            };
+            for (source.read, readers, chunks, f.columns, 0..) |wanted, *r, *chunk, fc, c| {
+                if (!wanted) continue;
+                const file_column = fc orelse continue;
+                const range = f.file.chunkRange(g, file_column);
+                const bytes: []const u8 = switch (reader) {
+                    .io => blk: {
+                        const buf = try gpa.alloc(u8, range.len);
+                        chunk.* = buf;
+                        try file.?.readAtOrFail(buf, range.offset, d);
+                        break :blk buf;
+                    },
+                    .memory => |m| m[fi][@intCast(range.offset)..][0..range.len],
+                };
+                r.* = try parquet.ColumnReader.init(f.file, file_column, g, bytes, column_types[c], gpa, d);
+            }
+            var left = rows;
+            while (left > 0) {
+                _ = arena_state.reset(.retain_capacity);
+                const a = arena_state.allocator();
+                const n: u32 = @intCast(@min(left, vector.batch_size));
+                const columns = try a.alloc(Vector, column_types.len);
+                for (columns, column_types, readers, 0..) |*col, t, *r, c| {
+                    if (r.*) |*cr| {
+                        col.* = try Vector.init(a, t, n);
+                        try cr.read(n, output(col), 0);
+                    } else if (source.filename != null and source.filename.? == c) {
+                        col.* = try Vector.initConstant(a, t, .{ .varchar = f.path }, n);
+                    } else {
+                        col.* = try Vector.initConstant(a, t, .null, n);
+                    }
+                }
+                const batch: Batch = .{ .len = n, .columns = columns };
+                try sink.push(sink.ctx, &batch);
+                for (readers) |*r| if (r.*) |*cr| cr.releaseRetired();
+                left -= n;
+            }
         }
+    }
+}
+
+/// What is known of a whole file: `filename`, and columns it lacks (all
+/// NULL).
+fn fileStats(f: bound.ParquetFile, source: bound.Parquet, stats: []?prune.ColumnStats, rows: u64) void {
+    for (stats, f.columns, 0..) |*st, fc, c| {
+        st.* = if (source.filename != null and source.filename.? == c)
+            .{ .min = .{ .varchar = f.path }, .max = .{ .varchar = f.path }, .null_count = 0 }
+        else if (fc == null)
+            .{ .null_count = rows }
+        else
+            null;
+    }
+}
+
+/// The statistics of row group `g`, converted to the source columns' types.
+fn rowGroupStats(a: std.mem.Allocator, f: bound.ParquetFile, g: usize, source: bound.Parquet, column_types: []const types.SqlType, stats: []?prune.ColumnStats) Error!void {
+    const rg = f.file.row_groups[g];
+    fileStats(f, source, stats, @intCast(rg.num_rows));
+    for (stats, f.columns, column_types, source.read) |*st, fc, t, wanted| {
+        // Columns of the filter are among those read.
+        if (!wanted) continue;
+        const file_column = fc orelse continue;
+        const s = switch (f.file.columns[file_column].kind) {
+            .supported => |x| x,
+            .unsupported => continue,
+        };
+        const b = parquet.metadata.bounds(rg.columns[s.leaf].statistics, s);
+        st.* = .{
+            .min = if (b.min) |v| types.value.convert(a, v, s.type, t) catch null else null,
+            .max = if (b.max) |v| types.value.convert(a, v, s.type, t) catch null else null,
+            .null_count = b.null_count,
+        };
     }
 }
 
@@ -102,15 +198,27 @@ const CountingSink = struct {
     }
 };
 
+/// One embedded file as a scan source over all its columns.
+fn memorySource(a: std.mem.Allocator, path: []const u8, bytes: []const u8, read: []const bool, d: *Diagnostic) !bound.Parquet {
+    const file = try a.create(parquet.File);
+    file.* = try parquet.File.openWhole(a, path, bytes, d);
+    const columns = try a.alloc(?u32, file.columns.len);
+    for (columns, 0..) |*c, i| c.* = @intCast(i);
+    const files = try a.alloc(bound.ParquetFile, 1);
+    files[0] = .{ .path = path, .file = file, .columns = columns };
+    return .{ .files = files, .read = read, .filename = null };
+}
+
 test "scan pushes every row in batches per row group, without leaks" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
     var d: Diagnostic = .{ .arena = a };
-    const file = try parquet.File.open(a, "many_rows.parquet", @embedFile("fixtures/many_rows.parquet"), &d);
+    const bytes = @embedFile("fixtures/many_rows.parquet");
+    const source = try memorySource(a, "many_rows.parquet", bytes, &.{ true, true }, &d);
     var sink: CountingSink = .{};
     const column_types = [_]types.SqlType{ .bigint, .varchar };
-    try push(testing.allocator, &file, &.{ true, true }, &column_types, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch });
+    try push(testing.allocator, .{ .memory = &.{bytes} }, source, &column_types, null, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch });
     try testing.expectEqual(5000, sink.rows);
     try testing.expectEqual(4999 * 5000 / 2, sink.sum);
     try testing.expectEqual(715, sink.nulls); // multiples of 7 in 0..4999
@@ -124,9 +232,34 @@ test "columns not read are NULL" {
     defer arena_state.deinit();
     const a = arena_state.allocator();
     var d: Diagnostic = .{ .arena = a };
-    const file = try parquet.File.open(a, "many_rows.parquet", @embedFile("fixtures/many_rows.parquet"), &d);
+    const bytes = @embedFile("fixtures/many_rows.parquet");
+    const source = try memorySource(a, "many_rows.parquet", bytes, &.{ true, false }, &d);
     var sink: CountingSink = .{};
     const column_types = [_]types.SqlType{ .bigint, .varchar };
-    try push(testing.allocator, &file, &.{ true, false }, &column_types, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch });
+    try push(testing.allocator, .{ .memory = &.{bytes} }, source, &column_types, null, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch });
     try testing.expectEqual(5000, sink.nulls);
+}
+
+test "a pruned row group is never read" {
+    // pruning.parquet: n 0..1999 in two row groups; the second one's
+    // chunks are garbage.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    const bytes = @embedFile("fixtures/pruning.parquet");
+    const read = [_]bool{ true, true, false, false, false, false };
+    const source = try memorySource(a, "pruning.parquet", bytes, &read, &d);
+    const column_types = [_]types.SqlType{ .bigint, .varchar, .double, types.sql_type.decimal(38, 10), .boolean, .integer };
+    const n: bound.Expr = .{ .type = .bigint, .span = .{ .start = 0, .end = 0 }, .kind = .{ .column = 0 } };
+    const k: bound.Expr = .{ .type = .bigint, .span = .{ .start = 0, .end = 0 }, .kind = .{ .constant = .{ .int = 3 } } };
+    const lt: bound.Expr = .{ .type = .boolean, .span = .{ .start = 0, .end = 0 }, .kind = .{ .compare = .{ .op = .lt, .left = &n, .right = &k } } };
+    var sink: CountingSink = .{};
+    try push(testing.allocator, .{ .memory = &.{bytes} }, source, &column_types, &lt, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch });
+    // The filter itself runs later; the scan pushes the first row group.
+    try testing.expectEqual(1000, sink.rows);
+    // Without a filter, the garbage is read and fails.
+    sink = .{};
+    try testing.expectError(error.Sql, push(testing.allocator, .{ .memory = &.{bytes} }, source, &column_types, null, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch }));
+    try testing.expectEqual(types.Category.io, d.category);
 }

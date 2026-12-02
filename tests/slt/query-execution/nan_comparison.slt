@@ -1,0 +1,20 @@
+# spec: openspec/specs/query-execution/spec.md — Comparison, boolean logic and NULL semantics
+# testdata/nan.parquet: d holds 1.5, NaN, NULL; its statistics say min = max = 1.5.
+
+query I??? rowsort
+SELECT id, d = d AS self, d > 100 AS big, d <> 1.5 AS ne FROM 'testdata/nan.parquet'
+----
+1 true false false
+2 true true true
+3 NULL NULL NULL
+
+# The statistics leave NaN out, so pruning must not skip the row group.
+query I
+SELECT id FROM 'testdata/nan.parquet' WHERE d > 100
+----
+2
+
+query I
+SELECT id FROM 'testdata/nan.parquet' WHERE d >= 1.5 AND d <> 1.5
+----
+2

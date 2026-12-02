@@ -190,7 +190,9 @@ containing the operator and both type names.
 ### Requirement: Comparison, boolean logic and NULL semantics
 The comparison operators `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=` SHALL compare
 numeric values numerically across `INTEGER`, `BIGINT`, `DECIMAL` and
-`DOUBLE`, `VARCHAR` values by byte order of their UTF-8 encoding (Unicode
+`DOUBLE` (where NaN, which a Parquet file can hold, SHALL equal NaN and
+compare greater than every other `DOUBLE` value, and -0.0 SHALL equal 0.0),
+`VARCHAR` values by byte order of their UTF-8 encoding (Unicode
 code point order), and `BOOLEAN` values with `false < true`. The system SHALL
 apply SQL three-valued logic: comparisons and arithmetic with NULL yield
 NULL; `IS NULL` and `IS NOT NULL` yield `true` or `false`; `AND`, `OR` and
@@ -226,6 +228,10 @@ A `WHERE` condition that is not `BOOLEAN` SHALL fail with category `type`.
 #### Scenario: Non-boolean WHERE
 - **WHEN** `SELECT 1 WHERE 1` is executed
 - **THEN** an error with category `type` is returned
+
+#### Scenario: NaN equals itself and sorts above every number
+- **WHEN** `SELECT id, d = d AS self, d > 100 AS big, d <> 1.5 AS ne FROM 'testdata/nan.parquet'` is executed, where `d` holds 1.5, NaN and NULL and the file's statistics for `d` say min = max = 1.5 (writers leave NaN out)
+- **THEN** the rows are `(1, true, false, false)`, `(2, true, true, true)`, `(3, NULL, NULL, NULL)`
 
 ### Requirement: Literals adapt to their context
 A quoted string literal SHALL take the type its context needs, in

@@ -1,0 +1,90 @@
+# spec: openspec/specs/parquet-reader/spec.md — Parquet file sets
+
+# Scenario: Star within one directory, in path order
+query T
+SELECT f FROM read_parquet('testdata/glob/*.parquet')
+----
+10
+9
+a
+b
+
+# Scenario: Double star over directories
+query T
+SELECT f FROM read_parquet('testdata/glob/**/*.parquet')
+----
+10
+9
+a
+b
+brackets
+x
+s
+
+# Scenario: Question mark and character classes
+query T
+SELECT f FROM read_parquet('testdata/glob/?.parquet')
+----
+9
+a
+b
+
+query T
+SELECT f FROM read_parquet('testdata/glob/[ab].parquet')
+----
+a
+b
+
+query T
+SELECT f FROM read_parquet('testdata/glob/[!ab].parquet')
+----
+9
+
+# A range
+query T
+SELECT f FROM read_parquet('testdata/glob/[0-9]*.parquet')
+----
+10
+9
+
+# Scenario: Matching is case-sensitive
+query T
+SELECT f FROM read_parquet('testdata/glob/*.PARQUET')
+----
+C
+
+# Scenario: Names starting with a dot or underscore need to be spelled out
+query T
+SELECT f FROM read_parquet('testdata/glob/_tmp/*.parquet')
+----
+tmp
+
+query T
+SELECT f FROM read_parquet('testdata/glob/.*.parquet')
+----
+hidden
+
+query T
+SELECT f FROM read_parquet('testdata/glob/.dir/*.parquet')
+----
+dot dir
+
+# A wildcard directory segment does not enter them either
+query T
+SELECT f FROM read_parquet('testdata/glob/*/*.parquet')
+----
+brackets
+s
+
+# Scenario: Special characters matched literally
+query T
+SELECT f FROM read_parquet('testdata/glob/special/[[]x].parquet')
+----
+brackets
+
+query error Error \[io\]:
+SELECT f FROM read_parquet('testdata/glob/special/[x].parquet')
+
+# Scenario: Backslash is an ordinary character
+query error Error \[io\]: .*\\\*\.parquet
+SELECT f FROM read_parquet('testdata/glob/\*.parquet')

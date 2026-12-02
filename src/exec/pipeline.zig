@@ -20,6 +20,12 @@ const Diagnostic = types.Diagnostic;
 
 pub const Error = eval_mod.Error;
 
+/// What execution needs from outside: file access for Parquet scans
+/// (design D4 of zig-parquet-file-sets).
+pub const Env = struct {
+    io: std.Io,
+};
+
 pub const Sink = struct {
     ctx: *anyopaque,
     push: *const fn (ctx: *anyopaque, batch: *const Batch) Error!void,
@@ -27,11 +33,11 @@ pub const Sink = struct {
 
 /// Runs `plan`, pushing its result batches into `sink`. On error the sink
 /// may have received some batches; callers discard them.
-pub fn run(gpa: std.mem.Allocator, plan: *const bound.Plan, d: *Diagnostic, sink: Sink) Error!void {
-    return runQuery(gpa, &plan.query, plan.text, d, sink);
+pub fn run(gpa: std.mem.Allocator, env: Env, plan: *const bound.Plan, d: *Diagnostic, sink: Sink) Error!void {
+    return runQuery(gpa, env, &plan.query, plan.text, d, sink);
 }
 
-fn runQuery(gpa: std.mem.Allocator, q: *const bound.Query, text: []const u8, d: *Diagnostic, downstream: Sink) Error!void {
+fn runQuery(gpa: std.mem.Allocator, env: Env, q: *const bound.Query, text: []const u8, d: *Diagnostic, downstream: Sink) Error!void {
     var stage: Stage = .{ .arena = .init(gpa), .query = q, .text = text, .d = d, .downstream = downstream };
     defer stage.arena.deinit();
     const sink = stage.asSink();
@@ -41,8 +47,8 @@ fn runQuery(gpa: std.mem.Allocator, q: *const bound.Query, text: []const u8, d: 
             try sink.push(sink.ctx, &batch);
         },
         .values => |rows| try pushValues(gpa, rows, q.source_types, text, d, sink),
-        .query => |inner| try runQuery(gpa, inner, text, d, sink),
-        .parquet => |p| try scan.push(gpa, p.file, p.read, q.source_types, d, .{ .ctx = sink.ctx, .push = sink.push }),
+        .query => |inner| try runQuery(gpa, env, inner, text, d, sink),
+        .parquet => |p| try scan.push(gpa, .{ .io = env.io }, p, q.source_types, q.filter, d, .{ .ctx = sink.ctx, .push = sink.push }),
     }
 }
 
@@ -166,7 +172,7 @@ fn runSql(r: *Run, sql: []const u8) !void {
     r.sink = .{ .arena = a, .types = plan.query.columns };
     r.ok = true;
     // The pipeline allocates from the testing allocator, so leaks fail the test.
-    run(testing.allocator, &plan, &r.d, r.sink.asSink()) catch |err| switch (err) {
+    run(testing.allocator, .{ .io = testing.io }, &plan, &r.d, r.sink.asSink()) catch |err| switch (err) {
         error.Sql => r.ok = false,
         else => |e| return e,
     };

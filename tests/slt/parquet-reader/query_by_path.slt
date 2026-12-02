@@ -63,3 +63,17 @@ query T
 SELECT name FROM 'testdata/upper_ext.PARQUET' WHERE id = 1
 ----
 alice
+
+# Scenario: Glob in a quoted path
+query TI
+SELECT region, amount FROM 'testdata/sales/*.parquet'
+----
+eu 10
+us 20
+eu 5
+
+# Scenario: Glob table named by its pattern
+query I
+SELECT "testdata/sales/*.parquet".amount FROM 'testdata/sales/*.parquet' WHERE region = 'us'
+----
+20

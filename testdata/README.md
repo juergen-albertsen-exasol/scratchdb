@@ -25,11 +25,22 @@ of up to 18 digits stored as `INT32`/`INT64`.
 | `encodings_v2.parquet` | as `encodings.parquet` | as `encodings.parquet` | as `encodings.parquet`, data page v2 and zstd |
 | `dictionary_fallback.parquet` | `n INT64 REQUIRED, s STRING REQUIRED` | 3,000 rows: `n` 0–2999, `s` `'unique string number <n>'` | `s` dictionary-encoded with a dictionary page limit of 2 KiB, so the chunk's later pages fall back to `PLAIN` |
 | `types.parquet` | `b BOOLEAN, i INT32, l INT64, d DOUBLE, s STRING, d1 DECIMAL(5,2)` (INT32), `d2 DECIMAL(18,4)` (INT64), `d3 DECIMAL(38,10)` (FIXED_LEN_BYTE_ARRAY(16)) | minimum values, maximum values, all NULL (see the `parquet-reader` spec) | defaults |
+| `nan.parquet` | `id INT32, d DOUBLE` | `(1, 1.5)`, `(2, NaN)`, `(3, NULL)` | defaults; the statistics of `d` leave NaN out (min = max = 1.5) |
 | `events.parquet` | `id INT64 REQUIRED, ts TIMESTAMP(MICROS)` | `(1, 2024-01-01 00:00:00)`, `(2, NULL)` | defaults |
 | `bad_utf8.parquet` | `s STRING` | `'ok'`, bytes `ff fe` (invalid UTF-8) | defaults |
 | `many_rows.parquet` | `n INT64 REQUIRED, s STRING` | `n` 0–4999; `s` NULL where `n % 7 = 0`, else `'value <n>'` plus `' with a long tail'` where `n % 3 = 0` | row groups of 3,000 rows, pages of about 1 KiB |
 | `sales/part-0.parquet` | `region STRING, amount INT32` | `('eu',10)`, `('us',20)` | defaults |
 | `sales/part-1.parquet` | as `part-0` | `('eu',5)` | defaults |
+| `glob/…` | `f STRING` | one row holding the file's label: `a.parquet` `'a'`, `b.parquet` `'b'`, `9.parquet` `'9'`, `10.parquet` `'10'`, `C.PARQUET` `'C'`, `.hidden.parquet` `'hidden'`, `_tmp/t.parquet` `'tmp'`, `.dir/d.parquet` `'dot dir'`, `special/[x].parquet` `'brackets'`, `sub/s.parquet` `'s'`, `sub/deep/x.parquet` `'x'` | defaults; a tree for glob rules (`.`/`_` names, classes, `**`, case) |
+| `evolve/2024.parquet` | `id INT32 REQUIRED, region STRING, amount DECIMAL(9,2)` | `(1,'eu',10.50)`, `(2,'us',20.00)` | defaults |
+| `evolve/2025.parquet` | `id INT64 REQUIRED, Region STRING, amount DECIMAL(18,4), currency STRING` | `(3,'eu',5.1234,'EUR')` | defaults; schema evolution against `2024` |
+| `clash/1.parquet`, `clash/2.parquet` | `a INT32`; `a STRING` | `(1)`; `('x')` | defaults; incompatible types |
+| `ambiguous/1.parquet`, `ambiguous/2.parquet` | `Amount INT32, AMOUNT INT32`; `amount INT32` | `(1,2)`; `(3)` | defaults; ambiguous case-insensitive match |
+| `wide_decimal/1.parquet`, `wide_decimal/2.parquet` | `x DECIMAL(38,0)`; `x DECIMAL(38,10)` | `(1)`; `(2)` | defaults; combined decimal over 38 digits |
+| `filename_column.parquet` | `filename STRING` | `('inside')` | defaults |
+| `pruning.parquet` | `n INT64 REQUIRED, s STRING, d DOUBLE, x DECIMAL(38,10)` (FIXED_LEN_BYTE_ARRAY(16)), `b BOOLEAN, z INT32` | 2,000 rows: `n` 0–1999, `s` `'v'` and `n` in five digits, `d` `n * 0.5`, `x` `n`, `b` `n < 1000`, `z` `n` below 1000, else NULL | uncompressed, row groups of 1,000, statistics; then every column chunk of the second row group overwritten with `0xAB` (footer intact), so reading it fails |
+| `garbage/good.parquet` | `n INT64` | `(1)`, `(2)`, `(3)` | statistics |
+| `garbage/broken.parquet` | `n INT64` | `(4)`, `(5)`, `(6)` before damage | statistics; its column chunk overwritten with `0xAB` (footer intact) |
 | `not_parquet.parquet` | plain text | — | raw bytes |
 | `corrupt.parquet` | `PAR1` magic at both ends around a truncated footer | — | raw bytes |
 

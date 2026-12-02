@@ -23,11 +23,13 @@ const Opened = struct {
     arena_state: std.heap.ArenaAllocator,
     d: Diagnostic,
     file: file.File,
+    bytes: []const u8,
 
     fn open(o: *Opened, name: []const u8, bytes: []const u8) !void {
         o.arena_state = .init(testing.allocator);
         o.d = .{ .arena = o.arena_state.allocator() };
-        o.file = file.File.open(o.arena_state.allocator(), name, bytes, &o.d) catch |err| {
+        o.bytes = bytes;
+        o.file = file.File.openWhole(o.arena_state.allocator(), name, bytes, &o.d) catch |err| {
             o.arena_state.deinit();
             return err;
         };
@@ -66,7 +68,7 @@ const Opened = struct {
         @memset(out.validity, 0);
         var at: u32 = 0;
         for (0..o.file.row_groups.len) |g| {
-            var r: file.ColumnReader = try .init(&o.file, c, g, testing.allocator, &o.d);
+            var r: file.ColumnReader = try .initWhole(&o.file, o.bytes, c, g, testing.allocator, &o.d);
             defer r.deinit();
             var left: u32 = @intCast(o.file.row_groups[g].num_rows);
             while (left > 0) {
@@ -377,11 +379,11 @@ test "concatenated_gzip_members.parquet: one page of several gzip members" {
     const chunk = o.file.row_groups[0].columns[0];
     try testing.expectEqual(metadata.Codec.gzip, chunk.codec);
     const start: usize = @intCast(chunk.data_page_offset);
-    var tr: thrift.Reader = .init(o.file.bytes[start..]);
+    var tr: thrift.Reader = .init(o.bytes[start..]);
     const h = try metadata.decodePageHeader(&tr);
     const v2 = h.data_page_v2.?;
     const levels_len: usize = @intCast(v2.definition_levels_byte_length + v2.repetition_levels_byte_length);
-    const body = o.file.bytes[start + tr.pos ..][0..@intCast(h.compressed_page_size)];
+    const body = o.bytes[start + tr.pos ..][0..@intCast(h.compressed_page_size)];
     const values = try codec.decompress(testing.allocator, .gzip, body[levels_len..], @as(usize, @intCast(h.uncompressed_page_size)) - levels_len);
     defer testing.allocator.free(values);
     try testing.expectEqual(513 * 8, values.len);
@@ -395,7 +397,7 @@ fn readEverything(name: []const u8, bytes: []const u8, step: u32) !void {
     defer arena_state.deinit();
     const a = arena_state.allocator();
     var d: Diagnostic = .{ .arena = a };
-    const f = file.File.open(a, name, bytes, &d) catch |err| switch (err) {
+    const f = file.File.openWhole(a, name, bytes, &d) catch |err| switch (err) {
         error.Sql => return try testing.expectEqual(types.Category.io, d.category),
         else => |e| return e,
     };
@@ -412,7 +414,7 @@ fn readEverything(name: []const u8, bytes: []const u8, step: u32) !void {
             .none => continue,
         } };
         groups: for (0..f.row_groups.len) |g| {
-            var r = file.ColumnReader.init(&f, ci, g, testing.allocator, &d) catch |err| switch (err) {
+            var r = file.ColumnReader.initWhole(&f, bytes, ci, g, testing.allocator, &d) catch |err| switch (err) {
                 error.Sql => break :groups,
                 else => |e| return e,
             };
@@ -460,7 +462,7 @@ test "PARQUET-1481.parquet: corrupt schema" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var d: Diagnostic = .{ .arena = arena_state.allocator() };
-    try testing.expectError(error.Sql, file.File.open(arena_state.allocator(), "PARQUET-1481.parquet", fixture("bad_data/PARQUET-1481.parquet"), &d));
+    try testing.expectError(error.Sql, file.File.openWhole(arena_state.allocator(), "PARQUET-1481.parquet", fixture("bad_data/PARQUET-1481.parquet"), &d));
     try testing.expectEqual(types.Category.io, d.category);
     try testing.expect(std.mem.indexOf(u8, d.message, "invalid physical type") != null);
 }

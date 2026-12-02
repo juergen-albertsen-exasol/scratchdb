@@ -1,15 +1,28 @@
 # spec: openspec/specs/parquet-reader/spec.md — read_parquet table function
 
 # Scenario: Single file
-onlyif parquet_files
+query IT
+SELECT id, name FROM read_parquet('testdata/people.parquet') WHERE age IS NOT NULL
+----
+1 alice
+3 carol
+
+# Scenario: Glob over several files
+query TI
+SELECT region, amount FROM read_parquet('testdata/sales/*.parquet')
+----
+eu 10
+us 20
+eu 5
+
+# Scenario: Count over a single file
 onlyif aggregates
 query I
 SELECT COUNT(*) AS n FROM read_parquet('testdata/people.parquet')
 ----
 3
 
-# Scenario: Glob over several files
-onlyif parquet_files
+# Scenario: Aggregate over a glob
 onlyif aggregates
 onlyif order_by
 query TI
@@ -18,12 +31,51 @@ SELECT region, SUM(amount) AS total FROM read_parquet('testdata/sales/*.parquet'
 eu 15
 us 20
 
-# Scenario: Glob matches no files
-onlyif parquet_files
-query error Error \[io\]: .*testdata/nothing/\*\.parquet
-SELECT * FROM read_parquet('testdata/nothing/*.parquet')
+# Scenario: Table named read_parquet
+query T
+SELECT read_parquet.name FROM read_parquet('testdata/people.parquet') WHERE id = 2
+----
+bob
+
+# The function name matches case-insensitively, the table name stays read_parquet
+query T
+SELECT read_parquet.name FROM READ_PARQUET('testdata/people.parquet') WHERE id = 2
+----
+bob
+
+# Scenario: Alias
+query I
+SELECT s.amount FROM read_parquet('testdata/sales/*.parquet') AS s WHERE s.region = 'us'
+----
+20
+
+# Alias with a column list
+query IT
+SELECT p.k, p.name FROM read_parquet('testdata/people.parquet') p(k) WHERE p.k = 3
+----
+3 carol
+
+# Scenario: Any file name
+query T
+SELECT name FROM read_parquet('testdata/upper_ext.PARQUET') WHERE id = 3
+----
+carol
 
 # Scenario: Wrong argument type
-onlyif parquet_files
 query error Error \[binding\]: .*read_parquet
 SELECT * FROM read_parquet(42)
+
+# Scenario: NULL argument
+query error Error \[binding\]: .*read_parquet
+SELECT * FROM read_parquet(NULL)
+
+# An expression is not a string literal
+query error Error \[binding\]: .*read_parquet
+SELECT * FROM read_parquet('testdata/' || 'people.parquet')
+
+# Scenario: Wrong number of arguments
+query error Error \[binding\]: .*read_parquet
+SELECT * FROM read_parquet()
+
+query error Error \[binding\]: .*read_parquet
+SELECT * FROM read_parquet('testdata/people.parquet', 'testdata/empty.parquet')

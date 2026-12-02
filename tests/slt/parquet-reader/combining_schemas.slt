@@ -1,0 +1,58 @@
+# spec: openspec/specs/parquet-reader/spec.md — Combining file schemas
+
+# Scenario: Added, widened and renamed-in-case columns
+query ITRT
+SELECT * FROM read_parquet('testdata/evolve/*.parquet')
+----
+1 eu 10.5000 NULL
+2 us 20.0000 NULL
+3 eu 5.1234 EUR
+
+# Scenario: Widened decimal column keeps the larger scale
+query T
+SELECT CAST(amount AS VARCHAR) AS a FROM read_parquet('testdata/evolve/*.parquet') WHERE id = 2
+----
+20.0000
+
+# The widened integer column holds values beyond INTEGER
+query I
+SELECT id * 1000000000000 FROM read_parquet('testdata/evolve/*.parquet') WHERE region = 'us'
+----
+2000000000000
+
+# The column keeps the spelling of its first occurrence
+query T
+SELECT evolved.region FROM read_parquet('testdata/evolve/*.parquet') AS evolved WHERE id = 3
+----
+eu
+
+# Scenario: Incompatible types
+query error Error \[binding\]: .*clash/1\.parquet.*clash/2\.parquet
+SELECT * FROM read_parquet('testdata/clash/*.parquet')
+
+query error Error \[binding\]: .*"a"
+SELECT * FROM read_parquet('testdata/clash/*.parquet')
+
+# Scenario: Incompatible types also when the column is not used
+query error Error \[binding\]: .*clash/1\.parquet.*clash/2\.parquet
+SELECT 1 AS one FROM read_parquet('testdata/clash/*.parquet')
+
+# Scenario: Ambiguous name across files
+query error Error \[binding\]: .*ambiguous/1\.parquet.*ambiguous/2\.parquet
+SELECT * FROM read_parquet('testdata/ambiguous/*.parquet')
+
+query error Error \[binding\]: .*amount
+SELECT * FROM read_parquet('testdata/ambiguous/*.parquet')
+
+# Within one file, names that differ only in case stay separate columns
+query II
+SELECT "Amount", "AMOUNT" FROM read_parquet('testdata/ambiguous/1.parquet')
+----
+1 2
+
+# Scenario: Decimals that need more than 38 digits
+query error Error \[binding\]: .*wide_decimal/1\.parquet.*wide_decimal/2\.parquet
+SELECT * FROM read_parquet('testdata/wide_decimal/*.parquet')
+
+query error Error \[binding\]: .*"x"
+SELECT * FROM read_parquet('testdata/wide_decimal/*.parquet')

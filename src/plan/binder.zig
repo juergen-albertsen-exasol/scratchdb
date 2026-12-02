@@ -8,6 +8,7 @@ const types = @import("../types.zig");
 const ast = @import("../sql/ast.zig");
 const bound = @import("bound.zig");
 const parquet = @import("../parquet.zig");
+const fs = @import("../fs.zig");
 const SqlType = types.SqlType;
 const Value = types.Value;
 const Diagnostic = types.Diagnostic;
@@ -32,6 +33,8 @@ const ScopeColumn = struct {
     /// For a Parquet column of a type scratchdb cannot read: the Parquet
     /// type. Using the column is an error.
     unsupported: ?[]const u8 = null,
+    /// Not part of `*` (the `filename` column of Parquet files).
+    virtual: bool = false,
 };
 
 const Scope = struct {
@@ -73,11 +76,142 @@ fn markColumns(e: *const bound.Expr, read: []bool) void {
     }
 }
 
+/// A column of a table read from Parquet files.
+const TableColumn = struct {
+    name: []const u8,
+    /// `.null` for an unsupported type.
+    type: SqlType,
+    /// The Parquet type of a column scratchdb cannot read.
+    unsupported: ?[]const u8,
+    /// The file the column first occurs in, and the one that gave it its
+    /// current type (messages).
+    first_file: usize,
+    type_file: usize,
+};
+
+/// The combined schema of a set of files (design D5 of
+/// zig-parquet-file-sets): columns matched by name, types widened only
+/// losslessly.
+const Schema = struct {
+    b: *Binder,
+    columns: std.ArrayList(TableColumn) = .empty,
+    /// Per file: per file column, its table column.
+    maps: std.ArrayList([]const u32) = .empty,
+
+    fn add(s: *Schema, files: []const bound.ParquetFile, fi: usize) Error!void {
+        const b = s.b;
+        const file = files[fi].file;
+        const before = s.columns.items.len;
+        const map = try b.arena.alloc(u32, file.columns.len);
+        const taken = try b.arena.alloc(bool, before);
+        @memset(taken, false);
+        for (file.columns, map) |c, *m| {
+            const t = try s.match(files, fi, c.name, before);
+            if (t) |ti| {
+                if (taken[ti]) {
+                    return b.d.fail(.binding, "column \"{s}\" of \"{s}\" matches column \"{s}\" (from \"{s}\") that another of its columns matches already", .{ c.name, files[fi].path, s.columns.items[ti].name, files[s.columns.items[ti].first_file].path });
+                }
+                taken[ti] = true;
+                try s.combine(files, fi, ti, c);
+                m.* = @intCast(ti);
+            } else {
+                m.* = @intCast(s.columns.items.len);
+                try s.columns.append(b.arena, .{
+                    .name = c.name,
+                    .type = switch (c.kind) {
+                        .supported => |x| x.type,
+                        .unsupported => .null,
+                    },
+                    .unsupported = switch (c.kind) {
+                        .supported => null,
+                        .unsupported => |u| u,
+                    },
+                    .first_file = fi,
+                    .type_file = fi,
+                });
+            }
+        }
+        try s.maps.append(b.arena, map);
+    }
+
+    /// The table column (among the first `before`, those of earlier
+    /// files) a file column matches: the same name, else the one that
+    /// equals it case-insensitively.
+    fn match(s: *Schema, files: []const bound.ParquetFile, fi: usize, name: []const u8, before: usize) Error!?usize {
+        const columns = s.columns.items[0..before];
+        for (columns, 0..) |c, i| {
+            if (std.mem.eql(u8, c.name, name)) return i;
+        }
+        var found: ?usize = null;
+        for (columns, 0..) |c, i| {
+            if (!std.ascii.eqlIgnoreCase(c.name, name)) continue;
+            if (found) |first| {
+                const b = s.b;
+                const x = columns[first];
+                return b.d.failHint(.binding, "columns \"{s}\" (from \"{s}\") and \"{s}\" (from \"{s}\") both match column \"{s}\" of \"{s}\"", .{
+                    x.name, files[x.first_file].path, c.name, files[c.first_file].path, name, files[fi].path,
+                }, "read the files separately, or rename the columns so their names differ in more than letter case", .{});
+            }
+            found = i;
+        }
+        return found;
+    }
+
+    fn combine(s: *Schema, files: []const bound.ParquetFile, fi: usize, ti: usize, c: parquet.Column) Error!void {
+        const b = s.b;
+        const t = &s.columns.items[ti];
+        const old_desc = try describe(b.arena, t.type, t.unsupported);
+        switch (c.kind) {
+            .unsupported => |u| {
+                if (t.unsupported) |tu| if (std.mem.eql(u8, tu, u)) return;
+                return s.clash(files, fi, t, old_desc, u);
+            },
+            .supported => |x| {
+                if (t.unsupported != null) return s.clash(files, fi, t, old_desc, try describe(b.arena, x.type, null));
+                if (t.type.eql(x.type)) return;
+                if (t.type.isInteger() and x.type.isInteger()) {
+                    t.type = .bigint;
+                    t.type_file = fi;
+                    return;
+                }
+                if (t.type == .decimal and x.type == .decimal) {
+                    const p = t.type.decimal;
+                    const q = x.type.decimal;
+                    const scale = @max(p.scale, q.scale);
+                    const digits = @as(u16, @max(p.integerDigits(), q.integerDigits())) + scale;
+                    if (digits > types.sql_type.max_decimal_precision) {
+                        return b.d.fail(.binding, "column \"{s}\" cannot hold both {f} of \"{s}\" and {f} of \"{s}\": that needs {d} digits, more than 38", .{
+                            t.name, t.type, files[t.type_file].path, x.type, files[fi].path, digits,
+                        });
+                    }
+                    t.type = types.sql_type.decimal(@intCast(digits), scale);
+                    t.type_file = fi;
+                    return;
+                }
+                return s.clash(files, fi, t, old_desc, try describe(b.arena, x.type, null));
+            },
+        }
+    }
+
+    fn clash(s: *Schema, files: []const bound.ParquetFile, fi: usize, t: *const TableColumn, old: []const u8, new: []const u8) Error {
+        return s.b.d.failHint(.binding, "column \"{s}\" has type {s} in \"{s}\" but {s} in \"{s}\"", .{
+            t.name, old, files[t.type_file].path, new, files[fi].path,
+        }, "read the files separately, or convert them to one type", .{});
+    }
+
+    fn describe(a: std.mem.Allocator, t: SqlType, unsupported: ?[]const u8) error{OutOfMemory}![]const u8 {
+        if (unsupported) |u| return u;
+        return std.fmt.allocPrint(a, "{f}", .{t});
+    }
+};
+
 const Binder = struct {
     arena: std.mem.Allocator,
     env: Env,
     text: []const u8,
     d: *Diagnostic,
+    /// The columns of the last table bound by `parquetFiles`.
+    table_columns: std.ArrayList(TableColumn) = .empty,
 
     fn newExpr(b: *Binder, e: bound.Expr) Error!*const bound.Expr {
         const p = try b.arena.create(bound.Expr);
@@ -157,11 +291,14 @@ const Binder = struct {
         for (s.items) |item| switch (item) {
             .star => |span| {
                 if (!scope.has_from) return b.d.fail(.binding, "SELECT * needs a FROM clause", .{});
-                for (scope.columns, 0..) |c, i| try b.addColumnRef(&projections, &columns, c, i, span);
+                for (scope.columns, 0..) |c, i| {
+                    if (!c.virtual) try b.addColumnRef(&projections, &columns, c, i, span);
+                }
             },
             .qualified_star => |qs| {
                 var any = false;
                 for (scope.columns, 0..) |c, i| {
+                    if (c.virtual) continue;
                     if (c.qualifier) |q| if (std.ascii.eqlIgnoreCase(q, qs.qualifier.value)) {
                         try b.addColumnRef(&projections, &columns, c, i, qs.span);
                         any = true;
@@ -246,6 +383,7 @@ const Binder = struct {
         var column_types: std.ArrayList(SqlType) = .empty;
         var unsupported: std.ArrayList(struct { index: usize, type: []const u8 }) = .empty;
         var default_alias: ?[]const u8 = null;
+        var virtual: ?usize = null;
         switch (ref.kind) {
             .values => |v| {
                 const bv = try b.values(v);
@@ -265,29 +403,48 @@ const Binder = struct {
                 }
             },
             .table => |n| return b.d.fail(.binding, "table \"{s}\" does not exist", .{n.value}),
-            .function => |f| return b.d.fail(.binding, "table function \"{s}\" does not exist", .{f.name.value}),
-            .path => |p| {
-                const file = try b.openParquet(p);
-                source = .{ .parquet = .{ .file = file, .read = &.{} } };
-                for (file.columns) |c| {
-                    try names.append(b.arena, c.name);
-                    switch (c.kind) {
-                        .supported => |s| try column_types.append(b.arena, s.type),
-                        .unsupported => |u| {
-                            try column_types.append(b.arena, .null);
-                            try unsupported.append(b.arena, .{ .index = names.items.len - 1, .type = u });
-                        },
-                    }
+            .function => |f| {
+                if (!std.ascii.eqlIgnoreCase(f.name.value, "read_parquet")) {
+                    return b.d.fail(.binding, "table function \"{s}\" does not exist", .{f.name.value});
                 }
-                default_alias = std.fs.path.stem(p);
+                if (f.args.len != 1) {
+                    return b.d.fail(.binding, "read_parquet takes one argument, a file path or a glob pattern, not {d}", .{f.args.len});
+                }
+                const path = switch (f.args[0].kind) {
+                    .string => |v| v,
+                    else => return b.d.fail(.binding, "read_parquet needs a string literal path, not {s}", .{b.spanText(f.args[0].span)}),
+                };
+                default_alias = "read_parquet";
+                source = .{ .parquet = try b.parquetFiles(path) };
+            },
+            .path => |p| {
+                if (!std.ascii.endsWithIgnoreCase(p, ".parquet")) {
+                    return b.d.failHint(.binding, "cannot read \"{s}\": only .parquet files can be queried by path", .{p}, "read_parquet('{s}') reads a Parquet file of any name", .{p});
+                }
+                default_alias = if (fs.glob.isPattern(p)) p else std.fs.path.stem(p);
+                source = .{ .parquet = try b.parquetFiles(p) };
             },
         }
+        if (source == .parquet) {
+            for (b.table_columns.items, 0..) |c, i| {
+                try names.append(b.arena, c.name);
+                try column_types.append(b.arena, c.type);
+                if (c.unsupported) |u| try unsupported.append(b.arena, .{ .index = i, .type = u });
+            }
+            if (source.parquet.filename) |i| {
+                try names.append(b.arena, "filename");
+                try column_types.append(b.arena, .varchar);
+                virtual = i;
+            }
+        }
         const alias: ?[]const u8 = if (ref.alias) |a| a.value else default_alias;
-        if (ref.columns.len > names.items.len) {
+        // The virtual column is not renamed by a column list.
+        const nameable = names.items.len - @intFromBool(virtual != null);
+        if (ref.columns.len > nameable) {
             return b.d.fail(.binding, "table \"{s}\" has {d} column{s} but {d} names were given", .{
                 alias orelse "",
-                names.items.len,
-                if (names.items.len == 1) "" else "s",
+                nameable,
+                if (nameable == 1) "" else "s",
                 ref.columns.len,
             });
         }
@@ -295,24 +452,57 @@ const Binder = struct {
         const columns = try b.arena.alloc(ScopeColumn, names.items.len);
         for (columns, names.items, column_types.items) |*c, n, t| c.* = .{ .name = n, .qualifier = alias, .type = t };
         for (unsupported.items) |u| columns[u.index].unsupported = u.type;
+        if (virtual) |i| columns[i].virtual = true;
         return .{ .source = source, .columns = columns };
     }
 
-    /// Reads the whole file at `path` into the statement arena and opens it
-    /// (design D2, D4 of zig-parquet-one-file).
-    fn openParquet(b: *Binder, path: []const u8) Error!*const parquet.File {
-        if (!std.ascii.endsWithIgnoreCase(path, ".parquet")) {
-            return b.d.fail(.binding, "cannot read \"{s}\": only .parquet files can be queried", .{path});
+    /// The files a path or glob pattern names, their footers and the table
+    /// they form (design D2, D5, D6 of zig-parquet-file-sets); the table's
+    /// columns are left in `table_columns`.
+    fn parquetFiles(b: *Binder, path: []const u8) Error!bound.Parquet {
+        const paths: []const []const u8 = if (fs.glob.isPattern(path))
+            try fs.glob.expand(b.arena, b.env.io, path, b.d)
+        else
+            &.{path};
+        const files = try b.arena.alloc(bound.ParquetFile, paths.len);
+        var schema: Schema = .{ .b = b };
+        for (paths, files, 0..) |p, *f, i| {
+            const file = try b.readFooter(p);
+            f.* = .{ .path = p, .file = file, .columns = &.{} };
+            try schema.add(files, i);
         }
-        const bytes = std.Io.Dir.cwd().readFileAlloc(b.env.io, path, b.arena, .unlimited) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.FileNotFound => return b.d.fail(.io, "could not read \"{s}\": file not found", .{path}),
-            error.AccessDenied, error.PermissionDenied => return b.d.fail(.io, "could not read \"{s}\": permission denied", .{path}),
-            error.IsDir => return b.d.fail(.io, "could not read \"{s}\": it is a directory", .{path}),
-            else => return b.d.fail(.io, "could not read \"{s}\": {s}", .{ path, @errorName(err) }),
-        };
+        const width = schema.columns.items.len;
+        var filename: ?u32 = @intCast(width);
+        for (schema.columns.items) |c| {
+            if (std.ascii.eqlIgnoreCase(c.name, "filename")) filename = null;
+        }
+        // Each file's map from source columns (`filename` included, never
+        // in a file) to its columns.
+        for (files, schema.maps.items) |*f, map| {
+            const columns = try b.arena.alloc(?u32, width + @intFromBool(filename != null));
+            @memset(columns, null);
+            for (map, 0..) |t, c| columns[t] = @intCast(c);
+            f.columns = columns;
+        }
+        b.table_columns = schema.columns;
+        return .{ .files = files, .read = &.{}, .filename = filename };
+    }
+
+    /// Opens a file and decodes its footer (design D3 of
+    /// zig-parquet-file-sets): one read of the file's last bytes, a second
+    /// one if the footer is longer.
+    fn readFooter(b: *Binder, path: []const u8) Error!*const parquet.File {
+        var f = try fs.File.open(b.env.io, path, b.d);
+        defer f.close();
+        var tail = try b.arena.alloc(u8, @intCast(@min(f.size, parquet.file.tail_size)));
+        try f.readAtOrFail(tail, f.size - tail.len, b.d);
+        const need = try parquet.File.footerSize(path, tail, f.size, b.d);
+        if (need > tail.len) {
+            tail = try b.arena.alloc(u8, @intCast(need));
+            try f.readAtOrFail(tail, f.size - tail.len, b.d);
+        }
         const file = try b.arena.create(parquet.File);
-        file.* = try parquet.File.open(b.arena, path, bytes, b.d);
+        file.* = try parquet.File.open(b.arena, path, tail, f.size, b.d);
         return file;
     }
 
@@ -848,4 +1038,83 @@ test "type errors" {
     try expectError("SELECT 1 || 2", .type, &.{"||"});
     try expectError("SELECT CAST(1 AS DECIMAL(39,0))", .type, &.{});
     try expectError("VALUES (1), (true)", .type, &.{ "BIGINT", "BOOLEAN" });
+}
+
+/// Combines the schemas of files given as column lists.
+fn combineSchemas(a: std.mem.Allocator, d: *Diagnostic, file_columns: []const []const parquet.Column) Error![]const TableColumn {
+    var b: Binder = .{ .arena = a, .env = .{ .io = testing.io }, .text = "", .d = d };
+    const files = try a.alloc(bound.ParquetFile, file_columns.len);
+    var schema: Schema = .{ .b = &b };
+    for (file_columns, files, 0..) |cols, *f, i| {
+        const pf = try a.create(parquet.File);
+        pf.* = .{ .path = try std.fmt.allocPrint(a, "f{d}.parquet", .{i}), .size = 0, .columns = cols, .row_groups = &.{} };
+        f.* = .{ .path = pf.path, .file = pf, .columns = &.{} };
+        try schema.add(files, i);
+    }
+    return schema.columns.items;
+}
+
+fn pcol(name: []const u8, t: SqlType) parquet.Column {
+    return .{ .name = name, .kind = .{ .supported = .{ .type = t, .physical = .int32, .type_length = 0, .optional = true, .leaf = 0 } } };
+}
+
+fn punsupported(name: []const u8, t: []const u8) parquet.Column {
+    return .{ .name = name, .kind = .{ .unsupported = t } };
+}
+
+test "combining schemas: names, order and widening" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    const dec = types.sql_type.decimal;
+    const t = try combineSchemas(a, &d, &.{
+        &.{ pcol("id", .integer), pcol("Region", .varchar), pcol("amount", dec(9, 2)) },
+        &.{ pcol("currency", .varchar), pcol("region", .varchar), pcol("id", .bigint), pcol("amount", dec(18, 4)) },
+        &.{ pcol("amount", dec(5, 5)), pcol("ts", .integer) },
+    });
+    try testing.expectEqual(5, t.len);
+    // First spelling and position win; new columns are appended.
+    try testing.expectEqualStrings("Region", t[1].name);
+    try testing.expectEqualStrings("currency", t[3].name);
+    try testing.expectEqualStrings("ts", t[4].name);
+    try testing.expect(t[0].type == .bigint);
+    // DECIMAL(9,2), DECIMAL(18,4), DECIMAL(5,5): 14 integer digits, scale 5.
+    try testing.expect(t[2].type.eql(dec(19, 5)));
+    // The same unsupported type stays a column that fails when used.
+    const u = try combineSchemas(a, &d, &.{ &.{punsupported("ts", "TIMESTAMP(MICROS)")}, &.{punsupported("ts", "TIMESTAMP(MICROS)")} });
+    try testing.expectEqualStrings("TIMESTAMP(MICROS)", u[0].unsupported.?);
+    // Within one file, names differing in case stay separate.
+    const sep = try combineSchemas(a, &d, &.{ &.{ pcol("a", .integer), pcol("A", .integer) }, &.{ pcol("A", .integer), pcol("a", .integer) } });
+    try testing.expectEqual(2, sep.len);
+}
+
+fn expectCombineError(file_columns: []const []const parquet.Column, fragments: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    try testing.expectError(error.Sql, combineSchemas(a, &d, file_columns));
+    try testing.expectEqual(types.Category.binding, d.category);
+    for (fragments) |f| {
+        if (std.mem.indexOf(u8, d.message, f) == null) {
+            std.debug.print("message \"{s}\" lacks \"{s}\"\n", .{ d.message, f });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "combining schemas: incompatible types, ambiguity, too many digits" {
+    const dec = types.sql_type.decimal;
+    try expectCombineError(&.{ &.{pcol("a", .integer)}, &.{pcol("a", .varchar)} }, &.{ "\"a\"", "INTEGER", "VARCHAR", "f0.parquet", "f1.parquet" });
+    try expectCombineError(&.{ &.{pcol("a", .integer)}, &.{pcol("a", .double)} }, &.{"DOUBLE"});
+    try expectCombineError(&.{ &.{pcol("a", .integer)}, &.{pcol("a", dec(10, 0))} }, &.{"DECIMAL(10,0)"});
+    try expectCombineError(&.{ &.{pcol("a", .bigint)}, &.{punsupported("a", "INT16")} }, &.{ "BIGINT", "INT16" });
+    try expectCombineError(&.{ &.{punsupported("a", "DATE")}, &.{punsupported("a", "INT16")} }, &.{ "DATE", "INT16" });
+    // The type's file is the one that last widened it.
+    try expectCombineError(&.{ &.{pcol("a", .integer)}, &.{pcol("a", .bigint)}, &.{pcol("a", .varchar)} }, &.{ "BIGINT in \"f1.parquet\"", "f2.parquet" });
+    try expectCombineError(&.{ &.{ pcol("Amount", .integer), pcol("AMOUNT", .integer) }, &.{pcol("amount", .integer)} }, &.{ "\"Amount\"", "\"AMOUNT\"", "\"amount\"", "f0.parquet", "f1.parquet" });
+    try expectCombineError(&.{ &.{pcol("x", dec(38, 0))}, &.{pcol("x", dec(38, 10))} }, &.{ "\"x\"", "f0.parquet", "f1.parquet", "48 digits" });
+    // Two columns of one file matching one table column.
+    try expectCombineError(&.{ &.{pcol("region", .varchar)}, &.{ pcol("region", .varchar), pcol("REGION", .varchar) } }, &.{ "\"REGION\"", "f1.parquet" });
 }
