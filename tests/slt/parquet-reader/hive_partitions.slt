@@ -1,0 +1,103 @@
+# spec: openspec/specs/parquet-reader/spec.md — Hive partition columns
+
+# Scenario: Partition columns follow the file columns
+query IIIT
+SELECT * FROM 'testdata/hive/sales/**/*.parquet'
+----
+1 10 2024 eu
+2 20 2024 us
+3 30 2025 eu
+4 40 NULL us
+
+# The columns of star, by name
+query IIIT
+SELECT id, amount, year, region FROM 'testdata/hive/sales/**/*.parquet'
+----
+1 10 2024 eu
+2 20 2024 us
+3 30 2025 eu
+4 40 NULL us
+
+# Scenario: Filter and expressions on partition columns
+query II
+SELECT id, year + 1 AS next FROM read_parquet('testdata/hive/sales/**/*.parquet') AS s WHERE s.region = 'eu'
+----
+1 2025
+3 2026
+
+# Scenario: A single file and directories above the glob
+query IIT
+SELECT id, year, region FROM 'testdata/hive/sales/year=2024/region=eu/part-0.parquet'
+----
+1 2024 eu
+
+query IIIT
+SELECT * FROM read_parquet('testdata/hive/sales/year=2025/*/*.parquet')
+----
+3 30 2025 eu
+
+query IIIT
+SELECT id, amount, year, region FROM read_parquet('testdata/hive/sales/year=2025/*/*.parquet')
+----
+3 30 2025 eu
+
+# Scenario: Paths with different keys
+query ITI
+SELECT * FROM 'testdata/hive/mixed/**/*.parquet'
+----
+3 NULL NULL
+4 us 2026
+1 eu 2024
+2 NULL 2025
+
+query ITI
+SELECT id, region, year FROM 'testdata/hive/mixed/**/*.parquet'
+----
+3 NULL NULL
+4 us 2026
+1 eu 2024
+2 NULL 2025
+
+# Scenario: The path wins over a file column
+query II
+SELECT * FROM 'testdata/hive/clash/*/*.parquet'
+----
+1 2024
+2 2025
+
+query II
+SELECT id, year FROM 'testdata/hive/clash/*/*.parquet'
+----
+1 2024
+2 2025
+
+# Scenario: A partition key named filename
+query T
+SELECT filename FROM 'testdata/hive/fname/*/*.parquet'
+----
+p
+
+# Scenario: Repeated keys and keys in other letter case
+query I
+SELECT a FROM 'testdata/hive/repeat/**/*.parquet'
+----
+1
+
+query II
+SELECT * FROM 'testdata/hive/case/*/*.parquet'
+----
+2 2
+1 1
+
+query II
+SELECT id, "YEAR" FROM 'testdata/hive/case/*/*.parquet'
+----
+2 2
+1 1
+
+# Scenario: Directories that are not partitions
+query I
+SELECT * FROM 'testdata/hive/odd/*/*.parquet'
+----
+1
+2

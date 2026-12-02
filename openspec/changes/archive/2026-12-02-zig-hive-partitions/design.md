@@ -13,9 +13,16 @@ files before their row groups are read.
 
 Partition values are exactly that kind of per-file constant, so Z2e mostly
 adds a path parser and generalizes "per-file constant" from `filename` to
-any source column. All behavior decisions are in `ROADMAP.md` ("Decided",
-row "Z2e behavior", 2026-12-02), with the comparison against DuckDB 2.0.1
-(tested), Spark, pyarrow and Polars (documentation).
+any source column. All behavior decisions were made on 2026-12-02 and are
+recorded under "Behavior decisions" below (moved from `ROADMAP.md` when
+archiving), with the comparison against DuckDB 2.0.1 (tested), Spark,
+pyarrow and Polars (documentation).
+
+## Behavior decisions
+
+Hive-style partition directories become a step of their own, Z2e, right after Z2c (decided 2026-12-02); until then partition values are not read. DuckDB 2.0.1 (tested) detects `key=value` directories by default and types them (`year=2024` → `BIGINT`, `region=eu` → `VARCHAR`); with `hive_partitioning = false` the values are lost. Spark discovers partitions and infers types, pyarrow's `read_table` uses `hive` partitioning by default, ClickHouse has `use_hive_partitioning` (all from documentation). Rejected: in Z2c (too large next to globs, byte ranges and pruning); with Z7's partitioned writing
+
+Z2e behavior (decided 2026-12-02; DuckDB 2.0.1 tested, others from documentation, PostgreSQL has no Parquet reading). (1) Detection is always on for quoted paths and `read_parquet`, with no switch in Z2e; `hive_partitioning = false` and `hive_types` come with named `read_parquet` arguments in a later step (DuckDB, Spark, pyarrow, Polars and current ClickHouse detect by default; rejected: a switch in Z2e, opt-in). (2) Types inferred from all paths as DuckDB does: `BIGINT` when every value is an integer without leading zeros that fits 64 bits, `DATE`/`TIMESTAMP` once Z4 has them, otherwise `VARCHAR` (`d=1.5` stays text; rejected: always `VARCHAR`, also inferring doubles and booleans as Spark does). (3) `key=__HIVE_DEFAULT_PARTITION__` is NULL and ignored by inference; `key=` is the empty string; `key=NULL` is text (DuckDB; the marker is Spark/Hive's and pyarrow's; rejected: `key=` as NULL). (4) `%XX` is decoded in keys and values before inference; malformed escapes and `+` stay literal; a decoded value that is not UTF-8 keeps its raw text, where DuckDB fails the query (Spark/Hive and pyarrow decode; rejected: DuckDB's error, no decoding). (5) A partition key that is also a file column (case-insensitive): the path wins, the file column is hidden and not read, and the type comes from the path, so pruning by path stays exact (DuckDB, Spark; rejected: file wins as for `filename`, error). Consequently a `filename=` key also hides the virtual `filename`. (6) Files with different key sets: every key of any path is a column, a file lacking a key gets NULL, key order does not matter (pyarrow; rejected: error as Spark and DuckDB with `hive_partitioning=true`, which leaves such globs unreadable without a switch; dropping all partition columns as DuckDB's automatic mode does). (7) Every `key=value` directory of the path as written counts, above the glob and for single files; relative paths are not made absolute; the file name never counts (DuckDB; rejected: only below the glob's fixed part, Spark's `basePath` and pyarrow's base directory, where narrowing a glob removes columns). (8) Partition columns follow the file columns in `SELECT *`, in directory order, by first appearance in file order (Spark, pyarrow; DuckDB sorts them alphabetically). (9) Files are skipped for the same condition forms as `filename` and statistics (`=`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `AND`/`OR`); Z3's `BETWEEN` and `IN` extend all three. Rejected for now: evaluating any partition-only condition per file (DuckDB, Spark), a later optimisation that must not surface errors for skipped files. Every footer is still read at binding (the combined schema needs it)
 
 ## Goals / Non-Goals
 
@@ -130,10 +137,31 @@ hundred bytes.
 - [A directory named like `run=3` on the path becomes a column] → accepted
   with detection always on; the off switch comes later.
 
+## Implementation notes
+
+- `partition.parse` decodes keys and values itself (with `decode`, still a
+  function of its own), so the outermost-wins check compares decoded keys
+  case-insensitively. `partition.parseInteger` converts a value with the
+  same rule `inferType` uses; the binder fails with `internal` if it does
+  not (`Binder.partitionValue`).
+- `Schema.maps` became `[]const ?u32`: a hidden file column maps to null.
+  `Binder.partitionKeys` collects keys and per-file values before any
+  footer is read; a path lacking a key and the NULL marker are both a null
+  value, which inference skips and the binder turns into `.null`.
+- The `Fill` refactor (D2) was committed on its own (`refactor:`); the scan
+  produces a constant vector for every `Fill.constant`, whether or not the
+  query uses the column.
+- Fixture check against DuckDB 2.0.1 (task 1.1): values agree for `sales`,
+  `types/int`, `types/zero`, `types/big`, `types/dec`, `types/date` (with
+  `hive_types_autocast = false`), `text` (except `%FF`) and `clash`.
+  Differences, all decided: DuckDB sorts partition columns alphabetically
+  (`region` before `year`, decision 8), keeps the file column's spelling
+  in a clash (`YEAR`, decision 5), and does not decode keys (`my%20key`;
+  decision 4 decodes keys too, as Spark/Hive and pyarrow do).
+
 ## Open Questions
 
-- Directory names that are not valid UTF-8 even before decoding (possible on
-  Linux, not on macOS): the value would be invalid `VARCHAR` text. The same
-  gap exists for `filename` since Z2c. Proposed: replace invalid bytes by
-  U+FFFD in both, in a change of its own; until then such paths are
-  passed through as bytes.
+- Directory names that are not valid UTF-8 even before decoding: moved to
+  `ROADMAP.md` ("Open questions", "Paths that are not valid UTF-8"),
+  together with the same gap in `filename`; such paths are passed through
+  as bytes until then.

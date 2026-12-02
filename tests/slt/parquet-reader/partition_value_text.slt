@@ -1,0 +1,47 @@
+# spec: openspec/specs/parquet-reader/spec.md — Partition value text
+
+# Scenario: Escapes are decoded
+query T
+SELECT v FROM 'testdata/hive/text/*/*.parquet' WHERE id = 1
+----
+a/b c
+
+query T
+SELECT v FROM 'testdata/hive/text/*/*.parquet' WHERE id = 2
+----
+ä
+
+# Scenario: Text that is not an escape stays as written
+query T
+SELECT v FROM 'testdata/hive/text/*/*.parquet' WHERE id = 3
+----
+a%zz
+
+query T
+SELECT v FROM 'testdata/hive/text/*/*.parquet' WHERE id = 4
+----
+a+b
+
+query T
+SELECT v FROM 'testdata/hive/text/*/*.parquet' WHERE id = 5
+----
+%FF
+
+# Scenario: Empty value and the text NULL
+query I?I
+SELECT id, v IS NULL AS missing, length(v) AS len FROM 'testdata/hive/text/*/*.parquet' WHERE id >= 6
+----
+6 false 0
+7 false 4
+
+# Scenario: Keys are decoded
+query I
+SELECT "my key" FROM 'testdata/hive/key/*/*.parquet'
+----
+1
+
+# Scenario: The NULL marker
+query I
+SELECT id FROM 'testdata/hive/sales/**/*.parquet' WHERE year IS NULL
+----
+4

@@ -1,0 +1,52 @@
+# spec: openspec/specs/parquet-reader/spec.md — Partition value types
+
+# Scenario: Integers become BIGINT
+query III
+SELECT id, n, n * 2 AS twice FROM 'testdata/hive/types/int/*/*.parquet'
+----
+2 -3 -6
+1 1 2
+3 NULL NULL
+
+# Beyond INTEGER: the column is BIGINT
+query I
+SELECT n * 10000000000 FROM 'testdata/hive/types/int/*/*.parquet' WHERE id = 2
+----
+-30000000000
+
+# Scenario: Leading zeros, large numbers and decimals stay text
+query T
+SELECT m FROM 'testdata/hive/types/zero/*/*.parquet'
+----
+01
+10
+
+query T
+SELECT g FROM 'testdata/hive/types/big/*/*.parquet'
+----
+1
+99999999999999999999
+
+query T
+SELECT d FROM 'testdata/hive/types/dec/*/*.parquet'
+----
+1.5
+2
+
+# Scenario: Dates stay text until Z4
+query T
+SELECT c FROM 'testdata/hive/types/date/*/*.parquet'
+----
+2024-01-15
+
+# Scenario: Only NULL values
+query T?
+SELECT k, k IS NULL AS missing FROM 'testdata/hive/types/nulls/*/*.parquet'
+----
+NULL true
+
+# Scenario: Comparing an integer partition with a number
+query I
+SELECT id FROM 'testdata/hive/sales/**/*.parquet' WHERE year > 2024
+----
+3

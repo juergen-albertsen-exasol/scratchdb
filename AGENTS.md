@@ -260,7 +260,7 @@ src/types/            # SQL types, decimal arithmetic, value text, scalar casts 
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
 src/parquet/          # Parquet reader: Thrift compact protocol, metadata, statistics and type mapping, codecs (Snappy, gzip, zstd), levels, dictionary and delta decoders, column readers (imports: types)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion (imports: types)
-src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema; bound plans (imports: types, sql, parquet, fs)
+src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns; bound plans (imports: types, sql, parquet, fs)
 src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines, Parquet scan and row-group pruning (imports: types, parquet, fs, plan)
 src/session/          # Database, Session, Result, diagnostics, accounting allocator (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
@@ -478,17 +478,21 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    it is a pattern) into files; of each, only the footer is read (the
    last 64 KiB, a second read if the footer is longer; through the
    `Database`'s `std.Io`) and decoded by `parquet.File.open`. The files'
-   schemas combine into one table (by name, lossless widening), each file
-   gets a map from table columns to its columns, and a virtual `filename`
-   column is added; the bound source records which columns the query
-   uses.
+   schemas combine into one table (by name, lossless widening). The
+   `key=value` directories of the paths (`plan/partition.zig`) add
+   partition columns after the file columns (a file column of the same
+   name is hidden), then a virtual `filename` column is added. Each file
+   gets a `bound.Fill` per table column: one of its columns, or a
+   constant (its partition value, its path, or NULL where it lacks the
+   column); the bound source records which columns the query uses.
 4. `exec/pipeline.zig` runs the bound plan as a push pipeline: a source
    (`VALUES`, one empty row, or the Parquet scan in `exec/scan.zig`) pushes
    batches of at most 2,048 rows through filter (selection vector) and
    projection stages into a sink; derived tables add stages to the same
    pipeline. The scan opens one file at a time; per file and per row
    group, `exec/prune.zig` first checks the query's filter against the
-   footer's statistics (and `filename`) and skips what cannot match. It
+   footer's statistics (and the file's constants: partition values,
+   `filename`) and skips what cannot match. It
    then reads the byte ranges of the used column chunks (`fs.File.readAt`),
    decodes them into the table's types (widening `INTEGER` and decimals),
    and frees the chunk buffers after the row group.

@@ -7,6 +7,7 @@ const std = @import("std");
 const types = @import("../types.zig");
 const ast = @import("../sql/ast.zig");
 const bound = @import("bound.zig");
+const partition = @import("partition.zig");
 const parquet = @import("../parquet.zig");
 const fs = @import("../fs.zig");
 const SqlType = types.SqlType;
@@ -91,21 +92,30 @@ const TableColumn = struct {
 
 /// The combined schema of a set of files (design D5 of
 /// zig-parquet-file-sets): columns matched by name, types widened only
-/// losslessly.
+/// losslessly. File columns named like a partition key (case-insensitively)
+/// are left out (design D3 of zig-hive-partitions).
 const Schema = struct {
     b: *Binder,
+    /// Partition keys, which hide file columns of the same name.
+    hidden: []const []const u8 = &.{},
     columns: std.ArrayList(TableColumn) = .empty,
-    /// Per file: per file column, its table column.
-    maps: std.ArrayList([]const u32) = .empty,
+    /// Per file: per file column, its table column, or null if hidden.
+    maps: std.ArrayList([]const ?u32) = .empty,
 
     fn add(s: *Schema, files: []const bound.ParquetFile, fi: usize) Error!void {
         const b = s.b;
         const file = files[fi].file;
         const before = s.columns.items.len;
-        const map = try b.arena.alloc(u32, file.columns.len);
+        const map = try b.arena.alloc(?u32, file.columns.len);
         const taken = try b.arena.alloc(bool, before);
         @memset(taken, false);
-        for (file.columns, map) |c, *m| {
+        columns: for (file.columns, map) |c, *m| {
+            for (s.hidden) |key| {
+                if (std.ascii.eqlIgnoreCase(key, c.name)) {
+                    m.* = null;
+                    continue :columns;
+                }
+            }
             const t = try s.match(files, fi, c.name, before);
             if (t) |ti| {
                 if (taken[ti]) {
@@ -465,28 +475,101 @@ const Binder = struct {
         else
             &.{path};
         const files = try b.arena.alloc(bound.ParquetFile, paths.len);
-        var schema: Schema = .{ .b = b };
+        const keys = try b.partitionKeys(paths);
+        var schema: Schema = .{ .b = b, .hidden = keys.names };
         for (paths, files, 0..) |p, *f, i| {
             const file = try b.readFooter(p);
             f.* = .{ .path = p, .file = file, .columns = &.{} };
             try schema.add(files, i);
+        }
+        // Partition columns follow the file columns.
+        const file_width = schema.columns.items.len;
+        const key_types = try b.arena.alloc(SqlType, keys.names.len);
+        const column_values = try b.arena.alloc(?[]const u8, paths.len);
+        for (keys.names, key_types, 0..) |name, *t, k| {
+            for (column_values, keys.values) |*v, file_values| v.* = file_values[k];
+            t.* = partition.inferType(column_values);
+            try schema.columns.append(b.arena, .{ .name = name, .type = t.*, .unsupported = null, .first_file = keys.first_file[k], .type_file = keys.first_file[k] });
         }
         const width = schema.columns.items.len;
         var filename: ?u32 = @intCast(width);
         for (schema.columns.items) |c| {
             if (std.ascii.eqlIgnoreCase(c.name, "filename")) filename = null;
         }
-        // Each file's map from source columns (`filename` included, never
-        // in a file) to its columns or constants.
-        for (files, schema.maps.items) |*f, map| {
+        // Each file's map from source columns (partition columns and
+        // `filename` included, never in a file) to its columns or
+        // constants.
+        for (files, schema.maps.items, keys.values) |*f, map, file_values| {
             const columns = try b.arena.alloc(bound.Fill, width + @intFromBool(filename != null));
             @memset(columns, .{ .constant = .null });
-            for (map, 0..) |t, c| columns[t] = .{ .file = @intCast(c) };
+            for (map, 0..) |t, c| if (t) |ti| {
+                columns[ti] = .{ .file = @intCast(c) };
+            };
+            for (file_values, key_types, columns[file_width..width]) |v, t, *fill| {
+                fill.* = .{ .constant = try b.partitionValue(f.path, v, t) };
+            }
             if (filename) |i| columns[i] = .{ .constant = .{ .varchar = f.path } };
             f.columns = columns;
         }
         b.table_columns = schema.columns;
         return .{ .files = files, .read = &.{}, .filename = filename };
+    }
+
+    const PartitionKeys = struct {
+        /// Spelled as first seen.
+        names: []const []const u8,
+        /// Per key: the file it first occurs in.
+        first_file: []const usize,
+        /// Per file, per key: its value; null when the file's path lacks the
+        /// key or holds the NULL marker.
+        values: []const []const ?[]const u8,
+    };
+
+    /// The partition keys of a set of paths (design D3 of
+    /// zig-hive-partitions): files in read order, keys in directory order,
+    /// matched case-insensitively.
+    fn partitionKeys(b: *Binder, paths: []const []const u8) Error!PartitionKeys {
+        const per_file = try b.arena.alloc([]const partition.Pair, paths.len);
+        var names: std.ArrayList([]const u8) = .empty;
+        var first_file: std.ArrayList(usize) = .empty;
+        for (paths, per_file, 0..) |p, *pairs, fi| {
+            pairs.* = try partition.parse(b.arena, p);
+            for (pairs.*) |pair| {
+                if (keyIndex(names.items, pair.key) == null) {
+                    try names.append(b.arena, pair.key);
+                    try first_file.append(b.arena, fi);
+                }
+            }
+        }
+        const file_values = try b.arena.alloc([]const ?[]const u8, paths.len);
+        for (file_values, per_file) |*v, pairs| {
+            const row = try b.arena.alloc(?[]const u8, names.items.len);
+            @memset(row, null);
+            for (pairs) |pair| {
+                // Every key of the file was added above.
+                if (keyIndex(names.items, pair.key)) |k| row[k] = pair.value;
+            }
+            v.* = row;
+        }
+        return .{ .names = names.items, .first_file = first_file.items, .values = file_values };
+    }
+
+    fn keyIndex(names: []const []const u8, key: []const u8) ?usize {
+        for (names, 0..) |n, i| {
+            if (std.ascii.eqlIgnoreCase(n, key)) return i;
+        }
+        return null;
+    }
+
+    /// A partition value as a value of its column's type.
+    fn partitionValue(b: *Binder, path: []const u8, text: ?[]const u8, t: SqlType) Error!Value {
+        const v = text orelse return .null;
+        return switch (t) {
+            .bigint => .{ .int = partition.parseInteger(v) orelse
+                return b.d.fail(.internal, "partition value \"{s}\" of \"{s}\" is not a BIGINT", .{ v, path }) },
+            .varchar => .{ .varchar = v },
+            else => b.d.fail(.internal, "partition column of type {f}", .{t}),
+        };
     }
 
     /// Opens a file and decodes its footer (design D3 of
@@ -1043,16 +1126,62 @@ test "type errors" {
 
 /// Combines the schemas of files given as column lists.
 fn combineSchemas(a: std.mem.Allocator, d: *Diagnostic, file_columns: []const []const parquet.Column) Error![]const TableColumn {
-    var b: Binder = .{ .arena = a, .env = .{ .io = testing.io }, .text = "", .d = d };
+    return (try combineWithKeys(a, d, file_columns, &.{})).columns.items;
+}
+
+fn combineWithKeys(a: std.mem.Allocator, d: *Diagnostic, file_columns: []const []const parquet.Column, keys: []const []const u8) Error!Schema {
+    const b = try a.create(Binder);
+    b.* = .{ .arena = a, .env = .{ .io = testing.io }, .text = "", .d = d };
     const files = try a.alloc(bound.ParquetFile, file_columns.len);
-    var schema: Schema = .{ .b = &b };
+    var schema: Schema = .{ .b = b, .hidden = keys };
     for (file_columns, files, 0..) |cols, *f, i| {
         const pf = try a.create(parquet.File);
         pf.* = .{ .path = try std.fmt.allocPrint(a, "f{d}.parquet", .{i}), .size = 0, .columns = cols, .row_groups = &.{} };
         f.* = .{ .path = pf.path, .file = pf, .columns = &.{} };
         try schema.add(files, i);
     }
-    return schema.columns.items;
+    return schema;
+}
+
+test "combining schemas: file columns named like a partition key are hidden" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    // Types that would clash, and an unsupported one, never combine.
+    const s = try combineWithKeys(a, &d, &.{
+        &.{ pcol("id", .integer), pcol("YEAR", .integer) },
+        &.{ pcol("year", .varchar), pcol("id", .integer), punsupported("Region", "INT16") },
+    }, &.{ "year", "region" });
+    try testing.expectEqual(1, s.columns.items.len);
+    try testing.expectEqualStrings("id", s.columns.items[0].name);
+    try testing.expectEqualSlices(?u32, &.{ 0, null }, s.maps.items[0]);
+    try testing.expectEqualSlices(?u32, &.{ null, 0, null }, s.maps.items[1]);
+}
+
+test "partition keys: union in order of first occurrence" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    var b: Binder = .{ .arena = a, .env = .{ .io = testing.io }, .text = "", .d = &d };
+    const keys = try b.partitionKeys(&.{ "m/other/c.parquet", "m/Region=us/year=2026/d.parquet", "m/year=2024/region=eu/a.parquet", "m/year=__HIVE_DEFAULT_PARTITION__/b.parquet" });
+    try testing.expectEqual(2, keys.names.len);
+    try testing.expectEqualStrings("Region", keys.names[0]);
+    try testing.expectEqualStrings("year", keys.names[1]);
+    try testing.expectEqualSlices(usize, &.{ 1, 1 }, keys.first_file);
+    try testing.expectEqual(null, keys.values[0][0]);
+    try testing.expectEqualStrings("us", keys.values[1][0].?);
+    try testing.expectEqualStrings("2024", keys.values[2][1].?);
+    try testing.expectEqualStrings("eu", keys.values[2][0].?);
+    try testing.expectEqual(null, keys.values[3][0]);
+    try testing.expectEqual(null, keys.values[3][1]);
+    // Values convert to their column's type; a value that does not is an
+    // internal error, not a panic.
+    try testing.expectEqual(Value{ .int = -3 }, try b.partitionValue("p", "-3", .bigint));
+    try testing.expectEqual(Value.null, try b.partitionValue("p", null, .bigint));
+    try testing.expectError(error.Sql, b.partitionValue("p", "01", .bigint));
+    try testing.expectEqual(types.Category.internal, d.category);
 }
 
 fn pcol(name: []const u8, t: SqlType) parquet.Column {

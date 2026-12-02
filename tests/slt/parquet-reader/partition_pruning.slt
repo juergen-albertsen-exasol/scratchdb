@@ -1,0 +1,47 @@
+# spec: openspec/specs/parquet-reader/spec.md — Skipping files by partition value
+
+# Scenario: A partition condition skips files
+query I
+SELECT n FROM 'testdata/hive/garbage/*/*.parquet' WHERE year = 2024
+----
+1
+2
+3
+
+query I
+SELECT n FROM 'testdata/hive/garbage/*/*.parquet' WHERE year < 2025
+----
+1
+2
+3
+
+query I
+SELECT n FROM 'testdata/hive/garbage/*/*.parquet' WHERE 2024 >= year AND n > 1
+----
+2
+3
+
+# Scenario: NULL partition values skip files
+query I
+SELECT n FROM 'testdata/hive/garbage/*/*.parquet' WHERE year IS NULL AND year IS NOT NULL
+----
+
+query I
+SELECT n FROM 'testdata/hive/garbage/*/*.parquet' WHERE (year IS NULL OR year = 2024) AND year IS NOT NULL
+----
+1
+2
+3
+
+# Scenario: Other conditions read every file
+query error Error \[io\]: .*broken\.parquet
+SELECT n FROM 'testdata/hive/garbage/*/*.parquet' WHERE year + 0 = 2024
+
+query error Error \[io\]: .*broken\.parquet
+SELECT n FROM 'testdata/hive/garbage/*/*.parquet' WHERE year = 2024 OR n = 5
+
+query error Error \[io\]: .*broken\.parquet
+SELECT n FROM 'testdata/hive/garbage/*/*.parquet' WHERE NOT (year <> 2024)
+
+query error Error \[io\]: .*broken\.parquet
+SELECT n FROM 'testdata/hive/garbage/*/*.parquet'

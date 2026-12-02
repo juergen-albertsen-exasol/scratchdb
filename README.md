@@ -53,8 +53,13 @@ matched files as one table, in path order: `*` and `?` within a directory,
 matched only when the pattern spells them out. Columns are matched by name
 across files; a file without a column gives NULL, and `INTEGER`/`BIGINT`
 and decimals widen to a common type. The virtual column `filename` holds
-each row's file (`WHERE filename = 'sales/2024.parquet'`). Only the column
-chunks a query uses are read, and row groups whose statistics rule out the
+each row's file (`WHERE filename = 'sales/2024.parquet'`). Partitioned
+directories become columns: `key=value` directories in a path
+(`sales/year=2024/region=eu/part-0.parquet`) give the columns `year` and
+`region` after the file's columns, `BIGINT` when every value is an integer
+and `VARCHAR` otherwise; `__HIVE_DEFAULT_PARTITION__` is NULL and `%XX`
+escapes are decoded. Only the column chunks a query uses are read, and
+files whose partition values, and row groups whose statistics, rule out the
 `WHERE` condition are skipped. Columns of type `BOOLEAN`, `INTEGER`, `BIGINT`,
 `DOUBLE`, `DECIMAL` and strings are read, in data pages of version 1 or 2,
 with every current Parquet encoding (`PLAIN`, dictionary, `RLE` booleans,

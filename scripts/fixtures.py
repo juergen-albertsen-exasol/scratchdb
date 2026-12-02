@@ -256,6 +256,51 @@ def pruning() -> pa.Table:
     )
 
 
+def ids(i: int) -> pa.Table:
+    return one_column("id", [i], pa.int32())
+
+
+def hive_sales(i: int) -> pa.Table:
+    schema = pa.schema([pa.field("id", pa.int32()), pa.field("amount", pa.int64())])
+    return pa.table({"id": [i], "amount": [i * 10]}, schema=schema)
+
+
+# testdata/hive/: partitioned directories, each written as given (never by
+# pyarrow's partitioned writer, so escapes and odd names stay exact). Paths
+# map to the single `id INT32` value of their file.
+HIVE_IDS = {
+    "mixed/other/c.parquet": 3,
+    "mixed/region=us/year=2026/d.parquet": 4,
+    "mixed/year=2024/region=eu/a.parquet": 1,
+    "mixed/year=2025/b.parquet": 2,
+    "fname/filename=p/x.parquet": 1,
+    "repeat/a=1/a=2/x.parquet": 1,
+    "case/YEAR=2/x.parquet": 2,
+    "case/Year=1/x.parquet": 1,
+    "odd/=1/x.parquet": 1,
+    "odd/k=a=b/x.parquet": 2,
+    "types/int/n=-3/x.parquet": 2,
+    "types/int/n=1/x.parquet": 1,
+    "types/int/n=__HIVE_DEFAULT_PARTITION__/x.parquet": 3,
+    "types/zero/m=01/x.parquet": 1,
+    "types/zero/m=10/x.parquet": 2,
+    "types/big/g=1/x.parquet": 1,
+    "types/big/g=99999999999999999999/x.parquet": 2,
+    "types/dec/d=1.5/x.parquet": 1,
+    "types/dec/d=2/x.parquet": 2,
+    "types/date/c=2024-01-15/x.parquet": 1,
+    "types/nulls/k=__HIVE_DEFAULT_PARTITION__/x.parquet": 1,
+    "text/v=a%2Fb%20c/x.parquet": 1,
+    "text/v=%C3%A4/x.parquet": 2,
+    "text/v=a%zz/x.parquet": 3,
+    "text/v=a+b/x.parquet": 4,
+    "text/v=%FF/x.parquet": 5,
+    "text/v=/x.parquet": 6,
+    "text/v=NULL/x.parquet": 7,
+    "key/my%20key=1/x.parquet": 1,
+}
+
+
 def damage_row_group(path: pathlib.Path, row_group: int) -> None:
     """Overwrites the bytes of every column chunk of one row group with 0xAB;
     the footer (and its statistics) stays intact."""
@@ -371,6 +416,18 @@ def main() -> None:
     write(out, "garbage/good.parquet", one_column("n", [1, 2, 3], pa.int64()), write_statistics=True)
     write(out, "garbage/broken.parquet", one_column("n", [4, 5, 6], pa.int64()), write_statistics=True)
     damage_row_group(out / "garbage/broken.parquet", 0)
+    for i, part in enumerate(["year=2024/region=eu", "year=2024/region=us", "year=2025/region=eu", "year=__HIVE_DEFAULT_PARTITION__/region=us"]):
+        write(out, f"hive/sales/{part}/part-0.parquet", hive_sales(i + 1))
+    for name, i in HIVE_IDS.items():
+        write(out, f"hive/{name}", ids(i))
+    clash_2024 = pa.schema([pa.field("id", pa.int32()), pa.field("YEAR", pa.int32())])
+    write(out, "hive/clash/year=2024/x.parquet", pa.table({"id": [1], "YEAR": [1999]}, schema=clash_2024))
+    clash_2025 = pa.schema([pa.field("id", pa.int32()), pa.field("year", pa.string())])
+    write(out, "hive/clash/year=2025/x.parquet", pa.table({"id": [2], "year": ["x"]}, schema=clash_2025))
+    write(out, "hive/garbage/year=2024/good.parquet", one_column("n", [1, 2, 3], pa.int64()), write_statistics=True)
+    for name in ["hive/garbage/year=2025/broken.parquet", "hive/garbage/nokey/broken.parquet"]:
+        write(out, name, one_column("n", [4, 5, 6], pa.int64()), write_statistics=True)
+        damage_row_group(out / name, 0)
     (out / "not_parquet.parquet").write_bytes(b"this is plain text, not a Parquet file\n")
     (out / "corrupt.parquet").write_bytes(corrupt())
 
