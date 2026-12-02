@@ -330,9 +330,8 @@ tool, needs the owner's confirmation.
 
 Release targets (`zig build dist`, not part of the gate), for now:
 `x86_64-linux-gnu.2.28` and `aarch64-macos`. Linux arm64 and Windows
-x86_64 are later targets, Intel Macs are none (see "Platforms" in
-`ROADMAP.md`); until Windows is a target, Windows users run the Linux
-build in WSL. Linux builds link glibc 2.28 dynamically, so extensions
+x86_64 (native, not through WSL) are later targets, Intel Macs are none
+(see "Platforms" in `ROADMAP.md`). Linux builds link glibc 2.28 dynamically, so extensions
 load through `dlopen` (static builds cannot load libraries); Zig
 cross-compiles against that glibc version without a sysroot.
 
