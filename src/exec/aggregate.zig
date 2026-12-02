@@ -1,0 +1,641 @@
+//! Hash aggregation (design D3, D4 of zig-aggregation): the second pipeline
+//! breaker. A grouped query level pushes its source's batches here; per
+//! batch, the level's `WHERE` selects rows, the keys and aggregate
+//! arguments are evaluated on them, every row is found or added in the
+//! group table (`hash.GroupTable`, so NULL keys form one group), and each
+//! aggregate's state of the row's group is updated with a typed loop.
+//! Without keys every row belongs to group 0, with no hashing. When the
+//! source has ended, `finish` pushes one row per group (keys, then
+//! aggregate results; groups in insertion order) in batches of at most
+//! `batch_size` into the level's post-stage.
+//!
+//! States are struct-of-arrays per aggregate, grown with the group count.
+//! `DISTINCT` aggregates have a second group table per aggregate, keyed on
+//! (group id, arguments); a row updates the state only when it adds a new
+//! entry there. Extension aggregates keep `state_size` bytes per group in
+//! one aligned buffer and are called once per batch (`update`) and once
+//! per output batch (`finalize`); `deinit` calls their `destroy`.
+//!
+//! Memory: groups, states and `DISTINCT` tables come from the allocator
+//! given to `init` (the session's accounting allocator) and live until
+//! `deinit`; per-batch work lives in an arena reset between batches.
+const std = @import("std");
+const types = @import("../types.zig");
+const bound = @import("../plan/bound.zig");
+const vector = @import("vector.zig");
+const eval_mod = @import("eval.zig");
+const hash = @import("hash.zig");
+const external = @import("external.zig");
+const abi = @import("../plan/functions.zig").abi;
+const Vector = vector.Vector;
+const Batch = vector.Batch;
+const Rows = vector.Rows;
+const Sink = vector.Sink;
+const Flow = vector.Flow;
+const SqlType = types.SqlType;
+const Diagnostic = types.Diagnostic;
+
+pub const Error = error{ Sql, OutOfMemory };
+
+/// 10^38: a `DECIMAL(38,s)` sum must stay below it in magnitude.
+const decimal_bound: i128 = std.math.pow(i128, 10, 38);
+
+pub const Aggregate = struct {
+    gpa: std.mem.Allocator,
+    d: *Diagnostic,
+    text: []const u8,
+    aggregation: *const bound.Aggregation,
+    /// The level's `WHERE`, over the source's columns.
+    filter: ?*const bound.Expr,
+    key_types: []SqlType,
+    groups: hash.GroupTable,
+    /// Number of groups (also without keys: then 1).
+    group_count: u32,
+    states: []State,
+    /// Owned strings of `min`/`max` over `VARCHAR`.
+    storage: std.heap.ArenaAllocator,
+    batch_arena: std.heap.ArenaAllocator,
+
+    pub fn init(gpa: std.mem.Allocator, g: *const bound.Aggregation, filter: ?*const bound.Expr, text: []const u8, d: *Diagnostic) Error!Aggregate {
+        const key_types = try gpa.alloc(SqlType, g.keys.len);
+        errdefer gpa.free(key_types);
+        for (key_types, g.keys) |*t, k| t.* = k.type;
+        const states = try gpa.alloc(State, g.aggregates.len);
+        errdefer gpa.free(states);
+        for (states, g.aggregates) |*s, *call| s.* = State.init(gpa, call);
+        var a: Aggregate = .{
+            .gpa = gpa,
+            .d = d,
+            .text = text,
+            .aggregation = g,
+            .filter = filter,
+            .key_types = key_types,
+            .groups = .init(gpa, key_types),
+            .group_count = 0,
+            .states = states,
+            .storage = .init(gpa),
+            .batch_arena = .init(gpa),
+        };
+        // Without keys, the one group exists even when no row arrives.
+        if (g.keys.len == 0) {
+            errdefer a.deinit();
+            try a.grow(1);
+        }
+        return a;
+    }
+
+    pub fn deinit(a: *Aggregate) void {
+        for (a.states) |*s| s.deinit(a.gpa);
+        a.gpa.free(a.states);
+        a.gpa.free(a.key_types);
+        a.groups.deinit();
+        a.storage.deinit();
+        a.batch_arena.deinit();
+    }
+
+    pub fn sink(a: *Aggregate) Sink {
+        return .{ .ctx = a, .push = push };
+    }
+
+    /// Adds states for groups up to `count`.
+    fn grow(a: *Aggregate, count: u32) Error!void {
+        if (count <= a.group_count) return;
+        for (a.states) |*s| try s.grow(a.gpa, a.batch_arena.allocator(), a.d, count);
+        a.group_count = count;
+    }
+
+    fn push(ctx: *anyopaque, input: *const Batch) Error!Flow {
+        const a: *Aggregate = @ptrCast(@alignCast(ctx));
+        _ = a.batch_arena.reset(.retain_capacity);
+        const ba = a.batch_arena.allocator();
+        const ec: eval_mod.Context = .{ .arena = ba, .d = a.d, .text = a.text };
+
+        const rows = (try selectRows(&ec, a.filter, input)) orelse return .more;
+        const n = rows.count;
+        const ids = try ba.alloc(u32, n);
+        if (a.aggregation.keys.len == 0) {
+            @memset(ids, 0);
+        } else {
+            const keys = try ba.alloc(Vector, a.aggregation.keys.len);
+            for (keys, a.aggregation.keys) |*k, e| k.* = try eval_mod.eval(&ec, e, input, rows);
+            const sel = try ba.alloc(u16, n);
+            var added: u32 = 0;
+            for (ids, 0..) |*id, ii| {
+                const found = try a.groups.findOrInsert(keys, @intCast(ii));
+                id.* = found.id;
+                if (found.new) {
+                    sel[added] = @intCast(ii);
+                    added += 1;
+                }
+            }
+            try a.groups.commit(keys, sel[0..added]);
+            try a.grow(a.groups.count());
+        }
+        for (a.states, a.aggregation.aggregates) |*s, *call| {
+            const args = try ba.alloc(Vector, call.args.len);
+            for (args, call.args) |*v, e| v.* = try eval_mod.eval(&ec, e, input, rows);
+            try s.update(a, ba, args, ids);
+        }
+        // Hash aggregation needs all of its input.
+        return .more;
+    }
+
+    /// Pushes one row per group into `downstream` (design D3). Stops early
+    /// when `downstream` answers `stop`.
+    pub fn finish(a: *Aggregate, downstream: Sink) Error!void {
+        const k = a.aggregation.keys.len;
+        var start: u32 = 0;
+        while (start < a.group_count) {
+            _ = a.batch_arena.reset(.retain_capacity);
+            const ba = a.batch_arena.allocator();
+            const len = @min(vector.batch_size, a.group_count - start);
+            const columns = try ba.alloc(Vector, k + a.states.len);
+            for (columns[0..k], a.key_types, 0..) |*col, t, c| {
+                col.* = try Vector.init(ba, t, len);
+                for (0..len) |i| {
+                    const r = a.groups.row(start + @as(u32, @intCast(i)));
+                    try col.set(ba, @intCast(i), r.columns[c].get(r.row));
+                }
+            }
+            for (columns[k..], a.states) |*col, *s| col.* = try s.finalize(a, ba, start, len);
+            const batch: Batch = .{ .len = len, .columns = columns };
+            if (try downstream.send(&batch) == .stop) return;
+            start += len;
+        }
+    }
+
+    fn overflow(a: *const Aggregate, call: *const bound.AggregateCall) Error {
+        return a.d.failHint(.execution, "overflow in {s}: the result does not fit {f}", .{ call.span.text(a.text), call.type }, "for a DOUBLE sum, check the values; for a DECIMAL sum, scale the values down first", .{});
+    }
+};
+
+/// The rows of `input` for which `filter` is true; all rows without a
+/// filter; null when none is.
+pub fn selectRows(ec: *const eval_mod.Context, filter: ?*const bound.Expr, input: *const Batch) Error!?Rows {
+    const f = filter orelse return .{ .count = input.len };
+    const keep = try eval_mod.eval(ec, f, input, .{ .count = input.len });
+    const sel = try ec.arena.alloc(u16, input.len);
+    var n: u32 = 0;
+    for (0..input.len) |ii| {
+        const i: u32 = @intCast(ii);
+        const v = keep.get(i);
+        if (v == .boolean and v.boolean) {
+            sel[n] = @intCast(i);
+            n += 1;
+        }
+    }
+    if (n == 0) return null;
+    if (n == input.len) return .{ .count = n };
+    return .{ .count = n, .sel = sel[0..n] };
+}
+
+/// Per group: a value and whether one was seen.
+fn Acc(comptime T: type) type {
+    return struct {
+        value: std.ArrayList(T) = .empty,
+        seen: std.ArrayList(bool) = .empty,
+
+        fn grow(s: *@This(), gpa: std.mem.Allocator, count: u32) error{OutOfMemory}!void {
+            const old = s.value.items.len;
+            try s.value.resize(gpa, count);
+            try s.seen.resize(gpa, count);
+            @memset(s.value.items[old..], std.mem.zeroes(T));
+            @memset(s.seen.items[old..], false);
+        }
+
+        fn deinit(s: *@This(), gpa: std.mem.Allocator) void {
+            s.value.deinit(gpa);
+            s.seen.deinit(gpa);
+        }
+    };
+}
+
+/// A sum and a count per group.
+fn Avg(comptime T: type) type {
+    return struct {
+        sum: std.ArrayList(T) = .empty,
+        count: std.ArrayList(i64) = .empty,
+
+        fn grow(s: *@This(), gpa: std.mem.Allocator, n: u32) error{OutOfMemory}!void {
+            const old = s.sum.items.len;
+            try s.sum.resize(gpa, n);
+            try s.count.resize(gpa, n);
+            @memset(s.sum.items[old..], 0);
+            @memset(s.count.items[old..], 0);
+        }
+
+        fn deinit(s: *@This(), gpa: std.mem.Allocator) void {
+            s.sum.deinit(gpa);
+            s.count.deinit(gpa);
+        }
+    };
+}
+
+/// A `VARCHAR` minimum or maximum, owned by the aggregate's storage.
+const OwnedString = struct {
+    ptr: ?[*]u8 = null,
+    len: u32 = 0,
+    cap: u32 = 0,
+
+    fn slice(s: OwnedString) []const u8 {
+        const p = s.ptr orelse return "";
+        return p[0..s.len];
+    }
+};
+
+/// An extension aggregate's states: `stride` bytes per group in one buffer.
+const External = struct {
+    calls: external.AggregateCalls,
+    bytes: std.ArrayListAligned(u8, .fromByteUnits(abi.max_state_align)) = .empty,
+    stride: usize,
+    /// Groups whose states exist (and get `destroy`).
+    count: u32 = 0,
+
+    fn pointers(e: *const External, a: std.mem.Allocator, ids: []const u32) error{OutOfMemory}![]*anyopaque {
+        const out = try a.alloc(*anyopaque, ids.len);
+        for (out, ids) |*p, id| p.* = @ptrCast(e.bytes.items.ptr + id * e.stride);
+        return out;
+    }
+
+    fn range(e: *const External, a: std.mem.Allocator, start: u32, len: u32) error{OutOfMemory}![]*anyopaque {
+        const out = try a.alloc(*anyopaque, len);
+        for (out, 0..) |*p, i| p.* = @ptrCast(e.bytes.items.ptr + (start + i) * e.stride);
+        return out;
+    }
+};
+
+const State = struct {
+    call: *const bound.AggregateCall,
+    kind: Kind,
+    /// For `DISTINCT`: the (group id, arguments) seen so far.
+    seen: ?hash.GroupTable = null,
+    seen_types: []SqlType = &.{},
+
+    const Kind = union(enum) {
+        count: std.ArrayList(i64),
+        /// `sum(INTEGER)`: checked `BIGINT`.
+        sum_bigint: Acc(i64),
+        /// `sum(BIGINT)`, `sum(DECIMAL)`: `DECIMAL(38,s)`.
+        sum_decimal: Acc(i128),
+        sum_double: Acc(f64),
+        avg_decimal: Avg(i128),
+        avg_double: Avg(f64),
+        /// `min`/`max` of integers, decimals and booleans, held as `i128`.
+        min_max_int: Acc(i128),
+        min_max_double: Acc(f64),
+        min_max_string: Acc(OwnedString),
+        /// `min`/`max` of NULL: always NULL.
+        min_max_null,
+        external: External,
+    };
+
+    fn init(gpa: std.mem.Allocator, call: *const bound.AggregateCall) State {
+        const arg_type: SqlType = if (call.args.len > 0) call.args[0].type else .null;
+        const kind: Kind = switch (call.function) {
+            .count_star, .count => .{ .count = .empty },
+            .sum => switch (arg_type) {
+                .integer => .{ .sum_bigint = .{} },
+                .double => .{ .sum_double = .{} },
+                else => .{ .sum_decimal = .{} },
+            },
+            .avg => if (arg_type == .double) .{ .avg_double = .{} } else .{ .avg_decimal = .{} },
+            .min, .max => switch (arg_type.physical()) {
+                .none => .min_max_null,
+                .f64 => .{ .min_max_double = .{} },
+                .string => .{ .min_max_string = .{} },
+                else => .{ .min_max_int = .{} },
+            },
+            .external => |f| blk: {
+                const fns = &f.kind.aggregate;
+                break :blk .{ .external = .{
+                    .calls = .of(f, gpa),
+                    .stride = @max(1, std.mem.alignForward(usize, fns.state_size, fns.state_align)),
+                } };
+            },
+        };
+        return .{ .call = call, .kind = kind };
+    }
+
+    fn deinit(s: *State, gpa: std.mem.Allocator) void {
+        switch (s.kind) {
+            .count => |*c| c.deinit(gpa),
+            .min_max_null => {},
+            .external => |*e| {
+                if (e.count > 0) {
+                    // `destroy` on every state, in slices of pointers on the stack.
+                    var buf: [256]*anyopaque = undefined;
+                    var start: u32 = 0;
+                    while (start < e.count) {
+                        const len: u32 = @min(buf.len, e.count - start);
+                        for (buf[0..len], 0..) |*p, i| p.* = @ptrCast(e.bytes.items.ptr + (start + i) * e.stride);
+                        e.calls.destroy(buf[0..len]);
+                        start += len;
+                    }
+                }
+                e.bytes.deinit(gpa);
+            },
+            inline else => |*x| x.deinit(gpa),
+        }
+        if (s.seen) |*t| t.deinit();
+        gpa.free(s.seen_types);
+    }
+
+    fn grow(s: *State, gpa: std.mem.Allocator, ba: std.mem.Allocator, d: *Diagnostic, count: u32) Error!void {
+        switch (s.kind) {
+            .count => |*c| {
+                const old = c.items.len;
+                try c.resize(gpa, count);
+                @memset(c.items[old..], 0);
+            },
+            .min_max_null => {},
+            .external => |*e| {
+                const old = e.count;
+                try e.bytes.resize(gpa, count * e.stride);
+                @memset(e.bytes.items[old * e.stride ..], 0);
+                // From here on these states get `destroy`, even if `init` fails.
+                e.count = count;
+                try e.calls.init(ba, d, try e.range(ba, old, count - old));
+            },
+            inline else => |*x| try x.grow(gpa, count),
+        }
+    }
+
+    /// Adds the rows of a batch: `args` are dense over its rows, `ids` the
+    /// rows' groups.
+    fn update(s: *State, a: *Aggregate, ba: std.mem.Allocator, args: []const Vector, ids: []const u32) Error!void {
+        const n: u32 = @intCast(ids.len);
+        const receive_nulls = switch (s.call.function) {
+            .external => |f| f.kind.aggregate.flags & abi.aggregate_receive_nulls != 0,
+            else => false,
+        };
+        // Rows with a NULL argument are skipped (unless the function asks
+        // for them); with DISTINCT, also rows seen before in their group.
+        var rows: Rows = .{ .count = n };
+        if (s.call.distinct) {
+            rows = try s.distinctRows(a.gpa, ba, args, ids, receive_nulls);
+        } else if (!receive_nulls and args.len > 0) {
+            rows = try validRows(ba, args, n);
+        }
+        if (rows.count == 0) return;
+        switch (s.kind) {
+            // For count(x), `rows` holds only the rows with a value.
+            .count => |*c| for (0..rows.count) |i| {
+                c.items[ids[rows.index(@intCast(i))]] += 1;
+            },
+            .sum_bigint => |*acc| {
+                const v = &args[0];
+                const data = v.data.i32;
+                for (0..rows.count) |ii| {
+                    const r = rows.index(@intCast(ii));
+                    const g = ids[r];
+                    const x: i64 = data[slot(v, r)];
+                    acc.value.items[g] = std.math.add(i64, acc.value.items[g], x) catch return a.overflow(s.call);
+                    acc.seen.items[g] = true;
+                }
+            },
+            .sum_decimal => |*acc| switch (args[0].data) {
+                inline .i64, .i128 => |data| {
+                    const v = &args[0];
+                    for (0..rows.count) |ii| {
+                        const r = rows.index(@intCast(ii));
+                        const g = ids[r];
+                        const sum, const carry = @addWithOverflow(acc.value.items[g], @as(i128, data[slot(v, r)]));
+                        if (carry != 0 or sum >= decimal_bound or sum <= -decimal_bound) return a.overflow(s.call);
+                        acc.value.items[g] = sum;
+                        acc.seen.items[g] = true;
+                    }
+                },
+                else => return a.d.fail(.internal, "sum over {f}", .{args[0].type}),
+            },
+            .sum_double => |*acc| {
+                const v = &args[0];
+                const data = v.data.f64;
+                for (0..rows.count) |ii| {
+                    const r = rows.index(@intCast(ii));
+                    const g = ids[r];
+                    const x = data[slot(v, r)];
+                    const old = acc.value.items[g];
+                    const sum = old + x;
+                    if (std.math.isInf(sum) and !std.math.isInf(old) and !std.math.isInf(x)) return a.overflow(s.call);
+                    acc.value.items[g] = sum;
+                    acc.seen.items[g] = true;
+                }
+            },
+            .avg_decimal => |*avg| switch (args[0].data) {
+                inline .i64, .i128 => |data| {
+                    const v = &args[0];
+                    for (0..rows.count) |ii| {
+                        const r = rows.index(@intCast(ii));
+                        const g = ids[r];
+                        const sum, const carry = @addWithOverflow(avg.sum.items[g], @as(i128, data[slot(v, r)]));
+                        if (carry != 0) return a.overflow(s.call);
+                        avg.sum.items[g] = sum;
+                        avg.count.items[g] += 1;
+                    }
+                },
+                else => return a.d.fail(.internal, "avg over {f}", .{args[0].type}),
+            },
+            .avg_double => |*avg| {
+                const v = &args[0];
+                const data = v.data.f64;
+                for (0..rows.count) |ii| {
+                    const r = rows.index(@intCast(ii));
+                    const g = ids[r];
+                    const x = data[slot(v, r)];
+                    const old = avg.sum.items[g];
+                    const sum = old + x;
+                    if (std.math.isInf(sum) and !std.math.isInf(old) and !std.math.isInf(x)) return a.overflow(s.call);
+                    avg.sum.items[g] = sum;
+                    avg.count.items[g] += 1;
+                }
+            },
+            .min_max_int => |*acc| {
+                const want: std.math.Order = if (s.call.function == .min) .lt else .gt;
+                switch (args[0].data) {
+                    inline .boolean, .i32, .i64, .i128 => |data| {
+                        const v = &args[0];
+                        for (0..rows.count) |ii| {
+                            const r = rows.index(@intCast(ii));
+                            const g = ids[r];
+                            const x: i128 = data[slot(v, r)];
+                            if (!acc.seen.items[g] or std.math.order(x, acc.value.items[g]) == want) {
+                                acc.value.items[g] = x;
+                                acc.seen.items[g] = true;
+                            }
+                        }
+                    },
+                    else => return a.d.fail(.internal, "{s} over {f}", .{ s.call.function.name(), args[0].type }),
+                }
+            },
+            .min_max_double => |*acc| {
+                const want: std.math.Order = if (s.call.function == .min) .lt else .gt;
+                const v = &args[0];
+                const data = v.data.f64;
+                for (0..rows.count) |ii| {
+                    const r = rows.index(@intCast(ii));
+                    const g = ids[r];
+                    const x = data[slot(v, r)];
+                    if (!acc.seen.items[g] or eval_mod.orderDouble(x, acc.value.items[g]) == want) {
+                        acc.value.items[g] = x;
+                        acc.seen.items[g] = true;
+                    }
+                }
+            },
+            .min_max_string => |*acc| {
+                const want: std.math.Order = if (s.call.function == .min) .lt else .gt;
+                const v = &args[0];
+                const data = v.data.string;
+                const storage = a.storage.allocator();
+                for (0..rows.count) |ii| {
+                    const r = rows.index(@intCast(ii));
+                    const g = ids[r];
+                    const x = data[slot(v, r)].slice();
+                    const cur = &acc.value.items[g];
+                    if (acc.seen.items[g] and std.mem.order(u8, x, cur.slice()) != want) continue;
+                    if (x.len > cur.cap) {
+                        // Twice the size, so that growing strings reallocate rarely (design D4).
+                        const need: u32 = @intCast(x.len);
+                        const cap = std.math.mul(u32, need, 2) catch need;
+                        const buf = try storage.alloc(u8, cap);
+                        cur.* = .{ .ptr = buf.ptr, .len = 0, .cap = cap };
+                    }
+                    if (x.len > 0) @memcpy(cur.ptr.?[0..x.len], x);
+                    cur.len = @intCast(x.len);
+                    acc.seen.items[g] = true;
+                }
+            },
+            .min_max_null => {},
+            .external => |*e| {
+                const m = rows.count;
+                const dense = try ba.alloc(Vector, args.len);
+                for (dense, args) |*dv, *src| dv.* = try eval_mod.gather(ba, src, rows);
+                const row_ids = try ba.alloc(u32, m);
+                for (row_ids, 0..) |*id, i| id.* = ids[rows.index(@intCast(i))];
+                try e.calls.update(ba, a.d, dense, try e.pointers(ba, row_ids));
+            },
+        }
+    }
+
+    /// The rows whose (group, arguments) were not seen before; with
+    /// `keep_nulls` false, rows with a NULL argument are left out first.
+    fn distinctRows(s: *State, gpa: std.mem.Allocator, ba: std.mem.Allocator, args: []const Vector, ids: []const u32, keep_nulls: bool) Error!Rows {
+        const n: u32 = @intCast(ids.len);
+        if (s.seen == null) {
+            s.seen_types = try gpa.alloc(SqlType, args.len + 1);
+            s.seen_types[0] = .bigint;
+            for (s.seen_types[1..], s.call.args) |*t, e| t.* = e.type;
+            s.seen = .init(gpa, s.seen_types);
+        }
+        const table = &s.seen.?;
+        const columns = try ba.alloc(Vector, args.len + 1);
+        columns[0] = try Vector.init(ba, .bigint, n);
+        for (ids, 0..) |id, i| {
+            columns[0].data.i64[i] = id;
+            columns[0].setValid(@intCast(i), true);
+        }
+        @memcpy(columns[1..], args);
+        const sel = try ba.alloc(u16, n);
+        var added: u32 = 0;
+        rows: for (0..n) |ii| {
+            const i: u32 = @intCast(ii);
+            if (!keep_nulls) {
+                for (args) |*v| if (!v.isValid(i)) continue :rows;
+            }
+            if ((try table.findOrInsert(columns, i)).new) {
+                sel[added] = @intCast(i);
+                added += 1;
+            }
+        }
+        try table.commit(columns, sel[0..added]);
+        return .{ .count = added, .sel = sel[0..added] };
+    }
+
+    /// One result per group `start..start+len`.
+    fn finalize(s: *State, a: *Aggregate, ba: std.mem.Allocator, start: u32, len: u32) Error!Vector {
+        var out = try Vector.init(ba, s.call.type, len);
+        switch (s.kind) {
+            .count => |c| for (0..len) |i| {
+                out.data.i64[i] = c.items[start + i];
+                out.setValid(@intCast(i), true);
+            },
+            .sum_bigint => |acc| for (0..len) |i| {
+                if (!acc.seen.items[start + i]) continue;
+                out.data.i64[i] = acc.value.items[start + i];
+                out.setValid(@intCast(i), true);
+            },
+            .sum_decimal => |acc| for (0..len) |i| {
+                if (!acc.seen.items[start + i]) continue;
+                out.data.i128[i] = acc.value.items[start + i];
+                out.setValid(@intCast(i), true);
+            },
+            .sum_double => |acc| for (0..len) |i| {
+                if (!acc.seen.items[start + i]) continue;
+                out.data.f64[i] = acc.value.items[start + i];
+                out.setValid(@intCast(i), true);
+            },
+            .avg_decimal => |avg| {
+                const scale: u8 = switch (s.call.args[0].type) {
+                    .decimal => |dt| dt.scale,
+                    else => 0,
+                };
+                const divisor = std.math.pow(f64, 10, @floatFromInt(scale));
+                for (0..len) |i| {
+                    const count = avg.count.items[start + i];
+                    if (count == 0) continue;
+                    // One division, so the result is rounded once.
+                    const sum: f64 = @floatFromInt(avg.sum.items[start + i]);
+                    out.data.f64[i] = sum / (@as(f64, @floatFromInt(count)) * divisor);
+                    out.setValid(@intCast(i), true);
+                }
+            },
+            .avg_double => |avg| for (0..len) |i| {
+                const count = avg.count.items[start + i];
+                if (count == 0) continue;
+                out.data.f64[i] = avg.sum.items[start + i] / @as(f64, @floatFromInt(count));
+                out.setValid(@intCast(i), true);
+            },
+            .min_max_int => |acc| for (0..len) |i| {
+                if (!acc.seen.items[start + i]) continue;
+                const x = acc.value.items[start + i];
+                switch (out.data) {
+                    .boolean => |dst| dst[i] = @intCast(x),
+                    .i32 => |dst| dst[i] = @intCast(x),
+                    .i64 => |dst| dst[i] = @intCast(x),
+                    .i128 => |dst| dst[i] = x,
+                    else => return a.d.fail(.internal, "{s} of {f}", .{ s.call.function.name(), s.call.type }),
+                }
+                out.setValid(@intCast(i), true);
+            },
+            .min_max_double => |acc| for (0..len) |i| {
+                if (!acc.seen.items[start + i]) continue;
+                out.data.f64[i] = acc.value.items[start + i];
+                out.setValid(@intCast(i), true);
+            },
+            .min_max_string => |acc| for (0..len) |i| {
+                if (!acc.seen.items[start + i]) continue;
+                try out.set(ba, @intCast(i), .{ .varchar = acc.value.items[start + i].slice() });
+            },
+            .min_max_null => {},
+            .external => |*e| return e.calls.finalize(ba, a.d, try e.range(ba, start, len)),
+        }
+        return out;
+    }
+};
+
+fn slot(v: *const Vector, row: u32) u32 {
+    return if (v.constant) 0 else row;
+}
+
+/// The rows where every argument has a value.
+fn validRows(ba: std.mem.Allocator, args: []const Vector, n: u32) error{OutOfMemory}!Rows {
+    const sel = try ba.alloc(u16, n);
+    var m: u32 = 0;
+    rows: for (0..n) |ii| {
+        const i: u32 = @intCast(ii);
+        for (args) |*v| if (!v.isValid(i)) continue :rows;
+        sel[m] = @intCast(i);
+        m += 1;
+    }
+    if (m == n) return .{ .count = n };
+    return .{ .count = m, .sel = sel[0..m] };
+}

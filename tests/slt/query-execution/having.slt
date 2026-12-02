@@ -1,0 +1,41 @@
+# spec: openspec/specs/query-execution/spec.md — HAVING
+
+# Scenario: HAVING filters groups
+query II
+SELECT x, count(*) AS n FROM (VALUES (1), (2), (2)) AS t(x) GROUP BY x HAVING count(*) > 1
+----
+2 2
+
+query II
+SELECT x, count(*) AS n FROM (VALUES (1), (2), (2)) AS t(x) GROUP BY x HAVING n > 1
+----
+2 2
+
+# Scenario: An input column wins over an alias in HAVING
+query I
+SELECT count(*) AS x FROM (VALUES (5), (5), (7)) AS t(x) GROUP BY x HAVING x > 5
+----
+1
+
+# Scenario: NULL conditions drop groups
+query I
+SELECT x FROM (VALUES (1), (NULL)) AS t(x) GROUP BY x HAVING x > 0
+----
+1
+
+# Scenario: HAVING without GROUP BY
+query I
+SELECT count(*) AS n FROM (VALUES (1), (2)) AS t(x) HAVING count(*) > 5
+----
+
+query I
+SELECT count(*) AS n FROM (VALUES (1), (2)) AS t(x) HAVING true
+----
+2
+
+# Scenario: Invalid HAVING
+query error Error \[type\]:
+SELECT count(*) FROM (VALUES (1)) AS t(x) HAVING count(*)
+
+query error Error \[binding\]: .*x.*GROUP BY
+SELECT count(*) FROM (VALUES (1), (2)) AS t(x) HAVING x > 0

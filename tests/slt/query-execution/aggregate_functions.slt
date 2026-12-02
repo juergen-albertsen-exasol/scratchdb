@@ -1,0 +1,130 @@
+# spec: openspec/specs/query-execution/spec.md — Aggregate functions
+
+# Scenario: Aggregates ignore NULL
+query IIR
+SELECT COUNT(x) AS c, COUNT(*) AS n, SUM(x) AS s FROM (VALUES (1), (NULL), (2)) AS t(x)
+----
+2 3 3
+
+# Scenario: Aggregate over only NULLs
+query I
+SELECT SUM(x) AS s FROM (VALUES (CAST(NULL AS INTEGER))) AS t(x)
+----
+NULL
+
+# Scenario: Aggregates over no rows
+query IIRRII
+SELECT count(*) AS n, count(x) AS c, sum(x) AS s, avg(x) AS a, min(x) AS lo, max(x) AS hi FROM (VALUES (1)) AS t(x) WHERE x > 5
+----
+0 0 NULL NULL NULL NULL
+
+# Scenario: Result types
+query TTTTTTTTT
+SELECT typeof(count(*)), typeof(sum(i)), typeof(sum(b)), typeof(sum(d)), typeof(sum(f)), typeof(avg(i)), typeof(avg(d)), typeof(min(d)), typeof(max(s)) FROM (VALUES (CAST(1 AS INTEGER), CAST(1 AS BIGINT), CAST(1.5 AS DECIMAL(5,1)), CAST(1 AS DOUBLE), 'a')) AS t(i, b, d, f, s)
+----
+BIGINT BIGINT DECIMAL(38,0) DECIMAL(38,1) DOUBLE DOUBLE DOUBLE DECIMAL(5,1) VARCHAR
+
+# Scenario: sum widens beyond BIGINT
+query R
+SELECT sum(x) AS s FROM (VALUES (9223372036854775807), (1)) AS t(x)
+----
+9223372036854775808
+
+query I
+SELECT sum(x) AS s FROM (VALUES (CAST(2147483647 AS INTEGER)), (CAST(2147483647 AS INTEGER))) AS t(x)
+----
+4294967294
+
+# Scenario: sum overflow
+query error Error \[execution\]: .*overflow.*sum|Error \[execution\]: .*sum.*overflow
+SELECT sum(x) FROM (VALUES (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1)) AS t(x)
+
+query error Error \[execution\]: .*overflow.*sum|Error \[execution\]: .*sum.*overflow
+SELECT sum(x) FROM (VALUES (CAST('1e308' AS DOUBLE)), (CAST('1e308' AS DOUBLE))) AS t(x)
+
+query error Error \[execution\]: .*overflow.*avg|Error \[execution\]: .*avg.*overflow
+SELECT avg(x) FROM (VALUES (CAST('1e308' AS DOUBLE)), (CAST('1e308' AS DOUBLE))) AS t(x)
+
+# Scenario: avg is DOUBLE
+query R
+SELECT avg(x) AS a FROM (VALUES (1), (2)) AS t(x)
+----
+1.5
+
+query R
+SELECT avg(x) AS a FROM (VALUES (1.5), (2.0)) AS t(x)
+----
+1.75
+
+# NaN is the largest DOUBLE, as the comparison operators order it
+query RR
+SELECT min(d), max(d) FROM 'testdata/nan.parquet'
+----
+1.5 NaN
+
+# Scenario: min and max of each type
+query TT??RR
+SELECT min(s), max(s), min(b), max(b), min(n), max(n) FROM (VALUES ('b', true, 2.5), ('a', false, NULL), ('B', NULL, -1.5)) AS t(s, b, n)
+----
+B b false true -1.5 2.5
+
+# Scenario: DISTINCT and ALL inside aggregates
+query IRRII
+SELECT count(DISTINCT x), sum(DISTINCT x), avg(DISTINCT x), count(ALL x), min(DISTINCT x) FROM (VALUES (1), (1), (2), (NULL)) AS t(x)
+----
+2 3 1.5 3 1
+
+# Scenario: Aggregate columns are named after their text
+# (column names: Zig tests in src/session/)
+query ITI
+SELECT 1 + 2, upper('a'), count(*) FROM (VALUES (1)) AS t(x)
+----
+3 A 1
+
+# Scenario: Aggregates over a Parquet file
+query IIIRTT
+SELECT count(*), count(age), sum(age), avg(age), min(name), max(name) FROM 'testdata/people.parquet'
+----
+3 2 61 30.5 alice carol
+
+# Scenario: Aggregates across batches
+query IRIITT
+SELECT count(*), sum(n), count(s), count(DISTINCT n % 7), min(s), max(s) FROM 'testdata/many_rows.parquet'
+----
+5000 12497500 4285 7 value 1 value 999 with a long tail
+
+# Scenario: Wrong argument types
+query error Error \[type\]: .*sum.*VARCHAR
+SELECT sum(s) FROM (VALUES ('1')) AS t(s)
+
+query error Error \[type\]: .*avg.*BOOLEAN
+SELECT avg(b) FROM (VALUES (true)) AS t(b)
+
+query error Error \[type\]: .*sum
+SELECT sum('1')
+
+# Scenario: Wrong calls
+query error Error \[binding\]: .*count
+SELECT count(x, x) FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]: .*sum
+SELECT sum(*) FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]: .*count
+SELECT count() FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]: .*upper.*DISTINCT
+SELECT upper(DISTINCT 'a')
+
+query error Error \[binding\]: .*upper.*ALL
+SELECT upper(ALL 'a')
+
+query error Error \[syntax\]:
+SELECT count(DISTINCT *) FROM (VALUES (1)) AS t(x)
+
+query error Error \[syntax\]:
+SELECT count(ALL *) FROM (VALUES (1)) AS t(x)
+
+# Scenario: An error inside an argument
+query error Error \[execution\]:
+SELECT sum(10 / (x - 1)) FROM (VALUES (1), (2)) AS t(x)

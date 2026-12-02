@@ -96,7 +96,9 @@ pub const Expr = struct {
         is_null: struct { operand: *const Expr, negated: bool },
         case: struct { operand: ?*const Expr, whens: []const When, else_result: ?*const Expr },
         cast: struct { operand: *const Expr, type_name: TypeName },
-        call: struct { name: Name, args: []const *const Expr, star: bool },
+        /// `name(args)`, `name(*)`, or with `DISTINCT`/`ALL` before the
+        /// first argument (`count(DISTINCT x)`).
+        call: struct { name: Name, args: []const *const Expr, star: bool, distinct: bool = false, all: bool = false },
         /// `operand [NOT] BETWEEN low AND high`.
         between: struct { operand: *const Expr, low: *const Expr, high: *const Expr, negated: bool },
         /// `operand [NOT] IN (items)`; at least one item.
@@ -137,6 +139,9 @@ pub const Select = struct {
     items: []const SelectItem,
     from: ?TableRef,
     where: ?*const Expr,
+    /// `GROUP BY` keys; empty without `GROUP BY`.
+    group_by: []const *const Expr = &.{},
+    having: ?*const Expr = null,
     span: Span,
 };
 

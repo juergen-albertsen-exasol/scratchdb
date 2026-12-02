@@ -29,7 +29,6 @@ INSERT INTO people SELECT * FROM 'testdata/people.parquet'
 ----
 3
 
-onlyif aggregates
 onlyif tables
 query I
 SELECT count(*) FROM people

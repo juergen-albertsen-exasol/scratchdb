@@ -9,10 +9,13 @@ const SqlType = types.SqlType;
 
 /// Built-in scalar functions (the binder's table must match).
 pub const scalar_names = [_][]const u8{ "upper", "lower", "length", "coalesce", "nullif", "typeof" };
-/// Aggregate functions, reported as not supported yet until step 4.
-pub const aggregate_names = [_][]const u8{ "count", "sum", "avg", "min", "max", "array_agg" };
+/// Built-in aggregate functions.
+pub const aggregate_names = [_][]const u8{ "count", "sum", "avg", "min", "max" };
+/// Names of functions later steps add, reported as not supported yet and
+/// reserved now.
+pub const later_names = [_][]const u8{"array_agg"};
 /// Every name of a built-in function, compared case-insensitively.
-pub const builtin_names = scalar_names ++ aggregate_names;
+pub const builtin_names = scalar_names ++ aggregate_names ++ later_names;
 
 pub fn isBuiltin(name: []const u8) bool {
     for (builtin_names) |n| {
@@ -21,16 +24,22 @@ pub fn isBuiltin(name: []const u8) bool {
     return false;
 }
 
-/// A scalar function of a loaded extension.
+/// A function of a loaded extension.
 pub const ExternalFunction = struct {
     /// As registered.
     name: []const u8,
     args: []const SqlType,
     result: SqlType,
-    f: abi.ScalarFn,
+    kind: Kind,
     data: ?*anyopaque,
     /// The extension's path as written in `LOAD`, for messages.
     path: []const u8,
+
+    pub const Kind = union(enum) {
+        scalar: abi.ScalarFn,
+        /// A copy of the registered callbacks.
+        aggregate: abi.AggregateFns,
+    };
 };
 
 /// Append-only: functions are never removed (there is no `UNLOAD`), so
@@ -97,7 +106,7 @@ test "registry: append and case-insensitive lookup" {
         .name = "Hello",
         .args = &.{.varchar},
         .result = .varchar,
-        .f = noop,
+        .kind = .{ .scalar = noop },
         .data = null,
         .path = "x/hello.sdbx",
     }));

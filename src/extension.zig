@@ -18,6 +18,7 @@ pub const Call = wrapper.Call;
 pub const Column = wrapper.Column;
 pub const Strings = wrapper.Strings;
 pub const Builder = wrapper.Builder;
+pub const AggregateFns = wrapper.AggregateFns;
 
 /// Exports the extension's build id and entry point, which runs `init`.
 /// Call it once in the extension's root file: `comptime { declare(init); }`.

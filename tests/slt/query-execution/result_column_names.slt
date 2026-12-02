@@ -21,7 +21,6 @@ SELECT "x + 1" FROM (SELECT x + 1 FROM (VALUES (1)) AS t(x)) AS s
 2
 
 # Scenario: Grouping and ordering by expressions still work (reference scenario, for step 4)
-onlyif aggregates
 query II
 SELECT x % 2, count(*) FROM (VALUES (1), (2), (3)) AS t(x) GROUP BY x % 2 ORDER BY x % 2
 ----

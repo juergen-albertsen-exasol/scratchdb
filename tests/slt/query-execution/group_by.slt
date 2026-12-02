@@ -1,0 +1,112 @@
+# spec: openspec/specs/query-execution/spec.md — GROUP BY
+
+# Scenario: Grouping and ordering by expressions still work
+# (column names: Zig tests in src/session/)
+query II
+SELECT x % 2, count(*) FROM (VALUES (1), (2), (3)) AS t(x) GROUP BY x % 2 ORDER BY x % 2
+----
+0 1
+1 2
+
+# Scenario: NULL keys form one group
+query II
+SELECT x, count(*) AS n FROM (VALUES (1), (NULL), (NULL)) AS t(x) GROUP BY x ORDER BY x
+----
+1 1
+NULL 2
+
+# Scenario: Zeros of both signs are one group
+query I
+SELECT count(*) AS n FROM (VALUES (CAST('0' AS DOUBLE)), (CAST('-0' AS DOUBLE))) AS t(x) GROUP BY x
+----
+2
+
+# NaN is a group of its own (testdata/nan.parquet: d holds 1.5, NaN, NULL)
+query RI
+SELECT d, count(*) AS n FROM 'testdata/nan.parquet' GROUP BY d ORDER BY d
+----
+1.5 1
+NaN 1
+NULL 1
+
+# Scenario: Several keys
+query ITR
+SELECT x, y, sum(z) AS s FROM (VALUES (1, 'a', 10), (1, 'a', 5), (1, 'b', 1), (2, 'a', 7)) AS t(x, y, z) GROUP BY x, y ORDER BY x, y
+----
+1 a 15
+1 b 1
+2 a 7
+
+# Scenario: Positions and aliases
+query II
+SELECT x % 2 AS p, count(*) AS n FROM (VALUES (1), (2), (3)) AS t(x) GROUP BY 1 ORDER BY 1
+----
+0 1
+1 2
+
+query II
+SELECT x % 2 AS p, count(*) AS n FROM (VALUES (1), (2), (3)) AS t(x) GROUP BY p ORDER BY p
+----
+0 1
+1 2
+
+# Scenario: An input column wins over an alias
+query II
+SELECT -x AS x, count(*) AS n FROM (VALUES (1), (2), (2)) AS t(x) GROUP BY x ORDER BY 1
+----
+-2 2
+-1 1
+
+# Scenario: GROUP BY over no rows
+# (column names: Zig tests in src/session/)
+query II
+SELECT x, count(*) FROM (VALUES (1)) AS t(x) WHERE x > 5 GROUP BY x
+----
+
+# Scenario: Many groups across batches
+query IIII
+SELECT n % 3 AS k, count(*), min(n), max(n) FROM 'testdata/many_rows.parquet' GROUP BY k ORDER BY k
+----
+0 1667 0 4998
+1 1667 1 4999
+2 1666 2 4997
+
+query I
+SELECT count(*) AS g FROM (SELECT n % 2500 AS k, count(*) AS c FROM 'testdata/many_rows.parquet' GROUP BY k) AS t WHERE c = 2
+----
+2500
+
+query I
+SELECT count(*) AS g FROM (SELECT s FROM 'testdata/many_rows.parquet' GROUP BY s) AS t
+----
+4286
+
+# String keys, long and short, across batches
+query TI
+SELECT s, count(*) AS c FROM 'testdata/many_rows.parquet' WHERE n % 1000 = 3 OR n % 1000 = 1 GROUP BY s ORDER BY s
+----
+value 1 1
+value 1003 1
+value 2001 with a long tail 1
+value 2003 1
+value 3 with a long tail 1
+value 3001 1
+value 4001 1
+value 4003 1
+NULL 2
+
+# Scenario: Invalid keys
+query error Error \[binding\]: .*3
+SELECT x FROM (VALUES (1)) AS t(x) GROUP BY 3
+
+query error Error \[binding\]: .*GROUP BY
+SELECT count(*) FROM (VALUES (1)) AS t(x) GROUP BY 1
+
+query error Error \[binding\]: .*GROUP BY
+SELECT x FROM (VALUES (1)) AS t(x) GROUP BY count(*)
+
+query error Error \[binding\]: .*p
+SELECT x % 2 AS p FROM (VALUES (1)) AS t(x) GROUP BY p + 0
+
+query error Error \[binding\]: .*nope
+SELECT x FROM (VALUES (1)) AS t(x) GROUP BY nope

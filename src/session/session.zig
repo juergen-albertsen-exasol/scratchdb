@@ -282,6 +282,11 @@ test "column names and types through the session API" {
     try expectColumns(&s, "SELECT 1 + 2 AS three, 'a' || 'b' AS s", "three BIGINT | s VARCHAR");
     try expectColumns(&s, "VALUES (1, 'a'), (2, 'b')", "column1 BIGINT | column2 VARCHAR");
     try expectColumns(&s, "SELECT t.*, 0 AS z FROM (VALUES (1, 'a')) AS t(x, y)", "x BIGINT | y VARCHAR | z BIGINT");
+    // Aggregate functions: columns named after their text
+    try expectColumns(&s, "SELECT 1 + 2, upper('a'), count(*) FROM (VALUES (1)) AS t(x)", "1 + 2 BIGINT | upper('a') VARCHAR | count(*) BIGINT");
+    // GROUP BY: grouping and ordering by expressions; no rows keep their columns
+    try expectColumns(&s, "SELECT x % 2, count(*) FROM (VALUES (1), (2), (3)) AS t(x) GROUP BY x % 2 ORDER BY x % 2", "x % 2 BIGINT | count(*) BIGINT");
+    try expectColumns(&s, "SELECT x, count(*) FROM (VALUES (1)) AS t(x) WHERE x > 5 GROUP BY x", "x BIGINT | count(*) BIGINT");
 }
 
 test "failures carry category, message and hint" {

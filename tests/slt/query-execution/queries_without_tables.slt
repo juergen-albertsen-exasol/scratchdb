@@ -72,7 +72,6 @@ SELECT *
 # Scenario: CTE with window function (reference scenario, for step 4)
 onlyif cte
 onlyif window
-onlyif aggregates
 query II
 WITH t(x) AS (VALUES (1), (2), (3)) SELECT x, SUM(x) OVER (ORDER BY x) AS running FROM t ORDER BY x
 ----
@@ -93,3 +92,9 @@ SELECT t.x FROM 'testdata/people.parquet' AS t(x) WHERE t.x > 1
 ----
 2
 3
+
+# Scenario: All clauses together
+query II
+SELECT x % 2 AS p, count(*) AS n FROM (VALUES (1), (2), (3), (4), (5)) AS t(x) WHERE x > 1 GROUP BY p HAVING count(*) > 1 ORDER BY p DESC LIMIT 1
+----
+1 2

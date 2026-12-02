@@ -1,0 +1,72 @@
+# spec: openspec/specs/query-execution/spec.md — Grouped queries
+
+# Scenario: Expressions over keys and aggregates
+query III
+SELECT x + 1 AS y, x % 2 * 10 AS z, count(*) * 100 AS c FROM (VALUES (1), (2), (2)) AS t(x) GROUP BY x, x % 2 ORDER BY 1
+----
+2 10 100
+3 0 200
+
+# Scenario: Grouping without aggregates
+query I
+SELECT x FROM (VALUES (2), (1), (2)) AS t(x) GROUP BY x ORDER BY x
+----
+1
+2
+
+# Scenario: Ordering by an aggregate outside the select list
+query I
+SELECT x FROM (VALUES (1), (2), (2)) AS t(x) GROUP BY x ORDER BY count(*) DESC
+----
+2
+1
+
+# Scenario: DISTINCT, LIMIT and derived tables
+query I
+SELECT DISTINCT count(*) AS n FROM (VALUES (1), (2), (2), (3), (3)) AS t(x) GROUP BY x ORDER BY n
+----
+1
+2
+
+query II
+SELECT x, count(*) FROM (VALUES (1), (2), (2)) AS t(x) GROUP BY x ORDER BY x LIMIT 1
+----
+1 1
+
+query I
+SELECT max(n) AS m FROM (SELECT x, count(*) AS n FROM (VALUES (1), (2), (2)) AS t(x) GROUP BY x) AS g
+----
+2
+
+# LIMIT without ORDER BY, and OFFSET past every group
+query I
+SELECT count(*) FROM (SELECT x FROM 'testdata/many_rows.parquet' AS t(x) GROUP BY x LIMIT 3) AS s
+----
+3
+
+query I
+SELECT x FROM (VALUES (1), (2)) AS t(x) GROUP BY x OFFSET 5
+----
+
+# Scenario: Columns that are not grouped
+query error Error \[binding\]: .*y.*GROUP BY
+SELECT x, y FROM (VALUES (1, 2), (1, 3)) AS t(x, y) GROUP BY x
+
+query error Error \[binding\]: .*x.*GROUP BY
+SELECT count(*), x FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]: .*y.*GROUP BY
+SELECT * FROM (VALUES (1, 2)) AS t(x, y) GROUP BY x
+
+# Scenario: Misplaced aggregates
+query error Error \[binding\]: .*WHERE
+SELECT x FROM (VALUES (1)) AS t(x) WHERE count(*) > 0
+
+query error Error \[binding\]: .*nested
+SELECT sum(count(*)) FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]: .*aggregate
+VALUES (count(*))
+
+query error Error \[binding\]: .*aggregate
+SELECT 1 LIMIT count(*)

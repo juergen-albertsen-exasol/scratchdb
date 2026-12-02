@@ -6,8 +6,13 @@
 //!
 //! (design D3 of zig-filters-sorting-limits). A derived table does not
 //! break the pipeline: its last operator pushes into the first one of the
-//! query around it. The sort is the one breaker: a sink for the level's
-//! input, whose `finish` then pushes the sorted rows on.
+//! query around it. A grouped level (design D3 of zig-aggregation) runs as
+//!
+//!     filter → aggregate   ...source done...   aggregate.finish →
+//!         HAVING → project (+ hidden sort keys) → [distinct] → [sort | top-N] → [offset/limit]
+//!
+//! Sort and hash aggregation are the breakers: sinks for their input whose
+//! `finish` pushes their rows on once the source has ended.
 //!
 //! Every push returns a `Flow`: `stop` once a `LIMIT` has its rows. Each
 //! operator passes it upstream, and sources stop producing (the Parquet scan
@@ -16,8 +21,8 @@
 //! Memory: each stage has an arena that is reset (keeping its capacity) at
 //! the start of every batch, so working vectors are reused across batches.
 //! A batch pushed downstream is valid only during the push; sinks copy what
-//! they keep. Sort and distinct hold their rows in the allocator given to
-//! `run` (the session's accounting allocator).
+//! they keep. Sort, distinct and aggregation hold their rows in the
+//! allocator given to `run` (the session's accounting allocator).
 const std = @import("std");
 const types = @import("../types.zig");
 const bound = @import("../plan/bound.zig");
@@ -26,6 +31,7 @@ const eval_mod = @import("eval.zig");
 const scan = @import("scan.zig");
 const sort_mod = @import("sort.zig");
 const distinct_mod = @import("distinct.zig");
+const aggregate_mod = @import("aggregate.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Diagnostic = types.Diagnostic;
@@ -74,9 +80,24 @@ fn runQuery(gpa: std.mem.Allocator, env: Env, q: *const bound.Query, text: []con
         head = distinct.?.sink();
     }
 
-    var stage: Stage = .{ .arena = .init(gpa), .query = q, .text = text, .d = d, .downstream = head };
+    // Without grouping: filter and projection. With grouping: the filter
+    // runs in the aggregate, HAVING and projection after it.
+    var stage: Stage = .{
+        .arena = .init(gpa),
+        .filter = if (q.aggregation != null) q.having else q.filter,
+        .projections = q.projections,
+        .text = text,
+        .d = d,
+        .downstream = head,
+    };
     defer stage.arena.deinit();
-    const sink = stage.asSink();
+    var aggregate: ?aggregate_mod.Aggregate = null;
+    defer if (aggregate) |*ag| ag.deinit();
+    var sink = stage.asSink();
+    if (q.aggregation) |g| {
+        aggregate = try aggregate_mod.Aggregate.init(gpa, g, q.filter, text, d);
+        sink = aggregate.?.sink();
+    }
     switch (q.source) {
         .one_row => {
             const batch: Batch = .{ .len = 1, .columns = &.{} };
@@ -86,6 +107,7 @@ fn runQuery(gpa: std.mem.Allocator, env: Env, q: *const bound.Query, text: []con
         .query => |inner| try runQuery(gpa, env, inner, text, d, sink),
         .parquet => |p| try scan.push(gpa, .{ .io = env.io }, p, q.source_types, q.filter, d, sink),
     }
+    if (aggregate) |*ag| try ag.finish(stage.asSink());
     if (sort) |*so| try so.finish(tail);
 }
 
@@ -135,10 +157,12 @@ fn pushValues(gpa: std.mem.Allocator, rows: []const []const *const bound.Expr, c
     }
 }
 
-/// Filter and projection of one query level.
+/// Filter and projection of one query level (after aggregation: `HAVING`
+/// and projection over the grouped rows).
 const Stage = struct {
     arena: std.heap.ArenaAllocator,
-    query: *const bound.Query,
+    filter: ?*const bound.Expr,
+    projections: []const *const bound.Expr,
     text: []const u8,
     d: *Diagnostic,
     downstream: Sink,
@@ -153,24 +177,9 @@ const Stage = struct {
         const a = s.arena.allocator();
         const ec: eval_mod.Context = .{ .arena = a, .d = s.d, .text = s.text };
 
-        var rows: vector.Rows = .{ .count = input.len };
-        if (s.query.filter) |filter| {
-            const keep = try eval_mod.eval(&ec, filter, input, rows);
-            const sel = try a.alloc(u16, input.len);
-            var n: u32 = 0;
-            for (0..input.len) |ii| {
-                const i: u32 = @intCast(ii);
-                const v = keep.get(i);
-                if (v == .boolean and v.boolean) {
-                    sel[n] = @intCast(i);
-                    n += 1;
-                }
-            }
-            if (n == 0) return .more;
-            if (n < input.len) rows = .{ .count = n, .sel = sel[0..n] };
-        }
-        const columns = try a.alloc(Vector, s.query.projections.len);
-        for (columns, s.query.projections) |*col, p| col.* = try eval_mod.eval(&ec, p, input, rows);
+        const rows = (try aggregate_mod.selectRows(&ec, s.filter, input)) orelse return .more;
+        const columns = try a.alloc(Vector, s.projections.len);
+        for (columns, s.projections) |*col, p| col.* = try eval_mod.eval(&ec, p, input, rows);
         const output: Batch = .{ .len = rows.count, .columns = columns };
         return s.downstream.send(&output);
     }
@@ -329,4 +338,247 @@ test "an error stops the pipeline" {
     defer r.arena.deinit();
     try testing.expect(!r.ok);
     try testing.expectEqual(types.Category.execution, r.d.category);
+}
+
+/// `SELECT <select> FROM (VALUES (0), (1), ... (n-1)) AS t(x) <rest>`.
+fn runOverRange(r: *Run, select: []const u8, n: usize, rest: []const u8) !void {
+    var sql: std.ArrayList(u8) = .empty;
+    defer sql.deinit(testing.allocator);
+    try sql.print(testing.allocator, "SELECT {s} FROM (VALUES ", .{select});
+    for (0..n) |i| try sql.print(testing.allocator, "{s}({d})", .{ if (i == 0) "" else ", ", i });
+    try sql.print(testing.allocator, ") AS t(x) {s}", .{rest});
+    // The plan's text must outlive the run: keep it in the run's arena.
+    const text = try std.heap.page_allocator.dupe(u8, sql.items);
+    defer std.heap.page_allocator.free(text);
+    try runSql(r, text);
+}
+
+test "aggregation: more groups than a batch, output in batches, no leaks" {
+    var r: Run = undefined;
+    // Group 0 gets three rows, the others two.
+    const groups = 2098;
+    const n = 2 * groups + 1;
+    try runOverRange(&r, "x % 2098 AS k, count(*) AS c, min(x) AS lo, max(x), sum(x)", n, "GROUP BY x % 2098 ORDER BY 1");
+    defer r.arena.deinit();
+    try testing.expect(r.ok);
+    try testing.expectEqual(groups, r.sink.rows.items.len);
+    try testing.expectEqualStrings("0 3 0 4196 6294", r.sink.rows.items[0]);
+    try testing.expectEqualStrings("2097 2 2097 4195 6292", r.sink.rows.items[groups - 1]);
+}
+
+test "aggregation: long string keys and min/max strings across batches" {
+    var r: Run = undefined;
+    const n = 2 * vector.batch_size + 7;
+    try runOverRange(&r, "'a key longer than twelve bytes ' || (x % 3) AS k, count(*) AS c, min('value ' || x) AS lo, max('v' || x || ' with a long tail') AS hi", n, "GROUP BY k ORDER BY k");
+    defer r.arena.deinit();
+    try testing.expect(r.ok);
+    try testing.expectEqual(3, r.sink.rows.items.len);
+    const per = (n + 2) / 3;
+    var expected: [128]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "a key longer than twelve bytes 0 {d} value 0 v999 with a long tail", .{per}), r.sink.rows.items[0]);
+    try testing.expect(std.mem.startsWith(u8, r.sink.rows.items[2], "a key longer than twelve bytes 2 "));
+}
+
+test "aggregation: DISTINCT per group across batches" {
+    var r: Run = undefined;
+    try runOverRange(&r, "x % 3 AS k, count(DISTINCT x % 10) AS d, sum(DISTINCT x % 10) AS s, count(x % 10) AS c", 3 * vector.batch_size, "GROUP BY k ORDER BY k");
+    defer r.arena.deinit();
+    try testing.expect(r.ok);
+    try testing.expectEqual(3, r.sink.rows.items.len);
+    var expected: [64]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "0 10 45 {d}", .{vector.batch_size}), r.sink.rows.items[0]);
+}
+
+test "aggregation: a stop during finish ends the output; LIMIT without ORDER BY" {
+    var r: Run = undefined;
+    try runOverRange(&r, "x % 3000 AS k, count(*)", 3 * vector.batch_size, "GROUP BY k LIMIT 2");
+    defer r.arena.deinit();
+    try testing.expect(r.ok);
+    try testing.expectEqual(2, r.sink.rows.items.len);
+    try testing.expectEqual(1, r.sink.batches);
+}
+
+test "aggregation: one group without keys, also over no rows" {
+    var r: Run = undefined;
+    try runSql(&r, "SELECT count(*), count(x), sum(x), avg(x), min(x), max(x), sum(DISTINCT x) FROM (VALUES (1)) AS t(x) WHERE x > 5");
+    try testing.expect(r.ok);
+    try testing.expectEqual(1, r.sink.rows.items.len);
+    try testing.expectEqualStrings("0 0 NULL NULL NULL NULL NULL", r.sink.rows.items[0]);
+    r.arena.deinit();
+    // With keys, no rows give no groups.
+    try runSql(&r, "SELECT x, count(*) FROM (VALUES (1)) AS t(x) WHERE x > 5 GROUP BY x");
+    try testing.expect(r.ok);
+    try testing.expectEqual(0, r.sink.rows.items.len);
+    r.arena.deinit();
+    // HAVING drops the one group.
+    try runSql(&r, "SELECT count(*) FROM (VALUES (1)) AS t(x) HAVING count(*) > 1");
+    try testing.expectEqual(0, r.sink.rows.items.len);
+    r.arena.deinit();
+}
+
+fn expectAggError(sql: []const u8, fragments: []const []const u8) !void {
+    var r: Run = undefined;
+    try runSql(&r, sql);
+    defer r.arena.deinit();
+    if (r.ok) {
+        std.debug.print("expected an error for {s}\n", .{sql});
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(types.Category.execution, r.d.category);
+    for (fragments) |f| {
+        if (std.mem.indexOf(u8, r.d.message, f) == null) {
+            std.debug.print("'{s}' not in: {s}\n", .{ f, r.d.message });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+fn expectAggRow(sql: []const u8, expected: []const u8) !void {
+    var r: Run = undefined;
+    try runSql(&r, sql);
+    defer r.arena.deinit();
+    if (!r.ok) {
+        std.debug.print("{s} failed: {s}\n", .{ sql, r.d.message });
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(1, r.sink.rows.items.len);
+    try testing.expectEqualStrings(expected, r.sink.rows.items[0]);
+}
+
+test "aggregation kernels: overflow at the boundaries" {
+    const max38 = "99999999999999999999999999999999999999";
+    // DECIMAL(38,0) sums stay below 10^38 in magnitude.
+    try expectAggRow("SELECT sum(x) FROM (VALUES (CAST('" ++ max38 ++ "' AS DECIMAL(38,0))), (0)) AS t(x)", max38);
+    try expectAggError("SELECT sum(x) FROM (VALUES (CAST('" ++ max38 ++ "' AS DECIMAL(38,0))), (1)) AS t(x)", &.{ "overflow", "sum(x)", "DECIMAL(38,0)" });
+    try expectAggError("SELECT sum(x) FROM (VALUES (CAST('-" ++ max38 ++ "' AS DECIMAL(38,0))), (-1)) AS t(x)", &.{ "overflow", "sum" });
+    // BIGINT sums widen; INTEGER sums are BIGINT.
+    try expectAggRow("SELECT sum(x), sum(-x) FROM (VALUES (9223372036854775807), (9223372036854775807)) AS t(x)", "18446744073709551614 -18446744073709551614");
+    try expectAggRow("SELECT sum(CAST(x AS INTEGER)) FROM (VALUES (2147483647), (2147483647), (2147483647)) AS t(x)", "6442450941");
+    // DOUBLE sums fail when they become infinite; NaN input passes through.
+    try expectAggError("SELECT sum(x) FROM (VALUES (CAST('1e308' AS DOUBLE)), (CAST('1e308' AS DOUBLE))) AS t(x)", &.{ "overflow", "sum" });
+    try expectAggError("SELECT avg(x) FROM (VALUES (CAST('-1e308' AS DOUBLE)), (CAST('-1e308' AS DOUBLE))) AS t(x)", &.{ "overflow", "avg" });
+    try expectAggRow("SELECT sum(d), avg(d) FROM 'testdata/nan.parquet'", "NaN NaN");
+    // An error leaves nothing behind (the run uses the testing allocator).
+    try expectAggError("SELECT x, sum(10 / (x - 1)) FROM (VALUES (1), (2)) AS t(x) GROUP BY x", &.{"division by zero"});
+}
+
+test "aggregation kernels: -0.0, decimals, booleans, avg of decimals" {
+    // -0.0 and 0.0 are one group; min/max keep the first of equal values.
+    try expectAggRow("SELECT count(*), min(x), max(x) FROM (VALUES (CAST('-0' AS DOUBLE)), (CAST('0' AS DOUBLE))) AS t(x) GROUP BY x", "2 -0.0 -0.0");
+    try expectAggRow("SELECT min(x), max(x), sum(x), avg(x) FROM (VALUES (1.25), (-3.50), (2)) AS t(x)", "-3.50 2.00 -0.25 -0.08333333333333333");
+    try expectAggRow("SELECT min(b), max(b), count(b) FROM (VALUES (true), (NULL), (true)) AS t(b)", "true true 2");
+    try expectAggRow("SELECT min(CAST(x AS INTEGER)), max(CAST(x AS INTEGER)) FROM (VALUES (-5), (7)) AS t(x)", "-5 7");
+    try expectAggRow("SELECT min(NULL), max(NULL), count(NULL), sum(NULL) FROM (VALUES (1)) AS t(x)", "NULL NULL 0 NULL");
+}
+
+const functions = @import("../plan/functions.zig");
+const abi = functions.abi;
+
+/// A raw C-ABI aggregate: each state allocates 8 bytes from the host on
+/// its first row; `destroy` frees them. `data` points to a `FakeMode`.
+const FakeAggregate = struct {
+    const Mode = enum { ok, fail_update, fail_finalize };
+
+    fn mode(data: ?*anyopaque) Mode {
+        return @as(*const Mode, @ptrCast(@alignCast(data.?))).*;
+    }
+
+    fn fail(ctx: *abi.Context, msg: []const u8) abi.Status {
+        ctx.api.set_error(ctx, msg.ptr, msg.len);
+        return .failed;
+    }
+
+    fn update(data: ?*anyopaque, ctx: *abi.Context, _: [*]const abi.ArrowArray, _: u32, rows: i64, states: [*]const *anyopaque) callconv(.c) abi.Status {
+        for (states[0..@intCast(rows)]) |st| {
+            const p: *?[*]u8 = @ptrCast(@alignCast(st));
+            if (p.* == null) p.* = ctx.api.alloc(ctx, 8, 1) orelse return fail(ctx, "no memory");
+        }
+        if (mode(data) == .fail_update) return fail(ctx, "update broke");
+        return .ok;
+    }
+
+    fn finalize(data: ?*anyopaque, ctx: *abi.Context, _: [*]const *anyopaque, count: i64, out: *abi.ArrowArray) callconv(.c) abi.Status {
+        if (mode(data) == .fail_finalize) return fail(ctx, "finalize broke");
+        // Every value NULL: views of zeros, a validity bitmap of zeros.
+        const Static = struct {
+            var views: [vector.batch_size]abi.View = std.mem.zeroes([vector.batch_size]abi.View);
+            var validity: [vector.batch_size / 8 + 1]u8 = @splat(0);
+            var sizes: [1]i64 = .{0};
+            var buffers: [3]?*const anyopaque = .{ &validity, &views, &sizes };
+            fn release(a: *abi.ArrowArray) callconv(.c) void {
+                a.release = null;
+            }
+        };
+        out.* = .{ .length = count, .null_count = count, .offset = 0, .n_buffers = 3, .n_children = 0, .buffers = &Static.buffers, .children = null, .dictionary = null, .release = Static.release, .private_data = null };
+        return .ok;
+    }
+
+    fn destroy(_: ?*anyopaque, ctx: *abi.Context, states: [*]const *anyopaque, count: u64) callconv(.c) void {
+        for (states[0..@intCast(count)]) |st| {
+            const p: *?[*]u8 = @ptrCast(@alignCast(st));
+            if (p.*) |m| ctx.api.free(ctx, m, 8, 1);
+            p.* = null;
+        }
+    }
+
+    const fns: abi.AggregateFns = .{ .state_size = @sizeOf(?[*]u8), .state_align = @alignOf(?[*]u8), .flags = 0, .init = null, .update = update, .finalize = finalize, .destroy = destroy };
+};
+
+/// Binds `sql` with `registry` (plan and messages in `a`) and runs it on `gpa`.
+fn runWith(a: std.mem.Allocator, gpa: std.mem.Allocator, registry: *const functions.Registry, sql: []const u8, d: *Diagnostic) !bool {
+    d.* = .{ .arena = a };
+    var failure: parser.Failure = .{};
+    const statement = try parser.parse(a, sql, &failure);
+    const plan = try binder.bind(a, .{ .io = testing.io, .functions = registry }, sql, statement, d);
+    var sink: TextSink = .{ .arena = a, .types = plan.query.columns };
+    run(gpa, .{ .io = testing.io }, &plan, d, sink.asSink()) catch |err| switch (err) {
+        error.Sql => return false,
+        else => |e| return e,
+    };
+    return true;
+}
+
+test "extension aggregates: destroy after success, update and finalize errors, out of memory" {
+    var registry: functions.Registry = .{};
+    defer registry.deinit(testing.allocator);
+    var mode: FakeAggregate.Mode = .ok;
+    try registry.append(testing.allocator, try functions.create(testing.allocator, .{
+        .name = "fake",
+        .args = &.{.varchar},
+        .result = .varchar,
+        .kind = .{ .aggregate = FakeAggregate.fns },
+        .data = &mode,
+        .path = "fake.sdbx",
+    }));
+    const sql = "SELECT n % 3000 AS k, fake(s) FROM 'testdata/many_rows.parquet' GROUP BY k";
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = undefined;
+    // Every path frees the states' memory (testing allocator).
+    try testing.expect(try runWith(a, testing.allocator, &registry, sql, &d));
+    mode = .fail_update;
+    try testing.expect(!try runWith(a, testing.allocator, &registry, sql, &d));
+    try testing.expectEqualStrings("function fake failed: update broke", d.message);
+    mode = .fail_finalize;
+    try testing.expect(!try runWith(a, testing.allocator, &registry, sql, &d));
+    try testing.expectEqualStrings("function fake failed: finalize broke", d.message);
+
+    // Out of memory at every allocation of a grouped query with built-in,
+    // DISTINCT and extension aggregates: an error, never a leak.
+    mode = .ok;
+    const all = "SELECT n % 50 AS k, count(*), sum(n), avg(n), min(s), max(s), count(DISTINCT s), fake(s) FROM 'testdata/many_rows.parquet' GROUP BY k HAVING count(*) > 0 ORDER BY k";
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        const ok = runWith(a, failing.allocator(), &registry, all, &d) catch |err| switch (err) {
+            error.OutOfMemory => false,
+            else => |e| return e,
+        };
+        if (!failing.has_induced_failure) {
+            try testing.expect(ok);
+            break;
+        }
+    }
+    try testing.expect(fail_index > 10);
 }

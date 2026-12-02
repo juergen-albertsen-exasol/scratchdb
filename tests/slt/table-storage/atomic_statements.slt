@@ -10,7 +10,6 @@ onlyif tables
 statement error Error \[execution\]:
 INSERT INTO t SELECT 10 / (x - 3) FROM (VALUES (1), (2), (3)) AS v(x)
 
-onlyif aggregates
 onlyif tables
 query I
 SELECT count(*) FROM t

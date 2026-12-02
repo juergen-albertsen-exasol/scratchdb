@@ -156,6 +156,7 @@ pub fn eval(ctx: *const Context, e: *const bound.Expr, input: *const Batch, rows
             return external.call(ctx.arena, ctx.d, c.function, args, n);
         },
         .in_list => |l| return inList(ctx, l.operand, l.items, l.negated, input, rows),
+        .aggregate => return ctx.d.fail(.internal, "aggregate {s} outside a grouped query level", .{ctx.exprText(e)}),
     }
 }
 

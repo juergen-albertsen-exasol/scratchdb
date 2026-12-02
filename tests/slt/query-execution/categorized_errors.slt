@@ -43,7 +43,6 @@ statement ok
 SET GLOBAL memory_limit = '8MiB'
 
 onlyif memory_limit
-onlyif aggregates
 onlyif types
 query error Error \[resources\]: .*memory limit
 SELECT array_length(array_agg(value)) FROM generate_series(1, 5000000)

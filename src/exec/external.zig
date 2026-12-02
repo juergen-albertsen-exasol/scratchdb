@@ -24,13 +24,19 @@ pub const Error = error{ Sql, OutOfMemory };
 
 /// The host's state during one call (`Context.host`).
 const CallState = struct {
+    /// Messages.
     arena: std.mem.Allocator,
+    /// What the host's `alloc` hands out: the batch arena for a scalar
+    /// call; the database's allocator for aggregates, whose states may own
+    /// memory across calls.
+    memory: std.mem.Allocator,
     message: ?[]const u8 = null,
 };
 
 /// The host table during calls: functions can only be registered in `init`.
 const call_api: abi.HostApi = .{
     .register_scalar = noRegister,
+    .register_aggregate = noRegisterAggregate,
     .alloc = callAlloc,
     .free = callFree,
     .set_error = callSetError,
@@ -44,6 +50,10 @@ fn noRegister(_: *abi.Context, _: [*:0]const u8, _: [*]const [*:0]const u8, _: u
     return .failed;
 }
 
+fn noRegisterAggregate(_: *abi.Context, _: [*:0]const u8, _: [*]const [*:0]const u8, _: u32, _: [*:0]const u8, _: *const abi.AggregateFns, _: ?*anyopaque) callconv(.c) abi.Status {
+    return .failed;
+}
+
 fn alignmentOf(alignment: u32) ?std.mem.Alignment {
     if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return null;
     return .fromByteUnits(alignment);
@@ -51,12 +61,12 @@ fn alignmentOf(alignment: u32) ?std.mem.Alignment {
 
 fn callAlloc(ctx: *abi.Context, len: usize, alignment: u32) callconv(.c) ?[*]u8 {
     const al = alignmentOf(alignment) orelse return null;
-    return state(ctx).arena.rawAlloc(len, al, @returnAddress());
+    return state(ctx).memory.rawAlloc(len, al, @returnAddress());
 }
 
 fn callFree(ctx: *abi.Context, ptr: [*]u8, len: usize, alignment: u32) callconv(.c) void {
     const al = alignmentOf(alignment) orelse return;
-    state(ctx).arena.rawFree(ptr[0..len], al, @returnAddress());
+    state(ctx).memory.rawFree(ptr[0..len], al, @returnAddress());
 }
 
 /// Longest message kept from an extension.
@@ -74,13 +84,17 @@ fn releaseNothing(array: *abi.ArrowArray) callconv(.c) void {
 /// Calls `f` on `n` rows of `args` (dense vectors of `n` rows, or constant
 /// vectors). Allocates in `a`, the batch arena.
 pub fn call(a: std.mem.Allocator, d: *Diagnostic, f: *const functions.ExternalFunction, args: []const Vector, n: u32) Error!Vector {
+    const scalar = switch (f.kind) {
+        .scalar => |g| g,
+        .aggregate => return d.fail(.internal, "aggregate {s} called as a scalar function", .{f.name}),
+    };
     if (n == 0) return Vector.init(a, f.result, 0);
     const arrays = try a.alloc(abi.ArrowArray, args.len);
     for (arrays, args) |*array, *arg| array.* = try exportVarchar(a, arg, n);
-    var s: CallState = .{ .arena = a };
+    var s: CallState = .{ .arena = a, .memory = a };
     var ctx: abi.Context = .{ .api = &call_api, .host = &s };
     var out: abi.ArrowArray = .empty;
-    const status = f.f(f.data, &ctx, arrays.ptr, @intCast(args.len), n, &out);
+    const status = scalar(f.data, &ctx, arrays.ptr, @intCast(args.len), n, &out);
     // The result is released before the call's context ends (abi.zig).
     defer if (out.release) |release| release(&out);
     if (status != .ok) {
@@ -88,6 +102,68 @@ pub fn call(a: std.mem.Allocator, d: *Diagnostic, f: *const functions.ExternalFu
     }
     return importVarchar(a, d, f.name, &out, n);
 }
+
+/// Calls of an extension aggregate (design D6 of zig-aggregation). `a` is
+/// the batch arena (exported arguments, messages, results); `gpa` serves
+/// the extension's allocations, which its states may keep.
+pub const AggregateCalls = struct {
+    f: *const functions.ExternalFunction,
+    fns: *const abi.AggregateFns,
+    gpa: std.mem.Allocator,
+
+    pub fn of(f: *const functions.ExternalFunction, gpa: std.mem.Allocator) AggregateCalls {
+        return .{ .f = f, .fns = &f.kind.aggregate, .gpa = gpa };
+    }
+
+    fn failed(c: AggregateCalls, d: *Diagnostic, s: *const CallState) Error {
+        return d.fail(.execution, "function {s} failed: {s}", .{ c.f.name, s.message orelse "it reported an error without a message" });
+    }
+
+    /// `init` of freshly zeroed states.
+    pub fn init(c: AggregateCalls, a: std.mem.Allocator, d: *Diagnostic, states: []const *anyopaque) Error!void {
+        const f = c.fns.init orelse return;
+        if (states.len == 0) return;
+        var s: CallState = .{ .arena = a, .memory = c.gpa };
+        var ctx: abi.Context = .{ .api = &call_api, .host = &s };
+        if (f(c.f.data, &ctx, states.ptr, states.len) != .ok) return c.failed(d, &s);
+    }
+
+    /// `update` with `args` (dense `VARCHAR` vectors of `states.len` rows).
+    pub fn update(c: AggregateCalls, a: std.mem.Allocator, d: *Diagnostic, args: []const Vector, states: []const *anyopaque) Error!void {
+        const n: u32 = @intCast(states.len);
+        if (n == 0) return;
+        const arrays = try a.alloc(abi.ArrowArray, args.len);
+        for (arrays, args) |*array, *arg| array.* = try exportVarchar(a, arg, n);
+        var s: CallState = .{ .arena = a, .memory = c.gpa };
+        var ctx: abi.Context = .{ .api = &call_api, .host = &s };
+        if (c.fns.update(c.f.data, &ctx, arrays.ptr, @intCast(args.len), n, states.ptr) != .ok) return c.failed(d, &s);
+    }
+
+    /// `finalize`: one result per state.
+    pub fn finalize(c: AggregateCalls, a: std.mem.Allocator, d: *Diagnostic, states: []const *anyopaque) Error!Vector {
+        const n: u32 = @intCast(states.len);
+        if (n == 0) return Vector.init(a, c.f.result, 0);
+        var s: CallState = .{ .arena = a, .memory = c.gpa };
+        var ctx: abi.Context = .{ .api = &call_api, .host = &s };
+        var out: abi.ArrowArray = .empty;
+        const status = c.fns.finalize(c.f.data, &ctx, states.ptr, n, &out);
+        defer if (out.release) |release| release(&out);
+        if (status != .ok) return c.failed(d, &s);
+        return importVarchar(a, d, c.f.name, &out, n);
+    }
+
+    /// `destroy`, if the function has one; cannot fail.
+    pub fn destroy(c: AggregateCalls, states: []const *anyopaque) void {
+        const f = c.fns.destroy orelse return;
+        if (states.len == 0) return;
+        // Messages are not kept: a failing `destroy` reports nothing.
+        var arena_state = std.heap.ArenaAllocator.init(c.gpa);
+        defer arena_state.deinit();
+        var s: CallState = .{ .arena = arena_state.allocator(), .memory = c.gpa };
+        var ctx: abi.Context = .{ .api = &call_api, .host = &s };
+        f(c.f.data, &ctx, states.ptr, states.len);
+    }
+};
 
 /// `v` (a `VARCHAR` vector) as a `Utf8View` array of `n` rows.
 pub fn exportVarchar(a: std.mem.Allocator, v: *const Vector, n: u32) error{OutOfMemory}!abi.ArrowArray {
@@ -326,7 +402,7 @@ fn failingFn(_: ?*anyopaque, ctx: *abi.Context, args: [*]const abi.ArrowArray, _
 }
 
 fn fakeFunction(f: abi.ScalarFn) functions.ExternalFunction {
-    return .{ .name = "fake", .args = &.{.varchar}, .result = .varchar, .f = f, .data = null, .path = "fake.sdbx" };
+    return .{ .name = "fake", .args = &.{.varchar}, .result = .varchar, .kind = .{ .scalar = f }, .data = null, .path = "fake.sdbx" };
 }
 
 test "import: valid results are copied and released" {

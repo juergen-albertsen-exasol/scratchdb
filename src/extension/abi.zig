@@ -52,6 +52,40 @@ pub const ScalarFn = *const fn (
     out: *ArrowArray,
 ) callconv(.c) Status;
 
+/// `AggregateFns.flags` bit: `update` also gets rows whose argument is
+/// NULL (otherwise the host drops them first).
+pub const aggregate_receive_nulls: u32 = 1;
+/// Every flag bit this version knows.
+pub const aggregate_known_flags: u32 = aggregate_receive_nulls;
+/// Largest `AggregateFns.state_size` and `state_align`.
+pub const max_state_size: u32 = 1 << 20;
+pub const max_state_align: u32 = 16;
+
+/// An aggregate function (design D6 of zig-aggregation): a fixed-size state
+/// per group and callbacks over many states at once. The host keeps the
+/// states; they arrive zeroed, and they may move between calls, so an
+/// extension keeps no pointers to them (pointers from a state to memory it
+/// owns are fine). No `combine` yet: it joins as a required callback with
+/// the step that first merges states.
+pub const AggregateFns = extern struct {
+    state_size: u32,
+    /// A power of two, at most `max_state_align`.
+    state_align: u32,
+    /// `aggregate_receive_nulls`, or 0. Other bits must be 0.
+    flags: u32,
+    /// Optional: sets up `count` zeroed states further.
+    init: ?*const fn (data: ?*anyopaque, ctx: *Context, states: [*]const *anyopaque, count: u64) callconv(.c) Status,
+    /// Adds `rows` rows: `states[i]` is the state of row `i`'s group,
+    /// `args` hold `arg_count` arrays of `rows` values each.
+    update: *const fn (data: ?*anyopaque, ctx: *Context, args: [*]const ArrowArray, arg_count: u32, rows: i64, states: [*]const *anyopaque) callconv(.c) Status,
+    /// Fills `out` (zeroed by the host) with one result per state, like a
+    /// scalar function's result.
+    finalize: *const fn (data: ?*anyopaque, ctx: *Context, states: [*]const *anyopaque, count: i64, out: *ArrowArray) callconv(.c) Status,
+    /// Optional: frees what states own. Called once for every state the
+    /// host initialized, also after errors.
+    destroy: ?*const fn (data: ?*anyopaque, ctx: *Context, states: [*]const *anyopaque, count: u64) callconv(.c) void,
+};
+
 /// Every host service an extension may use.
 pub const HostApi = extern struct {
     /// Registers a scalar function (only during `init`). Formats are Arrow
@@ -65,6 +99,17 @@ pub const HostApi = extern struct {
         arg_count: u32,
         result_format: [*:0]const u8,
         f: ScalarFn,
+        data: ?*anyopaque,
+    ) callconv(.c) Status,
+    /// Registers an aggregate function (only during `init`), validated like
+    /// `register_scalar`; `fns` is copied.
+    register_aggregate: *const fn (
+        ctx: *Context,
+        name: [*:0]const u8,
+        arg_formats: [*]const [*:0]const u8,
+        arg_count: u32,
+        result_format: [*:0]const u8,
+        fns: *const AggregateFns,
         data: ?*anyopaque,
     ) callconv(.c) Status,
     /// Memory from the database's allocator; null when out of memory.

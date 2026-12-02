@@ -18,6 +18,17 @@
 //!     }
 //! }
 //! ```
+//!
+//! Aggregates (design D6 of zig-aggregation) take a `State` type, whose
+//! zero bytes must be a valid empty state, and typed callbacks:
+//!
+//! ```zig
+//! try loader.aggregate("longest", &.{.varchar}, .varchar, Longest, .{
+//!     .update = update,     // fn (*Call, []const Column, []const *Longest) Error!void
+//!     .finalize = finalize, // fn (*Call, []const *const Longest, *Builder) Error!void
+//!     .deinit = deinit,     // optional: fn (*Call, *Longest) void
+//! });
+//! ```
 const std = @import("std");
 const abi = @import("abi.zig");
 
@@ -121,13 +132,106 @@ pub const Loader = struct {
         if (status != .ok) return error.Failed;
     }
 
+    /// Registers the aggregate function `name` over states of type `State`
+    /// (see `AggregateFns`).
+    pub fn aggregate(
+        loader: *Loader,
+        comptime name: [:0]const u8,
+        comptime args: []const Type,
+        comptime result: Type,
+        comptime State: type,
+        comptime fns: AggregateFns(State),
+    ) Error!void {
+        const T = struct {
+            const formats: [args.len][*:0]const u8 = blk: {
+                var fs: [args.len][*:0]const u8 = undefined;
+                for (args, &fs) |a, *o| o.* = a.format();
+                break :blk fs;
+            };
+            const c_fns = aggregateCallbacks(name, args.len, State, fns);
+        };
+        const status = loader.ctx.api.register_aggregate(loader.ctx, name, &T.formats, args.len, result.format(), &T.c_fns, null);
+        if (status != .ok) return error.Failed;
+    }
+
     /// Fails `init` with a message.
     pub fn fail(loader: *Loader, comptime fmt: []const u8, args: anytype) Error {
         return setError(loader.ctx, fmt, args);
     }
 };
 
-/// One call of a scalar function on a batch of `rows` rows.
+/// The callbacks of an aggregate over states of type `State`. The host
+/// keeps one `State` per group, zero-initialized: all-zero bytes must be a
+/// valid empty state. States may own memory from `Call.allocator()` across
+/// calls; `deinit` frees it (the host calls it once per state, also after
+/// errors).
+pub fn AggregateFns(comptime State: type) type {
+    return struct {
+        /// Adds `call.rows` rows: `states[i]` is the state of row `i`'s group.
+        update: fn (call: *Call, args: []const Column, states: []const *State) Error!void,
+        /// Appends one result per state to the builder.
+        finalize: fn (call: *Call, states: []const *const State, out: *Builder) Error!void,
+        deinit: ?fn (call: *Call, state: *State) void = null,
+        /// `update` also gets rows whose argument is NULL (otherwise the host
+        /// drops them first).
+        receive_nulls: bool = false,
+    };
+}
+
+/// The C callbacks of an aggregate (`Loader.aggregate`).
+fn aggregateCallbacks(comptime name: []const u8, comptime arg_count: usize, comptime State: type, comptime fns: AggregateFns(State)) abi.AggregateFns {
+    if (@alignOf(State) > abi.max_state_align) @compileError("aggregate state alignment above " ++ std.fmt.comptimePrint("{d}", .{abi.max_state_align}));
+    if (@sizeOf(State) > abi.max_state_size) @compileError("aggregate state larger than " ++ std.fmt.comptimePrint("{d}", .{abi.max_state_size}) ++ " bytes");
+    const S = struct {
+        fn rowCount(ctx: *abi.Context, rows: i64) Error!usize {
+            return std.math.cast(usize, rows) orelse setError(ctx, "invalid row count {d}", .{rows});
+        }
+
+        fn update(_: ?*anyopaque, ctx: *abi.Context, arrays: [*]const abi.ArrowArray, count: u32, rows: i64, states: [*]const *anyopaque) callconv(.c) abi.Status {
+            var call: Call = .{ .ctx = ctx, .rows = rowCount(ctx, rows) catch |err| return failure(ctx, err) };
+            if (count != arg_count) return failure(ctx, setError(ctx, "{s} takes {d} arguments, got {d}", .{ name, arg_count, count }));
+            var columns: [arg_count]Column = undefined;
+            for (&columns, 0..) |*c, i| c.* = .{ .array = &arrays[i] };
+            const typed: [*]const *State = @ptrCast(states);
+            fns.update(&call, &columns, typed[0..call.rows]) catch |err| return failure(ctx, err);
+            return .ok;
+        }
+
+        fn finalize(_: ?*anyopaque, ctx: *abi.Context, states: [*]const *anyopaque, count: i64, out: *abi.ArrowArray) callconv(.c) abi.Status {
+            var call: Call = .{ .ctx = ctx, .rows = rowCount(ctx, count) catch |err| return failure(ctx, err) };
+            const typed: [*]const *const State = @ptrCast(states);
+            var builder = Builder.init(&call);
+            fns.finalize(&call, typed[0..call.rows], &builder) catch |err| {
+                builder.deinit();
+                return failure(ctx, err);
+            };
+            builder.finish(out) catch |err| {
+                builder.deinit();
+                return failure(ctx, err);
+            };
+            return .ok;
+        }
+
+        fn destroy(_: ?*anyopaque, ctx: *abi.Context, states: [*]const *anyopaque, count: u64) callconv(.c) void {
+            const f = fns.deinit.?;
+            var call: Call = .{ .ctx = ctx, .rows = 0 };
+            const typed: [*]const *State = @ptrCast(states);
+            for (typed[0..@intCast(count)]) |st| f(&call, st);
+        }
+    };
+    return .{
+        .state_size = @sizeOf(State),
+        .state_align = @alignOf(State),
+        .flags = if (fns.receive_nulls) abi.aggregate_receive_nulls else 0,
+        .init = null,
+        .update = S.update,
+        .finalize = S.finalize,
+        .destroy = if (fns.deinit != null) S.destroy else null,
+    };
+}
+
+/// One call of a function on a batch of `rows` rows (for an aggregate's
+/// `finalize`: `rows` states).
 pub const Call = struct {
     ctx: *abi.Context,
     rows: usize,
@@ -346,12 +450,15 @@ const FakeHost = struct {
     message: [256]u8 = undefined,
     message_len: usize = 0,
 
-    const api: abi.HostApi = .{ .register_scalar = register, .alloc = alloc, .free = free, .set_error = setErr };
+    const api: abi.HostApi = .{ .register_scalar = register, .register_aggregate = registerAggregate, .alloc = alloc, .free = free, .set_error = setErr };
 
     fn of(ctx: *abi.Context) *FakeHost {
         return @ptrCast(@alignCast(ctx.host));
     }
     fn register(_: *abi.Context, _: [*:0]const u8, _: [*]const [*:0]const u8, _: u32, _: [*:0]const u8, _: abi.ScalarFn, _: ?*anyopaque) callconv(.c) abi.Status {
+        return .ok;
+    }
+    fn registerAggregate(_: *abi.Context, _: [*:0]const u8, _: [*]const [*:0]const u8, _: u32, _: [*:0]const u8, _: *const abi.AggregateFns, _: ?*anyopaque) callconv(.c) abi.Status {
         return .ok;
     }
     fn alloc(_: *abi.Context, len: usize, alignment: u32) callconv(.c) ?[*]u8 {
@@ -447,4 +554,88 @@ test "Call.fail sets the message through the host" {
     var call: Call = .{ .ctx = &ctx, .rows = 0 };
     try testing.expectEqual(error.Failed, call.fail("name must not be {s}", .{"empty"}));
     try testing.expectEqualStrings("name must not be empty", host.message[0..host.message_len]);
+}
+
+/// A test aggregate: the total length of the non-NULL strings, and how
+/// many NULLs it saw; owns a heap copy of its last string.
+const TestState = struct {
+    total: u64,
+    nulls: u64,
+    last: ?[]u8,
+};
+
+fn testUpdate(call: *Call, args: []const Column, states: []const *TestState) Error!void {
+    const strings = args[0].strings();
+    for (states, 0..) |st, i| {
+        const s = strings.get(i) orelse {
+            st.nulls += 1;
+            continue;
+        };
+        if (std.mem.eql(u8, s, "boom")) return call.fail("boom at row {d}", .{i});
+        st.total += s.len;
+        if (st.last) |old| call.allocator().free(old);
+        st.last = try call.allocator().dupe(u8, s);
+    }
+}
+
+fn testFinalize(_: *Call, states: []const *const TestState, out: *Builder) Error!void {
+    for (states) |st| try out.appendFmt("{d}/{d}/{s}", .{ st.total, st.nulls, st.last orelse "-" });
+}
+
+fn testDeinit(call: *Call, st: *TestState) void {
+    if (st.last) |old| call.allocator().free(old);
+    st.last = null;
+}
+
+test "aggregate shims: layout, update, finalize, destroy, errors" {
+    const fns = aggregateCallbacks("t", 1, TestState, .{ .update = testUpdate, .finalize = testFinalize, .deinit = testDeinit, .receive_nulls = true });
+    try testing.expectEqual(@sizeOf(TestState), fns.state_size);
+    try testing.expectEqual(@alignOf(TestState), fns.state_align);
+    try testing.expectEqual(abi.aggregate_receive_nulls, fns.flags);
+    try testing.expect(fns.init == null and fns.destroy != null);
+    const plain = aggregateCallbacks("p", 1, TestState, .{ .update = testUpdate, .finalize = testFinalize });
+    try testing.expectEqual(0, plain.flags);
+    try testing.expect(plain.destroy == null);
+
+    var host: FakeHost = .{};
+    var ctx: abi.Context = .{ .api = &FakeHost.api, .host = &host };
+    // Two zeroed states; rows go to states 0, 1, 0.
+    var states = std.mem.zeroes([2]TestState);
+    const pointers = [_]*anyopaque{ &states[0], &states[1], &states[0] };
+
+    // An argument array built with the Builder: "ab", NULL, "a string longer than twelve".
+    var arg_call: Call = .{ .ctx = &ctx, .rows = 3 };
+    var b = Builder.init(&arg_call);
+    try b.append("ab");
+    try b.appendNull();
+    try b.append("a string longer than twelve");
+    var arg: abi.ArrowArray = .empty;
+    try b.finish(&arg);
+    defer arg.release.?(&arg);
+
+    try testing.expectEqual(abi.Status.ok, fns.update(null, &ctx, @ptrCast(&arg), 1, 3, &pointers));
+    try testing.expectEqual(abi.Status.failed, fns.update(null, &ctx, @ptrCast(&arg), 2, 3, &pointers));
+    try testing.expectEqualStrings("t takes 1 arguments, got 2", host.message[0..host.message_len]);
+
+    const finals = [_]*anyopaque{ &states[0], &states[1] };
+    var out: abi.ArrowArray = .empty;
+    try testing.expectEqual(abi.Status.ok, fns.finalize(null, &ctx, &finals, 2, &out));
+    const s: Strings = .{ .array = &out };
+    try testing.expectEqualStrings("29/0/a string longer than twelve", s.get(0).?);
+    try testing.expectEqualStrings("0/1/-", s.get(1).?);
+    out.release.?(&out);
+
+    // An error from update carries its message.
+    var boom_call: Call = .{ .ctx = &ctx, .rows = 1 };
+    var bb = Builder.init(&boom_call);
+    try bb.append("boom");
+    var boom: abi.ArrowArray = .empty;
+    try bb.finish(&boom);
+    defer boom.release.?(&boom);
+    try testing.expectEqual(abi.Status.failed, fns.update(null, &ctx, @ptrCast(&boom), 1, 1, &finals));
+    try testing.expectEqualStrings("boom at row 0", host.message[0..host.message_len]);
+
+    // destroy frees what the states own (the testing allocator checks).
+    fns.destroy.?(null, &ctx, &finals, 2);
+    try testing.expect(states[0].last == null);
 }

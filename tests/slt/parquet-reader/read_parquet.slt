@@ -16,14 +16,12 @@ us 20
 eu 5
 
 # Scenario: Count over a single file
-onlyif aggregates
 query I
 SELECT COUNT(*) AS n FROM read_parquet('testdata/people.parquet')
 ----
 3
 
 # Scenario: Aggregate over a glob
-onlyif aggregates
 query TI
 SELECT region, SUM(amount) AS total FROM read_parquet('testdata/sales/*.parquet') GROUP BY region ORDER BY region
 ----

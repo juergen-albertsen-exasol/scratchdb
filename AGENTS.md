@@ -264,7 +264,7 @@ src/sql/              # tokenizer, statement splitter, AST, parser (imports: std
 src/parquet/          # Parquet reader: Thrift compact protocol, metadata, statistics and type mapping, codecs (Snappy, gzip, zstd), levels, dictionary and delta decoders, column readers (imports: types)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns; bound plans; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines, Parquet scan and row-group pruning, calls of extension functions (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation, Parquet scan and row-group pruning, calls of extension functions (imports: types, parquet, fs, plan, extension)
 src/session/          # Database, Session, Result, diagnostics, accounting allocator, extension loader (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
@@ -507,18 +507,34 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    into the projections: a key that is no output column is appended as a
    hidden projection (`bound.Query.hidden`). `LIMIT` and `OFFSET` stay
    constant `BIGINT` expressions, evaluated once when the query starts.
+   Aggregate calls are bound to placeholders (`aggregate: index`) into the
+   level's list (identical calls once); `Binder.agg` says where they may
+   appear (collected in the select list, `HAVING` and `ORDER BY`; refused
+   with the clause's name elsewhere; `nested` inside an aggregate's
+   argument). A level with `GROUP BY`, `HAVING` or an aggregate is
+   grouped: `bound.Query.aggregation` holds the keys and aggregate calls
+   (over the source's columns), and the projections and `having` are
+   rewritten onto the grouped row (keys, then aggregate results): a part
+   equal to a key (`sameExpr`) becomes a key column, a placeholder its
+   result column, any other input column is the "must appear in GROUP BY"
+   error.
 4. `exec/pipeline.zig` runs the bound plan as a push pipeline: a source
    (`VALUES`, one empty row, or the Parquet scan in `exec/scan.zig`) pushes
    batches of at most 2,048 rows through each query level's operators,
    filter (selection vector) → projection → distinct (`exec/distinct.zig`)
    → sort (`exec/sort.zig`) → offset/limit, into a sink; derived tables add
-   their operators to the same pipeline. The sort is the one breaker: it
-   copies every row it gets (top-N with a `LIMIT`: only `limit + offset`
-   rows in a heap), and when the source has ended, `finish` pushes the
-   sorted rows on without the hidden keys. Every push returns a `Flow`;
+   their operators to the same pipeline. A grouped level pushes into hash
+   aggregation (`exec/aggregate.zig`) instead, which runs the `WHERE`
+   itself; its `finish` pushes one row per group into a stage of `HAVING`
+   and projection, followed by the rest of the level. Aggregation and sort
+   are the breakers: the sort copies every row it gets (top-N with a
+   `LIMIT`: only `limit + offset` rows in a heap), and when the source has
+   ended, `finish` pushes the sorted rows on without the hidden keys. Every push returns a `Flow`;
    `stop` (from a reached `LIMIT`) travels upstream and ends the source.
-   Sort and distinct hold their rows in the session's accounting
-   allocator until the level is done. The scan opens one file at a time; per file and per row
+   Sort, distinct and aggregation (groups, per-aggregate states, the
+   tables of `DISTINCT` aggregates, extension states) hold their rows in
+   the session's accounting allocator until the level is done; distinct
+   and aggregation share `hash.GroupTable`. The scan opens one file at a time; per file and per row
    group, `exec/prune.zig` first checks the query's filter against the
    footer's statistics (and the file's constants: partition values,
    `filename`) and skips what cannot match. It
@@ -539,7 +555,15 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `Database`'s registry (`plan/functions.zig`) only if the whole init
    succeeded. The binder looks up function names there after the built-in
    ones; `exec/external.zig` calls an extension function per batch with its
-   arguments as Arrow `Utf8View` arrays and checks and copies the result. Errors fill a `types.Diagnostic` (category,
+   arguments as Arrow `Utf8View` arrays and checks and copies the result.
+   An extension aggregate (`register_aggregate`) has a fixed-size state per
+   group, kept by `exec/aggregate.zig` in one aligned buffer: `update` once
+   per batch with a state pointer per row (rows with a NULL argument
+   dropped first unless it set `receive_nulls`), `finalize` per output
+   batch, `destroy` for every state when the level ends, also after errors.
+   During aggregate calls the host's `alloc` serves the database's
+   allocator (states own memory across calls); during scalar calls, the
+   batch arena. Errors fill a `types.Diagnostic` (category,
    message, hint) and return `error.Sql`; the session turns it into a
    `Failure`.
 

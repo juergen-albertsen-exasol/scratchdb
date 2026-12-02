@@ -1,11 +1,17 @@
 //! Hashing and "not distinct" equality of vector values (design D5 of
-//! zig-filters-sorting-limits), shared by `DISTINCT`, long `IN` lists and,
-//! later, hash aggregation and joins. Two values are not distinct when both
+//! zig-filters-sorting-limits), shared by `DISTINCT`, long `IN` lists, hash
+//! aggregation and, later, joins. Two values are not distinct when both
 //! are NULL, or both are equal as `=` compares them: NaN equals NaN, -0.0
 //! equals 0.0. Values compared or hashed together have the same type.
+//!
+//! `GroupTable` is the hash table of distinct rows that `DISTINCT` and hash
+//! aggregation share (design D4 of zig-aggregation).
 const std = @import("std");
+const types = @import("../types.zig");
 const vector = @import("vector.zig");
+const sort = @import("sort.zig");
 const Vector = vector.Vector;
+const SqlType = types.SqlType;
 
 const null_hash: u64 = 0x9e37_79b9_7f4a_7c15;
 
@@ -87,6 +93,105 @@ pub fn tableSize(n: usize) usize {
     return std.math.ceilPowerOfTwoAssert(usize, @max(16, n * 2));
 }
 
+/// A set of distinct rows, each with an id (0, 1, ... in insertion order):
+/// open addressing with linear probing over ids and stored hashes, grown at
+/// 50% load. A row found new in a batch refers to that batch until
+/// `commit` copies the batch's new rows into the table's storage (strings
+/// included, so they outlive the batch). Memory O(rows), from the
+/// allocator given to `init`.
+pub const GroupTable = struct {
+    gpa: std.mem.Allocator,
+    column_types: []const SqlType,
+    storage: std.heap.ArenaAllocator,
+    chunks: std.ArrayList([]Vector) = .empty,
+    /// Per row id: where the row is stored.
+    refs: std.ArrayList(Ref) = .empty,
+    hashes: std.ArrayList(u64) = .empty,
+    /// Id + 1; 0 is empty.
+    table: []u32 = &.{},
+    /// The first id not yet committed.
+    committed: u32 = 0,
+
+    /// A stored row; `chunk == pending` means row `row` of the batch being
+    /// inserted.
+    const Ref = struct { chunk: u32, row: u32 };
+    const pending = std.math.maxInt(u32);
+
+    pub const Found = struct { id: u32, new: bool };
+
+    pub fn init(gpa: std.mem.Allocator, column_types: []const SqlType) GroupTable {
+        return .{ .gpa = gpa, .column_types = column_types, .storage = .init(gpa) };
+    }
+
+    pub fn deinit(t: *GroupTable) void {
+        t.chunks.deinit(t.gpa);
+        t.refs.deinit(t.gpa);
+        t.hashes.deinit(t.gpa);
+        t.gpa.free(t.table);
+        t.storage.deinit();
+    }
+
+    /// Number of rows (ids).
+    pub fn count(t: *const GroupTable) u32 {
+        return @intCast(t.refs.items.len);
+    }
+
+    /// The id of row `i` of `columns`: an existing row's, or a new one.
+    pub fn findOrInsert(t: *GroupTable, columns: []const Vector, i: u32) error{OutOfMemory}!Found {
+        try t.reserve(t.refs.items.len + 1);
+        const h = hashRow(columns, i);
+        const mask = t.table.len - 1;
+        var pos = h & mask;
+        while (t.table[pos] != 0) : (pos = (pos + 1) & mask) {
+            const k = t.table[pos] - 1;
+            if (t.hashes.items[k] != h) continue;
+            const r = t.refs.items[k];
+            const stored = if (r.chunk == pending) columns else t.chunks.items[r.chunk];
+            if (equalRows(stored, r.row, columns, i)) return .{ .id = k, .new = false };
+        }
+        try t.refs.ensureUnusedCapacity(t.gpa, 1);
+        try t.hashes.ensureUnusedCapacity(t.gpa, 1);
+        t.refs.appendAssumeCapacity(.{ .chunk = pending, .row = i });
+        t.hashes.appendAssumeCapacity(h);
+        t.table[pos] = @intCast(t.refs.items.len);
+        return .{ .id = @intCast(t.refs.items.len - 1), .new = true };
+    }
+
+    /// Copies the rows added since the last commit: rows `sel` of
+    /// `columns`, in the order they were added.
+    pub fn commit(t: *GroupTable, columns: []const Vector, sel: []const u16) error{OutOfMemory}!void {
+        const first = t.committed;
+        std.debug.assert(sel.len == t.refs.items.len - first);
+        if (sel.len == 0) return;
+        const chunk: u32 = @intCast(t.chunks.items.len);
+        try t.chunks.ensureUnusedCapacity(t.gpa, 1);
+        t.chunks.appendAssumeCapacity(try sort.copyRows(t.storage.allocator(), t.column_types, columns, @intCast(sel.len), sel));
+        for (t.refs.items[first..], 0..) |*r, j| r.* = .{ .chunk = chunk, .row = @intCast(j) };
+        t.committed = @intCast(t.refs.items.len);
+    }
+
+    /// The stored row of a committed id.
+    pub fn row(t: *const GroupTable, id: u32) struct { columns: []const Vector, row: u32 } {
+        const r = t.refs.items[id];
+        return .{ .columns = t.chunks.items[r.chunk], .row = r.row };
+    }
+
+    /// Grows the table so that `n` entries keep it at most half full.
+    fn reserve(t: *GroupTable, n: usize) error{OutOfMemory}!void {
+        if (n * 2 <= t.table.len) return;
+        const size = tableSize(n);
+        const table = try t.gpa.alloc(u32, size);
+        @memset(table, 0);
+        for (t.hashes.items, 0..) |h, k| {
+            var pos = h & (size - 1);
+            while (table[pos] != 0) pos = (pos + 1) & (size - 1);
+            table[pos] = @intCast(k + 1);
+        }
+        t.gpa.free(t.table);
+        t.table = table;
+    }
+};
+
 const testing = std.testing;
 
 test "NULLs, NaN and signed zeros are not distinct; hashes agree" {
@@ -137,4 +242,50 @@ test "strings, integers, decimals, booleans; rows over columns" {
     const c = try Vector.initConstant(a, .bigint, .{ .int = 1 }, 3);
     try testing.expect(equalAt(&c, 2, &n, 0));
     try testing.expectEqual(hashValue(&c, 2, 0), hashValue(&n, 2, 0));
+}
+
+test "group table: ids in insertion order, rows survive their batch" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const column_types = [_]SqlType{.varchar};
+    var t = GroupTable.init(testing.allocator, &column_types);
+    defer t.deinit();
+    const long = "a string longer than twelve";
+    // Two batches; the second repeats one row of the first and adds one.
+    for ([_][]const ?[]const u8{ &.{ long, null, long, "x" }, &.{ "x", "y", null } }, 0..) |values, b| {
+        var buf: [64]u8 = undefined;
+        var v = try Vector.init(a, .varchar, @intCast(values.len));
+        for (values, 0..) |x, i| {
+            // Long strings in a buffer that is overwritten after the batch.
+            if (x) |s| {
+                @memcpy(buf[0..s.len], s);
+                try v.set(a, @intCast(i), .{ .varchar = buf[0..s.len] });
+            }
+        }
+        const columns = [_]Vector{v};
+        var sel: [8]u16 = undefined;
+        var n: usize = 0;
+        for (0..values.len) |i| {
+            const f = try t.findOrInsert(&columns, @intCast(i));
+            if (f.new) {
+                sel[n] = @intCast(i);
+                n += 1;
+            }
+            const expected: u32 = switch (b) {
+                0 => ([_]u32{ 0, 1, 0, 2 })[i],
+                else => ([_]u32{ 2, 3, 1 })[i],
+            };
+            try testing.expectEqual(expected, f.id);
+        }
+        try t.commit(&columns, sel[0..n]);
+        @memset(&buf, 'Z');
+    }
+    try testing.expectEqual(4, t.count());
+    const r0 = t.row(0);
+    try testing.expectEqualStrings(long, r0.columns[0].get(r0.row).varchar);
+    const r1 = t.row(1);
+    try testing.expectEqual(types.Value.null, r1.columns[0].get(r1.row));
+    const r3 = t.row(3);
+    try testing.expectEqualStrings("y", r3.columns[0].get(r3.row).varchar);
 }

@@ -58,8 +58,8 @@ const later_statements = [_][]const u8{
     "explain",  "attach", "checkpoint",
 };
 const later_clauses = [_][]const u8{
-    "group",   "having", "join",      "inner",  "left",   "right",   "full", "cross",
-    "natural", "union",  "intersect", "except", "window", "qualify", "on",   "using",
+    "join",      "inner",  "left",   "right",   "full", "cross", "natural", "union",
+    "intersect", "except", "window", "qualify", "on",   "using",
 };
 
 fn isOneOf(word: []const u8, list: []const []const u8) bool {
@@ -271,11 +271,24 @@ const Parser = struct {
         if (p.eatKeyword("from")) from = try p.tableRef();
         var where: ?*const ast.Expr = null;
         if (p.eatKeyword("where")) where = try p.expr(0);
+        var group_by: std.ArrayList(*const ast.Expr) = .empty;
+        if (p.atKeyword("group") and p.isKeyword(p.peekAt(1), "by")) {
+            _ = p.advance();
+            _ = p.advance();
+            while (true) {
+                try group_by.append(p.arena, try p.expr(0));
+                if (!p.eat(.comma)) break;
+            }
+        }
+        var having: ?*const ast.Expr = null;
+        if (p.eatKeyword("having")) having = try p.expr(0);
         return .{
             .distinct = distinct,
             .items = items.items,
             .from = from,
             .where = where,
+            .group_by = group_by.items,
+            .having = having,
             .span = .{ .start = start, .end = p.previousEnd() },
         };
     }
@@ -566,6 +579,16 @@ const Parser = struct {
             _ = p.advance();
             var args: std.ArrayList(*const ast.Expr) = .empty;
             var star = false;
+            var distinct = false;
+            var all = false;
+            const quantifier = p.peek();
+            if (p.eatKeyword("distinct")) {
+                distinct = true;
+            } else if (p.eatKeyword("all")) all = true;
+            if ((distinct or all) and p.peek().kind == .star) {
+                return p.fail(p.peek().start, "{s} * is not valid in a function call; write {s}(*)", .{ try upper(p.arena, quantifier.text(p.source)), first.value });
+            }
+            if ((distinct or all) and p.peek().kind == .rparen) return p.unexpected();
             if (p.peek().kind == .star and p.peekAt(1).kind == .rparen) {
                 _ = p.advance();
                 star = true;
@@ -576,7 +599,7 @@ const Parser = struct {
                 }
             }
             const close = try p.expect(.rparen);
-            return p.newExpr(.{ .start = first.span.start, .end = close.end }, .{ .call = .{ .name = first, .args = args.items, .star = star } });
+            return p.newExpr(.{ .start = first.span.start, .end = close.end }, .{ .call = .{ .name = first, .args = args.items, .star = star, .distinct = distinct, .all = all } });
         }
         if (p.eat(.dot)) {
             const column = try p.name();
@@ -704,6 +727,8 @@ fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) !void {
         },
         .call => |c| {
             try w.print("{s}(", .{c.name.value});
+            if (c.distinct) try w.writeAll("DISTINCT ");
+            if (c.all) try w.writeAll("ALL ");
             if (c.star) try w.writeByte('*');
             for (c.args, 0..) |arg, i| {
                 if (i > 0) try w.writeAll(", ");
@@ -865,7 +890,7 @@ test "syntax errors" {
     try expectSyntaxError("SELECT 'abc", "unterminated string");
     try expectSyntaxError("VALUES (1, 2), (3)", "VALUES lists must all be the same length");
     try expectSyntaxError("SELECT 1 FROM", "syntax error at end of input");
-    try expectSyntaxError("SELECT x FROM (VALUES (1)) AS t GROUP BY x", "GROUP is not supported yet");
+    try expectSyntaxError("SELECT x FROM (VALUES (1)) AS t JOIN u", "JOIN is not supported yet");
     try expectSyntaxError("CREATE TABLE t (a INTEGER)", "CREATE statements are not supported yet");
     try expectSyntaxError("SELECT CASE END", "syntax error at or near \"END\"");
     try expectSyntaxError("SELECT 1 AS select", "syntax error at or near \"select\"");
@@ -970,6 +995,50 @@ test "ORDER BY and LIMIT syntax errors" {
     try expectSyntaxError("SELECT x FROM t ORDER x", "syntax error at or near \"ORDER\"");
 }
 
+test "GROUP BY, HAVING and DISTINCT or ALL in calls" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const source = "SELECT x % 2 AS p, count(*) FROM t WHERE x > 1 GROUP BY p, x + 1 HAVING count(*) > 1 ORDER BY p";
+    const q = try parseQuery(arena, source);
+    const s = q.body.select;
+    try testing.expectEqual(2, s.group_by.len);
+    try testing.expectEqualStrings("p", s.group_by[0].kind.column.name.value);
+    try testing.expectEqualStrings("x + 1", s.group_by[1].span.text(source));
+    try testing.expectEqualStrings("count(*) > 1", s.having.?.span.text(source));
+    try testing.expect(s.where != null);
+    try testing.expectEqual(1, q.order_by.len);
+
+    const h = try parseSelect(arena, "SELECT count(*) FROM t HAVING true");
+    try testing.expectEqual(0, h.group_by.len);
+    try testing.expect(h.having != null);
+    const plain = try parseSelect(arena, "SELECT x FROM t");
+    try testing.expectEqual(0, plain.group_by.len);
+    try testing.expect(plain.having == null);
+
+    try expectExpr("count(DISTINCT x)", "count(DISTINCT x)");
+    try expectExpr("Sum(ALL x + 1)", "Sum(ALL (x + 1))");
+    try expectExpr("count(*)", "count(*)");
+    try expectExpr("f(DISTINCT a, b)", "f(DISTINCT a, b)");
+    const d = try parseSelect(arena, "SELECT count(DISTINCT x), count(x)");
+    try testing.expect(d.items[0].expr.expr.kind.call.distinct);
+    try testing.expect(!d.items[0].expr.expr.kind.call.all);
+    try testing.expect(!d.items[1].expr.expr.kind.call.distinct);
+
+    try expectSyntaxError("SELECT count(DISTINCT *) FROM t", "DISTINCT * is not valid in a function call; write count(*)");
+    try expectSyntaxError("SELECT count(ALL *) FROM t", "ALL * is not valid in a function call; write count(*)");
+    try expectSyntaxError("SELECT count(DISTINCT) FROM t", "syntax error at or near \")\"");
+    try expectSyntaxError("SELECT x FROM t GROUP BY x GROUP BY x", "syntax error at or near \"GROUP\"");
+    try expectSyntaxError("SELECT x FROM t HAVING true HAVING true", "syntax error at or near \"HAVING\"");
+    try expectSyntaxError("SELECT x FROM t HAVING true GROUP BY x", "syntax error at or near \"GROUP\"");
+    try expectSyntaxError("SELECT x FROM t GROUP BY x WHERE true", "syntax error at or near \"WHERE\"");
+    try expectSyntaxError("SELECT x FROM t ORDER BY x GROUP BY x", "syntax error at or near \"GROUP\"");
+    try expectSyntaxError("SELECT x FROM t GROUP x", "syntax error at or near \"GROUP\"");
+    try expectSyntaxError("SELECT x FROM t GROUP BY", "syntax error at end of input");
+    try expectSyntaxError("SELECT x FROM t HAVING", "syntax error at end of input");
+}
+
 test "LOAD statements" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1023,5 +1092,7 @@ test "fuzz: splitting and parsing never panic or leak" {
         "VALUES (1) OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY",
         "SELECT x FROM t WHERE x NOT BETWEEN 1 AND 2 AND y IN (1, 'a', NULL) OR NOT z NOT IN (3)",
         "SELECT 1 LIMIT 1, 2; SELECT 1 IN (); SELECT 1 BETWEEN SYMMETRIC 1 AND 2",
+        "SELECT x % 2 AS p, count(*), sum(DISTINCT y), avg(ALL y) FROM t WHERE x > 1 GROUP BY p, 2 HAVING count(*) > 1 ORDER BY max(y) DESC LIMIT 1",
+        "SELECT count(DISTINCT *) GROUP BY HAVING; SELECT count(ALL) FROM t GROUP x HAVING",
     } });
 }

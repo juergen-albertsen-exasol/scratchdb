@@ -1,17 +1,15 @@
 //! `SELECT DISTINCT` (design D5 of zig-filters-sorting-limits): a streaming
-//! hash set over all columns of a query level's output. Each pushed row is
-//! hashed and probed; a row not seen before is copied into the set's
-//! storage and passed downstream (through a selection), so the first row of
-//! each group is the one kept. Rows are duplicates when every column is not
-//! distinct (`hash.zig`: NULL equals NULL, NaN equals NaN, -0.0 equals
-//! 0.0). Open addressing with linear probing over row numbers and stored
-//! hashes, grown at 50% load. Memory O(distinct rows), from the allocator
-//! given to `init`.
+//! hash set over all columns of a query level's output (`hash.GroupTable`).
+//! Each pushed row is probed; a row not seen before is copied into the
+//! set's storage and passed downstream (through a selection), so the first
+//! row of each group is the one kept. Rows are duplicates when every column
+//! is not distinct (`hash.zig`: NULL equals NULL, NaN equals NaN, -0.0
+//! equals 0.0). Memory O(distinct rows), from the allocator given to
+//! `init`.
 const std = @import("std");
 const types = @import("../types.zig");
 const vector = @import("vector.zig");
 const hash = @import("hash.zig");
-const sort = @import("sort.zig");
 const eval = @import("eval.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
@@ -21,34 +19,18 @@ const SqlType = types.SqlType;
 
 pub const Error = error{ Sql, OutOfMemory };
 
-/// A stored row; `chunk == pending` means row `row` of the batch being
-/// pushed.
-const Ref = struct { chunk: u32, row: u32 };
-const pending = std.math.maxInt(u32);
-
 pub const Distinct = struct {
-    gpa: std.mem.Allocator,
-    column_types: []const SqlType,
     downstream: Sink,
-    storage: std.heap.ArenaAllocator,
+    rows: hash.GroupTable,
     /// Per batch: the vectors pushed downstream.
     batch_arena: std.heap.ArenaAllocator,
-    chunks: std.ArrayList([]Vector) = .empty,
-    refs: std.ArrayList(Ref) = .empty,
-    hashes: std.ArrayList(u64) = .empty,
-    /// Index + 1 into `refs`; 0 is empty.
-    table: []u32 = &.{},
 
     pub fn init(gpa: std.mem.Allocator, column_types: []const SqlType, downstream: Sink) Distinct {
-        return .{ .gpa = gpa, .column_types = column_types, .downstream = downstream, .storage = .init(gpa), .batch_arena = .init(gpa) };
+        return .{ .downstream = downstream, .rows = .init(gpa, column_types), .batch_arena = .init(gpa) };
     }
 
     pub fn deinit(s: *Distinct) void {
-        s.chunks.deinit(s.gpa);
-        s.refs.deinit(s.gpa);
-        s.hashes.deinit(s.gpa);
-        s.gpa.free(s.table);
-        s.storage.deinit();
+        s.rows.deinit();
         s.batch_arena.deinit();
     }
 
@@ -62,52 +44,21 @@ pub const Distinct = struct {
         const a = s.batch_arena.allocator();
         const sel = try a.alloc(u16, batch.len);
         var n: u32 = 0;
-        const first_new = s.refs.items.len;
         for (0..batch.len) |ii| {
             const i: u32 = @intCast(ii);
-            try s.reserve(s.refs.items.len + 1);
-            const h = hash.hashRow(batch.columns, i);
-            const mask = s.table.len - 1;
-            var pos = h & mask;
-            while (s.table[pos] != 0) : (pos = (pos + 1) & mask) {
-                const k = s.table[pos] - 1;
-                if (s.hashes.items[k] != h) continue;
-                const r = s.refs.items[k];
-                const columns = if (r.chunk == pending) batch.columns else s.chunks.items[r.chunk];
-                if (hash.equalRows(columns, r.row, batch.columns, i)) break;
-            } else {
-                try s.refs.append(s.gpa, .{ .chunk = pending, .row = i });
-                try s.hashes.append(s.gpa, h);
-                s.table[pos] = @intCast(s.refs.items.len);
+            if ((try s.rows.findOrInsert(batch.columns, i)).new) {
                 sel[n] = @intCast(i);
                 n += 1;
             }
         }
         if (n == 0) return .more;
-        // Keep the new rows, then point their entries at the copies.
-        const chunk: u32 = @intCast(s.chunks.items.len);
-        try s.chunks.append(s.gpa, try sort.copyRows(s.storage.allocator(), s.column_types, batch.columns, n, sel[0..n]));
-        for (s.refs.items[first_new..], 0..) |*r, j| r.* = .{ .chunk = chunk, .row = @intCast(j) };
+        // Keep the new rows, then pass them on.
+        try s.rows.commit(batch.columns, sel[0..n]);
         if (n == batch.len) return s.downstream.send(batch);
         const columns = try a.alloc(Vector, batch.columns.len);
         for (columns, batch.columns) |*dst, *src| dst.* = try eval.gather(a, src, .{ .count = n, .sel = sel[0..n] });
         const out: Batch = .{ .len = n, .columns = columns };
         return s.downstream.send(&out);
-    }
-
-    /// Grows the table so that `count` entries keep it at most half full.
-    fn reserve(s: *Distinct, count: usize) error{OutOfMemory}!void {
-        if (count * 2 <= s.table.len) return;
-        const size = hash.tableSize(count);
-        const table = try s.gpa.alloc(u32, size);
-        @memset(table, 0);
-        for (s.hashes.items, 0..) |h, k| {
-            var pos = h & (size - 1);
-            while (table[pos] != 0) pos = (pos + 1) & (size - 1);
-            table[pos] = @intCast(k + 1);
-        }
-        s.gpa.free(s.table);
-        s.table = table;
     }
 };
 

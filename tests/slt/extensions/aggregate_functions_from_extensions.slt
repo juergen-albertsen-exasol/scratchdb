@@ -1,0 +1,69 @@
+# spec: openspec/specs/extensions/spec.md — Aggregate functions from extensions
+
+statement ok
+LOAD '__EXTENSION_DIR__/hello.sdbx'
+
+# Scenario: Aggregate over rows and groups
+query T
+SELECT longest(x) AS l FROM (VALUES ('a'), ('ccc'), (NULL), ('bb')) AS t(x)
+----
+ccc
+
+query IT
+SELECT k, LONGEST(s) AS l FROM (VALUES (1, 'ab'), (1, 'b'), (2, 'zz'), (2, 'yy'), (3, NULL)) AS t(k, s) GROUP BY k ORDER BY k
+----
+1 ab
+2 yy
+3 NULL
+
+# Scenario: No rows, DISTINCT and HAVING
+query T
+SELECT longest(x) AS l FROM (VALUES ('a')) AS t(x) WHERE x = 'b'
+----
+NULL
+
+query T
+SELECT longest(DISTINCT x) AS l FROM (VALUES ('a'), ('a'), ('bb')) AS t(x)
+----
+bb
+
+query I
+SELECT k FROM (VALUES (1, 'a'), (2, 'bbb')) AS t(k, s) GROUP BY k HAVING longest(s) = 'bbb'
+----
+2
+
+# Scenario: An aggregate that asks for NULL rows
+query IT
+SELECT k, null_count(s) AS n FROM (VALUES (1, 'a'), (1, NULL), (1, NULL), (2, 'b')) AS t(k, s) GROUP BY k ORDER BY k
+----
+1 2
+2 0
+
+query T
+SELECT null_count(DISTINCT s) AS n FROM (VALUES (NULL), (NULL), ('a')) AS t(s)
+----
+1
+
+# Scenario: Long strings across batches
+query TI
+SELECT longest(s) AS l, count(*) AS n FROM 'testdata/many_rows.parquet'
+----
+value 1002 with a long tail 5000
+
+# Scenario: Wrong arguments
+query error Error \[type\]: .*longest.*BIGINT
+SELECT longest(1)
+
+query error Error \[binding\]: .*longest
+SELECT longest('a', 'b')
+
+# Scenario: Error reported by an aggregate
+query error Error \[execution\]: .*longest.*value must not be empty
+SELECT longest(x) FROM (VALUES ('a'), ('')) AS t(x)
+
+# Scenario: Extension aggregates are grouped queries
+query error Error \[binding\]: .*WHERE
+SELECT x FROM (VALUES ('a')) AS t(x) WHERE longest(x) = 'a'
+
+query error Error \[binding\]: .*x.*GROUP BY
+SELECT longest(x), x FROM (VALUES ('a')) AS t(x)

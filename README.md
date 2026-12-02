@@ -9,16 +9,18 @@ scratch, aiming at speed, a small binary and an easy SQL dialect, and meant
 to become a shippable product.
 
 Its target behavior is specified in `openspec/reference/`. It is at the beginning:
-`SELECT` and `VALUES` with `WHERE`, `SELECT DISTINCT`, `ORDER BY`, `LIMIT`
-and `OFFSET`, expressions over literals (including `BETWEEN` and `IN`
-lists), one derived table, or Parquet files, and functions from extensions
-loaded with `LOAD`; aggregates, joins, tables and the server come with the
-next roadmap steps.
+`SELECT` and `VALUES` with `WHERE`, `GROUP BY` and `HAVING` (`count`,
+`sum`, `avg`, `min`, `max`, also with `DISTINCT`), `SELECT DISTINCT`,
+`ORDER BY`, `LIMIT` and `OFFSET`, expressions over literals (including
+`BETWEEN` and `IN` lists), one derived table, or Parquet files, and scalar
+and aggregate functions from extensions loaded with `LOAD`; joins, tables
+and the server come with the next roadmap steps.
 
 ```sh
 scratchdb -c "SELECT 1 + 2 AS three, 'a' || 'b' AS s"
 scratchdb -c "SELECT name, age + 1 AS next FROM 'testdata/people.parquet' WHERE age IS NOT NULL"
 scratchdb -c "SELECT n, s FROM 'testdata/many_rows.parquet' WHERE n BETWEEN 10 AND 99 ORDER BY s DESC LIMIT 3"
+scratchdb -c "SELECT region, count(*) AS n, sum(amount) AS total FROM 'testdata/sales/*.parquet' GROUP BY region ORDER BY total DESC"
 echo "SELECT x, x / 3 AS third FROM (VALUES (1), (2)) AS t(x);" | scratchdb --format csv
 scratchdb -c "SELECT 1 AS a; SELECT 2 AS b" --format json
 ```
@@ -74,10 +76,11 @@ with every current Parquet encoding (`PLAIN`, dictionary, `RLE` booleans,
 Other column types are an error only when a query uses them; Brotli, LZ4,
 LZO and the `ALP` encoding are not read.
 
-Extensions add functions from a shared library: `LOAD '<path>'` loads an
-extension file (by convention `name.sdbx`; the path is taken as written,
-relative to the working directory) into the database, and its functions are
-then called like built-in ones. An extension is locked to the scratchdb build
+Extensions add scalar and aggregate functions from a shared library:
+`LOAD '<path>'` loads an extension file (by convention `name.sdbx`; the path
+is taken as written, relative to the working directory) into the database,
+and its functions are then called like built-in ones (an aggregate also
+with `DISTINCT`, `GROUP BY` and `HAVING`). An extension is locked to the scratchdb build
 it was built for (its build id: the version for releases, otherwise version
 and git commit); `LOAD` refuses any other with an error. Loading the same
 file again does nothing, and a function name that already exists makes
@@ -89,6 +92,7 @@ module of this package (or in any language against its C boundary);
 ```sh
 cd zig-out/test-extensions
 scratchdb -c "LOAD 'hello.sdbx'; SELECT hello('world')"
+scratchdb -c "LOAD 'hello.sdbx'; SELECT longest(s) FROM (VALUES ('a'), ('ccc'), ('bb')) AS t(s)"
 ```
 
 Output formats are `table` (default),
@@ -115,7 +119,14 @@ The SQL dialect aims to do what people and agents expect:
   FETCH FIRST n ROWS ONLY` take constant expressions; MySQL's `LIMIT m, n`
   is an error whose hint shows the `OFFSET` form;
 - `x BETWEEN a AND b` includes both bounds, and `x IN (...)` compares like
-  `=`; `SELECT DISTINCT` treats NULLs as equal.
+  `=`; `SELECT DISTINCT` treats NULLs as equal;
+- `sum` widens so that it does not overflow (`sum` of a `BIGINT` column is
+  `DECIMAL(38,0)`), `avg` is `DOUBLE`, and `min`/`max` also take strings
+  and booleans;
+- `GROUP BY` takes positions (`GROUP BY 1`), select-list aliases and
+  expressions; `HAVING` may use select-list aliases (`HAVING n > 1` with
+  `count(*) AS n`); a column that is neither grouped nor aggregated is an
+  error that names it.
 
 - How we work and test: [AGENTS.md](AGENTS.md)
 - What the Zig engine does today: [openspec/specs/](openspec/specs/)

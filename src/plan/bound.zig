@@ -73,7 +73,58 @@ pub const Expr = struct {
         /// `operand [NOT] IN (items)`: the operand and every item have the
         /// same type, the one `=` compares them in.
         in_list: struct { operand: *const Expr, items: []const *const Expr, negated: bool },
+        /// An aggregate call: index into the level's `Aggregation.aggregates`.
+        /// Binder only: finished plans have `column` nodes over the grouped
+        /// row instead (design D2 of zig-aggregation).
+        aggregate: u32,
     };
+};
+
+/// An aggregate function (design D1 of zig-aggregation).
+pub const AggregateFunction = union(enum) {
+    count_star,
+    count,
+    sum,
+    avg,
+    min,
+    max,
+    /// An aggregate of a loaded extension.
+    external: *const functions.ExternalFunction,
+
+    pub fn name(f: AggregateFunction) []const u8 {
+        return switch (f) {
+            .count_star => "count",
+            .external => |e| e.name,
+            else => @tagName(f),
+        };
+    }
+
+    pub fn eql(x: AggregateFunction, y: AggregateFunction) bool {
+        if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
+        return switch (x) {
+            .external => |e| e == y.external,
+            else => true,
+        };
+    }
+};
+
+pub const AggregateCall = struct {
+    function: AggregateFunction,
+    /// Over the source's columns; none for `count(*)`.
+    args: []const *const Expr,
+    /// `DISTINCT` before the argument.
+    distinct: bool,
+    /// The result type.
+    type: SqlType,
+    /// The call's text (messages).
+    span: Span,
+};
+
+/// The grouping of a query level (design D1 of zig-aggregation).
+pub const Aggregation = struct {
+    /// `GROUP BY` keys over the source's columns; empty for one group.
+    keys: []const *const Expr,
+    aggregates: []const AggregateCall,
 };
 
 pub const Column = struct {
@@ -134,9 +185,17 @@ pub const Query = struct {
     source: Source,
     /// Types of the source's columns, which `column` expressions index.
     source_types: []const SqlType,
+    /// Over the source's columns.
     filter: ?*const Expr,
-    /// One expression per output column, over the source's columns,
-    /// followed by `hidden` sort keys that are not output columns.
+    /// Set for a grouped level. Then `having` and `projections` are over the
+    /// grouped row: the keys at columns `0..k-1`, then the aggregate
+    /// results at `k..k+m-1`.
+    aggregation: ?*const Aggregation = null,
+    /// `HAVING`, over the grouped row.
+    having: ?*const Expr = null,
+    /// One expression per output column, over the source's columns (or the
+    /// grouped row), followed by `hidden` sort keys that are not output
+    /// columns.
     projections: []const *const Expr,
     /// The output columns (without the hidden keys).
     columns: []const Column,
@@ -152,6 +211,14 @@ pub const Query = struct {
     limit: ?*const Expr = null,
     offset: ?*const Expr = null,
 };
+
+/// The types of a grouped level's row: the keys, then the aggregates.
+pub fn groupedTypes(a: std.mem.Allocator, g: *const Aggregation) error{OutOfMemory}![]SqlType {
+    const out = try a.alloc(SqlType, g.keys.len + g.aggregates.len);
+    for (g.keys, out[0..g.keys.len]) |k, *t| t.* = k.type;
+    for (g.aggregates, out[g.keys.len..]) |agg, *t| t.* = agg.type;
+    return out;
+}
 
 pub const Plan = struct {
     query: Query,

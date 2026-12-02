@@ -62,7 +62,6 @@ onlyif transactions
 statement ok
 ROLLBACK
 
-onlyif aggregates
 onlyif tables
 query I
 SELECT count(*) AS n FROM tx

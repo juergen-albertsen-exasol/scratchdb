@@ -93,7 +93,6 @@ onlyif types
 statement error Error \[resources\]: .*memory limit
 INSERT INTO t SELECT value FROM generate_series(1, 2000000)
 
-onlyif aggregates
 onlyif tables
 query I
 SELECT count(*) FROM t

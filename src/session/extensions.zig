@@ -145,6 +145,31 @@ const InitState = struct {
     }
 
     fn registerScalar(s: *InitState, name: []const u8, arg_formats: []const [*:0]const u8, result_format: []const u8, f: abi.ScalarFn, data: ?*anyopaque) abi.Status {
+        return s.register(name, arg_formats, result_format, .{ .scalar = f }, data);
+    }
+
+    /// An aggregate (design D6 of zig-aggregation): validated like a
+    /// scalar, plus its callbacks, state layout and flags.
+    fn registerAggregate(s: *InitState, name: []const u8, arg_formats: []const [*:0]const u8, result_format: []const u8, fns: *const abi.AggregateFns, data: ?*anyopaque) abi.Status {
+        // `update` and `finalize` are non-optional pointers in Zig, but a C
+        // extension can pass NULL: check the raw words.
+        const raw: *const [@sizeOf(abi.AggregateFns)]u8 = @ptrCast(fns);
+        const update_word = std.mem.readInt(usize, raw[@offsetOf(abi.AggregateFns, "update")..][0..@sizeOf(usize)], builtin.cpu.arch.endian());
+        const finalize_word = std.mem.readInt(usize, raw[@offsetOf(abi.AggregateFns, "finalize")..][0..@sizeOf(usize)], builtin.cpu.arch.endian());
+        if (update_word == 0 or finalize_word == 0) return s.reject(.binding, "aggregate {s} has no {s} callback", .{ name, if (update_word == 0) "update" else "finalize" });
+        if (fns.state_align == 0 or !std.math.isPowerOfTwo(fns.state_align) or fns.state_align > abi.max_state_align) {
+            return s.reject(.binding, "aggregate {s} has state alignment {d}; it must be a power of two up to {d}", .{ name, fns.state_align, abi.max_state_align });
+        }
+        if (fns.state_size > abi.max_state_size) {
+            return s.reject(.binding, "aggregate {s} has a state of {d} bytes; at most {d} are supported", .{ name, fns.state_size, abi.max_state_size });
+        }
+        if (fns.flags & ~abi.aggregate_known_flags != 0) {
+            return s.reject(.binding, "aggregate {s} has unknown flags 0x{x}", .{ name, fns.flags & ~abi.aggregate_known_flags });
+        }
+        return s.register(name, arg_formats, result_format, .{ .aggregate = fns.* }, data);
+    }
+
+    fn register(s: *InitState, name: []const u8, arg_formats: []const [*:0]const u8, result_format: []const u8, kind: functions.ExternalFunction.Kind, data: ?*anyopaque) abi.Status {
         if (!validName(name)) return s.reject(.binding, "invalid function name \"{s}\"", .{name});
         for (arg_formats) |fmt| {
             const arg = std.mem.span(fmt);
@@ -163,7 +188,7 @@ const InitState = struct {
             .name = name,
             .args = args[0..arg_formats.len],
             .result = .varchar,
-            .f = f,
+            .kind = kind,
             .data = data,
             .path = s.path,
         }) catch return s.oom();
@@ -197,6 +222,7 @@ fn validName(name: []const u8) bool {
 
 const init_api: abi.HostApi = .{
     .register_scalar = initRegister,
+    .register_aggregate = initRegisterAggregate,
     .alloc = initAlloc,
     .free = initFree,
     .set_error = initSetError,
@@ -211,6 +237,13 @@ fn initRegister(ctx: *abi.Context, name: [*:0]const u8, arg_formats: [*]const [*
     const n = std.mem.span(name);
     if (arg_count > max_args) return s.reject(.binding, "function {s} has {d} arguments; at most {d} are supported", .{ n, arg_count, max_args });
     return s.registerScalar(n, arg_formats[0..arg_count], std.mem.span(result_format), f, data);
+}
+
+fn initRegisterAggregate(ctx: *abi.Context, name: [*:0]const u8, arg_formats: [*]const [*:0]const u8, arg_count: u32, result_format: [*:0]const u8, fns: *const abi.AggregateFns, data: ?*anyopaque) callconv(.c) abi.Status {
+    const s = initState(ctx);
+    const n = std.mem.span(name);
+    if (arg_count > max_args) return s.reject(.binding, "function {s} has {d} arguments; at most {d} are supported", .{ n, arg_count, max_args });
+    return s.registerAggregate(n, arg_formats[0..arg_count], std.mem.span(result_format), fns, data);
 }
 
 fn alignmentOf(alignment: u32) ?std.mem.Alignment {
@@ -267,7 +300,7 @@ test "registrations are validated as they arrive; the first rejection wins" {
     defer arena_state.deinit();
     var registry: functions.Registry = .{};
     defer registry.deinit(testing.allocator);
-    try registry.append(testing.allocator, try functions.create(testing.allocator, .{ .name = "hello", .args = &.{.varchar}, .result = .varchar, .f = dummy, .data = null, .path = "a/hello.sdbx" }));
+    try registry.append(testing.allocator, try functions.create(testing.allocator, .{ .name = "hello", .args = &.{.varchar}, .result = .varchar, .kind = .{ .scalar = dummy }, .data = null, .path = "a/hello.sdbx" }));
     var s: InitState = .{ .gpa = testing.allocator, .arena = arena_state.allocator(), .path = "b.sdbx", .registry = &registry };
     defer s.deinit();
     const vu: []const [*:0]const u8 = &.{"vu"};
@@ -289,4 +322,71 @@ test "registrations are validated as they arrive; the first rejection wins" {
     defer u.deinit();
     try testing.expectEqual(abi.Status.failed, u.registerScalar("n", vu, "l", dummy, null));
     try testing.expectEqual(Category.type, u.rejection.?.category);
+}
+
+fn dummyUpdate(_: ?*anyopaque, _: *abi.Context, _: [*]const abi.ArrowArray, _: u32, _: i64, _: [*]const *anyopaque) callconv(.c) abi.Status {
+    return .failed;
+}
+
+fn dummyFinalize(_: ?*anyopaque, _: *abi.Context, _: [*]const *anyopaque, _: i64, _: *abi.ArrowArray) callconv(.c) abi.Status {
+    return .failed;
+}
+
+test "aggregate registrations: callbacks, state layout, flags, names" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var registry: functions.Registry = .{};
+    defer registry.deinit(testing.allocator);
+    try registry.append(testing.allocator, try functions.create(testing.allocator, .{ .name = "hello", .args = &.{.varchar}, .result = .varchar, .kind = .{ .scalar = dummy }, .data = null, .path = "a/hello.sdbx" }));
+    const vu: []const [*:0]const u8 = &.{"vu"};
+    const good: abi.AggregateFns = .{ .state_size = 16, .state_align = 8, .flags = abi.aggregate_receive_nulls, .init = null, .update = dummyUpdate, .finalize = dummyFinalize, .destroy = null };
+
+    const Case = struct { name: []const u8 = "agg", fns: abi.AggregateFns = good, args: []const [*:0]const u8 = &.{"vu"}, result: []const u8 = "vu", category: Category = .binding, message: []const u8 };
+    var no_update: abi.AggregateFns = good;
+    @memset(std.mem.asBytes(&no_update)[@offsetOf(abi.AggregateFns, "update")..][0..@sizeOf(usize)], 0);
+    var no_finalize: abi.AggregateFns = good;
+    @memset(std.mem.asBytes(&no_finalize)[@offsetOf(abi.AggregateFns, "finalize")..][0..@sizeOf(usize)], 0);
+    var align3 = good;
+    align3.state_align = 3;
+    var align0 = good;
+    align0.state_align = 0;
+    var align32 = good;
+    align32.state_align = 32;
+    var huge = good;
+    huge.state_size = abi.max_state_size + 1;
+    var flags = good;
+    flags.flags = 6;
+    const cases = [_]Case{
+        .{ .fns = no_update, .message = "aggregate agg has no update callback" },
+        .{ .fns = no_finalize, .message = "aggregate agg has no finalize callback" },
+        .{ .fns = align3, .message = "aggregate agg has state alignment 3; it must be a power of two up to 16" },
+        .{ .fns = align0, .message = "aggregate agg has state alignment 0; it must be a power of two up to 16" },
+        .{ .fns = align32, .message = "aggregate agg has state alignment 32; it must be a power of two up to 16" },
+        .{ .fns = huge, .message = "aggregate agg has a state of 1048577 bytes; at most 1048576 are supported" },
+        .{ .fns = flags, .message = "aggregate agg has unknown flags 0x6" },
+        .{ .name = "Sum", .message = "function \"Sum\" already exists (built in)" },
+        .{ .name = "HELLO", .message = "function \"HELLO\" already exists (from \"a/hello.sdbx\")" },
+        .{ .name = "a b", .message = "invalid function name \"a b\"" },
+        .{ .args = &.{"l"}, .category = .type, .message = "function agg uses the type with Arrow format \"l\"; this version supports only VARCHAR (\"vu\")" },
+        .{ .result = "l", .category = .type, .message = "function agg uses the type with Arrow format \"l\"; this version supports only VARCHAR (\"vu\")" },
+    };
+    for (cases) |c| {
+        var s: InitState = .{ .gpa = testing.allocator, .arena = arena_state.allocator(), .path = "b.sdbx", .registry = &registry };
+        defer s.deinit();
+        try testing.expectEqual(abi.Status.failed, s.registerAggregate(c.name, c.args, c.result, &c.fns, null));
+        try testing.expectEqual(0, s.pending.items.len);
+        try testing.expectEqual(c.category, s.rejection.?.category);
+        try testing.expectEqualStrings(c.message, s.rejection.?.message);
+    }
+    // A valid aggregate is registered with a copy of its callbacks, and its
+    // name then conflicts with scalars of the same extension.
+    var s: InitState = .{ .gpa = testing.allocator, .arena = arena_state.allocator(), .path = "b.sdbx", .registry = &registry };
+    defer s.deinit();
+    var fns = good;
+    try testing.expectEqual(abi.Status.ok, s.registerAggregate("agg", vu, "vu", &fns, null));
+    fns.state_size = 99;
+    try testing.expectEqual(16, s.pending.items[0].kind.aggregate.state_size);
+    try testing.expectEqual(abi.aggregate_receive_nulls, s.pending.items[0].kind.aggregate.flags);
+    try testing.expectEqual(abi.Status.failed, s.registerScalar("AGG", vu, "vu", dummy, null));
+    try testing.expectEqualStrings("it registers function \"AGG\" twice", s.rejection.?.message);
 }

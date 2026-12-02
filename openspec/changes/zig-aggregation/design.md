@@ -407,6 +407,63 @@ None: new behavior only. The SLT label `aggregates` joins
 `SessionEngine.supported`, and records waiting only on it lose their
 `onlyif`.
 
+## Implementation notes
+
+What implementation settled or changed (2026-12-02):
+
+- **Pre-stage folded into the aggregate.** D3's pre-stage is not a separate
+  operator: the aggregate sink evaluates the level's `WHERE` itself (the
+  shared helper `aggregate.selectRows`) and evaluates keys and arguments
+  only on the selected rows. The existing `Stage` became generic over a
+  filter and projections and serves as the post-stage (`HAVING`, then
+  projection).
+- **`GroupTable` lives in `hash.zig`.** It hands out ids in insertion order;
+  rows found new in a batch refer to the batch until `commit` copies them.
+- **NULL and literal arguments.** `sum(NULL)` and `avg(NULL)` take NULL as
+  `BIGINT` (as arithmetic does), so `sum(NULL)` is `DECIMAL(38,0)` (DuckDB:
+  `HUGEINT`, tested). `min(NULL)`/`max(NULL)` have type NULL (DuckDB too,
+  tested). A quoted literal is `VARCHAR` for `count`, `min` and `max`, and
+  a type error for `sum` and `avg` (decision 8). `avg(INTEGER)` is bound
+  with a cast to `BIGINT`, so the kernel sees `BIGINT` and `DECIMAL` only.
+- **`DOUBLE` overflow.** A sum fails when an addition of two finite values
+  becomes infinite; NaN input passes through (`sum` over a NaN is NaN).
+  DuckDB returns `inf` without an error (tested); the spec's error stands.
+  A `DOUBLE` literal cannot be infinite or NaN, so the tests use
+  `testdata/nan.parquet` for NaN.
+- **`avg` of decimals divides once**, `sum / (count × 10^s)`, so it is
+  rounded once: `avg` of 1.25, -3.50, 2 is -0.08333333333333333, as in
+  DuckDB (tested); dividing twice gave ...334.
+- **`min`/`max` of integers, decimals and booleans** share one `i128`
+  state; doubles order NaN last (as the comparison operators); strings keep
+  an owned buffer per group (D4).
+- **Extension states move.** The states of an extension aggregate live in
+  one buffer aligned to 16 that grows with the groups, so a state's address
+  can change between calls; `abi.zig` says so (pointers from a state to
+  memory it owns are fine). The stride is `state_size` rounded up to
+  `state_align`, at least 1.
+- **Memory of extension aggregates.** During `init`, `update`, `finalize`
+  and `destroy`, the host's `alloc` serves the database's allocator, since
+  states own memory across calls; scalar calls keep the batch arena.
+  `destroy` gets pointers in slices from the stack, so it needs no
+  allocation, also after running out of memory. A NULL `update` or
+  `finalize` from a C extension is detected by reading the pointer words,
+  since the Zig types are not optional.
+- **Messages.** `DISTINCT` in a scalar call: "upper is not an aggregate
+  function: DISTINCT cannot be used in its call". Aggregates in a clause:
+  "aggregate functions are not allowed in WHERE: ..." (with a hint to use
+  `HAVING`), "... in GROUP BY", "... in VALUES", "... in LIMIT";
+  nesting: "aggregate function calls cannot be nested". Ungrouped column:
+  "column "y" must appear in GROUP BY or be used in an aggregate function"
+  (hint: add it to `GROUP BY`, or use it inside `max(y)`). `count(DISTINCT
+  *)`: "DISTINCT * is not valid in a function call; write count(*)".
+  `array_agg` stays reserved and "not supported yet".
+- **Tests beyond the scenarios.** `zig build unit` runs every allocation
+  failure of a grouped query with built-in, `DISTINCT` and extension
+  aggregates and checks that each ends in an error without a leak; a raw
+  C-ABI fake aggregate checks `destroy` after `update` and `finalize`
+  errors; `tests/extensions/scope_test.zig` checks `longest` for leaks
+  through `Database` after success and after an error.
+
 ## Open Questions
 
 None.
