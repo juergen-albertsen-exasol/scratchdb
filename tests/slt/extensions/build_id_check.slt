@@ -1,0 +1,8 @@
+# spec: openspec/specs/extensions/spec.md — Build-id check
+
+# Scenario: Extension of another build
+statement error Error \[io\]: .*hello_other_build\.sdbx.*0\.0\.0-other.*this is scratchdb \d+\.\d+\.\d+(-dev(-[0-9a-f]+(-dirty)?)?)? Hint:
+LOAD '__EXTENSION_DIR__/hello_other_build.sdbx'
+
+query error Error \[binding\]: .*hello
+SELECT hello('x')

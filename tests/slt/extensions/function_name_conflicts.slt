@@ -1,0 +1,25 @@
+# spec: openspec/specs/extensions/spec.md — Function name conflicts
+
+# Scenario: Conflict with a built-in function
+statement error Error \[binding\]: .*upper
+LOAD '__EXTENSION_DIR__/clash.sdbx'
+
+query error Error \[binding\]: .*bye
+SELECT bye('x')
+
+query T
+SELECT upper('x')
+----
+X
+
+# Scenario: Conflict with another extension
+statement ok
+LOAD '__EXTENSION_DIR__/hello.sdbx'
+
+statement error Error \[binding\]: .*hello
+LOAD '__EXTENSION_DIR__/hello_copy.sdbx'
+
+query T
+SELECT hello('x')
+----
+Hello, x!

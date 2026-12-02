@@ -3,9 +3,11 @@
 //! scratchdb binary.
 //! Imports: the `scratchdb` library module.
 //!
-//! Usage: `scratchdb-slt <directory> [path filter]` runs every `.slt` file
-//! under the directory whose path contains the filter, prints failures and a
-//! summary, and exits with 1 if any record failed.
+//! Usage: `scratchdb-slt [--extension-dir <dir>] <directory> [path filter]`
+//! runs every `.slt` file under the directory whose path contains the
+//! filter, prints failures and a summary, and exits with 1 if any record
+//! failed. `__EXTENSION_DIR__` in a record's SQL stands for `<dir>`, the
+//! directory of the built test extensions.
 const std = @import("std");
 const scratchdb = @import("scratchdb");
 
@@ -16,22 +18,28 @@ pub const runner = @import("slt/runner.zig");
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const io = init.io;
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var out_buffer: [4096]u8 = undefined;
     var out_file = std.Io.File.stdout().writerStreaming(io, &out_buffer);
     const out = &out_file.interface;
     defer out.flush() catch {};
 
+    const usage = "usage: scratchdb-slt [--extension-dir <dir>] <directory> [path filter]\n";
+    var extension_dir: ?[]const u8 = null;
+    if (args.len >= 3 and std.mem.eql(u8, args[1], "--extension-dir")) {
+        extension_dir = args[2];
+        args = args[2..];
+    }
     if (args.len < 2 or args.len > 3) {
-        try out.writeAll("usage: scratchdb-slt <directory> [path filter]\n");
+        try out.writeAll(usage);
         return 2;
     }
     const filter = if (args.len == 3) args[2] else "";
 
     var engine_state: SessionEngine = .{ .gpa = gpa, .io = io };
     defer engine_state.deinit();
-    var r: runner.Runner = .{ .gpa = gpa, .io = io, .engine = engine_state.engine(), .out = out };
+    var r: runner.Runner = .{ .gpa = gpa, .io = io, .engine = engine_state.engine(), .out = out, .extension_dir = extension_dir };
     try runDirectory(&r, args[1], filter);
     try runner.writeSummary(r.stats, out);
     return if (r.stats.failed == 0 and r.stats.files > 0) 0 else 1;

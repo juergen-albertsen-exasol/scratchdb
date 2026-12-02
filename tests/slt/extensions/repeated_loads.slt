@@ -1,0 +1,18 @@
+# spec: openspec/specs/extensions/spec.md — Scope and repeated loads
+# (The scenarios about sessions and databases are in
+# tests/extensions/scope_test.zig.)
+
+# Scenario: Loading the same file again
+statement ok
+LOAD '__EXTENSION_DIR__/hello.sdbx'
+
+statement ok
+LOAD '__EXTENSION_DIR__/hello.sdbx'
+
+statement ok
+LOAD '__EXTENSION_DIR__/./hello.sdbx'
+
+query T
+SELECT hello('x') AS g
+----
+Hello, x!

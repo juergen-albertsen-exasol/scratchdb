@@ -1,8 +1,10 @@
 //! Session layer: `Database`, `Session`, `Result`, error categories and
-//! diagnostics, the accounting allocator. Every interface goes through it.
+//! diagnostics, the accounting allocator, the extension loader. Every
+//! interface goes through it.
 //! Imports: `types`, `sql`, `plan`, `exec`.
 
 pub const accounting = @import("session/accounting.zig");
+pub const extensions = @import("session/extensions.zig");
 const session_impl = @import("session/session.zig");
 
 pub const Database = session_impl.Database;
@@ -17,5 +19,6 @@ pub const completeScript = session_impl.completeScript;
 
 test {
     _ = accounting;
+    _ = extensions;
     _ = session_impl;
 }

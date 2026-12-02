@@ -48,6 +48,9 @@ pub const Engine = struct {
     };
 };
 
+/// Stands for the directory of the built test extensions in a record's SQL.
+pub const extension_dir_placeholder = "__EXTENSION_DIR__";
+
 pub const Stats = struct {
     files: usize = 0,
     passed: usize = 0,
@@ -62,6 +65,9 @@ pub const Runner = struct {
     engine: Engine,
     /// Failure reports go here.
     out: *std.Io.Writer,
+    /// What `__EXTENSION_DIR__` stands for in every record's SQL: the
+    /// directory of the built test extensions (`--extension-dir`).
+    extension_dir: ?[]const u8 = null,
     stats: Stats = .{},
 
     /// Runs one file's source. `name` is used in reports; `test_dir` is what
@@ -94,10 +100,18 @@ pub const Runner = struct {
                 },
                 else => {},
             }
-            const sql = if (substitute)
+            var sql = if (substitute)
                 try std.mem.replaceOwned(u8, arena, record.sql, "$__TEST_DIR__", test_dir)
             else
                 record.sql;
+            if (std.mem.indexOf(u8, sql, extension_dir_placeholder) != null) {
+                const dir = r.extension_dir orelse {
+                    r.stats.failed += 1;
+                    try r.out.print("{s}:{d}: the record uses {s}, but the runner was given no --extension-dir\n", .{ name, record.line, extension_dir_placeholder });
+                    continue;
+                };
+                sql = try std.mem.replaceOwned(u8, arena, sql, extension_dir_placeholder, dir);
+            }
             const outcome = try r.engine.vtable.execute(r.engine.ctx, arena, sql);
             if (try r.check(arena, record, outcome)) |problem| {
                 r.stats.failed += 1;
@@ -441,4 +455,40 @@ test "parse errors are failures" {
     const stats = try runFake(&fake, "frobnicate\n", &report);
     try testing.expectEqual(1, stats.failed);
     try testing.expectEqualStrings("t.slt:1: unknown record\n", report.written());
+}
+
+test "the extension directory placeholder" {
+    const columns: []const ColumnClass = &.{.integer};
+    const rows: []const []const Cell = &.{&.{"1"}};
+    const source =
+        \\statement ok
+        \\LOAD '__EXTENSION_DIR__/hello.sdbx'
+        \\
+        \\statement ok
+        \\SELECT 1
+        \\
+    ;
+    var fake: Fake = .{ .answers = &.{
+        .{ .sql = "LOAD '/ext/hello.sdbx'", .outcome = .{ .rows = .{ .columns = &.{}, .rows = &.{} } } },
+        .{ .sql = "SELECT 1", .outcome = .{ .rows = .{ .columns = columns, .rows = rows } } },
+    } };
+    var report: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer report.deinit();
+    {
+        var runner: Runner = .{ .gpa = testing.allocator, .io = testing.io, .engine = fake.engine(), .out = &report.writer, .extension_dir = "/ext" };
+        defer fake.executed.deinit(testing.allocator);
+        try runner.runSource("t.slt", source, "/tmp/slt-x");
+        // The fake knows only the substituted SQL.
+        try testing.expectEqual(2, runner.stats.passed);
+        try testing.expectEqual(0, runner.stats.failed);
+    }
+    // Without a directory, the record fails and is not executed.
+    fake.executed = .empty;
+    var runner: Runner = .{ .gpa = testing.allocator, .io = testing.io, .engine = fake.engine(), .out = &report.writer };
+    defer fake.executed.deinit(testing.allocator);
+    try runner.runSource("t.slt", source, "/tmp/slt-x");
+    try testing.expectEqual(1, runner.stats.passed);
+    try testing.expectEqual(1, runner.stats.failed);
+    try testing.expectEqual(1, fake.executed.items.len);
+    try testing.expect(std.mem.indexOf(u8, report.written(), "t.slt:1: the record uses __EXTENSION_DIR__, but the runner was given no --extension-dir") != null);
 }

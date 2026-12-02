@@ -8,6 +8,7 @@ const types = @import("../types.zig");
 const ast = @import("../sql/ast.zig");
 const bound = @import("bound.zig");
 const partition = @import("partition.zig");
+const functions = @import("functions.zig");
 const parquet = @import("../parquet.zig");
 const fs = @import("../fs.zig");
 const SqlType = types.SqlType;
@@ -17,14 +18,20 @@ const decimal = types.decimal;
 
 pub const Error = error{ Sql, OutOfMemory };
 
-/// What binding needs from outside: file access for Parquet paths.
+/// What binding needs from outside: file access for Parquet paths, and the
+/// functions of loaded extensions.
 pub const Env = struct {
     io: std.Io,
+    functions: ?*const functions.Registry = null,
 };
 
+/// Binds a query. Other statements are run by the session without binding.
 pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast.Statement, d: *Diagnostic) Error!bound.Plan {
     var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
-    return .{ .query = try b.query(statement.query), .text = text };
+    return switch (statement) {
+        .query => |q| .{ .query = try b.query(q), .text = text },
+        .load => d.fail(.internal, "LOAD is not a query", .{}),
+    };
 }
 
 const ScopeColumn = struct {
@@ -74,6 +81,7 @@ fn markColumns(e: *const bound.Expr, read: []bool) void {
             if (x.else_result) |r| markColumns(r, read);
         },
         .call => |x| for (x.args) |arg| markColumns(arg, read),
+        .external_call => |x| for (x.args) |arg| markColumns(arg, read),
     }
 }
 
@@ -932,8 +940,7 @@ const Binder = struct {
 
     fn call(b: *Binder, name: ast.Name, args_ast: []const *const ast.Expr, star: bool, scope: Scope, span: ast.Span) Error!*const bound.Expr {
         const fname = name.value;
-        const aggregates = [_][]const u8{ "count", "sum", "avg", "min", "max", "array_agg" };
-        for (aggregates) |a| {
+        for (functions.aggregate_names) |a| {
             if (std.ascii.eqlIgnoreCase(fname, a)) return b.d.fail(.binding, "aggregate function {s} is not supported yet", .{fname});
         }
         const Known = struct { name: []const u8, f: ?bound.Function, min: usize, max: usize };
@@ -945,9 +952,19 @@ const Binder = struct {
             .{ .name = "nullif", .f = .nullif, .min = 2, .max = 2 },
             .{ .name = "typeof", .f = null, .min = 1, .max = 1 },
         };
+        comptime {
+            // One list of built-in names: extensions may not take them.
+            std.debug.assert(known.len == functions.scalar_names.len);
+            for (known, functions.scalar_names) |k, n| std.debug.assert(std.mem.eql(u8, k.name, n));
+        }
         const k = for (known) |k| {
             if (std.ascii.eqlIgnoreCase(fname, k.name)) break k;
-        } else return b.d.fail(.binding, "function \"{s}\" does not exist", .{fname});
+        } else {
+            if (b.env.functions) |registry| {
+                if (registry.lookup(fname)) |f| return b.externalCall(f, args_ast, star, scope, span);
+            }
+            return b.d.fail(.binding, "function \"{s}\" does not exist", .{fname});
+        };
         if (star or args_ast.len < k.min or args_ast.len > k.max) {
             if (k.min == k.max) return b.d.fail(.binding, "function {s} takes {d} argument{s}", .{ k.name, k.min, if (k.min == 1) "" else "s" });
             return b.d.fail(.binding, "function {s} takes at least {d} argument", .{ k.name, k.min });
@@ -975,6 +992,23 @@ const Binder = struct {
                 return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
             },
         }
+    }
+
+    /// A call of an extension's function: arguments are checked like those
+    /// of `upper` (in this version every argument is `VARCHAR`).
+    fn externalCall(b: *Binder, f: *const functions.ExternalFunction, args_ast: []const *const ast.Expr, star: bool, scope: Scope, span: ast.Span) Error!*const bound.Expr {
+        if (star or args_ast.len != f.args.len) {
+            return b.d.fail(.binding, "function {s} takes {d} argument{s}", .{ f.name, f.args.len, if (f.args.len == 1) "" else "s" });
+        }
+        const args = try b.arena.alloc(*const bound.Expr, args_ast.len);
+        for (args_ast, args, f.args) |a, *o, t| {
+            const arg = try b.expr(a, scope);
+            if (!arg.untyped and !arg.type.eql(t) and arg.type != .null) {
+                return b.d.fail(.type, "function {s} needs a {f} argument, not {f}", .{ f.name, t, arg.type });
+            }
+            o.* = try b.coerce(arg, t);
+        }
+        return b.newExpr(.{ .type = f.result, .span = span, .kind = .{ .external_call = .{ .function = f, .args = args } } });
     }
 };
 
@@ -1125,6 +1159,53 @@ test "type errors" {
 }
 
 /// Combines the schemas of files given as column lists.
+fn failingFn(_: ?*anyopaque, _: *functions.abi.Context, _: [*]const functions.abi.ArrowArray, _: u32, _: i64, _: *functions.abi.ArrowArray) callconv(.c) functions.abi.Status {
+    return .failed;
+}
+
+test "calls of extension functions" {
+    var registry: functions.Registry = .{};
+    defer registry.deinit(testing.allocator);
+    try registry.append(testing.allocator, try functions.create(testing.allocator, .{
+        .name = "hello",
+        .args = &.{.varchar},
+        .result = .varchar,
+        .f = failingFn,
+        .data = null,
+        .path = "hello.sdbx",
+    }));
+    const Case = struct { sql: []const u8, names: []const u8 = "", category: ?types.Category = null, fragments: []const []const u8 = &.{} };
+    const cases = [_]Case{
+        .{ .sql = "SELECT HELLO('x')", .names = "HELLO('x') VARCHAR" },
+        .{ .sql = "SELECT hello(NULL) AS g, hello(x) FROM (VALUES ('a')) AS t(x)", .names = "g VARCHAR | hello(x) VARCHAR" },
+        .{ .sql = "SELECT x FROM (VALUES ('a')) AS t(x) WHERE hello(x) = 'b'", .names = "x VARCHAR" },
+        .{ .sql = "SELECT hello(1)", .category = .type, .fragments = &.{ "hello", "BIGINT" } },
+        .{ .sql = "SELECT hello('a', 'b')", .category = .binding, .fragments = &.{ "hello", "1 argument" } },
+        .{ .sql = "SELECT hello(*)", .category = .binding, .fragments = &.{"hello"} },
+        .{ .sql = "SELECT goodbye('a')", .category = .binding, .fragments = &.{"goodbye"} },
+    };
+    for (cases) |c| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var d: Diagnostic = .{ .arena = arena };
+        var failure: parser.Failure = .{};
+        const statement = try parser.parse(arena, c.sql, &failure);
+        const plan = bind(arena, .{ .io = testing.io, .functions = &registry }, c.sql, statement, &d) catch |err| {
+            if (err != error.Sql) return err;
+            try testing.expectEqual(c.category.?, d.category);
+            for (c.fragments) |f| try testing.expect(std.mem.indexOf(u8, d.message, f) != null);
+            continue;
+        };
+        try testing.expect(c.category == null);
+        var out: std.ArrayList(u8) = .empty;
+        for (plan.query.columns, 0..) |col, i| try out.print(arena, "{s}{s} {f}", .{ if (i == 0) "" else " | ", col.name, col.type });
+        try testing.expectEqualStrings(c.names, out.items);
+    }
+    // Without the registry the function does not exist.
+    try expectError("SELECT hello('x')", .binding, &.{"\"hello\" does not exist"});
+}
+
 fn combineSchemas(a: std.mem.Allocator, d: *Diagnostic, file_columns: []const []const parquet.Column) Error![]const TableColumn {
     return (try combineWithKeys(a, d, file_columns, &.{})).columns.items;
 }

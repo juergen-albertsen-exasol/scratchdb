@@ -1,0 +1,31 @@
+# spec: openspec/specs/extensions/spec.md — Load an extension file
+# (The CLI scenario "The CLI prints nothing for LOAD" is a run step in
+# zig build unit; see build.zig.)
+
+# Scenario: Function unknown before LOAD
+query error Error \[binding\]: .*hello
+SELECT hello('world')
+
+# Scenario: LOAD by name is not supported yet
+statement error Error \[syntax\]: LOAD takes the extension file's path in single quotes
+LOAD hello
+
+# Scenario: Keyword in any letter case (the first LOAD of this file; the
+# other files load with LOAD in upper case)
+statement ok
+load '__EXTENSION_DIR__/hello.sdbx'
+
+query T
+SELECT hello('again')
+----
+Hello, again!
+
+# Scenario: Load and call a function (no columns and no rows: checked in
+# tests/extensions/scope_test.zig)
+statement ok
+LOAD '__EXTENSION_DIR__/hello.sdbx'
+
+query T
+SELECT hello('world') AS greeting
+----
+Hello, world!

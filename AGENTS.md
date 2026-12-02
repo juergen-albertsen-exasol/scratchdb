@@ -245,7 +245,8 @@ dependencies missing from "Dependencies".
   system tables) in its specs, and is specified as SQL in, results out.
 - **Capability names** are user-facing areas: `query-execution`,
   `parquet-reader`, `sql-admin`, `sql-types`, `cli-shell`, `catalog`, `table-storage`,
-  `data-export`, `memory-management`, `mcp-server`, `server`, `flight-sql`, …
+  `data-export`, `memory-management`, `mcp-server`, `server`, `flight-sql`,
+  `extensions`, …
 - Useful commands: `openspec list`, `openspec list --specs`, `openspec show <item>`,
   `openspec view`, `openspec validate --all --strict`.
 
@@ -256,16 +257,18 @@ build.zig             # build graph: library module, binary, test step
 build.zig.zon         # package manifest: Zig version, dependencies
 src/root.zig          # scratchdb library: public API (Database, Session, Result)
 src/main.zig          # the single scratchdb binary: calls cli.run
+src/extension/        # the scratchdb-extension package: C boundary to extensions (host function table, Arrow C Data Interface) and the Zig wrapper extension authors use (imports: std)
 src/types/            # SQL types, decimal arithmetic, value text, scalar casts (imports: std)
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
 src/parquet/          # Parquet reader: Thrift compact protocol, metadata, statistics and type mapping, codecs (Snappy, gzip, zstd), levels, dictionary and delta decoders, column readers (imports: types)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion (imports: types)
-src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns; bound plans (imports: types, sql, parquet, fs)
-src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines, Parquet scan and row-group pruning (imports: types, parquet, fs, plan)
-src/session/          # Database, Session, Result, diagnostics, accounting allocator (imports: all above)
+src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns; bound plans; registry of extension functions (imports: types, sql, parquet, fs, extension)
+src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines, Parquet scan and row-group pruning, calls of extension functions (imports: types, parquet, fs, plan, extension)
+src/session/          # Database, Session, Result, diagnostics, accounting allocator, extension loader (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
+tests/extensions/     # test extensions (built as .sdbx by zig build test-extensions, not shipped) and the extension scope test
 tests/compat/         # client compatibility programs (ADBC, Flight SQL JDBC), run by zig build compat
 testdata/             # small, checked-in fixtures (see testdata/README.md)
 scripts/check-docs.sh # mechanical doc-drift checks, part of zig build check
@@ -280,7 +283,9 @@ Directories under `src/` are introduced by an OpenSpec change whose
 Each directory `src/<name>/` has a root file `src/<name>.zig` (the Zig
 standard library's convention) with the `//!` doc comment and the exports.
 Imports point one way: `types` ← `sql`, `parquet`, `fs` ← `plan` ← `exec`
-← `session` ← `cli`/`slt`.
+← `session` ← `cli`/`slt`; `extension` is a leaf like `types` (it imports
+only `std`), used by `plan`, `exec` and `session`, and is also the
+`scratchdb-extension` module that extensions import.
 
 ## Building and testing
 
@@ -299,10 +304,12 @@ platform.
 ```sh
 zig build                         # debug build (zig-out/bin/scratchdb)
 zig build test                    # all tests: unit tests and SQL logic tests (--summary all: every test with its result)
-zig build unit                    # unit tests only (library, binary, SLT runner)
+zig build unit                    # unit tests only (library, extension package, binary, SLT runner, extension scope test, CLI checks)
 zig build slt                     # SQL logic tests; zig build slt -- <path substring> runs matching files
 zig build bench -Doptimize=safe   # kernel benchmark over ~10 million values (compare build modes)
 zig build run -- -c "SELECT 1"    # run the binary
+zig build test-extensions         # build the test extensions into zig-out/test-extensions/ (zig build slt and unit build them anyway)
+zig build -Dbuild-id=<id>         # override the build id extensions must match (default: version, -dev-, git commit, -dirty)
 zig build fmt                     # format
 zig build fixtures                # regenerate the Parquet fixtures in testdata/ (needs uv; commit the result)
 zig build check                   # full gate (docs, fmt, tests, openspec); run before calling work done
@@ -322,7 +329,11 @@ and every pull request runs `zig build check` on Linux. Nightly and on
 demand (Actions → CI → "Run workflow", with the number of fuzz
 iterations) it also runs on macOS, where runners queue long and local work
 already runs the gate, and the fuzz tests run on Linux; a nightly run is
-skipped when `main` is still at the commit of the last successful one. Zig is installed by `mlugg/setup-zig`
+skipped when `main` is still at the commit of the last successful one.
+Those runs also load the test extension into a stripped release build:
+on macOS as the last step of the gate, on Linux in the job
+`extensions-linux`, which builds for `x86_64-linux-gnu.2.28` and runs
+`LOAD` in a `debian:10` container (glibc 2.28) through Docker. Zig is installed by `mlugg/setup-zig`
 (MIT, pinned by commit; it reads `minimum_zig_version` from
 `build.zig.zon` and verifies the download), the `openspec` CLI by npm at a
 pinned version. Actions are pinned by commit hash; a new action, like any
@@ -383,7 +394,10 @@ linking to the spec (`# spec: openspec/specs/<capability>/spec.md — <Requireme
 The runner (`src/slt/`, executable `scratchdb-slt`) is written in Zig and
 calls the session layer in-process. It gives each file a fresh session of a fresh
 database (so `SET GLOBAL` does not leak between files), with the repository
-root as working directory. Errors are rendered as `Error [<category>]:
+root as working directory. `__EXTENSION_DIR__` in a record's SQL stands
+for the directory of the built test extensions (`zig build slt` passes it
+with `--extension-dir`; a record using it fails without one), as in `LOAD
+'__EXTENSION_DIR__/hello.sdbx'`. Errors are rendered as `Error [<category>]:
 <message>`, so every error expectation also pins the category. Type letters:
 `I` integer, `R` float/decimal, `T` text, `?` anything else; NULL prints as
 `NULL`, an empty string as `(empty)`.
@@ -501,7 +515,15 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    casts and functions; `CASE` and `coalesce` evaluate a branch only on the
    rows that reach it.
 6. The session's result sink copies batches into the `Result`'s arena; the
-   statement's arena is freed. Errors fill a `types.Diagnostic` (category,
+   statement's arena is freed.
+7. `LOAD '<path>'` is not bound: `session/extensions.zig` opens the file
+   with `dlopen`, compares its `scratchdb_extension_build_id` with ours,
+   then calls its `scratchdb_extension_init` with the host table;
+   registrations are validated as they arrive and added to the
+   `Database`'s registry (`plan/functions.zig`) only if the whole init
+   succeeded. The binder looks up function names there after the built-in
+   ones; `exec/external.zig` calls an extension function per batch with its
+   arguments as Arrow `Utf8View` arrays and checks and copies the result. Errors fill a `types.Diagnostic` (category,
    message, hint) and return `error.Sql`; the session turns it into a
    `Failure`.
 
@@ -557,6 +579,20 @@ Pitfalls:
   `use_llvm = true`. aarch64 uses LLVM by default, so a Mac does not show it.
 - **Test runs are cached:** `zig build unit` reports `cached` when nothing
   changed; to see test counts, change an input (e.g. `-Dbatch-size=2047`).
+- **`dlopen`:** pass an absolute path (for a name without a slash it searches
+  the library path, not the working directory); open with `RTLD_NOW` so
+  missing symbols fail at `LOAD`, not mid-query, and `RTLD_LOCAL` (Linux has
+  no such flag field: it is the default); the same file gives the same
+  handle under any spelling of its path, which is how a repeated `LOAD` is
+  recognized. `std.DynLib` is not used: it opens lazily and its `close`
+  reaches `unreachable` when `dlclose` fails. Two databases loading one
+  library share its globals, so an extension must not keep per-database
+  state in globals (the host passes its context with every call). macOS
+  `dlopen` accepts an executable; Linux refuses it ("cannot dynamically load
+  executable").
+- **`builtin.link_libc` on macOS:** true for every native macOS build
+  (libSystem), so the extension loader is compiled in; only the static
+  musl build lacks it.
 - **No `**` operator:** Zig 0.17 has no array repetition operator (`"ab" ** 3`
   is a syntax error); build repeated strings with a comptime loop.
 - **The interactive shell on a real terminal:** `zig build test` drives the

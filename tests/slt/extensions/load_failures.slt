@@ -1,0 +1,29 @@
+# spec: openspec/specs/extensions/spec.md — Load failures
+
+# Scenario: Missing file
+statement error Error \[io\]: .*no/such/file\.sdbx.*file not found
+LOAD 'no/such/file.sdbx'
+
+# Scenario: Not a library
+statement error Error \[io\]: .*testdata/people\.parquet
+LOAD 'testdata/people.parquet'
+
+# Scenario: Library without the entry point
+statement error Error \[io\]: .*no_entry\.sdbx.*not a scratchdb extension
+LOAD '__EXTENSION_DIR__/no_entry.sdbx'
+
+# Scenario: Extension fails while loading
+statement error Error \[execution\]: .*failing_init\.sdbx.*refused on purpose
+LOAD '__EXTENSION_DIR__/failing_init.sdbx'
+
+# Scenario: Database unchanged after a failed LOAD
+statement ok
+LOAD '__EXTENSION_DIR__/hello.sdbx'
+
+statement error Error \[io\]: .*file not found
+LOAD 'no/such/file.sdbx'
+
+query T
+SELECT hello('x') AS g
+----
+Hello, x!

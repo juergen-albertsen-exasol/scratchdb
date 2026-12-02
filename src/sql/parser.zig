@@ -146,9 +146,22 @@ const Parser = struct {
         if (first.kind == .identifier and isOneOf(first.text(p.source), &later_statements)) {
             return p.fail(first.start, "{s} statements are not supported yet", .{try upper(p.arena, first.text(p.source))});
         }
+        if (p.isKeyword(first, "load")) return .{ .load = try p.load() };
         const q = try p.query();
         if (p.peek().kind != .eof) return p.unexpected();
         return .{ .query = q };
+    }
+
+    /// `LOAD '<path>'`; loading by name comes later (Z5b).
+    fn load(p: *Parser) Error!ast.Load {
+        const first = p.advance();
+        const token = p.peek();
+        if (token.kind != .string) {
+            return p.fail(token.start, "LOAD takes the extension file's path in single quotes, e.g. LOAD 'hello.sdbx'", .{});
+        }
+        _ = p.advance();
+        if (p.peek().kind != .eof) return p.unexpected();
+        return .{ .path = try tokenizer.unquote(p.arena, token.text(p.source)), .span = .{ .start = first.start, .end = token.end } };
     }
 
     fn query(p: *Parser) Error!ast.Query {
@@ -699,6 +712,27 @@ test "syntax errors" {
     try expectSyntaxError("SELECT x IS 1", "syntax error at or near \"1\"");
 }
 
+test "LOAD statements" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var failure: Failure = .{};
+    for ([_][]const u8{ "LOAD 'dir/hello.sdbx'", "load 'dir/hello.sdbx'", "Load\n  'dir/hello.sdbx'" }) |source| {
+        const statement = try parse(arena, source, &failure);
+        try testing.expectEqualStrings("dir/hello.sdbx", statement.load.path);
+    }
+    const quoted = try parse(arena, "LOAD 'it''s.sdbx'", &failure);
+    try testing.expectEqualStrings("it's.sdbx", quoted.load.path);
+    const hint = "LOAD takes the extension file's path in single quotes, e.g. LOAD 'hello.sdbx'";
+    try expectSyntaxError("LOAD hello", hint);
+    try expectSyntaxError("LOAD", hint);
+    try expectSyntaxError("LOAD \"hello\"", hint);
+    try expectSyntaxError("LOAD 'a' 'b'", "syntax error at or near \"'b'\"");
+    // `load` is not reserved: it stays a column name.
+    const s = try parseSelect(arena, "SELECT load FROM (VALUES (1)) AS t(load)");
+    try testing.expectEqualStrings("load", s.items[0].expr.expr.kind.column.name.value);
+}
+
 const split = @import("split.zig");
 
 fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
@@ -725,5 +759,7 @@ test "fuzz: splitting and parsing never panic or leak" {
         "SELECT CASE WHEN x THEN CAST(1 AS DECIMAL(4,2)) ELSE 2::INT END FROM (SELECT 1 AS x) s",
         "SELECT \"a\"\"b\", 'it''s', 1e20, .5, -- c\n /* d */ 7 // 2 % 3",
         "SELECT 'unterminated",
+        "LOAD 'x'",
+        "LOAD x",
     } });
 }

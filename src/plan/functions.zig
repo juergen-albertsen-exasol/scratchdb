@@ -1,0 +1,115 @@
+//! Functions registered by loaded extensions (design D1 of
+//! zig-extension-loading), and the names built-in functions take, which no
+//! extension may register. The registry belongs to a `Database`; the binder
+//! looks names up in it after the built-in functions.
+const std = @import("std");
+const types = @import("../types.zig");
+pub const abi = @import("scratchdb-extension").abi;
+const SqlType = types.SqlType;
+
+/// Built-in scalar functions (the binder's table must match).
+pub const scalar_names = [_][]const u8{ "upper", "lower", "length", "coalesce", "nullif", "typeof" };
+/// Aggregate functions, reported as not supported yet until Z3.
+pub const aggregate_names = [_][]const u8{ "count", "sum", "avg", "min", "max", "array_agg" };
+/// Every name of a built-in function, compared case-insensitively.
+pub const builtin_names = scalar_names ++ aggregate_names;
+
+pub fn isBuiltin(name: []const u8) bool {
+    for (builtin_names) |n| {
+        if (std.ascii.eqlIgnoreCase(n, name)) return true;
+    }
+    return false;
+}
+
+/// A scalar function of a loaded extension.
+pub const ExternalFunction = struct {
+    /// As registered.
+    name: []const u8,
+    args: []const SqlType,
+    result: SqlType,
+    f: abi.ScalarFn,
+    data: ?*anyopaque,
+    /// The extension's path as written in `LOAD`, for messages.
+    path: []const u8,
+};
+
+/// Append-only: functions are never removed (there is no `UNLOAD`), so
+/// pointers to them stay valid while the database is open.
+pub const Registry = struct {
+    functions: std.ArrayList(*ExternalFunction) = .empty,
+
+    /// Frees the functions and their strings.
+    pub fn deinit(r: *Registry, gpa: std.mem.Allocator) void {
+        for (r.functions.items) |f| destroy(gpa, f);
+        r.functions.deinit(gpa);
+    }
+
+    /// The function named `name`, compared case-insensitively.
+    pub fn lookup(r: *const Registry, name: []const u8) ?*const ExternalFunction {
+        for (r.functions.items) |f| {
+            if (std.ascii.eqlIgnoreCase(f.name, name)) return f;
+        }
+        return null;
+    }
+
+    /// Takes ownership of `f` (allocated with `create`).
+    pub fn append(r: *Registry, gpa: std.mem.Allocator, f: *ExternalFunction) error{OutOfMemory}!void {
+        try r.functions.append(gpa, f);
+    }
+};
+
+/// A function with copies of `name`, `args` and `path`, for `Registry.append`.
+pub fn create(gpa: std.mem.Allocator, proto: ExternalFunction) error{OutOfMemory}!*ExternalFunction {
+    const f = try gpa.create(ExternalFunction);
+    errdefer gpa.destroy(f);
+    const name = try gpa.dupe(u8, proto.name);
+    errdefer gpa.free(name);
+    const args = try gpa.dupe(SqlType, proto.args);
+    errdefer gpa.free(args);
+    const path = try gpa.dupe(u8, proto.path);
+    f.* = proto;
+    f.name = name;
+    f.args = args;
+    f.path = path;
+    return f;
+}
+
+pub fn destroy(gpa: std.mem.Allocator, f: *ExternalFunction) void {
+    gpa.free(f.name);
+    gpa.free(f.args);
+    gpa.free(f.path);
+    gpa.destroy(f);
+}
+
+// Tests
+
+const testing = std.testing;
+
+fn noop(_: ?*anyopaque, _: *abi.Context, _: [*]const abi.ArrowArray, _: u32, _: i64, _: *abi.ArrowArray) callconv(.c) abi.Status {
+    return .failed;
+}
+
+test "registry: append and case-insensitive lookup" {
+    var r: Registry = .{};
+    defer r.deinit(testing.allocator);
+    try testing.expect(r.lookup("hello") == null);
+    try r.append(testing.allocator, try create(testing.allocator, .{
+        .name = "Hello",
+        .args = &.{.varchar},
+        .result = .varchar,
+        .f = noop,
+        .data = null,
+        .path = "x/hello.sdbx",
+    }));
+    const f = r.lookup("HELLO").?;
+    try testing.expectEqualStrings("Hello", f.name);
+    try testing.expectEqualStrings("x/hello.sdbx", f.path);
+    try testing.expect(r.lookup("hell") == null);
+}
+
+test "built-in names" {
+    try testing.expect(isBuiltin("UPPER"));
+    try testing.expect(isBuiltin("typeof"));
+    try testing.expect(isBuiltin("count"));
+    try testing.expect(!isBuiltin("hello"));
+}

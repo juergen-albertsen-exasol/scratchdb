@@ -139,6 +139,14 @@ pub const Query = union(enum) {
     values: Values,
 };
 
+/// `LOAD '<path>'`: loads an extension file (extensions spec).
+pub const Load = struct {
+    /// The path as written (quotes removed).
+    path: []const u8,
+    span: Span,
+};
+
 pub const Statement = union(enum) {
     query: Query,
+    load: Load,
 };

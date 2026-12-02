@@ -1,0 +1,50 @@
+# spec: openspec/specs/extensions/spec.md — Functions from extensions
+
+statement ok
+LOAD '__EXTENSION_DIR__/hello.sdbx'
+
+# Scenario: NULLs and long strings over many rows
+query T nosort
+SELECT hello(x) AS g FROM (VALUES ('a'), (NULL), ('a name longer than twelve bytes')) AS t(x)
+----
+Hello, a!
+NULL
+Hello, a name longer than twelve bytes!
+
+# Scenario: Function in WHERE
+query T
+SELECT x FROM (VALUES ('a'), ('b'), (NULL)) AS t(x) WHERE hello(x) = 'Hello, b!'
+----
+b
+
+# Scenario: Function over a Parquet file
+query IT nosort
+SELECT id, hello(name) AS g FROM 'testdata/people.parquet'
+----
+1 Hello, alice!
+2 Hello, bob!
+3 Hello, carol!
+
+# Scenario: Name in any letter case, column named after the call
+query T
+SELECT HELLO('x')
+----
+Hello, x!
+
+# Scenario: NULL argument
+query T
+SELECT hello(NULL) AS g
+----
+NULL
+
+# Scenario: Argument of the wrong type
+query error Error \[type\]: .*hello.*BIGINT
+SELECT hello(1)
+
+# Scenario: Wrong number of arguments
+query error Error \[binding\]: .*hello
+SELECT hello('a', 'b')
+
+# Scenario: Error reported by the function
+query error Error \[execution\]: .*hello.*name must not be empty
+SELECT hello(x) FROM (VALUES ('a'), ('')) AS t(x)

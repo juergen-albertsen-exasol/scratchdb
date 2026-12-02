@@ -96,7 +96,9 @@ pub fn runScript(gpa: std.mem.Allocator, script: []const u8, format: output.Form
     var s = db.session();
     const statements = try session.splitScript(gpa, script);
     defer gpa.free(statements);
-    for (statements, 0..) |statement, n| {
+    // A blank line between printed results; LOAD prints nothing.
+    var printed = false;
+    for (statements) |statement| {
         var outcome = try s.execute(statement.text(script));
         defer outcome.deinit();
         switch (outcome) {
@@ -105,8 +107,10 @@ pub fn runScript(gpa: std.mem.Allocator, script: []const u8, format: output.Form
                 return 1;
             },
             .result => |*r| {
-                if (n > 0) try io.stdout.writeByte('\n');
+                if (!output.prints(r)) continue;
+                if (printed) try io.stdout.writeByte('\n');
                 try output.write(gpa, io.stdout, r, format);
+                printed = true;
             },
         }
     }

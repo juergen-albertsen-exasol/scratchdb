@@ -36,7 +36,7 @@ files are in.
 
 #### Scenario: The CLI prints nothing for LOAD
 - **WHEN** `scratchdb -c "LOAD '<dir>/hello.sdbx'; SELECT hello('x') AS g" --format csv` is run
-- **THEN** standard output is exactly `g`, a newline, `Hello, x!` and a newline, and the exit code is 0
+- **THEN** standard output is exactly `g`, a newline, `"Hello, x!"` (quoted, since CSV quotes a value containing a comma) and a newline, and the exit code is 0
 
 #### Scenario: LOAD by name is not supported yet
 - **WHEN** `LOAD hello` is executed

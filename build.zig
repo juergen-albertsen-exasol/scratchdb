@@ -77,7 +77,7 @@ const unit_fixtures = [_][]const u8{
 };
 
 /// Files `zig fmt` formats and checks.
-const fmt_paths = [_][]const u8{ "build.zig", "build.zig.zon", "src" };
+const fmt_paths = [_][]const u8{ "build.zig", "build.zig.zon", "src", "tests/extensions" };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -85,12 +85,21 @@ pub fn build(b: *std.Build) void {
 
     // Engine constants fixed at build time (design D4 of zig-walking-skeleton).
     const batch_size = b.option(u16, "batch-size", "Rows per batch (default 2048)") orelse 2048;
-    const options = b.addOptions();
-    options.addOption(u16, "batch_size", batch_size);
-    options.addOption([]const u8, "version", zon.version);
+    // The build id an extension must match (design D2 of
+    // zig-extension-loading): the version plus the git commit, `-dirty`
+    // for uncommitted changes; release builds (`zig build dist`) use the
+    // plain version.
+    const build_id = b.option([]const u8, "build-id", "Build id that extensions must match (default: version, git commit, -dirty)") orelse devBuildId(b);
+    const options = buildOptions(b, batch_size, build_id);
+    const ext_options = extensionOptions(b, build_id);
+
+    // The scratchdb-extension package for other projects: the C boundary
+    // and the Zig wrapper extensions are written against.
+    const ext_public = b.addModule("scratchdb-extension", .{ .root_source_file = b.path("src/extension.zig") });
+    ext_public.addOptions("extension_options", ext_options);
 
     // zig build / zig build run
-    const native = addScratchdb(b, target, optimize, options);
+    const native = addScratchdb(b, target, optimize, options, ext_options);
     const exe = native.exe;
     b.installArtifact(exe);
 
@@ -118,6 +127,7 @@ pub fn build(b: *std.Build) void {
     // ignores -ffuzz, so `--fuzz` would run without coverage instrumentation.
     const unit_step = b.step("unit", "Run unit tests only");
     unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native.lib, .use_llvm = true })).step);
+    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native.ext, .use_llvm = true })).step);
     unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.root_module, .use_llvm = true })).step);
     unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = slt_exe.root_module, .use_llvm = true })).step);
 
@@ -144,9 +154,41 @@ pub fn build(b: *std.Build) void {
     usage_check.expectExitCode(2);
     unit_step.dependOn(&usage_check.step);
 
+    // Test extensions (tests/extensions/, design D6 of zig-extension-loading):
+    // built as `.sdbx` files into one directory; not shipped.
+    const test_extensions = addTestExtensions(b, target, optimize, ext_options);
+    b.step("test-extensions", "Build the test extensions into zig-out/test-extensions/").dependOn(&b.addInstallDirectory(.{
+        .source_dir = test_extensions,
+        .install_dir = .prefix,
+        .install_subdir = "test-extensions",
+    }).step);
+    // extensions spec, "The CLI prints nothing for LOAD": a relative path
+    // without a slash, from the extensions' directory.
+    const load_check = b.addRunArtifact(exe);
+    load_check.setCwd(test_extensions);
+    load_check.addArgs(&.{ "-c", "LOAD 'hello.sdbx'; SELECT hello('x') AS g", "--format", "csv" });
+    load_check.expectStdOutEqual("g\n\"Hello, x!\"\n");
+    load_check.expectExitCode(0);
+    unit_step.dependOn(&load_check.step);
+    // extensions spec, "Scope and repeated loads": sessions and databases
+    // through the library API.
+    const scope_options = b.addOptions();
+    scope_options.addOptionPathDirectory("extension_dir", test_extensions);
+    const scope_module = b.createModule(.{
+        .root_source_file = b.path("tests/extensions/scope_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = optimize != .debug, // see scratchdb-slt
+        .imports = &.{.{ .name = "scratchdb", .module = native.lib }},
+    });
+    scope_module.addOptions("scope_options", scope_options);
+    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = scope_module, .use_llvm = true })).step);
+
     // zig build slt [-- <path filter>]: SQL logic tests under tests/slt/.
     const slt_run = b.addRunArtifact(slt_exe);
     slt_run.setCwd(b.path("."));
+    slt_run.addArg("--extension-dir");
+    slt_run.addDirectoryArg(test_extensions);
     slt_run.addArg("tests/slt");
     slt_run.addPassthruArgs();
     const slt_step = b.step("slt", "Run SQL logic tests (tests/slt), optionally filtered by path after --");
@@ -177,10 +219,12 @@ pub fn build(b: *std.Build) void {
 
     // zig build dist: size-optimized release builds for every target.
     const dist_step = b.step("dist", "Release builds for every target into zig-out/dist/<target>/");
+    const dist_options = buildOptions(b, batch_size, zon.version);
+    const dist_ext_options = extensionOptions(b, zon.version);
     for (dist_targets) |triple| {
         const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch
             std.debug.panic("invalid dist target '{s}'", .{triple});
-        const dist_exe = addScratchdb(b, b.resolveTargetQuery(query), .small, options).exe;
+        const dist_exe = addScratchdb(b, b.resolveTargetQuery(query), .small, dist_options, dist_ext_options).exe;
         const install = b.addInstallArtifact(dist_exe, .{
             .dest_dir = .{ .override = .{ .custom = b.fmt("dist/{s}/bin", .{triple}) } },
         });
@@ -208,8 +252,89 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&openspec.step);
 }
 
+fn buildOptions(b: *std.Build, batch_size: u16, build_id: []const u8) *std.Build.Step.Options {
+    const options = b.addOptions();
+    options.addOption(u16, "batch_size", batch_size);
+    options.addOption([]const u8, "version", zon.version);
+    options.addOption([]const u8, "build_id", build_id);
+    return options;
+}
+
+fn extensionOptions(b: *std.Build, build_id: []const u8) *std.Build.Step.Options {
+    const options = b.addOptions();
+    options.addOption([]const u8, "build_id", build_id);
+    return options;
+}
+
+/// `<version>-dev-<commit>`, plus `-dirty` when the working tree has
+/// uncommitted changes; `<version>-dev` without git or a repository (a
+/// package fetched by another project).
+fn devBuildId(b: *std.Build) []const u8 {
+    const root = b.root.toString(b.allocator) catch @panic("OOM");
+    const commit = git(b, &.{ "git", "-C", root, "rev-parse", "--short=7", "HEAD" }) orelse
+        return b.fmt("{s}-dev", .{zon.version});
+    const status = git(b, &.{ "git", "-C", root, "status", "--porcelain" }) orelse "";
+    return b.fmt("{s}-dev-{s}{s}", .{ zon.version, commit, if (status.len > 0) "-dirty" else "" });
+}
+
+fn git(b: *std.Build, argv: []const []const u8) ?[]const u8 {
+    return switch (b.runFallible(argv, .{ .stderr_behavior = .ignore })) {
+        .success => |out| std.mem.trim(u8, out, " \t\r\n"),
+        else => null,
+    };
+}
+
+/// glibc targets link libc dynamically (no static glibc binaries).
+fn linkLibc(target: std.Build.ResolvedTarget) ?bool {
+    return if (target.result.isGnuLibC()) true else null;
+}
+
+/// The scratchdb-extension module for one target and mode.
+fn extensionModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ext_options: *std.Build.Step.Options) *std.Build.Module {
+    const ext = b.createModule(.{
+        .root_source_file = b.path("src/extension.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = optimize != .debug,
+        .link_libc = linkLibc(target),
+    });
+    ext.addOptions("extension_options", ext_options);
+    return ext;
+}
+
+/// The test extensions (design D6 of zig-extension-loading) as `.sdbx`
+/// files in one directory.
+fn addTestExtensions(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ext_options: *std.Build.Step.Options) std.Build.LazyPath {
+    const ext = extensionModule(b, target, optimize, ext_options);
+    const other_ext = extensionModule(b, target, optimize, extensionOptions(b, "0.0.0-other"));
+    const Library = struct { name: []const u8, source: []const u8, ext: ?*std.Build.Module };
+    const libraries = [_]Library{
+        .{ .name = "hello", .source = "hello.zig", .ext = ext },
+        .{ .name = "hello_copy", .source = "hello.zig", .ext = ext },
+        .{ .name = "hello_other_build", .source = "hello.zig", .ext = other_ext },
+        .{ .name = "clash", .source = "clash.zig", .ext = ext },
+        .{ .name = "failing_init", .source = "failing_init.zig", .ext = ext },
+        .{ .name = "no_entry", .source = "no_entry.zig", .ext = null },
+    };
+    const dir = b.addWriteFiles();
+    for (libraries) |l| {
+        const module = b.createModule(.{
+            .root_source_file = b.path(b.fmt("tests/extensions/{s}", .{l.source})),
+            .target = target,
+            .optimize = optimize,
+            .strip = optimize != .debug,
+            .link_libc = linkLibc(target),
+        });
+        if (l.ext) |e| module.addImport("scratchdb-extension", e);
+        const lib = b.addLibrary(.{ .linkage = .dynamic, .name = l.name, .root_module = module });
+        _ = dir.addCopyFile(lib.getEmittedBin(), b.fmt("{s}.sdbx", .{l.name}));
+    }
+    return dir.getDirectory();
+}
+
 const Scratchdb = struct {
     lib: *std.Build.Module,
+    ext: *std.Build.Module,
     exe: *std.Build.Step.Compile,
 };
 
@@ -220,16 +345,18 @@ fn addScratchdb(
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     options: *std.Build.Step.Options,
+    ext_options: *std.Build.Step.Options,
 ) Scratchdb {
     const strip = optimize != .debug;
-    // glibc targets link libc dynamically (no static glibc binaries).
-    const link_libc: ?bool = if (target.result.isGnuLibC()) true else null;
+    const link_libc = linkLibc(target);
+    const ext = extensionModule(b, target, optimize, ext_options);
     const lib = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
         .link_libc = link_libc,
+        .imports = &.{.{ .name = "scratchdb-extension", .module = ext }},
     });
     lib.addOptions("build_options", options);
     for (unit_fixtures) |name| {
@@ -246,5 +373,5 @@ fn addScratchdb(
             .imports = &.{.{ .name = "scratchdb", .module = lib }},
         }),
     });
-    return .{ .lib = lib, .exe = exe };
+    return .{ .lib = lib, .ext = ext, .exe = exe };
 }

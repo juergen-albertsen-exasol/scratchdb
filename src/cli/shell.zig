@@ -149,6 +149,7 @@ fn runStatements(gpa: std.mem.Allocator, s: *session.Session, text: []const u8, 
                 return;
             },
             .result => |*r| {
+                if (!output.prints(r)) continue;
                 try output.write(gpa, out, r, format);
                 try out.writeByte('\n');
             },

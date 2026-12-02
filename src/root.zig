@@ -22,6 +22,11 @@ pub const Outcome = session.Outcome;
 /// `build.zig.zon`.
 pub const version: []const u8 = @import("build_options").version;
 
+/// The build id an extension must have been built for to load (extensions
+/// spec, "Build-id check"): the version for release builds, otherwise the
+/// version, `-dev-`, the git commit and `-dirty` for uncommitted changes.
+pub const build_id: []const u8 = @import("build_options").build_id;
+
 test {
     _ = types;
     _ = sql;
@@ -40,4 +45,9 @@ test "version is a semantic version" {
         _ = try std.fmt.parseInt(u32, part, 10);
     }
     try std.testing.expectEqual(@as(usize, 3), count);
+}
+
+test "build id starts with the version" {
+    try std.testing.expect(std.mem.startsWith(u8, build_id, version));
+    try std.testing.expect(build_id.len <= @import("scratchdb-extension").abi.max_build_id_len);
 }

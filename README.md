@@ -10,7 +10,7 @@ to become a shippable product.
 
 Its target behavior is specified in `openspec/reference/`. It is at the beginning:
 `SELECT` and `VALUES` with `WHERE` and expressions over literals, one derived
-table, or Parquet files; aggregates, joins, tables and the server come
+table, or Parquet files, and functions from extensions loaded with `LOAD`; aggregates, joins, tables and the server come
 with the next roadmap steps.
 
 ```sh
@@ -68,6 +68,23 @@ with every current Parquet encoding (`PLAIN`, dictionary, `RLE` booleans,
 `BYTE_STREAM_SPLIT`), uncompressed or compressed with Snappy, gzip or zstd.
 Other column types are an error only when a query uses them; Brotli, LZ4,
 LZO and the `ALP` encoding are not read.
+
+Extensions add functions from a shared library: `LOAD '<path>'` loads an
+extension file (by convention `name.sdbx`; the path is taken as written,
+relative to the working directory) into the database, and its functions are
+then called like built-in ones. An extension is locked to the scratchdb build
+it was built for (its build id: the version for releases, otherwise version
+and git commit); `LOAD` refuses any other with an error. Loading the same
+file again does nothing, and a function name that already exists makes
+`LOAD` fail. Extensions are written in Zig against the `scratchdb-extension`
+module of this package (or in any language against its C boundary);
+`tests/extensions/hello.zig` is the example, built with
+`zig build test-extensions`:
+
+```sh
+cd zig-out/test-extensions
+scratchdb -c "LOAD 'hello.sdbx'; SELECT hello('world')"
+```
 
 Output formats are `table` (default),
 `csv` and `json`; errors go to stderr as `Error [<category>]: <message>`, with

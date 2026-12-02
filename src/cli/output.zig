@@ -11,7 +11,10 @@ pub const Format = enum { table, csv, json };
 
 pub const Error = Writer.Error || error{OutOfMemory};
 
+/// Writes `r` in `format`. A result without columns (`LOAD`) writes nothing,
+/// in every format.
 pub fn write(gpa: std.mem.Allocator, w: *Writer, r: *const Result, format: Format) Error!void {
+    if (!prints(r)) return;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -20,6 +23,11 @@ pub fn write(gpa: std.mem.Allocator, w: *Writer, r: *const Result, format: Forma
         .csv => try writeCsv(a, w, r),
         .json => try writeJson(a, w, r),
     }
+}
+
+/// Whether `write` writes anything for `r`: not for a result without columns.
+pub fn prints(r: *const Result) bool {
+    return r.columns.len > 0;
 }
 
 /// Value text, or null for NULL.
@@ -149,4 +157,17 @@ fn writeJson(a: std.mem.Allocator, w: *Writer, r: *const Result) Error!void {
         try w.writeByte('}');
     }
     try w.writeAll("]\n");
+}
+
+// Tests
+
+test "a result without columns writes nothing, in every format" {
+    const r: Result = .{ .arena = .init(std.testing.allocator), .columns = &.{}, .batches = &.{}, .row_count = 0 };
+    for ([_]Format{ .table, .csv, .json }) |format| {
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        try write(std.testing.allocator, &out.writer, &r, format);
+        try std.testing.expectEqualStrings("", out.written());
+    }
+    try std.testing.expect(!prints(&r));
 }

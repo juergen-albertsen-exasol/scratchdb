@@ -11,6 +11,7 @@ const std = @import("std");
 const types = @import("../types.zig");
 const bound = @import("../plan/bound.zig");
 const vector = @import("vector.zig");
+const external = @import("external.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Rows = vector.Rows;
@@ -147,6 +148,12 @@ pub fn eval(ctx: *const Context, e: *const bound.Expr, input: *const Batch, rows
         },
         .case => |c| return caseExpr(ctx, e, c.whens, c.else_result, input, rows),
         .call => |c| return call(ctx, e, c.function, c.args, input, rows),
+        .external_call => |c| {
+            // Arguments for the given rows only, as dense vectors.
+            const args = try ctx.arena.alloc(Vector, c.args.len);
+            for (c.args, args) |arg, *v| v.* = try eval(ctx, arg, input, rows);
+            return external.call(ctx.arena, ctx.d, c.function, args, n);
+        },
     }
 }
 

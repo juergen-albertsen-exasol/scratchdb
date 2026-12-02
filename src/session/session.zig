@@ -12,6 +12,7 @@ const sql = @import("../sql.zig");
 const plan = @import("../plan.zig");
 const exec = @import("../exec.zig");
 const AccountingAllocator = @import("accounting.zig").AccountingAllocator;
+const Extensions = @import("extensions.zig").Extensions;
 
 const Vector = exec.vector.Vector;
 const Batch = exec.vector.Batch;
@@ -23,6 +24,8 @@ pub const Database = struct {
     accounting: AccountingAllocator,
     /// File access (Parquet files in `FROM`).
     io: std.Io,
+    /// Loaded extensions and the functions they registered (`LOAD`).
+    extensions: Extensions = .{},
 
     /// `backing` provides all memory; the database counts what it uses.
     /// `io` is used to read files.
@@ -30,7 +33,9 @@ pub const Database = struct {
         return .{ .accounting = .init(backing), .io = io };
     }
 
+    /// Frees the registry and closes the loaded extensions' libraries.
     pub fn deinit(db: *Database) void {
+        db.extensions.deinit(db.allocator());
         db.* = undefined;
     }
 
@@ -144,7 +149,7 @@ pub const Session = struct {
         var ok = false;
         defer if (!ok) result.deinit();
 
-        runStatement(gpa, a, s.db.io, text, &d, &result) catch |err| switch (err) {
+        runStatement(s.db, a, text, &d, &result) catch |err| switch (err) {
             error.Sql => return fail(gpa, d.category, d.message, d.hint),
             // Reporting must not allocate: memory has just run out.
             error.OutOfMemory => return .{ .failure = .{ .arena = .init(gpa), .category = .resources, .message = "out of memory", .hint = null } },
@@ -163,13 +168,20 @@ fn fail(gpa: std.mem.Allocator, category: Category, message: []const u8, hint: ?
     return .{ .failure = f };
 }
 
-fn runStatement(gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, text: []const u8, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+fn runStatement(db: *Database, a: std.mem.Allocator, text: []const u8, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+    const gpa = db.allocator();
+    const io = db.io;
     var failure: sql.parser.Failure = .{};
     const statement = sql.parser.parse(a, text, &failure) catch |err| switch (err) {
         error.SyntaxError => return d.fail(.syntax, "{s}", .{failure.message}),
         error.OutOfMemory => return error.OutOfMemory,
     };
-    const p = try plan.binder.bind(a, .{ .io = io }, text, statement, d);
+    switch (statement) {
+        .query => {},
+        // A result without columns and rows.
+        .load => |l| return db.extensions.load(gpa, io, l.path, d),
+    }
+    const p = try plan.binder.bind(a, .{ .io = io, .functions = &db.extensions.registry }, text, statement, d);
     const ra = result.arena.allocator();
     const columns = try ra.alloc(Column, p.query.columns.len);
     for (columns, p.query.columns) |*c, src| c.* = .{ .name = try ra.dupe(u8, src.name), .type = src.type };

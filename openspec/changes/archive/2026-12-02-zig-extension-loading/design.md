@@ -343,9 +343,52 @@ the existing `changed` job.
   wrapper starts none; Z5b documents that extensions must not outlive their
   database's reference.
 
-## Open Questions
+## What implementation changed
 
-- Should `scratchdb --version` also print the build id (e.g. `scratchdb
-  0.0.0 (build 0.0.0-dev-9f2eff0)`), so users can see which extension
-  build matches? Proposed: leave `--version` as it is; the mismatch message
-  names both ids, and Z5's `version()` can expose the build id through SQL.
+- **Host context with every call (changes D4's sketch).** `HostApi` has no
+  `host` field; instead every call gets a `Context { api, host }`, and every
+  host function takes the `*Context`: `init(ctx)`, `ScalarFn(data, ctx,
+  ...)`, `register_scalar(ctx, ...)`, `alloc(ctx, ...)`, `set_error(ctx,
+  ...)`. Reason: two databases that load the same file get the same
+  `dlopen` handle, so the library's globals are shared; an extension that
+  stored the host table from `init` in a global would send the first
+  database's calls to the second database's allocator. With the context
+  passed in, the wrapper keeps no state at all. `init` therefore takes the
+  context (which carries the table), still not the build id (D2).
+- **`release` before the context ends.** The host calls a result array's
+  `release` right after copying it, inside the call, so the wrapper's
+  `release` uses the call's context to free (documented in `abi.zig`).
+- **Allocator during calls.** `alloc`/`free` during a call go to the batch
+  arena (which the accounting allocator backs), so what an extension
+  forgets to free is reclaimed with the batch; during `init` they go to the
+  accounting allocator directly.
+- **Rejection categories.** A name conflict or an invalid name is
+  `binding`; an unsupported Arrow format is `type`; registering one name
+  twice in one extension is `binding`. A rejected registration wins over
+  `init`'s own status and message.
+- **One data buffer per result.** The wrapper's `Builder` puts every long
+  result string into one variadic buffer (`n_buffers` 4, or 3 without long
+  strings); the host accepts any number of buffers and checks each view's
+  buffer index and bounds.
+- **Spec correction.** "The CLI prints nothing for LOAD" expected
+  `Hello, x!` unquoted in CSV output; CSV quotes a value containing a comma
+  (RFC 4180, cli-shell spec), so the expected line is `"Hello, x!"`.
+- **CLI separators.** `scratchdb -c` printed a blank line before every
+  result after the first; it now prints it only between results that print
+  something, and the shell prints no blank line after `LOAD`.
+- **`LOAD` of an executable.** Linux `dlopen` refuses it ("cannot
+  dynamically load executable", `io`); macOS opens it, and it then fails as
+  "not a scratchdb extension".
+- **Local Linux check.** Docker Hub was not reachable from the Podman VM, so
+  the aarch64 glibc 2.28 release build was checked in the cached
+  `debian:12` image (all failure messages and a successful `LOAD`); glibc
+  2.28 itself is checked by the CI job on x86_64.
+
+## Resolved questions
+
+- `scratchdb --version` stays as it is (`scratchdb 0.0.0`), without the
+  build id (decided 2026-12-02 by the owner): the mismatch error names both
+  ids, and Z5's `version()` can expose the build id through SQL. PostgreSQL
+  likewise prints only its version (`postgres (PostgreSQL) 18.7`, tested);
+  DuckDB 2.0.1 adds the commit (`v2.0.1 (Cyanoptera) 8d78114e90`, tested),
+  SQLite 3.54 the date and source hash (tested).

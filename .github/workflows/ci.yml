@@ -1,5 +1,6 @@
-# The full gate on Linux for every push and pull request; on macOS, and
-# fuzzing, nightly and on demand (Actions -> CI -> "Run workflow").
+# The full gate on Linux for every push and pull request; on macOS, fuzzing
+# and loading an extension into a release build, nightly and on demand
+# (Actions -> CI -> "Run workflow").
 # Zig's version comes from minimum_zig_version in build.zig.zon.
 name: CI
 
@@ -69,6 +70,31 @@ jobs:
         run: npm install -g @fission-ai/openspec@1.4.0
       - name: zig build check
         run: zig build check
+      # extensions spec: a stripped release build loads the test extension.
+      - name: LOAD in a release build
+        run: |
+          zig build test-extensions install -Doptimize=small
+          out=$(zig-out/bin/scratchdb -c "LOAD 'zig-out/test-extensions/hello.sdbx'; SELECT hello('world') AS g" --format csv)
+          printf '%s\n' "$out"
+          [ "$out" = "$(printf 'g\n"Hello, world!"')" ]
+
+  # Linux release builds link glibc 2.28: load the test extension into a
+  # release build on Debian 10, which has that glibc.
+  extensions-linux:
+    needs: changed
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && needs.changed.outputs.run != 'false')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - name: Build scratchdb and the test extensions for x86_64-linux-gnu.2.28
+        run: zig build test-extensions install -Dtarget=x86_64-linux-gnu.2.28 -Doptimize=small
+      - name: LOAD in debian:10 (glibc 2.28)
+        run: |
+          out=$(docker run --rm -v "$PWD/zig-out:/x:ro" debian:10 /x/bin/scratchdb -c "LOAD '/x/test-extensions/hello.sdbx'; SELECT hello('world') AS g" --format csv)
+          printf '%s\n' "$out"
+          [ "$out" = "$(printf 'g\n"Hello, world!"')" ]
 
   fuzz:
     needs: changed

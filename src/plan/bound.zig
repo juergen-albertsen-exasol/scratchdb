@@ -5,6 +5,7 @@ const std = @import("std");
 const types = @import("../types.zig");
 const ast = @import("../sql/ast.zig");
 const parquet = @import("../parquet.zig");
+const functions = @import("functions.zig");
 const SqlType = types.SqlType;
 const Value = types.Value;
 
@@ -67,6 +68,8 @@ pub const Expr = struct {
         /// Converts the operand to this expression's type.
         cast: *const Expr,
         call: struct { function: Function, args: []const *const Expr },
+        /// A function of a loaded extension; arguments have its argument types.
+        external_call: struct { function: *const functions.ExternalFunction, args: []const *const Expr },
     };
 };
 
