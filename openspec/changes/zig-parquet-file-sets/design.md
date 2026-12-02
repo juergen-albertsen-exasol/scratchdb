@@ -44,7 +44,7 @@ path or glob; virtual `filename`; hive partitions in Z2e.
 
 | File | Contents |
 |---|---|
-| `src/fs.zig`, `src/fs/glob.zig` (new) | pattern parsing (segments, literal prefix, `\` escapes), segment matching, expansion over `std.Io.Dir`, sorting |
+| `src/fs.zig`, `src/fs/glob.zig` (new) | pattern parsing (segments, literal prefix), segment matching, expansion over `std.Io.Dir`, sorting |
 | `src/fs/file.zig` (new) | open a file, its size, positional reads of byte ranges (`readAt`) |
 | `src/parquet/metadata.zig` | `Statistics` of a column chunk |
 | `src/parquet/file.zig` | `File.open` from footer bytes and the file size; `ColumnReader` over one chunk's bytes; output conversion to a wider table type |
@@ -66,7 +66,7 @@ and S3 would land in the format reader).
    one argument that must be a string literal in the AST; anything else is
    a `binding` error naming `read_parquet`. A quoted path keeps the
    `.parquet` extension check, on the pattern text.
-2. A path containing `*`, `?` or `[` (unescaped) is expanded by
+2. A path containing `*`, `?` or `[` is expanded by
    `fs.glob.expand` into sorted paths; otherwise it is one path, and a
    missing file keeps Z2a's messages.
 3. For each file: open, stat, read the footer (D3), `parquet.File.open`,
@@ -158,8 +158,9 @@ it are ignored.
 
 - **Parsing**: split the pattern at `/` into segments; the leading segments
   without wildcards form the literal prefix (the directory where listing
-  starts, kept as written). `\x` makes `x` literal. A segment is `**`, a
-  literal, or a wildcard segment.
+  starts, kept as written). There is no escape character: `[*]`, `[?]`,
+  `[[]` match those characters literally. A segment is `**`, a literal, or
+  a wildcard segment.
 - **Matching a segment**: `*`, `?`, `[...]`/`[!...]` with the classic
   iterative algorithm (one backtrack point for the last `*`), O(n·m) worst
   case, no recursion, no allocation. A wildcard segment does not match a
@@ -247,13 +248,30 @@ pyarrow's metadata), and `garbage/good.parquet` and `garbage/broken.parquet`
 
 ## Open Questions
 
-None blocking. Small choices made here without asking the owner (review
-them with the proposal):
-- Quoted glob tables are named by their pattern, `read_parquet` tables
-  `read_parquet` (as DuckDB 2.0.1, tested).
-- `read_parquet` accepts any file name; quoted paths still need `.parquet`.
-- `\` escapes in patterns; `[!...]` for negated classes (bash/Python).
-- `**` does not follow symbolic links to directories.
-- One read per column chunk in Z2c; coalescing with S3.
-- A column whose type is unsupported in every file stays usable as "fails
-  when used"; mixing supported and unsupported types is a bind error.
+None blocking. Reviewed with the owner (2026-12-02):
+- Quoted glob tables are named by their pattern as written, `read_parquet`
+  tables `read_parquet`. DuckDB 2.0.1 does both (tested); PostgreSQL 18 and
+  SQLite name a function in `FROM` after the function (tested:
+  `generate_series.generate_series`, `json_each.value`). Rejected: the last
+  directory before the wildcards (no database does it, and names could
+  collide); no default name.
+- `read_parquet` accepts any file name (Hive writes `000000_0`); a quoted
+  path still needs `.parquet`, and its error gets a hint naming
+  `read_parquet`. DuckDB 2.0.1 (tested): `read_parquet('000000_0')` reads,
+  `FROM 'data.bin'` fails and points to `read_parquet`. Rejected: requiring
+  `.parquet` in `read_parquet` too.
+
+- Patterns have no escape character; `[!...]` negates a class, and `[*]`,
+  `[?]`, `[[]` match those characters literally. DuckDB 2.0.1 and Python's
+  `glob` do the same (tested: `a[[]1].parquet` finds `a[1].parquet`,
+  `a\[1].parquet` and `x\*.parquet` look for a backslash, `[^ab]` is the
+  set of `^`, `a`, `b` in DuckDB). Rejected: `\` escapes (bash); `[^...]`
+  as a second negation (means something else in DuckDB).
+
+Implementation choices, accepted by the owner as designed:
+- `**` does not follow symbolic links to directories (no cycles, no depth
+  limit); links to files, and links written out in the pattern, work.
+- One read per column chunk in Z2c; merging nearby ranges comes with S3.
+- A column whose type is unsupported in every file (the same type) stays a
+  column that fails only when used; mixing it with another type is a bind
+  error naming both files.

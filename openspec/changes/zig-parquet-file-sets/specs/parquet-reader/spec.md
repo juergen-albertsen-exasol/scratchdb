@@ -80,8 +80,8 @@ category `io` and a message containing the path as written (for a file
 matched by a glob, the matched path); no rows SHALL be returned. A glob
 pattern that matches no file SHALL fail with category `io` and a message
 containing the pattern. A quoted path in `FROM` that does not end in
-`.parquet` SHALL fail with category `binding` and a message containing the
-path; `read_parquet` accepts any file name.
+`.parquet` SHALL fail with category `binding`, a message containing the
+path, and a hint naming `read_parquet`, which accepts any file name.
 
 Fixture for this requirement: `corrupt.parquet` in `testdata/` starts and
 ends with the Parquet magic `PAR1` but its footer is not valid file metadata.
@@ -108,7 +108,7 @@ ends with the Parquet magic `PAR1` but its footer is not valid file metadata.
 
 #### Scenario: Other file extension
 - **WHEN** the query `SELECT * FROM 'testdata/people.csv'` is executed
-- **THEN** an error with category `binding` is returned and its message contains `people.csv`
+- **THEN** an error with category `binding` is returned, its message contains `people.csv` and its hint contains `read_parquet`
 
 #### Scenario: Glob matches no files
 - **WHEN** the query `SELECT * FROM read_parquet('testdata/nothing/*.parquet')` is executed
@@ -178,7 +178,9 @@ when it contains `*`, `?` or `[`. In a pattern, `*` SHALL match any run of
 characters and `?` any one character within one path segment (never `/`);
 `[abc]`, `[a-z]` and `[!a-z]` SHALL match one character of a set or range
 (or one not in it); a segment that is exactly `**` SHALL match zero or more
-directories. `\` SHALL make the next character literal. Matching SHALL be
+directories. There is no escape character (`\` is an ordinary character); a
+special character is matched literally through a one-character class
+(`[*]`, `[?]`, `[[]`). Matching SHALL be
 case-sensitive on every file system. Only files SHALL be matched, not
 directories. A wildcard SHALL NOT match a file or directory name that starts
 with `.` or `_`, and `**` SHALL NOT enter such a directory; a pattern segment
@@ -192,8 +194,8 @@ Fixtures for this requirement: in `testdata/glob/`, Parquet files with one
 column `f STRING` holding the label given here: `a.parquet` (`'a'`),
 `b.parquet` (`'b'`), `9.parquet` (`'9'`), `10.parquet` (`'10'`),
 `C.PARQUET` (`'C'`), `.hidden.parquet` (`'hidden'`), `_tmp/t.parquet`
-(`'tmp'`), `.dir/d.parquet` (`'dot dir'`), `sub/s.parquet` (`'s'`),
-`sub/deep/x.parquet` (`'x'`).
+(`'tmp'`), `.dir/d.parquet` (`'dot dir'`), `special/[x].parquet`
+(`'brackets'`), `sub/s.parquet` (`'s'`), `sub/deep/x.parquet` (`'x'`).
 
 #### Scenario: Star within one directory, in path order
 - **WHEN** the query `SELECT f FROM read_parquet('testdata/glob/*.parquet')` is executed
@@ -201,7 +203,7 @@ column `f STRING` holding the label given here: `a.parquet` (`'a'`),
 
 #### Scenario: Double star over directories
 - **WHEN** the query `SELECT f FROM read_parquet('testdata/glob/**/*.parquet')` is executed
-- **THEN** the result rows are `('10')`, `('9')`, `('a')`, `('b')`, `('x')`, `('s')` in that order
+- **THEN** the result rows are `('10')`, `('9')`, `('a')`, `('b')`, `('brackets')`, `('x')`, `('s')` in that order
 
 #### Scenario: Question mark and character classes
 - **WHEN** the queries `SELECT f FROM read_parquet('testdata/glob/?.parquet')`, `SELECT f FROM read_parquet('testdata/glob/[ab].parquet')` and `SELECT f FROM read_parquet('testdata/glob/[!ab].parquet')` are executed
@@ -215,7 +217,11 @@ column `f STRING` holding the label given here: `a.parquet` (`'a'`),
 - **WHEN** the queries `SELECT f FROM read_parquet('testdata/glob/_tmp/*.parquet')`, `SELECT f FROM read_parquet('testdata/glob/.*.parquet')` and `SELECT f FROM read_parquet('testdata/glob/.dir/*.parquet')` are executed
 - **THEN** they return `('tmp')`, `('hidden')` and `('dot dir')` respectively
 
-#### Scenario: Escaped wildcard
+#### Scenario: Special characters matched literally
+- **WHEN** the queries `SELECT f FROM read_parquet('testdata/glob/special/[[]x].parquet')` and `SELECT f FROM read_parquet('testdata/glob/special/[x].parquet')` are executed
+- **THEN** the first returns `('brackets')`, and the second fails with category `io` (the class `[x]` matches only a file named `x.parquet`)
+
+#### Scenario: Backslash is an ordinary character
 - **WHEN** the query `SELECT f FROM read_parquet('testdata/glob/\*.parquet')` is executed
 - **THEN** an error with category `io` is returned and its message contains `\*.parquet`
 
