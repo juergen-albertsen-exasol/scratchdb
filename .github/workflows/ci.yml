@@ -82,3 +82,13 @@ jobs:
         env:
           ITERATIONS: ${{ inputs.iterations || '200K' }}
         run: zig build unit --fuzz="$ITERATIONS"
+      # The build runner's report hides the fuzzer's own errors; show its
+      # coverage files (header: n_runs, unique_runs, pcs_len), log and kernel messages.
+      - name: Fuzz diagnostics
+        if: failure()
+        run: |
+          ls -la .zig-cache/v .zig-cache/tmp || true
+          for f in .zig-cache/v/*; do echo "$f"; od -A d -t u8 -N 24 "$f"; done || true
+          tail -n 200 .zig-cache/tmp/libfuzzer.log || true
+          sudo dmesg | tail -n 50 || true
+          free -m; df -h .
