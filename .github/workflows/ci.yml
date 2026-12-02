@@ -8,7 +8,8 @@ on:
     branches: [main]
   pull_request:
   schedule:
-    - cron: "0 3 * * *"
+    # Off the full hour: GitHub delays or drops scheduled runs at the start of an hour.
+    - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
       iterations:
