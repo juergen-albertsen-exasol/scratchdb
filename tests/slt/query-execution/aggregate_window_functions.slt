@@ -1,0 +1,63 @@
+# spec: openspec/specs/query-execution/spec.md — Aggregate window functions
+
+# Scenario: Running counts with NULLs
+query III
+SELECT x, count(x) OVER (ORDER BY x) AS c, count(*) OVER (ORDER BY x) AS n FROM (VALUES (NULL), (NULL), (1)) AS t(x) ORDER BY x
+----
+1 1 1
+NULL 1 3
+NULL 1 3
+
+# Scenario: avg, min and max
+query IRII
+SELECT x, avg(x) OVER (ORDER BY x DESC NULLS FIRST) AS a, min(x) OVER (ORDER BY x) AS lo, max(x) OVER (PARTITION BY x IS NULL) AS hi FROM (VALUES (1), (NULL), (3)) AS t(x) ORDER BY x
+----
+1 2.0 1 3
+3 3.0 1 3
+NULL NULL 1 NULL
+
+# Scenario: DISTINCT over partitions and running frames
+query I
+SELECT count(DISTINCT x) OVER (PARTITION BY g) AS c FROM (VALUES ('a', 1), ('a', 1), ('a', 2)) AS t(g, x)
+----
+2
+2
+2
+
+query II
+SELECT x, count(DISTINCT x) OVER (ORDER BY x) AS c FROM (VALUES (1), (1), (2)) AS t(x) ORDER BY x
+----
+1 1
+1 1
+2 2
+
+query RR
+SELECT sum(DISTINCT x) OVER () AS s, avg(DISTINCT x) OVER () AS a FROM (VALUES (1), (1), (2)) AS t(x)
+----
+3 1.5
+3 1.5
+3 1.5
+
+# Scenario: Decimals and widening
+query RR
+SELECT x, sum(x) OVER (PARTITION BY g ORDER BY x) AS s FROM (VALUES ('a', 1.5), ('a', 2.0), ('b', 0.5)) AS t(g, x) ORDER BY g, x
+----
+1.5 1.5
+2.0 3.5
+0.5 0.5
+
+query IRT
+SELECT x, sum(x) OVER (ORDER BY x) AS s, typeof(sum(x) OVER ()) AS t FROM (VALUES (9223372036854775807), (1)) AS t(x) ORDER BY x
+----
+1 1 DECIMAL(38,0)
+9223372036854775807 9223372036854775808 DECIMAL(38,0)
+
+# Scenario: Errors in window aggregates
+query error Error \[execution\]: .*(overflow.*sum|sum.*overflow)
+SELECT sum(x) OVER (ORDER BY x) FROM (VALUES (CAST('1e308' AS DOUBLE)), (CAST('1e308' AS DOUBLE))) AS t(x)
+
+query error Error \[execution\]:
+SELECT x, sum(10 / (x - 1)) OVER () FROM (VALUES (1), (2)) AS t(x)
+
+query error Error \[type\]: .*(sum.*VARCHAR|VARCHAR.*sum)
+SELECT sum(s) OVER () FROM (VALUES ('1')) AS t(s)

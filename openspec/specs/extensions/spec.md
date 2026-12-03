@@ -185,7 +185,14 @@ scalar functions. Such a function SHALL be callable wherever a built-in
 aggregate is. That includes `DISTINCT` before its argument (the function
 then sees each distinct value once). It follows the rules of the
 `query-execution` requirements "Aggregate functions", "GROUP BY", "HAVING"
-and "Grouped queries". Like a built-in aggregate, it SHALL NOT see rows
+and "Grouped queries". Followed by `OVER`, it SHALL be a window function
+(`query-execution` requirement "Aggregate window functions"), over whole
+partitions and over the default frame, also with `DISTINCT`. Over the
+default frame the host asks for the function's result after each group of
+peers and then keeps adding rows to the same state, so an extension's
+result callback (`finalize`) SHALL leave the states it reads unchanged, as
+PostgreSQL requires of an aggregate's final function (from
+documentation). Like a built-in aggregate, it SHALL NOT see rows
 whose argument is NULL, unless the extension asks to receive them when it
 registers the function. Then it SHALL see every row, and with `DISTINCT`,
 NULL once as one of the distinct values. Its name follows "Function name conflicts" and matches
@@ -232,4 +239,12 @@ number of NULL arguments in the group as text (`'0'` for none).
 #### Scenario: Extension aggregates are grouped queries
 - **WHEN** after loading `hello.sdbx`, `SELECT x FROM (VALUES ('a')) AS t(x) WHERE longest(x) = 'a'` and `SELECT longest(x), x FROM (VALUES ('a')) AS t(x)` are executed
 - **THEN** the first fails with category `binding` and a message containing `WHERE`, the second with category `binding` and a message containing `x` and `GROUP BY`
+
+#### Scenario: Extension aggregates as window functions
+- **WHEN** after loading `hello.sdbx`, `SELECT k, s, longest(s) OVER (PARTITION BY k ORDER BY s) AS r, longest(s) OVER (PARTITION BY k) AS w FROM (VALUES (1, 'a'), (1, 'ccc'), (1, 'bb'), (2, NULL)) AS t(k, s) ORDER BY k, s`, `SELECT null_count(DISTINCT s) OVER () AS n FROM (VALUES (NULL), (NULL), ('a')) AS t(s)` and `SELECT longest(x) OVER (ORDER BY x) FROM (VALUES ('a'), ('')) AS t(x)` are executed
+- **THEN** the first returns `(1, 'a', 'a', 'ccc')`, `(1, 'bb', 'bb', 'ccc')`, `(1, 'ccc', 'ccc', 'ccc')`, `(2, NULL, NULL, NULL)` in that order; the second three rows `('1')`; the third fails with category `execution` and a message containing `longest` and `value must not be empty`
+
+#### Scenario: Extension scalar functions are not window functions
+- **WHEN** after loading `hello.sdbx`, `SELECT hello('a') OVER ()` is executed
+- **THEN** an error with category `binding` is returned whose message contains `hello` and `OVER`
 

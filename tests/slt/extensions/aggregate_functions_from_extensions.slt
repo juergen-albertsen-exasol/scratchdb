@@ -67,3 +67,26 @@ SELECT x FROM (VALUES ('a')) AS t(x) WHERE longest(x) = 'a'
 
 query error Error \[binding\]: .*x.*GROUP BY
 SELECT longest(x), x FROM (VALUES ('a')) AS t(x)
+
+# Scenario: Extension aggregates as window functions
+query ITTT
+SELECT k, s, longest(s) OVER (PARTITION BY k ORDER BY s) AS r, longest(s) OVER (PARTITION BY k) AS w FROM (VALUES (1, 'a'), (1, 'ccc'), (1, 'bb'), (2, NULL)) AS t(k, s) ORDER BY k, s
+----
+1 a a ccc
+1 bb bb ccc
+1 ccc ccc ccc
+2 NULL NULL NULL
+
+query T
+SELECT null_count(DISTINCT s) OVER () AS n FROM (VALUES (NULL), (NULL), ('a')) AS t(s)
+----
+1
+1
+1
+
+query error Error \[execution\]: .*longest.*value must not be empty
+SELECT longest(x) OVER (ORDER BY x) FROM (VALUES ('a'), ('')) AS t(x)
+
+# Scenario: Extension scalar functions are not window functions
+query error Error \[binding\]: .*hello.*OVER
+SELECT hello('a') OVER ()

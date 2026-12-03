@@ -1,0 +1,53 @@
+# spec: openspec/specs/query-execution/spec.md — Misplaced window functions
+
+# Scenario: Window functions outside the select list and ORDER BY
+query error Error \[binding\]: .*WHERE
+SELECT x FROM (VALUES (1)) AS t(x) WHERE row_number() OVER () = 1
+
+query error Error \[binding\]: .*GROUP BY
+SELECT x FROM (VALUES (1)) AS t(x) GROUP BY row_number() OVER ()
+
+query error Error \[binding\]: .*HAVING
+SELECT count(*) FROM (VALUES (1)) AS t(x) HAVING sum(x) OVER () > 0
+
+query error Error \[binding\]: .*JOIN
+SELECT a.x FROM (VALUES (1)) AS a(x) JOIN (VALUES (1)) AS b(y) ON row_number() OVER () = 1
+
+query error Error \[binding\]: .*VALUES
+VALUES (row_number() OVER ())
+
+query error Error \[binding\]: .*LIMIT
+SELECT 1 LIMIT row_number() OVER ()
+
+# Scenario: Window functions inside aggregates and windows
+query error Error \[binding\]: .*aggregate
+SELECT sum(row_number() OVER ()) FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]: .*nested
+SELECT sum(x) OVER (ORDER BY row_number() OVER ()) FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]: .*nested
+SELECT sum(row_number() OVER ()) OVER () FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]: .*nested
+SELECT row_number() OVER () AS r, sum(x) OVER (ORDER BY r) FROM (VALUES (1)) AS t(x)
+
+# Scenario: OVER after a scalar function
+query error Error \[binding\]: .*upper.*OVER
+SELECT upper('a') OVER ()
+
+# Scenario: Window syntax of a later step
+query error Error \[syntax\]: .*not supported yet
+SELECT x, sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1)) AS t(x)
+
+query error Error \[syntax\]: .*not supported yet
+SELECT sum(x) OVER (RANGE UNBOUNDED PRECEDING) FROM (VALUES (1)) AS t(x)
+
+query error Error \[syntax\]: .*not supported yet
+SELECT sum(x) OVER w FROM (VALUES (1)) AS t(x)
+
+query error Error \[syntax\]: .*not supported yet
+SELECT sum(x) OVER w FROM (VALUES (1)) AS t(x) WINDOW w AS ()
+
+query error Error \[binding\]: .*not supported yet
+SELECT first_value(x) OVER (ORDER BY x) FROM (VALUES (1)) AS t(x)

@@ -1,0 +1,163 @@
+# spec: openspec/specs/query-execution/spec.md — Window functions
+# (column names are asserted in Zig tests in src/session/)
+
+# Scenario: CTE with window function
+query IR
+WITH t(x) AS (VALUES (1), (2), (3)) SELECT x, SUM(x) OVER (ORDER BY x) AS running FROM t ORDER BY x
+----
+1 1
+2 3
+3 6
+
+# Scenario: Partitions, with NULL as one partition
+query TIR
+SELECT g, x, sum(x) OVER (PARTITION BY g) AS s FROM (VALUES ('a', 1), ('a', 2), ('b', 5), (NULL, 7), (NULL, 8)) AS t(g, x) ORDER BY g, x
+----
+a 1 3
+a 2 3
+b 5 5
+NULL 7 15
+NULL 8 15
+
+# Scenario: An empty window is one partition
+query IIR
+SELECT x, count(*) OVER () AS n, sum(x) OVER () AS s FROM (VALUES (1), (2), (NULL)) AS t(x) ORDER BY x
+----
+1 3 3
+2 3 3
+NULL 3 3
+
+# Scenario: Peers share the running value
+query IR
+SELECT x, sum(x) OVER (ORDER BY x) AS s FROM (VALUES (1), (2), (2), (3)) AS t(x) ORDER BY x
+----
+1 1
+2 5
+2 5
+3 8
+
+# Scenario: Direction and NULL placement of the window order
+query III
+SELECT x, row_number() OVER (ORDER BY x DESC) AS a, row_number() OVER (ORDER BY x NULLS FIRST) AS b FROM (VALUES (1), (NULL), (2)) AS t(x) ORDER BY x
+----
+1 2 2
+2 1 3
+NULL 3 1
+
+# Scenario: Aliases, input columns and constants in OVER
+query IR
+SELECT x % 2 AS p, sum(x) OVER (PARTITION BY p) AS s FROM (VALUES (1), (2), (3)) AS t(x) ORDER BY x
+----
+1 4
+0 2
+1 4
+
+query II
+SELECT -x AS x, row_number() OVER (ORDER BY x) AS rn FROM (VALUES (1), (2)) AS t(x) ORDER BY rn
+----
+-1 1
+-2 2
+
+query IR
+SELECT x, sum(x) OVER (ORDER BY 1) AS s FROM (VALUES (1), (2)) AS t(x) ORDER BY x
+----
+1 3
+2 3
+
+# Scenario: WHERE before, DISTINCT, ORDER BY and LIMIT after
+query II
+SELECT x, row_number() OVER (ORDER BY x) AS rn FROM (VALUES (1), (2), (3), (4)) AS t(x) WHERE x > 1 ORDER BY rn DESC LIMIT 2
+----
+4 3
+3 2
+
+query I
+SELECT DISTINCT count(*) OVER (PARTITION BY g) AS n FROM (VALUES ('a'), ('a'), ('b')) AS t(g) ORDER BY n
+----
+1
+2
+
+query I
+SELECT x FROM (VALUES (3), (1), (2)) AS t(x) ORDER BY row_number() OVER (ORDER BY x DESC)
+----
+3
+2
+1
+
+# Scenario: Top rows per group in a derived table
+query TI
+SELECT g, x FROM (SELECT g, x, row_number() OVER (PARTITION BY g ORDER BY x DESC) AS rn FROM (VALUES ('a', 1), ('a', 3), ('a', 2), ('b', 5)) AS t(g, x)) AS s WHERE rn <= 2 ORDER BY g, x
+----
+a 2
+a 3
+b 5
+
+# Scenario: Several windows and their column names (values)
+query III
+SELECT x, row_number() OVER (ORDER BY x), row_number() OVER (ORDER BY x DESC) FROM (VALUES (1), (2)) AS t(x) ORDER BY x
+----
+1 1 2
+2 2 1
+
+query I
+SELECT "row_number() OVER (ORDER BY x DESC)" FROM (SELECT x, row_number() OVER (ORDER BY x), row_number() OVER (ORDER BY x DESC) FROM (VALUES (1), (2)) AS t(x)) AS s ORDER BY 1
+----
+1
+2
+
+# Scenario: No rows
+query II
+SELECT x, row_number() OVER (ORDER BY x) AS rn FROM (VALUES (1)) AS t(x) WHERE x > 5
+----
+
+query I
+SELECT count(*) OVER () AS n FROM (VALUES (1)) AS t(x) WHERE x > 5
+----
+
+# Scenario: Windows over a Parquet file
+query TI
+SELECT name, rank() OVER (ORDER BY age DESC) AS r FROM 'testdata/people.parquet' ORDER BY name
+----
+alice 1
+bob 3
+carol 2
+
+# Scenario: Windows across batches
+query I
+SELECT count(*) FROM (SELECT n, row_number() OVER (ORDER BY n DESC) AS rn FROM 'testdata/many_rows.parquet') AS t WHERE rn = 5000 - n
+----
+5000
+
+query II
+SELECT min(c), max(c) FROM (SELECT count(*) OVER (PARTITION BY n % 7) AS c FROM 'testdata/many_rows.parquet') AS t
+----
+714 715
+
+query IR
+SELECT n, sum(n) OVER (ORDER BY n) FROM 'testdata/many_rows.parquet' ORDER BY n DESC LIMIT 1
+----
+4999 12497500
+
+query I
+SELECT count(*) FROM (SELECT n, lag(n) OVER (ORDER BY n) AS p, lead(n, 2048) OVER (ORDER BY n) AS q FROM 'testdata/many_rows.parquet') AS t WHERE p = n - 1 AND q = n + 2048
+----
+2951
+
+query I
+SELECT max(d) FROM (SELECT dense_rank() OVER (ORDER BY s) AS d FROM 'testdata/many_rows.parquet') AS t
+----
+4286
+
+query I
+SELECT count(*) FROM (SELECT s, dense_rank() OVER (ORDER BY s) AS d FROM 'testdata/many_rows.parquet') AS t WHERE s IS NULL AND d = 4286
+----
+715
+
+# Scenario: OVER is reserved
+statement error Error \[syntax\]:
+SELECT 1 over
+
+query I
+SELECT 1 AS "over"
+----
+1

@@ -1,0 +1,38 @@
+# spec: openspec/specs/query-execution/spec.md — Window functions in grouped queries
+
+# Scenario: Ranking groups by an aggregate
+query TRRI
+SELECT g, sum(x) AS s, sum(sum(x)) OVER () AS total, rank() OVER (ORDER BY sum(x) DESC) AS r FROM (VALUES ('a', 1), ('a', 2), ('b', 5)) AS t(g, x) GROUP BY g ORDER BY g
+----
+a 3 8 2
+b 5 8 1
+
+query TRRI
+SELECT g, sum(x) AS s, sum(sum(x)) OVER () AS total, rank() OVER (ORDER BY s DESC) AS r FROM (VALUES ('a', 1), ('a', 2), ('b', 5)) AS t(g, x) GROUP BY g ORDER BY g
+----
+a 3 8 2
+b 5 8 1
+
+# Scenario: Windows after HAVING
+query TI
+SELECT g, row_number() OVER (ORDER BY g) AS rn FROM (VALUES ('a'), ('a'), ('b'), ('c'), ('c')) AS t(g) GROUP BY g HAVING count(*) > 1 ORDER BY g
+----
+a 1
+c 2
+
+# Scenario: A window aggregate does not group
+query II
+SELECT x, count(*) OVER () AS n FROM (VALUES (1), (2)) AS t(x) ORDER BY x
+----
+1 2
+2 2
+
+# Scenario: Ungrouped columns in windows
+query error Error \[binding\]: .*y.*GROUP BY
+SELECT x, sum(y) OVER (PARTITION BY x) FROM (VALUES (1, 2)) AS t(x, y) GROUP BY x
+
+query error Error \[binding\]: .*y.*GROUP BY
+SELECT x, rank() OVER (ORDER BY y) FROM (VALUES (1, 2)) AS t(x, y) GROUP BY x
+
+query error Error \[binding\]: .*x.*GROUP BY
+SELECT sum(x) OVER (), count(*) FROM (VALUES (1), (2)) AS t(x)

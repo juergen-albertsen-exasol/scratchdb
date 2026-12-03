@@ -221,6 +221,7 @@ pub fn eval(ctx: *const Context, e: *const bound.Expr, input: *const Batch, rows
         },
         .in_list => |l| return inList(ctx, l.operand, l.items, l.negated, input, rows),
         .aggregate => return ctx.d.fail(.internal, "aggregate {s} outside a grouped query level", .{ctx.exprText(e)}),
+        .window => return ctx.d.fail(.internal, "window function {s} outside a window", .{ctx.exprText(e)}),
         .subquery => |s| {
             if (s.params.len > 0) return correlatedSubquery(ctx, e, s.index, s.operand, s.params, input, rows);
             return subquery(ctx, e, s.index, s.operand, input, rows);

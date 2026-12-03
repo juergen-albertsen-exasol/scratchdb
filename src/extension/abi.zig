@@ -79,7 +79,11 @@ pub const AggregateFns = extern struct {
     /// `args` hold `arg_count` arrays of `rows` values each.
     update: *const fn (data: ?*anyopaque, ctx: *Context, args: [*]const ArrowArray, arg_count: u32, rows: i64, states: [*]const *anyopaque) callconv(.c) Status,
     /// Fills `out` (zeroed by the host) with one result per state, like a
-    /// scalar function's result.
+    /// scalar function's result. It may be called several times for one
+    /// state, with `update` calls in between (a window aggregate over a
+    /// running frame asks after each group of peers), so it must leave the
+    /// states it reads unchanged, as PostgreSQL requires of a final
+    /// function (design D8 of zig-window-functions).
     finalize: *const fn (data: ?*anyopaque, ctx: *Context, states: [*]const *anyopaque, count: i64, out: *ArrowArray) callconv(.c) Status,
     /// Optional: frees what states own. Called once for every state the
     /// host initialized, also after errors.

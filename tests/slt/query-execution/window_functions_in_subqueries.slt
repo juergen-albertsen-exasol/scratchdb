@@ -1,0 +1,37 @@
+# spec: openspec/specs/query-execution/spec.md — Window functions in subqueries
+
+# Scenario: Correlated subquery with a window
+query II
+SELECT o.x, (SELECT max(rn) FROM (SELECT row_number() OVER () AS rn FROM (VALUES (1), (2), (3)) AS i(y) WHERE i.y >= o.x) AS s) AS m FROM (VALUES (1), (2), (5)) AS o(x) ORDER BY o.x
+----
+1 3
+2 2
+5 NULL
+
+# Scenario: LATERAL with a window
+query II
+SELECT l.x, s.rn FROM (VALUES (1), (2)) AS l(x), LATERAL (SELECT row_number() OVER (ORDER BY y DESC) AS rn FROM (VALUES (1), (2), (3)) AS i(y) WHERE i.y > l.x) AS s ORDER BY 1, 2
+----
+1 1
+1 2
+2 1
+
+# Scenario: Outer columns in a window aggregate
+query R
+SELECT (SELECT sum(o.x) OVER ()) AS s FROM (VALUES (10), (20)) AS o(x) ORDER BY s
+----
+10
+20
+
+# Scenario: A CTE with a window used twice
+query II
+WITH r AS (SELECT x, rank() OVER (ORDER BY x) AS k FROM (VALUES (1), (1), (2)) AS t(x)) SELECT (SELECT count(*) FROM r WHERE k = 1) AS a, (SELECT max(k) FROM r) AS b
+----
+2 3
+
+# A correlated window over a grouped level and in a scalar subquery
+query II
+SELECT o.x, (SELECT max(r) FROM (SELECT rank() OVER (ORDER BY count(*) DESC) AS r FROM (VALUES (1), (1), (2), (3)) AS i(y) WHERE i.y >= o.x GROUP BY i.y) AS s) AS m FROM (VALUES (1), (2)) AS o(x) ORDER BY o.x
+----
+1 2
+2 1

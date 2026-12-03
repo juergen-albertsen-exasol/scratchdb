@@ -274,7 +274,7 @@ src/sql/              # tokenizer, statement splitter, AST, parser (imports: std
 src/parquet/          # Parquet reader: Thrift compact protocol, metadata, statistics and type mapping, codecs (Snappy, gzip, zstd), levels, dictionary and delta decoders, column readers (imports: types)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), hash and nested-loop joins (kept and null-safe build sides, LATERAL), per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions (imports: types, parquet, fs, plan, extension)
 src/session/          # Database, Session, Result, diagnostics, accounting allocator, extension loader (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
@@ -532,6 +532,22 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    equal to a key (`sameExpr`) becomes a key column, a placeholder its
    result column, any other input column is the "must appear in GROUP BY"
    error.
+   A call with `OVER` (`Binder.windowCall`) is bound like an aggregate,
+   to a placeholder (`window: index`) into the level's list of pending
+   window calls (identical calls once); `Binder.win` says where they may
+   appear (collected in a `SELECT`'s select list and `ORDER BY`; refused
+   with the clause's name elsewhere; `in_aggregate` inside an aggregate's
+   argument, `nested` inside a window call). An aggregate with `OVER`
+   goes through `aggregateSignature` but is not collected, so it does not
+   group the level; aggregates in its arguments or keys are the level's
+   (`sum(sum(x)) OVER ()`). A bare name in `PARTITION BY` or the window's
+   `ORDER BY` is an input column, else an alias bound so far
+   (`Binder.win_aliases`). After the grouped rewrite (which also rewrites
+   the calls' parts), `assembleWindow` builds `bound.Window`: `inputs`
+   (expressions over the level row, each once: the calls' arguments and
+   keys, then the level columns the projections use) and the calls over
+   input indexes; the projections are rewritten over `inputs` ++ one
+   result column per call (`decorrelate.mapExpr` with `window_base`).
    A `FROM` list (`Binder.fromList`) is bound item by item and combined
    left to right as cross joins; a join becomes a `bound.Join` source whose
    inputs are query levels with identity projections. Its output row is
@@ -587,7 +603,10 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `domain LEFT JOIN source` with the domain as keys and a `mask` column
    (so `count(*)` is 0 without matches), correlated derived tables, CTE
    bodies, `VALUES` and joins are rewritten recursively (null-safe domain
-   keys), and `LIMIT` counts per domain row (`limit_groups`). A LATERAL
+   keys), and `LIMIT` counts per domain row (`limit_groups`). A level
+   with a window gets the domain columns as its first window inputs and
+   the first partition keys of every call, so each domain row has its own
+   partitions. A LATERAL
    input becomes the right side of a join with `lateral` set, whose first
    `null_safe` left keys are its parameters.
 4. `exec/pipeline.zig` runs the bound plan as a push pipeline: a source
@@ -611,12 +630,23 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    tuples as the domain. A grouped level pushes into hash
    aggregation (`exec/aggregate.zig`) instead, which runs the `WHERE`
    itself; its `finish` pushes one row per group into a stage of `HAVING`
-   and projection, followed by the rest of the level. Aggregation and sort
+   and projection, followed by the rest of the level. A level with a
+   window (`exec/window.zig`) runs two stages: filter (or `HAVING`) and the
+   projection of `Window.inputs` into the window, whose `finish` pushes
+   every row with its results into the stage of the projections. The
+   window copies its rows into chunks; per specification (calls with the
+   same partition and order keys) it sorts row positions, finds partition
+   and peer boundaries, and fills one result column per call; aggregates
+   use `aggregate.States` (hash aggregation's per-group states, split out
+   of `Aggregate`) with one group per partition: whole partitions get one
+   `finalize`, the default frame `update` and `finalize` per peer group,
+   never resetting a state (so an extension's `finalize` must not change
+   it). Aggregation, the window and sort
    are the breakers: the sort copies every row it gets (top-N with a
    `LIMIT`: only `limit + offset` rows in a heap), and when the source has
    ended, `finish` pushes the sorted rows on without the hidden keys. Every push returns a `Flow`;
    `stop` (from a reached `LIMIT`) travels upstream and ends the source.
-   Sort, distinct, the join's build side and aggregation (groups, per-aggregate states, the
+   Sort, distinct, the join's build side, the window and aggregation (groups, per-aggregate states, the
    tables of `DISTINCT` aggregates, extension states) hold their rows in
    the session's accounting allocator until the level is done; distinct
    and aggregation share `hash.GroupTable`. The scan opens one file at a time; per file and per row

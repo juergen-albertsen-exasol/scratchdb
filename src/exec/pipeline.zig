@@ -11,6 +11,11 @@
 //!     filter → aggregate   ...source done...   aggregate.finish →
 //!         HAVING → project (+ hidden sort keys) → [distinct] → [sort | top-N] → [offset/limit]
 //!
+//! A level with window functions (design D5 of zig-window-functions) runs
+//!
+//!     filter → [aggregate → HAVING] → project(window inputs) → window
+//!         ...source done...   window.finish → project → [distinct] → [sort | top-N] → [offset/limit]
+//!
 //! A join source (design D5 of zig-joins) runs its right input into the
 //! join's build side first, then pushes its left input through the join
 //! into the level.
@@ -21,7 +26,7 @@
 //! statement's `subquery.Runner`, as pipelines of their own, when an
 //! expression first needs them.
 //!
-//! Sort, hash aggregation and the join's build side are the breakers: sinks for their input whose
+//! Sort, hash aggregation, the window and the join's build side are the breakers: sinks for their input whose
 //! `finish` pushes their rows on once the source has ended.
 //!
 //! Every push returns a `Flow`: `stop` once a `LIMIT` has its rows. Each
@@ -43,6 +48,7 @@ const sort_mod = @import("sort.zig");
 const distinct_mod = @import("distinct.zig");
 const aggregate_mod = @import("aggregate.zig");
 const join_mod = @import("join.zig");
+const window_mod = @import("window.zig");
 const subquery = @import("subquery.zig");
 const hash = @import("hash.zig");
 const Vector = vector.Vector;
@@ -119,13 +125,20 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     }
 
     // Without grouping: filter and projection. With grouping: the filter
-    // runs in the aggregate, HAVING and projection after it.
+    // runs in the aggregate, HAVING and projection after it. With a
+    // window (design D5 of zig-window-functions): filter or HAVING and the
+    // window's inputs, the window, then the projections.
+    var post: Stage = .{ .arena = .init(gpa), .filter = null, .projections = q.projections, .x = x, .downstream = head };
+    defer post.arena.deinit();
+    var window: ?window_mod.Window = null;
+    defer if (window) |*wi| wi.deinit();
+    if (q.window) |w| window = try window_mod.Window.init(gpa, w, x.text, x.d);
     var stage: Stage = .{
         .arena = .init(gpa),
         .filter = if (q.aggregation != null) q.having else q.filter,
-        .projections = q.projections,
+        .projections = if (q.window) |w| w.inputs else q.projections,
         .x = x,
-        .downstream = head,
+        .downstream = if (window) |*wi| wi.sink() else head,
     };
     defer stage.arena.deinit();
     var aggregate: ?aggregate_mod.Aggregate = null;
@@ -152,6 +165,7 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
         } else try runQuery(x, c.query, sink),
     }
     if (aggregate) |*ag| try ag.finish(stage.asSink());
+    if (window) |*wi| try wi.finish(post.asSink());
     if (sort) |*so| try so.finish(tail);
 }
 
@@ -778,6 +792,183 @@ test "extension aggregates in a correlated subquery: masked rows update no state
     mode = .fail_finalize;
     try testing.expect(!try runWith(a, testing.allocator, &registry, sql, &d));
     try testing.expectEqualStrings("function fake failed: finalize broke", d.message);
+}
+
+test "window: several batches, two specifications, output in batches" {
+    var r: Run = undefined;
+    const n = 2 * vector.batch_size + 7;
+    try runOverRange(&r, "x, row_number() OVER (ORDER BY x DESC) AS rn, rank() OVER (PARTITION BY x % 3 ORDER BY x // 10) AS rk, dense_rank() OVER (PARTITION BY x % 3 ORDER BY x // 10) AS dr, count(*) OVER (PARTITION BY x % 3) AS c", n, "ORDER BY x");
+    defer r.arena.deinit();
+    try testing.expect(r.ok);
+    try testing.expectEqual(n, r.sink.rows.items.len);
+    var expected: [128]u8 = undefined;
+    // x = 0: last in DESC order; first of its partition (x % 3 = 0).
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "0 {d} 1 1 {d}", .{ n, (n + 2) / 3 }), r.sink.rows.items[0]);
+    // x = 12: partition 0 holds 0, 3, 6, 9 (x // 10 = 0), then 12 ranks 5th, dense 2nd.
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "12 {d} 5 2 {d}", .{ n - 12, (n + 2) / 3 }), r.sink.rows.items[12]);
+    r.arena.deinit();
+
+    // A stop while the window emits: LIMIT without ORDER BY.
+    try runOverRange(&r, "x, row_number() OVER (ORDER BY x) AS rn", 3 * vector.batch_size, "LIMIT 2");
+    try testing.expect(r.ok);
+    try testing.expectEqual(2, r.sink.rows.items.len);
+    try testing.expectEqual(1, r.sink.batches);
+    r.arena.deinit();
+
+    // No rows: no output, also for whole-partition aggregates.
+    try runOverRange(&r, "count(*) OVER (), x", 10, "WHERE x > 100");
+    try testing.expect(r.ok);
+    try testing.expectEqual(0, r.sink.rows.items.len);
+}
+
+test "window: lag and lead over long strings across batches; offsets per row" {
+    var r: Run = undefined;
+    const n = 2 * vector.batch_size + 3;
+    try runOverRange(&r, "x, lag('a string longer than twelve ' || x, 2048, 'none') OVER (ORDER BY x) AS p, lead(x, x % 3 - 1) OVER (PARTITION BY x % 2 ORDER BY x) AS q", n, "ORDER BY x");
+    defer r.arena.deinit();
+    try testing.expect(r.ok);
+    // lead with offset -1 in partition x % 2 = 0 is the previous even x.
+    try testing.expectEqualStrings("0 none NULL", r.sink.rows.items[0]);
+    try testing.expectEqualStrings("1 none 1", r.sink.rows.items[1]);
+    try testing.expectEqualStrings("2 none 4", r.sink.rows.items[2]);
+    try testing.expectEqualStrings("3 none 1", r.sink.rows.items[3]);
+    var expected: [128]u8 = undefined;
+    // x = 4098: x % 3 = 0, so the offset is -1: the even x before it.
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{d} a string longer than twelve {d} {d}", .{ n - 1, n - 1 - 2048, n - 3 }), r.sink.rows.items[n - 1]);
+}
+
+test "window: aggregates over whole partitions and the default frame, DISTINCT, strings" {
+    var r: Run = undefined;
+    const n = 2 * vector.batch_size + 1;
+    try runOverRange(&r, "x, sum(x) OVER (ORDER BY x // 2) AS s, count(DISTINCT x % 10) OVER (ORDER BY x) AS d, max('v' || x || ' with a long tail') OVER (PARTITION BY x % 2) AS m, avg(x) OVER (PARTITION BY x % 2 ORDER BY x NULLS FIRST) AS a", n, "ORDER BY x");
+    defer r.arena.deinit();
+    try testing.expect(r.ok);
+    // Peers (x // 2 equal) share the running sum: rows 0 and 1 both see 0 + 1.
+    try testing.expectEqualStrings("0 1 1 v998 with a long tail 0.0", r.sink.rows.items[0]);
+    try testing.expectEqualStrings("1 1 2 v999 with a long tail 1.0", r.sink.rows.items[1]);
+    try testing.expectEqualStrings("2 6 3 v998 with a long tail 1.0", r.sink.rows.items[2]);
+    var expected: [128]u8 = undefined;
+    const last = n - 1;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{d} {d} 10 v998 with a long tail {d}.0", .{ last, last * (last + 1) / 2, last / 2 }), r.sink.rows.items[last]);
+}
+
+/// A C-ABI aggregate that counts rows per state; `finalize` counts its
+/// calls and adds up the counts it reads, and returns NULLs.
+const CountingAggregate = struct {
+    const Data = struct { finalize_calls: usize = 0, counts_read: i64 = 0 };
+
+    fn update(_: ?*anyopaque, _: *abi.Context, _: [*]const abi.ArrowArray, _: u32, rows: i64, states: [*]const *anyopaque) callconv(.c) abi.Status {
+        for (states[0..@intCast(rows)]) |st| {
+            const p: *i64 = @ptrCast(@alignCast(st));
+            p.* += 1;
+        }
+        return .ok;
+    }
+
+    fn finalize(data: ?*anyopaque, _: *abi.Context, states: [*]const *anyopaque, count: i64, out: *abi.ArrowArray) callconv(.c) abi.Status {
+        const dt: *Data = @ptrCast(@alignCast(data.?));
+        dt.finalize_calls += 1;
+        for (states[0..@intCast(count)]) |st| dt.counts_read += @as(*const i64, @ptrCast(@alignCast(st))).*;
+        return FakeAggregate.finalize(@ptrCast(@constCast(&FakeAggregate.Mode.ok)), undefined, states, count, out);
+    }
+
+    fn destroy(_: ?*anyopaque, _: *abi.Context, _: [*]const *anyopaque, _: u64) callconv(.c) void {}
+
+    const fns: abi.AggregateFns = .{ .state_size = @sizeOf(i64), .state_align = @alignOf(i64), .flags = 0, .init = null, .update = update, .finalize = finalize, .destroy = destroy };
+};
+
+test "window: extension aggregates get finalize once per peer group, states kept" {
+    var registry: functions.Registry = .{};
+    defer registry.deinit(testing.allocator);
+    var data: CountingAggregate.Data = .{};
+    try registry.append(testing.allocator, try functions.create(testing.allocator, .{
+        .name = "counting",
+        .args = &.{.varchar},
+        .result = .varchar,
+        .kind = .{ .aggregate = CountingAggregate.fns },
+        .data = &data,
+        .path = "counting.sdbx",
+    }));
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = undefined;
+    // 5000 rows in 7 partitions; peers: equal n // 10 (10 rows each, 500 groups,
+    // split over the partitions: every group of 10 falls into all 7).
+    try testing.expect(try runWith(a, testing.allocator, &registry, "SELECT counting(CAST(n AS VARCHAR)) OVER (PARTITION BY n % 7 ORDER BY n // 10) FROM 'testdata/many_rows.parquet'", &d));
+    // One call per peer group: (partition, n // 10) pairs.
+    var groups: usize = 0;
+    var running: i64 = 0;
+    for (0..7) |p| {
+        var count: i64 = 0;
+        for (0..500) |g| {
+            var in_group: i64 = 0;
+            for (g * 10..g * 10 + 10) |v| {
+                if (v % 7 == p) in_group += 1;
+            }
+            if (in_group == 0) continue;
+            groups += 1;
+            count += in_group;
+            running += count;
+        }
+    }
+    try testing.expectEqual(groups, data.finalize_calls);
+    // Each call read the partition's running count: never reset, never doubled.
+    try testing.expectEqual(running, data.counts_read);
+
+    // Whole partitions: one finalize for all of them.
+    data = .{};
+    try testing.expect(try runWith(a, testing.allocator, &registry, "SELECT counting(CAST(n AS VARCHAR)) OVER (PARTITION BY n % 7) FROM 'testdata/many_rows.parquet'", &d));
+    try testing.expectEqual(1, data.finalize_calls);
+    try testing.expectEqual(5000, data.counts_read);
+}
+
+test "window: errors and out of memory leave nothing behind" {
+    // An error in a window argument in a later batch (first stage).
+    var r: Run = undefined;
+    try runOverRange(&r, "sum(10 / (x - 3000)) OVER ()", 3 * vector.batch_size, "");
+    try testing.expect(!r.ok);
+    try testing.expectEqual(types.Category.execution, r.d.category);
+    r.arena.deinit();
+    // Overflow in a running sum (in finish).
+    try expectAggError("SELECT sum(x) OVER (ORDER BY x) FROM (VALUES (CAST('1e308' AS DOUBLE)), (CAST('1e308' AS DOUBLE)), (1)) AS t(x)", &.{ "overflow", "sum" });
+
+    var registry: functions.Registry = .{};
+    defer registry.deinit(testing.allocator);
+    var mode: FakeAggregate.Mode = .ok;
+    try registry.append(testing.allocator, try functions.create(testing.allocator, .{
+        .name = "fake",
+        .args = &.{.varchar},
+        .result = .varchar,
+        .kind = .{ .aggregate = FakeAggregate.fns },
+        .data = &mode,
+        .path = "fake.sdbx",
+    }));
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = undefined;
+    mode = .fail_finalize;
+    try testing.expect(!try runWith(a, testing.allocator, &registry, "SELECT fake(s) OVER (ORDER BY n) FROM 'testdata/many_rows.parquet'", &d));
+    try testing.expectEqualStrings("function fake failed: finalize broke", d.message);
+
+    // Out of memory at every allocation: partitions, two specifications,
+    // lag over strings, a DISTINCT window aggregate, an extension aggregate.
+    mode = .ok;
+    const all = "SELECT n, row_number() OVER (PARTITION BY n % 5 ORDER BY s), lag(s, 3, 'none') OVER (PARTITION BY n % 5 ORDER BY s), count(DISTINCT s) OVER (ORDER BY n // 100), fake(s) OVER (PARTITION BY n % 3) FROM 'testdata/many_rows.parquet' ORDER BY n LIMIT 10";
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        const ok = runWith(a, failing.allocator(), &registry, all, &d) catch |err| switch (err) {
+            error.OutOfMemory => false,
+            else => |e| return e,
+        };
+        if (!failing.has_induced_failure) {
+            try testing.expect(ok);
+            break;
+        }
+    }
+    try testing.expect(fail_index > 10);
 }
 
 fn expectJoinRows(sql: []const u8, expected: []const []const u8) !void {

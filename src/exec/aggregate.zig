@@ -40,6 +40,55 @@ pub const Error = error{ Sql, OutOfMemory };
 /// 10^38: a `DECIMAL(38,s)` sum must stay below it in magnitude.
 const decimal_bound: i128 = std.math.pow(i128, 10, 38);
 
+/// The states of a list of aggregate calls, one per group id (design D6
+/// of zig-window-functions): hash aggregation keeps one per group, the
+/// window operator one per partition.
+pub const States = struct {
+    gpa: std.mem.Allocator,
+    d: *Diagnostic,
+    text: []const u8,
+    states: []State,
+    /// Number of groups whose states exist.
+    group_count: u32 = 0,
+    /// Owned strings of `min`/`max` over `VARCHAR`.
+    storage: std.heap.ArenaAllocator,
+
+    pub fn init(gpa: std.mem.Allocator, calls: []const bound.AggregateCall, text: []const u8, d: *Diagnostic) Error!States {
+        const states = try gpa.alloc(State, calls.len);
+        for (states, calls) |*s, *call| s.* = State.init(gpa, call);
+        return .{ .gpa = gpa, .d = d, .text = text, .states = states, .storage = .init(gpa) };
+    }
+
+    pub fn deinit(st: *States) void {
+        for (st.states) |*s| s.deinit(st.gpa);
+        st.gpa.free(st.states);
+        st.storage.deinit();
+    }
+
+    /// Adds states for groups up to `count`; `ba` serves per-call work.
+    pub fn grow(st: *States, ba: std.mem.Allocator, count: u32) Error!void {
+        if (count <= st.group_count) return;
+        for (st.states) |*s| try s.grow(st.gpa, ba, st.d, count);
+        st.group_count = count;
+    }
+
+    /// Adds rows to call `i`'s states: `args` are dense over the rows,
+    /// `ids` the rows' groups.
+    pub fn update(st: *States, ba: std.mem.Allocator, i: usize, args: []const Vector, ids: []const u32) Error!void {
+        return st.states[i].update(st, ba, args, ids);
+    }
+
+    /// Call `i`'s results of groups `start..start+len`. The states are
+    /// left as they are, so more rows may be added afterwards.
+    pub fn finalize(st: *States, ba: std.mem.Allocator, i: usize, start: u32, len: u32) Error!Vector {
+        return st.states[i].finalize(st, ba, start, len);
+    }
+
+    fn overflow(st: *const States, call: *const bound.AggregateCall) Error {
+        return st.d.failHint(.execution, "overflow in {s}: the result does not fit {f}", .{ call.span.text(st.text), call.type }, "for a DOUBLE sum, check the values; for a DECIMAL sum, scale the values down first", .{});
+    }
+};
+
 pub const Aggregate = struct {
     gpa: std.mem.Allocator,
     d: *Diagnostic,
@@ -50,21 +99,22 @@ pub const Aggregate = struct {
     filter: ?*const bound.Expr,
     key_types: []SqlType,
     groups: hash.GroupTable,
-    /// Number of groups (also without keys: then 1).
-    group_count: u32,
-    states: []State,
-    /// Owned strings of `min`/`max` over `VARCHAR`.
-    storage: std.heap.ArenaAllocator,
+    /// The aggregates' states; `states.group_count` is the number of
+    /// groups (also without keys: then 1).
+    states: States,
     batch_arena: std.heap.ArenaAllocator,
 
     pub fn init(gpa: std.mem.Allocator, g: *const bound.Aggregation, filter: ?*const bound.Expr, text: []const u8, d: *Diagnostic, subqueries: ?eval_mod.Subqueries) Error!Aggregate {
         const key_types = try gpa.alloc(SqlType, g.keys.len);
         errdefer gpa.free(key_types);
         for (key_types, g.keys) |*t, k| t.* = k.type;
-        const states = try gpa.alloc(State, g.aggregates.len);
-        errdefer gpa.free(states);
-        for (states, g.aggregates) |*s, *call| s.* = State.init(gpa, call);
-        var a: Aggregate = .{
+        var states = try States.init(gpa, g.aggregates, text, d);
+        errdefer states.deinit();
+        var batch_arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer batch_arena.deinit();
+        // Without keys, the one group exists even when no row arrives.
+        if (g.keys.len == 0) try states.grow(batch_arena.allocator(), 1);
+        return .{
             .gpa = gpa,
             .d = d,
             .text = text,
@@ -73,41 +123,20 @@ pub const Aggregate = struct {
             .filter = filter,
             .key_types = key_types,
             .groups = .init(gpa, key_types),
-            .group_count = 0,
             .states = states,
-            .storage = .init(gpa),
-            .batch_arena = .init(gpa),
+            .batch_arena = batch_arena,
         };
-        // Without keys, the one group exists even when no row arrives.
-        if (g.keys.len == 0) a.grow(1) catch |err| {
-            // The errdefers above free `states` and `key_types`.
-            for (a.states) |*s| s.deinit(gpa);
-            a.groups.deinit();
-            a.storage.deinit();
-            a.batch_arena.deinit();
-            return err;
-        };
-        return a;
     }
 
     pub fn deinit(a: *Aggregate) void {
-        for (a.states) |*s| s.deinit(a.gpa);
-        a.gpa.free(a.states);
+        a.states.deinit();
         a.gpa.free(a.key_types);
         a.groups.deinit();
-        a.storage.deinit();
         a.batch_arena.deinit();
     }
 
     pub fn sink(a: *Aggregate) Sink {
         return .{ .ctx = a, .push = push };
-    }
-
-    /// Adds states for groups up to `count`.
-    fn grow(a: *Aggregate, count: u32) Error!void {
-        if (count <= a.group_count) return;
-        for (a.states) |*s| try s.grow(a.gpa, a.batch_arena.allocator(), a.d, count);
-        a.group_count = count;
     }
 
     fn push(ctx: *anyopaque, input: *const Batch) Error!Flow {
@@ -135,7 +164,7 @@ pub const Aggregate = struct {
                 }
             }
             try a.groups.commit(keys, sel[0..added]);
-            try a.grow(a.groups.count());
+            try a.states.grow(ba, a.groups.count());
         }
         // Rows whose mask column is NULL (a domain row without matches,
         // design D8 of zig-correlated-subqueries) form their group only.
@@ -157,10 +186,10 @@ pub const Aggregate = struct {
             update_rows = .{ .count = k, .sel = sel[0..k] };
             update_ids = kept_ids[0..k];
         }
-        for (a.states, a.aggregation.aggregates) |*s, *call| {
+        for (a.aggregation.aggregates, 0..) |*call, i| {
             const args = try ba.alloc(Vector, call.args.len);
             for (args, call.args) |*v, e| v.* = try eval_mod.eval(&ec, e, input, update_rows);
-            try s.update(a, ba, args, update_ids);
+            try a.states.update(ba, i, args, update_ids);
         }
         // Hash aggregation needs all of its input.
         return .more;
@@ -170,12 +199,13 @@ pub const Aggregate = struct {
     /// when `downstream` answers `stop`.
     pub fn finish(a: *Aggregate, downstream: Sink) Error!void {
         const k = a.aggregation.keys.len;
+        const count = a.states.group_count;
         var start: u32 = 0;
-        while (start < a.group_count) {
+        while (start < count) {
             _ = a.batch_arena.reset(.retain_capacity);
             const ba = a.batch_arena.allocator();
-            const len = @min(vector.batch_size, a.group_count - start);
-            const columns = try ba.alloc(Vector, k + a.states.len);
+            const len = @min(vector.batch_size, count - start);
+            const columns = try ba.alloc(Vector, k + a.states.states.len);
             for (columns[0..k], a.key_types, 0..) |*col, t, c| {
                 col.* = try Vector.init(ba, t, len);
                 for (0..len) |i| {
@@ -183,15 +213,11 @@ pub const Aggregate = struct {
                     try col.set(ba, @intCast(i), r.columns[c].get(r.row));
                 }
             }
-            for (columns[k..], a.states) |*col, *s| col.* = try s.finalize(a, ba, start, len);
+            for (columns[k..], 0..) |*col, i| col.* = try a.states.finalize(ba, i, start, len);
             const batch: Batch = .{ .len = len, .columns = columns };
             if (try downstream.send(&batch) == .stop) return;
             start += len;
         }
-    }
-
-    fn overflow(a: *const Aggregate, call: *const bound.AggregateCall) Error {
-        return a.d.failHint(.execution, "overflow in {s}: the result does not fit {f}", .{ call.span.text(a.text), call.type }, "for a DOUBLE sum, check the values; for a DECIMAL sum, scale the values down first", .{});
     }
 };
 
@@ -388,7 +414,7 @@ const State = struct {
 
     /// Adds the rows of a batch: `args` are dense over its rows, `ids` the
     /// rows' groups.
-    fn update(s: *State, a: *Aggregate, ba: std.mem.Allocator, args: []const Vector, ids: []const u32) Error!void {
+    fn update(s: *State, a: *States, ba: std.mem.Allocator, args: []const Vector, ids: []const u32) Error!void {
         const n: u32 = @intCast(ids.len);
         const receive_nulls = switch (s.call.function) {
             .external => |f| f.kind.aggregate.flags & abi.aggregate_receive_nulls != 0,
@@ -577,7 +603,7 @@ const State = struct {
     }
 
     /// One result per group `start..start+len`.
-    fn finalize(s: *State, a: *Aggregate, ba: std.mem.Allocator, start: u32, len: u32) Error!Vector {
+    fn finalize(s: *State, a: *States, ba: std.mem.Allocator, start: u32, len: u32) Error!Vector {
         var out = try Vector.init(ba, s.call.type, len);
         switch (s.kind) {
             .count => |c| for (0..len) |i| {

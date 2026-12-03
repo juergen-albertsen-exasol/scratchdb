@@ -70,3 +70,16 @@ VALUES (count(*))
 
 query error Error \[binding\]: .*aggregate
 SELECT 1 LIMIT count(*)
+
+# Scenario: Aggregates with OVER do not group
+query IR
+SELECT x, sum(x) OVER () AS s FROM (VALUES (1), (2)) AS t(x) ORDER BY x
+----
+1 3
+2 3
+
+query IR
+SELECT x, sum(sum(x)) OVER () AS s FROM (VALUES (1), (2)) AS t(x) GROUP BY x ORDER BY x
+----
+1 3
+2 3

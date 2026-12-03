@@ -75,9 +75,8 @@ WITH t(x) AS (VALUES (1), (2)) SELECT s.x FROM t AS s(x) WHERE s.x > 1
 ----
 2
 
-# Scenario: CTE with window function (reference scenario, for step 4)
-onlyif window
-query II
+# Scenario: CTE with window function (also in window_functions.slt)
+query IR
 WITH t(x) AS (VALUES (1), (2), (3)) SELECT x, SUM(x) OVER (ORDER BY x) AS running FROM t ORDER BY x
 ----
 1 1

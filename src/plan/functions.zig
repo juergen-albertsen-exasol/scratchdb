@@ -14,8 +14,12 @@ pub const aggregate_names = [_][]const u8{ "count", "sum", "avg", "min", "max" }
 /// Names of functions later steps add, reported as not supported yet and
 /// reserved now.
 pub const later_names = [_][]const u8{"array_agg"};
+/// Built-in window functions (only with `OVER`).
+pub const window_names = [_][]const u8{ "row_number", "rank", "dense_rank", "lag", "lead" };
+/// Window functions of step 4.5.2, reported as not supported yet.
+pub const later_window_names = [_][]const u8{ "first_value", "last_value", "nth_value", "ntile", "percent_rank", "cume_dist" };
 /// Every name of a built-in function, compared case-insensitively.
-pub const builtin_names = scalar_names ++ aggregate_names ++ later_names;
+pub const builtin_names = scalar_names ++ aggregate_names ++ later_names ++ window_names ++ later_window_names;
 
 pub fn isBuiltin(name: []const u8) bool {
     for (builtin_names) |n| {
@@ -120,5 +124,8 @@ test "built-in names" {
     try testing.expect(isBuiltin("UPPER"));
     try testing.expect(isBuiltin("typeof"));
     try testing.expect(isBuiltin("count"));
+    try testing.expect(isBuiltin("Row_Number"));
+    try testing.expect(isBuiltin("lead"));
+    try testing.expect(isBuiltin("ntile"));
     try testing.expect(!isBuiltin("hello"));
 }

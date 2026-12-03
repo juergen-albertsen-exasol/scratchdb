@@ -16,9 +16,11 @@ Its target behavior is specified in `openspec/reference/`. It is at the beginnin
 `ON`, `USING` or `NATURAL`, and comma lists) of derived tables and Parquet
 files, common table expressions (`WITH`, not recursive), subqueries
 (scalar, `IN`, `EXISTS`, `ANY`/`SOME`/`ALL`), also correlated ones that
-reference the queries around them, `LATERAL` derived tables, and scalar
-and aggregate functions from extensions loaded with `LOAD`; tables and the
-server come with the next roadmap steps.
+reference the queries around them, `LATERAL` derived tables, window
+functions (`row_number`, `rank`, `dense_rank`, `lag`, `lead` and every
+aggregate with `OVER (PARTITION BY ... ORDER BY ...)`; frames come next),
+and scalar and aggregate functions from extensions loaded with `LOAD`;
+tables and the server come with the next roadmap steps.
 
 ```sh
 scratchdb -c "SELECT 1 + 2 AS three, 'a' || 'b' AS s"
@@ -27,6 +29,7 @@ scratchdb -c "SELECT n, s FROM 'testdata/many_rows.parquet' WHERE n BETWEEN 10 A
 scratchdb -c "SELECT region, count(*) AS n, sum(amount) AS total FROM 'testdata/sales/*.parquet' GROUP BY region ORDER BY total DESC"
 scratchdb -c "SELECT p.name, v.tag FROM 'testdata/people.parquet' AS p LEFT JOIN (VALUES (1, 'x')) AS v(id, tag) USING (id)"
 scratchdb -c "WITH p AS (SELECT * FROM 'testdata/people.parquet') SELECT name FROM p WHERE age > (SELECT avg(age) FROM p)"
+scratchdb -c "SELECT region, sum(amount) AS total, rank() OVER (ORDER BY sum(amount) DESC) AS r FROM 'testdata/sales/*.parquet' GROUP BY region"
 echo "SELECT x, x / 3 AS third FROM (VALUES (1), (2)) AS t(x);" | scratchdb --format csv
 scratchdb -c "SELECT 1 AS a; SELECT 2 AS b" --format json
 ```
@@ -163,7 +166,19 @@ The SQL dialect aims to do what people and agents expect:
   (as in PostgreSQL); `lateral` is still usable as a name; a `LATERAL`
   derived table on the right of a `RIGHT` or `FULL` join may reference
   nothing, not even items before a comma (PostgreSQL and DuckDB allow
-  those).
+  those);
+- window functions run after `WHERE`, `GROUP BY` and `HAVING`, so
+  `rank() OVER (ORDER BY sum(x) DESC)` ranks groups; an aggregate with
+  `OVER` covers the whole partition, or with a window `ORDER BY` the rows
+  up to the current row's last peer; the window `ORDER BY` puts NULLs last
+  in both directions, like `ORDER BY` (as in DuckDB; PostgreSQL puts them
+  first for `DESC`); `DISTINCT` works in window aggregates (as in DuckDB;
+  PostgreSQL refuses it); `lag(x, 1, 1.5)` over an integer `x` is typed
+  like `coalesce(x, 1.5)` (as in PostgreSQL; DuckDB converts the default to
+  `x`'s type); a bare name in `PARTITION BY` or the window `ORDER BY` is an
+  input column, else an earlier select-list alias (as in DuckDB;
+  PostgreSQL refuses aliases there); `over` is a reserved word, so
+  `SELECT 1 over` is an error (write `AS "over"`).
 
 - How we work and test: [AGENTS.md](AGENTS.md)
 - What the Zig engine does today: [openspec/specs/](openspec/specs/)

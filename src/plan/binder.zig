@@ -92,12 +92,74 @@ const AggScope = union(enum) {
     collect: *std.ArrayList(bound.AggregateCall),
 };
 
+/// Where window function calls may appear while an expression is bound
+/// (design D3 of zig-window-functions).
+const WinScope = union(enum) {
+    /// Not here: the clause, for the message.
+    forbidden: []const u8,
+    /// Inside an aggregate's argument.
+    in_aggregate,
+    /// Inside a window call's arguments, `PARTITION BY` or `ORDER BY`.
+    nested,
+    /// In the select list or `ORDER BY` of a `SELECT`: calls are collected.
+    collect: *std.ArrayList(PendingWindow),
+};
+
+/// One key of a window's `ORDER BY`, over the level row.
+const WindowOrderKey = struct {
+    expr: *const bound.Expr,
+    descending: bool,
+    nulls_first: bool,
+};
+
+/// A window call as bound, before the level is assembled (design D4):
+/// arguments and keys are expressions over the level row.
+const PendingWindow = struct {
+    function: bound.WindowFunction,
+    args: []*const bound.Expr,
+    partition: []*const bound.Expr,
+    order: []WindowOrderKey,
+    type: SqlType,
+    span: ast.Span,
+
+    fn same(x: *const PendingWindow, y: *const PendingWindow) bool {
+        if (std.meta.activeTag(x.function) != std.meta.activeTag(y.function)) return false;
+        if (x.function == .aggregate) {
+            const fa = x.function.aggregate;
+            const fb = y.function.aggregate;
+            if (!fa.function.eql(fb.function) or fa.distinct != fb.distinct) return false;
+        }
+        if (!x.type.eql(y.type) or !sameExprs(x.args, y.args) or !sameExprs(x.partition, y.partition)) return false;
+        if (x.order.len != y.order.len) return false;
+        for (x.order, y.order) |a, b| {
+            if (a.descending != b.descending or a.nulls_first != b.nulls_first or !sameExpr(a.expr, b.expr)) return false;
+        }
+        return true;
+    }
+};
+
 const AstCall = @FieldType(ast.Expr.Kind, "call");
+
+/// Whether `e` contains a window function call.
+fn hasWindow(e: *const bound.Expr) bool {
+    var found = false;
+    visitWindow(&found, e);
+    return found;
+}
+
+fn visitWindow(found: *bool, e: *const bound.Expr) void {
+    if (e.kind == .window) {
+        found.* = true;
+        return;
+    }
+    joins.eachChild(e, found, visitWindow);
+}
 
 /// Whether `e` contains an aggregate call.
 fn hasAggregate(e: *const bound.Expr) bool {
     return switch (e.kind) {
-        .constant, .column, .param => false,
+        // A window call's own aggregates are checked where its parts are.
+        .constant, .column, .param, .window => false,
         .aggregate => true,
         .neg, .not, .cast => |o| hasAggregate(o),
         .arith => |x| hasAggregate(x.left) or hasAggregate(x.right),
@@ -223,6 +285,7 @@ fn sameExpr(x: *const bound.Expr, y: *const bound.Expr) bool {
         .external_call => |c| c.function == y.kind.external_call.function and sameExprs(c.args, y.kind.external_call.args),
         .in_list => |l| l.negated == y.kind.in_list.negated and sameExpr(l.operand, y.kind.in_list.operand) and sameExprs(l.items, y.kind.in_list.items),
         .aggregate => |j| j == y.kind.aggregate,
+        .window => |j| j == y.kind.window,
         .param => |j| j == y.kind.param,
         .subquery => |q| blk: {
             const o = y.kind.subquery;
@@ -474,6 +537,11 @@ const Binder = struct {
     /// The columns of the last table bound by `parquetFiles`.
     table_columns: std.ArrayList(TableColumn) = .empty,
     agg: AggScope = .{ .forbidden = "this clause" },
+    win: WinScope = .{ .forbidden = "this clause" },
+    /// While a select list or `ORDER BY` is bound: its aliases so far,
+    /// which a bare name in `OVER` may use (design D3 of
+    /// zig-window-functions).
+    win_aliases: ?*const std.ArrayList(Alias) = null,
     /// While a `GROUP BY` expression is bound: the select-list aliases,
     /// which it cannot use (a name that is one gets a hint).
     group_aliases: []const Alias = &.{},
@@ -633,12 +701,15 @@ const Binder = struct {
         }
         const empty: Scope = .{ .columns = &.{}, .has_from = false };
         const saved = b.agg;
+        const saved_win = b.win;
         const saved_floor = b.limit_floor;
         defer {
             b.agg = saved;
+            b.win = saved_win;
             b.limit_floor = saved_floor;
         }
         b.agg = .{ .forbidden = clause };
+        b.win = .{ .forbidden = clause };
         // Outer references are refused, also from subqueries in it (decision 3).
         if (saved_floor == null) b.limit_floor = .{ .frames = b.frames.items.len, .clause = clause };
         const v = try b.expr(e, empty);
@@ -657,8 +728,13 @@ const Binder = struct {
     fn values(b: *Binder, v: ast.Values) Error!BoundValues {
         const empty: Scope = .{ .columns = &.{}, .has_from = false };
         const saved = b.agg;
-        defer b.agg = saved;
+        const saved_win = b.win;
+        defer {
+            b.agg = saved;
+            b.win = saved_win;
+        }
         b.agg = .{ .forbidden = "VALUES" };
+        b.win = .{ .forbidden = "VALUES" };
         const width = v.rows[0].len;
         const rows = try b.arena.alloc([]*const bound.Expr, v.rows.len);
         for (v.rows, rows) |row, *out| {
@@ -688,8 +764,13 @@ const Binder = struct {
         }
         const visible = columns.items.len;
         const saved = b.agg;
-        defer b.agg = saved;
+        const saved_win = b.win;
+        defer {
+            b.agg = saved;
+            b.win = saved_win;
+        }
         b.agg = .{ .forbidden = "VALUES" };
+        b.win = .{ .forbidden = "VALUES" };
         const order = try b.orderBy(order_by, .{ .columns = scope_columns, .has_from = true }, &projections, columns.items, false);
         return .{
             .source = .{ .values = bv.rows },
@@ -780,7 +861,13 @@ const Binder = struct {
 
     fn select(b: *Binder, s: ast.Select, order_by: []const ast.OrderItem) Error!bound.Query {
         const saved_agg = b.agg;
-        defer b.agg = saved_agg;
+        const saved_win = b.win;
+        const saved_win_aliases = b.win_aliases;
+        defer {
+            b.agg = saved_agg;
+            b.win = saved_win;
+            b.win_aliases = saved_win_aliases;
+        }
         var source: bound.Source = .one_row;
         var scope: Scope = .{ .columns = &.{}, .has_from = false };
         var source_types: []const SqlType = &.{};
@@ -794,6 +881,7 @@ const Binder = struct {
         var filter: ?*const bound.Expr = null;
         if (s.where) |w| {
             b.agg = .{ .forbidden = "WHERE" };
+            b.win = .{ .forbidden = "WHERE" };
             const condition = try b.booleanOperand(try b.expr(w, scope));
             if (condition.type != .boolean) {
                 return b.d.fail(.type, "WHERE condition must be BOOLEAN, not {f}", .{condition.type});
@@ -813,10 +901,13 @@ const Binder = struct {
         }
 
         var aggregates: std.ArrayList(bound.AggregateCall) = .empty;
+        var windows: std.ArrayList(PendingWindow) = .empty;
         b.agg = .{ .collect = &aggregates };
+        b.win = .{ .collect = &windows };
         var projections: std.ArrayList(*const bound.Expr) = .empty;
         var columns: std.ArrayList(bound.Column) = .empty;
         var aliases: std.ArrayList(Alias) = .empty;
+        b.win_aliases = &aliases;
         for (s.items) |item| switch (item) {
             .star => |span| {
                 if (!scope.has_from) return b.d.fail(.binding, "SELECT * needs a FROM clause", .{});
@@ -861,14 +952,18 @@ const Binder = struct {
         var having: ?*const bound.Expr = null;
         if (s.having) |h| {
             b.agg = .{ .collect = &aggregates };
+            b.win = .{ .forbidden = "HAVING" };
             const condition = try b.booleanOperand(try b.expr(h, alias_scope));
             if (condition.type != .boolean) {
                 return b.d.fail(.type, "HAVING condition must be BOOLEAN, not {f}", .{condition.type});
             }
+            // Through an alias.
+            if (hasWindow(condition)) return b.d.fail(.binding, "window functions are not allowed in HAVING: {s}", .{b.spanText(h.span)});
             having = condition;
         }
 
         b.agg = .{ .collect = &aggregates };
+        b.win = .{ .collect = &windows };
         const order = try b.orderBy(order_by, alias_scope, &projections, columns.items, s.distinct);
 
         var aggregation: ?*const bound.Aggregation = null;
@@ -878,7 +973,18 @@ const Binder = struct {
             g.* = .{ .keys = keys, .aggregates = aggregates.items };
             for (projections.items) |*p| p.* = try b.grouped(p.*, g, scope);
             if (having) |h| having = try b.grouped(h, g, scope);
+            // The window calls' parts too (design D4 of zig-window-functions).
+            for (windows.items) |*w| {
+                for (w.args) |*e| e.* = try b.grouped(e.*, g, scope);
+                for (w.partition) |*e| e.* = try b.grouped(e.*, g, scope);
+                for (w.order) |*k| k.expr = try b.grouped(k.expr, g, scope);
+            }
             aggregation = g;
+        }
+        var window: ?*const bound.Window = null;
+        if (windows.items.len > 0) {
+            const level_types = if (aggregation) |g| try bound.groupedTypes(b.arena, g) else source_types;
+            window = try b.assembleWindow(windows.items, projections.items, level_types);
         }
         if (source == .parquet or source == .join) {
             // Only the columns the query uses are read.
@@ -890,6 +996,8 @@ const Binder = struct {
                 for (g.aggregates) |agg| {
                     for (agg.args) |arg| joins.markColumns(arg, read);
                 }
+            } else if (window) |w| {
+                for (w.inputs) |e| joins.markColumns(e, read);
             } else {
                 for (projections.items) |p| joins.markColumns(p, read);
             }
@@ -901,6 +1009,7 @@ const Binder = struct {
             .filter = filter,
             .aggregation = aggregation,
             .having = having,
+            .window = window,
             .projections = projections.items,
             .columns = columns.items,
             .distinct = s.distinct,
@@ -914,8 +1023,13 @@ const Binder = struct {
     /// alias, anything else is an expression over the input columns.
     fn groupBy(b: *Binder, items: []const *const ast.Expr, scope: Scope, projections: []const *const bound.Expr, aliases: []const Alias) Error![]const *const bound.Expr {
         const saved = b.agg;
-        defer b.agg = saved;
+        const saved_win = b.win;
+        defer {
+            b.agg = saved;
+            b.win = saved_win;
+        }
         b.agg = .{ .forbidden = "GROUP BY" };
+        b.win = .{ .forbidden = "GROUP BY" };
         const keys = try b.arena.alloc(*const bound.Expr, items.len);
         for (items, keys) |e, *key| {
             switch (e.kind) {
@@ -925,6 +1039,9 @@ const Binder = struct {
                         return b.d.fail(.binding, "GROUP BY position {s} is not in the select list, which has {d} column{s}", .{ digits, projections.len, if (projections.len == 1) "" else "s" });
                     }
                     const p = projections[@intCast(position - 1)];
+                    if (hasWindow(p)) {
+                        return b.d.fail(.binding, "window functions are not allowed in GROUP BY: position {s} refers to {s}", .{ digits, b.spanText(p.span) });
+                    }
                     if (hasAggregate(p)) {
                         return b.d.fail(.binding, "GROUP BY position {s} refers to {s}, which contains an aggregate function", .{ digits, b.spanText(p.span) });
                     }
@@ -933,6 +1050,9 @@ const Binder = struct {
                 },
                 .column => |c| if (c.qualifier == null and !hasColumn(scope, c.name.value)) {
                     if (try b.resolveAlias(c.name, aliases)) |a| {
+                        if (hasWindow(a)) {
+                            return b.d.fail(.binding, "window functions are not allowed in GROUP BY: {s} refers to {s}", .{ c.name.value, b.spanText(a.span) });
+                        }
                         if (hasAggregate(a)) {
                             return b.d.fail(.binding, "GROUP BY {s} refers to {s}, which contains an aggregate function", .{ c.name.value, b.spanText(a.span) });
                         }
@@ -960,8 +1080,9 @@ const Binder = struct {
         }
         var out = e.*;
         switch (e.kind) {
-            // A parameter is constant within the level.
-            .constant, .param => return e,
+            // A parameter is constant within the level; a window call's
+            // parts are rewritten where the level is assembled.
+            .constant, .param, .window => return e,
             .aggregate => |j| return b.newExpr(.{ .type = e.type, .span = e.span, .kind = .{ .column = @intCast(g.keys.len + j) } }),
             .column => |i| {
                 const name = nameOf(scope.columns, i);
@@ -1650,12 +1771,15 @@ const Binder = struct {
             .none => {},
             .on => |e| {
                 const saved_agg = b.agg;
+                const saved_win = b.win;
                 const saved_jc = b.join_condition;
                 defer {
                     b.agg = saved_agg;
+                    b.win = saved_win;
                     b.join_condition = saved_jc;
                 }
                 b.agg = .{ .forbidden = "JOIN conditions" };
+                b.win = .{ .forbidden = "JOIN conditions" };
                 b.join_condition = .{ .lateral_ok = spine and (j.kind == .inner or j.kind == .left), .keyword = j.kind.keyword() };
                 const scope: Scope = .{ .columns = pair_cols, .has_from = true, .fallback = b.outer orelse &.{} };
                 const condition = try b.booleanOperand(try b.expr(e, scope));
@@ -1869,18 +1993,24 @@ const Binder = struct {
     /// of zig-correlated-subqueries).
     fn subqueryQuery(b: *Binder, q: *const ast.Query, scope: Scope) Error!BoundSubquery {
         const saved_agg = b.agg;
+        const saved_win = b.win;
+        const saved_win_aliases = b.win_aliases;
         const saved_group_aliases = b.group_aliases;
         const saved_from_aliases = b.from_aliases;
         const saved_outer = b.outer;
         const saved_join_condition = b.join_condition;
         defer {
             b.agg = saved_agg;
+            b.win = saved_win;
+            b.win_aliases = saved_win_aliases;
             b.group_aliases = saved_group_aliases;
             b.from_aliases = saved_from_aliases;
             b.outer = saved_outer;
             b.join_condition = saved_join_condition;
         }
         b.agg = .{ .forbidden = "this clause" };
+        b.win = .{ .forbidden = "this clause" };
+        b.win_aliases = null;
         b.group_aliases = &.{};
         b.from_aliases = &.{};
         b.outer = null;
@@ -2268,6 +2398,13 @@ const Binder = struct {
         for (functions.later_names) |a| {
             if (std.ascii.eqlIgnoreCase(fname, a)) return b.d.fail(.binding, "aggregate function {s} is not supported yet", .{fname});
         }
+        for (functions.later_window_names) |a| {
+            if (std.ascii.eqlIgnoreCase(fname, a)) return b.d.fail(.binding, "window function {s} is not supported yet", .{fname});
+        }
+        if (c.over) |over| return b.windowCall(c, over, scope, span);
+        if (windowFunction(fname)) |f| {
+            return b.d.failHint(.binding, "window function {s} needs an OVER clause", .{@tagName(f)}, "write {s}(...) OVER (...)", .{fname});
+        }
         if (builtinAggregate(fname)) |f| return b.aggregateCall(f, c, scope, span);
         const Known = struct { name: []const u8, f: ?bound.Function, min: usize, max: usize };
         const known = [_]Known{
@@ -2346,8 +2483,6 @@ const Binder = struct {
     /// into the level's list (identical calls once); returns its placeholder.
     fn aggregateCall(b: *Binder, f_in: bound.AggregateFunction, c: AstCall, scope: Scope, span: ast.Span) Error!*const bound.Expr {
         if (try b.aggregateLevel(c, scope)) |k| return b.outerAggregate(k, f_in, c, span);
-        var f = f_in;
-        const fname = f.name();
         const list = switch (b.agg) {
             .collect => |l| l,
             .nested => return b.d.fail(.binding, "aggregate function calls cannot be nested: {s}", .{b.spanText(span)}),
@@ -2358,6 +2493,29 @@ const Binder = struct {
                 return b.d.fail(.binding, "aggregate functions are not allowed in {s}: {s}", .{ clause, b.spanText(span) });
             },
         };
+        const saved = b.agg;
+        const saved_win = b.win;
+        b.agg = .nested;
+        b.win = .in_aggregate;
+        const sig = b.aggregateSignature(f_in, c, scope, span);
+        b.agg = saved;
+        b.win = saved_win;
+        const agg_call = try sig;
+        const index: u32 = for (list.items, 0..) |existing, i| {
+            if (existing.function.eql(agg_call.function) and existing.distinct == agg_call.distinct and sameExprs(existing.args, agg_call.args)) break @intCast(i);
+        } else blk: {
+            try list.append(b.arena, agg_call);
+            break :blk @intCast(list.items.len - 1);
+        };
+        return b.newExpr(.{ .type = agg_call.type, .span = span, .kind = .{ .aggregate = index } });
+    }
+
+    /// The checks and typing of an aggregate call, for aggregates and
+    /// aggregate window functions (design D3 of zig-window-functions):
+    /// binds the arguments with the current `agg` and `win` states.
+    fn aggregateSignature(b: *Binder, f_in: bound.AggregateFunction, c: AstCall, scope: Scope, span: ast.Span) Error!bound.AggregateCall {
+        var f = f_in;
+        const fname = f.name();
         const arity: usize = switch (f) {
             .external => |e| e.args.len,
             else => 1,
@@ -2371,11 +2529,8 @@ const Binder = struct {
             return b.d.fail(.binding, "function {s} takes {d} argument{s}", .{ fname, arity, if (arity == 1) "" else "s" });
         }
 
-        const saved = b.agg;
-        b.agg = .nested;
         const args = try b.arena.alloc(*const bound.Expr, c.args.len);
         for (c.args, args) |a, *o| o.* = try b.expr(a, scope);
-        b.agg = saved;
 
         var result: SqlType = undefined;
         switch (f) {
@@ -2414,13 +2569,195 @@ const Binder = struct {
                 result = e.result;
             },
         }
-        const index: u32 = for (list.items, 0..) |existing, i| {
-            if (existing.function.eql(f) and existing.distinct == c.distinct and sameExprs(existing.args, args)) break @intCast(i);
+        return .{ .function = f, .args = args, .distinct = c.distinct, .type = result, .span = span };
+    }
+
+    fn windowFunction(name: []const u8) ?std.meta.Tag(bound.WindowFunction) {
+        const all = [_]std.meta.Tag(bound.WindowFunction){ .row_number, .rank, .dense_rank, .lag, .lead };
+        comptime {
+            std.debug.assert(all.len == functions.window_names.len);
+            for (all, functions.window_names) |f, n| std.debug.assert(std.mem.eql(u8, @tagName(f), n));
+        }
+        for (all) |f| {
+            if (std.ascii.eqlIgnoreCase(name, @tagName(f))) return f;
+        }
+        return null;
+    }
+
+    /// A window function call `f(args) OVER (...)` (design D3 of
+    /// zig-window-functions): checked, typed, and collected into the
+    /// level's list (identical calls once); returns its placeholder.
+    fn windowCall(b: *Binder, c: AstCall, over: *const ast.Over, scope: Scope, span: ast.Span) Error!*const bound.Expr {
+        const list = switch (b.win) {
+            .collect => |l| l,
+            .forbidden => |clause| return b.d.fail(.binding, "window functions are not allowed in {s}: {s}", .{ clause, b.spanText(span) }),
+            .in_aggregate => return b.d.fail(.binding, "aggregate function calls cannot contain window functions: {s}", .{b.spanText(span)}),
+            .nested => return b.d.fail(.binding, "window function calls cannot be nested: {s}", .{b.spanText(span)}),
+        };
+        const saved_win = b.win;
+        defer b.win = saved_win;
+        b.win = .nested;
+        // The arguments see the level's aggregates (`sum(sum(x)) OVER ()`),
+        // but never the select list's aliases.
+        var plain = scope;
+        plain.aliases = &.{};
+        const fname = c.name.value;
+        var w: PendingWindow = undefined;
+        w.span = span;
+        if (windowFunction(fname)) |f| {
+            try b.noQuantifier(c, @tagName(f));
+            switch (f) {
+                .row_number, .rank, .dense_rank => {
+                    if (c.star or c.args.len != 0) return b.d.fail(.binding, "function {s} takes no arguments", .{@tagName(f)});
+                    w.function = switch (f) {
+                        .row_number => .row_number,
+                        .rank => .rank,
+                        else => .dense_rank,
+                    };
+                    w.args = &.{};
+                    w.type = .bigint;
+                },
+                .lag, .lead => {
+                    if (c.star or c.args.len < 1 or c.args.len > 3) return b.d.fail(.binding, "function {s} takes 1 to 3 arguments", .{@tagName(f)});
+                    const args = try b.arena.alloc(*const bound.Expr, @max(2, c.args.len));
+                    args[0] = try b.windowPart(c.args[0], plain);
+                    if (c.args.len > 1) {
+                        var offset = try b.windowPart(c.args[1], plain);
+                        if (offset.untyped or offset.type == .null) offset = try b.coerce(offset, .bigint);
+                        if (offset.type != .integer and offset.type != .bigint) {
+                            return b.d.fail(.type, "{s} needs an integer offset, not {f}", .{ @tagName(f), offset.type });
+                        }
+                        args[1] = offset;
+                    } else args[1] = try b.constant(.bigint, .{ .int = 1 }, span);
+                    if (c.args.len > 2) {
+                        args[2] = try b.windowPart(c.args[2], plain);
+                        // As coalesce(x, default) (decided 2026-12-03).
+                        var pair = [_]*const bound.Expr{ args[0], args[2] };
+                        const t = try b.unify(&pair, @tagName(f));
+                        args[0] = try b.coerce(pair[0], t);
+                        args[2] = try b.coerce(pair[1], t);
+                    } else if (args[0].untyped) args[0] = try b.coerce(args[0], .varchar);
+                    w.function = if (f == .lag) .lag else .lead;
+                    w.args = args;
+                    w.type = args[0].type;
+                },
+                .aggregate => return b.d.fail(.internal, "{s} is not a window function name", .{fname}),
+            }
+        } else {
+            const af: bound.AggregateFunction = if (builtinAggregate(fname)) |af|
+                af
+            else if (isScalar(fname))
+                return b.d.fail(.binding, "{s} is not a window function or an aggregate function, so OVER cannot follow it", .{fname})
+            else if (b.env.functions) |registry| blk: {
+                if (registry.lookup(fname)) |ef| {
+                    if (ef.kind == .aggregate) break :blk .{ .external = ef };
+                    return b.d.fail(.binding, "{s} is not a window function or an aggregate function, so OVER cannot follow it", .{ef.name});
+                }
+                return b.d.fail(.binding, "function \"{s}\" does not exist", .{fname});
+            } else return b.d.fail(.binding, "function \"{s}\" does not exist", .{fname});
+            const agg_call = try b.aggregateSignature(af, c, plain, span);
+            for (agg_call.args) |a| try b.notNested(a);
+            w.function = .{ .aggregate = agg_call };
+            w.args = @constCast(agg_call.args);
+            w.type = agg_call.type;
+        }
+        w.partition = try b.arena.alloc(*const bound.Expr, over.partition.len);
+        for (over.partition, w.partition) |e, *o| o.* = try b.windowKey(e, scope);
+        w.order = try b.arena.alloc(WindowOrderKey, over.order.len);
+        for (over.order, w.order) |item, *o| o.* = .{
+            .expr = try b.windowKey(item.expr, scope),
+            .descending = item.descending,
+            .nulls_first = item.nulls_first orelse false,
+        };
+        const index: u32 = for (list.items, 0..) |*existing, i| {
+            if (existing.same(&w)) break @intCast(i);
         } else blk: {
-            try list.append(b.arena, .{ .function = f, .args = args, .distinct = c.distinct, .type = result, .span = span });
+            try list.append(b.arena, w);
             break :blk @intCast(list.items.len - 1);
         };
-        return b.newExpr(.{ .type = result, .span = span, .kind = .{ .aggregate = index } });
+        return b.newExpr(.{ .type = w.type, .span = span, .kind = .{ .window = index } });
+    }
+
+    fn isScalar(name: []const u8) bool {
+        for (functions.scalar_names) |n| {
+            if (std.ascii.eqlIgnoreCase(n, name)) return true;
+        }
+        return false;
+    }
+
+    /// A window call's argument: an expression over the level row.
+    fn windowPart(b: *Binder, e: *const ast.Expr, scope: Scope) Error!*const bound.Expr {
+        const out = try b.expr(e, scope);
+        try b.notNested(out);
+        return out;
+    }
+
+    fn notNested(b: *Binder, e: *const bound.Expr) Error!void {
+        if (hasWindow(e)) return b.d.fail(.binding, "window function calls cannot be nested: {s}", .{b.spanText(e.span)});
+    }
+
+    /// A `PARTITION BY` or window `ORDER BY` key (design D3): a bare name
+    /// is an input column, else a select-list alias bound so far; anything
+    /// else an expression over the input columns. An integer is a constant.
+    fn windowKey(b: *Binder, e: *const ast.Expr, scope: Scope) Error!*const bound.Expr {
+        var plain = scope;
+        plain.aliases = &.{};
+        if (e.kind == .column) {
+            const c = e.kind.column;
+            if (c.qualifier == null and !hasColumn(scope, c.name.value)) {
+                if (b.win_aliases) |aliases| {
+                    if (try b.resolveAlias(c.name, aliases.items)) |a| {
+                        try b.notNested(a);
+                        return a;
+                    }
+                }
+            }
+        }
+        var k = try b.windowPart(e, plain);
+        if (k.untyped) k = try b.coerce(k, .varchar);
+        return k;
+    }
+
+    /// The window of a level (design D4): the calls' arguments and keys
+    /// and the level columns the projections use become `inputs`; the
+    /// projections are rewritten over the window's row.
+    fn assembleWindow(b: *Binder, pending: []const PendingWindow, projections: []*const bound.Expr, level_types: []const SqlType) Error!*const bound.Window {
+        var inputs: std.ArrayList(*const bound.Expr) = .empty;
+        const calls = try b.arena.alloc(bound.WindowCall, pending.len);
+        for (pending, calls) |w, *wc| {
+            const args = try b.arena.alloc(*const bound.Expr, w.args.len);
+            for (args, w.args) |*o, e| o.* = try b.newExpr(.{ .type = e.type, .span = e.span, .kind = .{ .column = try b.windowInput(&inputs, e) } });
+            const keys = try b.arena.alloc(u32, w.partition.len);
+            for (keys, w.partition) |*o, e| o.* = try b.windowInput(&inputs, e);
+            const order = try b.arena.alloc(bound.SortKey, w.order.len);
+            for (order, w.order) |*o, k| o.* = .{ .column = try b.windowInput(&inputs, k.expr), .descending = k.descending, .nulls_first = k.nulls_first };
+            var function = w.function;
+            if (function == .aggregate) function.aggregate.args = args;
+            wc.* = .{ .function = function, .args = args, .partition = keys, .order = order, .type = w.type, .span = w.span };
+        }
+        const used = try b.arena.alloc(bool, level_types.len);
+        @memset(used, false);
+        for (projections) |p| joins.markColumns(p, used);
+        const map = try b.arena.alloc(u32, level_types.len);
+        for (map, used, level_types, 0..) |*o, u, t, i| {
+            if (!u) continue;
+            const column = try b.newExpr(.{ .type = t, .span = .{ .start = 0, .end = 0 }, .kind = .{ .column = @intCast(i) } });
+            o.* = try b.windowInput(&inputs, column);
+        }
+        const m: decorrelate.Map = .{ .columns = map, .domain = 0, .keep_params = true, .window_base = @intCast(inputs.items.len) };
+        for (projections) |*p| p.* = try decorrelate.mapExpr(b.arena, p.*, &m);
+        const w = try b.arena.create(bound.Window);
+        w.* = .{ .inputs = inputs.items, .calls = calls };
+        return w;
+    }
+
+    /// The index of an input equal to `e`, added if there is none.
+    fn windowInput(b: *Binder, inputs: *std.ArrayList(*const bound.Expr), e: *const bound.Expr) Error!u32 {
+        for (inputs.items, 0..) |in, i| {
+            if (sameExpr(in, e)) return @intCast(i);
+        }
+        try inputs.append(b.arena, e);
+        return @intCast(inputs.items.len - 1);
     }
 
     /// The frame an aggregate call belongs to (design D4 of
@@ -2971,6 +3308,126 @@ test "aggregates: argument and placement errors" {
     try expectError("VALUES (1) ORDER BY count(*)", .binding, &.{"aggregate"});
     // In a derived table's WHERE, even inside a grouped query.
     try expectError("SELECT count(*) FROM (SELECT x FROM (VALUES (1)) AS t(x) WHERE max(x) > 0) AS s", .binding, &.{"WHERE"});
+}
+
+test "window functions: placement errors" {
+    const t = "FROM (VALUES (1)) AS t(x)";
+    try expectError("SELECT x " ++ t ++ " WHERE row_number() OVER () = 1", .binding, &.{ "window functions are not allowed in WHERE", "row_number() OVER ()" });
+    try expectError("SELECT x " ++ t ++ " GROUP BY row_number() OVER ()", .binding, &.{"not allowed in GROUP BY"});
+    try expectError("SELECT row_number() OVER () AS r " ++ t ++ " GROUP BY r", .binding, &.{"not allowed in GROUP BY"});
+    try expectError("SELECT row_number() OVER () " ++ t ++ " GROUP BY 1", .binding, &.{"not allowed in GROUP BY"});
+    try expectError("SELECT count(*) " ++ t ++ " HAVING sum(x) OVER () > 0", .binding, &.{"not allowed in HAVING"});
+    try expectError("SELECT count(*) OVER () AS c " ++ t ++ " HAVING c > 0", .binding, &.{"not allowed in HAVING"});
+    try expectError("SELECT 1 FROM (VALUES (1)) AS a(x) JOIN (VALUES (1)) AS b(y) ON rank() OVER () = 1", .binding, &.{"not allowed in JOIN conditions"});
+    try expectError("VALUES (row_number() OVER ())", .binding, &.{"not allowed in VALUES"});
+    try expectError("VALUES (1) ORDER BY row_number() OVER ()", .binding, &.{"not allowed in VALUES"});
+    try expectError("SELECT 1 LIMIT row_number() OVER ()", .binding, &.{"not allowed in LIMIT"});
+    try expectError("SELECT 1 OFFSET row_number() OVER ()", .binding, &.{"not allowed in OFFSET"});
+    try expectError("SELECT * FROM (VALUES (1)) AS a(x) WHERE x IN (SELECT y FROM (VALUES (1)) AS b(y) WHERE rank() OVER () = 1)", .binding, &.{"not allowed in WHERE"});
+    // Inside aggregates and windows.
+    try expectError("SELECT sum(row_number() OVER ()) " ++ t, .binding, &.{"aggregate function calls cannot contain window functions"});
+    try expectError("SELECT max(x + lag(x) OVER ()) " ++ t, .binding, &.{"cannot contain window functions"});
+    try expectError("SELECT sum(row_number() OVER ()) OVER () " ++ t, .binding, &.{"nested"});
+    try expectError("SELECT sum(x) OVER (PARTITION BY rank() OVER ()) " ++ t, .binding, &.{"nested"});
+    try expectError("SELECT sum(x) OVER (ORDER BY row_number() OVER ()) " ++ t, .binding, &.{"nested"});
+    try expectError("SELECT row_number() OVER () AS r, sum(x) OVER (ORDER BY r) " ++ t, .binding, &.{"nested"});
+    try expectError("SELECT row_number() OVER () AS r, sum(x) OVER (PARTITION BY r) " ++ t, .binding, &.{"nested"});
+    // A window in a subquery inside a window's argument is the subquery's own.
+    const r = try bindSql("SELECT sum((SELECT row_number() OVER ())) OVER () " ++ t);
+    defer freeBound(r);
+    try testing.expect(r.plan != null);
+}
+
+test "window functions: names, arguments, types" {
+    const t = "FROM (VALUES (1, 'a')) AS t(x, s)";
+    try expectColumns("SELECT row_number() OVER (), RANK() OVER (ORDER BY x), dense_rank() OVER (PARTITION BY s) " ++ t, "row_number() OVER () | RANK() OVER (ORDER BY x) | dense_rank() OVER (PARTITION BY s)", "BIGINT | BIGINT | BIGINT");
+    try expectColumns("SELECT lag(x) OVER (), lead(s, 2, 'z') OVER (), lag(x, 1, 1.5) OVER (), lag(NULL) OVER (), lag('q') OVER () " ++ t, "lag(x) OVER () | lead(s, 2, 'z') OVER () | lag(x, 1, 1.5) OVER () | lag(NULL) OVER () | lag('q') OVER ()", "BIGINT | VARCHAR | DECIMAL(20,1) | NULL | VARCHAR");
+    try expectColumns("SELECT sum(x) OVER (), avg(x) OVER (), count(*) OVER (), min(s) OVER (), max(DISTINCT x) OVER () " ++ t, "sum(x) OVER () | avg(x) OVER () | count(*) OVER () | min(s) OVER () | max(DISTINCT x) OVER ()", "DECIMAL(38,0) | DOUBLE | BIGINT | VARCHAR | BIGINT");
+    try expectError("SELECT row_number(x) OVER () " ++ t, .binding, &.{ "row_number", "no arguments" });
+    try expectError("SELECT rank(*) OVER ()", .binding, &.{"rank"});
+    try expectError("SELECT dense_rank(ALL x) OVER () " ++ t, .binding, &.{ "dense_rank", "ALL" });
+    try expectError("SELECT lag() OVER ()", .binding, &.{ "lag", "1 to 3" });
+    try expectError("SELECT lead(x, 1, 2, 3) OVER () " ++ t, .binding, &.{"lead"});
+    try expectError("SELECT lag(DISTINCT x) OVER () " ++ t, .binding, &.{ "lag", "DISTINCT" });
+    try expectError("SELECT lag(x, 1.5) OVER () " ++ t, .type, &.{ "lag", "integer offset", "DECIMAL" });
+    try expectError("SELECT lag(x, s) OVER () " ++ t, .type, &.{ "lag", "integer offset", "VARCHAR" });
+    try expectError("SELECT lag(x, 'a') OVER () " ++ t, .type, &.{});
+    try expectError("SELECT lead(x, 1, s) OVER () " ++ t, .type, &.{ "lead", "BIGINT", "VARCHAR" });
+    try expectError("SELECT row_number() " ++ t, .binding, &.{ "row_number", "OVER" });
+    try expectError("SELECT LAG(x) " ++ t, .binding, &.{ "lag", "OVER" });
+    try expectError("SELECT upper(s) OVER () " ++ t, .binding, &.{ "upper", "OVER" });
+    try expectError("SELECT nope(s) OVER () " ++ t, .binding, &.{ "nope", "does not exist" });
+    try expectError("SELECT ntile(2) OVER () " ++ t, .binding, &.{ "window function ntile", "not supported yet" });
+    try expectError("SELECT cume_dist() " ++ t, .binding, &.{"not supported yet"});
+    try expectError("SELECT sum(s) OVER () " ++ t, .type, &.{ "sum", "VARCHAR" });
+    try expectError("SELECT count() OVER () " ++ t, .binding, &.{"count(*)"});
+}
+
+test "window functions: identical calls once, shared inputs, aliases, constants" {
+    {
+        const r = try bindSql("SELECT x, sum(x) OVER (PARTITION BY s ORDER BY x), SUM(x) OVER (PARTITION BY s ORDER BY x) + 1, rank() OVER (PARTITION BY s ORDER BY x DESC) FROM (VALUES (1, 'a')) AS t(x, s) ORDER BY sum(x) OVER (PARTITION BY s ORDER BY x)");
+        defer freeBound(r);
+        const q = r.plan.?.query;
+        const w = q.window.?;
+        try testing.expectEqual(2, w.calls.len);
+        // Inputs x and s once each.
+        try testing.expectEqual(2, w.inputs.len);
+        try testing.expectEqual(0, w.calls[0].args[0].kind.column);
+        try testing.expectEqualSlices(u32, &.{1}, w.calls[0].partition);
+        try testing.expectEqual(0, w.calls[1].order[0].column);
+        try testing.expect(w.calls[1].order[0].descending);
+        // Projections over inputs ++ results.
+        try testing.expectEqual(0, q.projections[0].kind.column);
+        try testing.expectEqual(2, q.projections[1].kind.column);
+        try testing.expectEqual(2, q.projections[2].kind.arith.left.kind.column);
+        try testing.expectEqual(3, q.projections[3].kind.column);
+        // ORDER BY reuses the select-list column.
+        try testing.expectEqual(0, q.hidden);
+        try testing.expectEqual(1, q.order[0].column);
+    }
+    {
+        // A bare name: the input column first, else an alias bound so far;
+        // an integer is a constant.
+        const r = try bindSql("SELECT x % 2 AS p, -x AS x, sum(x) OVER (PARTITION BY p ORDER BY x), count(*) OVER (ORDER BY 1) FROM (VALUES (1)) AS t(x)");
+        defer freeBound(r);
+        const w = r.plan.?.query.window.?;
+        try testing.expect(w.inputs[w.calls[0].partition[0]].kind == .arith);
+        try testing.expectEqual(0, w.inputs[w.calls[0].order[0].column].kind.column);
+        try testing.expect(w.inputs[w.calls[1].order[0].column].kind == .constant);
+    }
+    // An alias defined later is not visible yet (as in DuckDB).
+    try expectError("SELECT sum(x) OVER (PARTITION BY p), x % 2 AS p FROM (VALUES (1)) AS t(x)", .binding, &.{"p"});
+}
+
+test "window functions: grouped levels, ungrouped columns, Parquet columns read" {
+    {
+        const r = try bindSql("SELECT g, sum(sum(x)) OVER (), rank() OVER (ORDER BY count(*) DESC) FROM (VALUES ('a', 1)) AS t(g, x) GROUP BY g");
+        defer freeBound(r);
+        const q = r.plan.?.query;
+        const g = grouping(r);
+        // The aggregates inside the windows belong to the level.
+        try testing.expectEqual(2, g.aggregates.len);
+        const w = q.window.?;
+        // Inputs over the grouped row: sum(x), count(*), then the key g.
+        try testing.expectEqual(1, w.inputs[w.calls[0].args[0].kind.column].kind.column);
+        try testing.expectEqual(2, w.inputs[w.calls[1].order[0].column].kind.column);
+        try testing.expectEqual(0, w.inputs[q.projections[0].kind.column].kind.column);
+    }
+    {
+        // An aggregate with OVER does not group.
+        const r = try bindSql("SELECT x, count(*) OVER () FROM (VALUES (1)) AS t(x)");
+        defer freeBound(r);
+        try testing.expect(r.plan.?.query.aggregation == null);
+    }
+    try expectError("SELECT x, sum(y) OVER (PARTITION BY x) FROM (VALUES (1, 2)) AS t(x, y) GROUP BY x", .binding, &.{ "\"y\"", "GROUP BY" });
+    try expectError("SELECT x, rank() OVER (ORDER BY y) FROM (VALUES (1, 2)) AS t(x, y) GROUP BY x", .binding, &.{ "\"y\"", "GROUP BY" });
+    try expectError("SELECT sum(x) OVER (), count(*) FROM (VALUES (1)) AS t(x)", .binding, &.{ "\"x\"", "GROUP BY" });
+    {
+        // Only the columns the window and projections use are read.
+        const r = try bindSql("SELECT name, rank() OVER (ORDER BY age) FROM 'testdata/people.parquet'");
+        defer freeBound(r);
+        try testing.expectEqualSlices(bool, &.{ false, true, true, false }, r.plan.?.query.source.parquet.read);
+    }
 }
 
 fn grouping(r: *const Bound) *const bound.Aggregation {

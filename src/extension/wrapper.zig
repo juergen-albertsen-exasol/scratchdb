@@ -169,7 +169,9 @@ pub fn AggregateFns(comptime State: type) type {
     return struct {
         /// Adds `call.rows` rows: `states[i]` is the state of row `i`'s group.
         update: fn (call: *Call, args: []const Column, states: []const *State) Error!void,
-        /// Appends one result per state to the builder.
+        /// Appends one result per state to the builder. The host may call
+        /// it several times for one state, with `update` calls in between
+        /// (window aggregates), so it must leave the states unchanged.
         finalize: fn (call: *Call, states: []const *const State, out: *Builder) Error!void,
         deinit: ?fn (call: *Call, state: *State) void = null,
         /// `update` also gets rows whose argument is NULL (otherwise the host

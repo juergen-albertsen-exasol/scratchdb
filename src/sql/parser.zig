@@ -41,13 +41,13 @@ fn tokenizerFailure(failure: *Failure, tf: tokenizer.Failure) Error {
 /// Words that cannot be unquoted names. Includes keywords of clauses that
 /// later steps add, so that adding them does not change what parses.
 const reserved = [_][]const u8{
-    "all",     "and",       "as",    "between", "by",     "case",   "cast",  "create",
-    "cross",   "distinct",  "drop",  "else",    "end",    "except", "false", "fetch",
-    "for",     "from",      "full",  "group",   "having", "ilike",  "in",    "inner",
-    "insert",  "intersect", "into",  "is",      "join",   "left",   "like",  "limit",
-    "natural", "not",       "null",  "offset",  "on",     "or",     "order", "outer",
-    "qualify", "returning", "right", "select",  "then",   "true",   "union", "using",
-    "values",  "when",      "where", "window",  "with",
+    "all",     "and",       "as",        "between", "by",     "case",   "cast",  "create",
+    "cross",   "distinct",  "drop",      "else",    "end",    "except", "false", "fetch",
+    "for",     "from",      "full",      "group",   "having", "ilike",  "in",    "inner",
+    "insert",  "intersect", "into",      "is",      "join",   "left",   "like",  "limit",
+    "natural", "not",       "null",      "offset",  "on",     "or",     "order", "outer",
+    "over",    "qualify",   "returning", "right",   "select", "then",   "true",  "union",
+    "using",   "values",    "when",      "where",   "window", "with",
 };
 
 /// Statements and clauses later roadmap steps add; reported as "not
@@ -781,13 +781,55 @@ const Parser = struct {
                 }
             }
             const close = try p.expect(.rparen);
-            return p.newExpr(.{ .start = first.span.start, .end = close.end }, .{ .call = .{ .name = first, .args = args.items, .star = star, .distinct = distinct, .all = all } });
+            var end = close.end;
+            var window: ?*const ast.Over = null;
+            if (p.atKeyword("over")) {
+                const w = try p.over();
+                end = w.span.end;
+                window = w;
+            }
+            return p.newExpr(.{ .start = first.span.start, .end = end }, .{ .call = .{ .name = first, .args = args.items, .star = star, .distinct = distinct, .all = all, .over = window } });
         }
         if (p.eat(.dot)) {
             const column = try p.name();
             return p.newExpr(first.span.join(column.span), .{ .column = .{ .qualifier = first, .name = column } });
         }
         return p.newExpr(first.span, .{ .column = .{ .qualifier = null, .name = first } });
+    }
+
+    /// `OVER ([PARTITION BY expr, ...] [ORDER BY item, ...])`, at `OVER`.
+    /// Named windows and frames are step 4.5.2 (design D1 of
+    /// zig-window-functions).
+    fn over(p: *Parser) Error!*const ast.Over {
+        const start = p.advance().start;
+        if (p.peek().kind == .identifier) return p.fail(p.peek().start, "named windows are not supported yet", .{});
+        _ = try p.expect(.lparen);
+        var partition: std.ArrayList(*const ast.Expr) = .empty;
+        var order: std.ArrayList(ast.OrderItem) = .empty;
+        if (p.atKeyword("partition")) {
+            _ = p.advance();
+            try p.expectKeyword("by");
+            while (true) {
+                try partition.append(p.arena, try p.expr(0));
+                if (!p.eat(.comma)) break;
+            }
+        }
+        if (p.atKeyword("order")) {
+            _ = p.advance();
+            try p.expectKeyword("by");
+            while (true) {
+                try order.append(p.arena, try p.orderItem());
+                if (!p.eat(.comma)) break;
+            }
+        }
+        const token = p.peek();
+        if (p.isKeyword(token, "rows") or p.isKeyword(token, "range") or p.isKeyword(token, "groups")) {
+            return p.fail(token.start, "window frames are not supported yet", .{});
+        }
+        const close = try p.expect(.rparen);
+        const w = try p.arena.create(ast.Over);
+        w.* = .{ .partition = partition.items, .order = order.items, .span = .{ .start = start, .end = close.end } };
+        return w;
     }
 
     fn caseExpr(p: *Parser) Error!*const ast.Expr {
@@ -917,6 +959,22 @@ fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) !void {
                 try render(w, source, arg);
             }
             try w.writeByte(')');
+            if (c.over) |o| {
+                try w.writeAll(" OVER (");
+                if (o.partition.len > 0) try w.writeAll("PARTITION BY ");
+                for (o.partition, 0..) |part, i| {
+                    if (i > 0) try w.writeAll(", ");
+                    try render(w, source, part);
+                }
+                if (o.order.len > 0) try w.writeAll(if (o.partition.len > 0) " ORDER BY " else "ORDER BY ");
+                for (o.order, 0..) |item, i| {
+                    if (i > 0) try w.writeAll(", ");
+                    try render(w, source, item.expr);
+                    if (item.descending) try w.writeAll(" DESC");
+                    if (item.nulls_first) |f| try w.writeAll(if (f) " NULLS FIRST" else " NULLS LAST");
+                }
+                try w.writeByte(')');
+            }
         },
         .between => |b| {
             try w.writeByte('(');
@@ -1449,6 +1507,39 @@ test "subqueries: scalar, EXISTS, IN, quantified; precedence" {
 
 const split = @import("split.zig");
 
+test "window calls: OVER, PARTITION BY, ORDER BY, spans; over reserved" {
+    try expectExpr("sum(x) OVER ()", "sum(x) OVER ()");
+    try expectExpr("row_number() over (partition by a, b + 1 order by c desc nulls first, d)", "row_number() OVER (PARTITION BY a, (b + 1) ORDER BY c DESC NULLS FIRST, d)");
+    try expectExpr("count(DISTINCT x) OVER (ORDER BY y NULLS LAST)", "count(DISTINCT x) OVER (ORDER BY y NULLS LAST)");
+    try expectExpr("lag(x, 1) OVER (PARTITION BY g) + 1", "(lag(x, 1) OVER (PARTITION BY g) + 1)");
+    // The window words are names elsewhere.
+    try expectExpr("partition + rows + range + groups", "(((partition + rows) + range) + groups)");
+    try expectExpr("sum(x) OVER (ORDER BY rows)", "sum(x) OVER (ORDER BY rows)");
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const source = "SELECT sum(x)  OVER ( ORDER BY x ) AS s, \"over\"";
+    const s = try parseSelect(arena_state.allocator(), source);
+    const e = s.items[0].expr.expr;
+    try testing.expectEqualStrings("sum(x)  OVER ( ORDER BY x )", e.span.text(source));
+    try testing.expectEqualStrings("OVER ( ORDER BY x )", e.kind.call.over.?.span.text(source));
+    try testing.expectEqualStrings("over", s.items[1].expr.expr.kind.column.name.value);
+
+    try expectSyntaxError("SELECT 1 over", "syntax error at or near \"over\"");
+    try expectSyntaxError("SELECT 1 AS over", "syntax error at or near \"over\"");
+    try expectSyntaxError("SELECT sum(x) OVER", "syntax error at end of input");
+    try expectSyntaxError("SELECT sum(x) OVER (PARTITION x)", "syntax error at or near \"x\"");
+    try expectSyntaxError("SELECT sum(x) OVER (ORDER BY x", "syntax error at end of input");
+}
+
+test "window syntax of step 4.5.2: not supported yet" {
+    try expectSyntaxError("SELECT sum(x) OVER w", "named windows are not supported yet");
+    try expectSyntaxError("SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)", "window frames are not supported yet");
+    try expectSyntaxError("SELECT sum(x) OVER (RANGE UNBOUNDED PRECEDING)", "window frames are not supported yet");
+    try expectSyntaxError("SELECT sum(x) OVER (PARTITION BY y groups 1 preceding)", "window frames are not supported yet");
+    try expectSyntaxError("SELECT x FROM t WINDOW w AS ()", "WINDOW is not supported yet");
+}
+
 fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
     var buf: [512]u8 = undefined;
     const input = buf[0..smith.slice(&buf)];
@@ -1490,5 +1581,7 @@ test "fuzz: splitting and parsing never panic or leak" {
         "SELECT 1 = ANY (SELECT 1), 2 <> ALL (VALUES (1)), 3 < SOME (WITH a AS (SELECT 1) SELECT * FROM a) LIMIT (SELECT 1); SELECT 1 = ANY (1, 2); WITH RECURSIVE r AS (SELECT 1) SELECT 1",
         "SELECT o.x, l.z FROM o, LATERAL (SELECT o.x + y AS z FROM i WHERE i.k = o.x) AS l LEFT JOIN LATERAL (VALUES (l.z)) m(v) ON true, lateral; SELECT * FROM o, LATERAL 'p'",
         "SELECT x FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.x AND i.y > (SELECT max(z) FROM j WHERE j.k = i.k AND j.w = o.x)) AND (SELECT sum(o.x)) > 0 ORDER BY (SELECT -o.x) LIMIT 1",
+        "SELECT g, row_number() OVER (PARTITION BY g, h ORDER BY x DESC NULLS FIRST, y), sum(sum(x)) OVER (), lag(x, 2, 0) OVER (ORDER BY x) FROM t GROUP BY g ORDER BY rank() OVER (ORDER BY g)",
+        "SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), count(*) OVER w, f() OVER (RANGE UNBOUNDED PRECEDING) FROM t WINDOW w AS (); SELECT 1 over; SELECT x OVER ()",
     } });
 }

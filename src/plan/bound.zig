@@ -88,6 +88,10 @@ pub const Expr = struct {
         /// Binder only: finished plans have `column` nodes over the grouped
         /// row instead (design D2 of zig-aggregation).
         aggregate: u32,
+        /// A window function call: index into the level's window calls.
+        /// Binder only: finished plans have `column` nodes over the
+        /// window's output row instead (design D2 of zig-window-functions).
+        window: u32,
     };
 };
 
@@ -181,6 +185,52 @@ pub const Aggregation = struct {
     /// aggregate: the NULL-extended rows of a domain's left join (design D5
     /// of zig-correlated-subqueries).
     mask: ?u32 = null,
+};
+
+/// A window function (design D2 of zig-window-functions).
+pub const WindowFunction = union(enum) {
+    row_number,
+    rank,
+    dense_rank,
+    /// Arguments: the value, the offset (an integer type), and optionally
+    /// the default (of the result type, like the value).
+    lag,
+    lead,
+    /// An aggregate over the window frame; its `args` are those of the
+    /// window call.
+    aggregate: AggregateCall,
+
+    pub fn name(f: WindowFunction) []const u8 {
+        return switch (f) {
+            .aggregate => |a| a.function.name(),
+            else => @tagName(f),
+        };
+    }
+};
+
+/// One window function call of a query level. All indexes are columns of
+/// the window's input row (`Window.inputs`).
+pub const WindowCall = struct {
+    function: WindowFunction,
+    /// `.column` references into the input row.
+    args: []const *const Expr,
+    /// `PARTITION BY`: rows with equal (not distinct) values form a
+    /// partition.
+    partition: []const u32,
+    /// The window's `ORDER BY`; rows equal in every key are peers.
+    order: []const SortKey,
+    /// The result type.
+    type: SqlType,
+    span: Span,
+};
+
+/// The window functions of a query level (design D2, D4 of
+/// zig-window-functions). The level projects `inputs` (over its row: the
+/// source row, or the grouped row) and the window operator appends one
+/// result column per call; the level's projections are over that row.
+pub const Window = struct {
+    inputs: []const *const Expr,
+    calls: []const WindowCall,
 };
 
 pub const Column = struct {
@@ -302,8 +352,11 @@ pub const Query = struct {
     aggregation: ?*const Aggregation = null,
     /// `HAVING`, over the grouped row.
     having: ?*const Expr = null,
+    /// Set for a level with window functions. Then `projections` are over
+    /// the window's row: its `inputs`, then one column per call.
+    window: ?*const Window = null,
     /// One expression per output column, over the source's columns (or the
-    /// grouped row), followed by `hidden` sort keys that are not output
+    /// grouped row, or the window's row), followed by `hidden` sort keys that are not output
     /// columns.
     projections: []const *const Expr,
     /// The output columns (without the hidden keys).

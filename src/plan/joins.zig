@@ -15,7 +15,7 @@ pub const Error = error{OutOfMemory};
 /// Calls `f(ctx, child)` for each direct child of `e`.
 pub fn eachChild(e: *const Expr, ctx: anytype, comptime f: anytype) void {
     switch (e.kind) {
-        .constant, .column, .aggregate, .param => {},
+        .constant, .column, .aggregate, .window, .param => {},
         .neg, .not, .cast => |o| f(ctx, o),
         .arith => |x| {
             f(ctx, x.left);
@@ -103,7 +103,7 @@ fn rewrite(a: std.mem.Allocator, e: *const Expr, ctx: anytype) Error!*const Expr
     if (!refs(e).any()) return e;
     var out = e.*;
     switch (e.kind) {
-        .constant, .aggregate, .param => return e,
+        .constant, .aggregate, .window, .param => return e,
         .column => |i| return ctx.column(a, e, i),
         .neg => |o| out.kind = .{ .neg = try rewrite(a, o, ctx) },
         .not => |o| out.kind = .{ .not = try rewrite(a, o, ctx) },

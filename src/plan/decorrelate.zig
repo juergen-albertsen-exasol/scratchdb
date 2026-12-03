@@ -155,7 +155,10 @@ pub const Context = struct {
         out.source_types = src.types;
         out.filter = if (src.where_done) src.filter else if (q.filter) |f| try mapExpr(a, f, &m) else null;
 
-        var projections: std.ArrayList(*const Expr) = .empty;
+        // The map from the level's row (the source row, or the grouped
+        // row) to the new one, and where the domain columns are in it.
+        var row_map = m;
+        var row_domain = src.domain;
         if (q.aggregation) |g| {
             const keys = try a.alloc(*const Expr, p + g.keys.len);
             for (keys[0..p], c.params, 0..) |*k, t, i| k.* = try c.column(t, src.domain + @as(u32, @intCast(i)));
@@ -169,14 +172,21 @@ pub const Context = struct {
             ng.* = .{ .keys = keys, .aggregates = aggregates, .mask = src.mask };
             out.aggregation = ng;
             // Over the grouped row, whose first columns are now the domain.
-            const gm: Map = .{ .columns = try c.offsetMap(g.keys.len + g.aggregates.len, p), .domain = 0 };
-            out.having = if (q.having) |h| try mapExpr(a, h, &gm) else null;
-            for (c.params, 0..) |t, i| try projections.append(a, try c.column(t, @intCast(i)));
-            for (q.projections) |e| try projections.append(a, try mapExpr(a, e, &gm));
-        } else {
-            for (c.params, 0..) |t, i| try projections.append(a, try c.column(t, src.domain + @as(u32, @intCast(i))));
-            for (q.projections) |e| try projections.append(a, try mapExpr(a, e, &m));
+            row_map = .{ .columns = try c.offsetMap(g.keys.len + g.aggregates.len, p), .domain = 0 };
+            row_domain = 0;
+            out.having = if (q.having) |h| try mapExpr(a, h, &row_map) else null;
         }
+        if (q.window) |w| {
+            // Each domain row gets its own partitions (design D7 of
+            // zig-window-functions): the domain columns are the first
+            // inputs and the first partition keys.
+            out.window = try c.window(w, &row_map, row_domain);
+            row_map = .{ .columns = try c.offsetMap(w.inputs.len + w.calls.len, p), .domain = 0 };
+            row_domain = 0;
+        }
+        var projections: std.ArrayList(*const Expr) = .empty;
+        for (c.params, 0..) |t, i| try projections.append(a, try c.column(t, row_domain + @as(u32, @intCast(i))));
+        for (q.projections) |e| try projections.append(a, try mapExpr(a, e, &row_map));
         const columns = try a.alloc(bound.Column, p + q.columns.len);
         for (columns[0..p], c.params) |*col, t| col.* = .{ .name = "", .type = t };
         @memcpy(columns[p..], q.columns);
@@ -199,6 +209,37 @@ pub const Context = struct {
         const result = try a.create(Query);
         result.* = out;
         return result;
+    }
+
+    /// A level's window over the new level row (`m`, domain columns at
+    /// `domain`): the domain columns first in its inputs and partitions.
+    fn window(c: *Context, w: *const bound.Window, m: *const Map, domain: u32) Error!*const bound.Window {
+        const a = c.arena;
+        const p = c.width();
+        const inputs = try a.alloc(*const Expr, p + w.inputs.len);
+        for (inputs[0..p], c.params, 0..) |*in, t, i| in.* = try c.column(t, domain + @as(u32, @intCast(i)));
+        for (inputs[p..], w.inputs) |*in, old| in.* = try mapExpr(a, old, m);
+        const shift: Map = .{ .columns = try c.offsetMap(w.inputs.len, p), .domain = 0 };
+        const calls = try a.alloc(bound.WindowCall, w.calls.len);
+        for (calls, w.calls) |*n, old| {
+            n.* = old;
+            n.args = try mapAll(a, old.args, &shift);
+            if (old.function == .aggregate) {
+                var agg = old.function.aggregate;
+                agg.args = n.args;
+                n.function = .{ .aggregate = agg };
+            }
+            const partition = try a.alloc(u32, p + old.partition.len);
+            for (partition[0..p], 0..) |*k, i| k.* = @intCast(i);
+            for (partition[p..], old.partition) |*k, i| k.* = i + p;
+            n.partition = partition;
+            const order = try a.alloc(bound.SortKey, old.order.len);
+            for (order, old.order) |*k, o| k.* = .{ .column = o.column + p, .descending = o.descending, .nulls_first = o.nulls_first };
+            n.order = order;
+        }
+        const out = try a.create(bound.Window);
+        out.* = .{ .inputs = inputs, .calls = calls };
+        return out;
     }
 
     /// A rewritten source.
@@ -481,6 +522,9 @@ pub fn correlated(q: *const Query) bool {
             if (anyParam(call.args)) return true;
         }
     }
+    if (q.window) |w| {
+        if (anyParam(w.inputs)) return true;
+    }
     return sourceCorrelated(q.source);
 }
 
@@ -500,23 +544,35 @@ fn sourceCorrelated(s: bound.Source) bool {
 // Expressions --------------------------------------------------------------
 
 /// Where a level's old columns and its parameters are in the new row.
-const Map = struct {
+pub const Map = struct {
     /// Per old column: its new index.
     columns: []const u32,
     /// The index of the first domain column (parameter 0).
     domain: u32,
     /// Instead: parameters renumbered, columns unchanged (`remap`).
     params: ?[]const u32 = null,
+    /// Parameters stay as they are (the binder's window rewrite).
+    keep_params: bool = false,
+    /// Window placeholder `j` becomes column `window_base + j` (the
+    /// binder's window rewrite); without, placeholders stay.
+    window_base: ?u32 = null,
 };
 
 /// A copy of `e` with columns moved and parameters replaced by domain
 /// columns, also in nested subqueries' parameters.
-fn mapExpr(a: std.mem.Allocator, e: *const Expr, m: *const Map) Error!*const Expr {
+pub fn mapExpr(a: std.mem.Allocator, e: *const Expr, m: *const Map) Error!*const Expr {
     var out = e.*;
     switch (e.kind) {
         .constant, .aggregate => return e,
+        .window => |j| {
+            const base = m.window_base orelse return e;
+            out.kind = .{ .column = base + j };
+        },
         .column => |i| out.kind = .{ .column = if (i < m.columns.len) m.columns[i] else i },
-        .param => |i| out.kind = if (m.params) |pm| .{ .param = pm[i] } else .{ .column = m.domain + i },
+        .param => |i| {
+            if (m.keep_params) return e;
+            out.kind = if (m.params) |pm| .{ .param = pm[i] } else .{ .column = m.domain + i };
+        },
         .neg => |o| out.kind = .{ .neg = try mapExpr(a, o, m) },
         .not => |o| out.kind = .{ .not = try mapExpr(a, o, m) },
         .cast => |o| out.kind = .{ .cast = try mapExpr(a, o, m) },
@@ -544,7 +600,7 @@ fn mapExpr(a: std.mem.Allocator, e: *const Expr, m: *const Map) Error!*const Exp
     return p;
 }
 
-fn mapAll(a: std.mem.Allocator, exprs: []const *const Expr, m: *const Map) Error![]const *const Expr {
+pub fn mapAll(a: std.mem.Allocator, exprs: []const *const Expr, m: *const Map) Error![]const *const Expr {
     const out = try a.alloc(*const Expr, exprs.len);
     for (exprs, out) |e, *o| o.* = try mapExpr(a, e, m);
     return out;
@@ -573,6 +629,7 @@ pub fn usedParams(q: *const Query, used: []bool) void {
         markAll(used, g.keys);
         for (g.aggregates) |call| markAll(used, call.args);
     }
+    if (q.window) |w| markAll(used, w.inputs);
     switch (q.source) {
         .one_row, .parquet, .domain => {},
         .values => |rows| for (rows) |row| markAll(used, row),
@@ -609,6 +666,11 @@ pub fn remap(a: std.mem.Allocator, q: *const Query, map: []const u32) Error!*Que
         }
         ng.aggregates = aggregates;
         out.aggregation = ng;
+    }
+    if (q.window) |w| {
+        const nw = try a.create(bound.Window);
+        nw.* = .{ .inputs = try mapAll(a, w.inputs, &m), .calls = w.calls };
+        out.window = nw;
     }
     out.source = switch (q.source) {
         .one_row, .parquet, .domain => q.source,
@@ -747,5 +809,36 @@ test "correlated join inputs, derived tables and VALUES" {
         const values = q.source.join.right.source.query;
         try testing.expect(values.source.join.keep_build != null);
         try testing.expect(values.projections[1].kind == .case);
+    }
+}
+
+test "windows: the domain columns lead the inputs and every partition" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        // A correlated level with a window (design D7 of zig-window-functions).
+        const q = try decorrelated(a, "SELECT (SELECT max(rn) FROM (SELECT row_number() OVER (PARTITION BY i.y % 2 ORDER BY i.y) AS rn FROM (VALUES (1), (2)) AS i(y) WHERE i.y >= o.x) AS s) FROM (VALUES (1)) AS o(x)");
+        // The ungrouped max: domain LEFT JOIN (the windowed level + marker).
+        const windowed = q.source.join.right.source.query;
+        const w = windowed.window.?;
+        // Inputs: the domain column (from the source row's domain ⋈ join), then the level's.
+        try testing.expectEqual(0, w.inputs[0].kind.column);
+        try testing.expectEqual(1, w.calls.len);
+        try testing.expectEqualSlices(u32, &.{ 0, 1 }, w.calls[0].partition);
+        try testing.expectEqual(2, w.calls[0].order[0].column);
+        // Projections: the domain column, then the result (after the inputs).
+        try testing.expectEqual(0, windowed.projections[0].kind.column);
+        try testing.expectEqual(@as(u32, @intCast(w.inputs.len)), windowed.projections[1].kind.column);
+    }
+    {
+        // A window aggregate over an outer column: a domain input as argument.
+        const q = try decorrelated(a, "SELECT (SELECT sum(o.x) OVER ()) FROM (VALUES (1)) AS o(x)");
+        const w = q.window.?;
+        try testing.expect(q.source == .domain);
+        try testing.expectEqualSlices(u32, &.{0}, w.calls[0].partition);
+        const arg = w.calls[0].function.aggregate.args[0];
+        try testing.expect(w.inputs[arg.kind.column].kind == .column);
+        try testing.expectEqual(0, w.inputs[arg.kind.column].kind.column);
     }
 }

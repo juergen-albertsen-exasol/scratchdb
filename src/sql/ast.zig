@@ -97,8 +97,9 @@ pub const Expr = struct {
         case: struct { operand: ?*const Expr, whens: []const When, else_result: ?*const Expr },
         cast: struct { operand: *const Expr, type_name: TypeName },
         /// `name(args)`, `name(*)`, or with `DISTINCT`/`ALL` before the
-        /// first argument (`count(DISTINCT x)`).
-        call: struct { name: Name, args: []const *const Expr, star: bool, distinct: bool = false, all: bool = false },
+        /// first argument (`count(DISTINCT x)`); `over` is the window of
+        /// `name(args) OVER (...)` (the span then covers it).
+        call: struct { name: Name, args: []const *const Expr, star: bool, distinct: bool = false, all: bool = false, over: ?*const Over = null },
         /// `operand [NOT] BETWEEN low AND high`.
         between: struct { operand: *const Expr, low: *const Expr, high: *const Expr, negated: bool },
         /// `operand [NOT] IN (items)`; at least one item.
@@ -202,6 +203,16 @@ pub const OrderItem = struct {
     descending: bool,
     /// `NULLS FIRST` (true), `NULLS LAST` (false), or not written.
     nulls_first: ?bool,
+    span: Span,
+};
+
+/// The window of `f(args) OVER ([PARTITION BY ...] [ORDER BY ...])`.
+pub const Over = struct {
+    /// `PARTITION BY` expressions; empty without.
+    partition: []const *const Expr,
+    /// The window's `ORDER BY` keys; empty without.
+    order: []const OrderItem,
+    /// From `OVER` through the closing parenthesis.
     span: Span,
 };
 

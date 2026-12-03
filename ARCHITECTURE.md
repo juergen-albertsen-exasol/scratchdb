@@ -106,7 +106,7 @@ flowchart TD
 | `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping, codecs, level and value decoders, column readers that fill arrays | vectors, plans, SQL |
 | `fs` | Opening files, reading byte ranges, expanding glob patterns | Parquet, SQL; the seam for object storage (step 20) and the byte cache (step 13) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
-| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators, subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions | SQL text, sessions |
+| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions | SQL text, sessions |
 | `session` | `Database` (allocator, I/O, extensions) and `Session.execute`; turning `error.Sql` into a `Failure` | presentation |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode (the only platform code there) | engine internals |
 | `extension` | The C boundary to extensions (`abi`: function table, Arrow C Data Interface) and the Zig wrapper extension authors use | the engine (a leaf like `types`) |
@@ -198,18 +198,36 @@ flowchart LR
         having[HAVING]
     end
 
+    subgraph windowed [Level with window functions: before project]
+        inputs[project<br/>window inputs]
+        window[window: sort positions<br/>per specification]:::breaker
+    end
+
     sink[sink: result,<br/>or the level above]
 
     sources --> filter --> project --> distinct --> sort --> limit --> sink
     sources -.-> agg -->|finish: one row per group| having --> project
+    filter -.-> inputs
+    having -.-> inputs
+    inputs --> window -->|finish: rows + one column per call| project
 
     classDef breaker fill:#fde2c8,stroke:#c66
 ```
 
 **Pipeline breakers** (shaded) are sinks for their input whose `finish`
 pushes rows on once the source has ended: the sort (all rows, or the best
-`limit + offset` in a heap), hash aggregation (one row per group), and the
-build side of a join.
+`limit + offset` in a heap), hash aggregation (one row per group), the
+window operator (every row with its window results), and the build side
+of a join.
+
+A level with window functions (`exec/window.zig`) projects its window
+inputs (the calls' arguments and keys, and the columns its projections
+use) after `WHERE` or `HAVING`, and the window copies those rows. In
+`finish`, the calls with the same `PARTITION BY` and `ORDER BY` share one
+sort of row positions and one pass that finds partition and peer
+boundaries; ranks and `lag`/`lead` come from the boundaries, aggregates
+from hash aggregation's per-group states (`aggregate.States`, one group
+per partition). The level's projections then run over the window's rows.
 
 ```mermaid
 flowchart LR
@@ -344,7 +362,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 4.4.2–4.5 | Correlated subqueries, window functions | `plan` (decorrelation into joins), new `exec` operators |
+| 4.5.2 | Window frames, the remaining window functions | `exec/window.zig` (frames over the sorted positions, a segment tree for sliding aggregates), `sql` and `plan` (frame clauses, named windows) |
 | 5 | Types and naming | `types`, `parquet` type mapping, `exec` kernels |
 | 6 | In-memory tables, transactions | new catalog and table storage below `session`; `plan` resolves table names there |
 | 7 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |
