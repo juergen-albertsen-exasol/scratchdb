@@ -23,7 +23,7 @@ flowchart LR
 
     subgraph proc [scratchdb process: one binary]
         cli[CLI<br/>src/cli]
-        flight[Flight SQL server<br/>step 15]:::planned
+        flight[Flight SQL server<br/>step 14]:::planned
         mcp[MCP server<br/>extension, step 21]:::planned
         session[Session layer<br/>src/session]
         engine[Engine<br/>sql → plan → exec]
@@ -55,7 +55,7 @@ Interfaces are thin: they turn their input into SQL text, call
 `Session.execute`, and present the `Result` or `Failure`. Everything a user
 can do goes through SQL (principle 7 in `AGENTS.md`); interfaces only add
 presentation. The single exception is process bootstrap (data directory,
-ports, config file), decided for steps 8.2 and 15.
+ports, config file), decided for steps 8.2 and 14.
 
 ## Modules
 
@@ -104,7 +104,7 @@ flowchart TD
 | `types` | SQL types and their physical layout, decimal arithmetic, casts, value text, `Diagnostic` and error categories | everything else (imports `std` only) |
 | `sql` | Tokens with byte spans, splitting scripts at `;`, the AST, the recursive-descent parser (Pratt for expressions) | types, files, execution (imports `std` only) |
 | `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping, codecs, level and value decoders, column readers that fill arrays | vectors, plans, SQL |
-| `fs` | Opening files, reading byte ranges, expanding glob patterns | Parquet, SQL; the seam for object storage (step 20) and the byte cache (step 14) |
+| `fs` | Opening files, reading byte ranges, expanding glob patterns | Parquet, SQL; the seam for object storage (step 20) and the byte cache (step 13) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
 | `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators, subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions | SQL text, sessions |
 | `session` | `Database` (allocator, I/O, extensions) and `Session.execute`; turning `error.Sql` into a `Failure` | presentation |
@@ -161,7 +161,7 @@ sequenceDiagram
 - **Execute** (`src/exec/`): the plan runs as one push pipeline (next
   section). The session's sink copies each batch into the `Result`'s arena,
   so a result is complete when `execute` returns; streaming results to a
-  client comes with Flight SQL (step 15).
+  client comes with Flight SQL (step 14).
 
 The full walkthrough, clause by clause, is "How a statement runs" under
 "Engine notes" in `AGENTS.md`.
@@ -293,7 +293,7 @@ and are fuzz-tested.
 | Extension registry, `dlopen` handles | accounting allocator | the `Database` closes |
 
 The accounting allocator counts every byte that will count against
-`memory_limit`; step 13 adds the limit and spilling, step 14 turns memory
+`memory_limit`; step 12 adds the limit and spilling, step 13 turns memory
 into a cache of Parquet bytes. Out of memory is reported with static
 strings, since anything else would allocate.
 
@@ -350,9 +350,11 @@ the engine" in `ROADMAP.md`.
 | 7 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |
 | 8.1–8.3 | Persistent tables, DML | data directory with Iceberg metadata, write-ahead log, persisted settings, config file; `fs` writes |
 | 11 | Settings and introspection | `SET`/`SHOW`, system table functions, through `session` |
-| 13–14 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
-| 15 | Flight SQL | a second interface over `session`; batches leave in Arrow layout; streaming results |
-| 19–20 | Users, object storage | permissions checked in `session`/`plan`; `fs` gains remote file systems through extensions |
+| 12–13 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
+| 14 | Flight SQL | a second interface over `session`; batches leave in Arrow layout; streaming results |
+| 18 | Users and permissions | permissions checked in `session`/`plan` |
+| 19 | Extensions | the registries built so far (table functions, types, codecs, settings, `COPY TO` writers, catalogs, services, authentication) are opened through the host function table |
+| 20 | Object storage | `fs` gains remote file systems through an extension |
 | 22 | Scale-out | shared storage, then distributed plans; nothing may assume one process owns the data |
 
 ## Keeping this document current

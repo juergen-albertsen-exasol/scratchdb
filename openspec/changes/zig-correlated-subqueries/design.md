@@ -443,7 +443,7 @@ files, or from running the source database. Cases that need tables
 - **Memory.** The cache of correlated results lives for the statement:
   O(distinct outer tuples), plus sets for `IN`/`ANY`/`ALL`. A kept build
   side holds the filtered inner rows like any hash join. Both go through
-  the accounting allocator, so `memory_limit` (step 13) will bound them.
+  the accounting allocator, so `memory_limit` (step 12) will bound them.
 - **Outer aggregates whose argument contains a subquery** belong to the
   subquery (D4), a simplification of the standard. It is rare, and
   recorded here.

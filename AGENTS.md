@@ -437,7 +437,7 @@ label fails the run. A change that implements a feature adds its label to
 label is supported. Labels: `order_by`, `limit` (step 4.1);
 `aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4a); `window` (step 4.5); `types` (step 5); `settings`,
 `introspection` (step 11); `tables`, `transactions` (step 6); `copy` (step 7);
-`memory_limit` (step 13); `server` (step 15).
+`memory_limit` (step 12); `server` (step 14).
 
 **Fixtures:** keep files in `testdata/` small (KBs, not MBs). Parquet
 fixtures are written by `scripts/fixtures.py` (`zig build fixtures`); add a
