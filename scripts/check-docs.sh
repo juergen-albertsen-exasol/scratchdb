@@ -23,6 +23,13 @@ for dir in src/*/; do
   grep -q "^${dir}" AGENTS.md || fail "source directory '$dir' missing from the repository layout in AGENTS.md"
 done
 
+# Every directory under src/ has a row in the module table of ARCHITECTURE.md.
+for dir in src/*/; do
+  [[ -d "$dir" ]] || continue
+  name=$(basename "$dir")
+  grep -q "^| \`$name\` |" ARCHITECTURE.md || fail "module '$name' missing from the module table in ARCHITECTURE.md"
+done
+
 # Every `zig build` step defined in build.zig is documented in AGENTS.md.
 for step in $(grep -oE 'b\.step\("[a-z-]+"' build.zig | sed -E 's/.*"([a-z-]+)"/\1/'); do
   grep -Eq "^zig build ${step}( |$)" AGENTS.md || fail "build step '$step' missing from the build section in AGENTS.md"

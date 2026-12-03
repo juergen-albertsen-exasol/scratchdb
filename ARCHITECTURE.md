@@ -1,0 +1,379 @@
+# Architecture
+
+How scratchdb is built today, and where the planned parts attach. The
+goals behind it are in [`AGENTS.md`](AGENTS.md#goals) ("Architecture in one
+page" lists the principles), the order of the work in
+[`ROADMAP.md`](ROADMAP.md). This document is the map; the details live next
+to the code (each file's `//!` comment), in the step-by-step walkthrough
+under "Engine notes" in `AGENTS.md`, and in the `design.md` of each archived
+change.
+
+Diagrams are [Mermaid](https://mermaid.js.org/) and render on GitHub. In
+them, solid boxes exist today; dashed boxes and arrows are planned, with
+the roadmap step that brings them.
+
+## System context
+
+```mermaid
+flowchart LR
+    user([Human at a terminal])
+    script([Script or pipe])
+    client([ADBC / JDBC client]):::planned
+    agent([Agent over MCP]):::planned
+
+    subgraph proc [scratchdb process: one binary]
+        cli[CLI<br/>src/cli]
+        flight[Flight SQL server<br/>step 15]:::planned
+        mcp[MCP server<br/>extension, step 21]:::planned
+        session[Session layer<br/>src/session]
+        engine[Engine<br/>sql → plan → exec]
+        ext[Loaded extensions<br/>.sdbx via dlopen]
+    end
+
+    files[(Parquet files<br/>local disk)]
+    datadir[(Data directory<br/>Iceberg tables, WAL,<br/>catalog, settings<br/>step 8.2)]:::planned
+    s3[(Object storage<br/>step 20)]:::planned
+
+    user --> cli
+    script --> cli
+    client -.-> flight
+    agent -.-> mcp
+    cli --> session
+    flight -.-> session
+    mcp -.-> session
+    session --> engine
+    engine --> files
+    engine <--> ext
+    engine -.-> datadir
+    engine -.-> s3
+
+    classDef planned stroke-dasharray: 5 5,color:#888
+```
+
+One process holds one `Database`, which is shared by every session.
+Interfaces are thin: they turn their input into SQL text, call
+`Session.execute`, and present the `Result` or `Failure`. Everything a user
+can do goes through SQL (principle 7 in `AGENTS.md`); interfaces only add
+presentation. The single exception is process bootstrap (data directory,
+ports, config file), decided for steps 8.2 and 15.
+
+## Modules
+
+Each directory `src/<name>/` is one module with a root file
+`src/<name>.zig` that carries its `//!` doc comment and its exports. Imports
+point one way, from the interfaces down to `types`:
+
+```mermaid
+flowchart TD
+    main[main.zig<br/>the binary]
+    slt[slt<br/>SQL logic test runner,<br/>own executable]
+    cli[cli<br/>arguments, output formats,<br/>shell, line editor, terminal]
+    session[session<br/>Database, Session, Result,<br/>accounting allocator, LOAD]
+    exec[exec<br/>vectors, eval, pipelines,<br/>operators, Parquet scan]
+    plan[plan<br/>binder, bound plans, joins,<br/>partitions, function registry]
+    sqlm[sql<br/>tokenizer, splitter,<br/>AST, parser]
+    parquet[parquet<br/>Thrift, metadata,<br/>codecs, decoders]
+    fs[fs<br/>byte-range reads, globs]
+    types[types<br/>SQL types, decimals, casts,<br/>value text, diagnostics]
+    extension[extension<br/>C ABI + Zig wrapper,<br/>package for extension authors]
+    ext_lib([an extension .sdbx])
+
+    main --> cli
+    slt -->|scratchdb module| session
+    cli --> session
+    session --> exec
+    session --> plan
+    session --> sqlm
+    exec --> plan
+    exec --> parquet
+    exec --> fs
+    plan --> sqlm
+    plan --> parquet
+    plan --> fs
+    parquet --> types
+    fs --> types
+    exec --> types
+    plan --> types
+    plan --> extension
+    exec --> extension
+    ext_lib --> extension
+```
+
+| Module | Owns | Knows nothing of |
+|---|---|---|
+| `types` | SQL types and their physical layout, decimal arithmetic, casts, value text, `Diagnostic` and error categories | everything else (imports `std` only) |
+| `sql` | Tokens with byte spans, splitting scripts at `;`, the AST, the recursive-descent parser (Pratt for expressions) | types, files, execution (imports `std` only) |
+| `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping, codecs, level and value decoders, column readers that fill arrays | vectors, plans, SQL |
+| `fs` | Opening files, reading byte ranges, expanding glob patterns | Parquet, SQL; the seam for object storage (step 20) and the byte cache (step 14) |
+| `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
+| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators, subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions | SQL text, sessions |
+| `session` | `Database` (allocator, I/O, extensions) and `Session.execute`; turning `error.Sql` into a `Failure` | presentation |
+| `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode (the only platform code there) | engine internals |
+| `extension` | The C boundary to extensions (`abi`: function table, Arrow C Data Interface) and the Zig wrapper extension authors use | the engine (a leaf like `types`) |
+| `slt` | The `.slt` parser, a small regex matcher for error expectations, the runner | engine internals (uses the public `scratchdb` module) |
+
+There is no separate optimizer module yet: the binder makes conversions
+explicit and `plan/joins.zig` distributes filters over joins. Rewrites
+that need statistics or cost come when a step needs them.
+
+## How a statement runs
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant I as Interface (CLI)
+    participant S as Session.execute
+    participant P as sql.parser
+    participant B as plan.binder
+    participant F as fs + parquet
+    participant X as exec.pipeline
+    participant R as Result sink
+
+    I->>I: session.splitScript (split at semicolons)
+    loop each statement
+        I->>S: execute(text)
+        S->>P: parse into AST (statement arena)
+        alt LOAD 'path'
+            S->>S: session/extensions: dlopen, build id, init
+        else query
+            S->>B: bind(AST, function registry)
+            B->>F: glob paths, read footers only
+            F-->>B: schemas, statistics
+            B-->>S: bound.Plan (typed, names resolved)
+            S->>X: pipeline.run(plan)
+            X->>F: read column chunks (byte ranges)
+            X->>R: push batches (≤ 2,048 rows)
+            R-->>X: Flow (more | stop)
+        end
+        S-->>I: Outcome: Result or Failure
+    end
+```
+
+- **Parse** (`src/sql/`): one statement into an AST. Every node keeps the
+  byte span of its text, so column names and error messages quote the SQL
+  as written. Two statement kinds exist: queries and `LOAD`.
+- **Bind** (`src/plan/`): resolves names, types every expression, inserts
+  explicit `cast` nodes, names the output columns, expands Parquet paths
+  and globs into file sets (reading only footers), binds joins, CTEs and
+  subqueries, and pushes join conditions down. The result is a
+  `bound.Plan`: a tree of query levels, each with a source and its clauses
+  as column indexes and typed expressions.
+- **Execute** (`src/exec/`): the plan runs as one push pipeline (next
+  section). The session's sink copies each batch into the `Result`'s arena,
+  so a result is complete when `execute` returns; streaming results to a
+  client comes with Flight SQL (step 15).
+
+The full walkthrough, clause by clause, is "How a statement runs" under
+"Engine notes" in `AGENTS.md`.
+
+## Push pipelines
+
+A source pushes batches of at most 2,048 rows (`batch_size`, a
+compile-time constant) through a chain of operators into a sink. Each push
+returns a `Flow`: `stop` from a satisfied `LIMIT` travels upstream and ends
+the source early. A query level is one stretch of the chain; a derived
+table pushes straight into the level around it, so nesting adds operators,
+not pipelines.
+
+```mermaid
+flowchart LR
+    subgraph sources [Sources]
+        values[VALUES]
+        one[one empty row]
+        scan[Parquet scan]
+        cte[CTE: inline<br/>or buffered rows]
+        join[Join]
+    end
+
+    subgraph level [One query level]
+        filter[filter<br/>WHERE → selection]
+        project[project<br/>+ hidden sort keys]
+        distinct[distinct]
+        sort[sort / top-N]:::breaker
+        limit[offset / limit]
+    end
+
+    subgraph grouped [Grouped level: replaces filter → project]
+        agg[hash aggregate<br/>WHERE inside]:::breaker
+        having[HAVING]
+    end
+
+    sink[sink: result,<br/>or the level above]
+
+    sources --> filter --> project --> distinct --> sort --> limit --> sink
+    sources -.-> agg -->|finish: one row per group| having --> project
+
+    classDef breaker fill:#fde2c8,stroke:#c66
+```
+
+**Pipeline breakers** (shaded) are sinks for their input whose `finish`
+pushes rows on once the source has ended: the sort (all rows, or the best
+`limit + offset` in a heap), hash aggregation (one row per group), and the
+build side of a join.
+
+```mermaid
+flowchart LR
+    right[right input<br/>pipeline] -->|push| build[build side:<br/>copy rows, GroupTable<br/>on keys]:::breaker
+    left[left input<br/>pipeline] -->|push| probe[probe side:<br/>match, residual,<br/>USING columns]
+    build -. "ready before probing" .-> probe
+    probe --> out[level above]
+    build -->|finish: unmatched<br/>right/full rows| out
+
+    classDef breaker fill:#fde2c8,stroke:#c66
+```
+
+Joins with key pairs (`=` across the sides) probe a hash table; joins
+without keys pair every row (nested loop). Uncorrelated subqueries in
+expressions run as pipelines of their own, on first need, through the
+statement's `subquery.Runner`, which keeps each result for the rest of the
+statement; a materialized CTE fills a row buffer there once and pushes it
+to every reference.
+
+The shared hash table is `exec/hash.zig`'s `GroupTable`, used by
+`DISTINCT`, hash aggregation, the join's build side, and subquery sets. It
+compares by "not distinct": NULL equals NULL, NaN equals NaN, -0.0 equals
+0.0.
+
+## Columnar data
+
+Vectors follow Arrow's memory layout, so batches can cross to extensions
+(and later to Flight SQL clients) without conversion.
+
+```mermaid
+flowchart LR
+    batch[Batch<br/>len ≤ 2,048] --> v1[Vector: column 1]
+    batch --> v2[Vector: column 2]
+    batch --> vn[...]
+    v1 --> validity[validity bitmap<br/>1 bit per row,<br/>64 rows per word]
+    v1 --> values[values in the type's<br/>physical layout]
+    v2 --> views[string views, 16 bytes:<br/>≤ 12 bytes inline, or<br/>length + prefix + pointer]
+    views --> bytes[(bytes: vector arena,<br/>Parquet page, or<br/>dictionary page)]
+```
+
+A constant vector stores one value standing for every row. Filters do not
+copy: they produce a selection of row indexes, and expressions are
+evaluated on the selected rows only. Arithmetic and comparisons run as
+typed loops; casts and functions go row by row through `types`.
+
+## Reading Parquet
+
+```mermaid
+flowchart TD
+    path["FROM 'sales/**/*.parquet'<br/>or read_parquet(...)"] --> glob[fs.glob: expand,<br/>sorted by path]
+    glob --> footer[read footer per file<br/>last 64 KiB]
+    footer --> schema[combine schemas by name,<br/>lossless widening;<br/>Hive partition columns,<br/>filename]
+    schema --> bound[bound source:<br/>per file, a fill per column]
+
+    bound --> perfile{per file}
+    perfile --> prunef[prune: partition values,<br/>filename, statistics]
+    prunef -->|may match| rg{per row group}
+    rg --> pruner[prune: row group statistics]
+    pruner -->|may match| read[read byte ranges of<br/>the used column chunks]
+    read --> pages[pages: decompress<br/>Snappy / gzip / zstd]
+    pages --> decode[decode levels and values:<br/>plain, dictionary, RLE,<br/>delta, byte stream split]
+    decode --> vec[vectors in the<br/>table's types]
+    vec --> push[push batches<br/>never span row groups]
+```
+
+Planning reads only footers; execution opens one file at a time and reads
+only the column chunks the query uses. Pruning is conservative: any case it
+does not handle keeps the data. Every byte from a file is untrusted input:
+decoders are bounds-checked, fail with an `io` error instead of crashing,
+and are fuzz-tested.
+
+## Memory and lifetimes
+
+| Memory | Allocator | Lives until |
+|---|---|---|
+| AST, bound plan, per-statement state | statement arena (`Session.execute`) | the statement ends |
+| Vectors of one batch | batch arena of the operator that made them | the batch has been pushed |
+| Rows held by breakers (sort, distinct, aggregation, join build side, subquery results, CTE buffers) | the database's accounting allocator | the query level or statement ends, also after errors |
+| Parquet chunk buffers, decompressed pages | accounting allocator | the row group, or the batch that references them, is done |
+| `Result` columns and batches; `Failure` text | their own arenas | the interface frees the outcome |
+| Extension registry, `dlopen` handles | accounting allocator | the `Database` closes |
+
+The accounting allocator counts every byte that will count against
+`memory_limit`; step 13 adds the limit and spilling, step 14 turns memory
+into a cache of Parquet bytes. Out of memory is reported with static
+strings, since anything else would allocate.
+
+## Errors
+
+Every layer fills a `types.Diagnostic` (category, message, optional hint)
+and returns `error.Sql`; the session turns it into a `Failure`, and
+interfaces render `Error [<category>]: <message>`. The categories are
+`syntax`, `binding`, `type`, `execution`, `io`, `constraint`, `resources`
+and `internal`. Input from SQL, files or extensions never reaches a panic:
+that is a bug.
+
+## Extensions
+
+```mermaid
+sequenceDiagram
+    participant S as Session
+    participant L as session/extensions
+    participant E as extension (.sdbx)
+    participant Reg as plan/functions registry
+    participant B as binder
+    participant X as exec/external, exec/aggregate
+
+    S->>L: LOAD '/path/hello.sdbx'
+    L->>E: dlopen (RTLD_NOW, RTLD_LOCAL)
+    L->>E: read scratchdb_extension_build_id
+    alt build id differs
+        L-->>S: error, no code of the extension ran
+    else same build
+        L->>E: scratchdb_extension_init(host function table)
+        E->>L: register scalar / aggregate functions
+        L->>Reg: commit all registrations (or none)
+    end
+    Note over B,Reg: later queries
+    B->>Reg: look up names after built-ins
+    X->>E: call per batch (Arrow C Data Interface arrays)
+    E-->>X: result array, checked before it is read
+```
+
+The boundary is the C ABI, with batches as Arrow C Data Interface structs.
+Extensions are built for one exact build id; the `scratchdb-extension` Zig
+package (`src/extension/`) wraps the C side for extension authors. `LOAD`
+is database-wide and cannot be undone. Which engine registries are open to
+extensions, and when the others open, is under "Extension points grow with
+the engine" in `ROADMAP.md`.
+
+## Where the planned parts attach
+
+| Step | What it adds | Where it attaches |
+|---|---|---|
+| 4.4b–4.5 | Correlated subqueries, window functions | `plan` (decorrelation into joins), new `exec` operators |
+| 5 | Types and naming | `types`, `parquet` type mapping, `exec` kernels |
+| 6 | In-memory tables, transactions | new catalog and table storage below `session`; `plan` resolves table names there |
+| 7 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |
+| 8.1–8.3 | Persistent tables, DML | data directory with Iceberg metadata, write-ahead log, persisted settings, config file; `fs` writes |
+| 11 | Settings and introspection | `SET`/`SHOW`, system table functions, through `session` |
+| 13–14 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
+| 15 | Flight SQL | a second interface over `session`; batches leave in Arrow layout; streaming results |
+| 19–20 | Users, object storage | permissions checked in `session`/`plan`; `fs` gains remote file systems through extensions |
+| 22 | Scale-out | shared storage, then distributed plans; nothing may assume one process owns the data |
+
+## Keeping this document current
+
+This file describes what the code does on `main`, not plans. Update it in
+the same commit as the change that makes it wrong:
+
+- a module is added, split, removed, or its imports change → "Modules"
+  (diagram and table);
+- a new statement kind, phase, or interface → "System context" and "How a
+  statement runs";
+- a new pipeline operator, breaker or source → "Push pipelines";
+- a change to vector layout, batch size or ownership rules → "Columnar
+  data" and "Memory and lifetimes";
+- a new file format reader or a change to the scan → "Reading Parquet" (or
+  a section for the new format);
+- a new extension point or a change at the C boundary → "Extensions";
+- a roadmap step done → move its row out of "Where the planned parts
+  attach" and draw its parts solid.
+
+Keep the level: boxes are modules, operators and phases, not functions.
+Details belong in the file's `//!` comment, the "Engine notes" in
+`AGENTS.md`, and the change's `design.md`. `scripts/check-docs.sh` fails
+when a directory under `src/` is not named here.

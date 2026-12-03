@@ -55,7 +55,8 @@ Everything needed to continue lives in the repository; nothing should depend on
 an earlier conversation. In a fresh session:
 
 1. Read this file, then [`ROADMAP.md`](ROADMAP.md): step status, the next step,
-   decisions already made for planned steps, and open questions.
+   decisions already made for planned steps, and open questions. For the
+   code's structure, read [`ARCHITECTURE.md`](ARCHITECTURE.md).
 2. `openspec list` shows changes in flight. If one exists, `openspec status
    --change <name>` and read its `proposal.md`, `design.md`, delta specs and
    `tasks.md`; continue with the first unchecked task (`/opsx:apply <name>`).
@@ -80,7 +81,11 @@ current"). Nothing lives only in chat.
 
 ## Architecture in one page
 
-Goals: see [Goals](#goals) above.
+Goals: see [Goals](#goals) above. These are the principles;
+[`ARCHITECTURE.md`](ARCHITECTURE.md) shows with diagrams how the code
+implements them today: modules and their imports, how a statement runs,
+push pipelines, columnar data, the Parquet scan, memory and lifetimes,
+extensions, and where planned steps attach.
 
 ```
  CLI    ─┐                                                      ┌─► shared catalog: schemas, tables, views
@@ -214,7 +219,8 @@ change, check each row that applies:
 
 | When a change… | Update |
 |---|---|
-| adds, moves or removes a source directory or module | "Repository layout" below and the module's top-level `//!` doc comment |
+| adds, moves or removes a source directory or module | "Repository layout" below, the module's top-level `//!` doc comment, and "Modules" in `ARCHITECTURE.md` (diagram and table) |
+| changes the architecture: a statement kind or phase, a pipeline operator or breaker, vector layout or memory ownership, a file format reader, an extension point, an interface, or finishes a step listed under "Where the planned parts attach" | `ARCHITECTURE.md` (its last section says which part), in the same commit |
 | adds or renames a capability | capability names under "Rules" and the naming rule in `openspec/config.yaml` |
 | changes how statements flow, or hits a pitfall (Zig, a client, a format) | "Engine notes" or "Client protocol notes" |
 | adds a `zig build` step, tool or prerequisite | `build.zig`, "Building and testing", prerequisites |
@@ -226,8 +232,9 @@ change, check each row that applies:
 
 `scripts/check-docs.sh` (part of `zig build check`) fails when the mechanical parts
 drift: capabilities missing from either capability list, source directories
-missing from the layout, `zig build` steps missing from the build section,
-dependencies missing from "Dependencies".
+missing from the layout or from the module table in `ARCHITECTURE.md`,
+`zig build` steps missing from the build section, dependencies missing from
+"Dependencies".
 
 ### Rules
 
@@ -254,6 +261,7 @@ dependencies missing from "Dependencies".
 ## Repository layout
 
 ```
+ARCHITECTURE.md       # how the code is built today, with diagrams; kept current with every change
 build.zig             # build graph: library module, binary, test step
 build.zig.zon         # package manifest: Zig version, dependencies
 src/root.zig          # scratchdb library: public API (Database, Session, Result)
