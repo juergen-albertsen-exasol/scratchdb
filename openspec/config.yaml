@@ -54,6 +54,7 @@ context: |
 
 rules:
   proposal:
+    - Name the change after what it does, in kebab case (window-frames), without a zig- prefix.
     - State which capabilities (specs/<capability>/) are added or modified.
     - List explicit non-goals so scope stays small.
     - Note any new dependency (library or build-time tool) and its binary-size cost, and confirm it was approved by the project owner.

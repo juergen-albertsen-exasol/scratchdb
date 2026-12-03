@@ -161,7 +161,9 @@ openspec/
    `ROADMAP.md`).
    See "Making decisions" below for how to put a decision to the owner.
 2. **Propose** — `/opsx:propose "<idea>"` creates `openspec/changes/<name>/` with
-   proposal, delta specs, design and tasks. Review and edit these by hand until
+   proposal, delta specs, design and tasks. Name a change after what it
+   does (`window-frames`), without a `zig-` prefix; archived changes keep
+   the names they had. Review and edit these by hand until
    they are right; this is the cheapest place to fix mistakes.
 3. **Validate** — `openspec validate <name> --strict`.
 4. **Apply** — `/opsx:apply <name>` works through `tasks.md`, ticking boxes as it goes.

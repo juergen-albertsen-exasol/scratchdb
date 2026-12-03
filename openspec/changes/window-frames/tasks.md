@@ -60,4 +60,4 @@
 ## 8. Verification
 
 - [ ] 8.1 `zig build check` passes
-- [ ] 8.2 `openspec validate zig-window-frames --strict` passes
+- [ ] 8.2 `openspec validate window-frames --strict` passes
