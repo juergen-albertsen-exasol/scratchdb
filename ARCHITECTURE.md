@@ -344,7 +344,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 4.4b–4.5 | Correlated subqueries, window functions | `plan` (decorrelation into joins), new `exec` operators |
+| 4.4.2–4.5 | Correlated subqueries, window functions | `plan` (decorrelation into joins), new `exec` operators |
 | 5 | Types and naming | `types`, `parquet` type mapping, `exec` kernels |
 | 6 | In-memory tables, transactions | new catalog and table storage below `session`; `plan` resolves table names there |
 | 7 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |

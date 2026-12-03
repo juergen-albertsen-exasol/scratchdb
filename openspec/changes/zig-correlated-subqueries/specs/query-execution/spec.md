@@ -239,5 +239,5 @@ a keyword only at the start of a `FROM` item before `(`; elsewhere
 ## REMOVED Requirements
 
 ### Requirement: Uncorrelated subqueries only
-**Reason**: Step 4.4b implements correlated subqueries; outer references are no longer an error.
+**Reason**: Step 4.4.2 implements correlated subqueries; outer references are no longer an error.
 **Migration**: None needed: queries that failed with "correlated subqueries are not supported yet" now run (see "Correlated subqueries").

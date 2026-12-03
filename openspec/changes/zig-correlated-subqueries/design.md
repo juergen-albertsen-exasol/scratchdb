@@ -1,7 +1,7 @@
 ## Context
 
-Step 4.4b of `ROADMAP.md`, the second half of step 4.4 (split on
-2026-12-03). Step 4.4a (`changes/archive/2026-12-03-zig-ctes-subqueries/`)
+Step 4.4.2 of `ROADMAP.md`, the second half of step 4.4 (split on
+2026-12-03). Step 4.4.1 (`changes/archive/2026-12-03-zig-ctes-subqueries/`)
 brought CTEs and uncorrelated subqueries. Each subquery is an entry of
 `bound.Plan.subqueries`, run at most once by `exec/subquery.zig`'s
 `Runner` when the first row reaches it. While a subquery is bound, the
@@ -34,7 +34,7 @@ one we follow.
 - Execution without per-row runs: the subquery is rewritten over a
   *domain* of distinct outer values, into joins and aggregations.
 - Evaluation only for the outer values of the rows that reach the
-  subquery (4.4a's rule, extended).
+  subquery (4.4.1's rule, extended).
 - Outer aggregates, the grouped-outer-query rule, and `LATERAL`.
 
 **Non-Goals:** see the proposal. Correlated `LIMIT`/`OFFSET`, implicit
@@ -66,7 +66,7 @@ time:
    fails there but returns NULL and `2` in PostgreSQL (tested). We
    decorrelate, as DuckDB and HyPer/Umbra do, but per batch over the
    distinct outer values of the rows that reach the subquery. That gives
-   PostgreSQL's result and keeps 4.4a's rule. Rejected: one global run
+   PostgreSQL's result and keeps 4.4.1's rule. Rejected: one global run
    (DuckDB: it breaks that rule, and the outer input must be buffered);
    per-value re-runs with a cache (PostgreSQL: O(outer × inner)).
 
@@ -98,7 +98,7 @@ Decided without a separate question, because PostgreSQL 18.7 and DuckDB
 
 ### D1. Parser
 
-- `LATERAL` stays unreserved, as `ANY` and `SOME` did in 4.4a: at the
+- `LATERAL` stays unreserved, as `ANY` and `SOME` did in 4.4.1: at the
   start of a `FROM` item, the name `LATERAL` followed by `(` starts a
   `LATERAL` derived table, which must be a query (`SELECT`, `VALUES` or
   `WITH`). Anything else in the parentheses is a `syntax` error,
@@ -294,7 +294,7 @@ nodes it meets.
 ### D6. Executing correlated subqueries
 
 `eval` of a subquery node with params:
-1. Take the rows that reach it (`rows.count == 0`: nothing, as in 4.4a),
+1. Take the rows that reach it (`rows.count == 0`: nothing, as in 4.4.1),
    and evaluate its params on them.
 2. Call `runner.correlated(index, params, rows)`. The runner keeps, per
    correlated subquery:
@@ -309,7 +309,7 @@ nodes it meets.
    - scalar: the value. A second row for the same entry is the `more than
      one row` error;
    - `exists`: a flag;
-   - `in` and quantified: per entry the 4.4a summary (count, whether a
+   - `in` and quantified: per entry the 4.4.1 summary (count, whether a
      NULL came, min, max), and the distinct values in a `GroupTable` over
      `(entry id, value)`.
    An entry without rows is the empty result (NULL, false, the empty-set
@@ -395,7 +395,7 @@ freed with the runner, also after errors.
 | derived table referencing an earlier item without `LATERAL` | binding | the table; hint `LATERAL` |
 | `LATERAL` on the right of `RIGHT`/`FULL` with references | binding | `LATERAL` |
 | `LATERAL` not followed by a parenthesized query | syntax | `LATERAL` |
-| scalar subquery with 2+ rows for one outer row | execution | `more than one row` (as in 4.4a) |
+| scalar subquery with 2+ rows for one outer row | execution | `more than one row` (as in 4.4.1) |
 
 ### D10. Ported tests
 

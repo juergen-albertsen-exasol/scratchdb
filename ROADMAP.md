@@ -8,7 +8,10 @@ nothing a user can observe and are done without an OpenSpec change; what they re
 [`AGENTS.md`](AGENTS.md#architecture-in-one-page).
 
 Steps are numbered in the order they are built: `1`, `2`, ... for steps,
-`4.1`, `4.2`, ... for sub-steps of a larger step. A step that moves gets a new
+`4.1`, `4.2`, ... for sub-steps of a larger step. A sub-step that is split
+further gets another level of numbers separated by dots (`4.4.1`, `4.4.2`,
+and `4.4.2.1`, `4.4.2.2`, ... below that), never letters (`4.4a`), so every
+level reads and sorts the same way. A step that moves gets a new
 number, and every reference to it changes with it (this file, `AGENTS.md`,
 specs, changes in progress, tests and code comments; archives keep their
 numbers, see "Earlier step numbers" below). Steps whose "Reference" column
@@ -29,8 +32,8 @@ from the reference" below).
 | 4.1 | Filters, sorting and limits | `BETWEEN` and `IN (...)` (both also prune Parquet row groups), `ORDER BY`, `LIMIT`/`OFFSET`, `SELECT DISTINCT`; the sort is the first pipeline breaker. Step 4 is split into steps 4.1–4.5 (decided 2026-12-02), one new operator per change | query-execution | done ([archive](openspec/changes/archive/2026-12-02-zig-filters-sorting-limits/)) |
 | 4.2 | Aggregation | `GROUP BY`, `HAVING`, aggregate functions (`count`, `sum`, `avg`, `min`, `max`, `count(DISTINCT ...)`) by hash aggregation; the aggregate registry, opened to extensions | query-execution | done ([archive](openspec/changes/archive/2026-12-02-zig-aggregation/)) |
 | 4.3 | Joins | Inner, left, right, full outer and cross joins, `ON`, `USING` and `NATURAL`, comma lists; hash join and nested-loop join, `WHERE`/`ON` pushdown into the inputs | query-execution | done ([archive](openspec/changes/archive/2026-12-03-zig-joins/)) |
-| 4.4a | CTEs and uncorrelated subqueries | Non-recursive `WITH` (with `MATERIALIZED` hints); scalar, `IN`, `EXISTS` and `ANY`/`SOME`/`ALL` subqueries that do not reference the outer query, each run once. Step 4.4 is split into 4.4a and 4.4b (decided 2026-12-03) | query-execution | done ([archive](openspec/changes/archive/2026-12-03-zig-ctes-subqueries/)) |
-| 4.4b | Correlated subqueries | Subqueries that reference the outer query, decorrelated into semi, anti and mark joins (as DuckDB and HyPer/Umbra do for all of them) | query-execution | in progress ([change](openspec/changes/zig-correlated-subqueries/)) |
+| 4.4.1 | CTEs and uncorrelated subqueries | Non-recursive `WITH` (with `MATERIALIZED` hints); scalar, `IN`, `EXISTS` and `ANY`/`SOME`/`ALL` subqueries that do not reference the outer query, each run once. Step 4.4 is split into 4.4.1 and 4.4.2 (decided 2026-12-03) | query-execution | done ([archive](openspec/changes/archive/2026-12-03-zig-ctes-subqueries/)) |
+| 4.4.2 | Correlated subqueries | Subqueries that reference the outer query, decorrelated into semi, anti and mark joins (as DuckDB and HyPer/Umbra do for all of them) | query-execution | in progress ([change](openspec/changes/zig-correlated-subqueries/)) |
 | 4.5 | Window functions | `OVER (PARTITION BY ... ORDER BY ...)` with frames, ranking and aggregate window functions | query-execution | planned |
 | 5 | Types and naming | SQL type names in results, `typeof()`, casts between all supported types, dates, timestamps and decimals; Parquet columns of the new types (small and unsigned integers, `REAL`, binary, dates, timestamps incl. `INT96`, lists) become readable; a type registry that extensions can add types to (opened in step 19); named time zones from the operating system's `zoneinfo`; `LZ4_RAW` Parquet pages (own decoder) | sql-types, query-execution | planned |
 | 6 | In-memory tables | `CREATE TABLE` with NOT NULL, DEFAULT, PRIMARY KEY and UNIQUE, `INSERT`, `CREATE TABLE AS`, `DROP TABLE`; views and schemas; real transactions in memory (`BEGIN`/`COMMIT`/`ROLLBACK`, snapshot isolation, write conflicts fail) | catalog, table-storage | planned |
@@ -151,6 +154,8 @@ Decisions from exploration that a planned change must pick up in its
 Until 2026-12-02 steps had other numbers, which archived changes, commit
 messages and older decisions still use. Steps 6 to 8.3 were also moved up
 then, so that tables are stored durably right after the SQL core.
+On 2026-12-03 step 4.4's halves 4.4a and 4.4b became 4.4.1 and 4.4.2,
+when sub-steps stopped using letters.
 On 2026-12-03 the Extensions step moved after Users and permissions: step
 12 became 19, and steps 13 to 19 became 12 to 18. The first table maps the
 numbers used from 2026-12-02 until then, the second the older ones, to

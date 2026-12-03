@@ -9,7 +9,7 @@ in 6 of its 22 queries (Q2, Q4, Q17, Q20, Q21, Q22), and TPC-DS in many
 more. `LATERAL` derived tables are the same idea in
 `FROM`.
 
-This is roadmap step 4.4b, the second half of step 4.4 (split on
+This is roadmap step 4.4.2, the second half of step 4.4 (split on
 2026-12-03). The roadmap fixes the approach: correlated subqueries are
 decorrelated into joins, as DuckDB and HyPer/Umbra do, rather than run
 again per row.
@@ -29,7 +29,7 @@ again per row.
   the owner on 2026-12-03). The subquery is rewritten into joins and
   aggregations over the distinct outer values. It is never re-run per
   row. It is evaluated only for the outer values of the rows that reach
-  it, as 4.4a decided for uncorrelated subqueries. So `CASE WHEN x <> 'a'
+  it, as 4.4.1 decided for uncorrelated subqueries. So `CASE WHEN x <> 'a'
   THEN (SELECT CAST(o.x AS INT)) END` over `'a'` and `'2'` returns NULL
   and `2`, as in PostgreSQL 18.7. DuckDB 2.0.1 fails there (tested),
   because it decorrelates over all outer values first. Equality
@@ -92,7 +92,7 @@ None.
 - `LATERAL` before anything but a parenthesized query (`LATERAL
   read_parquet(...)`, table functions): that is a `syntax` error.
 - Implicit `LATERAL` (DuckDB's behavior without the keyword).
-- Row-valued subqueries (`(a, b) IN (SELECT ...)`), as in 4.4a.
+- Row-valued subqueries (`(a, b) IN (SELECT ...)`), as in 4.4.1.
 - `WITH RECURSIVE` (step 9).
 - Window functions (step 4.5). Per-outer-row `ORDER BY ... LIMIT` is
   done by this change's own per-group limit, not by `row_number()`.

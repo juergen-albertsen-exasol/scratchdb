@@ -44,7 +44,7 @@
 
 - [ ] 7.1 `AGENTS.md`: "Repository layout" (`plan/` mentions decorrelation), engine notes (parameters and frames in the binder, `decorrelate.zig`, domains, the runner's correlated entries, kept builds, the dependent join)
 - [ ] 7.2 `README.md`: correlated subqueries, outer aggregates and `LATERAL` in the SQL section, with the deviations (evaluated only for rows that reach them; `LIMIT` cannot be correlated; `lateral` not reserved; comma items across `RIGHT`/`FULL` `LATERAL`)
-- [ ] 7.3 `ROADMAP.md`: step 4.4b in progress when proposing (done); when archiving, step 4.4b done and step 4.5 next
+- [ ] 7.3 `ROADMAP.md`: step 4.4.2 in progress when proposing (done); when archiving, step 4.4.2 done and step 4.5 next
 - [ ] 7.4 Record in `design.md` anything implementation changed
 
 ## 8. Verification

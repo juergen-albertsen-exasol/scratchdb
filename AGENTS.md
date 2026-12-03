@@ -156,7 +156,9 @@ openspec/
 
 1. **Explore** (optional) — `/opsx:explore` to think through an idea without writing code.
    Record decisions that no change holds yet in the "Decided, not yet in a
-   change" table of `ROADMAP.md`; split large steps into sub-steps there.
+   change" table of `ROADMAP.md`; split large steps into sub-steps there,
+   numbered with dots (`4.4.1`, `4.4.2`), never letters (rule at the top of
+   `ROADMAP.md`).
    See "Making decisions" below for how to put a decision to the owner.
 2. **Propose** — `/opsx:propose "<idea>"` creates `openspec/changes/<name>/` with
    proposal, delta specs, design and tasks. Review and edit these by hand until
@@ -435,7 +437,7 @@ implements each, are in `known_labels` (`src/slt/runner.zig`); an unknown
 label fails the run. A change that implements a feature adds its label to
 `SessionEngine.supported` (`src/slt.zig`). Remove the `onlyif` lines once a
 label is supported. Labels: `order_by`, `limit` (step 4.1);
-`aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4a); `window` (step 4.5); `types` (step 5); `settings`,
+`aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5); `types` (step 5); `settings`,
 `introspection` (step 11); `tables`, `transactions` (step 6); `copy` (step 7);
 `memory_limit` (step 12); `server` (step 14).
 
