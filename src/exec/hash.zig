@@ -5,7 +5,7 @@
 //! equals 0.0. Values compared or hashed together have the same type.
 //!
 //! `GroupTable` is the hash table of distinct rows that `DISTINCT` and hash
-//! aggregation share (design D4 of zig-aggregation).
+//! aggregation share (design D4 of zig-aggregation), and the build table of hash joins.
 const std = @import("std");
 const types = @import("../types.zig");
 const vector = @import("vector.zig");
@@ -157,6 +157,23 @@ pub const GroupTable = struct {
         return .{ .id = @intCast(t.refs.items.len - 1), .new = true };
     }
 
+    /// The id of the committed row equal to row `i` of `columns`, if any
+    /// (a lookup without insert, for join probes).
+    pub fn find(t: *const GroupTable, columns: []const Vector, i: u32) ?u32 {
+        if (t.table.len == 0) return null;
+        const h = hashRow(columns, i);
+        const mask = t.table.len - 1;
+        var pos = h & mask;
+        while (t.table[pos] != 0) : (pos = (pos + 1) & mask) {
+            const k = t.table[pos] - 1;
+            if (t.hashes.items[k] != h) continue;
+            const r = t.refs.items[k];
+            if (r.chunk == pending) continue;
+            if (equalRows(t.chunks.items[r.chunk], r.row, columns, i)) return k;
+        }
+        return null;
+    }
+
     /// Copies the rows added since the last commit: rows `sel` of
     /// `columns`, in the order they were added.
     pub fn commit(t: *GroupTable, columns: []const Vector, sel: []const u16) error{OutOfMemory}!void {
@@ -288,4 +305,13 @@ test "group table: ids in insertion order, rows survive their batch" {
     try testing.expectEqual(types.Value.null, r1.columns[0].get(r1.row));
     const r3 = t.row(3);
     try testing.expectEqualStrings("y", r3.columns[0].get(r3.row).varchar);
+    // Lookups without insert.
+    var probe = try Vector.init(a, .varchar, 3);
+    try probe.set(a, 0, .{ .varchar = "y" });
+    try probe.set(a, 2, .{ .varchar = "absent" });
+    const pc = [_]Vector{probe};
+    try testing.expectEqual(3, t.find(&pc, 0).?);
+    try testing.expectEqual(1, t.find(&pc, 1).?);
+    try testing.expectEqual(null, t.find(&pc, 2));
+    try testing.expectEqual(4, t.count());
 }

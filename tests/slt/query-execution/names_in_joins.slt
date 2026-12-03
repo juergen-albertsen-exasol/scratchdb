@@ -1,0 +1,34 @@
+# spec: openspec/specs/query-execution/spec.md — Names in joins
+# (column names: Zig tests in src/plan/binder.zig)
+
+# Scenario: Qualified and unqualified names
+query TTI
+SELECT x, r.y, l.k AS lk FROM (VALUES (1, 'a')) AS l(k, x) JOIN (VALUES (1, 'b')) AS r(k, y) ON l.k = r.k
+----
+a b 1
+
+# Scenario: Ambiguous column
+query error Error \[binding\]: .*ambiguous
+SELECT k FROM (VALUES (1)) AS l(k) JOIN (VALUES (1)) AS r(k) ON l.k = r.k
+
+# Scenario: Star over a join
+query ITIT
+SELECT * FROM (VALUES (1, 'a')) AS l(k, x) JOIN (VALUES (1, 'b')) AS r(k, y) ON l.k = r.k
+----
+1 a 1 b
+
+query ITT
+SELECT r.*, l.x FROM (VALUES (1, 'a')) AS l(k, x) JOIN (VALUES (1, 'b')) AS r(k, y) ON l.k = r.k
+----
+1 b a
+
+# Scenario: Same alias twice
+query error Error \[binding\]: .*"a".*more than once
+SELECT * FROM (VALUES (1)) AS a(x), (VALUES (2)) AS A(y)
+
+query error Error \[binding\]: .*people.*more than once
+SELECT count(*) FROM 'testdata/people.parquet' JOIN 'testdata/people.parquet' ON true
+
+# Scenario: Condition referencing a later table
+query error Error \[binding\]: .*"c"
+SELECT * FROM (VALUES (1)) AS a(x) JOIN (VALUES (1)) AS b(y) ON a.x = c.z JOIN (VALUES (1)) AS c(z) ON true

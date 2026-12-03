@@ -330,6 +330,42 @@ which we do not follow.
 | condition referencing a table not visible to it | binding | the alias |
 | right/full join referencing an earlier comma item | binding | the alias |
 
+## Implementation notes
+
+What implementation changed or settled, against the decisions above:
+
+- **D3, scope columns:** `ScopeColumn` gained `index` and `merged_away`,
+  but no `table`: aliases are unique within a `FROM` (decision 5), so the
+  qualifier identifies the table. `Binder.from_aliases` holds every alias
+  of the `FROM` for the "cannot be referenced in this JOIN condition"
+  message.
+- **D6, how the earlier comma items are seen:** they are a fallback scope
+  (`Scope.fallback`), searched only when the join's own two sides have no
+  match, so a name both have means the item's own column (as PostgreSQL
+  scopes it). A reference marks `Binder.lateral` and aborts the item; the
+  item is then bound again with the earlier items cross-joined to its
+  leftmost table.
+- **D6, the path check covers the whole leftmost path of the item**, not
+  only the joins up to the referencing one: a right or full join *above*
+  the referencing join changes the result too. DuckDB 2.0.1 (tested):
+  `FROM (VALUES (1), (2)) a(x), (VALUES (10)) b(y) JOIN (VALUES (1)) c(z)
+  ON a.x = c.z RIGHT JOIN (VALUES (5)) d(w) ON true` gives `(1, 10, 1, 5)`
+  and `(2, NULL, NULL, 5)` (lateral reading), which rebinding cannot give.
+  Such queries are the `binding` error of D6; a test pins it.
+- **D2:** `bound.Join` has a binder-only `pending` list (the condition's
+  conjuncts until `joins.finish` splits them), and the join inputs are
+  mutable `*Query` so pushdown can add to their filters.
+- **D5:** `hash.GroupTable` gained `find` (lookup without insert) for the
+  probe. The operator's tests run SQL through the pipeline with the
+  testing allocator (`src/exec/pipeline.zig`), including an
+  out-of-memory loop over a join query; expected values of the larger
+  ones were computed with DuckDB 2.0.1.
+- **Spec correction:** the scenario "Several USING columns" had a right
+  row `(1, 2, 'r')` for `r(b, a, y)`, which is `a = 2, b = 1` and matches
+  no left row (DuckDB 2.0.1 returns no rows). The row is now `(2, 1, 'r')`,
+  so the scenario shows what it meant to: the columns are matched by
+  name, in another order on the right.
+
 ## Risks / Trade-offs
 
 - [The build side is the right input, as written] → A large right input

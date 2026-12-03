@@ -12,15 +12,17 @@ Its target behavior is specified in `openspec/reference/`. It is at the beginnin
 `SELECT` and `VALUES` with `WHERE`, `GROUP BY` and `HAVING` (`count`,
 `sum`, `avg`, `min`, `max`, also with `DISTINCT`), `SELECT DISTINCT`,
 `ORDER BY`, `LIMIT` and `OFFSET`, expressions over literals (including
-`BETWEEN` and `IN` lists), one derived table, or Parquet files, and scalar
-and aggregate functions from extensions loaded with `LOAD`; joins, tables
-and the server come with the next roadmap steps.
+`BETWEEN` and `IN` lists), joins (inner, left, right, full and cross, with
+`ON`, `USING` or `NATURAL`, and comma lists) of derived tables and Parquet
+files, and scalar and aggregate functions from extensions loaded with
+`LOAD`; subqueries, tables and the server come with the next roadmap steps.
 
 ```sh
 scratchdb -c "SELECT 1 + 2 AS three, 'a' || 'b' AS s"
 scratchdb -c "SELECT name, age + 1 AS next FROM 'testdata/people.parquet' WHERE age IS NOT NULL"
 scratchdb -c "SELECT n, s FROM 'testdata/many_rows.parquet' WHERE n BETWEEN 10 AND 99 ORDER BY s DESC LIMIT 3"
 scratchdb -c "SELECT region, count(*) AS n, sum(amount) AS total FROM 'testdata/sales/*.parquet' GROUP BY region ORDER BY total DESC"
+scratchdb -c "SELECT p.name, v.tag FROM 'testdata/people.parquet' AS p LEFT JOIN (VALUES (1, 'x')) AS v(id, tag) USING (id)"
 echo "SELECT x, x / 3 AS third FROM (VALUES (1), (2)) AS t(x);" | scratchdb --format csv
 scratchdb -c "SELECT 1 AS a; SELECT 2 AS b" --format json
 ```
@@ -126,7 +128,13 @@ The SQL dialect aims to do what people and agents expect:
 - `GROUP BY` takes positions (`GROUP BY 1`), select-list aliases and
   expressions; `HAVING` may use select-list aliases (`HAVING n > 1` with
   `count(*) AS n`); a column that is neither grouped nor aggregated is an
-  error that names it.
+  error that names it;
+- joins match a pair only when the condition is true, so NULL keys never
+  match; `USING (k)` merges `k` into one column (`l.k` and `r.k` stay
+  addressable); `NATURAL JOIN` of tables without a shared column name is
+  an error that suggests `CROSS JOIN`, not a silent cross product; in
+  `FROM a, b JOIN c ON ...` the condition may also use `a`, as DuckDB and
+  SQLite allow; the same alias twice in one `FROM` is an error.
 
 - How we work and test: [AGENTS.md](AGENTS.md)
 - What the Zig engine does today: [openspec/specs/](openspec/specs/)

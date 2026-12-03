@@ -98,3 +98,9 @@ query II
 SELECT x % 2 AS p, count(*) AS n FROM (VALUES (1), (2), (3), (4), (5)) AS t(x) WHERE x > 1 GROUP BY p HAVING count(*) > 1 ORDER BY p DESC LIMIT 1
 ----
 1 2
+
+# Scenario: Several items in FROM
+query II
+SELECT a.x, b.y FROM (VALUES (1)) AS a(x) JOIN (VALUES (2)) AS b(y) ON true, (VALUES (3)) AS c(z)
+----
+1 2

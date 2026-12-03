@@ -1,0 +1,33 @@
+# spec: openspec/specs/query-execution/spec.md — Join pushdown
+# testdata/pruning.parquet: its second row group cannot be read, so a query
+# that reads it fails with category io.
+
+# Scenario: WHERE prunes one side of a join
+query IT
+SELECT p.n, v.t FROM 'testdata/pruning.parquet' AS p JOIN (VALUES (1, 'one')) AS v(n, t) ON p.n = v.n WHERE p.n < 3
+----
+1 one
+
+query IT
+SELECT p.n, v.t FROM 'testdata/pruning.parquet' AS p, (VALUES (1, 'one')) AS v(n, t) WHERE p.n = v.n AND p.n < 3
+----
+1 one
+
+# Scenario: ON prunes the NULL-supplying side
+query II rowsort
+SELECT v.n, p.n FROM (VALUES (1), (2000)) AS v(n) LEFT JOIN 'testdata/pruning.parquet' AS p ON p.n = v.n AND p.n < 3
+----
+1 1
+2000 NULL
+
+# Scenario: WHERE on the preserved side of an outer join prunes it
+query IT rowsort
+SELECT p.n, v.t FROM 'testdata/pruning.parquet' AS p LEFT JOIN (VALUES (1, 'one')) AS v(n, t) ON p.n = v.n WHERE p.n < 3
+----
+0 NULL
+1 one
+2 NULL
+
+# Scenario: ON does not filter the preserved side
+query error Error \[io\]:
+SELECT count(*) FROM 'testdata/pruning.parquet' AS p LEFT JOIN (VALUES (1)) AS v(n) ON p.n = v.n AND p.n < 3

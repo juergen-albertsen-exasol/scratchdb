@@ -9,6 +9,7 @@ const ast = @import("../sql/ast.zig");
 const bound = @import("bound.zig");
 const partition = @import("partition.zig");
 const functions = @import("functions.zig");
+const joins = @import("joins.zig");
 const parquet = @import("../parquet.zig");
 const fs = @import("../fs.zig");
 const SqlType = types.SqlType;
@@ -38,6 +39,12 @@ const ScopeColumn = struct {
     name: []const u8,
     qualifier: ?[]const u8,
     type: SqlType,
+    /// The column of the source's row it stands for (the scope's order is
+    /// the order of `*`, which differs from the row's for joins).
+    index: u32 = 0,
+    /// A `USING` column of one side of a join: found only when qualified,
+    /// left out of `*`, kept in `t.*` (design D3 of zig-joins).
+    merged_away: bool = false,
     /// For a Parquet column of a type scratchdb cannot read: the Parquet
     /// type. Using the column is an error.
     unsupported: ?[]const u8 = null,
@@ -51,7 +58,19 @@ const Scope = struct {
     /// Select-list aliases usable in `ORDER BY` expressions, for names no
     /// column of `columns` has (design D2).
     aliases: []const Alias = &.{},
+    /// In a JOIN condition after a comma: the columns of the items before
+    /// the comma, found only when `columns` has no match (design D6 of
+    /// zig-joins).
+    fallback: []const ScopeColumn = &.{},
 };
+
+/// The source column `index` stands for: the name of its scope column.
+fn nameOf(columns: []const ScopeColumn, index: u32) []const u8 {
+    for (columns) |c| {
+        if (c.index == index) return c.name;
+    }
+    return "";
+}
 
 const Alias = struct {
     name: []const u8,
@@ -70,46 +89,6 @@ const AggScope = union(enum) {
 };
 
 const AstCall = @FieldType(ast.Expr.Kind, "call");
-
-/// Marks the source columns `e` references.
-fn markColumns(e: *const bound.Expr, read: []bool) void {
-    switch (e.kind) {
-        .constant => {},
-        .column => |i| read[i] = true,
-        .neg, .not, .cast => |o| markColumns(o, read),
-        .arith => |x| {
-            markColumns(x.left, read);
-            markColumns(x.right, read);
-        },
-        .compare => |x| {
-            markColumns(x.left, read);
-            markColumns(x.right, read);
-        },
-        .logic => |x| {
-            markColumns(x.left, read);
-            markColumns(x.right, read);
-        },
-        .concat => |x| {
-            markColumns(x.left, read);
-            markColumns(x.right, read);
-        },
-        .is_null => |x| markColumns(x.operand, read),
-        .case => |x| {
-            for (x.whens) |w| {
-                markColumns(w.condition, read);
-                markColumns(w.result, read);
-            }
-            if (x.else_result) |r| markColumns(r, read);
-        },
-        .call => |x| for (x.args) |arg| markColumns(arg, read),
-        .external_call => |x| for (x.args) |arg| markColumns(arg, read),
-        .in_list => |x| {
-            markColumns(x.operand, read);
-            for (x.items) |item| markColumns(item, read);
-        },
-        .aggregate => {},
-    }
-}
 
 /// Whether `e` contains an aggregate call.
 fn hasAggregate(e: *const bound.Expr) bool {
@@ -370,6 +349,18 @@ const Binder = struct {
     /// While a `GROUP BY` expression is bound: the select-list aliases,
     /// which it cannot use (a name that is one gets a hint).
     group_aliases: []const Alias = &.{},
+    /// Every table alias of the `FROM` being bound, also those not visible
+    /// yet (messages).
+    from_aliases: []const []const u8 = &.{},
+    /// While a comma item of a `FROM` is bound: the columns of the items
+    /// before it (design D6 of zig-joins).
+    outer: ?[]const ScopeColumn = null,
+    /// While a JOIN condition is bound: whether it may reference the items
+    /// before a comma, and the join's keyword (messages).
+    join_condition: ?struct { lateral_ok: bool, keyword: []const u8 } = null,
+    /// Set when a JOIN condition referenced an item before a comma: that
+    /// item's alias; the item is then bound again (design D6).
+    lateral: ?[]const u8 = null,
 
     fn newExpr(b: *Binder, e: bound.Expr) Error!*const bound.Expr {
         const p = try b.arena.create(bound.Expr);
@@ -447,7 +438,7 @@ const Binder = struct {
             try projections.append(b.arena, try b.newExpr(.{ .type = t, .span = v.span, .kind = .{ .column = @intCast(i) } }));
             const name = try std.fmt.allocPrint(b.arena, "column{d}", .{i + 1});
             try columns.append(b.arena, .{ .name = name, .type = t });
-            sc.* = .{ .name = name, .qualifier = null, .type = t };
+            sc.* = .{ .name = name, .qualifier = null, .type = t, .index = @intCast(i) };
         }
         const visible = columns.items.len;
         const saved = b.agg;
@@ -546,13 +537,13 @@ const Binder = struct {
         defer b.agg = saved_agg;
         var source: bound.Source = .one_row;
         var scope: Scope = .{ .columns = &.{}, .has_from = false };
-        if (s.from) |from| {
-            const derived = try b.tableRef(from);
+        var source_types: []const SqlType = &.{};
+        if (s.from.len > 0) {
+            const derived = try b.fromList(s.from);
             source = derived.source;
             scope = .{ .columns = derived.columns, .has_from = true };
+            source_types = derived.types;
         }
-        const source_types = try b.arena.alloc(SqlType, scope.columns.len);
-        for (scope.columns, source_types) |c, *t| t.* = c.type;
 
         var filter: ?*const bound.Expr = null;
         if (s.where) |w| {
@@ -563,6 +554,17 @@ const Binder = struct {
             }
             filter = condition;
         }
+        if (source == .join) {
+            // Distribute WHERE over the join tree, then split the joins'
+            // conditions (design D4 of zig-joins).
+            var list: std.ArrayList(*const bound.Expr) = .empty;
+            if (filter) |f| try joins.conjuncts(b.arena, f, &list);
+            filter = null;
+            for (list.items) |c| {
+                if (try joins.pushWhere(b.arena, source.join, c)) |stays| filter = try joins.andOf(b.arena, filter, stays);
+            }
+            try joins.finish(b.arena, source.join);
+        }
 
         var aggregates: std.ArrayList(bound.AggregateCall) = .empty;
         b.agg = .{ .collect = &aggregates };
@@ -572,16 +574,16 @@ const Binder = struct {
         for (s.items) |item| switch (item) {
             .star => |span| {
                 if (!scope.has_from) return b.d.fail(.binding, "SELECT * needs a FROM clause", .{});
-                for (scope.columns, 0..) |c, i| {
-                    if (!c.virtual) try b.addColumnRef(&projections, &columns, c, i, span);
+                for (scope.columns) |c| {
+                    if (!c.virtual and !c.merged_away) try b.addColumnRef(&projections, &columns, c, span);
                 }
             },
             .qualified_star => |qs| {
                 var any = false;
-                for (scope.columns, 0..) |c, i| {
+                for (scope.columns) |c| {
                     if (c.virtual) continue;
                     if (c.qualifier) |q| if (std.ascii.eqlIgnoreCase(q, qs.qualifier.value)) {
-                        try b.addColumnRef(&projections, &columns, c, i, qs.span);
+                        try b.addColumnRef(&projections, &columns, c, qs.span);
                         any = true;
                     };
                 }
@@ -593,7 +595,7 @@ const Binder = struct {
                 const name = if (e.alias) |alias|
                     alias.value
                 else if (e.expr.kind == .column and bound_expr.kind == .column)
-                    scope.columns[bound_expr.kind.column].name
+                    nameOf(scope.columns, bound_expr.kind.column)
                 else
                     try b.expressionName(e.expr.span, columns.items);
                 try projections.append(b.arena, bound_expr);
@@ -629,20 +631,20 @@ const Binder = struct {
             if (having) |h| having = try b.grouped(h, g, scope);
             aggregation = g;
         }
-        if (source == .parquet) {
+        if (source == .parquet or source == .join) {
             // Only the columns the query uses are read.
-            const read = try b.arena.alloc(bool, scope.columns.len);
+            const read = try b.arena.alloc(bool, source_types.len);
             @memset(read, false);
-            if (filter) |f| markColumns(f, read);
+            if (filter) |f| joins.markColumns(f, read);
             if (aggregation) |g| {
-                for (g.keys) |k| markColumns(k, read);
+                for (g.keys) |k| joins.markColumns(k, read);
                 for (g.aggregates) |agg| {
-                    for (agg.args) |arg| markColumns(arg, read);
+                    for (agg.args) |arg| joins.markColumns(arg, read);
                 }
             } else {
-                for (projections.items) |p| markColumns(p, read);
+                for (projections.items) |p| joins.markColumns(p, read);
             }
-            source.parquet.read = read;
+            try joins.markRead(b.arena, &source, read);
         }
         return .{
             .source = source,
@@ -712,7 +714,7 @@ const Binder = struct {
             .constant => return e,
             .aggregate => |j| return b.newExpr(.{ .type = e.type, .span = e.span, .kind = .{ .column = @intCast(g.keys.len + j) } }),
             .column => |i| {
-                const name = scope.columns[i].name;
+                const name = nameOf(scope.columns, i);
                 return b.d.failHint(.binding, "column \"{s}\" must appear in GROUP BY or be used in an aggregate function", .{name}, "add {s} to GROUP BY, or use it inside an aggregate function such as max({s})", .{ name, name });
             },
             .neg => |o| out.kind = .{ .neg = try b.grouped(o, g, scope) },
@@ -741,9 +743,9 @@ const Binder = struct {
         return out;
     }
 
-    fn addColumnRef(b: *Binder, projections: *std.ArrayList(*const bound.Expr), columns: *std.ArrayList(bound.Column), c: ScopeColumn, i: usize, span: ast.Span) Error!void {
+    fn addColumnRef(b: *Binder, projections: *std.ArrayList(*const bound.Expr), columns: *std.ArrayList(bound.Column), c: ScopeColumn, span: ast.Span) Error!void {
         try b.checkSupported(c);
-        try projections.append(b.arena, try b.newExpr(.{ .type = c.type, .span = span, .kind = .{ .column = @intCast(i) } }));
+        try projections.append(b.arena, try b.newExpr(.{ .type = c.type, .span = span, .kind = .{ .column = c.index } }));
         try columns.append(b.arena, .{ .name = c.name, .type = c.type });
     }
 
@@ -779,7 +781,10 @@ const Binder = struct {
 
     const Derived = struct {
         source: bound.Source,
+        /// In the order of `*` (design D3 of zig-joins).
         columns: []const ScopeColumn,
+        /// The types of the source's row.
+        types: []const SqlType,
     };
 
     fn tableRef(b: *Binder, ref: ast.TableRef) Error!Derived {
@@ -819,14 +824,14 @@ const Binder = struct {
                     .string => |v| v,
                     else => return b.d.fail(.binding, "read_parquet needs a string literal path, not {s}", .{b.spanText(f.args[0].span)}),
                 };
-                default_alias = "read_parquet";
+                default_alias = defaultAlias(ref);
                 source = .{ .parquet = try b.parquetFiles(path) };
             },
             .path => |p| {
                 if (!std.ascii.endsWithIgnoreCase(p, ".parquet")) {
                     return b.d.failHint(.binding, "cannot read \"{s}\": only .parquet files can be queried by path", .{p}, "read_parquet('{s}') reads a Parquet file of any name", .{p});
                 }
-                default_alias = if (fs.glob.isPattern(p)) p else std.fs.path.stem(p);
+                default_alias = defaultAlias(ref);
                 source = .{ .parquet = try b.parquetFiles(p) };
             },
         }
@@ -855,10 +860,20 @@ const Binder = struct {
         }
         for (ref.columns, 0..) |c, i| names.items[i] = c.value;
         const columns = try b.arena.alloc(ScopeColumn, names.items.len);
-        for (columns, names.items, column_types.items) |*c, n, t| c.* = .{ .name = n, .qualifier = alias, .type = t };
+        for (columns, names.items, column_types.items, 0..) |*c, n, t, i| c.* = .{ .name = n, .qualifier = alias, .type = t, .index = @intCast(i) };
         for (unsupported.items) |u| columns[u.index].unsupported = u.type;
         if (virtual) |i| columns[i].virtual = true;
-        return .{ .source = source, .columns = columns };
+        return .{ .source = source, .columns = columns, .types = column_types.items };
+    }
+
+    /// The alias a table reference has without `AS`: a Parquet path's file
+    /// name without extension (or the pattern), `read_parquet`.
+    fn defaultAlias(ref: ast.TableRef) ?[]const u8 {
+        return switch (ref.kind) {
+            .function => |f| if (std.ascii.eqlIgnoreCase(f.name.value, "read_parquet")) "read_parquet" else null,
+            .path => |p| if (fs.glob.isPattern(p)) p else std.fs.path.stem(p),
+            else => null,
+        };
     }
 
     /// The files a path or glob pattern names, their footers and the table
@@ -993,37 +1008,293 @@ const Binder = struct {
 
     // Names -------------------------------------------------------------
 
-    fn resolveColumn(b: *Binder, qualifier: ?ast.Name, name: ast.Name, scope: Scope) Error!u32 {
+    fn resolveColumn(b: *Binder, qualifier: ?ast.Name, name: ast.Name, scope: Scope) Error!ScopeColumn {
+        if (try b.findColumn(qualifier, name, scope.columns)) |c| return c;
+        if (scope.fallback.len > 0) {
+            if (try b.findColumn(qualifier, name, scope.fallback)) |c| return b.commaReference(c, name);
+        }
+        if (qualifier) |q| if (!qualifierKnown(q.value, scope.columns)) {
+            for (b.from_aliases) |alias| {
+                if (std.ascii.eqlIgnoreCase(alias, q.value)) {
+                    return b.d.failHint(.binding, "table \"{s}\" cannot be referenced in this JOIN condition", .{q.value}, "a JOIN condition can use only the tables of its own two sides", .{});
+                }
+            }
+            return b.d.fail(.binding, "table \"{s}\" is not in FROM", .{q.value});
+        };
+        return b.d.fail(.binding, "column \"{s}\" does not exist", .{name.value});
+    }
+
+    fn qualifierKnown(q: []const u8, columns: []const ScopeColumn) bool {
+        for (columns) |c| {
+            if (c.qualifier) |cq| if (std.ascii.eqlIgnoreCase(cq, q)) return true;
+        }
+        return false;
+    }
+
+    /// The column a name means among `columns` ("Name matching": the same
+    /// spelling first, else case-insensitively); null if none. An
+    /// unqualified name skips the `USING` columns merged away.
+    fn findColumn(b: *Binder, qualifier: ?ast.Name, name: ast.Name, columns: []const ScopeColumn) Error!?ScopeColumn {
         var candidates: std.ArrayList(u32) = .empty;
-        var qualifier_known = qualifier == null;
-        for (scope.columns, 0..) |c, i| {
+        for (columns, 0..) |c, i| {
             if (qualifier) |q| {
                 const cq = c.qualifier orelse continue;
                 if (!std.ascii.eqlIgnoreCase(cq, q.value)) continue;
-                qualifier_known = true;
-            }
+            } else if (c.merged_away) continue;
             if (std.ascii.eqlIgnoreCase(c.name, name.value)) try candidates.append(b.arena, @intCast(i));
         }
-        if (!qualifier_known) return b.d.fail(.binding, "table \"{s}\" is not in FROM", .{qualifier.?.value});
         var exact: ?u32 = null;
         var exact_count: usize = 0;
         for (candidates.items) |i| {
-            if (std.mem.eql(u8, scope.columns[i].name, name.value)) {
+            if (std.mem.eql(u8, columns[i].name, name.value)) {
+                exact = i;
+                exact_count += 1;
+            }
+        }
+        if (exact_count == 1) return columns[exact.?];
+        if (exact_count > 1) return b.d.fail(.binding, "column reference \"{s}\" is ambiguous", .{name.value});
+        if (candidates.items.len == 1) return columns[candidates.items[0]];
+        if (candidates.items.len > 1) {
+            var list: std.ArrayList(u8) = .empty;
+            for (candidates.items, 0..) |i, n| {
+                try list.print(b.arena, "{s}\"{s}\"", .{ if (n == 0) "" else ", ", columns[i].name });
+            }
+            return b.d.failHint(.binding, "column reference \"{s}\" matches {s}", .{ name.value, list.items }, "write the name with its exact spelling in double quotes", .{});
+        }
+        return null;
+    }
+
+    /// A JOIN condition referenced a column of an item before a comma
+    /// (design D6 of zig-joins): if the join allows it, the item is bound
+    /// again with the earlier items on its leftmost side; otherwise it
+    /// would need `LATERAL`, an error.
+    fn commaReference(b: *Binder, c: ScopeColumn, name: ast.Name) Error {
+        const table = c.qualifier orelse name.value;
+        const jc = b.join_condition orelse return b.d.fail(.internal, "reference to \"{s}\" outside a JOIN condition", .{table});
+        if (jc.lateral_ok) {
+            b.lateral = table;
+            return b.d.fail(.internal, "JOIN condition references \"{s}\" before a comma", .{table});
+        }
+        return b.commaError(table, jc.keyword);
+    }
+
+    fn commaError(b: *Binder, table: []const u8, keyword: []const u8) Error {
+        return b.d.failHint(.binding, "table \"{s}\" comes before a comma and cannot be referenced in the condition of this {s}", .{ table, keyword }, "write the join without the comma (FROM {s} CROSS JOIN ...), or move the condition to WHERE", .{table});
+    }
+
+    // FROM lists and joins ------------------------------------------------
+
+    /// Binds the items of a `FROM` list, combined left to right as cross
+    /// joins (design D3 of zig-joins).
+    fn fromList(b: *Binder, items: []const ast.FromItem) Error!Derived {
+        var aliases: std.ArrayList([]const u8) = .empty;
+        for (items) |it| try collectAliases(b.arena, it, &aliases);
+        for (aliases.items, 0..) |x, i| {
+            for (aliases.items[0..i]) |y| {
+                if (std.ascii.eqlIgnoreCase(x, y)) {
+                    return b.d.failHint(.binding, "table name \"{s}\" is used more than once in FROM", .{y}, "give each table reference its own alias with AS", .{});
+                }
+            }
+        }
+        const saved_aliases = b.from_aliases;
+        const saved_outer = b.outer;
+        defer {
+            b.from_aliases = saved_aliases;
+            b.outer = saved_outer;
+        }
+        b.from_aliases = aliases.items;
+        b.outer = null;
+        var acc = try b.fromItem(items[0], null, true);
+        for (items[1..]) |it| {
+            b.outer = acc.columns;
+            b.lateral = null;
+            const alone: ?Derived = b.fromItem(it, null, true) catch |err| blk: {
+                const table = b.lateral orelse return err;
+                b.lateral = null;
+                // The earlier items join the item's leftmost table, which
+                // is equivalent only if no right or full join is on the
+                // way up from it (design D6).
+                var spine = it;
+                while (spine == .join) : (spine = spine.join.left) {
+                    const kind = spine.join.kind;
+                    if (kind == .right or kind == .full) return b.commaError(table, kind.keyword());
+                }
+                break :blk null;
+            };
+            b.outer = null;
+            acc = if (alone) |x| try b.joinInputs(.cross, acc, x) else try b.fromItem(it, acc, true);
+        }
+        return acc;
+    }
+
+    fn collectAliases(a: std.mem.Allocator, item: ast.FromItem, out: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
+        switch (item) {
+            .table => |t| if (if (t.alias) |al| al.value else defaultAlias(t)) |alias| try out.append(a, alias),
+            .join => |j| {
+                try collectAliases(a, j.left, out);
+                try collectAliases(a, j.right, out);
+            },
+        }
+    }
+
+    /// One item: a table reference or a join tree. `prefix` (the earlier
+    /// comma items, design D6) is cross-joined to its leftmost table;
+    /// `spine` says whether this is on the leftmost path of the item.
+    fn fromItem(b: *Binder, item: ast.FromItem, prefix: ?Derived, spine: bool) Error!Derived {
+        switch (item) {
+            .table => |t| {
+                const d = try b.tableRef(t);
+                if (prefix) |p| return b.joinInputs(.cross, p, d);
+                return d;
+            },
+            .join => |j| {
+                const l = try b.fromItem(j.left, prefix, spine);
+                const r = try b.fromItem(j.right, null, false);
+                return b.join(j, l, r, spine);
+            },
+        }
+    }
+
+    /// A join without a condition of two bound inputs.
+    fn joinInputs(b: *Binder, kind: ast.JoinKind, l: Derived, r: Derived) Error!Derived {
+        const j: ast.Join = .{ .kind = kind, .left = undefined, .right = undefined, .condition = .none, .span = .{ .start = 0, .end = 0 } };
+        return b.join(&j, l, r, false);
+    }
+
+    /// A query level that passes an input's rows on unchanged (design D2).
+    fn inputQuery(b: *Binder, d: Derived) Error!*bound.Query {
+        const projections = try b.arena.alloc(*const bound.Expr, d.types.len);
+        const columns = try b.arena.alloc(bound.Column, d.types.len);
+        for (projections, columns, d.types, 0..) |*p, *c, t, i| {
+            p.* = try b.newExpr(.{ .type = t, .span = .{ .start = 0, .end = 0 }, .kind = .{ .column = @intCast(i) } });
+            c.* = .{ .name = nameOf(d.columns, @intCast(i)), .type = t };
+        }
+        const q = try b.arena.create(bound.Query);
+        q.* = .{ .source = d.source, .source_types = d.types, .filter = null, .projections = projections, .columns = columns };
+        return q;
+    }
+
+    /// Binds a join's condition over its two bound inputs (design D3).
+    fn join(b: *Binder, j: *const ast.Join, l: Derived, r: Derived, spine: bool) Error!Derived {
+        const lw: u32 = @intCast(l.types.len);
+        const rw: u32 = @intCast(r.types.len);
+        const node = try b.arena.create(bound.Join);
+        node.* = .{ .kind = j.kind, .left = try b.inputQuery(l), .right = try b.inputQuery(r) };
+        // The pair row's scope: both sides, the right one shifted.
+        const left_cols = try b.arena.dupe(ScopeColumn, l.columns);
+        const right_cols = try b.arena.dupe(ScopeColumn, r.columns);
+        for (right_cols) |*c| c.index += lw;
+        const pair_cols = try std.mem.concat(b.arena, ScopeColumn, &.{ left_cols, right_cols });
+
+        var merged: std.ArrayList(*const bound.Expr) = .empty;
+        var merged_cols: std.ArrayList(ScopeColumn) = .empty;
+        switch (j.condition) {
+            .none => {},
+            .on => |e| {
+                const saved_agg = b.agg;
+                const saved_jc = b.join_condition;
+                defer {
+                    b.agg = saved_agg;
+                    b.join_condition = saved_jc;
+                }
+                b.agg = .{ .forbidden = "JOIN conditions" };
+                b.join_condition = .{ .lateral_ok = spine and (j.kind == .inner or j.kind == .left), .keyword = j.kind.keyword() };
+                const scope: Scope = .{ .columns = pair_cols, .has_from = true, .fallback = b.outer orelse &.{} };
+                const condition = try b.booleanOperand(try b.expr(e, scope));
+                if (condition.type != .boolean) {
+                    return b.d.fail(.type, "JOIN ... ON condition must be BOOLEAN, not {f}", .{condition.type});
+                }
+                var list: std.ArrayList(*const bound.Expr) = .empty;
+                try joins.conjuncts(b.arena, condition, &list);
+                for (list.items) |c| try joins.addOn(b.arena, node, c);
+            },
+            .using, .natural => {
+                const names = if (j.condition == .using) j.condition.using else try b.naturalNames(j, l.columns, r.columns);
+                for (names, 0..) |n, i| {
+                    for (names[0..i]) |m| {
+                        if (std.ascii.eqlIgnoreCase(m.value, n.value)) {
+                            return b.d.fail(.binding, "column \"{s}\" appears more than once in USING", .{n.value});
+                        }
+                    }
+                    const li = try b.usingColumn(n, l.columns, "left");
+                    const ri = try b.usingColumn(n, r.columns, "right");
+                    try b.checkSupported(left_cols[li]);
+                    try b.checkSupported(right_cols[ri]);
+                    left_cols[li].merged_away = true;
+                    right_cols[ri].merged_away = true;
+                    const le = try b.newExpr(.{ .type = left_cols[li].type, .span = n.span, .kind = .{ .column = left_cols[li].index } });
+                    const re = try b.newExpr(.{ .type = right_cols[ri].type, .span = n.span, .kind = .{ .column = right_cols[ri].index } });
+                    // The type rules and casts of `=` (design D3 step 2).
+                    const cmp = try b.compare(.eq, le, re, n.span);
+                    try joins.addOn(b.arena, node, cmp);
+                    const x = cmp.kind.compare.left;
+                    const y = cmp.kind.compare.right;
+                    const m = switch (j.kind) {
+                        .inner, .left, .cross => x,
+                        .right => y,
+                        .full => try b.newExpr(.{ .type = x.type, .span = n.span, .kind = .{ .call = .{ .function = .coalesce, .args = try b.arena.dupe(*const bound.Expr, &.{ x, y }) } } }),
+                    };
+                    try merged_cols.append(b.arena, .{ .name = n.value, .qualifier = null, .type = m.type, .index = lw + rw + @as(u32, @intCast(i)) });
+                    try merged.append(b.arena, m);
+                }
+            },
+        }
+        node.merged = merged.items;
+        const row_types = try b.arena.alloc(SqlType, lw + rw + merged.items.len);
+        @memcpy(row_types[0..lw], l.types);
+        @memcpy(row_types[lw..][0..rw], r.types);
+        for (row_types[lw + rw ..], merged.items) |*t, m| t.* = m.type;
+        return .{
+            .source = .{ .join = node },
+            .columns = try std.mem.concat(b.arena, ScopeColumn, &.{ merged_cols.items, left_cols, right_cols }),
+            .types = row_types,
+        };
+    }
+
+    /// A `USING` name's column on one side: its index in `columns`.
+    fn usingColumn(b: *Binder, name: ast.Name, columns: []const ScopeColumn, side: []const u8) Error!usize {
+        var exact: ?usize = null;
+        var exact_count: usize = 0;
+        var any: ?usize = null;
+        var any_count: usize = 0;
+        for (columns, 0..) |c, i| {
+            if (c.merged_away or !std.ascii.eqlIgnoreCase(c.name, name.value)) continue;
+            any = i;
+            any_count += 1;
+            if (std.mem.eql(u8, c.name, name.value)) {
                 exact = i;
                 exact_count += 1;
             }
         }
         if (exact_count == 1) return exact.?;
-        if (exact_count > 1) return b.d.fail(.binding, "column reference \"{s}\" is ambiguous", .{name.value});
-        if (candidates.items.len == 1) return candidates.items[0];
-        if (candidates.items.len > 1) {
-            var list: std.ArrayList(u8) = .empty;
-            for (candidates.items, 0..) |i, n| {
-                try list.print(b.arena, "{s}\"{s}\"", .{ if (n == 0) "" else ", ", scope.columns[i].name });
-            }
-            return b.d.failHint(.binding, "column reference \"{s}\" matches {s}", .{ name.value, list.items }, "write the name with its exact spelling in double quotes", .{});
+        if (exact_count == 0 and any_count == 1) return any.?;
+        if (any_count == 0) {
+            return b.d.fail(.binding, "column \"{s}\" named in USING does not exist on the {s} side of the join", .{ name.value, side });
         }
-        return b.d.fail(.binding, "column \"{s}\" does not exist", .{name.value});
+        return b.d.failHint(.binding, "column \"{s}\" named in USING is ambiguous on the {s} side of the join", .{ name.value, side }, "write the condition with ON and qualified names", .{});
+    }
+
+    /// The column names both sides of a `NATURAL` join have, in the order
+    /// of the left side.
+    fn naturalNames(b: *Binder, j: *const ast.Join, left: []const ScopeColumn, right: []const ScopeColumn) Error![]const ast.Name {
+        var names: std.ArrayList(ast.Name) = .empty;
+        outer: for (left) |c| {
+            if (c.merged_away or c.virtual) continue;
+            for (names.items) |n| {
+                if (std.ascii.eqlIgnoreCase(n.value, c.name)) continue :outer;
+            }
+            for (right) |rc| {
+                if (rc.merged_away or rc.virtual) continue;
+                if (std.ascii.eqlIgnoreCase(rc.name, c.name)) {
+                    try names.append(b.arena, .{ .value = c.name, .quoted = false, .span = j.span });
+                    continue :outer;
+                }
+            }
+        }
+        if (names.items.len == 0) {
+            return b.d.failHint(.binding, "NATURAL JOIN found no column name that both sides have", .{}, "to combine every row with every row, write CROSS JOIN", .{});
+        }
+        return names.items;
     }
 
     // Expressions -------------------------------------------------------
@@ -1048,9 +1319,9 @@ const Binder = struct {
                         return b.d.failHint(.binding, "column \"{s}\" does not exist", .{c.name.value}, "\"{s}\" is a select-list alias; aliases can be used only as a whole GROUP BY key, not inside an expression", .{c.name.value});
                     }
                 }
-                const i = try b.resolveColumn(c.qualifier, c.name, scope);
-                try b.checkSupported(scope.columns[i]);
-                return b.newExpr(.{ .type = scope.columns[i].type, .span = span, .kind = .{ .column = i } });
+                const column = try b.resolveColumn(c.qualifier, c.name, scope);
+                try b.checkSupported(column);
+                return b.newExpr(.{ .type = column.type, .span = span, .kind = .{ .column = column.index } });
             },
             .unary => |u| {
                 const operand = try b.expr(u.operand, scope);
@@ -1135,7 +1406,7 @@ const Binder = struct {
 
     fn hasColumn(scope: Scope, name: []const u8) bool {
         for (scope.columns) |c| {
-            if (std.ascii.eqlIgnoreCase(c.name, name)) return true;
+            if (!c.merged_away and std.ascii.eqlIgnoreCase(c.name, name)) return true;
         }
         return false;
     }
@@ -2165,4 +2436,139 @@ test "grouped queries: ungrouped columns, ORDER BY, DISTINCT, Parquet columns re
         defer freeBound(r);
         for (r.plan.?.query.source.parquet.read) |x| try testing.expect(!x);
     }
+}
+
+const L = "(VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x)";
+const R = "(VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y)";
+
+test "joins: output columns, * and t.* order, merged USING columns" {
+    try expectColumns("SELECT * FROM " ++ L ++ " JOIN " ++ R ++ " ON l.k = r.k", "k | x | k | y", "BIGINT | VARCHAR | BIGINT | VARCHAR");
+    try expectColumns("SELECT r.*, l.x FROM " ++ L ++ " JOIN " ++ R ++ " ON l.k = r.k", "k | y | x", "BIGINT | VARCHAR | VARCHAR");
+    try expectColumns("SELECT * FROM " ++ L ++ " JOIN " ++ R ++ " USING (k)", "k | x | y", "BIGINT | VARCHAR | VARCHAR");
+    try expectColumns("SELECT l.* FROM " ++ L ++ " JOIN " ++ R ++ " USING (k)", "k | x", "BIGINT | VARCHAR");
+    try expectColumns("SELECT * FROM " ++ L ++ " NATURAL FULL JOIN " ++ R, "k | x | y", "BIGINT | VARCHAR | VARCHAR");
+    try expectColumns("SELECT * FROM (VALUES (1, 1, 'p')) AS l(a, b, x) JOIN (VALUES (2, 1, 'r')) AS r(b, a, y) USING (b, a)", "b | a | x | y", "BIGINT | BIGINT | VARCHAR | VARCHAR");
+    // The merged column has the type both sides are compared in.
+    try expectColumns("SELECT k, l.k, r.k FROM (VALUES (1)) AS l(k) FULL JOIN (VALUES (2.5)) AS r(k) USING (k)", "k | k | k", "DECIMAL(20,1) | BIGINT | DECIMAL(2,1)");
+    // Nested USING: the second join merges the first one's merged column.
+    try expectColumns("SELECT * FROM (VALUES (1, 'a')) AS a(k, x) JOIN (VALUES (1, 'b')) AS b(k, y) USING (k) JOIN (VALUES (1, 'c')) AS c(k, z) USING (k)", "k | x | y | z", "BIGINT | VARCHAR | VARCHAR | VARCHAR");
+    // Comma items, parenthesized joins, Parquet inputs (without the virtual filename).
+    try expectColumns("SELECT * FROM (VALUES (1)) AS a(x), ((VALUES (2)) AS b(y) CROSS JOIN (VALUES (3)) AS c(z))", "x | y | z", "BIGINT | BIGINT | BIGINT");
+    try expectColumns("SELECT * FROM 'testdata/people.parquet' AS p JOIN (VALUES (1)) AS v(id) USING (id)", "id | name | age", "BIGINT | VARCHAR | INTEGER");
+    try expectColumns("SELECT x, r.y, l.k AS lk FROM (VALUES (1, 'a')) AS l(k, x) JOIN (VALUES (1, 'b')) AS r(k, y) ON l.k = r.k", "x | y | lk", "VARCHAR | VARCHAR | BIGINT");
+}
+
+test "joins: binding errors" {
+    // Names.
+    try expectError("SELECT k FROM (VALUES (1)) AS l(k) JOIN (VALUES (1)) AS r(k) ON l.k = r.k", .binding, &.{"ambiguous"});
+    try expectError("SELECT * FROM (VALUES (1)) AS a(x), (VALUES (2)) AS A(y)", .binding, &.{ "\"a\"", "more than once", "AS" });
+    try expectError("SELECT 1 FROM 'testdata/people.parquet' JOIN 'testdata/people.parquet' ON true", .binding, &.{ "\"people\"", "more than once" });
+    try expectError("SELECT 1 FROM (VALUES (1)) AS a(x) JOIN (VALUES (1)) AS b(y) ON a.x = c.z JOIN (VALUES (1)) AS c(z) ON true", .binding, &.{ "\"c\"", "JOIN condition" });
+    try expectError("SELECT 1 FROM (VALUES (1)) AS a(x) JOIN (VALUES (1)) AS b(y) ON a.x = q.z", .binding, &.{ "\"q\"", "not in FROM" });
+    try expectError("SELECT l.k FROM " ++ L ++ " JOIN " ++ R ++ " USING (k) WHERE r.nope = 1", .binding, &.{"nope"});
+    // ON.
+    try expectError("SELECT * FROM " ++ L ++ " JOIN " ++ R ++ " ON l.k", .type, &.{ "ON", "BIGINT" });
+    try expectError("SELECT * FROM " ++ L ++ " JOIN " ++ R ++ " ON count(*) > 0", .binding, &.{ "JOIN", "count(*)" });
+    try expectError("SELECT * FROM (VALUES (1)) AS a(k) JOIN (VALUES ('1')) AS b(k) ON a.k = b.k", .type, &.{ "BIGINT", "VARCHAR" });
+    // USING and NATURAL.
+    try expectError("SELECT * FROM " ++ L ++ " JOIN " ++ R ++ " USING (x)", .binding, &.{ "\"x\"", "USING", "right" });
+    try expectError("SELECT * FROM " ++ L ++ " JOIN " ++ R ++ " USING (y)", .binding, &.{ "\"y\"", "USING", "left" });
+    try expectError("SELECT * FROM " ++ L ++ " JOIN " ++ R ++ " USING (k, K)", .binding, &.{ "\"K\"", "more than once" });
+    try expectError("SELECT * FROM (VALUES (1)) AS a(k) JOIN (VALUES (1)) AS b(k) ON true JOIN (VALUES (1)) AS c(k) USING (k)", .binding, &.{ "\"k\"", "ambiguous" });
+    try expectError("SELECT * FROM (VALUES (1)) AS a(k) JOIN (VALUES ('1')) AS b(k) USING (k)", .type, &.{ "BIGINT", "VARCHAR" });
+    try expectError("SELECT * FROM (VALUES (1)) AS a(k) NATURAL JOIN (VALUES (2)) AS b(j)", .binding, &.{ "NATURAL", "CROSS JOIN" });
+    // A merged-away column is found only qualified.
+    try expectError("SELECT * FROM " ++ L ++ " JOIN " ++ R ++ " USING (k) JOIN (VALUES (1)) AS s(z) USING (x)", .binding, &.{ "\"x\"", "right" });
+}
+
+test "joins: comma items referenced from a later ON (design D6)" {
+    // Inner and left joins on the item's leftmost path: rebound with the
+    // earlier items on the left; the condition becomes the join's key.
+    {
+        const r = try bindSql("SELECT * FROM (VALUES (1)) AS a(x), (VALUES (1)) AS b(y) LEFT JOIN (VALUES (1)) AS c(z) ON a.x = c.z");
+        defer freeBound(r);
+        const top = r.plan.?.query.source.join;
+        try testing.expectEqual(ast.JoinKind.left, top.kind);
+        try testing.expectEqual(2, top.left.columns.len);
+        try testing.expectEqual(ast.JoinKind.cross, top.left.source.join.kind);
+        try testing.expectEqual(1, top.left_keys.len);
+        try testing.expectEqual(0, top.left_keys[0].kind.column);
+        try testing.expectEqual(0, top.right_keys[0].kind.column);
+    }
+    // Without a reference: a cross join of the items, the right join inside.
+    {
+        const r = try bindSql("SELECT * FROM (VALUES (1)) AS a(x), (VALUES (10)) AS b(y) RIGHT JOIN (VALUES (10)) AS c(z) ON b.y = c.z");
+        defer freeBound(r);
+        const top = r.plan.?.query.source.join;
+        try testing.expectEqual(ast.JoinKind.cross, top.kind);
+        try testing.expectEqual(ast.JoinKind.right, top.right.source.join.kind);
+    }
+    // A right or full join on the way, or a join in parentheses: an error.
+    try expectError("SELECT * FROM (VALUES (1)) AS a(x), (VALUES (1)) AS b(y) RIGHT JOIN (VALUES (1)) AS c(z) ON a.x = c.z", .binding, &.{ "\"a\"", "RIGHT JOIN", "CROSS JOIN" });
+    try expectError("SELECT * FROM (VALUES (1)) AS a(x), (VALUES (1)) AS b(y) JOIN (VALUES (1)) AS c(z) ON a.x = c.z FULL JOIN (VALUES (1)) AS d(w) ON true", .binding, &.{ "\"a\"", "FULL JOIN" });
+    try expectError("SELECT * FROM (VALUES (1)) AS a(x), (VALUES (1)) AS b(y) JOIN ((VALUES (1)) AS c(z) JOIN (VALUES (1)) AS d(w) ON a.x = d.w) ON true", .binding, &.{"\"a\""});
+    // A name both the item and an earlier item have means the item's own.
+    {
+        const r = try bindSql("SELECT * FROM (VALUES (1)) AS a(z), (VALUES (1)) AS b(y) JOIN (VALUES (1)) AS c(z) ON y = z");
+        defer freeBound(r);
+        try testing.expectEqual(ast.JoinKind.cross, r.plan.?.query.source.join.kind);
+    }
+    // Derived tables do not see the earlier items.
+    try expectError("SELECT * FROM (VALUES (1)) AS a(x), (SELECT 1 FROM (VALUES (1)) AS b(y) JOIN (VALUES (1)) AS c(z) ON a.x = c.z) AS s", .binding, &.{"\"a\""});
+}
+
+test "joins: conditions become keys and residuals; WHERE is pushed down" {
+    const r = try bindSql("SELECT 1 FROM " ++ L ++ " JOIN " ++ R ++ " ON l.k = r.k AND r.y > l.x AND l.x <> 'z' WHERE r.y <> 'q' AND l.k + r.k > 0 AND 1 = 1");
+    defer freeBound(r);
+    const q = r.plan.?.query;
+    const j = q.source.join;
+    try testing.expectEqual(1, j.left_keys.len);
+    try testing.expectEqual(0, j.left_keys[0].kind.column);
+    try testing.expectEqual(0, j.right_keys[0].kind.column);
+    // The residual: r.y > l.x AND l.k + r.k > 0 (over the pair row).
+    try testing.expect(j.residual.?.kind == .logic);
+    // One-sided conjuncts filter the inputs, with the inputs' own indexes.
+    try testing.expectEqual(1, j.left.filter.?.kind.compare.left.kind.column);
+    try testing.expectEqual(1, j.right.filter.?.kind.compare.left.kind.column);
+    // The constant conjunct stays in the level's filter.
+    try testing.expect(q.filter.?.kind == .compare);
+
+    // Outer joins: nothing is pushed into the NULL-supplying side.
+    const o = try bindSql("SELECT 1 FROM " ++ L ++ " LEFT JOIN " ++ R ++ " ON l.k = r.k AND l.x = 'a' AND r.y = 'c' WHERE r.k IS NULL AND l.k > 0");
+    defer freeBound(o);
+    const oj = o.plan.?.query.source.join;
+    try testing.expect(oj.right.filter != null); // r.y = 'c' from ON
+    try testing.expect(oj.left.filter != null); // l.k > 0 from WHERE
+    try testing.expect(oj.residual != null); // l.x = 'a' stays in the condition
+    try testing.expect(o.plan.?.query.filter != null); // r.k IS NULL stays above
+
+    // USING on a full join: the merged column is coalesce(l.k, r.k), so a
+    // WHERE on it stays above.
+    const f = try bindSql("SELECT 1 FROM " ++ L ++ " FULL JOIN " ++ R ++ " USING (k) WHERE k > 1");
+    defer freeBound(f);
+    const fj = f.plan.?.query.source.join;
+    try testing.expectEqual(1, fj.merged.len);
+    try testing.expectEqual(bound.Function.coalesce, fj.merged[0].kind.call.function);
+    try testing.expect(fj.left.filter == null and fj.right.filter == null);
+    try testing.expect(f.plan.?.query.filter != null);
+    // On an inner join it is the left column: pushed into the left input.
+    const i = try bindSql("SELECT 1 FROM " ++ L ++ " JOIN " ++ R ++ " USING (k) WHERE k > 1");
+    defer freeBound(i);
+    try testing.expect(i.plan.?.query.source.join.left.filter != null);
+    try testing.expect(i.plan.?.query.filter == null);
+}
+
+test "joins: only used columns of joined Parquet inputs are read" {
+    const r = try bindSql("SELECT p.name FROM 'testdata/people.parquet' AS p JOIN 'testdata/people.parquet' AS q ON p.id = q.id WHERE q.age > 1");
+    defer freeBound(r);
+    const j = r.plan.?.query.source.join;
+    // people.parquet: id, name, age, then the virtual filename.
+    try testing.expectEqualSlices(bool, &.{ true, true, false, false }, j.left.source.parquet.read);
+    try testing.expectEqualSlices(bool, &.{ true, false, true, false }, j.right.source.parquet.read);
+    // A merged column read through its expression; nested joins.
+    const u = try bindSql("SELECT count(id) FROM 'testdata/people.parquet' AS p JOIN (VALUES (1)) AS v(id) USING (id) CROSS JOIN 'testdata/many_rows.parquet' AS m");
+    defer freeBound(u);
+    const top = u.plan.?.query.source.join;
+    try testing.expectEqualSlices(bool, &.{ true, false, false, false }, top.left.source.join.left.source.parquet.read);
+    for (top.right.source.parquet.read) |x| try testing.expect(!x);
 }

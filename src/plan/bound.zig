@@ -141,6 +141,42 @@ pub const Source = union(enum) {
     query: *const Query,
     /// Parquet files read as one table (design D2 of zig-parquet-file-sets).
     parquet: Parquet,
+    /// Two inputs joined (design D2 of zig-joins).
+    join: *Join,
+};
+
+/// A join of two inputs. Its output row is the left input's columns, then
+/// the right input's columns, then the merged `USING` columns; the "pair
+/// row" is the same without the merged columns.
+pub const Join = struct {
+    kind: ast.JoinKind,
+    /// The inputs, each a full query level whose projections are the
+    /// identity over its source: its `filter` holds the conjuncts pushed
+    /// into it, and a Parquet input prunes with it (design D4).
+    left: *Query,
+    right: *Query,
+    /// Hash-join keys: `left_keys[i]` (over the left input's columns)
+    /// equals `right_keys[i]` (over the right input's columns); pairwise
+    /// of one type. Empty for a nested-loop join.
+    left_keys: []const *const Expr = &.{},
+    right_keys: []const *const Expr = &.{},
+    /// The rest of the condition, over the pair row; null when the keys
+    /// are the whole condition.
+    residual: ?*const Expr = null,
+    /// The merged columns of `USING`/`NATURAL`, over the pair row.
+    merged: []const *const Expr = &.{},
+    /// Binder only: the condition's conjuncts before they are split into
+    /// keys and residual (`plan/joins.zig`).
+    pending: std.ArrayList(*const Expr) = .empty,
+
+    /// Number of columns of the left and right inputs.
+    pub fn leftWidth(j: *const Join) u32 {
+        return @intCast(j.left.columns.len);
+    }
+
+    pub fn rightWidth(j: *const Join) u32 {
+        return @intCast(j.right.columns.len);
+    }
 };
 
 pub const Parquet = struct {

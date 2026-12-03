@@ -1,5 +1,6 @@
 //! Execution: vectors and batches, kernels, the expression evaluator, push
-//! pipelines and their operators (sort, distinct, hash aggregation, limit),
+//! pipelines and their operators (sort, distinct, hash aggregation, hash and
+//! nested-loop joins, limit),
 //! hashing, the Parquet scan and its pruning, calls of functions from
 //! loaded extensions.
 //! Imports: `types`, `parquet`, `fs`, `plan`, `extension`.
@@ -14,6 +15,7 @@ pub const hash = @import("exec/hash.zig");
 pub const sort = @import("exec/sort.zig");
 pub const distinct = @import("exec/distinct.zig");
 pub const aggregate = @import("exec/aggregate.zig");
+pub const join = @import("exec/join.zig");
 
 test {
     _ = vector;
@@ -26,4 +28,5 @@ test {
     _ = sort;
     _ = distinct;
     _ = aggregate;
+    _ = join;
 }

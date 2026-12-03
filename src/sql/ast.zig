@@ -133,11 +133,46 @@ pub const TableRef = struct {
     span: Span,
 };
 
+/// One item of a `FROM` list: a table reference or a join tree.
+pub const FromItem = union(enum) {
+    table: TableRef,
+    join: *const Join,
+};
+
+pub const JoinKind = enum {
+    inner,
+    left,
+    right,
+    full,
+    cross,
+
+    /// The join as written in SQL, for messages.
+    pub fn keyword(k: JoinKind) []const u8 {
+        return switch (k) {
+            .inner => "JOIN",
+            .left => "LEFT JOIN",
+            .right => "RIGHT JOIN",
+            .full => "FULL JOIN",
+            .cross => "CROSS JOIN",
+        };
+    }
+};
+
+/// `left [NATURAL] <kind> JOIN right [ON ... | USING (...)]`.
+pub const Join = struct {
+    kind: JoinKind,
+    left: FromItem,
+    right: FromItem,
+    condition: union(enum) { none, on: *const Expr, using: []const Name, natural },
+    span: Span,
+};
+
 pub const Select = struct {
     /// `SELECT DISTINCT`; `SELECT ALL` is the default.
     distinct: bool = false,
     items: []const SelectItem,
-    from: ?TableRef,
+    /// The comma-separated items of `FROM`; empty without `FROM`.
+    from: []const FromItem = &.{},
     where: ?*const Expr,
     /// `GROUP BY` keys; empty without `GROUP BY`.
     group_by: []const *const Expr = &.{},

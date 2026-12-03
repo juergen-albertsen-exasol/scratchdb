@@ -57,10 +57,7 @@ const later_statements = [_][]const u8{
     "describe", "begin",  "start",      "commit", "end",  "rollback", "savepoint", "release", "abort", "with",
     "explain",  "attach", "checkpoint",
 };
-const later_clauses = [_][]const u8{
-    "join",      "inner",  "left",   "right",   "full", "cross", "natural", "union",
-    "intersect", "except", "window", "qualify", "on",   "using",
-};
+const later_clauses = [_][]const u8{ "union", "intersect", "except", "window", "qualify" };
 
 fn isOneOf(word: []const u8, list: []const []const u8) bool {
     for (list) |w| {
@@ -267,8 +264,13 @@ const Parser = struct {
             try items.append(p.arena, try p.selectItem());
             if (!p.eat(.comma)) break;
         }
-        var from: ?ast.TableRef = null;
-        if (p.eatKeyword("from")) from = try p.tableRef();
+        var from: std.ArrayList(ast.FromItem) = .empty;
+        if (p.eatKeyword("from")) {
+            while (true) {
+                try from.append(p.arena, try p.joinTree());
+                if (!p.eat(.comma)) break;
+            }
+        }
         var where: ?*const ast.Expr = null;
         if (p.eatKeyword("where")) where = try p.expr(0);
         var group_by: std.ArrayList(*const ast.Expr) = .empty;
@@ -285,7 +287,7 @@ const Parser = struct {
         return .{
             .distinct = distinct,
             .items = items.items,
-            .from = from,
+            .from = from.items,
             .where = where,
             .group_by = group_by.items,
             .having = having,
@@ -358,6 +360,86 @@ const Parser = struct {
             if (!p.eat(.comma)) break;
         }
         return .{ .rows = rows.items, .span = .{ .start = start, .end = p.previousEnd() } };
+    }
+
+    /// One item of a `FROM` list: a primary item followed by any number of
+    /// joins, associating left to right (design D1).
+    fn joinTree(p: *Parser) Error!ast.FromItem {
+        const start = p.peek().start;
+        var left = try p.fromPrimary();
+        while (true) {
+            var kind: ast.JoinKind = .inner;
+            var natural = false;
+            if (p.eatKeyword("cross")) {
+                kind = .cross;
+            } else {
+                natural = p.eatKeyword("natural");
+                if (p.eatKeyword("inner")) {
+                    kind = .inner;
+                } else if (p.eatKeyword("left")) {
+                    kind = .left;
+                    _ = p.eatKeyword("outer");
+                } else if (p.eatKeyword("right")) {
+                    kind = .right;
+                    _ = p.eatKeyword("outer");
+                } else if (p.eatKeyword("full")) {
+                    kind = .full;
+                    _ = p.eatKeyword("outer");
+                } else if (!natural and !p.atKeyword("join")) break;
+            }
+            try p.expectKeyword("join");
+            const right = try p.fromPrimary();
+            const join = try p.arena.create(ast.Join);
+            join.* = .{ .kind = kind, .left = left, .right = right, .condition = .none, .span = undefined };
+            const cond = p.peek();
+            const has_condition = p.atKeyword("on") or p.atKeyword("using");
+            if (kind == .cross or natural) {
+                if (has_condition) {
+                    return p.fail(cond.start, "{s} takes no ON or USING condition", .{if (natural) "NATURAL JOIN" else "CROSS JOIN"});
+                }
+                if (natural) join.condition = .natural;
+            } else if (p.eatKeyword("on")) {
+                join.condition = .{ .on = try p.expr(0) };
+            } else if (p.eatKeyword("using")) {
+                _ = try p.expect(.lparen);
+                var names: std.ArrayList(ast.Name) = .empty;
+                while (true) {
+                    try names.append(p.arena, try p.name());
+                    if (!p.eat(.comma)) break;
+                }
+                _ = try p.expect(.rparen);
+                join.condition = .{ .using = names.items };
+            } else {
+                p.failure.* = .{
+                    .position = cond.start,
+                    .message = try std.fmt.allocPrint(p.arena, "{s} needs an ON or USING condition", .{kind.keyword()}),
+                    .hint = "to combine every row with every row, write CROSS JOIN",
+                };
+                return error.SyntaxError;
+            }
+            join.span = .{ .start = start, .end = p.previousEnd() };
+            left = .{ .join = join };
+        }
+        return left;
+    }
+
+    /// A table reference, or a join tree in parentheses.
+    fn fromPrimary(p: *Parser) Error!ast.FromItem {
+        if (p.peek().kind == .lparen and !p.isKeyword(p.peekAt(1), "select") and !p.isKeyword(p.peekAt(1), "values")) {
+            _ = p.advance();
+            const inner = try p.joinTree();
+            _ = try p.expect(.rparen);
+            if (inner == .join) {
+                const token = p.peek();
+                if (p.atKeyword("as") or token.kind == .quoted_identifier or
+                    (token.kind == .identifier and !isOneOf(token.text(p.source), &reserved)))
+                {
+                    return p.fail(token.start, "an alias on a parenthesized join is not supported", .{});
+                }
+            }
+            return inner;
+        }
+        return .{ .table = try p.tableRef() };
     }
 
     fn tableRef(p: *Parser) Error!ast.TableRef {
@@ -846,26 +928,26 @@ test "select forms" {
     try testing.expectEqualStrings("a", s1.items[2].expr.alias.?.value);
     try testing.expectEqualStrings("b", s1.items[3].expr.alias.?.value);
     try testing.expect(s1.items[4].expr.alias == null);
-    const from = s1.from.?;
+    const from = s1.from[0].table;
     try testing.expectEqual(1, from.kind.values.rows.len);
     try testing.expectEqualStrings("t", from.alias.?.value);
     try testing.expectEqual(2, from.columns.len);
     try testing.expect(s1.where != null);
 
     const s2 = try parseSelect(arena, "SELECT column2 FROM (VALUES (1, 'a')) t");
-    try testing.expectEqualStrings("t", s2.from.?.alias.?.value);
+    try testing.expectEqualStrings("t", s2.from[0].table.alias.?.value);
 
     const s3 = try parseSelect(arena, "SELECT s.z FROM (SELECT x + 1 AS z FROM (VALUES (1)) AS t(x)) AS s");
-    try testing.expect(s3.from.?.kind == .subquery);
+    try testing.expect(s3.from[0].table.kind == .subquery);
 
     const s4 = try parseSelect(arena, "SELECT * FROM missing_table");
-    try testing.expectEqualStrings("missing_table", s4.from.?.kind.table.value);
+    try testing.expectEqualStrings("missing_table", s4.from[0].table.kind.table.value);
 
     const s5 = try parseSelect(arena, "SELECT * FROM 'testdata/people.parquet'");
-    try testing.expectEqualStrings("testdata/people.parquet", s5.from.?.kind.path);
+    try testing.expectEqualStrings("testdata/people.parquet", s5.from[0].table.kind.path);
 
     const s6 = try parseSelect(arena, "SELECT * FROM read_parquet('x')");
-    try testing.expectEqualStrings("read_parquet", s6.from.?.kind.function.name.value);
+    try testing.expectEqualStrings("read_parquet", s6.from[0].table.kind.function.name.value);
 
     var failure: Failure = .{};
     const v = try parse(arena, "VALUES (1, 'a'), (2, 'b')", &failure);
@@ -890,7 +972,7 @@ test "syntax errors" {
     try expectSyntaxError("SELECT 'abc", "unterminated string");
     try expectSyntaxError("VALUES (1, 2), (3)", "VALUES lists must all be the same length");
     try expectSyntaxError("SELECT 1 FROM", "syntax error at end of input");
-    try expectSyntaxError("SELECT x FROM (VALUES (1)) AS t JOIN u", "JOIN is not supported yet");
+    try expectSyntaxError("SELECT x FROM (VALUES (1)) AS t UNION SELECT 1", "UNION is not supported yet");
     try expectSyntaxError("CREATE TABLE t (a INTEGER)", "CREATE statements are not supported yet");
     try expectSyntaxError("SELECT CASE END", "syntax error at or near \"END\"");
     try expectSyntaxError("SELECT 1 AS select", "syntax error at or near \"select\"");
@@ -955,14 +1037,14 @@ test "ORDER BY, LIMIT, OFFSET, FETCH, DISTINCT" {
 
     // Clauses inside a derived table belong to it.
     const q7 = try parseQuery(arena, "SELECT y FROM (VALUES (3), (1) ORDER BY 1 LIMIT 1) AS t ORDER BY y");
-    const inner = q7.body.select.from.?.kind.subquery;
+    const inner = q7.body.select.from[0].table.kind.subquery;
     try testing.expectEqual(1, inner.order_by.len);
     try testing.expect(inner.limit != null);
     try testing.expectEqual(1, q7.order_by.len);
     try testing.expect(q7.limit == null);
     // A plain VALUES in parentheses stays a VALUES table reference.
     const q8 = try parseSelect(arena, "SELECT * FROM (VALUES (1)) AS t");
-    try testing.expect(q8.from.?.kind == .values);
+    try testing.expect(q8.from[0].table.kind == .values);
 
     // Context keywords are not reserved.
     const s = try parseSelect(arena, "SELECT 1 AS first, 2 AS rows, 3 last, 4 AS nulls, 5 AS asc, 6 desc, 7 AS only, 8 next, 9 row");
@@ -1060,6 +1142,82 @@ test "LOAD statements" {
     try testing.expectEqualStrings("load", s.items[0].expr.expr.kind.column.name.value);
 }
 
+/// Renders a FROM item as a fully parenthesized string, to test structure.
+fn renderFrom(w: *std.Io.Writer, item: ast.FromItem) !void {
+    switch (item) {
+        .table => |t| try w.writeAll(if (t.alias) |a| a.value else if (t.kind == .table) t.kind.table.value else "?"),
+        .join => |j| {
+            try w.writeByte('(');
+            try renderFrom(w, j.left);
+            try w.print(" {s} ", .{j.kind.keyword()});
+            try renderFrom(w, j.right);
+            switch (j.condition) {
+                .none => {},
+                .on => try w.writeAll(" ON"),
+                .natural => try w.writeAll(" NATURAL"),
+                .using => |names| {
+                    try w.writeAll(" USING");
+                    for (names) |n| try w.print(" {s}", .{n.value});
+                },
+            }
+            try w.writeByte(')');
+        },
+    }
+}
+
+fn expectFrom(sql: []const u8, expected: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const s = try parseSelect(arena_state.allocator(), sql);
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    for (s.from, 0..) |item, i| {
+        if (i > 0) try w.writeAll(", ");
+        try renderFrom(&w, item);
+    }
+    try testing.expectEqualStrings(expected, w.buffered());
+}
+
+test "FROM lists and joins: forms, associativity, parentheses" {
+    try expectFrom("SELECT * FROM a, b, c", "a, b, c");
+    try expectFrom("SELECT * FROM a JOIN b ON true", "(a JOIN b ON)");
+    try expectFrom("SELECT * FROM a INNER JOIN b ON true", "(a JOIN b ON)");
+    try expectFrom("SELECT * FROM a LEFT JOIN b ON true LEFT OUTER JOIN c USING (x, y)", "((a LEFT JOIN b ON) LEFT JOIN c USING x y)");
+    try expectFrom("SELECT * FROM a RIGHT OUTER JOIN b ON true FULL JOIN c ON true FULL OUTER JOIN d ON true", "(((a RIGHT JOIN b ON) FULL JOIN c ON) FULL JOIN d ON)");
+    try expectFrom("SELECT * FROM a CROSS JOIN b NATURAL JOIN c NATURAL LEFT JOIN d", "(((a CROSS JOIN b) JOIN c NATURAL) LEFT JOIN d NATURAL)");
+    try expectFrom("SELECT * FROM a NATURAL RIGHT JOIN b NATURAL FULL OUTER JOIN c NATURAL INNER JOIN d", "(((a RIGHT JOIN b NATURAL) FULL JOIN c NATURAL) JOIN d NATURAL)");
+    try expectFrom("SELECT * FROM a JOIN (b JOIN c ON true) ON true", "(a JOIN (b JOIN c ON) ON)");
+    try expectFrom("SELECT * FROM (a JOIN b ON true), c JOIN d ON true", "(a JOIN b ON), (c JOIN d ON)");
+    try expectFrom("SELECT * FROM ((VALUES (1)) AS a JOIN (SELECT 1) b ON true)", "(a JOIN b ON)");
+    try expectFrom("SELECT * FROM ((VALUES (1)) AS a)", "a");
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const source = "SELECT * FROM a JOIN b ON a.x = b.y WHERE true";
+    const s = try parseSelect(arena_state.allocator(), source);
+    const j = s.from[0].join;
+    try testing.expectEqualStrings("a JOIN b ON a.x = b.y", j.span.text(source));
+    try testing.expectEqualStrings("a.x = b.y", j.condition.on.span.text(source));
+    try testing.expect(s.where != null);
+    const none = try parseSelect(arena_state.allocator(), "SELECT 1");
+    try testing.expectEqual(0, none.from.len);
+}
+
+test "join syntax errors" {
+    try expectSyntaxError("SELECT * FROM a JOIN b", "JOIN needs an ON or USING condition");
+    try expectSyntaxError("SELECT * FROM a LEFT JOIN b WHERE true", "LEFT JOIN needs an ON or USING condition");
+    try expectSyntaxError("SELECT * FROM a CROSS JOIN b ON true", "CROSS JOIN takes no ON or USING condition");
+    try expectSyntaxError("SELECT * FROM a NATURAL JOIN b USING (x)", "NATURAL JOIN takes no ON or USING condition");
+    try expectSyntaxError("SELECT * FROM (a JOIN b ON true) AS j", "an alias on a parenthesized join is not supported");
+    try expectSyntaxError("SELECT * FROM (a JOIN b ON true) j", "an alias on a parenthesized join is not supported");
+    try expectSyntaxError("SELECT * FROM a JOIN b USING ()", "syntax error at or near \")\"");
+    try expectSyntaxError("SELECT * FROM a LEFT b", "syntax error at or near \"b\"");
+    try expectSyntaxError("SELECT * FROM a NATURAL CROSS JOIN b", "syntax error at or near \"CROSS\"");
+    try expectSyntaxError("SELECT * FROM a,", "syntax error at end of input");
+    try expectSyntaxError("SELECT * FROM (a JOIN b ON true", "syntax error at end of input");
+    try expectSyntaxError("SELECT * FROM a JOIN", "syntax error at end of input");
+}
+
 const split = @import("split.zig");
 
 fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
@@ -1094,5 +1252,9 @@ test "fuzz: splitting and parsing never panic or leak" {
         "SELECT 1 LIMIT 1, 2; SELECT 1 IN (); SELECT 1 BETWEEN SYMMETRIC 1 AND 2",
         "SELECT x % 2 AS p, count(*), sum(DISTINCT y), avg(ALL y) FROM t WHERE x > 1 GROUP BY p, 2 HAVING count(*) > 1 ORDER BY max(y) DESC LIMIT 1",
         "SELECT count(DISTINCT *) GROUP BY HAVING; SELECT count(ALL) FROM t GROUP x HAVING",
+        "SELECT * FROM a JOIN b ON a.x = b.y LEFT OUTER JOIN c USING (x, y) RIGHT JOIN d ON true FULL OUTER JOIN e ON NULL",
+        "SELECT * FROM a NATURAL JOIN b NATURAL LEFT JOIN c CROSS JOIN d, e, 'f.parquet' g, read_parquet('h') AS h(x)",
+        "SELECT * FROM a JOIN (b JOIN (c CROSS JOIN d) ON true) ON true, ((VALUES (1)) AS v JOIN (SELECT 1) s USING (x))",
+        "SELECT * FROM a JOIN b; SELECT * FROM (a JOIN b ON true) AS j; SELECT * FROM a CROSS JOIN b USING (x); SELECT * FROM a,",
     } });
 }

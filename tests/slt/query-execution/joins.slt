@@ -1,0 +1,210 @@
+# spec: openspec/specs/query-execution/spec.md — Joins
+# L = (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x)
+# R = (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y)
+# (column names: Zig tests in src/plan/binder.zig)
+
+# Scenario: Inner join
+query ITIT
+SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) ON l.k = r.k
+----
+2 b 2 c
+
+query ITIT
+SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) INNER JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) ON l.k = r.k
+----
+2 b 2 c
+
+# Scenario: Left join
+query ITIT rowsort
+SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) LEFT JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) ON l.k = r.k
+----
+1 a NULL NULL
+2 b 2 c
+NULL n NULL NULL
+
+query ITIT rowsort
+SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) LEFT OUTER JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) ON l.k = r.k
+----
+1 a NULL NULL
+2 b 2 c
+NULL n NULL NULL
+
+# Scenario: Right join
+query ITIT rowsort
+SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) RIGHT JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) ON l.k = r.k
+----
+2 b 2 c
+NULL NULL 3 d
+NULL NULL NULL m
+
+# Scenario: Full join
+query ITIT rowsort
+SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) FULL OUTER JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) ON l.k = r.k
+----
+1 a NULL NULL
+2 b 2 c
+NULL NULL 3 d
+NULL NULL NULL m
+NULL n NULL NULL
+
+# Scenario: Cross join
+query I
+SELECT count(*) FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) CROSS JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y)
+----
+9
+
+query TT
+SELECT l.x, r.y FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) CROSS JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) WHERE l.k = 1 AND r.k = 3
+----
+a d
+
+# Scenario: Duplicate keys multiply
+query I
+SELECT count(*) FROM (VALUES (1), (1)) AS a(k) JOIN (VALUES (1), (1), (1), (2)) AS b(k) ON a.k = b.k
+----
+6
+
+# Scenario: An empty side
+query I
+SELECT count(*) FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) JOIN (SELECT 1 AS k WHERE false) AS e ON l.k = e.k
+----
+0
+
+query TI rowsort
+SELECT l.x, e.k FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) LEFT JOIN (SELECT 1 AS k WHERE false) AS e ON l.k = e.k
+----
+a NULL
+b NULL
+n NULL
+
+# Scenario: Keys of different numeric types
+query IR
+SELECT a.k, b.k FROM (VALUES (1), (2)) AS a(k) JOIN (VALUES (2.0), (2.5)) AS b(k) ON a.k = b.k
+----
+2 2.0
+
+# Scenario: Keys that cannot be compared
+query error Error \[type\]: .*BIGINT.*VARCHAR
+SELECT * FROM (VALUES (1)) AS a(k) JOIN (VALUES ('1')) AS b(k) ON a.k = b.k
+
+# Scenario: Range condition
+query IT rowsort
+SELECT ts, name FROM (VALUES (1), (5), (9)) AS e(ts) LEFT JOIN (VALUES (0, 4, 'p1'), (4, 8, 'p2')) AS p(lo, hi, name) ON ts BETWEEN lo AND hi
+----
+1 p1
+5 p2
+9 NULL
+
+# Scenario: Equality with a further condition
+query III rowsort
+SELECT l.k, l.v, r.v FROM (VALUES (1, 10), (2, 20)) AS l(k, v) JOIN (VALUES (1, 5), (1, 15), (2, 25)) AS r(k, v) ON l.k = r.k AND r.v > l.v
+----
+1 10 15
+2 20 25
+
+# Scenario: OR of equalities
+query II
+SELECT a.x, b.y FROM (VALUES (1, 2)) AS a(x, z) JOIN (VALUES (2), (3)) AS b(y) ON a.x = b.y OR a.z = b.y
+----
+1 2
+
+# Scenario: A left-side condition keeps left rows
+query ITIT rowsort
+SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) LEFT JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) ON l.k = r.k AND l.x = 'a'
+----
+1 a NULL NULL
+2 b NULL NULL
+NULL n NULL NULL
+
+# Scenario: ON and WHERE differ for outer joins
+query IT rowsort
+SELECT l.k, l.x FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) LEFT JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) ON l.k = r.k WHERE r.k IS NULL
+----
+1 a
+NULL n
+
+# Scenario: Constant conditions
+query I
+SELECT count(*) FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) ON true
+----
+9
+
+query I
+SELECT count(*) FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) ON false
+----
+0
+
+query I
+SELECT count(*) FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) FULL JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) ON NULL
+----
+6
+
+# Scenario: Chained joins
+query TTT rowsort
+SELECT a.v, b.v, c.v FROM (VALUES (1, 'a1'), (2, 'a2')) AS a(k, v) JOIN (VALUES (1, 'b1'), (2, 'b2')) AS b(k, v) ON a.k = b.k LEFT JOIN (VALUES (2, 'c2')) AS c(k, v) ON b.k = c.k
+----
+a1 b1 NULL
+a2 b2 c2
+
+# Scenario: Parenthesized join
+query III rowsort
+SELECT a.k, b.k, c.k FROM (VALUES (1), (2)) AS a(k) LEFT JOIN ((VALUES (1), (2)) AS b(k) JOIN (VALUES (2)) AS c(k) ON b.k = c.k) ON a.k = b.k
+----
+1 NULL NULL
+2 2 2
+
+# Scenario: Joining Parquet files
+query TT rowsort
+SELECT p.name, v.tag FROM 'testdata/people.parquet' AS p JOIN (VALUES (1, 'x'), (3, 'y')) AS v(id, tag) ON p.id = v.id
+----
+alice x
+carol y
+
+query II
+SELECT count(*), count(b.s) FROM 'testdata/many_rows.parquet' AS a JOIN 'testdata/many_rows.parquet' AS b ON a.n = b.n
+----
+5000 4285
+
+# Scenario: Results longer than one batch
+query II
+SELECT count(*), count(b.n) FROM (VALUES (1), (2), (3)) AS a(k) CROSS JOIN 'testdata/many_rows.parquet' AS b
+----
+15000 15000
+
+query I
+SELECT count(*) FROM 'testdata/many_rows.parquet' AS a JOIN 'testdata/many_rows.parquet' AS b ON a.n % 1000 = b.n % 1000
+----
+25000
+
+# Scenario: Queries over joins
+query TI
+SELECT l.x, count(r.k) AS n FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) LEFT JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) ON r.k >= l.k GROUP BY l.x HAVING count(r.k) > 0 ORDER BY n DESC, l.x LIMIT 5
+----
+a 2
+b 2
+
+query T
+SELECT DISTINCT r.y FROM (VALUES (1), (2), (2)) AS l(k) JOIN (VALUES (2, 'c'), (2, 'c')) AS r(k, y) ON l.k = r.k
+----
+c
+
+# Scenario: Join inside a derived table
+query T
+SELECT s.x || s.y AS xy FROM (SELECT l.x, r.y FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) ON l.k = r.k) AS s
+----
+bc
+
+# Scenario: Condition that is not BOOLEAN
+query error Error \[type\]: .*ON
+SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) ON l.k
+
+# Scenario: Aggregate in a join condition
+query error Error \[binding\]: .*JOIN
+SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) ON count(*) > 0
+
+# Scenario: JOIN without a condition
+query error Error \[syntax\]:
+SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y)
+
+query error Error \[syntax\]:
+SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) CROSS JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) ON true

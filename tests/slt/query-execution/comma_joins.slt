@@ -1,0 +1,42 @@
+# spec: openspec/specs/query-execution/spec.md — Comma joins
+
+# Scenario: Comma list with WHERE
+query II
+SELECT x, y FROM (VALUES (1), (2)) AS a(x), (VALUES (2), (3)) AS b(y) WHERE x = y
+----
+2 2
+
+# Scenario: Three items
+query I
+SELECT count(*) FROM (VALUES (1), (2)) AS a(x), (VALUES (1), (2), (3)) AS b(y), (VALUES (1), (2)) AS c(z) WHERE a.x = b.y
+----
+4
+
+# Scenario: ON referencing an item before the comma
+query III
+SELECT * FROM (VALUES (1)) AS a(x), (VALUES (1)) AS b(y) JOIN (VALUES (1)) AS c(z) ON a.x = c.z
+----
+1 1 1
+
+query III rowsort
+SELECT * FROM (VALUES (1), (2)) AS a(x), (VALUES (10)) AS b(y) LEFT JOIN (VALUES (1)) AS c(z) ON a.x = c.z
+----
+1 10 1
+2 10 NULL
+
+# Scenario: Join binds more tightly than the comma
+query III rowsort
+SELECT * FROM (VALUES (1), (2)) AS a(x), (VALUES (10)) AS b(y) RIGHT JOIN (VALUES (10), (20)) AS c(z) ON b.y = c.z
+----
+1 10 10
+1 NULL 20
+2 10 10
+2 NULL 20
+
+# Scenario: Right join referencing an item before the comma
+query error Error \[binding\]: .*"a"
+SELECT * FROM (VALUES (1)) AS a(x), (VALUES (1)) AS b(y) RIGHT JOIN (VALUES (1)) AS c(z) ON a.x = c.z
+
+# A right join above the referencing join would change the result too
+query error Error \[binding\]: .*"a"
+SELECT * FROM (VALUES (1), (2)) AS a(x), (VALUES (10)) AS b(y) JOIN (VALUES (1)) AS c(z) ON a.x = c.z RIGHT JOIN (VALUES (5)) AS d(w) ON true

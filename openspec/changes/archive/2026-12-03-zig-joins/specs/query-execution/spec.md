@@ -256,7 +256,7 @@ derived tables as in "Joins".
 - **THEN** the first returns `(1, NULL, 1)`, `(2, 2, 2)`, `(NULL, 3, 3)` in any order; the second returns columns `k`, `x` and the row `(2, 'b')`
 
 #### Scenario: Several USING columns
-- **WHEN** the query `SELECT * FROM (VALUES (1, 1, 'p'), (1, 2, 'q')) AS l(a, b, x) JOIN (VALUES (1, 2, 'r')) AS r(b, a, y) USING (a, b)` is executed
+- **WHEN** the query `SELECT * FROM (VALUES (1, 1, 'p'), (1, 2, 'q')) AS l(a, b, x) JOIN (VALUES (2, 1, 'r')) AS r(b, a, y) USING (a, b)` is executed
 - **THEN** the result has columns `a`, `b`, `x`, `y` and the single row `(1, 2, 'q', 'r')`
 
 #### Scenario: Type of a merged column

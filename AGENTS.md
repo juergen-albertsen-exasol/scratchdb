@@ -263,8 +263,8 @@ src/types/            # SQL types, decimal arithmetic, value text, scalar casts 
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
 src/parquet/          # Parquet reader: Thrift compact protocol, metadata, statistics and type mapping, codecs (Snappy, gzip, zstd), levels, dictionary and delta decoders, column readers (imports: types)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion (imports: types)
-src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns; bound plans; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation, Parquet scan and row-group pruning, calls of extension functions (imports: types, parquet, fs, plan, extension)
+src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; bound plans; join pushdown and join conditions; registry of extension functions (imports: types, sql, parquet, fs, extension)
+src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation, hash and nested-loop joins, Parquet scan and row-group pruning, calls of extension functions (imports: types, parquet, fs, plan, extension)
 src/session/          # Database, Session, Result, diagnostics, accounting allocator, extension loader (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
@@ -518,12 +518,34 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    equal to a key (`sameExpr`) becomes a key column, a placeholder its
    result column, any other input column is the "must appear in GROUP BY"
    error.
+   A `FROM` list (`Binder.fromList`) is bound item by item and combined
+   left to right as cross joins; a join becomes a `bound.Join` source whose
+   inputs are query levels with identity projections. Its output row is
+   the left columns, the right columns, then the merged `USING` columns;
+   the scope (`ScopeColumn.index` into that row) lists them in `*` order,
+   and a side's `USING` column is `merged_away` (found only qualified). A
+   join condition after a comma sees the earlier items as a fallback
+   scope: a reference rebinds the item with them cross-joined to its
+   leftmost table (`Binder.lateral`). After `WHERE` is bound,
+   `plan/joins.zig` pushes its conjuncts (and the one-sided ones of `ON`)
+   into the inputs or an inner join's condition where no result changes
+   (never into a NULL-supplying side), splits each condition into key
+   pairs (`=` across the sides) and a residual, and sets the `read` flags
+   of Parquet inputs.
 4. `exec/pipeline.zig` runs the bound plan as a push pipeline: a source
    (`VALUES`, one empty row, or the Parquet scan in `exec/scan.zig`) pushes
    batches of at most 2,048 rows through each query level's operators,
    filter (selection vector) → projection → distinct (`exec/distinct.zig`)
    → sort (`exec/sort.zig`) → offset/limit, into a sink; derived tables add
-   their operators to the same pipeline. A grouped level pushes into hash
+   their operators to the same pipeline. A join source
+   (`exec/join.zig`) first runs its right input into the build side (rows
+   copied into chunks, keys in a `hash.GroupTable` with `heads`/`next`
+   chains; NULL keys kept only for right and full joins), then pushes its
+   left input through the probe side: candidate pairs in buffers of
+   `batch_size` (all pairs without keys: nested loop), residual, merged
+   columns, then unmatched probe rows (left/full); `finish` emits the
+   unmatched build rows (right/full). An empty build side skips the probe
+   input of inner, right and cross joins. A grouped level pushes into hash
    aggregation (`exec/aggregate.zig`) instead, which runs the `WHERE`
    itself; its `finish` pushes one row per group into a stage of `HAVING`
    and projection, followed by the rest of the level. Aggregation and sort
@@ -531,7 +553,7 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `LIMIT`: only `limit + offset` rows in a heap), and when the source has
    ended, `finish` pushes the sorted rows on without the hidden keys. Every push returns a `Flow`;
    `stop` (from a reached `LIMIT`) travels upstream and ends the source.
-   Sort, distinct and aggregation (groups, per-aggregate states, the
+   Sort, distinct, the join's build side and aggregation (groups, per-aggregate states, the
    tables of `DISTINCT` aggregates, extension states) hold their rows in
    the session's accounting allocator until the level is done; distinct
    and aggregation share `hash.GroupTable`. The scan opens one file at a time; per file and per row

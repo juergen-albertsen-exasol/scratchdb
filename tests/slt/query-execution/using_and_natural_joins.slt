@@ -1,0 +1,92 @@
+# spec: openspec/specs/query-execution/spec.md — USING and NATURAL joins
+# L = (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x)
+# R = (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y)
+# (column names: Zig tests in src/plan/binder.zig)
+
+# Scenario: USING merges the column
+query ITT
+SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) USING (k)
+----
+2 b c
+
+# Scenario: Merged column of a full join
+query ITT rowsort
+SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) FULL JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) USING (k)
+----
+1 a NULL
+2 b c
+3 NULL d
+NULL NULL m
+NULL n NULL
+
+# Scenario: Merged column of a right join
+query IT rowsort
+SELECT k, x FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) RIGHT JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) USING (k)
+----
+2 b
+3 NULL
+NULL NULL
+
+# Scenario: Qualified columns stay addressable
+query III rowsort
+SELECT l.k, r.k, k FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) FULL JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) USING (k) WHERE k IS NOT NULL
+----
+1 NULL 1
+2 2 2
+NULL 3 3
+
+query IT
+SELECT l.* FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) USING (k)
+----
+2 b
+
+# Scenario: Several USING columns
+query IITT
+SELECT * FROM (VALUES (1, 1, 'p'), (1, 2, 'q')) AS l(a, b, x) JOIN (VALUES (2, 1, 'r')) AS r(b, a, y) USING (a, b)
+----
+1 2 q r
+
+# Scenario: Type of a merged column
+query R rowsort
+SELECT k FROM (VALUES (1), (2)) AS l(k) FULL JOIN (VALUES (2.0), (3.5)) AS r(k) USING (k)
+----
+1.0
+2.0
+3.5
+
+# Scenario: Joining Parquet with USING
+query ITIT rowsort
+SELECT * FROM 'testdata/people.parquet' AS p JOIN (VALUES (1, 'x'), (3, 'y')) AS v(id, tag) USING (id)
+----
+1 alice 34 x
+3 carol 27 y
+
+# Scenario: USING errors
+query error Error \[binding\]: .*x.*USING
+SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) USING (x)
+
+query error Error \[binding\]: .*k
+SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y) USING (k, k)
+
+query error Error \[binding\]: .*k
+SELECT * FROM (VALUES (1)) AS a(k) JOIN (VALUES (1)) AS b(k) ON true JOIN (VALUES (1)) AS c(k) USING (k)
+
+query error Error \[type\]:
+SELECT * FROM (VALUES (1)) AS a(k) JOIN (VALUES ('1')) AS b(k) USING (k)
+
+# Scenario: NATURAL join
+query ITT
+SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) NATURAL JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y)
+----
+2 b c
+
+query ITT rowsort
+SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) NATURAL LEFT JOIN (VALUES (2, 'c'), (3, 'd'), (NULL, 'm')) AS r(k, y)
+----
+1 a NULL
+2 b c
+NULL n NULL
+
+# Scenario: NATURAL join without shared columns
+query error Error \[binding\]: .*NATURAL.* Hint: .*CROSS JOIN
+SELECT * FROM (VALUES (1)) AS a(k) NATURAL JOIN (VALUES (2)) AS b(j)

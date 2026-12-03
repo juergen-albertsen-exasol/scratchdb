@@ -11,7 +11,11 @@
 //!     filter → aggregate   ...source done...   aggregate.finish →
 //!         HAVING → project (+ hidden sort keys) → [distinct] → [sort | top-N] → [offset/limit]
 //!
-//! Sort and hash aggregation are the breakers: sinks for their input whose
+//! A join source (design D5 of zig-joins) runs its right input into the
+//! join's build side first, then pushes its left input through the join
+//! into the level.
+//!
+//! Sort, hash aggregation and the join's build side are the breakers: sinks for their input whose
 //! `finish` pushes their rows on once the source has ended.
 //!
 //! Every push returns a `Flow`: `stop` once a `LIMIT` has its rows. Each
@@ -32,6 +36,7 @@ const scan = @import("scan.zig");
 const sort_mod = @import("sort.zig");
 const distinct_mod = @import("distinct.zig");
 const aggregate_mod = @import("aggregate.zig");
+const join_mod = @import("join.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Diagnostic = types.Diagnostic;
@@ -106,9 +111,22 @@ fn runQuery(gpa: std.mem.Allocator, env: Env, q: *const bound.Query, text: []con
         .values => |rows| try pushValues(gpa, rows, q.source_types, text, d, sink),
         .query => |inner| try runQuery(gpa, env, inner, text, d, sink),
         .parquet => |p| try scan.push(gpa, .{ .io = env.io }, p, q.source_types, q.filter, d, sink),
+        .join => |j| try runJoin(gpa, env, j, text, d, sink),
     }
     if (aggregate) |*ag| try ag.finish(stage.asSink());
     if (sort) |*so| try so.finish(tail);
+}
+
+/// Runs a join source (design D5 of zig-joins): the right input into the
+/// join's build side, then the left input through its probe side into
+/// `sink`, then the unmatched build rows of right and full joins.
+fn runJoin(gpa: std.mem.Allocator, env: Env, j: *const bound.Join, text: []const u8, d: *Diagnostic, sink: Sink) Error!void {
+    var op = try join_mod.Join.init(gpa, j, text, d, sink);
+    defer op.deinit();
+    try runQuery(gpa, env, j.right, text, d, op.buildSink());
+    try op.startProbe();
+    if (op.probeNeeded()) try runQuery(gpa, env, j.left, text, d, op.probeSink());
+    try op.finish();
 }
 
 /// The value of a `LIMIT` or `OFFSET` expression (constant, `BIGINT`);
@@ -577,6 +595,127 @@ test "extension aggregates: destroy after success, update and finalize errors, o
         };
         if (!failing.has_induced_failure) {
             try testing.expect(ok);
+            break;
+        }
+    }
+    try testing.expect(fail_index > 10);
+}
+
+fn expectJoinRows(sql: []const u8, expected: []const []const u8) !void {
+    var r: Run = undefined;
+    try runSql(&r, sql);
+    defer r.arena.deinit();
+    if (!r.ok) {
+        std.debug.print("{s} failed: {s}\n", .{ sql, r.d.message });
+        return error.TestUnexpectedResult;
+    }
+    const rows = r.sink.rows.items;
+    std.sort.pdq([]const u8, rows, {}, struct {
+        fn less(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.less);
+    try testing.expectEqual(expected.len, rows.len);
+    for (expected, rows) |e, row| try testing.expectEqualStrings(e, row);
+}
+
+test "join build side: duplicate keys spread over several batches, NULL keys" {
+    // many_rows.parquet arrives in batches of at most 2,048 rows; every key
+    // n % 3 occurs in each of them.
+    try expectJoinRows("SELECT a.k, count(*), count(b.s), min(b.n), max(b.n) FROM (VALUES (0), (1), (2), (NULL)) AS a(k) JOIN 'testdata/many_rows.parquet' AS b ON a.k = b.n % 3 GROUP BY a.k", &.{
+        "0 1667 1428 0 4998",
+        "1 1667 1429 1 4999",
+        "2 1666 1428 2 4997",
+    });
+    // NULL build keys are kept for right and full joins only.
+    try expectJoinRows("SELECT a.k, b.k FROM (VALUES (1), (NULL)) AS a(k) FULL JOIN (VALUES (NULL), (1), (NULL)) AS b(k) ON a.k = b.k", &.{ "1 1", "NULL NULL", "NULL NULL", "NULL NULL" });
+    try expectJoinRows("SELECT count(*) FROM (VALUES (1), (NULL)) AS a(k) JOIN (VALUES (NULL), (1), (NULL)) AS b(k) ON a.k = b.k", &.{"1"});
+}
+
+test "join probe: output longer than one batch for every join kind, hash and nested loop" {
+    var r: Run = undefined;
+    // 5,000 x 3 pairs; the right side 3 rows, so one probe batch yields
+    // several output batches.
+    try runSql(&r, "SELECT a.n, b.k FROM 'testdata/many_rows.parquet' AS a CROSS JOIN (VALUES (1), (2), (3)) AS b(k)");
+    try testing.expect(r.ok);
+    try testing.expectEqual(15000, r.sink.rows.items.len);
+    try testing.expect(r.sink.batches > 15000 / vector.batch_size);
+    r.arena.deinit();
+    const kinds = [_][]const u8{ "JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN" };
+    // Hash join with a residual: keys n % 10, residual a.n = b.n as two
+    // comparisons; probe rows without a match (odd n, n % 10 = 5) and a
+    // build row without one (4999). Expected values from DuckDB 2.0.1.
+    const expected_hash = [_][]const u8{ "1500 1500 1500", "3000 3000 1500", "1501 1500 1501", "3001 3000 1501" };
+    for (kinds, expected_hash) |kind, expected| {
+        var sql: [512]u8 = undefined;
+        const text = try std.fmt.bufPrint(&sql, "SELECT count(*), count(a.n), count(b.n) FROM (SELECT n FROM 'testdata/many_rows.parquet' WHERE n % 10 < 6) AS a {s} (SELECT n FROM 'testdata/many_rows.parquet' WHERE n % 10 < 5 AND n % 2 = 0 OR n = 4999) AS b ON a.n % 10 = b.n % 10 AND a.n <= b.n AND a.n >= b.n", .{kind});
+        try expectJoinRows(text, &.{expected});
+    }
+    // Nested loop (no equality): the same pairs (expected values from DuckDB).
+    const expected_loop = expected_hash;
+    for (kinds, expected_loop) |kind, expected| {
+        var sql: [512]u8 = undefined;
+        const text = try std.fmt.bufPrint(&sql, "SELECT count(*), count(a.n), count(b.n) FROM (SELECT n FROM 'testdata/many_rows.parquet' WHERE n % 10 < 6) AS a {s} (SELECT n FROM (VALUES (0), (2), (4)) AS v(m), 'testdata/many_rows.parquet' WHERE n % 10 = m OR n = 4999 AND m = 0) AS b ON a.n <= b.n AND a.n >= b.n", .{kind});
+        try expectJoinRows(text, &.{expected});
+    }
+}
+
+test "join: stop from LIMIT during probe and finish; empty build skips the probe side" {
+    var r: Run = undefined;
+    try runSql(&r, "SELECT a.n FROM 'testdata/many_rows.parquet' AS a JOIN 'testdata/many_rows.parquet' AS b ON a.n % 100 = b.n % 100 LIMIT 3");
+    try testing.expect(r.ok);
+    try testing.expectEqual(3, r.sink.rows.items.len);
+    r.arena.deinit();
+    // The unmatched build rows of a right join, cut by LIMIT in finish.
+    try runSql(&r, "SELECT b.n FROM (VALUES (-1)) AS a(k) RIGHT JOIN 'testdata/many_rows.parquet' AS b ON a.k = b.n LIMIT 2100");
+    try testing.expect(r.ok);
+    try testing.expectEqual(2100, r.sink.rows.items.len);
+    r.arena.deinit();
+    // The probe side (whose second row group cannot be read) is not run
+    // when an inner, right or cross join's build side is empty ...
+    for ([_][]const u8{ "JOIN", "RIGHT JOIN" }) |kind| {
+        var sql: [256]u8 = undefined;
+        try runSql(&r, try std.fmt.bufPrint(&sql, "SELECT count(*) FROM 'testdata/pruning.parquet' AS p {s} (SELECT 1 AS n WHERE false) AS e ON p.n = e.n", .{kind}));
+        try testing.expect(r.ok);
+        try testing.expectEqualStrings("0", r.sink.rows.items[0]);
+        r.arena.deinit();
+    }
+    try runSql(&r, "SELECT count(*) FROM 'testdata/pruning.parquet' AS p CROSS JOIN (SELECT 1 AS n WHERE false) AS e");
+    try testing.expect(r.ok);
+    r.arena.deinit();
+    // ... but it is for a left join.
+    try runSql(&r, "SELECT count(*) FROM 'testdata/pruning.parquet' AS p LEFT JOIN (SELECT 1 AS n WHERE false) AS e ON p.n = e.n");
+    try testing.expect(!r.ok);
+    try testing.expectEqual(types.Category.io, r.d.category);
+    r.arena.deinit();
+}
+
+test "join: errors in the residual and out of memory leave nothing behind" {
+    var r: Run = undefined;
+    try runSql(&r, "SELECT * FROM (VALUES (1), (0)) AS a(x) JOIN 'testdata/many_rows.parquet' AS b ON a.x = b.n % 2 AND 10 / a.x > b.n");
+    defer r.arena.deinit();
+    try testing.expect(!r.ok);
+    try testing.expectEqual(types.Category.execution, r.d.category);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const sql = "SELECT l.k, count(*), max(r.y) FROM (VALUES (1, 'a'), (2, 'b'), (NULL, 'n')) AS l(k, x) FULL JOIN (VALUES (2, 'a string longer than twelve'), (3, 'd'), (NULL, 'm')) AS r(k, y) USING (k) LEFT JOIN 'testdata/people.parquet' AS p ON p.id = k AND p.name > r.y GROUP BY l.k";
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var d: Diagnostic = .{ .arena = a };
+        var failure: parser.Failure = .{};
+        const statement = try parser.parse(a, sql, &failure);
+        const plan = try binder.bind(a, .{ .io = testing.io }, sql, statement, &d);
+        var sink: TextSink = .{ .arena = a, .types = plan.query.columns };
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        const ok = if (run(failing.allocator(), .{ .io = testing.io }, &plan, &d, sink.asSink())) true else |err| switch (err) {
+            error.OutOfMemory => false,
+            else => |e| return e,
+        };
+        if (!failing.has_induced_failure) {
+            try testing.expect(ok);
+            try testing.expectEqual(3, sink.rows.items.len);
             break;
         }
     }
