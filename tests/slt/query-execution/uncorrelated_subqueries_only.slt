@@ -1,0 +1,25 @@
+# spec: openspec/specs/query-execution/spec.md — Uncorrelated subqueries only
+
+# Scenario: Reference to an outer column
+query error Error \[binding\]: .*correlated.*o\.x
+SELECT x FROM (VALUES (1)) AS o(x) WHERE EXISTS (SELECT 1 FROM (VALUES (1)) AS i(y) WHERE i.y = o.x)
+
+# Unqualified, from a nested subquery, from IN and from a CTE's body.
+query error Error \[binding\]: .*correlated.*x
+SELECT 1 FROM (VALUES (1)) AS o(x) WHERE 1 IN (SELECT (SELECT x))
+
+query error Error \[binding\]: .*correlated.*x
+SELECT 1 FROM (VALUES (1)) AS o(x) WHERE 1 = ANY (SELECT y FROM (VALUES (1)) AS i(y) WHERE y = x)
+
+query error Error \[binding\]: .*correlated.*o\.x
+SELECT (WITH c AS (SELECT o.x) SELECT 1 FROM c) FROM (VALUES (1)) AS o(x)
+
+# The subquery's own column wins over an outer one of the same name.
+query I
+SELECT (SELECT x FROM (VALUES (5)) AS i(x)) FROM (VALUES (1)) AS o(x)
+----
+5
+
+# A name found nowhere is a plain unknown column.
+query error Error \[binding\]: .*"nope" does not exist
+SELECT (SELECT nope) FROM (VALUES (1)) AS o(x)

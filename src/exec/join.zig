@@ -50,6 +50,7 @@ pub const Join = struct {
     plan: *const bound.Join,
     text: []const u8,
     d: *Diagnostic,
+    subqueries: ?eval_mod.Subqueries,
     downstream: Sink,
     left_types: []SqlType,
     right_types: []SqlType,
@@ -78,7 +79,7 @@ pub const Join = struct {
     /// Downstream said stop.
     stopped: bool = false,
 
-    pub fn init(gpa: std.mem.Allocator, plan: *const bound.Join, text: []const u8, d: *Diagnostic, downstream: Sink) Error!Join {
+    pub fn init(gpa: std.mem.Allocator, plan: *const bound.Join, text: []const u8, d: *Diagnostic, subqueries: ?eval_mod.Subqueries, downstream: Sink) Error!Join {
         const left_types = try columnTypes(gpa, plan.left.columns);
         errdefer gpa.free(left_types);
         const right_types = try columnTypes(gpa, plan.right.columns);
@@ -90,6 +91,7 @@ pub const Join = struct {
             .plan = plan,
             .text = text,
             .d = d,
+            .subqueries = subqueries,
             .downstream = downstream,
             .left_types = left_types,
             .right_types = right_types,
@@ -138,7 +140,7 @@ pub const Join = struct {
     }
 
     fn context(j: *Join, a: std.mem.Allocator) eval_mod.Context {
-        return .{ .arena = a, .d = j.d, .text = j.text };
+        return .{ .arena = a, .d = j.d, .text = j.text, .subqueries = j.subqueries };
     }
 
     // Build ----------------------------------------------------------------

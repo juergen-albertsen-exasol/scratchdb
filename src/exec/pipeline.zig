@@ -15,6 +15,12 @@
 //! join's build side first, then pushes its left input through the join
 //! into the level.
 //!
+//! A CTE source (design D4 of zig-ctes-subqueries) runs the CTE's query in
+//! place when it is inlined, or pushes the rows its first run kept when
+//! it is materialized. Subqueries in expressions run through the
+//! statement's `subquery.Runner`, as pipelines of their own, when an
+//! expression first needs them.
+//!
 //! Sort, hash aggregation and the join's build side are the breakers: sinks for their input whose
 //! `finish` pushes their rows on once the source has ended.
 //!
@@ -37,6 +43,7 @@ const sort_mod = @import("sort.zig");
 const distinct_mod = @import("distinct.zig");
 const aggregate_mod = @import("aggregate.zig");
 const join_mod = @import("join.zig");
+const subquery = @import("subquery.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Diagnostic = types.Diagnostic;
@@ -51,15 +58,36 @@ pub const Env = struct {
     io: std.Io,
 };
 
+/// What every query of a statement runs with.
+pub const Exec = struct {
+    gpa: std.mem.Allocator,
+    env: Env,
+    /// The statement's SQL text, which spans point into.
+    text: []const u8,
+    d: *Diagnostic,
+    runner: *subquery.Runner,
+
+    /// An expression context over `arena`.
+    pub fn context(x: *const Exec, arena: std.mem.Allocator) eval_mod.Context {
+        return .{ .arena = arena, .d = x.d, .text = x.text, .subqueries = x.runner.access() };
+    }
+};
+
 /// Runs `plan`, pushing its result batches into `sink`. On error the sink
 /// may have received some batches; callers discard them.
 pub fn run(gpa: std.mem.Allocator, env: Env, plan: *const bound.Plan, d: *Diagnostic, sink: Sink) Error!void {
-    return runQuery(gpa, env, &plan.query, plan.text, d, sink);
+    var runner = try subquery.Runner.init(gpa, plan);
+    defer runner.deinit();
+    const x: Exec = .{ .gpa = gpa, .env = env, .text = plan.text, .d = d, .runner = &runner };
+    runner.exec = &x;
+    return runQuery(&x, &plan.query, sink);
 }
 
-fn runQuery(gpa: std.mem.Allocator, env: Env, q: *const bound.Query, text: []const u8, d: *Diagnostic, downstream: Sink) Error!void {
-    const limit = try countValue(gpa, q.limit, "LIMIT", text, d);
-    const offset = (try countValue(gpa, q.offset, "OFFSET", text, d)) orelse 0;
+/// Runs one query of the statement (also a subquery's or a CTE's).
+pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!void {
+    const gpa = x.gpa;
+    const limit = try countValue(x, q.limit, "LIMIT");
+    const offset = (try countValue(x, q.offset, "OFFSET")) orelse 0;
 
     var limit_stage: Limit = .{ .arena = .init(gpa), .downstream = downstream, .limit = limit, .offset = offset };
     defer limit_stage.arena.deinit();
@@ -91,8 +119,7 @@ fn runQuery(gpa: std.mem.Allocator, env: Env, q: *const bound.Query, text: []con
         .arena = .init(gpa),
         .filter = if (q.aggregation != null) q.having else q.filter,
         .projections = q.projections,
-        .text = text,
-        .d = d,
+        .x = x,
         .downstream = head,
     };
     defer stage.arena.deinit();
@@ -100,7 +127,7 @@ fn runQuery(gpa: std.mem.Allocator, env: Env, q: *const bound.Query, text: []con
     defer if (aggregate) |*ag| ag.deinit();
     var sink = stage.asSink();
     if (q.aggregation) |g| {
-        aggregate = try aggregate_mod.Aggregate.init(gpa, g, q.filter, text, d);
+        aggregate = try aggregate_mod.Aggregate.init(gpa, g, q.filter, x.text, x.d, x.runner.access());
         sink = aggregate.?.sink();
     }
     switch (q.source) {
@@ -108,10 +135,15 @@ fn runQuery(gpa: std.mem.Allocator, env: Env, q: *const bound.Query, text: []con
             const batch: Batch = .{ .len = 1, .columns = &.{} };
             _ = try sink.send(&batch);
         },
-        .values => |rows| try pushValues(gpa, rows, q.source_types, text, d, sink),
-        .query => |inner| try runQuery(gpa, env, inner, text, d, sink),
-        .parquet => |p| try scan.push(gpa, .{ .io = env.io }, p, q.source_types, q.filter, d, sink),
-        .join => |j| try runJoin(gpa, env, j, text, d, sink),
+        .values => |rows| try pushValues(x, rows, q.source_types, sink),
+        .query => |inner| try runQuery(x, inner, sink),
+        .parquet => |p| try scan.push(gpa, .{ .io = x.env.io }, p, q.source_types, q.filter, x.d, sink),
+        .join => |j| try runJoin(x, j, sink),
+        .cte => |c| if (c.materialize) {
+            for (try x.runner.cteRows(c)) |*batch| {
+                if (try sink.send(batch) == .stop) break;
+            }
+        } else try runQuery(x, c.query, sink),
     }
     if (aggregate) |*ag| try ag.finish(stage.asSink());
     if (sort) |*so| try so.finish(tail);
@@ -120,22 +152,23 @@ fn runQuery(gpa: std.mem.Allocator, env: Env, q: *const bound.Query, text: []con
 /// Runs a join source (design D5 of zig-joins): the right input into the
 /// join's build side, then the left input through its probe side into
 /// `sink`, then the unmatched build rows of right and full joins.
-fn runJoin(gpa: std.mem.Allocator, env: Env, j: *const bound.Join, text: []const u8, d: *Diagnostic, sink: Sink) Error!void {
-    var op = try join_mod.Join.init(gpa, j, text, d, sink);
+fn runJoin(x: *const Exec, j: *const bound.Join, sink: Sink) Error!void {
+    var op = try join_mod.Join.init(x.gpa, j, x.text, x.d, x.runner.access(), sink);
     defer op.deinit();
-    try runQuery(gpa, env, j.right, text, d, op.buildSink());
+    try runQuery(x, j.right, op.buildSink());
     try op.startProbe();
-    if (op.probeNeeded()) try runQuery(gpa, env, j.left, text, d, op.probeSink());
+    if (op.probeNeeded()) try runQuery(x, j.left, op.probeSink());
     try op.finish();
 }
 
 /// The value of a `LIMIT` or `OFFSET` expression (constant, `BIGINT`);
 /// null for none or NULL.
-fn countValue(gpa: std.mem.Allocator, e: ?*const bound.Expr, clause: []const u8, text: []const u8, d: *Diagnostic) Error!?u64 {
+fn countValue(x: *const Exec, e: ?*const bound.Expr, clause: []const u8) Error!?u64 {
     const expr = e orelse return null;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    const d = x.d;
+    var arena_state = std.heap.ArenaAllocator.init(x.gpa);
     defer arena_state.deinit();
-    const ctx: eval_mod.Context = .{ .arena = arena_state.allocator(), .d = d, .text = text };
+    const ctx = x.context(arena_state.allocator());
     const one: Batch = .{ .len = 1, .columns = &.{} };
     const v = (try eval_mod.eval(&ctx, expr, &one, .{ .count = 1 })).get(0);
     return switch (v) {
@@ -150,15 +183,15 @@ fn countValue(gpa: std.mem.Allocator, e: ?*const bound.Expr, clause: []const u8,
 
 /// Evaluates the constant rows of a `VALUES` list and pushes them in
 /// batches of at most `batch_size` rows.
-fn pushValues(gpa: std.mem.Allocator, rows: []const []const *const bound.Expr, column_types: []const types.SqlType, text: []const u8, d: *Diagnostic, sink: Sink) Error!void {
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
+fn pushValues(x: *const Exec, rows: []const []const *const bound.Expr, column_types: []const types.SqlType, sink: Sink) Error!void {
+    var arena_state = std.heap.ArenaAllocator.init(x.gpa);
     defer arena_state.deinit();
     const empty: Batch = .{ .len = 1, .columns = &.{} };
     var start: usize = 0;
     while (start < rows.len) {
         _ = arena_state.reset(.retain_capacity);
         const a = arena_state.allocator();
-        const ctx: eval_mod.Context = .{ .arena = a, .d = d, .text = text };
+        const ctx = x.context(a);
         const end = @min(rows.len, start + vector.batch_size);
         const len: u32 = @intCast(end - start);
         const columns = try a.alloc(Vector, column_types.len);
@@ -181,8 +214,7 @@ const Stage = struct {
     arena: std.heap.ArenaAllocator,
     filter: ?*const bound.Expr,
     projections: []const *const bound.Expr,
-    text: []const u8,
-    d: *Diagnostic,
+    x: *const Exec,
     downstream: Sink,
 
     fn asSink(s: *Stage) Sink {
@@ -193,7 +225,7 @@ const Stage = struct {
         const s: *Stage = @ptrCast(@alignCast(ctx));
         _ = s.arena.reset(.retain_capacity);
         const a = s.arena.allocator();
-        const ec: eval_mod.Context = .{ .arena = a, .d = s.d, .text = s.text };
+        const ec = s.x.context(a);
 
         const rows = (try aggregate_mod.selectRows(&ec, s.filter, input)) orelse return .more;
         const columns = try a.alloc(Vector, s.projections.len);

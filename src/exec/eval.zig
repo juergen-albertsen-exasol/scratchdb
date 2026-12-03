@@ -6,13 +6,16 @@
 //! go row by row through the scalar conversions in `types`. `CASE` and
 //! `coalesce` evaluate a branch only on the rows that reach it, so a branch
 //! that would fail (`x / y` where `y = 0`) does not fail for rows that take
-//! another branch.
+//! another branch. A subquery node asks the statement's runner for its
+//! result (`exec/subquery.zig`) only when it has rows to compute, so a
+//! subquery that no row needs never runs.
 const std = @import("std");
 const types = @import("../types.zig");
 const bound = @import("../plan/bound.zig");
 const vector = @import("vector.zig");
 const external = @import("external.zig");
 const hash = @import("hash.zig");
+const sort = @import("sort.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Rows = vector.Rows;
@@ -23,12 +26,45 @@ const decimal = types.decimal;
 
 pub const Error = error{ Sql, OutOfMemory };
 
+/// The result of a subquery (design D4 of zig-ctes-subqueries).
+pub const SubqueryResult = union(enum) {
+    /// A scalar subquery's value (strings owned by the runner).
+    value: Value,
+    /// Whether an `EXISTS` subquery returned a row.
+    exists: bool,
+    /// The rows of an `IN` or quantified subquery.
+    set: *const SubquerySet,
+};
+
+pub const SubquerySet = struct {
+    /// The distinct non-NULL values of the one column.
+    values: hash.GroupTable,
+    /// Whether some row was NULL.
+    has_null: bool,
+    /// Number of rows.
+    rows: u64,
+    /// The smallest (row 0) and the largest (row 1) non-NULL value, in
+    /// the order of `<`; both NULL when there is none.
+    bounds: Vector,
+};
+
+/// How expressions reach the statement's subqueries: their plans, and
+/// their results, run when first asked for. `eval` cannot import the
+/// pipeline that runs them, hence the function pointer.
+pub const Subqueries = struct {
+    list: []const bound.Subquery,
+    ctx: *anyopaque,
+    result: *const fn (ctx: *anyopaque, index: u32) Error!*const SubqueryResult,
+};
+
 pub const Context = struct {
     /// Allocations for this batch; reset by the caller between batches.
     arena: std.mem.Allocator,
     d: *Diagnostic,
     /// The statement's SQL text, which expression spans point into.
     text: []const u8,
+    /// The statement's subqueries; null where a plan has none.
+    subqueries: ?Subqueries = null,
 
     fn exprText(ctx: *const Context, e: *const bound.Expr) []const u8 {
         return e.span.text(ctx.text);
@@ -157,7 +193,83 @@ pub fn eval(ctx: *const Context, e: *const bound.Expr, input: *const Batch, rows
         },
         .in_list => |l| return inList(ctx, l.operand, l.items, l.negated, input, rows),
         .aggregate => return ctx.d.fail(.internal, "aggregate {s} outside a grouped query level", .{ctx.exprText(e)}),
+        .subquery => |s| return subquery(ctx, e, s.index, s.operand, input, rows),
     }
+}
+
+/// A subquery node: its result for the given rows. Without rows the
+/// subquery does not run (design D4 of zig-ctes-subqueries).
+fn subquery(ctx: *const Context, e: *const bound.Expr, index: u32, operand: ?*const bound.Expr, input: *const Batch, rows: Rows) Error!Vector {
+    const n = rows.count;
+    if (n == 0) return Vector.init(ctx.arena, e.type, 0);
+    const access = ctx.subqueries orelse return ctx.d.fail(.internal, "subquery {s} has no runner", .{ctx.exprText(e)});
+    if (index >= access.list.len) return ctx.d.fail(.internal, "subquery {s} is not in the plan", .{ctx.exprText(e)});
+    const result = try access.result(access.ctx, index);
+    switch (result.*) {
+        .value => |v| return Vector.initConstant(ctx.arena, e.type, v, n),
+        .exists => |found| return Vector.initConstant(ctx.arena, .boolean, .{ .boolean = found }, n),
+        .set => |set| {
+            const o = operand orelse return ctx.d.fail(.internal, "subquery {s} has no operand", .{ctx.exprText(e)});
+            const x = try eval(ctx, o, input, rows);
+            var out = try Vector.init(ctx.arena, .boolean, n);
+            const kind = access.list[index].kind;
+            for (0..n) |ii| {
+                const i: u32 = @intCast(ii);
+                try out.set(ctx.arena, i, decide(kind, set, &x, i));
+            }
+            return out;
+        },
+    }
+}
+
+/// `x op ANY|ALL (set)` or `x [NOT] IN (set)` for the value at row `i` of
+/// `x`, with three-valued logic (the table of design D4).
+fn decide(kind: @FieldType(bound.Subquery, "kind"), set: *const SubquerySet, x: *const Vector, i: u32) Value {
+    // Over no rows: ANY and IN are false, ALL and NOT IN true.
+    if (set.rows == 0) return .{ .boolean = switch (kind) {
+        .in => |k| k.negated,
+        .quantified => |q| q.all,
+        .scalar, .exists => false,
+    } };
+    if (!x.isValid(i)) return .null;
+    // `= ANY` is `IN` and `<> ALL` is `NOT IN` (the binder makes them so).
+    const as_in: ?bool = switch (kind) {
+        .in => |k| k.negated,
+        .quantified => |q| if (q.op == .eq and !q.all) false else if (q.op == .neq and q.all) true else null,
+        .scalar, .exists => null,
+    };
+    if (as_in) |negated| {
+        const found = set.values.find(&.{x.*}, i) != null;
+        if (!found and set.has_null) return .null;
+        return .{ .boolean = found != negated };
+    }
+    const q = switch (kind) {
+        .quantified => |q| q,
+        .in, .scalar, .exists => return .null,
+    };
+    // ANY: true if some comparison is; ALL: false if some is not. Either
+    // way, NULL rows make an undecided result NULL.
+    const decisive = !q.all;
+    const some: bool = switch (q.op) {
+        // `= ALL` and `<> ANY`: decided by a value different from x.
+        .eq, .neq => blk: {
+            const count = set.values.count();
+            if (count == 0) break :blk false;
+            const first = set.values.row(0);
+            break :blk count >= 2 or !hash.equalAt(x, i, &first.columns[0], first.row);
+        },
+        // `< ANY` holds when x < max, `< ALL` fails when not x < min.
+        .lt, .le, .gt, .ge => blk: {
+            if (!set.bounds.isValid(0)) break :blk false;
+            const lower = q.op == .lt or q.op == .le;
+            const bound_row: u32 = if (lower == q.all) 0 else 1;
+            const holds = orderHolds(q.op, sort.orderAt(x, i, &set.bounds, bound_row));
+            break :blk holds != q.all;
+        },
+    };
+    if (some) return .{ .boolean = decisive };
+    if (set.has_null or set.values.count() == 0) return .null;
+    return .{ .boolean = !decisive };
 }
 
 /// Lists longer than this, of constants only, are probed through a hash
@@ -360,6 +472,18 @@ fn arith(ctx: *const Context, e: *const bound.Expr, op: bound.ArithOp, l: *const
     return out;
 }
 
+/// Whether `x op y` holds for values ordered `ord`.
+fn orderHolds(op: bound.CompareOp, ord: std.math.Order) bool {
+    return switch (op) {
+        .eq => ord == .eq,
+        .neq => ord != .eq,
+        .lt => ord == .lt,
+        .le => ord != .gt,
+        .gt => ord == .gt,
+        .ge => ord != .lt,
+    };
+}
+
 fn compare(ctx: *const Context, op: bound.CompareOp, l: *const Vector, r: *const Vector, n: u32) Error!Vector {
     var out = try Vector.init(ctx.arena, .boolean, n);
     for (0..n) |ii| {
@@ -374,14 +498,7 @@ fn compare(ctx: *const Context, op: bound.CompareOp, l: *const Vector, r: *const
             .f64 => |d| orderDouble(d[slot(l, i)], r.data.f64[slot(r, i)]),
             .string => |d| d[slot(l, i)].order(&r.data.string[slot(r, i)]),
         };
-        const result = switch (op) {
-            .eq => ord == .eq,
-            .neq => ord != .eq,
-            .lt => ord == .lt,
-            .le => ord != .gt,
-            .gt => ord == .gt,
-            .ge => ord != .lt,
-        };
+        const result = orderHolds(op, ord);
         out.setValid(i, true);
         out.data.boolean[i] = @intFromBool(result);
     }
@@ -720,4 +837,79 @@ test "CASE and coalesce evaluate branches only where needed" {
     try expectValues("SELECT CASE WHEN y = 0 THEN NULL ELSE x / y END FROM (VALUES (1, 0), (4, 2)) AS t(x, y)", &.{ "NULL", "2.000000" });
     try expectValues("SELECT coalesce(x, 10 // y) FROM (VALUES (1, 0), (NULL, 5)) AS t(x, y)", &.{ "1", "2" });
     try expectValues("SELECT CASE WHEN true THEN 1 ELSE 2.5 END", &.{"1.0"});
+}
+
+/// A set of BIGINT values (null: a NULL row), built as the runner builds it.
+fn testSet(a: std.mem.Allocator, values: []const ?i64) !*SubquerySet {
+    const set = try a.create(SubquerySet);
+    set.* = .{ .values = .init(a, &.{.bigint}), .has_null = false, .rows = values.len, .bounds = try Vector.init(a, .bigint, 2) };
+    var column = try Vector.init(a, .bigint, @intCast(values.len));
+    for (values, 0..) |v, i| try column.set(a, @intCast(i), if (v) |x| .{ .int = x } else .null);
+    var sel: std.ArrayList(u16) = .empty;
+    const cols = (&column)[0..1];
+    for (values, 0..) |v, ii| {
+        const i: u32 = @intCast(ii);
+        if (v == null) {
+            set.has_null = true;
+            continue;
+        }
+        if ((try set.values.findOrInsert(cols, i)).new) try sel.append(a, @intCast(i));
+        if (!set.bounds.isValid(0) or sort.orderAt(&column, i, &set.bounds, 0) == .lt) try set.bounds.set(a, 0, column.get(i));
+        if (!set.bounds.isValid(1) or sort.orderAt(&column, i, &set.bounds, 1) == .gt) try set.bounds.set(a, 1, column.get(i));
+    }
+    try set.values.commit(cols, sel.items);
+    return set;
+}
+
+/// `x op ANY|ALL (values)` by definition: the comparisons with each row,
+/// combined with three-valued OR (ANY) or AND (ALL).
+fn reference(op: bound.CompareOp, all: bool, x: ?i64, values: []const ?i64) Value {
+    var unknown = false;
+    for (values) |v| {
+        if (x == null or v == null) {
+            unknown = true;
+            continue;
+        }
+        const holds = orderHolds(op, std.math.order(x.?, v.?));
+        if (holds != all) return .{ .boolean = !all };
+    }
+    return if (unknown) .null else .{ .boolean = all };
+}
+
+test "IN, NOT IN, ANY and ALL: every form against its definition, with NULLs and empty sets" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const sets = [_][]const ?i64{ &.{}, &.{null}, &.{ null, null }, &.{2}, &.{ 2, 2 }, &.{ 2, null }, &.{ 1, 3 }, &.{ 3, 1, null }, &.{ 1, 2, 3, 2 } };
+    const xs = [_]?i64{ null, 0, 1, 2, 3, 4 };
+    var x = try Vector.init(a, .bigint, xs.len);
+    for (xs, 0..) |v, i| try x.set(a, @intCast(i), if (v) |n| .{ .int = n } else .null);
+    const ops = [_]bound.CompareOp{ .eq, .neq, .lt, .le, .gt, .ge };
+    var checked: usize = 0;
+    for (sets) |values| {
+        const set = try testSet(a, values);
+        for (ops) |op| for ([_]bool{ false, true }) |all| {
+            const kind: @FieldType(bound.Subquery, "kind") = .{ .quantified = .{ .op = op, .all = all } };
+            for (xs, 0..) |xv, i| {
+                const want = reference(op, all, xv, values);
+                const got = decide(kind, set, &x, @intCast(i));
+                if (!std.meta.eql(want, got)) {
+                    std.debug.print("{?d} {s} {s} {any}: want {any}, got {any}\n", .{ xv, @tagName(op), if (all) "ALL" else "ANY", values, want, got });
+                    return error.TestUnexpectedResult;
+                }
+                checked += 1;
+            }
+        };
+        // IN is = ANY, NOT IN is <> ALL.
+        for (xs, 0..) |xv, i| {
+            try testing.expectEqual(reference(.eq, false, xv, values), decide(.{ .in = .{ .negated = false } }, set, &x, @intCast(i)));
+            try testing.expectEqual(reference(.neq, true, xv, values), decide(.{ .in = .{ .negated = true } }, set, &x, @intCast(i)));
+        }
+    }
+    try testing.expectEqual(sets.len * ops.len * 2 * xs.len, checked);
+    // A constant operand vector probes like a flat one.
+    const set = try testSet(a, &.{ 5, null });
+    const five = try Vector.initConstant(a, .bigint, .{ .int = 5 }, 3);
+    try testing.expectEqual(Value{ .boolean = true }, decide(.{ .in = .{ .negated = false } }, set, &five, 2));
+    try testing.expectEqual(Value.null, decide(.{ .quantified = .{ .op = .lt, .all = false } }, set, &five, 1));
 }

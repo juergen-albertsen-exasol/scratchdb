@@ -73,11 +73,44 @@ pub const Expr = struct {
         /// `operand [NOT] IN (items)`: the operand and every item have the
         /// same type, the one `=` compares them in.
         in_list: struct { operand: *const Expr, items: []const *const Expr, negated: bool },
+        /// A subquery: `index` into the plan's `subqueries`. `operand` (for
+        /// `IN` and quantified comparisons) has the type of the subquery's
+        /// one column; without an operand the node references no column.
+        subquery: struct { index: u32, operand: ?*const Expr },
         /// An aggregate call: index into the level's `Aggregation.aggregates`.
         /// Binder only: finished plans have `column` nodes over the grouped
         /// row instead (design D2 of zig-aggregation).
         aggregate: u32,
     };
+};
+
+/// A subquery of a statement (design D2 of zig-ctes-subqueries). It runs
+/// at most once per statement, when the first row needs its result.
+pub const Subquery = struct {
+    kind: union(enum) {
+        /// The value of its one column in its only row (NULL for no row).
+        scalar,
+        /// Whether it returns a row.
+        exists,
+        /// `IN` and `= ANY` (negated: `NOT IN` and `<> ALL`).
+        in: struct { negated: bool },
+        /// The other quantified comparisons: `operand op ANY|ALL (query)`.
+        quantified: struct { op: CompareOp, all: bool },
+    },
+    /// For `in` and `quantified`: one column, already of the type the
+    /// operand is compared in.
+    query: *const Query,
+    span: Span,
+};
+
+/// A common table expression (design D2 of zig-ctes-subqueries).
+pub const Cte = struct {
+    query: *const Query,
+    /// Index into the statement's CTE buffers.
+    slot: u32,
+    /// Run once and keep the rows for every reference; otherwise every
+    /// reference runs the query.
+    materialize: bool,
 };
 
 /// An aggregate function (design D1 of zig-aggregation).
@@ -143,6 +176,8 @@ pub const Source = union(enum) {
     parquet: Parquet,
     /// Two inputs joined (design D2 of zig-joins).
     join: *Join,
+    /// A common table expression's rows.
+    cte: *const Cte,
 };
 
 /// A join of two inputs. Its output row is the left input's columns, then
@@ -258,6 +293,10 @@ pub fn groupedTypes(a: std.mem.Allocator, g: *const Aggregation) error{OutOfMemo
 
 pub const Plan = struct {
     query: Query,
+    /// Every subquery of the statement, nested ones included.
+    subqueries: []const Subquery = &.{},
+    /// Number of CTE slots (`Cte.slot` is below it).
+    ctes: u32 = 0,
     /// The statement's SQL text; spans point into it.
     text: []const u8,
 };

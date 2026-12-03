@@ -1,0 +1,528 @@
+# spec: openspec/specs/query-execution/spec.md — Common table expressions, Scalar subqueries, IN and EXISTS subqueries, Quantified comparisons
+#
+# Uncorrelated cases ported from PostgreSQL's regression tests (REL_18_STABLE,
+# src/test/regress/sql/subselect.sql and with.sql) and DuckDB's test suite
+# (v2.0.1, test/sql/subquery/scalar and test/sql/cte), as design D6 of
+# zig-ctes-subqueries asks. Each record names its source. Their small tables
+# are written as CTEs over VALUES; integer columns are BIGINT here, and NULLs
+# sort last (DuckDB's files set nulls_first). Cases that need stored tables,
+# correlation, UNION, arrays, rows or EXPLAIN are left out.
+
+# --- PostgreSQL subselect.sql ---
+
+# source: postgres subselect.sql
+query I
+SELECT 1 AS one WHERE 1 IN (SELECT 1)
+----
+1
+
+# source: postgres subselect.sql
+query I
+SELECT 1 AS zero WHERE 1 NOT IN (SELECT 1)
+----
+
+# source: postgres subselect.sql
+query I
+SELECT 1 AS zero WHERE 1 IN (SELECT 2)
+----
+
+# source: postgres subselect.sql
+query I
+SELECT * FROM (SELECT 1 AS x) ss
+----
+1
+
+# source: postgres subselect.sql
+query II
+SELECT * FROM ((SELECT 1 AS x)), ((SELECT * FROM ((SELECT 2 AS y))))
+----
+1 2
+
+# source: postgres subselect.sql (SUBSELECT_TBL as a CTE)
+query I
+WITH subselect_tbl(f1, f2, f3) AS (VALUES (1, 2, CAST(3 AS DOUBLE)), (2, 3, 4), (3, 4, 5), (1, 1, 1), (2, 2, 2), (3, 3, 3), (6, 7, 8), (8, 9, NULL))
+SELECT f1 AS "Constant Select" FROM SUBSELECT_TBL WHERE f1 IN (SELECT 1)
+----
+1
+1
+
+# source: postgres subselect.sql
+query I
+WITH subselect_tbl(f1, f2, f3) AS (VALUES (1, 2, CAST(3 AS DOUBLE)), (2, 3, 4), (3, 4, 5), (1, 1, 1), (2, 2, 2), (3, 3, 3), (6, 7, 8), (8, 9, NULL))
+SELECT f1 AS "Uncorrelated Field" FROM SUBSELECT_TBL WHERE f1 IN (SELECT f2 FROM SUBSELECT_TBL)
+----
+1
+2
+3
+1
+2
+3
+
+# source: postgres subselect.sql
+query I
+WITH subselect_tbl(f1, f2, f3) AS (VALUES (1, 2, CAST(3 AS DOUBLE)), (2, 3, 4), (3, 4, 5), (1, 1, 1), (2, 2, 2), (3, 3, 3), (6, 7, 8), (8, 9, NULL))
+SELECT f1 AS "Uncorrelated Field" FROM SUBSELECT_TBL WHERE f1 IN (SELECT f2 FROM SUBSELECT_TBL WHERE f2 IN (SELECT f1 FROM SUBSELECT_TBL))
+----
+1
+2
+3
+1
+2
+3
+
+# source: postgres subselect.sql (bug #14524)
+query ?
+select 1 = all (select (select 1))
+----
+true
+
+# source: postgres subselect.sql (bug #4113: IN between numeric and float8)
+query R
+WITH float_table(float_col) AS (VALUES (CAST(1 AS DOUBLE)), (2), (3)), numeric_table(num_col) AS (VALUES (1), (1.000000000000000000001), (2), (3))
+select * from float_table where float_col in (select num_col from numeric_table)
+----
+1.0
+2.0
+3.0
+
+# source: postgres subselect.sql (bug #4113)
+query R
+WITH float_table(float_col) AS (VALUES (CAST(1 AS DOUBLE)), (2), (3)), numeric_table(num_col) AS (VALUES (1), (1.000000000000000000001), (2), (3))
+select * from numeric_table where num_col in (select float_col from float_table)
+----
+1.000000000000000000000
+1.000000000000000000001
+2.000000000000000000000
+3.000000000000000000000
+
+# source: postgres subselect.out ("more than one row returned by a subquery used as an expression")
+query error Error \[execution\]: .*more than one row
+WITH subselect_tbl(f1, f2) AS (VALUES (1, 2), (2, 3))
+SELECT (SELECT f1 FROM SUBSELECT_TBL) = 1
+
+# --- PostgreSQL with.sql ---
+
+# source: postgres with.sql (Basic WITH)
+query IIII
+WITH q1(x,y) AS (SELECT 1,2)
+SELECT * FROM q1, q1 AS q2
+----
+1 2 1 2
+
+# source: postgres with.sql (error cases)
+query error Error \[binding\]: .*"x".*1 column.*2 names
+WITH x(n, b) AS (SELECT 1)
+SELECT * FROM x
+
+# source: postgres with.sql (a CTE cannot reference itself; UNION left out)
+query error Error \[binding\]: .*"outermost" does not exist
+WITH outermost(x) AS (WITH innermost AS (SELECT 2) SELECT * FROM outermost)
+SELECT * FROM outermost ORDER BY 1
+
+# source: postgres with.sql (ordinality is not reserved)
+query I
+with ordinality as (select 1 as x) select * from ordinality
+----
+1
+
+# --- DuckDB test/sql/subquery/scalar ---
+
+# source: duckdb test_scalar_subquery.test
+query I
+SELECT 1+(SELECT 1)
+----
+2
+
+# source: duckdb test_scalar_subquery.test
+query ???
+SELECT 1=(SELECT 1), 1<>(SELECT 1), 1=(SELECT NULL)
+----
+true false NULL
+
+# source: duckdb test_scalar_subquery.test
+query ?
+SELECT NULL=(SELECT 1)
+----
+NULL
+
+# source: duckdb test_scalar_subquery.test
+query I
+SELECT (SELECT 42)
+----
+42
+
+# source: duckdb test_scalar_subquery.test
+query I
+SELECT (SELECT 42 WHERE false LIMIT 1)
+----
+NULL
+
+# source: duckdb test_scalar_subquery.test
+query I
+SELECT (SELECT (SELECT 42))
+----
+42
+
+# source: duckdb test_scalar_subquery.test
+query I
+SELECT * FROM (SELECT 42) v1(a)
+----
+42
+
+# source: duckdb test_scalar_subquery.test
+query II
+SELECT * FROM (SELECT 42, 41 AS x) v1(a)
+----
+42 41
+
+# source: duckdb test_scalar_subquery.test
+statement error Error \[binding\]: .*"v1"
+SELECT * FROM (SELECT 42, 41 AS x) v1(a, b, c)
+
+# source: duckdb test_scalar_subquery.test (table test as a CTE)
+query error Error \[execution\]: .*more than one row
+WITH test(a, b) AS (VALUES (11, 22), (12, 21), (13, 22))
+SELECT (SELECT a * 42 FROM test)
+
+# source: duckdb test_scalar_subquery.test
+query I
+WITH test(a, b) AS (VALUES (11, 22), (12, 21), (13, 22))
+SELECT a*(SELECT 42) FROM test
+----
+462
+504
+546
+
+# source: duckdb test_scalar_subquery.test (DuckDB's sum of INTEGER is HUGEINT; here DECIMAL(38,0))
+query R
+WITH t1(a, b, c, d, e) AS (VALUES (104, 100, 102, 101, 103), (107, 105, 106, 108, 109))
+SELECT c-(SELECT sum(c) FROM t1) FROM t1
+----
+-106
+-102
+
+# source: duckdb test_scalar_subquery.test
+query I
+WITH t1(a, b, c, d, e) AS (VALUES (104, 100, 102, 101, 103), (107, 105, 106, 108, 109))
+SELECT CASE WHEN c>(SELECT sum(c)/count(*) FROM t1) THEN a*2 ELSE b*10 END FROM t1
+----
+1000
+214
+
+# source: duckdb test_scalar_subquery.test (duplicate names in a derived table)
+query II
+SELECT * FROM (SELECT 42 AS a, 44 AS a) tbl1
+----
+42 44
+
+# source: duckdb test_uncorrelated_scalar_subquery.test (table integers as a CTE)
+query I
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL))
+SELECT * FROM integers WHERE i=(SELECT 1)
+----
+1
+
+# source: duckdb test_uncorrelated_scalar_subquery.test
+query I
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL))
+SELECT * FROM integers WHERE i=(SELECT SUM(1))
+----
+1
+
+# source: duckdb test_uncorrelated_scalar_subquery.test
+query I
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL))
+SELECT * FROM integers WHERE i=(SELECT MIN(i) FROM integers)
+----
+1
+
+# source: duckdb test_uncorrelated_scalar_subquery.test
+query I
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL))
+SELECT * FROM integers WHERE i=(SELECT MAX(i) FROM integers)
+----
+3
+
+# source: duckdb test_uncorrelated_scalar_subquery.test
+query II
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL))
+SELECT *, (SELECT MAX(i) FROM integers) FROM integers ORDER BY i
+----
+1 3
+2 3
+3 3
+NULL 3
+
+# source: duckdb test_uncorrelated_scalar_subquery.test (group by on subquery)
+query II
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL))
+SELECT (SELECT 42) AS k, MAX(i) FROM integers GROUP BY k
+----
+42 3
+
+# source: duckdb test_uncorrelated_scalar_subquery.test (subquery as parameter to aggregate)
+query II
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL))
+SELECT i, MAX((SELECT 42)) FROM integers GROUP BY i ORDER BY i
+----
+1 42
+2 42
+3 42
+NULL 42
+
+# source: duckdb test_uncorrelated_scalar_subquery.test (zero results give NULL)
+query I
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL))
+SELECT (SELECT * FROM integers WHERE i>10) FROM integers
+----
+NULL
+NULL
+NULL
+NULL
+
+# source: duckdb test_uncorrelated_scalar_subquery.test
+query error Error \[execution\]: .*more than one row
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL))
+SELECT * FROM integers WHERE i=(SELECT i FROM integers WHERE i IS NOT NULL ORDER BY i)
+
+# source: duckdb test_uncorrelated_scalar_subquery.test
+query I
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL))
+SELECT * FROM integers WHERE i=(SELECT i FROM integers WHERE i IS NOT NULL ORDER BY i LIMIT 1)
+----
+1
+
+# source: duckdb test_uncorrelated_scalar_subquery.test
+statement error Error \[binding\]: .*one column
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL))
+SELECT * FROM integers WHERE i=(SELECT 1, 2)
+
+# source: duckdb test_uncorrelated_scalar_subquery.test
+statement error Error \[binding\]: .*one column
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL))
+SELECT * FROM integers WHERE i=(SELECT i, i + 2 FROM integers)
+
+# source: duckdb test_uncorrelated_scalar_subquery.test (but not for EXISTS)
+query I rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL))
+SELECT * FROM integers WHERE EXISTS (SELECT 1, 2)
+----
+1
+2
+3
+NULL
+
+# source: duckdb test_uncorrelated_scalar_subquery.test
+query I rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL))
+SELECT * FROM integers WHERE EXISTS (SELECT i, i + 2 FROM integers)
+----
+1
+2
+3
+NULL
+
+# source: duckdb test_uncorrelated_scalar_subquery.test (a star of one column)
+query I
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL))
+SELECT (SELECT * FROM integers WHERE i=1)
+----
+1
+
+# source: duckdb test_uncorrelated_scalar_subquery.test
+statement error Error \[binding\]: .*one column
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL))
+SELECT (SELECT * FROM integers i1, integers i2)
+
+# source: duckdb test_uncorrelated_scalar_subquery.test
+query I
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL))
+SELECT * FROM integers WHERE i > (SELECT i FROM integers WHERE i=1) ORDER BY 1
+----
+2
+3
+
+# source: duckdb test_uncorrelated_varchar_subquery.test (table strings as a CTE)
+query ?
+WITH strings(v) AS (VALUES ('hello'), ('world'), (NULL))
+SELECT NULL IN (SELECT * FROM strings)
+----
+NULL
+
+# source: duckdb test_uncorrelated_varchar_subquery.test
+query ???
+WITH strings(v) AS (VALUES ('hello'), ('world'), (NULL))
+SELECT 'hello' IN (SELECT * FROM strings), 'bla' IN (SELECT * FROM strings), 'bla' IN (SELECT * FROM strings WHERE v IS NOT NULL)
+----
+true NULL false
+
+# source: duckdb test_uncorrelated_varchar_subquery.test
+query T rowsort
+WITH strings(v) AS (VALUES ('hello'), ('world'), (NULL))
+SELECT * FROM strings WHERE EXISTS(SELECT NULL)
+----
+NULL
+hello
+world
+
+# source: duckdb test_uncorrelated_varchar_subquery.test
+query T
+WITH strings(v) AS (VALUES ('hello'), ('world'), (NULL))
+SELECT * FROM strings WHERE EXISTS(SELECT v FROM strings WHERE v='bla')
+----
+
+# source: duckdb test_uncorrelated_varchar_subquery.test
+query T
+WITH strings(v) AS (VALUES ('hello'), ('world'), (NULL))
+SELECT (SELECT v FROM strings WHERE v='hello') FROM strings
+----
+hello
+hello
+hello
+
+# source: duckdb test_uncorrelated_varchar_subquery.test
+query T
+WITH strings(v) AS (VALUES ('hello'), ('world'), (NULL))
+SELECT (SELECT v FROM strings WHERE v='bla') FROM strings
+----
+NULL
+NULL
+NULL
+
+# source: duckdb coalesce_subquery.test
+query I
+SELECT 1 FROM (select 4) v1(vc0) WHERE (3) NOT IN (COALESCE((SELECT 1 WHERE FALSE), v1.vc0))
+----
+1
+
+# --- DuckDB test/sql/cte ---
+
+# source: duckdb test_cte.test (table a as a CTE)
+query I
+with a(i) as (values (42)), cte1 as (Select i as j from a) select * from cte1
+----
+42
+
+# source: duckdb test_cte.test
+query I
+with a(i) as (values (42)), cte1 as (Select i as j from a) select x from cte1 t1(x)
+----
+42
+
+# source: duckdb test_cte.test
+query I
+with a(i) as (values (42)), cte1(xxx) as (Select i as j from a) select xxx from cte1
+----
+42
+
+# source: duckdb test_cte.test
+query I
+with a(i) as (values (42)), cte1(xxx) as (Select i as j from a) select x from cte1 t1(x)
+----
+42
+
+# source: duckdb test_cte.test
+query II
+with a(i) as (values (42)), cte1 as (Select i as j from a), cte2 as (select ref.j as k from cte1 as ref), cte3 as (select ref2.j+1 as i from cte1 as ref2) select * from cte2 , cte3
+----
+42 43
+
+# source: duckdb test_cte.test
+statement error Error \[binding\]: .*"cte1".*more than once
+with cte1 as (select 42), cte1 as (select 42) select * FROM cte1
+
+# source: duckdb test_cte.test
+query II
+with a(i) as (values (42)), cte1 as (Select i as j from a) select * from cte1 cte11, cte1 cte12
+----
+42 42
+
+# source: duckdb test_cte.test
+query I
+with a(i) as (values (42)), cte1 as (Select i as j from a) select * from cte1 where j = (select max(j) from cte1 as cte2)
+----
+42
+
+# source: duckdb test_cte.test
+query II
+with cte1(x, y) as (select 42 a, 84 b) select zzz, y from cte1 t1(zzz)
+----
+42 84
+
+# source: duckdb test_cte_in_cte.test
+query I
+with a(i) as (values (42)), cte1 as (with b as (Select i as j from a) Select j from b) select x from cte1 t1(x)
+----
+42
+
+# source: duckdb test_cte_in_cte.test
+query I
+with a(i) as (values (42)), cte1(xxx) as (with ncte(yyy) as (Select i as j from a) Select yyy from ncte) select xxx from cte1
+----
+42
+
+# source: duckdb test_cte_in_cte.test
+query II
+with a(i) as (values (42)), cte1 as (with b as (Select i as j from a) select j from b), cte2 as (with c as (select ref.j+1 as k from cte1 as ref) select k from c) select * from cte1 , cte2
+----
+42 43
+
+# source: duckdb test_cte_in_cte.test
+query I
+with a(i) as (values (42)), cte1 as (Select i as j from a) select * from (with cte2 as (select max(j) as j from cte1) select * from cte2) f
+----
+42
+
+# source: duckdb test_cte_in_cte.test
+query I
+with a(i) as (values (42)), cte1 as (Select i as j from a) select * from cte1 where j = (with cte2 as (select max(j) as j from cte1) select j from cte2)
+----
+42
+
+# source: duckdb test_cte_in_cte.test (the inner cte's body sees the outer cte)
+query I
+with a(i) as (values (42)), cte as (Select i as j from a) select * from cte where j = (with cte as (select max(j) as j from cte) select j from cte)
+----
+42
+
+# source: duckdb test_cte_in_cte.test (DuckDB: "Circular reference to CTE")
+statement error Error \[binding\]: .*"cte" does not exist
+with cte as (select * from cte) select * from cte
+
+# source: duckdb cte_inlining_empty_result.test (table typed_scalars as a CTE)
+query I
+WITH typed_scalars(id) AS (VALUES (1)), q AS (SELECT id AS c0 FROM typed_scalars WHERE NULL LIMIT 61)
+SELECT t5.c0 FROM q t5 JOIN q t6 ON t5.c0 = t6.c0
+----
+
+# source: duckdb cte_inlining_empty_result.test
+query I
+WITH typed_scalars(id) AS (VALUES (1)), q AS (SELECT id AS c0 FROM typed_scalars WHERE NULL ORDER BY 1 LIMIT 61)
+SELECT t5.c0 FROM q t5 JOIN q t6 ON t5.c0 = t6.c0 JOIN q t7 ON t5.c0 = t7.c0
+----
+
+# source: duckdb cte_inlining_empty_result.test
+query I
+WITH typed_scalars(id) AS (VALUES (1)), q AS (SELECT id AS c0 FROM typed_scalars LIMIT 61)
+SELECT t5.c0 FROM q t5 JOIN q t6 ON t5.c0 = t6.c0
+----
+1
+
+# source: duckdb test_bug_922.test
+query I
+WITH my_list(value) AS (VALUES (1), (2), (3))
+SELECT * FROM my_list LIMIT 0 OFFSET 1
+----
+
+# source: duckdb cte_colname_issue_10074.test (without CREATE TABLE ... AS)
+query I
+with q(id,s) as (values(1,42)), a(s)as materialized(select 42) select id from q join a on q.s=a.s
+----
+1
+
+# source: duckdb lazy_cte_bind.test. A deliberate difference (decision 7 of
+# zig-ctes-subqueries): every CTE is bound, as in PostgreSQL, so an unused
+# CTE over a missing file fails; DuckDB returns 42.
+statement error Error \[io\]: .*does/not/exist/file\.parquet
+with cte as (select * from read_parquet('does/not/exist/file.parquet'))
+select 42

@@ -103,6 +103,14 @@ pub const Expr = struct {
         between: struct { operand: *const Expr, low: *const Expr, high: *const Expr, negated: bool },
         /// `operand [NOT] IN (items)`; at least one item.
         in_list: struct { operand: *const Expr, items: []const *const Expr, negated: bool },
+        /// `(SELECT ...)` as a value: a scalar subquery.
+        subquery: *const Query,
+        /// `EXISTS (query)`.
+        exists: *const Query,
+        /// `operand [NOT] IN (query)`.
+        in_subquery: struct { operand: *const Expr, query: *const Query, negated: bool },
+        /// `operand op ANY|SOME|ALL (query)`; `op` is a comparison.
+        quantified: struct { operand: *const Expr, op: BinaryOp, all: bool, query: *const Query },
     };
 };
 
@@ -121,7 +129,7 @@ pub const TableRef = struct {
     kind: union(enum) {
         values: Values,
         subquery: *const Query,
-        /// A named table; none exist in step 1.1.
+        /// A name: a common table expression (no stored tables exist yet).
         table: Name,
         /// `name(args)` in FROM.
         function: struct { name: Name, args: []const *const Expr },
@@ -194,8 +202,22 @@ pub const OrderItem = struct {
     span: Span,
 };
 
-/// A `SELECT` or `VALUES` with the clauses that may follow it.
+/// One common table expression of a `WITH` clause.
+pub const Cte = struct {
+    name: Name,
+    /// The column list after the name; empty without one.
+    columns: []const Name,
+    /// `MATERIALIZED` (true), `NOT MATERIALIZED` (false), or not written.
+    materialized: ?bool,
+    query: *const Query,
+    span: Span,
+};
+
+/// A `SELECT` or `VALUES` with the `WITH` before it and the clauses that
+/// may follow it.
 pub const Query = struct {
+    /// The CTEs of `WITH`, in order; empty without `WITH`.
+    with: []const Cte = &.{},
     body: Body,
     order_by: []const OrderItem = &.{},
     /// `LIMIT n`, or the count of `FETCH FIRST n ROWS ONLY` (a literal 1

@@ -264,7 +264,7 @@ src/sql/              # tokenizer, statement splitter, AST, parser (imports: std
 src/parquet/          # Parquet reader: Thrift compact protocol, metadata, statistics and type mapping, codecs (Snappy, gzip, zstd), levels, dictionary and delta decoders, column readers (imports: types)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; bound plans; join pushdown and join conditions; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation, hash and nested-loop joins, Parquet scan and row-group pruning, calls of extension functions (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation, hash and nested-loop joins, subqueries and CTE buffers, Parquet scan and row-group pruning, calls of extension functions (imports: types, parquet, fs, plan, extension)
 src/session/          # Database, Session, Result, diagnostics, accounting allocator, extension loader (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
@@ -427,7 +427,7 @@ implements each, are in `known_labels` (`src/slt/runner.zig`); an unknown
 label fails the run. A change that implements a feature adds its label to
 `SessionEngine.supported` (`src/slt.zig`). Remove the `onlyif` lines once a
 label is supported. Labels: `order_by`, `limit` (step 4.1);
-`aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4); `window` (step 4.5); `types` (step 5); `settings`,
+`aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4a); `window` (step 4.5); `types` (step 5); `settings`,
 `introspection` (step 11); `tables`, `transactions` (step 6); `copy` (step 7);
 `memory_limit` (step 13); `server` (step 15).
 
@@ -487,7 +487,11 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
 2. `sql/parser.zig` parses one statement into an AST whose nodes keep byte
    spans of their text (column names and error messages quote it). A
    query is a body (`SELECT` or `VALUES`) plus its `ORDER BY`, `LIMIT`,
-   `OFFSET` and `FETCH` clauses, also inside a derived table.
+   `OFFSET` and `FETCH` clauses, also inside a derived table, preceded
+   by an optional `WITH` (a list of `ast.Cte`). In expressions, `(` before
+   `SELECT`, `VALUES` or `WITH` starts a scalar subquery; `EXISTS (`, `IN
+   (` with a query, and `ANY`/`SOME`/`ALL (` after a comparison operator
+   are the other subquery forms (`ANY` and `SOME` stay names elsewhere).
 3. `plan/binder.zig` resolves names (case-insensitive, exact spelling wins),
    types every expression, adapts quoted literals to their context, makes
    conversions explicit `cast` nodes, and names output columns. A Parquet
@@ -532,6 +536,23 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    (never into a NULL-supplying side), splits each condition into key
    pairs (`=` across the sides) and a residual, and sets the `read` flags
    of Parquet inputs.
+   `WITH` (`Binder.withClause`) binds each CTE in order onto the stack
+   `Binder.ctes` (each sees only those before it) and pops them when its
+   query ends; every CTE is bound, also an unused one. A table name looks
+   the stack up innermost first and becomes a `.cte` source; references
+   are counted, and when the query ends a CTE is `materialize`d if its
+   hint says so or, without one, if it is used more than once. A
+   subquery in an expression (`Binder.subqueryQuery`) is bound as a query
+   of its own, with the agg, alias and join state saved and reset; the
+   scopes around it are on `Binder.outer_scopes`, consulted only when a
+   name is not found, to report "correlated subqueries are not supported
+   yet". It becomes a `.subquery` node (an index into `Plan.subqueries`,
+   plus the operand of `IN`/`ANY`/`ALL`); for those, the operand and the
+   column are typed as by `compare`, a cast level wraps the subquery when
+   the column needs converting, `= ANY` binds as `IN` and `<> ALL` as `NOT
+   IN`. A subquery with the same text, kind, column type and CTEs in scope
+   as an earlier one reuses its entry, so `GROUP BY` matches it and it runs
+   once. The expression walkers see only the node's operand.
 4. `exec/pipeline.zig` runs the bound plan as a push pipeline: a source
    (`VALUES`, one empty row, or the Parquet scan in `exec/scan.zig`) pushes
    batches of at most 2,048 rows through each query level's operators,
@@ -568,9 +589,25 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    casts and functions; `CASE` and `coalesce` evaluate a branch only on the
    rows that reach it. `IN` lists compare item by item, or, for more than
    16 constant items, probe a hash set (`exec/hash.zig`, built per batch).
-6. The session's result sink copies batches into the `Result`'s arena; the
+6. Subqueries and CTEs (`exec/subquery.zig`): `pipeline.run` creates a
+   `subquery.Runner` per statement and passes it, with the allocator,
+   text and diagnostic, as `pipeline.Exec` to every query it runs.
+   `eval.Context.subqueries` reaches it (a function pointer: `eval`
+   cannot import the pipeline). A subquery node with rows to compute
+   asks the runner for its result, which runs the subquery's plan with
+   `pipeline.runQuery` into a collector inside the current push: a
+   scalar value (an error at a second row), an `EXISTS` flag (stops at
+   the first row), or a set for `IN`/`ANY`/`ALL` (distinct non-NULL
+   values in a `hash.GroupTable`, whether a NULL came, the row count,
+   min and max), then keeps it for the rest of the statement. With no
+   rows the node never asks, so a subquery that no row reaches never
+   runs. `eval.decide` applies the three-valued rules per row. A `.cte`
+   source runs the CTE's query in place when it is inlined; a
+   materialized one copies all its rows into the runner on first use
+   (ignoring `stop`) and pushes them to each reference.
+7. The session's result sink copies batches into the `Result`'s arena; the
    statement's arena is freed.
-7. `LOAD '<path>'` is not bound: `session/extensions.zig` opens the file
+8. `LOAD '<path>'` is not bound: `session/extensions.zig` opens the file
    with `dlopen`, compares its `scratchdb_extension_build_id` with ours,
    then calls its `scratchdb_extension_init` with the host table;
    registrations are validated as they arrive and added to the

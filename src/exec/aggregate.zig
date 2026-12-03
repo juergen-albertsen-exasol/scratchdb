@@ -44,6 +44,7 @@ pub const Aggregate = struct {
     gpa: std.mem.Allocator,
     d: *Diagnostic,
     text: []const u8,
+    subqueries: ?eval_mod.Subqueries,
     aggregation: *const bound.Aggregation,
     /// The level's `WHERE`, over the source's columns.
     filter: ?*const bound.Expr,
@@ -56,7 +57,7 @@ pub const Aggregate = struct {
     storage: std.heap.ArenaAllocator,
     batch_arena: std.heap.ArenaAllocator,
 
-    pub fn init(gpa: std.mem.Allocator, g: *const bound.Aggregation, filter: ?*const bound.Expr, text: []const u8, d: *Diagnostic) Error!Aggregate {
+    pub fn init(gpa: std.mem.Allocator, g: *const bound.Aggregation, filter: ?*const bound.Expr, text: []const u8, d: *Diagnostic, subqueries: ?eval_mod.Subqueries) Error!Aggregate {
         const key_types = try gpa.alloc(SqlType, g.keys.len);
         errdefer gpa.free(key_types);
         for (key_types, g.keys) |*t, k| t.* = k.type;
@@ -67,6 +68,7 @@ pub const Aggregate = struct {
             .gpa = gpa,
             .d = d,
             .text = text,
+            .subqueries = subqueries,
             .aggregation = g,
             .filter = filter,
             .key_types = key_types,
@@ -77,10 +79,14 @@ pub const Aggregate = struct {
             .batch_arena = .init(gpa),
         };
         // Without keys, the one group exists even when no row arrives.
-        if (g.keys.len == 0) {
-            errdefer a.deinit();
-            try a.grow(1);
-        }
+        if (g.keys.len == 0) a.grow(1) catch |err| {
+            // The errdefers above free `states` and `key_types`.
+            for (a.states) |*s| s.deinit(gpa);
+            a.groups.deinit();
+            a.storage.deinit();
+            a.batch_arena.deinit();
+            return err;
+        };
         return a;
     }
 
@@ -108,7 +114,7 @@ pub const Aggregate = struct {
         const a: *Aggregate = @ptrCast(@alignCast(ctx));
         _ = a.batch_arena.reset(.retain_capacity);
         const ba = a.batch_arena.allocator();
-        const ec: eval_mod.Context = .{ .arena = ba, .d = a.d, .text = a.text };
+        const ec: eval_mod.Context = .{ .arena = ba, .d = a.d, .text = a.text, .subqueries = a.subqueries };
 
         const rows = (try selectRows(&ec, a.filter, input)) orelse return .more;
         const n = rows.count;

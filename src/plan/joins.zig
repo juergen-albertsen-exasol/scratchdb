@@ -47,6 +47,9 @@ fn eachChild(e: *const Expr, ctx: anytype, comptime f: anytype) void {
             f(ctx, x.operand);
             for (x.items) |item| f(ctx, item);
         },
+        // Only the operand references the query's columns: the subquery
+        // is a query of its own.
+        .subquery => |x| if (x.operand) |o| f(ctx, o),
     }
 }
 
@@ -115,6 +118,10 @@ fn rewrite(a: std.mem.Allocator, e: *const Expr, ctx: anytype) Error!*const Expr
         .call => |x| out.kind = .{ .call = .{ .function = x.function, .args = try rewriteAll(a, x.args, ctx) } },
         .external_call => |x| out.kind = .{ .external_call = .{ .function = x.function, .args = try rewriteAll(a, x.args, ctx) } },
         .in_list => |x| out.kind = .{ .in_list = .{ .operand = try rewrite(a, x.operand, ctx), .items = try rewriteAll(a, x.items, ctx), .negated = x.negated } },
+        .subquery => |x| {
+            const o = x.operand orelse return e;
+            out.kind = .{ .subquery = .{ .index = x.index, .operand = try rewrite(a, o, ctx) } };
+        },
     }
     const p = try a.create(Expr);
     p.* = out;
@@ -305,7 +312,7 @@ pub fn markRead(a: std.mem.Allocator, source: *bound.Source, used: []const bool)
             try markInput(a, j.left, pair[0..lw]);
             try markInput(a, j.right, pair[lw..]);
         },
-        .one_row, .values, .query => {},
+        .one_row, .values, .query, .cte => {},
     }
 }
 

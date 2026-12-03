@@ -53,9 +53,9 @@ const reserved = [_][]const u8{
 /// Statements and clauses later roadmap steps add; reported as "not
 /// supported yet" rather than as a bare syntax error.
 const later_statements = [_][]const u8{
-    "create",   "insert", "update",     "delete", "drop", "alter",    "copy",      "set",     "show",  "reset",
-    "describe", "begin",  "start",      "commit", "end",  "rollback", "savepoint", "release", "abort", "with",
-    "explain",  "attach", "checkpoint",
+    "create",   "insert",     "update", "delete", "drop", "alter",    "copy",      "set",     "show",  "reset",
+    "describe", "begin",      "start",  "commit", "end",  "rollback", "savepoint", "release", "abort", "explain",
+    "attach",   "checkpoint",
 };
 const later_clauses = [_][]const u8{ "union", "intersect", "except", "window", "qualify" };
 
@@ -97,6 +97,13 @@ const Parser = struct {
 
     fn atKeyword(p: *const Parser, word: []const u8) bool {
         return p.isKeyword(p.peek(), word);
+    }
+
+    /// Whether the token `offset` tokens ahead starts a query (`SELECT`,
+    /// `VALUES` or `WITH`).
+    fn queryAhead(p: *const Parser, offset: usize) bool {
+        const token = p.peekAt(offset);
+        return p.isKeyword(token, "select") or p.isKeyword(token, "values") or p.isKeyword(token, "with");
     }
 
     fn eatKeyword(p: *Parser, word: []const u8) bool {
@@ -163,11 +170,12 @@ const Parser = struct {
         return .{ .path = try tokenizer.unquote(p.arena, token.text(p.source)), .span = .{ .start = first.start, .end = token.end } };
     }
 
-    /// A `SELECT` or `VALUES` and the clauses after it: `ORDER BY`, then
-    /// `LIMIT` and `OFFSET` in either order, or `OFFSET ... FETCH ...`
-    /// (design D1).
+    /// An optional `WITH`, a `SELECT` or `VALUES` and the clauses after it:
+    /// `ORDER BY`, then `LIMIT` and `OFFSET` in either order, or `OFFSET
+    /// ... FETCH ...` (design D1).
     fn query(p: *Parser) Error!ast.Query {
-        var q: ast.Query = .{ .body = if (p.atKeyword("select"))
+        const with = try p.withClause();
+        var q: ast.Query = .{ .with = with, .body = if (p.atKeyword("select"))
             .{ .select = try p.select() }
         else if (p.atKeyword("values"))
             .{ .values = try p.values() }
@@ -229,6 +237,51 @@ const Parser = struct {
             } else break;
         }
         return q;
+    }
+
+    /// `WITH name [(columns)] AS [[NOT] MATERIALIZED] (query), ...`;
+    /// empty without `WITH` (design D1 of zig-ctes-subqueries).
+    fn withClause(p: *Parser) Error![]const ast.Cte {
+        if (!p.eatKeyword("with")) return &.{};
+        if (p.atKeyword("recursive")) return p.fail(p.peek().start, "WITH RECURSIVE is not supported yet", .{});
+        var ctes: std.ArrayList(ast.Cte) = .empty;
+        while (true) {
+            const start = p.peek().start;
+            const n = try p.name();
+            var columns: std.ArrayList(ast.Name) = .empty;
+            if (p.eat(.lparen)) {
+                while (true) {
+                    try columns.append(p.arena, try p.name());
+                    if (!p.eat(.comma)) break;
+                }
+                _ = try p.expect(.rparen);
+            }
+            try p.expectKeyword("as");
+            var materialized: ?bool = null;
+            if (p.eatKeyword("materialized")) {
+                materialized = true;
+            } else if (p.atKeyword("not") and p.isKeyword(p.peekAt(1), "materialized")) {
+                _ = p.advance();
+                _ = p.advance();
+                materialized = false;
+            }
+            _ = try p.expect(.lparen);
+            const q = try p.arena.create(ast.Query);
+            q.* = try p.query();
+            _ = try p.expect(.rparen);
+            try ctes.append(p.arena, .{ .name = n, .columns = columns.items, .materialized = materialized, .query = q, .span = .{ .start = start, .end = p.previousEnd() } });
+            if (!p.eat(.comma)) break;
+        }
+        return ctes.items;
+    }
+
+    /// A query in parentheses, after the `(` (consumed): the query and the
+    /// closing parenthesis.
+    fn parenthesizedQuery(p: *Parser) Error!struct { query: *const ast.Query, close: Token } {
+        const q = try p.arena.create(ast.Query);
+        q.* = try p.query();
+        const close = try p.expect(.rparen);
+        return .{ .query = q, .close = close };
     }
 
     /// The text of the token `offset` tokens ahead.
@@ -425,7 +478,7 @@ const Parser = struct {
 
     /// A table reference, or a join tree in parentheses.
     fn fromPrimary(p: *Parser) Error!ast.FromItem {
-        if (p.peek().kind == .lparen and !p.isKeyword(p.peekAt(1), "select") and !p.isKeyword(p.peekAt(1), "values")) {
+        if (p.peek().kind == .lparen and !p.queryAhead(1)) {
             _ = p.advance();
             const inner = try p.joinTree();
             _ = try p.expect(.rparen);
@@ -448,9 +501,9 @@ const Parser = struct {
         const token = p.peek();
         if (token.kind == .lparen) {
             _ = p.advance();
-            if (!p.atKeyword("values") and !p.atKeyword("select")) return p.unexpected();
+            if (!p.queryAhead(0)) return p.unexpected();
             const q = try p.query();
-            const plain = q.order_by.len == 0 and q.limit == null and q.offset == null and !q.limit_all;
+            const plain = q.with.len == 0 and q.order_by.len == 0 and q.limit == null and q.offset == null and !q.limit_all;
             if (q.body == .values and plain) {
                 ref.kind = .{ .values = q.body.values };
             } else {
@@ -509,6 +562,7 @@ const Parser = struct {
     const bp_cast = 11;
     const bp_unary = 10;
     const bp_between = 6;
+    const bp_compare = 5;
     const bp_not = 3;
 
     /// Binding power of the operator at the current token, if any.
@@ -556,6 +610,12 @@ const Parser = struct {
                 const type_name = try p.typeName();
                 left = try p.newExpr(.{ .start = left.span.start, .end = type_name.span.end }, .{ .cast = .{ .operand = left, .type_name = type_name } });
             } else if (op.op) |binary| {
+                const quantifier = p.atKeyword("all") or
+                    ((p.atKeyword("any") or p.atKeyword("some")) and p.peekAt(1).kind == .lparen);
+                if (op.bp == bp_compare and quantifier) {
+                    left = try p.quantified(left, binary);
+                    continue;
+                }
                 const right = try p.expr(op.bp + 1);
                 left = try p.newExpr(left.span.join(right.span), .{ .binary = .{ .op = binary, .left = left, .right = right } });
             } else {
@@ -567,6 +627,25 @@ const Parser = struct {
             }
         }
         return left;
+    }
+
+    /// `ANY|SOME|ALL (query)` after a comparison operator (consumed): a
+    /// quantified comparison. Anything but a query in parentheses is an
+    /// error, also for `ANY` and `SOME`, which are not reserved.
+    fn quantified(p: *Parser, operand: *const ast.Expr, op: ast.BinaryOp) Error!*const ast.Expr {
+        const word = p.advance();
+        const upper_word = try upper(p.arena, word.text(p.source));
+        if (p.peek().kind != .lparen or !p.queryAhead(1)) {
+            return p.fail(word.start, "{s} needs a subquery in parentheses, e.g. x {s} {s} (SELECT ...)", .{ upper_word, op.symbol(), upper_word });
+        }
+        _ = p.advance();
+        const sub = try p.parenthesizedQuery();
+        return p.newExpr(.{ .start = operand.span.start, .end = sub.close.end }, .{ .quantified = .{
+            .operand = operand,
+            .op = op,
+            .all = p.isKeyword(word, "all"),
+            .query = sub.query,
+        } });
     }
 
     /// The rest of `[NOT] BETWEEN ...` or `[NOT] IN (...)` after `first`
@@ -585,8 +664,9 @@ const Parser = struct {
         }
         const open = try p.expect(.lparen);
         if (p.peek().kind == .rparen) return p.fail(open.start, "IN needs at least one value in its list", .{});
-        if (p.atKeyword("select") or p.atKeyword("values")) {
-            return p.fail(p.peek().start, "subqueries in IN are not supported yet", .{});
+        if (p.queryAhead(0)) {
+            const sub = try p.parenthesizedQuery();
+            return p.newExpr(.{ .start = operand.span.start, .end = sub.close.end }, .{ .in_subquery = .{ .operand = operand, .query = sub.query, .negated = negated } });
         }
         var items: std.ArrayList(*const ast.Expr) = .empty;
         while (true) {
@@ -621,8 +701,9 @@ const Parser = struct {
             },
             .lparen => {
                 _ = p.advance();
-                if (p.atKeyword("select") or p.atKeyword("values")) {
-                    return p.fail(token.start, "subqueries in expressions are not supported yet", .{});
+                if (p.queryAhead(0)) {
+                    const sub = try p.parenthesizedQuery();
+                    return p.newExpr(.{ .start = token.start, .end = sub.close.end }, .{ .subquery = sub.query });
                 }
                 const inner = try p.expr(0);
                 const close = try p.expect(.rparen);
@@ -646,6 +727,12 @@ const Parser = struct {
                     _ = p.advance();
                     const operand = try p.expr(bp_not);
                     return p.newExpr(span.join(operand.span), .{ .unary = .{ .op = .not, .operand = operand } });
+                }
+                if (std.ascii.eqlIgnoreCase(word, "exists") and p.peekAt(1).kind == .lparen and p.queryAhead(2)) {
+                    _ = p.advance();
+                    _ = p.advance();
+                    const sub = try p.parenthesizedQuery();
+                    return p.newExpr(.{ .start = token.start, .end = sub.close.end }, .{ .exists = sub.query });
                 }
                 if (std.ascii.eqlIgnoreCase(word, "case")) return p.caseExpr();
                 if (std.ascii.eqlIgnoreCase(word, "cast")) return p.castExpr();
@@ -837,6 +924,18 @@ fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) !void {
             }
             try w.writeAll("])");
         },
+        .subquery => try w.writeAll("(subquery)"),
+        .exists => try w.writeAll("EXISTS(subquery)"),
+        .in_subquery => |x| {
+            try w.writeByte('(');
+            try render(w, source, x.operand);
+            try w.writeAll(if (x.negated) " NOT IN subquery)" else " IN subquery)");
+        },
+        .quantified => |x| {
+            try w.writeByte('(');
+            try render(w, source, x.operand);
+            try w.print(" {s} {s} subquery)", .{ x.op.symbol(), if (x.all) "ALL" else "ANY" });
+        },
     }
 }
 
@@ -976,7 +1075,6 @@ test "syntax errors" {
     try expectSyntaxError("CREATE TABLE t (a INTEGER)", "CREATE statements are not supported yet");
     try expectSyntaxError("SELECT CASE END", "syntax error at or near \"END\"");
     try expectSyntaxError("SELECT 1 AS select", "syntax error at or near \"select\"");
-    try expectSyntaxError("SELECT (SELECT 1)", "subqueries in expressions are not supported yet");
     try expectSyntaxError("SELECT 1 2", "syntax error at or near \"2\"");
     try expectSyntaxError("SELECT x IS 1", "syntax error at or near \"1\"");
 }
@@ -996,7 +1094,6 @@ test "BETWEEN and IN: precedence and forms" {
     try expectSyntaxError("SELECT 1 BETWEEN SYMMETRIC 2 AND 0", "BETWEEN SYMMETRIC is not supported");
     try expectSyntaxError("SELECT 1 BETWEEN 2", "syntax error at end of input");
     try expectSyntaxError("SELECT 1 IN 2", "syntax error at or near \"2\"");
-    try expectSyntaxError("SELECT 1 IN (SELECT 1)", "subqueries in IN are not supported yet");
 }
 
 test "ORDER BY, LIMIT, OFFSET, FETCH, DISTINCT" {
@@ -1218,6 +1315,97 @@ test "join syntax errors" {
     try expectSyntaxError("SELECT * FROM a JOIN", "syntax error at end of input");
 }
 
+test "WITH: column lists, MATERIALIZED hints, several CTEs, in derived tables and subqueries" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const source = "WITH a(x, y) AS (VALUES (1, 2)), b AS MATERIALIZED (SELECT x FROM a), \"C\" AS NOT MATERIALIZED (WITH d AS (SELECT 1) SELECT * FROM d) SELECT * FROM a ORDER BY 1 LIMIT 1";
+    const q = try parseQuery(arena, source);
+    try testing.expectEqual(3, q.with.len);
+    try testing.expectEqualStrings("a", q.with[0].name.value);
+    try testing.expectEqual(2, q.with[0].columns.len);
+    try testing.expectEqualStrings("y", q.with[0].columns[1].value);
+    try testing.expectEqual(null, q.with[0].materialized);
+    try testing.expect(q.with[0].query.body == .values);
+    try testing.expectEqual(true, q.with[1].materialized.?);
+    try testing.expectEqualStrings("C", q.with[2].name.value);
+    try testing.expect(q.with[2].name.quoted);
+    try testing.expectEqual(false, q.with[2].materialized.?);
+    try testing.expectEqual(1, q.with[2].query.with.len);
+    try testing.expectEqualStrings("b AS MATERIALIZED (SELECT x FROM a)", q.with[1].span.text(source));
+    // ORDER BY and LIMIT belong to the query after WITH.
+    try testing.expectEqual(1, q.order_by.len);
+    try testing.expect(q.limit != null);
+
+    // Before VALUES; in a derived table (never a plain VALUES reference);
+    // in a scalar subquery.
+    const v = try parseQuery(arena, "WITH a AS (SELECT 1) VALUES (2)");
+    try testing.expect(v.body == .values and v.with.len == 1);
+    const d = try parseSelect(arena, "SELECT * FROM (WITH a AS (SELECT 1) VALUES (2)) AS t");
+    try testing.expectEqual(1, d.from[0].table.kind.subquery.with.len);
+    const j = try parseSelect(arena, "SELECT * FROM ((WITH a AS (SELECT 1) SELECT 2) AS t JOIN b ON true)");
+    try testing.expect(j.from[0] == .join);
+    const sub = try parseSelect(arena, "SELECT (WITH a AS (SELECT 1) SELECT * FROM a)");
+    try testing.expectEqual(1, sub.items[0].expr.expr.kind.subquery.with.len);
+    // `materialized` and `recursive` stay names elsewhere.
+    const names = try parseSelect(arena, "SELECT 1 AS materialized, 2 AS recursive");
+    try testing.expectEqualStrings("recursive", names.items[1].expr.alias.?.value);
+
+    try expectSyntaxError("WITH RECURSIVE t AS (SELECT 1) SELECT * FROM t", "WITH RECURSIVE is not supported yet");
+    try expectSyntaxError("WITH t (SELECT 1) SELECT 1", "syntax error at or near \"SELECT\"");
+    try expectSyntaxError("WITH t AS SELECT 1 SELECT 1", "syntax error at or near \"SELECT\"");
+    try expectSyntaxError("WITH t AS (SELECT 1)", "syntax error at end of input");
+    try expectSyntaxError("WITH t AS (SELECT 1),", "syntax error at end of input");
+    try expectSyntaxError("WITH AS (SELECT 1) SELECT 1", "syntax error at or near \"AS\"");
+    try expectSyntaxError("WITH t AS NOT (SELECT 1) SELECT 1", "syntax error at or near \"NOT\"");
+    try expectSyntaxError("WITH t() AS (SELECT 1) SELECT 1", "syntax error at or near \")\"");
+    try expectSyntaxError("WITH t AS (SELECT 1) LOAD 'x'", "syntax error at or near \"LOAD\"");
+}
+
+test "subqueries: scalar, EXISTS, IN, quantified; precedence" {
+    try expectExpr("(SELECT 1)", "(subquery)");
+    try expectExpr("(VALUES (1)) + 1", "((subquery) + 1)");
+    try expectExpr("-(SELECT 1) * 2", "((neg (subquery)) * 2)");
+    try expectExpr("((SELECT 1))", "(subquery)");
+    try expectExpr("EXISTS (SELECT 1) AND NOT EXISTS (VALUES (1))", "(EXISTS(subquery) AND (not EXISTS(subquery)))");
+    try expectExpr("x IN (SELECT 1) OR y NOT IN (WITH a AS (SELECT 1) SELECT * FROM a)", "((x IN subquery) OR (y NOT IN subquery))");
+    try expectExpr("x + 1 IN (SELECT 1) = true", "(((x + 1) IN subquery) = TRUE)");
+    try expectExpr("x > ANY (SELECT 1) AND y = ALL (VALUES (1))", "((x > ANY subquery) AND (y = ALL subquery))");
+    try expectExpr("x + 1 <> SOME (SELECT 1)", "((x + 1) <> ANY subquery)");
+    try expectExpr("NOT x <= all (SELECT 1)", "(not (x <= ALL subquery))");
+    try expectExpr("x = ANY (SELECT 1) IS NULL", "((x = ANY subquery) IS NULL)");
+    // Not followed by a query: names and calls as before.
+    try expectExpr("exists", "exists");
+    try expectExpr("exists(1)", "exists(1)");
+    try expectExpr("any + some", "(any + some)");
+    try expectExpr("any(x)", "any(x)");
+    try expectExpr("x < some", "(x < some)");
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const source = "SELECT x NOT IN ( SELECT 1 ), 2 >= ALL (SELECT 3), ( SELECT 4 ), EXISTS ( SELECT 5 )";
+    const s = try parseSelect(arena_state.allocator(), source);
+    try testing.expectEqualStrings("x NOT IN ( SELECT 1 )", s.items[0].expr.expr.span.text(source));
+    const q = s.items[1].expr.expr.kind.quantified;
+    try testing.expect(q.all);
+    try testing.expectEqual(ast.BinaryOp.ge, q.op);
+    try testing.expectEqualStrings("2 >= ALL (SELECT 3)", s.items[1].expr.expr.span.text(source));
+    try testing.expectEqualStrings("( SELECT 4 )", s.items[2].expr.expr.span.text(source));
+    try testing.expectEqualStrings("EXISTS ( SELECT 5 )", s.items[3].expr.expr.span.text(source));
+
+    try expectSyntaxError("SELECT 1 = ANY (1, 2)", "ANY needs a subquery in parentheses, e.g. x = ANY (SELECT ...)");
+    try expectSyntaxError("SELECT 1 < some (1)", "SOME needs a subquery in parentheses, e.g. x < SOME (SELECT ...)");
+    try expectSyntaxError("SELECT 1 < some 1", "syntax error at or near \"1\"");
+    try expectSyntaxError("SELECT 1 = ALL 1", "ALL needs a subquery in parentheses, e.g. x = ALL (SELECT ...)");
+    try expectSyntaxError("SELECT 1 + ANY (SELECT 1)", "syntax error at or near \"SELECT\"");
+    try expectSyntaxError("SELECT (SELECT 1", "syntax error at end of input");
+    try expectSyntaxError("SELECT (SELECT 1) AS", "syntax error at end of input");
+    try expectSyntaxError("SELECT 1 IN (SELECT 1, )", "syntax error at or near \")\"");
+    try expectSyntaxError("SELECT EXISTS (SELECT 1", "syntax error at end of input");
+    try expectSyntaxError("SELECT (SELECT 1 UNION SELECT 2)", "UNION is not supported yet");
+}
+
 const split = @import("split.zig");
 
 fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
@@ -1256,5 +1444,8 @@ test "fuzz: splitting and parsing never panic or leak" {
         "SELECT * FROM a NATURAL JOIN b NATURAL LEFT JOIN c CROSS JOIN d, e, 'f.parquet' g, read_parquet('h') AS h(x)",
         "SELECT * FROM a JOIN (b JOIN (c CROSS JOIN d) ON true) ON true, ((VALUES (1)) AS v JOIN (SELECT 1) s USING (x))",
         "SELECT * FROM a JOIN b; SELECT * FROM (a JOIN b ON true) AS j; SELECT * FROM a CROSS JOIN b USING (x); SELECT * FROM a,",
+        "WITH a(x) AS (VALUES (1)), b AS MATERIALIZED (SELECT x FROM a), c AS NOT MATERIALIZED (WITH d AS (SELECT 1) SELECT * FROM d) SELECT * FROM a, b, c",
+        "SELECT (SELECT (SELECT 1) + x FROM (VALUES (1)) AS t(x)), EXISTS (VALUES (1)) FROM (WITH w AS (SELECT 1) SELECT 2) AS s WHERE 1 IN (SELECT 1 IN (SELECT 1))",
+        "SELECT 1 = ANY (SELECT 1), 2 <> ALL (VALUES (1)), 3 < SOME (WITH a AS (SELECT 1) SELECT * FROM a) LIMIT (SELECT 1); SELECT 1 = ANY (1, 2); WITH RECURSIVE r AS (SELECT 1) SELECT 1",
     } });
 }

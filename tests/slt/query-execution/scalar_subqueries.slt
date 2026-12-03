@@ -1,0 +1,103 @@
+# spec: openspec/specs/query-execution/spec.md — Scalar subqueries
+
+# Scenario: Scalar subquery in the select list
+query II
+SELECT x, (SELECT max(y) FROM (VALUES (3), (7)) AS u(y)) AS m FROM (VALUES (1), (2)) AS t(x) ORDER BY x
+----
+1 7
+2 7
+
+# Scenario: Scalar subquery in WHERE and ORDER BY
+query I
+SELECT x FROM (VALUES (1), (5), (9)) AS t(x) WHERE x > (SELECT avg(y) FROM (VALUES (2), (4)) AS u(y)) ORDER BY x * (SELECT -1)
+----
+9
+5
+
+# Scenario: No row gives NULL
+query ?
+SELECT (SELECT y FROM (VALUES (1)) AS u(y) WHERE y > 5) IS NULL AS none
+----
+true
+
+# Scenario: More than one row
+query error Error \[execution\]: .*more than one row.*Hint: .*LIMIT 1
+SELECT (SELECT y FROM (VALUES (1), (2)) AS u(y)) AS v
+
+# Scenario: More than one column
+query error Error \[binding\]: .*one column
+SELECT (SELECT 1, 2) AS v
+
+# Scenario: A subquery runs only when a row needs it
+query R
+SELECT CASE WHEN x > 5 THEN (SELECT 1 / y FROM (VALUES (0)) AS u(y)) ELSE 0 END AS v FROM (VALUES (1), (2)) AS t(x)
+----
+0.000000
+0.000000
+
+query error Error \[execution\]:
+SELECT CASE WHEN x > 1 THEN (SELECT 1 / y FROM (VALUES (0)) AS u(y)) ELSE 0 END AS v FROM (VALUES (1), (2)) AS t(x)
+
+# Scenario: Scalar subquery as LIMIT
+query I
+SELECT x FROM (VALUES (1), (2), (3)) AS t(x) ORDER BY x LIMIT (SELECT 2)
+----
+1
+2
+
+# Subqueries in other clauses: GROUP BY, HAVING, join conditions, VALUES,
+# function calls, OFFSET, nested subqueries.
+query II rowsort
+SELECT x % (SELECT 2) AS k, count(*) FROM (VALUES (1), (2), (3)) AS t(x) GROUP BY x % (SELECT 2) HAVING count(*) > (SELECT 0)
+----
+0 1
+1 2
+
+query II
+SELECT a.x, b.y FROM (VALUES (1), (2)) AS a(x) JOIN (VALUES (2), (3)) AS b(y) ON b.y = a.x + (SELECT 1) ORDER BY a.x
+----
+1 2
+2 3
+
+query IT
+VALUES ((SELECT 1), upper((SELECT 'a')))
+----
+1 A
+
+query I
+SELECT x FROM (VALUES (1), (2), (3)) AS t(x) ORDER BY x OFFSET (SELECT 1)
+----
+2
+3
+
+query I
+SELECT (SELECT (SELECT 3) * 2)
+----
+6
+
+# A string value, also a long one, and the type of the column.
+query TT
+SELECT (SELECT 'a string longer than twelve bytes'), typeof((SELECT 1.5))
+----
+a string longer than twelve bytes DECIMAL(2,1)
+
+# An aggregate over no rows is one row.
+query I
+SELECT (SELECT count(*) FROM (VALUES (1)) AS u(y) WHERE false)
+----
+0
+
+# Every subquery runs once per statement, whatever the number of rows.
+query I
+SELECT count(*) FROM 'testdata/many_rows.parquet' WHERE n < (SELECT max(n) FROM 'testdata/many_rows.parquet') - 4000
+----
+999
+
+# A query without rows never runs its subqueries.
+query R
+SELECT (SELECT 1 / 0) FROM (VALUES (1)) AS t(x) WHERE false
+----
+
+# A scalar subquery may be correlated in no clause of the outer query.
+query error Error \[binding\]: .*correlated
+SELECT (SELECT x) FROM (VALUES (1)) AS t(x)

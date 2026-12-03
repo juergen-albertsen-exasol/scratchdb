@@ -294,6 +294,56 @@ Each record notes its source file. Expected results come from those
 files (or from running the source database, where a file has none).
 Cases that need tables (step 6) or correlation (step 4.4b) are left out.
 
+### D7. What implementation added or changed
+
+- **Identical subqueries are one** (not in the plan above). A subquery with
+  the same text, kind, column type and CTEs in scope as an earlier one
+  reuses its entry in `Plan.subqueries` (`Binder.addSubquery`, key
+  `SubqueryKey`). Uncorrelated subqueries depend on nothing else, so the
+  result is the same; the gain is that `SELECT x % (SELECT 2) ... GROUP BY
+  x % (SELECT 2)` matches the key (`sameExpr` compares indexes), as in
+  PostgreSQL, and the subquery runs once.
+- **`ANY` and `SOME` are quantifiers only before `(`**; `ALL` (reserved)
+  always is. So `x < some` compares with a column `some`, and `x = ANY 1`
+  stays a syntax error at `1`.
+- **Execution plumbing:** `pipeline.Exec` (allocator, environment, text,
+  diagnostic, runner) replaces the parameters that `runQuery` and its
+  helpers passed one by one, and `Exec.context` builds every
+  `eval.Context`. The result types (`SubqueryResult`, `SubquerySet`) and
+  the access (`Subqueries`: the plan's list, a context and a function)
+  live in `eval.zig`, which applies the table of D4 in `eval.decide`;
+  `exec/subquery.zig` holds the `Runner` and its collectors.
+  `Aggregate.init` and `Join.init` take the access.
+- **`AND` evaluates both sides** for every row that reaches it, so in
+  `WHERE x > 1 AND x IN (SELECT ...)` the subquery runs when a row
+  reaches the filter, even if `x > 1` is false for it. "Only when a row
+  needs it" means a row reaching the expression, as for `CASE` branches.
+- **CTE buffers** keep each pushed batch as one chunk (at most
+  `batch_size` rows; small batches stay small) rather than repacking.
+- **A CTE reference's default alias** is the name as written in the
+  reference, and `defaultAlias` now returns a table name, so `FROM t, t`
+  is the "used more than once in FROM" error.
+- **Lateral rebinding** (design D6 of zig-joins) binds a comma item twice;
+  a CTE referenced in it is then counted twice, which can only turn
+  inlining into materialization (results are the same).
+- **A pre-existing double free in `Aggregate.init`** (when `grow(1)` of a
+  keyless aggregation ran out of memory, `errdefer a.deinit()` and the
+  outer `errdefer`s both freed `states` and `key_types`) surfaced in the
+  out-of-memory test of task 4.4 and is fixed.
+- **Messages:** "common table expression "t" is defined more than once in
+  WITH"; "table "b" does not exist" with the hint that a CTE can use only
+  those before it; "a scalar subquery must return one column, not 2";
+  "more than one row returned by the subquery (...), which is used as a
+  value" with the hint "add LIMIT 1, or use an aggregate such as max(...)
+  to get one value"; "correlated subqueries are not supported yet: o.x
+  refers to a column of the query around the subquery" with the hint
+  "rewrite the subquery as a join"; "ANY needs a subquery in parentheses,
+  e.g. x = ANY (SELECT ...)".
+- **Ported tests** (D6): 76 records in `ported_subqueries.slt`. PostgreSQL's
+  `with.sql` is almost all recursive or `UNION`; few of its cases apply.
+  DuckDB's `lazy_cte_bind.test` is ported as an expected error, the
+  deliberate difference of decision 7.
+
 ## Risks / Trade-offs
 
 - [Lazy runs inside a push] A subquery's pipeline runs inside the outer

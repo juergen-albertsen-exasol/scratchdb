@@ -69,8 +69,13 @@ SELECT * FROM (VALUES (1)) AS t(x, y)
 query error Error \[binding\]: .*\*
 SELECT *
 
+# Scenario: A common table expression as table reference
+query I
+WITH t(x) AS (VALUES (1), (2)) SELECT s.x FROM t AS s(x) WHERE s.x > 1
+----
+2
+
 # Scenario: CTE with window function (reference scenario, for step 4)
-onlyif cte
 onlyif window
 query II
 WITH t(x) AS (VALUES (1), (2), (3)) SELECT x, SUM(x) OVER (ORDER BY x) AS running FROM t ORDER BY x

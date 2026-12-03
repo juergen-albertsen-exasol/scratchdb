@@ -1,0 +1,86 @@
+# spec: openspec/specs/query-execution/spec.md — IN and EXISTS subqueries
+
+# Scenario: IN subquery filters rows
+query I
+SELECT x FROM (VALUES (1), (2), (NULL)) AS t(x) WHERE x IN (SELECT y FROM (VALUES (2), (3)) AS u(y))
+----
+2
+
+# Scenario: NULLs in IN and NOT IN
+query I?? rowsort
+SELECT x, x IN (SELECT y FROM (VALUES (2), (NULL)) AS u(y)) AS i, x NOT IN (SELECT y FROM (VALUES (2), (NULL)) AS u(y)) AS n FROM (VALUES (1), (2), (NULL)) AS t(x)
+----
+1 NULL NULL
+2 true false
+NULL NULL NULL
+
+# Scenario: IN over an empty subquery
+query ??
+SELECT x IN (SELECT y FROM (VALUES (1)) AS u(y) WHERE false) AS a, x NOT IN (SELECT y FROM (VALUES (1)) AS u(y) WHERE false) AS b FROM (VALUES (NULL)) AS t(x)
+----
+false true
+
+# Scenario: IN subquery over Parquet files
+query I
+SELECT count(*) FROM 'testdata/many_rows.parquet' WHERE n IN (SELECT n * 2 FROM 'testdata/many_rows.parquet')
+----
+2500
+
+query I
+SELECT count(*) FROM 'testdata/many_rows.parquet' WHERE s IN (SELECT s FROM 'testdata/many_rows.parquet' WHERE n < 10)
+----
+8
+
+# Scenario: IN subquery types
+query ?
+SELECT 2 IN (SELECT y FROM (VALUES (2.0)) AS u(y)) AS v
+----
+true
+
+query error Error \[type\]: .*BIGINT.*VARCHAR
+SELECT 1 IN (SELECT y FROM (VALUES ('1')) AS u(y)) AS v
+
+query error Error \[binding\]: .*one column
+SELECT 1 IN (SELECT 1, 2) AS v
+
+# Scenario: EXISTS
+query ???
+SELECT EXISTS (SELECT 1 WHERE false) AS a, NOT EXISTS (SELECT 1 WHERE false) AS b, EXISTS (SELECT NULL, NULL) AS c
+----
+false true true
+
+# A quoted literal adapts to the column's type; NULL operand over a set
+# without NULL.
+query ???
+SELECT '2' IN (SELECT 2), 2.5 IN (SELECT 2), NULL IN (SELECT 2)
+----
+true false NULL
+
+# Strings, also long ones; WHERE NOT IN.
+query T rowsort
+SELECT s FROM (VALUES ('a'), ('a string longer than twelve bytes'), ('c')) AS t(s) WHERE s NOT IN (SELECT 'a') OR s IN (SELECT 'c')
+----
+a string longer than twelve bytes
+c
+
+query T
+SELECT s FROM (VALUES ('a'), ('a string longer than twelve bytes'), ('c')) AS t(s) WHERE s IN (VALUES ('a string longer than twelve bytes'), ('z'))
+----
+a string longer than twelve bytes
+
+# EXISTS in WHERE and in a CASE condition; EXISTS of an aggregate is always true.
+query I
+SELECT x FROM (VALUES (1), (2)) AS t(x) WHERE EXISTS (SELECT 1 WHERE false) OR x = 2
+----
+2
+
+query ?
+SELECT EXISTS (SELECT count(*) FROM (VALUES (1)) AS u(y) WHERE false)
+----
+true
+
+# The subquery's rows are a set: duplicates do not matter.
+query I
+SELECT count(*) FROM (VALUES (1), (2), (3)) AS t(x) WHERE x IN (SELECT y FROM (VALUES (1), (1), (3), (3)) AS u(y))
+----
+2

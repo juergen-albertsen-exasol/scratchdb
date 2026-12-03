@@ -1,0 +1,115 @@
+# spec: openspec/specs/query-execution/spec.md — Common table expressions
+
+# Scenario: CTEs referencing earlier ones
+query II
+WITH t(x) AS (VALUES (1), (2)), u AS (SELECT x * 10 AS y FROM t) SELECT x, y FROM t, u WHERE y = x * 10 ORDER BY x
+----
+1 10
+2 20
+
+# Scenario: Column list renames leading columns
+query II
+WITH t AS (SELECT 1 AS x, 2 AS y) SELECT * FROM t AS a(p)
+----
+1 2
+
+# (the names of the columns: p, y)
+query II
+SELECT p, y FROM (WITH t AS (SELECT 1 AS x, 2 AS y) SELECT * FROM t AS a(p)) AS s
+----
+1 2
+
+# Scenario: Inner WITH hides an outer CTE
+query II
+WITH t AS (SELECT 1 AS x) SELECT (SELECT x FROM t) + 1 AS v, x FROM (WITH t AS (SELECT 5 AS x) SELECT x FROM t) AS s
+----
+2 5
+
+# Scenario: Case-insensitive names and several references
+query I
+WITH T AS (SELECT 1 AS x) SELECT x FROM t
+----
+1
+
+query I
+WITH t AS (SELECT x FROM (VALUES (1), (2), (3)) AS v(x)) SELECT count(*) FROM t AS a, t AS b
+----
+9
+
+# Scenario: MATERIALIZED hints do not change results
+query I
+WITH t AS MATERIALIZED (SELECT x FROM (VALUES (1), (2), (3)) AS v(x)) SELECT count(*) FROM t AS a, t AS b
+----
+9
+
+query I
+WITH t AS NOT MATERIALIZED (SELECT x FROM (VALUES (1), (2), (3)) AS v(x)) SELECT count(*) FROM t AS a, t AS b
+----
+9
+
+# Scenario: A CTE over Parquet used twice
+query T
+WITH p AS (SELECT * FROM 'testdata/people.parquet') SELECT name FROM p WHERE id IN (SELECT id FROM p WHERE age > 30)
+----
+alice
+
+# Scenario: Unused CTEs
+query I
+WITH c AS (SELECT 1 / 0 AS z) SELECT 1 AS v
+----
+1
+
+query error Error \[binding\]: .*nope
+WITH c AS (SELECT nope) SELECT 1 AS v
+
+# Scenario: CTE errors
+query error Error \[binding\]: .*"t".*more than once
+WITH t AS (SELECT 1 AS x), T AS (SELECT 2 AS x) SELECT * FROM t
+
+query error Error \[binding\]: .*"b"
+WITH a AS (SELECT * FROM b), b AS (SELECT 1 AS x) SELECT * FROM a
+
+query error Error \[binding\]: .*"a"
+WITH t AS (SELECT 1 AS x) SELECT * FROM t AS a(p, q)
+
+statement error Error \[syntax\]: .*RECURSIVE
+WITH RECURSIVE t AS (SELECT 1 AS x) SELECT * FROM t
+
+# A materialized CTE under LIMIT, read by two references.
+query II rowsort
+WITH t AS MATERIALIZED (SELECT n FROM 'testdata/many_rows.parquet') SELECT a.n, b.n FROM t AS a JOIN t AS b ON a.n = b.n + 1 WHERE a.n < 3
+----
+1 0
+2 1
+
+query I
+WITH t AS (SELECT n FROM 'testdata/many_rows.parquet') SELECT count(*) FROM (SELECT n FROM t LIMIT 3) AS a, (SELECT n FROM t LIMIT 2) AS b
+----
+6
+
+# WITH in a subquery and a derived table, before VALUES, with ORDER BY and LIMIT.
+query I
+SELECT (WITH c AS (SELECT 41 AS x) SELECT x + 1 FROM c)
+----
+42
+
+query I
+WITH c(x) AS (VALUES (3), (1), (2)) VALUES (1) ORDER BY 1 LIMIT 1
+----
+1
+
+query I
+WITH c(x) AS (VALUES (3), (1), (2)) SELECT x FROM c ORDER BY x DESC LIMIT 2
+----
+3
+2
+
+# A CTE name is a table name in FROM: the same one twice needs aliases.
+query error Error \[binding\]: .*"t".*more than once
+WITH t AS (SELECT 1 AS x) SELECT * FROM t, t
+
+# A CTE used in a later CTE and the query (used twice: runs once).
+query II
+WITH a AS (SELECT 1 AS x), b AS (SELECT x + 1 AS y FROM a) SELECT x, y FROM a, b
+----
+1 2
