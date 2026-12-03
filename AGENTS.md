@@ -743,6 +743,13 @@ Pitfalls:
   musl build lacks it.
 - **No `**` operator:** Zig 0.17 has no array repetition operator (`"ab" ** 3`
   is a syntax error); build repeated strings with a comptime loop.
+- **Terminal mode switches keep input:** the shell enters raw mode per
+  line and leaves it while a statement runs; `tcsetattr` uses `.DRAIN`
+  (TCSADRAIN), never `.FLUSH` (TCSAFLUSH), which discards input that has
+  arrived but is not read yet and so cut pasted multi-line statements off
+  after their first lines. `script` pipes deliver input in one read and do
+  not show this; a pty driver that writes the paste in small chunks
+  without reading the shell's output does.
 - **The interactive shell on a real terminal:** `zig build test` drives the
   shell and editor through readers and writers; to try raw mode by hand
   without a terminal, run the binary on a pseudo-terminal with `script`

@@ -45,14 +45,17 @@ pub const Terminal = struct {
         raw.lflag.ISIG = false;
         raw.cc[@backingInt(posix.V.MIN)] = 1;
         raw.cc[@backingInt(posix.V.TIME)] = 0;
-        posix.tcsetattr(t.stdin.handle, .FLUSH, raw) catch return error.NotATerminal;
+        // DRAIN, not FLUSH: FLUSH discards input that has arrived but is
+        // not read yet, which cuts a pasted statement off after its first
+        // lines.
+        posix.tcsetattr(t.stdin.handle, .DRAIN, raw) catch return error.NotATerminal;
         t.saved = saved;
     }
 
     pub fn restore(t: *Terminal) void {
         const saved = t.saved orelse return;
         t.saved = null;
-        posix.tcsetattr(t.stdin.handle, .FLUSH, saved) catch {};
+        posix.tcsetattr(t.stdin.handle, .DRAIN, saved) catch {};
     }
 
     /// Columns of the terminal; 80 when unknown.
