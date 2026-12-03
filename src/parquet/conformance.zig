@@ -371,7 +371,7 @@ test "Spark decimals, pages of NULLs, an old writer's page metadata" {
 }
 
 test "concatenated_gzip_members.parquet: one page of several gzip members" {
-    // The column is UINT_64 (SQL-readable with step 5), so the page is read
+    // The column is UINT_64 (SQL-readable with step 5.1), so the page is read
     // here directly: an optional INT64 column, one data page v2, gzip.
     var o: Opened = undefined;
     try o.open("concatenated_gzip_members.parquet", fixture("concatenated_gzip_members.parquet"));

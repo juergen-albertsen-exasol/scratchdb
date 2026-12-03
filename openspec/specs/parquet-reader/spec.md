@@ -772,7 +772,7 @@ SHALL be `VARCHAR`. Inference SHALL use the decoded values. Values SHALL be
 converted to the column's type exactly (a `BIGINT` value is the integer
 written). This is a deliberate difference from DuckDB 2.0.1 only in that
 `DATE` and `TIMESTAMP` are not inferred yet, since scratchdb has no such
-types; step 5 adds them.
+types; step 5.2 adds them.
 
 Fixtures for this requirement (in `testdata/hive/types/`, each file with the
 single column `id INT32` and one row): `int/n=-3/x.parquet` `(2)`,
@@ -790,7 +790,7 @@ single column `id INT32` and one row): `int/n=-3/x.parquet` `(2)`,
 - **WHEN** the queries `SELECT m FROM 'testdata/hive/types/zero/*/*.parquet'`, `SELECT g FROM 'testdata/hive/types/big/*/*.parquet'` and `SELECT d FROM 'testdata/hive/types/dec/*/*.parquet'` are executed
 - **THEN** each result column is text and they return `('01')`, `('10')`; `('1')`, `('99999999999999999999')`; and `('1.5')`, `('2')`, each in that order
 
-#### Scenario: Dates stay text until step 5
+#### Scenario: Dates stay text until step 5.2
 - **WHEN** the query `SELECT c FROM 'testdata/hive/types/date/*/*.parquet'` is executed
 - **THEN** the result column is text and the result is the single row `('2024-01-15')`
 

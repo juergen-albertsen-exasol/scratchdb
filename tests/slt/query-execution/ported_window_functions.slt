@@ -4,7 +4,7 @@
 # (eight columns). Expected results are scratchdb's, checked against
 # PostgreSQL 18.7 or DuckDB 2.0.1 (numerically equal, same row order where
 # ordered). Cases that need tables, UNION, FILTER, generate_series or the
-# types of step 5 (dates, intervals) are left out. The cases of step 4.5.2
+# types of step 5.2 (dates, intervals) are left out. The cases of step 4.5.2
 # (frames, exclusions, value and distribution functions, IGNORE NULLS,
 # named windows; design D11 of window-frames) follow those of step 4.5.1;
 # each names the engines it was checked against. Where peers would make a

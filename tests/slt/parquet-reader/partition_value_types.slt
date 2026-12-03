@@ -33,7 +33,7 @@ SELECT d FROM 'testdata/hive/types/dec/*/*.parquet'
 1.5
 2
 
-# Scenario: Dates stay text until step 5
+# Scenario: Dates stay text until step 5.2
 query T
 SELECT c FROM 'testdata/hive/types/date/*/*.parquet'
 ----
