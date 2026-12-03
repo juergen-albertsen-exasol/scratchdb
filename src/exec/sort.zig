@@ -178,9 +178,12 @@ pub fn orderAt(a: *const Vector, i: u32, b: *const Vector, j: u32) std.math.Orde
     return switch (a.data) {
         .none => .eq,
         .boolean => |d| std.math.order(d[x], b.data.boolean[y]),
+        .i8 => |d| std.math.order(d[x], b.data.i8[y]),
+        .i16 => |d| std.math.order(d[x], b.data.i16[y]),
         .i32 => |d| std.math.order(d[x], b.data.i32[y]),
         .i64 => |d| std.math.order(d[x], b.data.i64[y]),
         .i128 => |d| std.math.order(d[x], b.data.i128[y]),
+        .f32 => |d| eval.orderDouble(d[x], b.data.f32[y]),
         .f64 => |d| eval.orderDouble(d[x], b.data.f64[y]),
         .string => |d| d[x].order(&b.data.string[y]),
     };
@@ -234,7 +237,7 @@ const Collect = struct {
     }
 };
 
-const test_types = [_]SqlType{ .bigint, .integer, .double, .varchar, .boolean, types.sql_type.decimal(30, 2), types.sql_type.decimal(10, 2) };
+const test_types = [_]SqlType{ .bigint, .integer, .double, .varchar, .boolean, types.sql_type.decimal(30, 2), types.sql_type.decimal(10, 2), .tinyint, .smallint, .real };
 
 /// A row of every test type from a seed; about one value in eight NULL,
 /// few distinct values so that keys tie.
@@ -253,7 +256,11 @@ fn testRow(r: std.Random, out: []Value) void {
             3 => .{ .varchar = strings[r.uintLessThan(usize, strings.len)] },
             4 => .{ .boolean = r.boolean() },
             5 => .{ .decimal = @as(i128, r.intRangeAtMost(i64, -100, 100)) * 10_000_000_000_000_000_000 },
-            else => .{ .decimal = r.intRangeAtMost(i64, -300, 300) },
+            6 => .{ .decimal = r.intRangeAtMost(i64, -300, 300) },
+            7 => .{ .int = r.intRangeAtMost(i8, -128, 127) },
+            8 => .{ .int = r.intRangeAtMost(i16, -32768, 32767) },
+            // REAL values (exact in f64), NaN and signed zeros included.
+            else => .{ .double = @as(f32, @floatCast(doubles[r.uintLessThan(usize, doubles.len - 2)])) },
         };
     }
 }

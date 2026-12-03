@@ -37,8 +37,11 @@ of up to 18 digits stored as `INT32`/`INT64`.
 | `clash/1.parquet`, `clash/2.parquet` | `a INT32`; `a STRING` | `(1)`; `('x')` | defaults; incompatible types |
 | `ambiguous/1.parquet`, `ambiguous/2.parquet` | `Amount INT32, AMOUNT INT32`; `amount INT32` | `(1,2)`; `(3)` | defaults; ambiguous case-insensitive match |
 | `wide_decimal/1.parquet`, `wide_decimal/2.parquet` | `x DECIMAL(38,0)`; `x DECIMAL(38,10)` | `(1)`; `(2)` | defaults; combined decimal over 38 digits |
+| `numeric.parquet` | `t INT8, s INT16, ut UINT8, us UINT16, ui UINT32` (each INT32 with its integer annotation), `ul UINT64` (INT64), `f FLOAT` | minimum values, maximum values (`f`: `-3.4028235e38`, `1.1`), all NULL (see the `parquet-reader` spec) | defaults |
+| `widen/1.parquet`, `widen/2.parquet`, `widen/3.parquet` | `a INT8, f FLOAT, u UINT64`; `a INT16, f DOUBLE, u INT64`; `a INT32` | `(1,0.5,1)`; `(300,2.5,-1)`; `(70000)` | defaults; integer, float and unsigned widening across files |
+| `float_int/1.parquet`, `float_int/2.parquet` | `x FLOAT`; `x INT32` | `(1.5)`; `(2)` | defaults; a float and an integer do not combine |
 | `filename_column.parquet` | `filename STRING` | `('inside')` | defaults |
-| `pruning.parquet` | `n INT64 REQUIRED, s STRING, d DOUBLE, x DECIMAL(38,10)` (FIXED_LEN_BYTE_ARRAY(16)), `b BOOLEAN, z INT32` | 2,000 rows: `n` 0–1999, `s` `'v'` and `n` in five digits, `d` `n * 0.5`, `x` `n`, `b` `n < 1000`, `z` `n` below 1000, else NULL | uncompressed, row groups of 1,000, statistics; then every column chunk of the second row group overwritten with `0xAB` (footer intact), so reading it fails |
+| `pruning.parquet` | `n INT64 REQUIRED, s STRING, d DOUBLE, x DECIMAL(38,10)` (FIXED_LEN_BYTE_ARRAY(16)), `b BOOLEAN, z INT32, t INT16, u UINT32, ul UINT64, f FLOAT` | 2,000 rows: `n` 0–1999, `s` `'v'` and `n` in five digits, `d` `n * 0.5`, `x` `n`, `b` `n < 1000`, `z` `n` below 1000, else NULL, `t` `n - 1000`, `u` `n + 2147483648`, `ul` `n + 9223372036854775808`, `f` `n * 0.5` (pyarrow writes no deprecated `min`/`max` for `u` and `ul`, and `-0.0` as the minimum of `f` in the first row group) | uncompressed, row groups of 1,000, statistics; then every column chunk of the second row group overwritten with `0xAB` (footer intact), so reading it fails |
 | `garbage/good.parquet` | `n INT64` | `(1)`, `(2)`, `(3)` | statistics |
 | `garbage/broken.parquet` | `n INT64` | `(4)`, `(5)`, `(6)` before damage | statistics; its column chunk overwritten with `0xAB` (footer intact) |
 | `hive/sales/year=…/region=…/part-0.parquet` | `id INT32, amount INT64` | `year=2024/region=eu` `(1,10)`, `year=2024/region=us` `(2,20)`, `year=2025/region=eu` `(3,30)`, `year=__HIVE_DEFAULT_PARTITION__/region=us` `(4,40)` | defaults; Hive partition directories, one NULL partition |
@@ -74,11 +77,11 @@ Left out on purpose: encrypted files, files with only nested, timestamp or
 | File (`data/` in the source) | Writer (`created_by`; — if none) | Covers |
 |---|---|---|
 | `alltypes_plain.parquet`, `alltypes_plain.snappy.parquet`, `alltypes_dictionary.parquet` | Impala | `PLAIN_DICTIONARY` dictionary pages, `BIT_PACKED` repetition-level encoding, uncompressed and Snappy |
-| `byte_stream_split.zstd.parquet` | Arrow C++ | `BYTE_STREAM_SPLIT` `DOUBLE` (`f64`) and `FLOAT` (`f32`, step 5), zstd |
+| `byte_stream_split.zstd.parquet` | Arrow C++ | `BYTE_STREAM_SPLIT` `DOUBLE` (`f64`) and `FLOAT` (`f32`, step 5.1), zstd |
 | `byte_stream_split_extended.gzip.parquet` | Arrow C++ | `BYTE_STREAM_SPLIT` and `PLAIN` columns side by side for every physical type, gzip |
-| `concatenated_gzip_members.parquet` | — | one page of several gzip members (`UINT_64`, readable in SQL after step 5) |
+| `concatenated_gzip_members.parquet` | — | one page of several gzip members (`UINT_64`, readable in SQL after step 5.1) |
 | `datapage_v2.snappy.parquet` | parquet-mr | data page v2, Snappy, dictionary and `RLE` booleans |
-| `datapage_v2_empty_datapage.snappy.parquet` | parquet-mr | a v2 page whose compressed section is empty (`FLOAT`, step 5) |
+| `datapage_v2_empty_datapage.snappy.parquet` | parquet-mr | a v2 page whose compressed section is empty (`FLOAT`, step 5.1) |
 | `delta_binary_packed.parquet` + `_expect.csv` | parquet-mr | `DELTA_BINARY_PACKED` with bit widths 0 to 64 |
 | `delta_length_byte_array.parquet` | — | `DELTA_LENGTH_BYTE_ARRAY` |
 | `delta_byte_array.parquet` + `_expect.csv` | parquet-mr | `DELTA_BYTE_ARRAY` |

@@ -1,0 +1,82 @@
+# spec: openspec/specs/sql-types/spec.md — Numeric types
+
+# Scenario: Common types
+# (DuckDB 2.0.1: REAL for d and e, INTEGER for b; PostgreSQL 18.7: double
+# precision for d, numeric for e)
+query TTTTT
+SELECT typeof(CASE WHEN true THEN CAST(1 AS TINYINT) ELSE CAST(2 AS SMALLINT) END) AS a, typeof(coalesce(CAST(1 AS SMALLINT), 2)) AS b, typeof(coalesce(CAST(1 AS REAL), CAST(2 AS REAL))) AS c, typeof(coalesce(CAST(1 AS REAL), 2)) AS d, typeof(coalesce(CAST(1 AS TINYINT), 2.5)) AS e
+----
+SMALLINT BIGINT REAL DOUBLE DECIMAL(4,1)
+
+# Scenario: REAL compares with a decimal as DOUBLE
+# (PostgreSQL 18.7: false, true, 1.100000023841858; DuckDB 2.0.1 says true
+# for a, comparing as REAL)
+query ??R
+SELECT CAST(1.1 AS REAL) = 1.1 AS a, CAST(1.5 AS REAL) = 1.5 AS b, CAST(CAST(1.1 AS REAL) AS DOUBLE) AS c
+----
+false true 1.100000023841858
+
+# Scenario: Mixed integer VALUES column
+query TI
+SELECT typeof(x) AS t, x FROM (VALUES (CAST(1 AS TINYINT)), (CAST(300 AS SMALLINT)), (NULL)) AS v(x) ORDER BY x
+----
+SMALLINT 1
+SMALLINT 300
+SMALLINT NULL
+
+# Scenario: FLOAT with a precision
+# (PostgreSQL 18.7 and DuckDB 2.0.1 agree on FLOAT(p); DuckDB reads plain
+# FLOAT as REAL)
+query TTTTTT
+SELECT typeof(CAST(1 AS FLOAT(24))) AS a, typeof(CAST(1 AS FLOAT(25))) AS b, typeof(CAST(1 AS FLOAT)) AS c, typeof(CAST(1 AS FLOAT4)) AS d, typeof(CAST(1 AS INT1)) AS e, typeof(CAST(1 AS INT2)) AS f
+----
+REAL DOUBLE DOUBLE REAL TINYINT SMALLINT
+
+query error Error \[type\]: .*FLOAT
+SELECT CAST(1 AS FLOAT(54))
+
+query error Error \[type\]: .*FLOAT
+SELECT CAST(1 AS FLOAT(0))
+
+# Scenario: Small types in every operator
+query IIR
+SELECT t, count(*) AS n, max(r) AS hi FROM (VALUES (CAST(2 AS TINYINT), CAST(0.5 AS REAL)), (CAST(1 AS TINYINT), CAST(1.5 AS REAL)), (CAST(2 AS TINYINT), CAST(-1 AS REAL)), (NULL, NULL)) AS v(t, r) GROUP BY t ORDER BY t DESC
+----
+2 2 0.5
+1 1 1.5
+NULL 1 NULL
+
+# Scenario: Joins and DISTINCT over small types
+query I
+SELECT DISTINCT a.s FROM (VALUES (CAST(1 AS SMALLINT)), (CAST(2 AS SMALLINT)), (CAST(2 AS SMALLINT))) AS a(s) JOIN (VALUES (CAST(2 AS TINYINT)), (CAST(3 AS TINYINT))) AS b(t) ON a.s = b.t
+----
+2
+
+# Scenario: RANGE frames over REAL keys
+query RR
+SELECT r, sum(r) OVER (ORDER BY r RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM (VALUES (CAST(0.5 AS REAL)), (CAST(1.0 AS REAL)), (CAST(2.5 AS REAL))) AS v(r) ORDER BY r
+----
+0.5 0.5
+1.0 1.5
+2.5 2.5
+
+# More operators over the new layouts: IN lists, nullif, sort keys, and
+# -0.0 equal to 0.0 in DISTINCT
+query IRT
+SELECT s, r, typeof(nullif(s, CAST(2 AS SMALLINT))) AS t FROM (VALUES (CAST(3 AS SMALLINT), CAST(0.75 AS REAL)), (CAST(-2 AS SMALLINT), CAST(0.0 AS REAL)), (CAST(2 AS SMALLINT), CAST(1.25 AS REAL)), (CAST(4 AS SMALLINT), CAST(9 AS REAL))) AS v(s, r) WHERE s IN (3, -2, 2) ORDER BY r DESC
+----
+2 1.25 SMALLINT
+3 0.75 SMALLINT
+-2 0.0 SMALLINT
+
+query I
+SELECT count(DISTINCT r) FROM (VALUES (CAST('-0.0' AS REAL)), (CAST(0 AS REAL)), (CAST(0.5 AS REAL))) AS v(r)
+----
+2
+
+query II
+SELECT t, sum(t) OVER (ORDER BY t RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS s FROM (VALUES (CAST(1 AS TINYINT)), (CAST(2 AS TINYINT)), (CAST(5 AS TINYINT))) AS v(t) ORDER BY t
+----
+1 3
+2 3
+5 5

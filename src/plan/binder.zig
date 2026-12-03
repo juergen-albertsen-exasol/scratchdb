@@ -20,12 +20,16 @@ const decimal = types.decimal;
 
 pub const Error = error{ Sql, OutOfMemory };
 
-/// What binding needs from outside: file access for Parquet paths, and the
-/// functions of loaded extensions.
+/// What binding needs from outside: file access for Parquet paths, the
+/// functions of loaded extensions, and the type registry (type names).
 pub const Env = struct {
     io: std.Io,
     functions: ?*const functions.Registry = null,
+    /// Without one, only the built-in type names exist.
+    types: ?*const types.TypeRegistry = null,
 };
+
+const no_added_types: types.TypeRegistry = .{};
 
 /// Binds a query. Other statements are run by the session without binding.
 pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast.Statement, d: *Diagnostic) Error!bound.Plan {
@@ -439,14 +443,24 @@ const Schema = struct {
             .supported => |x| {
                 if (t.unsupported != null) return s.clash(files, fi, t, old_desc, try describe(b.arena, x.type, null));
                 if (t.type.eql(x.type)) return;
+                // Lossless widenings only (design D8 of numeric-types):
+                // integers to the wider, integers and decimals to a decimal
+                // of up to 38 digits, REAL to DOUBLE.
                 if (t.type.isInteger() and x.type.isInteger()) {
-                    t.type = .bigint;
+                    t.type = types.sql_type.commonType(t.type, x.type).?;
                     t.type_file = fi;
                     return;
                 }
-                if (t.type == .decimal and x.type == .decimal) {
-                    const p = t.type.decimal;
-                    const q = x.type.decimal;
+                if (t.type.isFloat() and x.type.isFloat()) {
+                    t.type = .double;
+                    t.type_file = fi;
+                    return;
+                }
+                const exact_t = t.type.isInteger() or t.type == .decimal;
+                const exact_x = x.type.isInteger() or x.type == .decimal;
+                if (exact_t and exact_x) {
+                    const p = t.type.asDecimal().?;
+                    const q = x.type.asDecimal().?;
                     const scale = @max(p.scale, q.scale);
                     const digits = @as(u16, @max(p.integerDigits(), q.integerDigits())) + scale;
                     if (digits > types.sql_type.max_decimal_precision) {
@@ -1965,10 +1979,12 @@ const Binder = struct {
                     .neg, .plus => {
                         var o = operand;
                         if (o.type == .null) o = try b.coerce(o, .bigint);
-                        if (o.type.family() != .numeric) {
+                        if (o.type.family() != .numeric or o.type == .added) {
                             return b.d.fail(.type, "operator {s} cannot be applied to {f}", .{ if (u.op == .neg) "-" else "+", o.type });
                         }
-                        if (o.type == .integer) o = try b.coerce(o, .bigint);
+                        // As in binary arithmetic: integers in 64 bits, REAL as DOUBLE.
+                        if (o.type.isInteger()) o = try b.coerce(o, .bigint);
+                        if (o.type == .real) o = try b.coerce(o, .double);
                         if (u.op == .plus) return o;
                         return b.newExpr(.{ .type = o.type, .span = span, .kind = .{ .neg = o } });
                     },
@@ -2000,7 +2016,9 @@ const Binder = struct {
             },
             .case => |c| return b.caseExpr(c.operand, c.whens, c.else_result, scope, span),
             .cast => |c| {
-                const target = try b.resolveType(c.type_name);
+                const tn = c.type_name;
+                const registry = b.env.types orelse &no_added_types;
+                const target = try registry.lookup(tn.name, tn.params, b.spanText(tn.span), b.d);
                 return b.explicitCast(try b.expr(c.operand, scope), target, span);
             },
             .call => |c| return b.call(c, scope, span),
@@ -2308,16 +2326,18 @@ const Binder = struct {
         } else if (right.type == .null) {
             right = try b.coerce(right, left.type);
         }
-        if (left.type.family() != .numeric or right.type.family() != .numeric) {
+        if (left.type.family() != .numeric or right.type.family() != .numeric or left.type == .added or right.type == .added) {
             return b.d.fail(.type, "operator {s} cannot be applied to {f} and {f}", .{ op.symbol(), left.type, right.type });
         }
+        // Integers compute in 64 bits; a REAL widens to DOUBLE (design D2
+        // and D7 of numeric-types).
         var result: SqlType = undefined;
         if (op == .int_div) {
             if (!left.type.isInteger() or !right.type.isInteger()) {
                 return b.d.fail(.type, "operator // needs integer operands, not {f} and {f}", .{ left.type, right.type });
             }
             result = .bigint;
-        } else if (left.type == .double or right.type == .double) {
+        } else if (left.type.isFloat() or right.type.isFloat()) {
             result = .double;
         } else if (op == .div or left.type == .decimal or right.type == .decimal) {
             const ld = left.type.asDecimal().?;
@@ -2401,38 +2421,10 @@ const Binder = struct {
         return b.newExpr(.{ .type = t, .span = span, .kind = .{ .case = .{ .whens = out, .else_result = else_result } } });
     }
 
-    fn resolveType(b: *Binder, tn: ast.TypeName) Error!SqlType {
-        const n = tn.name;
-        const eq = std.mem.eql;
-        const simple: ?SqlType = if (eq(u8, n, "BOOLEAN") or eq(u8, n, "BOOL"))
-            .boolean
-        else if (eq(u8, n, "INTEGER") or eq(u8, n, "INT") or eq(u8, n, "INT4"))
-            .integer
-        else if (eq(u8, n, "BIGINT") or eq(u8, n, "INT8"))
-            .bigint
-        else if (eq(u8, n, "DOUBLE") or eq(u8, n, "DOUBLE PRECISION") or eq(u8, n, "FLOAT8") or eq(u8, n, "FLOAT"))
-            .double
-        else if (eq(u8, n, "VARCHAR") or eq(u8, n, "TEXT") or eq(u8, n, "STRING"))
-            .varchar
-        else
-            null;
-        if (simple) |t| {
-            // A length on VARCHAR is accepted and ignored, as DuckDB does.
-            if (tn.params.len > 0 and t != .varchar) return b.d.fail(.type, "type {s} takes no parameters", .{n});
-            return t;
-        }
-        if (eq(u8, n, "DECIMAL") or eq(u8, n, "NUMERIC")) {
-            const p: u32 = if (tn.params.len > 0) tn.params[0] else 18;
-            const s: u32 = if (tn.params.len > 1) tn.params[1] else if (tn.params.len == 1) 0 else 3;
-            if (tn.params.len > 2 or p < 1 or p > types.sql_type.max_decimal_precision or s > p) {
-                return b.d.fail(.type, "{s} must have a precision from 1 to 38 and a scale from 0 to the precision", .{b.spanText(tn.span)});
-            }
-            return types.sql_type.decimal(@intCast(p), @intCast(s));
-        }
-        return b.d.fail(.binding, "type \"{s}\" does not exist", .{b.spanText(tn.span)});
-    }
-
     fn explicitCast(b: *Binder, operand: *const bound.Expr, target: SqlType, span: ast.Span) Error!*const bound.Expr {
+        if (!types.value.castable(operand.type, target)) {
+            return b.d.fail(.type, "cannot cast {f} to {f}: {s}", .{ operand.type, target, b.spanText(span) });
+        }
         if (operand.untyped or operand.type == .null) {
             const e = try b.coerce(operand, target);
             return b.newExpr(.{ .type = target, .span = span, .kind = e.kind });
@@ -2592,9 +2584,13 @@ const Binder = struct {
             .sum, .avg => {
                 var a = args[0];
                 if (a.type == .null and !a.untyped) a = try b.coerce(a, .bigint);
-                if (a.untyped or a.type.family() != .numeric) {
+                if (a.untyped or a.type.family() != .numeric or a.type == .added) {
                     return b.d.fail(.type, "function {s} needs a numeric argument, not {f}", .{ fname, if (a.untyped) SqlType.varchar else a.type });
                 }
+                // The small integers sum in INTEGER's 64-bit state, REAL in
+                // DOUBLE's (design D7 of numeric-types).
+                if (a.type == .tinyint or a.type == .smallint) a = try b.coerce(a, .integer);
+                if (a.type == .real) a = try b.coerce(a, .double);
                 if (a.type == .integer and f == .avg) a = try b.coerce(a, .bigint);
                 args[0] = a;
                 result = if (f == .avg) .double else switch (a.type) {
@@ -2889,7 +2885,7 @@ const Binder = struct {
     /// The type a `RANGE` key and its offsets are compared in: `DOUBLE`
     /// if either is, else `DECIMAL(38,s)` with the larger scale.
     fn rangeType(x: SqlType, y: SqlType) SqlType {
-        if (x == .double or y == .double) return .double;
+        if (x.isFloat() or y.isFloat()) return .double;
         const sx: u8 = if (x == .decimal) x.decimal.scale else 0;
         const sy: u8 = if (y == .decimal) y.decimal.scale else 0;
         return types.sql_type.decimal(types.sql_type.max_decimal_precision, @max(sx, sy));
@@ -3459,6 +3455,18 @@ test "combining schemas: names, order and widening" {
     // Within one file, names differing in case stay separate.
     const sep = try combineSchemas(a, &d, &.{ &.{ pcol("a", .integer), pcol("A", .integer) }, &.{ pcol("A", .integer), pcol("a", .integer) } });
     try testing.expectEqual(2, sep.len);
+    // The small types and REAL widen losslessly (design D8 of numeric-types).
+    const w = try combineSchemas(a, &d, &.{
+        &.{ pcol("a", .tinyint), pcol("f", .real), pcol("u", dec(20, 0)), pcol("i", .smallint), pcol("r", .real) },
+        &.{ pcol("a", .smallint), pcol("f", .double), pcol("u", .bigint), pcol("i", dec(4, 1)), pcol("r", .real) },
+        &.{pcol("a", .integer)},
+    });
+    try testing.expect(w[0].type == .integer);
+    try testing.expect(w[1].type == .double);
+    try testing.expect(w[2].type.eql(dec(20, 0)));
+    // SMALLINT as DECIMAL(5,0) beside DECIMAL(4,1): 5 integer digits, scale 1.
+    try testing.expect(w[3].type.eql(dec(6, 1)));
+    try testing.expect(w[4].type == .real);
 }
 
 fn expectCombineError(file_columns: []const []const parquet.Column, fragments: []const []const u8) !void {
@@ -3480,9 +3488,12 @@ test "combining schemas: incompatible types, ambiguity, too many digits" {
     const dec = types.sql_type.decimal;
     try expectCombineError(&.{ &.{pcol("a", .integer)}, &.{pcol("a", .varchar)} }, &.{ "\"a\"", "INTEGER", "VARCHAR", "f0.parquet", "f1.parquet" });
     try expectCombineError(&.{ &.{pcol("a", .integer)}, &.{pcol("a", .double)} }, &.{"DOUBLE"});
-    try expectCombineError(&.{ &.{pcol("a", .integer)}, &.{pcol("a", dec(10, 0))} }, &.{"DECIMAL(10,0)"});
-    try expectCombineError(&.{ &.{pcol("a", .bigint)}, &.{punsupported("a", "INT16")} }, &.{ "BIGINT", "INT16" });
-    try expectCombineError(&.{ &.{punsupported("a", "DATE")}, &.{punsupported("a", "INT16")} }, &.{ "DATE", "INT16" });
+    try expectCombineError(&.{ &.{pcol("a", .real)}, &.{pcol("a", .tinyint)} }, &.{ "REAL", "TINYINT" });
+    try expectCombineError(&.{ &.{pcol("a", dec(10, 2))}, &.{pcol("a", .real)} }, &.{ "DECIMAL(10,2)", "REAL" });
+    try expectCombineError(&.{ &.{pcol("a", .bigint)}, &.{punsupported("a", "FLOAT16")} }, &.{ "BIGINT", "FLOAT16" });
+    try expectCombineError(&.{ &.{punsupported("a", "DATE")}, &.{punsupported("a", "FLOAT16")} }, &.{ "DATE", "FLOAT16" });
+    // BIGINT as DECIMAL(19,0) beside DECIMAL(38,2) needs 21 + 19 digits.
+    try expectCombineError(&.{ &.{pcol("a", .bigint)}, &.{pcol("a", dec(38, 20))} }, &.{ "\"a\"", "more than 38" });
     // The type's file is the one that last widened it.
     try expectCombineError(&.{ &.{pcol("a", .integer)}, &.{pcol("a", .bigint)}, &.{pcol("a", .varchar)} }, &.{ "BIGINT in \"f1.parquet\"", "f2.parquet" });
     try expectCombineError(&.{ &.{ pcol("Amount", .integer), pcol("AMOUNT", .integer) }, &.{pcol("amount", .integer)} }, &.{ "\"Amount\"", "\"AMOUNT\"", "\"amount\"", "f0.parquet", "f1.parquet" });
@@ -3504,6 +3515,28 @@ test "aggregates: result types" {
     );
     // Names match case-insensitively.
     try expectColumns("SELECT COUNT(*) AS n, Max(x) FROM (VALUES (1)) AS t(x)", "n | Max(x)", "BIGINT | BIGINT");
+}
+
+test "result types of the small types and REAL" {
+    // Design D7 of numeric-types.
+    try expectColumns(
+        "SELECT t + t, s * s, -t, +s, t / t, t // s, r + r, -r, r * 1.5, t + 1.5, s % 2, t = s, r = 1.5 FROM (VALUES (CAST(1 AS TINYINT), CAST(1 AS SMALLINT), CAST(1 AS REAL))) AS v(t, s, r)",
+        "t + t | s * s | -t | +s | t / t | t // s | r + r | -r | r * 1.5 | t + 1.5 | s % 2 | t = s | r = 1.5",
+        "BIGINT | BIGINT | BIGINT | BIGINT | DECIMAL(9,6) | BIGINT | DOUBLE | DOUBLE | DOUBLE | DECIMAL(5,1) | BIGINT | BOOLEAN | BOOLEAN",
+    );
+    try expectColumns(
+        "SELECT sum(t), sum(s), sum(r), avg(t), avg(r), min(t), max(s), min(r) FROM (VALUES (CAST(1 AS TINYINT), CAST(1 AS SMALLINT), CAST(1 AS REAL))) AS v(t, s, r)",
+        "sum(t) | sum(s) | sum(r) | avg(t) | avg(r) | min(t) | max(s) | min(r)",
+        "BIGINT | BIGINT | DOUBLE | DOUBLE | DOUBLE | TINYINT | SMALLINT | REAL",
+    );
+    try expectColumns(
+        "SELECT coalesce(t, s), coalesce(r, r), coalesce(r, t) FROM (VALUES (CAST(1 AS TINYINT), CAST(1 AS SMALLINT), CAST(1 AS REAL))) AS v(t, s, r)",
+        "coalesce(t, s) | coalesce(r, r) | coalesce(r, t)",
+        "SMALLINT | REAL | DOUBLE",
+    );
+    try expectColumns("SELECT x FROM (VALUES (CAST(1 AS TINYINT)), ('2'), (NULL)) AS v(x)", "x", "TINYINT");
+    try expectError("SELECT CAST(1 AS TINYINT) = '300'", .type, &.{"300"});
+    try expectError("SELECT CAST(1 AS REAL) // 2", .type, &.{"//"});
 }
 
 test "aggregates: argument and placement errors" {

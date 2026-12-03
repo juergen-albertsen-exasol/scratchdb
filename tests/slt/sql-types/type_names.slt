@@ -1,20 +1,27 @@
 # spec: openspec/specs/sql-types/spec.md — SQL type names, typeof function
 
 # Scenario: Numeric types
-onlyif types
+# (PostgreSQL has no typeof; DuckDB 2.0.1 gives DECIMAL(2,1) for 1.5 and
+# INTEGER for 1, where scratchdb's integer literals are BIGINT)
 query TTTTTTT
 SELECT typeof(CAST(1 AS TINYINT)), typeof(CAST(1 AS SMALLINT)), typeof(CAST(1 AS INTEGER)), typeof(1), typeof(CAST(1 AS REAL)), typeof(1.5), typeof(CAST(1 AS DECIMAL(10,2)))
 ----
-TINYINT SMALLINT INTEGER BIGINT REAL DOUBLE DECIMAL(10,2)
+TINYINT SMALLINT INTEGER BIGINT REAL DECIMAL(2,1) DECIMAL(10,2)
 
 # Scenario: Other scalar types
+query TTTT
+SELECT typeof(true), typeof('a'), typeof(NULL), typeof(CAST(1 AS DOUBLE))
+----
+BOOLEAN VARCHAR NULL DOUBLE
+
+# Dates and timestamps (step 5.2)
 onlyif types
 query TTTTT
 SELECT typeof(true), typeof('a'), typeof(DATE '2024-01-01'), typeof(TIMESTAMP '2024-01-01 00:00:00'), typeof(NULL)
 ----
 BOOLEAN VARCHAR DATE TIMESTAMP NULL
 
-# Scenario: Lists
+# Lists (step 5.4)
 onlyif types
 query T
 SELECT typeof(make_array(1, 2))
@@ -26,6 +33,21 @@ query T
 SELECT typeof(name) FROM 'testdata/people.parquet' LIMIT 1
 ----
 VARCHAR
+
+# Scenario: Type names in error messages
+query error Error \[type\]: .*(TINYINT.*VARCHAR|VARCHAR.*TINYINT)
+SELECT CAST(1 AS TINYINT) + x FROM (VALUES ('a')) AS t(x)
+
+# Scenario: No unsigned types
+# (DuckDB 2.0.1 has UBIGINT; PostgreSQL 18.7 fails: type "ubigint" does not exist)
+query error Error \[binding\]: .*UBIGINT
+SELECT CAST(1 AS UBIGINT)
+
+# Scenario: typeof of a NULL value
+query TT
+SELECT typeof(x), TYPEOF(x) FROM (VALUES (CAST(NULL AS SMALLINT))) AS t(x)
+----
+SMALLINT SMALLINT
 
 # Scenario: Wrong number of arguments
 query error Error \[binding\]: .*typeof

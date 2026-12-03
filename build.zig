@@ -34,6 +34,7 @@ const unit_fixtures = [_][]const u8{
     "encodings_v2.parquet",
     "dictionary_fallback.parquet",
     "pruning.parquet",
+    "numeric.parquet",
     "evolve/2024.parquet",
     "evolve/2025.parquet",
     "parquet-testing/alltypes_dictionary.parquet",

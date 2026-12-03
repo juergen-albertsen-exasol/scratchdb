@@ -302,6 +302,43 @@ checked against, as earlier steps did.
   because the other records that use it (`generate_series`, `array_agg`,
   `DATE`) need later steps.
 
+## Implementation notes
+
+What implementation changed or added to the decisions above:
+- **`sum` and `avg` of the small integers** (D7) cast their argument to
+  `INTEGER`, not `BIGINT`: the `INTEGER` state already sums in `i64` and
+  gives `BIGINT`, while a `BIGINT` argument would select the decimal state
+  and make `sum(TINYINT)` a `DECIMAL(38,0)`. `REAL` is cast to `DOUBLE` as
+  planned.
+- **Unary `-` and `+`** on a `REAL` give `DOUBLE` (no `f32` kernel), like
+  binary arithmetic.
+- **Casts of added types are refused at binding** (`value.castable`), with
+  category `type` and both type names, rather than per row; this also
+  covers a quoted literal (`CAST('x' AS label)`).
+- **Parquet integer kinds** (D8): instead of a comptime-generated family,
+  `file.zig` has explicit `int32_to_i8` ... `int64_to_dec128` kinds whose
+  conversion reads the raw value as unsigned where the annotation says so,
+  checks the annotation's range (`ColumnReader.int_min`/`int_max`) and
+  scales it for a decimal output. Plain signed 32/64-bit columns keep the
+  unchecked `int32`, `int64` and `int32_int64` kinds, so their cost does
+  not change. `kindOf` returns these kinds for every lossless widening:
+  integers to wider integers or to decimals with enough integer digits,
+  `REAL` to `DOUBLE`.
+- **Pruning on negative constants:** `t < -998` binds `-998` as a negation
+  of a constant, which `exec/prune.zig` did not evaluate, so the scenario
+  "Small, unsigned and float columns skip a row group" read every row
+  group. `constantOf` now folds a negated constant (an overflowing
+  `-minInt(i64)` gives no bound). Pruning on negative constants of the
+  existing types benefits too; no result changes.
+- **`REAL` underflow:** a value too small for a `REAL` (`CAST('1e-70' AS
+  REAL)`) rounds to `0.0` (or `-0.0`), as DuckDB 2.0.1 does; PostgreSQL
+  18.7 fails with an underflow. The spec's range error covers only finite
+  values beyond the largest `REAL`.
+- **Value text:** `text.writeDouble` stays as a wrapper of the new
+  `writeFloat(f64, ...)`.
+- **Bounds outside an annotation's range** (an `INT_8` chunk whose
+  `max_value` is 300) count as absent, so such a chunk is never skipped.
+
 ## Risks / Trade-offs
 
 - [The new variants touch every exhaustive switch over `SqlType` and

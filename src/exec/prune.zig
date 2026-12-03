@@ -84,7 +84,7 @@ fn skipCompare(a: std.mem.Allocator, op: bound.CompareOp, col: ColumnRef, k: Val
     const st = s.columns[col.index] orelse return false;
     // Every value NULL: no comparison is true.
     if (st.null_count) |n| if (n == s.rows) return true;
-    if (col.base == .double and (op == .gt or op == .ge or op == .neq)) return false;
+    if (col.base.isFloat() and (op == .gt or op == .ge or op == .neq)) return false;
     const min = if (st.min) |m| convertBound(a, m, col) else null;
     const max = if (st.max) |m| convertBound(a, m, col) else null;
     return switch (op) {
@@ -138,12 +138,12 @@ fn columnOf(e: *const bound.Expr) ?ColumnRef {
 
 /// Conversions that keep the order of values (never reverse two values),
 /// so bounds convert to bounds: an integer to a wider integer, a decimal
-/// or a double; a decimal to a decimal or a double.
+/// or a double; a decimal to a decimal or a double; a `REAL` to a double.
 fn widening(from: SqlType, to: SqlType) bool {
     return switch (from) {
-        .integer => to == .bigint or to == .decimal or to == .double,
-        .bigint => to == .decimal or to == .double,
+        .tinyint, .smallint, .integer, .bigint => (to.isInteger() and to.asDecimal().?.precision > from.asDecimal().?.precision) or to == .decimal or to == .double,
         .decimal => to == .decimal or to == .double,
+        .real => to == .double,
         else => false,
     };
 }
@@ -158,10 +158,17 @@ fn convertBound(a: std.mem.Allocator, v: Value, col: ColumnRef) ?Value {
     return cur;
 }
 
-/// A constant, possibly under casts, evaluated.
+/// A constant, possibly under casts and negations (`-998`), evaluated.
 fn constantOf(a: std.mem.Allocator, e: *const bound.Expr) ?Value {
     return switch (e.kind) {
         .constant => |v| v,
+        .neg => |inner| switch (constantOf(a, inner) orelse return null) {
+            .int => |i| .{ .int = std.math.negate(i) catch return null },
+            .decimal => |d| .{ .decimal = -d },
+            .double => |d| .{ .double = -d },
+            .null => .null,
+            else => null,
+        },
         .cast => |inner| {
             const v = constantOf(a, inner) orelse return null;
             return types.value.convert(a, v, inner.type, e.type) catch null;
@@ -294,8 +301,28 @@ test "constants: NULL, false, and casts of constants" {
     try expectSkip(false, T.k(.{ .boolean = true }, .boolean), ints);
     // n = CAST(9 AS BIGINT), written as an INTEGER constant under a cast.
     try expectSkip(true, T.cmp(.eq, n, T.cast(T.k(.{ .int = 9 }, .integer), .bigint)), ints);
+    // n = -9, a negated constant.
+    try expectSkip(true, T.cmp(.eq, n, T.new(.{ .type = .bigint, .span = .{ .start = 0, .end = 0 }, .kind = .{ .neg = T.k(.{ .int = 9 }, .bigint) } })), ints);
+    try expectSkip(false, T.cmp(.gt, n, T.new(.{ .type = .bigint, .span = .{ .start = 0, .end = 0 }, .kind = .{ .neg = T.k(.{ .int = 9 }, .bigint) } })), ints);
     // A constant whose conversion fails: no skipping.
     try expectSkip(false, T.cmp(.eq, n, T.cast(T.k(.{ .varchar = "x" }, .varchar), .bigint)), ints);
+}
+
+test "widening casts of the small types and REAL" {
+    T.n = 0;
+    const t = T.col(0, .smallint);
+    try expectSkip(true, T.cmp(.lt, T.cast(t, .bigint), T.k(.{ .int = 5 }, .bigint)), ints);
+    try expectSkip(true, T.cmp(.gt, T.cast(T.cast(t, .integer), .bigint), T.k(.{ .int = 25 }, .bigint)), ints);
+    try expectSkip(false, T.cmp(.lt, T.cast(t, .bigint), T.k(.{ .int = 15 }, .bigint)), ints);
+    // A narrowing cast hides the column.
+    try expectSkip(false, T.cmp(.lt, T.cast(t, .tinyint), T.k(.{ .int = 5 }, .tinyint)), ints);
+    const r = T.col(0, .real);
+    const reals: Stats = .{ .columns = &.{.{ .min = .{ .double = -0.0 }, .max = .{ .double = 0.5 }, .null_count = 0 }}, .rows = 100 };
+    try expectSkip(true, T.cmp(.lt, T.cast(r, .double), T.k(.{ .double = -1 }, .double)), reals);
+    // -0.0 equals 0.0: nothing below 0.0 does not mean nothing equals it.
+    try expectSkip(false, T.cmp(.le, T.cast(r, .double), T.k(.{ .double = 0 }, .double)), reals);
+    // Above the max of a float column may be NaN, which the bounds leave out.
+    try expectSkip(false, T.cmp(.gt, T.cast(r, .double), T.k(.{ .double = 1 }, .double)), reals);
 }
 
 test "widening casts of the column" {

@@ -28,7 +28,3 @@ query TI
 SELECT 'it''s' AS s, length('it''s') AS n
 ----
 it's 4
-
-# Scenario: typeof needs one argument
-query error Error \[binding\]: .*typeof
-SELECT typeof(1, 2)

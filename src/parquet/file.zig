@@ -128,9 +128,12 @@ fn corrupt(d: *Diagnostic, path: []const u8, detail: []const u8) Error {
 /// Values in an SQL type's physical layout (`SqlType.physical`).
 pub const Values = union(enum) {
     boolean: []u8,
+    i8: []i8,
+    i16: []i16,
     i32: []i32,
     i64: []i64,
     i128: []i128,
+    f32: []f32,
     f64: []f64,
     string: []StringView,
 };
@@ -149,6 +152,21 @@ const Kind = enum {
     int64,
     /// `INT32` values in a `BIGINT` table column.
     int32_int64,
+    /// Integers with an annotation the reader checks (8/16-bit, unsigned)
+    /// or widened to a decimal: read as unsigned where the annotation says
+    /// so, checked against its range, then stored in the field the suffix
+    /// names (`dec64`/`dec128`: scaled to the table column's decimal).
+    int32_to_i8,
+    int32_to_i16,
+    int32_to_i32,
+    int32_to_i64,
+    int32_to_dec64,
+    int32_to_dec128,
+    int64_to_dec64,
+    int64_to_dec128,
+    float,
+    /// `FLOAT` values in a `DOUBLE` table column.
+    float_double,
     double,
     string,
     int32_dec64,
@@ -162,7 +180,9 @@ const Kind = enum {
         return switch (k) {
             .boolean => .boolean,
             .int32, .int32_int64, .int32_dec64, .int32_dec128 => .int32,
-            .int64, .int64_dec64, .int64_dec128 => .int64,
+            .int32_to_i8, .int32_to_i16, .int32_to_i32, .int32_to_i64, .int32_to_dec64, .int32_to_dec128 => .int32,
+            .int64, .int64_dec64, .int64_dec128, .int64_to_dec64, .int64_to_dec128 => .int64,
+            .float, .float_double => .float,
             .double => .double,
             .string => .byte_array,
             .flba_dec64, .flba_dec128 => .fixed_len_byte_array,
@@ -173,10 +193,13 @@ const Kind = enum {
     fn field(k: Kind) std.meta.Tag(Values) {
         return switch (k) {
             .boolean => .boolean,
-            .int32 => .i32,
-            .int64, .int32_int64, .int32_dec64, .int64_dec64, .flba_dec64 => .i64,
-            .int32_dec128, .int64_dec128, .flba_dec128 => .i128,
-            .double => .f64,
+            .int32_to_i8 => .i8,
+            .int32_to_i16 => .i16,
+            .int32, .int32_to_i32 => .i32,
+            .int64, .int32_int64, .int32_to_i64, .int32_dec64, .int64_dec64, .flba_dec64, .int32_to_dec64, .int64_to_dec64 => .i64,
+            .int32_dec128, .int64_dec128, .flba_dec128, .int32_to_dec128, .int64_to_dec128 => .i128,
+            .float => .f32,
+            .float_double, .double => .f64,
             .string => .string,
         };
     }
@@ -193,6 +216,7 @@ fn Raw(comptime p: metadata.PhysicalType) type {
         .boolean => bool,
         .int32 => i32,
         .int64 => i64,
+        .float => f32,
         .double => f64,
         else => []const u8,
     };
@@ -217,7 +241,7 @@ fn applies(tag: std.meta.Tag(ValueDecoder), p: metadata.PhysicalType) bool {
         .delta_binary => p == .int32 or p == .int64,
         .delta_length => p == .byte_array,
         .delta_byte_array => p == .byte_array or p == .fixed_len_byte_array,
-        .byte_stream_split => p == .int32 or p == .int64 or p == .double or p == .fixed_len_byte_array,
+        .byte_stream_split => p == .int32 or p == .int64 or p == .float or p == .double or p == .fixed_len_byte_array,
     };
 }
 
@@ -240,6 +264,11 @@ pub const ColumnReader = struct {
     /// For decimals read into a table column of a larger scale: 10^(scale
     /// difference), multiplied into every value.
     scale_factor: i128 = 1,
+    /// For the `*_to_*` kinds: whether raw values are unsigned, and the
+    /// range the column's integer annotation allows.
+    unsigned: bool = false,
+    int_min: i128 = 0,
+    int_max: i128 = 0,
     codec: metadata.Codec,
     gpa: Allocator,
     d: *Diagnostic,
@@ -303,9 +332,14 @@ pub const ColumnReader = struct {
             .end = 0,
             .chunk_values_left = meta.num_values,
         };
+        r.unsigned = s.integer.isUnsigned();
+        r.int_min = s.integer.min();
+        r.int_max = s.integer.max();
         if (s.type == .decimal) {
             r.decimal_limit = std.math.pow(i128, 10, s.type.decimal.precision);
             r.scale_factor = std.math.pow(i128, 10, output.decimal.scale - s.type.decimal.scale);
+        } else if (output == .decimal) {
+            r.scale_factor = std.math.pow(i128, 10, output.decimal.scale);
         }
         if (meta.num_values == 0) return r;
         if (!codec.supported(meta.codec)) {
@@ -536,7 +570,7 @@ pub const ColumnReader = struct {
             .delta_byte_array => .{ .delta_byte_array = delta.PrefixDecoder.init(data, num_values) catch return r.failCorrupt(bad) },
             .byte_stream_split => {
                 const width: usize = switch (p) {
-                    .int32 => 4,
+                    .int32, .float => 4,
                     .int64, .double => 8,
                     else => r.column.type_length,
                 };
@@ -597,6 +631,16 @@ pub const ColumnReader = struct {
         return std.math.mul(i128, v, r.scale_factor) catch r.failCorrupt("internal: a rescaled decimal overflows");
     }
 
+    /// An integer of an annotated column: read as unsigned if the annotation
+    /// is, checked against its range, and scaled for a decimal output.
+    fn checkInt(r: *ColumnReader, v: anytype) Error!i128 {
+        const U = @Int(.unsigned, @bitSizeOf(@TypeOf(v)));
+        const x: i128 = if (r.unsigned) @as(U, @bitCast(v)) else v;
+        if (x < r.int_min or x > r.int_max) return r.failCorrupt("an integer value exceeds its annotation's range");
+        if (r.scale_factor == 1) return x;
+        return std.math.mul(i128, x, r.scale_factor) catch r.failCorrupt("internal: a rescaled integer overflows");
+    }
+
     fn decode(r: *ColumnReader, comptime kind: Kind, comptime tag: std.meta.Tag(ValueDecoder), n: u32, out: Output, at: u32) Error!void {
         const field = comptime kind.field();
         if (out.data != field) return r.failCorrupt("internal: output of the wrong type");
@@ -632,6 +676,7 @@ pub const ColumnReader = struct {
                 },
                 .int32 => std.mem.readInt(i32, (try r.bytesOf(4))[0..4], .little),
                 .int64 => std.mem.readInt(i64, (try r.bytesOf(8))[0..8], .little),
+                .float => @bitCast(std.mem.readInt(u32, (try r.bytesOf(4))[0..4], .little)),
                 .double => @bitCast(std.mem.readInt(u64, (try r.bytesOf(8))[0..8], .little)),
                 .byte_array => {
                     const len = std.mem.readInt(u32, (try r.bytesOf(4))[0..4], .little);
@@ -667,8 +712,7 @@ pub const ColumnReader = struct {
                 var v: u64 = 0;
                 for (0..b.width) |j| v |= @as(u64, r.values[j * b.n + i]) << @intCast(j * 8);
                 return switch (p) {
-                    .int32 => @bitCast(@as(u32, @truncate(v))),
-                    .int64 => @bitCast(v),
+                    .int32, .float => @bitCast(@as(u32, @truncate(v))),
                     else => @bitCast(v),
                 };
             },
@@ -695,8 +739,12 @@ pub const ColumnReader = struct {
     fn convert(r: *ColumnReader, comptime kind: Kind, v: Raw(kind.physical())) Error!Elem(kind.field()) {
         return switch (kind) {
             .boolean => @intFromBool(v),
-            .int32, .int64, .double => v,
-            .int32_int64 => v,
+            .int32, .int64, .float, .double => v,
+            .int32_int64, .float_double => v,
+            .int32_to_i8, .int32_to_i16, .int32_to_i32, .int32_to_i64, .int32_to_dec64, .int32_to_dec128, .int64_to_dec64, .int64_to_dec128 => {
+                const x = try r.checkInt(v);
+                return std.math.cast(Elem(kind.field()), x) orelse r.failCorrupt("internal: an integer does not fit its output");
+            },
             .string => {
                 if (!std.unicode.utf8ValidateSlice(v)) {
                     return r.d.fail(.io, "\"{s}\": column \"{s}\" contains a string that is not valid UTF-8", .{ r.file.path, r.name });
@@ -729,18 +777,46 @@ fn freeValues(gpa: Allocator, v: Values) void {
 const bigEndian = metadata.bigEndian;
 
 /// How a column of the file is decoded into values of type `output`; null
-/// if `output` is not the column's type or a lossless widening of it.
+/// if `output` is not the column's type or a lossless widening of it
+/// (design D8 of numeric-types): a wider integer, a decimal with room for
+/// every value, `DOUBLE` for `REAL`.
 fn kindOf(s: Column.Supported, output: types.SqlType) ?Kind {
+    const checked = s.integer != .plain;
+    if (s.type == .real) return switch (output) {
+        .real => .float,
+        .double => .float_double,
+        else => null,
+    };
+    if (s.type.isInteger() or (s.type == .decimal and checked)) {
+        const from = s.type.asDecimal().?;
+        if (output.isInteger()) {
+            const to = output.asDecimal().?;
+            if (to.precision < from.precision) return null;
+            if (s.physical == .int64) return if (output == .bigint and !checked) .int64 else null;
+            if (!checked) return if (output == .integer) .int32 else .int32_int64;
+            return switch (output) {
+                .tinyint => .int32_to_i8,
+                .smallint => .int32_to_i16,
+                .integer => .int32_to_i32,
+                else => .int32_to_i64,
+            };
+        }
+        if (output == .decimal) {
+            const to = output.decimal;
+            if (to.integerDigits() < from.integerDigits()) return null;
+            const wide = to.precision > types.sql_type.max_small_decimal_precision;
+            if (s.physical == .int64) return if (wide) .int64_to_dec128 else .int64_to_dec64;
+            return if (wide) .int32_to_dec128 else .int32_to_dec64;
+        }
+        return null;
+    }
     if (s.type.eql(output)) return switch (s.type) {
         .decimal => |dec| decimalKind(s.physical, dec),
         .boolean => .boolean,
-        .integer => .int32,
-        .bigint => .int64,
         .double => .double,
         .varchar => .string,
-        .null => null,
+        else => null,
     };
-    if (s.type == .integer and output == .bigint) return .int32_int64;
     if (s.type == .decimal and output == .decimal) {
         const from = s.type.decimal;
         const to = output.decimal;
@@ -799,9 +875,12 @@ const TestFile = struct {
             .validity = try a.alloc(u64, (rows + 63) / 64),
             .data = switch (s.type.physical()) {
                 .boolean => .{ .boolean = try a.alloc(u8, rows) },
+                .i8 => .{ .i8 = try a.alloc(i8, rows) },
+                .i16 => .{ .i16 = try a.alloc(i16, rows) },
                 .i32 => .{ .i32 = try a.alloc(i32, rows) },
                 .i64 => .{ .i64 = try a.alloc(i64, rows) },
                 .i128 => .{ .i128 = try a.alloc(i128, rows) },
+                .f32 => .{ .f32 = try a.alloc(f32, rows) },
                 .f64 => .{ .f64 = try a.alloc(f64, rows) },
                 .string => .{ .string = try a.alloc(StringView, rows) },
                 .none => unreachable,
@@ -1530,7 +1609,8 @@ test "files that are not Parquet or are corrupt" {
 }
 
 /// Mutates one fixture and reads one of its columns. Input: byte 0 picks
-/// the fixture (bits 0-1) and the step (bit 2: 2,048 rows, else 7), byte 1
+/// the fixture (bits 0-1, and bit 3 for the fifth) and the step (bit 2:
+/// 2,048 rows, else 7), byte 1
 /// the column among the supported ones, then (3-byte position, value)
 /// quadruples each overwrite one byte. One column per run keeps a run cheap
 /// on the 27-column fixtures; the fuzzer reaches every column across runs.
@@ -1540,11 +1620,12 @@ fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
         @embedFile("fixtures/types.parquet"),
         @embedFile("fixtures/encodings.parquet"),
         @embedFile("fixtures/encodings_v2.parquet"),
+        @embedFile("fixtures/numeric.parquet"),
     };
     var mutations: [66]u8 = undefined;
     const m = mutations[0..smith.slice(&mutations)];
     if (m.len < 2) return;
-    const source = sources[m[0] & 3];
+    const source = sources[((m[0] & 3) | ((m[0] & 8) >> 1)) % sources.len];
     const step: u32 = if (m[0] & 4 != 0) 2048 else 7;
     const bytes = try testing.allocator.dupe(u8, source);
     defer testing.allocator.free(bytes);
@@ -1587,13 +1668,18 @@ fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
 }
 
 test "fuzz: opening and reading mutated files never panics or leaks" {
-    try testing.fuzz({}, fuzzOne, .{ .corpus = &.{
-        &.{ 0, 1, 0x10, 0x00, 0x00, 0x00 },
-        &.{ 5, 7, 0x20, 0x01, 0x00, 0xff, 0x40, 0x00, 0x00, 0x15 },
-        &.{ 2, 13, 0x00, 0x10, 0x00, 0x07 },
-        &.{ 7, 20, 0x00, 0x20, 0x01, 0x00 },
-        &.{ 3, 26, 0x00, 0x18, 0x00, 0x00 },
-    } });
+    try testing.fuzz({}, fuzzOne, .{
+        .corpus = &.{
+            &.{ 0, 1, 0x10, 0x00, 0x00, 0x00 },
+            &.{ 5, 7, 0x20, 0x01, 0x00, 0xff, 0x40, 0x00, 0x00, 0x15 },
+            &.{ 2, 13, 0x00, 0x10, 0x00, 0x07 },
+            &.{ 7, 20, 0x00, 0x20, 0x01, 0x00 },
+            &.{ 3, 26, 0x00, 0x18, 0x00, 0x00 },
+            // numeric.parquet: its UINT_64 and FLOAT columns.
+            &.{ 8, 5, 0x40, 0x00, 0x00, 0xff },
+            &.{ 12, 6, 0x60, 0x00, 0x00, 0x7f },
+        },
+    });
 }
 
 // Statistics -----------------------------------------------------------------
@@ -1715,6 +1801,101 @@ test "reading into a wider table type: INT32 as BIGINT, decimals rescaled" {
     try testing.expectError(error.Sql, ColumnReader.init(&t.file, 2, 0, t.file.chunkOf(t.bytes, 0, 2), types.sql_type.decimal(18, 1), testing.allocator, &t.d));
     try testing.expectError(error.Sql, ColumnReader.init(&t.file, 2, 0, t.file.chunkOf(t.bytes, 0, 2), types.sql_type.decimal(9, 4), testing.allocator, &t.d));
     try testing.expectError(error.Sql, ColumnReader.init(&t.file, 0, 0, t.file.chunkOf(t.bytes, 0, 0), .double, testing.allocator, &t.d));
+}
+
+fn le32(comptime values: []const i32) [values.len * 4]u8 {
+    var out: [values.len * 4]u8 = undefined;
+    for (values, 0..) |v, i| std.mem.writeInt(i32, out[i * 4 ..][0..4], v, .little);
+    return out;
+}
+
+test "integer annotations: values are range-checked and read as unsigned" {
+    const plain2 = PageSpec{ .v1 = .{ .values = 2, .encoding = .plain } };
+    const t8 = try readHand(.{ .physical = .int32, .converted = .int_8 }, 2, &.{.{ .spec = plain2, .body = &le32(&.{ -128, 127 }) }}, 1);
+    try testing.expectEqualSlices(i8, &.{ -128, 127 }, t8.out.data.i8);
+    const t16 = try readHand(.{ .physical = .int32, .converted = .int_16 }, 2, &.{.{ .spec = plain2, .body = &le32(&.{ -32768, 32767 }) }}, 1);
+    try testing.expectEqualSlices(i16, &.{ -32768, 32767 }, t16.out.data.i16);
+    const u8s = try readHand(.{ .physical = .int32, .converted = .uint_8 }, 2, &.{.{ .spec = plain2, .body = &le32(&.{ 0, 255 }) }}, 1);
+    try testing.expectEqualSlices(i16, &.{ 0, 255 }, u8s.out.data.i16);
+    const u16s = try readHand(.{ .physical = .int32, .converted = .uint_16 }, 2, &.{.{ .spec = plain2, .body = &le32(&.{ 0, 65535 }) }}, 1);
+    try testing.expectEqualSlices(i32, &.{ 0, 65535 }, u16s.out.data.i32);
+    // UINT_32: the raw -1 is 4294967295.
+    const u32s = try readHand(.{ .physical = .int32, .converted = .uint_32 }, 2, &.{.{ .spec = plain2, .body = &le32(&.{ 0, -1 }) }}, 1);
+    try testing.expectEqualSlices(i64, &.{ 0, 4294967295 }, u32s.out.data.i64);
+    // UINT_64 as DECIMAL(20,0): the raw -1 is 18446744073709551615.
+    var u64_body: [16]u8 = undefined;
+    std.mem.writeInt(i64, u64_body[0..8], 1, .little);
+    std.mem.writeInt(i64, u64_body[8..16], -1, .little);
+    const u64s = try readHand(.{ .physical = .int64, .converted = .uint_64 }, 2, &.{.{ .spec = plain2, .body = &u64_body }}, 1);
+    try testing.expectEqualSlices(i128, &.{ 1, std.math.maxInt(u64) }, u64s.out.data.i128);
+    // Raw values outside the annotation's range: a corrupt file.
+    try expectHandError(.{ .physical = .int32, .converted = .int_8 }, 2, &.{.{ .spec = plain2, .body = &le32(&.{ 1, 300 }) }}, "range");
+    try expectHandError(.{ .physical = .int32, .converted = .int_16 }, 2, &.{.{ .spec = plain2, .body = &le32(&.{ -32769, 1 }) }}, "range");
+    try expectHandError(.{ .physical = .int32, .converted = .uint_8 }, 2, &.{.{ .spec = plain2, .body = &le32(&.{ 1, -1 }) }}, "range");
+    try expectHandError(.{ .physical = .int32, .converted = .uint_16 }, 2, &.{.{ .spec = plain2, .body = &le32(&.{ 65536, 1 }) }}, "range");
+    // Through a dictionary, every entry is checked.
+    try expectHandError(.{ .physical = .int32, .converted = .int_8 }, 2, &.{
+        .{ .spec = .{ .dictionary = .{ .values = 2 } }, .body = &le32(&.{ 1, 200 }) },
+        .{ .spec = .{ .v1 = .{ .values = 2, .encoding = .rle_dictionary } }, .body = "\x01\x04\x00" },
+    }, "range");
+}
+
+test "FLOAT columns: as REAL, and widened to DOUBLE" {
+    var body: [8]u8 = undefined;
+    std.mem.writeInt(u32, body[0..4], @bitCast(@as(f32, 1.1)), .little);
+    std.mem.writeInt(u32, body[4..8], @bitCast(-std.math.floatMax(f32)), .little);
+    const col: HandColumn = .{ .physical = .float };
+    const pages = [_]HandPage{.{ .spec = .{ .v1 = .{ .values = 2, .encoding = .plain } }, .body = &body }};
+    const r = try readHand(col, 2, &pages, 1);
+    try testing.expectEqualSlices(f32, &.{ 1.1, -std.math.floatMax(f32) }, r.out.data.f32);
+    // Byte-stream-split FLOAT: the bytes of the two values, by byte position.
+    var split: [8]u8 = undefined;
+    for (0..4) |j| {
+        split[j * 2] = body[j];
+        split[j * 2 + 1] = body[4 + j];
+    }
+    const bss = try readHand(col, 2, &.{.{ .spec = .{ .v1 = .{ .values = 2, .encoding = .byte_stream_split } }, .body = &split }}, 1);
+    try testing.expectEqualSlices(f32, r.out.data.f32, bss.out.data.f32);
+
+    var buf: [4096]u8 = undefined;
+    var t: TestFile = undefined;
+    try openFixture(&t, "hand.parquet", handMade(&buf, col, 2, &pages));
+    defer t.deinit();
+    var validity: [1]u64 = .{0};
+    var out: [2]f64 = undefined;
+    var reader: ColumnReader = try .init(&t.file, 0, 0, t.file.chunkOf(t.bytes, 0, 0), .double, testing.allocator, &t.d);
+    defer reader.deinit();
+    try reader.read(2, .{ .validity = &validity, .data = .{ .f64 = &out } }, 0);
+    try testing.expectEqual(@as(f64, @as(f32, 1.1)), out[0]);
+    // A FLOAT is never read as an exact type.
+    try testing.expectError(error.Sql, ColumnReader.init(&t.file, 0, 0, t.file.chunkOf(t.bytes, 0, 0), types.sql_type.decimal(38, 10), testing.allocator, &t.d));
+}
+
+test "small and unsigned integers into wider table types" {
+    var buf: [4096]u8 = undefined;
+    var t: TestFile = undefined;
+    const body = le32(&.{ -128, 127 });
+    try openFixture(&t, "hand.parquet", handMade(&buf, .{ .physical = .int32, .converted = .int_8 }, 2, &.{.{ .spec = .{ .v1 = .{ .values = 2, .encoding = .plain } }, .body = &body }}));
+    defer t.deinit();
+    const chunk = t.file.chunkOf(t.bytes, 0, 0);
+    var validity: [1]u64 = .{0};
+    inline for (.{ .{ types.SqlType.smallint, "i16" }, .{ types.SqlType.integer, "i32" }, .{ types.SqlType.bigint, "i64" } }) |c| {
+        var out: [2]std.meta.Elem(@FieldType(Values, c[1])) = undefined;
+        var r: ColumnReader = try .init(&t.file, 0, 0, chunk, c[0], testing.allocator, &t.d);
+        defer r.deinit();
+        try r.read(2, .{ .validity = &validity, .data = @unionInit(Values, c[1], &out) }, 0);
+        try testing.expectEqual(-128, out[0]);
+        try testing.expectEqual(127, out[1]);
+    }
+    // TINYINT as DECIMAL(5,2): scaled.
+    var dec: [2]i64 = undefined;
+    var r: ColumnReader = try .init(&t.file, 0, 0, chunk, types.sql_type.decimal(5, 2), testing.allocator, &t.d);
+    defer r.deinit();
+    try r.read(2, .{ .validity = &validity, .data = .{ .i64 = &dec } }, 0);
+    try testing.expectEqualSlices(i64, &.{ -12800, 12700 }, &dec);
+    // Not into a narrower decimal or a REAL.
+    try testing.expectError(error.Sql, ColumnReader.init(&t.file, 0, 0, chunk, types.sql_type.decimal(4, 2), testing.allocator, &t.d));
+    try testing.expectError(error.Sql, ColumnReader.init(&t.file, 0, 0, chunk, .real, testing.allocator, &t.d));
 }
 
 test "widened dictionary columns: the dictionary is converted once" {

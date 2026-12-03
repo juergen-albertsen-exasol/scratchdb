@@ -141,10 +141,10 @@ const SessionEngine = struct {
     fn copyResult(arena: std.mem.Allocator, r: *const scratchdb.Result) !runner.Outcome {
         const columns = try arena.alloc(runner.ColumnClass, r.columns.len);
         for (columns, r.columns) |*class, c| class.* = switch (c.type) {
-            .integer, .bigint => .integer,
-            .decimal, .double => .real,
+            .tinyint, .smallint, .integer, .bigint => .integer,
+            .decimal, .real, .double => .real,
             .varchar => .text,
-            .boolean, .null => .other,
+            .boolean, .null, .added => .other,
         };
         const rows = try arena.alloc([]const runner.Cell, r.row_count);
         var it = r.rows();

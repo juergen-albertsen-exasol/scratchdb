@@ -57,9 +57,12 @@ const Opened = struct {
             .validity = try a.alloc(u64, (rows + 63) / 64),
             .data = switch (t.physical()) {
                 .boolean => .{ .boolean = try a.alloc(u8, rows) },
+                .i8 => .{ .i8 = try a.alloc(i8, rows) },
+                .i16 => .{ .i16 = try a.alloc(i16, rows) },
                 .i32 => .{ .i32 = try a.alloc(i32, rows) },
                 .i64 => .{ .i64 = try a.alloc(i64, rows) },
                 .i128 => .{ .i128 = try a.alloc(i128, rows) },
+                .f32 => .{ .f32 = try a.alloc(f32, rows) },
                 .f64 => .{ .f64 = try a.alloc(f64, rows) },
                 .string => .{ .string = try a.alloc(StringView, rows) },
                 .none => return error.TestUnexpectedResult,
@@ -110,8 +113,9 @@ const Column = struct {
         switch (c.data) {
             .boolean => |s| return if (s[i] == 1) "true" else "false",
             .string => |s| return s[i].slice(),
+            .f32 => |s| try types.text.writeFloat(f32, &w, s[i]),
             .f64 => |s| try types.text.writeDouble(&w, s[i]),
-            inline .i32, .i64, .i128 => |s| if (c.scale == 0)
+            inline .i8, .i16, .i32, .i64, .i128 => |s| if (c.scale == 0)
                 try types.text.writeInt(&w, s[i])
             else
                 try types.text.writeDecimal(&w, s[i], c.scale),
@@ -256,6 +260,21 @@ test "byte_stream_split.zstd.parquet and byte_stream_split_extended.gzip.parquet
     try testing.expectEqual(300, f64s.len());
     try testing.expectEqual(-1.3065268517353166, f64s.data.f64[0]);
     try testing.expectEqual(1.658130679618188, f64s.data.f64[1]);
+    const f32s = try o.readAll(o.column("f32"), 7);
+    try testing.expectEqual(300, f32s.len());
+    var lo: f32 = std.math.inf(f32);
+    var hi: f32 = -std.math.inf(f32);
+    for (f32s.data.f32) |x| {
+        lo = @min(lo, x);
+        hi = @max(hi, x);
+    }
+    // As DuckDB 2.0.1 reads them.
+    var range_buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&range_buf);
+    try types.text.writeFloat(f32, &w, lo);
+    try w.writeByte(' ');
+    try types.text.writeFloat(f32, &w, hi);
+    try testing.expectEqualStrings("-2.7725928 2.3831449", w.buffered());
     o.deinit();
 
     try o.open("byte_stream_split_extended.gzip.parquet", fixture("byte_stream_split_extended.gzip.parquet"));
@@ -277,8 +296,8 @@ test "byte_stream_split.zstd.parquet and byte_stream_split_extended.gzip.parquet
         }
         compared += 1;
     }
-    // double, int32, int64 and the decimal; FLOAT and FLOAT16 wait for step 5.
-    try testing.expectEqual(4, compared);
+    // float, double, int32, int64 and the decimal; FLOAT16 is unsupported.
+    try testing.expectEqual(5, compared);
 }
 
 test "Impala files with dictionary pages" {
@@ -406,9 +425,12 @@ fn readEverything(name: []const u8, bytes: []const u8, step: u32) !void {
         if (c.kind != .supported) continue;
         const out: file.Output = .{ .validity = &validity, .data = switch (c.kind.supported.type.physical()) {
             .boolean => .{ .boolean = try a.alloc(u8, 2048) },
+            .i8 => .{ .i8 = try a.alloc(i8, 2048) },
+            .i16 => .{ .i16 = try a.alloc(i16, 2048) },
             .i32 => .{ .i32 = try a.alloc(i32, 2048) },
             .i64 => .{ .i64 = try a.alloc(i64, 2048) },
             .i128 => .{ .i128 = try a.alloc(i128, 2048) },
+            .f32 => .{ .f32 = try a.alloc(f32, 2048) },
             .f64 => .{ .f64 = try a.alloc(f64, 2048) },
             .string => .{ .string = try a.alloc(StringView, 2048) },
             .none => continue,

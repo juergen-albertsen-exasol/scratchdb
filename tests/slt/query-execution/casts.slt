@@ -29,3 +29,34 @@ NULL INTEGER DECIMAL(18,3)
 # Scenario: Unknown type
 query error Error \[binding\]: .*WHATEVER
 SELECT CAST(1 AS WHATEVER)
+
+# Scenario: Casts between numeric types
+# (PostgreSQL 18.7 and DuckDB 2.0.1 agree on the values; PostgreSQL prints
+# e as 1.6777216e+07)
+query IIIRR?IR
+SELECT CAST(CAST(2.5 AS REAL) AS SMALLINT) AS a, CAST(CAST(3.5 AS REAL) AS TINYINT) AS b, CAST(' -128 ' AS TINYINT) AS c, CAST(1.1 AS REAL) AS d, CAST(CAST(16777217 AS BIGINT) AS REAL) AS e, CAST(CAST(1 AS TINYINT) AS BOOLEAN) AS f, CAST(true AS SMALLINT) AS g, CAST(CAST(-7 AS TINYINT) AS DECIMAL(4,1)) AS h
+----
+2 4 -128 1.1 16777216.0 true 1 -7.0
+
+# Scenario: Narrowing out of range
+# (PostgreSQL 18.7 fails all four; DuckDB 2.0.1 fails all but '1e39', which
+# it reads as inf)
+query error Error \[type\]: .*128
+SELECT CAST(128 AS TINYINT)
+
+query error Error \[type\]: .*40000
+SELECT CAST(CAST(40000 AS INTEGER) AS SMALLINT)
+
+query error Error \[type\]: .*1e39
+SELECT CAST('1e39' AS REAL)
+
+query error Error \[type\]: .*1e\+300
+SELECT CAST(CAST('1e300' AS DOUBLE) AS REAL)
+
+query error Error \[type\]: .*-129
+SELECT CAST(CAST(-129.4 AS REAL) AS TINYINT)
+
+query I
+SELECT CAST(CAST(-128.4 AS REAL) AS TINYINT)
+----
+-128

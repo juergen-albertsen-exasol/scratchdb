@@ -38,3 +38,25 @@ SELECT * FROM 'testdata/events.parquet'
 # Scenario: Invalid UTF-8 in a string column
 query error Error \[io\]: .*"s".*UTF-8
 SELECT s FROM 'testdata/bad_utf8.parquet'
+
+# Scenario: Small, unsigned and float columns
+query IIIIIRR
+SELECT t, s, ut, us, ui, ul, f FROM 'testdata/numeric.parquet'
+----
+-128 -32768 0 0 0 0 -3.4028235e+38
+127 32767 255 65535 4294967295 18446744073709551615 1.1
+NULL NULL NULL NULL NULL NULL NULL
+
+# Scenario: Types of small, unsigned and float columns
+# (DuckDB 2.0.1 reads ut, us, ui and ul as UTINYINT to UBIGINT)
+query TTTTTTT
+SELECT typeof(t), typeof(s), typeof(ut), typeof(us), typeof(ui), typeof(ul), typeof(f) FROM 'testdata/numeric.parquet' LIMIT 1
+----
+TINYINT SMALLINT SMALLINT INTEGER BIGINT DECIMAL(20,0) REAL
+
+# Scenario: Unsigned values compute exactly
+# (DuckDB 2.0.1 fails a with an overflow of UBIGINT)
+query RI
+SELECT ul + 1 AS a, ui * 2 AS b FROM 'testdata/numeric.parquet' WHERE t = 127
+----
+18446744073709551616 8589934590

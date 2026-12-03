@@ -69,8 +69,10 @@ matched files as one table, in path order: `*` and `?` within a directory,
 `[a-z]` and `[!a-z]` classes, `**` for any number of directories, e.g.
 `SELECT * FROM 'sales/**/*.parquet'`; names starting with `.` or `_` are
 matched only when the pattern spells them out. Columns are matched by name
-across files; a file without a column gives NULL, and `INTEGER`/`BIGINT`
-and decimals widen to a common type. The virtual column `filename` holds
+across files; a file without a column gives NULL, and integers, decimals
+and floats widen to a common type without losing values (`TINYINT` to
+`SMALLINT` to `INTEGER` to `BIGINT`, an integer and a decimal to a decimal,
+`REAL` to `DOUBLE`). The virtual column `filename` holds
 each row's file (`WHERE filename = 'sales/2024.parquet'`). Partitioned
 directories become columns: `key=value` directories in a path
 (`sales/year=2024/region=eu/part-0.parquet`) give the columns `year` and
@@ -80,8 +82,9 @@ escapes are decoded. Only the column chunks a query uses are read, and
 files whose partition values, and row groups whose statistics, rule out the
 `WHERE` condition are skipped (also for `BETWEEN` and `IN` lists of
 constants); a `LIMIT` without `ORDER BY` stops reading once it has its
-rows. Columns of type `BOOLEAN`, `INTEGER`, `BIGINT`,
-`DOUBLE`, `DECIMAL` and strings are read, in data pages of version 1 or 2,
+rows. Columns of type `BOOLEAN`, 8- to 64-bit integers (unsigned ones as
+the next wider signed type: `UINT_8` as `SMALLINT` ... `UINT_64` as
+`DECIMAL(20,0)`), `FLOAT`, `DOUBLE`, `DECIMAL` and strings are read, in data pages of version 1 or 2,
 with every current Parquet encoding (`PLAIN`, dictionary, `RLE` booleans,
 `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`,
 `BYTE_STREAM_SPLIT`), uncompressed or compressed with Snappy, gzip or zstd.
@@ -112,11 +115,23 @@ Output formats are `table` (default),
 a `Hint:` line when there is one. Exit codes: 0 success, 1 a statement
 failed, 2 a usage error.
 
+The types are `BOOLEAN`, `TINYINT` (`INT1`), `SMALLINT` (`INT2`),
+`INTEGER` (`INT`, `INT4`), `BIGINT` (`INT8`), `REAL` (`FLOAT4`, `FLOAT(1)`
+to `FLOAT(24)`), `DOUBLE` (`DOUBLE PRECISION`, `FLOAT8`, `FLOAT`,
+`FLOAT(25)` to `FLOAT(53)`), `DECIMAL(p,s)` (`NUMERIC`) and `VARCHAR`
+(`TEXT`, `STRING`); `typeof(x)` names a value's type. There are no unsigned
+types (as in PostgreSQL; DuckDB has them), and plain `FLOAT` is `DOUBLE`
+(as in PostgreSQL; DuckDB reads it as `REAL`).
+
 The SQL dialect aims to do what people and agents expect:
 - decimal literals are exact: `0.1 + 0.2 = 0.3` is true;
 - `/` never truncates (`7 / 2` is `3.500000`, a decimal); `//` is integer
   division (`7 // 2` is `3`);
-- integer arithmetic is 64-bit, so 32-bit columns do not overflow at 2^31;
+- integer arithmetic is 64-bit, so 8- to 32-bit columns do not overflow
+  at their width; arithmetic with a `REAL` is done in `DOUBLE` and gives
+  `DOUBLE` (PostgreSQL keeps `REAL + REAL` as `REAL`), so
+  `CAST(1.1 AS REAL) = 1.1` is false, as in PostgreSQL, while
+  `CAST(1.1 AS REAL) = '1.1'` is true;
 - division by zero and overflow are errors whose hint says how to avoid
   them (`x / NULLIF(y, 0)`);
 - quoted literals adapt to their context (`1 = '1'`, `1 + '5'`), while

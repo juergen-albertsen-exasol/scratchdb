@@ -31,10 +31,16 @@ pub fn writeDecimal(w: *Writer, v: i128, scale: u8) Writer.Error!void {
     try w.writeAll(digits[digits.len - scale ..]);
 }
 
-/// The shortest digits that read back to the same `f64`; plain notation
-/// with at least one fractional digit when 1e-4 ≤ |x| < 1e16, otherwise
-/// exponent notation with a sign and at least two exponent digits.
+/// A `DOUBLE`: `writeFloat(f64, ...)`.
 pub fn writeDouble(w: *Writer, x: f64) Writer.Error!void {
+    return writeFloat(f64, w, x);
+}
+
+/// The shortest digits that read back to the same value of type `F` (`f32`
+/// for `REAL`, `f64` for `DOUBLE`); plain notation with at least one
+/// fractional digit when 1e-4 ≤ |x| < 1e16, otherwise exponent notation
+/// with a sign and at least two exponent digits.
+pub fn writeFloat(comptime F: type, w: *Writer, x: F) Writer.Error!void {
     if (std.math.isNan(x)) return w.writeAll("NaN");
     if (std.math.isInf(x)) return w.writeAll(if (x < 0) "-Infinity" else "Infinity");
     var buf: [64]u8 = undefined;
@@ -131,4 +137,25 @@ test "doubles: shortest digits and notation thresholds" {
     try expectText("1.5e-100", writeDouble, .{@as(f64, 1.5e-100)});
     try expectText("1.7976931348623157e+308", writeDouble, .{std.math.floatMax(f64)});
     try expectText("0.3333333333333333", writeDouble, .{@as(f64, 1.0 / 3.0)});
+}
+
+fn writeReal(w: *Writer, x: f32) Writer.Error!void {
+    return writeFloat(f32, w, x);
+}
+
+test "reals: shortest digits of the f32" {
+    try expectText("1.1", writeReal, .{@as(f32, 1.1)});
+    try expectText("3.0", writeReal, .{@as(f32, 3)});
+    try expectText("16777216.0", writeReal, .{@as(f32, 16777216)});
+    try expectText("1e-05", writeReal, .{@as(f32, 1e-5)});
+    try expectText("1e+16", writeReal, .{@as(f32, 1e16)});
+    try expectText("-3.4028235e+38", writeReal, .{-std.math.floatMax(f32)});
+    try expectText("0.0", writeReal, .{@as(f32, 0)});
+    try expectText("-0.5", writeReal, .{@as(f32, -0.5)});
+    try expectText("0.1", writeReal, .{@as(f32, 0.1)});
+    try expectText("NaN", writeReal, .{std.math.nan(f32)});
+    try expectText("Infinity", writeReal, .{std.math.inf(f32)});
+    try expectText("-Infinity", writeReal, .{-std.math.inf(f32)});
+    // The same value as a DOUBLE has more digits.
+    try expectText("1.100000023841858", writeDouble, .{@as(f64, @as(f32, 1.1))});
 }

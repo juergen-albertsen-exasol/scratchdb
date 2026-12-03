@@ -343,9 +343,12 @@ fn orderValue(x: *const Vector, i: u32, v: Value) std.math.Order {
     return switch (x.data) {
         .none => .eq,
         .boolean => |d| std.math.order(@intFromBool(d[k] != 0), @intFromBool(v.boolean)),
+        .i8 => |d| std.math.order(@as(i128, d[k]), intOf(v)),
+        .i16 => |d| std.math.order(@as(i128, d[k]), intOf(v)),
         .i32 => |d| std.math.order(@as(i128, d[k]), intOf(v)),
         .i64 => |d| std.math.order(@as(i128, d[k]), intOf(v)),
         .i128 => |d| std.math.order(d[k], intOf(v)),
+        .f32 => |d| orderDouble(d[k], v.double),
         .f64 => |d| orderDouble(d[k], v.double),
         .string => |d| std.mem.order(u8, d[k].slice(), v.varchar),
     };
@@ -497,13 +500,8 @@ pub fn gather(a: std.mem.Allocator, src: *const Vector, rows: Rows) Error!Vector
         if (!valid) continue;
         switch (src.data) {
             .none => {},
-            .boolean => |d| out.data.boolean[to] = d[from],
-            .i32 => |d| out.data.i32[to] = d[from],
-            .i64 => |d| out.data.i64[to] = d[from],
-            .i128 => |d| out.data.i128[to] = d[from],
-            .f64 => |d| out.data.f64[to] = d[from],
             // Views may point into the source's storage, which outlives the batch.
-            .string => |d| out.data.string[to] = d[from],
+            inline else => |d, tag| @field(out.data, @tagName(tag))[to] = d[from],
         }
     }
     return out;
@@ -623,9 +621,12 @@ fn compare(ctx: *const Context, op: bound.CompareOp, l: *const Vector, r: *const
         const ord: std.math.Order = switch (l.data) {
             .none => continue,
             .boolean => |d| std.math.order(d[slot(l, i)], r.data.boolean[slot(r, i)]),
+            .i8 => |d| std.math.order(d[slot(l, i)], r.data.i8[slot(r, i)]),
+            .i16 => |d| std.math.order(d[slot(l, i)], r.data.i16[slot(r, i)]),
             .i32 => |d| std.math.order(d[slot(l, i)], r.data.i32[slot(r, i)]),
             .i64 => |d| std.math.order(d[slot(l, i)], r.data.i64[slot(r, i)]),
             .i128 => |d| std.math.order(d[slot(l, i)], r.data.i128[slot(r, i)]),
+            .f32 => |d| orderDouble(d[slot(l, i)], r.data.f32[slot(r, i)]),
             .f64 => |d| orderDouble(d[slot(l, i)], r.data.f64[slot(r, i)]),
             .string => |d| d[slot(l, i)].order(&r.data.string[slot(r, i)]),
         };
@@ -898,6 +899,44 @@ test "comparing NaN: equal to itself, above every number" {
     for (cases) |c| {
         const out = try compare(&ctx, c.op, &l, &r, n);
         for (c.want, 0..) |want, i| try testing.expectEqual(Value{ .boolean = want }, out.get(@intCast(i)));
+    }
+}
+
+test "comparing REAL, TINYINT and SMALLINT" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    const ctx: Context = .{ .arena = a, .d = &d, .text = "" };
+    const nan = std.math.nan(f32);
+    const left = [_]f32{ nan, nan, 1, -0.0, 1.5 };
+    const right = [_]f32{ nan, 1, nan, 0.0, 2.5 };
+    var l = try Vector.init(a, .real, left.len);
+    var r = try Vector.init(a, .real, right.len);
+    for (left, right, 0..) |x, y, i| {
+        try l.set(a, @intCast(i), .{ .double = x });
+        try r.set(a, @intCast(i), .{ .double = y });
+    }
+    const eq = try compare(&ctx, .eq, &l, &r, left.len);
+    const lt = try compare(&ctx, .lt, &l, &r, left.len);
+    for ([_]bool{ true, false, false, true, false }, [_]bool{ false, false, true, false, true }, 0..) |want_eq, want_lt, i| {
+        try testing.expectEqual(Value{ .boolean = want_eq }, eq.get(@intCast(i)));
+        try testing.expectEqual(Value{ .boolean = want_lt }, lt.get(@intCast(i)));
+    }
+    inline for (.{ SqlType.tinyint, SqlType.smallint }) |t| {
+        var x = try Vector.init(a, t, 3);
+        var y = try Vector.init(a, t, 3);
+        for ([_]i64{ -128, 5, 127 }, [_]i64{ 127, 5, -128 }, 0..) |p, q, i| {
+            try x.set(a, @intCast(i), .{ .int = p });
+            try y.set(a, @intCast(i), .{ .int = q });
+        }
+        const out = try compare(&ctx, .lt, &x, &y, 3);
+        try testing.expectEqual(Value{ .boolean = true }, out.get(0));
+        try testing.expectEqual(Value{ .boolean = false }, out.get(1));
+        try testing.expectEqual(Value{ .boolean = false }, out.get(2));
+        const kept = try gather(a, &x, .{ .count = 2, .sel = &.{ 2, 0 } });
+        try testing.expectEqual(Value{ .int = 127 }, kept.get(0));
+        try testing.expectEqual(Value{ .int = -128 }, kept.get(1));
     }
 }
 

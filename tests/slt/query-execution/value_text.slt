@@ -17,3 +17,11 @@ query TT
 SELECT CAST(true AS VARCHAR) AS a, 'is ' || false AS b
 ----
 true is false
+
+# Scenario: REAL values as text
+# (DuckDB 2.0.1 prints FLOAT the same way; PostgreSQL 18.7 writes 1e-05 and
+# 1e+16 alike, but 3 and 16777216 without a point)
+query TTTTTTT
+SELECT CAST(CAST(1.1 AS REAL) AS VARCHAR) AS a, CAST(CAST(3 AS REAL) AS VARCHAR) AS b, CAST(CAST(1e-5 AS REAL) AS VARCHAR) AS c, CAST(CAST(1e16 AS REAL) AS VARCHAR) AS d, CAST(CAST(16777217 AS REAL) AS VARCHAR) AS e, 'x' || CAST(-0.5 AS REAL) AS f, CAST(CAST(-128 AS TINYINT) AS VARCHAR) AS g
+----
+1.1 3.0 1e-05 1e+16 16777216.0 x-0.5 -128

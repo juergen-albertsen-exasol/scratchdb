@@ -1174,12 +1174,7 @@ fn copySlot(dst: *Vector, i: u32, src: *const Vector, j: u32) void {
     const s = if (src.constant) 0 else j;
     switch (src.data) {
         .none => {},
-        .boolean => |d| dst.data.boolean[i] = d[s],
-        .i32 => |d| dst.data.i32[i] = d[s],
-        .i64 => |d| dst.data.i64[i] = d[s],
-        .i128 => |d| dst.data.i128[i] = d[s],
-        .f64 => |d| dst.data.f64[i] = d[s],
-        .string => |d| dst.data.string[i] = d[s],
+        inline else => |d, tag| @field(dst.data, @tagName(tag))[i] = d[s],
     }
 }
 

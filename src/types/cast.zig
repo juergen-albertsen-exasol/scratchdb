@@ -3,7 +3,8 @@
 //!
 //! Text input ignores surrounding whitespace and is read without locale.
 //! `DOUBLE` to integer rounds half to even; decimals round half away from
-//! zero. Errors say what went wrong; callers add the value to the message.
+//! zero. Conversions to `REAL` round once, to the nearest `f32` (design D5
+//! of numeric-types). Errors say what went wrong; callers add the value to the message.
 const std = @import("std");
 const sql_type = @import("sql_type.zig");
 const decimal = @import("decimal.zig");
@@ -135,6 +136,53 @@ pub fn parseDouble(input: []const u8) Error!f64 {
     return v;
 }
 
+/// Text to `REAL`, parsed as `f32` directly (through `f64` it would round
+/// twice). A finite text beyond the range is out of range.
+pub fn parseReal(input: []const u8) Error!f32 {
+    const s = trim(input);
+    if (s.len == 0) return error.InvalidText;
+    for (s) |c| switch (c) {
+        '0'...'9', '.', '+', '-', 'e', 'E' => {},
+        else => return error.InvalidText,
+    };
+    const v = std.fmt.parseFloat(f32, s) catch return error.InvalidText;
+    if (std.math.isInf(v)) return error.OutOfRange;
+    return v;
+}
+
+/// `DOUBLE` to `REAL`, rounding to nearest. A finite value that becomes
+/// infinite is out of range; NaN and infinities stay what they are.
+pub fn doubleToReal(x: f64) Error!f32 {
+    const r: f32 = @floatCast(x);
+    if (std.math.isInf(r) and !std.math.isInf(x)) return error.OutOfRange;
+    return r;
+}
+
+/// A decimal to `REAL` through its text, so it rounds once.
+pub fn decimalToReal(v: i128, scale: u8) Error!f32 {
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    text.writeDecimal(&w, v, scale) catch return error.OutOfRange;
+    const r = std.fmt.parseFloat(f32, w.buffered()) catch return error.InvalidText;
+    if (std.math.isInf(r)) return error.OutOfRange;
+    return r;
+}
+
+/// An integer to `REAL`, rounding to nearest even.
+pub fn intToReal(v: i64) f32 {
+    return @floatFromInt(v);
+}
+
+/// Whether an integer fits the integer type `t` (`TINYINT` to `BIGINT`).
+pub fn intFits(t: sql_type.SqlType, v: i64) bool {
+    return switch (t) {
+        .tinyint => std.math.cast(i8, v) != null,
+        .smallint => std.math.cast(i16, v) != null,
+        .integer => std.math.cast(i32, v) != null,
+        else => true,
+    };
+}
+
 /// Text to `BOOLEAN`: true/false, t/f, yes/no, on/off, 1/0 in any case.
 pub fn parseBool(input: []const u8) Error!bool {
     const s = trim(input);
@@ -175,7 +223,7 @@ pub fn intToDecimal(v: i64, target: Decimal) Error!i128 {
 pub fn doubleToDecimal(x: f64, target: Decimal) Error!i128 {
     if (std.math.isNan(x) or std.math.isInf(x)) return error.OutOfRange;
     var buf: [64]u8 = undefined;
-    const s = std.fmt.float.render(&buf, x, .{ .mode = .scientific }) catch unreachable;
+    const s = std.fmt.float.render(&buf, x, .{ .mode = .scientific }) catch return error.OutOfRange;
     return parseDecimalAs(s, target);
 }
 
@@ -246,6 +294,25 @@ test "parseDouble and parseBool" {
     try testing.expect(!try parseBool("off"));
     try testing.expect(!try parseBool("0"));
     try testing.expectError(error.InvalidText, parseBool("maybe"));
+}
+
+test "conversions to REAL round once" {
+    try testing.expectEqual(@as(f32, 1.1), try parseReal(" 1.1 "));
+    // 1.00000005960464477539 is exactly halfway between two f32 values
+    // after rounding to f64 first; parsed directly it rounds up.
+    try testing.expectEqual(@as(f32, 1.00000011920928955078125), try parseReal("1.000000059604644775390625001"));
+    try testing.expectError(error.OutOfRange, parseReal("1e39"));
+    try testing.expectError(error.InvalidText, parseReal("NaN"));
+    try testing.expectEqual(@as(f32, 16777216), intToReal(16777217));
+    try testing.expectEqual(@as(f32, 1.1), try decimalToReal(11, 1));
+    try testing.expectEqual(@as(f32, 1.00000011920928955078125), try decimalToReal(1000000059604644775390625001, 27));
+    try testing.expectEqual(@as(f32, 0.5), try doubleToReal(0.5));
+    try testing.expectError(error.OutOfRange, doubleToReal(1e300));
+    try testing.expect(std.math.isNan(try doubleToReal(std.math.nan(f64))));
+    try testing.expect(std.math.isInf(try doubleToReal(std.math.inf(f64))));
+    try testing.expect(intFits(.tinyint, -128) and !intFits(.tinyint, 128));
+    try testing.expect(intFits(.smallint, 32767) and !intFits(.smallint, -32769));
+    try testing.expect(intFits(.bigint, std.math.maxInt(i64)));
 }
 
 test "rounding conversions" {

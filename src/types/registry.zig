@@ -1,0 +1,219 @@
+//! The type registry (design D3 of numeric-types): every type name and
+//! alias users can write in `CAST` and `::`, and the types added at runtime.
+//! A `Database` owns one; the binder resolves type names through it.
+//!
+//! Added types are append-only: an entry lives until the registry is freed,
+//! so `SqlType.added` pointers stay valid while the database is open. Only
+//! Zig code adds types in this step (SQL and the extension ABI: step 19).
+const std = @import("std");
+const sql_type = @import("sql_type.zig");
+const Diagnostic = @import("diagnostic.zig").Diagnostic;
+const SqlType = sql_type.SqlType;
+const AddedType = sql_type.AddedType;
+
+/// What a built-in name accepts in parentheses after it.
+const Params = enum {
+    none,
+    /// `DECIMAL(p[,s])`; without parameters `DECIMAL(18,3)`.
+    decimal,
+    /// `FLOAT[(p)]`: `REAL` for p 1–24, `DOUBLE` for 25–53 and without p.
+    float,
+    /// `VARCHAR[(n)]`: a length is accepted and ignored, as DuckDB does.
+    varchar,
+};
+
+const Builtin = struct { name: []const u8, type: SqlType, params: Params = .none };
+
+/// Names as the parser delivers them: upper case, words joined by a space.
+const builtins = [_]Builtin{
+    .{ .name = "BOOLEAN", .type = .boolean },
+    .{ .name = "BOOL", .type = .boolean },
+    .{ .name = "TINYINT", .type = .tinyint },
+    .{ .name = "INT1", .type = .tinyint },
+    .{ .name = "SMALLINT", .type = .smallint },
+    .{ .name = "INT2", .type = .smallint },
+    .{ .name = "INTEGER", .type = .integer },
+    .{ .name = "INT", .type = .integer },
+    .{ .name = "INT4", .type = .integer },
+    .{ .name = "BIGINT", .type = .bigint },
+    .{ .name = "INT8", .type = .bigint },
+    .{ .name = "REAL", .type = .real },
+    .{ .name = "FLOAT4", .type = .real },
+    .{ .name = "DOUBLE", .type = .double },
+    .{ .name = "DOUBLE PRECISION", .type = .double },
+    .{ .name = "FLOAT8", .type = .double },
+    .{ .name = "FLOAT", .type = .double, .params = .float },
+    .{ .name = "DECIMAL", .type = sql_type.decimal(18, 3), .params = .decimal },
+    .{ .name = "NUMERIC", .type = sql_type.decimal(18, 3), .params = .decimal },
+    .{ .name = "VARCHAR", .type = .varchar, .params = .varchar },
+    .{ .name = "TEXT", .type = .varchar, .params = .varchar },
+    .{ .name = "STRING", .type = .varchar, .params = .varchar },
+};
+
+pub const AddError = error{
+    /// A built-in or added type has the name.
+    NameTaken,
+    /// The storage type is itself an added type.
+    AddedStorage,
+    OutOfMemory,
+};
+
+pub const Registry = struct {
+    added: std.ArrayList(*AddedType) = .empty,
+
+    pub fn deinit(r: *Registry, gpa: std.mem.Allocator) void {
+        for (r.added.items) |a| {
+            gpa.free(a.name);
+            gpa.destroy(a);
+        }
+        r.added.deinit(gpa);
+        r.* = undefined;
+    }
+
+    /// The type a name and its parameters stand for. `text` is the type
+    /// name as written, for messages. An unknown name fails with `binding`,
+    /// parameters a type does not take with `type`.
+    pub fn lookup(r: *const Registry, name: []const u8, params: []const u32, text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!SqlType {
+        for (&builtins) |*b| {
+            if (std.mem.eql(u8, b.name, name)) return builtinType(b, params, text, d);
+        }
+        for (r.added.items) |a| {
+            if (std.ascii.eqlIgnoreCase(a.name, name)) {
+                if (params.len > 0) return d.fail(.type, "type {s} takes no parameters", .{a.name});
+                return .{ .added = a };
+            }
+        }
+        return d.fail(.binding, "type \"{s}\" does not exist", .{text});
+    }
+
+    /// Adds a type named `name` (stored upper-case) over the core type
+    /// `storage`.
+    pub fn add(r: *Registry, gpa: std.mem.Allocator, name: []const u8, storage: SqlType) AddError!*const AddedType {
+        if (storage == .added) return error.AddedStorage;
+        if (r.isTaken(name)) return error.NameTaken;
+        const upper = try std.ascii.allocUpperString(gpa, name);
+        errdefer gpa.free(upper);
+        const entry = try gpa.create(AddedType);
+        errdefer gpa.destroy(entry);
+        entry.* = .{ .name = upper, .storage = storage };
+        try r.added.append(gpa, entry);
+        return entry;
+    }
+
+    fn isTaken(r: *const Registry, name: []const u8) bool {
+        for (&builtins) |*b| {
+            if (std.ascii.eqlIgnoreCase(b.name, name)) return true;
+        }
+        for (r.added.items) |a| {
+            if (std.ascii.eqlIgnoreCase(a.name, name)) return true;
+        }
+        return false;
+    }
+};
+
+fn builtinType(b: *const Builtin, params: []const u32, text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!SqlType {
+    switch (b.params) {
+        .none => {
+            if (params.len > 0) return d.fail(.type, "type {s} takes no parameters", .{b.name});
+            return b.type;
+        },
+        .varchar => return b.type,
+        .float => {
+            if (params.len == 0) return .double;
+            if (params.len > 1 or params[0] < 1 or params[0] > 53) {
+                return d.fail(.type, "{s} must have a precision from 1 to 53", .{text});
+            }
+            return if (params[0] <= 24) .real else .double;
+        },
+        .decimal => {
+            const p: u32 = if (params.len > 0) params[0] else 18;
+            const s: u32 = if (params.len > 1) params[1] else if (params.len == 1) 0 else 3;
+            if (params.len > 2 or p < 1 or p > sql_type.max_decimal_precision or s > p) {
+                return d.fail(.type, "{s} must have a precision from 1 to 38 and a scale from 0 to the precision", .{text});
+            }
+            return sql_type.decimal(@intCast(p), @intCast(s));
+        },
+    }
+}
+
+const testing = std.testing;
+
+fn expectType(r: *const Registry, want: SqlType, name: []const u8, params: []const u32) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var d: Diagnostic = .{ .arena = arena_state.allocator() };
+    const got = try r.lookup(name, params, name, &d);
+    try testing.expect(got.eql(want));
+}
+
+fn expectFailure(r: *const Registry, category: @import("diagnostic.zig").Category, fragment: []const u8, name: []const u8, params: []const u32, text: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var d: Diagnostic = .{ .arena = arena_state.allocator() };
+    try testing.expectError(error.Sql, r.lookup(name, params, text, &d));
+    try testing.expectEqual(category, d.category);
+    try testing.expect(std.mem.indexOf(u8, d.message, fragment) != null);
+}
+
+test "every built-in name and alias" {
+    var r: Registry = .{};
+    defer r.deinit(testing.allocator);
+    const none: []const u32 = &.{};
+    const cases = [_]struct { []const u8, SqlType }{
+        .{ "BOOLEAN", .boolean },                .{ "BOOL", .boolean },
+        .{ "TINYINT", .tinyint },                .{ "INT1", .tinyint },
+        .{ "SMALLINT", .smallint },              .{ "INT2", .smallint },
+        .{ "INTEGER", .integer },                .{ "INT", .integer },
+        .{ "INT4", .integer },                   .{ "BIGINT", .bigint },
+        .{ "INT8", .bigint },                    .{ "REAL", .real },
+        .{ "FLOAT4", .real },                    .{ "DOUBLE", .double },
+        .{ "DOUBLE PRECISION", .double },        .{ "FLOAT8", .double },
+        .{ "FLOAT", .double },                   .{ "VARCHAR", .varchar },
+        .{ "TEXT", .varchar },                   .{ "STRING", .varchar },
+        .{ "DECIMAL", sql_type.decimal(18, 3) }, .{ "NUMERIC", sql_type.decimal(18, 3) },
+    };
+    for (cases) |c| try expectType(&r, c[1], c[0], none);
+    try expectType(&r, sql_type.decimal(10, 2), "DECIMAL", &.{ 10, 2 });
+    try expectType(&r, sql_type.decimal(5, 0), "NUMERIC", &.{5});
+    try expectType(&r, .varchar, "VARCHAR", &.{20});
+}
+
+test "FLOAT(p) limits" {
+    var r: Registry = .{};
+    defer r.deinit(testing.allocator);
+    try expectType(&r, .real, "FLOAT", &.{1});
+    try expectType(&r, .real, "FLOAT", &.{24});
+    try expectType(&r, .double, "FLOAT", &.{25});
+    try expectType(&r, .double, "FLOAT", &.{53});
+    try expectFailure(&r, .type, "FLOAT", "FLOAT", &.{54}, "FLOAT(54)");
+    try expectFailure(&r, .type, "FLOAT", "FLOAT", &.{0}, "FLOAT(0)");
+    try expectFailure(&r, .type, "FLOAT", "FLOAT", &.{ 10, 2 }, "FLOAT(10,2)");
+}
+
+test "unknown names and wrong parameters" {
+    var r: Registry = .{};
+    defer r.deinit(testing.allocator);
+    try expectFailure(&r, .binding, "UBIGINT", "UBIGINT", &.{}, "UBIGINT");
+    try expectFailure(&r, .binding, "whatever", "WHATEVER", &.{}, "whatever");
+    try expectFailure(&r, .type, "INTEGER", "INTEGER", &.{4}, "INTEGER(4)");
+    try expectFailure(&r, .type, "REAL", "REAL", &.{4}, "REAL(4)");
+    try expectFailure(&r, .type, "DECIMAL(39,0)", "DECIMAL", &.{ 39, 0 }, "DECIMAL(39,0)");
+    try expectFailure(&r, .type, "DECIMAL(5,6)", "DECIMAL", &.{ 5, 6 }, "DECIMAL(5,6)");
+}
+
+test "added types" {
+    var r: Registry = .{};
+    defer r.deinit(testing.allocator);
+    const label = try r.add(testing.allocator, "label", .varchar);
+    try testing.expectEqualStrings("LABEL", label.name);
+    try expectType(&r, .{ .added = label }, "LABEL", &.{});
+    try expectFailure(&r, .type, "LABEL", "LABEL", &.{3}, "LABEL(3)");
+    try testing.expectError(error.NameTaken, r.add(testing.allocator, "Label", .bigint));
+    try testing.expectError(error.NameTaken, r.add(testing.allocator, "integer", .bigint));
+    try testing.expectError(error.NameTaken, r.add(testing.allocator, "double precision", .bigint));
+    try testing.expectError(error.AddedStorage, r.add(testing.allocator, "other", .{ .added = label }));
+    const other = try r.add(testing.allocator, "OTHER", .bigint);
+    try testing.expect(other != label);
+    // Earlier entries stay where they are.
+    try testing.expectEqualStrings("LABEL", label.name);
+}

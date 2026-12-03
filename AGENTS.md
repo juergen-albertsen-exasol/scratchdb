@@ -439,7 +439,7 @@ implements each, are in `known_labels` (`src/slt/runner.zig`); an unknown
 label fails the run. A change that implements a feature adds its label to
 `SessionEngine.supported` (`src/slt.zig`). Remove the `onlyif` lines once a
 label is supported. Labels: `order_by`, `limit` (step 4.1);
-`aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5.1); `types` (steps 5.1–5.4; a sub-step may split off a label of its own); `settings`,
+`aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5.1); `types` (steps 5.2–5.4: the records left use `DATE`, `TIMESTAMP`, `make_array` and `generate_series`; a sub-step may split off a label of its own); `settings`,
 `introspection` (step 11); `tables`, `transactions` (step 6); `copy` (step 7);
 `memory_limit` (step 12); `server` (step 14).
 
@@ -515,7 +515,17 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    (`Select.windows`). None of these words is reserved but `WINDOW`.
 3. `plan/binder.zig` resolves names (case-insensitive, exact spelling wins),
    types every expression, adapts quoted literals to their context, makes
-   conversions explicit `cast` nodes, and names output columns. A Parquet
+   conversions explicit `cast` nodes, and names output columns. Type
+   names in `CAST` and `::` are looked up in the `Database`'s type
+   registry (`types/registry.zig`, through `Env.types`): a comptime table
+   of built-in names and aliases with their parameter rules
+   (`DECIMAL(p[,s])`, `FLOAT[(p)]`, `VARCHAR[(n)]`), then the types added
+   at runtime (`SqlType.added`, a name over a core storage type that every
+   operator handles as its storage type; it casts only from `NULL` and to
+   itself, and combines with nothing else). Arithmetic casts `TINYINT`,
+   `SMALLINT` and `INTEGER` operands to `BIGINT` and `REAL` ones to
+   `DOUBLE`, so `exec` has no kernels for them; `sum`/`avg` cast the small
+   integers to `INTEGER` and `REAL` to `DOUBLE` for the same reason. A Parquet
    path or `read_parquet(...)` in `FROM` is expanded here (`fs.glob`, if
    it is a pattern) into files; of each, only the footer is read (the
    last 64 KiB, a second read if the footer is longer; through the
@@ -767,6 +777,15 @@ Pitfalls:
   has been pushed (`ColumnReader.releaseRetired`), or its dictionary page,
   freed with the reader. Anything that keeps strings beyond a push copies
   them, as sinks do.
+- **Unsigned Parquet columns:** `UINT_8`/`UINT_16`/`UINT_32` (`INT32`)
+  and `UINT_64` (`INT64`) are read as the next wider signed type
+  (`SMALLINT` ... `DECIMAL(20,0)`): the raw value is reinterpreted as
+  unsigned and checked against the annotation's range
+  (`Column.Supported.integer`, the `*_to_*` kinds in `file.zig`; a value
+  outside it is a corrupt file). Their deprecated `min`/`max` statistics
+  were written in signed order by old writers and are never used; their
+  `min_value`/`max_value` are read as unsigned. pyarrow writes no
+  deprecated statistics for them at all.
 - **What the Parquet reader reads:** data pages v1 and v2, a dictionary page
   per chunk (decoded once, then indexed), and every current value encoding,
   each chosen per page (`ValueDecoder` in `src/parquet/file.zig`); codecs in

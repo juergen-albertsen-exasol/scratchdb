@@ -1250,6 +1250,9 @@ test "CASE and CAST" {
     try expectExpr("CAST(x AS double precision)", "CAST(x AS DOUBLE PRECISION)");
     try expectExpr("'2.50'::DECIMAL(4,2)", "CAST('2.50' AS DECIMAL(4,2))");
     try expectExpr("CAST(1 AS whatever)", "CAST(1 AS WHATEVER)");
+    try expectExpr("CAST(x AS float(24))", "CAST(x AS FLOAT(24))");
+    try expectExpr("x::Real", "CAST(x AS REAL)");
+    try expectExpr("CAST(x AS int2)", "CAST(x AS INT2)");
 }
 
 test "select forms" {

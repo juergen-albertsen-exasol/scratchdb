@@ -57,3 +57,22 @@ NULL
 # Scenario: Arithmetic on text
 query error Error \[type\]: .*\+.*VARCHAR.*BIGINT
 SELECT x + 1 FROM (VALUES ('a')) AS t(x)
+
+# Scenario: Small integers and REAL widen
+# (PostgreSQL 18.7: smallint for b, real for d, and e as here, since it
+# computes real * integer in double precision; DuckDB 2.0.1 keeps the
+# operands' types: SMALLINT for b, FLOAT for d, 0.3 for e)
+query ITTTRTI
+SELECT CAST(127 AS TINYINT) + CAST(1 AS TINYINT) AS a, typeof(CAST(1 AS SMALLINT) * CAST(2 AS SMALLINT)) AS b, typeof(-CAST(1 AS TINYINT)) AS c, typeof(CAST(1 AS REAL) + CAST(1 AS REAL)) AS d, CAST(0.1 AS REAL) * 3 AS e, typeof(CAST(7 AS TINYINT) / CAST(2 AS TINYINT)) AS f, CAST(7 AS SMALLINT) // 2 AS g
+----
+128 BIGINT BIGINT DOUBLE 0.30000000447034836 DECIMAL(9,6) 3
+
+query RI
+SELECT CAST(7 AS TINYINT) / CAST(2 AS TINYINT) AS a, CAST(-7 AS SMALLINT) % CAST(2 AS TINYINT) AS b
+----
+3.500000 -1
+
+# Scenario: REAL division by zero
+# (PostgreSQL 18.7 fails the same way; DuckDB 2.0.1 returns inf)
+query error Error \[execution\]: .*(?i:division by zero)
+SELECT CAST(1 AS REAL) / 0

@@ -30,9 +30,11 @@ pub fn hashValue(v: *const Vector, row: u32, seed: u64) u64 {
     return switch (v.data) {
         .none => mix(seed, std.mem.asBytes(&null_hash)),
         .boolean => |d| mix(seed, d[s .. s + 1]),
-        .i32 => |d| mix(seed, std.mem.asBytes(&d[s])),
-        .i64 => |d| mix(seed, std.mem.asBytes(&d[s])),
-        .i128 => |d| mix(seed, std.mem.asBytes(&d[s])),
+        inline .i8, .i16, .i32, .i64, .i128 => |d| mix(seed, std.mem.asBytes(&d[s])),
+        .f32 => |d| blk: {
+            const x = canonical(d[s]);
+            break :blk mix(seed, std.mem.asBytes(&x));
+        },
         .f64 => |d| blk: {
             const x = canonical(d[s]);
             break :blk mix(seed, std.mem.asBytes(&x));
@@ -42,8 +44,8 @@ pub fn hashValue(v: *const Vector, row: u32, seed: u64) u64 {
 }
 
 /// One NaN, and 0.0 for both zeros, so that values equal as `=` compares
-/// them hash alike.
-fn canonical(x: f64) f64 {
+/// them hash alike. A `REAL` is widened first (exactly).
+fn canonical(x: anytype) f64 {
     if (std.math.isNan(x)) return std.math.nan(f64);
     if (x == 0) return 0;
     return x;
@@ -66,9 +68,16 @@ pub fn equalAt(x: *const Vector, i: u32, y: *const Vector, j: u32) bool {
     return switch (x.data) {
         .none => true,
         .boolean => |d| d[a] == y.data.boolean[b],
+        .i8 => |d| d[a] == y.data.i8[b],
+        .i16 => |d| d[a] == y.data.i16[b],
         .i32 => |d| d[a] == y.data.i32[b],
         .i64 => |d| d[a] == y.data.i64[b],
         .i128 => |d| d[a] == y.data.i128[b],
+        .f32 => |d| blk: {
+            const p = d[a];
+            const q = y.data.f32[b];
+            break :blk (std.math.isNan(p) and std.math.isNan(q)) or p == q;
+        },
         .f64 => |d| blk: {
             const p = d[a];
             const q = y.data.f64[b];
@@ -227,6 +236,35 @@ test "NULLs, NaN and signed zeros are not distinct; hashes agree" {
     try testing.expect(!equalAt(&v, 6, &v, 7));
     try testing.expect(!equalAt(&v, 0, &v, 4)); // NULL vs 0.0
     try testing.expect(!equalAt(&v, 2, &v, 6)); // NaN vs 1.5
+}
+
+test "REAL: NULLs, NaN and signed zeros are not distinct; small integers" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const values = [_]?f32{ null, null, std.math.nan(f32), -std.math.nan(f32), 0.0, -0.0, 1.5, 2.5 };
+    var v = try Vector.init(a, .real, values.len);
+    for (values, 0..) |x, i| try v.set(a, @intCast(i), if (x) |d| .{ .double = d } else .null);
+    try testing.expect(v.data == .f32);
+    var i: u32 = 0;
+    while (i < 6) : (i += 2) {
+        try testing.expect(equalAt(&v, i, &v, i + 1));
+        try testing.expectEqual(hashValue(&v, i, 7), hashValue(&v, i + 1, 7));
+    }
+    try testing.expect(!equalAt(&v, 6, &v, 7));
+    try testing.expect(!equalAt(&v, 2, &v, 6));
+    // A REAL hashes as the DOUBLE of the same value.
+    var d = try Vector.init(a, .double, 1);
+    try d.set(a, 0, .{ .double = 1.5 });
+    try testing.expectEqual(hashValue(&v, 6, 7), hashValue(&d, 0, 7));
+    var t = try Vector.init(a, .tinyint, 3);
+    var s = try Vector.init(a, .smallint, 3);
+    for ([_]i64{ -128, 127, -128 }, 0..) |x, j| try t.set(a, @intCast(j), .{ .int = x });
+    for ([_]i64{ -32768, 32767, -32768 }, 0..) |x, j| try s.set(a, @intCast(j), .{ .int = x });
+    try testing.expect(equalAt(&t, 0, &t, 2) and !equalAt(&t, 0, &t, 1));
+    try testing.expect(equalAt(&s, 0, &s, 2) and !equalAt(&s, 0, &s, 1));
+    try testing.expectEqual(hashValue(&t, 0, 3), hashValue(&t, 2, 3));
+    try testing.expectEqual(hashValue(&s, 0, 3), hashValue(&s, 2, 3));
 }
 
 test "strings, integers, decimals, booleans; rows over columns" {

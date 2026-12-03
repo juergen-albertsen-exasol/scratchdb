@@ -56,3 +56,17 @@ SELECT * FROM read_parquet('testdata/wide_decimal/*.parquet')
 
 query error Error \[binding\]: .*"x"
 SELECT * FROM read_parquet('testdata/wide_decimal/*.parquet')
+
+# Scenario: Small, unsigned and float columns widen
+# (DuckDB 2.0.1, union_by_name: INTEGER, DOUBLE, and HUGEINT for u)
+query IRRTTT
+SELECT a, f, u, typeof(a) AS ta, typeof(f) AS tf, typeof(u) AS tu FROM read_parquet('testdata/widen/*.parquet')
+----
+1 0.5 1 INTEGER DOUBLE DECIMAL(20,0)
+300 2.5 -1 INTEGER DOUBLE DECIMAL(20,0)
+70000 NULL NULL INTEGER DOUBLE DECIMAL(20,0)
+
+# Scenario: Floats and integers do not combine
+# (DuckDB 2.0.1, union_by_name: combines them to FLOAT)
+query error Error \[binding\]: .*x.*float_int/1\.parquet.*float_int/2\.parquet
+SELECT * FROM read_parquet('testdata/float_int/*.parquet')

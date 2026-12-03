@@ -361,7 +361,7 @@ const State = struct {
             .avg => if (arg_type == .double) .{ .avg_double = .{} } else .{ .avg_decimal = .{} },
             .min, .max => switch (arg_type.physical()) {
                 .none => .min_max_null,
-                .f64 => .{ .min_max_double = .{} },
+                .f32, .f64 => .{ .min_max_double = .{} },
                 .string => .{ .min_max_string = .{} },
                 else => .{ .min_max_int = .{} },
             },
@@ -512,7 +512,7 @@ const State = struct {
             .min_max_int => |*acc| {
                 const want: std.math.Order = if (s.call.function == .min) .lt else .gt;
                 switch (args[0].data) {
-                    inline .boolean, .i32, .i64, .i128 => |data| {
+                    inline .boolean, .i8, .i16, .i32, .i64, .i128 => |data| {
                         const v = &args[0];
                         for (0..rows.count) |ii| {
                             const r = rows.index(@intCast(ii));
@@ -529,16 +529,21 @@ const State = struct {
             },
             .min_max_double => |*acc| {
                 const want: std.math.Order = if (s.call.function == .min) .lt else .gt;
-                const v = &args[0];
-                const data = v.data.f64;
-                for (0..rows.count) |ii| {
-                    const r = rows.index(@intCast(ii));
-                    const g = ids[r];
-                    const x = data[slot(v, r)];
-                    if (!acc.seen.items[g] or eval_mod.orderDouble(x, acc.value.items[g]) == want) {
-                        acc.value.items[g] = x;
-                        acc.seen.items[g] = true;
-                    }
+                switch (args[0].data) {
+                    // A REAL widens exactly; the result narrows back.
+                    inline .f32, .f64 => |data| {
+                        const v = &args[0];
+                        for (0..rows.count) |ii| {
+                            const r = rows.index(@intCast(ii));
+                            const g = ids[r];
+                            const x: f64 = data[slot(v, r)];
+                            if (!acc.seen.items[g] or eval_mod.orderDouble(x, acc.value.items[g]) == want) {
+                                acc.value.items[g] = x;
+                                acc.seen.items[g] = true;
+                            }
+                        }
+                    },
+                    else => return a.d.fail(.internal, "{s} over {f}", .{ s.call.function.name(), args[0].type }),
                 }
             },
             .min_max_string => |*acc| {
@@ -754,6 +759,8 @@ const State = struct {
                 const x = acc.value.items[start + i];
                 switch (out.data) {
                     .boolean => |dst| dst[i] = @intCast(x),
+                    .i8 => |dst| dst[i] = @intCast(x),
+                    .i16 => |dst| dst[i] = @intCast(x),
                     .i32 => |dst| dst[i] = @intCast(x),
                     .i64 => |dst| dst[i] = @intCast(x),
                     .i128 => |dst| dst[i] = x,
@@ -763,7 +770,12 @@ const State = struct {
             },
             .min_max_double => |acc| for (0..len) |i| {
                 if (!acc.seen.items[start + i]) continue;
-                out.data.f64[i] = acc.value.items[start + i];
+                const x = acc.value.items[start + i];
+                switch (out.data) {
+                    .f32 => |dst| dst[i] = @floatCast(x),
+                    .f64 => |dst| dst[i] = x,
+                    else => return a.d.fail(.internal, "{s} of {f}", .{ s.call.function.name(), s.call.type }),
+                }
                 out.setValid(@intCast(i), true);
             },
             .min_max_string => |acc| for (0..len) |i| {
@@ -894,6 +906,11 @@ test "combine: every built-in state kind" {
     try expectCombine(.max, .varchar, .varchar, &.{ .{ .varchar = "a string longer than twelve" }, .{ .varchar = "b" } }, &.{.{ .varchar = "c string longer than twelve" }}, "c string longer than twelve");
     try expectCombine(.min, .varchar, .varchar, &.{.{ .varchar = "zz" }}, &.{.null}, "zz");
     try expectCombine(.min, .null, .null, &.{.null}, &.{.null}, "NULL");
+    try expectCombine(.min, .tinyint, .tinyint, &.{ i(5), i(-128) }, &.{ i(127), .null }, "-128");
+    try expectCombine(.max, .smallint, .smallint, &.{i(-3)}, &.{ i(32767), i(1) }, "32767");
+    try expectCombine(.max, .real, .real, &.{.{ .double = @as(f32, 1.1) }}, &.{.{ .double = -0.5 }}, "1.1");
+    try expectCombine(.min, .real, .real, &.{.{ .double = std.math.nan(f64) }}, &.{.{ .double = 2.5 }}, "2.5");
+    try expectCombine(.max, .real, .real, &.{.{ .double = std.math.nan(f64) }}, &.{.{ .double = 2.5 }}, "NaN");
 }
 
 test "combine: overflow is an execution error" {

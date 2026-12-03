@@ -95,15 +95,25 @@ physical type and its logical (or legacy converted) type annotation decide:
 | Parquet | SQL type |
 |---|---|
 | `BOOLEAN` | `BOOLEAN` |
+| `INT32` annotated as signed 8-bit integer (`INTEGER(8,true)`, legacy `INT_8`) | `TINYINT` |
+| `INT32` annotated as signed 16-bit integer (`INTEGER(16,true)`, legacy `INT_16`) | `SMALLINT` |
 | `INT32` without annotation, or annotated as signed 32-bit integer | `INTEGER` |
 | `INT64` without annotation, or annotated as signed 64-bit integer | `BIGINT` |
+| `INT32` annotated as unsigned 8-bit integer (`INTEGER(8,false)`, legacy `UINT_8`) | `SMALLINT` |
+| `INT32` annotated as unsigned 16-bit integer (`INTEGER(16,false)`, legacy `UINT_16`) | `INTEGER` |
+| `INT32` annotated as unsigned 32-bit integer (`INTEGER(32,false)`, legacy `UINT_32`) | `BIGINT` |
+| `INT64` annotated as unsigned 64-bit integer (`INTEGER(64,false)`, legacy `UINT_64`) | `DECIMAL(20,0)` |
+| `FLOAT` | `REAL` |
 | `DOUBLE` | `DOUBLE` |
 | `BYTE_ARRAY` annotated as string (`STRING`, legacy `UTF8`) | `VARCHAR` |
 | `DECIMAL(p,s)` on `INT32`, `INT64` or `FIXED_LEN_BYTE_ARRAY`, `p` ≤ 38 | `DECIMAL(p,s)` |
 
-An `OPTIONAL` column's missing values SHALL be SQL NULL. A column of any other
-type (for example `DATE`, `TIMESTAMP`, `FLOAT`, 8- or 16-bit or unsigned
-integers, unannotated `BYTE_ARRAY`, `INT96`, lists, structs, maps) SHALL NOT
+Unsigned integers become the next wider signed type, so every value stays
+exact; scratchdb has no unsigned types (see the `sql-types` spec, "SQL type
+names"). An `OPTIONAL` column's missing values SHALL be SQL NULL. A column
+of any other type (for example `DATE`, `TIMESTAMP`, `FLOAT16`, an integer
+annotation on the wrong physical type, unannotated `BYTE_ARRAY`, `INT96`,
+lists, structs, maps) SHALL NOT
 make the file unreadable: a query that uses such a column, including through
 `*`, SHALL fail with category `binding` and a message containing the column
 name and its Parquet type; queries that do not use it SHALL succeed. String
@@ -122,6 +132,12 @@ Fixtures for this requirement (in `testdata/`, `PLAIN`, Snappy):
   rows `(1, 2024-01-01 00:00:00)`, `(2, NULL)`.
 - `bad_utf8.parquet`: column `s STRING` whose second value is the bytes
   `0xff 0xfe` (not UTF-8).
+- `numeric.parquet`: columns `t INT8`, `s INT16`, `ut UINT8`, `us UINT16`,
+  `ui UINT32`, `ul UINT64` (each `INT32`, or `INT64` for `ul`, with its
+  integer annotation) and `f FLOAT`, all `OPTIONAL`; rows
+  `(-128, -32768, 0, 0, 0, 0, -3.4028235e38)`,
+  `(127, 32767, 255, 65535, 4294967295, 18446744073709551615, 1.1)` and a
+  row of NULLs in every column.
 
 #### Scenario: Every supported type
 - **WHEN** the query `SELECT b, i, l, d, s, d1, d2, d3 FROM 'testdata/types.parquet'` is executed
@@ -150,6 +166,18 @@ Fixtures for this requirement (in `testdata/`, `PLAIN`, Snappy):
 #### Scenario: Invalid UTF-8 in a string column
 - **WHEN** the query `SELECT s FROM 'testdata/bad_utf8.parquet'` is executed
 - **THEN** an error with category `io` is returned and its message contains `s` and `UTF-8`
+
+#### Scenario: Small, unsigned and float columns
+- **WHEN** the query `SELECT t, s, ut, us, ui, ul, f FROM 'testdata/numeric.parquet'` is executed
+- **THEN** the result rows are `(-128, -32768, 0, 0, 0, 0, -3.4028235e+38)`, `(127, 32767, 255, 65535, 4294967295, 18446744073709551615, 1.1)`, `(NULL, NULL, NULL, NULL, NULL, NULL, NULL)` in that order
+
+#### Scenario: Types of small, unsigned and float columns
+- **WHEN** the query `SELECT typeof(t), typeof(s), typeof(ut), typeof(us), typeof(ui), typeof(ul), typeof(f) FROM 'testdata/numeric.parquet' LIMIT 1` is executed
+- **THEN** the row is `('TINYINT', 'SMALLINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'DECIMAL(20,0)', 'REAL')`
+
+#### Scenario: Unsigned values compute exactly
+- **WHEN** the query `SELECT ul + 1 AS a, ui * 2 AS b FROM 'testdata/numeric.parquet' WHERE t = 127` is executed
+- **THEN** the result is the single row `(18446744073709551616, 8589934590)`
 
 ### Requirement: Parquet encodings and codecs
 The system SHALL read, in files with any number of row groups and any number
@@ -421,6 +449,14 @@ Fixtures for this requirement are copies of `apache/parquet-testing` files in
 - **WHEN** every column of a supported type in every file under `testdata/parquet-testing/bad_data/` is queried on its own (`SELECT <column> FROM '<file>'`)
 - **THEN** each query returns rows or fails with category `io`, and the session stays usable for the next query
 
+#### Scenario: Float columns from Impala and Arrow C++
+- **WHEN** the queries `SELECT id, float_col FROM 'testdata/parquet-testing/alltypes_plain.parquet' WHERE id IN (0, 1)`, `SELECT count(*), min(f32), max(f32) FROM 'testdata/parquet-testing/byte_stream_split.zstd.parquet'` and `SELECT count(*), sum(CASE WHEN float_plain <> float_byte_stream_split THEN 1 ELSE 0 END), min(float_plain), max(float_plain) FROM 'testdata/parquet-testing/byte_stream_split_extended.gzip.parquet'` are executed
+- **THEN** the first returns `(0, 0.0)`, `(1, 1.1)` in that order, the second `(300, -2.7725928, 2.3831449)`, and the third `(200, 0, 7.4333415, 12.905067)`
+
+#### Scenario: Unsigned 64-bit column in concatenated gzip members
+- **WHEN** the query `SELECT count(*), min(long_col), max(long_col), typeof(max(long_col)) FROM 'testdata/parquet-testing/concatenated_gzip_members.parquet'` is executed
+- **THEN** the row is `(513, 1, 513, 'DECIMAL(20,0)')`
+
 ### Requirement: read_parquet table function
 The system SHALL provide a table function `read_parquet(path)` in `FROM`,
 where `path` is one string literal: a file path or a glob pattern (see
@@ -535,11 +571,15 @@ case-insensitively, binding SHALL fail with category `binding` and a message
 containing both files' paths and the column name. A column SHALL keep the
 spelling and position of its first occurrence (files in their read order).
 In rows from a file without a column, the column SHALL be NULL. A column's
-type SHALL be the common type of its types in the files, where `INTEGER`
-and `BIGINT` combine to `BIGINT`, and `DECIMAL(p1,s1)` and `DECIMAL(p2,s2)`
-combine to the decimal with scale `max(s1, s2)` and `max(p1 - s1, p2 - s2)`
-integer digits, if that precision is at most 38; equal types combine to
-themselves. Any other combination, including a column whose type
+type SHALL be the common type of its types in the files, for the
+combinations that lose no value: two integer types combine to the wider one
+(`TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`); an integer type and a decimal,
+or two decimals, combine to the decimal with scale `max(s1, s2)` and
+`max(p1 - s1, p2 - s2)` integer digits, where an integer type counts as in
+the `sql-types` spec ("Numeric types": `BIGINT` as `DECIMAL(19,0)`), if that
+precision is at most 38; `REAL` and `DOUBLE` combine to `DOUBLE`; equal
+types combine to themselves. Any other combination (a floating-point type
+with an integer or a decimal among them), including a column whose type
 scratchdb cannot read in one file and can in another, SHALL fail with
 category `binding` and a message containing both files' paths and the
 column name, before any row is returned. A column of a type scratchdb
@@ -560,6 +600,11 @@ Fixtures for this requirement (in `testdata/`):
   `ambiguous/2.parquet`: `amount INT32`, row `(3)`.
 - `wide_decimal/1.parquet`: `x DECIMAL(38,0)`, row `(1)`;
   `wide_decimal/2.parquet`: `x DECIMAL(38,10)`, row `(2)`.
+- `widen/1.parquet`: `a INT8`, `f FLOAT`, `u UINT64`, row `(1, 0.5, 1)`;
+  `widen/2.parquet`: `a INT16`, `f DOUBLE`, `u INT64`, row
+  `(300, 2.5, -1)`; `widen/3.parquet`: `a INT32`, row `(70000)`.
+- `float_int/1.parquet`: `x FLOAT`, row `(1.5)`; `float_int/2.parquet`:
+  `x INT32`, row `(2)`.
 
 #### Scenario: Added, widened and renamed-in-case columns
 - **WHEN** the query `SELECT * FROM read_parquet('testdata/evolve/*.parquet')` is executed
@@ -584,6 +629,14 @@ Fixtures for this requirement (in `testdata/`):
 #### Scenario: Decimals that need more than 38 digits
 - **WHEN** the query `SELECT * FROM read_parquet('testdata/wide_decimal/*.parquet')` is executed
 - **THEN** an error with category `binding` is returned and its message contains `wide_decimal/1.parquet`, `wide_decimal/2.parquet` and `x`
+
+#### Scenario: Small, unsigned and float columns widen
+- **WHEN** the query `SELECT a, f, u, typeof(a) AS ta, typeof(f) AS tf, typeof(u) AS tu FROM read_parquet('testdata/widen/*.parquet')` is executed
+- **THEN** the rows are `(1, 0.5, 1, 'INTEGER', 'DOUBLE', 'DECIMAL(20,0)')`, `(300, 2.5, -1, 'INTEGER', 'DOUBLE', 'DECIMAL(20,0)')`, `(70000, NULL, NULL, 'INTEGER', 'DOUBLE', 'DECIMAL(20,0)')` in that order
+
+#### Scenario: Floats and integers do not combine
+- **WHEN** the query `SELECT * FROM read_parquet('testdata/float_int/*.parquet')` is executed
+- **THEN** an error with category `binding` is returned and its message contains `float_int/1.parquet`, `float_int/2.parquet` and `x`
 
 ### Requirement: Source file column
 A table read from Parquet files SHALL have a virtual column `filename` of type
@@ -628,22 +681,26 @@ a constant `k`: `c = k`, `c < k`, `c <= k`, `c > k`, `c >= k` (either side),
 c <= k2`), and `c IN (k1, ..., kn)` (skipping when every non-NULL `ki`
 would skip as `c = ki`, so a list of only NULLs always skips), where
 `c` may be converted only to a wider type of the same order (an integer to
-a wider integer, a decimal or a double); a conjunction (`AND`) SHALL skip a
+a wider integer, a decimal or a double, a `REAL` to a `DOUBLE`); a conjunction (`AND`) SHALL skip a
 row group when any of its parts does, a disjunction (`OR`) only when every
 branch does. Other conditions (arithmetic or functions on a column, two
 columns, `NOT`, `NOT BETWEEN`, `NOT IN`, `IN` with a non-constant item)
 SHALL NOT skip row groups. A condition on `filename` of the
 forms above SHALL skip whole files. The statistics used SHALL be a column
 chunk's `min_value`, `max_value` and `null_count`; the deprecated `min` and
-`max` SHALL be used only for `BOOLEAN`, `INT32` and `INT64` columns; a
-`DOUBLE` bound that is NaN SHALL NOT skip anything, and -0.0 and +0.0 SHALL
-count as equal.
+`max` SHALL be used only for `BOOLEAN` columns and for `INT32` and `INT64`
+columns without an unsigned annotation (writers wrote them in signed order,
+which is wrong for unsigned values); statistics of unsigned columns SHALL be
+read as unsigned; a `REAL` or `DOUBLE` bound that is NaN SHALL NOT skip
+anything, and -0.0 and +0.0 SHALL count as equal.
 
 Fixtures for this requirement (in `testdata/`): `pruning.parquet`, 2,000 rows
 in two row groups of 1,000, uncompressed, with statistics: `n INT64
 REQUIRED` 0 to 1999 in order; `s STRING` `'v'` followed by `n` as five digits;
 `d DOUBLE` `n * 0.5`; `x DECIMAL(38,10)` (`FIXED_LEN_BYTE_ARRAY`) equal to
-`n`; `b BOOLEAN` `n < 1000`; `z INT32` `n` for `n < 1000`, else NULL. After
+`n`; `b BOOLEAN` `n < 1000`; `z INT32` `n` for `n < 1000`, else NULL; `t INT16` `n - 1000`; `u UINT32`
+`n + 2147483648`; `ul UINT64` `n + 9223372036854775808`; `f FLOAT`
+`n * 0.5`. After
 writing, the bytes of every column chunk of the second row group are
 overwritten with `0xAB`, so reading any of them fails with category `io`,
 while the footer and its statistics are intact. `garbage/good.parquet`
@@ -686,6 +743,10 @@ overwritten with `0xAB`.
 #### Scenario: A condition on filename skips files
 - **WHEN** the queries `SELECT n FROM read_parquet('testdata/garbage/*.parquet') WHERE filename = 'testdata/garbage/good.parquet'` and `SELECT n FROM read_parquet('testdata/garbage/*.parquet')` are executed
 - **THEN** the first returns `(1)`, `(2)`, `(3)` in that order, and the second fails with category `io` and a message containing `broken.parquet`
+
+#### Scenario: Small, unsigned and float columns skip a row group
+- **WHEN** the queries `SELECT n FROM 'testdata/pruning.parquet' WHERE t < -998`, `... WHERE u < 2147483650`, `... WHERE ul <= 9223372036854775809` and `... WHERE f <= 0.5` (all over `'testdata/pruning.parquet'`) are executed
+- **THEN** each returns `(0)`, `(1)` in that order
 
 ### Requirement: Hive partition columns
 A table read from a quoted path or `read_parquet` SHALL have a partition

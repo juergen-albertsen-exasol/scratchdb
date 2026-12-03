@@ -174,9 +174,12 @@ fn output(v: *Vector) parquet.Output {
         .validity = v.validity,
         .data = switch (v.data) {
             .boolean => |x| .{ .boolean = x },
+            .i8 => |x| .{ .i8 = x },
+            .i16 => |x| .{ .i16 = x },
             .i32 => |x| .{ .i32 = x },
             .i64 => |x| .{ .i64 = x },
             .i128 => |x| .{ .i128 = x },
+            .f32 => |x| .{ .f32 = x },
             .f64 => |x| .{ .f64 = x },
             .string => |x| .{ .string = x },
             // Columns of the NULL type are unsupported and never read.
@@ -262,9 +265,9 @@ test "a pruned row group is never read" {
     const a = arena_state.allocator();
     var d: Diagnostic = .{ .arena = a };
     const bytes = @embedFile("fixtures/pruning.parquet");
-    const read = [_]bool{ true, true, false, false, false, false };
+    const read = [_]bool{ true, true, false, false, false, false, false, false, false, false };
     const source = try memorySource(a, "pruning.parquet", bytes, &read, &d);
-    const column_types = [_]types.SqlType{ .bigint, .varchar, .double, types.sql_type.decimal(38, 10), .boolean, .integer };
+    const column_types = [_]types.SqlType{ .bigint, .varchar, .double, types.sql_type.decimal(38, 10), .boolean, .integer, .smallint, .bigint, types.sql_type.decimal(20, 0), .real };
     const n: bound.Expr = .{ .type = .bigint, .span = .{ .start = 0, .end = 0 }, .kind = .{ .column = 0 } };
     const k: bound.Expr = .{ .type = .bigint, .span = .{ .start = 0, .end = 0 }, .kind = .{ .constant = .{ .int = 3 } } };
     const lt: bound.Expr = .{ .type = .boolean, .span = .{ .start = 0, .end = 0 }, .kind = .{ .compare = .{ .op = .lt, .left = &n, .right = &k } } };
@@ -286,9 +289,9 @@ test "a stop from the sink ends the scan before the next row group" {
     const a = arena_state.allocator();
     var d: Diagnostic = .{ .arena = a };
     const bytes = @embedFile("fixtures/pruning.parquet");
-    const read = [_]bool{ true, true, false, false, false, false };
+    const read = [_]bool{ true, true, false, false, false, false, false, false, false, false };
     const source = try memorySource(a, "pruning.parquet", bytes, &read, &d);
-    const column_types = [_]types.SqlType{ .bigint, .varchar, .double, types.sql_type.decimal(38, 10), .boolean, .integer };
+    const column_types = [_]types.SqlType{ .bigint, .varchar, .double, types.sql_type.decimal(38, 10), .boolean, .integer, .smallint, .bigint, types.sql_type.decimal(20, 0), .real };
     var sink: CountingSink = .{ .stop_after = 1 };
     try push(testing.allocator, .{ .memory = &.{bytes} }, source, &column_types, null, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch });
     try testing.expectEqual(1, sink.batches);

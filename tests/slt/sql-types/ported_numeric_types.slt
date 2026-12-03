@@ -1,0 +1,372 @@
+# spec: openspec/specs/sql-types/spec.md — Numeric types
+# spec: openspec/specs/query-execution/spec.md — Casts, Value text, Arithmetic
+#
+# Cases ported from PostgreSQL's regression tests (REL_18_STABLE,
+# src/test/regress/sql/int2.sql and float4.sql) and DuckDB's test suite
+# (v2.0.1, test/sql/types/numeric/), as design D9 of numeric-types asks.
+# Each record names its source; all were run in PostgreSQL 18.7 and DuckDB
+# 2.0.1, and a comment says where scratchdb deliberately differs. Tables are
+# written as VALUES; PostgreSQL's int2 is SMALLINT and float4 REAL. Left
+# out: pg_input_is_valid, int2vector, hexadecimal, octal, binary and
+# underscore literals, NaN and Infinity text (a non-goal), float4send bit
+# patterns built through custom types, TRY_CAST, unsigned types and HUGEINT.
+
+# --- PostgreSQL int2.sql ---
+
+# source: postgres int2.sql (INSERT INTO INT2_TBL)
+query IIIII
+SELECT CAST('0   ' AS SMALLINT), CAST('  1234 ' AS SMALLINT), CAST('    -1234' AS SMALLINT), CAST('32767' AS SMALLINT), CAST('-32767' AS SMALLINT)
+----
+0 1234 -1234 32767 -32767
+
+# source: postgres int2.sql (INSERT INTO INT2_TBL)
+query error Error \[type\]: .*34\.5
+SELECT CAST('34.5' AS SMALLINT)
+
+# source: postgres int2.sql (INSERT INTO INT2_TBL)
+query error Error \[type\]: .*100000
+SELECT CAST('100000' AS SMALLINT)
+
+# source: postgres int2.sql (INSERT INTO INT2_TBL)
+query error Error \[type\]: .*asdf
+SELECT CAST('asdf' AS SMALLINT)
+
+# source: postgres int2.sql (INSERT INTO INT2_TBL)
+query error Error \[type\]:
+SELECT CAST('    ' AS SMALLINT)
+
+# source: postgres int2.sql (INSERT INTO INT2_TBL)
+query error Error \[type\]: .*- 1234
+SELECT CAST('- 1234' AS SMALLINT)
+
+# source: postgres int2.sql (INSERT INTO INT2_TBL)
+query error Error \[type\]: .*4 444
+SELECT CAST('4 444' AS SMALLINT)
+
+# source: postgres int2.sql (INSERT INTO INT2_TBL)
+query error Error \[type\]: .*123 dt
+SELECT CAST('123 dt' AS SMALLINT)
+
+# source: postgres int2.sql (INSERT INTO INT2_TBL)
+query error Error \[type\]:
+SELECT CAST('' AS SMALLINT)
+
+# source: postgres int2.sql
+# (PostgreSQL 18.7 and DuckDB 2.0.1 fail with an overflow of smallint;
+# scratchdb computes integers in 64 bits)
+query IT
+SELECT CAST(-32768 AS SMALLINT) * CAST(-1 AS SMALLINT), typeof(CAST(-32768 AS SMALLINT) * CAST(-1 AS SMALLINT))
+----
+32768 BIGINT
+
+# source: postgres int2.sql
+query I
+SELECT CAST(-32768 AS SMALLINT) % CAST(-1 AS SMALLINT)
+----
+0
+
+# source: postgres int2.sql (DOUBLE to SMALLINT rounds half to even)
+query RI
+SELECT x, CAST(x AS SMALLINT) FROM (VALUES (CAST(-2.5 AS DOUBLE PRECISION)), (CAST(-1.5 AS DOUBLE PRECISION)), (CAST(-0.5 AS DOUBLE PRECISION)), (CAST(0.0 AS DOUBLE PRECISION)), (CAST(0.5 AS DOUBLE PRECISION)), (CAST(1.5 AS DOUBLE PRECISION)), (CAST(2.5 AS DOUBLE PRECISION))) AS t(x)
+----
+-2.5 -2
+-1.5 -2
+-0.5 0
+0.0 0
+0.5 0
+1.5 2
+2.5 2
+
+# source: postgres int2.sql (decimals to SMALLINT round half away from zero)
+query RI
+SELECT x, CAST(x AS SMALLINT) FROM (VALUES (-2.5), (-1.5), (-0.5), (0.0), (0.5), (1.5), (2.5)) AS t(x)
+----
+-2.5 -3
+-1.5 -2
+-0.5 -1
+0.0 0
+0.5 1
+1.5 2
+2.5 3
+
+# --- PostgreSQL float4.sql ---
+
+# source: postgres float4.sql (INSERT INTO FLOAT4_TBL)
+query RRRRR
+SELECT CAST('    0.0' AS REAL), CAST('1004.30   ' AS REAL), CAST('     -34.84    ' AS REAL), CAST('1.2345678901234e+20' AS REAL), CAST('1.2345678901234e-20' AS REAL)
+----
+0.0 1004.3 -34.84 1.2345679e+20 1.2345679e-20
+
+# source: postgres float4.sql (INSERT INTO FLOAT4_TBL)
+# (DuckDB 2.0.1 reads it as an infinity)
+query error Error \[type\]: .*10e70
+SELECT CAST('10e70' AS REAL)
+
+# source: postgres float4.sql (INSERT INTO FLOAT4_TBL)
+# (DuckDB 2.0.1 reads it as an infinity)
+query error Error \[type\]: .*-10e70
+SELECT CAST('-10e70' AS REAL)
+
+# source: postgres float4.sql (INSERT INTO FLOAT4_TBL)
+# (DuckDB 2.0.1 reads it as an infinity)
+query error Error \[type\]: .*10e400
+SELECT CAST('10e400' AS REAL)
+
+# source: postgres float4.sql (INSERT INTO FLOAT4_TBL)
+# (DuckDB 2.0.1 reads it as an infinity)
+query error Error \[type\]: .*-10e400
+SELECT CAST('-10e400' AS REAL)
+
+# source: postgres float4.sql (INSERT INTO FLOAT4_TBL)
+query error Error \[type\]: .*1e\+71
+SELECT CAST(CAST('10e70' AS DOUBLE PRECISION) AS REAL)
+
+# source: postgres float4.sql (INSERT INTO FLOAT4_TBL)
+# (PostgreSQL 18.7 fails with an underflow; scratchdb rounds to the nearest
+# REAL, 0.0, as DuckDB 2.0.1 does)
+query RRRR
+SELECT CAST('10e-70' AS REAL), CAST('-10e-400' AS REAL), CAST(CAST('10e-70' AS DOUBLE PRECISION) AS REAL), CAST(CAST('-10e-70' AS DOUBLE PRECISION) AS REAL)
+----
+0.0 -0.0 0.0 -0.0
+
+# source: postgres float4.sql (INSERT INTO FLOAT4_TBL)
+query error Error \[type\]:
+SELECT CAST('' AS REAL)
+
+# source: postgres float4.sql (INSERT INTO FLOAT4_TBL)
+query error Error \[type\]:
+SELECT CAST('       ' AS REAL)
+
+# source: postgres float4.sql (INSERT INTO FLOAT4_TBL)
+query error Error \[type\]: .*xyz
+SELECT CAST('xyz' AS REAL)
+
+# source: postgres float4.sql (INSERT INTO FLOAT4_TBL)
+query error Error \[type\]: .*5\.0\.0
+SELECT CAST('5.0.0' AS REAL)
+
+# source: postgres float4.sql (INSERT INTO FLOAT4_TBL)
+query error Error \[type\]: .*5 \. 0
+SELECT CAST('5 . 0' AS REAL)
+
+# source: postgres float4.sql (INSERT INTO FLOAT4_TBL)
+query error Error \[type\]: .*5\.   0
+SELECT CAST('5.   0' AS REAL)
+
+# source: postgres float4.sql (INSERT INTO FLOAT4_TBL)
+query error Error \[type\]: .*- 3\.0
+SELECT CAST('     - 3.0' AS REAL)
+
+# source: postgres float4.sql (INSERT INTO FLOAT4_TBL)
+query error Error \[type\]: .*123            5
+SELECT CAST('123            5' AS REAL)
+
+# source: postgres float4.sql
+query R
+SELECT f1 FROM (VALUES (CAST('0.0' AS REAL)), (CAST('1004.30' AS REAL)), (CAST('-34.84' AS REAL)), (CAST('1.2345678901234e+20' AS REAL)), (CAST('1.2345678901234e-20' AS REAL))) AS t(f1) WHERE f1 <> '1004.3' ORDER BY f1
+----
+-34.84
+0.0
+1.2345679e-20
+1.2345679e+20
+
+# source: postgres float4.sql
+query R
+SELECT f1 FROM (VALUES (CAST('0.0' AS REAL)), (CAST('1004.30' AS REAL)), (CAST('-34.84' AS REAL)), (CAST('1.2345678901234e+20' AS REAL)), (CAST('1.2345678901234e-20' AS REAL))) AS t(f1) WHERE f1 = '1004.3'
+----
+1004.3
+
+# source: postgres float4.sql
+query R
+SELECT f1 FROM (VALUES (CAST('0.0' AS REAL)), (CAST('1004.30' AS REAL)), (CAST('-34.84' AS REAL)), (CAST('1.2345678901234e+20' AS REAL)), (CAST('1.2345678901234e-20' AS REAL))) AS t(f1) WHERE '1004.3' > f1 ORDER BY f1
+----
+-34.84
+0.0
+1.2345679e-20
+
+# source: postgres float4.sql
+query R
+SELECT f1 FROM (VALUES (CAST('0.0' AS REAL)), (CAST('1004.30' AS REAL)), (CAST('-34.84' AS REAL)), (CAST('1.2345678901234e+20' AS REAL)), (CAST('1.2345678901234e-20' AS REAL))) AS t(f1) WHERE f1 <= '1004.3' ORDER BY f1
+----
+-34.84
+0.0
+1.2345679e-20
+1004.3
+
+# source: postgres float4.sql
+# (PostgreSQL 18.7 and DuckDB 2.0.1 compute in REAL: -1.2345678e-19,
+# -10043, -1.2345678e+21; scratchdb widens to DOUBLE, design D2)
+query RR
+SELECT f1, f1 * '-10' AS x FROM (VALUES (CAST('0.0' AS REAL)), (CAST('1004.30' AS REAL)), (CAST('-34.84' AS REAL)), (CAST('1.2345678901234e+20' AS REAL)), (CAST('1.2345678901234e-20' AS REAL))) AS t(f1) WHERE f1 > '0.0' ORDER BY f1
+----
+1.2345679e-20 -1.2345678720289608e-19
+1004.3 -10042.999877929688
+1.2345679e+20 -1.2345678955701443e+21
+
+# source: postgres float4.sql
+# (PostgreSQL 18.7 and DuckDB 2.0.1: -10, 994.3, 1.2345679e+20 in REAL)
+query RR
+SELECT f1, f1 + '-10' AS x FROM (VALUES (CAST('0.0' AS REAL)), (CAST('1004.30' AS REAL)), (CAST('-34.84' AS REAL)), (CAST('1.2345678901234e+20' AS REAL)), (CAST('1.2345678901234e-20' AS REAL))) AS t(f1) WHERE f1 > '0.0' ORDER BY f1
+----
+1.2345679e-20 -10.0
+1004.3 994.2999877929688
+1.2345679e+20 1.2345678955701443e+20
+
+# source: postgres float4.sql
+query error Error \[execution\]: .*(?i:division by zero)
+SELECT f1 / '0.0' FROM (VALUES (CAST('0.0' AS REAL)), (CAST('1004.30' AS REAL)), (CAST('-34.84' AS REAL)), (CAST('1.2345678901234e+20' AS REAL)), (CAST('1.2345678901234e-20' AS REAL))) AS t(f1)
+
+# source: postgres float4.sql
+query I
+SELECT CAST(CAST('32767.4' AS REAL) AS SMALLINT)
+----
+32767
+
+# source: postgres float4.sql
+query error Error \[type\]:
+SELECT CAST(CAST('32767.6' AS REAL) AS SMALLINT)
+
+# source: postgres float4.sql
+query I
+SELECT CAST(CAST('-32768.4' AS REAL) AS SMALLINT)
+----
+-32768
+
+# source: postgres float4.sql
+query error Error \[type\]:
+SELECT CAST(CAST('-32768.6' AS REAL) AS SMALLINT)
+
+# source: postgres float4.sql
+query I
+SELECT CAST(CAST('2147483520' AS REAL) AS INTEGER)
+----
+2147483520
+
+# source: postgres float4.sql
+query error Error \[type\]:
+SELECT CAST(CAST('2147483647' AS REAL) AS INTEGER)
+
+# source: postgres float4.sql
+query I
+SELECT CAST(CAST('-2147483648.5' AS REAL) AS INTEGER)
+----
+-2147483648
+
+# source: postgres float4.sql
+query error Error \[type\]:
+SELECT CAST(CAST('-2147483900' AS REAL) AS INTEGER)
+
+# source: postgres float4.sql
+query I
+SELECT CAST(CAST('9223369837831520256' AS REAL) AS BIGINT)
+----
+9223369837831520256
+
+# source: postgres float4.sql
+query error Error \[type\]:
+SELECT CAST(CAST('9223372036854775807' AS REAL) AS BIGINT)
+
+# source: postgres float4.sql
+query I
+SELECT CAST(CAST('-9223372036854775808.5' AS REAL) AS BIGINT)
+----
+-9223372036854775808
+
+# source: postgres float4.sql
+query error Error \[type\]:
+SELECT CAST(CAST('-9223380000000000000' AS REAL) AS BIGINT)
+
+# source: postgres float4.sql (float4send: shortest digits that read back)
+# (PostgreSQL 18.7 prints 6.7e+15; scratchdb uses exponent notation only
+# from 1e16, as DuckDB 2.0.1 does)
+query TTTTTT
+SELECT CAST(CAST('5e-20' AS REAL) AS VARCHAR), CAST(CAST('67e14' AS REAL) AS VARCHAR), CAST(CAST('985e15' AS REAL) AS VARCHAR), CAST(CAST('55895e-16' AS REAL) AS VARCHAR), CAST(CAST('7038531e-32' AS REAL) AS VARCHAR), CAST(CAST('702990899e-20' AS REAL) AS VARCHAR)
+----
+5e-20 6700000000000000.0 9.85e+17 5.5895e-12 7.038531e-26 7.0299088e-12
+
+# source: postgres float4.sql (float4send)
+query TTTTTT
+SELECT CAST(CAST('3e-23' AS REAL) AS VARCHAR), CAST(CAST('57e18' AS REAL) AS VARCHAR), CAST(CAST('789e-35' AS REAL) AS VARCHAR), CAST(CAST('2539e-18' AS REAL) AS VARCHAR), CAST(CAST('76173e28' AS REAL) AS VARCHAR), CAST(CAST('887745e-11' AS REAL) AS VARCHAR)
+----
+3e-23 5.7e+19 7.89e-33 2.539e-15 7.6173e+32 8.87745e-06
+
+# source: postgres float4.sql (float4send; the smallest normal REAL)
+query TTTTT
+SELECT CAST(CAST('5382571e-37' AS REAL) AS VARCHAR), CAST(CAST('82381273e-35' AS REAL) AS VARCHAR), CAST(CAST('750486563e-38' AS REAL) AS VARCHAR), CAST(CAST('1.17549435e-38' AS REAL) AS VARCHAR), CAST(CAST('1.1754944e-38' AS REAL) AS VARCHAR)
+----
+5.382571e-31 8.238128e-28 7.504866e-30 1.1754944e-38 1.1754944e-38
+
+# --- DuckDB test/sql/types/numeric/ ---
+
+# source: duckdb tinyint_try_cast.test
+query IIII
+SELECT CAST(CAST(i AS SMALLINT) AS TINYINT), CAST(CAST(i AS INTEGER) AS TINYINT), CAST(CAST(i AS BIGINT) AS TINYINT), CAST(CAST(i AS DECIMAL(9,0)) AS TINYINT) FROM (VALUES (CAST(-128 AS TINYINT)), (CAST(0 AS TINYINT)), (CAST(127 AS TINYINT))) AS t(i) ORDER BY i
+----
+-128 -128 -128 -128
+0 0 0 0
+127 127 127 127
+
+# source: duckdb tinyint_try_cast.test
+query RR?T
+SELECT CAST(i AS REAL), CAST(i AS DOUBLE), CAST(i AS BOOLEAN), CAST(i AS VARCHAR) FROM (VALUES (CAST(-128 AS TINYINT)), (CAST(0 AS TINYINT)), (CAST(127 AS TINYINT))) AS t(i) ORDER BY i
+----
+-128.0 -128.0 true -128
+0.0 0.0 false 0
+127.0 127.0 true 127
+
+# source: duckdb tinyint_try_cast.test
+query error Error \[type\]: .*128
+SELECT CAST(s AS TINYINT) FROM (VALUES ('-128'), ('0'), ('127'), ('128')) AS t(s)
+
+# source: duckdb tinyint_try_cast.test
+query error Error \[type\]:
+SELECT CAST(CAST(i AS DECIMAL(2,0)) AS TINYINT) FROM (VALUES (CAST(-128 AS TINYINT))) AS t(i)
+
+# source: duckdb smallint_try_cast.test
+query error Error \[type\]: .*-32768
+SELECT CAST(i AS TINYINT) FROM (VALUES (CAST(-32768 AS SMALLINT)), (CAST(0 AS SMALLINT)), (CAST(32767 AS SMALLINT))) AS t(i)
+
+# source: duckdb smallint_try_cast.test
+query IIIRR?T
+SELECT CAST(CAST(i AS INTEGER) AS SMALLINT), CAST(CAST(i AS BIGINT) AS SMALLINT), CAST(CAST(i AS DECIMAL(38,0)) AS SMALLINT), CAST(i AS FLOAT4), CAST(i AS DOUBLE), CAST(i AS BOOL), CAST(i AS VARCHAR) FROM (VALUES (CAST(-32768 AS SMALLINT)), (CAST(0 AS SMALLINT)), (CAST(32767 AS SMALLINT))) AS t(i) ORDER BY i
+----
+-32768 -32768 -32768 -32768.0 -32768.0 true -32768
+0 0 0 0.0 0.0 false 0
+32767 32767 32767 32767.0 32767.0 true 32767
+
+# source: duckdb smallint_try_cast.test
+query error Error \[type\]: .*100000
+SELECT CAST(s AS SMALLINT) FROM (VALUES ('-32768'), ('0'), ('32767'), ('100000')) AS t(s)
+
+# source: duckdb smallint_try_cast.test
+query error Error \[type\]:
+SELECT CAST(CAST(i AS DECIMAL(3,0)) AS SMALLINT) FROM (VALUES (CAST(-32768 AS SMALLINT))) AS t(i)
+
+# source: duckdb float_precision.test
+# (DuckDB 2.0.1 reads plain FLOAT as FLOAT, i.e. REAL; scratchdb as DOUBLE,
+# as PostgreSQL 18.7 does)
+query TTTTT
+SELECT typeof(CAST(NULL AS FLOAT)), typeof(CAST(NULL AS FLOAT(1))), typeof(CAST(NULL AS FLOAT(24))), typeof(CAST(NULL AS FLOAT(25))), typeof(CAST(NULL AS FLOAT(53)))
+----
+DOUBLE REAL REAL DOUBLE DOUBLE
+
+# source: duckdb float_precision.test
+query error Error \[type\]: .*FLOAT
+SELECT CAST(NULL AS FLOAT(0))
+
+# source: duckdb float_precision.test
+query error Error \[type\]: .*FLOAT
+SELECT CAST(NULL AS FLOAT(54))
+
+# source: duckdb float_precision.test
+# (DuckDB 2.0.1 fails at binding: FLOAT does not accept type parameters)
+query error Error \[syntax\]:
+SELECT CAST(NULL AS FLOAT(1.5))
+
+# source: duckdb bool_casts.test
+query IIRT??
+SELECT CAST(b AS TINYINT), CAST(b AS SMALLINT), CAST(b AS REAL), CAST(b AS VARCHAR), CAST(CAST(b AS TINYINT) AS BOOLEAN), CAST(CAST(b AS REAL) AS BOOLEAN) FROM (VALUES (NULL), (false), (true)) AS t(b)
+----
+NULL NULL NULL NULL NULL NULL
+0 0 0.0 false false false
+1 1 1.0 true true true

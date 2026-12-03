@@ -26,3 +26,13 @@ query TTT
 SELECT 'a' || 1 AS a, 'v' || 1.50 AS b, NULL || 'x' AS c
 ----
 a1 v1.50 NULL
+
+# Scenario: Literals adapt to the small types
+# (PostgreSQL 18.7: true, true, false, smallint; DuckDB 2.0.1 says true for c)
+query ???T
+SELECT CAST(1 AS TINYINT) = '1' AS a, CAST(1.1 AS REAL) = '1.1' AS b, CAST(1.1 AS REAL) = 1.1 AS c, typeof(coalesce(CAST(1 AS SMALLINT), '2')) AS d
+----
+true true false SMALLINT
+
+query error Error \[type\]: .*300
+SELECT CAST(1 AS TINYINT) = '300'

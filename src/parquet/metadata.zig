@@ -543,12 +543,14 @@ pub const Bounds = struct {
 };
 
 /// The bounds of a chunk of column `s`: `min_value`/`max_value`, else the
-/// deprecated `min`/`max` for `BOOLEAN`, `INT32` and `INT64`. A NaN bound
-/// means no bounds.
+/// deprecated `min`/`max` for `BOOLEAN`, and for `INT32` and `INT64`
+/// without an unsigned annotation (writers before PARQUET-686 wrote them in
+/// signed order, wrong for unsigned values). A NaN bound means no bounds.
 pub fn bounds(st: Statistics, s: Column.Supported) Bounds {
     var b: Bounds = .{ .null_count = if (st.null_count) |n| @intCast(n) else null };
     // One pair or the other, never mixed.
-    const legacy = s.physical == .boolean or s.physical == .int32 or s.physical == .int64;
+    const legacy = s.physical == .boolean or
+        ((s.physical == .int32 or s.physical == .int64) and !s.integer.isUnsigned());
     const current = st.min_value != null or st.max_value != null;
     const min_bytes = if (current) st.min_value else if (legacy) st.min else null;
     const max_bytes = if (current) st.max_value else if (legacy) st.max else null;
@@ -565,11 +567,23 @@ pub fn bounds(st: Statistics, s: Column.Supported) Bounds {
     return b;
 }
 
+/// A bound as a value of the column's type; null if malformed or outside
+/// the column's integer annotation. Unsigned columns are read as unsigned.
 fn boundValue(bytes: []const u8, s: Column.Supported) ?types.Value {
+    if (s.type.isInteger() or s.integer != .plain) {
+        const unsigned = s.integer.isUnsigned();
+        const v: i128 = switch (s.physical) {
+            .int32 => if (bytes.len != 4) return null else if (unsigned) std.mem.readInt(u32, bytes[0..4], .little) else std.mem.readInt(i32, bytes[0..4], .little),
+            .int64 => if (bytes.len != 8) return null else if (unsigned) std.mem.readInt(u64, bytes[0..8], .little) else std.mem.readInt(i64, bytes[0..8], .little),
+            else => return null,
+        };
+        if (v < s.integer.min() or v > s.integer.max()) return null;
+        return if (s.type == .decimal) .{ .decimal = v } else .{ .int = @intCast(v) };
+    }
     switch (s.type) {
         .boolean => return if (bytes.len == 1 and bytes[0] <= 1) .{ .boolean = bytes[0] == 1 } else null,
-        .integer => return if (bytes.len == 4) .{ .int = std.mem.readInt(i32, bytes[0..4], .little) } else null,
-        .bigint => return if (bytes.len == 8) .{ .int = std.mem.readInt(i64, bytes[0..8], .little) } else null,
+        .tinyint, .smallint, .integer, .bigint => return null,
+        .real => return if (bytes.len == 4) .{ .double = @as(f32, @bitCast(std.mem.readInt(u32, bytes[0..4], .little))) } else null,
         .double => return if (bytes.len == 8) .{ .double = @bitCast(std.mem.readInt(u64, bytes[0..8], .little)) } else null,
         .varchar => return .{ .varchar = bytes },
         .decimal => |d| {
@@ -583,7 +597,7 @@ fn boundValue(bytes: []const u8, s: Column.Supported) ?types.Value {
             if (v >= limit or v <= -limit) return null;
             return .{ .decimal = v };
         },
-        .null => return null,
+        .null, .added => return null,
     }
 }
 
@@ -738,12 +752,56 @@ pub const Column = struct {
     pub const Supported = struct {
         type: SqlType,
         physical: PhysicalType,
+        /// The integer annotation of an `INT32`/`INT64` column, whose
+        /// values the reader range-checks (and reads as unsigned).
+        integer: Integer = .plain,
         /// Byte length of a `FIXED_LEN_BYTE_ARRAY`.
         type_length: u32,
         optional: bool,
         /// Index of the column's chunk in every row group.
         leaf: u32,
     };
+};
+
+/// The integer annotation of a column, as far as its values need checks:
+/// `plain` for signed 32/64-bit integers and columns that are no integers.
+pub const Integer = enum {
+    plain,
+    int8,
+    int16,
+    uint8,
+    uint16,
+    uint32,
+    uint64,
+
+    pub fn isUnsigned(i: Integer) bool {
+        return switch (i) {
+            .uint8, .uint16, .uint32, .uint64 => true,
+            else => false,
+        };
+    }
+
+    /// The range of values the annotation allows.
+    pub fn min(i: Integer) i128 {
+        return switch (i) {
+            .plain => std.math.minInt(i64),
+            .int8 => std.math.minInt(i8),
+            .int16 => std.math.minInt(i16),
+            .uint8, .uint16, .uint32, .uint64 => 0,
+        };
+    }
+
+    pub fn max(i: Integer) i128 {
+        return switch (i) {
+            .plain => std.math.maxInt(i64),
+            .int8 => std.math.maxInt(i8),
+            .int16 => std.math.maxInt(i16),
+            .uint8 => std.math.maxInt(u8),
+            .uint16 => std.math.maxInt(u16),
+            .uint32 => std.math.maxInt(u32),
+            .uint64 => std.math.maxInt(u64),
+        };
+    }
 };
 
 /// Maps the schema's top-level fields to columns. `leaf_count` receives the
@@ -794,6 +852,7 @@ pub fn mapSchema(a: std.mem.Allocator, r: *Reader, schema: []const SchemaElement
             .sql => |t| .{ .supported = .{
                 .type = t,
                 .physical = physical,
+                .integer = if (intAnnotation(e)) |int| integerOf(int) else .plain,
                 .type_length = if (e.type_length) |l| std.math.cast(u32, l) orelse 0 else 0,
                 .optional = rep == .optional,
                 .leaf = leaf,
@@ -822,15 +881,60 @@ fn groupName(e: SchemaElement) []const u8 {
 
 const Mapped = union(enum) { sql: SqlType, unsupported: []const u8 };
 
+const IntAnnotation = struct { bit_width: i8, signed: bool };
+
+/// The integer annotation of an element, logical or legacy.
+fn intAnnotation(e: SchemaElement) ?IntAnnotation {
+    if (e.logical) |l| return switch (l) {
+        .integer => |int| .{ .bit_width = int.bit_width, .signed = int.signed },
+        else => null,
+    };
+    const c = e.converted orelse return null;
+    return switch (c) {
+        .int_8 => .{ .bit_width = 8, .signed = true },
+        .int_16 => .{ .bit_width = 16, .signed = true },
+        .int_32 => .{ .bit_width = 32, .signed = true },
+        .int_64 => .{ .bit_width = 64, .signed = true },
+        .uint_8 => .{ .bit_width = 8, .signed = false },
+        .uint_16 => .{ .bit_width = 16, .signed = false },
+        .uint_32 => .{ .bit_width = 32, .signed = false },
+        .uint_64 => .{ .bit_width = 64, .signed = false },
+        else => null,
+    };
+}
+
+fn integerOf(int: IntAnnotation) Integer {
+    return switch (int.bit_width) {
+        8 => if (int.signed) .int8 else .uint8,
+        16 => if (int.signed) .int16 else .uint16,
+        32 => if (int.signed) .plain else .uint32,
+        else => if (int.signed) .plain else .uint64,
+    };
+}
+
+/// An integer annotation's SQL type (design D1 and D8 of numeric-types):
+/// signed widths as themselves, unsigned ones as the next wider signed
+/// type, so every value stays exact.
+fn mapInteger(a: std.mem.Allocator, int: IntAnnotation, physical: PhysicalType) error{OutOfMemory}!Mapped {
+    const want: PhysicalType = if (int.bit_width == 64) .int64 else .int32;
+    const t: ?SqlType = switch (int.bit_width) {
+        8 => if (int.signed) .tinyint else .smallint,
+        16 => if (int.signed) .smallint else .integer,
+        32 => if (int.signed) .integer else .bigint,
+        64 => if (int.signed) .bigint else types.sql_type.decimal(20, 0),
+        else => null,
+    };
+    const name = if (int.signed) "INT" else "UINT";
+    if (t == null) return .{ .unsupported = try std.fmt.allocPrint(a, "{s}{d}", .{ name, int.bit_width }) };
+    if (physical != want) return .{ .unsupported = try std.fmt.allocPrint(a, "{s}{d} on {s}", .{ name, int.bit_width, physical.name() }) };
+    return .{ .sql = t.? };
+}
+
 fn mapType(a: std.mem.Allocator, e: SchemaElement, physical: PhysicalType) error{OutOfMemory}!Mapped {
     if (e.logical) |l| return switch (l) {
         .string => if (physical == .byte_array) .{ .sql = .varchar } else .{ .unsupported = try std.fmt.allocPrint(a, "STRING on {s}", .{physical.name()}) },
         .decimal => |d| mapDecimal(a, e, physical, d.precision, d.scale),
-        .integer => |int| {
-            if (int.signed and int.bit_width == 32 and physical == .int32) return .{ .sql = .integer };
-            if (int.signed and int.bit_width == 64 and physical == .int64) return .{ .sql = .bigint };
-            return .{ .unsupported = try std.fmt.allocPrint(a, "{s}{d}", .{ if (int.signed) "INT" else "UINT", int.bit_width }) };
-        },
+        .integer => |int| mapInteger(a, .{ .bit_width = int.bit_width, .signed = int.signed }, physical),
         .time => |u| .{ .unsupported = try std.fmt.allocPrint(a, "TIME({s})", .{unitName(u)}) },
         .timestamp => |u| .{ .unsupported = try std.fmt.allocPrint(a, "TIMESTAMP({s})", .{unitName(u)}) },
         .map => .{ .unsupported = "MAP" },
@@ -847,14 +951,7 @@ fn mapType(a: std.mem.Allocator, e: SchemaElement, physical: PhysicalType) error
     if (e.converted) |c| return switch (c) {
         .utf8 => if (physical == .byte_array) .{ .sql = .varchar } else .{ .unsupported = try std.fmt.allocPrint(a, "UTF8 on {s}", .{physical.name()}) },
         .decimal => mapDecimal(a, e, physical, e.precision orelse -1, e.scale orelse 0),
-        .int_32 => if (physical == .int32) .{ .sql = .integer } else .{ .unsupported = "INT32" },
-        .int_64 => if (physical == .int64) .{ .sql = .bigint } else .{ .unsupported = "INT64" },
-        .int_8 => .{ .unsupported = "INT8" },
-        .int_16 => .{ .unsupported = "INT16" },
-        .uint_8 => .{ .unsupported = "UINT8" },
-        .uint_16 => .{ .unsupported = "UINT16" },
-        .uint_32 => .{ .unsupported = "UINT32" },
-        .uint_64 => .{ .unsupported = "UINT64" },
+        .int_8, .int_16, .int_32, .int_64, .uint_8, .uint_16, .uint_32, .uint_64 => mapInteger(a, intAnnotation(e).?, physical),
         .date => .{ .unsupported = "DATE" },
         .time_millis => .{ .unsupported = "TIME(MILLIS)" },
         .time_micros => .{ .unsupported = "TIME(MICROS)" },
@@ -872,6 +969,7 @@ fn mapType(a: std.mem.Allocator, e: SchemaElement, physical: PhysicalType) error
         .boolean => .{ .sql = .boolean },
         .int32 => .{ .sql = .integer },
         .int64 => .{ .sql = .bigint },
+        .float => .{ .sql = .real },
         .double => .{ .sql = .double },
         else => .{ .unsupported = physical.name() },
     };
@@ -960,6 +1058,40 @@ test "type mapping: supported types" {
     f.type_length = 3;
     f.logical = .{ .decimal = .{ .precision = 6, .scale = 0 } };
     try expectMapped(f, dec(6, 0), "");
+    try expectMapped(element("f", .float, .optional), .real, "");
+}
+
+test "type mapping: integer annotations, logical and legacy" {
+    const dec = types.sql_type.decimal;
+    const cases = [_]struct { bits: i8, signed: bool, legacy: ConvertedType, physical: PhysicalType, want: SqlType }{
+        .{ .bits = 8, .signed = true, .legacy = .int_8, .physical = .int32, .want = .tinyint },
+        .{ .bits = 16, .signed = true, .legacy = .int_16, .physical = .int32, .want = .smallint },
+        .{ .bits = 32, .signed = true, .legacy = .int_32, .physical = .int32, .want = .integer },
+        .{ .bits = 64, .signed = true, .legacy = .int_64, .physical = .int64, .want = .bigint },
+        .{ .bits = 8, .signed = false, .legacy = .uint_8, .physical = .int32, .want = .smallint },
+        .{ .bits = 16, .signed = false, .legacy = .uint_16, .physical = .int32, .want = .integer },
+        .{ .bits = 32, .signed = false, .legacy = .uint_32, .physical = .int32, .want = .bigint },
+        .{ .bits = 64, .signed = false, .legacy = .uint_64, .physical = .int64, .want = dec(20, 0) },
+    };
+    for (cases) |c| {
+        var e = element("x", c.physical, .optional);
+        e.logical = .{ .integer = .{ .bit_width = c.bits, .signed = c.signed } };
+        try expectMapped(e, c.want, "");
+        e.logical = null;
+        e.converted = c.legacy;
+        try expectMapped(e, c.want, "");
+        // On the wrong physical type.
+        e.type = if (c.physical == .int32) .int64 else .int32;
+        var buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "{s}{d} on {s}", .{ if (c.signed) "INT" else "UINT", c.bits, e.type.?.name() });
+        try expectMapped(e, null, name);
+        e.converted = null;
+        e.logical = .{ .integer = .{ .bit_width = c.bits, .signed = c.signed } };
+        try expectMapped(e, null, name);
+    }
+    var odd = element("x", .int32, .optional);
+    odd.logical = .{ .integer = .{ .bit_width = 12, .signed = true } };
+    try expectMapped(odd, null, "INT12");
 }
 
 test "type mapping: unsupported types" {
@@ -969,14 +1101,12 @@ test "type mapping: unsupported types" {
     t.logical = null;
     t.converted = .timestamp_millis;
     try expectMapped(t, null, "TIMESTAMP(MILLIS)");
-    try expectMapped(element("f", .float, .optional), null, "FLOAT");
     try expectMapped(element("x", .int96, .optional), null, "INT96");
     try expectMapped(element("x", .byte_array, .optional), null, "BYTE_ARRAY");
-    var small = element("x", .int32, .optional);
-    small.logical = .{ .integer = .{ .bit_width = 16, .signed = true } };
-    try expectMapped(small, null, "INT16");
-    small.logical = .{ .integer = .{ .bit_width = 32, .signed = false } };
-    try expectMapped(small, null, "UINT32");
+    var half = element("x", .fixed_len_byte_array, .optional);
+    half.type_length = 2;
+    half.logical = .float16;
+    try expectMapped(half, null, "FLOAT16");
     var date = element("x", .int32, .optional);
     date.logical = .date;
     try expectMapped(date, null, "DATE");
@@ -1042,4 +1172,49 @@ test "schema mapping: groups, repeated fields and leaves" {
     // Repeated primitive.
     const rep = try mapSchema(a, &r, &.{ bad_root, element("a", .int32, .repeated) }, &leaves);
     try testing.expectEqualStrings("repeated INT32", rep[0].kind.unsupported);
+}
+
+fn supportedColumn(t: SqlType, physical: PhysicalType, integer: Integer) Column.Supported {
+    return .{ .type = t, .physical = physical, .integer = integer, .type_length = 0, .optional = true, .leaf = 0 };
+}
+
+test "bounds: unsigned columns ignore the deprecated statistics" {
+    // A UINT_32 column holding 1 and 3000000000: a writer before
+    // PARQUET-686 compared signed, so its deprecated min is 3000000000
+    // (negative as i32) and its max 1.
+    const big: u32 = 3000000000;
+    const st: Statistics = .{ .min = std.mem.asBytes(&big), .max = std.mem.asBytes(&@as(u32, 1)), .null_count = 0 };
+    const u = supportedColumn(.bigint, .int32, .uint32);
+    const b = bounds(st, u);
+    try testing.expect(b.min == null and b.max == null);
+    // The same deprecated bytes on a signed column are used.
+    const signed = bounds(st, supportedColumn(.integer, .int32, .plain));
+    try testing.expectEqual(types.Value{ .int = -1294967296 }, signed.min.?);
+    // min_value/max_value of the unsigned column are read as unsigned.
+    const current: Statistics = .{ .min_value = std.mem.asBytes(&@as(u32, 1)), .max_value = std.mem.asBytes(&big) };
+    const c = bounds(current, u);
+    try testing.expectEqual(types.Value{ .int = 1 }, c.min.?);
+    try testing.expectEqual(types.Value{ .int = 3000000000 }, c.max.?);
+}
+
+test "bounds: UINT_64, small integers and FLOAT" {
+    const top: u64 = std.math.maxInt(u64);
+    const u = supportedColumn(types.sql_type.decimal(20, 0), .int64, .uint64);
+    const b = bounds(.{ .min_value = std.mem.asBytes(&@as(u64, 0)), .max_value = std.mem.asBytes(&top) }, u);
+    try testing.expectEqual(types.Value{ .decimal = 0 }, b.min.?);
+    try testing.expectEqual(types.Value{ .decimal = std.math.maxInt(u64) }, b.max.?);
+    // A bound outside the annotation's range is no bound.
+    const t = supportedColumn(.tinyint, .int32, .int8);
+    const tb = bounds(.{ .min_value = std.mem.asBytes(&@as(i32, -128)), .max_value = std.mem.asBytes(&@as(i32, 300)) }, t);
+    try testing.expectEqual(types.Value{ .int = -128 }, tb.min.?);
+    try testing.expect(tb.max == null);
+    const f = supportedColumn(.real, .float, .plain);
+    const lo: f32 = -0.0;
+    const hi: f32 = 1.1;
+    const fb = bounds(.{ .min_value = std.mem.asBytes(&lo), .max_value = std.mem.asBytes(&hi) }, f);
+    try testing.expectEqual(@as(f64, @as(f32, 1.1)), fb.max.?.double);
+    try testing.expect(fb.min.?.double == 0);
+    const nan = std.math.nan(f32);
+    const nb = bounds(.{ .min_value = std.mem.asBytes(&nan), .max_value = std.mem.asBytes(&hi) }, f);
+    try testing.expect(nb.min == null and nb.max == null);
 }

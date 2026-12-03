@@ -26,6 +26,9 @@ pub const Database = struct {
     io: std.Io,
     /// Loaded extensions and the functions they registered (`LOAD`).
     extensions: Extensions = .{},
+    /// Type names and the types added at runtime (design D3 of
+    /// numeric-types).
+    types: types.TypeRegistry = .{},
 
     /// `backing` provides all memory; the database counts what it uses.
     /// `io` is used to read files.
@@ -33,9 +36,10 @@ pub const Database = struct {
         return .{ .accounting = .init(backing), .io = io };
     }
 
-    /// Frees the registry and closes the loaded extensions' libraries.
+    /// Frees the registries and closes the loaded extensions' libraries.
     pub fn deinit(db: *Database) void {
         db.extensions.deinit(db.allocator());
+        db.types.deinit(db.allocator());
         db.* = undefined;
     }
 
@@ -184,7 +188,7 @@ fn runStatement(db: *Database, a: std.mem.Allocator, text: []const u8, d: *types
         // A result without columns and rows.
         .load => |l| return db.extensions.load(gpa, io, l.path, d),
     }
-    const p = try plan.binder.bind(a, .{ .io = io, .functions = &db.extensions.registry }, text, statement, d);
+    const p = try plan.binder.bind(a, .{ .io = io, .functions = &db.extensions.registry, .types = &db.types }, text, statement, d);
     const ra = result.arena.allocator();
     const columns = try ra.alloc(Column, p.query.columns.len);
     for (columns, p.query.columns) |*c, src| c.* = .{ .name = try ra.dupe(u8, src.name), .type = src.type };
@@ -313,6 +317,37 @@ test "failures carry category, message and hint" {
     var w: std.Io.Writer = .fixed(&buf);
     try w.print("{f}", .{&outcome.failure});
     try testing.expect(std.mem.startsWith(u8, w.buffered(), "Error [execution]: division by zero in 1 / 0\nHint: "));
+}
+
+test "a type added at runtime" {
+    // Design D3 of numeric-types: only Zig code adds types in this step.
+    var db = Database.init(testing.allocator, testing.io);
+    defer db.deinit();
+    _ = try db.types.add(db.allocator(), "label", .varchar);
+    try testing.expectError(error.NameTaken, db.types.add(db.allocator(), "INTEGER", .bigint));
+    try testing.expectError(error.NameTaken, db.types.add(db.allocator(), "Label", .bigint));
+    var s = db.session();
+    {
+        var outcome = try s.execute("SELECT typeof(CAST(NULL AS label)) AS t, CAST(NULL AS label) AS v");
+        defer outcome.deinit();
+        try expectColumns(&s, "SELECT CAST(NULL AS label) AS v", "v LABEL");
+        var it = outcome.result.rows();
+        try testing.expect(it.next());
+        try testing.expectEqualStrings("LABEL", it.value(0).varchar);
+        try testing.expectEqual(Value.null, it.value(1));
+    }
+    const failures = [_]struct { []const u8, Category, []const u8 }{
+        .{ "SELECT CAST('x' AS label)", .type, "LABEL" },
+        .{ "SELECT CAST(CAST(NULL AS label) AS VARCHAR)", .type, "LABEL" },
+        .{ "SELECT CAST(NULL AS label) = 'x'", .type, "LABEL" },
+        .{ "SELECT CAST(NULL AS label(3))", .type, "LABEL" },
+    };
+    for (failures) |f| {
+        var outcome = try s.execute(f[0]);
+        defer outcome.deinit();
+        try testing.expectEqual(f[1], outcome.failure.category);
+        try testing.expect(std.mem.indexOf(u8, outcome.failure.message, f[2]) != null);
+    }
 }
 
 test "statement memory is released" {

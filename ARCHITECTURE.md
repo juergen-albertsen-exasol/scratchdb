@@ -101,7 +101,7 @@ flowchart TD
 
 | Module | Owns | Knows nothing of |
 |---|---|---|
-| `types` | SQL types and their physical layout, decimal arithmetic, casts, value text, `Diagnostic` and error categories | everything else (imports `std` only) |
+| `types` | SQL types and their physical layout, the type registry (names, aliases, types added at runtime; owned by the `Database`), decimal arithmetic, casts, value text, `Diagnostic` and error categories | everything else (imports `std` only) |
 | `sql` | Tokens with byte spans, splitting scripts at `;`, the AST, the recursive-descent parser (Pratt for expressions) | types, files, execution (imports `std` only) |
 | `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping, codecs, level and value decoders, column readers that fill arrays | vectors, plans, SQL |
 | `fs` | Opening files, reading byte ranges, expanding glob patterns | Parquet, SQL; the seam for object storage (step 20) and the byte cache (step 13) |
@@ -278,6 +278,14 @@ flowchart LR
     views --> bytes[(bytes: vector arena,<br/>Parquet page, or<br/>dictionary page)]
 ```
 
+The physical layouts are Arrow's: `boolean` (one byte per value),
+`i8`, `i16`, `i32`, `i64` (`TINYINT` to `BIGINT`, and decimals up to 18
+digits), `i128` (wider decimals), `f32` (`REAL`), `f64` (`DOUBLE`), and
+string views. A type added at runtime (`SqlType.added`, a name over a core
+type) uses its storage type's layout, so operators never see it. Arithmetic
+has kernels for `BIGINT`, `DOUBLE` and decimals only: the binder casts
+narrower integers to `BIGINT` and `REAL` to `DOUBLE` first.
+
 A constant vector stores one value standing for every row. Filters do not
 copy: they produce a selection of row indexes, and expressions are
 evaluated on the selected rows only. Arithmetic and comparisons run as
@@ -377,7 +385,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 5 | Types and naming | `types`, `parquet` type mapping, `exec` kernels |
+| 5.2–5.4 | Dates and times, time zones, binary data and lists | `types` (new variants and layouts, registry names), `parquet` type mapping, `exec` kernels |
 | 6 | In-memory tables, transactions | new catalog and table storage below `session`; `plan` resolves table names there |
 | 7 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |
 | 8.1–8.3 | Persistent tables, DML | data directory with Iceberg metadata, write-ahead log, persisted settings, config file; `fs` writes |

@@ -128,3 +128,15 @@ SELECT count(ALL *) FROM (VALUES (1)) AS t(x)
 # Scenario: An error inside an argument
 query error Error \[execution\]:
 SELECT sum(10 / (x - 1)) FROM (VALUES (1), (2)) AS t(x)
+
+# Scenario: Result types of the small types
+# (DuckDB 2.0.1: HUGEINT for sum of integers, DOUBLE for sum(REAL))
+query TTTTTTIR
+SELECT typeof(sum(t)), typeof(sum(s)), typeof(sum(r)), typeof(avg(r)), typeof(min(t)), typeof(max(r)), sum(t), sum(r) FROM (VALUES (CAST(100 AS TINYINT), CAST(30000 AS SMALLINT), CAST(0.5 AS REAL)), (CAST(100 AS TINYINT), CAST(30000 AS SMALLINT), CAST(0.25 AS REAL))) AS v(t, s, r)
+----
+BIGINT BIGINT DOUBLE DOUBLE TINYINT REAL 200 0.75
+
+query IIRRI
+SELECT min(t), max(s), min(r), avg(t), count(DISTINCT s) FROM (VALUES (CAST(-5 AS TINYINT), CAST(7 AS SMALLINT), CAST(2.5 AS REAL)), (CAST(3 AS TINYINT), CAST(7 AS SMALLINT), CAST(-0.5 AS REAL)), (NULL, NULL, NULL)) AS v(t, s, r)
+----
+-5 7 -0.5 -1.0 1

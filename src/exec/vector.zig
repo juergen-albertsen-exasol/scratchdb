@@ -19,9 +19,12 @@ pub const StringView = types.StringView;
 pub const Data = union(enum) {
     none,
     boolean: []u8,
+    i8: []i8,
+    i16: []i16,
     i32: []i32,
     i64: []i64,
     i128: []i128,
+    f32: []f32,
     f64: []f64,
     string: []StringView,
 };
@@ -53,9 +56,12 @@ pub const Vector = struct {
         const data: Data = switch (t.physical()) {
             .none => .none,
             .boolean => .{ .boolean = try a.alloc(u8, slots) },
+            .i8 => .{ .i8 = try a.alloc(i8, slots) },
+            .i16 => .{ .i16 = try a.alloc(i16, slots) },
             .i32 => .{ .i32 = try a.alloc(i32, slots) },
             .i64 => .{ .i64 = try a.alloc(i64, slots) },
             .i128 => .{ .i128 = try a.alloc(i128, slots) },
+            .f32 => .{ .f32 = try a.alloc(f32, slots) },
             .f64 => .{ .f64 = try a.alloc(f64, slots) },
             .string => .{ .string = try a.alloc(StringView, slots) },
         };
@@ -84,16 +90,21 @@ pub const Vector = struct {
         return switch (v.data) {
             .none => .null,
             .boolean => |d| .{ .boolean = d[s] != 0 },
+            .i8 => |d| .{ .int = d[s] },
+            .i16 => |d| .{ .int = d[s] },
             .i32 => |d| .{ .int = d[s] },
-            .i64 => |d| if (v.type == .decimal) .{ .decimal = d[s] } else .{ .int = d[s] },
+            .i64 => |d| if (v.type.base() == .decimal) .{ .decimal = d[s] } else .{ .int = d[s] },
             .i128 => |d| .{ .decimal = d[s] },
+            .f32 => |d| .{ .double = d[s] },
             .f64 => |d| .{ .double = d[s] },
             .string => |d| .{ .varchar = d[s].slice() },
         };
     }
 
     /// Sets `row` to `value` (NULL clears the validity bit). Long strings are
-    /// copied into `a`, which must outlive the vector's use.
+    /// copied into `a`, which must outlive the vector's use. Values are in
+    /// the type's range by construction (casts and the scan check), so
+    /// narrowing is exact.
     pub fn set(v: *Vector, a: std.mem.Allocator, row: u32, value: Value) error{OutOfMemory}!void {
         const s = v.slot(row);
         if (value == .null) {
@@ -104,9 +115,12 @@ pub const Vector = struct {
         switch (v.data) {
             .none => v.setValid(row, false),
             .boolean => |d| d[s] = @intFromBool(value.boolean),
+            .i8 => |d| d[s] = @intCast(value.int),
+            .i16 => |d| d[s] = @intCast(value.int),
             .i32 => |d| d[s] = @intCast(value.int),
-            .i64 => |d| d[s] = if (v.type == .decimal) @intCast(value.decimal) else value.int,
+            .i64 => |d| d[s] = if (v.type.base() == .decimal) @intCast(value.decimal) else value.int,
             .i128 => |d| d[s] = value.decimal,
+            .f32 => |d| d[s] = @floatCast(value.double),
             .f64 => |d| d[s] = value.double,
             .string => |d| {
                 const bytes = value.varchar;
@@ -177,6 +191,24 @@ test "flat vectors with validity" {
     try s.set(a, 0, .{ .varchar = &source });
     source[0] = 'X'; // the vector owns a copy
     try testing.expectEqualStrings("not inline because long", s.get(0).varchar);
+
+    var t = try Vector.init(a, .tinyint, 2);
+    try t.set(a, 0, .{ .int = -128 });
+    try t.set(a, 1, .{ .int = 127 });
+    try testing.expect(t.data == .i8);
+    try testing.expectEqual(Value{ .int = -128 }, t.get(0));
+    try testing.expectEqual(Value{ .int = 127 }, t.get(1));
+    var sm = try Vector.init(a, .smallint, 1);
+    try sm.set(a, 0, .{ .int = -32768 });
+    try testing.expect(sm.data == .i16);
+    try testing.expectEqual(Value{ .int = -32768 }, sm.get(0));
+    var r = try Vector.init(a, .real, 2);
+    const f32_1_1: f64 = @as(f32, 1.1);
+    try r.set(a, 0, .{ .double = f32_1_1 });
+    try r.set(a, 1, .{ .double = std.math.nan(f64) });
+    try testing.expect(r.data == .f32);
+    try testing.expectEqual(Value{ .double = f32_1_1 }, r.get(0));
+    try testing.expect(std.math.isNan(r.get(1).double));
 
     var n = try Vector.init(a, .null, 3);
     try testing.expectEqual(Value.null, n.get(2));

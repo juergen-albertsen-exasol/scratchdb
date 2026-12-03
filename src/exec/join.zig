@@ -393,12 +393,7 @@ pub const Join = struct {
             if (!valid) continue;
             switch (src.data) {
                 .none => {},
-                .boolean => |d| out.data.boolean[to] = d[from],
-                .i32 => |d| out.data.i32[to] = d[from],
-                .i64 => |d| out.data.i64[to] = d[from],
-                .i128 => |d| out.data.i128[to] = d[from],
-                .f64 => |d| out.data.f64[to] = d[from],
-                .string => |d| out.data.string[to] = d[from],
+                inline else => |d, tag| @field(out.data, @tagName(tag))[to] = d[from],
             }
         }
         return out;

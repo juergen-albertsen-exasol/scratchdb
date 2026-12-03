@@ -276,3 +276,28 @@ SELECT * FROM 'testdata/parquet-testing/nulls.snappy.parquet'
 # Scenario: Corrupt file metadata from another writer
 query error Error \[io\]: .*PARQUET-1481\.parquet
 SELECT * FROM 'testdata/parquet-testing/bad_data/PARQUET-1481.parquet'
+
+# Scenario: Float columns from Impala and Arrow C++
+# (values as DuckDB 2.0.1 returns them)
+query IR
+SELECT id, float_col FROM 'testdata/parquet-testing/alltypes_plain.parquet' WHERE id IN (0, 1)
+----
+0 0.0
+1 1.1
+
+query IRR
+SELECT count(*), min(f32), max(f32) FROM 'testdata/parquet-testing/byte_stream_split.zstd.parquet'
+----
+300 -2.7725928 2.3831449
+
+query IRRR
+SELECT count(*), sum(CASE WHEN float_plain <> float_byte_stream_split THEN 1 ELSE 0 END), min(float_plain), max(float_plain) FROM 'testdata/parquet-testing/byte_stream_split_extended.gzip.parquet'
+----
+200 0 7.4333415 12.905067
+
+# Scenario: Unsigned 64-bit column in concatenated gzip members
+# (DuckDB 2.0.1: UBIGINT)
+query IRRT
+SELECT count(*), min(long_col), max(long_col), typeof(max(long_col)) FROM 'testdata/parquet-testing/concatenated_gzip_members.parquet'
+----
+513 1 513 DECIMAL(20,0)

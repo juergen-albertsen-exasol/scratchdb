@@ -241,6 +241,10 @@ def pruning() -> pa.Table:
             pa.field("x", pa.decimal128(38, 10)),
             pa.field("b", pa.bool_()),
             pa.field("z", pa.int32()),
+            pa.field("t", pa.int16()),
+            pa.field("u", pa.uint32()),
+            pa.field("ul", pa.uint64()),
+            pa.field("f", pa.float32()),
         ]
     )
     return pa.table(
@@ -251,8 +255,26 @@ def pruning() -> pa.Table:
             "x": [D(i) for i in n],
             "b": [i < 1000 for i in n],
             "z": [i if i < 1000 else None for i in n],
+            "t": [i - 1000 for i in n],
+            "u": [i + 2**31 for i in n],
+            "ul": [i + 2**63 for i in n],
+            "f": [i * 0.5 for i in n],
         },
         schema=schema,
+    )
+
+
+def numeric() -> pa.Table:
+    return pa.table(
+        {
+            "t": pa.array([-128, 127, None], pa.int8()),
+            "s": pa.array([-32768, 32767, None], pa.int16()),
+            "ut": pa.array([0, 255, None], pa.uint8()),
+            "us": pa.array([0, 65535, None], pa.uint16()),
+            "ui": pa.array([0, 2**32 - 1, None], pa.uint32()),
+            "ul": pa.array([0, 2**64 - 1, None], pa.uint64()),
+            "f": pa.array([-3.4028234663852886e38, 1.1, None], pa.float32()),
+        }
     )
 
 
@@ -410,6 +432,20 @@ def main() -> None:
     write(out, "ambiguous/2.parquet", one_column("amount", [3], pa.int32()))
     write(out, "wide_decimal/1.parquet", one_column("x", [D(1)], pa.decimal128(38, 0)))
     write(out, "wide_decimal/2.parquet", one_column("x", [D(2)], pa.decimal128(38, 10)))
+    write(out, "numeric.parquet", numeric())
+    write(
+        out,
+        "widen/1.parquet",
+        pa.table({"a": pa.array([1], pa.int8()), "f": pa.array([0.5], pa.float32()), "u": pa.array([1], pa.uint64())}),
+    )
+    write(
+        out,
+        "widen/2.parquet",
+        pa.table({"a": pa.array([300], pa.int16()), "f": pa.array([2.5], pa.float64()), "u": pa.array([-1], pa.int64())}),
+    )
+    write(out, "widen/3.parquet", one_column("a", [70000], pa.int32()))
+    write(out, "float_int/1.parquet", one_column("x", [1.5], pa.float32()))
+    write(out, "float_int/2.parquet", one_column("x", [2], pa.int32()))
     write(out, "filename_column.parquet", one_column("filename", ["inside"], pa.string()))
     write(out, "pruning.parquet", pruning(), compression="none", row_group_size=1000, write_statistics=True)
     damage_row_group(out / "pruning.parquet", 1)

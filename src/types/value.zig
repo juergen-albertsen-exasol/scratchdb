@@ -8,8 +8,9 @@ const decimal = @import("decimal.zig");
 const text = @import("text.zig");
 const SqlType = sql_type.SqlType;
 
-/// A value; its `SqlType` travels separately. `INTEGER` and `BIGINT` both
-/// use `int`; decimals are scaled integers.
+/// A value; its `SqlType` travels separately. Every integer type uses
+/// `int`, `REAL` and `DOUBLE` use `double` (every `f32` is exact in `f64`);
+/// decimals are scaled integers.
 pub const Value = union(enum) {
     null,
     boolean: bool,
@@ -31,8 +32,8 @@ pub fn writeText(w: *std.Io.Writer, v: Value, t: SqlType) std.Io.Writer.Error!vo
         .null => {},
         .boolean => |b| try text.writeBool(w, b),
         .int => |i| try text.writeInt(w, i),
-        .double => |d| try text.writeDouble(w, d),
-        .decimal => |d| try text.writeDecimal(w, d, t.decimal.scale),
+        .double => |d| if (t.base() == .real) try text.writeFloat(f32, w, @floatCast(d)) else try text.writeDouble(w, d),
+        .decimal => |d| try text.writeDecimal(w, d, t.base().decimal.scale),
         .varchar => |s| try w.writeAll(s),
     }
 }
@@ -45,13 +46,23 @@ pub fn toText(arena: std.mem.Allocator, v: Value, t: SqlType) error{OutOfMemory}
     return out.written();
 }
 
+/// Whether `CAST` from `from` to `to` exists: between all core types, and
+/// for an added type only from `NULL` and to itself (design D3 of
+/// numeric-types).
+pub fn castable(from: SqlType, to: SqlType) bool {
+    if (from == .null or from.eql(to)) return true;
+    return from != .added and to != .added;
+}
+
 /// Converts `v` from type `from` to type `to`. Text input is parsed; numbers
 /// are rounded as the spec says; values out of range fail.
 pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType) Error!Value {
     if (v == .null or from == .null) return .null;
     if (from.eql(to)) return v;
+    if (from == .added) return error.OutOfRange;
     switch (to) {
         .null => return .null,
+        .added => return error.OutOfRange,
         .varchar => return .{ .varchar = try toText(arena, v, from) },
         .boolean => return .{ .boolean = switch (v) {
             .varchar => |s| try cast.parseBool(s),
@@ -59,35 +70,43 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType) E
             .decimal => |d| d != 0,
             .double => |d| d != 0,
             .boolean => |b| b,
-            .null => unreachable,
+            .null => return .null,
         } },
-        .integer, .bigint => {
+        .tinyint, .smallint, .integer, .bigint => {
             const i: i64 = switch (v) {
-                .varchar => |s| if (to == .integer) try cast.parseInt(i32, s) else try cast.parseInt(i64, s),
+                .varchar => |s| try cast.parseInt(i64, s),
                 .int => |i| i,
-                .decimal => |d| try cast.decimalToInt(i64, d, from.decimal.scale),
+                .decimal => |d| try cast.decimalToInt(i64, d, from.base().decimal.scale),
                 .double => |d| try cast.doubleToInt(i64, d),
                 .boolean => |b| @intFromBool(b),
-                .null => unreachable,
+                .null => return .null,
             };
-            if (to == .integer and std.math.cast(i32, i) == null) return error.OutOfRange;
+            if (!cast.intFits(to, i)) return error.OutOfRange;
             return .{ .int = i };
         },
+        .real => return .{ .double = switch (v) {
+            .varchar => |s| try cast.parseReal(s),
+            .int => |i| cast.intToReal(i),
+            .decimal => |d| try cast.decimalToReal(d, from.base().decimal.scale),
+            .double => |d| try cast.doubleToReal(d),
+            .boolean => |b| @floatFromInt(@intFromBool(b)),
+            .null => return .null,
+        } },
         .double => return .{ .double = switch (v) {
             .varchar => |s| try cast.parseDouble(s),
             .int => |i| @floatFromInt(i),
-            .decimal => |d| cast.decimalToDouble(d, from.decimal.scale),
+            .decimal => |d| cast.decimalToDouble(d, from.base().decimal.scale),
             .double => |d| d,
             .boolean => |b| @floatFromInt(@intFromBool(b)),
-            .null => unreachable,
+            .null => return .null,
         } },
         .decimal => |target| return .{ .decimal = switch (v) {
             .varchar => |s| try cast.parseDecimalAs(s, target),
             .int => |i| try cast.intToDecimal(i, target),
-            .decimal => |d| decimal.rescale(d, from.decimal.scale, target.scale, target.precision) catch return error.OutOfRange,
+            .decimal => |d| decimal.rescale(d, from.base().decimal.scale, target.scale, target.precision) catch return error.OutOfRange,
             .double => |d| try cast.doubleToDecimal(d, target),
             .boolean => |b| try cast.intToDecimal(@intFromBool(b), target),
-            .null => unreachable,
+            .null => return .null,
         } },
     }
 }
@@ -117,4 +136,51 @@ test "conversions" {
     try testing.expectEqualStrings("false", (try convert(a, .{ .boolean = false }, .boolean, .varchar)).varchar);
     try testing.expectError(error.InvalidText, convert(a, .{ .varchar = "abc" }, .varchar, .integer));
     try testing.expectEqual(Value{ .double = 0.5 }, try convert(a, .{ .decimal = 5 }, dec(1, 1), .double));
+}
+
+test "conversions of the small types and REAL" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const dec = sql_type.decimal;
+    const f32_1_1: f64 = @as(f32, 1.1);
+
+    try testing.expectEqual(Value{ .int = -128 }, try convert(a, .{ .varchar = " -128 " }, .varchar, .tinyint));
+    try testing.expectError(error.OutOfRange, convert(a, .{ .int = 128 }, .bigint, .tinyint));
+    try testing.expectError(error.OutOfRange, convert(a, .{ .int = 40000 }, .integer, .smallint));
+    try testing.expectError(error.OutOfRange, convert(a, .{ .varchar = "32768" }, .varchar, .smallint));
+    try testing.expectEqual(Value{ .int = 2 }, try convert(a, .{ .double = 2.5 }, .real, .smallint));
+    try testing.expectEqual(Value{ .int = 4 }, try convert(a, .{ .double = 3.5 }, .real, .tinyint));
+    try testing.expectError(error.OutOfRange, convert(a, .{ .double = -129.4 }, .real, .tinyint));
+    try testing.expectEqual(Value{ .int = -7 }, try convert(a, .{ .decimal = -70 }, dec(2, 1), .tinyint));
+    try testing.expectEqual(Value{ .decimal = -70 }, try convert(a, .{ .int = -7 }, .tinyint, dec(4, 1)));
+    try testing.expectEqual(Value{ .boolean = true }, try convert(a, .{ .int = 1 }, .tinyint, .boolean));
+    try testing.expectEqual(Value{ .int = 1 }, try convert(a, .{ .boolean = true }, .boolean, .smallint));
+
+    try testing.expectEqual(Value{ .double = f32_1_1 }, try convert(a, .{ .decimal = 11 }, dec(2, 1), .real));
+    try testing.expectEqual(Value{ .double = f32_1_1 }, try convert(a, .{ .varchar = "1.1" }, .varchar, .real));
+    try testing.expectEqual(Value{ .double = f32_1_1 }, try convert(a, .{ .double = 1.1 }, .double, .real));
+    try testing.expectEqual(Value{ .double = 16777216 }, try convert(a, .{ .int = 16777217 }, .bigint, .real));
+    try testing.expectError(error.OutOfRange, convert(a, .{ .varchar = "1e39" }, .varchar, .real));
+    try testing.expectError(error.OutOfRange, convert(a, .{ .double = 1e300 }, .double, .real));
+    try testing.expectEqual(Value{ .double = f32_1_1 }, try convert(a, .{ .double = f32_1_1 }, .real, .double));
+    try testing.expectEqualStrings("1.1", (try convert(a, .{ .double = f32_1_1 }, .real, .varchar)).varchar);
+    try testing.expectEqualStrings("1.100000023841858", (try convert(a, .{ .double = f32_1_1 }, .double, .varchar)).varchar);
+    try testing.expectEqualStrings("-128", (try convert(a, .{ .int = -128 }, .tinyint, .varchar)).varchar);
+}
+
+test "casts of added types" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const label: sql_type.AddedType = .{ .name = "LABEL", .storage = .varchar };
+    const t: SqlType = .{ .added = &label };
+    try testing.expect(castable(.null, t));
+    try testing.expect(castable(t, t));
+    try testing.expect(!castable(.varchar, t));
+    try testing.expect(!castable(t, .varchar));
+    try testing.expectEqual(Value.null, try convert(a, .null, .null, t));
+    try testing.expectEqualStrings("x", (try convert(a, .{ .varchar = "x" }, t, t)).varchar);
+    try testing.expectError(error.OutOfRange, convert(a, .{ .varchar = "x" }, .varchar, t));
+    try testing.expectError(error.OutOfRange, convert(a, .{ .varchar = "1" }, t, .bigint));
 }
