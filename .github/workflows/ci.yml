@@ -10,7 +10,7 @@ on:
   pull_request:
   schedule:
     # Off the full hour: GitHub delays or drops scheduled runs at the start of an hour.
-    - cron: "17 3 * * *"
+    - cron: "23 3 * * *"
   workflow_dispatch:
     inputs:
       iterations:
