@@ -832,6 +832,18 @@ test "windows: the domain columns lead the inputs and every partition" {
         try testing.expectEqual(@as(u32, @intCast(w.inputs.len)), windowed.projections[1].kind.column);
     }
     {
+        // Frames survive decorrelation (design D9 of window-frames): the
+        // domain joins the partition, the frame and its offsets stay.
+        const q = try decorrelated(a, "SELECT (SELECT max(v) FROM (SELECT sum(i.y) OVER (ORDER BY i.y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE GROUP) AS v FROM (VALUES (1), (2)) AS i(y) WHERE i.y >= o.x) AS s) FROM (VALUES (1)) AS o(x)");
+        const windowed = q.source.join.right.source.query;
+        const call = windowed.window.?.calls[0];
+        try testing.expectEqualSlices(u32, &.{0}, call.partition);
+        try testing.expectEqual(.rows, call.frame.units);
+        try testing.expectEqual(.group, call.frame.exclude);
+        try testing.expectEqual(.preceding, call.frame.start.kind);
+        try testing.expectEqual(1, call.frame.start.offset.?.kind.constant.int);
+    }
+    {
         // A window aggregate over an outer column: a domain input as argument.
         const q = try decorrelated(a, "SELECT (SELECT sum(o.x) OVER ()) FROM (VALUES (1)) AS o(x)");
         const w = q.window.?;

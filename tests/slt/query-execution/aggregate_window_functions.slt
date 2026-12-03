@@ -61,3 +61,33 @@ SELECT x, sum(10 / (x - 1)) OVER () FROM (VALUES (1), (2)) AS t(x)
 
 query error Error \[type\]: .*(sum.*VARCHAR|VARCHAR.*sum)
 SELECT sum(s) OVER () FROM (VALUES ('1')) AS t(s)
+
+# Scenario: Moving aggregates
+query IRII
+SELECT i, avg(i) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS a, min(i) OVER (ORDER BY i ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS lo, max(i) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS hi FROM (VALUES (1), (2), (3), (4)) AS t(i) ORDER BY i
+----
+1 1.5 2 NULL
+2 2.0 3 1
+3 3.0 4 2
+4 3.5 NULL 3
+
+# Scenario: DISTINCT over sliding frames
+query IIR
+SELECT x, count(DISTINCT x) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS c, sum(DISTINCT x) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM (VALUES (1, 1), (2, 1), (3, 2), (4, 2), (5, 3)) AS t(i, x) ORDER BY i
+----
+1 1 1
+1 2 1
+2 2 3
+2 2 2
+3 2 5
+
+# Scenario: Sliding frames across batches
+query I
+SELECT count(*) FROM (SELECT n, sum(n) OVER (ORDER BY n ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS s FROM 'testdata/many_rows.parquet') AS t WHERE s = 5 * n
+----
+4996
+
+query IIR
+SELECT min(c), max(c), sum(c) FROM (SELECT count(DISTINCT s) OVER (ORDER BY n ROWS BETWEEN 1000 PRECEDING AND 1000 FOLLOWING) AS c FROM 'testdata/many_rows.parquet') AS t
+----
+858 1716 7717000

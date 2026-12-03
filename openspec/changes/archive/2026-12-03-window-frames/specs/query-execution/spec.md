@@ -93,8 +93,8 @@ window order, including none.
 - **THEN** the first returns `(1, 1, 1)`, `(2, 4, 3)`, `(2, 4, 3)`; the second `(-9223372036854775807, -9223372036854775807, 1)`, `(2, 9223372036854775808, 2)`, `(9223372036854775806, 9223372036854775808, 1)`, each in that order
 
 #### Scenario: RANGE over doubles
-- **WHEN** `SELECT x, count(*) OVER (ORDER BY y RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS n FROM (VALUES (1, CAST(1.5 AS DOUBLE)), (2, CAST(2.0 AS DOUBLE)), (3, CAST('NaN' AS DOUBLE)), (4, CAST('Infinity' AS DOUBLE))) AS t(x, y) ORDER BY x` is executed
-- **THEN** the rows are `(1, 1)`, `(2, 2)`, `(3, 1)`, `(4, 1)` in that order
+- **WHEN** over `testdata/nan.parquet` (`(id, d)`: `(1, 1.5)`, `(2, NaN)`, `(3, NULL)`), `SELECT x, count(*) OVER (ORDER BY y RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS n FROM (SELECT t.x, CASE WHEN t.x = 3 THEN p.d ELSE CAST(t.x AS DOUBLE) / 2 + 1 END AS y FROM (VALUES (1), (2), (3)) AS t(x), 'testdata/nan.parquet' AS p WHERE p.id = 2) AS s ORDER BY x` is executed (keys 1.5, 2.0 and NaN)
+- **THEN** the rows are `(1, 1)`, `(2, 2)`, `(3, 1)` in that order
 
 #### Scenario: GROUPS frames
 - **WHEN** `SELECT x, sum(i) OVER (ORDER BY x GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) AS a, count(*) OVER (ORDER BY x GROUPS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS b FROM (VALUES (1, 1), (2, 2), (3, 2), (4, 4), (5, NULL)) AS t(i, x) ORDER BY i` is executed
@@ -125,7 +125,7 @@ window order, including none.
 - **THEN** each fails with category `binding`; the first message contains `constant`
 
 #### Scenario: Negative, NULL and NaN offsets
-- **WHEN** `SELECT sum(i) OVER (ORDER BY i ROWS -1 PRECEDING) FROM (VALUES (1)) AS t(i)`, `SELECT sum(i) OVER (ORDER BY i GROUPS BETWEEN CURRENT ROW AND NULL FOLLOWING) FROM (VALUES (1)) AS t(i)` and `SELECT count(*) OVER (ORDER BY y RANGE CAST('NaN' AS DOUBLE) PRECEDING) FROM (VALUES (CAST(1 AS DOUBLE))) AS t(y)` are executed
+- **WHEN** `SELECT sum(i) OVER (ORDER BY i ROWS -1 PRECEDING) FROM (VALUES (1)) AS t(i)`, `SELECT sum(i) OVER (ORDER BY i GROUPS BETWEEN CURRENT ROW AND NULL FOLLOWING) FROM (VALUES (1)) AS t(i)` and `SELECT count(*) OVER (ORDER BY y RANGE (SELECT d FROM 'testdata/nan.parquet' WHERE id = 2) PRECEDING) FROM (VALUES (CAST(1 AS DOUBLE))) AS t(y)` (a NaN offset) are executed
 - **THEN** each fails with category `execution`; the messages contain `negative`, `NULL`, and `NaN` respectively
 
 #### Scenario: RANGE and GROUPS need a window order
@@ -274,7 +274,7 @@ and a message containing `OVER`.
 - **THEN** the rows are `(1, NULL, NULL, 10, 30)`, `(2, 10, 10, NULL, 30)`, `(3, NULL, NULL, 30, NULL)`, `(4, 30, 30, NULL, NULL)`, `(5, NULL, NULL, NULL, NULL)` in that order
 
 #### Scenario: IGNORE NULLS across batches
-- **WHEN** over `testdata/many_rows.parquet` (5,000 rows, `n` from 0 to 4999, `s` with 4,285 distinct strings and 715 NULLs), `SELECT count(*) FROM (SELECT n, s, first_value(n) OVER (ORDER BY n GROUPS BETWEEN 3000 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) AS f, last_value(s IGNORE NULLS) OVER (ORDER BY n) AS l FROM 'testdata/many_rows.parquet') AS t WHERE f = greatest(n - 3000, 0) AND (s IS NULL OR l = s)` is executed
+- **WHEN** over `testdata/many_rows.parquet` (5,000 rows, `n` from 0 to 4999, `s` with 4,285 distinct strings and 715 NULLs), `SELECT count(*) FROM (SELECT n, s, first_value(n) OVER (ORDER BY n GROUPS BETWEEN 3000 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) AS f, last_value(s IGNORE NULLS) OVER (ORDER BY n) AS l FROM 'testdata/many_rows.parquet') AS t WHERE f = CASE WHEN n > 3000 THEN n - 3000 ELSE 0 END AND (s IS NULL OR l = s)` is executed
 - **THEN** it returns `(4999)`
 
 #### Scenario: IGNORE NULLS where it does not belong

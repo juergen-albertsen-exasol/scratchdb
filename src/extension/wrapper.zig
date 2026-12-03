@@ -26,6 +26,7 @@
 //! try loader.aggregate("longest", &.{.varchar}, .varchar, Longest, .{
 //!     .update = update,     // fn (*Call, []const Column, []const *Longest) Error!void
 //!     .finalize = finalize, // fn (*Call, []const *const Longest, *Builder) Error!void
+//!     .combine = combine,   // fn (*Call, []const *const Longest, []const *Longest) Error!void
 //!     .deinit = deinit,     // optional: fn (*Call, *Longest) void
 //! });
 //! ```
@@ -173,6 +174,12 @@ pub fn AggregateFns(comptime State: type) type {
         /// it several times for one state, with `update` calls in between
         /// (window aggregates), so it must leave the states unchanged.
         finalize: fn (call: *Call, states: []const *const State, out: *Builder) Error!void,
+        /// Merges `sources[i]` into `targets[i]` (`call.rows` pairs): a
+        /// target then holds what it would hold had it also seen the rows
+        /// of its source. The sources must stay unchanged (window
+        /// aggregates over sliding frames merge one state into many); no
+        /// target is also a source in one call.
+        combine: fn (call: *Call, sources: []const *const State, targets: []const *State) Error!void,
         deinit: ?fn (call: *Call, state: *State) void = null,
         /// `update` also gets rows whose argument is NULL (otherwise the host
         /// drops them first).
@@ -214,6 +221,14 @@ fn aggregateCallbacks(comptime name: []const u8, comptime arg_count: usize, comp
             return .ok;
         }
 
+        fn combine(_: ?*anyopaque, ctx: *abi.Context, sources: [*]const *const anyopaque, targets: [*]const *anyopaque, count: u64) callconv(.c) abi.Status {
+            var call: Call = .{ .ctx = ctx, .rows = std.math.cast(usize, count) orelse return failure(ctx, setError(ctx, "invalid count {d}", .{count})) };
+            const typed_sources: [*]const *const State = @ptrCast(sources);
+            const typed_targets: [*]const *State = @ptrCast(targets);
+            fns.combine(&call, typed_sources[0..call.rows], typed_targets[0..call.rows]) catch |err| return failure(ctx, err);
+            return .ok;
+        }
+
         fn destroy(_: ?*anyopaque, ctx: *abi.Context, states: [*]const *anyopaque, count: u64) callconv(.c) void {
             const f = fns.deinit.?;
             var call: Call = .{ .ctx = ctx, .rows = 0 };
@@ -228,6 +243,7 @@ fn aggregateCallbacks(comptime name: []const u8, comptime arg_count: usize, comp
         .init = null,
         .update = S.update,
         .finalize = S.finalize,
+        .combine = S.combine,
         .destroy = if (fns.deinit != null) S.destroy else null,
     };
 }
@@ -584,18 +600,30 @@ fn testFinalize(_: *Call, states: []const *const TestState, out: *Builder) Error
     for (states) |st| try out.appendFmt("{d}/{d}/{s}", .{ st.total, st.nulls, st.last orelse "-" });
 }
 
+fn testCombine(call: *Call, sources: []const *const TestState, targets: []const *TestState) Error!void {
+    for (sources, targets) |src, dst| {
+        if (src.total == 4) return call.fail("cannot merge {d}", .{src.total});
+        dst.total += src.total;
+        dst.nulls += src.nulls;
+        if (src.last) |last| {
+            if (dst.last) |old| call.allocator().free(old);
+            dst.last = try call.allocator().dupe(u8, last);
+        }
+    }
+}
+
 fn testDeinit(call: *Call, st: *TestState) void {
     if (st.last) |old| call.allocator().free(old);
     st.last = null;
 }
 
 test "aggregate shims: layout, update, finalize, destroy, errors" {
-    const fns = aggregateCallbacks("t", 1, TestState, .{ .update = testUpdate, .finalize = testFinalize, .deinit = testDeinit, .receive_nulls = true });
+    const fns = aggregateCallbacks("t", 1, TestState, .{ .update = testUpdate, .finalize = testFinalize, .combine = testCombine, .deinit = testDeinit, .receive_nulls = true });
     try testing.expectEqual(@sizeOf(TestState), fns.state_size);
     try testing.expectEqual(@alignOf(TestState), fns.state_align);
     try testing.expectEqual(abi.aggregate_receive_nulls, fns.flags);
     try testing.expect(fns.init == null and fns.destroy != null);
-    const plain = aggregateCallbacks("p", 1, TestState, .{ .update = testUpdate, .finalize = testFinalize });
+    const plain = aggregateCallbacks("p", 1, TestState, .{ .update = testUpdate, .finalize = testFinalize, .combine = testCombine });
     try testing.expectEqual(0, plain.flags);
     try testing.expect(plain.destroy == null);
 
@@ -636,6 +664,25 @@ test "aggregate shims: layout, update, finalize, destroy, errors" {
     defer boom.release.?(&boom);
     try testing.expectEqual(abi.Status.failed, fns.update(null, &ctx, @ptrCast(&boom), 1, 1, &finals));
     try testing.expectEqualStrings("boom at row 0", host.message[0..host.message_len]);
+
+    // combine: state 0 into a third, and into state 1; the source stays.
+    var third = std.mem.zeroes(TestState);
+    const sources = [_]*const anyopaque{ &states[0], &states[0] };
+    const targets = [_]*anyopaque{ &third, &states[1] };
+    try testing.expectEqual(abi.Status.ok, fns.combine(null, &ctx, &sources, &targets, 2));
+    try testing.expectEqual(29, third.total);
+    try testing.expectEqualStrings("a string longer than twelve", third.last.?);
+    try testing.expectEqual(29, states[1].total);
+    try testing.expectEqual(1, states[1].nulls);
+    try testing.expectEqual(29, states[0].total);
+    var four = std.mem.zeroes(TestState);
+    four.total = 4;
+    const bad = [_]*const anyopaque{&four};
+    const bad_target = [_]*anyopaque{&third};
+    try testing.expectEqual(abi.Status.failed, fns.combine(null, &ctx, &bad, &bad_target, 1));
+    try testing.expectEqualStrings("cannot merge 4", host.message[0..host.message_len]);
+    const third_ptr = [_]*anyopaque{&third};
+    fns.destroy.?(null, &ctx, &third_ptr, 1);
 
     // destroy frees what the states own (the testing allocator checks).
     fns.destroy.?(null, &ctx, &finals, 2);

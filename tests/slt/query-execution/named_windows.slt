@@ -1,0 +1,67 @@
+# spec: openspec/specs/query-execution/spec.md — Named windows
+
+# Scenario: Using and building on named windows
+query IRRI
+SELECT i, sum(i) OVER w2 AS a, sum(i) OVER (w ROWS 1 PRECEDING) AS b, count(*) OVER w AS c FROM (VALUES (1), (2), (3)) AS t(i) WINDOW w AS (ORDER BY i), w2 AS (w ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) ORDER BY i
+----
+1 3 1 1
+2 5 3 2
+3 3 5 3
+
+query IRR
+SELECT i, sum(i) OVER (p ORDER BY i) AS a, sum(i) OVER p AS b FROM (VALUES (1), (2), (3)) AS t(i) WINDOW p AS (PARTITION BY i % 2) ORDER BY i
+----
+1 1 4
+2 2 2
+3 4 4
+
+# Scenario: Names, ORDER BY and column names
+query IR
+SELECT i, sum(i) OVER W FROM (VALUES (1), (2)) AS t(i) WINDOW w AS (ORDER BY i) ORDER BY sum(i) OVER w DESC
+----
+2 3
+1 1
+
+query IR
+SELECT i, "sum(i) OVER W" FROM (SELECT i, sum(i) OVER W FROM (VALUES (1), (2)) AS t(i) WINDOW w AS (ORDER BY i)) AS s ORDER BY i
+----
+1 1
+2 3
+
+# Scenario: A frame used as it is
+query R
+SELECT sum(i) OVER w AS s FROM (VALUES (1), (2), (3)) AS t(i) WINDOW w AS (ORDER BY i ROWS 1 PRECEDING) ORDER BY s
+----
+1
+3
+5
+
+# Scenario: Wrong uses of named windows
+query error Error \[binding\]: .*v.*does not exist
+SELECT sum(i) OVER v FROM (VALUES (1)) AS t(i) WINDOW w AS ()
+
+query error Error \[binding\]: .*b.*does not exist
+SELECT 1 FROM (VALUES (1)) AS t(i) WINDOW a AS (b), b AS ()
+
+query error Error \[binding\]: .*w.*does not exist
+SELECT (SELECT sum(y) OVER w FROM (VALUES (1)) AS s(y)) FROM (VALUES (1)) AS t(i) WINDOW w AS ()
+
+query error Error \[binding\]: .*already defined
+SELECT 1 FROM (VALUES (1)) AS t(i) WINDOW w AS (), W AS ()
+
+# Scenario: Building on a window against the rules
+query error Error \[binding\]: .*ORDER BY
+SELECT sum(i) OVER (w ORDER BY i) FROM (VALUES (1)) AS t(i) WINDOW w AS (ORDER BY i)
+
+query error Error \[binding\]: .*PARTITION BY
+SELECT sum(i) OVER (w PARTITION BY i) FROM (VALUES (1)) AS t(i) WINDOW w AS (ORDER BY i)
+
+query error Error \[binding\]: .*frame
+SELECT sum(i) OVER (w) FROM (VALUES (1)) AS t(i) WINDOW w AS (ORDER BY i ROWS 1 PRECEDING)
+
+# Scenario: Unused definitions are bound
+query error Error \[binding\]: .*nope
+SELECT 1 FROM (VALUES (1)) AS t(i) WINDOW w AS (ORDER BY nope)
+
+query error Error \[binding\]: .*j.*GROUP BY
+SELECT i FROM (VALUES (1, 2)) AS t(i, j) GROUP BY i WINDOW w AS (ORDER BY j)

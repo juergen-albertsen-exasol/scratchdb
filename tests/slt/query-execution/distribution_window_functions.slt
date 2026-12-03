@@ -1,0 +1,51 @@
+# spec: openspec/specs/query-execution/spec.md — Distribution window functions
+
+# Scenario: ntile
+query IIIII
+SELECT i, ntile(2) OVER (ORDER BY i) AS a, ntile(4) OVER (ORDER BY i) AS b, ntile(10) OVER (ORDER BY i) AS c, ntile(i) OVER (ORDER BY i) AS d FROM (VALUES (1), (2), (3), (4), (5)) AS t(i) ORDER BY i
+----
+1 1 1 1 1
+2 1 1 2 1
+3 1 2 3 2
+4 2 3 4 3
+5 2 4 5 5
+
+# Scenario: percent_rank and cume_dist
+query IRRR
+SELECT x, percent_rank() OVER (ORDER BY x) AS p, cume_dist() OVER (ORDER BY x) AS c, percent_rank() OVER (PARTITION BY x) AS q FROM (VALUES (1), (2), (2), (4), (NULL)) AS t(x) ORDER BY x
+----
+1 0.0 0.2 0.0
+2 0.25 0.6 0.0
+2 0.25 0.6 0.0
+4 0.75 0.8 0.0
+NULL 1.0 1.0 0.0
+
+query RR
+SELECT percent_rank() OVER () AS p, cume_dist() OVER () AS c FROM (VALUES (1)) AS t(x)
+----
+0.0 1.0
+
+# Scenario: Distribution function types and NULL buckets
+query TTTI
+SELECT typeof(ntile(2) OVER ()) AS a, typeof(percent_rank() OVER ()) AS b, typeof(cume_dist() OVER ()) AS c, ntile(NULL) OVER () AS d
+----
+BIGINT DOUBLE DOUBLE NULL
+
+# Scenario: Wrong distribution function calls
+query error Error \[execution\]: .*ntile
+SELECT ntile(0) OVER () FROM (VALUES (1)) AS t(x)
+
+query error Error \[type\]: .*ntile
+SELECT ntile(1.5) OVER ()
+
+query error Error \[binding\]: .*ntile
+SELECT ntile() OVER ()
+
+query error Error \[binding\]: .*percent_rank
+SELECT percent_rank(1) OVER ()
+
+query error Error \[binding\]: .*cume_dist
+SELECT cume_dist(DISTINCT x) OVER () FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]: .*(ntile.*OVER|OVER.*ntile)
+SELECT ntile(2)

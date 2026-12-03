@@ -186,13 +186,20 @@ aggregate is. That includes `DISTINCT` before its argument (the function
 then sees each distinct value once). It follows the rules of the
 `query-execution` requirements "Aggregate functions", "GROUP BY", "HAVING"
 and "Grouped queries". Followed by `OVER`, it SHALL be a window function
-(`query-execution` requirement "Aggregate window functions"), over whole
-partitions and over the default frame, also with `DISTINCT`. Over the
-default frame the host asks for the function's result after each group of
-peers and then keeps adding rows to the same state, so an extension's
-result callback (`finalize`) SHALL leave the states it reads unchanged, as
-PostgreSQL requires of an aggregate's final function (from
-documentation). Like a built-in aggregate, it SHALL NOT see rows
+(`query-execution` requirement "Aggregate window functions") over every
+frame, also with `DISTINCT`. Over a frame that only grows the host asks for
+the function's result after each group of peers and then keeps adding rows
+to the same state, so an extension's result callback (`finalize`) SHALL
+leave the states it reads unchanged, as PostgreSQL requires of an
+aggregate's final function (from documentation). Over sliding frames the
+host merges states of parts of the partition, so every extension aggregate
+SHALL provide a `combine` callback that merges one state into another and
+leaves the merged-in state unchanged; DuckDB requires `combine` of every
+aggregate and ClickHouse `merge` (from documentation). Registering an
+aggregate without `combine` SHALL fail `LOAD` with category `binding` and
+a message containing the function's name and `combine`, and register
+nothing, like the other checks of a registration. The result over a frame SHALL be the same as
+over a group of the frame's rows. Like a built-in aggregate, it SHALL NOT see rows
 whose argument is NULL, unless the extension asks to receive them when it
 registers the function. Then it SHALL see every row, and with `DISTINCT`,
 NULL once as one of the distinct values. Its name follows "Function name conflicts" and matches
@@ -247,4 +254,16 @@ number of NULL arguments in the group as text (`'0'` for none).
 #### Scenario: Extension scalar functions are not window functions
 - **WHEN** after loading `hello.sdbx`, `SELECT hello('a') OVER ()` is executed
 - **THEN** an error with category `binding` is returned whose message contains `hello` and `OVER`
+
+#### Scenario: Extension aggregates over sliding frames
+- **WHEN** after loading `hello.sdbx`, `SELECT i, longest(s) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS a, null_count(s) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) AS b, longest(DISTINCT s) OVER (ORDER BY i ROWS 1 PRECEDING EXCLUDE CURRENT ROW) AS c FROM (VALUES (1, 'a'), (2, 'ccc'), (3, NULL), (4, 'bb'), (5, 'd')) AS t(i, s) ORDER BY i` is executed
+- **THEN** the rows are `(1, 'ccc', '0', NULL)`, `(2, 'ccc', '1', 'a')`, `(3, 'ccc', '1', 'ccc')`, `(4, 'bb', '0', NULL)`, `(5, 'bb', '0', 'bb')` in that order
+
+#### Scenario: Extension aggregates over sliding frames across batches
+- **WHEN** after loading `hello.sdbx`, `SELECT count(DISTINCT v) AS d, count(v) AS c FROM (SELECT longest(s) OVER (ORDER BY n ROWS BETWEEN 100 PRECEDING AND 100 FOLLOWING) AS v FROM 'testdata/many_rows.parquet') AS t` and `SELECT count(*) FROM (SELECT longest(s) OVER (ORDER BY n ROWS BETWEEN 100 PRECEDING AND 100 FOLLOWING) AS v FROM 'testdata/many_rows.parquet') AS t WHERE v = 'value 1002 with a long tail'` are executed
+- **THEN** they return `(1315, 5000)` and `(201)`
+
+#### Scenario: An aggregate without combine
+- **WHEN** an extension whose init registers the scalar function `nc_hello` and then the aggregate `nc_agg` without `combine` is loaded
+- **THEN** `LOAD` fails with category `binding` and a message containing `nc_agg` and `combine`, and afterwards `nc_hello` is not registered
 

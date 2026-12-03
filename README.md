@@ -17,9 +17,12 @@ Its target behavior is specified in `openspec/reference/`. It is at the beginnin
 files, common table expressions (`WITH`, not recursive), subqueries
 (scalar, `IN`, `EXISTS`, `ANY`/`SOME`/`ALL`), also correlated ones that
 reference the queries around them, `LATERAL` derived tables, window
-functions (`row_number`, `rank`, `dense_rank`, `lag`, `lead` and every
-aggregate with `OVER (PARTITION BY ... ORDER BY ...)`; frames come next),
-and scalar and aggregate functions from extensions loaded with `LOAD`;
+functions (`row_number`, `rank`, `dense_rank`, `lag`, `lead`,
+`first_value`, `last_value`, `nth_value`, `ntile`, `percent_rank`,
+`cume_dist` and every aggregate, with `OVER (PARTITION BY ... ORDER BY
+...)`, `ROWS`/`RANGE`/`GROUPS` frames with `EXCLUDE`, `IGNORE NULLS` and
+named windows of a `WINDOW` clause), and scalar and aggregate functions
+from extensions loaded with `LOAD`;
 tables and the server come with the next roadmap steps.
 
 ```sh
@@ -168,12 +171,22 @@ The SQL dialect aims to do what people and agents expect:
   nothing, not even items before a comma (PostgreSQL and DuckDB allow
   those);
 - window functions run after `WHERE`, `GROUP BY` and `HAVING`, so
-  `rank() OVER (ORDER BY sum(x) DESC)` ranks groups; an aggregate with
-  `OVER` covers the whole partition, or with a window `ORDER BY` the rows
-  up to the current row's last peer; the window `ORDER BY` puts NULLs last
+  `rank() OVER (ORDER BY sum(x) DESC)` ranks groups; without a frame
+  clause, an aggregate with `OVER` covers the whole partition, or with a
+  window `ORDER BY` the rows up to the current row's last peer; a frame
+  (`avg(x) OVER (ORDER BY d ROWS 6 PRECEDING)`, `RANGE BETWEEN 1.5
+  PRECEDING AND CURRENT ROW`, `GROUPS ... EXCLUDE TIES`) takes constant
+  offsets only, as in PostgreSQL (DuckDB also takes column references); a
+  `RANGE` offset may be a decimal over an integer key (as in DuckDB;
+  PostgreSQL refuses it); the window `ORDER BY` puts NULLs last
   in both directions, like `ORDER BY` (as in DuckDB; PostgreSQL puts them
-  first for `DESC`); `DISTINCT` works in window aggregates (as in DuckDB;
-  PostgreSQL refuses it); `lag(x, 1, 1.5)` over an integer `x` is typed
+  first for `DESC`); `DISTINCT` works in window aggregates over every
+  frame, sliding ones included (as in DuckDB; PostgreSQL refuses it);
+  `IGNORE NULLS` is written either after the call (`lag(x) IGNORE NULLS
+  OVER w`, the standard's place) or after the last argument (`lag(x
+  IGNORE NULLS) OVER w`, DuckDB's); `n` of `ntile(n)` and `nth_value(x,
+  n)` is read per row (as in DuckDB; PostgreSQL takes `ntile`'s from the
+  partition's first row); `lag(x, 1, 1.5)` over an integer `x` is typed
   like `coalesce(x, 1.5)` (as in PostgreSQL; DuckDB converts the default to
   `x`'s type); a bare name in `PARTITION BY` or the window `ORDER BY` is an
   input column, else an earlier select-list alias (as in DuckDB;

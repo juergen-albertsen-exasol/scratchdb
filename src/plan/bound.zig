@@ -196,9 +196,26 @@ pub const WindowFunction = union(enum) {
     /// the default (of the result type, like the value).
     lag,
     lead,
+    /// Over the frame (design D8 of window-frames). Arguments: the value;
+    /// for `nth_value` also the position (an integer type).
+    first_value,
+    last_value,
+    nth_value,
+    /// Argument: the number of buckets (an integer type).
+    ntile,
+    percent_rank,
+    cume_dist,
     /// An aggregate over the window frame; its `args` are those of the
     /// window call.
     aggregate: AggregateCall,
+
+    /// Whether the function computes over the frame (the others ignore it).
+    pub fn usesFrame(f: WindowFunction) bool {
+        return switch (f) {
+            .first_value, .last_value, .nth_value, .aggregate => true,
+            else => false,
+        };
+    }
 
     pub fn name(f: WindowFunction) []const u8 {
         return switch (f) {
@@ -206,6 +223,29 @@ pub const WindowFunction = union(enum) {
             else => @tagName(f),
         };
     }
+};
+
+/// One bound of a window frame; `offset` (for `preceding` and
+/// `following`) is a constant expression without columns, evaluated once
+/// when the window starts (design D5 of window-frames).
+pub const FrameBound = struct {
+    kind: ast.BoundKind,
+    offset: ?*const Expr = null,
+};
+
+/// The frame of a window call (design D2 of window-frames).
+pub const Frame = struct {
+    units: ast.FrameUnits,
+    start: FrameBound,
+    end: FrameBound,
+    exclude: ast.FrameExclude = .no_others,
+    /// `RANGE` with an offset: the type the order key and the offsets are
+    /// compared in (`DOUBLE` or `DECIMAL(38,s)`); offsets have it.
+    range_type: SqlType = .null,
+
+    /// `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`: the frame
+    /// without a frame clause (the whole partition without a window order).
+    pub const default: Frame = .{ .units = .range, .start = .{ .kind = .unbounded_preceding }, .end = .{ .kind = .current_row } };
 };
 
 /// One window function call of a query level. All indexes are columns of
@@ -219,6 +259,10 @@ pub const WindowCall = struct {
     partition: []const u32,
     /// The window's `ORDER BY`; rows equal in every key are peers.
     order: []const SortKey,
+    /// Always set; functions that ignore frames have the default.
+    frame: Frame = .default,
+    /// `IGNORE NULLS` (only `lag`, `lead` and the value functions).
+    ignore_nulls: bool = false,
     /// The result type.
     type: SqlType,
     span: Span,

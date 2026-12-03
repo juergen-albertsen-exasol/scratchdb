@@ -1,0 +1,56 @@
+# spec: openspec/specs/query-execution/spec.md — Value window functions
+
+# Scenario: Values over a sliding frame
+query ITTTT
+SELECT i, x, first_value(x) OVER w AS f, last_value(x) OVER w AS l, nth_value(x, 2) OVER w AS n FROM (VALUES (1, 'a'), (2, NULL), (3, 'c'), (4, 'd')) AS t(i, x) WINDOW w AS (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) ORDER BY i
+----
+1 a a NULL NULL
+2 NULL a c NULL
+3 c NULL d c
+4 d c d d
+
+# Scenario: Values over the default frame
+query IIII
+SELECT i, first_value(i) OVER (ORDER BY x) AS f, last_value(i) OVER (ORDER BY x) AS l, nth_value(i, 3) OVER (ORDER BY x) AS n FROM (VALUES (1, 1), (2, 2), (3, 2), (4, 4)) AS t(i, x) ORDER BY i
+----
+1 1 1 NULL
+2 1 3 3
+3 1 3 3
+4 1 4 3
+
+# Scenario: Positions per row, empty frames and exclusions
+query IIIIII
+SELECT i, nth_value(i, i) OVER (ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS a, nth_value(i, NULL) OVER () AS b, first_value(i) OVER (ORDER BY i ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) AS c, first_value(i) OVER (ORDER BY i ROWS 1 PRECEDING EXCLUDE CURRENT ROW) AS d, last_value(i) OVER (ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) AS e FROM (VALUES (1), (2), (3)) AS t(i) ORDER BY i
+----
+1 1 NULL 3 NULL 3
+2 2 NULL NULL 1 3
+3 3 NULL NULL 2 2
+
+# Scenario: Value function types
+query TT
+SELECT typeof(first_value(x) OVER ()) AS a, typeof(nth_value(s, 1) OVER ()) AS b FROM (VALUES (1.5, 'a')) AS t(x, s)
+----
+DECIMAL(2,1) VARCHAR
+
+# Scenario: Wrong value function calls
+query error Error \[binding\]: .*first_value
+SELECT first_value() OVER ()
+
+query error Error \[binding\]: .*last_value
+SELECT last_value(x, 1) OVER () FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]: .*nth_value
+SELECT nth_value(x) OVER () FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]: .*first_value
+SELECT first_value(DISTINCT x) OVER () FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]: .*(last_value.*OVER|OVER.*last_value)
+SELECT last_value(x) FROM (VALUES (1)) AS t(x)
+
+# Scenario: Wrong nth_value positions
+query error Error \[execution\]: .*nth_value
+SELECT nth_value(x, 0) OVER () FROM (VALUES (1)) AS t(x)
+
+query error Error \[type\]: .*nth_value
+SELECT nth_value(x, 1.5) OVER () FROM (VALUES (1)) AS t(x)

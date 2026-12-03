@@ -98,8 +98,10 @@ pub const Expr = struct {
         cast: struct { operand: *const Expr, type_name: TypeName },
         /// `name(args)`, `name(*)`, or with `DISTINCT`/`ALL` before the
         /// first argument (`count(DISTINCT x)`); `over` is the window of
-        /// `name(args) OVER (...)` (the span then covers it).
-        call: struct { name: Name, args: []const *const Expr, star: bool, distinct: bool = false, all: bool = false, over: ?*const Over = null },
+        /// `name(args) OVER ...` (the span then covers it). `nulls` is
+        /// `IGNORE NULLS`/`RESPECT NULLS`, written after the last argument
+        /// or after the closing parenthesis.
+        call: struct { name: Name, args: []const *const Expr, star: bool, distinct: bool = false, all: bool = false, over: ?*const Over = null, nulls: Nulls = .default },
         /// `operand [NOT] BETWEEN low AND high`.
         between: struct { operand: *const Expr, low: *const Expr, high: *const Expr, negated: bool },
         /// `operand [NOT] IN (items)`; at least one item.
@@ -114,6 +116,9 @@ pub const Expr = struct {
         quantified: struct { operand: *const Expr, op: BinaryOp, all: bool, query: *const Query },
     };
 };
+
+/// `IGNORE NULLS` or `RESPECT NULLS` of a call, or neither.
+pub const Nulls = enum { default, respect, ignore };
 
 pub const SelectItem = union(enum) {
     expr: struct { expr: *const Expr, alias: ?Name },
@@ -189,7 +194,15 @@ pub const Select = struct {
     /// `GROUP BY` keys; empty without `GROUP BY`.
     group_by: []const *const Expr = &.{},
     having: ?*const Expr = null,
+    /// The definitions of `WINDOW name AS (...), ...`, in order.
+    windows: []const WindowDef = &.{},
     span: Span,
+};
+
+/// `name AS (window)` of a `WINDOW` clause.
+pub const WindowDef = struct {
+    name: Name,
+    over: *const Over,
 };
 
 pub const Body = union(enum) {
@@ -206,13 +219,44 @@ pub const OrderItem = struct {
     span: Span,
 };
 
-/// The window of `f(args) OVER ([PARTITION BY ...] [ORDER BY ...])`.
+/// The window of `f(args) OVER name` or `f(args) OVER ([name]
+/// [PARTITION BY ...] [ORDER BY ...] [frame])`, or of a `WINDOW`
+/// definition (design D1 of window-frames).
 pub const Over = struct {
+    /// The named window it uses or builds on.
+    base: ?Name = null,
+    /// `OVER name`, without parentheses: the named window as it is.
+    named_only: bool = false,
     /// `PARTITION BY` expressions; empty without.
-    partition: []const *const Expr,
+    partition: []const *const Expr = &.{},
     /// The window's `ORDER BY` keys; empty without.
-    order: []const OrderItem,
-    /// From `OVER` through the closing parenthesis.
+    order: []const OrderItem = &.{},
+    frame: ?Frame = null,
+    /// From `OVER` through the closing parenthesis or the name (for a
+    /// `WINDOW` definition: the parentheses).
+    span: Span,
+};
+
+pub const FrameUnits = enum { rows, range, groups };
+
+pub const FrameExclude = enum { no_others, current_row, group, ties };
+
+/// `{ROWS | RANGE | GROUPS} {start | BETWEEN start AND end} [EXCLUDE ...]`;
+/// the short form has `end` `CURRENT ROW`.
+pub const Frame = struct {
+    units: FrameUnits,
+    start: Bound,
+    end: Bound,
+    exclude: FrameExclude = .no_others,
+    span: Span,
+};
+
+pub const BoundKind = enum { unbounded_preceding, preceding, current_row, following, unbounded_following };
+
+/// One frame bound; `offset` for `n PRECEDING` and `n FOLLOWING`.
+pub const Bound = struct {
+    kind: BoundKind,
+    offset: ?*const Expr = null,
     span: Span,
 };
 

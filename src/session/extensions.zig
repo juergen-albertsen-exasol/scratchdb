@@ -151,12 +151,19 @@ const InitState = struct {
     /// An aggregate (design D6 of zig-aggregation): validated like a
     /// scalar, plus its callbacks, state layout and flags.
     fn registerAggregate(s: *InitState, name: []const u8, arg_formats: []const [*:0]const u8, result_format: []const u8, fns: *const abi.AggregateFns, data: ?*anyopaque) abi.Status {
-        // `update` and `finalize` are non-optional pointers in Zig, but a C
-        // extension can pass NULL: check the raw words.
+        // `update`, `finalize` and `combine` are non-optional pointers in
+        // Zig, but a C extension can pass NULL: check the raw words.
         const raw: *const [@sizeOf(abi.AggregateFns)]u8 = @ptrCast(fns);
-        const update_word = std.mem.readInt(usize, raw[@offsetOf(abi.AggregateFns, "update")..][0..@sizeOf(usize)], builtin.cpu.arch.endian());
-        const finalize_word = std.mem.readInt(usize, raw[@offsetOf(abi.AggregateFns, "finalize")..][0..@sizeOf(usize)], builtin.cpu.arch.endian());
-        if (update_word == 0 or finalize_word == 0) return s.reject(.binding, "aggregate {s} has no {s} callback", .{ name, if (update_word == 0) "update" else "finalize" });
+        for ([_][]const u8{ "update", "finalize", "combine" }) |field| {
+            const offset: usize = if (std.mem.eql(u8, field, "update"))
+                @offsetOf(abi.AggregateFns, "update")
+            else if (std.mem.eql(u8, field, "finalize"))
+                @offsetOf(abi.AggregateFns, "finalize")
+            else
+                @offsetOf(abi.AggregateFns, "combine");
+            const word = std.mem.readInt(usize, raw[offset..][0..@sizeOf(usize)], builtin.cpu.arch.endian());
+            if (word == 0) return s.reject(.binding, "aggregate {s} has no {s} callback", .{ name, field });
+        }
         if (fns.state_align == 0 or !std.math.isPowerOfTwo(fns.state_align) or fns.state_align > abi.max_state_align) {
             return s.reject(.binding, "aggregate {s} has state alignment {d}; it must be a power of two up to {d}", .{ name, fns.state_align, abi.max_state_align });
         }
@@ -332,6 +339,10 @@ fn dummyFinalize(_: ?*anyopaque, _: *abi.Context, _: [*]const *anyopaque, _: i64
     return .failed;
 }
 
+fn dummyCombine(_: ?*anyopaque, _: *abi.Context, _: [*]const *const anyopaque, _: [*]const *anyopaque, _: u64) callconv(.c) abi.Status {
+    return .failed;
+}
+
 test "aggregate registrations: callbacks, state layout, flags, names" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -339,13 +350,15 @@ test "aggregate registrations: callbacks, state layout, flags, names" {
     defer registry.deinit(testing.allocator);
     try registry.append(testing.allocator, try functions.create(testing.allocator, .{ .name = "hello", .args = &.{.varchar}, .result = .varchar, .kind = .{ .scalar = dummy }, .data = null, .path = "a/hello.sdbx" }));
     const vu: []const [*:0]const u8 = &.{"vu"};
-    const good: abi.AggregateFns = .{ .state_size = 16, .state_align = 8, .flags = abi.aggregate_receive_nulls, .init = null, .update = dummyUpdate, .finalize = dummyFinalize, .destroy = null };
+    const good: abi.AggregateFns = .{ .state_size = 16, .state_align = 8, .flags = abi.aggregate_receive_nulls, .init = null, .update = dummyUpdate, .finalize = dummyFinalize, .combine = dummyCombine, .destroy = null };
 
     const Case = struct { name: []const u8 = "agg", fns: abi.AggregateFns = good, args: []const [*:0]const u8 = &.{"vu"}, result: []const u8 = "vu", category: Category = .binding, message: []const u8 };
     var no_update: abi.AggregateFns = good;
     @memset(std.mem.asBytes(&no_update)[@offsetOf(abi.AggregateFns, "update")..][0..@sizeOf(usize)], 0);
     var no_finalize: abi.AggregateFns = good;
     @memset(std.mem.asBytes(&no_finalize)[@offsetOf(abi.AggregateFns, "finalize")..][0..@sizeOf(usize)], 0);
+    var no_combine: abi.AggregateFns = good;
+    @memset(std.mem.asBytes(&no_combine)[@offsetOf(abi.AggregateFns, "combine")..][0..@sizeOf(usize)], 0);
     var align3 = good;
     align3.state_align = 3;
     var align0 = good;
@@ -359,6 +372,7 @@ test "aggregate registrations: callbacks, state layout, flags, names" {
     const cases = [_]Case{
         .{ .fns = no_update, .message = "aggregate agg has no update callback" },
         .{ .fns = no_finalize, .message = "aggregate agg has no finalize callback" },
+        .{ .fns = no_combine, .message = "aggregate agg has no combine callback" },
         .{ .fns = align3, .message = "aggregate agg has state alignment 3; it must be a power of two up to 16" },
         .{ .fns = align0, .message = "aggregate agg has state alignment 0; it must be a power of two up to 16" },
         .{ .fns = align32, .message = "aggregate agg has state alignment 32; it must be a power of two up to 16" },
@@ -389,4 +403,34 @@ test "aggregate registrations: callbacks, state layout, flags, names" {
     try testing.expectEqual(abi.aggregate_receive_nulls, s.pending.items[0].kind.aggregate.flags);
     try testing.expectEqual(abi.Status.failed, s.registerScalar("AGG", vu, "vu", dummy, null));
     try testing.expectEqualStrings("it registers function \"AGG\" twice", s.rejection.?.message);
+}
+
+test "an aggregate without combine: LOAD fails and registers nothing" {
+    // Scenario "An aggregate without combine": the scalar registered
+    // before it does not remain.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var registry: functions.Registry = .{};
+    defer registry.deinit(testing.allocator);
+    var fns: abi.AggregateFns = .{ .state_size = 8, .state_align = 8, .flags = 0, .init = null, .update = dummyUpdate, .finalize = dummyFinalize, .combine = dummyCombine, .destroy = null };
+    @memset(std.mem.asBytes(&fns)[@offsetOf(abi.AggregateFns, "combine")..][0..@sizeOf(usize)], 0);
+    const Init = struct {
+        var fns_ptr: *const abi.AggregateFns = undefined;
+        fn init(ctx: *abi.Context) callconv(.c) abi.Status {
+            const vu = [_][*:0]const u8{"vu"};
+            if (ctx.api.register_scalar(ctx, "nc_hello", &vu, 1, "vu", dummy, null) != .ok) return .failed;
+            return ctx.api.register_aggregate(ctx, "nc_agg", &vu, 1, "vu", fns_ptr, null);
+        }
+    };
+    Init.fns_ptr = &fns;
+    var state: InitState = .{ .gpa = testing.allocator, .arena = arena_state.allocator(), .path = "nc.sdbx", .registry = &registry };
+    defer state.deinit();
+    var ctx: abi.Context = .{ .api = &init_api, .host = &state };
+    try testing.expectEqual(abi.Status.failed, Init.init(&ctx));
+    try testing.expectEqual(Category.binding, state.rejection.?.category);
+    try testing.expectEqualStrings("aggregate nc_agg has no combine callback", state.rejection.?.message);
+    // `load` returns at the rejection, before its commit: only the scalar
+    // is pending, and it is freed with the state.
+    try testing.expectEqual(1, state.pending.items.len);
+    try testing.expect(registry.lookup("nc_hello") == null);
 }

@@ -119,10 +119,13 @@ const PendingWindow = struct {
     args: []*const bound.Expr,
     partition: []*const bound.Expr,
     order: []WindowOrderKey,
+    frame: bound.Frame,
+    ignore_nulls: bool,
     type: SqlType,
     span: ast.Span,
 
     fn same(x: *const PendingWindow, y: *const PendingWindow) bool {
+        if (x.ignore_nulls != y.ignore_nulls or !sameFrame(x.frame, y.frame)) return false;
         if (std.meta.activeTag(x.function) != std.meta.activeTag(y.function)) return false;
         if (x.function == .aggregate) {
             const fa = x.function.aggregate;
@@ -136,6 +139,24 @@ const PendingWindow = struct {
         }
         return true;
     }
+};
+
+/// Whether two frames are the same (offsets compared as expressions).
+fn sameFrame(x: bound.Frame, y: bound.Frame) bool {
+    if (x.units != y.units or x.exclude != y.exclude or !x.range_type.eql(y.range_type)) return false;
+    return sameBound(x.start, y.start) and sameBound(x.end, y.end);
+}
+
+fn sameBound(x: bound.FrameBound, y: bound.FrameBound) bool {
+    if (x.kind != y.kind) return false;
+    if (x.offset == null or y.offset == null) return x.offset == null and y.offset == null;
+    return sameExpr(x.offset.?, y.offset.?);
+}
+
+/// A window of a `WINDOW` clause, merged with the window it builds on.
+const NamedWindow = struct {
+    name: []const u8,
+    over: *const ast.Over,
 };
 
 const AstCall = @FieldType(ast.Expr.Kind, "call");
@@ -542,6 +563,10 @@ const Binder = struct {
     /// which a bare name in `OVER` may use (design D3 of
     /// zig-window-functions).
     win_aliases: ?*const std.ArrayList(Alias) = null,
+    /// The named windows of the `SELECT` being bound (design D3 of
+    /// window-frames); every `SELECT` sets its own, so subqueries do not
+    /// see those around them.
+    windows: []const NamedWindow = &.{},
     /// While a `GROUP BY` expression is bound: the select-list aliases,
     /// which it cannot use (a name that is one gets a hint).
     group_aliases: []const Alias = &.{},
@@ -696,8 +721,21 @@ const Binder = struct {
     /// converted as by `CAST(... AS BIGINT)` (design D2). The executor
     /// evaluates it once and checks its sign.
     fn limitValue(b: *Binder, e: *const ast.Expr, clause: []const u8) Error!*const bound.Expr {
+        const v = try b.constantExpr(e, clause, clause);
+        switch (v.type) {
+            .null, .integer, .bigint, .decimal, .double, .varchar => {},
+            else => return b.d.fail(.type, "{s} must be a number, not {f}", .{ clause, v.type }),
+        }
+        return b.explicitCast(v, .bigint, e.span);
+    }
+
+    /// A constant expression without columns, for `LIMIT`, `OFFSET` and
+    /// frame offsets: aggregates and window functions are refused with
+    /// the clause's name, outer references too; `subject` names it in the
+    /// message for a column reference.
+    fn constantExpr(b: *Binder, e: *const ast.Expr, clause: []const u8, subject: []const u8) Error!*const bound.Expr {
         if (firstColumn(e)) |c| {
-            return b.d.fail(.binding, "{s} must be a constant, but {s} is a column reference", .{ clause, b.spanText(c.span) });
+            return b.d.fail(.binding, "{s} must be a constant, but {s} is a column reference", .{ subject, b.spanText(c.span) });
         }
         const empty: Scope = .{ .columns = &.{}, .has_from = false };
         const saved = b.agg;
@@ -712,12 +750,7 @@ const Binder = struct {
         b.win = .{ .forbidden = clause };
         // Outer references are refused, also from subqueries in it (decision 3).
         if (saved_floor == null) b.limit_floor = .{ .frames = b.frames.items.len, .clause = clause };
-        const v = try b.expr(e, empty);
-        switch (v.type) {
-            .null, .integer, .bigint, .decimal, .double, .varchar => {},
-            else => return b.d.fail(.type, "{s} must be a number, not {f}", .{ clause, v.type }),
-        }
-        return b.explicitCast(v, .bigint, e.span);
+        return b.expr(e, empty);
     }
 
     const BoundValues = struct {
@@ -863,11 +896,14 @@ const Binder = struct {
         const saved_agg = b.agg;
         const saved_win = b.win;
         const saved_win_aliases = b.win_aliases;
+        const saved_windows = b.windows;
         defer {
             b.agg = saved_agg;
             b.win = saved_win;
             b.win_aliases = saved_win_aliases;
+            b.windows = saved_windows;
         }
+        b.windows = try b.namedWindows(s.windows);
         var source: bound.Source = .one_row;
         var scope: Scope = .{ .columns = &.{}, .has_from = false };
         var source_types: []const SqlType = &.{};
@@ -966,6 +1002,20 @@ const Binder = struct {
         b.win = .{ .collect = &windows };
         const order = try b.orderBy(order_by, alias_scope, &projections, columns.items, s.distinct);
 
+        // Every WINDOW definition is bound, also an unused one, for its
+        // errors (design D3 of window-frames); its parts are dropped.
+        var definition_parts: std.ArrayList(*const bound.Expr) = .empty;
+        b.win = .nested;
+        for (b.windows) |nw| {
+            for (nw.over.partition) |e| try definition_parts.append(b.arena, try b.windowKey(e, scope));
+            const def_keys = try b.arena.alloc(WindowOrderKey, nw.over.order.len);
+            for (nw.over.order, def_keys) |item, *k| {
+                k.* = .{ .expr = try b.windowKey(item.expr, scope), .descending = item.descending, .nulls_first = false };
+                try definition_parts.append(b.arena, k.expr);
+            }
+            _ = try b.windowFrame(nw.over, def_keys);
+        }
+
         var aggregation: ?*const bound.Aggregation = null;
         if (s.group_by.len > 0 or s.having != null or aggregates.items.len > 0) {
             // Rewrite onto the grouped row (design D2 step 5).
@@ -979,6 +1029,7 @@ const Binder = struct {
                 for (w.partition) |*e| e.* = try b.grouped(e.*, g, scope);
                 for (w.order) |*k| k.expr = try b.grouped(k.expr, g, scope);
             }
+            for (definition_parts.items) |e| _ = try b.grouped(e, g, scope);
             aggregation = g;
         }
         var window: ?*const bound.Window = null;
@@ -2398,13 +2449,11 @@ const Binder = struct {
         for (functions.later_names) |a| {
             if (std.ascii.eqlIgnoreCase(fname, a)) return b.d.fail(.binding, "aggregate function {s} is not supported yet", .{fname});
         }
-        for (functions.later_window_names) |a| {
-            if (std.ascii.eqlIgnoreCase(fname, a)) return b.d.fail(.binding, "window function {s} is not supported yet", .{fname});
-        }
         if (c.over) |over| return b.windowCall(c, over, scope, span);
         if (windowFunction(fname)) |f| {
             return b.d.failHint(.binding, "window function {s} needs an OVER clause", .{@tagName(f)}, "write {s}(...) OVER (...)", .{fname});
         }
+        if (c.nulls != .default) return b.nullsError(c);
         if (builtinAggregate(fname)) |f| return b.aggregateCall(f, c, scope, span);
         const Known = struct { name: []const u8, f: ?bound.Function, min: usize, max: usize };
         const known = [_]Known{
@@ -2573,7 +2622,7 @@ const Binder = struct {
     }
 
     fn windowFunction(name: []const u8) ?std.meta.Tag(bound.WindowFunction) {
-        const all = [_]std.meta.Tag(bound.WindowFunction){ .row_number, .rank, .dense_rank, .lag, .lead };
+        const all = [_]std.meta.Tag(bound.WindowFunction){ .row_number, .rank, .dense_rank, .lag, .lead, .first_value, .last_value, .nth_value, .ntile, .percent_rank, .cume_dist };
         comptime {
             std.debug.assert(all.len == functions.window_names.len);
             for (all, functions.window_names) |f, n| std.debug.assert(std.mem.eql(u8, @tagName(f), n));
@@ -2587,13 +2636,21 @@ const Binder = struct {
     /// A window function call `f(args) OVER (...)` (design D3 of
     /// zig-window-functions): checked, typed, and collected into the
     /// level's list (identical calls once); returns its placeholder.
-    fn windowCall(b: *Binder, c: AstCall, over: *const ast.Over, scope: Scope, span: ast.Span) Error!*const bound.Expr {
+    fn windowCall(b: *Binder, c: AstCall, over_in: *const ast.Over, scope: Scope, span: ast.Span) Error!*const bound.Expr {
         const list = switch (b.win) {
             .collect => |l| l,
             .forbidden => |clause| return b.d.fail(.binding, "window functions are not allowed in {s}: {s}", .{ clause, b.spanText(span) }),
             .in_aggregate => return b.d.fail(.binding, "aggregate function calls cannot contain window functions: {s}", .{b.spanText(span)}),
             .nested => return b.d.fail(.binding, "window function calls cannot be nested: {s}", .{b.spanText(span)}),
         };
+        const over = try b.resolveOver(over_in, b.windows);
+        if (c.nulls != .default) {
+            const f = windowFunction(c.name.value) orelse return b.nullsError(c);
+            switch (f) {
+                .lag, .lead, .first_value, .last_value, .nth_value => {},
+                else => return b.nullsError(c),
+            }
+        }
         const saved_win = b.win;
         defer b.win = saved_win;
         b.win = .nested;
@@ -2604,6 +2661,7 @@ const Binder = struct {
         const fname = c.name.value;
         var w: PendingWindow = undefined;
         w.span = span;
+        w.ignore_nulls = c.nulls == .ignore;
         if (windowFunction(fname)) |f| {
             try b.noQuantifier(c, @tagName(f));
             switch (f) {
@@ -2641,6 +2699,35 @@ const Binder = struct {
                     w.args = args;
                     w.type = args[0].type;
                 },
+                .first_value, .last_value, .nth_value => {
+                    const count: usize = if (f == .nth_value) 2 else 1;
+                    if (c.star or c.args.len != count) return b.d.fail(.binding, "function {s} takes {d} argument{s}", .{ @tagName(f), count, if (count == 1) "" else "s" });
+                    const args = try b.arena.alloc(*const bound.Expr, count);
+                    args[0] = try b.windowPart(c.args[0], plain);
+                    if (args[0].untyped) args[0] = try b.coerce(args[0], .varchar);
+                    if (f == .nth_value) args[1] = try b.integerArgument(c.args[1], plain, "nth_value", "position");
+                    w.function = switch (f) {
+                        .first_value => .first_value,
+                        .last_value => .last_value,
+                        else => .nth_value,
+                    };
+                    w.args = args;
+                    w.type = args[0].type;
+                },
+                .ntile => {
+                    if (c.star or c.args.len != 1) return b.d.fail(.binding, "function ntile takes 1 argument", .{});
+                    const args = try b.arena.alloc(*const bound.Expr, 1);
+                    args[0] = try b.integerArgument(c.args[0], plain, "ntile", "number of buckets");
+                    w.function = .ntile;
+                    w.args = args;
+                    w.type = .bigint;
+                },
+                .percent_rank, .cume_dist => {
+                    if (c.star or c.args.len != 0) return b.d.fail(.binding, "function {s} takes no arguments", .{@tagName(f)});
+                    w.function = if (f == .percent_rank) .percent_rank else .cume_dist;
+                    w.args = &.{};
+                    w.type = .double;
+                },
                 .aggregate => return b.d.fail(.internal, "{s} is not a window function name", .{fname}),
             }
         } else {
@@ -2669,6 +2756,10 @@ const Binder = struct {
             .descending = item.descending,
             .nulls_first = item.nulls_first orelse false,
         };
+        w.frame = try b.windowFrame(over, w.order);
+        // Functions that ignore frames all get the default, so a frame
+        // never makes two of their calls differ.
+        if (!w.function.usesFrame()) w.frame = .default;
         const index: u32 = for (list.items, 0..) |*existing, i| {
             if (existing.same(&w)) break @intCast(i);
         } else blk: {
@@ -2676,6 +2767,132 @@ const Binder = struct {
             break :blk @intCast(list.items.len - 1);
         };
         return b.newExpr(.{ .type = w.type, .span = span, .kind = .{ .window = index } });
+    }
+
+    /// The `IGNORE NULLS`/`RESPECT NULLS` error of a function that takes
+    /// neither.
+    fn nullsError(b: *Binder, c: AstCall) Error {
+        return b.d.fail(.binding, "{s} cannot take IGNORE NULLS or RESPECT NULLS; only lag, lead, first_value, last_value and nth_value can", .{c.name.value});
+    }
+
+    /// An integer argument of a window function (`n` of `nth_value` and
+    /// `ntile`), evaluated per row: a literal or NULL becomes `BIGINT`.
+    fn integerArgument(b: *Binder, e: *const ast.Expr, scope: Scope, fname: []const u8, what: []const u8) Error!*const bound.Expr {
+        var v = try b.windowPart(e, scope);
+        if (v.untyped or v.type == .null) v = try b.coerce(v, .bigint);
+        if (v.type != .integer and v.type != .bigint) {
+            return b.d.fail(.type, "{s} needs an integer {s}, not {f}", .{ fname, what, v.type });
+        }
+        return v;
+    }
+
+    /// The `WINDOW` definitions of a `SELECT`, each merged with the one it
+    /// builds on (design D3 of window-frames): names are case-insensitive,
+    /// a definition sees only those before it.
+    fn namedWindows(b: *Binder, defs: []const ast.WindowDef) Error![]const NamedWindow {
+        if (defs.len == 0) return &.{};
+        const out = try b.arena.alloc(NamedWindow, defs.len);
+        for (defs, out, 0..) |def, *o, i| {
+            for (out[0..i]) |earlier| {
+                if (std.ascii.eqlIgnoreCase(earlier.name, def.name.value)) {
+                    return b.d.fail(.binding, "window \"{s}\" is already defined", .{def.name.value});
+                }
+            }
+            o.* = .{ .name = def.name.value, .over = try b.resolveOver(def.over, out[0..i]) };
+        }
+        return out;
+    }
+
+    /// `over` with its named window resolved, by PostgreSQL's rules: a
+    /// window built on another takes its `PARTITION BY`, `ORDER BY` and
+    /// frame, may add an `ORDER BY` only if it has none and a frame, and
+    /// may not copy one with a frame; `OVER name` is that window as it is.
+    fn resolveOver(b: *Binder, over: *const ast.Over, named: []const NamedWindow) Error!*const ast.Over {
+        const base_name = over.base orelse return over;
+        const base = for (named) |nw| {
+            if (std.ascii.eqlIgnoreCase(nw.name, base_name.value)) break nw.over;
+        } else return b.d.fail(.binding, "window \"{s}\" does not exist", .{base_name.value});
+        if (over.named_only) return base;
+        if (over.partition.len > 0) return b.d.fail(.binding, "cannot override the PARTITION BY of window \"{s}\"", .{base_name.value});
+        if (over.order.len > 0 and base.order.len > 0) return b.d.fail(.binding, "cannot override the ORDER BY of window \"{s}\"", .{base_name.value});
+        if (base.frame != null) {
+            return b.d.failHint(.binding, "cannot copy window \"{s}\" because it has a frame clause", .{base_name.value}, "write OVER {s} to use it as it is", .{base_name.value});
+        }
+        const merged = try b.arena.create(ast.Over);
+        merged.* = .{
+            .partition = base.partition,
+            .order = if (over.order.len > 0) over.order else base.order,
+            .frame = over.frame,
+            .span = over.span,
+        };
+        return merged;
+    }
+
+    /// The bound frame of a window (design D3 of window-frames); `order`
+    /// holds its bound `ORDER BY` keys.
+    fn windowFrame(b: *Binder, over: *const ast.Over, order: []const WindowOrderKey) Error!bound.Frame {
+        const f = over.frame orelse return .default;
+        var out: bound.Frame = .{ .units = f.units, .start = .{ .kind = f.start.kind }, .end = .{ .kind = f.end.kind }, .exclude = f.exclude };
+        const has_offset = f.start.offset != null or f.end.offset != null;
+        switch (f.units) {
+            .rows, .groups => {
+                if (f.units == .groups and order.len == 0) {
+                    return b.d.failHint(.binding, "GROUPS frames need an ORDER BY in the window", .{}, "add ORDER BY to the window, e.g. OVER (ORDER BY x GROUPS 1 PRECEDING)", .{});
+                }
+                if (f.start.offset) |e| out.start.offset = try b.frameOffset(e, .bigint);
+                if (f.end.offset) |e| out.end.offset = try b.frameOffset(e, .bigint);
+            },
+            .range => if (has_offset) {
+                if (order.len != 1) {
+                    return b.d.fail(.binding, "RANGE with an offset PRECEDING or FOLLOWING needs exactly one ORDER BY key in the window, not {d}", .{order.len});
+                }
+                const key_type = order[0].expr.type;
+                if (key_type.family() != .numeric) {
+                    return b.d.fail(.type, "RANGE with an offset needs a numeric ORDER BY key, not {f}", .{key_type});
+                }
+                var offsets: [2]?*const bound.Expr = .{ null, null };
+                var range_type: SqlType = key_type;
+                for ([_]?*const ast.Expr{ f.start.offset, f.end.offset }, &offsets) |e_opt, *o| {
+                    const e = e_opt orelse continue;
+                    var v = try b.constantExpr(e, "window frames", "a frame offset");
+                    if (v.untyped) {
+                        v = b.adaptTo(v, key_type) catch |err| switch (err) {
+                            error.Sql => return b.d.fail(.type, "RANGE offset {s} is not a valid {f}", .{ b.spanText(e.span), key_type }),
+                            else => |x| return x,
+                        };
+                    }
+                    if (v.type == .null) v = try b.coerce(v, key_type);
+                    if (v.type.family() != .numeric) {
+                        return b.d.fail(.type, "a RANGE offset must be a number, not {f}", .{v.type});
+                    }
+                    range_type = rangeType(range_type, v.type);
+                    o.* = v;
+                }
+                out.range_type = range_type;
+                if (offsets[0]) |v| out.start.offset = try b.explicitCast(v, range_type, f.start.offset.?.span);
+                if (offsets[1]) |v| out.end.offset = try b.explicitCast(v, range_type, f.end.offset.?.span);
+            },
+        }
+        return out;
+    }
+
+    /// A `ROWS` or `GROUPS` offset: converted as `LIMIT` values are.
+    fn frameOffset(b: *Binder, e: *const ast.Expr, target: SqlType) Error!*const bound.Expr {
+        const v = try b.constantExpr(e, "window frames", "a frame offset");
+        switch (v.type) {
+            .null, .integer, .bigint, .decimal, .double, .varchar => {},
+            else => return b.d.fail(.type, "a frame offset must be a number, not {f}", .{v.type}),
+        }
+        return b.explicitCast(v, target, e.span);
+    }
+
+    /// The type a `RANGE` key and its offsets are compared in: `DOUBLE`
+    /// if either is, else `DECIMAL(38,s)` with the larger scale.
+    fn rangeType(x: SqlType, y: SqlType) SqlType {
+        if (x == .double or y == .double) return .double;
+        const sx: u8 = if (x == .decimal) x.decimal.scale else 0;
+        const sy: u8 = if (y == .decimal) y.decimal.scale else 0;
+        return types.sql_type.decimal(types.sql_type.max_decimal_precision, @max(sx, sy));
     }
 
     fn isScalar(name: []const u8) bool {
@@ -2733,7 +2950,7 @@ const Binder = struct {
             for (order, w.order) |*o, k| o.* = .{ .column = try b.windowInput(&inputs, k.expr), .descending = k.descending, .nulls_first = k.nulls_first };
             var function = w.function;
             if (function == .aggregate) function.aggregate.args = args;
-            wc.* = .{ .function = function, .args = args, .partition = keys, .order = order, .type = w.type, .span = w.span };
+            wc.* = .{ .function = function, .args = args, .partition = keys, .order = order, .frame = w.frame, .ignore_nulls = w.ignore_nulls, .type = w.type, .span = w.span };
         }
         const used = try b.arena.alloc(bool, level_types.len);
         @memset(used, false);
@@ -3357,10 +3574,125 @@ test "window functions: names, arguments, types" {
     try expectError("SELECT LAG(x) " ++ t, .binding, &.{ "lag", "OVER" });
     try expectError("SELECT upper(s) OVER () " ++ t, .binding, &.{ "upper", "OVER" });
     try expectError("SELECT nope(s) OVER () " ++ t, .binding, &.{ "nope", "does not exist" });
-    try expectError("SELECT ntile(2) OVER () " ++ t, .binding, &.{ "window function ntile", "not supported yet" });
-    try expectError("SELECT cume_dist() " ++ t, .binding, &.{"not supported yet"});
+    try expectColumns("SELECT first_value(x) OVER (), last_value(s) OVER (), nth_value(s, 2) OVER (), nth_value(x, x) OVER (), ntile(2) OVER (), percent_rank() OVER (), cume_dist() OVER () " ++ t, "first_value(x) OVER () | last_value(s) OVER () | nth_value(s, 2) OVER () | nth_value(x, x) OVER () | ntile(2) OVER () | percent_rank() OVER () | cume_dist() OVER ()", "BIGINT | VARCHAR | VARCHAR | BIGINT | BIGINT | DOUBLE | DOUBLE");
+    try expectColumns("SELECT first_value('q') OVER (), nth_value(x, NULL) OVER (), ntile(NULL) OVER () " ++ t, "first_value('q') OVER () | nth_value(x, NULL) OVER () | ntile(NULL) OVER ()", "VARCHAR | BIGINT | BIGINT");
+    try expectError("SELECT first_value() OVER ()", .binding, &.{ "first_value", "1 argument" });
+    try expectError("SELECT nth_value(x) OVER () " ++ t, .binding, &.{ "nth_value", "2 arguments" });
+    try expectError("SELECT last_value(*) OVER ()", .binding, &.{"last_value"});
+    try expectError("SELECT nth_value(x, 1.5) OVER () " ++ t, .type, &.{ "nth_value", "integer position", "DECIMAL" });
+    try expectError("SELECT ntile(s) OVER () " ++ t, .type, &.{ "ntile", "integer number of buckets", "VARCHAR" });
+    try expectError("SELECT ntile() OVER ()", .binding, &.{ "ntile", "1 argument" });
+    try expectError("SELECT percent_rank(x) OVER () " ++ t, .binding, &.{ "percent_rank", "no arguments" });
+    try expectError("SELECT cume_dist(DISTINCT x) OVER () " ++ t, .binding, &.{ "cume_dist", "DISTINCT" });
+    try expectError("SELECT cume_dist() " ++ t, .binding, &.{ "cume_dist", "OVER" });
+    try expectError("SELECT first_value(x IGNORE NULLS) " ++ t, .binding, &.{ "first_value", "OVER" });
     try expectError("SELECT sum(s) OVER () " ++ t, .type, &.{ "sum", "VARCHAR" });
     try expectError("SELECT count() OVER () " ++ t, .binding, &.{"count(*)"});
+}
+
+test "IGNORE NULLS: the five functions only, also without OVER" {
+    const t = "FROM (VALUES (1, 'a')) AS t(x, s)";
+    {
+        const r = try bindSql("SELECT lag(x) IGNORE NULLS OVER (), lag(x RESPECT NULLS) OVER (), lag(x) OVER (), nth_value(s, 1 IGNORE NULLS) OVER () " ++ t);
+        defer freeBound(r);
+        const w = r.plan.?.query.window.?;
+        // RESPECT NULLS is the default: one call for both.
+        try testing.expectEqual(3, w.calls.len);
+        try testing.expect(w.calls[0].ignore_nulls);
+        try testing.expect(!w.calls[1].ignore_nulls);
+        try testing.expect(w.calls[2].ignore_nulls);
+    }
+    try expectError("SELECT sum(x) IGNORE NULLS OVER () " ++ t, .binding, &.{ "sum", "NULLS" });
+    try expectError("SELECT rank() RESPECT NULLS OVER () " ++ t, .binding, &.{ "rank", "NULLS" });
+    try expectError("SELECT ntile(2 IGNORE NULLS) OVER () " ++ t, .binding, &.{ "ntile", "NULLS" });
+    try expectError("SELECT upper(s) IGNORE NULLS " ++ t, .binding, &.{ "upper", "NULLS" });
+    try expectError("SELECT count(*) IGNORE NULLS " ++ t, .binding, &.{ "count", "NULLS" });
+    try expectError("SELECT lead(x) IGNORE NULLS " ++ t, .binding, &.{ "lead", "OVER" });
+}
+
+test "named windows: resolution, merging, errors, unused definitions" {
+    const t = "FROM (VALUES (1, 'a')) AS t(x, s)";
+    {
+        const r = try bindSql("SELECT sum(x) OVER w, sum(x) OVER (W ORDER BY x), sum(x) OVER v, count(*) OVER (v ROWS 1 PRECEDING) " ++ t ++ " WINDOW w AS (PARTITION BY s), v AS (w ORDER BY x DESC)");
+        defer freeBound(r);
+        const q = r.plan.?.query;
+        const w = q.window.?;
+        try testing.expectEqual(4, w.calls.len);
+        // Every call is partitioned by s.
+        for (w.calls) |c| try testing.expectEqual(1, c.partition.len);
+        try testing.expectEqual(0, w.calls[0].order.len);
+        try testing.expect(!w.calls[1].order[0].descending);
+        try testing.expect(w.calls[2].order[0].descending);
+        try testing.expectEqual(.rows, w.calls[3].frame.units);
+        try testing.expectEqual(.range, w.calls[2].frame.units);
+        // Column names are the calls' text.
+        try testing.expectEqualStrings("sum(x) OVER (W ORDER BY x)", q.columns[1].name);
+    }
+    try expectError("SELECT sum(x) OVER nope " ++ t, .binding, &.{ "nope", "does not exist" });
+    try expectError("SELECT 1 " ++ t ++ " WINDOW a AS (b), b AS ()", .binding, &.{ "b", "does not exist" });
+    try expectError("SELECT 1 " ++ t ++ " WINDOW w AS (), W AS ()", .binding, &.{"already defined"});
+    try expectError("SELECT (SELECT sum(y) OVER w FROM (VALUES (1)) AS i(y)) " ++ t ++ " WINDOW w AS ()", .binding, &.{ "w", "does not exist" });
+    try expectError("SELECT * FROM (SELECT sum(x) OVER w FROM (VALUES (1)) AS i(x)) AS d WINDOW w AS ()", .binding, &.{ "w", "does not exist" });
+    try expectError("SELECT sum(x) OVER (w ORDER BY x) " ++ t ++ " WINDOW w AS (ORDER BY s)", .binding, &.{ "ORDER BY", "w" });
+    try expectError("SELECT sum(x) OVER (w PARTITION BY x) " ++ t ++ " WINDOW w AS ()", .binding, &.{ "PARTITION BY", "w" });
+    try expectError("SELECT sum(x) OVER (w) " ++ t ++ " WINDOW w AS (ORDER BY x ROWS 1 PRECEDING)", .binding, &.{ "frame", "w" });
+    try expectError("SELECT 1 " ++ t ++ " WINDOW w AS (ORDER BY nope)", .binding, &.{"nope"});
+    try expectError("SELECT x " ++ t ++ " GROUP BY x WINDOW w AS (PARTITION BY s)", .binding, &.{ "s", "GROUP BY" });
+    try expectError("SELECT 1 " ++ t ++ " WINDOW w AS (ORDER BY x ROWS x PRECEDING)", .binding, &.{"constant"});
+    try expectError("SELECT 1 " ++ t ++ " WINDOW w AS (ORDER BY row_number() OVER ())", .binding, &.{"nested"});
+    // A definition used as it is keeps its frame; an unused one binds.
+    try expectColumns("SELECT sum(x) OVER w AS a " ++ t ++ " WINDOW w AS (ORDER BY x ROWS 1 PRECEDING), u AS (PARTITION BY s)", "a", "DECIMAL(38,0)");
+    try expectColumns("SELECT x " ++ t ++ " GROUP BY x WINDOW w AS (ORDER BY x)", "x", "BIGINT");
+}
+
+test "window frames: bound frames, offsets, RANGE and GROUPS checks" {
+    const t = "FROM (VALUES (1, 'a', 1.5, CAST(2 AS DOUBLE))) AS t(x, s, d, f)";
+    {
+        const r = try bindSql("SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN 2 PRECEDING AND 1.5 FOLLOWING EXCLUDE TIES), sum(x) OVER (ORDER BY x RANGE BETWEEN 0.25 PRECEDING AND '3' FOLLOWING), sum(x) OVER (ORDER BY f RANGE 1 PRECEDING), sum(x) OVER (ORDER BY d GROUPS CURRENT ROW), rank() OVER (ORDER BY x ROWS 1 PRECEDING), sum(x) OVER (ORDER BY x) " ++ t);
+        defer freeBound(r);
+        const w = r.plan.?.query.window.?;
+        const rows = w.calls[0].frame;
+        try testing.expectEqual(.rows, rows.units);
+        try testing.expectEqual(.ties, rows.exclude);
+        try testing.expectEqual(.preceding, rows.start.kind);
+        try testing.expect(rows.start.offset.?.type.eql(.bigint));
+        try testing.expect(rows.end.offset.?.type.eql(.bigint));
+        // RANGE: offsets in the type the key is compared in.
+        const range = w.calls[1].frame;
+        try testing.expect(range.range_type.eql(types.sql_type.decimal(38, 2)));
+        try testing.expect(range.start.offset.?.type.eql(range.range_type));
+        try testing.expect(range.end.offset.?.type.eql(range.range_type));
+        try testing.expect(w.calls[2].frame.range_type.eql(.double));
+        try testing.expectEqual(.groups, w.calls[3].frame.units);
+        try testing.expectEqual(.current_row, w.calls[3].frame.end.kind);
+        // Ranking functions ignore frames: the default.
+        try testing.expectEqual(.range, w.calls[4].frame.units);
+        try testing.expectEqual(.unbounded_preceding, w.calls[4].frame.start.kind);
+        try testing.expectEqual(.range, w.calls[5].frame.units);
+        try testing.expect(w.calls[5].frame.start.offset == null);
+    }
+    {
+        // Calls that differ only in their frame are two calls; the
+        // specification (one sort) is shared at execution.
+        const r = try bindSql("SELECT sum(x) OVER (ORDER BY x ROWS 1 PRECEDING), sum(x) OVER (ORDER BY x ROWS 2 PRECEDING), sum(x) OVER (ORDER BY x ROWS 1 PRECEDING), row_number() OVER (ORDER BY x ROWS 1 PRECEDING), row_number() OVER (ORDER BY x) " ++ t);
+        defer freeBound(r);
+        try testing.expectEqual(3, r.plan.?.query.window.?.calls.len);
+    }
+    try expectError("SELECT sum(x) OVER (ORDER BY x ROWS x PRECEDING) " ++ t, .binding, &.{ "frame offset", "constant", "x" });
+    try expectError("SELECT sum(x) OVER (ORDER BY x ROWS count(*) PRECEDING) " ++ t, .binding, &.{"window frames"});
+    try expectError("SELECT sum(x) OVER (ORDER BY x ROWS row_number() OVER () PRECEDING) " ++ t, .binding, &.{"window frames"});
+    try expectError("SELECT sum(x) OVER (ORDER BY x ROWS 'a' PRECEDING) " ++ t, .type, &.{});
+    try expectError("SELECT sum(x) OVER (ORDER BY x ROWS true PRECEDING) " ++ t, .type, &.{ "frame offset", "BOOLEAN" });
+    try expectError("SELECT (SELECT sum(y) OVER (ORDER BY y ROWS x PRECEDING) FROM (VALUES (1)) AS i(y)) " ++ t, .binding, &.{});
+    try expectError("SELECT sum(x) OVER (ORDER BY x, s RANGE 1 PRECEDING) " ++ t, .binding, &.{ "RANGE", "ORDER BY" });
+    try expectError("SELECT sum(x) OVER (RANGE BETWEEN CURRENT ROW AND 1 FOLLOWING) " ++ t, .binding, &.{ "RANGE", "ORDER BY" });
+    try expectError("SELECT sum(x) OVER (ORDER BY s RANGE 1 PRECEDING) " ++ t, .type, &.{ "RANGE", "VARCHAR" });
+    try expectError("SELECT sum(x) OVER (ORDER BY x RANGE 'a' PRECEDING) " ++ t, .type, &.{"RANGE"});
+    try expectError("SELECT sum(x) OVER (ORDER BY x RANGE s PRECEDING) " ++ t, .binding, &.{"constant"});
+    try expectError("SELECT sum(x) OVER (ORDER BY x RANGE true PRECEDING) " ++ t, .type, &.{ "RANGE", "BOOLEAN" });
+    try expectError("SELECT sum(x) OVER (GROUPS CURRENT ROW) " ++ t, .binding, &.{ "GROUPS", "ORDER BY" });
+    // Without offsets, RANGE and ROWS need no window order.
+    try expectColumns("SELECT sum(x) OVER (RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS a, sum(x) OVER (ROWS UNBOUNDED PRECEDING) AS b " ++ t, "a | b", "DECIMAL(38,0) | DECIMAL(38,0)");
 }
 
 test "window functions: identical calls once, shared inputs, aliases, constants" {

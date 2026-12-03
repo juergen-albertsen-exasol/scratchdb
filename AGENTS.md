@@ -504,6 +504,15 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `SELECT`, `VALUES` or `WITH` starts a scalar subquery; `EXISTS (`, `IN
    (` with a query, and `ANY`/`SOME`/`ALL (` after a comparison operator
    are the other subquery forms (`ANY` and `SOME` stay names elsewhere).
+   A call's window (`ast.Over`) is `OVER name` (`named_only`) or `OVER
+   ([base name] [PARTITION BY] [ORDER BY] [frame])`; a frame
+   (`ast.Frame`) is `ROWS`/`RANGE`/`GROUPS` with bounds and `EXCLUDE`,
+   its bound order checked here (`syntax`); an offset before `AND` is
+   parsed above `AND`'s precedence, as `BETWEEN` bounds are. `IGNORE
+   NULLS`/`RESPECT NULLS` after the last argument or after `)` set
+   `call.nulls` (only with `NULLS` after it: `lag(x) ignore` is an
+   alias). `SELECT` takes `WINDOW name AS (...), ...` after `HAVING`
+   (`Select.windows`). None of these words is reserved but `WINDOW`.
 3. `plan/binder.zig` resolves names (case-insensitive, exact spelling wins),
    types every expression, adapts quoted literals to their context, makes
    conversions explicit `cast` nodes, and names output columns. A Parquet
@@ -550,6 +559,19 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    keys, then the level columns the projections use) and the calls over
    input indexes; the projections are rewritten over `inputs` ++ one
    result column per call (`decorrelate.mapExpr` with `window_base`).
+   Every `SELECT` resolves its `WINDOW` definitions first
+   (`namedWindows`, each merged onto the one it builds on by
+   `resolveOver` with PostgreSQL's rules) into `Binder.windows`, which
+   only that `SELECT`'s calls see; after its `ORDER BY` every definition
+   is bound once more for its errors (grouped check included) and
+   dropped. `windowFrame` gives each call a `bound.Frame` (the default
+   `RANGE UNBOUNDED PRECEDING .. CURRENT ROW` without a frame clause, and
+   always for functions that ignore frames); offsets are constant
+   expressions bound like `LIMIT` values (`constantExpr`): `ROWS`/`GROUPS`
+   ones cast to `BIGINT`, `RANGE` ones to `range_type` (`DOUBLE`, or
+   `DECIMAL(38,s)` with the larger scale of key and offset). Calls that
+   differ in frame or `IGNORE NULLS` are different calls; they still
+   share a specification (one sort) at execution.
    A `FROM` list (`Binder.fromList`) is bound item by item and combined
    left to right as cross joins; a join becomes a `bound.Join` source whose
    inputs are query levels with identity projections. Its output row is
@@ -638,12 +660,27 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    every row with its results into the stage of the projections. The
    window copies its rows into chunks; per specification (calls with the
    same partition and order keys) it sorts row positions, finds partition
-   and peer boundaries, and fills one result column per call; aggregates
-   use `aggregate.States` (hash aggregation's per-group states, split out
-   of `Aggregate`) with one group per partition: whole partitions get one
-   `finalize`, the default frame `update` and `finalize` per peer group,
-   never resetting a state (so an extension's `finalize` must not change
-   it). Aggregation, the window and sort
+   and peer boundaries (and each row's peer group, `group_of`), and fills
+   one result column per call. Frame offsets are evaluated once, before
+   any call (NULL, negative and NaN are `execution` errors). For a call
+   over a frame, `computeBounds` gives every sorted row its `[start, end)`
+   (`ROWS` and `GROUPS` by arithmetic, `RANGE` offsets with one forward
+   pointer per bound over keys in `range_type`; NULL keys get their peer
+   group, sums beyond `i128` reach every row in that direction), and an
+   exclusion cuts it into at most three pieces. `first_value`,
+   `last_value` and `nth_value` read the pieces (with `IGNORE NULLS`
+   through a prefix count of non-NULL rows, as `lag`/`lead` do).
+   Aggregates use `aggregate.States` (hash aggregation's per-group
+   states, split out of `Aggregate`) on one of four paths: whole
+   partitions (one `finalize` each); a growing frame (start `UNBOUNDED
+   PRECEDING`, no exclusion: rows added as the end moves, `finalize` per
+   distinct end, never resetting a state, so an extension's `finalize`
+   must not change it); any other frame through a segment tree (fanout
+   16, built over all sorted rows with `update` for level 1 and
+   `States.combine` above), whose pieces feed a fresh state per output
+   row, ragged ends as rows and whole nodes by `combine`, batched per
+   output batch; and for `DISTINCT` over such frames, every row of every
+   frame again (O(n × frame)). Aggregation, the window and sort
    are the breakers: the sort copies every row it gets (top-N with a
    `LIMIT`: only `limit + offset` rows in a heap), and when the source has
    ended, `finish` pushes the sorted rows on without the hidden keys. Every push returns a `Flow`;
@@ -701,6 +738,9 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    per batch with a state pointer per row (rows with a NULL argument
    dropped first unless it set `receive_nulls`), `finalize` per output
    batch, `destroy` for every state when the level ends, also after errors.
+   Its required `combine` (a null pointer fails `LOAD`) merges states for
+   window aggregates over sliding frames (the segment tree); it must leave
+   its sources unchanged.
    During aggregate calls the host's `alloc` serves the database's
    allocator (states own memory across calls); during scalar calls, the
    batch arena. Errors fill a `types.Diagnostic` (category,

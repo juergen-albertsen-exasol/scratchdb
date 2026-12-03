@@ -1,33 +1,52 @@
-//! The window operator (design D5 of zig-window-functions): a pipeline
-//! breaker between a level's first stage (filter or `HAVING`, then the
-//! projection of `Window.inputs`) and its second (the projections). As a
-//! sink it copies every pushed row (strings included) into chunks in its
-//! own storage and lists the rows in arrival order.
+//! The window operator (design D5 of zig-window-functions, D4–D8 of
+//! window-frames): a pipeline breaker between a level's first stage
+//! (filter or `HAVING`, then the projection of `Window.inputs`) and its
+//! second (the projections). As a sink it copies every pushed row (strings
+//! included) into chunks in its own storage and lists the rows in arrival
+//! order.
 //!
-//! `finish` computes the calls one *specification* at a time: calls with
-//! the same `PARTITION BY` and `ORDER BY` share one sort of row positions
-//! (by the partition columns, then the order keys) and one pass that finds
+//! `finish` first evaluates the frame offsets, once (design D5). It then
+//! computes the calls one *specification* at a time: calls with the same
+//! `PARTITION BY` and `ORDER BY` share one sort of row positions (by the
+//! partition columns, then the order keys) and one pass that finds
 //! partition and peer boundaries (`hash.equalAt` on the partition columns,
-//! so NULL equals NULL; `sort.orderAt` on the order keys). Each call fills
-//! a result column indexed by arrival position: ranks from the
-//! boundaries, `lag`/`lead` from the row `offset` positions away within
-//! the partition, aggregates through `aggregate.States` with one group per
-//! partition (whole partitions: every row, then one `finalize`; the
-//! default frame: per peer group, `update` then `finalize`, never
-//! resetting the state). Then the rows go downstream in the last
-//! specification's order, in batches of `batch_size`: the input columns,
-//! then one column per call. `stop` is honored.
+//! so NULL equals NULL; `sort.orderAt` on the order keys) and each row's
+//! peer group. Each call fills a result column indexed by arrival
+//! position:
+//! - ranks, `ntile`, `percent_rank` and `cume_dist` from the boundaries;
+//! - `lag`/`lead` from the row `offset` positions away within the
+//!   partition (with `IGNORE NULLS`: `offset` non-NULL values away);
+//! - for the functions over a frame, the frame bounds of every row first
+//!   (`computeBounds`, design D4): `[start, end)` in sorted order, then up
+//!   to three pieces after the exclusion;
+//! - `first_value`, `last_value`, `nth_value` from the pieces;
+//! - aggregates through `aggregate.States` (design D6) on one of four
+//!   paths: whole partitions (every row, one `finalize` per partition), a
+//!   growing frame (rows added as the frame end moves, `finalize` per
+//!   distinct end, never resetting), a segment tree of fanout 16 over the
+//!   sorted rows (`update` for ragged ends, `combine` for whole nodes, per
+//!   output batch), or, for `DISTINCT` over sliding frames, every row of
+//!   every frame again.
+//!
+//! Then the rows go downstream in the last specification's order, in
+//! batches of `batch_size`: the input columns, then one column per call.
+//! `stop` is honored.
 //!
 //! Memory: chunks, results and aggregate states come from the allocator
 //! given to `init` (the session's accounting allocator) and live until
-//! `deinit`; per-batch work lives in an arena reset between batches.
+//! `deinit`; frame bounds, trees and per-row lists of one call live until
+//! that call is done; per-batch work lives in arenas reset between
+//! batches.
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("../types.zig");
+const ast = @import("../sql/ast.zig");
 const bound = @import("../plan/bound.zig");
 const vector = @import("vector.zig");
 const sort = @import("sort.zig");
 const hash = @import("hash.zig");
 const aggregate = @import("aggregate.zig");
+const eval_mod = @import("eval.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Sink = vector.Sink;
@@ -44,10 +63,89 @@ const Ref = struct { chunk: u32, row: u32 };
 /// Row positions are `u32`; one is kept free.
 const max_rows: usize = std.math.maxInt(u32) - 1;
 
+/// Tests only: sliding aggregates without `DISTINCT` recompute every frame
+/// instead of using the segment tree, to compare the two.
+pub var test_force_recompute = false;
+
+/// What the sort of one specification found (design D4 of window-frames).
+const Spec = struct {
+    /// Row positions in sorted order.
+    positions: []const u32,
+    /// Partition starts in sorted order, then `n`.
+    parts: []const u32,
+    /// Peer group starts in sorted order, then `n`; every partition start
+    /// is one.
+    peers: []const u32,
+    /// Per sorted index: its peer group (index into `peers`).
+    group_of: []const u32,
+};
+
+/// The value of a frame offset, evaluated once (design D5): a row or group
+/// count, or a `RANGE` offset in the frame's `range_type`.
+const Offset = union(enum) { none, count: u64, int: i128, float: f64 };
+
+const Offsets = struct { start: Offset = .none, end: Offset = .none };
+
+/// The order keys of a `RANGE` frame with an offset, per sorted index, in
+/// its `range_type`: `DECIMAL(38,s)` values or doubles.
+const RangeKeys = struct {
+    valid: []const bool,
+    ints: []const i128 = &.{},
+    floats: []const f64 = &.{},
+    descending: bool,
+};
+
+/// A half-open range of sorted indexes.
+const Piece = struct { a: u32, b: u32 };
+
+/// The frames of one call: per sorted index, `[start, end)` (empty when
+/// `start >= end`), and the exclusion.
+const Frames = struct {
+    start: []const u32,
+    end: []const u32,
+    exclude: ast.FrameExclude,
+    spec: *const Spec,
+
+    /// Row `k`'s frame after the exclusion: at most three pieces, in
+    /// window order.
+    fn pieces(f: *const Frames, k: u32, buf: *[3]Piece) []const Piece {
+        return framePieces(f.start[k], f.end[k], k, f.exclude, f.spec, buf);
+    }
+};
+
+fn framePieces(fs: u32, fe: u32, k: u32, exclude: ast.FrameExclude, spec: *const Spec, buf: *[3]Piece) []const Piece {
+    var count: usize = 0;
+    if (fs >= fe) return buf[0..0];
+    const add = struct {
+        fn f(b: *[3]Piece, c: *usize, a: u32, e: u32) void {
+            if (a >= e) return;
+            b[c.*] = .{ .a = a, .b = e };
+            c.* += 1;
+        }
+    }.f;
+    switch (exclude) {
+        .no_others => add(buf, &count, fs, fe),
+        .current_row => {
+            add(buf, &count, fs, @min(fe, k));
+            add(buf, &count, @max(fs, k + 1), fe);
+        },
+        .group, .ties => {
+            const g = spec.group_of[k];
+            const gs = spec.peers[g];
+            const ge = spec.peers[g + 1];
+            add(buf, &count, fs, @min(fe, gs));
+            if (exclude == .ties and fs <= k and k < fe) add(buf, &count, k, k + 1);
+            add(buf, &count, @max(fs, ge), fe);
+        },
+    }
+    return buf[0..count];
+}
+
 pub const Window = struct {
     gpa: std.mem.Allocator,
     d: *Diagnostic,
     text: []const u8,
+    subqueries: ?eval_mod.Subqueries,
     window: *const bound.Window,
     input_types: []SqlType,
     storage: std.heap.ArenaAllocator,
@@ -55,10 +153,10 @@ pub const Window = struct {
     chunks: std.ArrayList([]Vector) = .empty,
     refs: std.ArrayList(Ref) = .empty,
 
-    pub fn init(gpa: std.mem.Allocator, w: *const bound.Window, text: []const u8, d: *Diagnostic) Error!Window {
+    pub fn init(gpa: std.mem.Allocator, w: *const bound.Window, text: []const u8, d: *Diagnostic, subqueries: ?eval_mod.Subqueries) Error!Window {
         const input_types = try gpa.alloc(SqlType, w.inputs.len);
         for (input_types, w.inputs) |*t, e| t.* = e.type;
-        return .{ .gpa = gpa, .d = d, .text = text, .window = w, .input_types = input_types, .storage = .init(gpa), .batch_arena = .init(gpa) };
+        return .{ .gpa = gpa, .d = d, .text = text, .subqueries = subqueries, .window = w, .input_types = input_types, .storage = .init(gpa), .batch_arena = .init(gpa) };
     }
 
     pub fn deinit(w: *Window) void {
@@ -92,16 +190,25 @@ pub const Window = struct {
         return &w.chunks.items[r.chunk][c];
     }
 
+    /// The value of input column `c` at sorted position `pos`.
+    fn valueAt(w: *const Window, pos: u32, c: u32) Value {
+        const r = w.refs.items[pos];
+        return w.column(r, c).get(r.row);
+    }
+
     /// Computes every call and pushes the rows downstream (design D5).
     pub fn finish(w: *Window, downstream: Sink) Error!void {
         const n: u32 = @intCast(w.refs.items.len);
         if (n == 0) return;
         const calls = w.window.calls;
+        const offsets = try w.evalOffsets();
         const results = try w.storage.allocator().alloc(Vector, calls.len);
         for (results, calls) |*r, c| r.* = try Vector.init(w.storage.allocator(), c.type, n);
 
         const positions = try w.gpa.alloc(u32, n);
         defer w.gpa.free(positions);
+        const group_of = try w.gpa.alloc(u32, n);
+        defer w.gpa.free(group_of);
         var parts: std.ArrayList(u32) = .empty;
         defer parts.deinit(w.gpa);
         var peers: std.ArrayList(u32) = .empty;
@@ -125,15 +232,61 @@ pub const Window = struct {
             for (positions, 0..) |*p, k| p.* = @intCast(k);
             const ctx: SortContext = .{ .w = w, .partition = first.partition, .order = first.order };
             std.sort.pdq(u32, positions, ctx, SortContext.lessThan);
-            try w.boundaries(positions, first, &parts, &peers);
-            for (spec_calls.items) |ci| try w.compute(ci, results, positions, parts.items, peers.items);
+            try w.boundaries(positions, first, &parts, &peers, group_of);
+            const spec: Spec = .{ .positions = positions, .parts = parts.items, .peers = peers.items, .group_of = group_of };
+            for (spec_calls.items) |ci| try w.compute(ci, results, &spec, offsets[ci]);
         }
         try w.emit(downstream, results, positions);
     }
 
+    /// Every frame offset's value (design D5): evaluated once, before any
+    /// call is computed; NULL, negative and NaN offsets are errors.
+    fn evalOffsets(w: *Window) Error![]Offsets {
+        const calls = w.window.calls;
+        const out = try w.storage.allocator().alloc(Offsets, calls.len);
+        _ = w.batch_arena.reset(.retain_capacity);
+        const ec: eval_mod.Context = .{ .arena = w.batch_arena.allocator(), .d = w.d, .text = w.text, .subqueries = w.subqueries };
+        for (calls, out) |*c, *o| {
+            o.* = .{};
+            if (!c.function.usesFrame()) continue;
+            o.start = try w.offsetValue(&ec, c.frame.start.offset, "starting");
+            o.end = try w.offsetValue(&ec, c.frame.end.offset, "ending");
+        }
+        return out;
+    }
+
+    fn offsetValue(w: *Window, ec: *const eval_mod.Context, e: ?*const bound.Expr, which: []const u8) Error!Offset {
+        const expr = e orelse return .none;
+        const one: Batch = .{ .len = 1, .columns = &.{} };
+        const v = (try eval_mod.eval(ec, expr, &one, .{ .count = 1 })).get(0);
+        const text = expr.span.text(w.text);
+        switch (v) {
+            .null => return w.d.fail(.execution, "frame {s} offset must not be NULL: {s}", .{ which, text }),
+            .int => |i| {
+                if (i < 0) return w.negative(which, text);
+                return .{ .count = @intCast(i) };
+            },
+            .decimal => |x| {
+                if (x < 0) return w.negative(which, text);
+                return .{ .int = x };
+            },
+            .double => |f| {
+                if (std.math.isNan(f)) return w.d.fail(.execution, "frame {s} offset must not be NaN: {s}", .{ which, text });
+                if (f < 0) return w.negative(which, text);
+                return .{ .float = f };
+            },
+            else => return w.d.fail(.internal, "frame offset {s} has an unexpected type", .{text}),
+        }
+    }
+
+    fn negative(w: *Window, which: []const u8, text: []const u8) Error {
+        return w.d.fail(.execution, "frame {s} offset must not be negative: {s}", .{ which, text });
+    }
+
     /// Partition and peer group starts in sorted order, each list ending
-    /// with `n`; every partition start is also a peer group start.
-    fn boundaries(w: *const Window, positions: []const u32, spec: *const bound.WindowCall, parts: *std.ArrayList(u32), peers: *std.ArrayList(u32)) Error!void {
+    /// with `n`; every partition start is also a peer group start. Fills
+    /// `group_of` with each sorted index's peer group.
+    fn boundaries(w: *const Window, positions: []const u32, spec: *const bound.WindowCall, parts: *std.ArrayList(u32), peers: *std.ArrayList(u32), group_of: []u32) Error!void {
         parts.clearRetainingCapacity();
         peers.clearRetainingCapacity();
         const refs = w.refs.items;
@@ -141,6 +294,7 @@ pub const Window = struct {
             if (k == 0) {
                 try parts.append(w.gpa, 0);
                 try peers.append(w.gpa, 0);
+                group_of[0] = 0;
                 continue;
             }
             const prev = refs[positions[k - 1]];
@@ -154,6 +308,7 @@ pub const Window = struct {
             } else if (w.orderKeys(spec.order, prev, cur) != .eq) {
                 try peers.append(w.gpa, @intCast(k));
             }
+            group_of[k] = @intCast(peers.items.len - 1);
         }
         try parts.append(w.gpa, @intCast(positions.len));
         try peers.append(w.gpa, @intCast(positions.len));
@@ -196,9 +351,12 @@ pub const Window = struct {
     };
 
     /// Fills `results[ci]` for every row.
-    fn compute(w: *Window, ci: u32, results: []Vector, positions: []const u32, parts: []const u32, peers: []const u32) Error!void {
+    fn compute(w: *Window, ci: u32, results: []Vector, spec: *const Spec, offsets: Offsets) Error!void {
         const call = &w.window.calls[ci];
         const out = &results[ci];
+        const positions = spec.positions;
+        const parts = spec.parts;
+        const peers = spec.peers;
         switch (call.function) {
             .row_number => for (0..parts.len - 1) |pi| {
                 const ps = parts[pi];
@@ -219,13 +377,29 @@ pub const Window = struct {
                     for (gs..peers[gi + 1]) |k| setInt(out, positions[k], v);
                 }
             },
-            .lag, .lead => try w.offsets(call, out, positions, parts),
-            .aggregate => try w.aggregates(call, out, positions, parts, peers),
+            .lag, .lead => if (call.ignore_nulls) try w.offsetsIgnoringNulls(call, out, spec) else try w.lagLead(call, out, spec),
+            .ntile => try w.ntile(call, out, spec),
+            .percent_rank, .cume_dist => w.distribution(call, out, spec),
+            .first_value, .last_value, .nth_value, .aggregate => {
+                const start = try w.gpa.alloc(u32, positions.len);
+                defer w.gpa.free(start);
+                const end = try w.gpa.alloc(u32, positions.len);
+                defer w.gpa.free(end);
+                try w.frameBounds(call, spec, offsets, start, end);
+                const frames: Frames = .{ .start = start, .end = end, .exclude = call.frame.exclude, .spec = spec };
+                if (call.function == .aggregate) {
+                    try w.aggregates(call, out, spec, &frames);
+                } else {
+                    try w.values(call, out, spec, &frames);
+                }
+            },
         }
     }
 
-    fn offsets(w: *Window, call: *const bound.WindowCall, out: *Vector, positions: []const u32, parts: []const u32) Error!void {
+    fn lagLead(w: *Window, call: *const bound.WindowCall, out: *Vector, spec: *const Spec) Error!void {
         const refs = w.refs.items;
+        const positions = spec.positions;
+        const parts = spec.parts;
         const x_col = call.args[0].kind.column;
         const offset_col = call.args[1].kind.column;
         const default_col: ?u32 = if (call.args.len > 2) call.args[2].kind.column else null;
@@ -250,70 +424,376 @@ pub const Window = struct {
         }
     }
 
-    fn aggregates(w: *Window, call: *const bound.WindowCall, out: *Vector, positions: []const u32, parts: []const u32, peers: []const u32) Error!void {
+    /// The non-NULL rows of argument column `c` (design D8): `nn[k]` is the
+    /// number of them before sorted index `k` (`n + 1` entries), `list`
+    /// their sorted indexes.
+    const NonNull = struct { nn: []u32, list: []u32 };
+
+    fn nonNull(w: *Window, spec: *const Spec, c: u32) Error!NonNull {
+        const n = spec.positions.len;
+        const nn = try w.gpa.alloc(u32, n + 1);
+        errdefer w.gpa.free(nn);
+        var count: u32 = 0;
+        for (spec.positions, 0..) |pos, k| {
+            nn[k] = count;
+            const r = w.refs.items[pos];
+            if (w.column(r, c).isValid(r.row)) count += 1;
+        }
+        nn[n] = count;
+        const list = try w.gpa.alloc(u32, count);
+        var j: u32 = 0;
+        for (0..n) |k| {
+            if (nn[k + 1] > nn[k]) {
+                list[j] = @intCast(k);
+                j += 1;
+            }
+        }
+        return .{ .nn = nn, .list = list };
+    }
+
+    fn freeNonNull(w: *Window, x: NonNull) void {
+        w.gpa.free(x.nn);
+        w.gpa.free(x.list);
+    }
+
+    /// `lag`/`lead` with `IGNORE NULLS` (design D8): `offset` counts only
+    /// rows whose value is not NULL; offset 0 is the current row.
+    fn offsetsIgnoringNulls(w: *Window, call: *const bound.WindowCall, out: *Vector, spec: *const Spec) Error!void {
+        const refs = w.refs.items;
+        const positions = spec.positions;
+        const parts = spec.parts;
+        const x_col = call.args[0].kind.column;
+        const offset_col = call.args[1].kind.column;
+        const default_col: ?u32 = if (call.args.len > 2) call.args[2].kind.column else null;
+        const nn = try w.nonNull(spec, x_col);
+        defer w.freeNonNull(nn);
+        for (0..parts.len - 1) |pi| {
+            const ps = parts[pi];
+            const pe = parts[pi + 1];
+            for (ps..pe) |k| {
+                const pos = positions[k];
+                const r = refs[pos];
+                const offset_value = w.column(r, offset_col).get(r.row);
+                if (offset_value == .null) continue;
+                const offset: i128 = offset_value.int;
+                if (offset == 0) {
+                    copySlot(out, pos, w.column(r, x_col), r.row);
+                    continue;
+                }
+                const back = (offset > 0) == (call.function == .lag);
+                const distance: i128 = @intCast(@abs(offset));
+                const index: i128 = if (back) @as(i128, nn.nn[k]) - distance else @as(i128, nn.nn[k + 1]) + distance - 1;
+                if (index >= nn.nn[ps] and index < nn.nn[pe]) {
+                    const tr = refs[positions[nn.list[@intCast(index)]]];
+                    copySlot(out, pos, w.column(tr, x_col), tr.row);
+                    continue;
+                }
+                if (default_col) |dc| copySlot(out, pos, w.column(r, dc), r.row);
+            }
+        }
+    }
+
+    /// `ntile(n)` (design D8): `n` per row; the first `s % n` buckets get
+    /// one row more.
+    fn ntile(w: *Window, call: *const bound.WindowCall, out: *Vector, spec: *const Spec) Error!void {
+        const n_col = call.args[0].kind.column;
+        const parts = spec.parts;
+        for (0..parts.len - 1) |pi| {
+            const ps = parts[pi];
+            const s: u64 = parts[pi + 1] - ps;
+            for (ps..parts[pi + 1]) |k| {
+                const pos = spec.positions[k];
+                const v = w.valueAt(pos, n_col);
+                if (v == .null) continue;
+                if (v.int < 1) return w.d.fail(.execution, "argument of ntile must be greater than zero, not {d}", .{v.int});
+                const buckets: u64 = @min(@as(u64, @intCast(v.int)), s);
+                const q = s / buckets;
+                const r = s % buckets;
+                const p: u64 = k - ps;
+                const bucket = if (p < r * (q + 1)) p / (q + 1) + 1 else r + (p - r * (q + 1)) / q + 1;
+                setInt(out, pos, @intCast(bucket));
+            }
+        }
+    }
+
+    /// `percent_rank()` and `cume_dist()`.
+    fn distribution(w: *const Window, call: *const bound.WindowCall, out: *Vector, spec: *const Spec) void {
+        _ = w;
+        const parts = spec.parts;
+        for (0..parts.len - 1) |pi| {
+            const ps = parts[pi];
+            const s: f64 = @floatFromInt(parts[pi + 1] - ps);
+            for (ps..parts[pi + 1]) |k| {
+                const g = spec.group_of[k];
+                const v: f64 = if (call.function == .percent_rank)
+                    (if (s == 1) 0.0 else @as(f64, @floatFromInt(spec.peers[g] - ps)) / (s - 1))
+                else
+                    @as(f64, @floatFromInt(spec.peers[g + 1] - ps)) / s;
+                const pos = spec.positions[k];
+                out.data.f64[pos] = v;
+                out.setValid(pos, true);
+            }
+        }
+    }
+
+    /// The frame bounds of every row (design D4).
+    fn frameBounds(w: *Window, call: *const bound.WindowCall, spec: *const Spec, offsets: Offsets, start: []u32, end: []u32) Error!void {
+        const f = call.frame;
+        if (f.units == .range and (offsets.start != .none or offsets.end != .none)) {
+            const keys = try w.rangeKeys(call, spec);
+            defer {
+                w.gpa.free(keys.valid);
+                w.gpa.free(keys.ints);
+                w.gpa.free(keys.floats);
+            }
+            computeBounds(spec, f, offsets, &keys, start, end);
+        } else computeBounds(spec, f, offsets, null, start, end);
+    }
+
+    /// The order key of a `RANGE` frame with an offset, per sorted index,
+    /// in the frame's `range_type`.
+    fn rangeKeys(w: *Window, call: *const bound.WindowCall, spec: *const Spec) Error!RangeKeys {
+        const key = call.order[0];
+        const n = spec.positions.len;
+        const valid = try w.gpa.alloc(bool, n);
+        errdefer w.gpa.free(valid);
+        const rt = call.frame.range_type;
+        const key_scale: u8 = switch (w.input_types[key.column]) {
+            .decimal => |dt| dt.scale,
+            else => 0,
+        };
+        if (rt == .double) {
+            const floats = try w.gpa.alloc(f64, n);
+            errdefer w.gpa.free(floats);
+            for (spec.positions, 0..) |pos, k| {
+                const v = w.valueAt(pos, key.column);
+                valid[k] = v != .null;
+                floats[k] = switch (v) {
+                    .null => 0,
+                    .int => |i| @floatFromInt(i),
+                    .decimal => |x| @as(f64, @floatFromInt(x)) / std.math.pow(f64, 10, @floatFromInt(key_scale)),
+                    .double => |x| x,
+                    else => return w.d.fail(.internal, "a RANGE key of type {f}", .{w.input_types[key.column]}),
+                };
+            }
+            return .{ .valid = valid, .floats = floats, .descending = key.descending };
+        }
+        const scale = rt.decimal.scale;
+        const ints = try w.gpa.alloc(i128, n);
+        errdefer w.gpa.free(ints);
+        for (spec.positions, 0..) |pos, k| {
+            const v = w.valueAt(pos, key.column);
+            valid[k] = v != .null;
+            const raw: i128 = switch (v) {
+                .null => 0,
+                .int => |i| i,
+                .decimal => |x| x,
+                else => return w.d.fail(.internal, "a RANGE key of type {f}", .{w.input_types[key.column]}),
+            };
+            ints[k] = types.decimal.rescale(raw, key_scale, scale, types.sql_type.max_decimal_precision) catch
+                return w.d.fail(.execution, "the RANGE key {s} does not fit {f}", .{ call.span.text(w.text), rt });
+        }
+        return .{ .valid = valid, .ints = ints, .descending = key.descending };
+    }
+
+    /// `first_value`, `last_value` and `nth_value` over the frame pieces
+    /// (design D8).
+    fn values(w: *Window, call: *const bound.WindowCall, out: *Vector, spec: *const Spec, frames: *const Frames) Error!void {
+        const x_col = call.args[0].kind.column;
+        var nn: ?NonNull = null;
+        defer if (nn) |x| w.freeNonNull(x);
+        if (call.ignore_nulls) nn = try w.nonNull(spec, x_col);
+        var buf: [3]Piece = undefined;
+        for (spec.positions, 0..) |pos, kk| {
+            const k: u32 = @intCast(kk);
+            const ps = frames.pieces(k, &buf);
+            const target: ?u32 = switch (call.function) {
+                .first_value => for (ps) |p| {
+                    if (nn) |x| {
+                        if (x.nn[p.b] > x.nn[p.a]) break x.list[x.nn[p.a]];
+                    } else break p.a;
+                } else null,
+                .last_value => blk: {
+                    var i = ps.len;
+                    while (i > 0) {
+                        i -= 1;
+                        const p = ps[i];
+                        if (nn) |x| {
+                            if (x.nn[p.b] > x.nn[p.a]) break :blk x.list[x.nn[p.b] - 1];
+                        } else break :blk p.b - 1;
+                    }
+                    break :blk null;
+                },
+                else => blk: {
+                    const v = w.valueAt(pos, call.args[1].kind.column);
+                    if (v == .null) break :blk null;
+                    if (v.int < 1) return w.d.fail(.execution, "argument of nth_value must be greater than zero, not {d}", .{v.int});
+                    var remaining: u64 = @intCast(v.int);
+                    for (ps) |p| {
+                        const count: u64 = if (nn) |x| x.nn[p.b] - x.nn[p.a] else p.b - p.a;
+                        if (remaining <= count) {
+                            const r: u32 = @intCast(remaining - 1);
+                            break :blk if (nn) |x| x.list[x.nn[p.a] + r] else p.a + r;
+                        }
+                        remaining -= count;
+                    }
+                    break :blk null;
+                },
+            };
+            const t = target orelse continue;
+            const tr = w.refs.items[spec.positions[t]];
+            copySlot(out, pos, w.column(tr, x_col), tr.row);
+        }
+    }
+
+    /// An aggregate over the frames (design D6), on one of four paths.
+    fn aggregates(w: *Window, call: *const bound.WindowCall, out: *Vector, spec: *const Spec, frames: *const Frames) Error!void {
+        const f = call.frame;
+        const agg = &call.function.aggregate;
+        if (f.exclude == .no_others) {
+            const all_peers = call.order.len == 0 and f.units != .rows;
+            if ((f.start.kind == .unbounded_preceding and f.end.kind == .unbounded_following) or all_peers) {
+                return w.wholePartitions(call, out, spec);
+            }
+            if (f.start.kind == .unbounded_preceding) return w.growing(call, out, spec, frames);
+        }
+        if (agg.distinct or (builtin.is_test and test_force_recompute)) return w.sliding(call, out, spec, frames, null);
+        var tree = try Tree.build(w, call, spec);
+        defer tree.deinit();
+        return w.sliding(call, out, spec, frames, &tree);
+    }
+
+    fn aggregateStates(w: *Window, call: *const bound.WindowCall) Error!aggregate.States {
+        return aggregate.States.init(w.gpa, (&call.function.aggregate)[0..1], w.text, w.d);
+    }
+
+    /// Path 1: every row, then one result per partition.
+    fn wholePartitions(w: *Window, call: *const bound.WindowCall, out: *Vector, spec: *const Spec) Error!void {
+        const positions = spec.positions;
+        const parts = spec.parts;
         const partitions: u32 = @intCast(parts.len - 1);
-        var states = try aggregate.States.init(w.gpa, (&call.function.aggregate)[0..1], w.text, w.d);
+        var states = try w.aggregateStates(call);
         defer states.deinit();
         _ = w.batch_arena.reset(.retain_capacity);
         try states.grow(w.batch_arena.allocator(), partitions);
         const storage = w.storage.allocator();
-        if (call.order.len == 0) {
-            // Whole partitions: every row, then one result per partition.
-            var pi: u32 = 0;
-            var start: usize = 0;
-            while (start < positions.len) {
-                _ = w.batch_arena.reset(.retain_capacity);
-                const ba = w.batch_arena.allocator();
-                const end = @min(positions.len, start + vector.batch_size);
-                const ids = try ba.alloc(u32, end - start);
-                for (ids, start..) |*id, k| {
-                    while (k >= parts[pi + 1]) pi += 1;
-                    id.* = pi;
-                }
-                try states.update(ba, 0, try w.gatherArgs(ba, call, positions[start..end]), ids);
-                start = end;
-            }
-            var first: u32 = 0;
-            while (first < partitions) {
-                _ = w.batch_arena.reset(.retain_capacity);
-                const ba = w.batch_arena.allocator();
-                const len = @min(vector.batch_size, partitions - first);
-                const values = try states.finalize(ba, 0, first, len);
-                for (0..len) |i| {
-                    const v = values.get(@intCast(i));
-                    const p = first + @as(u32, @intCast(i));
-                    for (parts[p]..parts[p + 1]) |k| try out.set(storage, positions[k], v);
-                }
-                first += len;
-            }
-            return;
-        }
-        // The default frame: per peer group, add its rows to the
-        // partition's state, then read the result for all of them.
         var pi: u32 = 0;
-        var used: usize = 0;
-        for (0..peers.len - 1) |gi| {
-            const gs = peers[gi];
-            const ge = peers[gi + 1];
-            while (gs >= parts[pi + 1]) pi += 1;
-            // Reset now and then: each group allocates a little.
-            if (used >= vector.batch_size) {
-                _ = w.batch_arena.reset(.retain_capacity);
-                used = 0;
-            }
-            used += ge - gs + 1;
+        var start: usize = 0;
+        while (start < positions.len) {
+            _ = w.batch_arena.reset(.retain_capacity);
             const ba = w.batch_arena.allocator();
-            var start: usize = gs;
-            while (start < ge) {
-                const end = @min(ge, start + vector.batch_size);
-                const ids = try ba.alloc(u32, end - start);
-                @memset(ids, pi);
-                try states.update(ba, 0, try w.gatherArgs(ba, call, positions[start..end]), ids);
-                start = end;
+            const end = @min(positions.len, start + vector.batch_size);
+            const ids = try ba.alloc(u32, end - start);
+            for (ids, start..) |*id, k| {
+                while (k >= parts[pi + 1]) pi += 1;
+                id.* = pi;
             }
-            const values = try states.finalize(ba, 0, pi, 1);
-            const v = values.get(0);
-            for (gs..ge) |k| try out.set(storage, positions[k], v);
+            try states.update(ba, 0, try w.gatherArgs(ba, call, positions[start..end]), ids);
+            start = end;
+        }
+        var first: u32 = 0;
+        while (first < partitions) {
+            _ = w.batch_arena.reset(.retain_capacity);
+            const ba = w.batch_arena.allocator();
+            const len = @min(vector.batch_size, partitions - first);
+            const values_out = try states.finalize(ba, 0, first, len);
+            for (0..len) |i| {
+                const v = values_out.get(@intCast(i));
+                const p = first + @as(u32, @intCast(i));
+                for (parts[p]..parts[p + 1]) |k| try out.set(storage, positions[k], v);
+            }
+            first += len;
+        }
+    }
+
+    /// Path 2: the frame starts at the partition's first row and its end
+    /// never moves back. Rows are added to the partition's state as the
+    /// end moves; the result is read once per distinct end, never
+    /// resetting the state (so `finalize` must leave it unchanged).
+    fn growing(w: *Window, call: *const bound.WindowCall, out: *Vector, spec: *const Spec, frames: *const Frames) Error!void {
+        const positions = spec.positions;
+        const parts = spec.parts;
+        var states = try w.aggregateStates(call);
+        defer states.deinit();
+        _ = w.batch_arena.reset(.retain_capacity);
+        try states.grow(w.batch_arena.allocator(), @intCast(parts.len - 1));
+        const storage = w.storage.allocator();
+        var used: usize = 0;
+        for (0..parts.len - 1) |pi_usize| {
+            const pi: u32 = @intCast(pi_usize);
+            const ps = parts[pi];
+            var upto: u32 = ps;
+            var value: ?Value = null;
+            for (ps..parts[pi + 1]) |k| {
+                const fe = @max(frames.end[k], ps);
+                if (fe > upto) {
+                    // Reset now and then: each step allocates a little. The
+                    // value is read again below, so none is kept across it.
+                    if (used >= vector.batch_size) {
+                        _ = w.batch_arena.reset(.retain_capacity);
+                        used = 0;
+                    }
+                    used += fe - upto + 1;
+                    const ba = w.batch_arena.allocator();
+                    var start = upto;
+                    while (start < fe) {
+                        const end = @min(fe, start + vector.batch_size);
+                        const ids = try ba.alloc(u32, end - start);
+                        @memset(ids, pi);
+                        try states.update(ba, 0, try w.gatherArgs(ba, call, positions[start..end]), ids);
+                        start = end;
+                    }
+                    upto = fe;
+                    value = null;
+                }
+                if (value == null) {
+                    used += 1;
+                    value = (try states.finalize(w.batch_arena.allocator(), 0, pi, 1)).get(0);
+                }
+                try out.set(storage, positions[k], value.?);
+            }
+        }
+    }
+
+    /// Paths 3 and 4: per output batch, one fresh state per row, fed the
+    /// frame's rows and (with a tree) its whole nodes, then finalized.
+    /// Without a tree (`DISTINCT`), every row of every frame is fed.
+    fn sliding(w: *Window, call: *const bound.WindowCall, out: *Vector, spec: *const Spec, frames: *const Frames, tree: ?*const Tree) Error!void {
+        const positions = spec.positions;
+        const storage = w.storage.allocator();
+        var scratch: std.heap.ArenaAllocator = .init(w.gpa);
+        defer scratch.deinit();
+        var feed: Feed = .{ .w = w, .call = call, .spec = spec, .scratch = &scratch, .tree = tree };
+        defer {
+            feed.rows.deinit(w.gpa);
+            feed.nodes.deinit(w.gpa);
+        }
+        var kb: usize = 0;
+        while (kb < positions.len) {
+            const ke = @min(positions.len, kb + vector.batch_size);
+            const len: u32 = @intCast(ke - kb);
+            _ = w.batch_arena.reset(.retain_capacity);
+            const ba = w.batch_arena.allocator();
+            var states = try w.aggregateStates(call);
+            defer states.deinit();
+            try states.grow(ba, len);
+            feed.states = &states;
+            feed.rows.clearRetainingCapacity();
+            feed.nodes.clearRetainingCapacity();
+            var buf: [3]Piece = undefined;
+            for (kb..ke) |kk| {
+                const k: u32 = @intCast(kk);
+                const g: u32 = @intCast(kk - kb);
+                for (frames.pieces(k, &buf)) |p| {
+                    if (tree) |t| try t.decompose(&feed, p, g) else {
+                        for (p.a..p.b) |r| try feed.row(@intCast(r), g);
+                    }
+                }
+            }
+            try feed.flush();
+            const values_out = try states.finalize(ba, 0, 0, len);
+            for (0..len) |i| try out.set(storage, positions[kb + i], values_out.get(@intCast(i)));
+            kb = ke;
         }
     }
 
@@ -361,6 +841,315 @@ pub const Window = struct {
     }
 };
 
+/// What one output batch of a sliding aggregate feeds into its result
+/// states: rows (sorted indexes) and tree nodes, each with the result
+/// group, buffered and sent in calls of at most `batch_size`.
+const Feed = struct {
+    w: *Window,
+    call: *const bound.WindowCall,
+    spec: *const Spec,
+    scratch: *std.heap.ArenaAllocator,
+    tree: ?*const Tree,
+    states: *aggregate.States = undefined,
+    rows: std.ArrayList([2]u32) = .empty,
+    nodes: std.ArrayList([2]u32) = .empty,
+
+    fn row(f: *Feed, k: u32, g: u32) Error!void {
+        if (f.rows.items.len == vector.batch_size) try f.flushRows();
+        try f.rows.append(f.w.gpa, .{ k, g });
+    }
+
+    fn node(f: *Feed, id: u32, g: u32) Error!void {
+        if (f.nodes.items.len == vector.batch_size) try f.flushNodes();
+        try f.nodes.append(f.w.gpa, .{ id, g });
+    }
+
+    fn flush(f: *Feed) Error!void {
+        try f.flushRows();
+        try f.flushNodes();
+    }
+
+    fn flushRows(f: *Feed) Error!void {
+        const m = f.rows.items.len;
+        if (m == 0) return;
+        defer {
+            f.rows.clearRetainingCapacity();
+            _ = f.scratch.reset(.retain_capacity);
+        }
+        const a = f.scratch.allocator();
+        const positions = try a.alloc(u32, m);
+        const ids = try a.alloc(u32, m);
+        for (f.rows.items, positions, ids) |rg, *p, *id| {
+            p.* = f.spec.positions[rg[0]];
+            id.* = rg[1];
+        }
+        try f.states.update(a, 0, try f.w.gatherArgs(a, f.call, positions), ids);
+    }
+
+    fn flushNodes(f: *Feed) Error!void {
+        const m = f.nodes.items.len;
+        if (m == 0) return;
+        defer {
+            f.nodes.clearRetainingCapacity();
+            _ = f.scratch.reset(.retain_capacity);
+        }
+        const a = f.scratch.allocator();
+        const src = try a.alloc(u32, m);
+        const dst = try a.alloc(u32, m);
+        for (f.nodes.items, src, dst) |ng, *s, *d| {
+            s.* = ng[0];
+            d.* = ng[1];
+        }
+        try f.states.combine(a, 0, &f.tree.?.states, src, dst);
+    }
+};
+
+/// A segment tree over the sorted rows of a specification (design D6):
+/// level 0 is the rows, level `j + 1` has one state per `fanout` entries of
+/// level `j`. All levels live in one `States`, level by level.
+const Tree = struct {
+    const fanout = 16;
+    const max_levels = 9;
+
+    states: aggregate.States,
+    /// Levels 1..: the first group id and the number of nodes.
+    levels: [max_levels]struct { base: u32, len: u32 } = undefined,
+    level_count: u32 = 0,
+
+    fn build(w: *Window, call: *const bound.WindowCall, spec: *const Spec) Error!Tree {
+        const n: u32 = @intCast(spec.positions.len);
+        var t: Tree = .{ .states = try w.aggregateStates(call) };
+        errdefer t.states.deinit();
+        var total: u32 = 0;
+        var len = n;
+        while (len > 1) {
+            len = (len + fanout - 1) / fanout;
+            t.levels[t.level_count] = .{ .base = total, .len = len };
+            t.level_count += 1;
+            total += len;
+        }
+        _ = w.batch_arena.reset(.retain_capacity);
+        try t.states.grow(w.batch_arena.allocator(), total);
+        if (t.level_count == 0) return t;
+        // Level 1 from the rows.
+        var start: u32 = 0;
+        while (start < n) {
+            _ = w.batch_arena.reset(.retain_capacity);
+            const ba = w.batch_arena.allocator();
+            const end = @min(n, start + vector.batch_size);
+            const ids = try ba.alloc(u32, end - start);
+            for (ids, start..) |*id, k| id.* = @intCast(k / fanout);
+            try t.states.update(ba, 0, try w.gatherArgs(ba, call, spec.positions[start..end]), ids);
+            start = end;
+        }
+        // Each further level from the one below.
+        for (1..t.level_count) |j| {
+            const below = t.levels[j - 1];
+            const here = t.levels[j];
+            var i: u32 = 0;
+            while (i < below.len) {
+                _ = w.batch_arena.reset(.retain_capacity);
+                const ba = w.batch_arena.allocator();
+                const end = @min(below.len, i + vector.batch_size);
+                const src = try ba.alloc(u32, end - i);
+                const dst = try ba.alloc(u32, end - i);
+                for (src, dst, i..) |*s, *d, x| {
+                    s.* = below.base + @as(u32, @intCast(x));
+                    d.* = here.base + @as(u32, @intCast(x / fanout));
+                }
+                try t.states.combine(ba, 0, &t.states, src, dst);
+                i = end;
+            }
+        }
+        return t;
+    }
+
+    fn deinit(t: *Tree) void {
+        t.states.deinit();
+    }
+
+    /// Feeds the rows of `p` into group `g`: ragged ends as rows (level 0)
+    /// or nodes, whole nodes from the highest level that has them.
+    fn decompose(t: *const Tree, f: *Feed, p: Piece, g: u32) Error!void {
+        var l = p.a;
+        var r = p.b;
+        // Level 0: rows.
+        while (l < r and l % fanout != 0) : (l += 1) try f.row(l, g);
+        while (l < r and r % fanout != 0) {
+            r -= 1;
+            try f.row(r, g);
+        }
+        l /= fanout;
+        r /= fanout;
+        var j: usize = 0;
+        while (l < r) : (j += 1) {
+            const level = t.levels[j];
+            if (j + 1 == t.level_count) {
+                // The top level: every node.
+                while (l < r) : (l += 1) try f.node(level.base + l, g);
+                break;
+            }
+            while (l < r and l % fanout != 0) : (l += 1) try f.node(level.base + l, g);
+            while (l < r and r % fanout != 0) {
+                r -= 1;
+                try f.node(level.base + r, g);
+            }
+            l /= fanout;
+            r /= fanout;
+        }
+    }
+};
+
+/// The frame `[start, end)` of every sorted index (design D4); `keys` for
+/// a `RANGE` frame with an offset.
+fn computeBounds(spec: *const Spec, f: bound.Frame, offsets: Offsets, keys: ?*const RangeKeys, start: []u32, end: []u32) void {
+    const parts = spec.parts;
+    for (0..parts.len - 1) |pi| {
+        const ps = parts[pi];
+        const pe = parts[pi + 1];
+        for (ps..pe) |kk| {
+            const k: u32 = @intCast(kk);
+            start[k] = simpleBound(spec, f.units, f.start.kind, offsets.start, true, k, ps, pe);
+            end[k] = simpleBound(spec, f.units, f.end.kind, offsets.end, false, k, ps, pe);
+        }
+        if (keys) |rk| {
+            if (offsets.start != .none) rangeBounds(spec, rk, f.start.kind, offsets.start, true, ps, pe, start);
+            if (offsets.end != .none) rangeBounds(spec, rk, f.end.kind, offsets.end, false, ps, pe, end);
+        }
+    }
+}
+
+/// A bound of row `k` in partition `[ps, pe)` that needs no `RANGE`
+/// offset (one with an offset is filled in by `rangeBounds`).
+fn simpleBound(spec: *const Spec, units: ast.FrameUnits, kind: ast.BoundKind, offset: Offset, is_start: bool, k: u32, ps: u32, pe: u32) u32 {
+    const g = spec.group_of[k];
+    switch (kind) {
+        .unbounded_preceding => return ps,
+        .unbounded_following => return pe,
+        .current_row => return switch (units) {
+            .rows => if (is_start) k else k + 1,
+            else => if (is_start) spec.peers[g] else spec.peers[g + 1],
+        },
+        .preceding, .following => {},
+    }
+    const n: u64 = switch (offset) {
+        .count => |c| c,
+        else => return 0, // RANGE: filled in later
+    };
+    const preceding = kind == .preceding;
+    switch (units) {
+        .rows => {
+            if (preceding) {
+                // Start: row k - n; end: after it.
+                const before: u64 = k - ps;
+                if (is_start) return if (n > before) ps else @intCast(k - n);
+                return if (n > before) ps else @intCast(k + 1 - n);
+            }
+            const after: u64 = pe - k - 1;
+            if (is_start) return if (n > after) pe else @intCast(k + n);
+            return if (n > after) pe else @intCast(k + n + 1);
+        },
+        .groups => {
+            const first = spec.group_of[ps];
+            const last = spec.group_of[pe - 1];
+            if (preceding) {
+                const before: u64 = g - first;
+                if (is_start) return if (n > before) ps else spec.peers[g - @as(u32, @intCast(n))];
+                return if (n > before) ps else spec.peers[g - @as(u32, @intCast(n)) + 1];
+            }
+            const after: u64 = last - g;
+            if (n > after) return pe;
+            const target = g + @as(u32, @intCast(n));
+            return if (is_start) spec.peers[target] else spec.peers[target + 1];
+        },
+        .range => return 0,
+    }
+}
+
+/// Where a `RANGE` bound's target lies: a value, or before or after every
+/// key of the partition (in window order).
+const Target = union(enum) { int: i128, float: f64, before_all, after_all };
+
+/// The `RANGE` bounds with an offset of partition `[ps, pe)` (design D4):
+/// a start is the first row whose key is not before the target, an end
+/// the first row whose key is after it, in window order. Targets grow
+/// with the rows, so one pointer per bound moves forward only. NULL keys
+/// (one peer group at an end of the partition) have their group as the
+/// bound and are never within an offset of a non-NULL key.
+fn rangeBounds(spec: *const Spec, keys: *const RangeKeys, kind: ast.BoundKind, offset: Offset, is_start: bool, ps: u32, pe: u32, out: []u32) void {
+    // The non-NULL keys: [ns, ne).
+    var ns = ps;
+    while (ns < pe and !keys.valid[ns]) ns += 1;
+    var ne = pe;
+    while (ne > ns and !keys.valid[ne - 1]) ne -= 1;
+    // Toward smaller values: PRECEDING in ascending order, FOLLOWING in
+    // descending order.
+    const subtract = (kind == .preceding) != keys.descending;
+    var p = ns;
+    for (ps..pe) |kk| {
+        const k: u32 = @intCast(kk);
+        if (!keys.valid[k]) {
+            const g = spec.group_of[k];
+            out[k] = if (is_start) spec.peers[g] else spec.peers[g + 1];
+            continue;
+        }
+        const target = rangeTarget(keys, k, offset, subtract, is_start);
+        switch (target) {
+            .before_all => {
+                out[k] = ns;
+                continue;
+            },
+            .after_all => {
+                out[k] = ne;
+                continue;
+            },
+            else => {},
+        }
+        while (p < ne) : (p += 1) {
+            const ord = windowOrder(keys, p, target);
+            if (if (is_start) ord != .lt else ord == .gt) break;
+        }
+        out[k] = p;
+    }
+}
+
+/// `key[k] - offset` or `key[k] + offset`. A sum beyond `i128` lies before
+/// or after every key; so does a NaN sum of non-NaN values (infinity minus
+/// infinity), which PostgreSQL counts as within range of every row.
+fn rangeTarget(keys: *const RangeKeys, k: u32, offset: Offset, subtract: bool, is_start: bool) Target {
+    // In window order: toward smaller values is "before" in ascending
+    // order, "after" in descending order.
+    const smaller: Target = if (keys.descending) .after_all else .before_all;
+    const larger: Target = if (keys.descending) .before_all else .after_all;
+    switch (offset) {
+        .int => |n| {
+            const x = keys.ints[k];
+            const r, const carry = if (subtract) @subWithOverflow(x, n) else @addWithOverflow(x, n);
+            if (carry != 0) return if (subtract) smaller else larger;
+            return .{ .int = r };
+        },
+        .float => |n| {
+            const x = keys.floats[k];
+            const r = if (subtract) x - n else x + n;
+            if (std.math.isNan(r) and !std.math.isNan(x)) return if (is_start) .before_all else .after_all;
+            return .{ .float = r };
+        },
+        else => return .before_all,
+    }
+}
+
+/// How key `p` compares to `target` in window order.
+fn windowOrder(keys: *const RangeKeys, p: u32, target: Target) std.math.Order {
+    const ord: std.math.Order = switch (target) {
+        .int => |t| std.math.order(keys.ints[p], t),
+        .float => |t| eval_mod.orderDouble(keys.floats[p], t),
+        // Handled by the caller.
+        .before_all => .gt,
+        .after_all => .lt,
+    };
+    return if (keys.descending) ord.invert() else ord;
+}
+
 /// Whether two calls share a specification: the same partition columns
 /// and order keys.
 fn sameSpec(x: *const bound.WindowCall, y: *const bound.WindowCall) bool {
@@ -392,4 +1181,95 @@ fn copySlot(dst: *Vector, i: u32, src: *const Vector, j: u32) void {
         .f64 => |d| dst.data.f64[i] = d[s],
         .string => |d| dst.data.string[i] = d[s],
     }
+}
+
+// Tests
+
+const testing = std.testing;
+
+/// Two partitions over sorted indexes 0..7: keys 1, 2, 2, 4 and 5, 5, NULL
+/// (NULLs last); peer groups {0}, {1, 2}, {3}, {4, 5}, {6}.
+const test_spec: Spec = .{
+    .positions = &.{ 0, 1, 2, 3, 4, 5, 6 },
+    .parts = &.{ 0, 4, 7 },
+    .peers = &.{ 0, 1, 3, 4, 6, 7 },
+    .group_of = &.{ 0, 1, 1, 2, 3, 3, 4 },
+};
+
+fn expectBounds(f: bound.Frame, offsets: Offsets, keys: ?*const RangeKeys, start: []const u32, end: []const u32) !void {
+    var s: [7]u32 = undefined;
+    var e: [7]u32 = undefined;
+    computeBounds(&test_spec, f, offsets, keys, &s, &e);
+    try testing.expectEqualSlices(u32, start, &s);
+    try testing.expectEqualSlices(u32, end, &e);
+}
+
+fn frame(units: ast.FrameUnits, start: ast.BoundKind, end: ast.BoundKind) bound.Frame {
+    return .{ .units = units, .start = .{ .kind = start }, .end = .{ .kind = end } };
+}
+
+test "frame bounds: ROWS, clipped to the partition" {
+    try expectBounds(frame(.rows, .preceding, .following), .{ .start = .{ .count = 1 }, .end = .{ .count = 1 } }, null, &.{ 0, 0, 1, 2, 4, 4, 5 }, &.{ 2, 3, 4, 4, 6, 7, 7 });
+    try expectBounds(frame(.rows, .unbounded_preceding, .current_row), .{}, null, &.{ 0, 0, 0, 0, 4, 4, 4 }, &.{ 1, 2, 3, 4, 5, 6, 7 });
+    // Both bounds after the row; beyond the partition is empty.
+    try expectBounds(frame(.rows, .following, .following), .{ .start = .{ .count = 2 }, .end = .{ .count = 3 } }, null, &.{ 2, 3, 4, 4, 6, 7, 7 }, &.{ 4, 4, 4, 4, 7, 7, 7 });
+    // Huge offsets saturate.
+    const huge: u64 = std.math.maxInt(u64);
+    try expectBounds(frame(.rows, .preceding, .preceding), .{ .start = .{ .count = huge }, .end = .{ .count = 1 } }, null, &.{ 0, 0, 0, 0, 4, 4, 4 }, &.{ 0, 1, 2, 3, 4, 5, 6 });
+    try expectBounds(frame(.rows, .current_row, .following), .{ .end = .{ .count = huge } }, null, &.{ 0, 1, 2, 3, 4, 5, 6 }, &.{ 4, 4, 4, 4, 7, 7, 7 });
+}
+
+test "frame bounds: GROUPS and CURRENT ROW count peer groups" {
+    try expectBounds(frame(.groups, .preceding, .current_row), .{ .start = .{ .count = 1 } }, null, &.{ 0, 0, 0, 1, 4, 4, 4 }, &.{ 1, 3, 3, 4, 6, 6, 7 });
+    try expectBounds(frame(.groups, .following, .unbounded_following), .{ .start = .{ .count = 1 } }, null, &.{ 1, 3, 3, 4, 6, 6, 7 }, &.{ 4, 4, 4, 4, 7, 7, 7 });
+    try expectBounds(frame(.groups, .preceding, .preceding), .{ .start = .{ .count = 5 }, .end = .{ .count = 1 } }, null, &.{ 0, 0, 0, 0, 4, 4, 4 }, &.{ 0, 1, 1, 3, 4, 4, 6 });
+    try expectBounds(frame(.range, .current_row, .current_row), .{}, null, &.{ 0, 1, 1, 3, 4, 4, 6 }, &.{ 1, 3, 3, 4, 6, 6, 7 });
+}
+
+test "frame bounds: RANGE offsets, NULL keys, overflow, descending, doubles" {
+    const valid = [_]bool{ true, true, true, true, true, true, false };
+    const ints = [_]i128{ 1, 2, 2, 4, 5, 5, 0 };
+    const asc: RangeKeys = .{ .valid = &valid, .ints = &ints, .descending = false };
+    try expectBounds(frame(.range, .preceding, .following), .{ .start = .{ .int = 1 }, .end = .{ .int = 1 } }, &asc, &.{ 0, 0, 0, 3, 4, 4, 6 }, &.{ 3, 3, 3, 4, 6, 6, 7 });
+    // An offset beyond i128 includes every non-NULL key in its direction.
+    const max = std.math.maxInt(i128);
+    try expectBounds(frame(.range, .preceding, .following), .{ .start = .{ .int = max }, .end = .{ .int = max } }, &asc, &.{ 0, 0, 0, 0, 4, 4, 6 }, &.{ 4, 4, 4, 4, 6, 6, 7 });
+    try expectBounds(frame(.range, .unbounded_preceding, .preceding), .{ .end = .{ .int = 1 } }, &asc, &.{ 0, 0, 0, 0, 4, 4, 4 }, &.{ 0, 1, 1, 3, 4, 4, 7 });
+
+    // Descending: 4, 2, 2, 1 | 5, 5, NULL; FOLLOWING looks at smaller keys.
+    const desc_ints = [_]i128{ 4, 2, 2, 1, 5, 5, 0 };
+    const desc: RangeKeys = .{ .valid = &valid, .ints = &desc_ints, .descending = true };
+    try expectBounds(frame(.range, .current_row, .following), .{ .end = .{ .int = 2 } }, &desc, &.{ 0, 1, 1, 3, 4, 4, 6 }, &.{ 3, 4, 4, 4, 6, 6, 7 });
+    try expectBounds(frame(.range, .preceding, .current_row), .{ .start = .{ .int = 2 } }, &desc, &.{ 0, 0, 0, 1, 4, 4, 6 }, &.{ 1, 3, 3, 4, 6, 6, 7 });
+
+    // Doubles: NaN sorts after every number and is its own group; infinity
+    // minus infinity reaches every row.
+    const nan = std.math.nan(f64);
+    const inf = std.math.inf(f64);
+    const floats = [_]f64{ 1.5, 2.0, 2.0, inf, nan, nan, 0 };
+    const spec_f: Spec = .{ .positions = test_spec.positions, .parts = &.{ 0, 7 }, .peers = &.{ 0, 1, 3, 4, 6, 7 }, .group_of = test_spec.group_of };
+    const fk: RangeKeys = .{ .valid = &valid, .floats = &floats, .descending = false };
+    var s: [7]u32 = undefined;
+    var e: [7]u32 = undefined;
+    computeBounds(&spec_f, frame(.range, .preceding, .current_row), .{ .start = .{ .float = 1 } }, &fk, &s, &e);
+    try testing.expectEqualSlices(u32, &.{ 0, 0, 0, 3, 4, 4, 6 }, &s);
+    computeBounds(&spec_f, frame(.range, .preceding, .following), .{ .start = .{ .float = inf }, .end = .{ .float = 0 } }, &fk, &s, &e);
+    // inf - inf: every non-NULL row; NaN rows only see NaN rows.
+    try testing.expectEqualSlices(u32, &.{ 0, 0, 0, 0, 4, 4, 6 }, &s);
+    try testing.expectEqualSlices(u32, &.{ 1, 3, 3, 4, 6, 6, 7 }, &e);
+}
+
+test "frame pieces: the exclusions" {
+    var buf: [3]Piece = undefined;
+    // Row 1 (peers 1, 2) in the frame 0..4.
+    try testing.expectEqualSlices(Piece, &.{.{ .a = 0, .b = 4 }}, framePieces(0, 4, 1, .no_others, &test_spec, &buf));
+    try testing.expectEqualSlices(Piece, &.{ .{ .a = 0, .b = 1 }, .{ .a = 2, .b = 4 } }, framePieces(0, 4, 1, .current_row, &test_spec, &buf));
+    try testing.expectEqualSlices(Piece, &.{ .{ .a = 0, .b = 1 }, .{ .a = 3, .b = 4 } }, framePieces(0, 4, 1, .group, &test_spec, &buf));
+    try testing.expectEqualSlices(Piece, &.{ .{ .a = 0, .b = 1 }, .{ .a = 1, .b = 2 }, .{ .a = 3, .b = 4 } }, framePieces(0, 4, 1, .ties, &test_spec, &buf));
+    // The current row outside its frame stays out with TIES.
+    try testing.expectEqualSlices(Piece, &.{.{ .a = 3, .b = 4 }}, framePieces(3, 4, 1, .ties, &test_spec, &buf));
+    // Empty frames and fully excluded ones.
+    try testing.expectEqual(0, framePieces(2, 2, 1, .no_others, &test_spec, &buf).len);
+    try testing.expectEqual(0, framePieces(1, 3, 2, .group, &test_spec, &buf).len);
+    try testing.expectEqual(0, framePieces(2, 3, 2, .current_row, &test_spec, &buf).len);
 }

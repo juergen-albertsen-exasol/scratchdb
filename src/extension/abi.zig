@@ -65,8 +65,7 @@ pub const max_state_align: u32 = 16;
 /// per group and callbacks over many states at once. The host keeps the
 /// states; they arrive zeroed, and they may move between calls, so an
 /// extension keeps no pointers to them (pointers from a state to memory it
-/// owns are fine). No `combine` yet: it joins as a required callback with
-/// the step that first merges states.
+/// owns are fine).
 pub const AggregateFns = extern struct {
     state_size: u32,
     /// A power of two, at most `max_state_align`.
@@ -85,6 +84,16 @@ pub const AggregateFns = extern struct {
     /// states it reads unchanged, as PostgreSQL requires of a final
     /// function (design D8 of zig-window-functions).
     finalize: *const fn (data: ?*anyopaque, ctx: *Context, states: [*]const *anyopaque, count: i64, out: *ArrowArray) callconv(.c) Status,
+    /// Merges
+    /// `sources[i]` into `targets[i]` for `count` pairs, so that a target
+    /// then holds what it would hold had it also seen the rows the source
+    /// saw (design D7 of window-frames). The sources must stay unchanged:
+    /// a source is merged into many targets (window aggregates over sliding
+    /// frames merge the states of parts of the partition). A target is
+    /// never also a source in one call. During `combine`, `HostApi.alloc`
+    /// serves the database's allocator, as during `update`.
+    /// Required: the host refuses a registration without it.
+    combine: *const fn (data: ?*anyopaque, ctx: *Context, sources: [*]const *const anyopaque, targets: [*]const *anyopaque, count: u64) callconv(.c) Status,
     /// Optional: frees what states own. Called once for every state the
     /// host initialized, also after errors.
     destroy: ?*const fn (data: ?*anyopaque, ctx: *Context, states: [*]const *anyopaque, count: u64) callconv(.c) void,

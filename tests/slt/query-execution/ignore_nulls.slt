@@ -1,0 +1,40 @@
+# spec: openspec/specs/query-execution/spec.md — IGNORE NULLS
+
+# Scenario: IGNORE NULLS in both places
+query IIIIIII
+SELECT i, lag(x) IGNORE NULLS OVER w AS a, lead(x IGNORE NULLS) OVER w AS b, lag(x, 2, -1) IGNORE NULLS OVER w AS c, first_value(x IGNORE NULLS) OVER (ORDER BY i DESC) AS d, last_value(x) IGNORE NULLS OVER w AS e, nth_value(x, 2) IGNORE NULLS OVER (ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS f FROM (VALUES (1, 10), (2, NULL), (3, 30), (4, NULL), (5, NULL)) AS t(i, x) WINDOW w AS (ORDER BY i) ORDER BY i
+----
+1 NULL 30 -1 30 10 30
+2 10 30 -1 30 10 30
+3 10 NULL -1 30 30 30
+4 30 NULL 10 NULL 30 30
+5 30 NULL 10 NULL 30 30
+
+# Scenario: RESPECT NULLS and offsets 0 and -1
+query IIIII
+SELECT i, lag(x) RESPECT NULLS OVER (ORDER BY i) AS a, lag(x RESPECT NULLS) OVER (ORDER BY i) AS b, lag(x, 0 IGNORE NULLS) OVER (ORDER BY i) AS c, lag(x, -1) IGNORE NULLS OVER (ORDER BY i) AS d FROM (VALUES (1, 10), (2, NULL), (3, 30), (4, NULL), (5, NULL)) AS t(i, x) ORDER BY i
+----
+1 NULL NULL 10 30
+2 10 10 NULL 30
+3 NULL NULL 30 NULL
+4 30 30 NULL NULL
+5 NULL NULL NULL NULL
+
+# Scenario: IGNORE NULLS across batches
+query I
+SELECT count(*) FROM (SELECT n, s, first_value(n) OVER (ORDER BY n GROUPS BETWEEN 3000 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) AS f, last_value(s IGNORE NULLS) OVER (ORDER BY n) AS l FROM 'testdata/many_rows.parquet') AS t WHERE f = CASE WHEN n > 3000 THEN n - 3000 ELSE 0 END AND (s IS NULL OR l = s)
+----
+4999
+
+# Scenario: IGNORE NULLS where it does not belong
+query error Error \[binding\]: .*sum.*NULLS
+SELECT sum(x) IGNORE NULLS OVER () FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]: .*row_number.*NULLS
+SELECT row_number() RESPECT NULLS OVER ()
+
+query error Error \[syntax\]:
+SELECT lag(x IGNORE NULLS) IGNORE NULLS OVER () FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]: .*OVER
+SELECT lag(x IGNORE NULLS) FROM (VALUES (1)) AS t(x)

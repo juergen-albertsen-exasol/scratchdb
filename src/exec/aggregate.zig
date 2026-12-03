@@ -84,6 +84,14 @@ pub const States = struct {
         return st.states[i].finalize(st, ba, start, len);
     }
 
+    /// Merges group `src[r]` of `from` into group `dst[r]` of this call's
+    /// states, for every `r` (design D6 of window-frames). `from` holds the
+    /// same calls; it may be `st` itself, then no target is also a source.
+    /// The sources stay as they are. Never for `DISTINCT` calls.
+    pub fn combine(st: *States, ba: std.mem.Allocator, i: usize, from: *const States, src: []const u32, dst: []const u32) Error!void {
+        return st.states[i].combine(st, ba, &from.states[i], src, dst);
+    }
+
     fn overflow(st: *const States, call: *const bound.AggregateCall) Error {
         return st.d.failHint(.execution, "overflow in {s}: the result does not fit {f}", .{ call.span.text(st.text), call.type }, "for a DOUBLE sum, check the values; for a DECIMAL sum, scale the values down first", .{});
     }
@@ -544,15 +552,7 @@ const State = struct {
                     const x = data[slot(v, r)].slice();
                     const cur = &acc.value.items[g];
                     if (acc.seen.items[g] and std.mem.order(u8, x, cur.slice()) != want) continue;
-                    if (x.len > cur.cap) {
-                        // Twice the size, so that growing strings reallocate rarely (design D4).
-                        const need: u32 = @intCast(x.len);
-                        const cap = std.math.mul(u32, need, 2) catch need;
-                        const buf = try storage.alloc(u8, cap);
-                        cur.* = .{ .ptr = buf.ptr, .len = 0, .cap = cap };
-                    }
-                    if (x.len > 0) @memcpy(cur.ptr.?[0..x.len], x);
-                    cur.len = @intCast(x.len);
+                    try setString(storage, cur, x);
                     acc.seen.items[g] = true;
                 }
             },
@@ -564,6 +564,109 @@ const State = struct {
                 const row_ids = try ba.alloc(u32, m);
                 for (row_ids, 0..) |*id, i| id.* = ids[rows.index(@intCast(i))];
                 try e.calls.update(ba, a.d, dense, try e.pointers(ba, row_ids));
+            },
+        }
+    }
+
+    /// Merges groups `src` of `from` (the same call's state) into groups
+    /// `dst` (design D6 of window-frames).
+    fn combine(s: *State, a: *States, ba: std.mem.Allocator, from: *const State, src: []const u32, dst: []const u32) Error!void {
+        switch (s.kind) {
+            .count => |*c| {
+                const fc = from.kind.count.items;
+                for (src, dst) |x, y| c.items[y] = std.math.add(i64, c.items[y], fc[x]) catch return a.overflow(s.call);
+            },
+            .sum_bigint => |*acc| {
+                const f = &from.kind.sum_bigint;
+                for (src, dst) |x, y| {
+                    if (!f.seen.items[x]) continue;
+                    acc.value.items[y] = std.math.add(i64, acc.value.items[y], f.value.items[x]) catch return a.overflow(s.call);
+                    acc.seen.items[y] = true;
+                }
+            },
+            .sum_decimal => |*acc| {
+                const f = &from.kind.sum_decimal;
+                for (src, dst) |x, y| {
+                    if (!f.seen.items[x]) continue;
+                    const sum, const carry = @addWithOverflow(acc.value.items[y], f.value.items[x]);
+                    if (carry != 0 or sum >= decimal_bound or sum <= -decimal_bound) return a.overflow(s.call);
+                    acc.value.items[y] = sum;
+                    acc.seen.items[y] = true;
+                }
+            },
+            .sum_double => |*acc| {
+                const f = &from.kind.sum_double;
+                for (src, dst) |x, y| {
+                    if (!f.seen.items[x]) continue;
+                    const old = acc.value.items[y];
+                    const add = f.value.items[x];
+                    const sum = old + add;
+                    if (std.math.isInf(sum) and !std.math.isInf(old) and !std.math.isInf(add)) return a.overflow(s.call);
+                    acc.value.items[y] = sum;
+                    acc.seen.items[y] = true;
+                }
+            },
+            .avg_decimal => |*avg| {
+                const f = &from.kind.avg_decimal;
+                for (src, dst) |x, y| {
+                    if (f.count.items[x] == 0) continue;
+                    const sum, const carry = @addWithOverflow(avg.sum.items[y], f.sum.items[x]);
+                    if (carry != 0) return a.overflow(s.call);
+                    avg.sum.items[y] = sum;
+                    avg.count.items[y] = std.math.add(i64, avg.count.items[y], f.count.items[x]) catch return a.overflow(s.call);
+                }
+            },
+            .avg_double => |*avg| {
+                const f = &from.kind.avg_double;
+                for (src, dst) |x, y| {
+                    if (f.count.items[x] == 0) continue;
+                    const old = avg.sum.items[y];
+                    const add = f.sum.items[x];
+                    const sum = old + add;
+                    if (std.math.isInf(sum) and !std.math.isInf(old) and !std.math.isInf(add)) return a.overflow(s.call);
+                    avg.sum.items[y] = sum;
+                    avg.count.items[y] = std.math.add(i64, avg.count.items[y], f.count.items[x]) catch return a.overflow(s.call);
+                }
+            },
+            .min_max_int => |*acc| {
+                const f = &from.kind.min_max_int;
+                const want: std.math.Order = if (s.call.function == .min) .lt else .gt;
+                for (src, dst) |x, y| {
+                    if (!f.seen.items[x]) continue;
+                    if (!acc.seen.items[y] or std.math.order(f.value.items[x], acc.value.items[y]) == want) {
+                        acc.value.items[y] = f.value.items[x];
+                        acc.seen.items[y] = true;
+                    }
+                }
+            },
+            .min_max_double => |*acc| {
+                const f = &from.kind.min_max_double;
+                const want: std.math.Order = if (s.call.function == .min) .lt else .gt;
+                for (src, dst) |x, y| {
+                    if (!f.seen.items[x]) continue;
+                    if (!acc.seen.items[y] or eval_mod.orderDouble(f.value.items[x], acc.value.items[y]) == want) {
+                        acc.value.items[y] = f.value.items[x];
+                        acc.seen.items[y] = true;
+                    }
+                }
+            },
+            .min_max_string => |*acc| {
+                const f = &from.kind.min_max_string;
+                const want: std.math.Order = if (s.call.function == .min) .lt else .gt;
+                const storage = a.storage.allocator();
+                for (src, dst) |x, y| {
+                    if (!f.seen.items[x]) continue;
+                    const v = f.value.items[x].slice();
+                    const cur = &acc.value.items[y];
+                    if (acc.seen.items[y] and std.mem.order(u8, v, cur.slice()) != want) continue;
+                    try setString(storage, cur, v);
+                    acc.seen.items[y] = true;
+                }
+            },
+            .min_max_null => {},
+            .external => |*e| {
+                const f = &from.kind.external;
+                try e.calls.combine(ba, a.d, try f.pointers(ba, src), try e.pointers(ba, dst));
             },
         }
     }
@@ -674,6 +777,19 @@ const State = struct {
     }
 };
 
+/// Copies `x` into `cur`, whose buffer comes from `storage`.
+fn setString(storage: std.mem.Allocator, cur: *OwnedString, x: []const u8) error{OutOfMemory}!void {
+    if (x.len > cur.cap) {
+        // Twice the size, so that growing strings reallocate rarely (design D4).
+        const need: u32 = @intCast(x.len);
+        const cap = std.math.mul(u32, need, 2) catch need;
+        const buf = try storage.alloc(u8, cap);
+        cur.* = .{ .ptr = buf.ptr, .len = 0, .cap = cap };
+    }
+    if (x.len > 0) @memcpy(cur.ptr.?[0..x.len], x);
+    cur.len = @intCast(x.len);
+}
+
 fn slot(v: *const Vector, row: u32) u32 {
     return if (v.constant) 0 else row;
 }
@@ -690,4 +806,113 @@ fn validRows(ba: std.mem.Allocator, args: []const Vector, n: u32) error{OutOfMem
     }
     if (m == n) return .{ .count = n };
     return .{ .count = m, .sel = sel[0..m] };
+}
+
+// Tests
+
+const testing = std.testing;
+const zero_span: bound.Span = .{ .start = 0, .end = 0 };
+
+fn testVector(a: std.mem.Allocator, t: SqlType, values: []const types.Value) !Vector {
+    var v = try Vector.init(a, t, @intCast(values.len));
+    for (values, 0..) |x, i| try v.set(a, @intCast(i), x);
+    return v;
+}
+
+fn resultText(a: std.mem.Allocator, v: *const Vector, i: u32, t: SqlType) ![]const u8 {
+    const x = v.get(i);
+    return if (x == .null) "NULL" else types.value.toText(a, x, t);
+}
+
+/// Groups 0 and 1 of one `States` get `xs` and `ys`; merged into a second
+/// `States` (and into group 2 of the first), the result must be that of
+/// one group fed both, and the sources must stay as they were.
+fn expectCombine(f: bound.AggregateFunction, arg: SqlType, result: SqlType, xs: []const types.Value, ys: []const types.Value, expected: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    const e: bound.Expr = .{ .type = arg, .span = zero_span, .kind = .{ .column = 0 } };
+    const args = [_]*const bound.Expr{&e};
+    const calls = [_]bound.AggregateCall{.{ .function = f, .args = &args, .distinct = false, .type = result, .span = zero_span }};
+
+    var parts = try States.init(testing.allocator, &calls, "", &d);
+    defer parts.deinit();
+    try parts.grow(a, 3);
+    const xv = [_]Vector{try testVector(a, arg, xs)};
+    const yv = [_]Vector{try testVector(a, arg, ys)};
+    const x_ids = try a.alloc(u32, xs.len);
+    @memset(x_ids, 0);
+    const y_ids = try a.alloc(u32, ys.len);
+    @memset(y_ids, 1);
+    try parts.update(a, 0, &xv, x_ids);
+    try parts.update(a, 0, &yv, y_ids);
+    const before = try parts.finalize(a, 0, 0, 2);
+
+    var merged = try States.init(testing.allocator, &calls, "", &d);
+    defer merged.deinit();
+    try merged.grow(a, 2);
+    try merged.combine(a, 0, &parts, &.{ 0, 1 }, &.{ 0, 0 });
+    // An empty group merged in changes nothing.
+    try merged.combine(a, 0, &parts, &.{2}, &.{1});
+    try parts.combine(a, 0, &parts, &.{ 0, 1 }, &.{ 2, 2 });
+
+    const out = try merged.finalize(a, 0, 0, 2);
+    try testing.expectEqualStrings(expected, try resultText(a, &out, 0, result));
+    var empty = try States.init(testing.allocator, &calls, "", &d);
+    defer empty.deinit();
+    try empty.grow(a, 1);
+    const nothing = try empty.finalize(a, 0, 0, 1);
+    try testing.expectEqualStrings(try resultText(a, &nothing, 0, result), try resultText(a, &out, 1, result));
+    const within = try parts.finalize(a, 0, 0, 3);
+    try testing.expectEqualStrings(expected, try resultText(a, &within, 2, result));
+    // The sources are unchanged.
+    for (0..2) |i| try testing.expectEqualStrings(try resultText(a, &before, @intCast(i), result), try resultText(a, &within, @intCast(i), result));
+}
+
+test "combine: every built-in state kind" {
+    const dec = types.sql_type.decimal;
+    const i = struct {
+        fn f(x: i64) types.Value {
+            return .{ .int = x };
+        }
+    }.f;
+    try expectCombine(.count, .bigint, .bigint, &.{ i(1), .null, i(3) }, &.{i(4)}, "3");
+    try expectCombine(.sum, .integer, .bigint, &.{ i(2147483647), i(1) }, &.{ i(5), .null }, "2147483653");
+    try expectCombine(.sum, .bigint, dec(38, 0), &.{i(9223372036854775807)}, &.{i(9223372036854775807)}, "18446744073709551614");
+    try expectCombine(.sum, dec(5, 2), dec(38, 2), &.{.{ .decimal = 125 }}, &.{ .{ .decimal = -350 }, .null }, "-2.25");
+    try expectCombine(.sum, .double, .double, &.{.{ .double = 0.5 }}, &.{.{ .double = 1.25 }}, "1.75");
+    try expectCombine(.sum, .bigint, dec(38, 0), &.{.null}, &.{}, "NULL");
+    try expectCombine(.avg, .bigint, .double, &.{ i(1), i(2) }, &.{i(6)}, "3.0");
+    try expectCombine(.avg, dec(5, 2), .double, &.{.{ .decimal = 100 }}, &.{.{ .decimal = 200 }}, "1.5");
+    try expectCombine(.avg, .double, .double, &.{.{ .double = 1 }}, &.{ .{ .double = 2 }, .null }, "1.5");
+    try expectCombine(.min, .bigint, .bigint, &.{ i(5), i(3) }, &.{ i(4), i(-2) }, "-2");
+    try expectCombine(.max, .boolean, .boolean, &.{.{ .boolean = false }}, &.{.{ .boolean = true }}, "true");
+    try expectCombine(.max, dec(5, 2), dec(5, 2), &.{.{ .decimal = 125 }}, &.{.{ .decimal = 120 }}, "1.25");
+    try expectCombine(.min, .double, .double, &.{.{ .double = std.math.nan(f64) }}, &.{.{ .double = 2.5 }}, "2.5");
+    try expectCombine(.max, .double, .double, &.{.{ .double = std.math.nan(f64) }}, &.{.{ .double = 2.5 }}, "NaN");
+    try expectCombine(.max, .varchar, .varchar, &.{ .{ .varchar = "a string longer than twelve" }, .{ .varchar = "b" } }, &.{.{ .varchar = "c string longer than twelve" }}, "c string longer than twelve");
+    try expectCombine(.min, .varchar, .varchar, &.{.{ .varchar = "zz" }}, &.{.null}, "zz");
+    try expectCombine(.min, .null, .null, &.{.null}, &.{.null}, "NULL");
+}
+
+test "combine: overflow is an execution error" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    const text = "sum(x)";
+    const span: bound.Span = .{ .start = 0, .end = text.len };
+    const e: bound.Expr = .{ .type = types.sql_type.decimal(38, 0), .span = span, .kind = .{ .column = 0 } };
+    const args = [_]*const bound.Expr{&e};
+    const calls = [_]bound.AggregateCall{.{ .function = .sum, .args = &args, .distinct = false, .type = types.sql_type.decimal(38, 0), .span = span }};
+    var st = try States.init(testing.allocator, &calls, text, &d);
+    defer st.deinit();
+    try st.grow(a, 3);
+    const big = std.math.pow(i128, 10, 38) - 1;
+    const v = [_]Vector{try testVector(a, types.sql_type.decimal(38, 0), &.{ .{ .decimal = big }, .{ .decimal = 1 } })};
+    try st.update(a, 0, &v, &.{ 0, 1 });
+    try testing.expectError(error.Sql, st.combine(a, 0, &st, &.{ 0, 1 }, &.{ 2, 2 }));
+    try testing.expectEqual(types.Category.execution, d.category);
+    try testing.expect(std.mem.indexOf(u8, d.message, "overflow in sum(x)") != null);
 }

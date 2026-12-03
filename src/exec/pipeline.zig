@@ -132,7 +132,7 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     defer post.arena.deinit();
     var window: ?window_mod.Window = null;
     defer if (window) |*wi| wi.deinit();
-    if (q.window) |w| window = try window_mod.Window.init(gpa, w, x.text, x.d);
+    if (q.window) |w| window = try window_mod.Window.init(gpa, w, x.text, x.d, x.runner.access());
     var stage: Stage = .{
         .arena = .init(gpa),
         .filter = if (q.aggregation != null) q.having else q.filter,
@@ -663,7 +663,7 @@ const abi = functions.abi;
 /// A raw C-ABI aggregate: each state allocates 8 bytes from the host on
 /// its first row; `destroy` frees them. `data` points to a `FakeMode`.
 const FakeAggregate = struct {
-    const Mode = enum { ok, fail_update, fail_finalize };
+    const Mode = enum { ok, fail_update, fail_finalize, fail_combine };
 
     fn mode(data: ?*anyopaque) Mode {
         return @as(*const Mode, @ptrCast(@alignCast(data.?))).*;
@@ -699,6 +699,16 @@ const FakeAggregate = struct {
         return .ok;
     }
 
+    /// A target without memory allocates it, as on its first row.
+    fn combine(data: ?*anyopaque, ctx: *abi.Context, _: [*]const *const anyopaque, targets: [*]const *anyopaque, count: u64) callconv(.c) abi.Status {
+        for (targets[0..@intCast(count)]) |st| {
+            const p: *?[*]u8 = @ptrCast(@alignCast(st));
+            if (p.* == null) p.* = ctx.api.alloc(ctx, 8, 1) orelse return fail(ctx, "no memory");
+        }
+        if (mode(data) == .fail_combine) return fail(ctx, "combine broke");
+        return .ok;
+    }
+
     fn destroy(_: ?*anyopaque, ctx: *abi.Context, states: [*]const *anyopaque, count: u64) callconv(.c) void {
         for (states[0..@intCast(count)]) |st| {
             const p: *?[*]u8 = @ptrCast(@alignCast(st));
@@ -707,7 +717,7 @@ const FakeAggregate = struct {
         }
     }
 
-    const fns: abi.AggregateFns = .{ .state_size = @sizeOf(?[*]u8), .state_align = @alignOf(?[*]u8), .flags = 0, .init = null, .update = update, .finalize = finalize, .destroy = destroy };
+    const fns: abi.AggregateFns = .{ .state_size = @sizeOf(?[*]u8), .state_align = @alignOf(?[*]u8), .flags = 0, .init = null, .update = update, .finalize = finalize, .combine = combine, .destroy = destroy };
 };
 
 /// Binds `sql` with `registry` (plan and messages in `a`) and runs it on `gpa`.
@@ -872,9 +882,17 @@ const CountingAggregate = struct {
         return FakeAggregate.finalize(@ptrCast(@constCast(&FakeAggregate.Mode.ok)), undefined, states, count, out);
     }
 
+    fn combine(_: ?*anyopaque, _: *abi.Context, sources: [*]const *const anyopaque, targets: [*]const *anyopaque, count: u64) callconv(.c) abi.Status {
+        for (sources[0..@intCast(count)], targets[0..@intCast(count)]) |src, dst| {
+            const t: *i64 = @ptrCast(@alignCast(dst));
+            t.* += @as(*const i64, @ptrCast(@alignCast(src))).*;
+        }
+        return .ok;
+    }
+
     fn destroy(_: ?*anyopaque, _: *abi.Context, _: [*]const *anyopaque, _: u64) callconv(.c) void {}
 
-    const fns: abi.AggregateFns = .{ .state_size = @sizeOf(i64), .state_align = @alignOf(i64), .flags = 0, .init = null, .update = update, .finalize = finalize, .destroy = destroy };
+    const fns: abi.AggregateFns = .{ .state_size = @sizeOf(i64), .state_align = @alignOf(i64), .flags = 0, .init = null, .update = update, .finalize = finalize, .combine = combine, .destroy = destroy };
 };
 
 test "window: extension aggregates get finalize once per peer group, states kept" {
@@ -956,6 +974,160 @@ test "window: errors and out of memory leave nothing behind" {
     // lag over strings, a DISTINCT window aggregate, an extension aggregate.
     mode = .ok;
     const all = "SELECT n, row_number() OVER (PARTITION BY n % 5 ORDER BY s), lag(s, 3, 'none') OVER (PARTITION BY n % 5 ORDER BY s), count(DISTINCT s) OVER (ORDER BY n // 100), fake(s) OVER (PARTITION BY n % 3) FROM 'testdata/many_rows.parquet' ORDER BY n LIMIT 10";
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        const ok = runWith(a, failing.allocator(), &registry, all, &d) catch |err| switch (err) {
+            error.OutOfMemory => false,
+            else => |e| return e,
+        };
+        if (!failing.has_induced_failure) {
+            try testing.expect(ok);
+            break;
+        }
+    }
+    try testing.expect(fail_index > 10);
+}
+
+/// A random frame clause with bounds in a valid order (and offsets below
+/// `max_offset`).
+fn randomFrame(buf: []u8, rnd: std.Random, max_offset: u32) ![]const u8 {
+    const units = [_][]const u8{ "ROWS", "GROUPS", "RANGE" };
+    const excludes = [_][]const u8{ "", " EXCLUDE CURRENT ROW", " EXCLUDE GROUP", " EXCLUDE TIES", " EXCLUDE NO OTHERS" };
+    // Start: 0 UNBOUNDED PRECEDING, 1 n PRECEDING, 2 CURRENT ROW, 3 n FOLLOWING.
+    const start = rnd.uintLessThan(u32, 4);
+    // End: 1 n PRECEDING, 2 CURRENT ROW, 3 n FOLLOWING, 4 UNBOUNDED FOLLOWING; not before the start.
+    const end = @max(@max(start, 1), rnd.uintLessThan(u32, 5));
+    var sb: [2][32]u8 = undefined;
+    const texts = [_][]const u8{
+        "UNBOUNDED PRECEDING",
+        try std.fmt.bufPrint(&sb[0], "{d} PRECEDING", .{rnd.uintLessThan(u32, max_offset)}),
+        "CURRENT ROW",
+        try std.fmt.bufPrint(&sb[1], "{d} FOLLOWING", .{rnd.uintLessThan(u32, max_offset)}),
+        "UNBOUNDED FOLLOWING",
+    };
+    return std.fmt.bufPrint(buf, "{s} BETWEEN {s} AND {s}{s}", .{ units[rnd.uintLessThan(usize, 3)], texts[start], texts[end], excludes[rnd.uintLessThan(usize, excludes.len)] });
+}
+
+test "window: the segment tree agrees with recomputing every frame" {
+    const aggregates = [_][]const u8{
+        "count(*)",                                             "count(CASE WHEN x % 5 = 0 THEN NULL ELSE x END)",
+        "sum(x)",                                               "sum(CAST(x AS INTEGER))",
+        "sum(CAST(x AS DECIMAL(10,2)) / 4)",                    "sum(CAST(x AS DOUBLE) / 8)",
+        "avg(x)",                                               "avg(CAST(x AS DECIMAL(10,2)))",
+        "avg(CAST(x AS DOUBLE))",                               "min(x % 7)",
+        "max(CAST(x AS DECIMAL(10,2)) / 3)",                    "min(CAST(x AS DOUBLE) / 8)",
+        "max('value ' || (x * 7 % 13) || ' with a long tail')", "min('v' || x)",
+        "max(x % 3 = 1)",                                       "min(NULL)",
+    };
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const rnd = prng.random();
+    defer window_mod.test_force_recompute = false;
+    var select: std.ArrayList(u8) = .empty;
+    defer select.deinit(testing.allocator);
+    for (0..12) |_| {
+        select.clearRetainingCapacity();
+        try select.appendSlice(testing.allocator, "x");
+        for (aggregates) |agg| {
+            var fb: [160]u8 = undefined;
+            try select.print(testing.allocator, ", {s} OVER (PARTITION BY x % 3 ORDER BY x // 4 {s})", .{ agg, try randomFrame(&fb, rnd, 12) });
+        }
+        // Four levels: 16^3 < 700 rows per... the tree spans all partitions.
+        var tree: Run = undefined;
+        window_mod.test_force_recompute = false;
+        try runOverRange(&tree, select.items, 700, "ORDER BY x");
+        defer tree.arena.deinit();
+        var again: Run = undefined;
+        window_mod.test_force_recompute = true;
+        try runOverRange(&again, select.items, 700, "ORDER BY x");
+        defer again.arena.deinit();
+        if (!tree.ok or !again.ok) {
+            std.debug.print("{s}: {s}{s}\n", .{ select.items, tree.d.message, again.d.message });
+            return error.TestUnexpectedResult;
+        }
+        try testing.expectEqual(tree.sink.rows.items.len, again.sink.rows.items.len);
+        for (tree.sink.rows.items, again.sink.rows.items) |x, y| try testing.expectEqualStrings(y, x);
+    }
+}
+
+test "window: DISTINCT over sliding frames across batches" {
+    var r: Run = undefined;
+    // Two batches and a few rows (of the default size).
+    const n = 4103;
+    try runOverRange(&r, "x, count(DISTINCT x % 10) OVER (ORDER BY x ROWS BETWEEN 4 PRECEDING AND 5 FOLLOWING) AS c, sum(DISTINCT x % 10) OVER (ORDER BY x ROWS BETWEEN 4 PRECEDING AND 5 FOLLOWING EXCLUDE CURRENT ROW) AS s, count(DISTINCT CASE WHEN x % 4 = 0 THEN NULL ELSE x % 4 END) OVER (ORDER BY x ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS d", n, "ORDER BY x");
+    defer r.arena.deinit();
+    try testing.expect(r.ok);
+    // Interior rows see ten consecutive values: every digit, the current one excluded from s.
+    try testing.expectEqualStrings("0 6 15 2", r.sink.rows.items[0]);
+    try testing.expectEqualStrings("2047 10 38 1", r.sink.rows.items[2047]);
+    try testing.expectEqualStrings("2048 10 37 2", r.sink.rows.items[2048]);
+    var expected: [64]u8 = undefined;
+    // The last row: 4098..4102, digits 8, 9, 0, 1, 2; without its own 2.
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{d} 5 {d} 0", .{ n - 1, 8 + 9 + 0 + 1 }), r.sink.rows.items[n - 1]);
+}
+
+test "window: value and distribution functions, IGNORE NULLS, across batches" {
+    var r: Run = undefined;
+    const n = 4103;
+    // v is NULL where x % 3 = 0.
+    const v = "CASE WHEN x % 3 = 0 THEN NULL ELSE x END";
+    try runOverRange(&r, "x, first_value(x) OVER (ORDER BY x ROWS BETWEEN 2048 PRECEDING AND 1 PRECEDING) AS f, last_value(" ++ v ++ ") IGNORE NULLS OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING EXCLUDE GROUP) AS l, nth_value(" ++ v ++ ", 3) IGNORE NULLS OVER (ORDER BY x ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS t, lag(" ++ v ++ ", 1000) IGNORE NULLS OVER (ORDER BY x) AS g, lead(" ++ v ++ ", 2, -1) IGNORE NULLS OVER (ORDER BY x) AS h, ntile(3) OVER (PARTITION BY x % 2 ORDER BY x) AS b, cume_dist() OVER (ORDER BY x // 2) AS c", n, "ORDER BY x");
+    defer r.arena.deinit();
+    try testing.expect(r.ok);
+    // x = 0: no row before; the last non-NULL up to x = 1, without x = 0, is 1;
+    // the third non-NULL from 0 on is 4; no 1000th before; two non-NULLs on is 2.
+    var expected: [128]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "0 NULL 1 4 NULL 2 1 {d}", .{@as(f64, 2) / n}), r.sink.rows.items[0]);
+    // x = 2049 (NULL: a multiple of 3): frame 1..2048; the last non-NULL
+    // up to 2050 without 2049 is 2050; from 2049 on: 2050, 2051, 2053;
+    // 1000 non-NULLs back span 549..2048, the first being 550; two on: 2051.
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "2049 1 2050 2053 550 2051 2 {d}", .{@as(f64, 2050) / n}), r.sink.rows.items[2049]);
+    // The last row: n - 1 = 4102 (odd x: 2051 rows, the last in bucket 3).
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{d} {d} 4100 NULL 2602 -1 3 1.0", .{ n - 1, n - 1 - 2048 }), r.sink.rows.items[n - 1]);
+}
+
+test "window frames: errors and out of memory leave nothing behind" {
+    // Offsets are checked once, before any row is computed.
+    try expectAggError("SELECT sum(x) OVER (ORDER BY x ROWS (SELECT -1) PRECEDING) FROM (VALUES (1)) AS t(x)", &.{ "frame starting offset", "negative" });
+    try expectAggError("SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN CURRENT ROW AND (SELECT NULL) FOLLOWING) FROM (VALUES (1)) AS t(x)", &.{ "frame ending offset", "NULL" });
+    try expectAggError("SELECT nth_value(x, x - 1) OVER () FROM (VALUES (1)) AS t(x)", &.{ "nth_value", "greater than zero" });
+    try expectAggError("SELECT ntile(x - 2) OVER () FROM (VALUES (1)) AS t(x)", &.{ "ntile", "greater than zero" });
+    // Overflow in a sliding sum: while the tree is built, and in its combine.
+    try expectAggError("SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE NO OTHERS) FROM (VALUES (CAST('1e308' AS DOUBLE)), (CAST('1e308' AS DOUBLE)), (1)) AS t(x)", &.{ "overflow", "sum" });
+
+    var registry: functions.Registry = .{};
+    defer registry.deinit(testing.allocator);
+    var mode: FakeAggregate.Mode = .ok;
+    try registry.append(testing.allocator, try functions.create(testing.allocator, .{
+        .name = "fake",
+        .args = &.{.varchar},
+        .result = .varchar,
+        .kind = .{ .aggregate = FakeAggregate.fns },
+        .data = &mode,
+        .path = "fake.sdbx",
+    }));
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = undefined;
+    // An extension's combine fails: the statement fails, every state is destroyed.
+    mode = .fail_combine;
+    const sliding = "SELECT fake(s) OVER (ORDER BY n ROWS BETWEEN 20 PRECEDING AND 20 FOLLOWING) FROM 'testdata/many_rows.parquet'";
+    try testing.expect(!try runWith(a, testing.allocator, &registry, sliding, &d));
+    try testing.expectEqualStrings("function fake failed: combine broke", d.message);
+    try testing.expectEqual(types.Category.execution, d.category);
+    mode = .ok;
+    try testing.expect(try runWith(a, testing.allocator, &registry, sliding, &d));
+
+    // Out of memory at every allocation: a sliding sum, a DISTINCT sliding
+    // count, an extension aggregate over a sliding frame, RANGE with NULL
+    // keys, nth_value IGNORE NULLS and EXCLUDE TIES.
+    // Over 120 rows: a segment tree of two levels.
+    var sql: std.ArrayList(u8) = .empty;
+    try sql.appendSlice(a, "SELECT n, sum(n) OVER (ORDER BY n ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING), count(DISTINCT s) OVER (ORDER BY n ROWS BETWEEN 5 PRECEDING AND 5 FOLLOWING), fake(s) OVER (PARTITION BY n % 2 ORDER BY n ROWS BETWEEN 30 PRECEDING AND 1 PRECEDING), count(*) OVER (ORDER BY CASE WHEN n % 7 = 0 THEN NULL ELSE n // 10 END RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING), nth_value(s, 2) IGNORE NULLS OVER (ORDER BY n ROWS BETWEEN 3 PRECEDING AND 3 FOLLOWING), max(s) OVER (ORDER BY n // 3 GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES) FROM (SELECT n, CASE WHEN n % 7 = 0 THEN NULL ELSE 'value ' || n || ' with a long tail' END AS s FROM (VALUES ");
+    for (0..120) |i| try sql.print(a, "{s}({d})", .{ if (i == 0) "" else ", ", i });
+    try sql.appendSlice(a, ") AS t(n)) AS u ORDER BY n LIMIT 10");
+    const all = sql.items;
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });

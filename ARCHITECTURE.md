@@ -223,11 +223,21 @@ of a join.
 A level with window functions (`exec/window.zig`) projects its window
 inputs (the calls' arguments and keys, and the columns its projections
 use) after `WHERE` or `HAVING`, and the window copies those rows. In
-`finish`, the calls with the same `PARTITION BY` and `ORDER BY` share one
-sort of row positions and one pass that finds partition and peer
-boundaries; ranks and `lag`/`lead` come from the boundaries, aggregates
-from hash aggregation's per-group states (`aggregate.States`, one group
-per partition). The level's projections then run over the window's rows.
+`finish`, the frame offsets are evaluated once; then the calls with the
+same `PARTITION BY` and `ORDER BY` share one sort of row positions and one
+pass that finds partition and peer boundaries. Ranks, `ntile`,
+`percent_rank`, `cume_dist` and `lag`/`lead` come from the boundaries.
+For the functions over a frame (aggregates, `first_value`, `last_value`,
+`nth_value`), every row's frame is computed in sorted positions (`ROWS`
+and `GROUPS` by arithmetic, `RANGE` with a forward pointer per bound),
+and an exclusion cuts it into at most three pieces. Aggregates use hash
+aggregation's per-group states (`aggregate.States`) on one of four paths:
+whole partitions; a frame that only grows (rows added as its end moves,
+one result per end); other frames through a segment tree over the sorted
+rows (fanout 16: `update` for the ragged ends of a frame, `combine` for
+whole nodes, batched per output batch of fresh states); and, for
+`DISTINCT` over such frames, every row of every frame. The level's
+projections then run over the window's rows.
 
 ```mermaid
 flowchart LR
@@ -352,6 +362,11 @@ sequenceDiagram
 ```
 
 The boundary is the C ABI, with batches as Arrow C Data Interface structs.
+An aggregate's callbacks work on many states at once: `update` per batch,
+`finalize` per output batch (it must leave states unchanged: window
+aggregates read a growing state again), and the required `combine`,
+which merges states without changing its sources (window aggregates over
+sliding frames merge the segment tree's nodes into each row's state).
 Extensions are built for one exact build id; the `scratchdb-extension` Zig
 package (`src/extension/`) wraps the C side for extension authors. `LOAD`
 is database-wide and cannot be undone. Which engine registries are open to
@@ -362,7 +377,6 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 4.5.2 | Window frames, the remaining window functions | `exec/window.zig` (frames over the sorted positions, a segment tree for sliding aggregates), `sql` and `plan` (frame clauses, named windows) |
 | 5 | Types and naming | `types`, `parquet` type mapping, `exec` kernels |
 | 6 | In-memory tables, transactions | new catalog and table storage below `session`; `plan` resolves table names there |
 | 7 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |

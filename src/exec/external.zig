@@ -139,6 +139,15 @@ pub const AggregateCalls = struct {
         if (c.fns.update(c.f.data, &ctx, arrays.ptr, @intCast(args.len), n, states.ptr) != .ok) return c.failed(d, &s);
     }
 
+    /// `combine`: merges `sources[i]` into `targets[i]` (design D7 of
+    /// window-frames).
+    pub fn combine(c: AggregateCalls, a: std.mem.Allocator, d: *Diagnostic, sources: []const *anyopaque, targets: []const *anyopaque) Error!void {
+        if (sources.len == 0) return;
+        var s: CallState = .{ .arena = a, .memory = c.gpa };
+        var ctx: abi.Context = .{ .api = &call_api, .host = &s };
+        if (c.fns.combine(c.f.data, &ctx, @ptrCast(sources.ptr), targets.ptr, sources.len) != .ok) return c.failed(d, &s);
+    }
+
     /// `finalize`: one result per state.
     pub fn finalize(c: AggregateCalls, a: std.mem.Allocator, d: *Diagnostic, states: []const *anyopaque) Error!Vector {
         const n: u32 = @intCast(states.len);

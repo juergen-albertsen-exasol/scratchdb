@@ -90,3 +90,24 @@ SELECT longest(x) OVER (ORDER BY x) FROM (VALUES ('a'), ('')) AS t(x)
 # Scenario: Extension scalar functions are not window functions
 query error Error \[binding\]: .*hello.*OVER
 SELECT hello('a') OVER ()
+
+# Scenario: Extension aggregates over sliding frames
+query ITTT
+SELECT i, longest(s) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS a, null_count(s) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) AS b, longest(DISTINCT s) OVER (ORDER BY i ROWS 1 PRECEDING EXCLUDE CURRENT ROW) AS c FROM (VALUES (1, 'a'), (2, 'ccc'), (3, NULL), (4, 'bb'), (5, 'd')) AS t(i, s) ORDER BY i
+----
+1 ccc 0 NULL
+2 ccc 1 a
+3 ccc 1 ccc
+4 bb 0 NULL
+5 bb 0 bb
+
+# Scenario: Extension aggregates over sliding frames across batches
+query II
+SELECT count(DISTINCT v) AS d, count(v) AS c FROM (SELECT longest(s) OVER (ORDER BY n ROWS BETWEEN 100 PRECEDING AND 100 FOLLOWING) AS v FROM 'testdata/many_rows.parquet') AS t
+----
+1315 5000
+
+query I
+SELECT count(*) FROM (SELECT longest(s) OVER (ORDER BY n ROWS BETWEEN 100 PRECEDING AND 100 FOLLOWING) AS v FROM 'testdata/many_rows.parquet') AS t WHERE v = 'value 1002 with a long tail'
+----
+201

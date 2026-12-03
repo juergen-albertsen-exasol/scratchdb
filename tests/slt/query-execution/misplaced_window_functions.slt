@@ -35,19 +35,3 @@ SELECT row_number() OVER () AS r, sum(x) OVER (ORDER BY r) FROM (VALUES (1)) AS 
 # Scenario: OVER after a scalar function
 query error Error \[binding\]: .*upper.*OVER
 SELECT upper('a') OVER ()
-
-# Scenario: Window syntax of a later step
-query error Error \[syntax\]: .*not supported yet
-SELECT x, sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1)) AS t(x)
-
-query error Error \[syntax\]: .*not supported yet
-SELECT sum(x) OVER (RANGE UNBOUNDED PRECEDING) FROM (VALUES (1)) AS t(x)
-
-query error Error \[syntax\]: .*not supported yet
-SELECT sum(x) OVER w FROM (VALUES (1)) AS t(x)
-
-query error Error \[syntax\]: .*not supported yet
-SELECT sum(x) OVER w FROM (VALUES (1)) AS t(x) WINDOW w AS ()
-
-query error Error \[binding\]: .*not supported yet
-SELECT first_value(x) OVER (ORDER BY x) FROM (VALUES (1)) AS t(x)

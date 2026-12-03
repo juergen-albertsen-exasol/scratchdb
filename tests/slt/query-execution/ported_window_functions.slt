@@ -3,8 +3,13 @@
 # Tables are VALUES CTEs with the same rows; tenk1 is its slice unique2 < 10
 # (eight columns). Expected results are scratchdb's, checked against
 # PostgreSQL 18.7 or DuckDB 2.0.1 (numerically equal, same row order where
-# ordered). Cases that need frames, named windows, the window functions of
-# step 4.5.2, tables, UNION or the types of step 5 are left out.
+# ordered). Cases that need tables, UNION, FILTER, generate_series or the
+# types of step 5 (dates, intervals) are left out. The cases of step 4.5.2
+# (frames, exclusions, value and distribution functions, IGNORE NULLS,
+# named windows; design D11 of window-frames) follow those of step 4.5.1;
+# each names the engines it was checked against. Where peers would make a
+# PostgreSQL case's result depend on row order, a key is added to the
+# window's ORDER BY (noted).
 # spec: openspec/specs/query-execution/spec.md — Window functions
 
 # PostgreSQL window.sql
@@ -546,6 +551,1225 @@ WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALU
 statement error Error \[binding\]: .*generate_series
 WITH empsalary(depname, empno, salary) AS (VALUES ('develop', 10, 5200), ('sales', 1, 5000), ('personnel', 5, 3500), ('sales', 4, 4800), ('personnel', 2, 3900), ('develop', 7, 4200), ('develop', 9, 4500), ('sales', 3, 4800), ('develop', 8, 6000), ('develop', 11, 5200)) SELECT generate_series(1, 100) OVER () FROM empsalary
 
-# DuckDB test/sql/window/test_basic_window.test (named windows are step 4.5.2)
-statement error Error \[syntax\]: .*not supported yet
+# DuckDB test/sql/window/test_basic_window.test
+statement error Error \[binding\]: .*none.*does not exist
 SELECT x, MAX(x) OVER none FROM (VALUES (1)) t(x)
+
+# PostgreSQL window.sql (ordered by four, unique1); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four, unique1 rows between current row and unbounded following), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+58256 3420 0
+54836 7164 0
+47672 8800 0
+38872 4321 1
+34551 5057 1
+29494 6701 1
+22793 8009 1
+14784 9850 2
+4934 1891 3
+3043 3043 3
+
+# PostgreSQL window.sql (ordered by four, unique1); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four, unique1 rows between 2 preceding and 2 following), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+19384 3420 0
+23705 7164 0
+28762 8800 0
+32043 4321 1
+32888 5057 1
+33938 6701 1
+31508 8009 1
+29494 9850 2
+22793 1891 3
+14784 3043 3
+
+# PostgreSQL window.sql (ordered by four, unique1); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four, unique1 rows between 2 preceding and 2 following exclude no others), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+19384 3420 0
+23705 7164 0
+28762 8800 0
+32043 4321 1
+32888 5057 1
+33938 6701 1
+31508 8009 1
+29494 9850 2
+22793 1891 3
+14784 3043 3
+
+# PostgreSQL window.sql (ordered by four, unique1); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four, unique1 rows between 2 preceding and 2 following exclude current row), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+15964 3420 0
+16541 7164 0
+19962 8800 0
+27722 4321 1
+27831 5057 1
+27237 6701 1
+23499 8009 1
+19644 9850 2
+20902 1891 3
+11741 3043 3
+
+# PostgreSQL window.sql (ordered by four, unique1); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four, unique1 rows between 2 preceding and 2 following exclude group), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+15964 3420 0
+16541 7164 0
+19962 8800 0
+27722 4321 1
+27831 5057 1
+27237 6701 1
+23499 8009 1
+19644 9850 2
+20902 1891 3
+11741 3043 3
+
+# PostgreSQL window.sql (ordered by four, unique1); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four, unique1 rows between 2 preceding and 2 following exclude ties), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+19384 3420 0
+23705 7164 0
+28762 8800 0
+32043 4321 1
+32888 5057 1
+33938 6701 1
+31508 8009 1
+29494 9850 2
+22793 1891 3
+14784 3043 3
+
+# PostgreSQL window.sql (ordered by four, unique1); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four, unique1 rows between 2 preceding and 1 preceding), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+NULL 3420 0
+3420 7164 0
+10584 8800 0
+15964 4321 1
+13121 5057 1
+9378 6701 1
+11758 8009 1
+14710 9850 2
+17859 1891 3
+11741 3043 3
+
+# PostgreSQL window.sql (ordered by four, unique1); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four, unique1 rows between 1 following and 3 following), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+20285 3420 0
+18178 7164 0
+16079 8800 0
+19767 4321 1
+24560 5057 1
+19750 6701 1
+14784 8009 1
+4934 9850 2
+3043 1891 3
+NULL 3043 3
+
+# PostgreSQL window.sql (ordered by four, unique1); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four, unique1 rows between unbounded preceding and 1 following), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+10584 3420 0
+19384 7164 0
+23705 8800 0
+28762 4321 1
+35463 5057 1
+43472 6701 1
+53322 8009 1
+55213 9850 2
+58256 1891 3
+58256 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four range between unbounded preceding and current row exclude current row), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+15964 3420 0
+12220 7164 0
+10584 8800 0
+39151 4321 1
+38415 5057 1
+36771 6701 1
+35463 8009 1
+43472 9850 2
+56365 1891 3
+55213 3043 3
+
+# PostgreSQL window.sql (ordered by four, unique1); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query III
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT first_value(unique1) over (order by four, unique1 rows between current row and 2 following exclude current row), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+7164 3420 0
+8800 7164 0
+4321 8800 0
+5057 4321 1
+6701 5057 1
+8009 6701 1
+9850 8009 1
+1891 9850 2
+3043 1891 3
+NULL 3043 3
+
+# PostgreSQL window.sql (ordered by four, unique1); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query III
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT last_value(unique1) over (order by four, unique1 rows between current row and 2 following exclude current row), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+8800 3420 0
+4321 7164 0
+5057 8800 0
+6701 4321 1
+8009 5057 1
+9850 6701 1
+1891 8009 1
+3043 9850 2
+3043 1891 3
+NULL 3043 3
+
+# PostgreSQL window.sql (ordered by four, unique1); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query III
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT nth_value(unique1, 2) over (order by four, unique1 rows between unbounded preceding and unbounded following exclude current row), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+8800 3420 0
+8800 7164 0
+7164 8800 0
+7164 4321 1
+7164 5057 1
+7164 6701 1
+7164 8009 1
+7164 9850 2
+7164 1891 3
+7164 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four range between unbounded preceding and current row exclude group), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+NULL 3420 0
+NULL 7164 0
+NULL 8800 0
+19384 4321 1
+19384 5057 1
+19384 6701 1
+19384 8009 1
+43472 9850 2
+53322 1891 3
+53322 3043 3
+
+# PostgreSQL window.sql (ordered by four, unique1); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query III
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT first_value(unique1) over (order by four, unique1 rows between current row and 2 following exclude group), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+7164 3420 0
+8800 7164 0
+4321 8800 0
+5057 4321 1
+6701 5057 1
+8009 6701 1
+9850 8009 1
+1891 9850 2
+3043 1891 3
+NULL 3043 3
+
+# PostgreSQL window.sql (ordered by four, unique1); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query III
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT last_value(unique1) over (order by four, unique1 rows between current row and 2 following exclude group), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+8800 3420 0
+4321 7164 0
+5057 8800 0
+6701 4321 1
+8009 5057 1
+9850 6701 1
+1891 8009 1
+3043 9850 2
+3043 1891 3
+NULL 3043 3
+
+# PostgreSQL window.sql (ordered by four, unique1); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query III
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT nth_value(unique1, 2) over (order by four, unique1 rows between unbounded preceding and unbounded following exclude group), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+8800 3420 0
+8800 7164 0
+7164 8800 0
+7164 4321 1
+7164 5057 1
+7164 6701 1
+7164 8009 1
+7164 9850 2
+7164 1891 3
+7164 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four range between unbounded preceding and current row exclude ties), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+3420 3420 0
+7164 7164 0
+8800 8800 0
+23705 4321 1
+24441 5057 1
+26085 6701 1
+27393 8009 1
+53322 9850 2
+55213 1891 3
+56365 3043 3
+
+# PostgreSQL window.sql (ordered by four, unique1); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query III
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT first_value(unique1) over (order by four, unique1 rows between current row and 2 following exclude ties), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+3420 3420 0
+7164 7164 0
+8800 8800 0
+4321 4321 1
+5057 5057 1
+6701 6701 1
+8009 8009 1
+9850 9850 2
+1891 1891 3
+3043 3043 3
+
+# PostgreSQL window.sql (ordered by four, unique1); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query III
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT last_value(unique1) over (order by four, unique1 rows between current row and 2 following exclude ties), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+8800 3420 0
+4321 7164 0
+5057 8800 0
+6701 4321 1
+8009 5057 1
+9850 6701 1
+1891 8009 1
+3043 9850 2
+3043 1891 3
+3043 3043 3
+
+# PostgreSQL window.sql (ordered by four, unique1); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query III
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT nth_value(unique1, 2) over (order by four, unique1 rows between unbounded preceding and unbounded following exclude ties), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+7164 3420 0
+7164 7164 0
+7164 8800 0
+7164 4321 1
+7164 5057 1
+7164 6701 1
+7164 8009 1
+7164 9850 2
+7164 1891 3
+7164 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four range between current row and unbounded following), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+58256 3420 0
+58256 7164 0
+58256 8800 0
+38872 4321 1
+38872 5057 1
+38872 6701 1
+38872 8009 1
+14784 9850 2
+4934 1891 3
+4934 3043 3
+
+# PostgreSQL window.sql (ordered by four, unique1); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query IIIII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT first_value(unique1) over w, nth_value(unique1, 2) over w AS nth_2, last_value(unique1) over w, unique1, four FROM tenk1 WINDOW w AS (order by four, unique1 range between current row and unbounded following) ORDER BY four, unique1
+----
+3420 7164 3043 3420 0
+7164 8800 3043 7164 0
+8800 4321 3043 8800 0
+4321 5057 3043 4321 1
+5057 6701 3043 5057 1
+6701 8009 3043 6701 1
+8009 9850 3043 8009 1
+9850 1891 3043 9850 2
+1891 3043 3043 1891 3
+3043 NULL 3043 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (w range between current row and unbounded following), unique1, four FROM tenk1 WINDOW w AS (order by four) ORDER BY four, unique1
+----
+58256 3420 0
+58256 7164 0
+58256 8800 0
+38872 4321 1
+38872 5057 1
+38872 6701 1
+38872 8009 1
+14784 9850 2
+4934 1891 3
+4934 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7
+query RI
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by unique1 rows (SELECT unique1 FROM tenk1 ORDER BY unique1 LIMIT 1) + 1 PRECEDING), unique1 FROM tenk1 ORDER BY unique1
+----
+1891 1891
+4934 3043
+8354 3420
+12675 4321
+17732 5057
+24433 6701
+31597 7164
+39606 8009
+48406 8800
+58256 9850
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four range between 2 preceding and 1 preceding), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+NULL 3420 0
+NULL 7164 0
+NULL 8800 0
+19384 4321 1
+19384 5057 1
+19384 6701 1
+19384 8009 1
+43472 9850 2
+33938 1891 3
+33938 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four range between 2 preceding and 1 preceding exclude no others), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+NULL 3420 0
+NULL 7164 0
+NULL 8800 0
+19384 4321 1
+19384 5057 1
+19384 6701 1
+19384 8009 1
+43472 9850 2
+33938 1891 3
+33938 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four range between 2 preceding and 1 preceding exclude current row), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+NULL 3420 0
+NULL 7164 0
+NULL 8800 0
+19384 4321 1
+19384 5057 1
+19384 6701 1
+19384 8009 1
+43472 9850 2
+33938 1891 3
+33938 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four range between 2 preceding and 1 preceding exclude group), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+NULL 3420 0
+NULL 7164 0
+NULL 8800 0
+19384 4321 1
+19384 5057 1
+19384 6701 1
+19384 8009 1
+43472 9850 2
+33938 1891 3
+33938 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four range between 2 preceding and 1 preceding exclude ties), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+NULL 3420 0
+NULL 7164 0
+NULL 8800 0
+19384 4321 1
+19384 5057 1
+19384 6701 1
+19384 8009 1
+43472 9850 2
+33938 1891 3
+33938 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four desc range between 2 preceding and 1 preceding), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+33938 3420 0
+33938 7164 0
+33938 8800 0
+14784 4321 1
+14784 5057 1
+14784 6701 1
+14784 8009 1
+4934 9850 2
+NULL 1891 3
+NULL 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (partition by four order by unique1 range between 5 preceding and 6 following), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+3420 3420 0
+7164 7164 0
+8800 8800 0
+4321 4321 1
+5057 5057 1
+6701 6701 1
+8009 8009 1
+9850 9850 2
+1891 1891 3
+3043 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (partition by four order by unique1 range between 5000 preceding and 3000 following exclude current row), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+NULL 3420 0
+12220 7164 0
+7164 8800 0
+11758 4321 1
+19031 5057 1
+17387 6701 1
+16079 8009 1
+NULL 9850 2
+3043 1891 3
+1891 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four groups between unbounded preceding and current row), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+19384 3420 0
+19384 7164 0
+19384 8800 0
+43472 4321 1
+43472 5057 1
+43472 6701 1
+43472 8009 1
+53322 9850 2
+58256 1891 3
+58256 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four groups between unbounded preceding and unbounded following), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+58256 3420 0
+58256 7164 0
+58256 8800 0
+58256 4321 1
+58256 5057 1
+58256 6701 1
+58256 8009 1
+58256 9850 2
+58256 1891 3
+58256 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four groups between current row and unbounded following), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+58256 3420 0
+58256 7164 0
+58256 8800 0
+38872 4321 1
+38872 5057 1
+38872 6701 1
+38872 8009 1
+14784 9850 2
+4934 1891 3
+4934 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four groups between 1 preceding and unbounded following), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+58256 3420 0
+58256 7164 0
+58256 8800 0
+58256 4321 1
+58256 5057 1
+58256 6701 1
+58256 8009 1
+38872 9850 2
+14784 1891 3
+14784 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four groups between 1 following and unbounded following), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+38872 3420 0
+38872 7164 0
+38872 8800 0
+14784 4321 1
+14784 5057 1
+14784 6701 1
+14784 8009 1
+4934 9850 2
+NULL 1891 3
+NULL 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four groups between unbounded preceding and 2 following), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+53322 3420 0
+53322 7164 0
+53322 8800 0
+58256 4321 1
+58256 5057 1
+58256 6701 1
+58256 8009 1
+58256 9850 2
+58256 1891 3
+58256 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four groups between 2 preceding and 1 preceding), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+NULL 3420 0
+NULL 7164 0
+NULL 8800 0
+19384 4321 1
+19384 5057 1
+19384 6701 1
+19384 8009 1
+43472 9850 2
+33938 1891 3
+33938 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four groups between 2 preceding and 1 following), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+43472 3420 0
+43472 7164 0
+43472 8800 0
+53322 4321 1
+53322 5057 1
+53322 6701 1
+53322 8009 1
+58256 9850 2
+38872 1891 3
+38872 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four groups between 0 preceding and 0 following), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+19384 3420 0
+19384 7164 0
+19384 8800 0
+24088 4321 1
+24088 5057 1
+24088 6701 1
+24088 8009 1
+9850 9850 2
+4934 1891 3
+4934 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four groups between 2 preceding and 1 following exclude current row), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+40052 3420 0
+36308 7164 0
+34672 8800 0
+49001 4321 1
+48265 5057 1
+46621 6701 1
+45313 8009 1
+48406 9850 2
+36981 1891 3
+35829 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four groups between 2 preceding and 1 following exclude group), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+24088 3420 0
+24088 7164 0
+24088 8800 0
+29234 4321 1
+29234 5057 1
+29234 6701 1
+29234 8009 1
+48406 9850 2
+33938 1891 3
+33938 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (order by four groups between 2 preceding and 1 following exclude ties), unique1, four FROM tenk1 ORDER BY four, unique1
+----
+27508 3420 0
+31252 7164 0
+32888 8800 0
+33555 4321 1
+34291 5057 1
+35935 6701 1
+37243 8009 1
+58256 9850 2
+35829 1891 3
+36981 3043 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RIII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (partition by ten order by four groups between 0 preceding and 0 following), unique1, four, ten FROM tenk1 ORDER BY ten, four, unique1
+----
+12220 3420 0 0
+12220 8800 0 0
+9850 9850 2 0
+11022 4321 1 1
+11022 6701 1 1
+1891 1891 3 1
+3043 3043 3 3
+7164 7164 0 4
+5057 5057 1 7
+8009 8009 1 9
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RIII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (partition by ten order by four groups between 0 preceding and 0 following exclude current row), unique1, four, ten FROM tenk1 ORDER BY ten, four, unique1
+----
+8800 3420 0 0
+3420 8800 0 0
+NULL 9850 2 0
+6701 4321 1 1
+4321 6701 1 1
+NULL 1891 3 1
+NULL 3043 3 3
+NULL 7164 0 4
+NULL 5057 1 7
+NULL 8009 1 9
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RIII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (partition by ten order by four groups between 0 preceding and 0 following exclude group), unique1, four, ten FROM tenk1 ORDER BY ten, four, unique1
+----
+NULL 3420 0 0
+NULL 8800 0 0
+NULL 9850 2 0
+NULL 4321 1 1
+NULL 6701 1 1
+NULL 1891 3 1
+NULL 3043 3 3
+NULL 7164 0 4
+NULL 5057 1 7
+NULL 8009 1 9
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RIII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT sum(unique1) over (partition by ten order by four groups between 0 preceding and 0 following exclude ties), unique1, four, ten FROM tenk1 ORDER BY ten, four, unique1
+----
+3420 3420 0 0
+8800 8800 0 0
+9850 9850 2 0
+4321 4321 1 1
+6701 6701 1 1
+1891 1891 3 1
+3043 3043 3 3
+7164 7164 0 4
+5057 5057 1 7
+8009 8009 1 9
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query III
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT ntile(3) OVER (ORDER BY ten, four, unique1), ten, four FROM tenk1 ORDER BY ten, four, unique1
+----
+1 0 0
+1 0 0
+1 0 2
+1 1 1
+2 1 1
+2 1 3
+2 3 3
+3 4 0
+3 7 1
+3 9 1
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query III
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT ntile(NULL) OVER (ORDER BY ten, four), ten, four FROM tenk1 ORDER BY ten, four LIMIT 2
+----
+NULL 0 0
+NULL 0 0
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT percent_rank() OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 ORDER BY four, ten
+----
+0.0 0 0
+0.0 0 0
+1.0 4 0
+0.0 1 1
+0.0 1 1
+0.6666666666666666 7 1
+1.0 9 1
+0.0 0 2
+0.0 1 3
+1.0 3 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RII
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT cume_dist() OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 ORDER BY four, ten
+----
+0.6666666666666666 0 0
+0.6666666666666666 0 0
+1.0 4 0
+0.5 1 1
+0.5 1 1
+0.75 7 1
+1.0 9 1
+1.0 0 2
+0.5 1 3
+1.0 3 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query III
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT first_value(ten) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 ORDER BY four, ten
+----
+0 0 0
+0 0 0
+0 4 0
+1 1 1
+1 1 1
+1 7 1
+1 9 1
+0 0 2
+1 1 3
+1 3 3
+
+# PostgreSQL window.sql (ordered by ten, four); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query III
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT last_value(four) OVER (ORDER BY ten, four), ten, four FROM tenk1 ORDER BY ten, four
+----
+0 0 0
+0 0 0
+2 0 2
+1 1 1
+1 1 1
+3 1 3
+3 3 3
+0 4 0
+1 7 1
+1 9 1
+
+# PostgreSQL window.sql (ordered by ten inside the window); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query III
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT last_value(ten) OVER (PARTITION BY four ORDER BY ten ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), ten, four FROM tenk1 ORDER BY four, ten
+----
+4 0 0
+4 0 0
+4 4 0
+9 1 1
+9 1 1
+9 7 1
+9 9 1
+0 0 2
+3 1 3
+3 3 3
+
+# PostgreSQL window.sql (ordered by ten, unique1 inside the window); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query III
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT nth_value(ten, four + 1) OVER (PARTITION BY four ORDER BY ten, unique1 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), ten, four FROM tenk1 ORDER BY four, ten, unique1
+----
+0 0 0
+0 0 0
+0 4 0
+1 1 1
+1 1 1
+1 7 1
+1 9 1
+NULL 0 2
+NULL 1 3
+NULL 3 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query IIRI
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT four, ten, sum(ten) over (partition by four order by ten), last_value(ten) over (partition by four order by ten) FROM (select distinct ten, four from tenk1) ss ORDER BY four, ten
+----
+0 0 0 0
+0 4 4 4
+1 1 1 1
+1 7 8 7
+1 9 17 9
+2 0 0 0
+3 1 1 1
+3 3 4 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query IIRI
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT four, ten, sum(ten) over (partition by four order by ten range between unbounded preceding and current row), last_value(ten) over (partition by four order by ten range between unbounded preceding and current row) FROM (select distinct ten, four from tenk1) ss ORDER BY four, ten
+----
+0 0 0 0
+0 4 4 4
+1 1 1 1
+1 7 8 7
+1 9 17 9
+2 0 0 0
+3 1 1 1
+3 3 4 3
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query IIRI
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT four, ten, sum(ten) over (partition by four order by ten range between unbounded preceding and unbounded following), last_value(ten) over (partition by four order by ten range between unbounded preceding and unbounded following) FROM (select distinct ten, four from tenk1) ss ORDER BY four, ten
+----
+0 0 4 4
+0 4 4 4
+1 1 17 9
+1 7 17 9
+1 9 17 9
+2 0 0 0
+3 1 4 3
+3 3 4 3
+
+# PostgreSQL window.sql (integer division written //); checked against DuckDB 2.0.1
+query IIRI
+WITH tenk1(unique1, unique2, two, four, ten, twenty, hundred, thousand) AS (VALUES (8800, 0, 0, 0, 0, 0, 0, 800), (1891, 1, 1, 3, 1, 11, 91, 891), (3420, 2, 0, 0, 0, 0, 20, 420), (9850, 3, 0, 2, 0, 10, 50, 850), (7164, 4, 0, 0, 4, 4, 64, 164), (8009, 5, 1, 1, 9, 9, 9, 9), (5057, 6, 1, 1, 7, 17, 57, 57), (6701, 7, 1, 1, 1, 1, 1, 701), (4321, 8, 1, 1, 1, 1, 21, 321), (3043, 9, 1, 3, 3, 3, 43, 43)) SELECT four, ten // 4 as two, sum(ten // 4) over (partition by four order by ten // 4 range between unbounded preceding and current row), last_value(ten // 4) over (partition by four order by ten // 4 range between unbounded preceding and current row) FROM (select distinct ten, four from tenk1) ss ORDER BY four, two
+----
+0 0 0 0
+0 1 1 1
+1 0 0 0
+1 1 1 1
+1 2 3 2
+2 0 0 0
+3 0 0 0
+3 0 0 0
+
+# PostgreSQL window.sql (the named windows written out); checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query TIIIII
+WITH empsalary(depname, empno, salary) AS (VALUES ('develop', 10, 5200), ('sales', 1, 5000), ('personnel', 5, 3500), ('sales', 4, 4800), ('personnel', 2, 3900), ('develop', 7, 4200), ('develop', 9, 4500), ('sales', 3, 4800), ('develop', 8, 6000), ('develop', 11, 5200)) SELECT depname, empno, salary, first_value(empno) OVER (PARTITION BY depname ORDER BY salary, empno), last_value(empno) OVER (PARTITION BY depname ORDER BY salary, empno ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), nth_value(empno, 2) OVER (PARTITION BY depname ORDER BY salary, empno) FROM empsalary ORDER BY depname, salary, empno
+----
+develop 7 4200 7 8 NULL
+develop 9 4500 7 8 9
+develop 10 5200 7 8 9
+develop 11 5200 7 8 9
+develop 8 6000 7 8 9
+personnel 5 3500 5 2 NULL
+personnel 2 3900 5 2 2
+sales 3 4800 3 1 NULL
+sales 4 4800 3 1 4
+sales 1 5000 3 1 4
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query ITIIIII
+WITH empsalary(depname, empno, salary) AS (VALUES ('develop', 10, 5200), ('sales', 1, 5000), ('personnel', 5, 3500), ('sales', 4, 4800), ('personnel', 2, 3900), ('develop', 7, 4200), ('develop', 9, 4500), ('sales', 3, 4800), ('develop', 8, 6000), ('develop', 11, 5200)) SELECT empno, depname, salary, bonus, depadj, MIN(bonus) OVER (ORDER BY empno), MAX(depadj) OVER () FROM (SELECT *, CASE WHEN depname = 'develop' THEN 1 ELSE 0 END AS depadj, CASE WHEN empno > 8 THEN salary * 2 ELSE salary END AS bonus FROM empsalary) AS s ORDER BY empno
+----
+1 sales 5000 5000 0 5000 1
+2 personnel 3900 3900 0 3900 1
+3 sales 4800 4800 0 3900 1
+4 sales 4800 4800 0 3900 1
+5 personnel 3500 3500 0 3500 1
+7 develop 4200 4200 1 3500 1
+8 develop 6000 6000 1 3500 1
+9 develop 4500 9000 1 3500 1
+10 develop 5200 10400 1 3500 1
+11 develop 5200 10400 1 3500 1
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query TIIIRR
+WITH empsalary(depname, empno, salary) AS (VALUES ('develop', 10, 5200), ('sales', 1, 5000), ('personnel', 5, 3500), ('sales', 4, 4800), ('personnel', 2, 3900), ('develop', 7, 4200), ('develop', 9, 4500), ('sales', 3, 4800), ('develop', 8, 6000), ('develop', 11, 5200)) SELECT depname, empno, salary, rank() OVER w, percent_rank() OVER w, cume_dist() OVER w FROM empsalary WINDOW w AS (PARTITION BY depname ORDER BY salary) ORDER BY depname, salary, empno
+----
+develop 7 4200 1 0.0 0.2
+develop 9 4500 2 0.25 0.4
+develop 10 5200 3 0.5 0.8
+develop 11 5200 3 0.5 0.8
+develop 8 6000 5 1.0 1.0
+personnel 5 3500 1 0.0 0.5
+personnel 2 3900 2 1.0 1.0
+sales 3 4800 1 0.0 0.6666666666666666
+sales 4 4800 1 0.0 0.6666666666666666
+sales 1 5000 3 1.0 1.0
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RI
+WITH empsalary(depname, empno, salary) AS (VALUES ('develop', 10, 5200), ('sales', 1, 5000), ('personnel', 5, 3500), ('sales', 4, 4800), ('personnel', 2, 3900), ('develop', 7, 4200), ('develop', 9, 4500), ('sales', 3, 4800), ('develop', 8, 6000), ('develop', 11, 5200)) SELECT sum(salary) OVER w, rank() OVER w FROM empsalary WINDOW w AS (PARTITION BY depname ORDER BY salary DESC) ORDER BY 1, 2
+----
+3900 1
+5000 1
+6000 1
+7400 2
+14600 2
+14600 2
+16400 2
+16400 2
+20900 4
+25100 5
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query ITIR
+WITH empsalary(depname, empno, salary) AS (VALUES ('develop', 10, 5200), ('sales', 1, 5000), ('personnel', 5, 3500), ('sales', 4, 4800), ('personnel', 2, 3900), ('develop', 7, 4200), ('develop', 9, 4500), ('sales', 3, 4800), ('develop', 8, 6000), ('develop', 11, 5200)) SELECT empno, depname, salary, sum(salary) OVER (PARTITION BY depname ORDER BY salary, empno ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM empsalary ORDER BY depname, salary, empno
+----
+7 develop 4200 8700
+9 develop 4500 13900
+10 develop 5200 14900
+11 develop 5200 16400
+8 develop 6000 11200
+5 personnel 3500 7400
+2 personnel 3900 7400
+3 sales 4800 9600
+4 sales 4800 14600
+1 sales 5000 9800
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query IIRII
+WITH empsalary(depname, empno, salary) AS (VALUES ('develop', 10, 5200), ('sales', 1, 5000), ('personnel', 5, 3500), ('sales', 4, 4800), ('personnel', 2, 3900), ('develop', 7, 4200), ('develop', 9, 4500), ('sales', 3, 4800), ('develop', 8, 6000), ('develop', 11, 5200)) SELECT empno, salary, sum(salary) OVER (ORDER BY salary RANGE BETWEEN 1000 PRECEDING AND 1000 FOLLOWING), lead(salary) OVER (ORDER BY salary, empno), nth_value(salary, 1) OVER (ORDER BY salary RANGE BETWEEN 1000 PRECEDING AND 1000 FOLLOWING) FROM empsalary ORDER BY salary, empno
+----
+5 3500 16100 3900 3500
+2 3900 25700 4200 3500
+7 4200 41100 4500 3500
+9 4500 41100 4800 3500
+3 4800 37600 4800 3900
+4 4800 37600 5000 3900
+1 5000 39700 5200 4200
+10 5200 39700 5200 4200
+11 5200 39700 6000 4200
+8 6000 21400 NULL 5000
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query IIII
+WITH empsalary(depname, empno, salary) AS (VALUES ('develop', 10, 5200), ('sales', 1, 5000), ('personnel', 5, 3500), ('sales', 4, 4800), ('personnel', 2, 3900), ('develop', 7, 4200), ('develop', 9, 4500), ('sales', 3, 4800), ('develop', 8, 6000), ('develop', 11, 5200)) SELECT empno, salary, first_value(empno) OVER (ORDER BY salary DESC RANGE BETWEEN 1000 PRECEDING AND 1000 FOLLOWING), last_value(empno) OVER (ORDER BY salary DESC RANGE BETWEEN 1000 PRECEDING AND 1000 FOLLOWING) FROM empsalary WHERE empno IN (1, 2, 5, 7, 8) ORDER BY salary DESC, empno
+----
+8 6000 8 1
+1 5000 8 7
+7 4200 1 5
+2 3900 7 5
+5 3500 7 5
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query IIRRR
+WITH empsalary(depname, empno, salary) AS (VALUES ('develop', 10, 5200), ('sales', 1, 5000), ('personnel', 5, 3500), ('sales', 4, 4800), ('personnel', 2, 3900), ('develop', 7, 4200), ('develop', 9, 4500), ('sales', 3, 4800), ('develop', 8, 6000), ('develop', 11, 5200)) SELECT empno, salary, sum(salary) OVER (ORDER BY salary RANGE BETWEEN 1000 PRECEDING AND 1000 FOLLOWING EXCLUDE CURRENT ROW), sum(salary) OVER (ORDER BY salary RANGE BETWEEN 1000 PRECEDING AND 1000 FOLLOWING EXCLUDE GROUP), sum(salary) OVER (ORDER BY salary RANGE BETWEEN 1000 PRECEDING AND 1000 FOLLOWING EXCLUDE TIES) FROM empsalary ORDER BY salary, empno
+----
+5 3500 12600 12600 16100
+2 3900 21800 21800 25700
+7 4200 36900 36900 41100
+9 4500 36600 36600 41100
+3 4800 32800 28000 32800
+4 4800 32800 28000 32800
+1 5000 34700 34700 39700
+10 5200 34500 29300 34500
+11 5200 34500 29300 34500
+8 6000 15400 15400 21400
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query RIR
+SELECT x, count(x) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING), sum(x) OVER (ORDER BY x RANGE BETWEEN 1.5 PRECEDING AND 2 FOLLOWING) FROM (VALUES (1.0), (2.5), (2.5), (4.0), (NULL)) AS t(x) ORDER BY x
+----
+1.0 1 6.0
+2.5 2 10.0
+2.5 2 10.0
+4.0 1 9.0
+NULL 0 NULL
+
+# PostgreSQL window.sql; checked against PostgreSQL 18.7 and DuckDB 2.0.1
+query III
+SELECT x, count(*) OVER (ORDER BY x NULLS FIRST RANGE BETWEEN 1 PRECEDING AND CURRENT ROW), count(*) OVER (ORDER BY x DESC NULLS LAST RANGE BETWEEN CURRENT ROW AND 1 FOLLOWING) FROM (VALUES (1), (2), (NULL), (NULL), (3)) AS t(x) ORDER BY x
+----
+1 1 1
+2 2 2
+3 2 2
+NULL 2 2
+NULL 2 2
+
+# PostgreSQL window.sql (range boundaries at the int8 limits); checked against PostgreSQL 18.7
+query IR
+SELECT x, sum(x) OVER (ORDER BY x RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING) FROM (VALUES (CAST(-9223372036854775807 AS BIGINT) - 1), (-9223372036854775807), (9223372036854775806), (9223372036854775807)) AS t(x) ORDER BY x
+----
+-9223372036854775808 -18446744073709551615
+-9223372036854775807 -18446744073709551615
+9223372036854775806 18446744073709551613
+9223372036854775807 18446744073709551613
+
+# DuckDB test/sql/window/test_window_rows.test; checked against DuckDB 2.0.1
+query IRRR
+SELECT i, sum(i) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), sum(i) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), sum(i) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING) FROM (VALUES (1), (2), (3), (4), (5), (6)) AS t(i) ORDER BY i
+----
+1 3 1 6
+2 6 3 9
+3 9 6 12
+4 12 9 15
+5 15 12 11
+6 11 15 6
+
+# DuckDB test/sql/window/test_window_rows.test; checked against DuckDB 2.0.1
+query IRR
+SELECT i, sum(i) OVER (PARTITION BY i % 2 ORDER BY i ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING), avg(i) OVER (PARTITION BY i % 2 ORDER BY i ROWS 1 PRECEDING) FROM (VALUES (1), (2), (3), (4), (5), (6)) AS t(i) ORDER BY i
+----
+1 9 1.0
+2 12 2.0
+3 9 2.0
+4 12 3.0
+5 8 4.0
+6 10 5.0
+
+# DuckDB test/sql/window/test_window_range.test; checked against DuckDB 2.0.1
+query IRII
+SELECT x, sum(x) OVER (ORDER BY x RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING), min(x) OVER (ORDER BY x DESC RANGE BETWEEN 1 PRECEDING AND CURRENT ROW), max(x) OVER (ORDER BY x RANGE BETWEEN CURRENT ROW AND 3 FOLLOWING) FROM (VALUES (1), (2), (2), (5), (7), (NULL), (NULL)) AS t(x) ORDER BY x
+----
+1 5 1 2
+2 5 2 5
+2 5 2 5
+5 12 5 7
+7 12 7 7
+NULL NULL NULL NULL
+NULL NULL NULL NULL
+
+# DuckDB test/sql/window/test_window_range.test; checked against DuckDB 2.0.1
+query RI
+SELECT d, count(*) OVER (ORDER BY d RANGE BETWEEN 0.5 PRECEDING AND 0.25 FOLLOWING) FROM (VALUES (1.25), (1.5), (1.75), (2.0), (3.0)) AS t(d) ORDER BY d
+----
+1.25 2
+1.50 3
+1.75 4
+2.00 3
+3.00 1
+
+# DuckDB test/sql/window/test_window_range.test (doubles); checked against DuckDB 2.0.1
+query RR
+SELECT d, sum(d) OVER (ORDER BY d RANGE BETWEEN 1.5 PRECEDING AND 0.5 FOLLOWING) FROM (VALUES (CAST(1 AS DOUBLE)), (CAST(2.5 AS DOUBLE)), (CAST(3 AS DOUBLE)), (CAST(-1 AS DOUBLE))) AS t(d) ORDER BY d
+----
+-1.0 -1.0
+1.0 1.0
+2.5 6.5
+3.0 5.5
+
+# DuckDB test/sql/window/test_window_groups.test; checked against DuckDB 2.0.1
+query IIR
+SELECT x, count(*) OVER (ORDER BY x GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING), sum(x) OVER (ORDER BY x DESC GROUPS 2 PRECEDING) FROM (VALUES (1), (1), (2), (3), (3), (3), (5)) AS t(x) ORDER BY x
+----
+1 3 13
+1 3 13
+2 6 16
+3 5 14
+3 5 14
+3 5 14
+5 4 5
+
+# DuckDB test/sql/window/test_window_exclude.test; checked against DuckDB 2.0.1
+query IIIII
+SELECT i, x, count(*) OVER (ORDER BY x, i ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE TIES), min(i) OVER (ORDER BY x GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP), max(i) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM (VALUES (1, 1), (2, 1), (3, 2), (4, 3), (5, 3), (6, 3), (7, 5)) AS t(i, x) ORDER BY i
+----
+1 1 3 3 3
+2 1 4 3 3
+3 2 5 1 6
+4 3 5 3 6
+5 3 5 3 6
+6 3 4 3 5
+7 5 3 4 NULL
+
+# DuckDB test/sql/window/test_window_exclude.test (DISTINCT); checked against DuckDB 2.0.1
+query IIIR
+SELECT i, x, count(DISTINCT x) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW), sum(DISTINCT x) OVER (ORDER BY i ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) FROM (VALUES (1, 1), (2, 1), (3, 2), (4, 3), (5, 3), (6, 3), (7, 5)) AS t(i, x) ORDER BY i
+----
+1 1 2 NULL
+2 1 3 1
+3 2 2 1
+4 3 3 3
+5 3 3 6
+6 3 2 5
+7 5 1 3
+
+# DuckDB test/sql/window/test_nth_value.test; checked against DuckDB 2.0.1
+query IIII
+SELECT i, nth_value(i, 2) OVER (ORDER BY i), nth_value(i, 2) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), nth_value(i, 4) OVER (ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM (VALUES (1), (2), (3), (4), (5)) AS t(i) ORDER BY i
+----
+1 NULL 2 4
+2 2 2 4
+3 2 3 4
+4 2 4 4
+5 2 5 4
+
+# DuckDB test/sql/window/test_nth_value.test (IGNORE NULLS); checked against DuckDB 2.0.1
+query IIIII
+SELECT i, x, nth_value(x, 2 IGNORE NULLS) OVER (ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), first_value(x IGNORE NULLS) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), last_value(x IGNORE NULLS) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM (VALUES (1, NULL), (2, 20), (3, NULL), (4, 40), (5, 50), (6, NULL)) AS t(i, x) ORDER BY i
+----
+1 NULL 40 20 NULL
+2 20 40 20 20
+3 NULL 40 20 20
+4 40 40 40 40
+5 50 40 40 50
+6 NULL 40 50 50
+
+# DuckDB test/sql/window/test_ignore_nulls.test; checked against DuckDB 2.0.1
+query IIIII
+SELECT i, x, lag(x IGNORE NULLS) OVER (ORDER BY i), lead(x, 2 IGNORE NULLS) OVER (ORDER BY i), lag(x, 1, -1 IGNORE NULLS) OVER (PARTITION BY i % 2 ORDER BY i) FROM (VALUES (1, NULL), (2, 2), (3, NULL), (4, 4), (5, 5), (6, NULL), (7, 7)) AS t(i, x) ORDER BY i
+----
+1 NULL NULL 4 -1
+2 2 NULL 5 -1
+3 NULL 2 5 -1
+4 4 2 7 2
+5 5 4 NULL -1
+6 NULL 5 NULL 4
+7 7 5 NULL 5
+
+# DuckDB test/sql/window/test_ignore_nulls.test (the standard spelling); checked against DuckDB 2.0.1
+query IIIII
+SELECT i, x, lag(x) IGNORE NULLS OVER (ORDER BY i), lead(x) IGNORE NULLS OVER (ORDER BY i), first_value(x) IGNORE NULLS OVER (ORDER BY i DESC) FROM (VALUES (1, NULL), (2, 2), (3, NULL), (4, 4), (5, 5), (6, NULL), (7, 7)) AS t(i, x) ORDER BY i
+----
+1 NULL NULL 2 7
+2 2 NULL 4 7
+3 NULL 2 4 7
+4 4 2 5 7
+5 5 4 7 7
+6 NULL 5 7 7
+7 7 5 NULL 7
+
+# DuckDB test/sql/window/test_ntile.test; checked against DuckDB 2.0.1
+query IIIII
+SELECT i, ntile(2) OVER (ORDER BY i), ntile(3) OVER (PARTITION BY i % 2 ORDER BY i), ntile(100) OVER (ORDER BY i), ntile(i) OVER (ORDER BY i) FROM (VALUES (1), (2), (3), (4), (5), (6), (7)) AS t(i) ORDER BY i
+----
+1 1 1 1 1
+2 1 1 2 1
+3 1 1 3 1
+4 1 2 4 2
+5 2 2 5 3
+6 2 3 6 5
+7 2 3 7 7
+
+# DuckDB test/sql/window/test_cume_dist_orderby.test; checked against DuckDB 2.0.1
+query IRRRR
+SELECT x, cume_dist() OVER (ORDER BY x), percent_rank() OVER (ORDER BY x), cume_dist() OVER (ORDER BY x DESC), percent_rank() OVER () FROM (VALUES (1), (1), (2), (3), (3), (3)) AS t(x) ORDER BY x
+----
+1 0.3333333333333333 0.0 1.0 0.0
+1 0.3333333333333333 0.0 1.0 0.0
+2 0.5 0.4 0.6666666666666666 0.0
+3 1.0 0.6 0.5 0.0
+3 1.0 0.6 0.5 0.0
+3 1.0 0.6 0.5 0.0
+
+# DuckDB test/sql/window/test_window_bool.test; checked against DuckDB 2.0.1
+query I??
+SELECT i, first_value(i % 2 = 0) OVER (ORDER BY i ROWS 1 PRECEDING), min(i % 2 = 0) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM (VALUES (1), (2), (3), (4)) AS t(i) ORDER BY i
+----
+1 false false
+2 false false
+3 true false
+4 false false
+
+# DuckDB test/sql/window/test_streaming_window.test (strings); checked against DuckDB 2.0.1
+query TTTT
+SELECT s, first_value(s) OVER (ORDER BY s ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING), max(s) OVER (ORDER BY s ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING), min(s) OVER (ORDER BY s GROUPS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) FROM (VALUES ('apple'), ('banana with a long tail'), ('cherry'), ('banana with a long tail'), (NULL)) AS t(s) ORDER BY s
+----
+apple banana with a long tail NULL banana with a long tail
+banana with a long tail banana with a long tail apple cherry
+banana with a long tail cherry banana with a long tail cherry
+cherry NULL banana with a long tail NULL
+NULL NULL cherry NULL

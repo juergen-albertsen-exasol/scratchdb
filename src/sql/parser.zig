@@ -57,7 +57,7 @@ const later_statements = [_][]const u8{
     "describe", "begin",      "start",  "commit", "end",  "rollback", "savepoint", "release", "abort", "explain",
     "attach",   "checkpoint",
 };
-const later_clauses = [_][]const u8{ "union", "intersect", "except", "window", "qualify" };
+const later_clauses = [_][]const u8{ "union", "intersect", "except", "qualify" };
 
 fn isOneOf(word: []const u8, list: []const []const u8) bool {
     for (list) |w| {
@@ -337,6 +337,16 @@ const Parser = struct {
         }
         var having: ?*const ast.Expr = null;
         if (p.eatKeyword("having")) having = try p.expr(0);
+        var windows: std.ArrayList(ast.WindowDef) = .empty;
+        if (p.eatKeyword("window")) {
+            while (true) {
+                const n = try p.name();
+                try p.expectKeyword("as");
+                const open = try p.expect(.lparen);
+                try windows.append(p.arena, .{ .name = n, .over = try p.windowSpec(open.start) });
+                if (!p.eat(.comma)) break;
+            }
+        }
         return .{
             .distinct = distinct,
             .items = items.items,
@@ -344,6 +354,7 @@ const Parser = struct {
             .where = where,
             .group_by = group_by.items,
             .having = having,
+            .windows = windows.items,
             .span = .{ .start = start, .end = p.previousEnd() },
         };
     }
@@ -577,6 +588,7 @@ const Parser = struct {
     const bp_between = 6;
     const bp_compare = 5;
     const bp_not = 3;
+    const bp_and = 2;
 
     /// Binding power of the operator at the current token, if any.
     fn infix(p: *const Parser) ?Infix {
@@ -771,24 +783,36 @@ const Parser = struct {
                 return p.fail(p.peek().start, "{s} * is not valid in a function call; write {s}(*)", .{ try upper(p.arena, quantifier.text(p.source)), first.value });
             }
             if ((distinct or all) and p.peek().kind == .rparen) return p.unexpected();
+            var nulls: ast.Nulls = .default;
             if (p.peek().kind == .star and p.peekAt(1).kind == .rparen) {
                 _ = p.advance();
                 star = true;
             } else if (p.peek().kind != .rparen) {
                 while (true) {
                     try args.append(p.arena, try p.expr(0));
+                    // IGNORE NULLS / RESPECT NULLS after the last argument.
+                    if (p.nullsClause()) |n| {
+                        nulls = n;
+                        break;
+                    }
                     if (!p.eat(.comma)) break;
                 }
             }
             const close = try p.expect(.rparen);
             var end = close.end;
+            const after = p.peek();
+            if (p.nullsClause()) |n| {
+                if (nulls != .default) return p.fail(after.start, "IGNORE NULLS or RESPECT NULLS is given twice", .{});
+                nulls = n;
+                end = p.previousEnd();
+            }
             var window: ?*const ast.Over = null;
             if (p.atKeyword("over")) {
                 const w = try p.over();
                 end = w.span.end;
                 window = w;
             }
-            return p.newExpr(.{ .start = first.span.start, .end = end }, .{ .call = .{ .name = first, .args = args.items, .star = star, .distinct = distinct, .all = all, .over = window } });
+            return p.newExpr(.{ .start = first.span.start, .end = end }, .{ .call = .{ .name = first, .args = args.items, .star = star, .distinct = distinct, .all = all, .over = window, .nulls = nulls } });
         }
         if (p.eat(.dot)) {
             const column = try p.name();
@@ -797,13 +821,42 @@ const Parser = struct {
         return p.newExpr(first.span, .{ .column = .{ .qualifier = null, .name = first } });
     }
 
-    /// `OVER ([PARTITION BY expr, ...] [ORDER BY item, ...])`, at `OVER`.
-    /// Named windows and frames are step 4.5.2 (design D1 of
-    /// zig-window-functions).
+    /// `IGNORE NULLS` or `RESPECT NULLS` at the current token, consumed;
+    /// null (nothing consumed) unless `NULLS` follows the first word, so
+    /// `lag(x) ignore` keeps `ignore` as an alias.
+    fn nullsClause(p: *Parser) ?ast.Nulls {
+        if (!p.isKeyword(p.peekAt(1), "nulls")) return null;
+        const n: ast.Nulls = if (p.atKeyword("ignore")) .ignore else if (p.atKeyword("respect")) .respect else return null;
+        _ = p.advance();
+        _ = p.advance();
+        return n;
+    }
+
+    /// `OVER name` or `OVER (window)`, at `OVER` (design D1 of
+    /// window-frames).
     fn over(p: *Parser) Error!*const ast.Over {
         const start = p.advance().start;
-        if (p.peek().kind == .identifier) return p.fail(p.peek().start, "named windows are not supported yet", .{});
+        if (p.peek().kind == .identifier or p.peek().kind == .quoted_identifier) {
+            const n = try p.name();
+            const w = try p.arena.create(ast.Over);
+            w.* = .{ .base = n, .named_only = true, .span = .{ .start = start, .end = n.span.end } };
+            return w;
+        }
         _ = try p.expect(.lparen);
+        return p.windowSpec(start);
+    }
+
+    /// `[name] [PARTITION BY expr, ...] [ORDER BY item, ...] [frame] )`,
+    /// after the `(`; the span starts at `start`.
+    fn windowSpec(p: *Parser, start: u32) Error!*const ast.Over {
+        const w = try p.arena.create(ast.Over);
+        w.* = .{ .span = undefined };
+        const first = p.peek();
+        if (first.kind == .quoted_identifier or (first.kind == .identifier and
+            !isOneOf(first.text(p.source), &.{ "partition", "order", "rows", "range", "groups" })))
+        {
+            w.base = try p.name();
+        }
         var partition: std.ArrayList(*const ast.Expr) = .empty;
         var order: std.ArrayList(ast.OrderItem) = .empty;
         if (p.atKeyword("partition")) {
@@ -822,14 +875,77 @@ const Parser = struct {
                 if (!p.eat(.comma)) break;
             }
         }
-        const token = p.peek();
-        if (p.isKeyword(token, "rows") or p.isKeyword(token, "range") or p.isKeyword(token, "groups")) {
-            return p.fail(token.start, "window frames are not supported yet", .{});
-        }
+        if (p.atKeyword("rows") or p.atKeyword("range") or p.atKeyword("groups")) w.frame = try p.frame();
         const close = try p.expect(.rparen);
-        const w = try p.arena.create(ast.Over);
-        w.* = .{ .partition = partition.items, .order = order.items, .span = .{ .start = start, .end = close.end } };
+        w.partition = partition.items;
+        w.order = order.items;
+        w.span = .{ .start = start, .end = close.end };
         return w;
+    }
+
+    /// `{ROWS | RANGE | GROUPS} {start | BETWEEN start AND end}
+    /// [EXCLUDE ...]`, at the first word; checks the order of the bounds.
+    fn frame(p: *Parser) Error!ast.Frame {
+        const first = p.advance();
+        const units: ast.FrameUnits = if (p.isKeyword(first, "rows")) .rows else if (p.isKeyword(first, "range")) .range else .groups;
+        var start: ast.Bound = undefined;
+        var end: ast.Bound = undefined;
+        if (p.eatKeyword("between")) {
+            // The offset stops before AND, which separates the bounds.
+            start = try p.frameBound(bp_and + 1);
+            try p.expectKeyword("and");
+            end = try p.frameBound(0);
+        } else {
+            start = try p.frameBound(0);
+            end = .{ .kind = .current_row, .span = start.span };
+        }
+        if (start.kind == .unbounded_following) return p.fail(start.span.start, "frame start cannot be UNBOUNDED FOLLOWING", .{});
+        if (end.kind == .unbounded_preceding) return p.fail(end.span.start, "frame end cannot be UNBOUNDED PRECEDING", .{});
+        if (start.kind == .current_row and end.kind == .preceding) {
+            return p.fail(end.span.start, "frame starting from current row cannot have preceding rows", .{});
+        }
+        if (start.kind == .following and end.kind == .current_row) {
+            return p.fail(first.start, "frame starting from following row cannot end with current row", .{});
+        }
+        if (start.kind == .following and end.kind == .preceding) {
+            return p.fail(end.span.start, "frame starting from following row cannot have preceding rows", .{});
+        }
+        var exclude: ast.FrameExclude = .no_others;
+        if (p.eatKeyword("exclude")) {
+            if (p.eatKeyword("current")) {
+                try p.expectKeyword("row");
+                exclude = .current_row;
+            } else if (p.eatKeyword("group")) {
+                exclude = .group;
+            } else if (p.eatKeyword("ties")) {
+                exclude = .ties;
+            } else if (p.eatKeyword("no")) {
+                try p.expectKeyword("others");
+            } else return p.unexpected();
+        }
+        return .{ .units = units, .start = start, .end = end, .exclude = exclude, .span = .{ .start = first.start, .end = p.previousEnd() } };
+    }
+
+    /// `UNBOUNDED PRECEDING|FOLLOWING`, `CURRENT ROW` or `offset
+    /// PRECEDING|FOLLOWING`, the offset parsed at `min_bp`.
+    fn frameBound(p: *Parser, min_bp: u8) Error!ast.Bound {
+        const first = p.peek();
+        const second = p.peekAt(1);
+        if (p.isKeyword(first, "unbounded") and (p.isKeyword(second, "preceding") or p.isKeyword(second, "following"))) {
+            _ = p.advance();
+            _ = p.advance();
+            return .{ .kind = if (p.isKeyword(second, "preceding")) .unbounded_preceding else .unbounded_following, .span = .{ .start = first.start, .end = second.end } };
+        }
+        if (p.isKeyword(first, "current") and p.isKeyword(second, "row")) {
+            _ = p.advance();
+            _ = p.advance();
+            return .{ .kind = .current_row, .span = .{ .start = first.start, .end = second.end } };
+        }
+        const offset = try p.expr(min_bp);
+        const word = p.peek();
+        const kind: ast.BoundKind = if (p.isKeyword(word, "preceding")) .preceding else if (p.isKeyword(word, "following")) .following else return p.unexpected();
+        _ = p.advance();
+        return .{ .kind = kind, .offset = offset, .span = .{ .start = first.start, .end = word.end } };
     }
 
     fn caseExpr(p: *Parser) Error!*const ast.Expr {
@@ -896,7 +1012,7 @@ fn upper(arena: std.mem.Allocator, word: []const u8) error{OutOfMemory}![]const 
 const testing = std.testing;
 
 /// Renders an expression as a fully parenthesized string, to test structure.
-fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) !void {
+fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) std.Io.Writer.Error!void {
     switch (e.kind) {
         .integer, .decimal, .float => |digits| try w.writeAll(digits),
         .string => |s| try w.print("'{s}'", .{s}),
@@ -959,21 +1075,14 @@ fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) !void {
                 try render(w, source, arg);
             }
             try w.writeByte(')');
+            switch (c.nulls) {
+                .default => {},
+                .ignore => try w.writeAll(" IGNORE NULLS"),
+                .respect => try w.writeAll(" RESPECT NULLS"),
+            }
             if (c.over) |o| {
-                try w.writeAll(" OVER (");
-                if (o.partition.len > 0) try w.writeAll("PARTITION BY ");
-                for (o.partition, 0..) |part, i| {
-                    if (i > 0) try w.writeAll(", ");
-                    try render(w, source, part);
-                }
-                if (o.order.len > 0) try w.writeAll(if (o.partition.len > 0) " ORDER BY " else "ORDER BY ");
-                for (o.order, 0..) |item, i| {
-                    if (i > 0) try w.writeAll(", ");
-                    try render(w, source, item.expr);
-                    if (item.descending) try w.writeAll(" DESC");
-                    if (item.nulls_first) |f| try w.writeAll(if (f) " NULLS FIRST" else " NULLS LAST");
-                }
-                try w.writeByte(')');
+                try w.writeAll(" OVER ");
+                try renderOver(w, source, o);
             }
         },
         .between => |b| {
@@ -1006,6 +1115,63 @@ fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) !void {
             try w.writeByte('(');
             try render(w, source, x.operand);
             try w.print(" {s} {s} subquery)", .{ x.op.symbol(), if (x.all) "ALL" else "ANY" });
+        },
+    }
+}
+
+fn renderOver(w: *std.Io.Writer, source: []const u8, o: *const ast.Over) std.Io.Writer.Error!void {
+    if (o.named_only) return w.writeAll(o.base.?.value);
+    try w.writeByte('(');
+    var sep: []const u8 = "";
+    if (o.base) |b| {
+        try w.writeAll(b.value);
+        sep = " ";
+    }
+    if (o.partition.len > 0) {
+        try w.print("{s}PARTITION BY ", .{sep});
+        sep = " ";
+    }
+    for (o.partition, 0..) |part, i| {
+        if (i > 0) try w.writeAll(", ");
+        try render(w, source, part);
+    }
+    if (o.order.len > 0) {
+        try w.print("{s}ORDER BY ", .{sep});
+        sep = " ";
+    }
+    for (o.order, 0..) |item, i| {
+        if (i > 0) try w.writeAll(", ");
+        try render(w, source, item.expr);
+        if (item.descending) try w.writeAll(" DESC");
+        if (item.nulls_first) |f| try w.writeAll(if (f) " NULLS FIRST" else " NULLS LAST");
+    }
+    if (o.frame) |f| {
+        try w.print("{s}{s} BETWEEN ", .{ sep, switch (f.units) {
+            .rows => "ROWS",
+            .range => "RANGE",
+            .groups => "GROUPS",
+        } });
+        try renderBound(w, source, f.start);
+        try w.writeAll(" AND ");
+        try renderBound(w, source, f.end);
+        switch (f.exclude) {
+            .no_others => {},
+            .current_row => try w.writeAll(" EXCLUDE CURRENT ROW"),
+            .group => try w.writeAll(" EXCLUDE GROUP"),
+            .ties => try w.writeAll(" EXCLUDE TIES"),
+        }
+    }
+    try w.writeByte(')');
+}
+
+fn renderBound(w: *std.Io.Writer, source: []const u8, b: ast.Bound) std.Io.Writer.Error!void {
+    switch (b.kind) {
+        .unbounded_preceding => try w.writeAll("UNBOUNDED PRECEDING"),
+        .unbounded_following => try w.writeAll("UNBOUNDED FOLLOWING"),
+        .current_row => try w.writeAll("CURRENT ROW"),
+        .preceding, .following => {
+            try render(w, source, b.offset.?);
+            try w.writeAll(if (b.kind == .preceding) " PRECEDING" else " FOLLOWING");
         },
     }
 }
@@ -1532,12 +1698,101 @@ test "window calls: OVER, PARTITION BY, ORDER BY, spans; over reserved" {
     try expectSyntaxError("SELECT sum(x) OVER (ORDER BY x", "syntax error at end of input");
 }
 
-test "window syntax of step 4.5.2: not supported yet" {
-    try expectSyntaxError("SELECT sum(x) OVER w", "named windows are not supported yet");
-    try expectSyntaxError("SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)", "window frames are not supported yet");
-    try expectSyntaxError("SELECT sum(x) OVER (RANGE UNBOUNDED PRECEDING)", "window frames are not supported yet");
-    try expectSyntaxError("SELECT sum(x) OVER (PARTITION BY y groups 1 preceding)", "window frames are not supported yet");
-    try expectSyntaxError("SELECT x FROM t WINDOW w AS ()", "WINDOW is not supported yet");
+test "named windows: OVER name, a base inside the parentheses, the WINDOW clause" {
+    try expectExpr("sum(x) OVER w", "sum(x) OVER w");
+    try expectExpr("sum(x) OVER \"W\"", "sum(x) OVER W");
+    try expectExpr("sum(x) OVER (w)", "sum(x) OVER (w)");
+    try expectExpr("sum(x) OVER (w ORDER BY y)", "sum(x) OVER (w ORDER BY y)");
+    try expectExpr("sum(x) OVER (w ROWS 1 PRECEDING)", "sum(x) OVER (w ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)");
+    // A window called like a frame word must be quoted.
+    try expectExpr("sum(x) OVER (\"rows\" PARTITION BY y)", "sum(x) OVER (rows PARTITION BY y)");
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source = "SELECT sum(x) OVER  w FROM t GROUP BY x HAVING true WINDOW w AS (ORDER BY x), v AS ( w ROWS 2 PRECEDING ) ORDER BY 1";
+    const q = try parseQuery(arena, source);
+    const s = q.body.select;
+    try testing.expectEqualStrings("sum(x) OVER  w", s.items[0].expr.expr.span.text(source));
+    const o = s.items[0].expr.expr.kind.call.over.?;
+    try testing.expect(o.named_only);
+    try testing.expectEqualStrings("w", o.base.?.value);
+    try testing.expectEqualStrings("OVER  w", o.span.text(source));
+    try testing.expectEqual(2, s.windows.len);
+    try testing.expectEqualStrings("w", s.windows[0].name.value);
+    try testing.expectEqualStrings("(ORDER BY x)", s.windows[0].over.span.text(source));
+    try testing.expect(s.windows[0].over.base == null);
+    try testing.expectEqualStrings("w", s.windows[1].over.base.?.value);
+    try testing.expect(!s.windows[1].over.named_only);
+    try testing.expectEqualStrings("ROWS 2 PRECEDING", s.windows[1].over.frame.?.span.text(source));
+    try testing.expectEqual(1, q.order_by.len);
+
+    try expectSyntaxError("SELECT x FROM t WINDOW w", "syntax error at end of input");
+    try expectSyntaxError("SELECT x FROM t WINDOW w AS ORDER BY x", "syntax error at or near \"ORDER\"");
+    try expectSyntaxError("SELECT x FROM t WINDOW AS ()", "syntax error at or near \"AS\"");
+    try expectSyntaxError("SELECT x FROM t WINDOW w AS () HAVING true", "syntax error at or near \"HAVING\"");
+    try expectSyntaxError("SELECT sum(x) OVER FROM t", "syntax error at or near \"FROM\"");
+}
+
+test "window frames: units, bounds, exclusions, spans and order errors" {
+    try expectExpr("sum(x) OVER (ORDER BY x ROWS UNBOUNDED PRECEDING)", "sum(x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)");
+    try expectExpr("sum(x) OVER (range current row)", "sum(x) OVER (RANGE BETWEEN CURRENT ROW AND CURRENT ROW)");
+    try expectExpr("sum(x) OVER (PARTITION BY g GROUPS 2 PRECEDING)", "sum(x) OVER (PARTITION BY g GROUPS BETWEEN 2 PRECEDING AND CURRENT ROW)");
+    try expectExpr("sum(x) OVER (ROWS BETWEEN 1 + 1 PRECEDING AND 3 FOLLOWING)", "sum(x) OVER (ROWS BETWEEN (1 + 1) PRECEDING AND 3 FOLLOWING)");
+    try expectExpr("sum(x) OVER (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)", "sum(x) OVER (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)");
+    try expectExpr("sum(x) OVER (ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING)", "sum(x) OVER (ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING)");
+    try expectExpr("sum(x) OVER (ROWS BETWEEN (SELECT 1) PRECEDING AND CURRENT ROW)", "sum(x) OVER (ROWS BETWEEN (subquery) PRECEDING AND CURRENT ROW)");
+    try expectExpr("sum(x) OVER (ROWS 1 PRECEDING EXCLUDE CURRENT ROW)", "sum(x) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)");
+    try expectExpr("sum(x) OVER (ROWS 1 PRECEDING exclude group)", "sum(x) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE GROUP)");
+    try expectExpr("sum(x) OVER (ROWS 1 PRECEDING EXCLUDE TIES)", "sum(x) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES)");
+    try expectExpr("sum(x) OVER (ROWS 1 PRECEDING EXCLUDE NO OTHERS)", "sum(x) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)");
+    // The frame words are names elsewhere.
+    try expectExpr("unbounded + preceding + current + exclude + ties", "((((unbounded + preceding) + current) + exclude) + ties)");
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const source = "SELECT sum(x) OVER (ORDER BY x GROUPS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES)";
+    const s = try parseSelect(arena_state.allocator(), source);
+    const f = s.items[0].expr.expr.kind.call.over.?.frame.?;
+    try testing.expectEqual(.groups, f.units);
+    try testing.expectEqual(.ties, f.exclude);
+    try testing.expectEqualStrings("GROUPS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES", f.span.text(source));
+    try testing.expectEqualStrings("2 PRECEDING", f.start.span.text(source));
+    try testing.expectEqualStrings("2", f.start.offset.?.span.text(source));
+    try testing.expectEqualStrings("UNBOUNDED FOLLOWING", f.end.span.text(source));
+
+    try expectSyntaxError("SELECT sum(x) OVER (ROWS UNBOUNDED FOLLOWING)", "frame start cannot be UNBOUNDED FOLLOWING");
+    try expectSyntaxError("SELECT sum(x) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED PRECEDING)", "frame end cannot be UNBOUNDED PRECEDING");
+    try expectSyntaxError("SELECT sum(x) OVER (ROWS BETWEEN CURRENT ROW AND 1 PRECEDING)", "frame starting from current row cannot have preceding rows");
+    try expectSyntaxError("SELECT sum(x) OVER (ROWS 1 FOLLOWING)", "frame starting from following row cannot end with current row");
+    try expectSyntaxError("SELECT sum(x) OVER (ROWS BETWEEN 1 FOLLOWING AND CURRENT ROW)", "frame starting from following row cannot end with current row");
+    try expectSyntaxError("SELECT sum(x) OVER (ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING)", "frame starting from following row cannot have preceding rows");
+    try expectSyntaxError("SELECT sum(x) OVER (ORDER BY x EXCLUDE CURRENT ROW)", "syntax error at or near \"EXCLUDE\"");
+    try expectSyntaxError("SELECT sum(x) OVER (ROWS 1)", "syntax error at or near \")\"");
+    try expectSyntaxError("SELECT sum(x) OVER (ROWS BETWEEN 1 PRECEDING)", "syntax error at or near \")\"");
+    try expectSyntaxError("SELECT sum(x) OVER (ROWS CURRENT ROW EXCLUDE)", "syntax error at or near \")\"");
+    try expectSyntaxError("SELECT sum(x) OVER (ROWS CURRENT ROW EXCLUDE NO)", "syntax error at or near \")\"");
+    try expectSyntaxError("SELECT sum(x) OVER (ROWS 1 PRECEDING ORDER BY x)", "syntax error at or near \"ORDER\"");
+}
+
+test "IGNORE NULLS and RESPECT NULLS in both places" {
+    try expectExpr("lag(x IGNORE NULLS) OVER ()", "lag(x) IGNORE NULLS OVER ()");
+    try expectExpr("lag(x, 1, 0 respect nulls) OVER ()", "lag(x, 1, 0) RESPECT NULLS OVER ()");
+    try expectExpr("lag(x) IGNORE NULLS OVER w", "lag(x) IGNORE NULLS OVER w");
+    try expectExpr("first_value(x) RESPECT NULLS", "first_value(x) RESPECT NULLS");
+    // Without NULLS after it, the word is a name (an alias here).
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const source = "SELECT lag(x) ignore, lag(y) IGNORE NULLS OVER () AS b";
+    const s = try parseSelect(arena_state.allocator(), source);
+    try testing.expectEqualStrings("ignore", s.items[0].expr.alias.?.value);
+    try testing.expectEqual(.default, s.items[0].expr.expr.kind.call.nulls);
+    try testing.expectEqualStrings("lag(y) IGNORE NULLS OVER ()", s.items[1].expr.expr.span.text(source));
+    try testing.expectEqual(.ignore, s.items[1].expr.expr.kind.call.nulls);
+
+    try expectSyntaxError("SELECT lag(x IGNORE NULLS) IGNORE NULLS OVER ()", "IGNORE NULLS or RESPECT NULLS is given twice");
+    try expectSyntaxError("SELECT lag(x RESPECT NULLS) RESPECT NULLS", "IGNORE NULLS or RESPECT NULLS is given twice");
+    try expectSyntaxError("SELECT lag(x IGNORE NULLS, 1) OVER ()", "syntax error at or near \",\"");
 }
 
 fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
@@ -1583,5 +1838,7 @@ test "fuzz: splitting and parsing never panic or leak" {
         "SELECT x FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.x AND i.y > (SELECT max(z) FROM j WHERE j.k = i.k AND j.w = o.x)) AND (SELECT sum(o.x)) > 0 ORDER BY (SELECT -o.x) LIMIT 1",
         "SELECT g, row_number() OVER (PARTITION BY g, h ORDER BY x DESC NULLS FIRST, y), sum(sum(x)) OVER (), lag(x, 2, 0) OVER (ORDER BY x) FROM t GROUP BY g ORDER BY rank() OVER (ORDER BY g)",
         "SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), count(*) OVER w, f() OVER (RANGE UNBOUNDED PRECEDING) FROM t WINDOW w AS (); SELECT 1 over; SELECT x OVER ()",
+        "SELECT sum(x) OVER (w ORDER BY y GROUPS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES), avg(x) OVER (RANGE BETWEEN CURRENT ROW AND 1.5 FOLLOWING EXCLUDE NO OTHERS) FROM t GROUP BY x HAVING true WINDOW w AS (PARTITION BY g), v AS (w ROWS 1 PRECEDING EXCLUDE GROUP) ORDER BY 1",
+        "SELECT lag(x IGNORE NULLS) OVER w, lead(x, 1) RESPECT NULLS OVER (ORDER BY x ROWS CURRENT ROW EXCLUDE CURRENT ROW), lag(x) ignore, nth_value(x IGNORE NULLS) IGNORE NULLS OVER (), f(x) ignore nulls; SELECT sum(x) OVER (ROWS UNBOUNDED FOLLOWING EXCLUDE)",
     } });
 }
