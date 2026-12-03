@@ -45,15 +45,12 @@ const none = std.math.maxInt(u32);
 /// A stored build row: chunk and row within it.
 const Ref = struct { chunk: u32, row: u32 };
 
-pub const Join = struct {
+/// The build side's rows and key table. A join owns its build, or uses
+/// one the statement's runner keeps across runs (`bound.Join.keep_build`,
+/// design D8 of zig-correlated-subqueries): its right input is then
+/// uncorrelated, so the rows are the same for every run.
+pub const Build = struct {
     gpa: std.mem.Allocator,
-    plan: *const bound.Join,
-    text: []const u8,
-    d: *Diagnostic,
-    subqueries: ?eval_mod.Subqueries,
-    downstream: Sink,
-    left_types: []SqlType,
-    right_types: []SqlType,
     key_types: []SqlType,
     storage: std.heap.ArenaAllocator,
     chunks: std.ArrayList([]Vector) = .empty,
@@ -64,6 +61,50 @@ pub const Join = struct {
     heads: std.ArrayList(u32) = .empty,
     /// Per build row: the next build row with the same key.
     next: std.ArrayList(u32) = .empty,
+    /// The right input has been run into it completely.
+    filled: bool = false,
+
+    pub fn init(gpa: std.mem.Allocator, plan: *const bound.Join) error{OutOfMemory}!Build {
+        const key_types = try gpa.alloc(SqlType, plan.right_keys.len);
+        for (key_types, plan.right_keys) |*t, k| t.* = k.type;
+        return .{ .gpa = gpa, .key_types = key_types, .storage = .init(gpa), .table = .init(gpa, key_types) };
+    }
+
+    pub fn deinit(b: *Build) void {
+        b.storage.deinit();
+        b.chunks.deinit(b.gpa);
+        b.refs.deinit(b.gpa);
+        b.table.deinit();
+        b.heads.deinit(b.gpa);
+        b.next.deinit(b.gpa);
+        b.gpa.free(b.key_types);
+    }
+
+    /// Empties it for another run (LATERAL joins, design D7).
+    pub fn reset(b: *Build) void {
+        _ = b.storage.reset(.retain_capacity);
+        b.chunks.clearRetainingCapacity();
+        b.refs.clearRetainingCapacity();
+        b.table.deinit();
+        b.table = .init(b.gpa, b.key_types);
+        b.heads.clearRetainingCapacity();
+        b.next.clearRetainingCapacity();
+        b.filled = false;
+    }
+};
+
+pub const Join = struct {
+    gpa: std.mem.Allocator,
+    plan: *const bound.Join,
+    text: []const u8,
+    d: *Diagnostic,
+    subqueries: ?eval_mod.Subqueries,
+    downstream: Sink,
+    left_types: []SqlType,
+    right_types: []SqlType,
+    /// The build side: `owned`, or one the runner keeps.
+    b: *Build,
+    owned: ?*Build,
     /// Right and full joins: per build row, whether a pair with it matched.
     matched: []bool = &.{},
     /// Per pushed batch: key values.
@@ -79,13 +120,19 @@ pub const Join = struct {
     /// Downstream said stop.
     stopped: bool = false,
 
-    pub fn init(gpa: std.mem.Allocator, plan: *const bound.Join, text: []const u8, d: *Diagnostic, subqueries: ?eval_mod.Subqueries, downstream: Sink) Error!Join {
+    /// `kept` is the runner's build side for a join with `keep_build`.
+    pub fn init(gpa: std.mem.Allocator, plan: *const bound.Join, text: []const u8, d: *Diagnostic, subqueries: ?eval_mod.Subqueries, downstream: Sink, kept: ?*Build) Error!Join {
         const left_types = try columnTypes(gpa, plan.left.columns);
         errdefer gpa.free(left_types);
         const right_types = try columnTypes(gpa, plan.right.columns);
         errdefer gpa.free(right_types);
-        const key_types = try gpa.alloc(SqlType, plan.right_keys.len);
-        for (key_types, plan.right_keys) |*t, k| t.* = k.type;
+        var owned: ?*Build = null;
+        if (kept == null) {
+            const b = try gpa.create(Build);
+            errdefer gpa.destroy(b);
+            b.* = try Build.init(gpa, plan);
+            owned = b;
+        }
         return .{
             .gpa = gpa,
             .plan = plan,
@@ -95,9 +142,8 @@ pub const Join = struct {
             .downstream = downstream,
             .left_types = left_types,
             .right_types = right_types,
-            .key_types = key_types,
-            .storage = .init(gpa),
-            .table = .init(gpa, key_types),
+            .b = kept orelse owned.?,
+            .owned = owned,
             .batch_arena = .init(gpa),
             .flush_arena = .init(gpa),
         };
@@ -112,13 +158,10 @@ pub const Join = struct {
     pub fn deinit(j: *Join) void {
         j.gpa.free(j.left_types);
         j.gpa.free(j.right_types);
-        j.gpa.free(j.key_types);
-        j.storage.deinit();
-        j.chunks.deinit(j.gpa);
-        j.refs.deinit(j.gpa);
-        j.table.deinit();
-        j.heads.deinit(j.gpa);
-        j.next.deinit(j.gpa);
+        if (j.owned) |b| {
+            b.deinit();
+            j.gpa.destroy(b);
+        }
         j.gpa.free(j.matched);
         j.batch_arena.deinit();
         j.flush_arena.deinit();
@@ -157,60 +200,77 @@ pub const Join = struct {
         const ec = j.context(a);
         const stored = try a.alloc(u16, batch.len);
         var n: u32 = 0;
+        const b = j.b;
         if (j.plan.right_keys.len == 0) {
             for (stored, 0..) |*s, i| s.* = @intCast(i);
             n = batch.len;
-            try j.next.appendNTimes(j.gpa, none, n);
+            try b.next.appendNTimes(j.gpa, none, n);
         } else {
             const keys = try a.alloc(Vector, j.plan.right_keys.len);
             for (keys, j.plan.right_keys) |*k, e| k.* = try eval_mod.eval(&ec, e, batch, .{ .count = batch.len });
             const new = try a.alloc(u16, batch.len);
             var new_count: usize = 0;
-            const first: u32 = @intCast(j.refs.items.len);
-            try j.next.ensureUnusedCapacity(j.gpa, batch.len);
+            const first: u32 = @intCast(b.refs.items.len);
+            try b.next.ensureUnusedCapacity(j.gpa, batch.len);
             for (0..batch.len) |ii| {
                 const i: u32 = @intCast(ii);
-                if (anyNull(keys, i)) {
+                if (anyNull(keys[j.plan.null_safe..], i)) {
                     // Never matches: kept only to be emitted unmatched.
                     if (!j.keepsBuildRows()) continue;
-                    j.next.appendAssumeCapacity(none);
+                    b.next.appendAssumeCapacity(none);
                 } else {
-                    const found = try j.table.findOrInsert(keys, i);
+                    const found = try b.table.findOrInsert(keys, i);
                     if (found.new) {
                         new[new_count] = @intCast(i);
                         new_count += 1;
-                        try j.heads.append(j.gpa, none);
+                        try b.heads.append(j.gpa, none);
                     }
-                    j.next.appendAssumeCapacity(j.heads.items[found.id]);
-                    j.heads.items[found.id] = first + n;
+                    b.next.appendAssumeCapacity(b.heads.items[found.id]);
+                    b.heads.items[found.id] = first + n;
                 }
                 stored[n] = @intCast(i);
                 n += 1;
             }
-            try j.table.commit(keys, new[0..new_count]);
+            try b.table.commit(keys, new[0..new_count]);
         }
         if (n == 0) return .more;
-        const chunk: u32 = @intCast(j.chunks.items.len);
-        try j.chunks.ensureUnusedCapacity(j.gpa, 1);
-        j.chunks.appendAssumeCapacity(try sort.copyRows(j.storage.allocator(), j.right_types, batch.columns, n, stored[0..n]));
-        try j.refs.ensureUnusedCapacity(j.gpa, n);
-        for (0..n) |r| j.refs.appendAssumeCapacity(.{ .chunk = chunk, .row = @intCast(r) });
+        const chunk: u32 = @intCast(b.chunks.items.len);
+        try b.chunks.ensureUnusedCapacity(j.gpa, 1);
+        b.chunks.appendAssumeCapacity(try sort.copyRows(b.storage.allocator(), j.right_types, batch.columns, n, stored[0..n]));
+        try b.refs.ensureUnusedCapacity(j.gpa, n);
+        for (0..n) |r| b.refs.appendAssumeCapacity(.{ .chunk = chunk, .row = @intCast(r) });
         return .more;
+    }
+
+    /// Whether the build side already holds the right input's rows (a
+    /// kept build side from an earlier run).
+    pub fn buildReady(j: *const Join) bool {
+        return j.b.filled;
+    }
+
+    /// Called when the right input has been run into the build side.
+    pub fn buildDone(j: *Join) void {
+        j.b.filled = true;
     }
 
     /// Whether the probe side can produce rows: not when an inner, right or
     /// cross join's build side is empty.
     pub fn probeNeeded(j: *const Join) bool {
-        return j.refs.items.len > 0 or j.keepsProbeRows();
+        return j.b.refs.items.len > 0 or j.keepsProbeRows();
     }
 
-    /// Called once the build side has ended.
+    /// Called once the build side has ended (for LATERAL joins, after
+    /// every build).
     pub fn startProbe(j: *Join) Error!void {
-        j.probe_rows = try j.gpa.alloc(u16, vector.batch_size);
-        j.build_rows = try j.gpa.alloc(u32, vector.batch_size);
-        j.probe_matched = try j.gpa.alloc(bool, vector.batch_size);
+        if (j.probe_rows.len == 0) {
+            j.probe_rows = try j.gpa.alloc(u16, vector.batch_size);
+            j.build_rows = try j.gpa.alloc(u32, vector.batch_size);
+            j.probe_matched = try j.gpa.alloc(bool, vector.batch_size);
+        }
         if (j.keepsBuildRows()) {
-            j.matched = try j.gpa.alloc(bool, j.refs.items.len);
+            j.gpa.free(j.matched);
+            j.matched = &.{};
+            j.matched = try j.gpa.alloc(bool, j.b.refs.items.len);
             @memset(j.matched, false);
         }
     }
@@ -230,16 +290,17 @@ pub const Join = struct {
         const ec = j.context(a);
         @memset(j.probe_matched[0..batch.len], false);
         j.pairs = 0;
-        const build_count: u32 = @intCast(j.refs.items.len);
+        const b = j.b;
+        const build_count: u32 = @intCast(b.refs.items.len);
         if (j.plan.left_keys.len > 0) {
             const keys = try a.alloc(Vector, j.plan.left_keys.len);
             for (keys, j.plan.left_keys) |*k, e| k.* = try eval_mod.eval(&ec, e, batch, .{ .count = batch.len });
             for (0..batch.len) |ii| {
                 const i: u32 = @intCast(ii);
-                if (anyNull(keys, i)) continue;
-                const id = j.table.find(keys, i) orelse continue;
-                var r = j.heads.items[id];
-                while (r != none) : (r = j.next.items[r]) {
+                if (anyNull(keys[j.plan.null_safe..], i)) continue;
+                const id = b.table.find(keys, i) orelse continue;
+                var r = b.heads.items[id];
+                while (r != none) : (r = b.next.items[r]) {
                     if (try j.addPair(batch, i, r) == .stop) return .stop;
                 }
             }
@@ -324,8 +385,8 @@ pub const Join = struct {
     fn gatherBuild(j: *const Join, a: std.mem.Allocator, t: SqlType, c: usize, ids: []const u32) Error!Vector {
         var out = try Vector.init(a, t, @intCast(ids.len));
         for (ids, 0..) |id, to| {
-            const ref = j.refs.items[id];
-            const src = &j.chunks.items[ref.chunk][c];
+            const ref = j.b.refs.items[id];
+            const src = &j.b.chunks.items[ref.chunk][c];
             const from = ref.row;
             const valid = src.isValid(from);
             out.setValid(@intCast(to), valid);
@@ -349,7 +410,7 @@ pub const Join = struct {
     pub fn finish(j: *Join) Error!void {
         if (j.stopped or !j.keepsBuildRows()) return;
         var id: u32 = 0;
-        const count: u32 = @intCast(j.refs.items.len);
+        const count: u32 = @intCast(j.b.refs.items.len);
         while (id < count) {
             var n: u32 = 0;
             while (id < count and n < vector.batch_size) : (id += 1) {

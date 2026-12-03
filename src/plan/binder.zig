@@ -10,6 +10,7 @@ const bound = @import("bound.zig");
 const partition = @import("partition.zig");
 const functions = @import("functions.zig");
 const joins = @import("joins.zig");
+const decorrelate = @import("decorrelate.zig");
 const parquet = @import("../parquet.zig");
 const fs = @import("../fs.zig");
 const SqlType = types.SqlType;
@@ -30,7 +31,10 @@ pub const Env = struct {
 pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast.Statement, d: *Diagnostic) Error!bound.Plan {
     var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
     return switch (statement) {
-        .query => |q| .{ .query = try b.query(q), .subqueries = b.subqueries.items, .ctes = b.cte_slots, .text = text },
+        .query => |q| blk: {
+            const top = try b.query(q);
+            break :blk .{ .query = top, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = text };
+        },
         .load => d.fail(.internal, "LOAD is not a query", .{}),
     };
 }
@@ -93,7 +97,7 @@ const AstCall = @FieldType(ast.Expr.Kind, "call");
 /// Whether `e` contains an aggregate call.
 fn hasAggregate(e: *const bound.Expr) bool {
     return switch (e.kind) {
-        .constant, .column => false,
+        .constant, .column, .param => false,
         .aggregate => true,
         .neg, .not, .cast => |o| hasAggregate(o),
         .arith => |x| hasAggregate(x.left) or hasAggregate(x.right),
@@ -110,8 +114,9 @@ fn hasAggregate(e: *const bound.Expr) bool {
         .call => |x| anyAggregate(x.args),
         .external_call => |x| anyAggregate(x.args),
         .in_list => |x| hasAggregate(x.operand) or anyAggregate(x.items),
-        // The subquery's own aggregates belong to it.
-        .subquery => |x| if (x.operand) |o| hasAggregate(o) else false,
+        // The subquery's own aggregates belong to it; an outer aggregate
+        // it uses arrives as a parameter.
+        .subquery => |x| (if (x.operand) |o| hasAggregate(o) else false) or anyAggregate(x.params),
     };
 }
 
@@ -146,6 +151,41 @@ fn firstColumn(e: *const ast.Expr) ?*const ast.Expr {
         .in_subquery => |x| firstColumn(x.operand),
         .quantified => |x| firstColumn(x.operand),
     };
+}
+
+/// Appends the column references in `e` to `out`; false if `e` contains a
+/// subquery (an aggregate over it belongs to its own level, design D4 of
+/// zig-correlated-subqueries).
+fn collectColumns(a: std.mem.Allocator, e: *const ast.Expr, out: *std.ArrayList(*const ast.Expr)) error{OutOfMemory}!bool {
+    switch (e.kind) {
+        .integer, .decimal, .float, .string, .boolean, .null => return true,
+        .column => {
+            try out.append(a, e);
+            return true;
+        },
+        .unary => |u| return collectColumns(a, u.operand, out),
+        .binary => |x| return try collectColumns(a, x.left, out) and try collectColumns(a, x.right, out),
+        .is_null => |x| return collectColumns(a, x.operand, out),
+        .cast => |x| return collectColumns(a, x.operand, out),
+        .case => |x| {
+            if (x.operand) |o| if (!try collectColumns(a, o, out)) return false;
+            for (x.whens) |w| {
+                if (!try collectColumns(a, w.condition, out) or !try collectColumns(a, w.result, out)) return false;
+            }
+            return if (x.else_result) |r| collectColumns(a, r, out) else true;
+        },
+        .call => |x| return collectAll(a, x.args, out),
+        .between => |x| return try collectColumns(a, x.operand, out) and try collectColumns(a, x.low, out) and try collectColumns(a, x.high, out),
+        .in_list => |x| return try collectColumns(a, x.operand, out) and try collectAll(a, x.items, out),
+        .subquery, .exists, .in_subquery, .quantified => return false,
+    }
+}
+
+fn collectAll(a: std.mem.Allocator, exprs: []const *const ast.Expr, out: *std.ArrayList(*const ast.Expr)) error{OutOfMemory}!bool {
+    for (exprs) |e| {
+        if (!try collectColumns(a, e, out)) return false;
+    }
+    return true;
 }
 
 fn firstOf(exprs: []const *const ast.Expr) ?*const ast.Expr {
@@ -183,9 +223,10 @@ fn sameExpr(x: *const bound.Expr, y: *const bound.Expr) bool {
         .external_call => |c| c.function == y.kind.external_call.function and sameExprs(c.args, y.kind.external_call.args),
         .in_list => |l| l.negated == y.kind.in_list.negated and sameExpr(l.operand, y.kind.in_list.operand) and sameExprs(l.items, y.kind.in_list.items),
         .aggregate => |j| j == y.kind.aggregate,
+        .param => |j| j == y.kind.param,
         .subquery => |q| blk: {
             const o = y.kind.subquery;
-            if (q.index != o.index) break :blk false;
+            if (q.index != o.index or !sameExprs(q.params, o.params)) break :blk false;
             if (q.operand == null or o.operand == null) break :blk q.operand == null and o.operand == null;
             break :blk sameExpr(q.operand.?, o.operand.?);
         },
@@ -360,14 +401,69 @@ const CteEntry = struct {
     uses: u32 = 0,
     /// `MATERIALIZED` or `NOT MATERIALIZED`, if written.
     hint: ?bool,
+    /// The number of frames where it was defined; a body with parameters
+    /// uses those of the innermost of them (decision 10 of
+    /// zig-correlated-subqueries).
+    depth: usize,
 };
 
 /// Two subqueries with the same key have the same result: the same text,
-/// kind and column type, and the same CTEs in scope (they cannot reference
-/// anything else, since they are uncorrelated).
+/// kind and column type, the same CTEs in scope and the same parameters
+/// (outer values over the level that evaluates them).
 const SubqueryKey = struct {
     text: []const u8,
     ctes: []const *bound.Cte,
+    params: []const *const bound.Expr,
+};
+
+/// What a reference to an item before a comma does (design D6 of
+/// zig-joins): rebind the item with the earlier items (`lateral_ok`), or
+/// fail naming the join's keyword.
+const JoinCondition = struct { lateral_ok: bool, keyword: []const u8 };
+
+/// A query around the one being bound (design D3 of
+/// zig-correlated-subqueries), innermost last on `Binder.frames`.
+const Frame = struct {
+    kind: enum {
+        /// A subquery in an expression: references become its parameters.
+        subquery,
+        /// A LATERAL derived table: references become its parameters.
+        lateral,
+        /// A derived table without LATERAL: a reference to the items
+        /// before it is an error; outer queries further out stay visible.
+        derived,
+    },
+    /// What the query may reference: for a subquery, the level that
+    /// evaluates it; for a derived table, the items before it.
+    scope: Scope,
+    /// Where aggregates of that level may appear (outer aggregates, D4).
+    agg: AggScope,
+    /// The outer values used, over `scope`'s row.
+    params: std.ArrayList(*const bound.Expr) = .empty,
+    /// For a match in `scope.fallback` (items before a comma).
+    join_condition: ?JoinCondition = null,
+    /// A LATERAL derived table on the right of a RIGHT or FULL join: the
+    /// join's keyword; any reference is an error (decision 9).
+    forbidden: ?[]const u8 = null,
+
+    fn boundary(f: *const Frame) bool {
+        return f.kind != .derived;
+    }
+};
+
+/// How a derived table in `FROM` is bound: what a LATERAL one may
+/// reference (design D7 of zig-correlated-subqueries).
+const FromContext = struct {
+    scope: Scope = .{ .columns = &.{}, .has_from = true },
+    join_condition: ?JoinCondition = null,
+    forbidden: ?[]const u8 = null,
+};
+
+/// A subquery as bound, before decorrelation.
+const BoundSubquery = struct {
+    query: *const bound.Query,
+    /// Outer values, over the row of the level around it.
+    params: []const *const bound.Expr,
 };
 
 const Binder = struct {
@@ -389,7 +485,7 @@ const Binder = struct {
     outer: ?[]const ScopeColumn = null,
     /// While a JOIN condition is bound: whether it may reference the items
     /// before a comma, and the join's keyword (messages).
-    join_condition: ?struct { lateral_ok: bool, keyword: []const u8 } = null,
+    join_condition: ?JoinCondition = null,
     /// Set when a JOIN condition referenced an item before a comma: that
     /// item's alias; the item is then bound again (design D6).
     lateral: ?[]const u8 = null,
@@ -406,9 +502,16 @@ const Binder = struct {
     /// While a CTE is bound: the CTEs after it in its `WITH`, not visible
     /// yet (messages).
     later_ctes: []const ast.Cte = &.{},
-    /// The scopes of the queries around the subquery being bound,
-    /// innermost last: a name found only there is an outer reference.
-    outer_scopes: std.ArrayList(Scope) = .empty,
+    /// The queries around the one being bound, innermost last: a name
+    /// found only there is an outer reference (design D3 of
+    /// zig-correlated-subqueries).
+    frames: std.ArrayList(Frame) = .empty,
+    /// While `LIMIT` or `OFFSET` is bound: the number of frames outside
+    /// it, which it may not reference (decision 3), and the clause.
+    limit_floor: ?struct { frames: usize, clause: []const u8 } = null,
+    /// Domain slots and kept build sides handed out so far.
+    domains: u32 = 0,
+    kept_builds: u32 = 0,
 
     fn newExpr(b: *Binder, e: bound.Expr) Error!*const bound.Expr {
         const p = try b.arena.create(bound.Expr);
@@ -433,7 +536,10 @@ const Binder = struct {
         if (q.limit) |e| result.limit = try b.limitValue(e, "LIMIT");
         if (q.offset) |e| result.offset = try b.limitValue(e, "OFFSET");
         // Without a hint, a CTE used more than once runs once (design D3).
-        for (b.ctes.items[base..]) |entry| entry.cte.materialize = entry.hint orelse (entry.uses > 1);
+        for (b.ctes.items[base..]) |entry| {
+            // A body with parameters is always inlined (decision 10).
+            entry.cte.materialize = !decorrelate.correlated(entry.cte.query) and (entry.hint orelse (entry.uses > 1));
+        }
         return result;
     }
 
@@ -465,8 +571,47 @@ const Binder = struct {
             const cte = try b.arena.create(bound.Cte);
             cte.* = .{ .query = inner, .slot = b.cte_slots, .materialize = false };
             b.cte_slots += 1;
-            try b.ctes.append(b.arena, .{ .name = c.name.value, .columns = columns, .cte = cte, .hint = c.materialized });
+            try b.ctes.append(b.arena, .{ .name = c.name.value, .columns = columns, .cte = cte, .hint = c.materialized, .depth = b.frames.items.len });
         }
+    }
+
+    /// A CTE as seen from where it is referenced: a body with parameters,
+    /// referenced from a subquery or LATERAL input inside the one that
+    /// defines it, gets them passed in through every frame on the way.
+    fn cteReference(b: *Binder, entry: *const CteEntry) Error!*const bound.Cte {
+        if (entry.depth == 0 or !decorrelate.correlated(entry.cte.query)) return entry.cte;
+        var k = entry.depth;
+        const owner = while (k > 0) {
+            k -= 1;
+            if (b.frames.items[k].boundary()) break k;
+        } else return entry.cte;
+        const inner = for (b.frames.items[entry.depth..]) |*f| {
+            if (f.boundary()) break true;
+        } else false;
+        if (!inner) return entry.cte;
+        const count = b.frames.items[owner].params.items.len;
+        const used = try b.arena.alloc(bool, count);
+        @memset(used, false);
+        decorrelate.usedParams(entry.cte.query, used);
+        const map = try b.arena.alloc(u32, count);
+        for (used, map, 0..) |u, *m, j| {
+            m.* = 0;
+            if (!u) continue;
+            const e = b.frames.items[owner].params.items[j];
+            const param = try b.newExpr(.{ .type = e.type, .span = e.span, .kind = .{ .param = @intCast(j) } });
+            // Through the frames inside the owner, as `chain` does.
+            var idx: u32 = @intCast(j);
+            var t = param;
+            for (b.frames.items[owner + 1 ..], owner + 1..) |*f, i| {
+                if (!f.boundary()) continue;
+                idx = try b.addParam(i, t);
+                t = try b.newExpr(.{ .type = e.type, .span = e.span, .kind = .{ .param = idx } });
+            }
+            m.* = idx;
+        }
+        const copy = try b.arena.create(bound.Cte);
+        copy.* = .{ .query = try decorrelate.remap(b.arena, entry.cte.query, map), .slot = entry.cte.slot, .materialize = false };
+        return copy;
     }
 
     /// The innermost CTE in scope named `name` (case-insensitively).
@@ -488,8 +633,14 @@ const Binder = struct {
         }
         const empty: Scope = .{ .columns = &.{}, .has_from = false };
         const saved = b.agg;
-        defer b.agg = saved;
+        const saved_floor = b.limit_floor;
+        defer {
+            b.agg = saved;
+            b.limit_floor = saved_floor;
+        }
         b.agg = .{ .forbidden = clause };
+        // Outer references are refused, also from subqueries in it (decision 3).
+        if (saved_floor == null) b.limit_floor = .{ .frames = b.frames.items.len, .clause = clause };
         const v = try b.expr(e, empty);
         switch (v.type) {
             .null, .integer, .bigint, .decimal, .double, .varchar => {},
@@ -682,6 +833,7 @@ const Binder = struct {
                         any = true;
                     };
                 }
+                if (!any) any = try b.outerStar(qs.qualifier, qs.span, &projections, &columns);
                 if (!any) return b.d.fail(.binding, "table \"{s}\" is not in FROM", .{qs.qualifier.value});
             },
             .expr => |e| {
@@ -691,6 +843,8 @@ const Binder = struct {
                     alias.value
                 else if (e.expr.kind == .column and bound_expr.kind == .column)
                     nameOf(scope.columns, bound_expr.kind.column)
+                else if (e.expr.kind == .column and bound_expr.kind == .param)
+                    b.outerName(e.expr.kind.column.qualifier, e.expr.kind.column.name)
                 else
                     try b.expressionName(e.expr.span, columns.items);
                 try projections.append(b.arena, bound_expr);
@@ -806,7 +960,8 @@ const Binder = struct {
         }
         var out = e.*;
         switch (e.kind) {
-            .constant => return e,
+            // A parameter is constant within the level.
+            .constant, .param => return e,
             .aggregate => |j| return b.newExpr(.{ .type = e.type, .span = e.span, .kind = .{ .column = @intCast(g.keys.len + j) } }),
             .column => |i| {
                 const name = nameOf(scope.columns, i);
@@ -829,11 +984,30 @@ const Binder = struct {
             .external_call => |x| out.kind = .{ .external_call = .{ .function = x.function, .args = try b.groupedAll(x.args, g, scope) } },
             .in_list => |x| out.kind = .{ .in_list = .{ .operand = try b.grouped(x.operand, g, scope), .items = try b.groupedAll(x.items, g, scope), .negated = x.negated } },
             .subquery => |x| {
-                const o = x.operand orelse return e;
-                out.kind = .{ .subquery = .{ .index = x.index, .operand = try b.grouped(o, g, scope) } };
+                const params = try b.arena.alloc(*const bound.Expr, x.params.len);
+                for (params, x.params) |*o, param| o.* = try b.groupedParam(param, g, scope);
+                out.kind = .{ .subquery = .{
+                    .index = x.index,
+                    .operand = if (x.operand) |o| try b.grouped(o, g, scope) else null,
+                    .params = params,
+                } };
             },
         }
         return b.newExpr(out);
+    }
+
+    /// A subquery's parameter over the grouped row: a key, an aggregate's
+    /// result or a parameter of the level; any other column is an error
+    /// (decision 7).
+    fn groupedParam(b: *Binder, e: *const bound.Expr, g: *const bound.Aggregation, scope: Scope) Error!*const bound.Expr {
+        if (e.kind == .column) {
+            for (g.keys) |key| {
+                if (sameExpr(e, key)) return b.grouped(e, g, scope);
+            }
+            const name = nameOf(scope.columns, e.kind.column);
+            return b.d.failHint(.binding, "subquery uses ungrouped column \"{s}\" from the query around it", .{name}, "add {s} to GROUP BY, or use it inside an aggregate function such as max({s})", .{ name, name });
+        }
+        return b.grouped(e, g, scope);
     }
 
     fn groupedAll(b: *Binder, exprs: []const *const bound.Expr, g: *const bound.Aggregation, scope: Scope) Error![]const *const bound.Expr {
@@ -884,9 +1058,24 @@ const Binder = struct {
         columns: []const ScopeColumn,
         /// The types of the source's row.
         types: []const SqlType,
+        /// A decorrelated LATERAL derived table (design D7): its domain
+        /// slot and parameters, over the row of what it is joined to. Its
+        /// first `params.len` columns are the domain columns, which the
+        /// scope does not list.
+        lateral: ?struct { domain: u32, params: []const *const bound.Expr } = null,
     };
 
-    fn tableRef(b: *Binder, ref: ast.TableRef) Error!Derived {
+    fn tableRef(b: *Binder, ref: ast.TableRef, from: FromContext) Error!Derived {
+        // A derived table sees the items before it only with LATERAL.
+        const frame: Frame = .{
+            .kind = if (ref.lateral) .lateral else .derived,
+            .scope = from.scope,
+            .agg = .{ .forbidden = "FROM" },
+            .join_condition = from.join_condition,
+            .forbidden = if (ref.lateral) from.forbidden else null,
+        };
+        var lateral: @FieldType(Derived, "lateral") = null;
+        var hidden: usize = 0;
         var source: bound.Source = undefined;
         var names: std.ArrayList([]const u8) = .empty;
         var column_types: std.ArrayList(SqlType) = .empty;
@@ -895,6 +1084,9 @@ const Binder = struct {
         var virtual: ?usize = null;
         switch (ref.kind) {
             .values => |v| {
+                const depth = b.frames.items.len;
+                try b.frames.append(b.arena, frame);
+                defer b.frames.shrinkRetainingCapacity(depth);
                 const bv = try b.values(v);
                 source = .{ .values = bv.rows };
                 for (bv.types, 0..) |t, i| {
@@ -903,10 +1095,17 @@ const Binder = struct {
                 }
             },
             .subquery => |q| {
-                const inner = try b.arena.create(bound.Query);
-                inner.* = try b.query(q.*);
+                const sub = try b.framed(frame, q);
+                var inner = sub.query;
+                if (sub.params.len > 0) {
+                    const d = try b.decorrelated(inner, sub.params);
+                    inner = d.query;
+                    lateral = .{ .domain = d.domain, .params = sub.params };
+                    hidden = sub.params.len;
+                    for (d.types) |t| try column_types.append(b.arena, t);
+                }
                 source = .{ .query = inner };
-                for (inner.columns) |c| {
+                for (inner.columns[hidden..]) |c| {
                     try names.append(b.arena, c.name);
                     try column_types.append(b.arena, c.type);
                 }
@@ -921,7 +1120,7 @@ const Binder = struct {
                     return b.d.fail(.binding, "table \"{s}\" does not exist", .{n.value});
                 };
                 entry.uses += 1;
-                source = .{ .cte = entry.cte };
+                source = .{ .cte = try b.cteReference(entry) };
                 for (entry.columns) |c| {
                     try names.append(b.arena, c.name);
                     try column_types.append(b.arena, c.type);
@@ -975,10 +1174,10 @@ const Binder = struct {
         }
         for (ref.columns, 0..) |c, i| names.items[i] = c.value;
         const columns = try b.arena.alloc(ScopeColumn, names.items.len);
-        for (columns, names.items, column_types.items, 0..) |*c, n, t, i| c.* = .{ .name = n, .qualifier = alias, .type = t, .index = @intCast(i) };
+        for (columns, names.items, column_types.items[hidden..], 0..) |*c, n, t, i| c.* = .{ .name = n, .qualifier = alias, .type = t, .index = @intCast(hidden + i) };
         for (unsupported.items) |u| columns[u.index].unsupported = u.type;
         if (virtual) |i| columns[i].virtual = true;
-        return .{ .source = source, .columns = columns, .types = column_types.items };
+        return .{ .source = source, .columns = columns, .types = column_types.items, .lateral = lateral };
     }
 
     /// The alias a table reference has without `AS`: a Parquet path's file
@@ -1124,12 +1323,17 @@ const Binder = struct {
 
     // Names -------------------------------------------------------------
 
-    fn resolveColumn(b: *Binder, qualifier: ?ast.Name, name: ast.Name, scope: Scope) Error!ScopeColumn {
-        if (try b.findColumn(qualifier, name, scope.columns)) |c| return c;
+    /// A column reference: a column of `scope`, else an outer reference
+    /// (a parameter), else an error.
+    fn columnRef(b: *Binder, qualifier: ?ast.Name, name: ast.Name, scope: Scope, span: ast.Span) Error!*const bound.Expr {
+        if (try b.findColumn(qualifier, name, scope.columns)) |c| {
+            try b.checkSupported(c);
+            return b.newExpr(.{ .type = c.type, .span = span, .kind = .{ .column = c.index } });
+        }
         if (scope.fallback.len > 0) {
             if (try b.findColumn(qualifier, name, scope.fallback)) |c| return b.commaReference(c, name);
         }
-        try b.outerReference(qualifier, name);
+        if (try b.outerReference(qualifier, name, span)) |e| return e;
         if (qualifier) |q| if (!qualifierKnown(q.value, scope.columns)) {
             for (b.from_aliases) |alias| {
                 if (std.ascii.eqlIgnoreCase(alias, q.value)) {
@@ -1141,26 +1345,107 @@ const Binder = struct {
         return b.d.fail(.binding, "column \"{s}\" does not exist", .{name.value});
     }
 
-    /// Fails if a name not found in its own query's scope is a column of a
-    /// query around the subquery being bound (design D3 of
-    /// zig-ctes-subqueries): correlated subqueries come with step 4.4b.
-    fn outerReference(b: *Binder, qualifier: ?ast.Name, name: ast.Name) Error!void {
-        var i = b.outer_scopes.items.len;
-        while (i > 0) {
-            i -= 1;
-            const s = b.outer_scopes.items[i];
-            for ([_][]const ScopeColumn{ s.columns, s.fallback }) |columns| {
-                const found = if (b.findColumn(qualifier, name, columns)) |c| c != null else |err| switch (err) {
-                    // Ambiguous there: an outer reference all the same.
-                    error.Sql => true,
-                    else => |e| return e,
-                };
-                if (found) {
-                    const written = if (qualifier) |q| q.span.join(name.span) else name.span;
-                    return b.d.failHint(.binding, "correlated subqueries are not supported yet: {s} refers to a column of the query around the subquery", .{b.spanText(written)}, "rewrite the subquery as a join", .{});
+    /// A name not found in its own query's scope, looked up in the queries
+    /// around it from the inside out (design D3 of
+    /// zig-correlated-subqueries): a parameter of the innermost subquery
+    /// or LATERAL input, passed in through every level; null if no query
+    /// has it.
+    fn outerReference(b: *Binder, qualifier: ?ast.Name, name: ast.Name, span: ast.Span) Error!?*const bound.Expr {
+        var k = b.frames.items.len;
+        while (k > 0) {
+            k -= 1;
+            const f = &b.frames.items[k];
+            const in_columns = try b.findColumn(qualifier, name, f.scope.columns);
+            const in_fallback = if (in_columns == null) try b.findColumn(qualifier, name, f.scope.fallback) else null;
+            const c = in_columns orelse in_fallback orelse continue;
+            const table = c.qualifier orelse name.value;
+            if (f.kind == .derived) {
+                return b.d.failHint(.binding, "table \"{s}\" cannot be referenced from a derived table without LATERAL", .{table}, "write LATERAL before the subquery: ... LATERAL (SELECT ...)", .{});
+            }
+            if (f.forbidden) |keyword| {
+                return b.d.failHint(.binding, "a LATERAL derived table on the right of a {s} cannot reference table \"{s}\"", .{ keyword, table }, "write the join as a JOIN or LEFT JOIN", .{});
+            }
+            if (in_fallback != null) {
+                const jc = f.join_condition orelse return b.d.fail(.internal, "reference to \"{s}\" before a comma outside a FROM", .{table});
+                if (jc.lateral_ok) {
+                    b.lateral = table;
+                    return b.d.fail(.internal, "reference to \"{s}\" before a comma", .{table});
                 }
+                return b.commaError(table, jc.keyword);
+            }
+            if (b.limit_floor) |floor| if (k < floor.frames) {
+                return b.d.failHint(.binding, "{s} cannot reference columns of the query around the subquery: {s}", .{ floor.clause, b.spanText(span) }, "{s} must be a constant", .{floor.clause});
+            };
+            try b.checkSupported(c);
+            return try b.chain(k, try b.newExpr(.{ .type = c.type, .span = span, .kind = .{ .column = c.index } }));
+        }
+        return null;
+    }
+
+    /// The name of the column an outer reference stands for (an output
+    /// column's name, as for a column of the level's own `FROM`).
+    fn outerName(b: *Binder, qualifier: ?ast.Name, name: ast.Name) []const u8 {
+        var k = b.frames.items.len;
+        while (k > 0) {
+            k -= 1;
+            const scope = b.frames.items[k].scope;
+            for ([_][]const ScopeColumn{ scope.columns, scope.fallback }) |columns| {
+                if (b.findColumn(qualifier, name, columns) catch null) |c| return c.name;
             }
         }
+        return name.value;
+    }
+
+    /// `t.*` for a table of a query around this one: each of its columns
+    /// as an outer reference. False if no frame has the table.
+    fn outerStar(b: *Binder, qualifier: ast.Name, span: ast.Span, projections: *std.ArrayList(*const bound.Expr), columns: *std.ArrayList(bound.Column)) Error!bool {
+        var k = b.frames.items.len;
+        while (k > 0) {
+            k -= 1;
+            const scope = b.frames.items[k].scope;
+            // Items before a comma are a fallback: a reference there
+            // rebinds the item or fails, as for a single column.
+            const list = if (qualifierKnown(qualifier.value, scope.columns))
+                scope.columns
+            else if (qualifierKnown(qualifier.value, scope.fallback))
+                scope.fallback
+            else
+                continue;
+            for (list) |c| {
+                if (c.virtual) continue;
+                const cq = c.qualifier orelse continue;
+                if (!std.ascii.eqlIgnoreCase(cq, qualifier.value)) continue;
+                const name: ast.Name = .{ .value = c.name, .quoted = true, .span = span };
+                const e = try b.outerReference(qualifier, name, span) orelse return false;
+                try projections.append(b.arena, e);
+                try columns.append(b.arena, .{ .name = c.name, .type = c.type });
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /// Passes `e` (over frame `k`'s row) into the innermost query as a
+    /// parameter: a parameter of frame `k`, then a parameter of each
+    /// subquery or LATERAL frame inside it that passes the previous one
+    /// on. Returns the `.param` node for the innermost query.
+    fn chain(b: *Binder, k: usize, e: *const bound.Expr) Error!*const bound.Expr {
+        var j = try b.addParam(k, e);
+        for (b.frames.items[k + 1 ..], k + 1..) |*f, i| {
+            if (!f.boundary()) continue;
+            j = try b.addParam(i, try b.newExpr(.{ .type = e.type, .span = e.span, .kind = .{ .param = j } }));
+        }
+        return b.newExpr(.{ .type = e.type, .span = e.span, .kind = .{ .param = j } });
+    }
+
+    /// The index of `e` among frame `k`'s parameters, added if new.
+    fn addParam(b: *Binder, k: usize, e: *const bound.Expr) Error!u32 {
+        const params = &b.frames.items[k].params;
+        for (params.items, 0..) |p, i| {
+            if (sameExpr(p, e)) return @intCast(i);
+        }
+        try params.append(b.arena, e);
+        return @intCast(params.items.len - 1);
     }
 
     fn qualifierKnown(q: []const u8, columns: []const ScopeColumn) bool {
@@ -1282,13 +1567,35 @@ const Binder = struct {
     fn fromItem(b: *Binder, item: ast.FromItem, prefix: ?Derived, spine: bool) Error!Derived {
         switch (item) {
             .table => |t| {
-                const d = try b.tableRef(t);
+                // A LATERAL derived table first in an item sees the items
+                // before it: through the prefix, or, before the item is
+                // rebound with them, as a fallback (design D7).
+                const from: FromContext = if (prefix) |p|
+                    .{ .scope = .{ .columns = p.columns, .has_from = true } }
+                else
+                    .{
+                        .scope = .{ .columns = &.{}, .has_from = true, .fallback = if (spine) b.outer orelse &.{} else &.{} },
+                        .join_condition = .{ .lateral_ok = spine, .keyword = "FROM list" },
+                    };
+                const d = try b.tableRef(t, from);
                 if (prefix) |p| return b.joinInputs(.cross, p, d);
                 return d;
             },
             .join => |j| {
                 const l = try b.fromItem(j.left, prefix, spine);
-                const r = try b.fromItem(j.right, null, false);
+                const r = switch (j.right) {
+                    // On the right of a join: the join's left side, and
+                    // the items before a comma as for its condition.
+                    .table => |t| blk: {
+                        const outer_join = j.kind == .right or j.kind == .full;
+                        break :blk try b.tableRef(t, .{
+                            .scope = .{ .columns = l.columns, .has_from = true, .fallback = b.outer orelse &.{} },
+                            .join_condition = .{ .lateral_ok = spine and !outer_join, .keyword = j.kind.keyword() },
+                            .forbidden = if (outer_join) j.kind.keyword() else null,
+                        });
+                    },
+                    .join => try b.fromItem(j.right, null, false),
+                };
                 return b.join(j, l, r, spine);
             },
         }
@@ -1319,6 +1626,18 @@ const Binder = struct {
         const rw: u32 = @intCast(r.types.len);
         const node = try b.arena.create(bound.Join);
         node.* = .{ .kind = j.kind, .left = try b.inputQuery(l), .right = try b.inputQuery(r) };
+        if (r.lateral) |lat| {
+            // The parameters (over the left row) are the first keys, the
+            // right input's domain columns their partners (design D7).
+            const p = lat.params.len;
+            const right_keys = try b.arena.alloc(*const bound.Expr, p);
+            for (right_keys, lat.params, 0..) |*k, param, i| k.* = try b.newExpr(.{ .type = param.type, .span = param.span, .kind = .{ .column = @intCast(i) } });
+            node.left_keys = lat.params;
+            node.right_keys = right_keys;
+            node.null_safe = @intCast(p);
+            node.lateral = lat.domain;
+            if (node.kind == .cross) node.kind = .inner;
+        }
         // The pair row's scope: both sides, the right one shifted.
         const left_cols = try b.arena.dupe(ScopeColumn, l.columns);
         const right_cols = try b.arena.dupe(ScopeColumn, r.columns);
@@ -1458,9 +1777,7 @@ const Binder = struct {
                         return b.d.failHint(.binding, "column \"{s}\" does not exist", .{c.name.value}, "\"{s}\" is a select-list alias; aliases can be used only as a whole GROUP BY key, not inside an expression", .{c.name.value});
                     }
                 }
-                const column = try b.resolveColumn(c.qualifier, c.name, scope);
-                try b.checkSupported(column);
-                return b.newExpr(.{ .type = column.type, .span = span, .kind = .{ .column = column.index } });
+                return b.columnRef(c.qualifier, c.name, scope, span);
             },
             .unary => |u| {
                 const operand = try b.expr(u.operand, scope);
@@ -1524,8 +1841,8 @@ const Binder = struct {
             .in_list => |x| return b.inList(x.operand, x.items, x.negated, scope, span),
             .subquery => |q| {
                 const inner = try b.subqueryQuery(q, scope);
-                try b.oneColumn(inner, "a scalar subquery");
-                return b.addSubquery(.scalar, inner, null, inner.columns[0].type, span, span);
+                try b.oneColumn(inner.query, "a scalar subquery");
+                return b.addSubquery(.scalar, inner, null, inner.query.columns[0].type, span, span);
             },
             .exists => |q| return b.addSubquery(.exists, try b.subqueryQuery(q, scope), null, .boolean, span, span),
             .in_subquery => |x| return b.comparedSubquery(x.operand, .eq, false, x.negated, x.query, scope, span),
@@ -1548,8 +1865,9 @@ const Binder = struct {
 
     /// Binds a subquery as a query of its own (design D3 of
     /// zig-ctes-subqueries): it sees the CTEs in scope, and the scope
-    /// around it only to report outer references.
-    fn subqueryQuery(b: *Binder, q: *const ast.Query, scope: Scope) Error!*const bound.Query {
+    /// around it through a frame, whose parameters it returns (design D3
+    /// of zig-correlated-subqueries).
+    fn subqueryQuery(b: *Binder, q: *const ast.Query, scope: Scope) Error!BoundSubquery {
         const saved_agg = b.agg;
         const saved_group_aliases = b.group_aliases;
         const saved_from_aliases = b.from_aliases;
@@ -1567,11 +1885,28 @@ const Binder = struct {
         b.from_aliases = &.{};
         b.outer = null;
         b.join_condition = null;
-        try b.outer_scopes.append(b.arena, scope);
-        defer _ = b.outer_scopes.pop();
+        return b.framed(.{ .kind = .subquery, .scope = scope, .agg = saved_agg, .join_condition = saved_join_condition }, q);
+    }
+
+    /// Binds `q` with `frame` as the innermost frame.
+    fn framed(b: *Binder, frame: Frame, q: *const ast.Query) Error!BoundSubquery {
+        const depth = b.frames.items.len;
+        try b.frames.append(b.arena, frame);
+        defer b.frames.shrinkRetainingCapacity(depth);
         const inner = try b.arena.create(bound.Query);
         inner.* = try b.query(q.*);
-        return inner;
+        return .{ .query = inner, .params = b.frames.items[depth].params.items };
+    }
+
+    /// The decorrelated form of a subquery or LATERAL input with
+    /// parameters (design D5), reading a new domain slot.
+    fn decorrelated(b: *Binder, q: *const bound.Query, params: []const *const bound.Expr) Error!struct { query: *const bound.Query, types: []const SqlType, domain: u32 } {
+        const param_types = try b.arena.alloc(SqlType, params.len);
+        for (param_types, params) |*t, e| t.* = e.type;
+        const slot = b.domains;
+        b.domains += 1;
+        var ctx: decorrelate.Context = .{ .arena = b.arena, .kept_builds = &b.kept_builds, .domain = slot, .params = param_types };
+        return .{ .query = try ctx.query(q), .types = param_types, .domain = slot };
     }
 
     fn oneColumn(b: *Binder, q: *const bound.Query, what: []const u8) Error!void {
@@ -1582,20 +1917,30 @@ const Binder = struct {
     /// Adds a subquery to the plan's list, or reuses an earlier one with
     /// the same key, and returns its node. `text_span` is the part of the
     /// source that identifies it (without an operand).
-    fn addSubquery(b: *Binder, kind: @FieldType(bound.Subquery, "kind"), q: *const bound.Query, operand: ?*const bound.Expr, t: SqlType, span: ast.Span, text_span: ast.Span) Error!*const bound.Expr {
+    fn addSubquery(b: *Binder, kind: @FieldType(bound.Subquery, "kind"), sub: BoundSubquery, operand: ?*const bound.Expr, t: SqlType, span: ast.Span, text_span: ast.Span) Error!*const bound.Expr {
+        const q = sub.query;
         const visible = try b.arena.alloc(*bound.Cte, b.ctes.items.len);
         for (visible, b.ctes.items) |*v, entry| v.* = entry.cte;
-        const key: SubqueryKey = .{ .text = std.mem.trim(u8, b.spanText(text_span), " \t\r\n"), .ctes = visible };
+        const key: SubqueryKey = .{ .text = std.mem.trim(u8, b.spanText(text_span), " \t\r\n"), .ctes = visible, .params = sub.params };
         const index: u32 = for (b.subqueries.items, b.subquery_keys.items, 0..) |existing, k, i| {
-            if (std.meta.eql(existing.kind, kind) and existing.query.columns.len == q.columns.len and
-                (q.columns.len == 0 or existing.query.columns[0].type.eql(q.columns[0].type)) and
-                std.mem.eql(u8, k.text, key.text) and std.mem.eql(*bound.Cte, k.ctes, key.ctes)) break @intCast(i);
+            const width = existing.query.columns.len - existing.params.len;
+            if (std.meta.eql(existing.kind, kind) and width == q.columns.len and
+                (q.columns.len == 0 or existing.column().type.eql(q.columns[0].type)) and
+                std.mem.eql(u8, k.text, key.text) and std.mem.eql(*bound.Cte, k.ctes, key.ctes) and
+                sameExprs(k.params, key.params)) break @intCast(i);
         } else blk: {
-            try b.subqueries.append(b.arena, .{ .kind = kind, .query = q, .span = span });
+            var entry: bound.Subquery = .{ .kind = kind, .query = q, .span = span };
+            if (sub.params.len > 0) {
+                const d = try b.decorrelated(q, sub.params);
+                entry.query = d.query;
+                entry.params = d.types;
+                entry.domain = d.domain;
+            }
+            try b.subqueries.append(b.arena, entry);
             try b.subquery_keys.append(b.arena, key);
             break :blk @intCast(b.subqueries.items.len - 1);
         };
-        return b.newExpr(.{ .type = t, .span = span, .kind = .{ .subquery = .{ .index = index, .operand = operand } } });
+        return b.newExpr(.{ .type = t, .span = span, .kind = .{ .subquery = .{ .index = index, .operand = operand, .params = sub.params } } });
     }
 
     /// `x [NOT] IN (query)` and `x op ANY|ALL (query)`: the operand and
@@ -1604,7 +1949,8 @@ const Binder = struct {
     /// subquery where needed (design D2 of zig-ctes-subqueries).
     fn comparedSubquery(b: *Binder, operand_ast: *const ast.Expr, op: bound.CompareOp, all: bool, negated: bool, q: *const ast.Query, scope: Scope, span: ast.Span) Error!*const bound.Expr {
         const operand = try b.expr(operand_ast, scope);
-        const inner = try b.subqueryQuery(q, scope);
+        const bound_sub = try b.subqueryQuery(q, scope);
+        const inner = bound_sub.query;
         const what = if (all) "the subquery of ALL" else if (op == .eq) "the subquery of IN" else "the subquery of ANY";
         try b.oneColumn(inner, what);
         const column = inner.columns[0];
@@ -1633,7 +1979,7 @@ const Binder = struct {
         else
             .{ .quantified = .{ .op = op, .all = all } };
         const text_span: ast.Span = .{ .start = operand_ast.span.end, .end = span.end };
-        return b.addSubquery(kind, sub, left, .boolean, span, text_span);
+        return b.addSubquery(kind, .{ .query = sub, .params = bound_sub.params }, left, .boolean, span, text_span);
     }
 
     /// The select-list alias a name means (as in "Name matching": the same
@@ -1999,6 +2345,7 @@ const Binder = struct {
     /// An aggregate call (design D2 step 1): checked, typed, and collected
     /// into the level's list (identical calls once); returns its placeholder.
     fn aggregateCall(b: *Binder, f_in: bound.AggregateFunction, c: AstCall, scope: Scope, span: ast.Span) Error!*const bound.Expr {
+        if (try b.aggregateLevel(c, scope)) |k| return b.outerAggregate(k, f_in, c, span);
         var f = f_in;
         const fname = f.name();
         const list = switch (b.agg) {
@@ -2074,6 +2421,70 @@ const Binder = struct {
             break :blk @intCast(list.items.len - 1);
         };
         return b.newExpr(.{ .type = result, .span = span, .kind = .{ .aggregate = index } });
+    }
+
+    /// The frame an aggregate call belongs to (design D4 of
+    /// zig-correlated-subqueries): the innermost query its arguments
+    /// reference, if they reference only queries around this one; null
+    /// for this level (an own column, no column, or a subquery inside).
+    fn aggregateLevel(b: *Binder, c: AstCall, scope: Scope) Error!?usize {
+        if (c.star or b.frames.items.len == 0) return null;
+        var columns: std.ArrayList(*const ast.Expr) = .empty;
+        for (c.args) |a| {
+            if (!try collectColumns(b.arena, a, &columns)) return null;
+        }
+        if (columns.items.len == 0) return null;
+        var level: usize = 0;
+        for (columns.items) |e| {
+            const ref = e.kind.column;
+            if (ref.qualifier == null) {
+                if (b.resolveAlias(ref.name, scope.aliases) catch return null) |_| return null;
+            }
+            if (b.findColumn(ref.qualifier, ref.name, scope.columns) catch return null) |_| return null;
+            if (b.findColumn(ref.qualifier, ref.name, scope.fallback) catch return null) |_| return null;
+            const k = b.frameOf(ref.qualifier, ref.name) orelse return null;
+            level = @max(level, k);
+        }
+        return level;
+    }
+
+    /// The frame whose own columns have a name, if that frame takes
+    /// parameters; null otherwise (then binding reports any error).
+    fn frameOf(b: *Binder, qualifier: ?ast.Name, name: ast.Name) ?usize {
+        var k = b.frames.items.len;
+        while (k > 0) {
+            k -= 1;
+            const f = &b.frames.items[k];
+            const in_columns = (b.findColumn(qualifier, name, f.scope.columns) catch return null) != null;
+            const in_fallback = (b.findColumn(qualifier, name, f.scope.fallback) catch return null) != null;
+            if (!in_columns and !in_fallback) continue;
+            if (!in_columns or !f.boundary() or f.forbidden != null) return null;
+            return k;
+        }
+        return null;
+    }
+
+    /// Binds an aggregate call in frame `k`'s level, as one of its
+    /// aggregates, and passes its result in as a parameter (design D4).
+    fn outerAggregate(b: *Binder, k: usize, f: bound.AggregateFunction, c: AstCall, span: ast.Span) Error!*const bound.Expr {
+        const frames = b.frames.items[k..];
+        const saved_frames = try b.arena.dupe(Frame, frames);
+        const frame = saved_frames[0];
+        const saved_agg = b.agg;
+        const saved_group_aliases = b.group_aliases;
+        const saved_floor = b.limit_floor;
+        b.frames.shrinkRetainingCapacity(k);
+        b.agg = frame.agg;
+        b.group_aliases = &.{};
+        b.limit_floor = null;
+        const placeholder = b.aggregateCall(f, c, frame.scope, span);
+        // The frames inside `k` were not touched; their capacity is kept.
+        b.frames.shrinkRetainingCapacity(k);
+        b.frames.appendSliceAssumeCapacity(saved_frames);
+        b.agg = saved_agg;
+        b.group_aliases = saved_group_aliases;
+        b.limit_floor = saved_floor;
+        return b.chain(k, try placeholder);
     }
 
     /// A call of an extension's function: arguments are checked like those
@@ -2933,21 +3344,124 @@ test "subqueries: kinds, types, the cast wrapper and reuse" {
     try expectError("SELECT (SELECT 1) WHERE (SELECT 'a')", .type, &.{"WHERE"});
 }
 
-test "subqueries: outer references are not supported yet" {
-    try expectError("SELECT x FROM (VALUES (1)) AS o(x) WHERE EXISTS (SELECT 1 FROM (VALUES (1)) AS i(y) WHERE i.y = o.x)", .binding, &.{ "correlated", "o.x", "join" });
-    try expectError("SELECT (SELECT x) FROM (VALUES (1)) AS o(x)", .binding, &.{ "correlated", "x refers" });
-    // Two levels out, and from a derived table inside the subquery.
-    try expectError("SELECT (SELECT (SELECT o.x)) FROM (VALUES (1)) AS o(x)", .binding, &.{ "correlated", "o.x" });
-    try expectError("SELECT (SELECT y FROM (SELECT x AS y) AS d) FROM (VALUES (1)) AS o(x)", .binding, &.{"correlated"});
-    // Ambiguous outside: still an outer reference.
-    try expectError("SELECT (SELECT k) FROM (VALUES (1)) AS a(k), (VALUES (2)) AS b(k)", .binding, &.{"correlated"});
-    // From IN and ANY operands' subqueries, and from ORDER BY and HAVING.
-    try expectError("SELECT x FROM (VALUES (1)) AS o(x) ORDER BY (SELECT x)", .binding, &.{"correlated"});
-    try expectError("SELECT count(*) FROM (VALUES (1)) AS o(x) HAVING 1 IN (SELECT x)", .binding, &.{"correlated"});
-    // Not an outer reference: the subquery's own column, or a name found nowhere.
+/// The subquery node of the first projection (through casts).
+fn firstSubquery(plan: bound.Plan) @FieldType(bound.Expr.Kind, "subquery") {
+    var e = plan.query.projections[0];
+    while (e.kind == .cast) e = e.kind.cast;
+    return e.kind.subquery;
+}
+
+test "correlated subqueries: parameters, levels, dedup, inner names win" {
+    {
+        // One level: the node's parameter is the outer column; the
+        // subquery is decorrelated (domain first, no .param left).
+        const r = try bindSql("SELECT (SELECT i.y FROM (VALUES (1)) AS i(y) WHERE i.y = o.x AND i.y < o.x + o.x) FROM (VALUES (1, 'a')) AS o(x, s)");
+        defer freeBound(r);
+        const plan = r.plan.?;
+        const node = firstSubquery(plan);
+        try testing.expectEqual(1, node.params.len);
+        try testing.expectEqual(0, node.params[0].kind.column);
+        const sub = plan.subqueries[node.index];
+        try testing.expectEqual(1, sub.params.len);
+        try testing.expectEqual(2, sub.query.columns.len);
+        try testing.expectEqual(1, plan.domains);
+        try testing.expect(!decorrelate.correlated(sub.query));
+    }
+    {
+        // Two levels: the inner subquery's parameter is passed through
+        // the middle one as its parameter.
+        const r = try bindSql("SELECT (SELECT (SELECT o.x)) FROM (VALUES (1)) AS o(x)");
+        defer freeBound(r);
+        const plan = r.plan.?;
+        const outer = firstSubquery(plan);
+        try testing.expectEqual(1, outer.params.len);
+        try testing.expectEqual(2, plan.subqueries.len);
+        try testing.expectEqual(2, plan.domains);
+        for (plan.subqueries) |sub| try testing.expectEqual(1, sub.params.len);
+    }
+    // An outer reference in a select list is named after its column; t.*
+    // of an outer table stands for its columns.
+    try expectColumns("SELECT l.x FROM (VALUES (1)) AS o(x), LATERAL (SELECT o.x) AS l", "x", "BIGINT");
+    try expectColumns("SELECT l.* FROM (VALUES (1, 'a')) AS o(x, y), LATERAL (SELECT o.*) AS l", "x | y", "BIGINT | VARCHAR");
+    // The subquery's own column wins; a name found nowhere is unknown.
     try expectColumns("SELECT (SELECT x FROM (VALUES ('a')) AS i(x)) AS v FROM (VALUES (1)) AS o(x)", "v", "VARCHAR");
     try expectError("SELECT (SELECT nope) FROM (VALUES (1)) AS o(x)", .binding, &.{"\"nope\" does not exist"});
     try expectError("SELECT (SELECT q.x) FROM (VALUES (1)) AS o(x)", .binding, &.{"\"q\" is not in FROM"});
-    // A derived table of the outer query sees no outer columns either way.
-    try expectError("SELECT * FROM (VALUES (1)) AS o(x), (SELECT x) AS d", .binding, &.{"\"x\" does not exist"});
+    // Ambiguous outside: an error.
+    try expectError("SELECT (SELECT k) FROM (VALUES (1)) AS a(k), (VALUES (2)) AS b(k)", .binding, &.{"ambiguous"});
+    {
+        // The same outer column twice is one parameter; different outer
+        // columns make different subqueries.
+        const r = try bindSql("SELECT (SELECT o.x + o.x), (SELECT o.x + o.x), (SELECT o.y + o.y) FROM (VALUES (1, 2)) AS o(x, y)");
+        defer freeBound(r);
+        const plan = r.plan.?;
+        const p = plan.query.projections;
+        try testing.expectEqual(1, p[0].kind.subquery.params.len);
+        try testing.expectEqual(p[0].kind.subquery.index, p[1].kind.subquery.index);
+        try testing.expect(p[0].kind.subquery.index != p[2].kind.subquery.index);
+    }
+}
+
+test "correlated subqueries: grouped outer levels and LIMIT" {
+    // A GROUP BY key may be referenced, another column not.
+    try expectColumns("SELECT g, (SELECT g * 10) AS t FROM (VALUES (1, 2)) AS o(g, x) GROUP BY g", "g | t", "BIGINT | BIGINT");
+    try expectError("SELECT g, (SELECT x) FROM (VALUES (1, 1)) AS o(g, x) GROUP BY g", .binding, &.{ "ungrouped", "\"x\"" });
+    try expectError("SELECT count(*), (SELECT x) FROM (VALUES (1)) AS o(x)", .binding, &.{"ungrouped"});
+    // No outer references in LIMIT or OFFSET, also through a subquery.
+    try expectError("SELECT (SELECT 1 LIMIT o.x) FROM (VALUES (1)) AS o(x)", .binding, &.{"LIMIT"});
+    try expectError("SELECT (SELECT 1 OFFSET (SELECT o.x)) FROM (VALUES (1)) AS o(x)", .binding, &.{ "OFFSET", "o.x" });
+    // A subquery in LIMIT may use its own columns.
+    try expectColumns("SELECT 1 AS a LIMIT (SELECT max(y) FROM (VALUES (1)) AS u(y))", "a", "BIGINT");
+}
+
+test "outer aggregates: the innermost query referenced" {
+    {
+        // sum(o.x) belongs to the outer level, which becomes grouped.
+        const r = try bindSql("SELECT (SELECT sum(o.x)) FROM (VALUES (10)) AS o(x)");
+        defer freeBound(r);
+        const plan = r.plan.?;
+        try testing.expectEqual(1, plan.query.aggregation.?.aggregates.len);
+        const node = firstSubquery(plan);
+        // Its parameter is the aggregate's column of the grouped row.
+        try testing.expectEqual(0, node.params[0].kind.column);
+    }
+    {
+        // Mixed arguments and count(*) belong to the subquery.
+        const r = try bindSql("SELECT (SELECT sum(o.x + y) + count(*) FROM (VALUES (1)) AS i(y)) FROM (VALUES (10)) AS o(x)");
+        defer freeBound(r);
+        try testing.expect(r.plan.?.query.aggregation == null);
+    }
+    try expectError("SELECT x FROM (VALUES (1)) AS o(x) WHERE (SELECT sum(o.x)) > 0", .binding, &.{ "aggregate", "WHERE" });
+    try expectError("SELECT 1 FROM (VALUES (1)) AS o(x) GROUP BY (SELECT max(o.x))", .binding, &.{ "aggregate", "GROUP BY" });
+}
+
+test "LATERAL: parameters, joins, errors" {
+    {
+        // A LATERAL derived table with references: a lateral join whose
+        // first left keys are the parameters; the scope hides the domain.
+        const r = try bindSql("SELECT * FROM (VALUES (1)) AS o(x), LATERAL (SELECT o.x * 10 AS z) AS l");
+        defer freeBound(r);
+        const plan = r.plan.?;
+        try testing.expectEqual(2, plan.query.columns.len);
+        const j = plan.query.source.join;
+        try testing.expect(j.lateral != null);
+        try testing.expectEqual(1, j.null_safe);
+        try testing.expectEqual(0, j.left_keys[0].kind.column);
+        try testing.expectEqual(0, j.right_keys[0].kind.column);
+    }
+    {
+        // Without references, a plain derived table.
+        const r = try bindSql("SELECT * FROM (VALUES (1)) AS o(x), LATERAL (SELECT 1 AS z) AS l");
+        defer freeBound(r);
+        try testing.expect(r.plan.?.query.source.join.lateral == null);
+    }
+    // Without LATERAL, a reference to an earlier item is an error.
+    try expectError("SELECT * FROM (VALUES (1)) AS o(x), (SELECT x) AS d", .binding, &.{ "\"o\"", "LATERAL" });
+    try expectError("SELECT * FROM (VALUES (1)) AS o(x) JOIN (SELECT o.x AS y) AS d ON true", .binding, &.{ "\"o\"", "LATERAL" });
+    try expectError("SELECT * FROM (VALUES (1)) AS o(x), (VALUES (o.x)) AS d(y)", .binding, &.{ "\"o\"", "LATERAL" });
+    // On the right of a right or full join: no references at all.
+    try expectError("SELECT * FROM (VALUES (1)) AS o(x) RIGHT JOIN LATERAL (SELECT o.x AS z) AS l ON true", .binding, &.{ "LATERAL", "RIGHT JOIN" });
+    try expectError("SELECT * FROM (VALUES (1)) AS a(x), (VALUES (2)) AS b(y) FULL JOIN LATERAL (SELECT a.x AS z) AS l ON true", .binding, &.{ "LATERAL", "FULL JOIN" });
+    // Aggregates of the items before it: not in FROM.
+    try expectError("SELECT * FROM (VALUES (1)) AS o(x), LATERAL (SELECT sum(o.x) AS s) AS l", .binding, &.{ "aggregate", "FROM" });
 }

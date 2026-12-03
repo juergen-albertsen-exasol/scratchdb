@@ -13,9 +13,9 @@ pub const Error = error{OutOfMemory};
 // Expressions ------------------------------------------------------------
 
 /// Calls `f(ctx, child)` for each direct child of `e`.
-fn eachChild(e: *const Expr, ctx: anytype, comptime f: anytype) void {
+pub fn eachChild(e: *const Expr, ctx: anytype, comptime f: anytype) void {
     switch (e.kind) {
-        .constant, .column, .aggregate => {},
+        .constant, .column, .aggregate, .param => {},
         .neg, .not, .cast => |o| f(ctx, o),
         .arith => |x| {
             f(ctx, x.left);
@@ -47,9 +47,12 @@ fn eachChild(e: *const Expr, ctx: anytype, comptime f: anytype) void {
             f(ctx, x.operand);
             for (x.items) |item| f(ctx, item);
         },
-        // Only the operand references the query's columns: the subquery
-        // is a query of its own.
-        .subquery => |x| if (x.operand) |o| f(ctx, o),
+        // Only the operand and the parameters reference the query's
+        // columns: the subquery is a query of its own.
+        .subquery => |x| {
+            if (x.operand) |o| f(ctx, o);
+            for (x.params) |p| f(ctx, p);
+        },
     }
 }
 
@@ -100,7 +103,7 @@ fn rewrite(a: std.mem.Allocator, e: *const Expr, ctx: anytype) Error!*const Expr
     if (!refs(e).any()) return e;
     var out = e.*;
     switch (e.kind) {
-        .constant, .aggregate => return e,
+        .constant, .aggregate, .param => return e,
         .column => |i| return ctx.column(a, e, i),
         .neg => |o| out.kind = .{ .neg = try rewrite(a, o, ctx) },
         .not => |o| out.kind = .{ .not = try rewrite(a, o, ctx) },
@@ -118,10 +121,11 @@ fn rewrite(a: std.mem.Allocator, e: *const Expr, ctx: anytype) Error!*const Expr
         .call => |x| out.kind = .{ .call = .{ .function = x.function, .args = try rewriteAll(a, x.args, ctx) } },
         .external_call => |x| out.kind = .{ .external_call = .{ .function = x.function, .args = try rewriteAll(a, x.args, ctx) } },
         .in_list => |x| out.kind = .{ .in_list = .{ .operand = try rewrite(a, x.operand, ctx), .items = try rewriteAll(a, x.items, ctx), .negated = x.negated } },
-        .subquery => |x| {
-            const o = x.operand orelse return e;
-            out.kind = .{ .subquery = .{ .index = x.index, .operand = try rewrite(a, o, ctx) } };
-        },
+        .subquery => |x| out.kind = .{ .subquery = .{
+            .index = x.index,
+            .operand = if (x.operand) |o| try rewrite(a, o, ctx) else null,
+            .params = try rewriteAll(a, x.params, ctx),
+        } },
     }
     const p = try a.create(Expr);
     p.* = out;
@@ -135,7 +139,7 @@ fn rewriteAll(a: std.mem.Allocator, exprs: []const *const Expr, ctx: anytype) Er
 }
 
 /// `e` with every column index lowered by `delta`.
-fn shift(a: std.mem.Allocator, e: *const Expr, delta: u32) Error!*const Expr {
+pub fn shift(a: std.mem.Allocator, e: *const Expr, delta: u32) Error!*const Expr {
     if (delta == 0) return e;
     const Ctx = struct {
         delta: u32,
@@ -262,14 +266,19 @@ pub fn addOn(a: std.mem.Allocator, j: *Join, c: *const Expr) Error!void {
 
 /// Splits the conditions of `j` and the joins below it into keys and
 /// residuals: an equality between an expression over the left columns
-/// only and one over the right columns only is a key pair.
+/// only and one over the right columns only is a key pair. Keys and
+/// residual already there are kept (the new keys follow them), so it can
+/// run again after more conjuncts were pushed.
 pub fn finish(a: std.mem.Allocator, j: *Join) Error!void {
     if (j.left.source == .join) try finish(a, j.left.source.join);
     if (j.right.source == .join) try finish(a, j.right.source.join);
+    if (j.pending.items.len == 0) return;
     const lw = j.leftWidth();
     var left_keys: std.ArrayList(*const Expr) = .empty;
     var right_keys: std.ArrayList(*const Expr) = .empty;
-    var residual: ?*const Expr = null;
+    try left_keys.appendSlice(a, j.left_keys);
+    try right_keys.appendSlice(a, j.right_keys);
+    var residual: ?*const Expr = j.residual;
     for (j.pending.items) |c| {
         if (isTrue(c)) continue;
         if (c.kind == .compare and c.kind.compare.op == .eq) {
@@ -312,7 +321,7 @@ pub fn markRead(a: std.mem.Allocator, source: *bound.Source, used: []const bool)
             try markInput(a, j.left, pair[0..lw]);
             try markInput(a, j.right, pair[lw..]);
         },
-        .one_row, .values, .query, .cte => {},
+        .one_row, .values, .query, .cte, .domain => {},
     }
 }
 

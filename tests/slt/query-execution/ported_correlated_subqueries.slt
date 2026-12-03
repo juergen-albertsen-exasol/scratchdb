@@ -1,0 +1,1674 @@
+# spec: openspec/specs/query-execution/spec.md — Correlated subqueries, Outer aggregates, LATERAL derived tables
+#
+# Correlated and LATERAL cases ported from PostgreSQL's regression tests
+# (REL_18_STABLE, src/test/regress/sql/subselect.sql and join.sql) and
+# DuckDB's test suite (v2.0.1, test/sql/subquery/scalar, exists, any_all
+# and lateral), as design D10 of zig-correlated-subqueries asks. Each record
+# names its source. Small tables are written as CTEs over VALUES (integer
+# columns are BIGINT here unless cast). PostgreSQL's expected rows come
+# from running PostgreSQL 18.7; DuckDB's from its files. Records of DuckDB
+# files that set nulls_first compare sorted rows (rowsort), since NULLs sort
+# last here. Left out: cases that need stored or file-loaded tables (tenk1,
+# onek), window functions, UNION and other set operations, arrays, structs,
+# dates, functions scratchdb lacks (covar_pop, least, read_csv, ...),
+# ORDER BY ALL, aliases on parenthesized joins, and DuckDB's own dialect:
+# derived tables referencing earlier FROM items without LATERAL, a table
+# name as a struct value, count(t.*), select-list aliases reused in the
+# same select list, and grouped expressions (not their columns) referenced
+# from a subquery, which PostgreSQL refuses as scratchdb does.
+
+# --- PostgreSQL ---
+
+# source: postgres subselect.sql
+query I rowsort
+WITH subselect_tbl(f1, f2, f3) AS (VALUES (CAST(1 AS INTEGER), CAST(2 AS INTEGER), CAST(3 AS DOUBLE)), (2, 3, 4), (3, 4, 5), (1, 1, 1), (2, 2, 2), (3, 3, 3), (6, 7, 8), (8, 9, NULL)) SELECT f1 AS "Uncorrelated Field" FROM SUBSELECT_TBL WHERE f1 IN (SELECT f2 FROM SUBSELECT_TBL)
+----
+1
+2
+3
+1
+2
+3
+
+# source: postgres subselect.sql
+query I rowsort
+WITH subselect_tbl(f1, f2, f3) AS (VALUES (CAST(1 AS INTEGER), CAST(2 AS INTEGER), CAST(3 AS DOUBLE)), (2, 3, 4), (3, 4, 5), (1, 1, 1), (2, 2, 2), (3, 3, 3), (6, 7, 8), (8, 9, NULL)) SELECT f1 AS "Uncorrelated Field" FROM SUBSELECT_TBL WHERE f1 IN (SELECT f2 FROM SUBSELECT_TBL WHERE f2 IN (SELECT f1 FROM SUBSELECT_TBL))
+----
+1
+2
+3
+1
+2
+3
+
+# source: postgres subselect.sql
+query II rowsort
+WITH subselect_tbl(f1, f2, f3) AS (VALUES (CAST(1 AS INTEGER), CAST(2 AS INTEGER), CAST(3 AS DOUBLE)), (2, 3, 4), (3, 4, 5), (1, 1, 1), (2, 2, 2), (3, 3, 3), (6, 7, 8), (8, 9, NULL)) SELECT f1 AS "Correlated Field", f2 AS "Second Field" FROM SUBSELECT_TBL upper WHERE f1 IN (SELECT f2 FROM SUBSELECT_TBL WHERE f1 = upper.f1)
+----
+1 2
+2 3
+3 4
+1 1
+2 2
+3 3
+
+# source: postgres subselect.sql
+query IR rowsort
+WITH subselect_tbl(f1, f2, f3) AS (VALUES (CAST(1 AS INTEGER), CAST(2 AS INTEGER), CAST(3 AS DOUBLE)), (2, 3, 4), (3, 4, 5), (1, 1, 1), (2, 2, 2), (3, 3, 3), (6, 7, 8), (8, 9, NULL)) SELECT f1 AS "Correlated Field", f3 AS "Second Field" FROM SUBSELECT_TBL upper WHERE f1 IN (SELECT f2 FROM SUBSELECT_TBL WHERE CAST(upper.f2 AS float) = f3)
+----
+2 4.0
+3 5.0
+1 1.0
+2 2.0
+3 3.0
+
+# source: postgres subselect.sql
+query IR rowsort
+WITH subselect_tbl(f1, f2, f3) AS (VALUES (CAST(1 AS INTEGER), CAST(2 AS INTEGER), CAST(3 AS DOUBLE)), (2, 3, 4), (3, 4, 5), (1, 1, 1), (2, 2, 2), (3, 3, 3), (6, 7, 8), (8, 9, NULL)) SELECT f1 AS "Correlated Field", f3 AS "Second Field" FROM SUBSELECT_TBL upper WHERE f3 IN (SELECT upper.f1 + f2 FROM SUBSELECT_TBL WHERE f2 = CAST(f3 AS integer))
+----
+1 3.0
+2 4.0
+3 5.0
+6 8.0
+
+# source: postgres subselect.sql
+query IR rowsort
+WITH int4_tbl(f1) AS (VALUES (CAST('   0  ' AS INTEGER)), ('123456     '), ('    -123456'), ('2147483647'), ('-2147483647')), subselect_tbl(f1, f2, f3) AS (VALUES (CAST(1 AS INTEGER), CAST(2 AS INTEGER), CAST(3 AS DOUBLE)), (2, 3, 4), (3, 4, 5), (1, 1, 1), (2, 2, 2), (3, 3, 3), (6, 7, 8), (8, 9, NULL)) SELECT ss.f1 AS "Correlated Field", ss.f3 AS "Second Field" FROM SUBSELECT_TBL ss WHERE f1 NOT IN (SELECT f1+1 FROM INT4_TBL WHERE f1 != ss.f1 AND f1 < 2147483647)
+----
+2 4.0
+3 5.0
+2 2.0
+3 3.0
+6 8.0
+8 NULL
+
+# source: postgres subselect.sql
+query II rowsort
+WITH int4_tbl(f1) AS (VALUES (CAST('   0  ' AS INTEGER)), ('123456     '), ('    -123456'), ('2147483647'), ('-2147483647')) select f1, ss1 as relabel from (select *, (select sum(f1) from int4_tbl b where f1 >= a.f1) as ss1 from int4_tbl a) ss
+----
+0 2147607103
+123456 2147607103
+-123456 2147483647
+2147483647 2147483647
+-2147483647 0
+
+# source: postgres subselect.sql
+query ? rowsort
+WITH int4_tbl(f1) AS (VALUES (CAST('   0  ' AS INTEGER)), ('123456     '), ('    -123456'), ('2147483647'), ('-2147483647')), int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS BIGINT), CAST('  456' AS BIGINT)), ('123   ','4567890123456789'), ('4567890123456789','123'), (+4567890123456789,'4567890123456789'), ('+4567890123456789','-4567890123456789')) select (select sq1) as qq1 from (select exists(select 1 from int4_tbl where f1 = q2) as sq1, 42 as dummy from int8_tbl) sq0 join int4_tbl i4 on dummy = i4.f1
+----
+
+# source: postgres subselect.sql
+query II rowsort
+WITH int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS BIGINT), CAST('  456' AS BIGINT)), ('123   ','4567890123456789'), ('4567890123456789','123'), (+4567890123456789,'4567890123456789'), ('+4567890123456789','-4567890123456789')) select t1.q1, x from int8_tbl t1 left join (int8_tbl t2 left join lateral (select t2.q1+t3.q1 as x, * from int8_tbl t3) t3 on t2.q2 = t3.q2) on t1.q2 = t2.q2 order by 1, 2
+----
+123 246
+123 246
+123 4567890123456912
+123 4567890123456912
+123 9135780246913578
+4567890123456789 246
+4567890123456789 4567890123456912
+4567890123456789 4567890123456912
+4567890123456789 9135780246913578
+4567890123456789 9135780246913578
+4567890123456789 9135780246913578
+
+# source: postgres subselect.sql
+query II rowsort
+WITH int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS BIGINT), CAST('  456' AS BIGINT)), ('123   ','4567890123456789'), ('4567890123456789','123'), (+4567890123456789,'4567890123456789'), ('+4567890123456789','-4567890123456789')) select t1.q1, x from int8_tbl t1 left join (int8_tbl t2 inner join lateral (select t2.q1+1 as x, * from int8_tbl t3) t3 on t2.q2 = t3.q2) on t1.q2 = t2.q2 order by 1, 2
+----
+123 124
+123 124
+123 124
+123 4567890123456790
+123 4567890123456790
+4567890123456789 124
+4567890123456789 124
+4567890123456789 4567890123456790
+4567890123456789 4567890123456790
+4567890123456789 4567890123456790
+4567890123456789 4567890123456790
+
+# source: postgres subselect.sql
+query II rowsort
+WITH int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS BIGINT), CAST('  456' AS BIGINT)), ('123   ','4567890123456789'), ('4567890123456789','123'), (+4567890123456789,'4567890123456789'), ('+4567890123456789','-4567890123456789')) select t1.q1, x from int8_tbl t1 left join (int8_tbl t2 left join lateral (select t2.q1+1 as x, * from int8_tbl t3) t3 on t2.q2 = t3.q2) on t1.q2 = t2.q2 order by 1, 2
+----
+123 124
+123 124
+123 124
+123 4567890123456790
+123 4567890123456790
+4567890123456789 124
+4567890123456789 124
+4567890123456789 4567890123456790
+4567890123456789 4567890123456790
+4567890123456789 4567890123456790
+4567890123456789 4567890123456790
+
+# source: postgres subselect.sql
+query II rowsort
+WITH int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS BIGINT), CAST('  456' AS BIGINT)), ('123   ','4567890123456789'), ('4567890123456789','123'), (+4567890123456789,'4567890123456789'), ('+4567890123456789','-4567890123456789')) select t1.q1, x from int8_tbl t1 left join (int8_tbl t2 inner join lateral (select t2.q2 as x, * from int8_tbl t3) ss on t2.q2 = ss.q1) on t1.q1 = t2.q1 order by 1, 2
+----
+123 4567890123456789
+123 4567890123456789
+123 4567890123456789
+123 4567890123456789
+123 4567890123456789
+123 4567890123456789
+4567890123456789 123
+4567890123456789 123
+4567890123456789 123
+4567890123456789 123
+4567890123456789 123
+4567890123456789 123
+4567890123456789 4567890123456789
+4567890123456789 4567890123456789
+4567890123456789 4567890123456789
+4567890123456789 4567890123456789
+4567890123456789 4567890123456789
+4567890123456789 4567890123456789
+4567890123456789 4567890123456789
+4567890123456789 4567890123456789
+4567890123456789 4567890123456789
+
+# source: postgres subselect.sql
+query II rowsort
+WITH int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS BIGINT), CAST('  456' AS BIGINT)), ('123   ','4567890123456789'), ('4567890123456789','123'), (+4567890123456789,'4567890123456789'), ('+4567890123456789','-4567890123456789')) select t1.q1, x from int8_tbl t1 left join (int8_tbl t2 left join lateral (select t2.q2 as x, * from int8_tbl t3) ss on t2.q2 = ss.q1) on t1.q1 = t2.q1 order by 1, 2
+----
+123 4567890123456789
+123 4567890123456789
+123 4567890123456789
+123 4567890123456789
+123 4567890123456789
+123 4567890123456789
+123 NULL
+123 NULL
+4567890123456789 123
+4567890123456789 123
+4567890123456789 123
+4567890123456789 123
+4567890123456789 123
+4567890123456789 123
+4567890123456789 4567890123456789
+4567890123456789 4567890123456789
+4567890123456789 4567890123456789
+4567890123456789 4567890123456789
+4567890123456789 4567890123456789
+4567890123456789 4567890123456789
+4567890123456789 4567890123456789
+4567890123456789 4567890123456789
+4567890123456789 4567890123456789
+4567890123456789 NULL
+4567890123456789 NULL
+4567890123456789 NULL
+
+# source: postgres join.sql
+query II rowsort
+WITH int4_tbl(f1) AS (VALUES (CAST('   0  ' AS INTEGER)), ('123456     '), ('    -123456'), ('2147483647'), ('-2147483647')), int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS BIGINT), CAST('  456' AS BIGINT)), ('123   ','4567890123456789'), ('4567890123456789','123'), (+4567890123456789,'4567890123456789'), ('+4567890123456789','-4567890123456789')) select * from int4_tbl as i41, lateral (select 1 as x from (select i41.f1 as lat, i42.f1 as loc from int8_tbl as i81, int4_tbl as i42) as ss1 right join int4_tbl as i43 on (i43.f1 > 1) where ss1.loc = ss1.lat) as ss2 where i41.f1 > 0
+----
+123456 1
+123456 1
+123456 1
+123456 1
+123456 1
+123456 1
+123456 1
+123456 1
+123456 1
+123456 1
+2147483647 1
+2147483647 1
+2147483647 1
+2147483647 1
+2147483647 1
+2147483647 1
+2147483647 1
+2147483647 1
+2147483647 1
+2147483647 1
+
+# source: postgres join.sql
+query IIIIII rowsort
+WITH int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS BIGINT), CAST('  456' AS BIGINT)), ('123   ','4567890123456789'), ('4567890123456789','123'), (+4567890123456789,'4567890123456789'), ('+4567890123456789','-4567890123456789')) select * from int8_tbl t1 left join int8_tbl t2 on t1.q2 = t2.q1, lateral (select * from int8_tbl t3 where t2.q1 = t2.q2) ss
+----
+123 4567890123456789 4567890123456789 4567890123456789 123 456
+4567890123456789 4567890123456789 4567890123456789 4567890123456789 123 456
+123 4567890123456789 4567890123456789 4567890123456789 123 4567890123456789
+4567890123456789 4567890123456789 4567890123456789 4567890123456789 123 4567890123456789
+123 4567890123456789 4567890123456789 4567890123456789 4567890123456789 123
+4567890123456789 4567890123456789 4567890123456789 4567890123456789 4567890123456789 123
+123 4567890123456789 4567890123456789 4567890123456789 4567890123456789 4567890123456789
+4567890123456789 4567890123456789 4567890123456789 4567890123456789 4567890123456789 4567890123456789
+123 4567890123456789 4567890123456789 4567890123456789 4567890123456789 -4567890123456789
+4567890123456789 4567890123456789 4567890123456789 4567890123456789 4567890123456789 -4567890123456789
+
+# source: postgres join.sql
+query TIIIT rowsort
+WITH int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS BIGINT), CAST('  456' AS BIGINT)), ('123   ','4567890123456789'), ('4567890123456789','123'), (+4567890123456789,'4567890123456789'), ('+4567890123456789','-4567890123456789')), text_tbl(f1) AS (VALUES (CAST('doh!' AS VARCHAR)), ('hi de ho neighbor')) select * from text_tbl t1 left join int8_tbl i8 on i8.q2 = 123, lateral (select i8.q1, t2.f1 from text_tbl t2 limit 1) as ss where t1.f1 = ss.f1
+----
+doh! 4567890123456789 123 4567890123456789 doh!
+
+# source: postgres join.sql
+query TIIITIT rowsort
+WITH int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS BIGINT), CAST('  456' AS BIGINT)), ('123   ','4567890123456789'), ('4567890123456789','123'), (+4567890123456789,'4567890123456789'), ('+4567890123456789','-4567890123456789')), text_tbl(f1) AS (VALUES (CAST('doh!' AS VARCHAR)), ('hi de ho neighbor')) select * from text_tbl t1 left join int8_tbl i8 on i8.q2 = 123, lateral (select i8.q1, t2.f1 from text_tbl t2 limit 1) as ss1, lateral (select ss1.* from text_tbl t3 limit 1) as ss2 where t1.f1 = ss2.f1
+----
+doh! 4567890123456789 123 4567890123456789 doh! 4567890123456789 doh!
+
+# source: postgres join.sql
+query I rowsort
+WITH text_tbl(f1) AS (VALUES (CAST('doh!' AS VARCHAR)), ('hi de ho neighbor')) select 1 from text_tbl as tt1 inner join text_tbl as tt2 on (tt1.f1 = 'foo') left join text_tbl as tt3 on (tt3.f1 = 'foo') left join text_tbl as tt4 on (tt3.f1 = tt4.f1), lateral (select tt4.f1 as c0 from text_tbl as tt5 limit 1) as ss1 where tt1.f1 = ss1.c0
+----
+
+# source: postgres join.sql
+query I rowsort
+WITH int4_tbl(f1) AS (VALUES (CAST('   0  ' AS INTEGER)), ('123456     '), ('    -123456'), ('2147483647'), ('-2147483647')), int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS BIGINT), CAST('  456' AS BIGINT)), ('123   ','4567890123456789'), ('4567890123456789','123'), (+4567890123456789,'4567890123456789'), ('+4567890123456789','-4567890123456789')) select 1 from int4_tbl as i4 inner join ((select 42 as n from int4_tbl x1 left join int8_tbl x2 on f1 = q1) as ss1 right join (select 1 as z) as ss2 on true) on false, lateral (select i4.f1, ss1.n from int8_tbl as i8 limit 1) as ss3
+----
+
+# source: postgres join.sql
+query I rowsort
+WITH int4_tbl(f1) AS (VALUES (CAST('   0  ' AS INTEGER)), ('123456     '), ('    -123456'), ('2147483647'), ('-2147483647')), int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS BIGINT), CAST('  456' AS BIGINT)), ('123   ','4567890123456789'), ('4567890123456789','123'), (+4567890123456789,'4567890123456789'), ('+4567890123456789','-4567890123456789')) select count(*) from int4_tbl t1 left join (select b.q1 as bx, 1 as one from int4_tbl a left join int8_tbl b on a.f1 = b.q2) t2 on true left join lateral (select c.f1 as cnt from int4_tbl c where c.f1 = t2.one offset 0) t3 on t2.bx = t3.cnt
+----
+25
+
+# source: postgres join.sql
+query I rowsort
+WITH int4_tbl(f1) AS (VALUES (CAST('   0  ' AS INTEGER)), ('123456     '), ('    -123456'), ('2147483647'), ('-2147483647')), int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS BIGINT), CAST('  456' AS BIGINT)), ('123   ','4567890123456789'), ('4567890123456789','123'), (+4567890123456789,'4567890123456789'), ('+4567890123456789','-4567890123456789')) select 1 from int4_tbl t1 left join int4_tbl t2 on true, lateral (select t2.f1 offset 0) s1 left join int8_tbl t3 on s1.f1 = t3.q1, lateral (select t3.q2 offset 0) s2 where s2.q2 > t1.f1
+----
+
+# source: postgres join.sql
+query I rowsort
+WITH int4_tbl(f1) AS (VALUES (CAST('   0  ' AS INTEGER)), ('123456     '), ('    -123456'), ('2147483647'), ('-2147483647')), int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS BIGINT), CAST('  456' AS BIGINT)), ('123   ','4567890123456789'), ('4567890123456789','123'), (+4567890123456789,'4567890123456789'), ('+4567890123456789','-4567890123456789')) select count(*) from int4_tbl t1 left join int4_tbl t2 on true, lateral (select t2.f1 offset 0) s1 join int8_tbl t3 on s1.f1 = t3.q1, lateral (select t3.q2 offset 0) s2 where s2.q2 > t1.f1
+----
+0
+
+# source: postgres join.sql
+query III rowsort
+WITH int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS BIGINT), CAST('  456' AS BIGINT)), ('123   ','4567890123456789'), ('4567890123456789','123'), (+4567890123456789,'4567890123456789'), ('+4567890123456789','-4567890123456789')) select *, (select r from (select q1 as q2) x, lateral (select q2 as r) y) from int8_tbl
+----
+123 456 123
+123 4567890123456789 123
+4567890123456789 123 4567890123456789
+4567890123456789 4567890123456789 4567890123456789
+4567890123456789 -4567890123456789 4567890123456789
+
+# source: postgres join.sql
+query IIIII rowsort
+WITH int4_tbl(f1) AS (VALUES (CAST('   0  ' AS INTEGER)), ('123456     '), ('    -123456'), ('2147483647'), ('-2147483647')), int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS BIGINT), CAST('  456' AS BIGINT)), ('123   ','4567890123456789'), ('4567890123456789','123'), (+4567890123456789,'4567890123456789'), ('+4567890123456789','-4567890123456789')) select * from int8_tbl a, int8_tbl x left join lateral (select a.q1 from int4_tbl y) ss(z) on x.q2 = ss.z order by a.q1, a.q2, x.q1, x.q2, ss.z
+----
+123 456 123 456 NULL
+123 456 123 4567890123456789 NULL
+123 456 4567890123456789 -4567890123456789 NULL
+123 456 4567890123456789 123 123
+123 456 4567890123456789 123 123
+123 456 4567890123456789 123 123
+123 456 4567890123456789 123 123
+123 456 4567890123456789 123 123
+123 456 4567890123456789 4567890123456789 NULL
+123 4567890123456789 123 456 NULL
+123 4567890123456789 123 4567890123456789 NULL
+123 4567890123456789 4567890123456789 -4567890123456789 NULL
+123 4567890123456789 4567890123456789 123 123
+123 4567890123456789 4567890123456789 123 123
+123 4567890123456789 4567890123456789 123 123
+123 4567890123456789 4567890123456789 123 123
+123 4567890123456789 4567890123456789 123 123
+123 4567890123456789 4567890123456789 4567890123456789 NULL
+4567890123456789 -4567890123456789 123 456 NULL
+4567890123456789 -4567890123456789 123 4567890123456789 4567890123456789
+4567890123456789 -4567890123456789 123 4567890123456789 4567890123456789
+4567890123456789 -4567890123456789 123 4567890123456789 4567890123456789
+4567890123456789 -4567890123456789 123 4567890123456789 4567890123456789
+4567890123456789 -4567890123456789 123 4567890123456789 4567890123456789
+4567890123456789 -4567890123456789 4567890123456789 -4567890123456789 NULL
+4567890123456789 -4567890123456789 4567890123456789 123 NULL
+4567890123456789 -4567890123456789 4567890123456789 4567890123456789 4567890123456789
+4567890123456789 -4567890123456789 4567890123456789 4567890123456789 4567890123456789
+4567890123456789 -4567890123456789 4567890123456789 4567890123456789 4567890123456789
+4567890123456789 -4567890123456789 4567890123456789 4567890123456789 4567890123456789
+4567890123456789 -4567890123456789 4567890123456789 4567890123456789 4567890123456789
+4567890123456789 123 123 456 NULL
+4567890123456789 123 123 4567890123456789 4567890123456789
+4567890123456789 123 123 4567890123456789 4567890123456789
+4567890123456789 123 123 4567890123456789 4567890123456789
+4567890123456789 123 123 4567890123456789 4567890123456789
+4567890123456789 123 123 4567890123456789 4567890123456789
+4567890123456789 123 4567890123456789 -4567890123456789 NULL
+4567890123456789 123 4567890123456789 123 NULL
+4567890123456789 123 4567890123456789 4567890123456789 4567890123456789
+4567890123456789 123 4567890123456789 4567890123456789 4567890123456789
+4567890123456789 123 4567890123456789 4567890123456789 4567890123456789
+4567890123456789 123 4567890123456789 4567890123456789 4567890123456789
+4567890123456789 123 4567890123456789 4567890123456789 4567890123456789
+4567890123456789 4567890123456789 123 456 NULL
+4567890123456789 4567890123456789 123 4567890123456789 4567890123456789
+4567890123456789 4567890123456789 123 4567890123456789 4567890123456789
+4567890123456789 4567890123456789 123 4567890123456789 4567890123456789
+4567890123456789 4567890123456789 123 4567890123456789 4567890123456789
+4567890123456789 4567890123456789 123 4567890123456789 4567890123456789
+4567890123456789 4567890123456789 4567890123456789 -4567890123456789 NULL
+4567890123456789 4567890123456789 4567890123456789 123 NULL
+4567890123456789 4567890123456789 4567890123456789 4567890123456789 4567890123456789
+4567890123456789 4567890123456789 4567890123456789 4567890123456789 4567890123456789
+4567890123456789 4567890123456789 4567890123456789 4567890123456789 4567890123456789
+4567890123456789 4567890123456789 4567890123456789 4567890123456789 4567890123456789
+4567890123456789 4567890123456789 4567890123456789 4567890123456789 4567890123456789
+
+# source: postgres join.sql (f1/2 written f1 // 2: integer division)
+query III rowsort
+WITH int4_tbl(f1) AS (VALUES (CAST('   0  ' AS INTEGER)), ('123456     '), ('    -123456'), ('2147483647'), ('-2147483647')) select * from (select f1 // 2 as x from int4_tbl) ss1 join int4_tbl i4 on x = f1, lateral (select x) ss2(y)
+----
+0 0 0
+
+# source: postgres join.sql
+query III rowsort
+WITH int4_tbl(f1) AS (VALUES (CAST('   0  ' AS INTEGER)), ('123456     '), ('    -123456'), ('2147483647'), ('-2147483647')) select * from (select f1 as x from int4_tbl) ss1 join int4_tbl i4 on x = f1, lateral (values(x)) ss2(y)
+----
+-2147483647 -2147483647 -2147483647
+-123456 -123456 -123456
+0 0 0
+123456 123456 123456
+2147483647 2147483647 2147483647
+
+# source: postgres join.sql
+query II rowsort
+WITH int4_tbl(f1) AS (VALUES (CAST('   0  ' AS INTEGER)), ('123456     '), ('    -123456'), ('2147483647'), ('-2147483647')) select * from (values(1)) x(lb), lateral (select lb from int4_tbl) y(lbcopy)
+----
+1 1
+1 1
+1 1
+1 1
+1 1
+
+# source: postgres join.sql
+query IIIII rowsort
+WITH int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS BIGINT), CAST('  456' AS BIGINT)), ('123   ','4567890123456789'), ('4567890123456789','123'), (+4567890123456789,'4567890123456789'), ('+4567890123456789','-4567890123456789')) select * from int8_tbl a left join lateral (select *, a.q2 as x from int8_tbl b) ss on a.q2 = ss.q1
+----
+123 456 NULL NULL NULL
+123 4567890123456789 4567890123456789 123 4567890123456789
+123 4567890123456789 4567890123456789 4567890123456789 4567890123456789
+123 4567890123456789 4567890123456789 -4567890123456789 4567890123456789
+4567890123456789 123 123 456 123
+4567890123456789 123 123 4567890123456789 123
+4567890123456789 4567890123456789 4567890123456789 123 4567890123456789
+4567890123456789 4567890123456789 4567890123456789 4567890123456789 4567890123456789
+4567890123456789 4567890123456789 4567890123456789 -4567890123456789 4567890123456789
+4567890123456789 -4567890123456789 NULL NULL NULL
+
+# source: postgres join.sql
+query IIII rowsort
+WITH int4_tbl(f1) AS (VALUES (CAST('   0  ' AS INTEGER)), ('123456     '), ('    -123456'), ('2147483647'), ('-2147483647')), int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS BIGINT), CAST('  456' AS BIGINT)), ('123   ','4567890123456789'), ('4567890123456789','123'), (+4567890123456789,'4567890123456789'), ('+4567890123456789','-4567890123456789')) select * from int4_tbl a, lateral ( select * from int4_tbl b left join int8_tbl c on (b.f1 = q1 and a.f1 = q2) ) ss
+----
+0 0 NULL NULL
+0 123456 NULL NULL
+0 -123456 NULL NULL
+0 2147483647 NULL NULL
+0 -2147483647 NULL NULL
+123456 0 NULL NULL
+123456 123456 NULL NULL
+123456 -123456 NULL NULL
+123456 2147483647 NULL NULL
+123456 -2147483647 NULL NULL
+-123456 0 NULL NULL
+-123456 123456 NULL NULL
+-123456 -123456 NULL NULL
+-123456 2147483647 NULL NULL
+-123456 -2147483647 NULL NULL
+2147483647 0 NULL NULL
+2147483647 123456 NULL NULL
+2147483647 -123456 NULL NULL
+2147483647 2147483647 NULL NULL
+2147483647 -2147483647 NULL NULL
+-2147483647 0 NULL NULL
+-2147483647 123456 NULL NULL
+-2147483647 -123456 NULL NULL
+-2147483647 2147483647 NULL NULL
+-2147483647 -2147483647 NULL NULL
+
+# source: postgres join.sql
+query III rowsort
+select * from (select 0 as val0) as ss0 left join (select 1 as val) as ss1 on true left join lateral (select ss1.val as val_filtered where false) as ss2 on true
+----
+0 1 NULL
+
+# source: postgres join.sql
+query III rowsort
+WITH int4_tbl(f1) AS (VALUES (CAST('   0  ' AS INTEGER)), ('123456     '), ('    -123456'), ('2147483647'), ('-2147483647')) select * from int4_tbl t1 left join lateral (select t1.f1 from int4_tbl t3 where t3.f1 = 0) s(x) on true join int4_tbl t2 on -s.x = t2.f1 where t1.f1 = 123456
+----
+123456 123456 -123456
+
+# --- DuckDB ---
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query ? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i=ANY(SELECT i FROM integers WHERE i=i1.i) FROM integers i1 ORDER BY i
+----
+false
+true
+true
+true
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query ? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i>ALL(SELECT (i+i1.i-1)/2 FROM integers WHERE i IS NOT NULL) FROM integers i1 ORDER BY i
+----
+NULL
+false
+false
+true
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query ? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i=ALL(SELECT i FROM integers WHERE i<>i1.i) FROM integers i1 ORDER BY i
+----
+true
+false
+false
+false
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query I rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i FROM integers i1 WHERE i=ANY(SELECT i FROM integers WHERE i=i1.i) ORDER BY i
+----
+1
+2
+3
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query I rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i FROM integers i1 WHERE i<>ANY(SELECT i FROM integers WHERE i=i1.i) ORDER BY i
+----
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query I rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i FROM integers i1 WHERE i=ANY(SELECT i FROM integers WHERE i<>i1.i) ORDER BY i
+----
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query I rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i FROM integers i1 WHERE i>ANY(SELECT i FROM integers WHERE i<>i1.i) ORDER BY i
+----
+2
+3
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query I rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i FROM integers i1 WHERE i>ALL(SELECT (i+i1.i-1)/2 FROM integers WHERE i IS NOT NULL) ORDER BY i
+----
+3
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query ? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i=ALL(SELECT i FROM integers WHERE i=i1.i) FROM integers i1 ORDER BY i
+----
+true
+true
+true
+true
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query ? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i=ANY(SELECT i FROM integers WHERE i=i1.i) FROM integers i1 ORDER BY i
+----
+false
+true
+true
+true
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query ? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i<>ALL(SELECT i FROM integers WHERE i=i1.i) FROM integers i1 ORDER BY i
+----
+true
+false
+false
+false
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query ? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i<>ANY(SELECT i FROM integers WHERE i=i1.i) FROM integers i1 ORDER BY i
+----
+false
+false
+false
+false
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query ? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i=ALL(SELECT i FROM integers WHERE i<>i1.i) FROM integers i1 ORDER BY i
+----
+true
+false
+false
+false
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query ? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i=ANY(SELECT i FROM integers WHERE i<>i1.i) FROM integers i1 ORDER BY i
+----
+false
+false
+false
+false
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query ? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i>ANY(SELECT i FROM integers WHERE i<>i1.i) FROM integers i1 ORDER BY i
+----
+false
+false
+true
+true
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query ? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i>ALL(SELECT (i+i1.i-1)/2 FROM integers) FROM integers i1 ORDER BY i
+----
+NULL
+false
+false
+NULL
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query ? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i>ALL(SELECT (i+i1.i-1)/2 FROM integers WHERE i IS NOT NULL) FROM integers i1 ORDER BY i
+----
+NULL
+false
+false
+true
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query ? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i=ANY(SELECT i FROM integers WHERE i=i1.i OR i IS NULL) FROM integers i1 ORDER BY i
+----
+NULL
+true
+true
+true
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query ? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i=ALL(SELECT i FROM integers WHERE i=i1.i OR i IS NULL) FROM integers i1 ORDER BY i
+----
+NULL
+NULL
+NULL
+NULL
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query ?
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT MIN(i)>ANY(SELECT i FROM integers WHERE i>MIN(i1.i)) FROM integers i1
+----
+false
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query ?
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT SUM(i)>ANY(SELECT i FROM integers WHERE i>MIN(i1.i)) FROM integers i1
+----
+true
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query ?
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT (SELECT SUM(i)+SUM(i1.i) FROM integers)>ANY(SELECT i FROM integers WHERE i>MIN(i1.i)) FROM integers i1
+----
+true
+
+# source: duckdb test_correlated_any_all.test (nulls_first)
+query ? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i=ANY(SELECT i FROM integers WHERE i=i1.i AND i>10) FROM integers i1 ORDER BY i
+----
+false
+false
+false
+false
+
+# source: duckdb test_correlated_exists.test (nulls_first)
+query I? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, EXISTS(SELECT i FROM integers WHERE i1.i>2) FROM integers i1 ORDER BY i
+----
+NULL false
+1 false
+2 false
+3 true
+
+# source: duckdb test_correlated_exists.test (nulls_first)
+query I? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, EXISTS(SELECT i FROM integers WHERE i=i1.i) FROM integers i1 ORDER BY i
+----
+NULL false
+1 true
+2 true
+3 true
+
+# source: duckdb test_correlated_exists.test (nulls_first)
+query I? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, EXISTS(SELECT i FROM integers WHERE i IS NULL OR i>i1.i*10) FROM integers i1 ORDER BY i
+----
+NULL true
+1 true
+2 true
+3 true
+
+# source: duckdb test_correlated_exists.test (nulls_first)
+query I? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, EXISTS(SELECT i FROM integers WHERE i1.i>i OR i1.i IS NULL) FROM integers i1 ORDER BY i
+----
+NULL true
+1 false
+2 true
+3 true
+
+# source: duckdb test_correlated_exists.test (nulls_first)
+query I rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i FROM integers i1 WHERE EXISTS(SELECT i FROM integers WHERE i=i1.i) ORDER BY i
+----
+1
+2
+3
+
+# source: duckdb test_correlated_exists.test (nulls_first)
+query ?
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT EXISTS(SELECT i FROM integers WHERE i>MIN(i1.i)) FROM integers i1
+----
+true
+
+# source: duckdb test_correlated_exists.test (nulls_first)
+query IR rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, SUM(i) FROM integers i1 GROUP BY i HAVING EXISTS(SELECT i FROM integers WHERE i>MIN(i1.i)) ORDER BY i
+----
+1 1
+2 2
+
+# source: duckdb test_correlated_exists.test (nulls_first)
+query ?
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT EXISTS(SELECT i+MIN(i1.i) FROM integers WHERE i=3) FROM integers i1
+----
+true
+
+# source: duckdb test_correlated_exists.test (nulls_first)
+query ?
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT EXISTS(SELECT i+MIN(i1.i) FROM integers WHERE i=5) FROM integers i1
+----
+false
+
+# source: duckdb test_correlated_exists.test (nulls_first)
+query ?I rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT EXISTS(SELECT i FROM integers WHERE i=i1.i) AS g, COUNT(*) FROM integers i1 GROUP BY g ORDER BY g
+----
+false 1
+true 3
+
+# source: duckdb test_correlated_exists.test (nulls_first)
+query R
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT SUM(CASE WHEN EXISTS(SELECT i FROM integers WHERE i=i1.i) THEN 1 ELSE 0 END) FROM integers i1
+----
+3
+
+# source: duckdb test_correlated_exists.test (nulls_first)
+query II? rowsort
+WITH exists_sales(o, ship_date, wh) AS (VALUES (1, 1, CAST(NULL AS INTEGER)), (1, 0, 1), (1, 0, 2), (2, 1, 2), (2, 0, 2), (3, 1, 3), (3, 0, 4)) SELECT o, wh, EXISTS( SELECT 1 FROM exists_sales s2 WHERE s1.o=s2.o AND s1.wh<>s2.wh ) AS ex FROM exists_sales s1 WHERE ship_date=1 ORDER BY o
+----
+1 NULL false
+2 2 false
+3 3 true
+
+# source: duckdb lateral_join_aggregate.test
+statement error Error \[binding\]:
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers, (SELECT SUM(i)) t(sum)
+
+# source: duckdb lateral_join_aggregate.test
+statement error Error \[binding\]:
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers, LATERAL (SELECT SUM(i)) t(sum)
+
+# source: duckdb lateral_join_aggregate.test (nulls_first)
+query IR rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers i1, LATERAL (SELECT SUM(i + i1.i) FROM integers) t(sum) ORDER BY i
+----
+NULL NULL
+1 9
+2 12
+3 15
+
+# source: duckdb lateral_join_chain.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers, LATERAL (SELECT integers.*) t2(k) ORDER BY i
+----
+NULL NULL
+1 1
+2 2
+3 3
+
+# source: duckdb lateral_join_chain.test
+statement error Error \[binding\]:
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers, LATERAL (SELECT *) t2(k) ORDER BY i
+
+# source: duckdb lateral_left_join.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers LEFT JOIN LATERAL (SELECT integers.i + 1) t(b) ON (i=b) ORDER BY i
+----
+NULL NULL
+1 NULL
+2 NULL
+3 NULL
+
+# source: duckdb lateral_left_join.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers LEFT JOIN LATERAL (SELECT integers.i) t(b) ON (i=b) ORDER BY i
+----
+NULL NULL
+1 1
+2 2
+3 3
+
+# source: duckdb lateral_left_join.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers LEFT JOIN LATERAL (SELECT * FROM integers WHERE i<>integers.i) t(b) ON (i=b) ORDER BY i
+----
+NULL NULL
+1 NULL
+2 NULL
+3 NULL
+
+# source: duckdb lateral_left_join.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers INNER JOIN LATERAL (SELECT integers.i WHERE integers.i IN (1, 3)) t(b) ON (i=b) ORDER BY i
+----
+1 1
+3 3
+
+# source: duckdb lateral_left_join.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers LEFT JOIN LATERAL (SELECT integers.i WHERE integers.i IN (1, 3)) t(b) ON (i=b) ORDER BY i
+----
+NULL NULL
+1 1
+2 NULL
+3 3
+
+# source: duckdb lateral_left_join.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers LEFT JOIN LATERAL (SELECT integers.i WHERE integers.i IN (1, 3)) t(b) ON (i+b<b) ORDER BY i
+----
+NULL NULL
+1 NULL
+2 NULL
+3 NULL
+
+# source: duckdb lateral_left_join.test
+statement error Error \[binding\]:
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM (SELECT * FROM integers WHERE i=2) t(i) FULL JOIN LATERAL (SELECT t.i WHERE t.i IN (1, 3)) t2(b) ON (i=b) ORDER BY i, b
+
+# source: duckdb lateral_left_join.test
+statement error Error \[binding\]:
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM (SELECT * FROM integers WHERE i=2) t(i) RIGHT JOIN LATERAL (SELECT t.i WHERE t.i IN (1, 3)) t2(b) ON (i=b) ORDER BY i, b
+
+# source: duckdb lateral_values.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers, LATERAL (VALUES (integers.i + 1)) t(k) ORDER BY i
+----
+NULL NULL
+1 2
+2 3
+3 4
+
+# source: duckdb lateral_values.test (nulls_first)
+query III rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers a, integers b JOIN LATERAL (VALUES (a.i)) ss(x) ON (true) ORDER BY a.i, b.i
+----
+NULL NULL NULL
+NULL 1 NULL
+NULL 2 NULL
+NULL 3 NULL
+1 NULL 1
+1 1 1
+1 2 1
+1 3 1
+2 NULL 2
+2 1 2
+2 2 2
+2 3 2
+3 NULL 3
+3 1 3
+3 2 3
+3 3 3
+
+# source: duckdb pg_lateral.test
+query III
+select * from (select 1 as x) ss1 left join (select 2 as y) ss2 on (true), lateral (select ss2.y as z limit 1) ss3
+----
+1 2 2
+
+# source: duckdb pg_lateral.test
+query TIIIT
+WITH int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS INT8), CAST('  456' AS INT8)), ('123   ', '4567890123456789'), ('4567890123456789', '123'), (+4567890123456789, '4567890123456789'), ('+4567890123456789', '-4567890123456789')), text_tbl(f1) AS (VALUES (CAST('doh!' AS TEXT)), ('hi de ho neighbor')) select * from text_tbl t1 left join int8_tbl i8 on i8.q2 = 123, lateral (select i8.q1, t2.f1 from text_tbl t2 limit 1) as ss where t1.f1 = ss.f1
+----
+doh! 4567890123456789 123 4567890123456789 doh!
+
+# source: duckdb pg_lateral.test
+query TIIITIT
+WITH int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS INT8), CAST('  456' AS INT8)), ('123   ', '4567890123456789'), ('4567890123456789', '123'), (+4567890123456789, '4567890123456789'), ('+4567890123456789', '-4567890123456789')), text_tbl(f1) AS (VALUES (CAST('doh!' AS TEXT)), ('hi de ho neighbor')) select * from text_tbl t1 left join int8_tbl i8 on i8.q2 = 123, lateral (select i8.q1, t2.f1 from text_tbl t2 limit 1) as ss1, lateral (select ss1.* from text_tbl t3 limit 1) as ss2 where t1.f1 = ss2.f1
+----
+doh! 4567890123456789 123 4567890123456789 doh! 4567890123456789 doh!
+
+# source: duckdb pg_lateral.test
+query I
+WITH text_tbl(f1) AS (VALUES (CAST('doh!' AS TEXT)), ('hi de ho neighbor')) select 1 from text_tbl as tt1 inner join text_tbl as tt2 on (tt1.f1 = 'foo') left join text_tbl as tt3 on (tt3.f1 = 'foo') left join text_tbl as tt4 on (tt3.f1 = tt4.f1), lateral (select tt4.f1 as c0 from text_tbl as tt5 limit 1) as ss1 where tt1.f1 = ss1.c0
+----
+
+# source: duckdb pg_lateral.test
+query II
+select * from (values(1)) x(lb), lateral (values(lb)) y(lbcopy)
+----
+1 1
+
+# source: duckdb pg_lateral.test
+query II rowsort
+WITH int8_tbl(q1, q2) AS (VALUES (CAST('  123   ' AS INT8), CAST('  456' AS INT8)), ('123   ', '4567890123456789'), ('4567890123456789', '123'), (+4567890123456789, '4567890123456789'), ('+4567890123456789', '-4567890123456789')) select x.* from int8_tbl x left join (select q1,coalesce(q2,0) q2 from int8_tbl) y on x.q2 = y.q1, lateral (select x.q1,y.q1,y.q2) v(xq1,yq1,yq2) order by 1, 2
+----
+123 456
+123 4567890123456789
+123 4567890123456789
+123 4567890123456789
+4567890123456789 -4567890123456789
+4567890123456789 123
+4567890123456789 123
+4567890123456789 4567890123456789
+4567890123456789 4567890123456789
+4567890123456789 4567890123456789
+
+# source: duckdb test_lateral_join.test (nulls_first)
+query II
+select * from (select 42) t(a) cross join lateral (select t.a + 1)
+----
+42 43
+
+# source: duckdb test_lateral_join.test (nulls_first)
+query II
+select * from (select 42) t(a) join lateral (select t.a + 1) t2(b) on (true)
+----
+42 43
+
+# source: duckdb test_lateral_join.test (nulls_first)
+query II
+select * from (select 42) t(a) join lateral (select t.a + 1) t2(b) on (a+b>=80)
+----
+42 43
+
+# source: duckdb test_lateral_join.test (nulls_first)
+query TR rowsort
+WITH students(id, name, major, year) AS (VALUES (1, 'Mark', 'CS', 2017), (2, 'Dirk', 'CS', 2017)), exams(sid, course, curriculum, grade, year) AS (VALUES (1, 'Database Systems', 'CS', 10, 2015), (1, 'Graphics', 'CS', 9, 2016), (2, 'Database Systems', 'CS', 7, 2015), (2, 'Graphics', 'CS', 7, 2016)) SELECT name, total FROM students JOIN LATERAL (SELECT SUM(grade) AS total FROM exams WHERE exams.sid=students.id) grades ON true ORDER BY total DESC
+----
+Mark 19
+Dirk 14
+
+# source: duckdb coalesce_subquery.test
+query I
+SELECT 1 FROM (select 4) v1(vc0) WHERE (3) NOT IN (COALESCE((SELECT 1 WHERE FALSE), v1.vc0))
+----
+1
+
+# source: duckdb correlated_scope_resolution.test
+query R
+SELECT (SELECT SUM(1))
+----
+1
+
+# source: duckdb correlated_scope_resolution.test
+query R
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT (SELECT SUM(i1.i)) FROM integers i1
+----
+6
+
+# source: duckdb correlated_scope_resolution.test
+query R
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT (SELECT SUM(i2.i + i1.i) FROM integers i2) FROM integers i1 ORDER BY 1
+----
+9
+12
+15
+NULL
+
+# source: duckdb correlated_scope_resolution.test
+query I
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT (SELECT i2.i + i1.i FROM integers i2 WHERE i2.i = 1) FROM integers i1 ORDER BY 1
+----
+2
+3
+4
+NULL
+
+# source: duckdb correlated_scope_resolution.test
+statement error Error \[binding\]:
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT SUM(i1.i)) FROM integers i1
+
+# source: duckdb correlated_scope_resolution.test
+query IR
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT MIN(i), (SELECT SUM(i1.i)) FROM integers i1
+----
+1 6
+
+# source: duckdb correlated_scope_resolution.test
+statement error Error \[binding\]:
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT SUM((SELECT SUM(i))) FROM integers
+
+# source: duckdb correlated_scope_resolution.test
+statement error Error \[binding\]:
+SELECT (WITH t3 AS (SELECT 3 WHERE count(*)) SELECT 0 FROM t3)
+
+# source: duckdb correlated_scope_resolution.test
+statement error Error \[binding\]:
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers i1 WHERE (SELECT SUM(i1.i) > 0)
+
+# source: duckdb correlated_scope_resolution.test
+statement error Error \[binding\]:
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT 1 FROM integers i1 GROUP BY (SELECT SUM(i1.i))
+
+# source: duckdb correlated_scope_resolution.test
+statement error Error \[binding\]:
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers i1, (SELECT SUM(i1.i)) t(s)
+
+# source: duckdb correlated_scope_resolution.test
+statement error Error \[binding\]:
+SELECT sum(c2) c0 FROM (SELECT 1) t1(c2) HAVING (SELECT c0)
+
+# source: duckdb correlated_scope_resolution.test
+statement error Error \[binding\]:
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers i1 WHERE (SELECT SUM(nonexistent_col) > 0)
+
+# source: duckdb test_complex_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT s1.i FROM (SELECT * FROM integers WHERE i=i1.i) s1) AS j FROM integers i1 ORDER BY i
+----
+NULL NULL
+1 1
+2 2
+3 3
+
+# source: duckdb test_complex_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT s1.i FROM (SELECT i FROM integers WHERE i=i1.i) s1 INNER JOIN (SELECT i FROM integers WHERE i=4-i1.i) s2 ON s1.i>s2.i) AS j FROM integers i1 ORDER BY i
+----
+NULL NULL
+1 NULL
+2 NULL
+3 3
+
+# source: duckdb test_complex_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT s1.i FROM integers s1, integers s2 WHERE s1.i=s2.i AND s1.i=4-i1.i) AS j FROM integers i1 ORDER BY i
+----
+NULL NULL
+1 3
+2 2
+3 1
+
+# source: duckdb test_complex_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT s1.i FROM integers s1 INNER JOIN integers s2 ON s1.i=s2.i AND s1.i=4-i1.i) AS j FROM integers i1 ORDER BY i
+----
+NULL NULL
+1 3
+2 2
+3 1
+
+# source: duckdb test_complex_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers s1 INNER JOIN integers s2 ON (SELECT 2*SUM(i)*s1.i FROM integers)=(SELECT SUM(i)*s2.i FROM integers) ORDER BY s1.i
+----
+1 2
+
+# source: duckdb test_complex_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers s1 INNER JOIN integers s2 ON (SELECT s1.i=s2.i) ORDER BY s1.i
+----
+1 1
+2 2
+3 3
+
+# source: duckdb test_complex_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers s1 INNER JOIN integers s2 ON (SELECT s1.i=i FROM integers WHERE s2.i=i) ORDER BY s1.i
+----
+1 1
+2 2
+3 3
+
+# source: duckdb test_complex_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers s1 LEFT OUTER JOIN integers s2 ON (SELECT 2*SUM(i)*s1.i FROM integers)=(SELECT SUM(i)*s2.i FROM integers) ORDER BY s1.i
+----
+NULL NULL
+1 2
+2 NULL
+3 NULL
+
+# source: duckdb test_complex_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers s1 LEFT OUTER JOIN integers s2 ON (SELECT CASE WHEN s1.i+s2.i>10 THEN TRUE ELSE FALSE END) ORDER BY s1.i
+----
+NULL NULL
+1 NULL
+2 NULL
+3 NULL
+
+# source: duckdb test_complex_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers s1 LEFT OUTER JOIN integers s2 ON s1.i=s2.i AND (SELECT CASE WHEN s2.i>2 THEN TRUE ELSE FALSE END) ORDER BY s1.i
+----
+NULL NULL
+1 NULL
+2 NULL
+3 3
+
+# source: duckdb test_complex_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT * FROM integers s1 LEFT OUTER JOIN integers s2 ON s1.i=s2.i AND (SELECT CASE WHEN s1.i>2 THEN TRUE ELSE FALSE END) ORDER BY s1.i
+----
+NULL NULL
+1 NULL
+2 NULL
+3 3
+
+# source: duckdb test_complex_correlated_subquery.test (nulls_first)
+query IR rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT SUM(s2.i) FROM integers s1 LEFT OUTER JOIN integers s2 ON s1.i=s2.i AND EXISTS(SELECT 1 WHERE i1.i > 1)) AS j FROM integers i1 ORDER BY i
+----
+NULL NULL
+1 NULL
+2 6
+3 6
+
+# source: duckdb test_complex_correlated_subquery.test (nulls_first)
+query IR rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT SUM(s1.i) FROM integers s1 LEFT OUTER JOIN integers s2 ON s1.i=s2.i OR s1.i=i1.i-1) AS j FROM integers i1 ORDER BY i
+----
+NULL 6
+1 6
+2 9
+3 12
+
+# source: duckdb test_complex_correlated_subquery.test (nulls_first)
+query IR rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT SUM(s1.i) FROM integers s1 FULL OUTER JOIN integers s2 ON s1.i=s2.i OR s1.i=i1.i-1) AS j FROM integers i1 ORDER BY i
+----
+NULL 6
+1 6
+2 9
+3 12
+
+# source: duckdb test_complex_correlated_subquery.test (nulls_first)
+query IR rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i1.i, (SELECT SUM(s1.i) FROM integers s1 WHERE s1.i = i1.i AND s1.i = ANY (SELECT i2.i FROM integers i2 WHERE i2.i = s1.i)) FROM integers i1 ORDER BY i1.i
+----
+NULL NULL
+1 1
+2 2
+3 3
+
+# source: duckdb test_complex_correlated_subquery.test (nulls_first)
+query IR rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i1.i, (SELECT SUM(s1.i) FROM integers s1 WHERE s1.i = i1.i AND EXISTS (SELECT 1 FROM integers i2 WHERE i2.i = s1.i)) FROM integers i1 ORDER BY i1.i
+----
+NULL NULL
+1 1
+2 2
+3 3
+
+# source: duckdb test_complex_correlated_subquery.test (nulls_first)
+query IR rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT (SELECT SUM(i) FROM integers)+42+i1.i) AS j FROM integers i1 ORDER BY i
+----
+NULL NULL
+1 49
+2 50
+3 51
+
+# source: duckdb test_correlated_aggregate_correlation_key.test
+query I
+SELECT ( SELECT r.ret FROM ( SELECT CAST((SELECT count(p)) AS BIGINT) AS ret FROM (SELECT caller.v AS p) AS sc0 ) AS r ) FROM (SELECT 7 AS v) AS caller(v)
+----
+1
+
+# source: duckdb test_correlated_aggregate_correlation_key.test
+query I
+SELECT (SELECT (SELECT count(p)) FROM (SELECT caller.v AS p) sc0) FROM (SELECT 7 AS v) caller(v)
+----
+1
+
+# source: duckdb test_correlated_aggregate_correlation_key.test
+query I
+SELECT (SELECT (SELECT count(*)) FROM (SELECT caller.v AS p) sc0) FROM (SELECT 7 AS v) caller(v)
+----
+1
+
+# source: duckdb test_correlated_aggregate_correlation_key.test
+query RI
+SELECT (SELECT (SELECT sum(p)) FROM (SELECT caller.v AS p) sc0), (SELECT (SELECT min(p)) FROM (SELECT caller.v AS p) sc0) FROM (SELECT 7 AS v) caller(v)
+----
+7 7
+
+# source: duckdb test_correlated_aggregate_correlation_key.test
+query I
+SELECT (SELECT (SELECT count(p)) FROM (SELECT caller.v AS p) sc0 GROUP BY p) FROM (SELECT 7 AS v) caller(v)
+----
+1
+
+# source: duckdb test_correlated_aggregate_correlation_key.test
+query I
+SELECT (SELECT count(p) FROM (SELECT caller.v AS p) sc0) FROM (SELECT 7 AS v) caller(v)
+----
+1
+
+# source: duckdb test_correlated_aggregate_correlation_key.test
+query II
+SELECT * FROM (SELECT 7 AS v) caller(v), LATERAL (SELECT (SELECT count(p)) FROM (SELECT caller.v AS p) sc0) l(c)
+----
+7 1
+
+# source: duckdb test_correlated_aggregate_correlation_key.test
+query I
+SELECT (SELECT (SELECT (SELECT count(p)) FROM (SELECT m.w AS p) sc1) FROM (SELECT caller.v AS w) m(w)) FROM (SELECT 7 AS v) caller(v)
+----
+1
+
+# source: duckdb test_correlated_count_nested_subquery.test
+query I
+WITH w(x) AS (VALUES (CAST(1 AS INT)), (5)), a(x) AS (VALUES (CAST(1 AS INT)), (2)) SELECT (SELECT count(*) + (SELECT w.x) FROM a WHERE a.x = w.x) FROM w ORDER BY w.x
+----
+2
+5
+
+# source: duckdb test_correlated_count_nested_subquery.test
+query I
+WITH w(x) AS (VALUES (CAST(1 AS INT)), (5)), a(x) AS (VALUES (CAST(1 AS INT)), (2)), b(x) AS (VALUES (CAST(1 AS INT)), (2), (3)) SELECT (SELECT count(*) + (SELECT count(*) FROM b WHERE b.x = w.x) FROM a WHERE a.x = w.x) FROM w ORDER BY w.x
+----
+2
+0
+
+# source: duckdb test_correlated_count_nested_subquery.test
+query I
+WITH w(x) AS (VALUES (CAST(1 AS INT)), (5)), a(x) AS (VALUES (CAST(1 AS INT)), (2)), b(x) AS (VALUES (CAST(1 AS INT)), (2), (3)) SELECT (SELECT count(*) + (SELECT count(*) FROM b WHERE b.x >= w.x) FROM a WHERE a.x >= w.x) FROM w ORDER BY w.x
+----
+5
+0
+
+# source: duckdb test_correlated_count_nested_subquery.test
+query I
+WITH w(x) AS (VALUES (CAST(1 AS INT)), (5)), a(x) AS (VALUES (CAST(1 AS INT)), (2)) SELECT (SELECT count(*) + (SELECT w.x) FROM a HAVING count(*) > 0) FROM w ORDER BY w.x
+----
+3
+7
+
+# source: duckdb test_correlated_having.test
+query I?I?I
+WITH outer_values(i) AS (VALUES (1), (2)), inner_values(i) AS (VALUES (1)) SELECT outer_values.i, EXISTS (SELECT 1 FROM inner_values WHERE inner_values.i = outer_values.i HAVING true), (SELECT 1 FROM inner_values WHERE inner_values.i = outer_values.i HAVING true), EXISTS (SELECT 1 FROM inner_values WHERE inner_values.i = outer_values.i HAVING false), (SELECT 1 FROM inner_values WHERE inner_values.i = outer_values.i HAVING false) FROM outer_values ORDER BY outer_values.i
+----
+1 true 1 false NULL
+2 true 1 false NULL
+
+# source: duckdb test_correlated_having.test
+query IIIRR?
+WITH outer_values(i) AS (VALUES (1), (2)), inner_values(i) AS (VALUES (1)) SELECT outer_values.i, (SELECT 7 FROM inner_values WHERE inner_values.i = outer_values.i HAVING sum(inner_values.i) IS NULL), (SELECT outer_values.i FROM inner_values WHERE inner_values.i = outer_values.i HAVING true), (SELECT sum(inner_values.i) FROM inner_values WHERE inner_values.i = outer_values.i), (SELECT coalesce(sum(inner_values.i), 42) FROM inner_values WHERE inner_values.i = outer_values.i HAVING true), (SELECT sum(inner_values.i) IS NULL FROM inner_values WHERE inner_values.i = outer_values.i HAVING true) FROM outer_values ORDER BY outer_values.i
+----
+1 NULL 1 1 1 false
+2 7 2 NULL 42 true
+
+# source: duckdb test_correlated_having.test
+query I??
+WITH outer_values(i) AS (VALUES (1), (2)), inner_values(i) AS (VALUES (1)) SELECT outer_values.i, EXISTS (SELECT sum(inner_values.i) FROM inner_values WHERE inner_values.i = outer_values.i HAVING true), 1 IN (SELECT sum(inner_values.i) FROM inner_values WHERE inner_values.i = outer_values.i HAVING true) FROM outer_values ORDER BY outer_values.i
+----
+1 true true
+2 true NULL
+
+# source: duckdb test_correlated_having.test
+statement error Error \[type\]:
+WITH outer_values(i) AS (VALUES (1), (2)), inner_values(i) AS (VALUES (1)) SELECT (SELECT CAST(CASE WHEN sum(inner_values.i) IS NULL THEN 'invalid' ELSE '1' END AS INTEGER) FROM inner_values WHERE inner_values.i = outer_values.i) FROM outer_values WHERE outer_values.i = 2
+
+# source: duckdb test_correlated_having.test
+statement error Error \[type\]:
+WITH outer_values(i) AS (VALUES (1), (2)), inner_values(i) AS (VALUES (1)) SELECT (SELECT sum(inner_values.i) FROM inner_values WHERE inner_values.i = outer_values.i HAVING CAST('invalid' AS BOOLEAN)) FROM outer_values WHERE outer_values.i = 2
+
+# source: duckdb test_correlated_subquery_cte.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (WITH i2 AS (SELECT 42+i1.i AS j) SELECT j FROM i2) AS j FROM integers i1 ORDER BY i
+----
+NULL NULL
+1 43
+2 44
+3 45
+
+# source: duckdb test_correlated_subquery_cte.test (nulls_first)
+query I rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i FROM integers i1 ORDER BY (WITH i2 AS (SELECT 100-i1.i as j) SELECT j FROM i2)
+----
+NULL
+3
+2
+1
+
+# source: duckdb test_correlated_subquery_cte.test
+statement error Error \[execution\]:
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (WITH i2 AS (SELECT 42+i1.i AS j FROM integers) SELECT j FROM i2) AS j FROM integers i1 ORDER BY i
+
+# source: duckdb test_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT 42+i1.i) AS j FROM integers i1 ORDER BY i
+----
+NULL NULL
+1 43
+2 44
+3 45
+
+# source: duckdb test_correlated_subquery.test (nulls_first)
+query I rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i FROM integers i1 ORDER BY (SELECT 100-i1.i)
+----
+NULL
+3
+2
+1
+
+# source: duckdb test_correlated_subquery.test
+statement error Error \[execution\]:
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT 42+i1.i FROM integers) AS j FROM integers i1 ORDER BY i
+
+# source: duckdb test_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT 42+i1.i FROM integers LIMIT 1) AS j FROM integers i1 ORDER BY i
+----
+NULL NULL
+1 43
+2 44
+3 45
+
+# source: duckdb test_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT 42+i1.i FROM integers LIMIT 0) AS j FROM integers i1 ORDER BY i
+----
+NULL NULL
+1 NULL
+2 NULL
+3 NULL
+
+# source: duckdb test_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT i FROM integers WHERE 1=0 AND i1.i=i) AS j FROM integers i1 ORDER BY i
+----
+NULL NULL
+1 NULL
+2 NULL
+3 NULL
+
+# source: duckdb test_correlated_subquery.test (nulls_first)
+query I? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, EXISTS(SELECT i FROM integers WHERE 1=0 AND i1.i=i) AS j FROM integers i1 ORDER BY i
+----
+NULL false
+1 false
+2 false
+3 false
+
+# source: duckdb test_correlated_subquery.test (nulls_first)
+query I? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, i=ANY(SELECT i FROM integers WHERE 1=0 AND i1.i=i) AS j FROM integers i1 ORDER BY i
+----
+NULL false
+1 false
+2 false
+3 false
+
+# source: duckdb test_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT 42 WHERE i1.i>2) AS j FROM integers i1 ORDER BY i
+----
+NULL NULL
+1 NULL
+2 NULL
+3 42
+
+# source: duckdb test_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT 42 WHERE i1.i IS NULL) AS j FROM integers i1 ORDER BY i
+----
+NULL 42
+1 NULL
+2 NULL
+3 NULL
+
+# source: duckdb test_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT i+i1.i FROM integers WHERE i=1) AS j FROM integers i1 ORDER BY i
+----
+NULL NULL
+1 2
+2 3
+3 4
+
+# source: duckdb test_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT i FROM integers WHERE i=i1.i) AS j FROM integers i1 ORDER BY i
+----
+NULL NULL
+1 1
+2 2
+3 3
+
+# source: duckdb test_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT i+1 FROM integers WHERE i=i1.i) AS j FROM integers i1 ORDER BY i
+----
+NULL NULL
+1 2
+2 3
+3 4
+
+# source: duckdb test_correlated_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT 42 FROM integers WHERE i=i1.i) AS j FROM integers i1 ORDER BY i
+----
+NULL NULL
+1 42
+2 42
+3 42
+
+# source: duckdb test_count_star_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT i FROM integers i2 WHERE i=(SELECT SUM(i) FROM integers i2 WHERE i2.i>i1.i)) FROM integers i1 ORDER BY 1
+----
+NULL NULL
+1 NULL
+2 3
+3 NULL
+
+# source: duckdb test_count_star_subquery.test (nulls_first)
+query I? rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT SUM(i) IS NULL FROM integers i2 WHERE i2.i>i1.i) FROM integers i1 ORDER BY i
+----
+NULL true
+1 false
+2 false
+3 true
+
+# source: duckdb test_count_star_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT COUNT(*) FROM integers i2 WHERE i2.i>i1.i) FROM integers i1 ORDER BY i
+----
+NULL 0
+1 2
+2 1
+3 0
+
+# source: duckdb test_count_star_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT COUNT(i) FROM integers i2 WHERE i2.i>i1.i OR i2.i IS NULL) FROM integers i1 ORDER BY i
+----
+NULL 0
+1 2
+2 1
+3 0
+
+# source: duckdb test_count_star_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT COUNT(*) FROM integers i2 WHERE i2.i>i1.i OR i2.i IS NULL) FROM integers i1 ORDER BY i
+----
+NULL 1
+1 3
+2 2
+3 1
+
+# source: duckdb test_count_star_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT COUNT(*) FROM integers i2 WHERE i2.i>i1.i OR (i1.i IS NULL AND i2.i IS NULL)) FROM integers i1 ORDER BY i
+----
+NULL 1
+1 2
+2 1
+3 0
+
+# source: duckdb test_count_star_subquery.test (nulls_first)
+query I rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i FROM integers i1 WHERE (SELECT COUNT(*) FROM integers i2 WHERE i2.i>i1.i)=0 ORDER BY i
+----
+NULL
+3
+
+# source: duckdb test_count_star_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT i FROM integers i2 WHERE i-2=(SELECT COUNT(*) FROM integers i2 WHERE i2.i>i1.i)) FROM integers i1 ORDER BY 1
+----
+NULL 2
+1 NULL
+2 3
+3 2
+
+# source: duckdb test_count_star_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT COUNT(*) FROM integers i2 WHERE i2.i>i1.i GROUP BY i1.i) FROM integers i1 ORDER BY i
+----
+NULL NULL
+1 2
+2 1
+3 NULL
+
+# source: duckdb test_count_star_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT CASE WHEN (SELECT COUNT(*) FROM integers i2 WHERE i2.i>i1.i)=0 THEN 1 ELSE 0 END) FROM integers i1 ORDER BY i
+----
+NULL 1
+1 0
+2 0
+3 1
+
+# source: duckdb test_count_star_subquery.test (nulls_first)
+query II rowsort
+WITH integers(i) AS (VALUES (1), (2), (3), (NULL)) SELECT i, (SELECT COUNT(*) FROM integers i2 WHERE i2.i>i1.i) FROM integers i1 ORDER BY i
+----
+NULL 0
+1 2
+2 1
+3 0
+
+# source: duckdb test_grouped_correlated_subquery.test
+query ?
+WITH tbl_productsales(ColID, Product_Category, Product_Name, TotalSales) AS (VALUES (CAST(1 AS INT), 'Game', 'Mobo Game', CAST(200 AS INT)), (2, 'Game', 'PKO Game', 400), (3, 'Fashion', 'Shirt', 500), (4, 'Fashion', 'Shorts', 100)), another_t(col1, col2, col3, col4, col5, col6, col7, col8) AS (VALUES (CAST(1 AS INT), CAST(2 AS INT), CAST(3 AS INT), CAST(4 AS INT), CAST(5 AS INT), CAST(6 AS INT), CAST(7 AS INT), CAST(8 AS INT)), (11, 22, 33, 44, 55, 66, 77, 88), (111, 222, 333, 444, 555, 666, 777, 888), (1111, 2222, 3333, 4444, 5555, 6666, 7777, 8888)) SELECT col1 IN (SELECT ColID FROM tbl_ProductSales) FROM another_T
+----
+true
+false
+false
+false
+
+# source: duckdb test_grouped_correlated_subquery.test
+query ?
+WITH tbl_productsales(ColID, Product_Category, Product_Name, TotalSales) AS (VALUES (CAST(1 AS INT), 'Game', 'Mobo Game', CAST(200 AS INT)), (2, 'Game', 'PKO Game', 400), (3, 'Fashion', 'Shirt', 500), (4, 'Fashion', 'Shorts', 100)), another_t(col1, col2, col3, col4, col5, col6, col7, col8) AS (VALUES (CAST(1 AS INT), CAST(2 AS INT), CAST(3 AS INT), CAST(4 AS INT), CAST(5 AS INT), CAST(6 AS INT), CAST(7 AS INT), CAST(8 AS INT)), (11, 22, 33, 44, 55, 66, 77, 88), (111, 222, 333, 444, 555, 666, 777, 888), (1111, 2222, 3333, 4444, 5555, 6666, 7777, 8888)) SELECT col1 IN (SELECT ColID + col1 FROM tbl_ProductSales) FROM another_T
+----
+false
+false
+false
+false
+
+# source: duckdb test_grouped_correlated_subquery.test
+query ?
+WITH tbl_productsales(ColID, Product_Category, Product_Name, TotalSales) AS (VALUES (CAST(1 AS INT), 'Game', 'Mobo Game', CAST(200 AS INT)), (2, 'Game', 'PKO Game', 400), (3, 'Fashion', 'Shirt', 500), (4, 'Fashion', 'Shorts', 100)), another_t(col1, col2, col3, col4, col5, col6, col7, col8) AS (VALUES (CAST(1 AS INT), CAST(2 AS INT), CAST(3 AS INT), CAST(4 AS INT), CAST(5 AS INT), CAST(6 AS INT), CAST(7 AS INT), CAST(8 AS INT)), (11, 22, 33, 44, 55, 66, 77, 88), (111, 222, 333, 444, 555, 666, 777, 888), (1111, 2222, 3333, 4444, 5555, 6666, 7777, 8888)) SELECT col1 IN (SELECT ColID + col1 FROM tbl_ProductSales) FROM another_T GROUP BY col1
+----
+false
+false
+false
+false
+
+# source: duckdb test_grouped_correlated_subquery.test
+query ?
+WITH tbl_productsales(ColID, Product_Category, Product_Name, TotalSales) AS (VALUES (CAST(1 AS INT), 'Game', 'Mobo Game', CAST(200 AS INT)), (2, 'Game', 'PKO Game', 400), (3, 'Fashion', 'Shirt', 500), (4, 'Fashion', 'Shorts', 100)), another_t(col1, col2, col3, col4, col5, col6, col7, col8) AS (VALUES (CAST(1 AS INT), CAST(2 AS INT), CAST(3 AS INT), CAST(4 AS INT), CAST(5 AS INT), CAST(6 AS INT), CAST(7 AS INT), CAST(8 AS INT)), (11, 22, 33, 44, 55, 66, 77, 88), (111, 222, 333, 444, 555, 666, 777, 888), (1111, 2222, 3333, 4444, 5555, 6666, 7777, 8888)) SELECT col1 IN (SELECT ColID + another_T.col1 FROM tbl_ProductSales) FROM another_T GROUP BY col1
+----
+false
+false
+false
+false
+
+# source: duckdb test_grouped_correlated_subquery.test
+statement error Error \[binding\]:
+WITH another_t(col1, col2, col3, col4, col5, col6, col7, col8) AS (VALUES (CAST(1 AS INT), CAST(2 AS INT), CAST(3 AS INT), CAST(4 AS INT), CAST(5 AS INT), CAST(6 AS INT), CAST(7 AS INT), CAST(8 AS INT)), (11, 22, 33, 44, 55, 66, 77, 88), (111, 222, 333, 444, 555, 666, 777, 888), (1111, 2222, 3333, 4444, 5555, 6666, 7777, 8888)) SELECT col1+1, col1+42 FROM another_T GROUP BY col1+1
+
+# source: duckdb test_grouped_correlated_subquery.test
+statement error Error \[binding\]:
+WITH tbl_productsales(ColID, Product_Category, Product_Name, TotalSales) AS (VALUES (CAST(1 AS INT), 'Game', 'Mobo Game', CAST(200 AS INT)), (2, 'Game', 'PKO Game', 400), (3, 'Fashion', 'Shirt', 500), (4, 'Fashion', 'Shorts', 100)), another_t(col1, col2, col3, col4, col5, col6, col7, col8) AS (VALUES (CAST(1 AS INT), CAST(2 AS INT), CAST(3 AS INT), CAST(4 AS INT), CAST(5 AS INT), CAST(6 AS INT), CAST(7 AS INT), CAST(8 AS INT)), (11, 22, 33, 44, 55, 66, 77, 88), (111, 222, 333, 444, 555, 666, 777, 888), (1111, 2222, 3333, 4444, 5555, 6666, 7777, 8888)) SELECT (col1 + 1) IN (SELECT ColID + (col1 + 42) FROM tbl_ProductSales) FROM another_T GROUP BY (col1 + 1)
+
+# source: duckdb test_grouped_correlated_subquery.test
+query ?
+WITH tbl_productsales(ColID, Product_Category, Product_Name, TotalSales) AS (VALUES (CAST(1 AS INT), 'Game', 'Mobo Game', CAST(200 AS INT)), (2, 'Game', 'PKO Game', 400), (3, 'Fashion', 'Shirt', 500), (4, 'Fashion', 'Shorts', 100)), another_t(col1, col2, col3, col4, col5, col6, col7, col8) AS (VALUES (CAST(1 AS INT), CAST(2 AS INT), CAST(3 AS INT), CAST(4 AS INT), CAST(5 AS INT), CAST(6 AS INT), CAST(7 AS INT), CAST(8 AS INT)), (11, 22, 33, 44, 55, 66, 77, 88), (111, 222, 333, 444, 555, 666, 777, 888), (1111, 2222, 3333, 4444, 5555, 6666, 7777, 8888)) SELECT col5 = ALL (SELECT 1 FROM tbl_ProductSales HAVING MIN(col8) IS NULL) FROM another_T GROUP BY col1, col2, col5, col8
+----
+true
+true
+true
+true
+
+# source: duckdb test_grouped_correlated_subquery.test
+query I
+WITH another_t(col1, col2, col3, col4, col5, col6, col7, col8) AS (VALUES (CAST(1 AS INT), CAST(2 AS INT), CAST(3 AS INT), CAST(4 AS INT), CAST(5 AS INT), CAST(6 AS INT), CAST(7 AS INT), CAST(8 AS INT)), (11, 22, 33, 44, 55, 66, 77, 88), (111, 222, 333, 444, 555, 666, 777, 888), (1111, 2222, 3333, 4444, 5555, 6666, 7777, 8888)) SELECT CASE WHEN 1 IN (SELECT (SELECT MAX(col7))) THEN 2 ELSE NULL END FROM another_T t1
+----
+NULL
+
+# source: duckdb test_grouped_correlated_subquery.test
+query I
+WITH tbl_productsales(ColID, Product_Category, Product_Name, TotalSales) AS (VALUES (CAST(1 AS INT), 'Game', 'Mobo Game', CAST(200 AS INT)), (2, 'Game', 'PKO Game', 400), (3, 'Fashion', 'Shirt', 500), (4, 'Fashion', 'Shorts', 100)), another_t(col1, col2, col3, col4, col5, col6, col7, col8) AS (VALUES (CAST(1 AS INT), CAST(2 AS INT), CAST(3 AS INT), CAST(4 AS INT), CAST(5 AS INT), CAST(6 AS INT), CAST(7 AS INT), CAST(8 AS INT)), (11, 22, 33, 44, 55, 66, 77, 88), (111, 222, 333, 444, 555, 666, 777, 888), (1111, 2222, 3333, 4444, 5555, 6666, 7777, 8888)) SELECT (SELECT MIN(ColID) FROM tbl_ProductSales INNER JOIN another_T t2 ON t1.col7 <> (SELECT MAX(t1.col1 + t3.col4) FROM another_T t3)) FROM another_T t1
+----
+1
+1
+1
+1
+
+# source: duckdb test_grouped_correlated_subquery.test
+query I
+WITH tbl_productsales(ColID, Product_Category, Product_Name, TotalSales) AS (VALUES (CAST(1 AS INT), 'Game', 'Mobo Game', CAST(200 AS INT)), (2, 'Game', 'PKO Game', 400), (3, 'Fashion', 'Shirt', 500), (4, 'Fashion', 'Shorts', 100)), another_t(col1, col2, col3, col4, col5, col6, col7, col8) AS (VALUES (CAST(1 AS INT), CAST(2 AS INT), CAST(3 AS INT), CAST(4 AS INT), CAST(5 AS INT), CAST(6 AS INT), CAST(7 AS INT), CAST(8 AS INT)), (11, 22, 33, 44, 55, 66, 77, 88), (111, 222, 333, 444, 555, 666, 777, 888), (1111, 2222, 3333, 4444, 5555, 6666, 7777, 8888)) SELECT (SELECT MIN(ColID) FROM tbl_ProductSales INNER JOIN another_T t2 ON t1.col7 <> ANY(SELECT MAX(t1.col1 + t3.col4) FROM another_T t3)) FROM another_T t1
+----
+1
+1
+1
+1
+
+# source: duckdb test_grouped_correlated_subquery.test
+query I
+WITH outer_t(x) AS (SELECT 1) SELECT q.cnt FROM outer_t CROSS JOIN LATERAL ( SELECT count(*) AS cnt FROM (SELECT 1 AS r) e CROSS JOIN (SELECT 1 AS v) d LEFT JOIN (SELECT 1 AS r, 1 AS v) e2 ON e2.r = outer_t.x AND e2.v = d.v ) q
+----
+1
+
+# source: duckdb test_many_correlated_columns.test (nulls_first)
+query IRR rowsort
+WITH test(a, b, str) AS (VALUES (11, 1, 'a'), (12, 2, 'b'), (13, 3, 'c')) SELECT a, SUM(a), (SELECT SUM(a)+SUM(t1.b) FROM test) FROM test t1 GROUP BY a ORDER BY a
+----
+11 11 37
+12 12 38
+13 13 39
+
+# source: duckdb test_many_correlated_columns.test (nulls_first)
+query R rowsort
+WITH test(a, b, str) AS (VALUES (11, 1, 'a'), (12, 2, 'b'), (13, 3, 'c')), test2(a, c, str2) AS (VALUES (11, 1, 'a'), (12, 1, 'b'), (13, 4, 'b')) SELECT (SELECT test.a+test.b+SUM(test2.a) FROM test2 WHERE str=str2) FROM test ORDER BY 1
+----
+NULL
+23
+39
+
+# source: duckdb test_many_correlated_columns.test (nulls_first)
+query IIT rowsort
+WITH test(a, b, str) AS (VALUES (11, 1, 'a'), (12, 2, 'b'), (13, 3, 'c')), test2(a, c, str2) AS (VALUES (11, 1, 'a'), (12, 1, 'b'), (13, 4, 'b')) SELECT * FROM test WHERE EXISTS(SELECT * FROM test2 WHERE test.a=test2.a AND test.b<>test2.c) order by b
+----
+12 2 b
+13 3 c
+
+# source: duckdb test_many_correlated_columns.test (nulls_first)
+query I? rowsort
+WITH test(a, b, str) AS (VALUES (11, 1, 'a'), (12, 2, 'b'), (13, 3, 'c')), test2(a, c, str2) AS (VALUES (11, 1, 'a'), (12, 1, 'b'), (13, 4, 'b')) SELECT a, a>=ANY(SELECT test2.a+c-b FROM test2 WHERE c>=b AND str=str2) FROM test ORDER BY 1
+----
+11 true
+12 false
+13 false
+
+# source: duckdb test_varchar_correlated_subquery.test (nulls_first)
+query ? rowsort
+WITH strings(v) AS (VALUES ('hello'), ('world'), (NULL)) SELECT NULL IN (SELECT * FROM strings WHERE v=s1.v) FROM strings s1 ORDER BY v
+----
+false
+NULL
+NULL
+
+# source: duckdb test_varchar_correlated_subquery.test
+statement error Error \[type\]:
+WITH strings(v) AS (VALUES ('hello'), ('world'), (NULL)) SELECT 3 IN (SELECT * FROM strings WHERE v=s1.v) FROM strings s1 ORDER BY v
+
+# source: duckdb test_varchar_correlated_subquery.test (nulls_first)
+query ? rowsort
+WITH strings(v) AS (VALUES ('hello'), ('world'), (NULL)) SELECT '3' IN (SELECT * FROM strings WHERE v=s1.v) FROM strings s1 ORDER BY v
+----
+false
+false
+false
+
+# source: duckdb test_varchar_correlated_subquery.test (nulls_first)
+query ? rowsort
+WITH strings(v) AS (VALUES ('hello'), ('world'), (NULL)) SELECT 'hello' IN (SELECT * FROM strings WHERE v=s1.v) FROM strings s1 ORDER BY v
+----
+false
+true
+false
+
+# source: duckdb test_varchar_correlated_subquery.test (nulls_first)
+query ? rowsort
+WITH strings(v) AS (VALUES ('hello'), ('world'), (NULL)) SELECT 'bla' IN (SELECT * FROM strings WHERE v=s1.v) FROM strings s1 ORDER BY v
+----
+false
+false
+false
+
+# source: duckdb test_varchar_correlated_subquery.test (nulls_first)
+query ? rowsort
+WITH strings(v) AS (VALUES ('hello'), ('world'), (NULL)) SELECT 'hello' IN (SELECT * FROM strings WHERE v=s1.v or v IS NULL) FROM strings s1 ORDER BY v
+----
+NULL
+true
+NULL
+
+# source: duckdb test_varchar_correlated_subquery.test (nulls_first)
+query ? rowsort
+WITH strings(v) AS (VALUES ('hello'), ('world'), (NULL)) SELECT 'bla' IN (SELECT * FROM strings WHERE v=s1.v or v IS NULL) FROM strings s1 ORDER BY v
+----
+NULL
+NULL
+NULL
+
+# source: duckdb test_varchar_correlated_subquery.test (nulls_first)
+query T rowsort
+WITH strings(v) AS (VALUES ('hello'), ('world'), (NULL)) SELECT * FROM strings WHERE EXISTS(SELECT NULL, v) ORDER BY v
+----
+NULL
+hello
+world
+
+# source: duckdb test_varchar_correlated_subquery.test (nulls_first)
+query T rowsort
+WITH strings(v) AS (VALUES ('hello'), ('world'), (NULL)) SELECT * FROM strings s1 WHERE EXISTS(SELECT v FROM strings WHERE v=s1.v OR v IS NULL) ORDER BY v
+----
+NULL
+hello
+world
+
+# source: duckdb test_varchar_correlated_subquery.test (nulls_first)
+query T rowsort
+WITH strings(v) AS (VALUES ('hello'), ('world'), (NULL)) SELECT * FROM strings s1 WHERE EXISTS(SELECT v FROM strings WHERE v=s1.v) ORDER BY v
+----
+hello
+world
+
+# source: duckdb test_varchar_correlated_subquery.test (nulls_first)
+query T rowsort
+WITH strings(v) AS (VALUES ('hello'), ('world'), (NULL)) SELECT (SELECT v FROM strings WHERE v=s1.v) FROM strings s1 ORDER BY v
+----
+NULL
+hello
+world
+
+# source: duckdb test_varchar_correlated_subquery.test (nulls_first)
+query T rowsort
+WITH strings(v) AS (VALUES ('hello'), ('world'), (NULL)) SELECT (SELECT v FROM strings WHERE v=s1.v OR (v='hello' AND s1.v IS NULL)) FROM strings s1 ORDER BY v
+----
+hello
+hello
+world

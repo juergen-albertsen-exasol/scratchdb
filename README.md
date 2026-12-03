@@ -14,11 +14,11 @@ Its target behavior is specified in `openspec/reference/`. It is at the beginnin
 `ORDER BY`, `LIMIT` and `OFFSET`, expressions over literals (including
 `BETWEEN` and `IN` lists), joins (inner, left, right, full and cross, with
 `ON`, `USING` or `NATURAL`, and comma lists) of derived tables and Parquet
-files, common table expressions (`WITH`, not recursive), subqueries that do
-not reference the query around them (scalar, `IN`, `EXISTS`, `ANY`/`SOME`/
-`ALL`), and scalar and aggregate functions from extensions loaded with
-`LOAD`; correlated subqueries, tables and the server come with the next
-roadmap steps.
+files, common table expressions (`WITH`, not recursive), subqueries
+(scalar, `IN`, `EXISTS`, `ANY`/`SOME`/`ALL`), also correlated ones that
+reference the queries around them, `LATERAL` derived tables, and scalar
+and aggregate functions from extensions loaded with `LOAD`; tables and the
+server come with the next roadmap steps.
 
 ```sh
 scratchdb -c "SELECT 1 + 2 AS three, 'a' || 'b' AS s"
@@ -148,7 +148,22 @@ The SQL dialect aims to do what people and agents expect:
 - each subquery runs at most once per statement, and only when a row
   needs it: in `CASE WHEN x > 5 THEN (SELECT ...) ELSE 0 END` the
   subquery does not run if no row has `x > 5` (PostgreSQL and DuckDB run
-  it first, and fail if it fails).
+  it first, and fail if it fails);
+- a correlated subquery is evaluated only for the outer values of the
+  rows that reach it, as in PostgreSQL (DuckDB evaluates it for all outer
+  values first and can fail where PostgreSQL does not); it is never run
+  once per row, but rewritten into joins and aggregations over the
+  distinct outer values; `count(*)` over no matching rows is `0`; an
+  aggregate of outer columns only, such as `(SELECT sum(o.x))`, belongs to
+  the outer query, as the standard says;
+- `LIMIT` and `OFFSET` cannot reference the query around them (as in
+  DuckDB; PostgreSQL allows it), but `ORDER BY ... LIMIT 1` works per
+  outer row;
+- a derived table that references an earlier `FROM` item needs `LATERAL`
+  (as in PostgreSQL); `lateral` is still usable as a name; a `LATERAL`
+  derived table on the right of a `RIGHT` or `FULL` join may reference
+  nothing, not even items before a comma (PostgreSQL and DuckDB allow
+  those).
 
 - How we work and test: [AGENTS.md](AGENTS.md)
 - What the Zig engine does today: [openspec/specs/](openspec/specs/)

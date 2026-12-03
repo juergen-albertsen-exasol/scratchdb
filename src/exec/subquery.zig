@@ -20,6 +20,7 @@ const eval = @import("eval.zig");
 const hash = @import("hash.zig");
 const sort = @import("sort.zig");
 const pipeline = @import("pipeline.zig");
+const join = @import("join.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Sink = vector.Sink;
@@ -45,6 +46,15 @@ pub const Runner = struct {
     storage: std.heap.ArenaAllocator,
     /// Counts runs, for tests.
     runs: u32 = 0,
+    /// Counts fills of kept build sides, for tests.
+    kept_fills: u32 = 0,
+    /// Per domain slot: the rows a decorrelated query reads while it runs
+    /// (design D6 of zig-correlated-subqueries).
+    domains: []?Batch,
+    /// Per kept build slot: the build side, once created (design D8).
+    kept: []?*join.Build,
+    /// Per subquery: a correlated one's tuples and entries, once used.
+    correlated: []?*Correlated,
 
     pub fn init(gpa: std.mem.Allocator, plan: *const bound.Plan) error{OutOfMemory}!Runner {
         const results = try gpa.alloc(eval.SubqueryResult, plan.subqueries.len);
@@ -56,8 +66,17 @@ pub const Runner = struct {
         errdefer gpa.free(buffers);
         @memset(buffers, .empty);
         const filled = try gpa.alloc(bool, plan.ctes);
+        errdefer gpa.free(filled);
         @memset(filled, false);
-        return .{ .gpa = gpa, .plan = plan, .results = results, .done = done, .buffers = buffers, .filled = filled, .storage = .init(gpa) };
+        const domains = try gpa.alloc(?Batch, plan.domains);
+        errdefer gpa.free(domains);
+        @memset(domains, null);
+        const kept = try gpa.alloc(?*join.Build, plan.kept_builds);
+        errdefer gpa.free(kept);
+        @memset(kept, null);
+        const correlated = try gpa.alloc(?*Correlated, plan.subqueries.len);
+        @memset(correlated, null);
+        return .{ .gpa = gpa, .plan = plan, .results = results, .done = done, .buffers = buffers, .filled = filled, .storage = .init(gpa), .domains = domains, .kept = kept, .correlated = correlated };
     }
 
     pub fn deinit(r: *Runner) void {
@@ -71,12 +90,84 @@ pub const Runner = struct {
         r.gpa.free(r.filled);
         r.gpa.free(r.results);
         r.gpa.free(r.done);
+        for (r.kept) |k| if (k) |b| {
+            b.deinit();
+            r.gpa.destroy(b);
+        };
+        r.gpa.free(r.kept);
+        r.gpa.free(r.domains);
+        for (r.correlated) |c| if (c) |x| {
+            x.deinit(r.gpa);
+            r.gpa.destroy(x);
+        };
+        r.gpa.free(r.correlated);
         r.storage.deinit();
     }
 
     /// What `eval` needs to reach the results.
     pub fn access(r: *Runner) eval.Subqueries {
-        return .{ .list = r.plan.subqueries, .ctx = r, .result = result };
+        return .{ .list = r.plan.subqueries, .ctx = r, .result = result, .correlated = correlatedEntries };
+    }
+
+    /// The kept build side of `slot` for join `j`, created on first use.
+    pub fn keptBuild(r: *Runner, slot: u32, j: *const bound.Join) Error!*join.Build {
+        if (slot >= r.kept.len) return r.exec.d.fail(.internal, "kept build slot {d} is not in the plan", .{slot});
+        if (r.kept[slot]) |b| return b;
+        const b = try r.gpa.create(join.Build);
+        errdefer r.gpa.destroy(b);
+        b.* = try join.Build.init(r.gpa, j);
+        r.kept[slot] = b;
+        return b;
+    }
+
+    /// The rows of domain slot `slot` while its query runs.
+    pub fn domain(r: *Runner, slot: u32) Error!*const Batch {
+        if (slot >= r.domains.len) return r.exec.d.fail(.internal, "domain slot {d} is not in the plan", .{slot});
+        if (r.domains[slot]) |*b| return b;
+        return r.exec.d.fail(.internal, "domain slot {d} has no rows", .{slot});
+    }
+
+    /// Sets (or clears) the rows of a domain slot.
+    pub fn setDomain(r: *Runner, slot: u32, rows: ?Batch) Error!void {
+        if (slot >= r.domains.len) return r.exec.d.fail(.internal, "domain slot {d} is not in the plan", .{slot});
+        r.domains[slot] = rows;
+    }
+
+    fn correlatedEntries(ctx: *anyopaque, index: u32, args: []const Vector, n: u32, arena: std.mem.Allocator) Error!eval.Lookup {
+        const r: *Runner = @ptrCast(@alignCast(ctx));
+        const sub = &r.plan.subqueries[index];
+        const c = r.correlated[index] orelse blk: {
+            const x = try r.gpa.create(Correlated);
+            x.* = .{ .tuples = .init(r.gpa, sub.params) };
+            r.correlated[index] = x;
+            break :blk x;
+        };
+        // Each row's tuple; the new ones form the domain.
+        const ids = try arena.alloc(u32, n);
+        const sel = try arena.alloc(u16, n);
+        var fresh: u32 = 0;
+        for (ids, 0..) |*id, ii| {
+            const i: u32 = @intCast(ii);
+            const found = try c.tuples.findOrInsert(args, i);
+            id.* = found.id;
+            if (found.new) {
+                sel[fresh] = @intCast(i);
+                fresh += 1;
+            }
+        }
+        try c.tuples.commit(args, sel[0..fresh]);
+        try c.grow(r.gpa, c.tuples.count());
+        if (fresh > 0) {
+            const columns = try arena.alloc(Vector, args.len);
+            for (columns, args) |*dst, *src| dst.* = try eval.gather(arena, src, .{ .count = fresh, .sel = sel[0..fresh] });
+            try r.setDomain(sub.domain, .{ .len = fresh, .columns = columns });
+            defer r.domains[sub.domain] = null;
+            r.runs += 1;
+            var collector: Collector = .{ .r = r, .sub = sub, .c = c, .arena = .init(r.gpa) };
+            defer collector.arena.deinit();
+            try pipeline.runQuery(r.exec, sub.query, collector.sink());
+        }
+        return .{ .ids = ids, .entries = &c.entries };
     }
 
     fn result(ctx: *anyopaque, index: u32) Error!*const eval.SubqueryResult {
@@ -129,6 +220,127 @@ pub const Runner = struct {
             r.filled[cte.slot] = true;
         }
         return r.buffers[cte.slot].items;
+    }
+};
+
+/// A correlated subquery's state for the statement (design D6): its
+/// parameter tuples (NULL is a value) and an entry per tuple.
+const Correlated = struct {
+    tuples: hash.GroupTable,
+    entries: eval.Entries = .{},
+    set_types: [2]types.SqlType = undefined,
+
+    fn deinit(c: *Correlated, gpa: std.mem.Allocator) void {
+        c.tuples.deinit();
+        const e = &c.entries;
+        e.rows.deinit(gpa);
+        e.values.deinit(gpa);
+        e.has_null.deinit(gpa);
+        e.distinct.deinit(gpa);
+        e.first.deinit(gpa);
+        e.min.deinit(gpa);
+        e.max.deinit(gpa);
+        if (e.set) |*t| t.deinit();
+    }
+
+    /// Adds empty entries up to `count`.
+    fn grow(c: *Correlated, gpa: std.mem.Allocator, count: u32) error{OutOfMemory}!void {
+        const e = &c.entries;
+        const old = e.rows.items.len;
+        if (count <= old) return;
+        try e.rows.appendNTimes(gpa, 0, count - old);
+        try e.values.appendNTimes(gpa, .null, count - old);
+        try e.has_null.appendNTimes(gpa, false, count - old);
+        try e.distinct.appendNTimes(gpa, 0, count - old);
+        try e.first.appendNTimes(gpa, .null, count - old);
+        try e.min.appendNTimes(gpa, .null, count - old);
+        try e.max.appendNTimes(gpa, .null, count - old);
+    }
+};
+
+/// Collects the rows of a decorrelated subquery into the entries of
+/// their domain tuples (its first columns).
+const Collector = struct {
+    r: *Runner,
+    sub: *const bound.Subquery,
+    c: *Correlated,
+    /// Per batch.
+    arena: std.heap.ArenaAllocator,
+
+    fn sink(c: *Collector) Sink {
+        return .{ .ctx = c, .push = push };
+    }
+
+    fn own(c: *Collector, v: Value) error{OutOfMemory}!Value {
+        if (v == .varchar) return .{ .varchar = try c.r.storage.allocator().dupe(u8, v.varchar) };
+        return v;
+    }
+
+    fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
+        const c: *Collector = @ptrCast(@alignCast(ctx));
+        if (batch.len == 0) return .more;
+        _ = c.arena.reset(.retain_capacity);
+        const a = c.arena.allocator();
+        const r = c.r;
+        const p = c.sub.params.len;
+        const keys = batch.columns[0..p];
+        const e = &c.c.entries;
+        const ids = try a.alloc(u32, batch.len);
+        for (ids, 0..) |*id, ii| {
+            id.* = c.c.tuples.find(keys, @intCast(ii)) orelse return r.exec.d.fail(.internal, "a row of the subquery {s} has no outer values", .{c.sub.span.text(r.exec.text)});
+        }
+        switch (c.sub.kind) {
+            .scalar => for (ids, 0..) |id, ii| {
+                if (e.rows.items[id] > 0) {
+                    return r.exec.d.failHint(.execution, "more than one row returned by the subquery {s}, which is used as a value", .{c.sub.span.text(r.exec.text)}, "add LIMIT 1, or use an aggregate such as max(...) to get one value", .{});
+                }
+                e.rows.items[id] = 1;
+                e.values.items[id] = try c.own(batch.columns[p].get(@intCast(ii)));
+            },
+            .exists => for (ids) |id| {
+                e.rows.items[id] += 1;
+            },
+            .in, .quantified => {
+                const x = &batch.columns[p];
+                if (e.set == null) {
+                    c.c.set_types = .{ .bigint, x.type };
+                    e.set = .init(r.gpa, &c.c.set_types);
+                }
+                const set = &e.set.?;
+                var id_vector = try Vector.init(a, .bigint, batch.len);
+                for (ids, 0..) |id, i| try id_vector.set(a, @intCast(i), .{ .int = id });
+                const pair = [_]Vector{ id_vector, x.* };
+                const sel = try a.alloc(u16, batch.len);
+                var added: u32 = 0;
+                for (ids, 0..) |id, ii| {
+                    const i: u32 = @intCast(ii);
+                    e.rows.items[id] += 1;
+                    if (!x.isValid(i)) {
+                        e.has_null.items[id] = true;
+                        continue;
+                    }
+                    if (!(try set.findOrInsert(&pair, i)).new) continue;
+                    sel[added] = @intCast(i);
+                    added += 1;
+                    const v = x.get(i);
+                    e.distinct.items[id] += 1;
+                    if (e.distinct.items[id] == 1) {
+                        const owned = try c.own(v);
+                        e.first.items[id] = owned;
+                        e.min.items[id] = owned;
+                        e.max.items[id] = owned;
+                        continue;
+                    }
+                    var one = try Vector.init(a, x.type, 2);
+                    try one.set(a, 0, e.min.items[id]);
+                    try one.set(a, 1, e.max.items[id]);
+                    if (sort.orderAt(x, i, &one, 0) == .lt) e.min.items[id] = try c.own(v);
+                    if (sort.orderAt(x, i, &one, 1) == .gt) e.max.items[id] = try c.own(v);
+                }
+                try set.commit(&pair, sel[0..added]);
+            },
+        }
+        return .more;
     }
 };
 
@@ -249,6 +461,7 @@ const Outcome = struct {
     /// The first column of the first row, as text.
     first: []const u8 = "",
     runs: u32 = 0,
+    kept_fills: u32 = 0,
     ok: bool = true,
 };
 
@@ -290,6 +503,7 @@ fn runCounted(a: std.mem.Allocator, gpa: std.mem.Allocator, sql: []const u8, d: 
         else => |e| return e,
     };
     out.runs = runner.runs;
+    out.kept_fills = runner.kept_fills;
     return out;
 }
 
@@ -377,6 +591,72 @@ test "out of memory at every allocation of a query with a CTE, a scalar and an I
         if (!failing.has_induced_failure) {
             try testing.expect(out.ok);
             try testing.expectEqualStrings("128", out.first);
+            break;
+        }
+    }
+    try testing.expect(fail_index > 10);
+}
+
+const many = "'testdata/many_rows.parquet'";
+
+fn expectCorrelated(sql: []const u8, first: []const u8, runs: u32, kept_fills: u32) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var d: types.Diagnostic = undefined;
+    const out = try runCounted(arena_state.allocator(), testing.allocator, sql, &d);
+    if (!out.ok) {
+        std.debug.print("{s}: {s}\n", .{ sql, d.message });
+        return error.TestUnexpectedResult;
+    }
+    if (!std.mem.eql(u8, first, out.first) or runs != out.runs or kept_fills != out.kept_fills) {
+        std.debug.print("{s}\n  got {s}, {d} runs, {d} fills\n", .{ sql, out.first, out.runs, out.kept_fills });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "correlated subqueries: one run per batch with new tuples; kept build sides filled once" {
+    // many_rows arrives in three batches; m = n % 3 brings every tuple in
+    // the first, so the later batches run nothing. (The parameter is the
+    // outer column, so correlating on a.n % 3 would bring new tuples.)
+    try expectCorrelated("SELECT count(*) FROM (SELECT n % 3 AS m FROM " ++ many ++ ") AS a WHERE EXISTS (SELECT 1 FROM (VALUES (0), (1)) AS i(k) WHERE i.k = a.m)", "3334", 1, 1);
+    // New tuples in every batch: three runs, the inner side built once.
+    try expectCorrelated("SELECT count(*) FROM " ++ many ++ " AS a WHERE EXISTS (SELECT 1 FROM " ++ many ++ " AS b WHERE b.n = a.n * 2)", "2500", 3, 1);
+    // No row reaches the subquery: no run.
+    try expectCorrelated("SELECT count(CASE WHEN a.n < 0 THEN (SELECT b.n FROM " ++ many ++ " AS b WHERE b.n = a.n) END) FROM " ++ many ++ " AS a", "0", 0, 0);
+    // NULL outer values are tuples like any other; domain keys match NULL
+    // with NULL, an ordinary key does not.
+    try expectCorrelated("SELECT count(*) FROM (VALUES (NULL), (1)) AS o(x) WHERE EXISTS (SELECT 1 FROM (VALUES (NULL), (1)) AS i(k) WHERE i.k = o.x)", "1", 1, 1);
+    try expectCorrelated("SELECT (SELECT count(*) FROM (SELECT o.x AS v) AS l JOIN (SELECT o.x AS w) AS r ON true) FROM (VALUES (NULL)) AS o(x)", "1", 1, 0);
+    // LIMIT per outer row over groups that span sorted batches.
+    try expectCorrelated("SELECT sum((SELECT y FROM (SELECT b.n AS y FROM " ++ many ++ " AS b WHERE b.n % 100 = a.n % 100 ORDER BY b.n DESC LIMIT 1 OFFSET 1) AS t)) FROM " ++ many ++ " AS a", "24247500", 3, 1);
+    // LATERAL: per left batch, with left rows NULL-extended.
+    try expectCorrelated("SELECT count(*), count(l.n), sum(l.n) FROM " ++ many ++ " AS a LEFT JOIN LATERAL (SELECT b.n FROM " ++ many ++ " AS b WHERE b.n = a.n * 2 + 1 OR b.n = a.n * 3) AS l ON true", "6666", 0, 1);
+}
+
+test "errors in correlated subqueries and LATERAL inputs leave nothing behind" {
+    // In a later batch.
+    try expectFailure("SELECT count(*) FROM " ++ many ++ " AS a WHERE (SELECT 10 / (b.n - 4000) FROM " ++ many ++ " AS b WHERE b.n = a.n) > 0", .execution, "division by zero");
+    try expectFailure("SELECT (SELECT b.s FROM " ++ many ++ " AS b WHERE b.n % 1000 = a.n % 1000) FROM " ++ many ++ " AS a", .execution, "more than one row");
+    try expectFailure("SELECT count(*) FROM " ++ many ++ " AS a, LATERAL (SELECT 10 / (a.n - 3000) AS q) AS l", .execution, "division by zero");
+    try expectFailure("SELECT count(*) FROM " ++ many ++ " AS a WHERE a.s IN (SELECT b.s FROM " ++ many ++ " AS b WHERE b.n = a.n AND 1 / (b.n - 2500) > -5)", .execution, "division by zero");
+}
+
+test "out of memory at every allocation of a query with correlated subqueries and a LATERAL join" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const sql = "SELECT count(*), max(l.m) FROM (SELECT n, s FROM " ++ many ++ " WHERE n < 300) AS a, LATERAL (SELECT max(b.s) AS m FROM " ++ many ++ " AS b WHERE b.n = a.n + 1) AS l WHERE a.n < (SELECT max(c.n) FROM " ++ many ++ " AS c WHERE c.n % 7 = a.n % 7) AND a.s IN (SELECT d.s FROM " ++ many ++ " AS d WHERE d.n = a.n) AND EXISTS (SELECT 1 FROM (VALUES (a.n)) AS v(x) WHERE x >= 0)";
+    var d: types.Diagnostic = undefined;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        const out = runCounted(a, failing.allocator(), sql, &d) catch |err| switch (err) {
+            error.OutOfMemory => continue,
+            else => |e| return e,
+        };
+        if (!failing.has_induced_failure) {
+            try testing.expect(out.ok);
+            try testing.expectEqualStrings("257", out.first);
             break;
         }
     }

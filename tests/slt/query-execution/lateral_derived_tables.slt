@@ -1,0 +1,117 @@
+# spec: openspec/specs/query-execution/spec.md — LATERAL derived tables
+
+# Scenario: LATERAL after a comma
+query II
+SELECT o.x, l.z FROM (VALUES (1), (2)) AS o(x), LATERAL (SELECT o.x * 10 AS z) AS l ORDER BY o.x
+----
+1 10
+2 20
+
+# Scenario: Several rows per outer row
+query II
+SELECT o.x, l.z FROM (VALUES (1), (2)) AS o(x) CROSS JOIN LATERAL (SELECT o.x + y AS z FROM (VALUES (1), (2)) AS i(y)) AS l ORDER BY o.x, l.z
+----
+1 2
+1 3
+2 3
+2 4
+
+# Scenario: LEFT and INNER JOIN LATERAL
+query II
+SELECT o.x, l.z FROM (VALUES (1), (2)) AS o(x) LEFT JOIN LATERAL (SELECT o.x * 10 AS z WHERE o.x > 1) AS l ON true ORDER BY o.x
+----
+1 NULL
+2 20
+
+query II
+SELECT o.x, l.z FROM (VALUES (1), (2)) AS o(x) JOIN LATERAL (SELECT o.x * 10 AS z) AS l ON l.z > 10
+----
+2 20
+
+# Scenario: Aggregate in a LATERAL derived table
+query II
+SELECT o.x, l.c FROM (VALUES (1), (2)) AS o(x), LATERAL (SELECT count(*) AS c FROM (VALUES (1), (1)) AS i(k) WHERE k = o.x) AS l ORDER BY o.x
+----
+1 2
+2 0
+
+# Scenario: LATERAL over Parquet files
+query IR
+SELECT count(*), sum(c) FROM 'testdata/many_rows.parquet' AS a, LATERAL (SELECT count(*) AS c FROM 'testdata/many_rows.parquet' AS b WHERE b.n % 100 = a.n % 100 AND b.s IS NULL) AS l
+----
+5000 35750
+
+# Scenario: Reference without LATERAL
+query error Error \[binding\]: .*"o".*Hint: .*LATERAL
+SELECT o.x, l.z FROM (VALUES (1), (2)) AS o(x), (SELECT o.x * 10 AS z) AS l
+
+# Scenario: LATERAL across a right join
+query error Error \[binding\]: .*LATERAL
+SELECT o.x, l.z FROM (VALUES (1), (2)) AS o(x) RIGHT JOIN LATERAL (SELECT o.x * 10 AS z) AS l ON true
+
+query error Error \[binding\]: .*LATERAL
+SELECT * FROM (VALUES (1)) AS a(x), (VALUES (2)) AS b(y) FULL JOIN LATERAL (SELECT a.x AS z) AS l ON true
+
+# Scenario: Reference to a NULL-supplying side
+query III
+SELECT * FROM (VALUES (1)) AS a(x) LEFT JOIN (VALUES (2)) AS b(y) ON false CROSS JOIN LATERAL (SELECT b.y AS z) AS l
+----
+1 NULL NULL
+
+# Scenario: LATERAL needs a subquery
+statement error Error \[syntax\]:
+SELECT * FROM (VALUES (1)) AS o(x), LATERAL 'testdata/people.parquet'
+
+# Scenario: lateral as a name
+query I
+SELECT lateral.lateral FROM (VALUES (1)) AS lateral(lateral)
+----
+1
+
+# A LATERAL derived table that references nothing is a plain derived
+# table; LATERAL with VALUES; references to a comma item from a join's
+# right side; a LATERAL derived table referencing an earlier LATERAL one.
+query II
+SELECT o.x, l.z FROM (VALUES (1), (2)) AS o(x), LATERAL (SELECT 7 AS z) AS l ORDER BY o.x
+----
+1 7
+2 7
+
+query II
+SELECT o.x, l.v FROM (VALUES (1), (2)) AS o(x), LATERAL (VALUES (o.x), (o.x * 10)) AS l(v) ORDER BY o.x, l.v
+----
+1 1
+1 10
+2 2
+2 20
+
+query III
+SELECT a.x, b.y, l.z FROM (VALUES (1), (2)) AS a(x), (VALUES (10)) AS b(y) JOIN LATERAL (SELECT a.x + b.y AS z) AS l ON true ORDER BY a.x
+----
+1 10 11
+2 10 12
+
+query III
+SELECT o.x, l.z, m.w FROM (VALUES (1), (2)) AS o(x), LATERAL (SELECT o.x * 10 AS z) AS l, LATERAL (SELECT l.z + o.x AS w) AS m ORDER BY o.x
+----
+1 10 11
+2 20 22
+
+# NULL outer values, and outer rows repeating a value.
+query II
+SELECT o.x, l.c FROM (VALUES (1), (NULL), (1), (NULL)) AS o(x), LATERAL (SELECT count(*) AS c FROM (VALUES (1), (NULL)) AS i(k) WHERE k = o.x) AS l ORDER BY o.x
+----
+1 1
+1 1
+NULL 0
+NULL 0
+
+# LIMIT per outer row, and an outer reference in it.
+query II
+SELECT o.x, l.y FROM (VALUES (1), (2)) AS o(x), LATERAL (SELECT y FROM (VALUES (1, 5), (1, 7), (2, 9)) AS i(k, y) WHERE k = o.x ORDER BY y LIMIT 1) AS l ORDER BY o.x
+----
+1 5
+2 9
+
+query error Error \[binding\]: .*LIMIT
+SELECT * FROM (VALUES (1)) AS o(x), LATERAL (SELECT 1 AS y LIMIT o.x) AS l

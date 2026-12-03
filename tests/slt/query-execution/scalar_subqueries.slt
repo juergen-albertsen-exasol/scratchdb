@@ -98,6 +98,8 @@ query R
 SELECT (SELECT 1 / 0) FROM (VALUES (1)) AS t(x) WHERE false
 ----
 
-# A scalar subquery may be correlated in no clause of the outer query.
-query error Error \[binding\]: .*correlated
+# A correlated scalar subquery: the outer row's value.
+query I
 SELECT (SELECT x) FROM (VALUES (1)) AS t(x)
+----
+1

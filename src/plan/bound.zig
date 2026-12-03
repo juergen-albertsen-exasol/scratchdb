@@ -75,8 +75,15 @@ pub const Expr = struct {
         in_list: struct { operand: *const Expr, items: []const *const Expr, negated: bool },
         /// A subquery: `index` into the plan's `subqueries`. `operand` (for
         /// `IN` and quantified comparisons) has the type of the subquery's
-        /// one column; without an operand the node references no column.
-        subquery: struct { index: u32, operand: ?*const Expr },
+        /// one column. `params` are the outer values a correlated subquery
+        /// uses, over the row of the level that evaluates it (design D2 of
+        /// zig-correlated-subqueries); without operand and params the node
+        /// references no column.
+        subquery: struct { index: u32, operand: ?*const Expr, params: []const *const Expr = &.{} },
+        /// A parameter of the subquery or LATERAL input being bound: an
+        /// outer value, index into its `params`. Binder only: decorrelation
+        /// (`plan/decorrelate.zig`) replaces it by a domain column.
+        param: u32,
         /// An aggregate call: index into the level's `Aggregation.aggregates`.
         /// Binder only: finished plans have `column` nodes over the grouped
         /// row instead (design D2 of zig-aggregation).
@@ -84,8 +91,10 @@ pub const Expr = struct {
     };
 };
 
-/// A subquery of a statement (design D2 of zig-ctes-subqueries). It runs
-/// at most once per statement, when the first row needs its result.
+/// A subquery of a statement (design D2 of zig-ctes-subqueries). An
+/// uncorrelated one runs at most once per statement, when the first row
+/// needs its result; a correlated one runs for the new parameter tuples of
+/// the rows that reach it (design D6 of zig-correlated-subqueries).
 pub const Subquery = struct {
     kind: union(enum) {
         /// The value of its one column in its only row (NULL for no row).
@@ -98,9 +107,19 @@ pub const Subquery = struct {
         quantified: struct { op: CompareOp, all: bool },
     },
     /// For `in` and `quantified`: one column, already of the type the
-    /// operand is compared in.
+    /// operand is compared in. For a correlated subquery, the decorrelated
+    /// query: its first `params.len` columns are the domain values.
     query: *const Query,
     span: Span,
+    /// The types of its parameters; empty for an uncorrelated subquery.
+    params: []const SqlType = &.{},
+    /// The domain slot its decorrelated query reads.
+    domain: u32 = 0,
+
+    /// The subquery's own first column (after the domain columns).
+    pub fn column(s: *const Subquery) Column {
+        return s.query.columns[s.params.len];
+    }
 };
 
 /// A common table expression (design D2 of zig-ctes-subqueries).
@@ -158,6 +177,10 @@ pub const Aggregation = struct {
     /// `GROUP BY` keys over the source's columns; empty for one group.
     keys: []const *const Expr,
     aggregates: []const AggregateCall,
+    /// A source column whose NULL rows only form their group and update no
+    /// aggregate: the NULL-extended rows of a domain's left join (design D5
+    /// of zig-correlated-subqueries).
+    mask: ?u32 = null,
 };
 
 pub const Column = struct {
@@ -178,6 +201,10 @@ pub const Source = union(enum) {
     join: *Join,
     /// A common table expression's rows.
     cte: *const Cte,
+    /// The current domain rows of a correlated subquery or LATERAL input
+    /// (slot index): one row per distinct tuple of outer values (design
+    /// D5 of zig-correlated-subqueries).
+    domain: u32,
 };
 
 /// A join of two inputs. Its output row is the left input's columns, then
@@ -203,6 +230,17 @@ pub const Join = struct {
     /// Binder only: the condition's conjuncts before they are split into
     /// keys and residual (`plan/joins.zig`).
     pending: std.ArrayList(*const Expr) = .empty,
+    /// The first `null_safe` key pairs match NULL with NULL (domain
+    /// columns, design D5 of zig-correlated-subqueries).
+    null_safe: u32 = 0,
+    /// Keep the build side across runs of the query this join is in, in
+    /// this runner slot: its right input is uncorrelated (design D8).
+    keep_build: ?u32 = null,
+    /// A LATERAL join (design D7): the right input is decorrelated over
+    /// this domain slot, whose tuples are the first `null_safe` left keys
+    /// (the parameters, over the left input's columns); it runs again for
+    /// every batch of the left input.
+    lateral: ?u32 = null,
 
     /// Number of columns of the left and right inputs.
     pub fn leftWidth(j: *const Join) u32 {
@@ -281,6 +319,10 @@ pub const Query = struct {
     /// or offset 0). Null when not written.
     limit: ?*const Expr = null,
     offset: ?*const Expr = null,
+    /// `LIMIT` and `OFFSET` apply per group of the first `limit_groups`
+    /// `ORDER BY` keys (the domain columns, design D5 of
+    /// zig-correlated-subqueries); the sort then keeps every row.
+    limit_groups: u32 = 0,
 };
 
 /// The types of a grouped level's row: the keys, then the aggregates.
@@ -297,6 +339,10 @@ pub const Plan = struct {
     subqueries: []const Subquery = &.{},
     /// Number of CTE slots (`Cte.slot` is below it).
     ctes: u32 = 0,
+    /// Number of domain slots (`Source.domain`, `Subquery.domain`,
+    /// `Join.lateral`) and of kept build sides (`Join.keep_build`).
+    domains: u32 = 0,
+    kept_builds: u32 = 0,
     /// The statement's SQL text; spans point into it.
     text: []const u8,
 };

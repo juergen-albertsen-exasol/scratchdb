@@ -48,13 +48,41 @@ pub const SubquerySet = struct {
     bounds: Vector,
 };
 
+/// The results of a correlated subquery so far, per entry (one per
+/// distinct parameter tuple; design D6 of zig-correlated-subqueries).
+/// Strings are owned by the runner.
+pub const Entries = struct {
+    /// Rows the subquery returned for the entry.
+    rows: std.ArrayList(u64) = .empty,
+    /// Scalar: the value (NULL without rows).
+    values: std.ArrayList(Value) = .empty,
+    /// `IN` and quantified: whether a row was NULL, the number of distinct
+    /// non-NULL values, the first of them, the smallest and the largest.
+    has_null: std.ArrayList(bool) = .empty,
+    distinct: std.ArrayList(u64) = .empty,
+    first: std.ArrayList(Value) = .empty,
+    min: std.ArrayList(Value) = .empty,
+    max: std.ArrayList(Value) = .empty,
+    /// `IN` and quantified: the (entry id, value) pairs seen.
+    set: ?hash.GroupTable = null,
+};
+
+/// Per row: its entry.
+pub const Lookup = struct {
+    ids: []const u32,
+    entries: *const Entries,
+};
+
 /// How expressions reach the statement's subqueries: their plans, and
 /// their results, run when first asked for. `eval` cannot import the
-/// pipeline that runs them, hence the function pointer.
+/// pipeline that runs them, hence the function pointers.
 pub const Subqueries = struct {
     list: []const bound.Subquery,
     ctx: *anyopaque,
     result: *const fn (ctx: *anyopaque, index: u32) Error!*const SubqueryResult,
+    /// A correlated subquery's entries for `n` rows whose parameter values
+    /// are `args`; runs it for the tuples not seen before.
+    correlated: *const fn (ctx: *anyopaque, index: u32, args: []const Vector, n: u32, arena: std.mem.Allocator) Error!Lookup,
 };
 
 pub const Context = struct {
@@ -193,7 +221,11 @@ pub fn eval(ctx: *const Context, e: *const bound.Expr, input: *const Batch, rows
         },
         .in_list => |l| return inList(ctx, l.operand, l.items, l.negated, input, rows),
         .aggregate => return ctx.d.fail(.internal, "aggregate {s} outside a grouped query level", .{ctx.exprText(e)}),
-        .subquery => |s| return subquery(ctx, e, s.index, s.operand, input, rows),
+        .subquery => |s| {
+            if (s.params.len > 0) return correlatedSubquery(ctx, e, s.index, s.operand, s.params, input, rows);
+            return subquery(ctx, e, s.index, s.operand, input, rows);
+        },
+        .param => return ctx.d.fail(.internal, "parameter {s} was not decorrelated", .{ctx.exprText(e)}),
     }
 }
 
@@ -215,16 +247,120 @@ fn subquery(ctx: *const Context, e: *const bound.Expr, index: u32, operand: ?*co
             const kind = access.list[index].kind;
             for (0..n) |ii| {
                 const i: u32 = @intCast(ii);
-                try out.set(ctx.arena, i, decide(kind, set, &x, i));
+                const summary = setSummary(set, kind, &x, i);
+                try out.set(ctx.arena, i, decide(kind, &summary, &x, i));
             }
             return out;
         },
     }
 }
 
+/// A correlated subquery node (design D6 of zig-correlated-subqueries):
+/// its parameters for the given rows, each row's entry from the runner,
+/// which runs the subquery for new tuples, and the answer per row.
+fn correlatedSubquery(ctx: *const Context, e: *const bound.Expr, index: u32, operand: ?*const bound.Expr, params: []const *const bound.Expr, input: *const Batch, rows: Rows) Error!Vector {
+    const n = rows.count;
+    if (n == 0) return Vector.init(ctx.arena, e.type, 0);
+    const access = ctx.subqueries orelse return ctx.d.fail(.internal, "subquery {s} has no runner", .{ctx.exprText(e)});
+    if (index >= access.list.len) return ctx.d.fail(.internal, "subquery {s} is not in the plan", .{ctx.exprText(e)});
+    const args = try ctx.arena.alloc(Vector, params.len);
+    for (args, params) |*v, p| v.* = try eval(ctx, p, input, rows);
+    const look = try access.correlated(access.ctx, index, args, n, ctx.arena);
+    const entries = look.entries;
+    const kind = access.list[index].kind;
+    var out = try Vector.init(ctx.arena, e.type, n);
+    switch (kind) {
+        .scalar => for (look.ids, 0..) |id, i| try out.set(ctx.arena, @intCast(i), entries.values.items[id]),
+        .exists => for (look.ids, 0..) |id, i| try out.set(ctx.arena, @intCast(i), .{ .boolean = entries.rows.items[id] > 0 }),
+        .in, .quantified => {
+            const o = operand orelse return ctx.d.fail(.internal, "subquery {s} has no operand", .{ctx.exprText(e)});
+            const x = try eval(ctx, o, input, rows);
+            var id_vector = try Vector.init(ctx.arena, .bigint, n);
+            for (look.ids, 0..) |id, i| try id_vector.set(ctx.arena, @intCast(i), .{ .int = id });
+            const probe = [_]Vector{ id_vector, x };
+            const in_like = asIn(kind) != null;
+            for (look.ids, 0..) |id, ii| {
+                const i: u32 = @intCast(ii);
+                var summary: Summary = .{
+                    .rows = entries.rows.items[id],
+                    .has_null = entries.has_null.items[id],
+                    .distinct = entries.distinct.items[id],
+                    .first = entries.first.items[id],
+                    .min = entries.min.items[id],
+                    .max = entries.max.items[id],
+                };
+                if (in_like and x.isValid(i)) {
+                    if (entries.set) |*set| summary.found = set.find(&probe, i) != null;
+                }
+                try out.set(ctx.arena, i, decide(kind, &summary, &x, i));
+            }
+        },
+    }
+    return out;
+}
+
+/// What `decide` needs of a subquery's rows (for one outer row).
+pub const Summary = struct {
+    rows: u64,
+    has_null: bool,
+    /// Number of distinct non-NULL values.
+    distinct: u64,
+    /// Whether the outer value is among them (asked for `IN` forms only).
+    found: bool = false,
+    /// The first distinct value; the smallest and largest (NULL for none).
+    first: Value = .null,
+    min: Value = .null,
+    max: Value = .null,
+};
+
+/// The summary of an uncorrelated subquery's set for row `i` of `x`.
+fn setSummary(set: *const SubquerySet, kind: @FieldType(bound.Subquery, "kind"), x: *const Vector, i: u32) Summary {
+    var summary: Summary = .{ .rows = set.rows, .has_null = set.has_null, .distinct = set.values.count() };
+    if (summary.distinct > 0) {
+        const first = set.values.row(0);
+        summary.first = first.columns[0].get(first.row);
+    }
+    summary.min = set.bounds.get(0);
+    summary.max = set.bounds.get(1);
+    summary.found = asIn(kind) != null and x.isValid(i) and set.values.find(&.{x.*}, i) != null;
+    return summary;
+}
+
+/// For `IN`, `= ANY`, `NOT IN` and `<> ALL`: whether negated.
+fn asIn(kind: @FieldType(bound.Subquery, "kind")) ?bool {
+    return switch (kind) {
+        .in => |k| k.negated,
+        .quantified => |q| if (q.op == .eq and !q.all) false else if (q.op == .neq and q.all) true else null,
+        .scalar, .exists => null,
+    };
+}
+
+/// The order of the non-NULL value at row `i` of `x` and `v` (of the same
+/// SQL type), as `<` orders them.
+fn orderValue(x: *const Vector, i: u32, v: Value) std.math.Order {
+    const k = slot(x, i);
+    return switch (x.data) {
+        .none => .eq,
+        .boolean => |d| std.math.order(@intFromBool(d[k] != 0), @intFromBool(v.boolean)),
+        .i32 => |d| std.math.order(@as(i128, d[k]), intOf(v)),
+        .i64 => |d| std.math.order(@as(i128, d[k]), intOf(v)),
+        .i128 => |d| std.math.order(d[k], intOf(v)),
+        .f64 => |d| orderDouble(d[k], v.double),
+        .string => |d| std.mem.order(u8, d[k].slice(), v.varchar),
+    };
+}
+
+fn intOf(v: Value) i128 {
+    return switch (v) {
+        .int => |x| x,
+        .decimal => |x| x,
+        else => 0,
+    };
+}
+
 /// `x op ANY|ALL (set)` or `x [NOT] IN (set)` for the value at row `i` of
 /// `x`, with three-valued logic (the table of design D4).
-fn decide(kind: @FieldType(bound.Subquery, "kind"), set: *const SubquerySet, x: *const Vector, i: u32) Value {
+fn decide(kind: @FieldType(bound.Subquery, "kind"), set: *const Summary, x: *const Vector, i: u32) Value {
     // Over no rows: ANY and IN are false, ALL and NOT IN true.
     if (set.rows == 0) return .{ .boolean = switch (kind) {
         .in => |k| k.negated,
@@ -233,13 +369,8 @@ fn decide(kind: @FieldType(bound.Subquery, "kind"), set: *const SubquerySet, x: 
     } };
     if (!x.isValid(i)) return .null;
     // `= ANY` is `IN` and `<> ALL` is `NOT IN` (the binder makes them so).
-    const as_in: ?bool = switch (kind) {
-        .in => |k| k.negated,
-        .quantified => |q| if (q.op == .eq and !q.all) false else if (q.op == .neq and q.all) true else null,
-        .scalar, .exists => null,
-    };
-    if (as_in) |negated| {
-        const found = set.values.find(&.{x.*}, i) != null;
+    if (asIn(kind)) |negated| {
+        const found = set.found;
         if (!found and set.has_null) return .null;
         return .{ .boolean = found != negated };
     }
@@ -253,22 +384,21 @@ fn decide(kind: @FieldType(bound.Subquery, "kind"), set: *const SubquerySet, x: 
     const some: bool = switch (q.op) {
         // `= ALL` and `<> ANY`: decided by a value different from x.
         .eq, .neq => blk: {
-            const count = set.values.count();
+            const count = set.distinct;
             if (count == 0) break :blk false;
-            const first = set.values.row(0);
-            break :blk count >= 2 or !hash.equalAt(x, i, &first.columns[0], first.row);
+            break :blk count >= 2 or orderValue(x, i, set.first) != .eq;
         },
         // `< ANY` holds when x < max, `< ALL` fails when not x < min.
         .lt, .le, .gt, .ge => blk: {
-            if (!set.bounds.isValid(0)) break :blk false;
+            if (set.min == .null) break :blk false;
             const lower = q.op == .lt or q.op == .le;
-            const bound_row: u32 = if (lower == q.all) 0 else 1;
-            const holds = orderHolds(q.op, sort.orderAt(x, i, &set.bounds, bound_row));
+            const limit = if (lower == q.all) set.min else set.max;
+            const holds = orderHolds(q.op, orderValue(x, i, limit));
             break :blk holds != q.all;
         },
     };
     if (some) return .{ .boolean = decisive };
-    if (set.has_null or set.values.count() == 0) return .null;
+    if (set.has_null or set.distinct == 0) return .null;
     return .{ .boolean = !decisive };
 }
 
@@ -876,6 +1006,12 @@ fn reference(op: bound.CompareOp, all: bool, x: ?i64, values: []const ?i64) Valu
     return if (unknown) .null else .{ .boolean = all };
 }
 
+/// `decide` over an uncorrelated set (tests).
+fn decideSet(kind: @FieldType(bound.Subquery, "kind"), set: *const SubquerySet, x: *const Vector, i: u32) Value {
+    const summary = setSummary(set, kind, x, i);
+    return decide(kind, &summary, x, i);
+}
+
 test "IN, NOT IN, ANY and ALL: every form against its definition, with NULLs and empty sets" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -892,7 +1028,7 @@ test "IN, NOT IN, ANY and ALL: every form against its definition, with NULLs and
             const kind: @FieldType(bound.Subquery, "kind") = .{ .quantified = .{ .op = op, .all = all } };
             for (xs, 0..) |xv, i| {
                 const want = reference(op, all, xv, values);
-                const got = decide(kind, set, &x, @intCast(i));
+                const got = decideSet(kind, set, &x, @intCast(i));
                 if (!std.meta.eql(want, got)) {
                     std.debug.print("{?d} {s} {s} {any}: want {any}, got {any}\n", .{ xv, @tagName(op), if (all) "ALL" else "ANY", values, want, got });
                     return error.TestUnexpectedResult;
@@ -902,14 +1038,14 @@ test "IN, NOT IN, ANY and ALL: every form against its definition, with NULLs and
         };
         // IN is = ANY, NOT IN is <> ALL.
         for (xs, 0..) |xv, i| {
-            try testing.expectEqual(reference(.eq, false, xv, values), decide(.{ .in = .{ .negated = false } }, set, &x, @intCast(i)));
-            try testing.expectEqual(reference(.neq, true, xv, values), decide(.{ .in = .{ .negated = true } }, set, &x, @intCast(i)));
+            try testing.expectEqual(reference(.eq, false, xv, values), decideSet(.{ .in = .{ .negated = false } }, set, &x, @intCast(i)));
+            try testing.expectEqual(reference(.neq, true, xv, values), decideSet(.{ .in = .{ .negated = true } }, set, &x, @intCast(i)));
         }
     }
     try testing.expectEqual(sets.len * ops.len * 2 * xs.len, checked);
     // A constant operand vector probes like a flat one.
     const set = try testSet(a, &.{ 5, null });
     const five = try Vector.initConstant(a, .bigint, .{ .int = 5 }, 3);
-    try testing.expectEqual(Value{ .boolean = true }, decide(.{ .in = .{ .negated = false } }, set, &five, 2));
-    try testing.expectEqual(Value.null, decide(.{ .quantified = .{ .op = .lt, .all = false } }, set, &five, 1));
+    try testing.expectEqual(Value{ .boolean = true }, decideSet(.{ .in = .{ .negated = false } }, set, &five, 2));
+    try testing.expectEqual(Value.null, decideSet(.{ .quantified = .{ .op = .lt, .all = false } }, set, &five, 1));
 }

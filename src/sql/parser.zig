@@ -498,8 +498,20 @@ const Parser = struct {
     fn tableRef(p: *Parser) Error!ast.TableRef {
         const start = p.peek().start;
         var ref: ast.TableRef = .{ .kind = undefined, .alias = null, .columns = &.{}, .span = undefined };
-        const token = p.peek();
-        if (token.kind == .lparen) {
+        // `LATERAL` is a keyword only here, before `(` or a quoted path
+        // (design D1 of zig-correlated-subqueries); elsewhere it is a name.
+        if (p.atKeyword("lateral") and (p.peekAt(1).kind == .lparen or p.peekAt(1).kind == .string)) {
+            const word = p.advance();
+            if (p.peek().kind != .lparen or !p.queryAhead(1)) {
+                return p.fail(word.start, "LATERAL needs a subquery in parentheses, e.g. LATERAL (SELECT ...)", .{});
+            }
+            _ = p.advance();
+            const copy = try p.arena.create(ast.Query);
+            copy.* = try p.query();
+            _ = try p.expect(.rparen);
+            ref.kind = .{ .subquery = copy };
+            ref.lateral = true;
+        } else if (p.peek().kind == .lparen) {
             _ = p.advance();
             if (!p.queryAhead(0)) return p.unexpected();
             const q = try p.query();
@@ -512,7 +524,8 @@ const Parser = struct {
                 ref.kind = .{ .subquery = copy };
             }
             _ = try p.expect(.rparen);
-        } else if (token.kind == .string) {
+        } else if (p.peek().kind == .string) {
+            const token = p.peek();
             _ = p.advance();
             ref.kind = .{ .path = try tokenizer.unquote(p.arena, token.text(p.source)) };
         } else {
@@ -1315,6 +1328,34 @@ test "join syntax errors" {
     try expectSyntaxError("SELECT * FROM a JOIN", "syntax error at end of input");
 }
 
+test "LATERAL: before a derived table only; otherwise a name" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // After a comma and on the right of a join; VALUES stays a query.
+    const s = try parseSelect(a, "SELECT * FROM t, LATERAL (SELECT t.x) AS l JOIN lateral (VALUES (1)) m(v) ON true");
+    const j = s.from[1].join;
+    try testing.expect(j.left.table.lateral);
+    try testing.expect(j.left.table.kind == .subquery);
+    try testing.expectEqualStrings("l", j.left.table.alias.?.value);
+    try testing.expect(j.right.table.lateral);
+    try testing.expect(j.right.table.kind == .subquery);
+    try testing.expectEqualStrings("v", j.right.table.columns[0].value);
+    try testing.expect(!s.from[0].table.lateral);
+    // A derived table without the keyword is not LATERAL.
+    const d = try parseSelect(a, "SELECT * FROM t, (SELECT 1) AS l");
+    try testing.expect(!d.from[1].table.lateral);
+    // Elsewhere lateral is a name: a table, an alias, a column.
+    const n = try parseSelect(a, "SELECT lateral.lateral FROM lateral, (VALUES (1)) AS lateral(lateral)");
+    try testing.expect(n.from[0].table.kind == .table);
+    try testing.expect(!n.from[0].table.lateral);
+    try testing.expectEqualStrings("lateral", n.from[1].table.alias.?.value);
+    // Errors: LATERAL before anything but a query in parentheses.
+    try expectSyntaxError("SELECT * FROM t, LATERAL 'f.parquet'", "LATERAL needs a subquery in parentheses, e.g. LATERAL (SELECT ...)");
+    try expectSyntaxError("SELECT * FROM t, LATERAL (t JOIN u ON true)", "LATERAL needs a subquery in parentheses, e.g. LATERAL (SELECT ...)");
+    try expectSyntaxError("SELECT * FROM t, LATERAL (SELECT 1", "syntax error at end of input");
+}
+
 test "WITH: column lists, MATERIALIZED hints, several CTEs, in derived tables and subqueries" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1447,5 +1488,7 @@ test "fuzz: splitting and parsing never panic or leak" {
         "WITH a(x) AS (VALUES (1)), b AS MATERIALIZED (SELECT x FROM a), c AS NOT MATERIALIZED (WITH d AS (SELECT 1) SELECT * FROM d) SELECT * FROM a, b, c",
         "SELECT (SELECT (SELECT 1) + x FROM (VALUES (1)) AS t(x)), EXISTS (VALUES (1)) FROM (WITH w AS (SELECT 1) SELECT 2) AS s WHERE 1 IN (SELECT 1 IN (SELECT 1))",
         "SELECT 1 = ANY (SELECT 1), 2 <> ALL (VALUES (1)), 3 < SOME (WITH a AS (SELECT 1) SELECT * FROM a) LIMIT (SELECT 1); SELECT 1 = ANY (1, 2); WITH RECURSIVE r AS (SELECT 1) SELECT 1",
+        "SELECT o.x, l.z FROM o, LATERAL (SELECT o.x + y AS z FROM i WHERE i.k = o.x) AS l LEFT JOIN LATERAL (VALUES (l.z)) m(v) ON true, lateral; SELECT * FROM o, LATERAL 'p'",
+        "SELECT x FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.x AND i.y > (SELECT max(z) FROM j WHERE j.k = i.k AND j.w = o.x)) AND (SELECT sum(o.x)) > 0 ORDER BY (SELECT -o.x) LIMIT 1",
     } });
 }

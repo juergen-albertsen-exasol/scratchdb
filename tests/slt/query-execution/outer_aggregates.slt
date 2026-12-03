@@ -1,0 +1,55 @@
+# spec: openspec/specs/query-execution/spec.md — Outer aggregates
+
+# Scenario: Aggregate of an outer column
+query R
+SELECT (SELECT sum(o.x)) AS s FROM (VALUES (10), (20)) AS o(x)
+----
+30
+
+# Scenario: Outer aggregate per group
+query IR
+SELECT o.g, (SELECT sum(o.x) + count(*) FROM (VALUES (1), (2), (3)) AS i(y)) AS s FROM (VALUES (1, 10), (1, 20), (2, 5)) AS o(g, x) GROUP BY o.g ORDER BY o.g
+----
+1 33
+2 8
+
+# Scenario: Mixed arguments belong to the subquery
+query R
+SELECT (SELECT sum(o.x + y) FROM (VALUES (1), (2)) AS i(y)) AS s FROM (VALUES (10)) AS o(x)
+----
+23
+
+# Scenario: Outer aggregate in WHERE
+query error Error \[binding\]: .*aggregate.*WHERE
+SELECT x FROM (VALUES (1)) AS o(x) WHERE (SELECT sum(o.x)) > 0
+
+# count(*) belongs to the subquery; an outer aggregate in HAVING and
+# ORDER BY; two levels out.
+query I
+SELECT (SELECT count(*) FROM (VALUES (1), (2)) AS i(y)) AS c FROM (VALUES (10), (20)) AS o(x)
+----
+2
+2
+
+query I
+SELECT g FROM (VALUES (1, 10), (1, 20), (2, 5)) AS o(g, x) GROUP BY g HAVING (SELECT max(o.x)) > 10
+----
+1
+
+query I
+SELECT g FROM (VALUES (1, 10), (1, 20), (2, 50)) AS o(g, x) GROUP BY g ORDER BY (SELECT min(o.x)) DESC
+----
+2
+1
+
+query I
+SELECT (SELECT (SELECT max(o.x))) AS m FROM (VALUES (10), (20)) AS o(x)
+----
+20
+
+# In a GROUP BY or a join condition, aggregates are not allowed.
+query error Error \[binding\]: .*aggregate.*GROUP BY
+SELECT count(*) FROM (VALUES (1)) AS o(x) GROUP BY (SELECT max(o.x))
+
+query error Error \[binding\]: .*aggregate.*JOIN
+SELECT 1 FROM (VALUES (1)) AS o(x) JOIN (VALUES (1)) AS p(y) ON (SELECT max(o.x)) = p.y

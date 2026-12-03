@@ -137,10 +137,30 @@ pub const Aggregate = struct {
             try a.groups.commit(keys, sel[0..added]);
             try a.grow(a.groups.count());
         }
+        // Rows whose mask column is NULL (a domain row without matches,
+        // design D8 of zig-correlated-subqueries) form their group only.
+        var update_rows = rows;
+        var update_ids: []const u32 = ids;
+        if (a.aggregation.mask) |m| {
+            const mask = &input.columns[m];
+            const sel = try ba.alloc(u16, n);
+            const kept_ids = try ba.alloc(u32, n);
+            var k: u32 = 0;
+            for (0..n) |ii| {
+                const r = rows.index(@intCast(ii));
+                if (!mask.isValid(r)) continue;
+                sel[k] = @intCast(r);
+                kept_ids[k] = ids[ii];
+                k += 1;
+            }
+            if (k == 0) return .more;
+            update_rows = .{ .count = k, .sel = sel[0..k] };
+            update_ids = kept_ids[0..k];
+        }
         for (a.states, a.aggregation.aggregates) |*s, *call| {
             const args = try ba.alloc(Vector, call.args.len);
-            for (args, call.args) |*v, e| v.* = try eval_mod.eval(&ec, e, input, rows);
-            try s.update(a, ba, args, ids);
+            for (args, call.args) |*v, e| v.* = try eval_mod.eval(&ec, e, input, update_rows);
+            try s.update(a, ba, args, update_ids);
         }
         // Hash aggregation needs all of its input.
         return .more;

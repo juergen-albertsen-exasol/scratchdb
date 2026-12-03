@@ -44,6 +44,7 @@ const distinct_mod = @import("distinct.zig");
 const aggregate_mod = @import("aggregate.zig");
 const join_mod = @import("join.zig");
 const subquery = @import("subquery.zig");
+const hash = @import("hash.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Diagnostic = types.Diagnostic;
@@ -89,8 +90,11 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     const limit = try countValue(x, q.limit, "LIMIT");
     const offset = (try countValue(x, q.offset, "OFFSET")) orelse 0;
 
-    var limit_stage: Limit = .{ .arena = .init(gpa), .downstream = downstream, .limit = limit, .offset = offset };
-    defer limit_stage.arena.deinit();
+    var limit_stage: Limit = .{ .arena = .init(gpa), .key_arena = .init(gpa), .downstream = downstream, .limit = limit, .offset = offset, .groups = q.limit_groups };
+    defer {
+        limit_stage.arena.deinit();
+        limit_stage.key_arena.deinit();
+    }
     const tail = if (limit != null or offset > 0) limit_stage.asSink() else downstream;
 
     const projected = try gpa.alloc(types.SqlType, q.projections.len);
@@ -102,7 +106,8 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     var head = tail;
     if (q.order.len > 0) {
         // Top-N keeps limit + offset rows; without a limit, every row.
-        const keep: ?u64 = if (limit) |n| std.math.add(u64, n, offset) catch null else null;
+        // With a limit per group (design D8 of zig-correlated-subqueries), every row.
+        const keep: ?u64 = if (q.limit_groups > 0) null else if (limit) |n| std.math.add(u64, n, offset) catch null else null;
         sort = .init(gpa, projected, q.order, q.columns.len, keep);
         head = sort.?.sink();
     }
@@ -139,6 +144,7 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
         .query => |inner| try runQuery(x, inner, sink),
         .parquet => |p| try scan.push(gpa, .{ .io = x.env.io }, p, q.source_types, q.filter, x.d, sink),
         .join => |j| try runJoin(x, j, sink),
+        .domain => |slot| _ = try sink.send(try x.runner.domain(slot)),
         .cte => |c| if (c.materialize) {
             for (try x.runner.cteRows(c)) |*batch| {
                 if (try sink.send(batch) == .stop) break;
@@ -153,13 +159,83 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
 /// join's build side, then the left input through its probe side into
 /// `sink`, then the unmatched build rows of right and full joins.
 fn runJoin(x: *const Exec, j: *const bound.Join, sink: Sink) Error!void {
-    var op = try join_mod.Join.init(x.gpa, j, x.text, x.d, x.runner.access(), sink);
+    if (j.lateral) |slot| return runLateral(x, j, slot, sink);
+    // A kept build side is filled by the first run only (design D8 of
+    // zig-correlated-subqueries).
+    const kept = if (j.keep_build) |slot| try x.runner.keptBuild(slot, j) else null;
+    var op = try join_mod.Join.init(x.gpa, j, x.text, x.d, x.runner.access(), sink, kept);
     defer op.deinit();
-    try runQuery(x, j.right, op.buildSink());
+    if (!op.buildReady()) {
+        try runQuery(x, j.right, op.buildSink());
+        if (kept != null) {
+            op.buildDone();
+            x.runner.kept_fills += 1;
+        }
+    }
     try op.startProbe();
     if (op.probeNeeded()) try runQuery(x, j.left, op.probeSink());
     try op.finish();
 }
+
+/// A LATERAL join (design D7 of zig-correlated-subqueries): per batch of
+/// the left input, its distinct parameter tuples (the first `null_safe`
+/// left keys) become the domain of the decorrelated right input, which
+/// runs into a fresh build side; then the batch is probed.
+fn runLateral(x: *const Exec, j: *const bound.Join, slot: u32, sink: Sink) Error!void {
+    var op = try join_mod.Join.init(x.gpa, j, x.text, x.d, x.runner.access(), sink, null);
+    defer op.deinit();
+    var dep: Dependent = .{ .x = x, .j = j, .slot = slot, .op = &op, .arena = .init(x.gpa) };
+    defer dep.arena.deinit();
+    try runQuery(x, j.left, dep.asSink());
+}
+
+const Dependent = struct {
+    x: *const Exec,
+    j: *const bound.Join,
+    slot: u32,
+    op: *join_mod.Join,
+    /// Per batch: the parameters and the domain.
+    arena: std.heap.ArenaAllocator,
+
+    fn asSink(dep: *Dependent) Sink {
+        return .{ .ctx = dep, .push = push };
+    }
+
+    fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
+        const dep: *Dependent = @ptrCast(@alignCast(ctx));
+        if (batch.len == 0) return .more;
+        _ = dep.arena.reset(.retain_capacity);
+        const a = dep.arena.allocator();
+        const x = dep.x;
+        const ec = x.context(a);
+        const p = dep.j.null_safe;
+        const params = try a.alloc(Vector, p);
+        const param_types = try a.alloc(types.SqlType, p);
+        for (params, param_types, dep.j.left_keys[0..p]) |*v, *t, e| {
+            v.* = try eval_mod.eval(&ec, e, batch, .{ .count = batch.len });
+            t.* = e.type;
+        }
+        var tuples = hash.GroupTable.init(x.gpa, param_types);
+        defer tuples.deinit();
+        const sel = try a.alloc(u16, batch.len);
+        var fresh: u32 = 0;
+        for (0..batch.len) |i| {
+            if ((try tuples.findOrInsert(params, @intCast(i))).new) {
+                sel[fresh] = @intCast(i);
+                fresh += 1;
+            }
+        }
+        try tuples.commit(params, sel[0..fresh]);
+        const columns = try a.alloc(Vector, p);
+        for (columns, params) |*dst, *src| dst.* = try eval_mod.gather(a, src, .{ .count = fresh, .sel = sel[0..fresh] });
+        dep.op.b.reset();
+        try x.runner.setDomain(dep.slot, .{ .len = fresh, .columns = columns });
+        defer x.runner.domains[dep.slot] = null;
+        try runQuery(x, dep.j.right, dep.op.buildSink());
+        try dep.op.startProbe();
+        return dep.op.probeSink().send(batch);
+    }
+};
 
 /// The value of a `LIMIT` or `OFFSET` expression (constant, `BIGINT`);
 /// null for none or NULL.
@@ -245,6 +321,12 @@ const Limit = struct {
     offset: u64,
     skipped: u64 = 0,
     passed: u64 = 0,
+    /// Count per group of the first `groups` columns (design D8 of
+    /// zig-correlated-subqueries): rows arrive sorted by them.
+    groups: u32 = 0,
+    /// The current group's key (one row per column), in `key_arena`.
+    key: ?[]Vector = null,
+    key_arena: std.heap.ArenaAllocator,
 
     fn asSink(l: *Limit) Sink {
         return .{ .ctx = l, .push = push };
@@ -257,6 +339,7 @@ const Limit = struct {
 
     fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
         const l: *Limit = @ptrCast(@alignCast(ctx));
+        if (l.groups > 0) return l.pushGrouped(batch);
         if (l.done()) return .stop;
         var start: u32 = 0;
         if (l.skipped < l.offset) {
@@ -281,6 +364,45 @@ const Limit = struct {
         };
         if (flow == .stop or l.done()) return .stop;
         return .more;
+    }
+
+    /// Per group: skips `offset` rows and passes at most `limit`; never
+    /// stops the source, since a later group may follow.
+    fn pushGrouped(l: *Limit, batch: *const Batch) Error!Flow {
+        _ = l.arena.reset(.retain_capacity);
+        const a = l.arena.allocator();
+        const sel = try a.alloc(u16, batch.len);
+        var n: u32 = 0;
+        const keys = batch.columns[0..l.groups];
+        for (0..batch.len) |ii| {
+            const i: u32 = @intCast(ii);
+            const same = if (l.key) |k| hash.equalRows(keys, i, k, 0) else false;
+            if (!same) {
+                _ = l.key_arena.reset(.retain_capacity);
+                const ka = l.key_arena.allocator();
+                const k = try ka.alloc(Vector, l.groups);
+                for (k, keys) |*dst, *src| {
+                    dst.* = try Vector.init(ka, src.type, 1);
+                    try dst.set(ka, 0, src.get(i));
+                }
+                l.key = k;
+                l.skipped = 0;
+                l.passed = 0;
+            }
+            if (l.skipped < l.offset) {
+                l.skipped += 1;
+                continue;
+            }
+            if (l.done()) continue;
+            l.passed += 1;
+            sel[n] = @intCast(i);
+            n += 1;
+        }
+        if (n == 0) return .more;
+        const columns = try a.alloc(Vector, batch.columns.len);
+        for (columns, batch.columns) |*dst, *src| dst.* = try eval_mod.gather(a, src, .{ .count = n, .sel = sel[0..n] });
+        const cut: Batch = .{ .len = n, .columns = columns };
+        return l.downstream.send(&cut);
     }
 };
 
@@ -631,6 +753,31 @@ test "extension aggregates: destroy after success, update and finalize errors, o
         }
     }
     try testing.expect(fail_index > 10);
+}
+
+test "extension aggregates in a correlated subquery: masked rows update no state" {
+    var registry: functions.Registry = .{};
+    defer registry.deinit(testing.allocator);
+    var mode: FakeAggregate.Mode = .ok;
+    try registry.append(testing.allocator, try functions.create(testing.allocator, .{
+        .name = "fake",
+        .args = &.{.varchar},
+        .result = .varchar,
+        .kind = .{ .aggregate = FakeAggregate.fns },
+        .data = &mode,
+        .path = "fake.sdbx",
+    }));
+    // Outer rows from 2000 on have no match: their groups come from the
+    // domain's left join only (mask), so they allocate nothing.
+    const sql = "SELECT count(*), count((SELECT fake(b.s) FROM 'testdata/many_rows.parquet' AS b WHERE b.n = a.n + 3000)) FROM 'testdata/many_rows.parquet' AS a";
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = undefined;
+    try testing.expect(try runWith(a, testing.allocator, &registry, sql, &d));
+    mode = .fail_finalize;
+    try testing.expect(!try runWith(a, testing.allocator, &registry, sql, &d));
+    try testing.expectEqualStrings("function fake failed: finalize broke", d.message);
 }
 
 fn expectJoinRows(sql: []const u8, expected: []const []const u8) !void {

@@ -139,6 +139,9 @@ pub const TableRef = struct {
     alias: ?Name,
     columns: []const Name,
     span: Span,
+    /// `LATERAL (query)`: a derived table that may reference the `FROM`
+    /// items before it (design D1 of zig-correlated-subqueries).
+    lateral: bool = false,
 };
 
 /// One item of a `FROM` list: a table reference or a join tree.

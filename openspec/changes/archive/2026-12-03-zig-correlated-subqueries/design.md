@@ -410,6 +410,49 @@ are ported. Each record notes its source; expected results come from the
 files, or from running the source database. Cases that need tables
 (step 6), window functions (step 4.5) or `UNION` are left out.
 
+### D11. What implementation changed
+
+Recorded while applying the change:
+
+- **`Join.lateral` is only the domain slot.** D2 gave it `{ params, domain
+  }`. Instead the parameters are the join's first `null_safe` left keys and
+  the right input's domain columns their partners, so the existing hash
+  join matches each left row to its tuple's rows; `runLateral` reads the
+  parameters from those keys.
+- **`joins.finish` is additive.** It keeps the keys and residual a join
+  already has and appends what was pushed since, so decorrelation can push
+  conjuncts into joins it builds around finished ones.
+- **Bound objects are never changed.** Decorrelation builds new levels and
+  joins and shares the rest; a join source on the kept side of `domain ⋈
+  source` gets a level of its own below, so conjuncts pushed there never
+  reach a join that is not decorrelation's own (it may be a shared CTE
+  body). `decorrelate.remap` copies a correlated CTE body with its
+  parameters renumbered when it is referenced from a subquery inside the
+  one that defines it (decision 10): the body's parameters are passed in
+  through every frame on the way, as `chain` does for columns.
+- **Correlated joins.** An inner or cross join gets domain columns only on
+  the inputs that use parameters; an unchanged right input keeps its build
+  side. A left join always gets them on the left, a right join on the
+  right, a full join on both, with the domain as `coalesce` of the two.
+- **Parameters are columns.** A parameter is an outer *column* (or an
+  outer aggregate), never an expression: `WHERE i.k = a.n % 3` has the
+  tuples of `a.n`, not of `a.n % 3`. So a subquery runs again for every
+  outer batch with new values of the columns it uses.
+- **`t.*` of an outer table and output names** (added to the spec): `t.*`
+  naming a table of a query around stands for its columns as outer
+  references (`outerStar`), and an outer reference in a select list is
+  named after its column (`outerName`), as in PostgreSQL and DuckDB.
+  Porting PostgreSQL's `join.sql` found the second.
+- **One summary for `decide`.** `eval.decide` takes a `Summary` (rows,
+  NULL seen, distinct count, the first value, min, max, whether the value
+  was found), built from an uncorrelated set (`setSummary`) or from a
+  correlated subquery's entry.
+- **Tests:** the runner counts fills of kept build sides (`kept_fills`)
+  next to its runs.
+- **Ported tests (D10):** 31 records from PostgreSQL, whose expected rows
+  come from running PostgreSQL 18.7 on the small regression tables, and
+  163 from DuckDB's files; the file header lists what is left out.
+
 ### Complexity
 
 - Equality correlation (`i.k = o.x`, plus any residual):

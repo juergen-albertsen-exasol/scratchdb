@@ -58,7 +58,10 @@ subquery but `LIMIT` and `OFFSET`, and from any depth of nesting, including
 from a derived table, a `VALUES` list or a CTE body inside the subquery.
 A name SHALL be resolved in the innermost query that has it: the
 subquery's own columns first, then each query around it from the inside
-out. For each row of the outer query that reaches the subquery, its result
+out. `t.*` for a table `t` of a query around it SHALL stand for `t`'s
+columns as outer references, and an outer reference in a select list
+SHALL be named after its column, as a column of the query's own `FROM` is
+(PostgreSQL and DuckDB do both). For each row of the outer query that reaches the subquery, its result
 SHALL be the result of the subquery with the outer references replaced by
 that row's values; all rules of uncorrelated subqueries (NULLs, `more than
 one row`, `one column`, types) SHALL apply per row. In particular a
@@ -116,6 +119,10 @@ containing `LIMIT` or `OFFSET` (as DuckDB does; PostgreSQL accepts it).
 #### Scenario: Correlated CTE
 - **WHEN** the query `SELECT x, (WITH c AS MATERIALIZED (SELECT o.x * 2 AS d) SELECT d + (SELECT d FROM c) FROM c) AS v FROM (VALUES (1), (2)) AS o(x) ORDER BY x` is executed
 - **THEN** the rows are `(1, 4)`, `(2, 8)` in that order
+
+#### Scenario: Outer columns through t.* and their names
+- **WHEN** the queries `SELECT (SELECT max(t.x) FROM (SELECT o.*) AS t) AS m FROM (VALUES (1, 'a'), (2, 'b')) AS o(x, y) ORDER BY m` and `SELECT (SELECT t.x FROM (SELECT o.x) AS t) AS v FROM (VALUES (5)) AS o(x)` are executed
+- **THEN** the first returns `1`, `2` in that order; the second returns `5`
 
 #### Scenario: Inner names win
 - **WHEN** the query `SELECT x, (SELECT x FROM (VALUES (5)) AS i(x)) AS v FROM (VALUES (1)) AS o(x)` is executed

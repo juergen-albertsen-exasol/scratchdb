@@ -273,8 +273,8 @@ src/types/            # SQL types, decimal arithmetic, value text, scalar casts 
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
 src/parquet/          # Parquet reader: Thrift compact protocol, metadata, statistics and type mapping, codecs (Snappy, gzip, zstd), levels, dictionary and delta decoders, column readers (imports: types)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion (imports: types)
-src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; bound plans; join pushdown and join conditions; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation, hash and nested-loop joins, subqueries and CTE buffers, Parquet scan and row-group pruning, calls of extension functions (imports: types, parquet, fs, plan, extension)
+src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
+src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), hash and nested-loop joins (kept and null-safe build sides, LATERAL), per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions (imports: types, parquet, fs, plan, extension)
 src/session/          # Database, Session, Result, diagnostics, accounting allocator, extension loader (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
@@ -553,16 +553,43 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    are counted, and when the query ends a CTE is `materialize`d if its
    hint says so or, without one, if it is used more than once. A
    subquery in an expression (`Binder.subqueryQuery`) is bound as a query
-   of its own, with the agg, alias and join state saved and reset; the
-   scopes around it are on `Binder.outer_scopes`, consulted only when a
-   name is not found, to report "correlated subqueries are not supported
-   yet". It becomes a `.subquery` node (an index into `Plan.subqueries`,
-   plus the operand of `IN`/`ANY`/`ALL`); for those, the operand and the
-   column are typed as by `compare`, a cast level wraps the subquery when
-   the column needs converting, `= ANY` binds as `IN` and `<> ALL` as `NOT
-   IN`. A subquery with the same text, kind, column type and CTEs in scope
-   as an earlier one reuses its entry, so `GROUP BY` matches it and it runs
-   once. The expression walkers see only the node's operand.
+   of its own, with the agg, alias and join state saved and reset, under
+   a `Frame` on `Binder.frames`: the scope around it, that level's
+   aggregate state and the subquery's parameters. A derived table in
+   `FROM` gets a frame too: a `lateral` one (it may reference the items
+   before it, as the left side of its join or, before the comma item is
+   rebound, as a fallback) or a `derived` one, where such a reference is
+   the "without LATERAL" error. A name not found in its own scope is
+   looked up through the frames from the inside out (`outerReference`):
+   found in frame `k`, it becomes a parameter of frame `k` (a column over
+   that frame's row) and is passed in as `.param j` through every
+   subquery or LATERAL frame inside it (`chain`), so each level sees only
+   parameters of the level around it. An aggregate call whose arguments
+   reference only outer columns is bound in the innermost frame they
+   reference and passed in the same way (`outerAggregate`); `LIMIT` and
+   `OFFSET` refuse outer references (`limit_floor`); `grouped()` refuses a
+   parameter that is not a key ("ungrouped"). A CTE body with parameters
+   referenced from a deeper frame is copied with its parameters passed in
+   (`cteReference`, `decorrelate.remap`). The subquery becomes a
+   `.subquery` node (an index into `Plan.subqueries`, the operand of
+   `IN`/`ANY`/`ALL`, and its `params` over the evaluating row); for those,
+   the operand and the column are typed as by `compare`, a cast level
+   wraps the subquery when the column needs converting, `= ANY` binds as
+   `IN` and `<> ALL` as `NOT IN`. A subquery with the same text, kind,
+   column type, CTEs in scope and parameters as an earlier one reuses its
+   entry, so `GROUP BY` matches it and it runs once (per tuple). The
+   expression walkers see the node's operand and parameters.
+   A subquery or LATERAL input with parameters is rewritten by
+   `plan/decorrelate.zig` into a query over a domain slot (`.domain`
+   source: the distinct parameter tuples), whose output starts with the
+   domain columns: an uncorrelated source becomes `domain ⋈ source` (its
+   build side kept, `WHERE` pushed into it), an ungrouped aggregation
+   `domain LEFT JOIN source` with the domain as keys and a `mask` column
+   (so `count(*)` is 0 without matches), correlated derived tables, CTE
+   bodies, `VALUES` and joins are rewritten recursively (null-safe domain
+   keys), and `LIMIT` counts per domain row (`limit_groups`). A LATERAL
+   input becomes the right side of a join with `lateral` set, whose first
+   `null_safe` left keys are its parameters.
 4. `exec/pipeline.zig` runs the bound plan as a push pipeline: a source
    (`VALUES`, one empty row, or the Parquet scan in `exec/scan.zig`) pushes
    batches of at most 2,048 rows through each query level's operators,
@@ -576,7 +603,12 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `batch_size` (all pairs without keys: nested loop), residual, merged
    columns, then unmatched probe rows (left/full); `finish` emits the
    unmatched build rows (right/full). An empty build side skips the probe
-   input of inner, right and cross joins. A grouped level pushes into hash
+   input of inner, right and cross joins. A join with `keep_build` takes
+   its build side (`join.Build`) from the runner, filled by the first
+   run only; the first `null_safe` key pairs match NULL with NULL. A
+   LATERAL join (`runLateral`) runs its right input again for every left
+   batch, into a fresh build side, with the batch's distinct parameter
+   tuples as the domain. A grouped level pushes into hash
    aggregation (`exec/aggregate.zig`) instead, which runs the `WHERE`
    itself; its `finish` pushes one row per group into a stage of `HAVING`
    and projection, followed by the rest of the level. Aggregation and sort
@@ -611,7 +643,14 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    values in a `hash.GroupTable`, whether a NULL came, the row count,
    min and max), then keeps it for the rest of the statement. With no
    rows the node never asks, so a subquery that no row reaches never
-   runs. `eval.decide` applies the three-valued rules per row. A `.cte`
+   runs. `eval.decide` applies the three-valued rules per row. A node
+   with parameters evaluates them on its rows and asks the runner for
+   their entries (`correlatedEntries`): the runner keeps a
+   `hash.GroupTable` of tuples per correlated subquery; the new tuples of
+   a batch become the domain of one run of the decorrelated query, whose
+   rows a collector files under their tuple's entry (a value, a row
+   count, a set summary, and the (entry, value) pairs for `IN`). Entries
+   last for the statement, so a repeated tuple runs nothing. A `.cte`
    source runs the CTE's query in place when it is inlined; a
    materialized one copies all its rows into the runner on first use
    (ignoring `stop`) and pushes them to each reference.
