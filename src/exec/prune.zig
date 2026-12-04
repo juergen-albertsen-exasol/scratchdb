@@ -12,6 +12,10 @@
 //! `DOUBLE` columns skip only for `=`, `<` and `<=`: writers leave NaN out of
 //! their statistics, and NaN sorts above every number in PostgreSQL and
 //! DuckDB, so bounds do not prove `>`, `>=` or `<>` false.
+//! `c LIKE k [ESCAPE k2]` on a `VARCHAR` column skips when no value between
+//! the bounds can start with the pattern's literal prefix (design D6 of
+//! like-and-string-functions); `NOT LIKE` arrives under `NOT` and `ILIKE`
+//! is another function, so neither prunes.
 const std = @import("std");
 const types = @import("../types.zig");
 const bound = @import("../plan/bound.zig");
@@ -76,8 +80,41 @@ fn skip(a: std.mem.Allocator, e: *const bound.Expr, s: Stats) bool {
             }
             return true;
         },
+        .call => |c| return c.function == .like and skipLike(a, c.args, s),
         else => return false,
     }
+}
+
+/// Whether `column LIKE pattern ESCAPE escape` (constants) is false or
+/// NULL for every row.
+fn skipLike(a: std.mem.Allocator, args: []const *const bound.Expr, s: Stats) bool {
+    const col = columnOf(args[0]) orelse return false;
+    if (col.base != .varchar or col.n_casts != 0) return false;
+    const p = constantOf(a, args[1], s.tz) orelse return false;
+    const e = constantOf(a, args[2], s.tz) orelse return false;
+    if (p == .null or e == .null) return true;
+    const pattern = types.like.compile(a, p.varchar, e.varchar, false) catch return false;
+    const lp = pattern.literalPrefix();
+    if (lp.exact) return skipCompare(a, .eq, col, .{ .varchar = lp.prefix }, s);
+    if (lp.prefix.len == 0) return false;
+    const st = s.columns[col.index] orelse return false;
+    if (st.null_count) |n| if (n == s.rows) return true;
+    if (st.max) |m| if (m == .varchar and std.mem.order(u8, m.varchar, lp.prefix) == .lt) return true;
+    const upper = succ(a, lp.prefix) orelse return false;
+    if (st.min) |m| if (m == .varchar and std.mem.order(u8, m.varchar, upper) != .lt) return true;
+    return false;
+}
+
+/// The smallest string above every string that starts with `prefix`:
+/// trailing `0xFF` bytes dropped, the last byte incremented; null when
+/// there is none (only `0xFF` bytes).
+fn succ(a: std.mem.Allocator, prefix: []const u8) ?[]const u8 {
+    var end = prefix.len;
+    while (end > 0 and prefix[end - 1] == 0xFF) end -= 1;
+    if (end == 0) return null;
+    const out = a.dupe(u8, prefix[0..end]) catch return null;
+    out[end - 1] += 1;
+    return out;
 }
 
 /// Whether `column op k` is false or NULL for every row.
@@ -413,6 +450,53 @@ test "strings and booleans" {
     const falses: Stats = .{ .columns = &.{.{ .min = .{ .boolean = false }, .max = .{ .boolean = false }, .null_count = 0 }}, .rows = 10 };
     try expectSkip(true, T.cmp(.eq, b, T.k(.{ .boolean = true }, .boolean)), falses);
     try expectSkip(false, T.cmp(.eq, b, T.k(.{ .boolean = false }, .boolean)), falses);
+}
+
+test "LIKE with a literal prefix" {
+    T.n = 0;
+    const s = T.col(0, .varchar);
+    const strings: Stats = .{ .columns = &.{.{ .min = .{ .varchar = "v01000" }, .max = .{ .varchar = "v01999" }, .null_count = 0 }}, .rows = 1000 };
+    const like = struct {
+        fn of(col: *const bound.Expr, pattern: []const u8, escape: []const u8, f: bound.Function) *const bound.Expr {
+            const args = T.new(.{ .type = .varchar, .span = .{ .start = 0, .end = 0 }, .kind = .{ .constant = .{ .varchar = pattern } } });
+            const esc = T.k(.{ .varchar = escape }, .varchar);
+            const list = struct {
+                var items: [16][3]*const bound.Expr = undefined;
+                var n: usize = 0;
+            };
+            list.items[list.n] = .{ col, args, esc };
+            list.n += 1;
+            return T.new(.{ .type = .boolean, .span = .{ .start = 0, .end = 0 }, .kind = .{ .call = .{ .function = f, .args = &list.items[list.n - 1] } } });
+        }
+    };
+    try expectSkip(true, like.of(s, "v00%", "\\", .like), strings);
+    try expectSkip(true, like.of(s, "v02%", "\\", .like), strings);
+    try expectSkip(false, like.of(s, "v01%", "\\", .like), strings);
+    try expectSkip(false, like.of(s, "v019%", "\\", .like), strings);
+    try expectSkip(true, like.of(s, "v0!_%", "!", .like), strings); // prefix "v0_"
+    try expectSkip(true, like.of(s, "v0\\_%", "", .like), strings); // prefix "v0\\", above every "v01..."
+    try expectSkip(true, like.of(s, "v00001", "\\", .like), strings); // as =
+    try expectSkip(false, like.of(s, "v01001", "\\", .like), strings);
+    try expectSkip(false, like.of(s, "_0000%", "\\", .like), strings);
+    try expectSkip(false, like.of(s, "%", "\\", .like), strings);
+    try expectSkip(false, like.of(s, "v00%", "\\", .ilike), strings);
+    try expectSkip(false, T.not(like.of(s, "v02%", "\\", .like)), strings);
+    // A pattern ending in its escape character proves nothing.
+    try expectSkip(false, like.of(s, "v00\\", "\\", .like), strings);
+    // Upper bounds made of 0xFF bytes.
+    const high: Stats = .{ .columns = &.{.{ .min = .{ .varchar = "a\xFF\xFF" }, .max = .{ .varchar = "b" }, .null_count = 0 }}, .rows = 10 };
+    try expectSkip(false, like.of(s, "a\xFF%", "\\", .like), high);
+    try expectSkip(true, like.of(s, "a\xFE%", "\\", .like), high);
+    try expectSkip(true, like.of(s, "c%", "\\", .like), high);
+}
+
+test "succ" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try testing.expectEqualStrings("abd", succ(a, "abc").?);
+    try testing.expectEqualStrings("b", succ(a, "a\xFF\xFF").?);
+    try testing.expectEqual(null, succ(a, "\xFF\xFF"));
 }
 
 test "IN lists of constants" {

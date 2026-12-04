@@ -271,7 +271,7 @@ build.zig.zon         # package manifest: Zig version, dependencies
 src/root.zig          # scratchdb library: public API (Database, Session, Result)
 src/main.zig          # the single scratchdb binary: calls cli.run
 src/extension/        # the scratchdb-extension package: C boundary to extensions (host function table, Arrow C Data Interface) and the Zig wrapper extension authors use (imports: std)
-src/types/            # SQL types (interned list types), decimal arithmetic, dates and times, time zones (TZif reader, POSIX rules, zone cache), value text, scalar casts (imports: std)
+src/types/            # SQL types (interned list types), decimal arithmetic, dates and times, time zones (TZif reader, POSIX rules, zone cache), Unicode case table (generated), LIKE matcher, string functions, value text, scalar casts (imports: std)
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
 src/parquet/          # Parquet reader: Thrift compact protocol, metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels) (imports: types)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion (imports: types)
@@ -286,6 +286,7 @@ tests/compat/         # client compatibility programs (ADBC, Flight SQL JDBC), r
 testdata/             # small, checked-in fixtures (see testdata/README.md)
 scripts/check-docs.sh # mechanical doc-drift checks, part of zig build check
 scripts/fixtures.py   # writes the Parquet fixtures in testdata/ (zig build fixtures)
+scripts/unicode.py    # writes src/types/unicode_case.zig from the Unicode Character Database (zig build unicode)
 scripts/compat.sh     # client compatibility tests over Flight SQL (zig build compat)
 openspec/             # specs, reference specs and changes (see above)
 .github/workflows/    # CI: zig build check on Linux on every push; macOS and fuzzing nightly (see "Building and testing")
@@ -304,8 +305,9 @@ only `std`), used by `plan`, `exec` and `session`, and is also the
 
 Prerequisites: Zig 0.17.1 exactly (`brew install zig`; `minimum_zig_version`
 in `build.zig.zon`) and the `openspec` CLI (`npm install -g
-@fission-ai/openspec`). For `zig build fixtures` and `zig build compat` only: [`uv`](https://docs.astral.sh/uv/)
-(`brew install uv`), and for `zig build fixtures` also `zic` (macOS and
+@fission-ai/openspec`). For `zig build fixtures`, `zig build compat` and `zig build unicode` only: [`uv`](https://docs.astral.sh/uv/)
+(`brew install uv`; `zig build unicode` also needs network access to
+unicode.org), and for `zig build fixtures` also `zic` (macOS and
 Linux distributions ship it; it compiles the test zone in
 `testdata/zoneinfo-src/`); for `zig build compat` also a
 JDK (`brew install openjdk`), plus network access to fetch ADBC, pyarrow and
@@ -327,6 +329,7 @@ zig build test-extensions         # build the test extensions into zig-out/test-
 zig build -Dbuild-id=<id>         # override the build id extensions must match (default: version, -dev-, git commit, -dirty)
 zig build fmt                     # format
 zig build fixtures                # regenerate the Parquet fixtures in testdata/ (needs uv; commit the result)
+zig build unicode                 # regenerate the Unicode case table src/types/unicode_case.zig (needs uv and network; commit the result)
 zig build check                   # full gate (docs, fmt, tests, openspec); run before calling work done
 zig build dist                    # size-optimized, stripped release builds for every target into zig-out/dist/<target>/bin/ (on demand: size and portability spot checks)
 zig build compat                  # ADBC and Flight SQL JDBC against scratchdb serve (not in check)
@@ -753,7 +756,26 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
 5. `exec/eval.zig` evaluates expressions per batch: typed loops for
    arithmetic and comparisons, row by row through `types/value.zig` for
    casts and functions; `CASE` and `coalesce` evaluate a branch only on the
-   rows that reach it. `IN` lists compare item by item, or, for more than
+   rows that reach it. `LIKE`/`ILIKE` is parsed as an `ast.like` node (at
+   `BETWEEN`'s power, `ESCAPE` optional) and bound as a call of `like`
+   or `ilike` with three `VARCHAR` arguments (the escape `'\'` when there
+   is no `ESCAPE`), under `not` for `NOT LIKE`, so every plan walker
+   treats it as a call; a constant pattern is compiled once per batch
+   (`types/like.zig`: segments split at `%`, leftmost placement, no
+   backtracking), others per row. The special call forms
+   (`substring(s FROM a FOR n)`, `position(x IN s)`, `trim(LEADING c FROM
+   s)`, `overlay(s PLACING r FROM a FOR n)`) are rewritten into ordinary
+   calls by the parser (`substring`, `strpos`, `btrim`/`ltrim`/`rtrim`,
+   `overlay`); `left(` and `right(` are calls in an expression's prefix
+   position, join keywords elsewhere. String functions are checked by the
+   signature table in `Binder.call` (`text`, `int` cast to `BIGINT`,
+   `any`) and run in `types/strings.zig`; results that are part of an
+   argument (`substring`, `left`, `trim`, `split_part`, ...) are slices of
+   it, valid as long as the batch (sinks copy). Positions count code
+   points; `types/utf8.zig` steps through invalid UTF-8 one byte per
+   character. `upper`, `lower`, `ILIKE` and `initcap` use Unicode simple
+   case mapping (`types/case.zig` over the generated
+   `types/unicode_case.zig`, `zig build unicode`). `IN` lists compare item by item, or, for more than
    16 constant items, probe a hash set (`exec/hash.zig`, built per batch).
 6. Subqueries and CTEs (`exec/subquery.zig`): `pipeline.run` creates a
    `subquery.Runner` per statement and passes it, with the allocator,

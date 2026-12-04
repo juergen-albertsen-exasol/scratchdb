@@ -1,0 +1,777 @@
+# spec: openspec/specs/query-execution/spec.md — LIKE and ILIKE, String functions, Substrings, Searching strings, Trimming and padding, Building and changing strings, Character codes and lengths
+#
+# Cases ported from PostgreSQL's regression test strings (REL_18_STABLE,
+# src/test/regress/sql/strings.sql and expected/strings.out) and DuckDB's
+# test suite (v2.0.1, test/sql/function/string/*.test). Each record names
+# its source. Adaptations: several checks of one source are combined into one
+# row; tables are written as VALUES or CTEs; DuckDB's other names are
+# replaced by ours (suffix -> ends_with, instr -> position, trim(s, chars) ->
+# btrim); PostgreSQL's t/f print as true/false; values with leading or
+# trailing spaces are wrapped in '|'. Where this engine deliberately differs
+# from the source (design D9 of like-and-string-functions, and the SQL
+# standard's substring positions where DuckDB counts from the end), the
+# record expects the spec's result and its comment says so. Left out: regular
+# expressions and SIMILAR TO, the ~~ operators, E'' strings, BYTEA string
+# functions, collations, name/char types, format, md5, to_hex, sha*, crc32,
+# unistr, grapheme functions, ucase/lcase/unicode, and cases that need
+# stored tables or CREATE statements.
+
+# --- LIKE and ILIKE ---
+
+# source: postgres strings.sql
+query ??
+SELECT 'hawkeye' LIKE 'h%' AS t, 'hawkeye' NOT LIKE 'h%' AS f
+----
+true false
+
+# source: postgres strings.sql
+query ???
+SELECT 'indio' LIKE '_ndio' AS t, 'indio' LIKE 'in__o' AS t, 'indio' LIKE 'in_o' AS f
+----
+true true false
+
+# source: postgres strings.sql
+# unused escape character
+query ??
+SELECT 'hawkeye' LIKE 'h%' ESCAPE '#' AS t, 'indio' NOT LIKE 'ind_o' ESCAPE '$' AS f
+----
+true false
+
+# source: postgres strings.sql
+# E061-05 like predicate with escape clause
+query ????
+SELECT 'h%' LIKE 'h#%' ESCAPE '#' AS t, 'h%wkeye' LIKE 'h#%' ESCAPE '#' AS f, 'h%wkeye' LIKE 'h#%%' ESCAPE '#' AS t, 'h%awkeye' LIKE 'h#%a%k%e' ESCAPE '#' AS t
+----
+true false true true
+
+# source: postgres strings.sql
+query ????
+SELECT 'indio' LIKE '_ndio' ESCAPE '$' AS t, 'i_dio' LIKE 'i$_d_o' ESCAPE '$' AS t, 'i_dio' LIKE 'i$_nd_o' ESCAPE '$' AS f, 'i_dio' NOT LIKE 'i$_d%o' ESCAPE '$' AS f
+----
+true true false false
+
+# source: postgres strings.sql
+# escape character same as pattern character
+query ?????
+SELECT 'maca' LIKE 'm%aca' ESCAPE '%' AS t, 'ma%a' LIKE 'm%a%%a' ESCAPE '%' AS t, 'bear' LIKE 'b_ear' ESCAPE '_' AS t, 'be_r' LIKE 'b_e__r' ESCAPE '_' AS t, 'be_r' LIKE '__e__r' ESCAPE '_' AS f
+----
+true true true true false
+
+# source: postgres strings.sql
+# ILIKE
+query ????
+SELECT 'hawkeye' ILIKE 'h%' AS t, 'hawkeye' ILIKE 'H%' AS t, 'hawkeye' NOT ILIKE 'H%Eye' AS f, 'Hawkeye' ILIKE 'h%' AS t
+----
+true true false true
+
+# source: postgres strings.sql
+# %/_ combinations, cf. PostgreSQL bugs #4821 and #5478
+query ???
+SELECT 'foo' LIKE '_%' AS t, 'f' LIKE '_%' AS t, '' LIKE '_%' AS f
+----
+true true false
+
+# source: postgres strings.sql
+query ????
+SELECT 'foo' LIKE '%__' AS t, 'foo' LIKE '%___' AS t, 'foo' LIKE '%____' AS f, 'jack' LIKE '%____%' AS t
+----
+true true false true
+
+# source: postgres strings.sql
+# LIKE on bytea: PostgreSQL matches bytes, here a type error (design D9)
+query error Error \[type\]: .*LIKE
+SELECT X'616263' LIKE X'5F625F'
+
+# source: duckdb test/sql/function/string/test_like.test
+query ????????
+SELECT 'aaa' LIKE 'bbb', 'aaa' LIKE 'abab', 'aaa' LIKE '%a', 'aaa' LIKE '%b', 'aaa' LIKE 'a_a', 'aaa' LIKE 'a_', 'aaa' LIKE '__%', 'aaa' LIKE '____%'
+----
+false false true false true false true false
+
+# source: duckdb test/sql/function/string/test_like.test
+query ?????
+SELECT 'ababac' LIKE '%abac', 'ababac' LIKE '%%%abac', 'ababac' LIKE 'abab%%%%%', 'ababac' LIKE '%%%a%%%b%%a%b%%%%%a%c%%', 'ababac' LIKE '%%%a%%%b%%a%b%%%%%a%d%%'
+----
+true true true true false
+
+# source: duckdb test/sql/function/string/test_like.test
+query ?????
+SELECT 'zebra elephant tiger horse' LIKE '', 'zebra elephant tiger horse' LIKE 'zebra', 'zebra elephant tiger horse' LIKE '%zebra elephant tiger horse blabla', 'zebra elephant tiger horse' LIKE 'zebra%tiger%horse', 'zebra elephant tiger horse' LIKE 'zebra%tiger%elephant%horse'
+----
+false false false true false
+
+# source: duckdb test/sql/function/string/test_like.test
+# the table strings(s, pat) as VALUES
+query T
+SELECT s FROM (VALUES ('abab', 'ab%'), ('aaa', 'a_a'), ('aaa', '%b%'), ('bbb', 'a%')) AS strings(s, pat) WHERE 'aba' LIKE pat
+----
+abab
+aaa
+aaa
+bbb
+
+# source: duckdb test/sql/function/string/test_like_escape.test
+query ??????
+SELECT '%++' LIKE '*%++' ESCAPE '*', '%++' NOT LIKE '*%++' ESCAPE '*', '%' LIKE '*%' ESCAPE '*', '_ ' LIKE '*_ ' ESCAPE '*', ' a ' LIKE '*_ ' ESCAPE '*', '*%' NOT LIKE '*%' ESCAPE '*'
+----
+true false true true false true
+
+# source: duckdb test/sql/function/string/test_like_escape.test
+query ???
+SELECT '\' LIKE '\\' ESCAPE '\', '\\' LIKE '\\' ESCAPE '\', '%_' LIKE '%_' ESCAPE ''
+----
+true false true
+
+# source: duckdb test/sql/function/string/test_like_escape.test
+# the default escape is the backslash here, as in PostgreSQL (DuckDB has none)
+query ???
+SELECT '\' LIKE '\\', '%' LIKE '\%', 'x' LIKE '\%'
+----
+true true false
+
+# source: duckdb test/sql/function/string/test_like_escape.test
+query ??
+SELECT 'abc' LIKE 'abc%%' ESCAPE '%', 'abc%' LIKE 'abc%%' ESCAPE '%'
+----
+false true
+
+# source: duckdb test/sql/function/string/test_like_escape.test
+query error Error \[execution\]: .*escape
+SELECT '%' LIKE '%' ESCAPE '%'
+
+# source: duckdb test/sql/function/string/test_like_escape.test
+query error Error \[execution\]: .*escape
+SELECT 'abcd' LIKE 'abc#' ESCAPE '#'
+
+# source: duckdb test/sql/function/string/test_like_escape.test
+# DuckDB and PostgreSQL return false (the first character already differs); here the pattern always fails (design D9)
+query error Error \[execution\]: .*escape
+SELECT 'xyz' LIKE 'abc#' ESCAPE '#'
+
+# source: duckdb test/sql/function/string/test_like_escape.test
+# PostgreSQL returns false (matching never reaches the escape character); DuckDB and this engine fail (design D9)
+query error Error \[execution\]: .*escape
+SELECT '' LIKE '%' ESCAPE '%'
+
+# source: duckdb test/sql/function/string/test_like_escape.test
+# '\\' is two characters in a standard string literal
+query error Error \[execution\]: .*ESCAPE
+SELECT '%_' LIKE '%_' ESCAPE '\\'
+
+# source: duckdb test/sql/function/string/test_like_escape.test
+query error Error \[execution\]: .*ESCAPE
+SELECT '%_' LIKE '%_' ESCAPE '**'
+
+# source: duckdb test/sql/function/string/test_like_escape.test
+# the table strings(s, pat) as VALUES
+query T
+SELECT s FROM (VALUES ('abab', 'ab%'), ('aaa', 'a*_a'), ('aaa', '*%b'), ('bbb', 'a%')) AS strings(s, pat) WHERE pat LIKE 'a*%' ESCAPE '*'
+----
+bbb
+
+# source: duckdb test/sql/function/string/test_like_escape.test
+query T
+SELECT s FROM (VALUES ('abab', 'ab%'), ('aaa', 'a*_a'), ('aaa', '*%b'), ('bbb', 'a%')) AS strings(s, pat) WHERE s LIKE pat ESCAPE '*'
+----
+abab
+
+# source: duckdb test/sql/function/string/test_ilike.test
+query ????????
+SELECT 'aaa' ILIKE 'bbb', 'aaa' ILIKE 'aAa', 'aaa' ILIKE '%A', 'aaa' ILIKE 'A_a', 'aaa' ILIKE 'a_', 'ababac' ILIKE '%%%aBac', 'ababac' NOT ILIKE '%Abac', 'MÜHLEISEN' ILIKE 'mühleisen'
+----
+false true true true false true false true
+
+# source: duckdb test/sql/function/string/test_ilike.test
+# the table unicode_strings(s, pat) as VALUES
+query T
+SELECT s FROM (VALUES ('öäb', 'Ö%B'), ('aaÄ', 'A_ä'), ('aaa', '%b%')) AS unicode_strings(s, pat) WHERE s ILIKE pat
+----
+öäb
+aaÄ
+
+# source: duckdb test/sql/function/string/test_ilike_escape.test
+query ??????
+SELECT 'a%c' ILIKE 'a$%C' ESCAPE '$', 'A%C' ILIKE 'a$%c' ESCAPE '$', 'a%c' ILIKE 'a$%C' ESCAPE '/', NULL ILIKE 'a$%C' ESCAPE '/', 'a%c' ILIKE NULL ESCAPE '$', 'a%c' ILIKE 'a$%C' ESCAPE NULL
+----
+true true false NULL NULL NULL
+
+# source: duckdb test/sql/function/string/test_ilike_escape.test
+query error Error \[execution\]: .*ESCAPE
+SELECT 'a%c' ILIKE 'a$%C' ESCAPE '///'
+
+# source: duckdb test/sql/function/string/test_ilike_escape.test
+# the table tbl(str, pat) as VALUES; the escape comes from a column
+query error Error \[execution\]: .*ESCAPE
+SELECT str ILIKE pat ESCAPE str FROM (VALUES ('a%c', 'a$%C')) AS tbl(str, pat)
+
+# source: duckdb test/sql/function/string/like_unicode.test
+# the table t0(c0) as VALUES
+query I
+SELECT count(*) FROM (VALUES ('票'), ('t'), ('%'), ('丑'), ('多'), ('🦆')) AS t0(c0) WHERE c0 LIKE '_'
+----
+6
+
+# source: duckdb test/sql/function/string/like_unicode.test
+query ?????
+SELECT '🦆a🦆' LIKE '_a_', '🦆a🦆' ILIKE '_A_', 'BaB' ILIKE '_A_', '🦆🦆' ILIKE '_', '🦆🦆' ILIKE '__'
+----
+true true true false true
+
+# --- upper, lower and lengths ---
+
+# source: duckdb test/sql/function/string/test_caseconvert.test
+query TTTT
+SELECT upper('áaaá'), upper('ö'), lower('S̈'), upper('ω')
+----
+ÁAAÁ Ö s̈ Ω
+
+# source: duckdb test/sql/function/string/test_caseconvert.test
+# final sigma: simple case mapping keeps ς in lower and maps it to Σ in upper
+query TT
+SELECT upper('Αα Ββ Γγ Σσς Ωω'), lower('Αα Ββ Γγ Σσς Ωω')
+----
+ΑΑ ΒΒ ΓΓ ΣΣΣ ΩΩ αα ββ γγ σσς ωω
+
+# source: duckdb test/sql/function/string/test_caseconvert.test
+# the table strings(a, b) as VALUES
+query TT
+SELECT upper(a), lower(b) FROM (VALUES ('Hello', 'World'), ('HuLlD', NULL), ('MotörHead', 'RÄcks')) AS strings(a, b)
+----
+HELLO world
+HULLD NULL
+MOTÖRHEAD räcks
+
+# source: duckdb test/sql/function/string/test_length.test
+# the table strings(s) as VALUES
+query I
+SELECT length(s || ' ' || '🦆') FROM (VALUES ('hello'), ('world'), (NULL)) AS strings(s)
+----
+7
+7
+NULL
+
+# source: duckdb test/sql/function/string/test_length.test
+query II
+SELECT char_length('asdf'), CHARACTER_LENGTH('asdf')
+----
+4 4
+
+# --- substring and substr ---
+
+# source: postgres strings.sql
+# E021-06 substring expression
+query TT
+SELECT SUBSTRING('1234567890' FROM 3) AS a, SUBSTRING('1234567890' FROM 4 FOR 3) AS b
+----
+34567890 456
+
+# source: postgres strings.sql
+query TT
+SELECT SUBSTRING('string' FROM 2 FOR 2147483646) AS tring, SUBSTRING('string' FROM -10 FOR 2147483646) AS string
+----
+tring string
+
+# source: postgres strings.sql
+query error Error \[execution\]: .*negative substring length
+SELECT SUBSTRING('string' FROM -10 FOR -2147483646)
+
+# source: postgres strings.sql
+# the toasttest table as a CTE over repeat()
+query TT
+WITH toasttest(f1) AS (VALUES (repeat('1234567890', 10000))) SELECT substr(f1, -1, 5), substr(f1, 99995) FROM toasttest
+----
+123 567890
+
+# source: postgres strings.sql
+query error Error \[execution\]: .*negative substring length
+WITH toasttest(f1) AS (VALUES (repeat('1234567890', 10000))) SELECT substr(f1, 5, -1) FROM toasttest
+
+# source: duckdb test/sql/function/string/test_substring.test
+query TT
+SELECT substring('🦆ab', 1, 0), substring('abc', 1, 0)
+----
+(empty) (empty)
+
+# source: duckdb test/sql/function/string/test_substring.test
+# the table strings(s, off, length) as VALUES, its column length renamed len
+query TTT
+SELECT substring(s FROM 2 FOR 2), substring(s FROM off FOR len), substring('hello' FROM off FOR len) FROM (VALUES ('hello', 1, 2), ('world', 2, 3), ('b', 1, 1), (NULL, 2, 2)) AS strings(s, off, len)
+----
+el he he
+or orl ell
+(empty) b h
+NULL NULL el
+
+# source: duckdb test/sql/function/string/test_substring_utf8.test
+# the table strings(s) as a CTE
+query TTT
+WITH strings(s) AS (VALUES ('twoñthree₡four🦆end')) SELECT substring(s FROM 1 FOR 7), substring(s FROM 10 FOR 7), substring(s FROM 15 FOR 7) FROM strings
+----
+twoñthr ₡four🦆e 🦆end
+
+# source: duckdb test/sql/function/string/test_substring_utf8.test
+# DuckDB counts negative starts from the end ('🦆end'); here, as in PostgreSQL, positions -4 to -1 lie before the string
+query TTT
+WITH strings(s) AS (VALUES ('twoñthree₡four🦆end')) SELECT substr(s, -4, 4), substr(s, 0, 5), substr(s, 5) FROM strings
+----
+(empty) twoñ three₡four🦆end
+
+# source: duckdb test/sql/function/string/test_substring_utf8.test
+query TT
+WITH strings(s) AS (VALUES ('twoñthree₡four🦆end')) SELECT substr(s, -12345678, 12), substr(s, -2147483648, 2) FROM strings
+----
+(empty) (empty)
+
+# source: duckdb test/sql/function/string/test_substring_utf8.test
+# DuckDB takes a negative length as the characters before the start ('twoñ'); here it is an error, as in PostgreSQL
+query error Error \[execution\]: .*negative substring length
+SELECT substr('twoñthree₡four🦆end', 5, -5)
+
+# --- left and right ---
+
+# source: duckdb test/sql/function/string/test_left.test
+query TTTTT
+SELECT left('abcd', 0), left('abc', 1), left('abc', 2), left('abc', 3), left('abc', 4)
+----
+(empty) a ab abc abc
+
+# source: duckdb test/sql/function/string/test_left.test
+query TTTTT
+SELECT left('🦆ab', 0), left('🦆ab', -1), left('🦆ab', -2), left('🦆ab', -3), left('🦆ab', -4)
+----
+(empty) 🦆a 🦆 (empty) (empty)
+
+# source: duckdb test/sql/function/string/test_right.test
+query TTTTT
+SELECT right('🦆ab', 0), right('🦆ab', 1), right('🦆ab', 2), right('🦆ab', 3), right('🦆ab', 4)
+----
+(empty) b ab 🦆ab 🦆ab
+
+# source: duckdb test/sql/function/string/test_right.test
+# the table strings(a, b) as VALUES
+query T
+SELECT right(a, b) FROM (VALUES ('abcd', 0), ('abc', -1), ('abc', -2), ('abc', -3), ('abc', -4)) AS strings(a, b)
+----
+(empty)
+bc
+c
+(empty)
+(empty)
+
+# --- overlay ---
+
+# source: postgres strings.sql
+# T312 character overlay function
+query TTTT
+SELECT OVERLAY('abcdef' PLACING '45' FROM 4) AS abc45f, OVERLAY('yabadoo' PLACING 'daba' FROM 5) AS yabadaba, OVERLAY('yabadoo' PLACING 'daba' FROM 5 FOR 0) AS yabadabadoo, OVERLAY('babosa' PLACING 'ubb' FROM 2 FOR 4) AS bubba
+----
+abc45f yabadaba yabadabadoo bubba
+
+# source: duckdb test/sql/function/string/overlay.test
+query TTT
+SELECT overlay('abcdef' PLACING 'XXX' FROM 2), overlay('abcdef' PLACING 'XX' FROM 3 FOR 0), overlay('abcdef' PLACING 'Z' FROM 3 FOR 10)
+----
+aXXXef abXXcdef abZ
+
+# source: duckdb test/sql/function/string/overlay.test
+query TT
+SELECT overlay(NULL PLACING 'XX' FROM 2), overlay('abc' PLACING 'X' FROM 2 FOR CAST(NULL AS BIGINT))
+----
+NULL NULL
+
+# source: duckdb test/sql/function/string/overlay.test
+# DuckDB prepends for a start below 1; here it is an error (design D9)
+query error Error \[execution\]:
+SELECT overlay('33333rce' PLACING 'resou' FROM 0)
+
+# source: duckdb test/sql/function/string/overlay.test
+query error Error \[execution\]:
+SELECT overlay('abcdef' PLACING 'XY' FROM -1 FOR 2)
+
+# source: duckdb test/sql/function/string/overlay.test
+# DuckDB ignores a negative FOR ('resource'); here, as in PostgreSQL, the rest starts at a + n
+query T
+SELECT overlay('33333rce' PLACING 'resou' FROM 1 FOR -1)
+----
+resou33333rce
+
+# source: duckdb test/sql/function/string/overlay.test
+query TTT
+SELECT overlay('日本語テスト' PLACING 'XX' FROM 3), overlay('hello🌍world' PLACING 'X' FROM 6 FOR 1), overlay('café' PLACING 'X' FROM 4)
+----
+日本XXスト helloXworld cafX
+
+# source: duckdb test/sql/function/string/overlay.test
+query TTTT
+SELECT overlay('' PLACING 'abc' FROM 1), overlay('hello' PLACING '' FROM 3), overlay('' PLACING '' FROM 1), overlay('abc' PLACING 'XY' FROM 5)
+----
+abc hello (empty) abcXY
+
+# --- split_part ---
+
+# source: postgres strings.sql
+query TTTT
+SELECT split_part('', '@', 1), split_part('', '@', -1), split_part('joeuser@mydatabase', '', 1), split_part('joeuser@mydatabase', '', 2)
+----
+(empty) (empty) joeuser@mydatabase (empty)
+
+# source: postgres strings.sql
+query TT
+SELECT split_part('joeuser@mydatabase', '', -1), split_part('joeuser@mydatabase', '', -2)
+----
+joeuser@mydatabase (empty)
+
+# source: postgres strings.sql
+query error Error \[execution\]: .*field position
+SELECT split_part('joeuser@mydatabase', '@', 0)
+
+# source: postgres strings.sql
+query TTTT
+SELECT split_part('joeuser@mydatabase', '@@', 1), split_part('joeuser@mydatabase', '@@', 2), split_part('joeuser@mydatabase', '@', 1), split_part('joeuser@mydatabase', '@', 3)
+----
+joeuser@mydatabase (empty) joeuser (empty)
+
+# source: postgres strings.sql
+query TTTT
+SELECT split_part('@joeuser@mydatabase@', '@', 2), split_part('joeuser@mydatabase', '@', -1), split_part('joeuser@mydatabase', '@', -3), split_part('@joeuser@mydatabase@', '@', -2)
+----
+joeuser mydatabase (empty) mydatabase
+
+# source: duckdb test/sql/function/string/test_split_part.test
+query TTTT
+SELECT split_part('a,,b,,c', ',,', 2), split_part('a,b,c', '|', 1), split_part('a,b,c', ',', -2), split_part('a,b,c', ',', -5)
+----
+b a,b,c b (empty)
+
+# source: duckdb test/sql/function/string/test_split_part.test
+# DuckDB splits into characters for an empty delimiter ('b'); here, as in PostgreSQL, the string stays whole
+query TT
+SELECT split_part('a,b,c', '', 3), split_part('', '', 1)
+----
+(empty) (empty)
+
+# source: duckdb test/sql/function/string/test_split_part.test
+query TTT
+SELECT split_part(NULL, NULL, 1), split_part('a,b,c', NULL, 1), split_part('a,b,c', ',', NULL)
+----
+NULL NULL NULL
+
+# --- position, strpos, starts_with, ends_with, contains ---
+
+# source: postgres strings.sql
+# E021-11 position expression
+query II
+SELECT POSITION('4' IN '1234567890') AS a, POSITION('5' IN '1234567890') AS b
+----
+4 5
+
+# source: postgres strings.sql
+query IIIII
+SELECT strpos('abcdef', 'cd') AS pos_3, strpos('abcdef', 'xy') AS pos_0, strpos('abcdef', '') AS pos_1, strpos('', 'xy') AS pos_0, strpos('', '') AS pos_1
+----
+3 0 1 0 1
+
+# source: duckdb test/sql/function/string/test_instr.test
+# instr is not ours: position(x IN s) over the table strings(s) as VALUES
+query IIT
+SELECT position('he' IN s), position('o' IN s), s FROM (VALUES ('hello'), ('world'), ('b'), (NULL)) AS strings(s)
+----
+1 5 hello
+0 2 world
+0 0 b
+NULL NULL NULL
+
+# source: duckdb test/sql/function/string/test_contains_utf8.test
+# the table strings(s) as VALUES; position (an addition) counts characters, not bytes
+query ??I
+SELECT contains(s, 'á'), contains(s, '₡ four 🦆 e'), position('🦆' IN s) FROM (VALUES ('átomo'), ('olá mundo'), ('你好世界'), ('two ñ three ₡ four 🦆 end')) AS strings(s)
+----
+true false 0
+true false 0
+false false 0
+false true 20
+
+# source: duckdb test/sql/function/string/test_starts_with_function_utf8.test
+# the table strings(s) as VALUES
+query ??
+SELECT starts_with(s, 'á'), starts_with(s, '你好世界') FROM (VALUES ('átomo'), ('olá mundo'), ('你好世界'), ('two ñ three ₡ four 🦆 end')) AS strings(s)
+----
+true false
+false false
+false true
+false false
+
+# source: duckdb test/sql/function/string/test_starts_with_function.test
+query ?????
+SELECT starts_with('hello world', 'hello '), starts_with('hello world', 'hello worl'), starts_with('hello world', 'hello wora'), starts_with('hello world', 'ha'), starts_with('', 'a')
+----
+true true false false false
+
+# source: duckdb test/sql/function/string/test_starts_with_function.test
+# the table strings(s) as VALUES
+query ??
+SELECT starts_with(s, 'he'), starts_with(s, NULL) FROM (VALUES ('hello'), ('world'), ('h'), (NULL)) AS strings(s)
+----
+true NULL
+false NULL
+false NULL
+NULL NULL
+
+# source: duckdb test/sql/function/string/test_suffix.test
+# suffix is DuckDB's other name for ends_with
+query ??????
+SELECT ends_with('abcd', 'd'), ends_with('abcd', 'abcd'), ends_with('abcd', 'X'), ends_with('', 'aaa'), ends_with('aaa', ''), ends_with(NULL, 'aaa')
+----
+true true false false true NULL
+
+# source: duckdb test/sql/function/string/test_contains.test
+query ?????
+SELECT contains('hello world', 'o w'), contains('hello world', 'hello wora'), contains('hello', ''), contains('', ''), contains(NULL, '')
+----
+true false true true NULL
+
+# --- trim, btrim, ltrim, rtrim ---
+
+# source: postgres strings.sql
+# E021-09 trim function
+query TTT
+SELECT TRIM(BOTH FROM '  bunch o blanks  ') || '|' AS a, TRIM(LEADING FROM '  bunch o blanks  ') || '|' AS b, '|' || TRIM(TRAILING FROM '  bunch o blanks  ') AS c
+----
+bunch o blanks| bunch o blanks  | |  bunch o blanks
+
+# source: postgres strings.sql
+query T
+SELECT TRIM(BOTH 'x' FROM 'xxxxxsome Xsxxxxx') AS some_xs
+----
+some Xs
+
+# source: duckdb test/sql/function/string/test_trim.test
+# results wrapped in '|' to show the spaces
+query TTTTTT
+SELECT ltrim('') || '|', ltrim(' Leading') || '|', ltrim(' Both ') || '|', '|' || rtrim(' Both '), ltrim(NULL), ltrim('     ') || '|'
+----
+| Leading| Both | | Both NULL |
+
+# source: duckdb test/sql/function/string/test_trim.test
+query TTTT
+SELECT '|' || trim(' Both ') || '|', '|' || trim('     ') || '|', trim(''), trim(NULL)
+----
+|Both| || (empty) NULL
+
+# source: duckdb test/sql/function/string/test_trim.test
+query TTTTTTT
+SELECT ltrim('', 'ho'), ltrim('hello', 'ho'), ltrim('papapapa', 'pa'), ltrim('blaHblabla', 'bla'), ltrim('blabla', NULL), ltrim(NULL, 'blabla'), ltrim('blabla', '')
+----
+(empty) ello (empty) Hblabla NULL NULL blabla
+
+# source: duckdb test/sql/function/string/test_trim.test
+# DuckDB's trim(s, chars) is btrim(s, chars) here; the table trim_test(a, b) as VALUES
+query TTT
+SELECT ltrim(a, b), rtrim(a, b), btrim(a, b) FROM (VALUES ('hello', 'ho'), ('test', 't'), ('mühleisen', 'mün'), (NULL, ' '), ('', NULL), ('', ''), (NULL, NULL)) AS trim_test(a, b)
+----
+ello hell ell
+est tes es
+hleisen mühleise hleise
+NULL NULL NULL
+NULL NULL NULL
+(empty) (empty) (empty)
+NULL NULL NULL
+
+# source: duckdb test/sql/function/string/test_trim.test
+# the trim(... FROM ...) forms of the cases above
+query TTT
+SELECT trim(LEADING 'mün' FROM 'mühleisen'), trim(TRAILING 'mün' FROM 'mühleisen'), trim('bla' FROM 'blaHblabla')
+----
+hleisen mühleise H
+
+# --- lpad, rpad, repeat ---
+
+# source: postgres strings.sql
+# additional string functions
+query TTTT
+SELECT lpad('hi', 5, 'xy'), '|' || lpad('hi', 5), lpad('hi', -5, 'xy'), lpad('hello', 2)
+----
+xyxhi |   hi (empty) he
+
+# source: postgres strings.sql
+query T
+SELECT lpad('hi', 5, '')
+----
+hi
+
+# source: postgres strings.sql
+query TTTT
+SELECT rpad('hi', 5, 'xy'), rpad('hi', 5) || '|', rpad('hi', -5, 'xy'), rpad('hello', 2)
+----
+hixyx hi   | (empty) he
+
+# source: duckdb test/sql/function/string/test_pad.test
+query TTTTTTT
+SELECT lpad(NULL, 7, '-'), lpad('Base', NULL, '-'), lpad('Base', 7, NULL), rpad(NULL, 7, '-'), rpad('Base', NULL, '-'), rpad('Base', 7, NULL), rpad(NULL, NULL, NULL)
+----
+NULL NULL NULL NULL NULL NULL NULL
+
+# source: duckdb test/sql/function/string/test_pad.test
+# DuckDB fails for an empty fill; here, as in PostgreSQL, s is cut to n (design D9)
+query TTTT
+SELECT lpad('Base', 7, '-'), lpad('Base', 2, ''), lpad('Hello', 10, ''), rpad('Base', -1, '-')
+----
+---Base Ba Hello (empty)
+
+# source: duckdb test/sql/function/string/test_pad.test
+query TTTT
+SELECT lpad('Base', 7, '-|'), lpad('Base', 6, '-|'), rpad('Base', 5, '-|'), rpad('Base', 4, '-|')
+----
+-|-Base -|Base Base- Base
+
+# source: duckdb test/sql/function/string/test_pad.test
+query TTT
+SELECT lpad('MotörHead', 16, 'RÄcks'), rpad('MotörHead', 12, 'RÄcks'), lpad('MotörHead', 10, 'RÄcks')
+----
+RÄcksRÄMotörHead MotörHeadRÄc RMotörHead
+
+# source: duckdb test/sql/function/string/test_pad.test
+query TT
+SELECT lpad('ab', 7, 'xy😀'), rpad('ab', 7, 'xy😀')
+----
+xy😀xyab abxy😀xy
+
+# source: duckdb test/sql/function/string/test_pad.test
+query error Error \[execution\]: .*too long
+SELECT lpad('', 1100000000, '😀')
+
+# source: duckdb test/sql/function/string/test_pad.test
+query error Error \[execution\]: .*too long
+SELECT rpad('😀😀', 1073741824, '😀')
+
+# source: duckdb test/sql/function/string/test_repeat.test
+query TTTTTTT
+SELECT repeat(NULL, NULL), repeat(NULL, 3), repeat('MySQL', NULL), repeat('', 3), repeat('MotörHead', 2), repeat('Hello', -1), repeat('', 99)
+----
+NULL NULL NULL (empty) MotörHeadMotörHead (empty) (empty)
+
+# --- concat and concat_ws ---
+
+# source: duckdb test/sql/function/string/test_concat.test
+query TTT
+SELECT concat('hello'), concat('hello', 33, 22), concat('hello', 33, NULL, 22, NULL)
+----
+hello hello3322 hello3322
+
+# source: duckdb test/sql/function/string/test_concat.test
+# the table strings(s) as VALUES
+query TT
+SELECT concat('hello', '|', s), s || ' ' || '🦆' FROM (VALUES ('hello'), ('world'), (NULL)) AS strings(s)
+----
+hello|hello hello 🦆
+hello|world world 🦆
+hello| NULL
+
+# source: duckdb test/sql/function/string/test_concat.test
+query error Error \[binding\]: .*concat
+SELECT concat()
+
+# source: duckdb test/sql/function/string/test_concat_ws.test
+# the table strings(a, b) as VALUES
+query TTT
+SELECT concat_ws('@', 'PREFIX', b), concat_ws(a, b, 'SUFFIX'), concat_ws(b, '[', ']') FROM (VALUES ('Hello', 'World'), ('HuLlD', NULL), ('MotörHead', 'RÄcks')) AS strings(a, b)
+----
+PREFIX@World WorldHelloSUFFIX [World]
+PREFIX SUFFIX NULL
+PREFIX@RÄcks RÄcksMotörHeadSUFFIX [RÄcks]
+
+# source: duckdb test/sql/function/string/test_concat_ws.test
+query TTTTT
+SELECT concat_ws(',', 'hello'), concat_ws(NULL, 'hello'), concat_ws(',', NULL), concat_ws(',', '', ''), concat_ws(',', NULL, NULL, 'hello')
+----
+hello NULL (empty) , hello
+
+# source: duckdb test/sql/function/string/test_concat_ws.test
+query error Error \[binding\]: .*concat_ws
+SELECT concat_ws(',')
+
+# --- replace, translate, reverse, initcap ---
+
+# source: postgres strings.sql
+query TTT
+SELECT replace('abcdef', 'de', '45') AS abc45f, replace('yabadabadoo', 'ba', '123') AS ya123da123doo, replace('yabadoo', 'bad', '') AS yaoo
+----
+abc45f ya123da123doo yaoo
+
+# source: duckdb test/sql/function/string/test_replace.test
+query TTTT
+SELECT replace('This is the main test string', NULL, 'ALT'), replace(NULL, 'main', 'ALT'), replace('This is the main test string', 'main', 'larger-main'), replace('aaaaaaa', 'a', '0123456789')
+----
+NULL NULL This is the larger-main test string 0123456789012345678901234567890123456789012345678901234567890123456789
+
+# source: duckdb test/sql/function/string/test_replace.test
+# the table strings(a, b) as VALUES
+query TT
+SELECT replace(a, 'l', '-'), replace(b, 'Ä', '--') FROM (VALUES ('Hello', 'World'), ('HuLlD', NULL), ('MotörHead', 'RÄcks'), ('', NULL)) AS strings(a, b)
+----
+He--o World
+HuL-D NULL
+MotörHead R--cks
+(empty) NULL
+
+# source: postgres strings.sql
+query TTT
+SELECT translate('', '14', 'ax'), translate('12345', '14', 'ax'), translate('12345', '134', 'a')
+----
+(empty) a23x5 a25
+
+# source: duckdb test/sql/function/string/test_translate.test
+query TTTT
+SELECT translate('abcde', 'aabcc', '14235'), translate('https://dxyzdb.org', 'zyx.orghttps:/', 'kcu'), translate('hacCo worcd', 'acC', 'ellaabb'), translate(NULL, 'main', 'ALT')
+----
+123de duckdb hello world NULL
+
+# source: duckdb test/sql/function/string/test_translate.test
+query TTT
+SELECT translate('MotörHeadΩ', 'aeΩ', 'eÄ'), translate('This is 🐱.', '🐱', '🦆'), translate('Äañt₡Xá你好世界我', 'ñá世界我xyz', 'naDBá')
+----
+MotörHÄed This is 🦆. Äant₡Xa你好DBá
+
+# source: duckdb test/sql/function/string/test_reverse.test
+query TTTT
+SELECT reverse(''), reverse('Hello'), reverse('MotörHead'), reverse(NULL)
+----
+(empty) olleH daeHrötoM NULL
+
+# source: postgres strings.sql
+query T
+SELECT initcap('hi THOMAS')
+----
+Hi Thomas
+
+# --- ascii and chr ---
+
+# source: postgres strings.sql
+query II
+SELECT ascii('x'), ascii('')
+----
+120 0
+
+# source: postgres strings.sql
+query error Error \[execution\]: .*chr
+SELECT chr(0)
+
+# source: duckdb test/sql/function/string/test_ascii.test
+query IIIIIII
+SELECT ascii('a'), ascii('ABC'), ascii('Ω'), ascii('ΩΩ'), ascii('Ä'), ascii('5'), ascii(NULL)
+----
+97 65 937 937 196 53 NULL
+
+# source: duckdb test/sql/function/string/test_ascii.test
+query TTTT
+SELECT chr(97), chr(196), chr(937), chr(NULL)
+----
+a Ä Ω NULL
+
+# source: duckdb test/sql/function/string/test_ascii.test
+query error Error \[execution\]: .*chr
+SELECT chr(-10)
+
+# source: duckdb test/sql/function/string/test_ascii.test
+query error Error \[execution\]: .*chr
+SELECT chr(1073741824)

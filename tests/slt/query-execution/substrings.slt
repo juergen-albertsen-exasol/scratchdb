@@ -1,0 +1,59 @@
+# spec: openspec/specs/query-execution/spec.md — Substrings
+
+# Scenario: Both spellings of substring
+query TTTTTTT
+SELECT substring('hello' FROM 2 FOR 3) AS a, substring('hello', 2, 3) AS b, substr('hello', 2, 3) AS c, substring('hello' FROM 2) AS d, substr('hello', 2) AS e, substring('hello' FOR 2) AS f, substring('日本語', 2, 1) AS g
+----
+ell ell ell ello ello he 本
+
+# Scenario: Positions outside the string
+query TTTTT
+SELECT substring('hello', 0, 2) AS a, substring('hello', -1, 3) AS b, substring('hello', 4, 10) AS c, substring('hello', 9) AS d, substring('hello', 2, 0) AS e
+----
+h h lo (empty) (empty)
+
+# Scenario: Negative substring length
+query error Error \[execution\]: .*negative substring length
+SELECT substring('hello', 2, -1)
+
+# Scenario: NULL arguments of substring
+query TTT
+SELECT substring(NULL, 1, 2) AS a, substring('hello', NULL, 2) AS b, substring('hello' FROM 1 FOR NULL) AS c
+----
+NULL NULL NULL
+
+# Scenario: left and right
+query TTTTTTT
+SELECT left('héllo', 2) AS a, right('hello', 2) AS b, left('hello', -2) AS c, right('hello', -2) AS d, right('abc', 5) AS e, left('hello', -10) AS f, left(NULL, 2) AS g
+----
+hé lo hel llo abc (empty) NULL
+
+# Scenario: overlay
+query TTTT
+SELECT overlay('hello' PLACING 'XX' FROM 2 FOR 3) AS a, overlay('hello' PLACING 'XX' FROM 2) AS b, overlay('hello' PLACING 'XX' FROM 9 FOR 1) AS c, overlay('日本語' PLACING 'x' FROM 2 FOR 1) AS d
+----
+hXXo hXXlo helloXX 日x語
+
+query error Error \[execution\]:
+SELECT overlay('hello' PLACING 'XX' FROM 0 FOR 1)
+
+# Scenario: split_part
+query TTTTTT
+SELECT split_part('a,b,c', ',', 2) AS a, split_part('a,b,c', ',', -1) AS b, split_part('a,b,c', ',', -3) AS c, split_part('a,b', ',', 5) AS d, split_part('a,b', '', 1) AS e, split_part('', ',', 1) AS f
+----
+b c a (empty) a,b (empty)
+
+query error Error \[execution\]: .*field position
+SELECT split_part('a,b', ',', 0)
+
+# Scenario: Argument types of substring functions
+query error Error \[type\]: .*substring
+SELECT substring('hello', 1.5)
+
+query error Error \[type\]: .*left
+SELECT left(5, 1)
+
+query T
+SELECT substr('hello', CAST(2 AS SMALLINT), CAST(2 AS TINYINT))
+----
+el

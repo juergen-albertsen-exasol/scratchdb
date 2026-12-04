@@ -6,11 +6,17 @@ SELECT upper('aBc') AS u, LOWER('aBc') AS l, length('héllo') AS n, upper(NULL) 
 ----
 ABC abc 5 NULL
 
-# Scenario: Only ASCII letters change case
-query T
-SELECT upper('é') AS u
+# Scenario: Non-ASCII letters change case
+query TTTTTTT
+SELECT upper('é') AS a, lower('ÉTÉ') AS b, upper('ß') AS c, lower('İ') AS d, upper('ǆ') AS e, lower('ǅ') AS f, upper('日本') AS g
 ----
-é
+É été ß i Ǆ ǆ 日本
+
+# Scenario: Case mapping may change the byte length
+query TII
+SELECT upper('ı') AS a, octet_length('ı') AS b, octet_length(upper('ı')) AS c
+----
+I 2 1
 
 # Scenario: Unknown function and wrong arguments
 query error Error \[binding\]: .*nosuchfn

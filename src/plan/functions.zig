@@ -8,7 +8,15 @@ pub const abi = @import("scratchdb-extension").abi;
 const SqlType = types.SqlType;
 
 /// Built-in scalar functions (the binder's table must match).
-pub const scalar_names = [_][]const u8{ "upper", "lower", "length", "coalesce", "nullif", "typeof", "date_part", "date_trunc", "make_date", "make_time", "make_timestamp", "timezone", "make_timestamptz", "now", "current_setting" };
+pub const scalar_names = [_][]const u8{
+    "upper",           "lower",        "length",      "coalesce",         "nullif",    "typeof",           "date_part",
+    "date_trunc",      "make_date",    "make_time",   "make_timestamp",   "timezone",  "make_timestamptz", "now",
+    "current_setting", "octet_length", "char_length", "character_length", "substring", "substr",           "left",
+    "right",           "overlay",      "split_part",  "strpos",           "position",  "starts_with",      "ends_with",
+    "contains",        "btrim",        "trim",        "ltrim",            "rtrim",     "lpad",             "rpad",
+    "repeat",          "concat",       "concat_ws",   "replace",          "translate", "reverse",          "initcap",
+    "ascii",           "chr",
+};
 /// Built-in aggregate functions.
 pub const aggregate_names = [_][]const u8{ "count", "sum", "avg", "min", "max" };
 /// Names of functions later steps add, reported as not supported yet and

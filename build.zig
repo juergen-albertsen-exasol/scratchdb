@@ -284,6 +284,12 @@ pub fn build(b: *std.Build) void {
     fixtures.setCwd(b.path("."));
     b.step("fixtures", "Regenerate the Parquet test fixtures in testdata/ (needs uv)").dependOn(&fixtures.step);
 
+    // zig build unicode: regenerate the Unicode case table (needs uv and
+    // network; not in check, the generated file is committed).
+    const unicode = b.addSystemCommand(&.{ "uv", "run", "--quiet", "--script", "scripts/unicode.py", "src/types/unicode_case.zig" });
+    unicode.setCwd(b.path("."));
+    b.step("unicode", "Regenerate the Unicode case table in src/types/ (needs uv, network)").dependOn(&unicode.step);
+
     // zig build check: the full gate.
     const check = b.step("check", "Full gate: docs, fmt, tests, openspec validate");
     const docs = b.addSystemCommand(&.{ "bash", "scripts/check-docs.sh" });

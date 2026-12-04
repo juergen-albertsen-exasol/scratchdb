@@ -14,6 +14,8 @@ const decorrelate = @import("decorrelate.zig");
 const parquet = @import("../parquet.zig");
 const fs = @import("../fs.zig");
 const SqlType = types.SqlType;
+/// Argument kinds of the functions the binder checks by signature.
+const ArgKind = enum { text, int, any };
 const Value = types.Value;
 const Diagnostic = types.Diagnostic;
 const decimal = types.decimal;
@@ -257,6 +259,7 @@ fn firstColumn(e: *const ast.Expr) ?*const ast.Expr {
         },
         .call => |x| firstOf(x.args),
         .between => |x| firstColumn(x.operand) orelse firstColumn(x.low) orelse firstColumn(x.high),
+        .like => |x| firstColumn(x.operand) orelse firstColumn(x.pattern) orelse if (x.escape) |e2| firstColumn(e2) else null,
         .in_list => |x| firstColumn(x.operand) orelse firstOf(x.items),
         // A subquery's columns are its own.
         .subquery, .exists => null,
@@ -290,6 +293,7 @@ fn collectColumns(a: std.mem.Allocator, e: *const ast.Expr, out: *std.ArrayList(
         },
         .call => |x| return collectAll(a, x.args, out),
         .between => |x| return try collectColumns(a, x.operand, out) and try collectColumns(a, x.low, out) and try collectColumns(a, x.high, out),
+        .like => |x| return try collectColumns(a, x.operand, out) and try collectColumns(a, x.pattern, out) and (if (x.escape) |e2| try collectColumns(a, e2, out) else true),
         .in_list => |x| return try collectColumns(a, x.operand, out) and try collectAll(a, x.items, out),
         .subquery, .exists, .in_subquery, .quantified => return false,
     }
@@ -2104,6 +2108,7 @@ const Binder = struct {
                 return b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .not = both } });
             },
             .in_list => |x| return b.inList(x.operand, x.items, x.negated, scope, span),
+            .like => |x| return b.likeExpr(x.operand, x.pattern, x.escape, x.negated, x.insensitive, scope, span),
             .subquery => |q| {
                 const inner = try b.subqueryQuery(q, scope);
                 try b.oneColumn(inner.query, "a scalar subquery");
@@ -2698,7 +2703,16 @@ const Binder = struct {
         if (c.nulls != .default) return b.nullsError(c);
         if (builtinAggregate(fname)) |f| return b.aggregateCall(f, c, scope, span);
         // `f` null: folded at bind time.
-        const Known = struct { name: []const u8, f: ?bound.Function, min: usize, max: usize };
+        // `args`: the kinds of the arguments (the last repeats) of
+        // functions checked generically, returning `result`.
+        const Known = struct { name: []const u8, f: ?bound.Function, min: usize, max: usize, args: []const ArgKind = &.{}, result: SqlType = .varchar };
+        const sig_t: []const ArgKind = &.{.text};
+        const sig_tt: []const ArgKind = &.{ .text, .text };
+        const sig_ttt: []const ArgKind = &.{ .text, .text, .text };
+        const sig_ti: []const ArgKind = &.{ .text, .int };
+        const sig_tii: []const ArgKind = &.{ .text, .int, .int };
+        const sig_tit: []const ArgKind = &.{ .text, .int, .text };
+        const many = std.math.maxInt(usize);
         const known = [_]Known{
             .{ .name = "upper", .f = .upper, .min = 1, .max = 1 },
             .{ .name = "lower", .f = .lower, .min = 1, .max = 1 },
@@ -2715,6 +2729,35 @@ const Binder = struct {
             .{ .name = "make_timestamptz", .f = .make_timestamptz, .min = 6, .max = 7 },
             .{ .name = "now", .f = null, .min = 0, .max = 0 },
             .{ .name = "current_setting", .f = null, .min = 1, .max = 1 },
+            .{ .name = "octet_length", .f = .octet_length, .min = 1, .max = 1 },
+            .{ .name = "char_length", .f = .length, .min = 1, .max = 1, .args = sig_t, .result = .bigint },
+            .{ .name = "character_length", .f = .length, .min = 1, .max = 1, .args = sig_t, .result = .bigint },
+            .{ .name = "substring", .f = .substring, .min = 2, .max = 3, .args = sig_tii },
+            .{ .name = "substr", .f = .substring, .min = 2, .max = 3, .args = sig_tii },
+            .{ .name = "left", .f = .left, .min = 2, .max = 2, .args = sig_ti },
+            .{ .name = "right", .f = .right, .min = 2, .max = 2, .args = sig_ti },
+            .{ .name = "overlay", .f = .overlay, .min = 3, .max = 4, .args = &.{ .text, .text, .int, .int } },
+            .{ .name = "split_part", .f = .split_part, .min = 3, .max = 3, .args = &.{ .text, .text, .int } },
+            .{ .name = "strpos", .f = .strpos, .min = 2, .max = 2, .args = sig_tt, .result = .bigint },
+            .{ .name = "position", .f = .strpos, .min = 2, .max = 2, .args = sig_tt, .result = .bigint },
+            .{ .name = "starts_with", .f = .starts_with, .min = 2, .max = 2, .args = sig_tt, .result = .boolean },
+            .{ .name = "ends_with", .f = .ends_with, .min = 2, .max = 2, .args = sig_tt, .result = .boolean },
+            .{ .name = "contains", .f = .contains, .min = 2, .max = 2, .args = sig_tt, .result = .boolean },
+            .{ .name = "btrim", .f = .btrim, .min = 1, .max = 2, .args = sig_tt },
+            .{ .name = "trim", .f = .btrim, .min = 1, .max = 2, .args = sig_tt },
+            .{ .name = "ltrim", .f = .ltrim, .min = 1, .max = 2, .args = sig_tt },
+            .{ .name = "rtrim", .f = .rtrim, .min = 1, .max = 2, .args = sig_tt },
+            .{ .name = "lpad", .f = .lpad, .min = 2, .max = 3, .args = sig_tit },
+            .{ .name = "rpad", .f = .rpad, .min = 2, .max = 3, .args = sig_tit },
+            .{ .name = "repeat", .f = .repeat, .min = 2, .max = 2, .args = sig_ti },
+            .{ .name = "concat", .f = .concat, .min = 1, .max = many, .args = &.{.any} },
+            .{ .name = "concat_ws", .f = .concat_ws, .min = 2, .max = many, .args = &.{ .text, .any } },
+            .{ .name = "replace", .f = .replace, .min = 3, .max = 3, .args = sig_ttt },
+            .{ .name = "translate", .f = .translate, .min = 3, .max = 3, .args = sig_ttt },
+            .{ .name = "reverse", .f = .reverse, .min = 1, .max = 1, .args = sig_t },
+            .{ .name = "initcap", .f = .initcap, .min = 1, .max = 1, .args = sig_t },
+            .{ .name = "ascii", .f = .ascii, .min = 1, .max = 1, .args = sig_t, .result = .bigint },
+            .{ .name = "chr", .f = .chr, .min = 1, .max = 1, .args = &.{.int} },
         };
         comptime {
             // One list of built-in names: extensions may not take them.
@@ -2741,6 +2784,7 @@ const Binder = struct {
         }
         const args = try b.arena.alloc(*const bound.Expr, args_ast.len);
         for (args_ast, args) |a, *o| o.* = try b.expr(a, scope);
+        if (k.args.len > 0) return b.checkedCall(k.f.?, k.name, k.args, args, k.result, span);
 
         const f = k.f orelse {
             // The statement's start (design D5 of time-zones).
@@ -2751,14 +2795,14 @@ const Binder = struct {
             return b.constant(.varchar, .{ .varchar = try std.fmt.allocPrint(b.arena, "{f}", .{t}) }, span);
         };
         switch (f) {
-            .upper, .lower, .length => {
-                // `length` also counts the bytes of a `BYTEA`.
-                const bytes = f == .length and args[0].type == .bytea;
+            .upper, .lower, .length, .octet_length => {
+                // `length` and `octet_length` also count the bytes of a `BYTEA`.
+                const bytes = (f == .length or f == .octet_length) and args[0].type == .bytea;
                 if (args[0].type != .varchar and args[0].type != .null and !bytes) {
                     return b.d.fail(.type, "function {s} needs a VARCHAR argument, not {f}", .{ k.name, args[0].type });
                 }
                 if (!bytes) args[0] = try b.coerce(args[0], .varchar);
-                const result: SqlType = if (f == .length) .bigint else .varchar;
+                const result: SqlType = if (f == .length or f == .octet_length) .bigint else .varchar;
                 return b.newExpr(.{ .type = result, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
             },
             .coalesce, .nullif => {
@@ -2768,6 +2812,7 @@ const Binder = struct {
                 return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
             },
             .date_part, .date_trunc => return b.dateFieldCall(f, k.name, args, span),
+            else => return b.d.fail(.internal, "function {s} has no binding", .{k.name}),
             .at_time_zone => return b.atTimeZone(args[1], args[0], "timezone", span),
             .make_date, .make_time, .make_timestamp, .make_timestamptz => {
                 // Integers as BIGINT; the second keeps its decimal digits or
@@ -2793,6 +2838,55 @@ const Binder = struct {
                 return b.newExpr(.{ .type = result, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
             },
         }
+    }
+
+    /// A call checked by its signature (design D2 of
+    /// like-and-string-functions): `text` arguments are `VARCHAR` (or NULL
+    /// or a quoted literal), `int` ones any integer type (or a literal),
+    /// cast to `BIGINT`, `any` ones anything but a list.
+    fn checkedCall(b: *Binder, f: bound.Function, name: []const u8, kinds: []const ArgKind, args: []*const bound.Expr, result: SqlType, span: ast.Span) Error!*const bound.Expr {
+        for (args, 0..) |*a, i| {
+            switch (kinds[@min(i, kinds.len - 1)]) {
+                .text => a.* = try b.textArgument(a.*, name),
+                .int => {
+                    if (a.*.untyped) a.* = try b.adaptTo(a.*, .bigint);
+                    if (a.*.type != .null and !a.*.type.isInteger()) {
+                        return b.d.fail(.type, "function {s} needs an integer argument, not {f}", .{ name, a.*.type });
+                    }
+                    a.* = try b.coerce(a.*, .bigint);
+                },
+                .any => {
+                    try b.refuseList(a.*.type, "concatenating", span);
+                    if (a.*.untyped) a.* = try b.coerce(a.*, .varchar);
+                },
+            }
+        }
+        return b.newExpr(.{ .type = result, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+    }
+
+    /// A `VARCHAR` argument of `what`: a quoted literal or NULL adapts.
+    fn textArgument(b: *Binder, e: *const bound.Expr, what: []const u8) Error!*const bound.Expr {
+        if (e.type != .varchar and e.type != .null) {
+            return b.d.fail(.type, "{s} needs a VARCHAR argument, not {f}", .{ what, e.type });
+        }
+        return b.coerce(e, .varchar);
+    }
+
+    /// `s [NOT] LIKE|ILIKE p [ESCAPE e]`: a call of `like` or `ilike` with
+    /// three `VARCHAR` arguments, under `NOT` when negated; a NULL constant
+    /// argument makes it NULL.
+    fn likeExpr(b: *Binder, operand: *const ast.Expr, pattern: *const ast.Expr, escape: ?*const ast.Expr, negated: bool, insensitive: bool, scope: Scope, span: ast.Span) Error!*const bound.Expr {
+        const what = if (insensitive) "ILIKE" else "LIKE";
+        const args = try b.arena.alloc(*const bound.Expr, 3);
+        args[0] = try b.textArgument(try b.expr(operand, scope), what);
+        args[1] = try b.textArgument(try b.expr(pattern, scope), what);
+        args[2] = if (escape) |e| try b.textArgument(try b.expr(e, scope), what) else try b.constant(.varchar, .{ .varchar = "\\" }, span);
+        for (args) |a| {
+            if (a.kind == .constant and a.kind.constant == .null) return b.constant(.boolean, .null, span);
+        }
+        const call_expr = try b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .call = .{ .function = if (insensitive) .ilike else .like, .args = args } } });
+        if (!negated) return call_expr;
+        return b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .not = call_expr } });
     }
 
     /// A zone named by a constant: an `execution` failure if unknown (the
@@ -3572,6 +3666,48 @@ test "dates, times and intervals: refused forms" {
     try expectError("SELECT date_part('fortnight', DATE '2024-01-01')", .binding, &.{"fortnight"});
     try expectError("SELECT sum(d) FROM (VALUES (DATE '2024-01-01')) AS t(d)", .type, &.{ "sum", "DATE" });
     try expectError("SELECT count(*) OVER (ORDER BY d RANGE 1 PRECEDING) FROM (VALUES (DATE '2024-01-01')) AS t(d)", .type, &.{ "RANGE", "INTERVAL" });
+}
+
+test "LIKE: text operands, NULL folding, NOT" {
+    try expectError("SELECT 123 LIKE '1%'", .type, &.{ "LIKE", "BIGINT" });
+    try expectError("SELECT X'61' LIKE 'a'", .type, &.{ "LIKE", "BYTEA" });
+    try expectError("SELECT 'a' ILIKE 1", .type, &.{"ILIKE"});
+    try expectError("SELECT 'a' LIKE 'a' ESCAPE true", .type, &.{ "LIKE", "BOOLEAN" });
+    try expectColumns("SELECT 'a' LIKE 'a' AS l, NULL LIKE 'a' AS n", "l | n", "BOOLEAN | BOOLEAN");
+    {
+        const r = try bindSql("SELECT 'a' LIKE NULL, 'a' NOT ILIKE 'b', s LIKE 'x' FROM (VALUES ('a')) AS t(s)");
+        defer freeBound(r);
+        const p = r.plan.?.query.projections;
+        try testing.expectEqual(Value.null, p[0].kind.constant);
+        try testing.expectEqual(bound.Function.ilike, p[1].kind.not.kind.call.function);
+        const c = p[2].kind.call;
+        try testing.expectEqual(bound.Function.like, c.function);
+        try testing.expectEqualStrings("\\", c.args[2].kind.constant.varchar);
+    }
+}
+
+test "string functions: signatures, aliases and errors" {
+    try expectColumns(
+        "SELECT substr('ab', 1), strpos('a', 'a'), starts_with('a', ''), char_length('a'), octet_length(X'01'), concat(1, true), chr(65), lpad('a', '3')",
+        "substr('ab', 1) | strpos('a', 'a') | starts_with('a', '') | char_length('a') | octet_length(X'01') | concat(1, true) | chr(65) | lpad('a', '3')",
+        "VARCHAR | BIGINT | BOOLEAN | BIGINT | BIGINT | VARCHAR | VARCHAR | VARCHAR",
+    );
+    try expectError("SELECT substring('hello', 1.5)", .type, &.{ "substring", "integer" });
+    try expectError("SELECT left(5, 1)", .type, &.{ "left", "VARCHAR" });
+    try expectError("SELECT char_length(X'01')", .type, &.{ "char_length", "BYTEA" });
+    try expectError("SELECT repeat('a', 'x')", .type, &.{"x"});
+    try expectError("SELECT concat()", .binding, &.{"concat"});
+    try expectError("SELECT concat_ws(',')", .binding, &.{"concat_ws"});
+    try expectError("SELECT substring('a')", .binding, &.{"substring"});
+    try expectError("SELECT split_part('a', 'b', 1, 2)", .binding, &.{"split_part"});
+    {
+        // Small integers are cast to BIGINT.
+        const r = try bindSql("SELECT substr('hello', CAST(2 AS SMALLINT))");
+        defer freeBound(r);
+        const c = r.plan.?.query.projections[0].kind.call;
+        try testing.expectEqual(bound.Function.substring, c.function);
+        try testing.expect(c.args[1].type.eql(.bigint));
+    }
 }
 
 fn expectColumns(sql: []const u8, expected_names: []const u8, expected_types: []const u8) !void {

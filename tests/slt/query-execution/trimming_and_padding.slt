@@ -1,0 +1,32 @@
+# spec: openspec/specs/query-execution/spec.md — Trimming and padding
+
+# Scenario: trim forms
+query TTTTTT
+SELECT trim('  a  ') || '|' AS a, trim(LEADING FROM '  a  ') || '|' AS b, trim(TRAILING 'ab' FROM 'xabba') AS c, trim('ab' FROM 'abxba') AS d, trim(BOTH FROM '  a  ') || '|' AS e, trim(NULL) AS f
+----
+a| a  | x x a| NULL
+
+# Scenario: btrim, ltrim and rtrim
+query TTTTTT
+SELECT btrim('xax', 'x') AS a, btrim('  a  ') AS b, ltrim('xyxa', 'xy') AS c, ltrim('  a') AS d, rtrim('axx', 'x') AS e, rtrim('a  ') || '|' AS f
+----
+a a a a a a|
+
+# Scenario: Padding
+query TTTTTTTT
+SELECT lpad('7', 3, '0') AS a, rpad('7', 3, '0') AS b, lpad('héllo', 7, 'ab') AS c, rpad('hi', 5, 'xy') AS d, lpad('hello', 3, '0') AS e, lpad('ab', 5) AS f, lpad('ab', 5, '') AS g, lpad('ab', -1, 'x') AS h
+----
+007 700 abhéllo hixyx hel    ab ab (empty)
+
+# Scenario: repeat
+query TTTTT
+SELECT repeat('ab', 3) AS a, repeat('é', 3) AS b, repeat('ab', 0) AS c, repeat('ab', -1) AS d, repeat(NULL, 2) AS e
+----
+ababab ééé (empty) (empty) NULL
+
+# Scenario: Results that are too long
+query error Error \[execution\]: .*too long
+SELECT repeat('ab', 600000000)
+
+query error Error \[execution\]: .*too long
+SELECT lpad('a', 2000000000, 'x')

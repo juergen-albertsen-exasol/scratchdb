@@ -718,9 +718,7 @@ fn call(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []co
                 const i: u32 = @intCast(ii);
                 const x = v.get(i);
                 if (x == .null) continue;
-                const changed = try ctx.arena.alloc(u8, x.varchar.len);
-                // ASCII letters only (design D13).
-                for (x.varchar, changed) |c, *o| o.* = if (f == .upper) std.ascii.toUpper(c) else std.ascii.toLower(c);
+                const changed = types.case.mapString(ctx.arena, x.varchar, if (f == .upper) .upper else .lower) catch |err| return stringError(ctx, err, @tagName(f));
                 try out.set(ctx.arena, i, .{ .varchar = changed });
             }
         },
@@ -730,7 +728,7 @@ fn call(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []co
                 const i: u32 = @intCast(ii);
                 const x = v.get(i);
                 if (x == .null) continue;
-                const count = if (args[0].type == .bytea) x.varchar.len else std.unicode.utf8CountCodepoints(x.varchar) catch x.varchar.len;
+                const count = if (args[0].type == .bytea) x.varchar.len else types.utf8.count(x.varchar);
                 try out.set(ctx.arena, i, .{ .int = @intCast(count) });
             }
         },
@@ -759,8 +757,132 @@ fn call(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []co
         },
         .date_part, .date_trunc, .make_date, .make_time, .make_timestamp, .make_timestamptz => try dateTimeCall(ctx, e, f, args, input, rows, &out),
         .at_time_zone => try atTimeZone(ctx, e, args, input, rows, &out),
+        .like, .ilike => try likeCall(ctx, f == .ilike, args, input, rows, &out),
+        .concat, .concat_ws => try concatCall(ctx, f, args, input, rows, &out),
+        else => try stringCall(ctx, f, args, input, rows, &out),
     }
     return out;
+}
+
+/// An error of a string function as an `execution` failure (design D5 of
+/// like-and-string-functions).
+fn stringError(ctx: *const Context, err: anyerror, name: []const u8) Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TooLong => ctx.d.fail(.execution, "{s}: the result is too long (more than 1 GiB)", .{name}),
+        error.NegativeLength => ctx.d.fail(.execution, "{s}: negative substring length not allowed", .{name}),
+        error.FieldPosition => ctx.d.fail(.execution, "{s}: field position must not be zero", .{name}),
+        error.TrailingEscape => ctx.d.failHint(.execution, "{s} pattern must not end with the escape character", .{name}, "to match the escape character itself, write it twice", .{}),
+        error.LongEscape => ctx.d.fail(.execution, "{s}: ESCAPE must be one character or empty", .{name}),
+        else => ctx.d.fail(.internal, "{s}: {s}", .{ name, @errorName(err) }),
+    };
+}
+
+fn textAt(v: *const Vector, i: u32) ?[]const u8 {
+    const x = v.get(i);
+    return if (x == .null) null else x.varchar;
+}
+
+fn intAt(v: *const Vector, i: u32) ?i64 {
+    const x = v.get(i);
+    return if (x == .null) null else x.int;
+}
+
+/// `like`/`ilike(s, pattern, escape)`: a constant pattern and escape are
+/// compiled once per batch, others per row (design D3).
+fn likeCall(ctx: *const Context, insensitive: bool, args: []const *const bound.Expr, input: *const Batch, rows: Rows, out: *Vector) Error!void {
+    const name = if (insensitive) "ILIKE" else "LIKE";
+    const like = types.like;
+    const s = try eval(ctx, args[0], input, rows);
+    const p = try eval(ctx, args[1], input, rows);
+    const esc = try eval(ctx, args[2], input, rows);
+    var fixed: ?like.Pattern = null;
+    if (args[1].kind == .constant and args[2].kind == .constant and rows.count > 0) {
+        if (textAt(&p, 0)) |pt| if (textAt(&esc, 0)) |et| {
+            fixed = like.compile(ctx.arena, pt, et, insensitive) catch |err| return stringError(ctx, err, name);
+        };
+    }
+    for (0..rows.count) |ii| {
+        const i: u32 = @intCast(ii);
+        const text = textAt(&s, i) orelse continue;
+        const pattern = textAt(&p, i) orelse continue;
+        const escape = textAt(&esc, i) orelse continue;
+        const compiled = fixed orelse like.compile(ctx.arena, pattern, escape, insensitive) catch |err| return stringError(ctx, err, name);
+        const subject = if (insensitive) like.lowerString(ctx.arena, text) catch |err| return stringError(ctx, err, name) else text;
+        try out.set(ctx.arena, i, .{ .boolean = compiled.matches(subject) });
+    }
+}
+
+/// `concat(x, ...)` and `concat_ws(sep, x, ...)`: the value texts of the
+/// non-NULL arguments, as `||` writes them.
+fn concatCall(ctx: *const Context, f: bound.Function, args: []const *const bound.Expr, input: *const Batch, rows: Rows, out: *Vector) Error!void {
+    const vs = try ctx.arena.alloc(Vector, args.len);
+    for (args, vs) |a, *v| v.* = try eval(ctx, a, input, rows);
+    const first: usize = if (f == .concat_ws) 1 else 0;
+    var buf: std.ArrayList(u8) = .empty;
+    for (0..rows.count) |ii| {
+        const i: u32 = @intCast(ii);
+        const sep: []const u8 = if (f == .concat_ws) textAt(&vs[0], i) orelse continue else "";
+        buf = .empty;
+        var any = false;
+        for (args[first..], vs[first..]) |a, *v| {
+            const x = v.get(i);
+            if (x == .null) continue;
+            const t = if (a.type == .varchar) x.varchar else try types.value.toText(ctx.arena, x, a.type, ctx.tz.zone);
+            if (any) try buf.appendSlice(ctx.arena, sep);
+            try buf.appendSlice(ctx.arena, t);
+            if (buf.items.len > types.utf8.max_len) return stringError(ctx, error.TooLong, @tagName(f));
+            any = true;
+        }
+        try out.set(ctx.arena, i, .{ .varchar = buf.items });
+    }
+}
+
+/// The string functions with fixed arguments (`VARCHAR` text, `BIGINT`
+/// counts): NULL when any argument is NULL.
+fn stringCall(ctx: *const Context, f: bound.Function, args: []const *const bound.Expr, input: *const Batch, rows: Rows, out: *Vector) Error!void {
+    const str = types.strings;
+    const vs = try ctx.arena.alloc(Vector, args.len);
+    for (args, vs) |a, *v| v.* = try eval(ctx, a, input, rows);
+    const a = ctx.arena;
+    const name = @tagName(f);
+    row: for (0..rows.count) |ii| {
+        const i: u32 = @intCast(ii);
+        for (vs) |*v| if (!v.isValid(i)) continue :row;
+        const result: Value = switch (f) {
+            .octet_length => .{ .int = @intCast(textAt(&vs[0], i).?.len) },
+            .substring => .{ .varchar = str.substring(textAt(&vs[0], i).?, intAt(&vs[1], i).?, if (vs.len > 2) intAt(&vs[2], i).? else null) catch |err| return stringError(ctx, err, name) },
+            .left => .{ .varchar = str.left(textAt(&vs[0], i).?, intAt(&vs[1], i).?) },
+            .right => .{ .varchar = str.right(textAt(&vs[0], i).?, intAt(&vs[1], i).?) },
+            .overlay => .{ .varchar = str.overlay(a, textAt(&vs[0], i).?, textAt(&vs[1], i).?, intAt(&vs[2], i).?, if (vs.len > 3) intAt(&vs[3], i).? else null) catch |err| return stringError(ctx, err, name) },
+            .split_part => .{ .varchar = str.splitPart(textAt(&vs[0], i).?, textAt(&vs[1], i).?, intAt(&vs[2], i).?) catch |err| return stringError(ctx, err, name) },
+            .strpos => .{ .int = str.strpos(textAt(&vs[0], i).?, textAt(&vs[1], i).?) },
+            .starts_with => .{ .boolean = str.startsWith(textAt(&vs[0], i).?, textAt(&vs[1], i).?) },
+            .ends_with => .{ .boolean = str.endsWith(textAt(&vs[0], i).?, textAt(&vs[1], i).?) },
+            .contains => .{ .boolean = str.contains(textAt(&vs[0], i).?, textAt(&vs[1], i).?) },
+            .btrim, .ltrim, .rtrim => .{ .varchar = str.trim(textAt(&vs[0], i).?, if (vs.len > 1) textAt(&vs[1], i).? else " ", switch (f) {
+                .ltrim => .leading,
+                .rtrim => .trailing,
+                else => .both,
+            }) },
+            .lpad, .rpad => .{ .varchar = str.pad(a, textAt(&vs[0], i).?, intAt(&vs[1], i).?, if (vs.len > 2) textAt(&vs[2], i).? else " ", f == .lpad) catch |err| return stringError(ctx, err, name) },
+            .repeat => .{ .varchar = str.repeat(a, textAt(&vs[0], i).?, intAt(&vs[1], i).?) catch |err| return stringError(ctx, err, name) },
+            .replace => .{ .varchar = str.replace(a, textAt(&vs[0], i).?, textAt(&vs[1], i).?, textAt(&vs[2], i).?) catch |err| return stringError(ctx, err, name) },
+            .translate => .{ .varchar = str.translate(a, textAt(&vs[0], i).?, textAt(&vs[1], i).?, textAt(&vs[2], i).?) catch |err| return stringError(ctx, err, name) },
+            .reverse => .{ .varchar = str.reverse(a, textAt(&vs[0], i).?) catch |err| return stringError(ctx, err, name) },
+            .initcap => .{ .varchar = str.initcap(a, textAt(&vs[0], i).?) catch |err| return stringError(ctx, err, name) },
+            .ascii => .{ .int = str.ascii(textAt(&vs[0], i).?) },
+            .chr => blk: {
+                const n = intAt(&vs[0], i).?;
+                break :blk .{ .varchar = str.chr(a, n) catch |err| switch (err) {
+                    error.InvalidCodePoint => return ctx.d.fail(.execution, "chr: {d} is not a valid character code (1 to 1114111, not a surrogate)", .{n}),
+                    else => return stringError(ctx, err, name),
+                } };
+            },
+            else => return ctx.d.fail(.internal, "function {s} has no evaluation", .{name}),
+        };
+        try out.set(a, i, result);
+    }
 }
 
 /// Whether a cast converts between local times and instants: done per
@@ -1306,7 +1428,7 @@ test "strings, casts, functions" {
     try expectValues("SELECT NULL || 'x'", &.{"NULL"});
     try expectValues("SELECT upper('aBc')", &.{"ABC"});
     try expectValues("SELECT lower('aBc')", &.{"abc"});
-    try expectValues("SELECT upper('é')", &.{"é"});
+    try expectValues("SELECT upper('é')", &.{"É"});
     try expectValues("SELECT length('héllo')", &.{"5"});
     try expectValues("SELECT CAST(x AS INTEGER) FROM (VALUES (2.5), (-2.5)) AS t(x)", &.{ "3", "-3" });
     try expectValues("SELECT CAST(x AS VARCHAR) FROM (VALUES (CAST(3 AS DOUBLE))) AS t(x)", &.{"3.0"});

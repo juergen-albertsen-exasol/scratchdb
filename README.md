@@ -12,7 +12,9 @@ Its target behavior is specified in `openspec/reference/`. It is at the beginnin
 `SELECT` and `VALUES` with `WHERE`, `GROUP BY` and `HAVING` (`count`,
 `sum`, `avg`, `min`, `max`, also with `DISTINCT`), `SELECT DISTINCT`,
 `ORDER BY`, `LIMIT` and `OFFSET`, expressions over literals (including
-`BETWEEN` and `IN` lists), joins (inner, left, right, full and cross, with
+`BETWEEN` and `IN` lists, `LIKE` and `ILIKE` with `ESCAPE`, and string
+functions such as `substring`, `position`, `trim`, `lpad`, `replace`,
+`split_part`, `concat` and `initcap`), joins (inner, left, right, full and cross, with
 `ON`, `USING` or `NATURAL`, and comma lists) of derived tables and Parquet
 files, common table expressions (`WITH`, not recursive), subqueries
 (scalar, `IN`, `EXISTS`, `ANY`/`SOME`/`ALL`), also correlated ones that
@@ -34,6 +36,7 @@ scratchdb -c "SELECT p.name, v.tag FROM 'testdata/people.parquet' AS p LEFT JOIN
 scratchdb -c "WITH p AS (SELECT * FROM 'testdata/people.parquet') SELECT name FROM p WHERE age > (SELECT avg(age) FROM p)"
 scratchdb -c "SELECT region, sum(amount) AS total, rank() OVER (ORDER BY sum(amount) DESC) AS r FROM 'testdata/sales/*.parquet' GROUP BY region"
 echo "SELECT x, x / 3 AS third FROM (VALUES (1), (2)) AS t(x);" | scratchdb --format csv
+scratchdb -c "SELECT name, upper(left(name, 1)) || substring(name FROM 2) AS cap FROM 'testdata/people.parquet' WHERE name LIKE '_a%'"
 scratchdb -c "SELECT 1 AS a; SELECT 2 AS b" --format json
 scratchdb -c "SELECT n, i, s, X'AB01' || X'FF' AS b FROM 'testdata/lists.parquet' WHERE i IS NOT NULL"
 ```

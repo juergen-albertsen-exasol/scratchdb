@@ -1,0 +1,26 @@
+# spec: openspec/specs/query-execution/spec.md — Character codes and lengths
+
+# Scenario: Character codes
+query IIITTTIT
+SELECT ascii('A') AS a, ascii('é') AS b, ascii('') AS c, chr(65) AS d, chr(233) AS e, chr(26085) AS f, ascii(NULL) AS g, chr(NULL) AS h
+----
+65 233 0 A é 日 NULL NULL
+
+# Scenario: Invalid code points
+query error Error \[execution\]: .*chr
+SELECT chr(0)
+
+query error Error \[execution\]: .*chr
+SELECT chr(-1)
+
+query error Error \[execution\]: .*chr
+SELECT chr(55296)
+
+query error Error \[execution\]: .*chr
+SELECT chr(1114112)
+
+# Scenario: Lengths in characters and bytes
+query IIIIIT
+SELECT char_length('héllo') AS a, character_length('日本') AS b, octet_length('héllo') AS c, octet_length(X'C3A9') AS d, char_length(NULL) AS e, typeof(octet_length('a')) AS f
+----
+5 2 6 2 NULL BIGINT

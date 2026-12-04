@@ -1,0 +1,26 @@
+# spec: openspec/specs/query-execution/spec.md — Building and changing strings
+
+# Scenario: concat and concat_ws
+query TTTTT
+SELECT concat('a', 1, NULL, true, 2.50) AS a, concat(NULL, NULL) AS b, concat_ws('-', 'a', NULL, 'b') AS c, concat_ws(',', 1, 2.5, true) AS d, concat_ws(NULL, 'a') AS e
+----
+a1true2.50 (empty) a-b 1,2.5,true NULL
+
+# Scenario: concat needs arguments
+query error Error \[binding\]: .*concat
+SELECT concat()
+
+query error Error \[binding\]: .*concat_ws
+SELECT concat_ws(',')
+
+# Scenario: replace and translate
+query TTTTTT
+SELECT replace('abab', 'b', 'c') AS a, replace('abc', '', 'x') AS b, replace('abc', 'b', NULL) AS c, translate('abc', 'ab', 'xy') AS d, translate('abcd', 'abc', 'x') AS e, translate('héllo', 'él', 'EL') AS f
+----
+acac abc NULL xyc xd hELLo
+
+# Scenario: reverse and initcap
+query TTTTT
+SELECT reverse('a日b') AS a, reverse('') AS b, initcap('hELLO wORLD-foo_bar 1abc éTÉ') AS c, initcap('o''neil mcdonald') AS d, initcap(NULL) AS e
+----
+b日a (empty) Hello World-Foo_Bar 1abc Été O'Neil Mcdonald NULL

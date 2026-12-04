@@ -122,8 +122,9 @@ Matching:
 Fast paths chosen at compile time: no wildcard (equality), `abc%`
 (prefix), `%abc` (suffix), `%abc%` (`std.mem.indexOf`), `%` (non-NULL).
 `ILIKE` lowercases the string and the pattern with the case table (D4)
-before matching, except the escape character and the character after it,
-which stay as written; ASCII-only strings take a byte loop.
+before matching, except the escape character, which is recognized as
+written (the escaped character is lowered too, as the spec says: `'a'
+ILIKE '\A'` is true); ASCII-only strings take a byte loop.
 
 Evaluation (`exec/eval.zig`): when pattern and escape are constants, the
 pattern is compiled once per batch in the batch arena; otherwise per row.
@@ -236,6 +237,43 @@ prefix extraction in `prune.zig`. The `LIKE` pattern compiler gets a fuzz
 test with seed inputs (patterns come from users). The TPC-H queries 2, 9,
 13, 14, 16, 20 and 22 are run by hand against DuckDB at SF 0.01 as a
 check; the conformance step itself is step 7.
+
+## Implementation notes
+
+What implementation changed or revealed (2026-12-04):
+
+- **`LIKE` binds as a call, not a new bound node** (changes D2): `.like`
+  and `.ilike` are `bound.Function`s with three `VARCHAR` arguments
+  (operand, pattern, escape; the escape is the constant `'\'` without an
+  `ESCAPE` clause), and `NOT LIKE` is `not` around the call. Every plan
+  walker (grouping, decorrelation, join pushdown, subquery parameters)
+  already handles calls, so none needed a new case; `exec/prune.zig`
+  recognizes the `like` call (an `ilike` call or a `not` never prunes).
+- **D3's `ILIKE` rule corrected**: the character after the escape is
+  lowered like every other pattern character; only the escape character
+  itself is compared as written. The earlier text ("the character after
+  it stays as written") contradicted the spec and made `'a' ILIKE '\A'`
+  false.
+- **`types/utf8.zig`** (new, small): tolerant stepping (`next`, `count`,
+  `offset`), `encode` without error paths, and `max_len` (1 GiB), shared
+  by `case.zig`, `like.zig` and `strings.zig`. `length` now counts an
+  invalid byte as one character too (before: the byte length of the whole
+  string when any byte was invalid), as D9 says.
+- **Accepted beyond the spec, as in PostgreSQL or DuckDB**:
+  `substring(s FOR n FROM a)` (PostgreSQL), `trim(FROM s)` (PostgreSQL),
+  `trim(s, chars)` (DuckDB) and `position(s, x)` as a plain call with
+  `strpos`'s argument order (`position` is one of the 29 names).
+- **Parser detail**: `BOTH`, `LEADING` and `TRAILING` are keywords in
+  `trim(` only when something other than `)`, `,` or an operator follows,
+  so `trim(both)` still reads a column named `both`.
+- **Case table**: 1,479 upper and 1,462 lower mappings in 388 ranges.
+- **Ported tests**: `ported_strings.slt` has 116 records from
+  PostgreSQL's `strings.sql` (REL_18_STABLE) and DuckDB's
+  `test/sql/function/string/` (v2.0.1); all pass.
+- **TPC-H check (task 4.9)**: queries 2, 9, 13, 14, 16, 20 and 22 over
+  DuckDB-generated Parquet at SF 0.01 (each table a CTE over its file)
+  return the same rows as DuckDB 2.0.1 (row counts 4, 173, 33, 1, 296, 1,
+  7; numbers compared to two decimals).
 
 ## Risks / Trade-offs
 

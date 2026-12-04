@@ -60,6 +60,39 @@ pub const Function = enum {
     /// or resolved into `zone` when constant); without one, the
     /// statement's zone.
     make_timestamptz,
+    /// `s LIKE p ESCAPE e` and `ILIKE`: three `VARCHAR` arguments (the
+    /// escape is `'\\'` without an `ESCAPE` clause); `NOT LIKE` is `NOT`
+    /// around it (design D2 of like-and-string-functions).
+    like,
+    ilike,
+    /// `VARCHAR` or `BYTEA`: bytes as `BIGINT`.
+    octet_length,
+    // String functions (query-execution spec): `VARCHAR` text arguments
+    // and `BIGINT` counts, as the binder's signature table says.
+    substring,
+    left,
+    right,
+    overlay,
+    split_part,
+    strpos,
+    starts_with,
+    ends_with,
+    contains,
+    btrim,
+    ltrim,
+    rtrim,
+    lpad,
+    rpad,
+    repeat,
+    /// Arguments of any type but lists, written as value text.
+    concat,
+    concat_ws,
+    replace,
+    translate,
+    reverse,
+    initcap,
+    ascii,
+    chr,
 };
 
 /// The operators on dates, times and intervals (design D6 of

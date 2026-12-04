@@ -74,7 +74,7 @@ flowchart TD
     sqlm[sql<br/>tokenizer, splitter,<br/>AST, parser]
     parquet[parquet<br/>Thrift, metadata,<br/>codecs, decoders]
     fs[fs<br/>byte-range reads, globs]
-    types[types<br/>SQL types, decimals, casts,<br/>time zones, value text, diagnostics]
+    types[types<br/>SQL types, decimals, casts,<br/>time zones, value text, diagnostics,<br/>case table, LIKE, string functions]
     extension[extension<br/>C ABI + Zig wrapper,<br/>package for extension authors]
     ext_lib([an extension .sdbx])
 
@@ -101,7 +101,7 @@ flowchart TD
 
 | Module | Owns | Knows nothing of |
 |---|---|---|
-| `types` | SQL types and their physical layout, the type registry (names, aliases, types added at runtime; owned by the `Database`), interned list types (`ListTypes`, owned by the `Database`), decimal arithmetic, calendar math and date/time text (`datetime.zig`), intervals (`interval.zig`), time zones (`timezone.zig`: the TZif reader, POSIX footer rules, local ↔ UTC conversion, the zone cache a `Database` owns), casts, value text, `Diagnostic` and error categories | everything else (imports `std` only; it reads zone files through `std.Io`) |
+| `types` | SQL types and their physical layout, the type registry (names, aliases, types added at runtime; owned by the `Database`), interned list types (`ListTypes`, owned by the `Database`), decimal arithmetic, calendar math and date/time text (`datetime.zig`), intervals (`interval.zig`), time zones (`timezone.zig`: the TZif reader, POSIX footer rules, local ↔ UTC conversion, the zone cache a `Database` owns), Unicode simple case mapping (`case.zig` over the generated `unicode_case.zig`), tolerant UTF-8 stepping (`utf8.zig`), the `LIKE` matcher (`like.zig`) and the string functions (`strings.zig`), casts, value text, `Diagnostic` and error categories | everything else (imports `std` only; it reads zone files through `std.Io`) |
 | `sql` | Tokens with byte spans, splitting scripts at `;`, the AST, the recursive-descent parser (Pratt for expressions) | types, files, execution (imports `std` only) |
 | `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (an own LZ4 block decoder among them), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values) | vectors, plans, SQL |
 | `fs` | Opening files, reading byte ranges, expanding glob patterns | Parquet, SQL; the seam for object storage (step 21) and the byte cache (step 14) |
@@ -347,7 +347,10 @@ the next batch stays as a lookahead), assembles per nesting level an
 offset, a size and a validity bit per list, then decodes the leaf values
 of each page segment with the flat decoders; the scan wraps these arrays
 as nested list vectors without copying. Statistics of list columns are
-never used. Pruning is conservative: any case it
+never used. Besides comparisons, `IS NULL` and `IN` lists, pruning uses
+`c LIKE 'prefix...'` on a `VARCHAR` column: it skips when no value
+between the bounds can start with the pattern's literal prefix (`max <
+prefix` or `min >= succ(prefix)`). Pruning is conservative: any case it
 does not handle keeps the data. Every byte from a file is untrusted input:
 decoders are bounds-checked, fail with an `io` error instead of crashing,
 and are fuzz-tested.
@@ -422,7 +425,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 6 | SQL breadth | set operations, grouping sets and `DISTINCT ON` as operators in `exec`; the function library (`LIKE`, `substring`, ...) in `types` and `exec/eval.zig`; `plan/joins.zig` takes join keys from conditions shared by every branch of an `OR` |
+| 6 | SQL breadth (`LIKE` and string functions: step 6.1, done) | set operations, grouping sets and `DISTINCT ON` as operators in `exec`; more of the function library in `types` and `exec/eval.zig`; `plan/joins.zig` takes join keys from conditions shared by every branch of an `OR` |
 | 7 | Parquet files from several writers, TPC-H at SF1 (binary data, lists and `LZ4_RAW`: step 5.4.1, done) | conformance tests over the `parquet` reader; an on-demand `zig build conformance` step |
 | 8 | In-memory tables, transactions | new catalog and table storage below `session`; `plan` resolves table names there |
 | 9 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |

@@ -1,0 +1,81 @@
+# spec: openspec/specs/query-execution/spec.md — LIKE and ILIKE
+
+# Scenario: Wildcards
+query ?????????
+SELECT 'hello' LIKE 'h%' AS a, 'hello' LIKE 'h_llo' AS b, 'hello' LIKE 'h_lo' AS c, 'hello' LIKE '%ll%' AS d, 'hello' LIKE 'hello' AS e, 'hello' LIKE 'Hello' AS f, '' LIKE '%' AS g, '' LIKE '_' AS h, 'aXbXc' LIKE 'a%b%c' AS i
+----
+true true false true true false true false true
+
+# Scenario: An underscore matches one character, not one byte
+query ???
+SELECT '日本語' LIKE '日_語' AS a, 'héllo' LIKE 'h_llo' AS b, 'héllo' LIKE 'h__llo' AS c
+----
+true true false
+
+# Scenario: NOT LIKE and NULL
+query ??????
+SELECT 'abc' NOT LIKE 'a%' AS a, 'abc' NOT LIKE 'x%' AS b, NULL LIKE 'a' AS c, 'a' LIKE NULL AS d, 'a' NOT LIKE NULL AS e, 'a' LIKE 'a' ESCAPE NULL AS f
+----
+false true NULL NULL NULL NULL
+
+# Scenario: Backslash escapes by default
+query ?????
+SELECT 'a_b' LIKE 'a\_b' AS a, 'axb' LIKE 'a\_b' AS b, '50%' LIKE '50\%' AS c, '500' LIKE '50\%' AS d, 'a\b' LIKE 'a\\b' AS e
+----
+true false true false true
+
+# Scenario: ESCAPE names another escape character or none
+query ????
+SELECT 'a%b' LIKE 'a!%b' ESCAPE '!' AS a, 'axb' LIKE 'a!%b' ESCAPE '!' AS b, 'a\b' LIKE 'a\b' ESCAPE '!' AS c, 'C:\dir\x' LIKE 'C:\dir\%' ESCAPE '' AS d
+----
+true false true true
+
+# Scenario: Pattern ending in the escape character
+query error Error \[execution\]: .*escape
+SELECT 'a\' LIKE 'a\'
+
+query error Error \[execution\]: .*escape
+SELECT 'a' LIKE 'a!' ESCAPE '!'
+
+# Scenario: ESCAPE longer than one character
+query error Error \[execution\]: .*ESCAPE
+SELECT 'ab' LIKE 'a%' ESCAPE 'xy'
+
+# Scenario: ILIKE ignores case
+query ??????
+SELECT 'ABC' ILIKE 'abc' AS a, 'ÄÖÜ' ILIKE 'äöü%' AS b, 'Ǆ' ILIKE 'ǆ' AS c, 'abc' NOT ILIKE 'A%' AS d, 'A_C' ILIKE 'a\_c' AS e, 'ABC' ILIKE 'a\_c' AS f
+----
+true true true false true false
+
+# Scenario: Patterns from columns
+query TT?
+SELECT s, p, s LIKE p AS m FROM (VALUES ('abc', 'a%'), ('abc', '%d'), ('a_c', 'a\_c'), (NULL, '%'), ('x', NULL)) AS t(s, p)
+----
+abc a% true
+abc %d false
+a_c a\_c true
+NULL % NULL
+x NULL NULL
+
+# Scenario: Precedence
+query ?????
+SELECT 'ab' LIKE 'a%' = true AS a, NOT 'ab' LIKE 'x%' AS b, 'a' || 'b' LIKE 'ab' AS c, 'ab' LIKE 'a' || '%' AS d, 'ab' LIKE 'a%' AND 'c' LIKE 'c' AS e
+----
+true true true true true
+
+# Scenario: LIKE needs text
+query error Error \[type\]: .*LIKE
+SELECT 123 LIKE '1%'
+
+query error Error \[type\]: .*LIKE
+SELECT X'61' LIKE 'a'
+
+query error Error \[type\]: .*ILIKE
+SELECT 'a' ILIKE 1
+
+# Scenario: LIKE in a WHERE clause
+query T
+SELECT name FROM (VALUES ('PROMO BRUSHED'), ('STANDARD BRASS'), ('promo tin'), (NULL)) AS t(name) WHERE name LIKE 'PROMO%' OR name LIKE '%BRASS'
+----
+PROMO BRUSHED
+STANDARD BRASS

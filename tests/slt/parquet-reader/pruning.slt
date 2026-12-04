@@ -240,3 +240,60 @@ SELECT n FROM 'testdata/pruning.parquet' WHERE bin BETWEEN '\x0001' AND '\x0002'
 # A binary column read without pruning reaches the damaged row group
 query error Error \[io\]:
 SELECT n FROM 'testdata/pruning.parquet' WHERE bin || X'' < X'0002'
+
+# Scenario: LIKE with a literal prefix skips a row group
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE s LIKE 'v0099%'
+----
+990
+991
+992
+993
+994
+995
+996
+997
+998
+999
+
+query I
+SELECT count(*) FROM 'testdata/pruning.parquet' WHERE s LIKE 'v00%'
+----
+1000
+
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE s LIKE 'v0000_'
+----
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE s LIKE 'v00001'
+----
+1
+
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE s LIKE 'v0!_%' ESCAPE '!' OR n = 3
+----
+3
+
+# Scenario: Other pattern conditions read every row group
+query error Error \[io\]:
+SELECT n FROM 'testdata/pruning.parquet' WHERE s LIKE '%00001'
+
+query error Error \[io\]:
+SELECT n FROM 'testdata/pruning.parquet' WHERE s NOT LIKE 'v01%'
+
+query error Error \[io\]:
+SELECT n FROM 'testdata/pruning.parquet' WHERE s ILIKE 'V0000%'
+
+query error Error \[io\]:
+SELECT n FROM 'testdata/pruning.parquet' WHERE s LIKE '_0000%'

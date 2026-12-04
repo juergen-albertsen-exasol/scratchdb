@@ -842,13 +842,18 @@ Statistics SHALL be used for conditions of these forms on a column `c` and
 a constant `k`: `c = k`, `c < k`, `c <= k`, `c > k`, `c >= k` (either side),
 `c IS NULL`, `c IS NOT NULL`, `c BETWEEN k1 AND k2` (as `c >= k1 AND
 c <= k2`), and `c IN (k1, ..., kn)` (skipping when every non-NULL `ki`
-would skip as `c = ki`, so a list of only NULLs always skips), where
+would skip as `c = ki`, so a list of only NULLs always skips), and
+`c LIKE k` and `c LIKE k ESCAPE k2` for a `VARCHAR` column `c` (skipping
+when no value between the column's bounds can start with the characters of
+the pattern before its first unescaped `%` or `_`; a pattern without
+wildcards skips as `c = k` would), where
 `c` may be converted only to a wider type of the same order (an integer to
 a wider integer, a decimal or a double, a `REAL` to a `DOUBLE`, a `DATE` to
 a `TIMESTAMP`); a conjunction (`AND`) SHALL skip a
 row group when any of its parts does, a disjunction (`OR`) only when every
 branch does. Other conditions (arithmetic or functions on a column, two
-columns, `NOT`, `NOT BETWEEN`, `NOT IN`, `IN` with a non-constant item)
+columns, `NOT`, `NOT BETWEEN`, `NOT IN`, `IN` with a non-constant item,
+`NOT LIKE`, `ILIKE`, `LIKE` with a pattern that starts with a wildcard)
 SHALL NOT skip row groups. A condition on `filename` of the
 forms above SHALL skip whole files. The statistics used SHALL be a column
 chunk's `min_value`, `max_value` and `null_count`; the deprecated `min` and
@@ -929,6 +934,14 @@ overwritten with `0xAB`.
 #### Scenario: Binary columns skip a row group
 - **WHEN** the queries `SELECT n FROM 'testdata/pruning.parquet' WHERE bin < X'0002'` and `... WHERE bin BETWEEN '\x0001' AND '\x0002'` (over `'testdata/pruning.parquet'`) are executed
 - **THEN** they return `(0)`, `(1)`; and `(1)`, `(2)` respectively
+
+#### Scenario: LIKE with a literal prefix skips a row group
+- **WHEN** the queries `SELECT n FROM 'testdata/pruning.parquet' WHERE s LIKE 'v0099%'`, `SELECT count(*) FROM 'testdata/pruning.parquet' WHERE s LIKE 'v00%'`, `SELECT n FROM 'testdata/pruning.parquet' WHERE s LIKE 'v0000_'`, `SELECT n FROM 'testdata/pruning.parquet' WHERE s LIKE 'v00001'` and `SELECT n FROM 'testdata/pruning.parquet' WHERE s LIKE 'v0!_%' ESCAPE '!' OR n = 3` are executed
+- **THEN** the first returns `(990)` to `(999)` (10 rows in order), the second `(1000)`, the third `(0)` to `(9)` (10 rows in order), the fourth `(1)`, and the fifth `(3)`
+
+#### Scenario: Other pattern conditions read every row group
+- **WHEN** the queries `SELECT n FROM 'testdata/pruning.parquet' WHERE s LIKE '%00001'`, `... WHERE s NOT LIKE 'v01%'`, `... WHERE s ILIKE 'V0000%'` and `... WHERE s LIKE '_0000%'` (all over `'testdata/pruning.parquet'`) are executed
+- **THEN** each fails with category `io`
 
 ### Requirement: Hive partition columns
 A table read from a quoted path or `read_parquet` SHALL have a partition

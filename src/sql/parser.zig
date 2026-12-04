@@ -1,6 +1,7 @@
 //! Recursive-descent parser for one statement, with a Pratt parser for
 //! expressions (design D6). Operator precedence, from tightest: `::`, unary
-//! `-`/`+`, `* / // %`, `+ -`, `||`, `[NOT] BETWEEN` and `[NOT] IN`,
+//! `-`/`+`, `* / // %`, `+ -`, `||`, `[NOT] BETWEEN`, `[NOT] IN` and
+//! `[NOT] LIKE|ILIKE`,
 //! comparisons, `IS [NOT] NULL`, `NOT`, `AND`, `OR`. Keywords match case-insensitively; reserved words cannot be
 //! unquoted names. The AST is allocated in the arena passed to `parse`.
 const std = @import("std");
@@ -678,8 +679,7 @@ const Parser = struct {
             .identifier => if (p.isKeyword(token, "at") and ((p.isKeyword(p.peekAt(1), "time") and p.isKeyword(p.peekAt(2), "zone")) or
                 p.isKeyword(p.peekAt(1), "local")))
                 .{ .bp = bp_at, .op = null }
-            else if (p.isKeyword(token, "between") or p.isKeyword(token, "in") or
-                (p.isKeyword(token, "not") and (p.isKeyword(p.peekAt(1), "between") or p.isKeyword(p.peekAt(1), "in"))))
+            else if (isBetweenWord(p, token) or (p.isKeyword(token, "not") and isBetweenWord(p, p.peekAt(1))))
                 .{ .bp = bp_between, .op = null }
             else if (p.isKeyword(token, "is"))
                 .{ .bp = 4, .op = null }
@@ -693,9 +693,20 @@ const Parser = struct {
         };
     }
 
+    /// The words of operators at `bp_between`.
+    fn isBetweenWord(p: *const Parser, token: Token) bool {
+        return p.isKeyword(token, "between") or p.isKeyword(token, "in") or
+            p.isKeyword(token, "like") or p.isKeyword(token, "ilike");
+    }
+
     /// Parses an expression whose operators bind at least `min_bp`.
     fn expr(p: *Parser, min_bp: u8) Error!*const ast.Expr {
-        var left = try p.prefix();
+        return p.exprFrom(try p.prefix(), min_bp);
+    }
+
+    /// Continues an expression after its first operand `first`.
+    fn exprFrom(p: *Parser, first: *const ast.Expr, min_bp: u8) Error!*const ast.Expr {
+        var left = first;
         while (p.infix()) |op| {
             if (op.bp < min_bp) break;
             const token = p.advance();
@@ -757,6 +768,21 @@ const Parser = struct {
     fn betweenOrIn(p: *Parser, operand: *const ast.Expr, first: Token) Error!*const ast.Expr {
         const negated = p.isKeyword(first, "not");
         const word = if (negated) p.advance() else first;
+        if (p.isKeyword(word, "like") or p.isKeyword(word, "ilike")) {
+            // `[NOT] LIKE pattern [ESCAPE escape]` (design D1 of
+            // like-and-string-functions).
+            const pattern = try p.expr(bp_between + 1);
+            var escape: ?*const ast.Expr = null;
+            if (p.eatKeyword("escape")) escape = try p.expr(bp_between + 1);
+            const end = if (escape) |e| e.span.end else pattern.span.end;
+            return p.newExpr(.{ .start = operand.span.start, .end = end }, .{ .like = .{
+                .operand = operand,
+                .pattern = pattern,
+                .escape = escape,
+                .negated = negated,
+                .insensitive = p.isKeyword(word, "ilike"),
+            } });
+        }
         if (p.isKeyword(word, "between")) {
             if (p.atKeyword("symmetric") or p.atKeyword("asymmetric")) {
                 return p.fail(p.peek().start, "BETWEEN {s} is not supported", .{try upper(p.arena, p.peekText(0))});
@@ -859,6 +885,11 @@ const Parser = struct {
                 if (std.ascii.eqlIgnoreCase(word, "interval") and p.intervalAhead()) return p.intervalLiteral();
                 if (std.ascii.eqlIgnoreCase(word, "extract") and p.peekAt(1).kind == .lparen and
                     p.peekAt(2).kind == .identifier and p.isKeyword(p.peekAt(3), "from")) return p.extract();
+                // `left(` and `right(` are calls; elsewhere join keywords.
+                if (isOneOf(word, &.{ "left", "right" }) and p.peekAt(1).kind == .lparen) {
+                    _ = p.advance();
+                    return p.callAfterName(.{ .value = word, .quoted = false, .span = span });
+                }
                 return p.columnOrCall();
             },
             else => return p.unexpected(),
@@ -951,7 +982,96 @@ const Parser = struct {
 
     fn columnOrCall(p: *Parser) Error!*const ast.Expr {
         const first = try p.name();
-        if (p.peek().kind == .lparen and !first.quoted) {
+        if (p.peek().kind == .lparen and !first.quoted) return p.callAfterName(first);
+        return p.columnAfterName(first);
+    }
+
+    /// Whether `BOTH`, `LEADING` or `TRAILING` at the current token (in
+    /// `trim(`) is the keyword rather than a column: something other than
+    /// an operator, `,` or `)` follows it.
+    fn trimSideAhead(p: *const Parser) bool {
+        if (!p.atKeyword("both") and !p.atKeyword("leading") and !p.atKeyword("trailing")) return false;
+        const next = p.peekAt(1);
+        return switch (next.kind) {
+            .string, .integer, .decimal, .float, .binary_string, .quoted_identifier, .lparen => true,
+            .identifier => !isOneOf(next.text(p.source), &.{ "is", "and", "or", "not", "between", "in", "like", "ilike", "at", "escape" }),
+            else => false,
+        };
+    }
+
+    fn rewritten(p: *Parser, first: ast.Name, name_value: []const u8, args: []const *const ast.Expr) Error!*const ast.Expr {
+        const close = try p.expect(.rparen);
+        const call_name: ast.Name = .{ .value = name_value, .quoted = false, .span = first.span };
+        return p.newExpr(.{ .start = first.span.start, .end = close.end }, .{ .call = .{ .name = call_name, .args = args, .star = false } });
+    }
+
+    /// `trim([BOTH | LEADING | TRAILING] [chars] FROM s)` after `trim(`
+    /// (and `chars`, if already parsed): `btrim`, `ltrim` or `rtrim(s[,
+    /// chars])`.
+    fn trimForm(p: *Parser, first: ast.Name, parsed_chars: ?*const ast.Expr) Error!*const ast.Expr {
+        var function: []const u8 = "btrim";
+        var chars = parsed_chars;
+        if (chars == null) {
+            if (p.trimSideAhead()) {
+                const side = p.advance();
+                if (p.isKeyword(side, "leading")) function = "ltrim" else if (p.isKeyword(side, "trailing")) function = "rtrim";
+            }
+            if (!p.atKeyword("from")) chars = try p.expr(0);
+        }
+        try p.expectKeyword("from");
+        const operand = try p.expr(0);
+        const args = try p.arena.alloc(*const ast.Expr, if (chars == null) 1 else 2);
+        args[0] = operand;
+        if (chars) |c| args[1] = c;
+        return p.rewritten(first, function, args);
+    }
+
+    /// `substring(s FROM a [FOR n])` or `substring(s FOR n [FROM a])` after
+    /// `s`: `substring(s, a[, n])`; without `FROM`, `a` is a `1` that spans
+    /// the word `FOR`.
+    fn substringForm(p: *Parser, first: ast.Name, operand: *const ast.Expr) Error!*const ast.Expr {
+        var start: ?*const ast.Expr = null;
+        var length: ?*const ast.Expr = null;
+        if (p.eatKeyword("from")) {
+            start = try p.expr(0);
+            if (p.eatKeyword("for")) length = try p.expr(0);
+        } else {
+            const for_token = p.advance();
+            length = try p.expr(0);
+            if (p.eatKeyword("from")) {
+                start = try p.expr(0);
+            } else {
+                start = try p.newExpr(.{ .start = for_token.start, .end = for_token.end }, .{ .integer = "1" });
+            }
+        }
+        const args = try p.arena.alloc(*const ast.Expr, if (length == null) 2 else 3);
+        args[0] = operand;
+        args[1] = start.?;
+        if (length) |n| args[2] = n;
+        return p.rewritten(first, "substring", args);
+    }
+
+    /// `overlay(s PLACING r FROM a [FOR n])` after `s`: `overlay(s, r, a[,
+    /// n])`.
+    fn overlayForm(p: *Parser, first: ast.Name, operand: *const ast.Expr) Error!*const ast.Expr {
+        _ = p.advance(); // PLACING
+        const replacement = try p.expr(0);
+        try p.expectKeyword("from");
+        const start = try p.expr(0);
+        const length: ?*const ast.Expr = if (p.eatKeyword("for")) try p.expr(0) else null;
+        const args = try p.arena.alloc(*const ast.Expr, if (length == null) 3 else 4);
+        args[0] = operand;
+        args[1] = replacement;
+        args[2] = start;
+        if (length) |n| args[3] = n;
+        return p.rewritten(first, "overlay", args);
+    }
+
+    /// The call after its name, at `(`. The special forms of `substring`,
+    /// `position`, `trim` and `overlay` are rewritten into ordinary calls
+    /// (design D1 of like-and-string-functions).
+    fn callAfterName(p: *Parser, first: ast.Name) Error!*const ast.Expr {
+        {
             _ = p.advance();
             var args: std.ArrayList(*const ast.Expr) = .empty;
             var star = false;
@@ -966,12 +1086,44 @@ const Parser = struct {
             }
             if ((distinct or all) and p.peek().kind == .rparen) return p.unexpected();
             var nulls: ast.Nulls = .default;
+            // The first argument when a special form was looked for.
+            var first_arg: ?*const ast.Expr = null;
+            if (!distinct and !all and p.peek().kind != .star and p.peek().kind != .rparen) {
+                const word = first.value;
+                if (std.ascii.eqlIgnoreCase(word, "trim")) {
+                    if (p.trimSideAhead() or p.atKeyword("from")) return p.trimForm(first, null);
+                    const arg = try p.expr(0);
+                    if (p.atKeyword("from")) return p.trimForm(first, arg);
+                    first_arg = arg;
+                } else if (std.ascii.eqlIgnoreCase(word, "substring")) {
+                    const arg = try p.expr(0);
+                    if (p.atKeyword("from") or p.atKeyword("for")) return p.substringForm(first, arg);
+                    first_arg = arg;
+                } else if (std.ascii.eqlIgnoreCase(word, "overlay")) {
+                    const arg = try p.expr(0);
+                    if (p.atKeyword("placing")) return p.overlayForm(first, arg);
+                    first_arg = arg;
+                } else if (std.ascii.eqlIgnoreCase(word, "position")) {
+                    // Above `IN`'s power, so `IN` ends the needle.
+                    const arg = try p.expr(bp_between + 1);
+                    if (p.eatKeyword("in")) {
+                        const haystack = try p.expr(0);
+                        const args2 = try p.arena.alloc(*const ast.Expr, 2);
+                        args2[0] = haystack;
+                        args2[1] = arg;
+                        return p.rewritten(first, "strpos", args2);
+                    }
+                    first_arg = try p.exprFrom(arg, 0);
+                }
+            }
             if (p.peek().kind == .star and p.peekAt(1).kind == .rparen) {
                 _ = p.advance();
                 star = true;
-            } else if (p.peek().kind != .rparen) {
+            } else if (first_arg != null or p.peek().kind != .rparen) {
                 while (true) {
-                    try args.append(p.arena, try p.expr(0));
+                    const arg = if (first_arg) |a| a else try p.expr(0);
+                    first_arg = null;
+                    try args.append(p.arena, arg);
                     // IGNORE NULLS / RESPECT NULLS after the last argument.
                     if (p.nullsClause()) |n| {
                         nulls = n;
@@ -996,6 +1148,9 @@ const Parser = struct {
             }
             return p.newExpr(.{ .start = first.span.start, .end = end }, .{ .call = .{ .name = first, .args = args.items, .star = star, .distinct = distinct, .all = all, .over = window, .nulls = nulls } });
         }
+    }
+
+    fn columnAfterName(p: *Parser, first: ast.Name) Error!*const ast.Expr {
         if (p.eat(.dot)) {
             const column = try p.name();
             return p.newExpr(first.span.join(column.span), .{ .column = .{ .qualifier = first, .name = column } });
@@ -1302,6 +1457,18 @@ fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) std.Io.Writ
             try render(w, source, b.low);
             try w.writeAll(" AND ");
             try render(w, source, b.high);
+            try w.writeByte(')');
+        },
+        .like => |l| {
+            try w.writeByte('(');
+            try render(w, source, l.operand);
+            try w.writeAll(if (l.negated) " NOT " else " ");
+            try w.writeAll(if (l.insensitive) "ILIKE " else "LIKE ");
+            try render(w, source, l.pattern);
+            if (l.escape) |escape| {
+                try w.writeAll(" ESCAPE ");
+                try render(w, source, escape);
+            }
             try w.writeByte(')');
         },
         .in_list => |l| {
@@ -2100,6 +2267,51 @@ test "IGNORE NULLS and RESPECT NULLS in both places" {
     try expectSyntaxError("SELECT lag(x IGNORE NULLS, 1) OVER ()", "syntax error at or near \",\"");
 }
 
+test "LIKE and ILIKE: precedence, NOT and ESCAPE" {
+    try expectExpr("x LIKE 'a%'", "(x LIKE 'a%')");
+    try expectExpr("x NOT ILIKE 'a%' ESCAPE '!'", "(x NOT ILIKE 'a%' ESCAPE '!')");
+    try expectExpr("x LIKE 'a%' = true", "((x LIKE 'a%') = TRUE)");
+    try expectExpr("NOT x LIKE 'a'", "(not (x LIKE 'a'))");
+    try expectExpr("'a' || 'b' LIKE 'a' || '%'", "(('a' || 'b') LIKE ('a' || '%'))");
+    try expectExpr("x LIKE 'a' AND y ilike 'b' escape ''", "((x LIKE 'a') AND (y ILIKE 'b' ESCAPE ''))");
+    try expectExpr("x LIKE y ESCAPE e || 'z'", "(x LIKE y ESCAPE (e || 'z'))");
+    try expectSyntaxError("SELECT x LIKE", "syntax error at end of input");
+    try expectSyntaxError("SELECT x LIKE 'a' ESCAPE", "syntax error at end of input");
+}
+
+test "special call forms become ordinary calls" {
+    try expectExpr("substring('hello' FROM 2 FOR 3)", "substring('hello', 2, 3)");
+    try expectExpr("substring(s FROM 2)", "substring(s, 2)");
+    try expectExpr("substring(s FOR 2)", "substring(s, 1, 2)");
+    try expectExpr("substring(s FOR 2 FROM 3)", "substring(s, 3, 2)");
+    try expectExpr("substring(s, 2, 3)", "substring(s, 2, 3)");
+    try expectExpr("position('l' IN 'hello')", "strpos('hello', 'l')");
+    try expectExpr("position(a || b IN s || t)", "strpos((s || t), (a || b))");
+    try expectExpr("position(x)", "position(x)");
+    try expectExpr("position(x = 1, y)", "position((x = 1), y)");
+    try expectExpr("trim(BOTH 'x' FROM s)", "btrim(s, 'x')");
+    try expectExpr("trim(LEADING FROM s)", "ltrim(s)");
+    try expectExpr("trim(trailing 'ab' from s)", "rtrim(s, 'ab')");
+    try expectExpr("trim('ab' FROM s)", "btrim(s, 'ab')");
+    try expectExpr("trim(FROM s)", "btrim(s)");
+    try expectExpr("trim(s)", "trim(s)");
+    try expectExpr("trim(both)", "trim(both)");
+    try expectExpr("trim(leading || 'x')", "trim((leading || 'x'))");
+    try expectExpr("overlay(s PLACING 'XX' FROM 2 FOR 3)", "overlay(s, 'XX', 2, 3)");
+    try expectExpr("overlay(s placing r from 2)", "overlay(s, r, 2)");
+    try expectExpr("left('abc', 2)", "left('abc', 2)");
+    try expectExpr("RIGHT(s, 2) || left(s, 1)", "(RIGHT(s, 2) || left(s, 1))");
+    try expectSyntaxError("SELECT trim(LEADING 'x' s)", "syntax error at or near \"s\"");
+    try expectSyntaxError("SELECT overlay(s PLACING 'x')", "syntax error at or near \")\"");
+
+    // Column names keep the written text; `left join` still parses.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const source = "SELECT substring('hello' FROM 2 FOR 3) FROM a LEFT JOIN b ON true RIGHT JOIN c ON true";
+    const s = try parseSelect(arena_state.allocator(), source);
+    try testing.expectEqualStrings("substring('hello' FROM 2 FOR 3)", s.items[0].expr.expr.span.text(source));
+}
+
 fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
     var buf: [512]u8 = undefined;
     const input = buf[0..smith.slice(&buf)];
@@ -2130,6 +2342,9 @@ test "fuzz: splitting and parsing never panic or leak" {
         "SELECT DISTINCT x, y FROM (VALUES (1, 'a') ORDER BY 1 DESC NULLS FIRST LIMIT 2) AS t ORDER BY y ASC NULLS LAST, 1 LIMIT ALL OFFSET 1",
         "VALUES (1) OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY",
         "SELECT x FROM t WHERE x NOT BETWEEN 1 AND 2 AND y IN (1, 'a', NULL) OR NOT z NOT IN (3)",
+        "SELECT x LIKE 'a%' ESCAPE '!', y NOT ILIKE z, 'a' LIKE, x NOT LIKE 'b' ESCAPE",
+        "SELECT substring(s FROM 2 FOR 3), position('a' IN s), trim(LEADING 'x' FROM s), overlay(s PLACING 'y' FROM 1), left(s, 1)",
+        "SELECT trim(BOTH FROM), substring(s FOR), position(IN s), overlay(s PLACING)",
         "SELECT 1 LIMIT 1, 2; SELECT 1 IN (); SELECT 1 BETWEEN SYMMETRIC 1 AND 2",
         "SELECT x % 2 AS p, count(*), sum(DISTINCT y), avg(ALL y) FROM t WHERE x > 1 GROUP BY p, 2 HAVING count(*) > 1 ORDER BY max(y) DESC LIMIT 1",
         "SELECT count(DISTINCT *) GROUP BY HAVING; SELECT count(ALL) FROM t GROUP x HAVING",

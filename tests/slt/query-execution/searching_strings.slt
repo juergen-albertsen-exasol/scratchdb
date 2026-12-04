@@ -1,0 +1,13 @@
+# spec: openspec/specs/query-execution/spec.md — Searching strings
+
+# Scenario: Positions
+query IIIIIIIT
+SELECT position('l' IN 'hello') AS a, strpos('hello', 'l') AS b, position('x' IN 'abc') AS c, position('' IN 'abc') AS d, position('é' IN 'héllo') AS e, strpos('日本語', '語') AS f, strpos('ab', NULL) AS g, typeof(strpos('a', 'a')) AS h
+----
+3 3 0 1 2 3 NULL BIGINT
+
+# Scenario: Prefixes, suffixes and containment
+query ???????
+SELECT starts_with('hello', 'he') AS a, starts_with('hello', 'lo') AS b, ends_with('hello', 'lo') AS c, contains('hello', 'ell') AS d, contains('hello', 'xyz') AS e, starts_with('abc', '') AS f, contains(NULL, 'a') AS g
+----
+true false true true false true NULL

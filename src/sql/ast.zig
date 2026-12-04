@@ -115,6 +115,8 @@ pub const Expr = struct {
         call: struct { name: Name, args: []const *const Expr, star: bool, distinct: bool = false, all: bool = false, over: ?*const Over = null, nulls: Nulls = .default },
         /// `operand [NOT] BETWEEN low AND high`.
         between: struct { operand: *const Expr, low: *const Expr, high: *const Expr, negated: bool },
+        /// `operand [NOT] LIKE|ILIKE pattern [ESCAPE escape]`.
+        like: struct { operand: *const Expr, pattern: *const Expr, escape: ?*const Expr, negated: bool, insensitive: bool },
         /// `operand [NOT] IN (items)`; at least one item.
         in_list: struct { operand: *const Expr, items: []const *const Expr, negated: bool },
         /// `(SELECT ...)` as a value: a scalar subquery.
