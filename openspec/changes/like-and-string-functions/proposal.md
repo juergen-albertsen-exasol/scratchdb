@@ -80,5 +80,5 @@ None.
   the Unicode Character Database (`UnicodeData.txt`, Unicode License v3) with
   `uv`; the generated Zig file is committed. This is data, not a library,
   and adds no runtime dependency; the table costs an estimated 5–10 KB of
-  binary size. The owner confirms this before implementation starts.
+  binary size. Confirmed by the owner on 2026-12-04.
 - No new library.

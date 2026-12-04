@@ -257,6 +257,6 @@ letters.
 
 ## Open Questions
 
-- The owner confirms the generated table from the Unicode Character
-  Database (`zig build unicode`, data under the Unicode License v3, not a
-  library) before implementation starts.
+None. The generated table from the Unicode Character Database (`zig build
+unicode`, data under the Unicode License v3, not a library) was confirmed
+by the owner on 2026-12-04.
