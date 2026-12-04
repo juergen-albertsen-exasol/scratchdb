@@ -160,10 +160,10 @@ const PendingWindow = struct {
             const fb = y.function.aggregate;
             if (!fa.function.eql(fb.function) or fa.distinct != fb.distinct) return false;
         }
-        if (!x.type.eql(y.type) or !sameExprs(x.args, y.args) or !sameExprs(x.partition, y.partition)) return false;
+        if (!x.type.eql(y.type) or !bound.sameExprs(x.args, y.args) or !bound.sameExprs(x.partition, y.partition)) return false;
         if (x.order.len != y.order.len) return false;
         for (x.order, y.order) |a, b| {
-            if (a.descending != b.descending or a.nulls_first != b.nulls_first or !sameExpr(a.expr, b.expr)) return false;
+            if (a.descending != b.descending or a.nulls_first != b.nulls_first or !bound.sameExpr(a.expr, b.expr)) return false;
         }
         return true;
     }
@@ -178,7 +178,7 @@ fn sameFrame(x: bound.Frame, y: bound.Frame) bool {
 fn sameBound(x: bound.FrameBound, y: bound.FrameBound) bool {
     if (x.kind != y.kind) return false;
     if (x.offset == null or y.offset == null) return x.offset == null and y.offset == null;
-    return sameExpr(x.offset.?, y.offset.?);
+    return bound.sameExpr(x.offset.?, y.offset.?);
 }
 
 /// A window of a `WINDOW` clause, merged with the window it builds on.
@@ -311,69 +311,6 @@ fn firstOf(exprs: []const *const ast.Expr) ?*const ast.Expr {
         if (firstColumn(e)) |c| return c;
     }
     return null;
-}
-
-/// Whether two bound expressions compute the same thing (spans aside).
-fn sameExpr(x: *const bound.Expr, y: *const bound.Expr) bool {
-    if (!x.type.eql(y.type)) return false;
-    if (std.meta.activeTag(x.kind) != std.meta.activeTag(y.kind)) return false;
-    return switch (x.kind) {
-        .constant => |v| sameValue(v, y.kind.constant),
-        .column => |i| i == y.kind.column,
-        .neg => |o| sameExpr(o, y.kind.neg),
-        .not => |o| sameExpr(o, y.kind.not),
-        .cast => |o| sameExpr(o, y.kind.cast),
-        .arith => |a| a.op == y.kind.arith.op and sameExpr(a.left, y.kind.arith.left) and sameExpr(a.right, y.kind.arith.right),
-        .temporal => |a| a.op == y.kind.temporal.op and sameExpr(a.left, y.kind.temporal.left) and sameExpr(a.right, y.kind.temporal.right),
-        .compare => |c| c.op == y.kind.compare.op and sameExpr(c.left, y.kind.compare.left) and sameExpr(c.right, y.kind.compare.right),
-        .logic => |l| l.is_and == y.kind.logic.is_and and sameExpr(l.left, y.kind.logic.left) and sameExpr(l.right, y.kind.logic.right),
-        .concat => |c| sameExpr(c.left, y.kind.concat.left) and sameExpr(c.right, y.kind.concat.right),
-        .is_null => |n| n.negated == y.kind.is_null.negated and sameExpr(n.operand, y.kind.is_null.operand),
-        .case => |c| blk: {
-            const o = y.kind.case;
-            if (c.whens.len != o.whens.len) break :blk false;
-            for (c.whens, o.whens) |a, b| {
-                if (!sameExpr(a.condition, b.condition) or !sameExpr(a.result, b.result)) break :blk false;
-            }
-            if (c.else_result == null or o.else_result == null) break :blk c.else_result == null and o.else_result == null;
-            break :blk sameExpr(c.else_result.?, o.else_result.?);
-        },
-        .call => |c| c.function == y.kind.call.function and c.option == y.kind.call.option and sameExprs(c.args, y.kind.call.args),
-        .external_call => |c| c.function == y.kind.external_call.function and sameExprs(c.args, y.kind.external_call.args),
-        .in_list => |l| l.negated == y.kind.in_list.negated and sameExpr(l.operand, y.kind.in_list.operand) and sameExprs(l.items, y.kind.in_list.items),
-        .aggregate => |j| j == y.kind.aggregate,
-        .window => |j| j == y.kind.window,
-        .param => |j| j == y.kind.param,
-        .subquery => |q| blk: {
-            const o = y.kind.subquery;
-            if (q.index != o.index or !sameExprs(q.params, o.params)) break :blk false;
-            if (q.operand == null or o.operand == null) break :blk q.operand == null and o.operand == null;
-            break :blk sameExpr(q.operand.?, o.operand.?);
-        },
-    };
-}
-
-fn sameExprs(xs: []const *const bound.Expr, ys: []const *const bound.Expr) bool {
-    if (xs.len != ys.len) return false;
-    for (xs, ys) |x, y| {
-        if (!sameExpr(x, y)) return false;
-    }
-    return true;
-}
-
-fn sameValue(x: Value, y: Value) bool {
-    if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
-    return switch (x) {
-        .null => true,
-        .boolean => |v| v == y.boolean,
-        .int => |v| v == y.int,
-        .decimal => |v| v == y.decimal,
-        .double => |v| @as(u64, @bitCast(v)) == @as(u64, @bitCast(y.double)),
-        .varchar => |v| std.mem.eql(u8, v, y.varchar),
-        .interval => |v| v.eqlParts(y.interval),
-        // Lists are never constants (no list literals before step 11).
-        .list => false,
-    };
 }
 
 /// A column of a table read from Parquet files.
@@ -913,7 +850,7 @@ const Binder = struct {
             var bound_key = try b.expr(e, scope);
             if (bound_key.untyped) bound_key = try b.coerce(bound_key, .varchar);
             for (projections.items, 0..) |p, i| {
-                if (sameExpr(p, bound_key)) {
+                if (bound.sameExpr(p, bound_key)) {
                     key.column = @intCast(i);
                     break;
                 }
@@ -942,11 +879,11 @@ const Binder = struct {
             if (!std.ascii.eqlIgnoreCase(c.name, name.value)) continue;
             if (std.mem.eql(u8, c.name, name.value)) {
                 if (exact) |first| {
-                    if (!sameExpr(projections[first], projections[i])) exact_ambiguous = true;
+                    if (!bound.sameExpr(projections[first], projections[i])) exact_ambiguous = true;
                 } else exact = i;
             }
             if (any) |first| {
-                if (!sameExpr(projections[first], projections[i])) any_ambiguous = true;
+                if (!bound.sameExpr(projections[first], projections[i])) any_ambiguous = true;
             } else any = i;
         }
         if (exact) |i| {
@@ -1194,7 +1131,7 @@ const Binder = struct {
     /// their result columns; any other input column is an error.
     fn grouped(b: *Binder, e: *const bound.Expr, g: *const bound.Aggregation, scope: Scope) Error!*const bound.Expr {
         for (g.keys, 0..) |key, i| {
-            if (sameExpr(e, key)) return b.newExpr(.{ .type = e.type, .span = e.span, .kind = .{ .column = @intCast(i) } });
+            if (bound.sameExpr(e, key)) return b.newExpr(.{ .type = e.type, .span = e.span, .kind = .{ .column = @intCast(i) } });
         }
         var out = e.*;
         switch (e.kind) {
@@ -1242,7 +1179,7 @@ const Binder = struct {
     fn groupedParam(b: *Binder, e: *const bound.Expr, g: *const bound.Aggregation, scope: Scope) Error!*const bound.Expr {
         if (e.kind == .column) {
             for (g.keys) |key| {
-                if (sameExpr(e, key)) return b.grouped(e, g, scope);
+                if (bound.sameExpr(e, key)) return b.grouped(e, g, scope);
             }
             const name = nameOf(scope.columns, e.kind.column);
             return b.d.failHint(.binding, "subquery uses ungrouped column \"{s}\" from the query around it", .{name}, "add {s} to GROUP BY, or use it inside an aggregate function such as max({s})", .{ name, name });
@@ -1693,7 +1630,7 @@ const Binder = struct {
     fn addParam(b: *Binder, k: usize, e: *const bound.Expr) Error!u32 {
         const params = &b.frames.items[k].params;
         for (params.items, 0..) |p, i| {
-            if (sameExpr(p, e)) return @intCast(i);
+            if (bound.sameExpr(p, e)) return @intCast(i);
         }
         try params.append(b.arena, e);
         return @intCast(params.items.len - 1);
@@ -2203,7 +2140,7 @@ const Binder = struct {
             if (std.meta.eql(existing.kind, kind) and width == q.columns.len and
                 (q.columns.len == 0 or existing.column().type.eql(q.columns[0].type)) and
                 std.mem.eql(u8, k.text, key.text) and std.mem.eql(*bound.Cte, k.ctes, key.ctes) and
-                sameExprs(k.params, key.params)) break @intCast(i);
+                bound.sameExprs(k.params, key.params)) break @intCast(i);
         } else blk: {
             var entry: bound.Subquery = .{ .kind = kind, .query = q, .span = span };
             if (sub.params.len > 0) {
@@ -2268,7 +2205,7 @@ const Binder = struct {
                 const match = if (exact) std.mem.eql(u8, alias.name, name.value) else std.ascii.eqlIgnoreCase(alias.name, name.value);
                 if (!match) continue;
                 if (found) |f| {
-                    if (!sameExpr(f, alias.expr)) return b.d.fail(.binding, "\"{s}\" is ambiguous: several select-list aliases have that name", .{name.value});
+                    if (!bound.sameExpr(f, alias.expr)) return b.d.fail(.binding, "\"{s}\" is ambiguous: several select-list aliases have that name", .{name.value});
                 } else found = alias.expr;
             }
             if (found) |f| return f;
@@ -3038,7 +2975,7 @@ const Binder = struct {
         b.win = saved_win;
         const agg_call = try sig;
         const index: u32 = for (list.items, 0..) |existing, i| {
-            if (existing.function.eql(agg_call.function) and existing.distinct == agg_call.distinct and sameExprs(existing.args, agg_call.args)) break @intCast(i);
+            if (existing.function.eql(agg_call.function) and existing.distinct == agg_call.distinct and bound.sameExprs(existing.args, agg_call.args)) break @intCast(i);
         } else blk: {
             try list.append(b.arena, agg_call);
             break :blk @intCast(list.items.len - 1);
@@ -3494,7 +3431,7 @@ const Binder = struct {
     /// The index of an input equal to `e`, added if there is none.
     fn windowInput(b: *Binder, inputs: *std.ArrayList(*const bound.Expr), e: *const bound.Expr) Error!u32 {
         for (inputs.items, 0..) |in, i| {
-            if (sameExpr(in, e)) return @intCast(i);
+            if (bound.sameExpr(in, e)) return @intCast(i);
         }
         try inputs.append(b.arena, e);
         return @intCast(inputs.items.len - 1);
@@ -4648,6 +4585,42 @@ test "joins: conditions become keys and residuals; WHERE is pushed down" {
     defer freeBound(i);
     try testing.expect(i.plan.?.query.source.join.left.filter != null);
     try testing.expect(i.plan.?.query.filter == null);
+}
+
+test "joins: a condition common to every branch of an OR is a key (or-join-keys)" {
+    // Scenario: A condition common to every branch is a join key.
+    const r = try bindSql("SELECT a.k, a.x, b.y FROM (VALUES (1, 'p'), (2, 'q'), (3, 'r'), (NULL, 's')) AS a(k, x), (VALUES (1, 10), (2, 20), (3, 30), (NULL, 40)) AS b(k, y) WHERE (a.k = b.k AND a.x = 'p') OR (a.k = b.k AND b.y >= 30) ORDER BY a.k");
+    defer freeBound(r);
+    const j = r.plan.?.query.source.join;
+    try testing.expectEqual(1, j.left_keys.len);
+    try testing.expectEqual(0, j.left_keys[0].kind.column);
+    try testing.expectEqual(0, j.right_keys[0].kind.column);
+    // The residual is the rest of the OR: a.x = 'p' OR b.y >= 30.
+    const res = j.residual.?.kind.logic;
+    try testing.expect(!res.is_and);
+    try testing.expectEqual(1, res.left.kind.compare.left.kind.column);
+    try testing.expectEqual(3, res.right.kind.compare.left.kind.column);
+    try testing.expect(r.plan.?.query.filter == null);
+
+    // Scenario: A branch made only of common conditions drops the OR.
+    const d = try bindSql("SELECT a.k, b.y FROM (VALUES (1), (2), (3), (NULL)) AS a(k), (VALUES (1, 10), (2, 20), (3, 30), (NULL, 40)) AS b(k, y) WHERE a.k = b.k OR (a.k = b.k AND b.y > 100) ORDER BY a.k");
+    defer freeBound(d);
+    const dj = d.plan.?.query.source.join;
+    try testing.expectEqual(1, dj.left_keys.len);
+    try testing.expect(dj.residual == null);
+    try testing.expect(dj.left.filter == null and dj.right.filter == null);
+
+    // Scenario: OR conditions in a join of three inputs.
+    const t = try bindSql("SELECT a.k, c.z FROM (VALUES (1), (2)) AS a(k), (VALUES (1), (2)) AS b(k), (VALUES (1, 'x'), (2, 'y')) AS c(k, z) WHERE (a.k = b.k AND b.k = c.k AND c.z = 'x') OR (a.k = b.k AND b.k = c.k AND a.k = 2) ORDER BY a.k");
+    defer freeBound(t);
+    const top = t.plan.?.query.source.join;
+    const inner = top.left.source.join;
+    try testing.expectEqual(1, inner.left_keys.len);
+    try testing.expect(inner.residual == null);
+    try testing.expectEqual(1, top.left_keys.len);
+    try testing.expectEqual(1, top.left_keys[0].kind.column); // b.k
+    try testing.expectEqual(0, top.right_keys[0].kind.column); // c.k
+    try testing.expect(!top.residual.?.kind.logic.is_and);
 }
 
 test "joins: only used columns of joined Parquet inputs are read" {

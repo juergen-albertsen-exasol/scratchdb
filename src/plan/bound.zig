@@ -555,3 +555,66 @@ pub const Plan = struct {
     /// The statement's SQL text; spans point into it.
     text: []const u8,
 };
+
+/// Whether two bound expressions compute the same thing (spans aside).
+pub fn sameExpr(x: *const Expr, y: *const Expr) bool {
+    if (!x.type.eql(y.type)) return false;
+    if (std.meta.activeTag(x.kind) != std.meta.activeTag(y.kind)) return false;
+    return switch (x.kind) {
+        .constant => |v| sameValue(v, y.kind.constant),
+        .column => |i| i == y.kind.column,
+        .neg => |o| sameExpr(o, y.kind.neg),
+        .not => |o| sameExpr(o, y.kind.not),
+        .cast => |o| sameExpr(o, y.kind.cast),
+        .arith => |a| a.op == y.kind.arith.op and sameExpr(a.left, y.kind.arith.left) and sameExpr(a.right, y.kind.arith.right),
+        .temporal => |a| a.op == y.kind.temporal.op and sameExpr(a.left, y.kind.temporal.left) and sameExpr(a.right, y.kind.temporal.right),
+        .compare => |c| c.op == y.kind.compare.op and sameExpr(c.left, y.kind.compare.left) and sameExpr(c.right, y.kind.compare.right),
+        .logic => |l| l.is_and == y.kind.logic.is_and and sameExpr(l.left, y.kind.logic.left) and sameExpr(l.right, y.kind.logic.right),
+        .concat => |c| sameExpr(c.left, y.kind.concat.left) and sameExpr(c.right, y.kind.concat.right),
+        .is_null => |n| n.negated == y.kind.is_null.negated and sameExpr(n.operand, y.kind.is_null.operand),
+        .case => |c| blk: {
+            const o = y.kind.case;
+            if (c.whens.len != o.whens.len) break :blk false;
+            for (c.whens, o.whens) |a, b| {
+                if (!sameExpr(a.condition, b.condition) or !sameExpr(a.result, b.result)) break :blk false;
+            }
+            if (c.else_result == null or o.else_result == null) break :blk c.else_result == null and o.else_result == null;
+            break :blk sameExpr(c.else_result.?, o.else_result.?);
+        },
+        .call => |c| c.function == y.kind.call.function and c.option == y.kind.call.option and sameExprs(c.args, y.kind.call.args),
+        .external_call => |c| c.function == y.kind.external_call.function and sameExprs(c.args, y.kind.external_call.args),
+        .in_list => |l| l.negated == y.kind.in_list.negated and sameExpr(l.operand, y.kind.in_list.operand) and sameExprs(l.items, y.kind.in_list.items),
+        .aggregate => |j| j == y.kind.aggregate,
+        .window => |j| j == y.kind.window,
+        .param => |j| j == y.kind.param,
+        .subquery => |q| blk: {
+            const o = y.kind.subquery;
+            if (q.index != o.index or !sameExprs(q.params, o.params)) break :blk false;
+            if (q.operand == null or o.operand == null) break :blk q.operand == null and o.operand == null;
+            break :blk sameExpr(q.operand.?, o.operand.?);
+        },
+    };
+}
+
+pub fn sameExprs(xs: []const *const Expr, ys: []const *const Expr) bool {
+    if (xs.len != ys.len) return false;
+    for (xs, ys) |x, y| {
+        if (!sameExpr(x, y)) return false;
+    }
+    return true;
+}
+
+pub fn sameValue(x: Value, y: Value) bool {
+    if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
+    return switch (x) {
+        .null => true,
+        .boolean => |v| v == y.boolean,
+        .int => |v| v == y.int,
+        .decimal => |v| v == y.decimal,
+        .double => |v| @as(u64, @bitCast(v)) == @as(u64, @bitCast(y.double)),
+        .varchar => |v| std.mem.eql(u8, v, y.varchar),
+        .interval => |v| v.eqlParts(y.interval),
+        // Lists are never constants (no list literals before step 11).
+        .list => false,
+    };
+}

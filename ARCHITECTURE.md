@@ -113,8 +113,9 @@ flowchart TD
 | `slt` | The `.slt` parser, a small regex matcher for error expectations, the runner | engine internals (uses the public `scratchdb` module) |
 
 There is no separate optimizer module yet: the binder makes conversions
-explicit and `plan/joins.zig` distributes filters over joins. Rewrites
-that need statistics or cost come when a step needs them.
+explicit and `plan/joins.zig` distributes filters over joins (taking
+apart `OR`s whose branches share a condition or filter each input).
+Rewrites that need statistics or cost come when a step needs them.
 
 ## How a statement runs
 
@@ -425,7 +426,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 6 | SQL breadth (`LIKE` and string functions: step 6.1, done) | set operations, grouping sets and `DISTINCT ON` as operators in `exec`; more of the function library in `types` and `exec/eval.zig`; `plan/joins.zig` takes join keys from conditions shared by every branch of an `OR` |
+| 6 | SQL breadth (`LIKE` and string functions: step 6.1, done; `OR` conditions as join keys: step 6.2, done) | set operations, grouping sets and `DISTINCT ON` as operators in `exec`; more of the function library in `types` and `exec/eval.zig` |
 | 7 | Parquet files from several writers, TPC-H at SF1 (binary data, lists and `LZ4_RAW`: step 5.4.1, done) | conformance tests over the `parquet` reader; an on-demand `zig build conformance` step |
 | 8 | In-memory tables, transactions | new catalog and table storage below `session`; `plan` resolves table names there |
 | 9 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |

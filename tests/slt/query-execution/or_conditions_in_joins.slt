@@ -1,0 +1,84 @@
+# spec: openspec/specs/query-execution/spec.md — OR conditions in joins
+# testdata/pruning.parquet: its second row group cannot be read, so a query
+# that reads it fails with category io. The blocks that read it also check
+# that a filter was pushed into it.
+
+# Scenario: A condition common to every branch is a join key
+query ITI
+SELECT a.k, a.x, b.y FROM (VALUES (1, 'p'), (2, 'q'), (3, 'r'), (NULL, 's')) AS a(k, x), (VALUES (1, 10), (2, 20), (3, 30), (NULL, 40)) AS b(k, y) WHERE (a.k = b.k AND a.x = 'p') OR (a.k = b.k AND b.y >= 30) ORDER BY a.k
+----
+1 p 10
+3 r 30
+
+# Scenario: A branch made only of common conditions drops the OR
+query II
+SELECT a.k, b.y FROM (VALUES (1), (2), (3), (NULL)) AS a(k), (VALUES (1, 10), (2, 20), (3, 30), (NULL, 40)) AS b(k, y) WHERE a.k = b.k OR (a.k = b.k AND b.y > 100) ORDER BY a.k
+----
+1 10
+2 20
+3 30
+
+# Scenario: A common condition on one side is pushed into that side
+query I
+SELECT count(*) FROM 'testdata/pruning.parquet' AS p, (VALUES (1), (2), (3)) AS v(n) WHERE (p.n < 3 AND v.n = 1) OR (p.n < 3 AND v.n = 2)
+----
+6
+
+# Scenario: Derived filter after a common join key
+query IT
+SELECT p.n, v.t FROM 'testdata/pruning.parquet' AS p, (VALUES (1, 'one'), (2, 'two')) AS v(n, t) WHERE (p.n = v.n AND p.n < 2) OR (p.n = v.n AND p.n = 2 AND v.t = 'two') ORDER BY p.n
+----
+1 one
+2 two
+
+# Scenario: Derived filter without a join key
+query II
+SELECT p.n, v.n FROM 'testdata/pruning.parquet' AS p, (VALUES (10), (20), (30)) AS v(n) WHERE (p.n = 1 AND v.n = 10) OR (p.n = 2 AND v.n = 20) ORDER BY p.n
+----
+1 10
+2 20
+
+# Scenario: No derived filter when a branch has no conjunct over the input
+query II
+SELECT a.k, b.k FROM (VALUES (1), (2)) AS a(k), (VALUES (2), (3)) AS b(k) WHERE (a.k = 1 AND b.k = 2) OR b.k = 3 ORDER BY a.k, b.k
+----
+1 2
+1 3
+2 3
+
+# Scenario: WHERE derives filters only for the preserved side of an outer join
+query IT
+SELECT p.n, v.t FROM 'testdata/pruning.parquet' AS p LEFT JOIN (VALUES (1, 'one')) AS v(n, t) ON p.n = v.n WHERE (p.n = 1 AND v.t = 'one') OR (p.n = 2 AND v.t IS NULL) ORDER BY p.n
+----
+1 one
+2 NULL
+
+query II
+SELECT a.k, b.k FROM (VALUES (1), (2)) AS a(k) LEFT JOIN (VALUES (1), (2)) AS b(k) ON a.k = b.k WHERE (a.k = 1 AND b.k IS NULL) OR (a.k = 2 AND b.k + 0 IS NULL)
+----
+
+# Scenario: A common condition on the NULL-supplying side stays above the join
+query II
+SELECT a.k, b.k FROM (VALUES (1), (2), (3)) AS a(k) LEFT JOIN (VALUES (1), (2), (3)) AS b(k) ON a.k = b.k WHERE (a.k = 1 AND b.k IS NULL) OR (a.k = 3 AND b.k IS NULL)
+----
+
+# Scenario: ON derives filters only for the NULL-supplying side
+query II
+SELECT v.n, p.n FROM (VALUES (1), (2000)) AS v(n) LEFT JOIN 'testdata/pruning.parquet' AS p ON (p.n = v.n AND p.n < 2) OR (p.n = v.n AND p.n = 5) ORDER BY v.n
+----
+1 1
+2000 NULL
+
+query II
+SELECT v.n, p.n FROM (VALUES (1), (2), (3)) AS v(n) LEFT JOIN 'testdata/pruning.parquet' AS p ON (p.n = 1 AND v.n = 1) OR (p.n = 2 AND v.n = 3) ORDER BY v.n
+----
+1 1
+2 NULL
+3 2
+
+# Scenario: OR conditions in a join of three inputs
+query IT
+SELECT a.k, c.z FROM (VALUES (1), (2)) AS a(k), (VALUES (1), (2)) AS b(k), (VALUES (1, 'x'), (2, 'y')) AS c(k, z) WHERE (a.k = b.k AND b.k = c.k AND c.z = 'x') OR (a.k = b.k AND b.k = c.k AND a.k = 2) ORDER BY a.k
+----
+1 x
+2 y

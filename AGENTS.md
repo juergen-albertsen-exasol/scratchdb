@@ -632,7 +632,13 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    into the inputs or an inner join's condition where no result changes
    (never into a NULL-supplying side), splits each condition into key
    pairs (`=` across the sides) and a residual, and sets the `read` flags
-   of Parquet inputs.
+   of Parquet inputs. A two-sided `OR` conjunct is taken apart first
+   (`joins.splitOr`): conjuncts every branch shares (`bound.sameExpr`)
+   are distributed on their own (`(a AND b) OR (a AND c)` as `a AND (b OR
+   c)`, `a OR (a AND c)` as `a`), and the `OR` of each branch's conjuncts
+   over one input only, if every branch has some, is pushed into that
+   input where a one-sided conjunct could be (dropped elsewhere); the
+   rest of the `OR` stays where it was.
    `WITH` (`Binder.withClause`) binds each CTE in order onto the stack
    `Binder.ctes` (each sees only those before it) and pops them when its
    query ends; every CTE is bound, also an unused one. A table name looks
@@ -913,6 +919,11 @@ Pitfalls:
 - **Parquet files from pyarrow:** an empty table is written as one row group
   of 0 rows whose column chunks have `data_page_offset` 0; the reader skips
   chunks without values instead of checking their offsets.
+- **`sameExpr` and volatile functions:** `joins.splitOr` takes a
+  conjunct out of an `OR` when `bound.sameExpr` finds it in every branch,
+  and `GROUP BY` matching relies on it too. No function is volatile yet;
+  when one is (`random()`), `sameExpr` must not treat two of its calls as
+  one.
 - **Comptime floats:** `0.1 + 0.2` written as constants is computed at
   compile time in higher precision (`0.3`); tests of floating-point
   behavior need runtime values (`var a: f64 = 0.1; _ = &a;`).

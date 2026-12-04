@@ -195,6 +195,28 @@ pub fn andOf(a: std.mem.Allocator, x: ?*const Expr, y: *const Expr) Error!*const
     return p;
 }
 
+/// `x OR y`, where either may be absent.
+pub fn orOf(a: std.mem.Allocator, x: ?*const Expr, y: *const Expr) Error!*const Expr {
+    const left = x orelse return y;
+    const p = try a.create(Expr);
+    p.* = .{ .type = .boolean, .span = left.span.join(y.span), .kind = .{ .logic = .{ .is_and = false, .left = left, .right = y } } };
+    return p;
+}
+
+fn isOr(e: *const Expr) bool {
+    return e.kind == .logic and !e.kind.logic.is_and;
+}
+
+/// Appends the `OR` operands of `e` to `out` (nested `OR`s flattened).
+fn disjuncts(a: std.mem.Allocator, e: *const Expr, out: *std.ArrayList(*const Expr)) Error!void {
+    if (isOr(e)) {
+        try disjuncts(a, e.kind.logic.left, out);
+        try disjuncts(a, e.kind.logic.right, out);
+        return;
+    }
+    try out.append(a, e);
+}
+
 fn isTrue(e: *const Expr) bool {
     return switch (e.kind) {
         .constant => |v| v == .boolean and v.boolean,
@@ -225,46 +247,180 @@ fn filterInput(a: std.mem.Allocator, q: *bound.Query, c: *const Expr) Error!void
     }
 }
 
+/// A two-sided `OR` conjunct taken apart (design D2, D3 of or-join-keys).
+pub const OrSplit = struct {
+    /// Conjuncts of every branch, taken out of the `OR`.
+    common: []const *const Expr,
+    /// The `OR` of what the branches have left; null when a branch had
+    /// nothing left (absorption: `a OR (a AND c)` is `a`).
+    remainder: ?*const Expr,
+    /// Filters implied by a two-sided remainder for the rows of each
+    /// input (over the pair row): the `OR` over the branches of the `AND`
+    /// of each branch's conjuncts over that input only; null when a
+    /// branch has none.
+    left: ?*const Expr = null,
+    right: ?*const Expr = null,
+};
+
+/// Takes the `OR` `c` (over a pair row whose left input is `lw` columns
+/// wide) apart into the conditions common to every branch, the rest, and
+/// the filters the rest implies for each input. Exact under three-valued
+/// logic: `(a AND b) OR (a AND c)` = `a AND (b OR c)`, `a OR (a AND c)` = `a`.
+pub fn splitOr(a: std.mem.Allocator, c: *const Expr, lw: u32) Error!OrSplit {
+    var tops: std.ArrayList(*const Expr) = .empty;
+    try disjuncts(a, c, &tops);
+    const branches = try a.alloc(std.ArrayList(*const Expr), tops.items.len);
+    for (branches, tops.items) |*b, t| {
+        b.* = .empty;
+        try conjuncts(a, t, b);
+    }
+    // A conjunct of the first branch is common when every other branch
+    // has an equal one; it is removed once from each.
+    var common: std.ArrayList(*const Expr) = .empty;
+    const found = try a.alloc(usize, branches.len);
+    var i: usize = 0;
+    outer: while (i < branches[0].items.len) {
+        const x = branches[0].items[i];
+        for (branches[1..], found[1..]) |b, *f| {
+            f.* = for (b.items, 0..) |y, k| {
+                if (bound.sameExpr(x, y)) break k;
+            } else {
+                i += 1;
+                continue :outer;
+            };
+        }
+        for (branches[1..], found[1..]) |*b, f| _ = b.orderedRemove(f);
+        _ = branches[0].orderedRemove(i);
+        try common.append(a, x);
+    }
+    if (common.items.len == 0) return .{ .common = &.{}, .remainder = c, .left = try derived(a, branches, lw, .left), .right = try derived(a, branches, lw, .right) };
+    var remainder: ?*const Expr = null;
+    for (branches) |b| {
+        if (b.items.len == 0) return .{ .common = common.items, .remainder = null };
+        var branch: ?*const Expr = null;
+        for (b.items) |x| branch = try andOf(a, branch, x);
+        remainder = try orOf(a, remainder, branch.?);
+    }
+    const r = remainder.?;
+    if (side(r, lw) != .both) return .{ .common = common.items, .remainder = r };
+    return .{ .common = common.items, .remainder = r, .left = try derived(a, branches, lw, .left), .right = try derived(a, branches, lw, .right) };
+}
+
+/// The filter that `OR` branches (as conjunct lists) imply for the rows
+/// of input `s`, or null if some branch has no conjunct over it alone.
+fn derived(a: std.mem.Allocator, branches: []const std.ArrayList(*const Expr), lw: u32, s: Side) Error!?*const Expr {
+    var filter: ?*const Expr = null;
+    for (branches) |b| {
+        var branch: ?*const Expr = null;
+        for (b.items) |x| {
+            if (side(x, lw) == s) branch = try andOf(a, branch, x);
+        }
+        filter = try orOf(a, filter, branch orelse return null);
+    }
+    return filter;
+}
+
+/// Pushes a `WHERE` conjunct over input `s` of `j` (over the pair row)
+/// into that input if that changes no result; returns whether it did.
+fn whereOneSided(a: std.mem.Allocator, j: *Join, c: *const Expr, s: Side) Error!bool {
+    const inner = j.kind == .inner or j.kind == .cross;
+    switch (s) {
+        .left => if (inner or j.kind == .left) {
+            try filterInput(a, j.left, c);
+            return true;
+        },
+        .right => if (inner or j.kind == .right) {
+            try filterInput(a, j.right, try shift(a, c, j.leftWidth()));
+            return true;
+        },
+        .none, .both => {},
+    }
+    return false;
+}
+
+/// Pushes a conjunct of `j`'s `ON` over input `s` (over the pair row)
+/// into that input if it cannot remove that input's rows from the result;
+/// returns whether it did.
+fn onOneSided(a: std.mem.Allocator, j: *Join, c: *const Expr, s: Side) Error!bool {
+    switch (s) {
+        .left => if (j.kind == .inner or j.kind == .cross or j.kind == .right) {
+            try filterInput(a, j.left, c);
+            return true;
+        },
+        .right => if (j.kind == .inner or j.kind == .cross or j.kind == .left) {
+            try filterInput(a, j.right, try shift(a, c, j.leftWidth()));
+            return true;
+        },
+        .none, .both => {},
+    }
+    return false;
+}
+
 /// Distributes a `WHERE` conjunct over `j`'s output row (design D4):
 /// pushes it into an input, or into the condition of an inner or cross
 /// join, where that changes no result. Returns it if it must stay above
-/// the join.
+/// the join. A two-sided `OR` is taken apart first (`splitOr`): its
+/// common conditions and the rest are distributed on their own, and the
+/// filters the rest implies are pushed where a one-sided conjunct could
+/// be (dropped elsewhere: the rest still decides).
 pub fn pushWhere(a: std.mem.Allocator, j: *Join, c_in: *const Expr) Error!?*const Expr {
     const c = try substituteMerged(a, j, c_in);
     const lw = j.leftWidth();
-    const inner = j.kind == .inner or j.kind == .cross;
     switch (side(c, lw)) {
         .none => return c_in,
-        .left => if (inner or j.kind == .left) {
-            try filterInput(a, j.left, c);
-            return null;
-        },
-        .right => if (inner or j.kind == .right) {
-            try filterInput(a, j.right, try shift(a, c, lw));
-            return null;
-        },
-        .both => if (inner) {
-            try j.pending.append(a, c);
-            return null;
+        .left, .right => |s| if (try whereOneSided(a, j, c, s)) return null,
+        .both => {
+            if (isOr(c)) return pushWhereOr(a, j, c);
+            if (j.kind == .inner or j.kind == .cross) {
+                try j.pending.append(a, c);
+                return null;
+            }
         },
     }
     return c_in;
 }
 
+/// `pushWhere` of a two-sided `OR` `c` (over the pair row).
+fn pushWhereOr(a: std.mem.Allocator, j: *Join, c: *const Expr) Error!?*const Expr {
+    const lw = j.leftWidth();
+    const split = try splitOr(a, c, lw);
+    var stays: ?*const Expr = null;
+    for (split.common) |x| {
+        if (try pushWhere(a, j, x)) |st| stays = try andOf(a, stays, st);
+    }
+    const rest = split.remainder orelse return stays;
+    if (side(rest, lw) != .both) {
+        if (try pushWhere(a, j, rest)) |st| stays = try andOf(a, stays, st);
+        return stays;
+    }
+    if (split.left) |f| _ = try whereOneSided(a, j, f, .left);
+    if (split.right) |f| _ = try whereOneSided(a, j, f, .right);
+    if (j.kind == .inner or j.kind == .cross) {
+        try j.pending.append(a, rest);
+        return stays;
+    }
+    return try andOf(a, stays, rest);
+}
+
 /// Adds a conjunct of `j`'s own `ON` condition (over the pair row): a
 /// one-sided conjunct filters the input whose rows it cannot remove from
-/// the result; everything else stays in the condition.
+/// the result; everything else stays in the condition. A two-sided `OR`
+/// is taken apart as in `pushWhere`.
 pub fn addOn(a: std.mem.Allocator, j: *Join, c: *const Expr) Error!void {
     if (isTrue(c)) return;
     const lw = j.leftWidth();
     switch (side(c, lw)) {
-        .left => if (j.kind == .inner or j.kind == .cross or j.kind == .right) {
-            return filterInput(a, j.left, c);
+        .left, .right => |s| if (try onOneSided(a, j, c, s)) return,
+        .both => if (isOr(c)) {
+            const split = try splitOr(a, c, lw);
+            for (split.common) |x| try addOn(a, j, x);
+            const rest = split.remainder orelse return;
+            if (side(rest, lw) != .both) return addOn(a, j, rest);
+            if (split.left) |f| _ = try onOneSided(a, j, f, .left);
+            if (split.right) |f| _ = try onOneSided(a, j, f, .right);
+            return j.pending.append(a, rest);
         },
-        .right => if (j.kind == .inner or j.kind == .cross or j.kind == .left) {
-            return filterInput(a, j.right, try shift(a, c, lw));
-        },
-        .none, .both => {},
+        .none => {},
     }
     try j.pending.append(a, c);
 }
@@ -452,4 +608,127 @@ test "condition split: keys with shifted indexes, residual for the rest; nested 
     try finish(t.a(), nl);
     try testing.expectEqual(0, nl.left_keys.len);
     try testing.expect(nl.residual != null);
+}
+
+fn logicOf(t: *T, is_and: bool, x: *const Expr, y: *const Expr) *const Expr {
+    return (if (is_and) andOf(t.a(), x, y) else orOf(t.a(), x, y)) catch unreachable;
+}
+
+fn constTrue(t: *T) *const Expr {
+    const p = t.a().create(Expr) catch unreachable;
+    p.* = .{ .type = .boolean, .span = .{ .start = 0, .end = 0 }, .kind = .{ .constant = .{ .boolean = true } } };
+    return p;
+}
+
+test "splitOr: common conjuncts, nested ORs, duplicates, absorption" {
+    var t: T = .{ .arena = .init(testing.allocator) };
+    defer t.arena.deinit();
+    // Pair row: left c0, c1; right c2, c3.
+    const key = t.eq(t.col(0), t.col(2));
+    const l1 = t.eq(t.col(1), t.col(1));
+    const r1 = t.eq(t.col(3), t.col(3));
+    const r2 = t.eq(t.col(2), t.col(3));
+
+    // (key AND l1) OR ((key AND r1) OR (r2 AND key)): nested ORs flattened,
+    // the common key found at any position; equal by tree, not by pointer.
+    const c = logicOf(&t, false, logicOf(&t, true, key, l1), logicOf(&t, false, logicOf(&t, true, t.eq(t.col(0), t.col(2)), r1), logicOf(&t, true, r2, key)));
+    const s = try splitOr(t.a(), c, 2);
+    try testing.expectEqual(1, s.common.len);
+    try testing.expect(bound.sameExpr(key, s.common[0]));
+    // The rest: l1 OR r1 OR r2, which is two-sided; its first branch has
+    // no right conjunct and its others no left one: no derived filters.
+    try testing.expect(bound.sameExpr(logicOf(&t, false, logicOf(&t, false, l1, r1), r2), s.remainder.?));
+    try testing.expect(s.left == null and s.right == null);
+
+    // A conjunct twice in one branch: taken out once, the other copy stays.
+    const d = logicOf(&t, false, logicOf(&t, true, key, logicOf(&t, true, key, l1)), logicOf(&t, true, key, r1));
+    const sd = try splitOr(t.a(), d, 2);
+    try testing.expectEqual(1, sd.common.len);
+    try testing.expect(bound.sameExpr(logicOf(&t, false, logicOf(&t, true, key, l1), r1), sd.remainder.?));
+
+    // Absorption: key OR (key AND l1) is key.
+    const ab = try splitOr(t.a(), logicOf(&t, false, key, logicOf(&t, true, key, l1)), 2);
+    try testing.expectEqual(1, ab.common.len);
+    try testing.expect(ab.remainder == null);
+
+    // Nothing in common: the OR itself is the rest.
+    const n = logicOf(&t, false, l1, r1);
+    const sn = try splitOr(t.a(), n, 2);
+    try testing.expectEqual(0, sn.common.len);
+    try testing.expectEqual(n, sn.remainder.?);
+}
+
+test "splitOr: derived filters for each side" {
+    var t: T = .{ .arena = .init(testing.allocator) };
+    defer t.arena.deinit();
+    const l1 = t.eq(t.col(0), t.col(0));
+    const l2 = t.eq(t.col(1), t.col(1));
+    const r1 = t.eq(t.col(2), t.col(2));
+    const r2 = t.eq(t.col(3), t.col(3));
+    const both = t.eq(t.col(1), t.col(3));
+    // (l1 AND r1 AND l2) OR (both AND r2 AND TRUE): left needs a conjunct
+    // in every branch (the second has none: only a two-sided one and a
+    // constant, which counts for no side); right is r1 OR r2.
+    const c = logicOf(&t, false, logicOf(&t, true, logicOf(&t, true, l1, r1), l2), logicOf(&t, true, logicOf(&t, true, both, r2), constTrue(&t)));
+    const s = try splitOr(t.a(), c, 2);
+    try testing.expect(s.left == null);
+    try testing.expect(bound.sameExpr(logicOf(&t, false, r1, r2), s.right.?));
+    // (l1 AND l2 AND r1) OR (l3 AND r2): left is (l1 AND l2) OR l3.
+    const l3 = t.eq(t.col(0), t.col(1));
+    const e = logicOf(&t, false, logicOf(&t, true, logicOf(&t, true, l1, l2), r1), logicOf(&t, true, l3, r2));
+    const se = try splitOr(t.a(), e, 2);
+    try testing.expectEqual(0, se.common.len);
+    try testing.expect(bound.sameExpr(logicOf(&t, false, logicOf(&t, true, l1, l2), l3), se.left.?));
+    try testing.expect(bound.sameExpr(logicOf(&t, false, r1, r2), se.right.?));
+    // After a common conjunct: (both AND l1 AND r1) OR (both AND l2 AND r2)
+    // keeps both as common, and derives l1 OR l2 and r1 OR r2.
+    const f = logicOf(&t, false, logicOf(&t, true, logicOf(&t, true, both, l1), r1), logicOf(&t, true, logicOf(&t, true, both, l2), r2));
+    const sf = try splitOr(t.a(), f, 2);
+    try testing.expectEqual(1, sf.common.len);
+    try testing.expect(bound.sameExpr(logicOf(&t, false, l1, l2), sf.left.?));
+    try testing.expect(bound.sameExpr(logicOf(&t, false, r1, r2), sf.right.?));
+    // A one-sided rest derives nothing (it is pushed as a whole).
+    const g = logicOf(&t, false, logicOf(&t, true, both, l1), logicOf(&t, true, both, l2));
+    const sg = try splitOr(t.a(), g, 2);
+    try testing.expect(sg.left == null and sg.right == null);
+    try testing.expect(bound.sameExpr(logicOf(&t, false, l1, l2), sg.remainder.?));
+}
+
+test "OR conjuncts: derived filters follow the pushdown tables" {
+    var t: T = .{ .arena = .init(testing.allocator) };
+    defer t.arena.deinit();
+    // (l1 AND r1) OR (l2 AND r2) derives l1 OR l2 for the left and r1 OR
+    // r2 for the right; the OR itself stays in the condition or above.
+    const Case = struct { kind: @import("../sql/ast.zig").JoinKind, where_left: bool, where_right: bool, on_left: bool, on_right: bool };
+    for ([_]Case{
+        .{ .kind = .inner, .where_left = true, .where_right = true, .on_left = true, .on_right = true },
+        .{ .kind = .cross, .where_left = true, .where_right = true, .on_left = true, .on_right = true },
+        .{ .kind = .left, .where_left = true, .where_right = false, .on_left = false, .on_right = true },
+        .{ .kind = .right, .where_left = false, .where_right = true, .on_left = true, .on_right = false },
+        .{ .kind = .full, .where_left = false, .where_right = false, .on_left = false, .on_right = false },
+    }) |case| {
+        const c = logicOf(&t, false, logicOf(&t, true, t.eq(t.col(0), t.col(0)), t.eq(t.col(2), t.col(2))), logicOf(&t, true, t.eq(t.col(1), t.col(1)), t.eq(t.col(3), t.col(3))));
+        const w = t.join(case.kind, 2, 2);
+        const stays = try pushWhere(t.a(), w, c);
+        try testing.expectEqual(case.where_left, w.left.filter != null);
+        try testing.expectEqual(case.where_right, w.right.filter != null);
+        const inner = case.kind == .inner or case.kind == .cross;
+        try testing.expectEqual(inner, stays == null);
+        try testing.expectEqual(@as(usize, @intFromBool(inner)), w.pending.items.len);
+        // Pushed into the right input: its own column indexes.
+        if (w.right.filter) |f| try testing.expectEqual(0, f.kind.logic.left.kind.compare.left.kind.column);
+
+        const o = t.join(case.kind, 2, 2);
+        try addOn(t.a(), o, c);
+        try testing.expectEqual(case.on_left, o.left.filter != null);
+        try testing.expectEqual(case.on_right, o.right.filter != null);
+        try testing.expectEqual(1, o.pending.items.len);
+    }
+    // A common condition over the NULL-supplying side stays above.
+    const lj = t.join(.left, 1, 1);
+    const k = t.eq(t.col(1), t.col(1));
+    const stays = try pushWhere(t.a(), lj, logicOf(&t, false, logicOf(&t, true, t.eq(t.col(0), t.col(0)), k), logicOf(&t, true, t.eq(t.col(0), t.col(1)), k)));
+    try testing.expect(lj.right.filter == null);
+    try testing.expect(lj.left.filter == null);
+    try testing.expect(stays.?.kind == .logic and stays.?.kind.logic.is_and);
 }
