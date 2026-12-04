@@ -83,7 +83,10 @@ their sets: each combination of one set from every element, joined into one
 set. `GROUP BY a, b` is the one set `(a, b)`; `GROUP BY a, ROLLUP (b)` is
 the sets `(a, b)` and `(a)`. A parenthesized list `(a, b)` as a whole
 element means its keys; `GROUP BY ()` groups all rows into one group, as an
-aggregate without `GROUP BY` does.
+aggregate without `GROUP BY` does. A list may contain parenthesized lists,
+whose keys it takes in their place (`((a, b))` is `(a, b)`, `(a, (b, c))`
+is `(a, b, c)`), as in PostgreSQL 18 and DuckDB 2.0.1 (tested); `()` inside
+a list fails with category `syntax`, as in PostgreSQL 18.
 
 A `GROUP BY` that expands to more than 4096 grouping sets SHALL fail with
 category `binding` and a message containing `4096` (PostgreSQL 18's limit,
@@ -108,6 +111,10 @@ at the start of a `GROUP BY` element and before `(`; elsewhere `grouping`,
 #### Scenario: Nested sets and expressions over missing keys
 - **WHEN** `SELECT r, y, count(*) AS c FROM (VALUES ('eu', 2024), ('eu', 2025), ('us', 2024)) AS t(r, y) GROUP BY GROUPING SETS (r, ROLLUP (y)) ORDER BY r, y, c` and `SELECT r || '!' AS e, count(*) AS c FROM (VALUES ('eu'), ('us')) AS t(r) GROUP BY GROUPING SETS ((r), ()) ORDER BY e` are executed
 - **THEN** the first returns `('eu', NULL, 2)`, `('us', NULL, 1)`, `(NULL, 2024, 2)`, `(NULL, 2025, 1)`, `(NULL, NULL, 3)` in that order; the second `('eu!', 1)`, `('us!', 1)`, `(NULL, 2)` in that order
+
+#### Scenario: Nested lists
+- **WHEN** `SELECT r, y, count(*) AS c FROM (VALUES ('eu', 2024), ('us', 2024)) AS t(r, y) GROUP BY GROUPING SETS (((r, y)), (r, (y)), ((r))) ORDER BY r, y` and `SELECT count(*) FROM (VALUES (1)) AS t(r) GROUP BY (r, ())` are executed
+- **THEN** the first returns `('eu', 2024, 1)`, `('eu', 2024, 1)`, `('eu', NULL, 1)`, `('us', 2024, 1)`, `('us', 2024, 1)`, `('us', NULL, 1)` in that order; the second fails with category `syntax`
 
 #### Scenario: Columns outside every set
 - **WHEN** `SELECT r, n FROM (VALUES ('eu', 1)) AS t(r, n) GROUP BY ROLLUP (r)` is executed

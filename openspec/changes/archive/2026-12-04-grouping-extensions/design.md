@@ -291,6 +291,40 @@ The scenario "ROLLUP in a LATERAL input" (`(2, NULL, 0)`) checks this.
 None. This only adds behavior. `GROUP BY` over no rows changes only for the
 new empty grouping sets.
 
+## Implementation Notes
+
+What implementing the change revealed (2026-12-04):
+
+- **Nested lists.** PostgreSQL's `groupingsets.sql` uses `GROUPING SETS
+  (((a, b)))` and `(a, (a, b))`. PostgreSQL 18 and DuckDB 2.0.1 both
+  accept them (tested): a list takes a nested list's keys in its place.
+  The parser does the same (`Parser.listKeys`); the spec's "Grouping sets"
+  requirement says so, with a scenario. `()` inside a list stays a
+  `syntax` error, as in PostgreSQL 18 (DuckDB accepts it; both tested).
+- **`GROUP BY ALL` and a comma.** The check after `ALL` treats `,` as
+  "another element" before the clause-end test, which counts `,` as an
+  end for list elements.
+- **Window aggregates with `FILTER`.** `assembleWindow` splits the call's
+  inputs back into `AggregateCall.args` and `AggregateCall.filter` (both
+  columns of the window input), and decorrelation's `window` does the
+  same after shifting, so `WindowCall.args` keeps the filter last and
+  `gatherArgs` needs no change.
+- **Aggregation state per set.** `Aggregate` keeps `sets_ready`, so an
+  out-of-memory error halfway through `init` frees exactly the sets made;
+  a pipeline test runs a `CUBE` with `DISTINCT`, `FILTER` and extension
+  aggregates under a failing allocator at every allocation.
+- **`grouping()` arguments** are bound like aggregate arguments, so a
+  select-list alias is not visible in them (`column "k" does not
+  exist`), as in PostgreSQL 18; DuckDB 2.0.1 accepts the alias (both
+  tested).
+
 ## Open Questions
 
-None.
+- **Equal keys through different select-list items.** In `SELECT g AS
+  a1, g AS a2 FROM t GROUP BY a1, ROLLUP (a2)`, PostgreSQL 18 and DuckDB
+  2.0.1 (tested) keep the two references apart: `a2` is NULL in the set
+  `(a1)`. scratchdb deduplicates keys by `sameExpr`, so both are the key
+  `g`, which is in both sets, and `a2` is never NULL (the spec's rule: a
+  key outside a row's set is NULL). Matching them would need keys per
+  select-list item when a key is bound through a position or alias. Left
+  as it is until the owner decides; `groupingsets.sql:152` is not ported.

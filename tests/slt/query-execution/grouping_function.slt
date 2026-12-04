@@ -1,0 +1,94 @@
+# spec: openspec/specs/query-execution/spec.md — grouping()
+
+# Scenario: Subtotals tell their NULL apart
+query TIR
+SELECT r, grouping(r) AS g, sum(n) AS s FROM (VALUES ('eu', 10), (NULL, 1)) AS t(r, n) GROUP BY ROLLUP (r) ORDER BY g, r
+----
+eu 0 10
+NULL 0 1
+NULL 1 11
+
+# Scenario: Several arguments form a bit mask
+query TIIT
+SELECT r, y, grouping(r, y) AS g, typeof(grouping(r, y)) AS t FROM (VALUES ('eu', 2024)) AS t(r, y) GROUP BY CUBE (r, y) ORDER BY g
+----
+eu 2024 0 INTEGER
+eu NULL 1 INTEGER
+NULL 2024 2 INTEGER
+NULL NULL 3 INTEGER
+
+# The arguments' order sets the bits, and an argument may repeat
+query II
+SELECT grouping(y, r) AS a, grouping(r, r, y) AS b FROM (VALUES ('eu', 2024)) AS t(r, y) GROUP BY GROUPING SETS ((r), (y)) ORDER BY a
+----
+1 6
+2 1
+
+# Scenario: grouping() in HAVING, ORDER BY and window functions
+query TR
+SELECT r, sum(n) AS s FROM (VALUES ('eu', 10), ('us', 5)) AS t(r, n) GROUP BY ROLLUP (r) HAVING grouping(r) = 1
+----
+NULL 15
+
+query TRI
+SELECT r, sum(n) AS s, rank() OVER (ORDER BY grouping(r), sum(n) DESC) AS k FROM (VALUES ('eu', 10), ('us', 5), ('eu', 1)) AS t(r, n) GROUP BY ROLLUP (r) ORDER BY k
+----
+eu 11 1
+us 5 2
+NULL 16 3
+
+query TR
+SELECT r, sum(n) AS s FROM (VALUES ('eu', 10), ('us', 5)) AS t(r, n) GROUP BY ROLLUP (r) ORDER BY grouping(r) DESC, r
+----
+NULL 15
+eu 10
+us 5
+
+# An expression key
+query II
+SELECT x % 2 AS p, grouping(x % 2) AS g FROM (VALUES (1), (2)) AS t(x) GROUP BY ROLLUP (x % 2) ORDER BY g, p
+----
+0 0
+1 0
+NULL 1
+
+# Scenario: grouping() under a plain GROUP BY
+query II
+SELECT x, grouping(x) AS g FROM (VALUES (1), (NULL)) AS t(x) GROUP BY x ORDER BY x
+----
+1 0
+NULL 0
+
+# Scenario: Misplaced grouping()
+query error Error \[binding\]: .*grouping.*GROUP BY
+SELECT grouping(n) FROM (VALUES ('eu', 1)) AS t(r, n) GROUP BY r
+
+query error Error \[binding\]: .*grouping.*GROUP BY
+SELECT grouping(r) FROM (VALUES ('eu')) AS t(r)
+
+query error Error \[binding\]: .*WHERE
+SELECT r FROM (VALUES ('eu')) AS t(r) WHERE grouping(r) = 0 GROUP BY r
+
+query error Error \[binding\]: .*nested
+SELECT sum(grouping(r)) FROM (VALUES ('eu')) AS t(r) GROUP BY r
+
+query error Error \[binding\]: .*grouping
+SELECT grouping(r) OVER () FROM (VALUES ('eu')) AS t(r) GROUP BY r
+
+query error Error \[binding\]: .*31
+SELECT grouping(x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x) FROM (VALUES (1)) AS t(x) GROUP BY x
+
+query I
+SELECT grouping(x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x) AS g FROM (VALUES (1)) AS t(x) GROUP BY ROLLUP (x) ORDER BY g
+----
+0
+2147483647
+
+query error Error \[binding\]: .*grouping
+SELECT grouping(DISTINCT r) FROM (VALUES ('eu')) AS t(r) GROUP BY r
+
+query error Error \[binding\]: .*FILTER
+SELECT grouping(r) FILTER (WHERE r = 'eu') FROM (VALUES ('eu')) AS t(r) GROUP BY r
+
+query error Error \[binding\]: .*grouping
+SELECT grouping() FROM (VALUES ('eu')) AS t(r) GROUP BY r

@@ -254,6 +254,10 @@ pub const AggregateFunction = union(enum) {
     avg,
     min,
     max,
+    /// `grouping(key, ...)`: no state; its `args` are `GROUP BY` keys, and
+    /// its value per grouping set is a constant bit mask (design D3 of
+    /// grouping-extensions).
+    grouping,
     /// An aggregate of a loaded extension.
     external: *const functions.ExternalFunction,
 
@@ -280,10 +284,27 @@ pub const AggregateCall = struct {
     args: []const *const Expr,
     /// `DISTINCT` before the argument.
     distinct: bool,
+    /// `FILTER (WHERE condition)`, a `BOOLEAN` over the source's columns:
+    /// only rows where it is true reach the aggregate. Whoever evaluates
+    /// the arguments appends its vector after them (design D5 of
+    /// grouping-extensions).
+    filter: ?*const Expr = null,
     /// The result type.
     type: SqlType,
     /// The call's text (messages).
     span: Span,
+
+    /// Whether two calls are the same call: function, `DISTINCT`,
+    /// arguments and filter.
+    pub fn same(x: AggregateCall, y: AggregateCall) bool {
+        if (!x.function.eql(y.function) or x.distinct != y.distinct or x.args.len != y.args.len) return false;
+        for (x.args, y.args) |p, q| {
+            if (!sameExpr(p, q)) return false;
+        }
+        if ((x.filter == null) != (y.filter == null)) return false;
+        if (x.filter) |f| if (!sameExpr(f, y.filter.?)) return false;
+        return true;
+    }
 };
 
 /// The grouping of a query level (design D1 of zig-aggregation).
@@ -291,10 +312,28 @@ pub const Aggregation = struct {
     /// `GROUP BY` keys over the source's columns; empty for one group.
     keys: []const *const Expr,
     aggregates: []const AggregateCall,
+    /// Grouping sets as sorted indexes into `keys`, in order (duplicates
+    /// kept); empty means one set of all keys: a plain `GROUP BY`, also
+    /// one without keys (design D2 of grouping-extensions). In a set's
+    /// rows, the keys outside it are NULL.
+    sets: []const []const u32 = &.{},
     /// A source column whose NULL rows only form their group and update no
     /// aggregate: the NULL-extended rows of a domain's left join (design D5
-    /// of zig-correlated-subqueries).
+    /// of zig-correlated-subqueries). In a grouping set with keys beyond
+    /// the first `mask_keys` (the domain keys), such rows are skipped
+    /// (design D7 of grouping-extensions).
     mask: ?u32 = null,
+    mask_keys: u32 = 0,
+
+    /// Whether the level has a set without keys (beyond the first
+    /// `domain` ones): it returns a row also over no input.
+    pub fn hasEmptySet(g: Aggregation, domain: usize) bool {
+        if (g.sets.len == 0) return g.keys.len <= domain;
+        for (g.sets) |set| {
+            if (set.len <= domain) return true;
+        }
+        return false;
+    }
 };
 
 /// A window function (design D2 of zig-window-functions).

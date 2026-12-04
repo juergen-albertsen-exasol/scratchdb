@@ -97,6 +97,18 @@ pub const States = struct {
     }
 };
 
+/// One grouping set of a level (design D4 of grouping-extensions): its
+/// keys, its group table and its aggregates' states.
+const SetState = struct {
+    /// Indexes into the level's keys, sorted.
+    keys: []const u32,
+    groups: hash.GroupTable,
+    states: States,
+    /// Rows whose mask column is NULL are left out of this set entirely:
+    /// it has keys besides the domain keys (design D7).
+    skip_masked: bool,
+};
+
 pub const Aggregate = struct {
     gpa: std.mem.Allocator,
     d: *Diagnostic,
@@ -108,40 +120,77 @@ pub const Aggregate = struct {
     /// The level's `WHERE`, over the source's columns.
     filter: ?*const bound.Expr,
     key_types: []SqlType,
-    groups: hash.GroupTable,
-    /// The aggregates' states; `states.group_count` is the number of
-    /// groups (also without keys: then 1).
-    states: States,
+    /// One per grouping set; one set of all keys without grouping sets.
+    /// The first `sets_ready` are initialized.
+    sets: []SetState,
+    sets_ready: usize = 0,
+    /// Per aggregate call: for `grouping()`, the key index of each
+    /// argument; empty for the others.
+    grouping_keys: [][]u32,
     batch_arena: std.heap.ArenaAllocator,
 
     pub fn init(gpa: std.mem.Allocator, g: *const bound.Aggregation, filter: ?*const bound.Expr, text: []const u8, d: *Diagnostic, subqueries: ?eval_mod.Subqueries) Error!Aggregate {
-        const key_types = try gpa.alloc(SqlType, g.keys.len);
-        errdefer gpa.free(key_types);
-        for (key_types, g.keys) |*t, k| t.* = k.type;
-        var states = try States.init(gpa, g.aggregates, text, d);
-        errdefer states.deinit();
-        var batch_arena: std.heap.ArenaAllocator = .init(gpa);
-        errdefer batch_arena.deinit();
-        // Without keys, the one group exists even when no row arrives.
-        if (g.keys.len == 0) try states.grow(batch_arena.allocator(), 1);
-        return .{
+        var a: Aggregate = .{
             .gpa = gpa,
             .d = d,
             .text = text,
             .subqueries = subqueries,
             .aggregation = g,
             .filter = filter,
-            .key_types = key_types,
-            .groups = .init(gpa, key_types),
-            .states = states,
-            .batch_arena = batch_arena,
+            .key_types = &.{},
+            .sets = &.{},
+            .grouping_keys = &.{},
+            .batch_arena = .init(gpa),
         };
+        errdefer a.deinit();
+        a.key_types = try gpa.alloc(SqlType, g.keys.len);
+        for (a.key_types, g.keys) |*t, k| t.* = k.type;
+        a.grouping_keys = try gpa.alloc([]u32, g.aggregates.len);
+        @memset(a.grouping_keys, &.{});
+        for (a.grouping_keys, g.aggregates) |*o, call| {
+            if (call.function != .grouping) continue;
+            o.* = try gpa.alloc(u32, call.args.len);
+            for (o.*, call.args) |*k, arg| {
+                k.* = for (g.keys, 0..) |key, i| {
+                    if (bound.sameExpr(key, arg)) break @intCast(i);
+                } else return d.fail(.internal, "grouping() argument is no key: {s}", .{arg.span.text(text)});
+            }
+        }
+        const all_keys = try a.batch_arena.allocator().alloc(u32, g.keys.len);
+        for (all_keys, 0..) |*k, i| k.* = @intCast(i);
+        const set_keys: []const []const u32 = if (g.sets.len == 0) &.{all_keys} else g.sets;
+        a.sets = try gpa.alloc(SetState, set_keys.len);
+        for (a.sets, set_keys) |*set, keys| {
+            const owned = try gpa.dupe(u32, keys);
+            errdefer gpa.free(owned);
+            const set_types = try gpa.alloc(SqlType, keys.len);
+            errdefer gpa.free(set_types);
+            for (set_types, keys) |*t, k| t.* = a.key_types[k];
+            const states = try States.init(gpa, g.aggregates, text, d);
+            set.* = .{
+                .keys = owned,
+                .groups = .init(gpa, set_types),
+                .states = states,
+                .skip_masked = g.mask != null and keys.len > g.mask_keys,
+            };
+            a.sets_ready += 1;
+            // Without keys, the one group exists even when no row arrives.
+            if (keys.len == 0) try set.states.grow(a.batch_arena.allocator(), 1);
+        }
+        return a;
     }
 
     pub fn deinit(a: *Aggregate) void {
-        a.states.deinit();
+        for (a.sets[0..a.sets_ready]) |*set| {
+            set.states.deinit();
+            a.gpa.free(set.groups.column_types);
+            set.groups.deinit();
+            a.gpa.free(set.keys);
+        }
+        a.gpa.free(a.sets);
+        for (a.grouping_keys) |k| a.gpa.free(k);
+        a.gpa.free(a.grouping_keys);
         a.gpa.free(a.key_types);
-        a.groups.deinit();
         a.batch_arena.deinit();
     }
 
@@ -154,82 +203,129 @@ pub const Aggregate = struct {
         _ = a.batch_arena.reset(.retain_capacity);
         const ba = a.batch_arena.allocator();
         const ec: eval_mod.Context = .{ .arena = ba, .d = a.d, .text = a.text, .subqueries = a.subqueries, .tz = a.tz };
+        const g = a.aggregation;
 
         const rows = (try selectRows(&ec, a.filter, input)) orelse return .more;
         const n = rows.count;
-        const ids = try ba.alloc(u32, n);
-        if (a.aggregation.keys.len == 0) {
-            @memset(ids, 0);
-        } else {
-            const keys = try ba.alloc(Vector, a.aggregation.keys.len);
-            for (keys, a.aggregation.keys) |*k, e| k.* = try eval_mod.eval(&ec, e, input, rows);
-            const sel = try ba.alloc(u16, n);
-            var added: u32 = 0;
-            for (ids, 0..) |*id, ii| {
-                const found = try a.groups.findOrInsert(keys, @intCast(ii));
-                id.* = found.id;
-                if (found.new) {
-                    sel[added] = @intCast(ii);
-                    added += 1;
-                }
-            }
-            try a.groups.commit(keys, sel[0..added]);
-            try a.states.grow(ba, a.groups.count());
-        }
+        const keys = try ba.alloc(Vector, g.keys.len);
+        for (keys, g.keys) |*k, e| k.* = try eval_mod.eval(&ec, e, input, rows);
         // Rows whose mask column is NULL (a domain row without matches,
-        // design D8 of zig-correlated-subqueries) form their group only.
-        var update_rows = rows;
-        var update_ids: []const u32 = ids;
-        if (a.aggregation.mask) |m| {
+        // design D8 of zig-correlated-subqueries) update no aggregate; in a
+        // set with keys besides the domain's they form no group either
+        // (design D7 of grouping-extensions). `kept` lists the others.
+        var kept: ?[]u16 = null;
+        if (g.mask) |m| {
             const mask = &input.columns[m];
             const sel = try ba.alloc(u16, n);
-            const kept_ids = try ba.alloc(u32, n);
             var k: u32 = 0;
             for (0..n) |ii| {
-                const r = rows.index(@intCast(ii));
-                if (!mask.isValid(r)) continue;
-                sel[k] = @intCast(r);
-                kept_ids[k] = ids[ii];
+                if (!mask.isValid(rows.index(@intCast(ii)))) continue;
+                sel[k] = @intCast(ii);
                 k += 1;
             }
-            if (k == 0) return .more;
-            update_rows = .{ .count = k, .sel = sel[0..k] };
-            update_ids = kept_ids[0..k];
+            if (k < n) kept = sel[0..k];
         }
-        for (a.aggregation.aggregates, 0..) |*call, i| {
-            const args = try ba.alloc(Vector, call.args.len);
-            for (args, call.args) |*v, e| v.* = try eval_mod.eval(&ec, e, input, update_rows);
-            try a.states.update(ba, i, args, update_ids);
+        const update_rows: Rows = if (kept) |sel| .{ .count = @intCast(sel.len), .sel = try absoluteRows(ba, rows, sel) } else rows;
+        // Every call's arguments, then its filter, once for all sets.
+        const args = try ba.alloc([]Vector, g.aggregates.len);
+        for (args, g.aggregates) |*out, *call| {
+            if (call.function == .grouping or update_rows.count == 0) {
+                out.* = &.{};
+                continue;
+            }
+            out.* = try ba.alloc(Vector, call.args.len + @intFromBool(call.filter != null));
+            for (out.*[0..call.args.len], call.args) |*v, e| v.* = try eval_mod.eval(&ec, e, input, update_rows);
+            if (call.filter) |f| out.*[call.args.len] = try eval_mod.eval(&ec, f, input, update_rows);
+        }
+        const ids = try ba.alloc(u32, n);
+        const sel = try ba.alloc(u16, n);
+        const kept_ids = try ba.alloc(u32, update_rows.count);
+        for (a.sets) |*set| {
+            // `ids` per row of `rows` (dense), or per kept row when masked
+            // rows are left out of the set.
+            const positions: ?[]const u16 = if (set.skip_masked) kept else null;
+            const count: u32 = if (positions) |p| @intCast(p.len) else n;
+            if (set.keys.len == 0) {
+                @memset(ids[0..count], 0);
+            } else {
+                const set_keys = try ba.alloc(Vector, set.keys.len);
+                for (set_keys, set.keys) |*v, k| v.* = keys[k];
+                var added: u32 = 0;
+                for (ids[0..count], 0..) |*id, ii| {
+                    const r: u32 = if (positions) |p| p[ii] else @intCast(ii);
+                    const found = try set.groups.findOrInsert(set_keys, r);
+                    id.* = found.id;
+                    if (found.new) {
+                        sel[added] = @intCast(r);
+                        added += 1;
+                    }
+                }
+                try set.groups.commit(set_keys, sel[0..added]);
+                try set.states.grow(ba, set.groups.count());
+            }
+            if (update_rows.count == 0) continue;
+            var update_ids: []const u32 = ids[0..count];
+            if (kept != null and positions == null) {
+                for (kept_ids, kept.?) |*o, r| o.* = ids[r];
+                update_ids = kept_ids;
+            }
+            for (args, 0..) |call_args, i| {
+                if (g.aggregates[i].function == .grouping) continue;
+                try set.states.update(ba, i, call_args, update_ids);
+            }
         }
         // Hash aggregation needs all of its input.
         return .more;
     }
 
-    /// Pushes one row per group into `downstream` (design D3). Stops early
-    /// when `downstream` answers `stop`.
+    /// Pushes one row per group into `downstream` (design D3), set by set
+    /// (design D4 of grouping-extensions): the keys outside a set are
+    /// NULL, `grouping()` a constant per set. Stops early when
+    /// `downstream` answers `stop`.
     pub fn finish(a: *Aggregate, downstream: Sink) Error!void {
-        const k = a.aggregation.keys.len;
-        const count = a.states.group_count;
-        var start: u32 = 0;
-        while (start < count) {
-            _ = a.batch_arena.reset(.retain_capacity);
-            const ba = a.batch_arena.allocator();
-            const len = @min(vector.batch_size, count - start);
-            const columns = try ba.alloc(Vector, k + a.states.states.len);
-            for (columns[0..k], a.key_types, 0..) |*col, t, c| {
-                col.* = try Vector.init(ba, t, len);
-                for (0..len) |i| {
-                    const r = a.groups.row(start + @as(u32, @intCast(i)));
-                    try col.set(ba, @intCast(i), r.columns[c].get(r.row));
+        const g = a.aggregation;
+        const k = g.keys.len;
+        for (a.sets) |*set| {
+            const count = set.states.group_count;
+            var start: u32 = 0;
+            while (start < count) {
+                _ = a.batch_arena.reset(.retain_capacity);
+                const ba = a.batch_arena.allocator();
+                const len = @min(vector.batch_size, count - start);
+                const columns = try ba.alloc(Vector, k + g.aggregates.len);
+                for (columns[0..k], a.key_types, 0..) |*col, t, c| {
+                    col.* = try Vector.init(ba, t, len);
+                    const in_set = std.mem.indexOfScalar(u32, set.keys, @intCast(c)) orelse continue;
+                    for (0..len) |i| {
+                        const r = set.groups.row(start + @as(u32, @intCast(i)));
+                        try col.set(ba, @intCast(i), r.columns[in_set].get(r.row));
+                    }
                 }
+                for (columns[k..], g.aggregates, a.grouping_keys, 0..) |*col, call, gk, i| {
+                    if (call.function != .grouping) {
+                        col.* = try set.states.finalize(ba, i, start, len);
+                        continue;
+                    }
+                    var bits: i64 = 0;
+                    for (gk) |key| {
+                        bits = (bits << 1) | @intFromBool(std.mem.indexOfScalar(u32, set.keys, key) == null);
+                    }
+                    col.* = try Vector.initConstant(ba, .integer, .{ .int = bits }, len);
+                }
+                const batch: Batch = .{ .len = len, .columns = columns };
+                if (try downstream.send(&batch) == .stop) return;
+                start += len;
             }
-            for (columns[k..], 0..) |*col, i| col.* = try a.states.finalize(ba, i, start, len);
-            const batch: Batch = .{ .len = len, .columns = columns };
-            if (try downstream.send(&batch) == .stop) return;
-            start += len;
         }
     }
 };
+
+/// The rows of `input` at positions `sel` of `rows`.
+fn absoluteRows(ba: std.mem.Allocator, rows: Rows, sel: []const u16) error{OutOfMemory}![]u16 {
+    const out = try ba.alloc(u16, sel.len);
+    for (out, sel) |*o, ii| o.* = @intCast(rows.index(ii));
+    return out;
+}
 
 /// The rows of `input` for which `filter` is true; all rows without a
 /// filter; null when none is.
@@ -384,6 +480,9 @@ const State = struct {
         sum_interval: IntervalSum,
         /// `min`/`max` of NULL: always NULL.
         min_max_null,
+        /// `grouping()`: no state; hash aggregation computes it per set
+        /// (design D3 of grouping-extensions).
+        grouping,
         external: External,
     };
 
@@ -405,6 +504,7 @@ const State = struct {
                 .interval => .{ .min_max_interval = .{} },
                 else => .{ .min_max_int = .{} },
             },
+            .grouping => .grouping,
             .external => |f| blk: {
                 const fns = &f.kind.aggregate;
                 break :blk .{ .external = .{
@@ -419,7 +519,7 @@ const State = struct {
     fn deinit(s: *State, gpa: std.mem.Allocator) void {
         switch (s.kind) {
             .count => |*c| c.deinit(gpa),
-            .min_max_null => {},
+            .min_max_null, .grouping => {},
             .external => |*e| {
                 if (e.count > 0) {
                     // `destroy` on every state, in slices of pointers on the stack.
@@ -447,7 +547,7 @@ const State = struct {
                 try c.resize(gpa, count);
                 @memset(c.items[old..], 0);
             },
-            .min_max_null => {},
+            .min_max_null, .grouping => {},
             .external => |*e| {
                 const old = e.count;
                 try e.bytes.resize(gpa, count * e.stride);
@@ -461,8 +561,35 @@ const State = struct {
     }
 
     /// Adds the rows of a batch: `args` are dense over its rows, `ids` the
-    /// rows' groups.
-    fn update(s: *State, a: *States, ba: std.mem.Allocator, args: []const Vector, ids: []const u32) Error!void {
+    /// rows' groups. With a `FILTER`, its vector is the last of `args`:
+    /// only rows where it is true go on (design D5 of grouping-extensions).
+    fn update(s: *State, a: *States, ba: std.mem.Allocator, all_args: []const Vector, all_ids: []const u32) Error!void {
+        if (s.kind == .grouping) return;
+        var args = all_args;
+        var ids = all_ids;
+        if (s.call.filter != null) {
+            const keep = &all_args[all_args.len - 1];
+            args = all_args[0 .. all_args.len - 1];
+            const sel = try ba.alloc(u16, all_ids.len);
+            var m: u32 = 0;
+            for (0..all_ids.len) |ii| {
+                const v = keep.get(@intCast(ii));
+                if (v == .boolean and v.boolean) {
+                    sel[m] = @intCast(ii);
+                    m += 1;
+                }
+            }
+            if (m == 0) return;
+            if (m < all_ids.len) {
+                const kept: Rows = .{ .count = m, .sel = sel[0..m] };
+                const dense = try ba.alloc(Vector, args.len);
+                for (dense, args) |*dv, *src| dv.* = try eval_mod.gather(ba, src, kept);
+                args = dense;
+                const kept_ids = try ba.alloc(u32, m);
+                for (kept_ids, sel[0..m]) |*id, r| id.* = all_ids[r];
+                ids = kept_ids;
+            }
+        }
         const n: u32 = @intCast(ids.len);
         const receive_nulls = switch (s.call.function) {
             .external => |f| f.kind.aggregate.flags & abi.aggregate_receive_nulls != 0,
@@ -624,7 +751,7 @@ const State = struct {
                     acc.add(ids[r], x.months, x.days, x.micros, 1);
                 }
             },
-            .min_max_null => {},
+            .min_max_null, .grouping => {},
             .external => |*e| {
                 const m = rows.count;
                 const dense = try ba.alloc(Vector, args.len);
@@ -749,7 +876,7 @@ const State = struct {
                     acc.add(y, w.months, w.days, w.micros, f.count.items[x]);
                 }
             },
-            .min_max_null => {},
+            .min_max_null, .grouping => {},
             .external => |*e| {
                 const f = &from.kind.external;
                 try e.calls.combine(ba, a.d, try f.pointers(ba, src), try e.pointers(ba, dst));
@@ -880,6 +1007,7 @@ const State = struct {
                 out.setValid(@intCast(i), true);
             },
             .min_max_null => {},
+            .grouping => return a.d.fail(.internal, "grouping() finalized as an aggregate", .{}),
             .external => |*e| return e.calls.finalize(ba, a.d, try e.range(ba, start, len)),
         }
         return out;
@@ -1029,4 +1157,69 @@ test "combine: overflow is an execution error" {
     try testing.expectError(error.Sql, st.combine(a, 0, &st, &.{ 0, 1 }, &.{ 2, 2 }));
     try testing.expectEqual(types.Category.execution, d.category);
     try testing.expect(std.mem.indexOf(u8, d.message, "overflow in sum(x)") != null);
+}
+
+test "update: a trailing FILTER vector drops rows, also with DISTINCT; combine merges what passed" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    const x: bound.Expr = .{ .type = .bigint, .span = zero_span, .kind = .{ .column = 0 } };
+    const c: bound.Expr = .{ .type = .boolean, .span = zero_span, .kind = .{ .column = 1 } };
+    const args = [_]*const bound.Expr{&x};
+    const calls = [_]bound.AggregateCall{
+        .{ .function = .count, .args = &args, .distinct = false, .filter = &c, .type = .bigint, .span = zero_span },
+        .{ .function = .sum, .args = &args, .distinct = true, .filter = &c, .type = types.sql_type.decimal(38, 0), .span = zero_span },
+        .{ .function = .count_star, .args = &.{}, .distinct = false, .filter = &c, .type = .bigint, .span = zero_span },
+    };
+    var st = try States.init(testing.allocator, &calls, "", &d);
+    defer st.deinit();
+    try st.grow(a, 3);
+    const i = struct {
+        fn f(v: i64) types.Value {
+            return .{ .int = v };
+        }
+    }.f;
+    const t: types.Value = .{ .boolean = true };
+    const f: types.Value = .{ .boolean = false };
+    // Group 0: 1, 1 and NULL pass; 2 is false, 3 NULL. Group 1: only 6.
+    const xs = try testVector(a, .bigint, &.{ i(1), i(1), i(2), .null, i(3), i(5), i(6) });
+    const keep = try testVector(a, .boolean, &.{ t, t, f, t, .null, f, t });
+    const ids = [_]u32{ 0, 0, 0, 0, 0, 1, 1 };
+    for (0..2) |k| try st.update(a, k, &.{ xs, keep }, &ids);
+    try st.update(a, 2, &.{keep}, &ids);
+    // Nothing passes: the state stays empty.
+    const none = try testVector(a, .boolean, &.{ f, .null });
+    try st.update(a, 0, &.{ try testVector(a, .bigint, &.{ i(7), i(8) }), none }, &.{ 2, 2 });
+    const counts = try st.finalize(a, 0, 0, 3);
+    const sums = try st.finalize(a, 1, 0, 2);
+    const stars = try st.finalize(a, 2, 0, 2);
+    try testing.expectEqualStrings("2", try resultText(a, &counts, 0, .bigint));
+    try testing.expectEqualStrings("1", try resultText(a, &counts, 1, .bigint));
+    try testing.expectEqualStrings("0", try resultText(a, &counts, 2, .bigint));
+    try testing.expectEqualStrings("1", try resultText(a, &sums, 0, calls[1].type));
+    try testing.expectEqualStrings("6", try resultText(a, &sums, 1, calls[1].type));
+    try testing.expectEqualStrings("3", try resultText(a, &stars, 0, .bigint));
+    try testing.expectEqualStrings("1", try resultText(a, &stars, 1, .bigint));
+    // States that saw only passing rows merge like any others.
+    try st.combine(a, 0, &st, &.{ 0, 1 }, &.{ 2, 2 });
+    const merged = try st.finalize(a, 0, 2, 1);
+    try testing.expectEqualStrings("3", try resultText(a, &merged, 0, .bigint));
+}
+
+test "grouping() has no state" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    const x: bound.Expr = .{ .type = .bigint, .span = zero_span, .kind = .{ .column = 0 } };
+    const args = [_]*const bound.Expr{&x};
+    const calls = [_]bound.AggregateCall{.{ .function = .grouping, .args = &args, .distinct = false, .type = .integer, .span = zero_span }};
+    var st = try States.init(testing.allocator, &calls, "", &d);
+    defer st.deinit();
+    try st.grow(a, 4);
+    try testing.expect(st.states[0].kind == .grouping);
+    try st.update(a, 0, &.{try testVector(a, .bigint, &.{.{ .int = 1 }})}, &.{0});
+    try testing.expectError(error.Sql, st.finalize(a, 0, 0, 1));
+    try testing.expectEqual(types.Category.internal, d.category);
 }

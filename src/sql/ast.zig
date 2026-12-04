@@ -111,8 +111,10 @@ pub const Expr = struct {
         /// first argument (`count(DISTINCT x)`); `over` is the window of
         /// `name(args) OVER ...` (the span then covers it). `nulls` is
         /// `IGNORE NULLS`/`RESPECT NULLS`, written after the last argument
-        /// or after the closing parenthesis.
-        call: struct { name: Name, args: []const *const Expr, star: bool, distinct: bool = false, all: bool = false, over: ?*const Over = null, nulls: Nulls = .default },
+        /// or after the closing parenthesis. `filter` is the condition of
+        /// `FILTER (WHERE condition)` after the closing parenthesis (and
+        /// before `OVER`); the span then reaches its closing parenthesis.
+        call: struct { name: Name, args: []const *const Expr, star: bool, distinct: bool = false, all: bool = false, over: ?*const Over = null, nulls: Nulls = .default, filter: ?*const Expr = null },
         /// `operand [NOT] BETWEEN low AND high`.
         between: struct { operand: *const Expr, low: *const Expr, high: *const Expr, negated: bool },
         /// `operand [NOT] LIKE|ILIKE pattern [ESCAPE escape]`.
@@ -204,12 +206,34 @@ pub const Select = struct {
     /// The comma-separated items of `FROM`; empty without `FROM`.
     from: []const FromItem = &.{},
     where: ?*const Expr,
-    /// `GROUP BY` keys; empty without `GROUP BY`.
-    group_by: []const *const Expr = &.{},
+    /// `GROUP BY`: none, `ALL`, or its comma-separated elements.
+    group_by: GroupBy = .none,
     having: ?*const Expr = null,
     /// The definitions of `WINDOW name AS (...), ...`, in order.
     windows: []const WindowDef = &.{},
     span: Span,
+};
+
+/// One element of `GROUP BY` (design D1 of grouping-extensions).
+pub const GroupingElement = union(enum) {
+    /// A key.
+    expr: *const Expr,
+    /// `()` (empty) or `(a, b)`: keys kept together.
+    list: []const *const Expr,
+    /// `ROLLUP (...)`; its items are `.expr` or `.list`.
+    rollup: []const GroupingElement,
+    /// `CUBE (...)`; its items are `.expr` or `.list`.
+    cube: []const GroupingElement,
+    /// `GROUPING SETS (...)`; any element, nested.
+    sets: []const GroupingElement,
+};
+
+/// The `GROUP BY` clause of a `SELECT`.
+pub const GroupBy = union(enum) {
+    none,
+    /// `GROUP BY ALL`: the span of `ALL`.
+    all: Span,
+    elements: []const GroupingElement,
 };
 
 /// `name AS (window)` of a `WINDOW` clause.
@@ -264,6 +288,13 @@ pub const OrderItem = struct {
     expr: *const Expr,
     descending: bool,
     /// `NULLS FIRST` (true), `NULLS LAST` (false), or not written.
+    nulls_first: ?bool,
+    span: Span,
+};
+
+/// `ORDER BY ALL` with its direction and NULL placement.
+pub const OrderAll = struct {
+    descending: bool,
     nulls_first: ?bool,
     span: Span,
 };
@@ -327,6 +358,9 @@ pub const Query = struct {
     with: []const Cte = &.{},
     body: Body,
     order_by: []const OrderItem = &.{},
+    /// `ORDER BY ALL [ASC | DESC] [NULLS FIRST | LAST]`; exclusive with
+    /// `order_by`.
+    order_all: ?OrderAll = null,
     /// `LIMIT n`, or the count of `FETCH FIRST n ROWS ONLY` (a literal 1
     /// when the count is left out). Null for no limit.
     limit: ?*const Expr = null,

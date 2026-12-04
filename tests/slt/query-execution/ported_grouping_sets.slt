@@ -1,0 +1,678 @@
+# spec: openspec/specs/query-execution/spec.md — Grouping sets
+#
+# Ported from PostgreSQL's src/test/regress/sql/groupingsets.sql and the
+# FILTER cases of aggregates.sql (REL_18_STABLE); the line of each case is
+# named. Results were checked against PostgreSQL 18.7 and DuckDB 2.0.1,
+# which agree unless a record says otherwise. The tables gstest1, gstest2,
+# gstest3 and gstest_empty are CTEs with the rows the test script gives
+# them. Booleans print as true/false. Cases that need tables of the
+# regression database (tenk1, onek), functions, EXPLAIN, GROUP BY DISTINCT,
+# set-returning functions or any_value are left out.
+
+# groupingsets.sql:60
+query IIIRII rowsort
+WITH gstest1(a, b, v) AS (VALUES (1, 1, 10), (1, 1, 11), (1, 2, 12), (1, 2, 13), (1, 3, 14), (2, 3, 15), (3, 3, 16), (3, 4, 17), (4, 1, 18), (4, 1, 19)) SELECT a, b, grouping(a,b), sum(v), count(*), max(v) FROM gstest1 GROUP BY ROLLUP (a,b)
+----
+1 1 0 21 2 11
+1 2 0 25 2 13
+1 3 0 14 1 14
+1 NULL 1 60 5 14
+2 3 0 15 1 15
+2 NULL 1 15 1 15
+3 3 0 16 1 16
+3 4 0 17 1 17
+3 NULL 1 33 2 17
+4 1 0 37 2 19
+4 NULL 1 37 2 19
+NULL NULL 3 145 10 19
+
+# groupingsets.sql:62
+query IIIRII
+WITH gstest1(a, b, v) AS (VALUES (1, 1, 10), (1, 1, 11), (1, 2, 12), (1, 2, 13), (1, 3, 14), (2, 3, 15), (3, 3, 16), (3, 4, 17), (4, 1, 18), (4, 1, 19)) SELECT a, b, grouping(a,b), sum(v), count(*), max(v) FROM gstest1 GROUP BY ROLLUP (a,b) ORDER BY a,b
+----
+1 1 0 21 2 11
+1 2 0 25 2 13
+1 3 0 14 1 14
+1 NULL 1 60 5 14
+2 3 0 15 1 15
+2 NULL 1 15 1 15
+3 3 0 16 1 16
+3 4 0 17 1 17
+3 NULL 1 33 2 17
+4 1 0 37 2 19
+4 NULL 1 37 2 19
+NULL NULL 3 145 10 19
+
+# groupingsets.sql:64 (NULLs last for DESC, as decided (PostgreSQL puts them first))
+query IIIRII
+WITH gstest1(a, b, v) AS (VALUES (1, 1, 10), (1, 1, 11), (1, 2, 12), (1, 2, 13), (1, 3, 14), (2, 3, 15), (3, 3, 16), (3, 4, 17), (4, 1, 18), (4, 1, 19)) SELECT a, b, grouping(a,b), sum(v), count(*), max(v) FROM gstest1 GROUP BY ROLLUP (a,b) ORDER BY b DESC, a
+----
+3 4 0 17 1 17
+1 3 0 14 1 14
+2 3 0 15 1 15
+3 3 0 16 1 16
+1 2 0 25 2 13
+1 1 0 21 2 11
+4 1 0 37 2 19
+1 NULL 1 60 5 14
+2 NULL 1 15 1 15
+3 NULL 1 33 2 17
+4 NULL 1 37 2 19
+NULL NULL 3 145 10 19
+
+# groupingsets.sql:66 (a, b added to the ORDER BY to break ties)
+query IIIRII
+WITH gstest1(a, b, v) AS (VALUES (1, 1, 10), (1, 1, 11), (1, 2, 12), (1, 2, 13), (1, 3, 14), (2, 3, 15), (3, 3, 16), (3, 4, 17), (4, 1, 18), (4, 1, 19)) SELECT a, b, grouping(a,b), sum(v), count(*), max(v) FROM gstest1 GROUP BY ROLLUP (a,b) ORDER BY coalesce(a,0)+coalesce(b,0), a, b
+----
+NULL NULL 3 145 10 19
+1 NULL 1 60 5 14
+1 1 0 21 2 11
+2 NULL 1 15 1 15
+1 2 0 25 2 13
+3 NULL 1 33 2 17
+1 3 0 14 1 14
+4 NULL 1 37 2 19
+2 3 0 15 1 15
+4 1 0 37 2 19
+3 3 0 16 1 16
+3 4 0 17 1 17
+
+# groupingsets.sql:83
+query IIRR
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT a, b, sum(c), sum(sum(c)) OVER (ORDER BY a,b) AS rsum FROM gstest2 GROUP BY ROLLUP (a,b) ORDER BY rsum, a, b
+----
+1 1 8 8
+1 2 2 10
+1 NULL 10 20
+2 2 2 22
+2 NULL 2 24
+NULL NULL 12 36
+
+# groupingsets.sql:88
+query R
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT sum(c) FROM gstest2 GROUP BY GROUPING SETS((), GROUPING SETS((), GROUPING SETS(()))) ORDER BY 1 DESC
+----
+12
+12
+12
+
+# groupingsets.sql:91
+query R
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT sum(c) FROM gstest2 GROUP BY GROUPING SETS((), GROUPING SETS((), GROUPING SETS(((a, b))))) ORDER BY 1 DESC
+----
+12
+12
+8
+2
+2
+
+# groupingsets.sql:94
+query R
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT sum(c) FROM gstest2 GROUP BY GROUPING SETS(GROUPING SETS(ROLLUP(c), GROUPING SETS(CUBE(c)))) ORDER BY 1 DESC
+----
+12
+12
+6
+6
+6
+6
+
+# groupingsets.sql:97
+query R
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT sum(c) FROM gstest2 GROUP BY GROUPING SETS(a, GROUPING SETS(a, CUBE(b))) ORDER BY 1 DESC
+----
+12
+10
+10
+8
+4
+2
+2
+
+# groupingsets.sql:100
+query R
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT sum(c) FROM gstest2 GROUP BY GROUPING SETS(GROUPING SETS((a, (b)))) ORDER BY 1 DESC
+----
+8
+2
+2
+
+# groupingsets.sql:103
+query R
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT sum(c) FROM gstest2 GROUP BY GROUPING SETS(GROUPING SETS((a, b))) ORDER BY 1 DESC
+----
+8
+2
+2
+
+# groupingsets.sql:106
+query R
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT sum(c) FROM gstest2 GROUP BY GROUPING SETS(GROUPING SETS(a, GROUPING SETS(a), a)) ORDER BY 1 DESC
+----
+10
+10
+10
+2
+2
+2
+
+# groupingsets.sql:109
+query R
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT sum(c) FROM gstest2 GROUP BY GROUPING SETS(GROUPING SETS(a, GROUPING SETS(a, GROUPING SETS(a), ((a)), a, GROUPING SETS(a), (a)), a)) ORDER BY 1 DESC
+----
+10
+10
+10
+10
+10
+10
+10
+10
+2
+2
+2
+2
+2
+2
+2
+2
+
+# groupingsets.sql:112
+query R
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT sum(c) FROM gstest2 GROUP BY GROUPING SETS((a,(a,b)), GROUPING SETS((a,(a,b)),a)) ORDER BY 1 DESC
+----
+10
+8
+8
+2
+2
+2
+2
+2
+
+# groupingsets.sql:116
+query IIRI
+WITH gstest_empty(a, b, v) AS (SELECT * FROM (VALUES (1, 1, 1)) AS t(a, b, v) WHERE false) SELECT a, b, sum(v), count(*) FROM gstest_empty GROUP BY GROUPING SETS ((a,b),a)
+----
+
+# groupingsets.sql:117
+query IIRI
+WITH gstest_empty(a, b, v) AS (SELECT * FROM (VALUES (1, 1, 1)) AS t(a, b, v) WHERE false) SELECT a, b, sum(v), count(*) FROM gstest_empty GROUP BY GROUPING SETS ((a,b),())
+----
+NULL NULL NULL 0
+
+# groupingsets.sql:118
+query IIRI
+WITH gstest_empty(a, b, v) AS (SELECT * FROM (VALUES (1, 1, 1)) AS t(a, b, v) WHERE false) SELECT a, b, sum(v), count(*) FROM gstest_empty GROUP BY GROUPING SETS ((a,b),(),(),())
+----
+NULL NULL NULL 0
+NULL NULL NULL 0
+NULL NULL NULL 0
+
+# groupingsets.sql:119
+query RI
+WITH gstest_empty(a, b, v) AS (SELECT * FROM (VALUES (1, 1, 1)) AS t(a, b, v) WHERE false) SELECT sum(v), count(*) FROM gstest_empty GROUP BY GROUPING SETS ((),(),())
+----
+NULL 0
+NULL 0
+NULL 0
+
+# groupingsets.sql:122
+query IIRI
+WITH gstest_empty(a, b, v) AS (SELECT * FROM (VALUES (1, 1, 1)) AS t(a, b, v) WHERE false) SELECT t1.a, t2.b, sum(t1.v), count(*) FROM gstest_empty t1, gstest_empty t2 GROUP BY GROUPING SETS ((t1.a,t2.b),())
+----
+NULL NULL NULL 0
+
+# groupingsets.sql:126
+query IIIRI rowsort
+WITH gstest1(a, b, v) AS (VALUES (1, 1, 10), (1, 1, 11), (1, 2, 12), (1, 2, 13), (1, 3, 14), (2, 3, 15), (3, 3, 16), (3, 4, 17), (4, 1, 18), (4, 1, 19)), gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT t1.a, t2.b, grouping(t1.a, t2.b), sum(t1.v), max(t2.a) FROM gstest1 t1, gstest2 t2 GROUP BY GROUPING SETS ((t1.a, t2.b), ())
+----
+1 1 0 420 1
+1 2 0 120 2
+2 1 0 105 1
+2 2 0 30 2
+3 1 0 231 1
+3 2 0 66 2
+4 1 0 259 1
+4 2 0 74 2
+NULL NULL 3 1305 2
+
+# groupingsets.sql:130
+query IIIRI rowsort
+WITH gstest1(a, b, v) AS (VALUES (1, 1, 10), (1, 1, 11), (1, 2, 12), (1, 2, 13), (1, 3, 14), (2, 3, 15), (3, 3, 16), (3, 4, 17), (4, 1, 18), (4, 1, 19)), gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT t1.a, t2.b, grouping(t1.a, t2.b), sum(t1.v), max(t2.a) FROM gstest1 t1 JOIN gstest2 t2 ON (t1.a=t2.a) GROUP BY GROUPING SETS ((t1.a, t2.b), ())
+----
+1 1 0 420 1
+1 2 0 60 1
+2 2 0 15 2
+NULL NULL 3 495 2
+
+# groupingsets.sql:134
+query IIIRI rowsort
+WITH gstest1(a, b, v) AS (VALUES (1, 1, 10), (1, 1, 11), (1, 2, 12), (1, 2, 13), (1, 3, 14), (2, 3, 15), (3, 3, 16), (3, 4, 17), (4, 1, 18), (4, 1, 19)), gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT a, b, grouping(a, b), sum(t1.v), max(t2.c) FROM gstest1 t1 JOIN gstest2 t2 USING (a,b) GROUP BY GROUPING SETS ((a, b), ())
+----
+1 1 0 147 2
+1 2 0 25 2
+NULL NULL 3 172 2
+
+# groupingsets.sql:139 (PostgreSQL accepts d because a is gstest3's primary key; the CTE has none, so d is the usual error)
+query error Error \[binding\]: .*d.*GROUP BY
+WITH gstest3(a, b, c, d) AS (VALUES (1, 1, 1, 1), (2, 2, 2, 2)) SELECT a, d, grouping(a,b,c) FROM gstest3 GROUP BY GROUPING SETS ((a,b), (a,c))
+
+# groupingsets.sql:172
+query IR rowsort
+SELECT (x+y)*1, sum(z) FROM (SELECT 1 AS x, 2 AS y, 3 AS z) s GROUP BY GROUPING SETS (x+y, x)
+----
+3 3
+NULL 3
+
+# groupingsets.sql:286
+query I
+SELECT (SELECT (SELECT grouping(a,b) FROM (VALUES (1)) v2(c)) FROM (VALUES (1,2)) v1(a,b) GROUP BY (a,b)) FROM (VALUES(6,7)) v3(e,f) GROUP BY ROLLUP(e,f)
+----
+0
+0
+0
+
+# groupingsets.sql:287 (ORDER BY 1 added)
+query I
+SELECT (SELECT (SELECT grouping(e,f) FROM (VALUES (1)) v2(c)) FROM (VALUES (1,2)) v1(a,b) GROUP BY (a,b)) FROM (VALUES(6,7)) v3(e,f) GROUP BY ROLLUP(e,f) ORDER BY 1
+----
+0
+1
+3
+
+# groupingsets.sql:288
+query I
+SELECT (SELECT (SELECT grouping(c) FROM (VALUES (1)) v2(c) GROUP BY c) FROM (VALUES (1,2)) v1(a,b) GROUP BY (a,b)) FROM (VALUES(6,7)) v3(e,f) GROUP BY ROLLUP(e,f)
+----
+0
+0
+0
+
+# groupingsets.sql:291
+query IIII rowsort
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT a, b, c, d FROM gstest2 GROUP BY ROLLUP(a,b),GROUPING SETS(c,d)
+----
+1 1 1 NULL
+1 1 2 NULL
+1 1 NULL 1
+1 1 NULL 2
+1 2 2 NULL
+1 2 NULL 2
+1 NULL 1 NULL
+1 NULL 2 NULL
+1 NULL NULL 1
+1 NULL NULL 2
+2 2 2 NULL
+2 2 NULL 2
+2 NULL 2 NULL
+2 NULL NULL 2
+NULL NULL 1 NULL
+NULL NULL 2 NULL
+NULL NULL NULL 1
+NULL NULL NULL 2
+
+# groupingsets.sql:292
+query II rowsort
+SELECT a, b FROM (VALUES (1,2),(2,3)) v(a,b) GROUP BY a,b, GROUPING SETS(a)
+----
+1 2
+2 3
+
+# groupingsets.sql:295
+query IIIRII
+WITH gstest1(a, b, v) AS (VALUES (1, 1, 10), (1, 1, 11), (1, 2, 12), (1, 2, 13), (1, 3, 14), (2, 3, 15), (3, 3, 16), (3, 4, 17), (4, 1, 18), (4, 1, 19)) SELECT a, b, grouping(a,b), sum(v), count(*), max(v) FROM gstest1 GROUP BY GROUPING SETS ((a,b),(a+1,b+1),(a+2,b+2)) ORDER BY 3,6
+----
+1 1 0 21 2 11
+1 2 0 25 2 13
+1 3 0 14 1 14
+2 3 0 15 1 15
+3 3 0 16 1 16
+3 4 0 17 1 17
+4 1 0 37 2 19
+NULL NULL 3 21 2 11
+NULL NULL 3 21 2 11
+NULL NULL 3 25 2 13
+NULL NULL 3 25 2 13
+NULL NULL 3 14 1 14
+NULL NULL 3 14 1 14
+NULL NULL 3 15 1 15
+NULL NULL 3 15 1 15
+NULL NULL 3 16 1 16
+NULL NULL 3 16 1 16
+NULL NULL 3 17 1 17
+NULL NULL 3 17 1 17
+NULL NULL 3 37 2 19
+NULL NULL 3 37 2 19
+
+# groupingsets.sql:297
+query I
+SELECT (SELECT (SELECT grouping(a,b) FROM (VALUES (1)) v2(c)) FROM (VALUES (1,2)) v1(a,b) GROUP BY (a,b)) FROM (VALUES(6,7)) v3(e,f) GROUP BY ROLLUP((e+1),(f+1))
+----
+0
+0
+0
+
+# groupingsets.sql:298
+query I
+SELECT (SELECT (SELECT grouping(a,b) FROM (VALUES (1)) v2(c)) FROM (VALUES (1,2)) v1(a,b) GROUP BY (a,b)) FROM (VALUES(6,7)) v3(e,f) GROUP BY CUBE((e+1),(f+1)) ORDER BY (e+1),(f+1)
+----
+0
+0
+0
+0
+
+# groupingsets.sql:299
+query IIRR
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT a, b, sum(c), sum(sum(c)) OVER (ORDER BY a,b) AS rsum FROM gstest2 GROUP BY CUBE (a,b) ORDER BY rsum, a, b
+----
+1 1 8 8
+1 2 2 10
+1 NULL 10 20
+2 2 2 22
+2 NULL 2 24
+NULL 1 8 32
+NULL 2 4 36
+NULL NULL 12 48
+
+# groupingsets.sql:301
+query IIR rowsort
+SELECT a, b, sum(c) FROM (VALUES (1,1,10),(1,1,11),(1,2,12),(1,2,13),(1,3,14),(2,3,15),(3,3,16),(3,4,17),(4,1,18),(4,1,19)) v(a,b,c) GROUP BY ROLLUP (a,b)
+----
+1 1 21
+1 2 25
+1 3 14
+1 NULL 60
+2 3 15
+2 NULL 15
+3 3 16
+3 4 17
+3 NULL 33
+4 1 37
+4 NULL 37
+NULL NULL 145
+
+# groupingsets.sql:307
+query III
+WITH gstest1(a, b, v) AS (VALUES (1, 1, 10), (1, 1, 11), (1, 2, 12), (1, 2, 13), (1, 3, 14), (2, 3, 15), (3, 3, 16), (3, 4, 17), (4, 1, 18), (4, 1, 19)) SELECT * FROM gstest1 GROUP BY GROUPING SETS((a,b,v),(v)) ORDER BY v,b,a
+----
+1 1 10
+NULL NULL 10
+1 1 11
+NULL NULL 11
+1 2 12
+NULL NULL 12
+1 2 13
+NULL NULL 13
+1 3 14
+NULL NULL 14
+2 3 15
+NULL NULL 15
+3 3 16
+NULL NULL 16
+3 4 17
+NULL NULL 17
+4 1 18
+NULL NULL 18
+4 1 19
+NULL NULL 19
+
+# groupingsets.sql:310
+query error Error \[binding\]: .*grouping.*GROUP BY
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT (SELECT grouping(a,b) FROM gstest2) FROM gstest2 GROUP BY a,b
+
+# groupingsets.sql:313
+query IIRI rowsort
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT a, b, sum(c), count(*) FROM gstest2 GROUP BY GROUPING SETS (ROLLUP(a,b),a)
+----
+1 1 8 7
+1 2 2 1
+1 NULL 10 8
+1 NULL 10 8
+2 2 2 1
+2 NULL 2 1
+2 NULL 2 1
+NULL NULL 12 9
+
+# groupingsets.sql:321
+query II
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT a,count(*) FROM gstest2 GROUP BY ROLLUP(a) ORDER BY a
+----
+1 8
+2 1
+NULL 9
+
+# groupingsets.sql:322 (a IS DISTINCT FROM 1 written as a IS NULL OR a <> 1)
+query II
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT a,count(*) FROM gstest2 GROUP BY ROLLUP(a) HAVING a IS NULL OR a <> 1 ORDER BY a
+----
+2 1
+NULL 9
+
+# groupingsets.sql:326
+query ?I
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT v.c, (SELECT count(*) FROM gstest2 GROUP BY () HAVING v.c) FROM (VALUES (false),(true)) v(c) ORDER BY v.c
+----
+false NULL
+true 9
+
+# groupingsets.sql:333
+query III rowsort
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT a, b, count(*) FROM gstest2 GROUP BY GROUPING SETS ((a, b), (a)) HAVING a > 1 AND b > 1
+----
+2 2 1
+
+# groupingsets.sql:337
+query III rowsort
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT a, b, count(*) FROM gstest2 GROUP BY ROLLUP(a), b HAVING b > 1
+----
+1 2 1
+2 2 1
+NULL 2 2
+
+# groupingsets.sql:341
+query I
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT count(*) FROM gstest2 GROUP BY GROUPING SETS (()) HAVING false
+----
+
+# groupingsets.sql:344
+query II
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT a, count(*) FROM gstest2 GROUP BY GROUPING SETS ((a), ()) HAVING false
+----
+
+# groupingsets.sql:347
+query III
+WITH gstest2(a, b, c, d, e, f, g, h) AS (VALUES (1, 1, 1, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 1, 1, 2), (1, 1, 1, 1, 1, 1, 2, 2), (1, 1, 1, 1, 1, 2, 2, 2), (1, 1, 1, 1, 2, 2, 2, 2), (1, 1, 1, 2, 2, 2, 2, 2), (1, 1, 2, 2, 2, 2, 2, 2), (1, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2, 2, 2)) SELECT a, b, count(*) FROM gstest2 GROUP BY GROUPING SETS ((a), (b)) HAVING false
+----
+
+# groupingsets.sql:383
+query IIIRII
+WITH gstest1(a, b, v) AS (VALUES (1, 1, 10), (1, 1, 11), (1, 2, 12), (1, 2, 13), (1, 3, 14), (2, 3, 15), (3, 3, 16), (3, 4, 17), (4, 1, 18), (4, 1, 19)) SELECT a, b, grouping(a,b), sum(v), count(*), max(v) FROM gstest1 GROUP BY GROUPING SETS ((a),(b)) ORDER BY 3,1,2
+----
+1 NULL 1 60 5 14
+2 NULL 1 15 1 15
+3 NULL 1 33 2 17
+4 NULL 1 37 2 19
+NULL 1 2 58 4 19
+NULL 2 2 25 2 13
+NULL 3 2 45 3 16
+NULL 4 2 17 1 17
+
+# groupingsets.sql:389
+query IIIRII
+WITH gstest1(a, b, v) AS (VALUES (1, 1, 10), (1, 1, 11), (1, 2, 12), (1, 2, 13), (1, 3, 14), (2, 3, 15), (3, 3, 16), (3, 4, 17), (4, 1, 18), (4, 1, 19)) SELECT a, b, grouping(a,b), sum(v), count(*), max(v) FROM gstest1 GROUP BY CUBE(a,b) ORDER BY 3,1,2
+----
+1 1 0 21 2 11
+1 2 0 25 2 13
+1 3 0 14 1 14
+2 3 0 15 1 15
+3 3 0 16 1 16
+3 4 0 17 1 17
+4 1 0 37 2 19
+1 NULL 1 60 5 14
+2 NULL 1 15 1 15
+3 NULL 1 33 2 17
+4 NULL 1 37 2 19
+NULL 1 2 58 4 19
+NULL 2 2 25 2 13
+NULL 3 2 45 3 16
+NULL 4 2 17 1 17
+NULL NULL 3 145 10 19
+
+# groupingsets.sql:497
+query IIIII
+WITH gstest3(a, b, c, d) AS (VALUES (1, 1, 1, 1), (2, 2, 2, 2)) SELECT a, b, count(*), max(a), max(b) FROM gstest3 GROUP BY GROUPING SETS(a, b,()) ORDER BY a, b
+----
+1 NULL 1 1 1
+2 NULL 1 2 2
+NULL 1 1 1 1
+NULL 2 1 2 2
+NULL NULL 2 2 2
+
+# groupingsets.sql:633
+query III
+SELECT a, b, c FROM (VALUES (1, 2, 3), (4, NULL, 6), (7, 8, 9)) AS t (a, b, c) GROUP BY ROLLUP(a, b), ROLLUP(a, c) ORDER BY a, b, c
+----
+1 2 3
+1 2 NULL
+1 2 NULL
+1 NULL 3
+1 NULL 3
+1 NULL NULL
+1 NULL NULL
+1 NULL NULL
+4 NULL 6
+4 NULL 6
+4 NULL 6
+4 NULL NULL
+4 NULL NULL
+4 NULL NULL
+4 NULL NULL
+4 NULL NULL
+7 8 9
+7 8 NULL
+7 8 NULL
+7 NULL 9
+7 NULL 9
+7 NULL NULL
+7 NULL NULL
+7 NULL NULL
+NULL NULL NULL
+
+# groupingsets.sql:645
+query III
+SELECT DISTINCT a, b, c FROM (VALUES (1, 2, 3), (4, NULL, 6), (7, 8, 9)) AS t (a, b, c) GROUP BY ROLLUP(a, b), ROLLUP(a, c) ORDER BY a, b, c
+----
+1 2 3
+1 2 NULL
+1 NULL 3
+1 NULL NULL
+4 NULL 6
+4 NULL NULL
+7 8 9
+7 8 NULL
+7 NULL 9
+7 NULL NULL
+NULL NULL NULL
+
+# groupingsets.sql:652
+query I rowsort
+SELECT (SELECT grouping(v1)) FROM (VALUES ((SELECT 1))) v(v1) GROUP BY CUBE(v1)
+----
+0
+1
+
+# groupingsets.sql:655
+query I
+SELECT (SELECT grouping(v1)) FROM (VALUES ((SELECT 1))) v(v1) GROUP BY v1
+----
+0
+
+# groupingsets.sql:691
+query ?
+SELECT a < b AND b < 3 FROM (VALUES (1, 2)) t(a, b) GROUP BY ROLLUP(a < b AND b < 3) HAVING a < b AND b < 3
+----
+true
+
+# groupingsets.sql:694
+query ?
+SELECT NOT a FROM (VALUES(true)) t(a) GROUP BY ROLLUP(NOT a) HAVING NOT NOT a
+----
+false
+
+# groupingsets.sql:722
+query II
+SELECT a, b FROM (VALUES (1, 1), (2, 2)) AS t (a, b) WHERE a = b GROUP BY GROUPING SETS((a, b), (a)) ORDER BY a, b NULLS FIRST
+----
+1 NULL
+1 1
+2 NULL
+2 2
+
+# groupingsets.sql:731
+query I
+SELECT 1 AS one GROUP BY ROLLUP(one) ORDER BY one NULLS FIRST
+----
+NULL
+1
+
+# groupingsets.sql:735
+query III rowsort
+SELECT a, b, row_number() OVER (ORDER BY a, b NULLS FIRST) FROM (VALUES (1, 1), (2, 2)) AS t (a, b) WHERE a = b GROUP BY GROUPING SETS((a, b), (a))
+----
+1 1 2
+1 NULL 1
+2 2 4
+2 NULL 3
+
+# aggregates.sql:986 (without COLLATE)
+query T
+SELECT max(foo) FILTER (WHERE bar > '0') FROM (VALUES ('a', 'b')) AS v(foo,bar)
+----
+a
+
+# aggregates.sql:991
+query I
+SELECT (SELECT count(*) FROM (VALUES (1)) t0(inner_c)) FROM (VALUES (2),(3)) t1(outer_c)
+----
+1
+1
+
+# aggregates.sql:994
+query I
+SELECT (SELECT count(*) FILTER (WHERE outer_c <> 0) FROM (VALUES (1)) t0(inner_c)) FROM (VALUES (2),(3)) t1(outer_c)
+----
+2
+
+# aggregates.sql:997
+query I
+SELECT (SELECT count(inner_c) FILTER (WHERE outer_c <> 0) FROM (VALUES (1)) t0(inner_c)) FROM (VALUES (2),(3)) t1(outer_c)
+----
+1
+1
+
+# aggregates.sql:1013 (bool_test as a CTE)
+query I
+WITH bool_test(b1) AS (VALUES (true), (NULL), (false), (true)) SELECT max(0) FILTER (WHERE b1) FROM bool_test
+----
+0
+
+# aggregates.sql:1014 (bool_test as a CTE)
+query I
+WITH bool_test(b1) AS (VALUES (true), (NULL), (false), (true)) SELECT (SELECT max(0) FILTER (WHERE b1)) FROM bool_test
+----
+0
+
+# aggregates.sql:1017
+query error Error \[binding\]: .*FILTER
+WITH tenk1(unique1, ten) AS (VALUES (1, 1)) SELECT max(unique1) FILTER (WHERE sum(ten) > 0) FROM tenk1
+
+# aggregates.sql:1018
+query error Error \[binding\]: .*FILTER
+WITH tenk1(unique1, ten) AS (VALUES (1, 1)), int8_tbl(q1) AS (VALUES (1)) SELECT (SELECT max(unique1) FILTER (WHERE sum(ten) > 0) FROM int8_tbl) FROM tenk1
+
+# aggregates.sql:1203 (avg and sum for my_avg and my_sum)
+query RR
+SELECT avg(one) FILTER (WHERE one > 1), sum(one) FROM (VALUES(1),(3)) t(one)
+----
+3.0 4

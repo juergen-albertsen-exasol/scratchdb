@@ -158,7 +158,7 @@ const PendingWindow = struct {
         if (x.function == .aggregate) {
             const fa = x.function.aggregate;
             const fb = y.function.aggregate;
-            if (!fa.function.eql(fb.function) or fa.distinct != fb.distinct) return false;
+            if (!fa.function.eql(fb.function) or fa.distinct != fb.distinct or (fa.filter == null) != (fb.filter == null)) return false;
         }
         if (!x.type.eql(y.type) or !bound.sameExprs(x.args, y.args) or !bound.sameExprs(x.partition, y.partition)) return false;
         if (x.order.len != y.order.len) return false;
@@ -189,6 +189,31 @@ const NamedWindow = struct {
 
 const AstCall = @FieldType(ast.Expr.Kind, "call");
 
+/// The `ORDER BY` of a query: its keys, or `ORDER BY ALL`.
+const OrderClause = struct {
+    by: []const ast.OrderItem = &.{},
+    all: ?ast.OrderAll = null,
+
+    fn of(q: ast.Query) OrderClause {
+        return .{ .by = q.order_by, .all = q.order_all };
+    }
+
+    fn empty(o: OrderClause) bool {
+        return o.by.len == 0 and o.all == null;
+    }
+};
+
+/// At most this many grouping sets after expansion (PostgreSQL's limit;
+/// decided 2026-12-04).
+const max_grouping_sets = 4096;
+
+/// The keys and grouping sets of a `GROUP BY` (design D2 of
+/// grouping-extensions).
+const Grouping = struct {
+    keys: []const *const bound.Expr = &.{},
+    sets: []const []const u32 = &.{},
+};
+
 /// Whether `e` contains a window function call.
 fn hasWindow(e: *const bound.Expr) bool {
     var found = false;
@@ -202,6 +227,22 @@ fn visitWindow(found: *bool, e: *const bound.Expr) void {
         return;
     }
     joins.eachChild(e, found, visitWindow);
+}
+
+/// Whether `e` references a column of its level's source (an outer
+/// reference is a parameter and does not count).
+fn hasColumnRef(e: *const bound.Expr) bool {
+    var found = false;
+    visitColumn(&found, e);
+    return found;
+}
+
+fn visitColumn(found: *bool, e: *const bound.Expr) void {
+    if (e.kind == .column) {
+        found.* = true;
+        return;
+    }
+    joins.eachChild(e, found, visitColumn);
 }
 
 /// Whether `e` contains an aggregate call.
@@ -629,9 +670,9 @@ const Binder = struct {
         defer b.ctes.shrinkRetainingCapacity(base);
         try b.withClause(q.with);
         var result = switch (q.body) {
-            .select => |s| try b.select(s, q.order_by),
-            .values => |v| try b.valuesQuery(v, q.order_by),
-            .set_operation => |so| try b.setOperation(so, q.order_by),
+            .select => |s| try b.select(s, OrderClause.of(q)),
+            .values => |v| try b.valuesQuery(v, OrderClause.of(q)),
+            .set_operation => |so| try b.setOperation(so, OrderClause.of(q)),
             .query => |inner| try b.parenthesized(inner, q),
         };
         if (q.limit) |e| result.limit = try b.limitValue(e, "LIMIT");
@@ -650,8 +691,8 @@ const Binder = struct {
     fn parenthesized(b: *Binder, inner_ast: *const ast.Query, outer: ast.Query) Error!bound.Query {
         const inner = try b.arena.create(bound.Query);
         inner.* = try b.query(inner_ast.*);
-        if (outer.order_by.len == 0 and outer.limit == null and outer.offset == null) return inner.*;
-        return b.resultLevel(.{ .query = inner }, inner.columns, false, outer.order_by, null);
+        if (OrderClause.of(outer).empty() and outer.limit == null and outer.offset == null) return inner.*;
+        return b.resultLevel(.{ .query = inner }, inner.columns, false, OrderClause.of(outer), null);
     }
 
     /// An operand of a set operation, bound as a query of its own; a plain
@@ -659,7 +700,7 @@ const Binder = struct {
     fn setOperand(b: *Binder, q: *const ast.Query) Error!*bound.Query {
         const saved = b.keep_untyped;
         defer b.keep_untyped = saved;
-        b.keep_untyped = q.body == .select and q.order_by.len == 0 and q.limit == null and q.offset == null;
+        b.keep_untyped = q.body == .select and OrderClause.of(q.*).empty() and q.limit == null and q.offset == null;
         const out = try b.arena.create(bound.Query);
         out.* = try b.query(q.*);
         return out;
@@ -670,7 +711,7 @@ const Binder = struct {
     /// name), each column's type the common type of both sides, converted
     /// in the operands' projections; a level over the operation with the
     /// left operand's names.
-    fn setOperation(b: *Binder, so: *const ast.SetOperation, order_by: []const ast.OrderItem) Error!bound.Query {
+    fn setOperation(b: *Binder, so: *const ast.SetOperation, order_by: OrderClause) Error!bound.Query {
         const keyword = so.op.keyword();
         const left = try b.setOperand(so.left);
         const right = try b.setOperand(so.right);
@@ -767,7 +808,7 @@ const Binder = struct {
     /// output columns only (positions, names, expressions over them;
     /// design D6 of set-operations). `keyword` names the set operation in
     /// messages.
-    fn resultLevel(b: *Binder, source: bound.Source, columns: []const bound.Column, distinct: bool, order_by: []const ast.OrderItem, keyword: ?[]const u8) Error!bound.Query {
+    fn resultLevel(b: *Binder, source: bound.Source, columns: []const bound.Column, distinct: bool, order_by: OrderClause, keyword: ?[]const u8) Error!bound.Query {
         const n = columns.len;
         const source_types = try b.arena.alloc(SqlType, n);
         const scope_columns = try b.arena.alloc(ScopeColumn, n);
@@ -780,7 +821,7 @@ const Binder = struct {
         const what = if (keyword) |k| try std.fmt.allocPrint(b.arena, "a {s}", .{k}) else "a query in parentheses";
         // Every name must be an output column; outer references and
         // columns of an operand's FROM are refused with their own message.
-        for (order_by) |item| {
+        for (order_by.by) |item| {
             var refs: std.ArrayList(*const ast.Expr) = .empty;
             _ = try collectColumns(b.arena, item.expr, &refs);
             for (refs.items) |r| {
@@ -965,7 +1006,7 @@ const Binder = struct {
         return .{ .rows = @ptrCast(rows), .types = column_types };
     }
 
-    fn valuesQuery(b: *Binder, v: ast.Values, order_by: []const ast.OrderItem) Error!bound.Query {
+    fn valuesQuery(b: *Binder, v: ast.Values, order_by: OrderClause) Error!bound.Query {
         const bv = try b.values(v);
         var projections: std.ArrayList(*const bound.Expr) = .empty;
         var columns: std.ArrayList(bound.Column) = .empty;
@@ -1001,10 +1042,21 @@ const Binder = struct {
     /// integer literal is a position, a bare name an output column,
     /// anything else an expression over the input columns with the
     /// select list's aliases as a fallback. Keys that are not output
-    /// columns are appended to `projections` as hidden columns.
-    fn orderBy(b: *Binder, items: []const ast.OrderItem, scope: Scope, projections: *std.ArrayList(*const bound.Expr), columns: []const bound.Column, distinct: bool) Error![]const bound.SortKey {
-        if (items.len == 0) return &.{};
+    /// columns are appended to `projections` as hidden columns. `ORDER BY
+    /// ALL` sorts by every output column from left to right (design D6 of
+    /// grouping-extensions).
+    fn orderBy(b: *Binder, order: OrderClause, scope: Scope, projections: *std.ArrayList(*const bound.Expr), columns: []const bound.Column, distinct: bool) Error![]const bound.SortKey {
         const visible = columns.len;
+        if (order.all) |all| {
+            const keys = try b.arena.alloc(bound.SortKey, visible);
+            for (keys, 0..) |*key, i| {
+                key.* = .{ .column = @intCast(i), .descending = all.descending, .nulls_first = all.nulls_first orelse false };
+                try b.refuseList(projections.items[i].type, "ordering by", all.span);
+            }
+            return keys;
+        }
+        const items = order.by;
+        if (items.len == 0) return &.{};
         const keys = try b.arena.alloc(bound.SortKey, items.len);
         for (items, keys) |item, *key| {
             key.* = .{ .column = undefined, .descending = item.descending, .nulls_first = item.nulls_first orelse false };
@@ -1074,7 +1126,7 @@ const Binder = struct {
         return any;
     }
 
-    fn select(b: *Binder, s: ast.Select, order_by: []const ast.OrderItem) Error!bound.Query {
+    fn select(b: *Binder, s: ast.Select, order_by: OrderClause) Error!bound.Query {
         const saved_agg = b.agg;
         const saved_win = b.win;
         const saved_win_aliases = b.win_aliases;
@@ -1087,7 +1139,7 @@ const Binder = struct {
         }
         // Only this select list keeps untyped literals (design D4 of
         // set-operations), and only without grouping.
-        const keep_untyped = b.keep_untyped and s.group_by.len == 0 and s.having == null;
+        const keep_untyped = b.keep_untyped and s.group_by == .none and s.having == null;
         b.keep_untyped = false;
         b.windows = try b.namedWindows(s.windows);
         var source: bound.Source = .one_row;
@@ -1169,7 +1221,7 @@ const Binder = struct {
         var alias_scope = scope;
         alias_scope.aliases = aliases.items;
 
-        const keys = try b.groupBy(s.group_by, scope, projections.items, aliases.items);
+        const group_keys = try b.groupBy(s.group_by, scope, projections.items[0..visible], aliases.items);
 
         var having: ?*const bound.Expr = null;
         if (s.having) |h| {
@@ -1203,10 +1255,18 @@ const Binder = struct {
         }
 
         var aggregation: ?*const bound.Aggregation = null;
-        if (s.group_by.len > 0 or s.having != null or aggregates.items.len > 0) {
+        // `GROUP BY ALL` without keys is no `GROUP BY` (design D6 of
+        // grouping-extensions).
+        const group_by = switch (s.group_by) {
+            .none => false,
+            .all => group_keys.keys.len > 0,
+            .elements => true,
+        };
+        try b.checkGrouping(aggregates.items, group_keys.keys, s.group_by != .none);
+        if (group_by or s.having != null or aggregates.items.len > 0) {
             // Rewrite onto the grouped row (design D2 step 5).
             const g = try b.arena.create(bound.Aggregation);
-            g.* = .{ .keys = keys, .aggregates = aggregates.items };
+            g.* = .{ .keys = group_keys.keys, .aggregates = aggregates.items, .sets = group_keys.sets };
             for (projections.items) |*p| p.* = try b.grouped(p.*, g, scope);
             if (having) |h| having = try b.grouped(h, g, scope);
             // The window calls' parts too (design D4 of zig-window-functions).
@@ -1232,6 +1292,7 @@ const Binder = struct {
                 for (g.keys) |k| joins.markColumns(k, read);
                 for (g.aggregates) |agg| {
                     for (agg.args) |arg| joins.markColumns(arg, read);
+                    if (agg.filter) |f| joins.markColumns(f, read);
                 }
             } else if (window) |w| {
                 for (w.inputs) |e| joins.markColumns(e, read);
@@ -1256,10 +1317,13 @@ const Binder = struct {
         };
     }
 
-    /// The `GROUP BY` keys (design D2 step 2): a position names a
-    /// select-list expression, a bare name an input column or else an
-    /// alias, anything else is an expression over the input columns.
-    fn groupBy(b: *Binder, items: []const *const ast.Expr, scope: Scope, projections: []const *const bound.Expr, aliases: []const Alias) Error![]const *const bound.Expr {
+    /// The keys and grouping sets of `GROUP BY` (design D2 of
+    /// grouping-extensions). Every key is bound once by the rules of
+    /// `groupKey` and deduplicated; the elements expand into sets of key
+    /// indexes, combined by cross product. Only keys and lists leave
+    /// `sets` empty: one set of all keys. `GROUP BY ALL` takes its keys
+    /// from the select list (design D6).
+    fn groupBy(b: *Binder, group_by: ast.GroupBy, scope: Scope, projections: []const *const bound.Expr, aliases: []const Alias) Error!Grouping {
         const saved = b.agg;
         const saved_win = b.win;
         defer {
@@ -1268,46 +1332,209 @@ const Binder = struct {
         }
         b.agg = .{ .forbidden = "GROUP BY" };
         b.win = .{ .forbidden = "GROUP BY" };
-        const keys = try b.arena.alloc(*const bound.Expr, items.len);
-        for (items, keys) |e, *key| {
-            switch (e.kind) {
-                .integer => |digits| {
-                    const position = std.fmt.parseInt(u64, digits, 10) catch std.math.maxInt(u64);
-                    if (position < 1 or position > projections.len) {
-                        return b.d.fail(.binding, "GROUP BY position {s} is not in the select list, which has {d} column{s}", .{ digits, projections.len, if (projections.len == 1) "" else "s" });
+        switch (group_by) {
+            .none => return .{},
+            .all => |span| {
+                var keys: std.ArrayList(*const bound.Expr) = .empty;
+                for (projections) |p| {
+                    if (!hasColumnRef(p) or hasAggregate(p) or hasWindow(p)) continue;
+                    for (keys.items) |k| {
+                        if (bound.sameExpr(k, p)) break;
+                    } else {
+                        try b.refuseList(p.type, "grouping by", span);
+                        try keys.append(b.arena, p);
                     }
-                    const p = projections[@intCast(position - 1)];
-                    if (hasWindow(p)) {
-                        return b.d.fail(.binding, "window functions are not allowed in GROUP BY: position {s} refers to {s}", .{ digits, b.spanText(p.span) });
-                    }
-                    if (hasAggregate(p)) {
-                        return b.d.fail(.binding, "GROUP BY position {s} refers to {s}, which contains an aggregate function", .{ digits, b.spanText(p.span) });
-                    }
-                    key.* = p;
-                    continue;
-                },
-                .column => |c| if (c.qualifier == null and !hasColumn(scope, c.name.value)) {
-                    if (try b.resolveAlias(c.name, aliases)) |a| {
-                        if (hasWindow(a)) {
-                            return b.d.fail(.binding, "window functions are not allowed in GROUP BY: {s} refers to {s}", .{ c.name.value, b.spanText(a.span) });
+                }
+                return .{ .keys = keys.items };
+            },
+            .elements => |elements| {
+                var count: u64 = 1;
+                for (elements) |el| count = @min(count * setCount(el), max_grouping_sets + 1);
+                if (count > max_grouping_sets) {
+                    return b.d.fail(.binding, "GROUP BY has more than {d} grouping sets", .{max_grouping_sets});
+                }
+                var ctx: GroupContext = .{ .scope = scope, .projections = projections, .aliases = aliases };
+                var plain = true;
+                var acc: []const []const u32 = &.{&.{}};
+                for (elements) |el| {
+                    if (el != .expr and el != .list) plain = false;
+                    const sets = try b.elementSets(&ctx, el);
+                    const next = try b.arena.alloc([]const u32, acc.len * sets.len);
+                    var n: usize = 0;
+                    for (acc) |x| {
+                        for (sets) |y| {
+                            next[n] = try b.unionSet(x, y);
+                            n += 1;
                         }
-                        if (hasAggregate(a)) {
-                            return b.d.fail(.binding, "GROUP BY {s} refers to {s}, which contains an aggregate function", .{ c.name.value, b.spanText(a.span) });
-                        }
-                        key.* = a;
-                        continue;
                     }
-                },
-                else => {},
-            }
-            b.group_aliases = aliases;
-            defer b.group_aliases = &.{};
-            var k = try b.expr(e, scope);
-            if (k.untyped) k = try b.coerce(k, .varchar);
-            key.* = k;
+                    acc = next;
+                }
+                const keys = ctx.keys.items;
+                // One set of all keys is a plain GROUP BY.
+                if (plain or (acc.len == 1 and acc[0].len == keys.len)) return .{ .keys = keys };
+                return .{ .keys = keys, .sets = acc };
+            },
         }
-        for (keys, items) |k, e| try b.refuseList(k.type, "grouping by", e.span);
-        return keys;
+    }
+
+    const GroupContext = struct {
+        scope: Scope,
+        projections: []const *const bound.Expr,
+        aliases: []const Alias,
+        keys: std.ArrayList(*const bound.Expr) = .empty,
+    };
+
+    /// The number of grouping sets an element expands to, at most one
+    /// more than the limit.
+    fn setCount(el: ast.GroupingElement) u64 {
+        const cap = max_grouping_sets + 1;
+        return switch (el) {
+            .expr, .list => 1,
+            .rollup => |items| @min(items.len + 1, cap),
+            .cube => |items| if (items.len >= 13) cap else @as(u64, 1) << @intCast(items.len),
+            .sets => |items| blk: {
+                var n: u64 = 0;
+                for (items) |item| n = @min(n + setCount(item), cap);
+                break :blk n;
+            },
+        };
+    }
+
+    /// The grouping sets of one element, in PostgreSQL's order: `ROLLUP`
+    /// from all items down to none, `CUBE` with its first item in the
+    /// first half of the sets (recursively), `GROUPING SETS` its items'
+    /// sets in turn.
+    fn elementSets(b: *Binder, ctx: *GroupContext, el: ast.GroupingElement) Error![]const []const u32 {
+        switch (el) {
+            .expr, .list => {
+                const out = try b.arena.alloc([]const u32, 1);
+                out[0] = try b.itemKeys(ctx, el);
+                return out;
+            },
+            .rollup, .cube => |items| {
+                const item_keys = try b.arena.alloc([]const u32, items.len);
+                for (items, item_keys) |item, *o| o.* = try b.itemKeys(ctx, item);
+                const n = items.len;
+                if (el == .rollup) {
+                    const out = try b.arena.alloc([]const u32, n + 1);
+                    for (out, 0..) |*o, i| {
+                        var set: []const u32 = &.{};
+                        for (item_keys[0 .. n - i]) |k| set = try b.unionSet(set, k);
+                        o.* = set;
+                    }
+                    return out;
+                }
+                const total = @as(usize, 1) << @intCast(n);
+                const out = try b.arena.alloc([]const u32, total);
+                for (out, 0..) |*o, j| {
+                    const m = total - 1 - j;
+                    var set: []const u32 = &.{};
+                    for (item_keys, 0..) |k, i| {
+                        if (m & (@as(usize, 1) << @intCast(n - 1 - i)) != 0) set = try b.unionSet(set, k);
+                    }
+                    o.* = set;
+                }
+                return out;
+            },
+            .sets => |items| {
+                var out: std.ArrayList([]const u32) = .empty;
+                for (items) |item| try out.appendSlice(b.arena, try b.elementSets(ctx, item));
+                return out.items;
+            },
+        }
+    }
+
+    /// The key indexes of a key or a list, sorted, each once.
+    fn itemKeys(b: *Binder, ctx: *GroupContext, el: ast.GroupingElement) Error![]const u32 {
+        const exprs: []const *const ast.Expr = switch (el) {
+            .expr => |e| &.{e},
+            .list => |l| l,
+            // The parser gives ROLLUP and CUBE only keys and lists.
+            else => return b.d.fail(.internal, "unexpected grouping element", .{}),
+        };
+        var set: []const u32 = &.{};
+        for (exprs) |e| {
+            const k = try b.groupKey(e, ctx.scope, ctx.projections, ctx.aliases);
+            try b.refuseList(k.type, "grouping by", e.span);
+            const index: u32 = for (ctx.keys.items, 0..) |existing, i| {
+                if (bound.sameExpr(existing, k)) break @intCast(i);
+            } else blk: {
+                try ctx.keys.append(b.arena, k);
+                break :blk @intCast(ctx.keys.items.len - 1);
+            };
+            set = try b.unionSet(set, &.{index});
+        }
+        return set;
+    }
+
+    /// The sorted union of two sorted sets of key indexes.
+    fn unionSet(b: *Binder, x: []const u32, y: []const u32) Error![]const u32 {
+        const out = try b.arena.alloc(u32, x.len + y.len);
+        var i: usize = 0;
+        var j: usize = 0;
+        var n: usize = 0;
+        while (i < x.len or j < y.len) {
+            const v = if (j >= y.len or (i < x.len and x[i] <= y[j])) x[i] else y[j];
+            if (i < x.len and x[i] == v) i += 1;
+            if (j < y.len and y[j] == v) j += 1;
+            out[n] = v;
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    /// One `GROUP BY` key (design D2 step 2 of zig-aggregation): a position
+    /// names a select-list expression, a bare name an input column or else
+    /// an alias, anything else is an expression over the input columns.
+    fn groupKey(b: *Binder, e: *const ast.Expr, scope: Scope, projections: []const *const bound.Expr, aliases: []const Alias) Error!*const bound.Expr {
+        switch (e.kind) {
+            .integer => |digits| {
+                const position = std.fmt.parseInt(u64, digits, 10) catch std.math.maxInt(u64);
+                if (position < 1 or position > projections.len) {
+                    return b.d.fail(.binding, "GROUP BY position {s} is not in the select list, which has {d} column{s}", .{ digits, projections.len, if (projections.len == 1) "" else "s" });
+                }
+                const p = projections[@intCast(position - 1)];
+                if (hasWindow(p)) {
+                    return b.d.fail(.binding, "window functions are not allowed in GROUP BY: position {s} refers to {s}", .{ digits, b.spanText(p.span) });
+                }
+                if (hasAggregate(p)) {
+                    return b.d.fail(.binding, "GROUP BY position {s} refers to {s}, which contains an aggregate function", .{ digits, b.spanText(p.span) });
+                }
+                return p;
+            },
+            .column => |c| if (c.qualifier == null and !hasColumn(scope, c.name.value)) {
+                if (try b.resolveAlias(c.name, aliases)) |a| {
+                    if (hasWindow(a)) {
+                        return b.d.fail(.binding, "window functions are not allowed in GROUP BY: {s} refers to {s}", .{ c.name.value, b.spanText(a.span) });
+                    }
+                    if (hasAggregate(a)) {
+                        return b.d.fail(.binding, "GROUP BY {s} refers to {s}, which contains an aggregate function", .{ c.name.value, b.spanText(a.span) });
+                    }
+                    return a;
+                }
+            },
+            else => {},
+        }
+        b.group_aliases = aliases;
+        defer b.group_aliases = &.{};
+        var k = try b.expr(e, scope);
+        if (k.untyped) k = try b.coerce(k, .varchar);
+        return k;
+    }
+
+    /// Checks the `grouping()` calls of a level (design D3 of
+    /// grouping-extensions): the level has `GROUP BY`, and every argument
+    /// is one of its keys.
+    fn checkGrouping(b: *Binder, aggregates: []const bound.AggregateCall, keys: []const *const bound.Expr, has_group_by: bool) Error!void {
+        for (aggregates) |agg| {
+            if (agg.function != .grouping) continue;
+            if (!has_group_by) return b.d.fail(.binding, "grouping() needs GROUP BY: {s}", .{b.spanText(agg.span)});
+            for (agg.args) |arg| {
+                for (keys) |k| {
+                    if (bound.sameExpr(k, arg)) break;
+                } else return b.d.fail(.binding, "arguments of grouping() must be GROUP BY keys: {s}", .{b.spanText(arg.span)});
+            }
+        }
     }
 
     /// `e` (over the input columns, with aggregate placeholders) over the
@@ -2823,6 +3050,12 @@ const Binder = struct {
         }
         if (c.nulls != .default) return b.nullsError(c);
         if (builtinAggregate(fname)) |f| return b.aggregateCall(f, c, scope, span);
+        if (c.filter != null) {
+            if (b.env.functions) |registry| {
+                if (registry.lookup(fname)) |f| if (f.kind == .aggregate) return b.aggregateCall(.{ .external = f }, c, scope, span);
+            }
+            return b.d.fail(.binding, "FILTER is only allowed with aggregate functions: {s}", .{fname});
+        }
         // `f` null: folded at bind time.
         // `args`: the kinds of the arguments (the last repeats) of
         // functions checked generically, returning `result`.
@@ -3128,7 +3361,7 @@ const Binder = struct {
     }
 
     fn builtinAggregate(name: []const u8) ?bound.AggregateFunction {
-        const all = [_]bound.AggregateFunction{ .count, .sum, .avg, .min, .max };
+        const all = [_]bound.AggregateFunction{ .count, .sum, .avg, .min, .max, .grouping };
         comptime std.debug.assert(all.len == functions.aggregate_names.len);
         for (all) |f| {
             if (std.ascii.eqlIgnoreCase(name, @tagName(f))) return f;
@@ -3159,7 +3392,7 @@ const Binder = struct {
         b.win = saved_win;
         const agg_call = try sig;
         const index: u32 = for (list.items, 0..) |existing, i| {
-            if (existing.function.eql(agg_call.function) and existing.distinct == agg_call.distinct and bound.sameExprs(existing.args, agg_call.args)) break @intCast(i);
+            if (existing.same(agg_call)) break @intCast(i);
         } else blk: {
             try list.append(b.arena, agg_call);
             break :blk @intCast(list.items.len - 1);
@@ -3173,6 +3406,7 @@ const Binder = struct {
     fn aggregateSignature(b: *Binder, f_in: bound.AggregateFunction, c: AstCall, scope: Scope, span: ast.Span) Error!bound.AggregateCall {
         var f = f_in;
         const fname = f.name();
+        if (f == .grouping) return b.groupingSignature(c, scope, span);
         const arity: usize = switch (f) {
             .external => |e| e.args.len,
             else => 1,
@@ -3188,6 +3422,7 @@ const Binder = struct {
 
         const args = try b.arena.alloc(*const bound.Expr, c.args.len);
         for (c.args, args) |a, *o| o.* = try b.expr(a, scope);
+        const filter = try b.filterCondition(c, scope);
         // Only count(l) takes a list (design D7 of binary-lists-lz4).
         if (f != .count or c.distinct) for (args) |a| {
             try b.refuseList(a.type, if (c.distinct) "aggregating DISTINCT" else "aggregating", a.span);
@@ -3206,7 +3441,7 @@ const Binder = struct {
                 if (a.type == .interval) {
                     // Each part summed (design D8 of dates-and-times).
                     result = .interval;
-                    return .{ .function = f, .args = args, .distinct = c.distinct, .type = result, .span = span };
+                    return .{ .function = f, .args = args, .distinct = c.distinct, .filter = filter, .type = result, .span = span };
                 }
                 if (a.type == .null and !a.untyped) a = try b.coerce(a, .bigint);
                 if (a.untyped or a.type.family() != .numeric or a.type == .added) {
@@ -3238,8 +3473,46 @@ const Binder = struct {
                 }
                 result = e.result;
             },
+            .grouping => unreachable, // bound by groupingSignature
         }
-        return .{ .function = f, .args = args, .distinct = c.distinct, .type = result, .span = span };
+        return .{ .function = f, .args = args, .distinct = c.distinct, .filter = filter, .type = result, .span = span };
+    }
+
+    /// The condition of `FILTER (WHERE ...)` (design D5 of
+    /// grouping-extensions): over the same row as the arguments, with
+    /// aggregates and window functions refused, `BOOLEAN`.
+    fn filterCondition(b: *Binder, c: AstCall, scope: Scope) Error!?*const bound.Expr {
+        const e = c.filter orelse return null;
+        const saved = b.agg;
+        const saved_win = b.win;
+        defer {
+            b.agg = saved;
+            b.win = saved_win;
+        }
+        b.agg = .{ .forbidden = "FILTER" };
+        b.win = .{ .forbidden = "FILTER" };
+        const condition = try b.booleanOperand(try b.expr(e, scope));
+        if (condition.type != .boolean) {
+            return b.d.fail(.type, "FILTER condition must be BOOLEAN, not {f}", .{condition.type});
+        }
+        return condition;
+    }
+
+    /// `grouping(key, ...)` (design D3 of grouping-extensions): 1 to 31
+    /// arguments, checked against the keys where the level is grouped;
+    /// `INTEGER`.
+    fn groupingSignature(b: *Binder, c: AstCall, scope: Scope, span: ast.Span) Error!bound.AggregateCall {
+        if (c.distinct or c.all) return b.d.fail(.binding, "grouping() cannot take DISTINCT or ALL: {s}", .{b.spanText(span)});
+        if (c.filter != null) return b.d.fail(.binding, "grouping() cannot take FILTER: {s}", .{b.spanText(span)});
+        if (c.star or c.args.len == 0) return b.d.fail(.binding, "grouping() needs at least one GROUP BY key as its argument: {s}", .{b.spanText(span)});
+        if (c.args.len > 31) return b.d.fail(.binding, "grouping() takes at most 31 arguments, not {d}", .{c.args.len});
+        const args = try b.arena.alloc(*const bound.Expr, c.args.len);
+        for (c.args, args) |a, *o| {
+            var arg = try b.expr(a, scope);
+            if (arg.untyped) arg = try b.coerce(arg, .varchar);
+            o.* = arg;
+        }
+        return .{ .function = .grouping, .args = args, .distinct = false, .type = .integer, .span = span };
     }
 
     fn windowFunction(name: []const u8) ?std.meta.Tag(bound.WindowFunction) {
@@ -3285,6 +3558,7 @@ const Binder = struct {
         w.ignore_nulls = c.nulls == .ignore;
         if (windowFunction(fname)) |f| {
             try b.noQuantifier(c, @tagName(f));
+            if (c.filter != null) return b.d.fail(.binding, "FILTER is only allowed with aggregate functions: {s}", .{@tagName(f)});
             switch (f) {
                 .row_number, .rank, .dense_rank => {
                     if (c.star or c.args.len != 0) return b.d.fail(.binding, "function {s} takes no arguments", .{@tagName(f)});
@@ -3363,10 +3637,19 @@ const Binder = struct {
                 }
                 return b.d.fail(.binding, "function \"{s}\" does not exist", .{fname});
             } else return b.d.fail(.binding, "function \"{s}\" does not exist", .{fname});
+            if (af == .grouping) return b.d.fail(.binding, "grouping() cannot be a window function: {s}", .{b.spanText(span)});
             const agg_call = try b.aggregateSignature(af, c, plain, span);
             for (agg_call.args) |a| try b.notNested(a);
+            if (agg_call.filter) |f| try b.notNested(f);
             w.function = .{ .aggregate = agg_call };
-            w.args = @constCast(agg_call.args);
+            // The filter is the last argument (design D5 of
+            // grouping-extensions).
+            if (agg_call.filter) |f| {
+                const args = try b.arena.alloc(*const bound.Expr, agg_call.args.len + 1);
+                @memcpy(args[0..agg_call.args.len], agg_call.args);
+                args[agg_call.args.len] = f;
+                w.args = args;
+            } else w.args = @constCast(agg_call.args);
             w.type = agg_call.type;
         }
         w.partition = try b.arena.alloc(*const bound.Expr, over.partition.len);
@@ -3593,7 +3876,11 @@ const Binder = struct {
             const order = try b.arena.alloc(bound.SortKey, w.order.len);
             for (order, w.order) |*o, k| o.* = .{ .column = try b.windowInput(&inputs, k.expr), .descending = k.descending, .nulls_first = k.nulls_first };
             var function = w.function;
-            if (function == .aggregate) function.aggregate.args = args;
+            if (function == .aggregate) {
+                const n = function.aggregate.args.len;
+                function.aggregate.args = args[0..n];
+                if (function.aggregate.filter != null) function.aggregate.filter = args[n];
+            }
             wc.* = .{ .function = function, .args = args, .partition = keys, .order = order, .frame = w.frame, .ignore_nulls = w.ignore_nulls, .type = w.type, .span = w.span };
         }
         const used = try b.arena.alloc(bool, level_types.len);
@@ -3626,11 +3913,14 @@ const Binder = struct {
     /// reference, if they reference only queries around this one; null
     /// for this level (an own column, no column, or a subquery inside).
     fn aggregateLevel(b: *Binder, c: AstCall, scope: Scope) Error!?usize {
-        if (c.star or b.frames.items.len == 0) return null;
+        if ((c.star and c.filter == null) or b.frames.items.len == 0) return null;
         var columns: std.ArrayList(*const ast.Expr) = .empty;
         for (c.args) |a| {
             if (!try collectColumns(b.arena, a, &columns)) return null;
         }
+        // The filter counts like the arguments (design D5 of
+        // grouping-extensions).
+        if (c.filter) |f| if (!try collectColumns(b.arena, f, &columns)) return null;
         if (columns.items.len == 0) return null;
         var level: usize = 0;
         for (columns.items) |e| {
@@ -4549,6 +4839,102 @@ test "aggregates: identical calls are computed once; placeholders become grouped
     try testing.expectEqual(0, q.hidden);
     try testing.expectEqual(2, q.order[0].column);
     try testing.expect(q.having == null);
+}
+
+fn expectSets(sql: []const u8, keys: usize, expected: []const []const u32) !void {
+    const r = try bindSql(sql);
+    defer freeBound(r);
+    const g = grouping(r);
+    try testing.expectEqual(keys, g.keys.len);
+    try testing.expectEqual(expected.len, g.sets.len);
+    for (expected, g.sets) |e, set| try testing.expectEqualSlices(u32, e, set);
+}
+
+test "grouping sets: expansion order, cross product, dedup of keys" {
+    const t = " FROM (VALUES (1, 2, 3)) AS t(a, b, c) ";
+    // A plain GROUP BY (keys and lists) has no sets; keys are deduplicated.
+    try expectSets("SELECT 1" ++ t ++ "GROUP BY a, (b, a), (), c", 3, &.{});
+    // ROLLUP from all items down to none; a list item is kept together.
+    try expectSets("SELECT 1" ++ t ++ "GROUP BY ROLLUP (a, (b, c))", 3, &.{ &.{ 0, 1, 2 }, &.{0}, &.{} });
+    // CUBE in PostgreSQL's order: the first item in the first half.
+    try expectSets("SELECT 1" ++ t ++ "GROUP BY CUBE (a, b)", 2, &.{ &.{ 0, 1 }, &.{0}, &.{1}, &.{} });
+    // Elements combine by cross product; a key in both merges.
+    try expectSets("SELECT 1" ++ t ++ "GROUP BY a, ROLLUP (b, a)", 2, &.{ &.{ 0, 1 }, &.{ 0, 1 }, &.{0} });
+    // GROUPING SETS concatenates, keeps duplicates, nests.
+    try expectSets("SELECT 1" ++ t ++ "GROUP BY GROUPING SETS ((a), (a), (), GROUPING SETS (b, CUBE (c)))", 3, &.{ &.{0}, &.{0}, &.{}, &.{1}, &.{2}, &.{} });
+    // Keys bound by position and alias are the same key as the expression.
+    try expectSets("SELECT a + 1 AS p" ++ t ++ "GROUP BY ROLLUP (1, p, a + 1)", 1, &.{ &.{0}, &.{0}, &.{0}, &.{} });
+    // One set of all keys is a plain GROUP BY.
+    try expectSets("SELECT 1" ++ t ++ "GROUP BY GROUPING SETS ((a, b))", 2, &.{});
+}
+
+test "grouping sets: at most 4096, checked before expanding" {
+    const t = " FROM (VALUES (1)) AS t(n) ";
+    const r = try bindSql("SELECT 1" ++ t ++ "GROUP BY CUBE (n, n, n, n, n, n, n, n, n, n, n, n)");
+    defer freeBound(r);
+    try testing.expectEqual(4096, grouping(r).sets.len);
+    try expectError("SELECT 1" ++ t ++ "GROUP BY CUBE (n, n, n, n, n, n, n, n, n, n, n, n, n)", .binding, &.{"4096"});
+    try expectError("SELECT 1" ++ t ++ "GROUP BY ROLLUP (n, n), CUBE (n, n, n, n, n, n, n, n, n, n, n)", .binding, &.{"4096"});
+    // 64 nested CUBEs of 64 items would overflow any count.
+    try expectError("SELECT 1" ++ t ++ "GROUP BY CUBE (n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n), CUBE (n, n)", .binding, &.{"4096"});
+    try expectError("SELECT 1" ++ t ++ "GROUP BY ROLLUP (n, max(n))", .binding, &.{"GROUP BY"});
+}
+
+test "grouping(): a stateless aggregate over keys; FILTER is part of a call" {
+    {
+        const r = try bindSql("SELECT grouping(a, b), grouping(a, b), count(*) FILTER (WHERE a > 1), count(*) FILTER (WHERE a > 2), count(*) FROM (VALUES (1, 2)) AS t(a, b) GROUP BY ROLLUP (a, b)");
+        defer freeBound(r);
+        const g = grouping(r);
+        try testing.expectEqual(4, g.aggregates.len);
+        try testing.expect(g.aggregates[0].function == .grouping);
+        try testing.expectEqual(SqlType.integer, g.aggregates[0].type);
+        try testing.expect(g.aggregates[1].filter != null and g.aggregates[2].filter != null);
+        try testing.expect(g.aggregates[3].filter == null);
+        try testing.expectEqual(SqlType.boolean, g.aggregates[1].filter.?.type);
+    }
+    // FILTER columns are outer when the arguments' are: an outer aggregate.
+    {
+        const r = try bindSql("SELECT (SELECT count(*) FILTER (WHERE o.x > 1)) FROM (VALUES (1)) AS o(x)");
+        defer freeBound(r);
+        try testing.expectEqual(1, grouping(r).aggregates.len);
+    }
+    // A window aggregate's filter is its last argument.
+    {
+        const r = try bindSql("SELECT sum(x) FILTER (WHERE x > 1) OVER () FROM (VALUES (1)) AS t(x)");
+        defer freeBound(r);
+        const call = r.plan.?.query.window.?.calls[0];
+        try testing.expectEqual(2, call.args.len);
+        try testing.expectEqual(1, call.function.aggregate.args.len);
+        try testing.expect(bound.sameExpr(call.function.aggregate.filter.?, call.args[1]));
+    }
+    try expectError("SELECT grouping(b) FROM (VALUES (1, 2)) AS t(a, b) GROUP BY a", .binding, &.{ "grouping", "GROUP BY", "b" });
+    try expectError("SELECT grouping(a) FROM (VALUES (1)) AS t(a)", .binding, &.{ "grouping", "GROUP BY" });
+    try expectError("SELECT sum(a) FILTER (WHERE a) FROM (VALUES (1)) AS t(a)", .type, &.{ "FILTER", "BOOLEAN" });
+    try expectError("SELECT upper(a) FILTER (WHERE true) FROM (VALUES ('x')) AS t(a)", .binding, &.{ "FILTER", "upper" });
+}
+
+test "GROUP BY ALL and ORDER BY ALL" {
+    {
+        const r = try bindSql("SELECT a, 1, a, b + 1, sum(b), a + sum(b) FROM (VALUES (1, 2)) AS t(a, b) GROUP BY ALL ORDER BY ALL DESC");
+        defer freeBound(r);
+        const g = grouping(r);
+        // a (once) and b + 1; constants and aggregates are no keys.
+        try testing.expectEqual(2, g.keys.len);
+        const q = r.plan.?.query;
+        try testing.expectEqual(6, q.order.len);
+        for (q.order, 0..) |k, i| {
+            try testing.expectEqual(@as(u32, @intCast(i)), k.column);
+            try testing.expect(k.descending and !k.nulls_first);
+        }
+        try testing.expectEqual(0, q.hidden);
+    }
+    {
+        // No keys and no aggregate: not grouped.
+        const r = try bindSql("SELECT 1 FROM (VALUES (1)) AS t(a) GROUP BY ALL");
+        defer freeBound(r);
+        try testing.expect(r.plan.?.query.aggregation == null);
+    }
+    try expectError("SELECT a, sum(b) + b FROM (VALUES (1, 2)) AS t(a, b) GROUP BY ALL", .binding, &.{ "b", "GROUP BY" });
 }
 
 test "GROUP BY keys: positions, names, aliases, expressions" {

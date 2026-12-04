@@ -1,0 +1,96 @@
+# spec: openspec/specs/query-execution/spec.md — Aggregate FILTER
+
+# Scenario: Conditional aggregates over one group
+query IRIR
+SELECT count(*) FILTER (WHERE n > 5) AS big, sum(n) FILTER (WHERE r = 'eu') AS eu, count(*) FILTER (WHERE NULL) AS none, avg(n) FILTER (WHERE false) AS a FROM (VALUES ('eu', 10), ('eu', 20), ('us', 5), (NULL, 1)) AS t(r, n)
+----
+2 30 0 NULL
+
+# Scenario: FILTER per group and with DISTINCT
+query TII
+SELECT r, count(*) FILTER (WHERE n > 5) AS big, count(DISTINCT n) FILTER (WHERE n < 20) AS d FROM (VALUES ('eu', 10), ('eu', 20), ('eu', 10), ('us', 5)) AS t(r, n) GROUP BY r ORDER BY r
+----
+eu 3 1
+us 0 1
+
+# Calls that differ only in FILTER are different calls; HAVING and ORDER BY see them
+query TRR
+SELECT r, sum(n) AS a, sum(n) FILTER (WHERE n > 5) AS b FROM (VALUES ('eu', 10), ('eu', 1), ('us', 5)) AS t(r, n) GROUP BY r HAVING sum(n) FILTER (WHERE n > 5) IS NOT NULL ORDER BY sum(n) FILTER (WHERE n > 5)
+----
+eu 11 10
+
+# FILTER with grouping sets
+query TII
+SELECT r, count(*) FILTER (WHERE n > 5) AS big, grouping(r) AS g FROM (VALUES ('eu', 10), ('eu', 1), ('us', 7)) AS t(r, n) GROUP BY ROLLUP (r) ORDER BY g, r
+----
+eu 1 0
+us 1 0
+NULL 2 1
+
+# Scenario: FILTER in window functions
+query IR
+SELECT n, sum(n) FILTER (WHERE n % 2 = 0) OVER (ORDER BY n) AS s FROM (VALUES (1), (2), (3), (4)) AS t(n) ORDER BY n
+----
+1 NULL
+2 2
+3 2
+4 6
+
+query II
+SELECT n, count(*) FILTER (WHERE n > 1) OVER (ORDER BY n ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS c FROM (VALUES (1), (2), (3), (4)) AS t(n) ORDER BY n
+----
+1 1
+2 2
+3 3
+4 2
+
+# Whole partitions
+query II
+SELECT n, count(n) FILTER (WHERE n > 2) OVER () AS c FROM (VALUES (1), (2), (3), (4)) AS t(n) ORDER BY n
+----
+1 2
+2 2
+3 2
+4 2
+
+# DISTINCT and FILTER over a sliding frame
+query II
+SELECT n, count(DISTINCT n % 3) FILTER (WHERE n <> 4) OVER (ORDER BY n ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS c FROM (VALUES (1), (2), (3), (4), (5), (6)) AS t(n) ORDER BY n
+----
+1 1
+2 2
+3 3
+4 2
+5 2
+6 2
+
+# Scenario: Column names and the word filter
+# (column names: Zig tests in src/session/)
+query II
+SELECT count(*) FILTER (WHERE x > 1), count(*) filter FROM (VALUES (1), (2)) AS t(x)
+----
+1 2
+
+query I
+SELECT filter FROM (VALUES (1)) AS t(filter)
+----
+1
+
+# Scenario: Invalid FILTER
+query error Error \[type\]: .*FILTER.*BOOLEAN
+SELECT count(*) FILTER (WHERE 1) FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]: .*FILTER.*abs
+SELECT abs(x) FILTER (WHERE x > 1) FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]: .*FILTER.*row_number
+SELECT row_number() FILTER (WHERE x > 1) OVER () FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]: .*FILTER
+SELECT sum(x) FILTER (WHERE count(*) > 1) FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]: .*FILTER
+SELECT sum(x) FILTER (WHERE row_number() OVER () > 1) FROM (VALUES (1)) AS t(x)
+
+query error Error \[syntax\]:
+SELECT count(*) FILTER (x > 1) FROM (VALUES (1)) AS t(x)

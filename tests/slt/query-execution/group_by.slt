@@ -63,6 +63,17 @@ query II
 SELECT x, count(*) FROM (VALUES (1)) AS t(x) WHERE x > 5 GROUP BY x
 ----
 
+# Scenario: The empty grouping set over no rows
+query I
+SELECT count(*) AS c FROM (VALUES (1)) AS t(x) WHERE x > 5 GROUP BY ()
+----
+0
+
+query I
+SELECT count(*) AS c FROM (VALUES (1)) AS t(x) WHERE x > 5 GROUP BY ROLLUP (x)
+----
+0
+
 # Scenario: Many groups across batches
 query IIII
 SELECT n % 3 AS k, count(*), min(n), max(n) FROM 'testdata/many_rows.parquet' GROUP BY k ORDER BY k
@@ -110,3 +121,9 @@ SELECT x % 2 AS p FROM (VALUES (1)) AS t(x) GROUP BY p + 0
 
 query error Error \[binding\]: .*nope
 SELECT x FROM (VALUES (1)) AS t(x) GROUP BY nope
+
+query error Error \[binding\]: .*GROUP BY
+SELECT x FROM (VALUES (1)) AS t(x) GROUP BY ROLLUP (x, count(*))
+
+query error Error \[binding\]: .*GROUP BY
+SELECT x FROM (VALUES (1)) AS t(x) GROUP BY grouping(x)

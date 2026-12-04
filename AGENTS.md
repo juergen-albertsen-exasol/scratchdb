@@ -527,6 +527,15 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `call.nulls` (only with `NULLS` after it: `lag(x) ignore` is an
    alias). `SELECT` takes `WINDOW name AS (...), ...` after `HAVING`
    (`Select.windows`). None of these words is reserved but `WINDOW`.
+   `GROUP BY` is an `ast.GroupBy`: `ALL` standing alone, or
+   `ast.GroupingElement`s. `ROLLUP (`, `CUBE (` and `GROUPING SETS (`
+   start their forms only before `(`; at `(` an element is `()`, or a
+   list when its matching `)` is followed by `,`, `)` or a clause end
+   (`Parser.listAhead`; nested lists are flattened, as in PostgreSQL),
+   else an expression (`(a + b) * 2`). `ORDER BY ALL` is
+   `Query.order_all`. A call's `FILTER (WHERE ...)` (`call.filter`) comes
+   after `)` or `IGNORE NULLS` and before `OVER`, only when `(` follows
+   `filter`, so `count(*) filter` keeps it as an alias.
 3. `plan/binder.zig` resolves names (case-insensitive, exact spelling wins),
    types every expression, adapts quoted literals to their context, makes
    conversions explicit `cast` nodes, and names output columns. Type
@@ -598,7 +607,22 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    rewritten onto the grouped row (keys, then aggregate results): a part
    equal to a key (`sameExpr`) becomes a key column, a placeholder its
    result column, any other input column is the "must appear in GROUP BY"
-   error.
+   error. `Binder.groupBy` binds each key of the `GROUP BY` elements once
+   (`groupKey`, deduplicated by `sameExpr`) and expands the elements into
+   `Aggregation.sets` (sorted key indexes; the elements combined by cross
+   product; at most 4096, counted before anything is expanded); keys and
+   lists alone leave `sets` empty, a plain `GROUP BY`. In a set's rows the
+   keys outside it are NULL, so the grouped rewrite needs nothing new.
+   `grouping(...)` is the stateless aggregate `AggregateFunction.grouping`,
+   collected and placed like any aggregate; `checkGrouping` requires a
+   `GROUP BY` and keys as its arguments. An aggregate's `FILTER` is
+   `AggregateCall.filter`, bound with `agg` and `win` forbidden as
+   `FILTER`, part of the call's identity (`AggregateCall.same`), and counted
+   by `aggregateLevel` like the arguments; a window aggregate takes it as
+   its last argument (`WindowCall.args`). `GROUP BY ALL` takes the visible
+   projections with a source column and no aggregate or window as keys
+   (none: no `GROUP BY`); `ORDER BY ALL` becomes one sort key per output
+   column (`OrderClause`).
    A call with `OVER` (`Binder.windowCall`) is bound like an aggregate,
    to a placeholder (`window: index`) into the level's list of pending
    window calls (identical calls once); `Binder.win` says where they may
@@ -707,7 +731,10 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    domain columns: an uncorrelated source becomes `domain ⋈ source` (its
    build side kept, `WHERE` pushed into it), an ungrouped aggregation
    `domain LEFT JOIN source` with the domain as keys and a `mask` column
-   (so `count(*)` is 0 without matches), correlated derived tables, CTE
+   (so `count(*)` is 0 without matches; also a level with an empty
+   grouping set, where the domain keys join every set and `mask_keys`
+   keeps masked rows out of the sets with keys of their own), correlated
+   derived tables, CTE
    bodies, `VALUES` and joins are rewritten recursively (null-safe domain
    keys), and `LIMIT` counts per domain row (`limit_groups`). A level
    with a window gets the domain columns as its first window inputs and
@@ -744,8 +771,14 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    output columns (its key types); hidden sort keys come with the first
    row of each group. A grouped level pushes into hash
    aggregation (`exec/aggregate.zig`) instead, which runs the `WHERE`
-   itself; its `finish` pushes one row per group into a stage of `HAVING`
-   and projection, followed by the rest of the level. A level with a
+   itself and keeps one `SetState` (group table and `States`) per
+   grouping set, all filled on the same pass (keys and arguments
+   evaluated once); `States.update` takes a call's `FILTER` as a trailing
+   vector and drops the rows where it is not true (so window aggregates
+   get it too), and a `grouping` call has no state. Its `finish` pushes
+   one row per group, set by set (keys outside the set NULL, `grouping()`
+   a constant per set), into a stage of `HAVING` and projection, followed
+   by the rest of the level. A level with a
    window (`exec/window.zig`) runs two stages: filter (or `HAVING`) and the
    projection of `Window.inputs` into the window, whose `finish` pushes
    every row with its results into the stage of the projections. The

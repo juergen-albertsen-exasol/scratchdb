@@ -147,7 +147,9 @@ pub const Context = struct {
     fn level(c: *Context, q: *const Query) Error!*Query {
         const a = c.arena;
         const p = c.width();
-        const ungrouped = if (q.aggregation) |g| g.keys.len == 0 else false;
+        // A level with a set without keys returns its row also for a
+        // domain row without matches (design D7 of grouping-extensions).
+        const ungrouped = if (q.aggregation) |g| g.hasEmptySet(0) else false;
         const src = try c.source(q, ungrouped);
         const m: Map = .{ .columns = src.map, .domain = src.domain };
         var out = q.*;
@@ -167,9 +169,18 @@ pub const Context = struct {
             for (aggregates, g.aggregates) |*n, old| {
                 n.* = old;
                 n.args = try mapAll(a, old.args, &m);
+                n.filter = if (old.filter) |f| try mapExpr(a, f, &m) else null;
+            }
+            // Every grouping set groups per domain row.
+            const sets = try a.alloc([]const u32, g.sets.len);
+            for (sets, g.sets) |*o, old| {
+                const set = try a.alloc(u32, p + old.len);
+                for (set[0..p], 0..) |*k, i| k.* = @intCast(i);
+                for (set[p..], old) |*k, i| k.* = i + p;
+                o.* = set;
             }
             const ng = try a.create(bound.Aggregation);
-            ng.* = .{ .keys = keys, .aggregates = aggregates, .mask = src.mask };
+            ng.* = .{ .keys = keys, .aggregates = aggregates, .sets = sets, .mask = src.mask, .mask_keys = p };
             out.aggregation = ng;
             // Over the grouped row, whose first columns are now the domain.
             row_map = .{ .columns = try c.offsetMap(g.keys.len + g.aggregates.len, p), .domain = 0 };
@@ -226,7 +237,8 @@ pub const Context = struct {
             n.args = try mapAll(a, old.args, &shift);
             if (old.function == .aggregate) {
                 var agg = old.function.aggregate;
-                agg.args = n.args;
+                agg.args = n.args[0..agg.args.len];
+                if (agg.filter != null) agg.filter = n.args[agg.args.len];
                 n.function = .{ .aggregate = agg };
             }
             const partition = try a.alloc(u32, p + old.partition.len);
@@ -532,7 +544,7 @@ pub fn correlated(q: *const Query) bool {
     if (q.aggregation) |g| {
         if (anyParam(g.keys)) return true;
         for (g.aggregates) |call| {
-            if (anyParam(call.args)) return true;
+            if (anyParam(call.args) or optParam(call.filter)) return true;
         }
     }
     if (q.window) |w| {
@@ -642,7 +654,10 @@ pub fn usedParams(q: *const Query, used: []bool) void {
     markAll(used, q.projections);
     if (q.aggregation) |g| {
         markAll(used, g.keys);
-        for (g.aggregates) |call| markAll(used, call.args);
+        for (g.aggregates) |call| {
+            markAll(used, call.args);
+            if (call.filter) |f| markParam(used, f);
+        }
     }
     if (q.window) |w| markAll(used, w.inputs);
     switch (q.source) {
@@ -682,6 +697,7 @@ pub fn remap(a: std.mem.Allocator, q: *const Query, map: []const u32) Error!*Que
         for (aggregates, g.aggregates) |*n, old| {
             n.* = old;
             n.args = try mapAll(a, old.args, &m);
+            n.filter = if (old.filter) |f| try mapExpr(a, f, &m) else null;
         }
         ng.aggregates = aggregates;
         out.aggregation = ng;
@@ -807,6 +823,51 @@ test "ungrouped aggregation: domain LEFT JOIN with WHERE as the condition, mask,
     // ORDER BY without LIMIT is dropped.
     const s = try decorrelated(arena.allocator(), "SELECT (SELECT max(k) FROM (VALUES (1)) AS i(k) WHERE k = o.x ORDER BY 1) FROM (VALUES (1)) AS o(x)");
     try testing.expectEqual(0, s.order.len);
+}
+
+/// The first level below `q` (or `q`) with grouping sets.
+fn withSets(q: *const Query) ?*const Query {
+    if (q.aggregation) |g| if (g.sets.len > 0) return q;
+    return switch (q.source) {
+        .query => |d| withSets(d),
+        .cte => |c| withSets(c.query),
+        .join => |j| withSets(j.left) orelse withSets(j.right),
+        .set_operation => |so| withSets(so.left) orelse withSets(so.right),
+        else => null,
+    };
+}
+
+test "grouping sets: domain keys in every set; an empty set gets the masked left join" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        const q = try decorrelated(a, "SELECT (SELECT max(c) FROM (SELECT count(*) FILTER (WHERE i.k > o.x) AS c FROM (VALUES (1, 2)) AS i(k, m) WHERE i.k = o.x GROUP BY ROLLUP (k, m)) AS s) FROM (VALUES (1)) AS o(x)");
+        // The rolled-up level, below the outer ungrouped max.
+        const level = withSets(q).?;
+        const g = level.aggregation.?;
+        // Keys: the domain column, then k and m; every set starts with it.
+        try testing.expectEqual(3, g.keys.len);
+        try testing.expectEqual(3, g.sets.len);
+        try testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, g.sets[0]);
+        try testing.expectEqualSlices(u32, &.{ 0, 1 }, g.sets[1]);
+        try testing.expectEqualSlices(u32, &.{0}, g.sets[2]);
+        // The empty set needs a row per domain row: masked left join.
+        try testing.expect(g.mask != null);
+        try testing.expectEqual(1, g.mask_keys);
+        try testing.expect(level.source == .join);
+        try testing.expectEqual(@import("../sql/ast.zig").JoinKind.left, level.source.join.kind);
+        // The FILTER's outer reference became a domain column.
+        try testing.expect(!hasParam(g.aggregates[0].filter.?));
+    }
+    {
+        // Without an empty set: an inner join, no mask.
+        const q = try decorrelated(a, "SELECT (SELECT max(c) FROM (SELECT count(*) AS c FROM (VALUES (1, 2)) AS i(k, m) WHERE i.k = o.x GROUP BY GROUPING SETS ((k), (m))) AS s) FROM (VALUES (1)) AS o(x)");
+        const g = withSets(q).?.aggregation.?;
+        try testing.expect(g.mask == null);
+        try testing.expectEqualSlices(u32, &.{ 0, 1 }, g.sets[0]);
+        try testing.expectEqualSlices(u32, &.{ 0, 2 }, g.sets[1]);
+    }
 }
 
 test "correlated join inputs, derived tables and VALUES" {

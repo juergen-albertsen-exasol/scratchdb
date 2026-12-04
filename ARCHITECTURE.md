@@ -166,7 +166,10 @@ sequenceDiagram
 - **Bind** (`src/plan/`): resolves names, types every expression, inserts
   explicit `cast` nodes, names the output columns, expands Parquet paths
   and globs into file sets (reading only footers), binds joins, set
-  operations, CTEs and subqueries, and pushes join conditions down. The result is a
+  operations, CTEs and subqueries, and pushes join conditions down. It
+  expands `GROUP BY` elements (`ROLLUP`, `CUBE`, `GROUPING SETS`) into
+  deduplicated keys and grouping sets of key indexes, and `GROUP BY ALL`
+  and `ORDER BY ALL` into keys and sort keys. The result is a
   `bound.Plan`: a tree of query levels, each with a source and its clauses
   as column indexes and typed expressions.
 - **Execute** (`src/exec/`): the plan runs as one push pipeline (next
@@ -228,7 +231,9 @@ flowchart LR
 
 **Pipeline breakers** (shaded) are sinks for their input whose `finish`
 pushes rows on once the source has ended: the sort (all rows, or the best
-`limit + offset` in a heap), hash aggregation (one row per group), the
+`limit + offset` in a heap), hash aggregation (one row per group, set by
+set for grouping sets: one group table and set of states per grouping set,
+all filled on the same pass over the input), the
 window operator (every row with its window results), and the build sides
 of a join and of `INTERSECT`/`EXCEPT`.
 

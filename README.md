@@ -10,8 +10,9 @@ to become a shippable product.
 
 Its target behavior is specified in `openspec/reference/`. It is at the beginning:
 `SELECT` and `VALUES` with `WHERE`, `GROUP BY` and `HAVING` (`count`,
-`sum`, `avg`, `min`, `max`, also with `DISTINCT`), `SELECT DISTINCT`,
-`ORDER BY`, `LIMIT` and `OFFSET`, expressions over literals (including
+`sum`, `avg`, `min`, `max`, also with `DISTINCT` and `FILTER (WHERE ...)`;
+`GROUPING SETS`, `ROLLUP`, `CUBE` and `grouping()`; `GROUP BY ALL`),
+`SELECT DISTINCT`, `ORDER BY` (also `ORDER BY ALL`), `LIMIT` and `OFFSET`, expressions over literals (including
 `BETWEEN` and `IN` lists, `LIKE` and `ILIKE` with `ESCAPE`, and string
 functions such as `substring`, `position`, `trim`, `lpad`, `replace`,
 `split_part`, `concat` and `initcap`), joins (inner, left, right, full and cross, with
@@ -37,6 +38,7 @@ scratchdb -c "SELECT p.name, v.tag FROM 'testdata/people.parquet' AS p LEFT JOIN
 scratchdb -c "SELECT id FROM 'testdata/people.parquet' EXCEPT SELECT 2 UNION ALL BY NAME SELECT 9 AS id, 'new' AS note ORDER BY id"
 scratchdb -c "WITH p AS (SELECT * FROM 'testdata/people.parquet') SELECT name FROM p WHERE age > (SELECT avg(age) FROM p)"
 scratchdb -c "SELECT region, sum(amount) AS total, rank() OVER (ORDER BY sum(amount) DESC) AS r FROM 'testdata/sales/*.parquet' GROUP BY region"
+scratchdb -c "SELECT region, grouping(region) AS g, count(*) FILTER (WHERE amount > 5) AS big FROM 'testdata/sales/*.parquet' GROUP BY ROLLUP (region) ORDER BY ALL"
 echo "SELECT x, x / 3 AS third FROM (VALUES (1), (2)) AS t(x);" | scratchdb --format csv
 scratchdb -c "SELECT name, upper(left(name, 1)) || substring(name FROM 2) AS cap FROM 'testdata/people.parquet' WHERE name LIKE '_a%'"
 scratchdb -c "SELECT 1 AS a; SELECT 2 AS b" --format json
@@ -219,6 +221,22 @@ The SQL dialect aims to do what people and agents expect:
   expressions; `HAVING` may use select-list aliases (`HAVING n > 1` with
   `count(*) AS n`); a column that is neither grouped nor aggregated is an
   error that names it;
+- `GROUP BY GROUPING SETS ((a, b), (a), ())`, `ROLLUP (a, b)` and `CUBE
+  (a, b)` return subtotals and totals in one pass over the input; a key
+  outside a row's set is NULL there, and `grouping(a, b)` (an `INTEGER`
+  bit mask, as in PostgreSQL) tells such a NULL from one in the data;
+  `GROUP BY a, ROLLUP (b)` combines the elements by cross product; at most
+  4096 sets (as in PostgreSQL); `rollup`, `cube`, `grouping` and `sets`
+  stay usable as names;
+- `count(*) FILTER (WHERE x > 5)` aggregates only the rows where the
+  condition is true, also with `DISTINCT`, in window functions and with
+  aggregates from extensions; the condition must be `BOOLEAN` (as in
+  PostgreSQL; DuckDB also takes `FILTER (WHERE 1)`);
+- `GROUP BY ALL` groups by every select-list item that uses a column and
+  no aggregate (DuckDB's rule; without such an item it is no `GROUP BY`),
+  and `ORDER BY ALL [DESC]` sorts by every output column from left to
+  right (as in DuckDB; PostgreSQL has neither); a column only `HAVING` uses
+  is not added as a key (DuckDB adds it, ClickHouse does not);
 - joins match a pair only when the condition is true, so NULL keys never
   match; `USING (k)` merges `k` into one column (`l.k` and `r.k` stay
   addressable); `NATURAL JOIN` of tables without a shared column name is

@@ -1,0 +1,68 @@
+# spec: openspec/specs/query-execution/spec.md — ROLLUP and CUBE
+
+# Scenario: ROLLUP gives subtotals and a grand total
+query TIR
+SELECT r, y, sum(n) AS s FROM (VALUES ('eu', 2024, 10), ('eu', 2025, 20), ('us', 2024, 5)) AS t(r, y, n) GROUP BY ROLLUP (r, y) ORDER BY r NULLS FIRST, y NULLS FIRST
+----
+NULL NULL 35
+eu NULL 30
+eu 2024 10
+eu 2025 20
+us NULL 5
+us 2024 5
+
+# Scenario: CUBE gives every combination
+query TIR
+SELECT r, y, sum(n) AS s FROM (VALUES ('eu', 2024, 10), ('eu', 2025, 20), ('us', 2024, 5)) AS t(r, y, n) GROUP BY CUBE (r, y) ORDER BY r, y
+----
+eu 2024 10
+eu 2025 20
+eu NULL 30
+us 2024 5
+us NULL 5
+NULL 2024 15
+NULL 2025 20
+NULL NULL 35
+
+# Scenario: Composite items and expressions
+query TII
+SELECT r, y, count(*) AS c FROM (VALUES ('eu', 2024), ('eu', 2025), ('us', 2024)) AS t(r, y) GROUP BY ROLLUP ((r, y)) ORDER BY r, y
+----
+eu 2024 1
+eu 2025 1
+us 2024 1
+NULL NULL 3
+
+query II
+SELECT x % 2 AS p, count(*) AS c FROM (VALUES (1), (2), (3)) AS t(x) GROUP BY ROLLUP (x % 2) ORDER BY p
+----
+0 1
+1 2
+NULL 3
+
+# CUBE over a composite item and a key
+query TIII
+SELECT r, y, m, count(*) AS c FROM (VALUES ('eu', 2024, 1), ('us', 2024, 2)) AS t(r, y, m) GROUP BY CUBE ((r, y), m) ORDER BY r, y, m
+----
+eu 2024 1 1
+eu 2024 NULL 1
+us 2024 2 1
+us 2024 NULL 1
+NULL NULL 1 1
+NULL NULL 2 1
+NULL NULL NULL 2
+
+# Positions and aliases inside ROLLUP
+query II
+SELECT x % 2 AS p, count(*) AS c FROM (VALUES (1), (2), (3)) AS t(x) GROUP BY ROLLUP (1) ORDER BY p
+----
+0 1
+1 2
+NULL 3
+
+query II
+SELECT x % 2 AS p, count(*) AS c FROM (VALUES (1), (2), (3)) AS t(x) GROUP BY CUBE (p) ORDER BY p
+----
+0 1
+1 2
+NULL 3

@@ -1,0 +1,53 @@
+# spec: openspec/specs/query-execution/spec.md — GROUP BY ALL
+
+# Scenario: Keys from the select list
+query TIR
+SELECT r, y, sum(n) AS s FROM (VALUES ('eu', 2024, 10), ('eu', 2025, 20), ('eu', 2024, 1)) AS t(r, y, n) GROUP BY ALL ORDER BY r, y
+----
+eu 2024 11
+eu 2025 20
+
+query TI
+SELECT upper(r) AS u, count(*) AS c FROM (VALUES ('eu'), ('us'), ('eu')) AS t(r) GROUP BY ALL ORDER BY u
+----
+EU 2
+US 1
+
+query ITI
+SELECT *, count(*) AS c FROM (VALUES (1, 'a'), (1, 'a'), (2, 'b')) AS t(x, y) GROUP BY ALL ORDER BY x
+----
+1 a 2
+2 b 1
+
+# Constants are no keys; a key may come after an aggregate
+query IIT
+SELECT 7 AS k, count(*) AS c, r FROM (VALUES ('eu'), ('us'), ('eu')) AS t(r) GROUP BY ALL ORDER BY r
+----
+7 2 eu
+7 1 us
+
+# Scenario: No keys
+query II
+SELECT 1 AS one, count(*) AS c FROM (VALUES (1), (2)) AS t(x) GROUP BY ALL
+----
+1 2
+
+query I
+SELECT 1 AS one FROM (VALUES (1), (2)) AS t(x) GROUP BY ALL
+----
+1
+1
+
+# Scenario: Columns only HAVING uses
+query error Error \[binding\]: .*y.*GROUP BY
+SELECT r, sum(n) AS s FROM (VALUES ('eu', 2024, 10)) AS t(r, y, n) GROUP BY ALL HAVING y > 2000
+
+query error Error \[binding\]: .*y.*GROUP BY
+SELECT r, sum(n) + y FROM (VALUES ('eu', 2024, 10)) AS t(r, y, n) GROUP BY ALL
+
+# Scenario: GROUP BY ALL stands alone
+statement error Error \[syntax\]:
+SELECT r FROM (VALUES ('eu')) AS t(r) GROUP BY ALL, r
+
+statement error Error \[syntax\]:
+SELECT r FROM (VALUES ('eu')) AS t(r) GROUP BY ALL r

@@ -855,6 +855,84 @@ test "extension aggregates in a correlated subquery: masked rows update no state
     try testing.expectEqualStrings("function fake failed: finalize broke", d.message);
 }
 
+test "grouping sets: more groups than a batch in every set, the empty set, a stop during finish" {
+    var r: Run = undefined;
+    // 4197 rows: 2098 (k, j) groups, 2098 k groups, one total.
+    try runOverRange(&r, "x % 2098 AS k, x % 2 AS j, count(*) AS c, grouping(x % 2098, x % 2) AS g", 2 * 2098 + 1, "GROUP BY ROLLUP (k, j) ORDER BY g, k, j");
+    try testing.expect(r.ok);
+    try testing.expectEqual(2 * 2098 + 1, r.sink.rows.items.len);
+    try testing.expect(r.sink.batches > 2);
+    try testing.expectEqualStrings("0 0 3 0", r.sink.rows.items[0]);
+    try testing.expectEqualStrings("2097 NULL 2 1", r.sink.rows.items[2 * 2098 - 1]);
+    try testing.expectEqualStrings("NULL NULL 4197 3", r.sink.rows.items[2 * 2098]);
+    r.arena.deinit();
+    // Over no rows only the empty sets give rows, one each.
+    try runSql(&r, "SELECT x, count(*), sum(x) FROM (VALUES (1)) AS t(x) WHERE x > 5 GROUP BY GROUPING SETS ((x), (), ())");
+    try testing.expect(r.ok);
+    try testing.expectEqual(2, r.sink.rows.items.len);
+    try testing.expectEqualStrings("NULL 0 NULL", r.sink.rows.items[1]);
+    r.arena.deinit();
+    // LIMIT stops the output inside the first set.
+    try runOverRange(&r, "x % 3000 AS k, count(*)", 3 * vector.batch_size, "GROUP BY CUBE (k) LIMIT 2");
+    try testing.expect(r.ok);
+    try testing.expectEqual(2, r.sink.rows.items.len);
+    try testing.expectEqual(1, r.sink.batches);
+    r.arena.deinit();
+}
+
+test "grouping sets and FILTER with extension aggregates: every set's states destroyed, out of memory" {
+    var registry: functions.Registry = .{};
+    defer registry.deinit(testing.allocator);
+    var mode: FakeAggregate.Mode = .ok;
+    try registry.append(testing.allocator, try functions.create(testing.allocator, .{
+        .name = "fake",
+        .args = &.{.varchar},
+        .result = .varchar,
+        .kind = .{ .aggregate = FakeAggregate.fns },
+        .data = &mode,
+        .path = "fake.sdbx",
+    }));
+    var counting: CountingAggregate.Data = .{};
+    var counting_nulls_fns = CountingAggregate.fns;
+    counting_nulls_fns.flags = abi.aggregate_receive_nulls;
+    try registry.append(testing.allocator, try functions.create(testing.allocator, .{
+        .name = "counting_nulls",
+        .args = &.{.varchar},
+        .result = .varchar,
+        .kind = .{ .aggregate = counting_nulls_fns },
+        .data = &counting,
+        .path = "counting.sdbx",
+    }));
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = undefined;
+    // An aggregate that receives NULLs still sees only the rows that pass:
+    // 2500 even n, 358 of them with a NULL s.
+    try testing.expect(try runWith(a, testing.allocator, &registry, "SELECT counting_nulls(s) FILTER (WHERE n % 2 = 0) FROM 'testdata/many_rows.parquet'", &d));
+    try testing.expectEqual(2500, counting.counts_read);
+
+    const sql = "SELECT n % 50 AS k, n % 3 AS j, grouping(n % 50, n % 3), count(*) FILTER (WHERE n > 10), count(DISTINCT s) FILTER (WHERE n % 2 = 0), fake(s), fake(s) FILTER (WHERE n < 100) FROM 'testdata/many_rows.parquet' GROUP BY CUBE (k, j) ORDER BY 1, 2";
+    try testing.expect(try runWith(a, testing.allocator, &registry, sql, &d));
+    mode = .fail_finalize;
+    try testing.expect(!try runWith(a, testing.allocator, &registry, sql, &d));
+    try testing.expectEqualStrings("function fake failed: finalize broke", d.message);
+    mode = .ok;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        const ok = runWith(a, failing.allocator(), &registry, sql, &d) catch |err| switch (err) {
+            error.OutOfMemory => false,
+            else => |e| return e,
+        };
+        if (!failing.has_induced_failure) {
+            try testing.expect(ok);
+            break;
+        }
+    }
+    try testing.expect(fail_index > 10);
+}
+
 test "window: several batches, two specifications, output in batches" {
     var r: Run = undefined;
     const n = 2 * vector.batch_size + 7;

@@ -1,0 +1,62 @@
+# spec: openspec/specs/query-execution/spec.md — ORDER BY ALL
+
+# Scenario: All columns from left to right
+query IT
+SELECT x, y FROM (VALUES (2, 'a'), (1, 'b'), (1, 'a'), (NULL, 'c')) AS t(x, y) ORDER BY ALL
+----
+1 a
+1 b
+2 a
+NULL c
+
+query IT
+SELECT x, y FROM (VALUES (2, 'a'), (1, 'b'), (1, 'a'), (NULL, 'c')) AS t(x, y) ORDER BY ALL DESC
+----
+2 a
+1 b
+1 a
+NULL c
+
+query IT
+SELECT x, y FROM (VALUES (2, 'a'), (1, 'b'), (1, 'a'), (NULL, 'c')) AS t(x, y) ORDER BY ALL NULLS FIRST
+----
+NULL c
+1 a
+1 b
+2 a
+
+query IT
+SELECT DISTINCT x, y FROM (VALUES (2, 'a'), (1, 'b'), (2, 'a')) AS t(x, y) ORDER BY ALL ASC NULLS LAST
+----
+1 b
+2 a
+
+# Scenario: VALUES, set operations and grouped queries
+query IT
+VALUES (2, 'b'), (1, 'z'), (2, 'a') ORDER BY ALL
+----
+1 z
+2 a
+2 b
+
+query I
+SELECT 2 AS a UNION SELECT 1 UNION SELECT 3 ORDER BY ALL DESC LIMIT 2
+----
+3
+2
+
+query IR
+SELECT x % 2 AS p, sum(x) AS s FROM (VALUES (1), (2), (3)) AS t(x) GROUP BY ALL ORDER BY ALL
+----
+0 2
+1 4
+
+query I
+(SELECT 2 AS a UNION ALL SELECT 1) ORDER BY ALL
+----
+1
+2
+
+# Scenario: ORDER BY ALL stands alone
+statement error Error \[syntax\]:
+SELECT x FROM (VALUES (1)) AS t(x) ORDER BY ALL, x

@@ -18,7 +18,7 @@ pub const scalar_names = [_][]const u8{
     "ascii",           "chr",
 };
 /// Built-in aggregate functions.
-pub const aggregate_names = [_][]const u8{ "count", "sum", "avg", "min", "max" };
+pub const aggregate_names = [_][]const u8{ "count", "sum", "avg", "min", "max", "grouping" };
 /// Names of functions later steps add, reported as not supported yet and
 /// reserved now.
 pub const later_names = [_][]const u8{"array_agg"};

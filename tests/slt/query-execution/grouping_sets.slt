@@ -1,0 +1,122 @@
+# spec: openspec/specs/query-execution/spec.md — Grouping sets
+
+# Scenario: Grouping sets with the empty set
+query TIR
+SELECT r, y, sum(n) AS s FROM (VALUES ('eu', 2024, 10), ('eu', 2025, 20), ('us', 2024, 5)) AS t(r, y, n) GROUP BY GROUPING SETS ((r, y), (r), ()) ORDER BY r, y
+----
+eu 2024 10
+eu 2025 20
+eu NULL 30
+us 2024 5
+us NULL 5
+NULL NULL 35
+
+# Scenario: A key and a grouping element combine by cross product
+query TII
+SELECT r, y, count(*) AS c FROM (VALUES ('eu', 2024), ('eu', 2025), ('us', 2024)) AS t(r, y) GROUP BY r, ROLLUP (y) ORDER BY r, y
+----
+eu 2024 1
+eu 2025 1
+eu NULL 2
+us 2024 1
+us NULL 1
+
+# Scenario: Duplicate sets repeat their groups
+query TI
+SELECT r, count(*) AS c FROM (VALUES ('eu'), ('us')) AS t(r) GROUP BY GROUPING SETS ((r), (r)) ORDER BY r
+----
+eu 1
+eu 1
+us 1
+us 1
+
+# Scenario: Nested sets and expressions over missing keys
+query TII
+SELECT r, y, count(*) AS c FROM (VALUES ('eu', 2024), ('eu', 2025), ('us', 2024)) AS t(r, y) GROUP BY GROUPING SETS (r, ROLLUP (y)) ORDER BY r, y, c
+----
+eu NULL 2
+us NULL 1
+NULL 2024 2
+NULL 2025 1
+NULL NULL 3
+
+query TI
+SELECT r || '!' AS e, count(*) AS c FROM (VALUES ('eu'), ('us')) AS t(r) GROUP BY GROUPING SETS ((r), ()) ORDER BY e
+----
+eu! 1
+us! 1
+NULL 2
+
+# Scenario: Nested lists
+query TII
+SELECT r, y, count(*) AS c FROM (VALUES ('eu', 2024), ('us', 2024)) AS t(r, y) GROUP BY GROUPING SETS (((r, y)), (r, (y)), ((r))) ORDER BY r, y
+----
+eu 2024 1
+eu 2024 1
+eu NULL 1
+us 2024 1
+us 2024 1
+us NULL 1
+
+statement error Error \[syntax\]:
+SELECT count(*) FROM (VALUES (1)) AS t(r) GROUP BY (r, ())
+
+# Scenario: Columns outside every set
+query error Error \[binding\]: .*n.*GROUP BY
+SELECT r, n FROM (VALUES ('eu', 1)) AS t(r, n) GROUP BY ROLLUP (r)
+
+# Scenario: Too many grouping sets
+query error Error \[binding\]: .*4096
+SELECT count(*) FROM (VALUES (1)) AS t(n) GROUP BY CUBE (n, n, n, n, n, n, n, n, n, n, n, n, n)
+
+query error Error \[binding\]: .*4096
+SELECT count(*) FROM (VALUES (1)) AS t(n) GROUP BY CUBE (n, n, n, n, n, n), CUBE (n, n, n, n, n, n), ROLLUP (n)
+
+query I
+SELECT count(*) AS c FROM (SELECT count(*) FROM (VALUES (1)) AS t(n) GROUP BY CUBE (n, n, n, n, n, n, n, n, n, n, n, n)) AS g
+----
+4096
+
+# Scenario: The words stay names
+query III
+SELECT rollup, cube, count(*) AS c FROM (VALUES (1, 2), (1, 2)) AS t(rollup, cube) GROUP BY rollup, cube
+----
+1 2 2
+
+query II
+SELECT grouping, sets FROM (VALUES (1, 2)) AS t(grouping, sets) GROUP BY grouping, sets
+----
+1 2
+
+query I
+SELECT rollup + 1 AS r FROM (VALUES (1)) AS t(rollup) GROUP BY rollup + 1
+----
+2
+
+# Parenthesized expressions stay keys; a list of one is a set
+query II
+SELECT (x + 1) * 2 AS e, count(*) AS c FROM (VALUES (1), (1), (2)) AS t(x) GROUP BY (x + 1) * 2 ORDER BY e
+----
+4 2
+6 1
+
+query II
+SELECT x, count(*) AS c FROM (VALUES (1), (1), (2)) AS t(x) GROUP BY (x) ORDER BY x
+----
+1 2
+2 1
+
+# More groups than a batch, in every set (7,501 groups over 5,000 rows)
+query IIIR
+SELECT count(*) AS g, count(*) FILTER (WHERE k IS NULL) AS kn, count(*) FILTER (WHERE j IS NULL) AS jn, sum(c) AS rows FROM (SELECT n % 2500 AS k, n % 3 AS j, count(*) AS c FROM 'testdata/many_rows.parquet' GROUP BY ROLLUP (k, j)) AS t
+----
+7501 1 2501 15000
+
+# NULL keys in the data next to the subtotal's NULL
+query TII
+SELECT s, grouping(s) AS g, count(*) AS c FROM (SELECT s FROM 'testdata/many_rows.parquet' WHERE s IS NULL OR n < 3) AS q GROUP BY ROLLUP (s) ORDER BY g, s
+----
+value 1 0 1
+value 2 0 1
+NULL 0 715
+NULL 1 717

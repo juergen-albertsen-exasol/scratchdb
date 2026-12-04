@@ -254,12 +254,16 @@ const Parser = struct {
         if (p.atKeyword("order") and p.isKeyword(p.peekAt(1), "by")) {
             _ = p.advance();
             _ = p.advance();
-            var items: std.ArrayList(ast.OrderItem) = .empty;
-            while (true) {
-                try items.append(p.arena, try p.orderItem());
-                if (!p.eat(.comma)) break;
+            if (p.atKeyword("all")) {
+                q.order_all = try p.orderAll();
+            } else {
+                var items: std.ArrayList(ast.OrderItem) = .empty;
+                while (true) {
+                    try items.append(p.arena, try p.orderItem());
+                    if (!p.eat(.comma)) break;
+                }
+                q.order_by = items.items;
             }
-            q.order_by = items.items;
         }
         var limit_seen = false;
         var fetch_seen = false;
@@ -306,7 +310,7 @@ const Parser = struct {
                 try p.expectKeyword("only");
             } else break;
         }
-        const clauses = q.order_by.len > 0 or q.limit != null or q.offset != null or q.limit_all;
+        const clauses = q.order_by.len > 0 or q.order_all != null or q.limit != null or q.offset != null or q.limit_all;
         if (clauses) p.clauses_end = p.i;
         if (with.len == 0 and !clauses) return body.*;
         if (plainQuery(body)) {
@@ -320,7 +324,7 @@ const Parser = struct {
 
     /// Whether a query is only its body, without `WITH` or later clauses.
     fn plainQuery(q: *const ast.Query) bool {
-        return q.with.len == 0 and q.order_by.len == 0 and q.limit == null and q.offset == null and !q.limit_all;
+        return q.with.len == 0 and q.order_by.len == 0 and q.order_all == null and q.limit == null and q.offset == null and !q.limit_all;
     }
 
     /// Operands combined by set operators, by precedence climbing:
@@ -427,6 +431,26 @@ const Parser = struct {
         return p.peekAt(offset).text(p.source);
     }
 
+    /// `ALL [ASC | DESC] [NULLS FIRST | LAST]` after `ORDER BY`, at `ALL`;
+    /// no other key may follow (design D1 of grouping-extensions).
+    fn orderAll(p: *Parser) Error!ast.OrderAll {
+        const start = p.advance().start;
+        var item: ast.OrderAll = .{ .descending = false, .nulls_first = null, .span = undefined };
+        if (p.eatKeyword("desc")) {
+            item.descending = true;
+        } else _ = p.eatKeyword("asc");
+        if (p.eatKeyword("nulls")) {
+            if (p.eatKeyword("first")) {
+                item.nulls_first = true;
+            } else if (p.eatKeyword("last")) {
+                item.nulls_first = false;
+            } else return p.unexpected();
+        }
+        item.span = .{ .start = start, .end = p.previousEnd() };
+        if (p.peek().kind == .comma) return p.fail(p.peek().start, "ORDER BY ALL cannot be combined with other sort keys", .{});
+        return item;
+    }
+
     fn orderItem(p: *Parser) Error!ast.OrderItem {
         const e = try p.expr(0);
         var item: ast.OrderItem = .{ .expr = e, .descending = false, .nulls_first = null, .span = e.span };
@@ -464,13 +488,21 @@ const Parser = struct {
         }
         var where: ?*const ast.Expr = null;
         if (p.eatKeyword("where")) where = try p.expr(0);
-        var group_by: std.ArrayList(*const ast.Expr) = .empty;
+        var group_by: ast.GroupBy = .none;
         if (p.atKeyword("group") and p.isKeyword(p.peekAt(1), "by")) {
             _ = p.advance();
             _ = p.advance();
-            while (true) {
-                try group_by.append(p.arena, try p.expr(0));
-                if (!p.eat(.comma)) break;
+            if (p.atKeyword("all")) {
+                const all = p.advance();
+                if (p.peek().kind == .comma or !p.clauseEndAt(p.i)) return p.fail(p.peek().start, "GROUP BY ALL cannot be combined with other grouping elements", .{});
+                group_by = .{ .all = .{ .start = all.start, .end = all.end } };
+            } else {
+                var elements: std.ArrayList(ast.GroupingElement) = .empty;
+                while (true) {
+                    try elements.append(p.arena, try p.groupingElement(true));
+                    if (!p.eat(.comma)) break;
+                }
+                group_by = .{ .elements = elements.items };
             }
         }
         var having: ?*const ast.Expr = null;
@@ -490,11 +522,110 @@ const Parser = struct {
             .items = items.items,
             .from = from.items,
             .where = where,
-            .group_by = group_by.items,
+            .group_by = group_by,
             .having = having,
             .windows = windows.items,
             .span = .{ .start = start, .end = p.previousEnd() },
         };
+    }
+
+    /// One element of `GROUP BY`, or an item of `ROLLUP`/`CUBE` (`forms`
+    /// false: no nested `ROLLUP`, `CUBE` or `GROUPING SETS`). `ROLLUP (`,
+    /// `CUBE (` and `GROUPING SETS (` start their forms; at `(`, the element
+    /// is `()`, or a list when its matching `)` is followed by `,`, `)` or
+    /// the end of the clause, otherwise an expression such as `(a + b) * 2`
+    /// (design D1 of grouping-extensions).
+    fn groupingElement(p: *Parser, forms: bool) Error!ast.GroupingElement {
+        const token = p.peek();
+        if (forms and token.kind == .identifier) {
+            const word = token.text(p.source);
+            const rollup = std.ascii.eqlIgnoreCase(word, "rollup");
+            if ((rollup or std.ascii.eqlIgnoreCase(word, "cube")) and p.peekAt(1).kind == .lparen) {
+                _ = p.advance();
+                const items = try p.groupingItems(false);
+                return if (rollup) .{ .rollup = items } else .{ .cube = items };
+            }
+            if (std.ascii.eqlIgnoreCase(word, "grouping") and p.isKeyword(p.peekAt(1), "sets") and p.peekAt(2).kind == .lparen) {
+                _ = p.advance();
+                _ = p.advance();
+                return .{ .sets = try p.groupingItems(true) };
+            }
+        }
+        if (token.kind == .lparen and p.peekAt(1).kind == .rparen) {
+            _ = p.advance();
+            _ = p.advance();
+            return .{ .list = &.{} };
+        }
+        if (p.listAhead()) {
+            var keys: std.ArrayList(*const ast.Expr) = .empty;
+            try p.listKeys(&keys);
+            return .{ .list = keys.items };
+        }
+        return .{ .expr = try p.expr(0) };
+    }
+
+    /// Whether a list of keys starts here: `(` (not `()` and no query)
+    /// whose matching `)` ends a grouping element.
+    fn listAhead(p: *const Parser) bool {
+        if (p.peek().kind != .lparen or p.peekAt(1).kind == .rparen or p.queryAhead(1)) return false;
+        const close = p.matchingParen(p.i) orelse return false;
+        return p.clauseEndAt(close + 1);
+    }
+
+    /// The keys of `(key, ...)`, at `(`; a nested list's keys are taken
+    /// in its place, as in PostgreSQL (`((a, b))`, `(a, (b, c))`).
+    fn listKeys(p: *Parser, keys: *std.ArrayList(*const ast.Expr)) Error!void {
+        _ = p.advance();
+        while (true) {
+            if (p.listAhead()) {
+                try p.listKeys(keys);
+            } else try keys.append(p.arena, try p.expr(0));
+            if (!p.eat(.comma)) break;
+        }
+        _ = try p.expect(.rparen);
+    }
+
+    /// `( element, ... )` of `ROLLUP`, `CUBE` or `GROUPING SETS`, at `(`.
+    fn groupingItems(p: *Parser, forms: bool) Error![]const ast.GroupingElement {
+        _ = try p.expect(.lparen);
+        var items: std.ArrayList(ast.GroupingElement) = .empty;
+        while (true) {
+            try items.append(p.arena, try p.groupingElement(forms));
+            if (!p.eat(.comma)) break;
+        }
+        _ = try p.expect(.rparen);
+        return items.items;
+    }
+
+    /// The index of the `)` that closes the `(` at token `open`; null at
+    /// the end of input.
+    fn matchingParen(p: *const Parser, open: usize) ?usize {
+        var depth: usize = 0;
+        var i = open;
+        while (i < p.tokens.len) : (i += 1) {
+            switch (p.tokens[i].kind) {
+                .lparen => depth += 1,
+                .rparen => {
+                    depth -= 1;
+                    if (depth == 0) return i;
+                },
+                .eof => return null,
+                else => {},
+            }
+        }
+        return null;
+    }
+
+    /// Whether the token at index `i` ends a `GROUP BY` element: `,`, `)`,
+    /// `;`, the end of input, or a word that starts a later clause or a set
+    /// operator.
+    fn clauseEndAt(p: *const Parser, i: usize) bool {
+        const token = p.tokens[@min(i, p.tokens.len - 1)];
+        switch (token.kind) {
+            .comma, .rparen, .semicolon, .eof => return true,
+            .identifier => return isOneOf(token.text(p.source), &.{ "having", "window", "qualify", "order", "limit", "offset", "fetch", "union", "intersect", "except" }),
+            else => return false,
+        }
     }
 
     fn selectItem(p: *Parser) Error!ast.SelectItem {
@@ -1212,13 +1343,21 @@ const Parser = struct {
                 nulls = n;
                 end = p.previousEnd();
             }
+            var filter: ?*const ast.Expr = null;
+            if (p.atKeyword("filter") and p.peekAt(1).kind == .lparen) {
+                _ = p.advance();
+                _ = p.advance();
+                try p.expectKeyword("where");
+                filter = try p.expr(0);
+                end = (try p.expect(.rparen)).end;
+            }
             var window: ?*const ast.Over = null;
             if (p.atKeyword("over")) {
                 const w = try p.over();
                 end = w.span.end;
                 window = w;
             }
-            return p.newExpr(.{ .start = first.span.start, .end = end }, .{ .call = .{ .name = first, .args = args.items, .star = star, .distinct = distinct, .all = all, .over = window, .nulls = nulls } });
+            return p.newExpr(.{ .start = first.span.start, .end = end }, .{ .call = .{ .name = first, .args = args.items, .star = star, .distinct = distinct, .all = all, .over = window, .nulls = nulls, .filter = filter } });
         }
     }
 
@@ -1516,6 +1655,11 @@ fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) std.Io.Writ
                 .default => {},
                 .ignore => try w.writeAll(" IGNORE NULLS"),
                 .respect => try w.writeAll(" RESPECT NULLS"),
+            }
+            if (c.filter) |f| {
+                try w.writeAll(" FILTER (WHERE ");
+                try render(w, source, f);
+                try w.writeByte(')');
             }
             if (c.over) |o| {
                 try w.writeAll(" OVER ");
@@ -1963,18 +2107,19 @@ test "GROUP BY, HAVING and DISTINCT or ALL in calls" {
     const source = "SELECT x % 2 AS p, count(*) FROM t WHERE x > 1 GROUP BY p, x + 1 HAVING count(*) > 1 ORDER BY p";
     const q = try parseQuery(arena, source);
     const s = q.body.select;
-    try testing.expectEqual(2, s.group_by.len);
-    try testing.expectEqualStrings("p", s.group_by[0].kind.column.name.value);
-    try testing.expectEqualStrings("x + 1", s.group_by[1].span.text(source));
+    const keys = s.group_by.elements;
+    try testing.expectEqual(2, keys.len);
+    try testing.expectEqualStrings("p", keys[0].expr.kind.column.name.value);
+    try testing.expectEqualStrings("x + 1", keys[1].expr.span.text(source));
     try testing.expectEqualStrings("count(*) > 1", s.having.?.span.text(source));
     try testing.expect(s.where != null);
     try testing.expectEqual(1, q.order_by.len);
 
     const h = try parseSelect(arena, "SELECT count(*) FROM t HAVING true");
-    try testing.expectEqual(0, h.group_by.len);
+    try testing.expect(h.group_by == .none);
     try testing.expect(h.having != null);
     const plain = try parseSelect(arena, "SELECT x FROM t");
-    try testing.expectEqual(0, plain.group_by.len);
+    try testing.expect(plain.group_by == .none);
     try testing.expect(plain.having == null);
 
     try expectExpr("count(DISTINCT x)", "count(DISTINCT x)");
@@ -2469,6 +2614,108 @@ fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
     }
 }
 
+test "grouping elements: ROLLUP, CUBE, GROUPING SETS, lists and expressions" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const source = "SELECT 1 FROM t GROUP BY a, (), (b), (b, c), (a + b) * 2, (a), ROLLUP (a, (b, c)), CUBE (a, ()), GROUPING SETS ((), a, ROLLUP (b), GROUPING SETS ((a, b)))";
+    const g = (try parseSelect(arena, source)).group_by.elements;
+    try testing.expectEqual(9, g.len);
+    try testing.expectEqualStrings("a", g[0].expr.kind.column.name.value);
+    try testing.expectEqual(0, g[1].list.len);
+    try testing.expectEqual(1, g[2].list.len);
+    try testing.expectEqual(2, g[3].list.len);
+    try testing.expectEqualStrings("(a + b) * 2", g[4].expr.span.text(source));
+    try testing.expectEqual(1, g[5].list.len);
+    const r = g[6].rollup;
+    try testing.expectEqual(2, r.len);
+    try testing.expectEqualStrings("a", r[0].expr.kind.column.name.value);
+    try testing.expectEqual(2, r[1].list.len);
+    try testing.expectEqual(0, g[7].cube[1].list.len);
+    const sets = g[8].sets;
+    try testing.expectEqual(4, sets.len);
+    try testing.expectEqual(0, sets[0].list.len);
+    try testing.expect(sets[1] == .expr);
+    try testing.expectEqual(1, sets[2].rollup.len);
+    try testing.expectEqual(2, sets[3].sets[0].list.len);
+
+    // The words stay names where they cannot start the forms.
+    const names = (try parseSelect(arena, "SELECT rollup, cube FROM t GROUP BY rollup, cube + 1, grouping, sets HAVING true")).group_by.elements;
+    try testing.expectEqual(4, names.len);
+    try testing.expectEqualStrings("rollup", names[0].expr.kind.column.name.value);
+    try testing.expectEqualStrings("cube + 1", names[1].expr.span.text("SELECT rollup, cube FROM t GROUP BY rollup, cube + 1, grouping, sets HAVING true"));
+    try testing.expectEqualStrings("grouping", names[2].expr.kind.column.name.value);
+    // `grouping(x)` is a call; a parenthesized query is an expression.
+    const call = (try parseSelect(arena, "SELECT 1 FROM t GROUP BY grouping(x), (SELECT 1)")).group_by.elements;
+    try testing.expect(call[0].expr.kind == .call);
+    try testing.expect(call[1].expr.kind == .subquery);
+    // A list before a later clause, a set operator or the end of a subquery.
+    // Nested lists are flattened into the list around them.
+    const nested = (try parseSelect(arena, "SELECT 1 FROM t GROUP BY GROUPING SETS (((a, b)), (a, (b, (c))))")).group_by.elements[0].sets;
+    try testing.expectEqual(2, nested[0].list.len);
+    try testing.expectEqual(3, nested[1].list.len);
+    try expectSyntaxError("SELECT 1 FROM t GROUP BY (a, ())", "syntax error at or near \")\"");
+    const before = try parseQuery(arena, "SELECT * FROM (SELECT 1 FROM t GROUP BY (a, b)) AS s GROUP BY (a) ORDER BY 1");
+    try testing.expectEqual(1, before.body.select.group_by.elements[0].list.len);
+    try testing.expectEqual(2, before.body.select.from[0].table.kind.subquery.body.select.group_by.elements[0].list.len);
+
+    try expectSyntaxError("SELECT 1 FROM t GROUP BY ROLLUP (GROUPING SETS (a))", "syntax error at or near \"SETS\"");
+    try expectSyntaxError("SELECT 1 FROM t GROUP BY ROLLUP ()", "syntax error at or near \")\"");
+    try expectSyntaxError("SELECT 1 FROM t GROUP BY (a, b) + 1", "syntax error at or near \",\"");
+}
+
+test "GROUP BY ALL and ORDER BY ALL stand alone" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const source = "SELECT a FROM t GROUP BY ALL HAVING true ORDER BY ALL DESC NULLS FIRST LIMIT 1";
+    const q = try parseQuery(arena, source);
+    try testing.expectEqualStrings("ALL", q.body.select.group_by.all.text(source));
+    const o = q.order_all.?;
+    try testing.expect(o.descending);
+    try testing.expectEqual(true, o.nulls_first.?);
+    try testing.expectEqualStrings("ALL DESC NULLS FIRST", o.span.text(source));
+    try testing.expectEqual(0, q.order_by.len);
+    const plain = try parseQuery(arena, "VALUES (1) ORDER BY ALL");
+    try testing.expect(!plain.order_all.?.descending);
+    try testing.expectEqual(null, plain.order_all.?.nulls_first);
+    // A parenthesized query keeps its ORDER BY ALL under outer clauses.
+    const inner = try parseQuery(arena, "(SELECT 1 ORDER BY ALL) LIMIT 1");
+    try testing.expect(inner.body.query.order_all != null);
+    const sub = try parseQuery(arena, "SELECT * FROM (SELECT a FROM t GROUP BY ALL) AS s");
+    try testing.expect(sub.body.select.from[0].table.kind.subquery.body.select.group_by == .all);
+
+    try expectSyntaxError("SELECT a FROM t GROUP BY ALL, a", "GROUP BY ALL cannot be combined with other grouping elements");
+    try expectSyntaxError("SELECT a FROM t GROUP BY ALL a", "GROUP BY ALL cannot be combined with other grouping elements");
+    try expectSyntaxError("SELECT a FROM t GROUP BY ALL ROLLUP (a)", "GROUP BY ALL cannot be combined with other grouping elements");
+    try expectSyntaxError("SELECT a FROM t ORDER BY ALL, a", "ORDER BY ALL cannot be combined with other sort keys");
+    try expectSyntaxError("SELECT a FROM t ORDER BY a, ALL", "syntax error at or near \"ALL\"");
+}
+
+test "FILTER clause of calls" {
+    try expectExpr("count(*) FILTER (WHERE x > 1)", "count(*) FILTER (WHERE (x > 1))");
+    try expectExpr("sum(DISTINCT x) filter (where y) OVER (ORDER BY x)", "sum(DISTINCT x) FILTER (WHERE y) OVER (ORDER BY x)");
+    try expectExpr("lag(x) IGNORE NULLS FILTER (WHERE y) OVER ()", "lag(x) IGNORE NULLS FILTER (WHERE y) OVER ()");
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source = "SELECT count(*)  FILTER ( WHERE x > 1 ) , count(*) filter, sum(x) FILTER (WHERE y) OVER  () FROM t";
+    const s = try parseSelect(arena, source);
+    const e = s.items[0].expr.expr;
+    try testing.expectEqualStrings("count(*)  FILTER ( WHERE x > 1 )", e.span.text(source));
+    try testing.expectEqualStrings("x > 1", e.kind.call.filter.?.span.text(source));
+    try testing.expectEqualStrings("filter", s.items[1].expr.alias.?.value);
+    try testing.expect(s.items[1].expr.expr.kind.call.filter == null);
+    try testing.expectEqualStrings("sum(x) FILTER (WHERE y) OVER  ()", s.items[2].expr.expr.span.text(source));
+
+    try expectSyntaxError("SELECT count(*) FILTER (x > 1) FROM t", "syntax error at or near \"x\"");
+    try expectSyntaxError("SELECT count(*) FILTER (WHERE x > 1 FROM t", "syntax error at or near \"FROM\"");
+    try expectSyntaxError("SELECT sum(x) OVER () FILTER (WHERE y) FROM t", "syntax error at or near \"(\"");
+}
+
 test "fuzz: splitting and parsing never panic or leak" {
     try testing.fuzz({}, fuzzOne, .{ .corpus = &.{
         "SELECT 1 + 2 AS three, 'a' || 'b' AS s",
@@ -2503,5 +2750,7 @@ test "fuzz: splitting and parsing never panic or leak" {
         "SELECT DATE '2024-01-01' + INTERVAL '1 day', TIME '10:00', TIMESTAMP 'x', INTERVAL 3 DAY, INTERVAL (n) hour, INTERVAL -1.5 seconds, EXTRACT(year FROM d), CAST(x AS TIMESTAMP WITH TIME ZONE), date, interval - 1; SELECT INTERVAL 1 x; SELECT EXTRACT(year FROM)",
         "SELECT 1 UNION ALL SELECT 2 INTERSECT (SELECT 3 ORDER BY 1 LIMIT 1) EXCEPT DISTINCT VALUES (4) ORDER BY 1; ((SELECT 1)) UNION BY NAME SELECT 2; SELECT 1 LIMIT 1 UNION SELECT 2; SELECT 1 INTERSECT BY NAME SELECT 1",
         "SELECT lag(x IGNORE NULLS) OVER w, lead(x, 1) RESPECT NULLS OVER (ORDER BY x ROWS CURRENT ROW EXCLUDE CURRENT ROW), lag(x) ignore, nth_value(x IGNORE NULLS) IGNORE NULLS OVER (), f(x) ignore nulls; SELECT sum(x) OVER (ROWS UNBOUNDED FOLLOWING EXCLUDE)",
+        "SELECT a, b, grouping(a, b), count(*) FILTER (WHERE c > 1), sum(c) FILTER (WHERE true) OVER () FROM t GROUP BY a, ROLLUP (b, (c, d)), CUBE ((a + 1) * 2, ()), GROUPING SETS ((), (a), GROUPING SETS (b, ROLLUP (c))) ORDER BY ALL DESC NULLS FIRST",
+        "SELECT rollup, cube, grouping, sets, filter FROM t GROUP BY ALL; SELECT 1 GROUP BY ALL, a; SELECT 1 ORDER BY ALL, 1; SELECT count(*) FILTER (x) FROM t GROUP BY ROLLUP (, (a,), GROUPING SETS",
     } });
 }

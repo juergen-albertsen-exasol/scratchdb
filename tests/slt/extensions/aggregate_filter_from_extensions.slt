@@ -1,0 +1,25 @@
+# spec: openspec/specs/query-execution/spec.md — Aggregate FILTER
+
+statement ok
+LOAD '__EXTENSION_DIR__/hello.sdbx'
+
+# Scenario: FILTER on aggregates from extensions
+query TT
+SELECT longest(s) FILTER (WHERE k = 1) AS l, null_count(s) FILTER (WHERE k = 1) AS n FROM (VALUES (1, 'ab'), (1, NULL), (2, 'zzz')) AS t(k, s)
+----
+ab 1
+
+# Per group, with DISTINCT, and as a window function over a sliding frame
+query ITT
+SELECT k, longest(DISTINCT s) FILTER (WHERE s <> 'zzz') AS l, null_count(s) FILTER (WHERE k = 2) AS n FROM (VALUES (1, 'ab'), (1, NULL), (2, 'zzz'), (2, 'y'), (2, NULL)) AS t(k, s) GROUP BY k ORDER BY k
+----
+1 ab 0
+2 y 1
+
+query IT
+SELECT i, longest(s) FILTER (WHERE i <> 2) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS l FROM (VALUES (1, 'a'), (2, 'bbb'), (3, 'cc'), (4, 'd')) AS t(i, s) ORDER BY i
+----
+1 a
+2 cc
+3 cc
+4 cc
