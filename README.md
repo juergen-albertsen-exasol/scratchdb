@@ -35,6 +35,7 @@ scratchdb -c "WITH p AS (SELECT * FROM 'testdata/people.parquet') SELECT name FR
 scratchdb -c "SELECT region, sum(amount) AS total, rank() OVER (ORDER BY sum(amount) DESC) AS r FROM 'testdata/sales/*.parquet' GROUP BY region"
 echo "SELECT x, x / 3 AS third FROM (VALUES (1), (2)) AS t(x);" | scratchdb --format csv
 scratchdb -c "SELECT 1 AS a; SELECT 2 AS b" --format json
+scratchdb -c "SELECT n, i, s, X'AB01' || X'FF' AS b FROM 'testdata/lists.parquet' WHERE i IS NOT NULL"
 ```
 
 Without `-c`, SQL is read from stdin; when stdin is a terminal, an
@@ -90,13 +91,27 @@ the next wider signed type: `UINT_8` as `SMALLINT` ... `UINT_64` as
 `DECIMAL(20,0)`), `FLOAT`, `DOUBLE`, `DECIMAL`, strings, `DATE`, `TIME` and
 `TIMESTAMP` of every unit (nanoseconds rounded to microseconds; timestamps
 adjusted to UTC, and the legacy `TIMESTAMP_MILLIS`/`TIMESTAMP_MICROS`, are
-`TIMESTAMP WITH TIME ZONE`, times adjusted to UTC their UTC `TIME`) and
-Impala's `INT96` timestamps are read, in data pages of version 1 or 2,
+`TIMESTAMP WITH TIME ZONE`, times adjusted to UTC their UTC `TIME`),
+Impala's `INT96` timestamps, binary data (`BYTE_ARRAY` without a string
+annotation, as `BYTEA`) and lists of any of these, also nested (`LIST`
+columns in the standard and the legacy forms, as `INTEGER[]`,
+`VARCHAR[][]`, ...) are read, in data pages of version 1 or 2,
 with every current Parquet encoding (`PLAIN`, dictionary, `RLE` booleans,
 `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`,
-`BYTE_STREAM_SPLIT`), uncompressed or compressed with Snappy, gzip or zstd.
-Other column types are an error only when a query uses them; Brotli, LZ4,
-LZO and the `ALP` encoding are not read.
+`BYTE_STREAM_SPLIT`), uncompressed or compressed with Snappy, gzip, zstd
+or `LZ4_RAW`. Other column types (structs, maps, lists of them) are an
+error only when a query uses them; Brotli, the deprecated Hadoop-framed
+LZ4, LZO and the `ALP` encoding are not read. Lists can be selected,
+carried through filters, joins, sorts, subqueries and window value
+functions, counted, tested with `IS NULL` and cast to `VARCHAR` (their
+text is the SQL literal form, `[1, NULL]`, `['a', 'it''s']`; JSON output
+writes arrays); comparing, ordering and grouping them comes in a later
+step.
+
+Binary strings are `BYTEA` (also `BLOB`, `VARBINARY`, `BINARY`), written
+`X'AB01'` or cast from text (`'\xab01'::BYTEA` reads hex, other text its
+UTF-8 bytes) and shown as PostgreSQL does, `\xab01`; they compare byte by
+byte, concatenate with `||` and have a `length`.
 
 Extensions add scalar and aggregate functions from a shared library:
 `LOAD '<path>'` loads an extension file (by convention `name.sdbx`; the path

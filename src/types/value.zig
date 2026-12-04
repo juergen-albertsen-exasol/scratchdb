@@ -16,7 +16,8 @@ const Interval = interval.Interval;
 /// A value; its `SqlType` travels separately. Every integer type uses
 /// `int`, `REAL` and `DOUBLE` use `double` (every `f32` is exact in `f64`);
 /// decimals are scaled integers. `DATE` (days), `TIME`, `TIMESTAMP` and
-/// `TIMESTAMP WITH TIME ZONE` (microseconds) use `int` too.
+/// `TIMESTAMP WITH TIME ZONE` (microseconds) use `int` too. `varchar` holds
+/// the bytes of `VARCHAR` and `BYTEA` values alike (one string layout).
 pub const Value = union(enum) {
     null,
     boolean: bool,
@@ -25,9 +26,24 @@ pub const Value = union(enum) {
     decimal: i128,
     varchar: []const u8,
     interval: Interval,
+    list: ListRef,
 
     pub fn isNull(v: Value) bool {
         return v == .null;
+    }
+};
+
+/// A list value: `len` elements from `offset` on in a child vector, read
+/// through `get` (the vector lives in `exec`, which `types` cannot name).
+/// Valid as long as the vector it points into, like a `varchar` slice.
+pub const ListRef = struct {
+    ctx: *const anyopaque,
+    get: *const fn (ctx: *const anyopaque, index: u32) Value,
+    offset: u32,
+    len: u32,
+
+    pub fn element(l: ListRef, i: u32) Value {
+        return l.get(l.ctx, l.offset + i);
     }
 };
 
@@ -53,14 +69,46 @@ pub fn writeText(w: *std.Io.Writer, v: Value, t: SqlType, zone: Zone) std.Io.Wri
         .interval => |i| try interval.write(w, i),
         .double => |d| if (t.base() == .real) try text.writeFloat(f32, w, @floatCast(d)) else try text.writeDouble(w, d),
         .decimal => |d| try text.writeDecimal(w, d, t.base().decimal.scale),
-        .varchar => |s| try w.writeAll(s),
+        .varchar => |s| if (t.base() == .bytea) try text.writeBytea(w, s) else try w.writeAll(s),
+        .list => |l| try writeList(w, l, t.list.*, zone),
     }
+}
+
+/// A list as its SQL literal (sql-types spec, "List text"): numbers,
+/// booleans and lists as their text, every other element as a quoted SQL
+/// string with `'` doubled, NULL as `NULL`.
+fn writeList(w: *std.Io.Writer, l: ListRef, element: SqlType, zone: Zone) std.Io.Writer.Error!void {
+    const quoted = switch (element.family()) {
+        .numeric, .boolean, .list, .null => false,
+        else => true,
+    };
+    try w.writeByte('[');
+    for (0..l.len) |i| {
+        if (i > 0) try w.writeAll(", ");
+        const e = l.element(@intCast(i));
+        if (e == .null) {
+            try w.writeAll("NULL");
+        } else if (!quoted) {
+            try writeText(w, e, element, zone);
+        } else {
+            try w.writeByte('\'');
+            // Only text can hold a quote; other value text never does.
+            if (e == .varchar and element.base() != .bytea) {
+                for (e.varchar) |c| {
+                    if (c == '\'') try w.writeByte('\'');
+                    try w.writeByte(c);
+                }
+            } else try writeText(w, e, element, zone);
+            try w.writeByte('\'');
+        }
+    }
+    try w.writeByte(']');
 }
 
 /// The value text of `v`, allocated in `arena`; a `TIMESTAMP WITH TIME
 /// ZONE` in `zone`.
 pub fn toText(arena: std.mem.Allocator, v: Value, t: SqlType, zone: Zone) error{OutOfMemory}![]const u8 {
-    if (v == .varchar) return v.varchar;
+    if (v == .varchar and t.base() != .bytea) return v.varchar;
     var out: std.Io.Writer.Allocating = .init(arena);
     writeText(&out.writer, v, t, zone) catch return error.OutOfMemory;
     return out.written();
@@ -74,6 +122,9 @@ pub fn toText(arena: std.mem.Allocator, v: Value, t: SqlType, zone: Zone) error{
 pub fn castable(from: SqlType, to: SqlType) bool {
     if (from == .null or from.eql(to)) return true;
     if (from == .added or to == .added) return false;
+    // `BYTEA` only to and from `VARCHAR`; a list only to `VARCHAR`.
+    if (from == .bytea or to == .bytea) return from == .varchar or to == .varchar;
+    if (from == .list or to == .list) return to == .varchar;
     const temporal_from = isTemporal(from);
     const temporal_to = isTemporal(to);
     if (!temporal_from and !temporal_to) return true;
@@ -140,7 +191,12 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType, t
     switch (to) {
         .null => return .null,
         .added => return error.OutOfRange,
+        .list => return error.InvalidText,
         .varchar => return .{ .varchar = try toText(arena, v, from, tz.zone) },
+        .bytea => return .{ .varchar = text.parseBytea(arena, v.varchar) catch |err| return switch (err) {
+            error.InvalidText => error.InvalidText,
+            error.OutOfMemory => error.OutOfMemory,
+        } },
         .date => return .{ .int = switch (v) {
             .varchar => |s| datetime.parseDate(s, .normal) catch |err| return parseError(err),
             .int => |i| switch (from) {
@@ -192,7 +248,7 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType, t
             .double => |d| d != 0,
             .boolean => |b| b,
             .null => return .null,
-            .interval => return error.InvalidText,
+            .interval, .list => return error.InvalidText,
         } },
         .tinyint, .smallint, .integer, .bigint => {
             const i: i64 = switch (v) {
@@ -202,7 +258,7 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType, t
                 .double => |d| try cast.doubleToInt(i64, d),
                 .boolean => |b| @intFromBool(b),
                 .null => return .null,
-                .interval => return error.InvalidText,
+                .interval, .list => return error.InvalidText,
             };
             if (!cast.intFits(to, i)) return error.OutOfRange;
             return .{ .int = i };
@@ -214,7 +270,7 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType, t
             .double => |d| try cast.doubleToReal(d),
             .boolean => |b| @floatFromInt(@intFromBool(b)),
             .null => return .null,
-            .interval => return error.InvalidText,
+            .interval, .list => return error.InvalidText,
         } },
         .double => return .{ .double = switch (v) {
             .varchar => |s| try cast.parseDouble(s),
@@ -223,7 +279,7 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType, t
             .double => |d| d,
             .boolean => |b| @floatFromInt(@intFromBool(b)),
             .null => return .null,
-            .interval => return error.InvalidText,
+            .interval, .list => return error.InvalidText,
         } },
         .decimal => |target| return .{ .decimal = switch (v) {
             .varchar => |s| try cast.parseDecimalAs(s, target),
@@ -232,7 +288,7 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType, t
             .double => |d| try cast.doubleToDecimal(d, target),
             .boolean => |b| try cast.intToDecimal(@intFromBool(b), target),
             .null => return .null,
-            .interval => return error.InvalidText,
+            .interval, .list => return error.InvalidText,
         } },
     }
 }
@@ -298,6 +354,19 @@ test "conversions of the small types and REAL" {
     try testing.expectEqualStrings("1.1", (try conv(a, .{ .double = f32_1_1 }, .real, .varchar)).varchar);
     try testing.expectEqualStrings("1.100000023841858", (try conv(a, .{ .double = f32_1_1 }, .double, .varchar)).varchar);
     try testing.expectEqualStrings("-128", (try conv(a, .{ .int = -128 }, .tinyint, .varchar)).varchar);
+}
+
+test "casts of BYTEA" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try testing.expectEqualStrings("\xab\x01", (try conv(a, .{ .varchar = "\\xAB01" }, .varchar, .bytea)).varchar);
+    try testing.expectEqualStrings("abc", (try conv(a, .{ .varchar = "abc" }, .varchar, .bytea)).varchar);
+    try testing.expectEqualStrings("\\x616263", (try conv(a, .{ .varchar = "abc" }, .bytea, .varchar)).varchar);
+    try testing.expectEqualStrings("\\x", try toText(a, .{ .varchar = "" }, .bytea, .utc));
+    try testing.expectError(error.InvalidText, conv(a, .{ .varchar = "\\xabc" }, .varchar, .bytea));
+    try testing.expect(castable(.varchar, .bytea) and castable(.bytea, .varchar) and castable(.null, .bytea));
+    try testing.expect(!castable(.bigint, .bytea) and !castable(.bytea, .integer) and !castable(.bytea, .date) and !castable(.boolean, .bytea));
 }
 
 test "casts of added types" {

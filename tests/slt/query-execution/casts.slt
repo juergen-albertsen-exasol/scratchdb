@@ -77,3 +77,18 @@ SELECT CAST(1 AS DATE)
 
 query error Error \[type\]: .*BOOLEAN.*INTERVAL
 SELECT CAST(true AS INTERVAL)
+
+# Scenario: Binary casts
+query TT
+SELECT CAST(CAST(X'6869' AS VARCHAR) AS BYTEA) AS a, 'ff'::BLOB AS b
+----
+\x6869 \x6666
+
+statement error Error \[type\]: .*BYTEA.*INTEGER
+SELECT CAST(X'01' AS INTEGER)
+
+statement error Error \[type\]: .*BIGINT.*BYTEA
+SELECT CAST(1 AS BYTEA)
+
+statement error Error \[type\]: .*BYTEA.*DATE
+SELECT CAST(X'01' AS DATE)

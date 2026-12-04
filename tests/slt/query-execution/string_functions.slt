@@ -21,3 +21,9 @@ SELECT upper('a', 'b')
 
 query error Error \[type\]:
 SELECT upper(1)
+
+# Scenario: Length of binary strings
+query III
+SELECT length(X'C3A9') AS a, length(CAST(X'C3A9' AS VARCHAR)) AS b, length(CAST(NULL AS BYTEA)) AS c
+----
+2 6 NULL

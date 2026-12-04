@@ -194,7 +194,8 @@ pub fn eval(ctx: *const Context, e: *const bound.Expr, input: *const Batch, rows
         .concat => |c| {
             const l = try eval(ctx, c.left, input, rows);
             const r = try eval(ctx, c.right, input, rows);
-            var out = try Vector.init(ctx.arena, .varchar, n);
+            // `VARCHAR`, or `BYTEA` for two binary operands.
+            var out = try Vector.init(ctx.arena, e.type, n);
             for (0..n) |ii| {
                 const i: u32 = @intCast(ii);
                 const lv = l.get(i);
@@ -366,6 +367,8 @@ fn orderValue(x: *const Vector, i: u32, v: Value) std.math.Order {
         .f64 => |d| orderDouble(d[k], v.double),
         .string => |d| std.mem.order(u8, d[k].slice(), v.varchar),
         .interval => |d| types.interval.compare(d[k], v.interval),
+        // The binder refuses list comparisons (design D7).
+        .list => .eq,
     };
 }
 
@@ -515,10 +518,18 @@ pub fn gather(a: std.mem.Allocator, src: *const Vector, rows: Rows) Error!Vector
         if (!valid) continue;
         switch (src.data) {
             .none => {},
+            // Offsets and sizes into the source's child, which the gathered
+            // vector shares (design D6 of binary-lists-lz4).
+            .list => |l| {
+                out.data.list.child = l.child;
+                out.data.list.offsets[to] = l.offsets[from];
+                out.data.list.sizes[to] = l.sizes[from];
+            },
             // Views may point into the source's storage, which outlives the batch.
             inline else => |d, tag| @field(out.data, @tagName(tag))[to] = d[from],
         }
     }
+    if (src.data == .list) out.data.list.child = src.data.list.child;
     return out;
 }
 
@@ -645,6 +656,7 @@ fn compare(ctx: *const Context, op: bound.CompareOp, l: *const Vector, r: *const
             .f64 => |d| orderDouble(d[slot(l, i)], r.data.f64[slot(r, i)]),
             .string => |d| d[slot(l, i)].order(&r.data.string[slot(r, i)]),
             .interval => |d| types.interval.compare(d[slot(l, i)], r.data.interval[slot(r, i)]),
+            .list => return ctx.d.fail(.internal, "lists cannot be compared (the binder refuses them)", .{}),
         };
         const result = orderHolds(op, ord);
         out.setValid(i, true);
@@ -718,7 +730,7 @@ fn call(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []co
                 const i: u32 = @intCast(ii);
                 const x = v.get(i);
                 if (x == .null) continue;
-                const count = std.unicode.utf8CountCodepoints(x.varchar) catch x.varchar.len;
+                const count = if (args[0].type == .bytea) x.varchar.len else std.unicode.utf8CountCodepoints(x.varchar) catch x.varchar.len;
                 try out.set(ctx.arena, i, .{ .int = @intCast(count) });
             }
         },

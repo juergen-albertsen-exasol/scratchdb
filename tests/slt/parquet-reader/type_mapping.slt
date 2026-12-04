@@ -169,3 +169,32 @@ SELECT * FROM 'testdata/zones_mixed/*.parquet'
 
 query error Error \[binding\]: .*"ts"
 SELECT * FROM 'testdata/zones_mixed/*.parquet'
+
+# Scenario: Binary columns
+# (DuckDB 2.0.1 reads them as BLOB)
+query ITT
+SELECT n, b, f FROM 'testdata/binary.parquet'
+----
+1 \x00ff \xdeadbeef
+2 \x \x00000001
+3 \x616263 \x61626364
+4 NULL NULL
+
+query TTT
+SELECT typeof(b), typeof(f), raw FROM 'testdata/binary.parquet' WHERE n = 1
+----
+BYTEA BYTEA \xfffe
+
+# Scenario: Binary columns in conditions
+query I
+SELECT n FROM 'testdata/binary.parquet' WHERE b = 'abc' OR f = X'00000001'
+----
+2
+3
+
+query TI
+SELECT b, length(f) FROM 'testdata/binary.parquet' WHERE b IS NOT NULL ORDER BY b DESC
+----
+\x616263 4
+\x00ff 4
+\x 4

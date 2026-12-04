@@ -65,3 +65,10 @@ SMALLINT SMALLINT
 # Scenario: Wrong number of arguments
 query error Error \[binding\]: .*typeof
 SELECT typeof(1, 2)
+
+# Scenario: Binary strings and lists
+# (DuckDB 2.0.1 names them BLOB and INTEGER[], BIGINT[][], BLOB[])
+query TTTT
+SELECT typeof(X'AB'), typeof(i), typeof(nn), typeof(bb) FROM 'testdata/lists.parquet' LIMIT 1
+----
+BYTEA INTEGER[] BIGINT[][] BYTEA[]

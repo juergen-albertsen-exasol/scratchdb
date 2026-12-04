@@ -599,7 +599,8 @@ fn boundValue(bytes: []const u8, s: Column.Supported) ?types.Value {
         .tinyint, .smallint, .integer, .bigint => return null,
         .real => return if (bytes.len == 4) .{ .double = @as(f32, @bitCast(std.mem.readInt(u32, bytes[0..4], .little))) } else null,
         .double => return if (bytes.len == 8) .{ .double = @bitCast(std.mem.readInt(u64, bytes[0..8], .little)) } else null,
-        .varchar => return .{ .varchar = bytes },
+        // `BYTEA` statistics compare as unsigned bytes, as the values do.
+        .varchar, .bytea => return .{ .varchar = bytes },
         .decimal => |d| {
             const v: i128 = switch (s.physical) {
                 .int32 => if (bytes.len == 4) std.mem.readInt(i32, bytes[0..4], .little) else return null,
@@ -611,7 +612,8 @@ fn boundValue(bytes: []const u8, s: Column.Supported) ?types.Value {
             if (v >= limit or v <= -limit) return null;
             return .{ .decimal = v };
         },
-        .null, .added, .date, .time, .timestamp, .timestamptz, .interval => return null,
+        // List statistics describe the elements, not the lists.
+        .null, .added, .date, .time, .timestamp, .timestamptz, .interval, .list => return null,
     }
 }
 
@@ -777,7 +779,24 @@ pub const Column = struct {
         /// For `DATE`, `TIME` and `TIMESTAMP` columns: how the stored
         /// values convert (design D10 of dates-and-times).
         temporal: Temporal = .none,
+        /// For a list column (`type` a list type; the other fields
+        /// describe its leaf): its levels.
+        list: ?*const ListShape = null,
     };
+};
+
+/// How a list column's levels map to lists (design D9 of
+/// binary-lists-lz4).
+pub const ListShape = struct {
+    /// Per nesting level, outermost first: the definition level at which
+    /// that level's list is present (not NULL); a value with exactly this
+    /// level is an empty list, a higher one an element. The length is the
+    /// nesting depth, which is also the maximum repetition level.
+    present: []const u8,
+    /// The definition level of a present leaf value.
+    max_def: u8,
+    /// Whether elements may be NULL (definition level `max_def - 1`).
+    element_optional: bool,
 };
 
 /// A stored date, time or timestamp in the SQL type's unit (days, or
@@ -868,8 +887,9 @@ pub const Integer = enum {
 };
 
 /// Maps the schema's top-level fields to columns. `leaf_count` receives the
-/// number of leaf columns (column chunks per row group).
-pub fn mapSchema(a: std.mem.Allocator, r: *Reader, schema: []const SchemaElement, leaf_count: *u32) Error![]Column {
+/// number of leaf columns (column chunks per row group). List types are
+/// interned in `lists` (without it, allocated in `a`).
+pub fn mapSchema(a: std.mem.Allocator, r: *Reader, schema: []const SchemaElement, leaf_count: *u32, lists: ?*types.ListTypes) Error![]Column {
     if (schema.len == 0) return r.fail("the schema is empty");
     const root = schema[0];
     if (root.num_children < 0) return r.fail("negative number of schema children");
@@ -878,55 +898,168 @@ pub fn mapSchema(a: std.mem.Allocator, r: *Reader, schema: []const SchemaElement
     var leaves: u32 = 0;
     for (columns) |*c| {
         if (i >= schema.len) return r.fail("the schema has fewer elements than it declares");
-        const e = schema[i];
-        c.name = e.name;
-        if (e.num_children < 0) return r.fail("negative number of schema children");
-        if (e.num_children > 0) {
-            // A group: skip its subtree, counting leaves.
-            var pending: usize = @intCast(e.num_children);
-            i += 1;
-            while (pending > 0) : (pending -= 1) {
-                if (i >= schema.len) return r.fail("the schema has fewer elements than it declares");
-                const child = schema[i];
-                if (child.num_children < 0) return r.fail("negative number of schema children");
-                if (child.num_children == 0) {
-                    leaves = std.math.add(u32, leaves, 1) catch return r.fail("too many columns");
-                } else pending = std.math.add(usize, pending, @intCast(child.num_children)) catch return r.fail("too many columns");
-                i += 1;
-            }
-            c.kind = .{ .unsupported = groupName(e) };
-            continue;
+        const end = try subtreeEnd(r, schema, i);
+        const first_leaf = leaves;
+        for (schema[i..end]) |e| {
+            if (e.num_children == 0) leaves = std.math.add(u32, leaves, 1) catch return r.fail("too many columns");
         }
-        const leaf = leaves;
-        leaves = std.math.add(u32, leaves, 1) catch return r.fail("too many columns");
-        i += 1;
-        const physical = e.type orelse return r.fail("a schema leaf has no type");
-        switch (physical) {
-            _ => return r.fail("a schema leaf has an invalid physical type"),
-            else => {},
-        }
-        const rep = e.repetition orelse .required;
-        if (rep == .repeated) {
-            c.kind = .{ .unsupported = try std.fmt.allocPrint(a, "repeated {s}", .{physical.name()}) };
-            continue;
-        }
-        if (rep != .required and rep != .optional) return r.fail("invalid repetition");
-        c.kind = switch (try mapType(a, e, physical)) {
-            .sql => |t| .{ .supported = .{
-                .temporal = temporalOf(e, physical),
-                .type = t,
-                .physical = physical,
-                .integer = if (intAnnotation(e)) |int| integerOf(int) else .plain,
-                .type_length = if (e.type_length) |l| std.math.cast(u32, l) orelse 0 else 0,
-                .optional = rep == .optional,
-                .leaf = leaf,
-            } },
-            .unsupported => |name| .{ .unsupported = name },
-        };
+        c.name = schema[i].name;
+        c.kind = try mapField(a, r, schema, i, first_leaf, lists);
+        i = end;
     }
     if (i != schema.len) return r.fail("the schema has more elements than it declares");
     leaf_count.* = leaves;
     return columns;
+}
+
+/// The index after the subtree of the element at `i`.
+fn subtreeEnd(r: *Reader, schema: []const SchemaElement, i: usize) Error!usize {
+    var pending: usize = 1;
+    var j = i;
+    while (pending > 0) {
+        if (j >= schema.len) return r.fail("the schema has fewer elements than it declares");
+        const e = schema[j];
+        if (e.num_children < 0) return r.fail("negative number of schema children");
+        pending = std.math.add(usize, pending - 1, @intCast(e.num_children)) catch return r.fail("too many columns");
+        j += 1;
+    }
+    return j;
+}
+
+/// A top-level field: a primitive column, a list (design D9 of
+/// binary-lists-lz4) or an unsupported group.
+fn mapField(a: std.mem.Allocator, r: *Reader, schema: []const SchemaElement, i: usize, leaf: u32, lists: ?*types.ListTypes) Error!@FieldType(Column, "kind") {
+    const e = schema[i];
+    var present: std.ArrayList(u8) = .empty;
+    if (e.num_children > 0) {
+        const rep = e.repetition orelse .required;
+        if (rep == .repeated) return .{ .unsupported = "LIST<STRUCT>" };
+        if (!isList(e)) return .{ .unsupported = groupName(e) };
+        if (rep != .required and rep != .optional) return r.fail("invalid repetition");
+        const found = try listBody(a, schema, i, @intFromBool(rep == .optional), &present);
+        return listColumn(a, r, schema, found, present.items, leaf, lists);
+    }
+    const rep = e.repetition orelse .required;
+    if (rep == .repeated) {
+        // A repeated primitive without annotation: a REQUIRED list of
+        // REQUIRED elements.
+        try present.append(a, 0);
+        return listColumn(a, r, schema, .{ .leaf = .{ .index = i, .optional = false, .max_def = 1 } }, present.items, leaf, lists);
+    }
+    if (rep != .required and rep != .optional) return r.fail("invalid repetition");
+    const physical = try leafType(r, e);
+    return switch (try mapType(a, e, physical)) {
+        .sql => |t| .{ .supported = supportedLeaf(e, physical, t, rep == .optional, leaf) },
+        .unsupported => |name| .{ .unsupported = name },
+    };
+}
+
+fn leafType(r: *Reader, e: SchemaElement) Error!PhysicalType {
+    const physical = e.type orelse return r.fail("a schema leaf has no type");
+    switch (physical) {
+        _ => return r.fail("a schema leaf has an invalid physical type"),
+        else => return physical,
+    }
+}
+
+fn supportedLeaf(e: SchemaElement, physical: PhysicalType, t: SqlType, optional: bool, leaf: u32) Column.Supported {
+    return .{
+        .temporal = temporalOf(e, physical),
+        .type = t,
+        .physical = physical,
+        .integer = if (intAnnotation(e)) |int| integerOf(int) else .plain,
+        .type_length = if (e.type_length) |l| std.math.cast(u32, l) orelse 0 else 0,
+        .optional = optional,
+        .leaf = leaf,
+    };
+}
+
+fn isList(e: SchemaElement) bool {
+    if (e.logical) |l| if (l == .list) return true;
+    if (e.converted) |c| if (c == .list) return true;
+    return false;
+}
+
+fn isMap(e: SchemaElement) bool {
+    if (e.logical) |l| if (l == .map) return true;
+    if (e.converted) |c| if (c == .map or c == .map_key_value) return true;
+    return false;
+}
+
+/// What a list's elements are: a primitive leaf, or the name of an
+/// unsupported element (`STRUCT`, `MAP`), or a malformed `LIST` group.
+const ListElement = union(enum) {
+    leaf: struct { index: usize, optional: bool, max_def: u8 },
+    unsupported: []const u8,
+    malformed,
+};
+
+/// Deeper nesting is refused as malformed (levels are `u8`).
+const max_list_depth = 32;
+
+/// The `LIST` group at `g`, whose definition level when present is
+/// `def_present` (its own `OPTIONAL` counted), following the format's
+/// backward-compatibility rules in their order: a primitive repeated child
+/// is the element; a repeated group of one field not named `array` or
+/// `<name>_tuple` holds the element (the standard three-level form);
+/// otherwise the repeated group itself is the element. Appends each
+/// level's `def_present` to `present`.
+fn listBody(a: std.mem.Allocator, schema: []const SchemaElement, g: usize, def_present: u8, present: *std.ArrayList(u8)) error{OutOfMemory}!ListElement {
+    if (present.items.len >= max_list_depth) return .malformed;
+    try present.append(a, def_present);
+    const group = schema[g];
+    if (group.num_children != 1) return .malformed;
+    const c_i = g + 1;
+    const c = schema[c_i];
+    if (c.repetition != .repeated) return .malformed;
+    const def_rep = def_present + 1;
+    if (c.num_children == 0) return .{ .leaf = .{ .index = c_i, .optional = false, .max_def = def_rep } };
+    var tuple_buf: [256]u8 = undefined;
+    const tuple = std.fmt.bufPrint(&tuple_buf, "{s}_tuple", .{group.name}) catch "";
+    if (c.num_children == 1 and !std.mem.eql(u8, c.name, "array") and !std.mem.eql(u8, c.name, tuple)) {
+        const e_i = c_i + 1;
+        const e = schema[e_i];
+        const rep = e.repetition orelse .required;
+        if (rep == .repeated) return .malformed;
+        const def_e = def_rep + @intFromBool(rep == .optional);
+        if (e.num_children == 0) return .{ .leaf = .{ .index = e_i, .optional = rep == .optional, .max_def = def_e } };
+        if (isList(e)) return listBody(a, schema, e_i, def_e, present);
+        return .{ .unsupported = if (isMap(e)) "MAP" else "STRUCT" };
+    }
+    // The repeated group is the element: a list itself (two-level lists of
+    // lists), or a struct.
+    if (isList(c)) return listBody(a, schema, c_i, def_rep, present);
+    return .{ .unsupported = if (isMap(c)) "MAP" else "STRUCT" };
+}
+
+/// `LIST<` repeated `depth` times around `name`.
+fn wrapList(a: std.mem.Allocator, name: []const u8, depth: usize) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (0..depth) |_| try out.appendSlice(a, "LIST<");
+    try out.appendSlice(a, name);
+    for (0..depth) |_| try out.append(a, '>');
+    return out.items;
+}
+
+fn listColumn(a: std.mem.Allocator, r: *Reader, schema: []const SchemaElement, found: ListElement, present: []const u8, leaf: u32, lists: ?*types.ListTypes) Error!@FieldType(Column, "kind") {
+    switch (found) {
+        .malformed => return .{ .unsupported = "LIST" },
+        .unsupported => |name| return .{ .unsupported = try wrapList(a, name, present.len) },
+        .leaf => |l| {
+            const e = schema[l.index];
+            const physical = try leafType(r, e);
+            var t = switch (try mapType(a, e, physical)) {
+                .sql => |t| t,
+                .unsupported => |name| return .{ .unsupported = try wrapList(a, name, present.len) },
+            };
+            for (present) |_| t = try types.registry.listOf(lists, a, t);
+            const shape = try a.create(ListShape);
+            shape.* = .{ .present = try a.dupe(u8, present), .max_def = l.max_def, .element_optional = l.optional };
+            var supported = supportedLeaf(e, physical, t, l.optional, leaf);
+            supported.list = shape;
+            return .{ .supported = supported };
+        },
+    }
 }
 
 fn groupName(e: SchemaElement) []const u8 {
@@ -1088,6 +1221,8 @@ fn mapType(a: std.mem.Allocator, e: SchemaElement, physical: PhysicalType) error
         .float => .{ .sql = .real },
         .double => .{ .sql = .double },
         .int96 => .{ .sql = .timestamp },
+        // Binary data without annotation (design D11).
+        .byte_array, .fixed_len_byte_array => .{ .sql = .bytea },
         else => .{ .unsupported = physical.name() },
     };
 }
@@ -1269,8 +1404,17 @@ test "type mapping: dates, times and timestamps" {
     }
 }
 
+test "type mapping: binary columns" {
+    try expectMapped(element("x", .byte_array, .optional), .bytea, "");
+    var fixed = element("x", .fixed_len_byte_array, .optional);
+    fixed.type_length = 4;
+    try expectMapped(fixed, .bytea, "");
+    // Statistics compare as unsigned bytes; only min_value/max_value count.
+    const s: Column.Supported = .{ .type = .bytea, .physical = .byte_array, .type_length = 0, .optional = true, .leaf = 0 };
+    try testing.expectEqualStrings("\x00\xff", boundValue("\x00\xff", s).?.varchar);
+}
+
 test "type mapping: unsupported types" {
-    try expectMapped(element("x", .byte_array, .optional), null, "BYTE_ARRAY");
     var half = element("x", .fixed_len_byte_array, .optional);
     half.type_length = 2;
     half.logical = .float16;
@@ -1316,13 +1460,14 @@ test "schema mapping: groups, repeated fields and leaves" {
     };
     var r: Reader = .init(&.{});
     var leaves: u32 = 0;
-    const columns = try mapSchema(a, &r, &schema, &leaves);
+    const columns = try mapSchema(a, &r, &schema, &leaves, null);
     try testing.expectEqual(4, columns.len);
     try testing.expectEqual(5, leaves);
     try testing.expectEqualStrings("id", columns[0].name);
     try testing.expectEqual(0, columns[0].kind.supported.leaf);
     try testing.expect(!columns[0].kind.supported.optional);
-    try testing.expectEqualStrings("LIST", columns[1].kind.unsupported);
+    try expectTypeName("INTEGER[]", columns[1].kind.supported.type);
+    try testing.expectEqual(1, columns[1].kind.supported.leaf);
     try testing.expectEqualStrings("STRUCT", columns[2].kind.unsupported);
     try testing.expectEqual(4, columns[3].kind.supported.leaf);
     try testing.expect(columns[3].kind.supported.optional);
@@ -1330,13 +1475,86 @@ test "schema mapping: groups, repeated fields and leaves" {
     // Declared children beyond the schema's end.
     var bad_root = root;
     bad_root.num_children = 3;
-    try testing.expectError(error.Invalid, mapSchema(a, &r, &.{ bad_root, element("a", .int32, .required) }, &leaves));
+    try testing.expectError(error.Invalid, mapSchema(a, &r, &.{ bad_root, element("a", .int32, .required) }, &leaves, null));
     // More elements than declared.
     bad_root.num_children = 1;
-    try testing.expectError(error.Invalid, mapSchema(a, &r, &.{ bad_root, element("a", .int32, .required), element("b", .int32, .required) }, &leaves));
-    // Repeated primitive.
-    const rep = try mapSchema(a, &r, &.{ bad_root, element("a", .int32, .repeated) }, &leaves);
-    try testing.expectEqualStrings("repeated INT32", rep[0].kind.unsupported);
+    try testing.expectError(error.Invalid, mapSchema(a, &r, &.{ bad_root, element("a", .int32, .required), element("b", .int32, .required) }, &leaves, null));
+    // A repeated primitive is a REQUIRED list of REQUIRED elements.
+    const rep = try mapSchema(a, &r, &.{ bad_root, element("a", .int32, .repeated) }, &leaves, null);
+    try expectTypeName("INTEGER[]", rep[0].kind.supported.type);
+    try testing.expectEqualSlices(u8, &.{0}, rep[0].kind.supported.list.?.present);
+    try testing.expectEqual(1, rep[0].kind.supported.list.?.max_def);
+}
+
+fn expectTypeName(expected: []const u8, t: SqlType) !void {
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.print("{f}", .{t});
+    try testing.expectEqualStrings(expected, w.buffered());
+}
+
+fn groupElement(name: []const u8, rep: Repetition, children: i32, logical: ?LogicalType) SchemaElement {
+    var e = element(name, null, rep);
+    e.num_children = children;
+    e.logical = logical;
+    return e;
+}
+
+/// Maps `fields` (top-level, after a root) and checks the first column:
+/// its type name and levels, or its unsupported name.
+fn expectList(fields: []const SchemaElement, want: []const u8, present: []const u8, max_def: u8, element_optional: bool) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var root = element("schema", null, .required);
+    root.num_children = 1;
+    const schema = try std.mem.concat(a, SchemaElement, &.{ &.{root}, fields });
+    var r: Reader = .init(&.{});
+    var leaves: u32 = 0;
+    const columns = try mapSchema(a, &r, schema, &leaves, null);
+    switch (columns[0].kind) {
+        .unsupported => |name| try testing.expectEqualStrings(want, name),
+        .supported => |c| {
+            try expectTypeName(want, c.type);
+            const shape = c.list.?;
+            try testing.expectEqualSlices(u8, present, shape.present);
+            try testing.expectEqual(max_def, shape.max_def);
+            try testing.expectEqual(element_optional, shape.element_optional);
+        },
+    }
+}
+
+test "list columns: every form of the backward-compatibility rules" {
+    // Standard three-level form, optional list and element.
+    try expectList(&.{ groupElement("l", .optional, 1, .list), groupElement("list", .repeated, 1, null), element("element", .int32, .optional) }, "INTEGER[]", &.{1}, 3, true);
+    // Required list and element, other names.
+    try expectList(&.{ groupElement("l", .required, 1, .list), groupElement("bag", .repeated, 1, null), element("item", .int64, .required) }, "BIGINT[]", &.{0}, 1, false);
+    // Two-level: the repeated child is the element.
+    try expectList(&.{ groupElement("l", .optional, 1, .list), element("element", .int32, .repeated) }, "INTEGER[]", &.{1}, 2, false);
+    // Nested lists.
+    try expectList(&.{
+        groupElement("a", .optional, 1, .list),   groupElement("list", .repeated, 1, null), groupElement("element", .optional, 1, .list),
+        groupElement("list", .repeated, 1, null), element("element", .int64, .optional),
+    }, "BIGINT[][]", &.{ 1, 3 }, 5, true);
+    // Two-level lists of lists (`array` groups, old_list_structure).
+    var inner = groupElement("array", .repeated, 1, null);
+    inner.converted = .list;
+    try expectList(&.{ groupElement("a", .required, 1, .list), inner, element("array", .int32, .repeated) }, "INTEGER[][]", &.{ 0, 1 }, 2, false);
+    // A repeated group named `array` or `<name>_tuple` is a struct element.
+    try expectList(&.{ groupElement("l", .optional, 1, .list), groupElement("array", .repeated, 1, null), element("x", .int32, .required) }, "LIST<STRUCT>", &.{}, 0, false);
+    try expectList(&.{ groupElement("l", .optional, 1, .list), groupElement("l_tuple", .repeated, 1, null), element("x", .int32, .required) }, "LIST<STRUCT>", &.{}, 0, false);
+    // Several fields: a struct; a map element; a repeated group without LIST.
+    try expectList(&.{ groupElement("l", .optional, 1, .list), groupElement("list", .repeated, 2, null), element("x", .int32, .required), element("y", .int32, .required) }, "LIST<STRUCT>", &.{}, 0, false);
+    try expectList(&.{ groupElement("l", .optional, 1, .list), groupElement("list", .repeated, 1, null), groupElement("element", .optional, 1, .map), groupElement("key_value", .repeated, 1, null), element("key", .int32, .required) }, "LIST<MAP>", &.{}, 0, false);
+    try expectList(&.{ groupElement("l", .repeated, 1, null), element("x", .int32, .required) }, "LIST<STRUCT>", &.{}, 0, false);
+    // A MAP column; malformed LIST groups; an unsupported leaf type.
+    try expectList(&.{ groupElement("m", .optional, 1, .map), groupElement("key_value", .repeated, 1, null), element("key", .int32, .required) }, "MAP", &.{}, 0, false);
+    try expectList(&.{ groupElement("l", .optional, 1, .list), groupElement("list", .optional, 1, null), element("element", .int32, .optional) }, "LIST", &.{}, 0, false);
+    try expectList(&.{ groupElement("l", .optional, 1, .list), groupElement("list", .repeated, 1, null), element("element", .int32, .repeated) }, "LIST", &.{}, 0, false);
+    var half = element("element", .fixed_len_byte_array, .optional);
+    half.type_length = 2;
+    half.logical = .float16;
+    try expectList(&.{ groupElement("l", .optional, 1, .list), groupElement("list", .repeated, 1, null), half }, "LIST<FLOAT16>", &.{}, 0, false);
 }
 
 fn supportedColumn(t: SqlType, physical: PhysicalType, integer: Integer) Column.Supported {

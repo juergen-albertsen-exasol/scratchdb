@@ -798,6 +798,19 @@ const Parser = struct {
                 _ = p.advance();
                 return p.newExpr(span, .{ .string = try tokenizer.unquote(p.arena, token.text(p.source)) });
             },
+            .binary_string => {
+                _ = p.advance();
+                const text = token.text(p.source);
+                const digits = text[2 .. text.len - 1];
+                if (digits.len % 2 != 0) return p.fail(token.start, "binary string {s} needs two hexadecimal digits per byte", .{text});
+                const bytes = try p.arena.alloc(u8, digits.len / 2);
+                for (bytes, 0..) |*o, i| {
+                    const hi = std.fmt.charToDigit(digits[2 * i], 16) catch return p.fail(token.start, "binary string {s} may hold only hexadecimal digits", .{text});
+                    const lo = std.fmt.charToDigit(digits[2 * i + 1], 16) catch return p.fail(token.start, "binary string {s} may hold only hexadecimal digits", .{text});
+                    o.* = hi << 4 | lo;
+                }
+                return p.newExpr(span, .{ .bytes = bytes });
+            },
             .minus, .plus => {
                 _ = p.advance();
                 const operand = try p.expr(bp_unary);
@@ -1203,6 +1216,7 @@ fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) std.Io.Writ
     switch (e.kind) {
         .integer, .decimal, .float => |digits| try w.writeAll(digits),
         .string => |s| try w.print("'{s}'", .{s}),
+        .bytes => |s| try w.print("X'{x}'", .{s}),
         .boolean => |b| try w.writeAll(if (b) "TRUE" else "FALSE"),
         .null => try w.writeAll("NULL"),
         .column => |c| {
@@ -1443,6 +1457,11 @@ test "literals, names and calls" {
     try expectExpr("count(*)", "count(*)");
     try expectExpr("coalesce(NULL, 1, x)", "coalesce(NULL, 1, x)");
     try expectExpr("f()", "f()");
+    try expectExpr("X'AB01'", "X'ab01'");
+    try expectExpr("x''", "X''");
+    try expectSyntaxError("SELECT X'ABC'", "binary string X'ABC' needs two hexadecimal digits per byte");
+    try expectSyntaxError("SELECT x'GG'", "binary string x'GG' may hold only hexadecimal digits");
+    try expectSyntaxError("SELECT x 'a'", "syntax error at or near \"'a'\"");
 }
 
 test "CASE and CAST" {
@@ -2105,6 +2124,7 @@ test "fuzz: splitting and parsing never panic or leak" {
         "SELECT CASE WHEN x THEN CAST(1 AS DECIMAL(4,2)) ELSE 2::INT END FROM (SELECT 1 AS x) s",
         "SELECT \"a\"\"b\", 'it''s', 1e20, .5, -- c\n /* d */ 7 // 2 % 3",
         "SELECT 'unterminated",
+        "SELECT X'AB01', x'', X'ABC', X'GG', x 'a', X'0a' || X'0B'; SELECT X'AB",
         "LOAD 'x'",
         "LOAD x",
         "SELECT DISTINCT x, y FROM (VALUES (1, 'a') ORDER BY 1 DESC NULLS FIRST LIMIT 2) AS t ORDER BY y ASC NULLS LAST, 1 LIMIT ALL OFFSET 1",

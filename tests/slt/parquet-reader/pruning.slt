@@ -223,3 +223,20 @@ SELECT n FROM 'testdata/pruning.parquet' WHERE dt BETWEEN '2023-12-01' AND '2024
 # A date column read without pruning reaches the damaged row group
 query error Error \[io\]:
 SELECT n FROM 'testdata/pruning.parquet' WHERE dt + 0 < DATE '2024-01-03'
+
+# Scenario: Binary columns skip a row group
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE bin < X'0002'
+----
+0
+1
+
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE bin BETWEEN '\x0001' AND '\x0002'
+----
+1
+2
+
+# A binary column read without pruning reaches the damaged row group
+query error Error \[io\]:
+SELECT n FROM 'testdata/pruning.parquet' WHERE bin || X'' < X'0002'

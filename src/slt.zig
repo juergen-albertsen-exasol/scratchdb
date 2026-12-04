@@ -147,8 +147,8 @@ const SessionEngine = struct {
         for (columns, r.columns) |*class, c| class.* = switch (c.type) {
             .tinyint, .smallint, .integer, .bigint => .integer,
             .decimal, .real, .double => .real,
-            .varchar => .text,
-            .boolean, .null, .added, .date, .time, .timestamp, .timestamptz, .interval => .other,
+            .varchar, .bytea => .text,
+            .boolean, .null, .added, .date, .time, .timestamp, .timestamptz, .interval, .list => .other,
         };
         const rows = try arena.alloc([]const runner.Cell, r.row_count);
         var it = r.rows();

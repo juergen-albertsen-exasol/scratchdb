@@ -1,0 +1,162 @@
+# spec: openspec/specs/sql-types/spec.md — List values
+
+# Scenario: Lists through filters and sorts
+query I?
+SELECT n, i FROM 'testdata/lists.parquet' WHERE n > 1 ORDER BY n DESC
+----
+4 [NULL, -5]
+3 NULL
+2 []
+
+query I?
+SELECT n, nn FROM 'testdata/lists.parquet' ORDER BY n DESC LIMIT 2
+----
+4 [NULL, [], [NULL]]
+3 NULL
+
+# Scenario: Lists through joins and CTEs
+query I?
+WITH t AS MATERIALIZED (SELECT n, s FROM 'testdata/lists.parquet') SELECT a.n, b.s FROM t AS a JOIN t AS b ON a.n = b.n + 1 ORDER BY a.n
+----
+2 ['a', 'b c']
+3 []
+4 NULL
+
+query I?
+SELECT a.n, b.nn FROM 'testdata/lists.parquet' AS a LEFT JOIN 'testdata/lists.parquet' AS b ON a.n = b.n - 3 ORDER BY a.n
+----
+1 [NULL, [], [NULL]]
+2 NULL
+3 NULL
+4 NULL
+
+query I?
+SELECT n, l FROM (SELECT n, r AS l FROM 'testdata/lists.parquet') AS t, LATERAL (SELECT t.n * 10 AS m) AS u WHERE m > 20 ORDER BY n
+----
+3 [2, 3]
+4 [4]
+
+# Scenario: Lists through windows and subqueries
+query I?
+SELECT n, lag(nn) OVER (ORDER BY n) AS p FROM 'testdata/lists.parquet' ORDER BY n
+----
+1 NULL
+2 [[1], [2, 3]]
+3 []
+4 NULL
+
+query ?
+SELECT (SELECT r FROM 'testdata/lists.parquet' WHERE n = 3) AS r
+----
+[2, 3]
+
+query I???
+SELECT n, first_value(s) OVER w, last_value(d) OVER w, nth_value(bb, 2) OVER w FROM 'testdata/lists.parquet' WINDOW w AS (ORDER BY n ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) ORDER BY n
+----
+1 ['a', 'b c'] [] []
+2 ['a', 'b c'] NULL []
+3 [] [NULL] NULL
+4 NULL [NULL] [NULL]
+
+query I?
+SELECT n, lead(r, 1) OVER (ORDER BY n) FROM 'testdata/lists.parquet' WHERE n IN (SELECT n FROM 'testdata/lists.parquet' WHERE i IS NOT NULL) ORDER BY n
+----
+1 []
+2 [4]
+4 NULL
+
+# Scenario: NULL lists, counting and conditionals
+query IIR
+SELECT count(i) AS c, count(*) AS a, sum(CASE WHEN i IS NULL THEN 1 ELSE 0 END) AS z FROM 'testdata/lists.parquet'
+----
+3 4 1
+
+query I?
+SELECT n, coalesce(i, r) AS l FROM 'testdata/lists.parquet' ORDER BY n
+----
+1 [1, 2, 3]
+2 []
+3 [2, 3]
+4 [NULL, -5]
+
+query I?
+SELECT n, CASE WHEN n % 2 = 0 THEN i ELSE r END FROM 'testdata/lists.parquet' ORDER BY n
+----
+1 [1]
+2 []
+3 [2, 3]
+4 [NULL, -5]
+
+query I?
+SELECT n, CASE WHEN n = 1 THEN s END FROM 'testdata/lists.parquet' ORDER BY n
+----
+1 ['a', 'b c']
+2 NULL
+3 NULL
+4 NULL
+
+query IT
+SELECT n, typeof(r) FROM 'testdata/lists.parquet' WHERE r IS NOT NULL AND i IS NULL
+----
+3 INTEGER[]
+
+query I??????
+SELECT * FROM 'testdata/lists.parquet' WHERE n = 2
+----
+2 [] [] [] [] [] []
+
+# Scenario: Refused list operations
+statement error Error \[type\]: .*INTEGER\[\]
+SELECT n FROM 'testdata/lists.parquet' ORDER BY i
+
+statement error Error \[type\]: .*VARCHAR\[\]
+SELECT DISTINCT s FROM 'testdata/lists.parquet'
+
+statement error Error \[type\]: .*INTEGER\[\]
+SELECT i = r FROM 'testdata/lists.parquet'
+
+statement error Error \[type\]: .*INTEGER\[\]
+SELECT count(*) FROM 'testdata/lists.parquet' GROUP BY i
+
+statement error Error \[type\]: .*INTEGER\[\]
+SELECT min(i) FROM 'testdata/lists.parquet'
+
+statement error Error \[type\]: .*VARCHAR\[\]
+SELECT row_number() OVER (PARTITION BY s) FROM 'testdata/lists.parquet'
+
+statement error Error \[type\]: .*INTEGER\[\]
+SELECT i || 'x' FROM 'testdata/lists.parquet'
+
+statement error Error \[type\]: .*INTEGER\[\]
+SELECT CAST(i AS INTEGER) FROM 'testdata/lists.parquet'
+
+statement error Error \[type\]: .*INTEGER\[\].*not supported yet
+SELECT i IN (r) FROM 'testdata/lists.parquet'
+
+statement error Error \[type\]: .*INTEGER\[\].*not supported yet
+SELECT i BETWEEN r AND r FROM 'testdata/lists.parquet'
+
+statement error Error \[type\]: .*INTEGER\[\]
+SELECT nullif(i, r) FROM 'testdata/lists.parquet'
+
+statement error Error \[type\]: .*INTEGER\[\]
+SELECT count(DISTINCT i) FROM 'testdata/lists.parquet'
+
+statement error Error \[type\]: .*INTEGER\[\]
+SELECT row_number() OVER (ORDER BY r) FROM 'testdata/lists.parquet'
+
+statement error Error \[type\]: .*INTEGER\[\]
+SELECT * FROM 'testdata/lists.parquet' AS a JOIN 'testdata/lists.parquet' AS b USING (i)
+
+statement error Error \[type\]: .*INTEGER\[\]
+SELECT * FROM 'testdata/lists.parquet' AS a JOIN 'testdata/lists.parquet' AS b ON a.i = b.i
+
+statement error Error \[type\]: .*INTEGER\[\]
+SELECT i + 1 FROM 'testdata/lists.parquet'
+
+statement error Error \[type\]: .*INTEGER\[\]
+SELECT length(i) FROM 'testdata/lists.parquet'
+
+# Scenario: List types combine only with the same type
+statement error Error \[type\]: .*INTEGER\[\].*BIGINT\[\]\[\]
+SELECT coalesce(i, nn) FROM 'testdata/lists.parquet'

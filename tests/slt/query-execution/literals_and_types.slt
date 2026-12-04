@@ -34,3 +34,28 @@ query TTTTTT
 SELECT typeof(DATE '2024-01-01'), typeof(TIME '10:00'), typeof(TIMESTAMP '2024-01-01 10:00'), typeof(INTERVAL '1 day'), typeof(INTERVAL 1 DAY), typeof(INTERVAL '1' DAY)
 ----
 DATE TIME TIMESTAMP INTERVAL INTERVAL INTERVAL
+
+# Scenario: Binary literals
+# (DuckDB 2.0.1 and SQLite read X'..' as binary; PostgreSQL 18 as a BIT string)
+query TTTT
+SELECT X'AB01' AS a, x'ab01' AS b, X'' AS c, typeof(X'00') AS t
+----
+\xab01 \xab01 \x BYTEA
+
+statement error Error \[syntax\]: .*X'ABC'
+SELECT X'ABC'
+
+statement error Error \[syntax\]: .*X'GG'
+SELECT X'GG'
+
+statement error Error \[syntax\]:
+SELECT X'AB
+
+# Scenario: X is still a name before a space
+statement error Error \[syntax\]:
+SELECT x 'a' FROM (VALUES (1)) AS t(x)
+
+query T
+SELECT x FROM (VALUES (X'01')) AS t(x)
+----
+\x01

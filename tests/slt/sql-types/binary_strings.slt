@@ -1,0 +1,83 @@
+# spec: openspec/specs/sql-types/spec.md — Binary strings
+
+# Scenario: Binary type names
+# (DuckDB 2.0.1 has the same aliases, all named BLOB)
+query TTTT
+SELECT typeof(CAST('a' AS BYTEA)), typeof(CAST('a' AS BLOB)), typeof(CAST('a' AS VARBINARY)), typeof('a'::binary)
+----
+BYTEA BYTEA BYTEA BYTEA
+
+statement error Error \[binding\]: .*BINARY
+SELECT CAST('a' AS BINARY(4))
+
+statement error Error \[binding\]: .*VARBINARY
+SELECT CAST('a' AS VARBINARY(4))
+
+# Scenario: Unsigned byte order
+# (PostgreSQL 18 and DuckDB 2.0.1 order the same way)
+query T
+SELECT b FROM (VALUES (X'FF'), (X'00'), (X''), (X'0001'), (NULL), (X'80')) AS t(b) ORDER BY b
+----
+\x
+\x00
+\x0001
+\x80
+\xff
+NULL
+
+query TT
+SELECT max(b), min(b) FROM (VALUES (X'FF'), (X'00'), (X''), (X'0001'), (NULL), (X'80')) AS t(b)
+----
+\xff \x
+
+query T rowsort
+SELECT DISTINCT b FROM (VALUES (X'01'), (X'01'), ('\x01'), (X'0100')) AS t(b)
+----
+\x01
+\x0100
+
+query I
+SELECT count(*) FROM (VALUES (X'01'), (X'02'), (X'03')) AS t(b) WHERE b BETWEEN X'01' AND '\x02' AND b IN (X'02', X'03')
+----
+1
+
+# Scenario: Grouping, joining and aggregating binary values
+query TI
+SELECT b, count(*) AS c FROM (VALUES (X'01'), ('\x01'), (X'02')) AS t(b) GROUP BY b ORDER BY b
+----
+\x01 2
+\x02 1
+
+query I
+SELECT k FROM (VALUES (X'01', 1), (X'02', 2)) AS a(b, k) JOIN (VALUES (X'02')) AS c(b) USING (b)
+----
+2
+
+query TTI
+SELECT min(b) AS lo, max(b) AS hi, count(b) AS n FROM (VALUES (X'80'), (X'7F'), (NULL)) AS t(b)
+----
+\x7f \x80 2
+
+query TTT
+SELECT CASE WHEN true THEN X'01' ELSE '\x02' END, coalesce(NULL, X'03'), nullif(X'04', X'04')
+----
+\x01 \x03 NULL
+
+# Scenario: Concatenation and length
+query TTIITT
+SELECT X'01' || X'02' AS a, X'01' || '\x02' AS b, length(X'0102') AS c, length(X'') AS d, X'01' || NULL AS e, 'id: ' || X'AB' AS f
+----
+\x0102 \x0102 2 0 NULL \x69643a20ab
+
+# Scenario: Binary values and text do not mix
+statement error Error \[type\]: .*BYTEA.*VARCHAR.*CAST
+SELECT b = s FROM (VALUES (X'61', 'a')) AS t(b, s)
+
+statement error Error \[type\]: .*(BYTEA.*BIGINT|BIGINT.*BYTEA)
+SELECT X'01' = 1
+
+statement error Error \[type\]:
+SELECT upper(X'01')
+
+statement error Error \[type\]:
+SELECT X'01' + X'02'

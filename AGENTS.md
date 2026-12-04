@@ -271,12 +271,12 @@ build.zig.zon         # package manifest: Zig version, dependencies
 src/root.zig          # scratchdb library: public API (Database, Session, Result)
 src/main.zig          # the single scratchdb binary: calls cli.run
 src/extension/        # the scratchdb-extension package: C boundary to extensions (host function table, Arrow C Data Interface) and the Zig wrapper extension authors use (imports: std)
-src/types/            # SQL types, decimal arithmetic, dates and times, time zones (TZif reader, POSIX rules, zone cache), value text, scalar casts (imports: std)
+src/types/            # SQL types (interned list types), decimal arithmetic, dates and times, time zones (TZif reader, POSIX rules, zone cache), value text, scalar casts (imports: std)
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
-src/parquet/          # Parquet reader: Thrift compact protocol, metadata, statistics and type mapping, codecs (Snappy, gzip, zstd), levels, dictionary and delta decoders, column readers (imports: types)
+src/parquet/          # Parquet reader: Thrift compact protocol, metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels) (imports: types)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions (imports: types, parquet, fs, plan, extension)
 src/session/          # Database, Session, Result, diagnostics, accounting allocator, extension loader, settings (SET/SHOW/RESET), the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
@@ -539,6 +539,22 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    gets a `bound.Fill` per table column: one of its columns, or a
    constant (its partition value, its path, or NULL where it lacks the
    column); the bound source records which columns the query uses.
+   `BYTEA` (`SqlType.bytea`, family `binary`) shares `VARCHAR`'s string
+   layout and its `Value.varchar` (as `DATE` shares `.int`); only the type
+   tells them apart (`value.writeText` writes `\x` and hex), so every
+   string kernel and every sink that copies strings handles bytes too.
+   `X'..'` is a `binary_string` token whose digits the parser checks; a
+   quoted literal next to a `BYTEA` adapts through `text.parseBytea`; `||`
+   of two `BYTEA` operands is a `concat` node of type `BYTEA`, and
+   `length` counts bytes. A list type (`SqlType.list`, a pointer to the
+   element type) is interned in the `Database`'s `types.ListTypes`
+   (through `Env.lists` into `parquet.File.open`), since a footer is
+   decoded in the statement's arena and the `Result` keeps its column
+   types. Lists are values only until step 10: `Binder.refuseList` fails
+   them with `type` as comparison operands (also `IN`, `BETWEEN`,
+   `nullif`, join conditions), `ORDER BY`, `GROUP BY`, `DISTINCT` and
+   window keys, aggregates other than `count(l)`, `||` and outer
+   references (parameters are domain keys); casts only to `VARCHAR`.
    `DATE`, `TIME` and `TIMESTAMP` reuse the `i32`/`i64` layouts (days,
    microseconds), so they compare, sort, hash and join as integers; an
    `INTERVAL` (`types/interval.zig`: months, days, microseconds) has its
@@ -722,7 +738,18 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `filename`) and skips what cannot match. It
    then reads the byte ranges of the used column chunks (`fs.File.readAt`),
    decodes them into the table's types (widening `INTEGER` and decimals),
-   and frees the chunk buffers after the row group.
+   and frees the chunk buffers after the row group. A list column
+   (`Column.Supported.list`, a `metadata.ListShape`: per nesting level the
+   definition level of a present list, the leaf's maximum) is read by
+   `ColumnReader.readLists` into `parquet.Lists` (per level offsets,
+   sizes and validity, then the leaf values), which `scan.listVector`
+   wraps as nested list vectors without copying. List vectors
+   (`vector.List`: offsets and sizes per row, a `Child` vector that grows
+   by doubling in the allocator of the rows set) are shared by
+   `eval.gather`; `Vector.set` of a `Value.list` copies the elements, so
+   breakers (`sort.copyRows`, join build sides, window chunks) and the
+   result sink copy lists through `set(get)`, and `vector.ownValue` keeps
+   a value (scalar subquery results) beyond a push.
 5. `exec/eval.zig` evaluates expressions per batch: typed loops for
    arithmetic and comparisons, row by row through `types/value.zig` for
    casts and functions; `CASE` and `coalesce` evaluate a branch only on the
@@ -873,7 +900,18 @@ Pitfalls:
   file ...: pcs_len was zero`. So the unit tests in `build.zig` set
   `use_llvm = true`. aarch64 uses LLVM by default, so a Mac does not show it.
 - **Test runs are cached:** `zig build unit` reports `cached` when nothing
-  changed; to see test counts, change an input (e.g. `-Dbatch-size=2047`).
+  changed; to see test counts, change an input (e.g. `-Dbatch-size=2047`;
+  one window test counts rows per batch and fails at that size, which
+  says nothing about the change under test).
+- **Parquet list columns:** a list column is one leaf with repetition and
+  definition levels; its chunk's `num_values` counts levels, not rows, and
+  its statistics describe the elements (`null_count` counts NULL
+  elements), so the scan never prunes on them. v1 pages may continue a row
+  on the next page. pyarrow's `compression="lz4"` writes `LZ4_RAW`, and
+  pyarrow writes three-level lists (`list`/`element`); the legacy forms
+  come from rewriting the footer (`lists_legacy_footer` in
+  `scripts/fixtures.py`). In SQL logic tests, list columns take the type
+  letter `?`, `BYTEA` columns `T`.
 - **`dlopen`:** pass an absolute path (for a name without a slash it searches
   the library path, not the working directory); open with `RTLD_NOW` so
   missing symbols fail at `LOAD`, not mid-query, and `RTLD_LOCAL` (Linux has

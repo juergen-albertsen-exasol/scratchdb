@@ -271,9 +271,8 @@ const Collector = struct {
         return .{ .ctx = c, .push = push };
     }
 
-    fn own(c: *Collector, v: Value) error{OutOfMemory}!Value {
-        if (v == .varchar) return .{ .varchar = try c.r.storage.allocator().dupe(u8, v.varchar) };
-        return v;
+    fn own(c: *Collector, t: types.SqlType, v: Value) error{OutOfMemory}!Value {
+        return vector.ownValue(c.r.storage.allocator(), t, v);
     }
 
     fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
@@ -295,7 +294,7 @@ const Collector = struct {
                     return r.exec.d.failHint(.execution, "more than one row returned by the subquery {s}, which is used as a value", .{c.sub.span.text(r.exec.text)}, "add LIMIT 1, or use an aggregate such as max(...) to get one value", .{});
                 }
                 e.rows.items[id] = 1;
-                e.values.items[id] = try c.own(batch.columns[p].get(@intCast(ii)));
+                e.values.items[id] = try c.own(batch.columns[p].type, batch.columns[p].get(@intCast(ii)));
             },
             .exists => for (ids) |id| {
                 e.rows.items[id] += 1;
@@ -325,7 +324,7 @@ const Collector = struct {
                     const v = x.get(i);
                     e.distinct.items[id] += 1;
                     if (e.distinct.items[id] == 1) {
-                        const owned = try c.own(v);
+                        const owned = try c.own(x.type, v);
                         e.first.items[id] = owned;
                         e.min.items[id] = owned;
                         e.max.items[id] = owned;
@@ -334,8 +333,8 @@ const Collector = struct {
                     var one = try Vector.init(a, x.type, 2);
                     try one.set(a, 0, e.min.items[id]);
                     try one.set(a, 1, e.max.items[id]);
-                    if (sort.orderAt(x, i, &one, 0) == .lt) e.min.items[id] = try c.own(v);
-                    if (sort.orderAt(x, i, &one, 1) == .gt) e.max.items[id] = try c.own(v);
+                    if (sort.orderAt(x, i, &one, 0) == .lt) e.min.items[id] = try c.own(x.type, v);
+                    if (sort.orderAt(x, i, &one, 1) == .gt) e.max.items[id] = try c.own(x.type, v);
                 }
                 try set.commit(&pair, sel[0..added]);
             },
@@ -363,9 +362,7 @@ const Scalar = struct {
             const r = c.r;
             return r.exec.d.failHint(.execution, "more than one row returned by the subquery {s}, which is used as a value", .{c.sub.span.text(r.exec.text)}, "add LIMIT 1, or use an aggregate such as max(...) to get one value", .{});
         }
-        var v = batch.columns[0].get(0);
-        if (v == .varchar) v = .{ .varchar = try c.r.storage.allocator().dupe(u8, v.varchar) };
-        c.value = v;
+        c.value = try vector.ownValue(c.r.storage.allocator(), batch.columns[0].type, batch.columns[0].get(0));
         // Go on: a second row is an error.
         return .more;
     }

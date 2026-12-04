@@ -5,7 +5,10 @@
 //! values in the type's physical layout. A constant vector stores one value
 //! that stands for every row. Strings are 16-byte views: up to 12 bytes
 //! inline, otherwise length, 4-byte prefix and a pointer to bytes owned by
-//! the vector's allocator.
+//! the vector's allocator. Lists are Arrow `ListView`s (design D6 of
+//! binary-lists-lz4): an offset and a size per row into a child vector of
+//! the element type, which grows as rows are set and which gathers of the
+//! vector share.
 const std = @import("std");
 const build_options = @import("build_options");
 const types = @import("../types.zig");
@@ -28,7 +31,40 @@ pub const Data = union(enum) {
     f64: []f64,
     string: []StringView,
     interval: []types.Interval,
+    list: List,
 };
+
+/// A list vector's rows: row `i` (if valid) is the elements
+/// `offsets[i] .. offsets[i] + sizes[i]` of `child`.
+pub const List = struct {
+    offsets: []u32,
+    sizes: []u32,
+    child: *Child,
+};
+
+/// The elements of a list vector: a vector of the element type whose
+/// first `used` slots are taken. Appending grows it by doubling, in the
+/// allocator of the rows set; old slots stay where they are until that
+/// allocator frees them (arenas).
+pub const Child = struct {
+    vector: Vector,
+    used: u32 = 0,
+
+    /// Room for `extra` more elements. More than 2^32 - 1 elements in one
+    /// vector fail as running out of memory (`resources`).
+    fn reserve(c: *Child, a: std.mem.Allocator, extra: u32) error{OutOfMemory}!void {
+        const need = std.math.add(u32, c.used, extra) catch return error.OutOfMemory;
+        if (need <= c.vector.len) return;
+        const doubled: u64 = @max(@as(u64, c.vector.len) * 2, 16);
+        const capacity: u32 = @intCast(@min(@max(doubled, need), std.math.maxInt(u32)));
+        c.vector = try c.vector.resized(a, capacity, c.used);
+    }
+};
+
+fn childElement(ctx: *const anyopaque, index: u32) Value {
+    const v: *const Vector = @ptrCast(@alignCast(ctx));
+    return v.get(index);
+}
 
 pub const Vector = struct {
     type: SqlType,
@@ -66,8 +102,39 @@ pub const Vector = struct {
             .f64 => .{ .f64 = try a.alloc(f64, slots) },
             .string => .{ .string = try a.alloc(StringView, slots) },
             .interval => .{ .interval = try a.alloc(types.Interval, slots) },
+            .list => blk: {
+                const child = try a.create(Child);
+                child.* = .{ .vector = try Vector.init(a, t.list.*, 0) };
+                break :blk .{ .list = .{ .offsets = try a.alloc(u32, slots), .sizes = try a.alloc(u32, slots), .child = child } };
+            },
         };
         return .{ .type = t, .len = len, .constant = constant, .validity = validity, .data = data };
+    }
+
+    /// A copy of the first `keep` slots of a flat vector in one of
+    /// `capacity` slots (a list child growing); a list's child is shared.
+    fn resized(v: *const Vector, a: std.mem.Allocator, capacity: u32, keep: u32) error{OutOfMemory}!Vector {
+        const words = (capacity + 63) / 64;
+        const validity = try a.alloc(u64, words);
+        @memset(validity, 0);
+        const old_words = (keep + 63) / 64;
+        @memcpy(validity[0..old_words], v.validity[0..old_words]);
+        const data: Data = switch (v.data) {
+            .none => .none,
+            .list => |l| blk: {
+                const offsets = try a.alloc(u32, capacity);
+                const sizes = try a.alloc(u32, capacity);
+                @memcpy(offsets[0..keep], l.offsets[0..keep]);
+                @memcpy(sizes[0..keep], l.sizes[0..keep]);
+                break :blk .{ .list = .{ .offsets = offsets, .sizes = sizes, .child = l.child } };
+            },
+            inline else => |d, tag| blk: {
+                const copy = try a.alloc(std.meta.Elem(@TypeOf(d)), capacity);
+                @memcpy(copy[0..keep], d[0..keep]);
+                break :blk @unionInit(Data, @tagName(tag), copy);
+            },
+        };
+        return .{ .type = v.type, .len = capacity, .constant = false, .validity = validity, .data = data };
     }
 
     fn slot(v: *const Vector, row: u32) u32 {
@@ -101,11 +168,14 @@ pub const Vector = struct {
             .f64 => |d| .{ .double = d[s] },
             .string => |d| .{ .varchar = d[s].slice() },
             .interval => |d| .{ .interval = d[s] },
+            .list => |l| .{ .list = .{ .ctx = &l.child.vector, .get = childElement, .offset = l.offsets[s], .len = l.sizes[s] } },
         };
     }
 
-    /// Sets `row` to `value` (NULL clears the validity bit). Long strings are
-    /// copied into `a`, which must outlive the vector's use. Values are in
+    /// Sets `row` to `value` (NULL clears the validity bit). Long strings and
+    /// a list's elements are copied into `a`, which must outlive the
+    /// vector's use (and must be the allocator of every `set` of a list
+    /// vector, whose child it grows). Values are in
     /// the type's range by construction (casts and the scan check), so
     /// narrowing is exact.
     pub fn set(v: *Vector, a: std.mem.Allocator, row: u32, value: Value) error{OutOfMemory}!void {
@@ -130,9 +200,38 @@ pub const Vector = struct {
                 d[s] = StringView.init(if (bytes.len > StringView.max_inline) try a.dupe(u8, bytes) else bytes);
             },
             .interval => |d| d[s] = value.interval,
+            .list => |l| {
+                const ref = value.list;
+                try l.child.reserve(a, ref.len);
+                const start = l.child.used;
+                // Taken before the elements are set: a nested list appends
+                // to its own child, never to this one.
+                l.child.used = start + ref.len;
+                for (0..ref.len) |i| {
+                    const k: u32 = @intCast(i);
+                    try l.child.vector.set(a, start + k, ref.element(k));
+                }
+                l.offsets[s] = start;
+                l.sizes[s] = ref.len;
+            },
         }
     }
 };
+
+/// `v`, a value of type `t`, copied into `a` so that it outlives the vector
+/// it came from: the bytes of a string, the elements of a list (into a
+/// one-row vector of `a`).
+pub fn ownValue(a: std.mem.Allocator, t: SqlType, v: Value) error{OutOfMemory}!Value {
+    switch (v) {
+        .varchar => |s| return .{ .varchar = try a.dupe(u8, s) },
+        .list => {
+            var one = try Vector.init(a, t, 1);
+            try one.set(a, 0, v);
+            return one.get(0);
+        },
+        else => return v,
+    }
+}
 
 /// The rows an operator works on: all rows `0..count` of the input, or the
 /// rows listed in `sel` (indexes into the input).
@@ -237,6 +336,70 @@ test "constant vectors" {
     try testing.expectEqual(@as(usize, 1), c.data.string.len);
     const nulls = try Vector.initConstant(a, .bigint, .null, 10);
     try testing.expectEqual(Value.null, nulls.get(9));
+}
+
+/// A list vector of `rows` rows from nested arrays, for tests: `null` is a
+/// NULL list.
+fn testList(a: std.mem.Allocator, t: SqlType, rows: []const ?[]const Value) !Vector {
+    var v = try Vector.init(a, t, @intCast(rows.len));
+    var source = try Vector.init(a, t.list.*, 64);
+    var at: u32 = 0;
+    for (rows, 0..) |row, i| {
+        const r = row orelse continue;
+        for (r, 0..) |x, k| try source.set(a, at + @as(u32, @intCast(k)), x);
+        try v.set(a, @intCast(i), .{ .list = .{ .ctx = &source, .get = childElement, .offset = at, .len = @intCast(r.len) } });
+        at += @intCast(r.len);
+    }
+    return v;
+}
+
+fn expectListText(expected: []const u8, v: *const Vector, row: u32) !void {
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try types.value.writeText(&w, v.get(row), v.type, .utc);
+    try testing.expectEqualStrings(expected, w.buffered());
+}
+
+test "list vectors: NULL, empty and nested lists, long strings" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const int: SqlType = .bigint;
+    const ints: SqlType = .{ .list = &int };
+    var v = try testList(a, ints, &.{ &.{ .{ .int = 1 }, .null, .{ .int = -3 } }, null, &.{} });
+    try expectListText("[1, NULL, -3]", &v, 0);
+    try testing.expectEqual(Value.null, v.get(1));
+    try expectListText("[]", &v, 2);
+
+    // Copying a row copies its elements (as breakers do with set(get)).
+    var copy = try Vector.init(a, ints, 3);
+    for (0..3) |i| try copy.set(a, @intCast(i), v.get(@intCast(i)));
+    try expectListText("[1, NULL, -3]", &copy, 0);
+    try testing.expectEqual(Value.null, copy.get(1));
+
+    // Nested lists, set into a vector whose child grows many times.
+    const nested: SqlType = .{ .list = &ints };
+    var outer = try Vector.init(a, nested, 100);
+    var inner = try Vector.init(a, ints, 2);
+    try inner.set(a, 0, v.get(0));
+    try inner.set(a, 1, v.get(2));
+    const both: Value = .{ .list = .{ .ctx = &inner, .get = childElement, .offset = 0, .len = 2 } };
+    for (0..100) |i| try outer.set(a, @intCast(i), both);
+    try expectListText("[[1, NULL, -3], []]", &outer, 0);
+    try expectListText("[[1, NULL, -3], []]", &outer, 99);
+    try testing.expectEqual(@as(u32, 200), outer.data.list.child.used);
+
+    // Strings beyond the inline length are copied, and quoted in text.
+    const text: SqlType = .varchar;
+    const texts: SqlType = .{ .list = &text };
+    var long = "a string longer than twelve bytes".*;
+    var s = try testList(a, texts, &.{&.{ .{ .varchar = &long }, .{ .varchar = "it's" } }});
+    long[0] = 'X';
+    try expectListText("['a string longer than twelve bytes', 'it''s']", &s, 0);
+
+    // A constant NULL list.
+    const c = try Vector.initConstant(a, ints, .null, 2048);
+    try testing.expectEqual(Value.null, c.get(2047));
 }
 
 test "rows with and without selection" {

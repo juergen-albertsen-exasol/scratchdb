@@ -101,9 +101,9 @@ flowchart TD
 
 | Module | Owns | Knows nothing of |
 |---|---|---|
-| `types` | SQL types and their physical layout, the type registry (names, aliases, types added at runtime; owned by the `Database`), decimal arithmetic, calendar math and date/time text (`datetime.zig`), intervals (`interval.zig`), time zones (`timezone.zig`: the TZif reader, POSIX footer rules, local ↔ UTC conversion, the zone cache a `Database` owns), casts, value text, `Diagnostic` and error categories | everything else (imports `std` only; it reads zone files through `std.Io`) |
+| `types` | SQL types and their physical layout, the type registry (names, aliases, types added at runtime; owned by the `Database`), interned list types (`ListTypes`, owned by the `Database`), decimal arithmetic, calendar math and date/time text (`datetime.zig`), intervals (`interval.zig`), time zones (`timezone.zig`: the TZif reader, POSIX footer rules, local ↔ UTC conversion, the zone cache a `Database` owns), casts, value text, `Diagnostic` and error categories | everything else (imports `std` only; it reads zone files through `std.Io`) |
 | `sql` | Tokens with byte spans, splitting scripts at `;`, the AST, the recursive-descent parser (Pratt for expressions) | types, files, execution (imports `std` only) |
-| `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping, codecs, level and value decoders, column readers that fill arrays | vectors, plans, SQL |
+| `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (an own LZ4 block decoder among them), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values) | vectors, plans, SQL |
 | `fs` | Opening files, reading byte ranges, expanding glob patterns | Parquet, SQL; the seam for object storage (step 20) and the byte cache (step 13) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
 | `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions | SQL text, sessions |
@@ -286,19 +286,32 @@ flowchart LR
     v1 --> values[values in the type's<br/>physical layout]
     v2 --> views[string views, 16 bytes:<br/>≤ 12 bytes inline, or<br/>length + prefix + pointer]
     views --> bytes[(bytes: vector arena,<br/>Parquet page, or<br/>dictionary page)]
+    vn --> lists[list view: offset + size<br/>per row]
+    lists --> child[child vector of the<br/>element type, shared<br/>by gathers; itself a<br/>list for nested lists]
 ```
 
 The physical layouts are Arrow's: `boolean` (one byte per value),
 `i8`, `i16`, `i32`, `i64` (`TINYINT` to `BIGINT`, and decimals up to 18
 digits; `i32` also holds `DATE` as days since 1970-01-01, `i64` `TIME`
 and `TIMESTAMP` as microseconds), `i128` (wider decimals), `f32` (`REAL`),
-`f64` (`DOUBLE`), string views, and `interval` (16 bytes: months `i32`,
+`f64` (`DOUBLE`), string views (`VARCHAR` and `BYTEA`, which differ only
+in their type: `BYTEA` is a family of its own and compares bytes
+unsigned), `list` (Arrow's `ListView`: an offset and a size per row into a
+child vector, which grows as rows are set; a `Value.list` is a view of
+elements in a child, valid as long as that vector, like a string slice),
+and `interval` (16 bytes: months `i32`,
 days `i32`, microseconds `i64`, as Arrow's `month_day_nano` but in
 microseconds; Flight SQL will convert). Sort, hash, comparison and
 `min`/`max` order intervals by their length, a month counting 30 days. A type added at runtime (`SqlType.added`, a name over a core
 type) uses its storage type's layout, so operators never see it. Arithmetic
 has kernels for `BIGINT`, `DOUBLE` and decimals only: the binder casts
-narrower integers to `BIGINT` and `REAL` to `DOUBLE` first.
+narrower integers to `BIGINT` and `REAL` to `DOUBLE` first. Lists are
+payload only until step 10: the binder refuses them as keys and operands,
+so hash, sort and comparison kernels never see them; operators that copy
+rows (`Vector.set` of a `get`) copy a list's elements into their own
+child. List types (`SqlType.list`, a pointer to the element type) are
+interned in the `Database`'s `ListTypes`, because Parquet footers are
+decoded in the statement's arena while a `Result` keeps its column types.
 
 A constant vector stores one value standing for every row. Filters do not
 copy: they produce a selection of row indexes, and expressions are
@@ -319,14 +332,22 @@ flowchart TD
     prunef -->|may match| rg{per row group}
     rg --> pruner[prune: row group statistics]
     pruner -->|may match| read[read byte ranges of<br/>the used column chunks]
-    read --> pages[pages: decompress<br/>Snappy / gzip / zstd]
-    pages --> decode[decode levels and values:<br/>plain, dictionary, RLE,<br/>delta, byte stream split]
+    read --> pages[pages: decompress<br/>Snappy / gzip / zstd / LZ4_RAW]
+    pages --> decode[decode levels and values:<br/>plain, dictionary, RLE,<br/>delta, byte stream split;<br/>lists: repetition levels,<br/>assembled per level]
     decode --> vec[vectors in the<br/>table's types]
     vec --> push[push batches<br/>never span row groups]
 ```
 
 Planning reads only footers; execution opens one file at a time and reads
-only the column chunks the query uses. Pruning is conservative: any case it
+only the column chunks the query uses. A list column (`LIST` groups in the
+standard and the legacy forms, nested to any depth) is one leaf column
+with repetition and definition levels: the reader decodes the levels of a
+batch's rows (a row may continue on the next page; the value that starts
+the next batch stays as a lookahead), assembles per nesting level an
+offset, a size and a validity bit per list, then decodes the leaf values
+of each page segment with the flat decoders; the scan wraps these arrays
+as nested list vectors without copying. Statistics of list columns are
+never used. Pruning is conservative: any case it
 does not handle keeps the data. Every byte from a file is untrusted input:
 decoders are bounds-checked, fail with an `io` error instead of crashing,
 and are fuzz-tested.
@@ -342,6 +363,7 @@ and are fuzz-tested.
 | `Result` columns and batches; `Failure` text | their own arenas | the interface frees the outcome |
 | Extension registry, `dlopen` handles | accounting allocator | the `Database` closes |
 | Loaded time zones (`types.Zones`) | the backing allocator (the zones are set up before the `Database` has its final address; a zone is a few KiB) | the `Database` closes |
+| Interned list types (`types.ListTypes`) | the backing allocator (as the zones) | the `Database` closes |
 
 The accounting allocator counts every byte that will count against
 `memory_limit`; step 12 adds the limit and spilling, step 13 turns memory
@@ -400,7 +422,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 5.4 | Binary data and lists (dates and times: step 5.2, time zones: step 5.3, done) | `types` (new variants and layouts, registry names), `parquet` type mapping, `exec` kernels |
+| 5.4.2 | Parquet files from several writers, TPC-H at SF1 (binary data, lists and `LZ4_RAW`: step 5.4.1, done) | conformance tests over the `parquet` reader; an on-demand `zig build conformance` step |
 | 6 | In-memory tables, transactions | new catalog and table storage below `session`; `plan` resolves table names there |
 | 7 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |
 | 8.1–8.3 | Persistent tables, DML | data directory with Iceberg metadata, write-ahead log, persisted settings, config file; `fs` writes |

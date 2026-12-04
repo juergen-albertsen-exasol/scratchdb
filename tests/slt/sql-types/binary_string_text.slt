@@ -1,0 +1,21 @@
+# spec: openspec/specs/sql-types/spec.md — Binary string text
+
+# Scenario: BYTEA as text
+# (PostgreSQL 18's hex output; DuckDB 2.0.1 writes \xAB\x01a)
+query TTT
+SELECT CAST(X'AB0161' AS VARCHAR) AS a, CAST(X'' AS VARCHAR) AS b, 'v=' || CAST(X'0F' AS VARCHAR) AS c
+----
+\xab0161 \x v=\x0f
+
+# Scenario: Text to BYTEA
+query TTTTTT
+SELECT CAST('\xAB01' AS BYTEA) AS a, CAST('\x' AS BYTEA) AS b, CAST('abc' AS BYTEA) AS c, CAST('é' AS BYTEA) AS d, CAST(' \xab' AS BYTEA) AS e, CAST(CAST(NULL AS VARCHAR) AS BYTEA) AS f
+----
+\xab01 \x \x616263 \xc3a9 \x205c786162 NULL
+
+# Scenario: Invalid hexadecimal text
+statement error Error \[type\]: .*\\xabc
+SELECT CAST('\xabc' AS BYTEA)
+
+statement error Error \[type\]: .*\\xzz
+SELECT X'01' = '\xzz'

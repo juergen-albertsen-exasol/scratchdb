@@ -1,0 +1,146 @@
+# spec: openspec/specs/sql-types/spec.md — Binary strings, Binary string text
+#
+# Cases ported from PostgreSQL's regression test `strings` (the bytea parts,
+# src/test/regress/sql/strings.sql) and DuckDB's test/sql/types/blob/
+# (test_blob.test, test_blob_cast.test, test_blob_operations.test),
+# adapted to the decided deviations: text that does not start with \x is
+# taken literally (PostgreSQL reads backslash escapes, DuckDB \xAB escapes
+# anywhere), and output is PostgreSQL's hex format.
+
+# PostgreSQL strings.sql: SELECT E'\\xDeAdBeEf'::bytea;
+query T
+SELECT '\xDeAdBeEf'::bytea
+----
+\xdeadbeef
+
+# PostgreSQL: SELECT E'\\x De Ad Be Ef '::bytea; (PostgreSQL skips the
+# spaces; scratchdb allows nothing but digits after \x)
+statement error Error \[type\]: .*De Ad
+SELECT '\x De Ad Be Ef '::bytea
+
+# PostgreSQL: SELECT E'\\xDeAdBeE'::bytea; (odd number of digits)
+statement error Error \[type\]: .*\\xDeAdBeE
+SELECT '\xDeAdBeE'::bytea
+
+# PostgreSQL: SELECT E'\\xDeAdBeEx'::bytea; (not a digit)
+statement error Error \[type\]: .*\\xDeAdBeEx
+SELECT '\xDeAdBeEx'::bytea
+
+# PostgreSQL: SELECT E'\\xDe00BeEf'::bytea;
+query T
+SELECT '\xDe00BeEf'::bytea
+----
+\xde00beef
+
+# PostgreSQL: SELECT E'DeAdBeEf'::bytea;
+query T
+SELECT 'DeAdBeEf'::bytea
+----
+\x4465416442654566
+
+# PostgreSQL: SELECT E'De\\000dBeEf'::bytea; (PostgreSQL: an octal escape,
+# \x4465006442654566; scratchdb: the backslash and digits as written)
+query T
+SELECT 'De\000dBeEf'::bytea
+----
+\x44655c3030306442654566
+
+# PostgreSQL: SELECT E'De\\678dBeEf'::bytea; (an error in PostgreSQL)
+query T
+SELECT 'De\678dBeEf'::bytea
+----
+\x44655c3637386442654566
+
+# PostgreSQL: SELECT E'De\\\\dBeEf'::bytea; (two backslashes are one there)
+query T
+SELECT 'De\\dBeEf'::bytea
+----
+\x44655c5c6442654566
+
+# PostgreSQL: SELECT length('abc'::bytea), length(''::bytea) style checks
+query II
+SELECT length('abc'::bytea), length(''::bytea)
+----
+3 0
+
+# PostgreSQL: bytea concatenation ('\x01'::bytea || '\x02'::bytea)
+query T
+SELECT '\x01'::bytea || '\x02'::bytea || 'c'::bytea
+----
+\x010263
+
+# DuckDB test_blob.test: SELECT 'a'::BLOB
+query T
+SELECT 'a'::BLOB
+----
+\x61
+
+# DuckDB test_blob.test: SELECT '\xAA'::BLOB
+query T
+SELECT '\xAA'::BLOB
+----
+\xaa
+
+# DuckDB test_blob.test: SELECT '\xAAFFAA'::BLOB (DuckDB: three escaped
+# bytes; the same bytes here, read as one hex string)
+query T
+SELECT '\xAAFFAA'::BLOB
+----
+\xaaffaa
+
+# DuckDB test_blob.test: SELECT 'a\xAA'::BLOB (DuckDB: an escape after a
+# letter; scratchdb: literal text, since it does not start with \x)
+query T
+SELECT 'a\xAA'::BLOB
+----
+\x615c784141
+
+# DuckDB test_blob.test: invalid escapes fail
+statement error Error \[type\]:
+SELECT '\xA'::BLOB
+
+statement error Error \[type\]:
+SELECT '\xAZ'::BLOB
+
+# DuckDB test_blob.test: a non-ASCII character (DuckDB refuses it;
+# scratchdb takes its UTF-8 bytes)
+query T
+SELECT 'ü'::BLOB
+----
+\xc3bc
+
+# DuckDB test_blob_cast.test: blob to varchar and back
+query TT
+SELECT CAST('\xAA41'::BLOB AS VARCHAR), CAST(CAST('\xAA41'::BLOB AS VARCHAR) AS BLOB)
+----
+\xaa41 \xaa41
+
+# DuckDB test_blob_cast.test: other casts from and to BLOB fail
+statement error Error \[type\]:
+SELECT CAST('\x01'::BLOB AS DOUBLE)
+
+statement error Error \[type\]:
+SELECT CAST(true AS BLOB)
+
+statement error Error \[type\]:
+SELECT CAST(DATE '2024-01-01' AS BLOB)
+
+# DuckDB test_blob_operations.test: comparisons
+query ??????
+SELECT 'a'::BLOB < 'b'::BLOB, '\x00'::BLOB < '\xFF'::BLOB, '\xFF'::BLOB > 'a'::BLOB, 'ab'::BLOB > 'a'::BLOB, ''::BLOB < '\x00'::BLOB, '\x0001'::BLOB <> '\x00'::BLOB
+----
+true true true true true true
+
+# DuckDB test_blob_operations.test: NULL in comparisons and concatenation
+query ?T
+SELECT CAST(NULL AS BLOB) = 'a'::BLOB, CAST(NULL AS BLOB) || 'a'::BLOB
+----
+NULL NULL
+
+# DuckDB test_blob.test: grouping over a table of blobs
+query TI
+SELECT b, count(*) FROM (VALUES ('\xFF'::BLOB), ('a'::BLOB), ('\xff'::BLOB), (NULL)) AS t(b) GROUP BY b ORDER BY b NULLS FIRST
+----
+NULL 1
+\x61 1
+\xff 2

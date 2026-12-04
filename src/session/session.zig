@@ -34,6 +34,8 @@ pub const Database = struct {
     /// The zoneinfo directory and the zones loaded from it (design D3 of
     /// time-zones).
     zones: types.Zones,
+    /// List types, interned (design D5 of binary-lists-lz4).
+    lists: types.ListTypes,
     /// The settings new sessions start with.
     defaults: settings.Settings,
 
@@ -55,11 +57,14 @@ pub const Database = struct {
             .accounting = .init(backing),
             .io = io,
             .zones = undefined,
+            .lists = undefined,
             .defaults = .{ .time_zone = .utc },
         };
         // The zones' arena allocates through `backing`: the accounting
         // allocator would point into this function's copy of the database.
         db.zones = .init(backing, io, options.zoneinfo_dir);
+        // Through `backing` too: list types live as long as the database.
+        db.lists = .init(backing, io);
         db.defaults.time_zone = db.zones.lookup(options.time_zone) catch .utc;
         return db;
     }
@@ -70,6 +75,7 @@ pub const Database = struct {
         db.extensions.deinit(db.allocator());
         db.types.deinit(db.allocator());
         db.zones.deinit();
+        db.lists.deinit();
         db.* = undefined;
     }
 
@@ -236,6 +242,7 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
         .types = &db.types,
         .time_zone = s.settings.time_zone,
         .zones = &db.zones,
+        .lists = &db.lists,
         .now = @intCast(now),
         .settings = .{ .ctx = s, .value = settingValue },
     };
@@ -530,4 +537,50 @@ test "running out of memory is a resources failure" {
         }
     }
     try testing.expect(saw_resources);
+}
+
+test "A partition directory that is not UTF-8" {
+    // parquet-reader spec, "Paths that are not valid UTF-8": the bytes
+    // \xFC and \xFF in directory names become U+FFFD in `filename`, keys
+    // and values. macOS refuses such names: skipped there.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const parquet = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/glob/a.parquet", testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(parquet);
+    for ([_][]const u8{ "t/region=M\xFCnchen", "t/k\xFF=1" }) |dir| {
+        tmp.dir.createDirPath(io, dir) catch return error.SkipZigTest;
+        const file = try std.mem.concat(testing.allocator, u8, &.{ dir, "/a.parquet" });
+        defer testing.allocator.free(file);
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = parquet });
+    }
+    var buf: [256]u8 = undefined;
+    const root = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/t/", .{tmp.sub_path});
+
+    var db = Database.init(testing.allocator, io, .{});
+    defer db.deinit();
+    var s = db.session();
+    var sql_buf: [512]u8 = undefined;
+    var outcome = try s.execute(try std.fmt.bufPrint(&sql_buf, "SELECT f, region, filename FROM '{s}region=*/*.parquet'", .{root}));
+    defer outcome.deinit();
+    try testing.expect(outcome == .result);
+    const r = &outcome.result;
+    var it = r.rows();
+    try testing.expect(it.next());
+    try testing.expectEqualStrings("a", it.value(0).varchar);
+    try testing.expectEqualStrings("M\u{FFFD}nchen", it.value(1).varchar);
+    var want_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "{s}region=M\u{FFFD}nchen/a.parquet", .{root}), it.value(2).varchar);
+    try testing.expect(!it.next());
+
+    var keys = try s.execute(try std.fmt.bufPrint(&sql_buf, "SELECT * FROM '{s}k*/*.parquet'", .{root}));
+    defer keys.deinit();
+    try testing.expect(keys == .result);
+    try testing.expectEqual(2, keys.result.columns.len);
+    try testing.expectEqualStrings("f", keys.result.columns[0].name);
+    try testing.expectEqualStrings("k\u{FFFD}", keys.result.columns[1].name);
+    var kit = keys.result.rows();
+    try testing.expect(kit.next());
+    try testing.expectEqualStrings("a", kit.value(0).varchar);
+    try testing.expectEqual(Value{ .int = 1 }, kit.value(1));
 }

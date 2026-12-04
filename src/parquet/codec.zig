@@ -1,5 +1,5 @@
-//! Page decompression (design D2 of zig-parquet-encodings): Snappy (own
-//! decoder), gzip (`std.compress.flate`) and zstd (`std.compress.zstd`),
+//! Page decompression (design D2 of zig-parquet-encodings): Snappy and
+//! `LZ4_RAW` (own decoders, design D12 of binary-lists-lz4), gzip (`std.compress.flate`) and zstd (`std.compress.zstd`),
 //! behind one function. The output is exactly the page's uncompressed size;
 //! any other size is a corrupt page. Input is untrusted.
 //!
@@ -12,6 +12,7 @@
 const std = @import("std");
 const metadata = @import("metadata.zig");
 const snappy = @import("snappy.zig");
+const lz4 = @import("lz4.zig");
 const Allocator = std.mem.Allocator;
 const flate = std.compress.flate;
 const zstd = std.compress.zstd;
@@ -21,7 +22,8 @@ pub const Error = error{ Corrupt, OutOfMemory };
 /// Whether `decompress` reads `codec`.
 pub fn supported(codec: metadata.Codec) bool {
     return switch (codec) {
-        .uncompressed, .snappy, .gzip, .zstd => true,
+        // The deprecated Hadoop-framed `LZ4` stays unsupported.
+        .uncompressed, .snappy, .gzip, .zstd, .lz4_raw => true,
         else => false,
     };
 }
@@ -40,6 +42,12 @@ pub fn decompress(gpa: Allocator, codec: metadata.Codec, src: []const u8, len: u
             const buf = try gpa.alloc(u8, len);
             errdefer gpa.free(buf);
             snappy.decode(buf, src) catch return error.Corrupt;
+            return buf;
+        },
+        .lz4_raw => {
+            const buf = try gpa.alloc(u8, len);
+            errdefer gpa.free(buf);
+            lz4.decode(buf, src) catch return error.Corrupt;
             return buf;
         },
         .gzip => {
@@ -181,10 +189,11 @@ fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
     var buf: [512]u8 = undefined;
     const input = buf[0..smith.slice(&buf)];
     if (input.len < 3) return;
-    const codec: metadata.Codec = switch (input[0] % 3) {
+    const codec: metadata.Codec = switch (input[0] % 4) {
         0 => .gzip,
         1 => .zstd,
-        else => .snappy,
+        2 => .snappy,
+        else => .lz4_raw,
     };
     const len = std.mem.readInt(u16, input[1..3], .little) % 4096;
     const out = decompress(testing.allocator, codec, input[3..], len) catch |err| switch (err) {
@@ -204,5 +213,6 @@ test "fuzz: decompressing arbitrary input never panics" {
         "\x01\x0c\x00" ++ zstd_skippable ++ zstd_hello ++ zstd_world,
         "\x01\x00\x00" ++ zstd_empty,
         "\x01\x24\x01" ++ zstd_text,
+        "\x03\x0a\x00\x15a\x01\x00\x00",
     } });
 }

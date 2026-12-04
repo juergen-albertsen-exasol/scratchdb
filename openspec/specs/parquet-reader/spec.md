@@ -106,12 +106,14 @@ physical type and its logical (or legacy converted) type annotation decide:
 | `FLOAT` | `REAL` |
 | `DOUBLE` | `DOUBLE` |
 | `BYTE_ARRAY` annotated as string (`STRING`, legacy `UTF8`) | `VARCHAR` |
+| `BYTE_ARRAY` or `FIXED_LEN_BYTE_ARRAY` without annotation | `BYTEA` |
 | `DECIMAL(p,s)` on `INT32`, `INT64` or `FIXED_LEN_BYTE_ARRAY`, `p` ≤ 38 | `DECIMAL(p,s)` |
 | `INT32` annotated as `DATE` | `DATE` |
 | `INT32` annotated as `TIME(MILLIS)`, `INT64` annotated as `TIME(MICROS)` or `TIME(NANOS)`, adjusted to UTC or not; legacy `TIME_MILLIS`, `TIME_MICROS` without a logical type | `TIME` |
 | `INT64` annotated as `TIMESTAMP(MILLIS)`, `TIMESTAMP(MICROS)` or `TIMESTAMP(NANOS)`, not adjusted to UTC | `TIMESTAMP` |
 | `INT64` annotated as `TIMESTAMP(MILLIS)`, `TIMESTAMP(MICROS)` or `TIMESTAMP(NANOS)`, adjusted to UTC; legacy `TIMESTAMP_MILLIS`, `TIMESTAMP_MICROS` without a logical type | `TIMESTAMP WITH TIME ZONE` |
 | `INT96` (nanoseconds of the day and a Julian day, as Impala, Hive and old Spark write timestamps) | `TIMESTAMP` |
+| a `LIST` of elements of type T (see "Parquet list columns") | `T[]` |
 
 Unsigned integers become the next wider signed type, so every value stays
 exact; scratchdb has no unsigned types (see the `sql-types` spec, "SQL type
@@ -136,9 +138,11 @@ and a message containing the column name and `out of range` (decided
 statistics of `TIMESTAMP WITH TIME ZONE` columns as instants, including
 against `TIMESTAMP` and `DATE` constants, which are read in the session's
 time zone. An `OPTIONAL` column's missing values SHALL be
-SQL NULL. A column of any other type (for example `FLOAT16`, an integer
-annotation on the wrong physical type, unannotated `BYTE_ARRAY`, lists,
-structs, maps) SHALL NOT
+SQL NULL. Binary columns are `BYTEA` as in DuckDB 2.0.1 (tested), where they are
+`BLOB`; their values are not checked for UTF-8. A column of any other type
+(for example `FLOAT16`, `UUID`, `JSON`, `ENUM`, an integer annotation on
+the wrong physical type, structs, maps, lists of structs or maps) SHALL
+NOT
 make the file unreadable: a query that uses such a column, including through
 `*`, SHALL fail with category `binding` and a message containing the column
 name and its Parquet type; queries that do not use it SHALL succeed. String
@@ -189,6 +193,12 @@ Fixtures for this requirement (in `testdata/`, `PLAIN`, Snappy):
   `(10000-01-01, one microsecond before 0001-01-01 00:00:00)`.
 - `bad_utf8.parquet`: column `s STRING` whose second value is the bytes
   `0xff 0xfe` (not UTF-8).
+- `binary.parquet`: columns `n INT64 REQUIRED`, `b BYTE_ARRAY` and `f
+  FIXED_LEN_BYTE_ARRAY(4)`, both without annotation and `OPTIONAL`; rows
+  `(1, 0x00ff, 0xdeadbeef)`, `(2, empty, 0x00000001)`, `(3, 0x616263,
+  0x61626364)`, `(4, NULL, NULL)`; the bytes `0xff 0xfe` (not UTF-8) are
+  the first value of a second `BYTE_ARRAY` column `raw` (`OPTIONAL`), whose
+  other values are NULL.
 - `numeric.parquet`: columns `t INT8`, `s INT16`, `ut UINT8`, `us UINT16`,
   `ui UINT32`, `ul UINT64` (each `INT32`, or `INT64` for `ul`, with its
   integer annotation) and `f FLOAT`, all `OPTIONAL`; rows
@@ -268,13 +278,24 @@ Fixtures for this requirement (in `testdata/`, `PLAIN`, Snappy):
 - **WHEN** the query `SELECT * FROM 'testdata/zones_mixed/*.parquet'` is executed
 - **THEN** an error with category `binding` is returned and its message contains `zones_mixed/a.parquet`, `zones_mixed/b.parquet` and `ts`
 
+#### Scenario: Binary columns
+- **WHEN** the queries `SELECT n, b, f FROM 'testdata/binary.parquet'` and `SELECT typeof(b), typeof(f), raw FROM 'testdata/binary.parquet' WHERE n = 1` are executed
+- **THEN** the first returns `(1, '\x00ff', '\xdeadbeef')`, `(2, '\x', '\x00000001')`, `(3, '\x616263', '\x61626364')`, `(4, NULL, NULL)` in that order, and the second `('BYTEA', 'BYTEA', '\xfffe')`
+
+#### Scenario: Binary columns in conditions
+- **WHEN** the query `SELECT n FROM 'testdata/binary.parquet' WHERE b = 'abc' OR f = X'00000001'` is executed
+- **THEN** the result rows are `(2)`, `(3)` in that order
+
 ### Requirement: Parquet encodings and codecs
 The system SHALL read, in files with any number of row groups and any number
 of pages per column chunk:
 
 - data pages of format version 1 and version 2, including pages without
   values and version 2 pages whose compressed section is empty;
-- definition levels in the `RLE`/bit-packed hybrid encoding;
+- definition and repetition levels in the `RLE`/bit-packed hybrid
+  encoding, for flat columns and for list columns of any depth (see
+  "Parquet list columns"), with a row's values in one page or, in pages
+  of version 1, spread over several;
 - the value encodings `PLAIN`; `PLAIN_DICTIONARY` and `RLE_DICTIONARY`
   (with the column chunk's dictionary page, also when the chunk's later
   pages switch to another encoding); `RLE` for `BOOLEAN`;
@@ -282,15 +303,18 @@ of pages per column chunk:
   for `BYTE_ARRAY`; `DELTA_BYTE_ARRAY` for `BYTE_ARRAY` and
   `FIXED_LEN_BYTE_ARRAY`; `BYTE_STREAM_SPLIT` for `INT32`, `INT64`,
   `DOUBLE` and `FIXED_LEN_BYTE_ARRAY`; each for every column type of
-  "Parquet type mapping" stored in those physical types;
-- pages that are uncompressed or compressed with Snappy, gzip or zstd,
-  including gzip pages of several members and zstd pages of several frames.
+  "Parquet type mapping" stored in those physical types, list elements
+  included;
+- pages that are uncompressed or compressed with Snappy, gzip, zstd or
+  `LZ4_RAW` (LZ4 blocks without framing), including gzip pages of several
+  members and zstd pages of several frames. `LZ4_RAW` is read by
+  scratchdb's own decoder (decided 2026-12-02).
 
 Page checksums (CRC32) SHALL be ignored. A file that needs anything else to
 answer the query (the deprecated `BIT_PACKED` level encoding, an encoding the
 reader does not know such as `ALP`, an encoding used for a physical type it
-does not apply to, or another compression codec such as Brotli, LZ4,
-LZ4_RAW or LZO) SHALL fail with category `io` and a message containing the
+does not apply to, or another compression codec: Brotli, the deprecated
+Hadoop-framed `LZ4`, or LZO) SHALL fail with category `io` and a message containing the
 file path and the name of the encoding, page type or codec.
 
 Fixtures for this requirement (in `testdata/`):
@@ -304,6 +328,15 @@ Fixtures for this requirement (in `testdata/`):
 - `people_gzip.parquet`, `people_zstd.parquet`: as `people.parquet`,
   compressed with gzip and zstd.
 - `people_brotli.parquet`: as `people.parquet`, compressed with Brotli.
+- `people_lz4.parquet`: as `people.parquet`, compressed with `LZ4_RAW`.
+- `lists_long.parquet`: columns `n INT64 REQUIRED` with values 0 to 4999
+  in order and `l` a list of `INT64` (list and elements `OPTIONAL`), NULL
+  where `n` is a multiple of 11 and otherwise the `n % 7` values `n`,
+  `n + 1`, ... (the empty list where `n % 7 = 0`); row groups of 3,000
+  rows, pages of about 1 KiB, data page v1, Snappy.
+- `lists_long_v2.parquet`: as `lists_long.parquet`, data page v2, zstd.
+- `lists_long_lz4.parquet`: as `lists_long.parquet`, compressed with
+  `LZ4_RAW`.
 - `unknown_encoding.parquet`: as `people_uncompressed.parquet`, with the
   encoding of the `name` column's data page changed to `ALP` (10).
 - `encodings.parquet`: 1,000 rows in row groups of 600 rows and pages of
@@ -405,6 +438,18 @@ Fixtures for this requirement (in `testdata/`):
 #### Scenario: Unsupported codec
 - **WHEN** the query `SELECT name FROM 'testdata/people_brotli.parquet'` is executed
 - **THEN** an error with category `io` is returned and its message contains `people_brotli.parquet` and `BROTLI`
+
+#### Scenario: LZ4_RAW pages
+- **WHEN** the queries `SELECT id, name, age FROM 'testdata/people_lz4.parquet'` and `SELECT count(*), count(l) FROM 'testdata/lists_long_lz4.parquet'` are executed
+- **THEN** the first returns `(1, 'alice', 34)`, `(2, 'bob', NULL)`, `(3, 'carol', 27)` in that order, and the second `(5000, 4545)`
+
+#### Scenario: Lists over many pages and row groups
+- **WHEN** for each of `testdata/lists_long.parquet`, `testdata/lists_long_v2.parquet` and `testdata/lists_long_lz4.parquet` the queries `SELECT n, l FROM <file> WHERE n IN (0, 1, 6, 13, 2999, 3000, 4999)` and `SELECT count(*) FROM <file> WHERE (l IS NULL) <> (n % 11 = 0) OR CAST(l AS VARCHAR) <> <the expected text of l>` (the text built from `n` with `CASE n % 7` and `||`) are executed
+- **THEN** the first returns `(0, NULL)`, `(1, '[1]')`, `(6, '[6, 7, 8, 9, 10, 11]')`, `(13, '[13, 14, 15, 16, 17, 18]')`, `(2999, '[2999, 3000, 3001]')`, `(3000, '[3000, 3001, 3002, 3003]')`, `(4999, '[4999]')` in that order, and the second `(0)`
+
+#### Scenario: The Hadoop-framed LZ4 codec
+- **WHEN** the query `SELECT * FROM 'testdata/parquet-testing/hadoop_lz4_compressed.parquet'` is executed
+- **THEN** an error with category `io` is returned and its message contains `hadoop_lz4_compressed.parquet` and `LZ4`
 
 ### Requirement: Parquet read failures
 Reading a missing, unreadable, non-Parquet or corrupt file SHALL fail with
@@ -671,8 +716,10 @@ or two decimals, combine to the decimal with scale `max(s1, s2)` and
 `max(p1 - s1, p2 - s2)` integer digits, where an integer type counts as in
 the `sql-types` spec ("Numeric types": `BIGINT` as `DECIMAL(19,0)`), if that
 precision is at most 38; `REAL` and `DOUBLE` combine to `DOUBLE`; `DATE`
-and `TIMESTAMP` combine to `TIMESTAMP`, a date becoming its midnight; equal
-types combine to themselves. Any other combination (a floating-point type
+and `TIMESTAMP` combine to `TIMESTAMP`, a date becoming its midnight; two
+list types combine to the list of their element types' combination, by
+these rules; equal types combine to themselves (a `BYTE_ARRAY` and a
+`FIXED_LEN_BYTE_ARRAY` binary column are both `BYTEA`). Any other combination (a floating-point type
 with an integer or a decimal among them), including a column whose type
 scratchdb cannot read in one file and can in another, SHALL fail with
 category `binding` and a message containing both files' paths and the
@@ -682,6 +729,11 @@ a query uses it. Within one file, column names that differ only in case
 remain separate columns.
 
 Fixtures for this requirement (in `testdata/`):
+- `list_widen/1.parquet`: `l` a list of `INT32`, row `([1, NULL])`;
+  `list_widen/2.parquet`: `l` a list of `INT64`, row
+  `([9223372036854775807])`.
+- `list_clash/1.parquet`: `l` a list of `INT32`, row `([1])`;
+  `list_clash/2.parquet`: `l INT32`, row `(1)`.
 - `evolve/2024.parquet`: `id INT32 REQUIRED`, `region STRING`,
   `amount DECIMAL(9,2)` (`INT32`); rows `(1, 'eu', 10.50)`,
   `(2, 'us', 20.00)`.
@@ -741,6 +793,14 @@ Fixtures for this requirement (in `testdata/`):
 - **WHEN** the query `SELECT * FROM read_parquet('testdata/float_int/*.parquet')` is executed
 - **THEN** an error with category `binding` is returned and its message contains `float_int/1.parquet`, `float_int/2.parquet` and `x`
 
+#### Scenario: List columns widen their elements
+- **WHEN** the query `SELECT l, typeof(l) FROM 'testdata/list_widen/*.parquet' ORDER BY filename` is executed
+- **THEN** the result rows are `('[1, NULL]', 'BIGINT[]')`, `('[9223372036854775807]', 'BIGINT[]')` in that order
+
+#### Scenario: A list and a scalar do not combine
+- **WHEN** the query `SELECT * FROM 'testdata/list_clash/*.parquet'` is executed
+- **THEN** an error with category `binding` is returned and its message contains `list_clash/1.parquet`, `list_clash/2.parquet` and `l`
+
 ### Requirement: Source file column
 A table read from Parquet files SHALL have a virtual column `filename` of type
 `VARCHAR` holding, for each row, the path of the file it came from as matched
@@ -799,8 +859,11 @@ read as unsigned; a `REAL` or `DOUBLE` bound that is NaN SHALL NOT skip
 anything, and -0.0 and +0.0 SHALL count as equal. Statistics of `DATE`,
 `TIME` and `TIMESTAMP` columns SHALL be read in the column's unit and
 converted as its values are (nanoseconds rounded); a bound outside the
-type's range SHALL NOT skip anything. Statistics of `INT96` columns SHALL
-NOT be used (their order is undefined in the Parquet format).
+type's range SHALL NOT skip anything. Statistics of `BYTEA` columns SHALL
+compare byte by byte as unsigned numbers, as `BYTEA` values do. Statistics
+of `INT96` columns SHALL NOT be used (their order is undefined in the
+Parquet format), nor those of list columns (they describe the elements, not
+the lists).
 
 Fixtures for this requirement (in `testdata/`): `pruning.parquet`, 2,000 rows
 in two row groups of 1,000, uncompressed, with statistics: `n INT64
@@ -810,7 +873,8 @@ REQUIRED` 0 to 1999 in order; `s STRING` `'v'` followed by `n` as five digits;
 `n + 2147483648`; `ul UINT64` `n + 9223372036854775808`; `f FLOAT`
 `n * 0.5`; `dt DATE` `2024-01-01` plus `n` days; `ts TIMESTAMP(MILLIS)` (not
 adjusted to UTC) `2024-01-01 00:00:00` plus `n` hours; `tm TIME(MICROS)`
-(not adjusted to UTC) `n` seconds after midnight. After
+(not adjusted to UTC) `n` seconds after midnight; `bin BYTE_ARRAY`
+(no annotation) `n` as two bytes, big-endian. After
 writing, the bytes of every column chunk of the second row group are
 overwritten with `0xAB`, so reading any of them fails with category `io`,
 while the footer and its statistics are intact. `garbage/good.parquet`
@@ -861,6 +925,10 @@ overwritten with `0xAB`.
 #### Scenario: Small, unsigned and float columns skip a row group
 - **WHEN** the queries `SELECT n FROM 'testdata/pruning.parquet' WHERE t < -998`, `... WHERE u < 2147483650`, `... WHERE ul <= 9223372036854775809` and `... WHERE f <= 0.5` (all over `'testdata/pruning.parquet'`) are executed
 - **THEN** each returns `(0)`, `(1)` in that order
+
+#### Scenario: Binary columns skip a row group
+- **WHEN** the queries `SELECT n FROM 'testdata/pruning.parquet' WHERE bin < X'0002'` and `... WHERE bin BETWEEN '\x0001' AND '\x0002'` (over `'testdata/pruning.parquet'`) are executed
+- **THEN** they return `(0)`, `(1)`; and `(1)`, `(2)` respectively
 
 ### Requirement: Hive partition columns
 A table read from a quoted path or `read_parquet` SHALL have a partition
@@ -1084,4 +1152,65 @@ tables.
 #### Scenario: Reading past the limit's rows fails
 - **WHEN** `SELECT n FROM 'testdata/pruning.parquet' LIMIT 1001` and `SELECT n FROM 'testdata/pruning.parquet' ORDER BY n LIMIT 3` are executed
 - **THEN** each fails with category `io`
+
+### Requirement: Parquet list columns
+The system SHALL read a Parquet `LIST` column whose elements are of a
+type of "Parquet type mapping", or are themselves such lists, as `T[]`: a NULL
+list where the list is NULL, the empty list `[]` where it has no
+elements, and NULL elements where an element is NULL (see the `sql-types`
+spec, "List values"). The system SHALL read the standard three-level form
+(`<repetition> group <name> (LIST) { repeated group list { <repetition>
+<element> } }`, whatever the names of the middle group and the element)
+and the legacy forms of the Parquet format's backward-compatibility
+rules whose elements are not structs: a `LIST` group whose repeated child
+is a primitive field (the elements, `REQUIRED`), and a repeated primitive
+field without a `LIST` annotation (a `REQUIRED` list of `REQUIRED`
+elements). A `REQUIRED` list or element is never NULL. A list whose
+elements are structs or maps, also through a repeated group with several
+fields or one named `array` or `<name>_tuple`, and a `MAP` column SHALL
+stay unsupported columns (see "Parquet type mapping"), with messages
+naming `LIST<STRUCT>`, `LIST<MAP>` or `MAP`.
+
+Fixtures for this requirement (in `testdata/`): `lists.parquet` (see the
+`sql-types` spec, "List values"); `lists_legacy.parquet`, columns `n INT64
+REQUIRED`, `two` an `OPTIONAL` `LIST` group whose repeated child is
+`INT32`, and `bare` a repeated `INT32` without annotation; rows `(1, [1,
+2], [1, 2])`, `(2, [], [])`, `(3, NULL, [3])`; `lists_unsupported.parquet`,
+columns `n INT64 REQUIRED`, `ls` a list of structs `{a INT32}`, `m` a map
+of `STRING` to `INT32`, and `l` a list of `INT32`; row `(1, [{a: 1}], {'k':
+1}, [1])`.
+
+#### Scenario: Every element type
+- **WHEN** the query `SELECT n, i, s, nn, d, bb, r FROM 'testdata/lists.parquet'` is executed
+- **THEN** the result rows are `(1, '[1, 2, 3]', '[''a'', ''b c'']', '[[1], [2, 3]]', '[''2024-01-15'', ''2024-02-29'']', '[''\xab'', ''\x'']', '[1]')`, `(2, '[]', '[]', '[]', '[]', '[]', '[]')`, `(3, NULL, NULL, NULL, NULL, NULL, '[2, 3]')`, `(4, '[NULL, -5]', '[NULL, ''it''''s'', '''']', '[NULL, [], [NULL]]', '[NULL]', '[NULL]', '[4]')` in that order (list text as in the `sql-types` spec, "List text")
+
+#### Scenario: Legacy list forms
+- **WHEN** the query `SELECT n, two, bare, typeof(two), typeof(bare) FROM 'testdata/lists_legacy.parquet'` is executed
+- **THEN** the result rows are `(1, '[1, 2]', '[1, 2]', 'INTEGER[]', 'INTEGER[]')`, `(2, '[]', '[]', 'INTEGER[]', 'INTEGER[]')`, `(3, NULL, '[3]', 'INTEGER[]', 'INTEGER[]')` in that order
+
+#### Scenario: Lists of structs and maps stay unsupported
+- **WHEN** the queries `SELECT ls FROM 'testdata/lists_unsupported.parquet'`, `SELECT m FROM 'testdata/lists_unsupported.parquet'` and `SELECT n, l FROM 'testdata/lists_unsupported.parquet'` are executed
+- **THEN** the first fails with category `binding` and a message containing `ls` and `LIST<STRUCT>`, the second with category `binding` and a message containing `m` and `MAP`, and the third returns `(1, '[1]')`
+
+#### Scenario: Counting NULL lists
+- **WHEN** the query `SELECT count(*) FROM 'testdata/lists_long.parquet' WHERE l IS NULL` is executed
+- **THEN** the result is the single row `(455)`
+
+### Requirement: Paths that are not valid UTF-8
+The system SHALL replace invalid UTF-8 in paths (possible on Linux;
+macOS file systems refuse such names): the `filename` column (see
+"Source file column") and Hive partition keys and values (see "Partition
+value text", after `%` decoding) replace each maximal invalid
+subsequence by U+FFFD (`�`), as Unicode recommends and Rust's
+`to_string_lossy` does, so `VARCHAR` values are valid UTF-8 (decided
+2026-12-04). The query SHALL NOT fail because of such a path, and the
+file SHALL still be read. A `%` escape whose decoded bytes are not valid
+UTF-8 keeps its text as written (see "Partition value text"), so it never
+needs a replacement. DuckDB 2.0.1 fails the query on a partition value
+that is not valid UTF-8 (tested); ClickHouse passes such bytes through in
+`_path` and `_file` (from documentation).
+
+#### Scenario: A partition directory that is not UTF-8
+- **WHEN** on Linux the directories `<tmp>/t/region=M\xFCnchen/` and `<tmp>/t/k\xFF=1/` (where `\xFC` and `\xFF` are single bytes) each hold a copy of `testdata/glob/a.parquet` (column `f`, row `('a')`), and the queries `SELECT f, region, filename FROM '<tmp>/t/region=*/*.parquet'` and `SELECT * FROM '<tmp>/t/k*/*.parquet'` are executed
+- **THEN** the first returns `('a', 'M�nchen', '<tmp>/t/region=M�nchen/a.parquet')` and the second has the columns `f` and `k�` and the row `('a', 1)`
 

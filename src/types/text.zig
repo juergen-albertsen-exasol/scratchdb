@@ -92,7 +92,117 @@ pub fn writeFloat(comptime F: type, w: *Writer, x: F) Writer.Error!void {
     try w.print("{d}", .{abs_exp});
 }
 
+/// A `BYTEA` value: `\x` and two lower-case hexadecimal digits per byte
+/// (PostgreSQL's hex format; sql-types spec, "Binary string text").
+pub fn writeBytea(w: *Writer, bytes: []const u8) Writer.Error!void {
+    try w.writeAll("\\x");
+    const digits = "0123456789abcdef";
+    for (bytes) |c| {
+        try w.writeByte(digits[c >> 4]);
+        try w.writeByte(digits[c & 0x0f]);
+    }
+}
+
+/// Text as `BYTEA`: after `\x`, two hexadecimal digits per byte (either
+/// case, nothing else); any other text is its own bytes, returned as is.
+pub fn parseBytea(arena: std.mem.Allocator, s: []const u8) error{ InvalidText, OutOfMemory }![]const u8 {
+    if (!std.mem.startsWith(u8, s, "\\x")) return s;
+    const hex = s[2..];
+    if (hex.len % 2 != 0) return error.InvalidText;
+    const out = try arena.alloc(u8, hex.len / 2);
+    for (out, 0..) |*o, i| {
+        const hi = std.fmt.charToDigit(hex[2 * i], 16) catch return error.InvalidText;
+        const lo = std.fmt.charToDigit(hex[2 * i + 1], 16) catch return error.InvalidText;
+        o.* = hi << 4 | lo;
+    }
+    return out;
+}
+
+/// `bytes`, or when it is not valid UTF-8, a copy in `a` with every
+/// maximal invalid subsequence replaced by U+FFFD (Unicode's "substitution
+/// of maximal subparts", as Rust's `to_string_lossy` and the WHATWG decoder
+/// do): a byte that cannot start a sequence is one replacement, a
+/// truncated sequence is one replacement for all its bytes.
+pub fn sanitizeUtf8(a: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]const u8 {
+    if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
+    var out: std.ArrayList(u8) = try .initCapacity(a, bytes.len + 8);
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const lead = bytes[i];
+        const len: usize = switch (lead) {
+            0x00...0x7f => 1,
+            0xc2...0xdf => 2,
+            0xe0...0xef => 3,
+            0xf0...0xf4 => 4,
+            else => 0,
+        };
+        var k: usize = 1;
+        if (len > 1) {
+            while (k < len and i + k < bytes.len and continues(lead, k, bytes[i + k])) k += 1;
+        }
+        if (len != 0 and k == len) {
+            try out.appendSlice(a, bytes[i..][0..len]);
+        } else {
+            try out.appendSlice(a, "\u{FFFD}");
+        }
+        i += k;
+    }
+    return out.items;
+}
+
+/// Whether `b` may be byte `pos` (1 to 3) of a sequence led by `lead`
+/// (Unicode's table of well-formed byte sequences).
+fn continues(lead: u8, pos: usize, b: u8) bool {
+    if (pos == 1) return switch (lead) {
+        0xe0 => b >= 0xa0 and b <= 0xbf,
+        0xed => b >= 0x80 and b <= 0x9f,
+        0xf0 => b >= 0x90 and b <= 0xbf,
+        0xf4 => b >= 0x80 and b <= 0x8f,
+        else => b >= 0x80 and b <= 0xbf,
+    };
+    return b >= 0x80 and b <= 0xbf;
+}
+
 const testing = std.testing;
+
+test "invalid UTF-8 replaced by maximal subparts" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const r = "\u{FFFD}";
+    const valid = "M\u{FC}nchen \u{20AC} \u{1F600}";
+    try testing.expect((try sanitizeUtf8(a, valid)).ptr == valid.ptr);
+    try testing.expectEqualStrings("M" ++ r ++ "nchen", try sanitizeUtf8(a, "M\xFCnchen"));
+    try testing.expectEqualStrings("k" ++ r, try sanitizeUtf8(a, "k\xFF"));
+    // A truncated three-byte sequence is one replacement.
+    try testing.expectEqualStrings("a" ++ r ++ "b", try sanitizeUtf8(a, "a\xE2\x82b"));
+    try testing.expectEqualStrings(r, try sanitizeUtf8(a, "\xE2\x82"));
+    // Continuation bytes alone, overlong leads and surrogates: one each.
+    try testing.expectEqualStrings(r ++ r, try sanitizeUtf8(a, "\x80\xBF"));
+    try testing.expectEqualStrings(r ++ r, try sanitizeUtf8(a, "\xC0\xAF"));
+    try testing.expectEqualStrings(r ++ r ++ r, try sanitizeUtf8(a, "\xED\xA0\x80"));
+    try testing.expectEqualStrings(r ++ "x", try sanitizeUtf8(a, "\xF0\x9F\x98x"));
+    try testing.expectEqualStrings(r ++ r ++ r ++ r, try sanitizeUtf8(a, "\xF5\x80\x80\x80"));
+}
+
+test "BYTEA text" {
+    try expectText("\\xab0161", writeBytea, .{"\xab\x01a"});
+    try expectText("\\x", writeBytea, .{""});
+    try expectText("\\x00ff", writeBytea, .{"\x00\xff"});
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try testing.expectEqualSlices(u8, "\xab\x01", try parseBytea(a, "\\xAB01"));
+    try testing.expectEqualSlices(u8, "\xab\x01", try parseBytea(a, "\\xab01"));
+    try testing.expectEqualSlices(u8, "", try parseBytea(a, "\\x"));
+    try testing.expectEqualSlices(u8, "abc", try parseBytea(a, "abc"));
+    try testing.expectEqualSlices(u8, "", try parseBytea(a, ""));
+    try testing.expectEqualSlices(u8, " \\xab", try parseBytea(a, " \\xab"));
+    try testing.expectEqualSlices(u8, "\\X01", try parseBytea(a, "\\X01"));
+    try testing.expectError(error.InvalidText, parseBytea(a, "\\xabc"));
+    try testing.expectError(error.InvalidText, parseBytea(a, "\\xzz"));
+    try testing.expectError(error.InvalidText, parseBytea(a, "\\x ab"));
+}
 
 fn expectText(expected: []const u8, comptime f: anytype, args: anytype) !void {
     var buf: [64]u8 = undefined;

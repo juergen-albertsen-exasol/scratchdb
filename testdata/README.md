@@ -20,6 +20,7 @@ of up to 18 digits stored as `INT32`/`INT64`.
 | `people_brotli.parquet` | as `people.parquet` | as `people.parquet` | Brotli |
 | `people_gzip.parquet` | as `people.parquet` | as `people.parquet` | gzip |
 | `people_zstd.parquet` | as `people.parquet` | as `people.parquet` | zstd |
+| `people_lz4.parquet` | as `people.parquet` | as `people.parquet` | `LZ4_RAW` (pyarrow's `lz4`) |
 | `unknown_encoding.parquet` | as `people.parquet` | as `people.parquet` | the bytes of `people_uncompressed.parquet` with the encoding of the `name` column's data page header rewritten from `PLAIN` to `ALP` (10), one byte |
 | `encodings.parquet` | `n INT64 REQUIRED` and 28 `OPTIONAL` columns in seven stems (`i` INT32, `l` INT64, `d` DOUBLE, `s` STRING, `b` BOOLEAN, `x` DECIMAL(38,10) as FIXED_LEN_BYTE_ARRAY(16), `y` DECIMAL(9,2) as INT32), each stem once `PLAIN` and once per encoding its suffix names: `_dict` dictionary, `_delta` `DELTA_BINARY_PACKED`, `_dlba` `DELTA_LENGTH_BYTE_ARRAY`, `_dba` `DELTA_BYTE_ARRAY`, `_bss` `BYTE_STREAM_SPLIT`, `_rle` `RLE`; plus `r_dict STRING` | 1,000 rows, `n` 0–999; columns of one stem hold the same values (formulas in the `parquet-reader` spec, "Parquet encodings and codecs") | row groups of 600 rows, pages of about 4 KiB, no statistics |
 | `encodings_v2.parquet` | as `encodings.parquet` | as `encodings.parquet` | as `encodings.parquet`, data page v2 and zstd |
@@ -48,7 +49,7 @@ of up to 18 digits stored as `INT32`/`INT64`.
 | `widen_time/1.parquet`, `widen_time/2.parquet` | `k DATE`; `k TIMESTAMP(MICROS)` | `(2024-01-15)`; `(2024-01-16 10:00:00)` | defaults; a date and a timestamp combine to `TIMESTAMP` |
 | `date_int/1.parquet`, `date_int/2.parquet` | `k DATE`; `k INT32` | `(2024-01-15)`; `(1)` | defaults; a date and an integer do not combine |
 | `filename_column.parquet` | `filename STRING` | `('inside')` | defaults |
-| `pruning.parquet` | `n INT64 REQUIRED, s STRING, d DOUBLE, x DECIMAL(38,10)` (FIXED_LEN_BYTE_ARRAY(16)), `b BOOLEAN, z INT32, t INT16, u UINT32, ul UINT64, f FLOAT, dt DATE, ts TIMESTAMP(MILLIS), tm TIME(MICROS)` | 2,000 rows: `n` 0–1999, `s` `'v'` and `n` in five digits, `d` `n * 0.5`, `x` `n`, `b` `n < 1000`, `z` `n` below 1000, else NULL, `t` `n - 1000`, `u` `n + 2147483648`, `ul` `n + 9223372036854775808`, `f` `n * 0.5`, `dt` `2024-01-01` plus `n` days, `ts` `2024-01-01 00:00:00` plus `n` hours, `tm` `n` seconds after midnight (pyarrow writes no deprecated `min`/`max` for `u` and `ul`, and `-0.0` as the minimum of `f` in the first row group) | uncompressed, row groups of 1,000, statistics; then every column chunk of the second row group overwritten with `0xAB` (footer intact), so reading it fails |
+| `pruning.parquet` | `n INT64 REQUIRED, s STRING, d DOUBLE, x DECIMAL(38,10)` (FIXED_LEN_BYTE_ARRAY(16)), `b BOOLEAN, z INT32, t INT16, u UINT32, ul UINT64, f FLOAT, dt DATE, ts TIMESTAMP(MILLIS), tm TIME(MICROS), bin BYTE_ARRAY` (no annotation) | 2,000 rows: `n` 0–1999, `s` `'v'` and `n` in five digits, `d` `n * 0.5`, `x` `n`, `b` `n < 1000`, `z` `n` below 1000, else NULL, `t` `n - 1000`, `u` `n + 2147483648`, `ul` `n + 9223372036854775808`, `f` `n * 0.5`, `dt` `2024-01-01` plus `n` days, `ts` `2024-01-01 00:00:00` plus `n` hours, `tm` `n` seconds after midnight, `bin` `n` as two bytes, big-endian (pyarrow writes no deprecated `min`/`max` for `u` and `ul`, and `-0.0` as the minimum of `f` in the first row group) | uncompressed, row groups of 1,000, statistics; then every column chunk of the second row group overwritten with `0xAB` (footer intact), so reading it fails |
 | `garbage/good.parquet` | `n INT64` | `(1)`, `(2)`, `(3)` | statistics |
 | `garbage/broken.parquet` | `n INT64` | `(4)`, `(5)`, `(6)` before damage | statistics; its column chunk overwritten with `0xAB` (footer intact) |
 | `hive/sales/year=…/region=…/part-0.parquet` | `id INT32, amount INT64` | `year=2024/region=eu` `(1,10)`, `year=2024/region=us` `(2,20)`, `year=2025/region=eu` `(3,30)`, `year=__HIVE_DEFAULT_PARTITION__/region=us` `(4,40)` | defaults; Hive partition directories, one NULL partition |
@@ -58,6 +59,14 @@ of up to 18 digits stored as `INT32`/`INT64`.
 | `hive/types/…` | `id INT32` | `int/n=-3` `(2)`, `int/n=1` `(1)`, `int/n=__HIVE_DEFAULT_PARTITION__` `(3)`; `zero/m=01` `(1)`, `zero/m=10` `(2)`; `big/g=1` `(1)`, `big/g=99999999999999999999` `(2)`; `dec/d=1.5` `(1)`, `dec/d=2` `(2)`; `date/c=2024-01-15` `(1)`; `ts/t=2024-01-15 10%3A30%3A00` `(1)`, `ts/t=2024-01-16` `(2)`; `baddate/c=2024-02-30` `(1)`, `baddate/c=2024-02-28` `(2)`; `nulls/k=__HIVE_DEFAULT_PARTITION__` `(1)` (each `<dir>/x.parquet`) | defaults; partition value type inference |
 | `hive/text/v=…/x.parquet`, `hive/key/my%20key=1/x.parquet` | `id INT32` | `v=a%2Fb%20c` `(1)`, `v=%C3%A4` `(2)`, `v=a%zz` `(3)`, `v=a+b` `(4)`, `v=%FF` `(5)`, `v=` `(6)`, `v=NULL` `(7)`; `key/…` `(1)` | defaults; escapes, empty value, the text `NULL`, an escaped key |
 | `hive/garbage/year=2024/good.parquet`, `hive/garbage/year=2025/broken.parquet`, `hive/garbage/nokey/broken.parquet` | `n INT64` | `(1)`, `(2)`, `(3)`; `(4)`, `(5)`, `(6)` before damage (both `broken`) | statistics; both `broken.parquet` with their column chunk overwritten with `0xAB` (footer intact) |
+| `binary.parquet` | `n INT64 REQUIRED, b BYTE_ARRAY, f FIXED_LEN_BYTE_ARRAY(4), raw BYTE_ARRAY` (no annotations) | `(1, 00ff, deadbeef, fffe)`, `(2, empty, 00000001, NULL)`, `(3, 'abc', 'abcd', NULL)`, `(4, NULL, NULL, NULL)` | defaults; `raw` is not UTF-8 |
+| `lists.parquet` | `n INT64 REQUIRED`; `i` list of `INT32`, `s` of `STRING`, `nn` of lists of `INT64`, `d` of `DATE`, `bb` of `BYTE_ARRAY`, lists and elements `OPTIONAL`; `r` list of `INT32`, list and elements `REQUIRED` | the four rows of the `sql-types` spec ("List values") | defaults (three-level lists, `list`/`element`) |
+| `lists_long.parquet` | `n INT64 REQUIRED`, `l` list of `INT64` | `n` 0–4999; `l` NULL where `n % 11 = 0`, else the `n % 7` values `n`, `n + 1`, … | row groups of 3,000 rows, pages of about 1 KiB |
+| `lists_long_v2.parquet`, `lists_long_lz4.parquet` | as `lists_long.parquet` | as `lists_long.parquet` | as `lists_long.parquet`; data page v2 and zstd, and `LZ4_RAW` |
+| `lists_legacy.parquet` | `n INT64 REQUIRED`; `two` an `OPTIONAL` `LIST` group whose repeated child is `INT32`; `bare` a repeated `INT32` without annotation | `(1, [1, 2], [1, 2])`, `(2, [], [])`, `(3, NULL, [3])` | written as three-level lists with `REQUIRED` elements, then the footer rewritten (`lists_legacy_footer`): the middle groups removed, the leaves made `REPEATED`, `path_in_schema` updated (the levels stay the same) |
+| `lists_unsupported.parquet` | `n INT64 REQUIRED`, `ls` list of struct `{a INT32}`, `m` map `STRING` → `INT32`, `l` list of `INT32` | `(1, [{a: 1}], {'k': 1}, [1])` | defaults |
+| `list_widen/1.parquet`, `list_widen/2.parquet` | `l` list of `INT32`; `l` list of `INT64` | `([1, NULL])`; `([9223372036854775807])` | defaults; list elements widen across files |
+| `list_clash/1.parquet`, `list_clash/2.parquet` | `l` list of `INT32`; `l INT32` | `([1])`; `(1)` | defaults; a list and a scalar do not combine |
 | `not_parquet.parquet` | plain text | — | raw bytes |
 | `corrupt.parquet` | `PAR1` magic at both ends around a truncated footer | — | raw bytes |
 
@@ -78,8 +87,9 @@ git checkout FETCH_HEAD
 ```
 
 Left out on purpose: encrypted files, files with only nested, timestamp or
-`INT96` columns, LZ4 and Brotli files, the tiny-pages files, and
-`bad_data/variants/` (a logical type the reader does not map).
+`INT96` columns, Brotli files and the other LZ4 files, the tiny-pages files, and
+`bad_data/variants/` (a logical type the reader does not map). The LZ4 and
+list files were added at the same commit in step 5.4.1.
 
 | File (`data/` in the source) | Writer (`created_by`; — if none) | Covers |
 |---|---|---|
@@ -101,6 +111,14 @@ Left out on purpose: encrypted files, files with only nested, timestamp or
 | `nulls.snappy.parquet` | parquet-mr | a struct column (unsupported type) |
 | `page_v2_empty_compressed.parquet` | Arrow C++ | a v2 zstd page that decompresses to zero bytes |
 | `rle_boolean_encoding.parquet` | — | `RLE` booleans, gzip |
+| `lz4_raw_compressed.parquet`, `lz4_raw_compressed_larger.parquet` | Arrow C++ | `LZ4_RAW` pages, small and 10,000 strings |
+| `hadoop_lz4_compressed.parquet` | Arrow C++ | the deprecated Hadoop-framed `LZ4` codec (unsupported) |
+| `list_columns.parquet` | Arrow C++ | three-level lists (`list`/`item`) of `INT64` and `STRING` with NULL lists and elements |
+| `nested_lists.snappy.parquet` | parquet-mr | lists of lists of lists of `STRING` |
+| `null_list.parquet` | Arrow C++ | an empty list of `INT32` with the `UNKNOWN` (always NULL) logical type (unsupported) |
+| `old_list_structure.parquet` | parquet-mr | a legacy two-level list of lists (`array` groups) |
+| `repeated_primitive_no_list.parquet` | — | repeated primitives without `LIST`, also inside a struct (unsupported) |
+| `repeated_no_annotation.parquet` | — | a repeated group of two fields inside a struct (unsupported) |
 
 | File (`bad_data/` in the source) | Damage (from the source's README) |
 |---|---|

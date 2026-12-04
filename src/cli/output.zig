@@ -145,26 +145,39 @@ fn writeJson(a: std.mem.Allocator, w: *Writer, r: *const Result) Error!void {
             if (i > 0) try w.writeByte(',');
             try writeJsonString(w, c.name);
             try w.writeByte(':');
-            const v = it.value(i);
-            switch (v) {
-                .null => try w.writeAll("null"),
-                .varchar => |s| try writeJsonString(w, s),
-                else => {
-                    const text = (try cellText(a, v, c.type, r.time_zone)).?;
-                    switch (c.type.family()) {
-                        // Dates, times and intervals as strings of their
-                        // value text, as DuckDB writes them.
-                        .datetime, .time, .interval => try writeJsonString(w, text),
-                        // Numbers (decimals with their exact digits) and
-                        // booleans as their value text, which is valid JSON.
-                        else => try w.writeAll(text),
-                    }
-                },
-            }
+            try writeJsonValue(a, w, it.value(i), c.type, r.time_zone);
         }
         try w.writeByte('}');
     }
     try w.writeAll("]\n");
+}
+
+/// A value as JSON: `null`; numbers and booleans as their value text;
+/// lists as arrays of their elements, as DuckDB 2.0.1 writes them; every
+/// other value as a string of its value text.
+fn writeJsonValue(a: std.mem.Allocator, w: *Writer, v: Value, t: types.SqlType, zone: types.Zone) Error!void {
+    switch (v) {
+        .null => try w.writeAll("null"),
+        .list => |l| {
+            try w.writeByte('[');
+            for (0..l.len) |i| {
+                if (i > 0) try w.writeByte(',');
+                try writeJsonValue(a, w, l.element(@intCast(i)), t.list.*, zone);
+            }
+            try w.writeByte(']');
+        },
+        else => {
+            const text = (try cellText(a, v, t, zone)).?;
+            switch (t.family()) {
+                // Numbers (decimals with their exact digits) and booleans
+                // as their value text, which is valid JSON.
+                .numeric, .boolean => try w.writeAll(text),
+                // Text, binary strings, dates, times and intervals as
+                // strings of their value text, as DuckDB writes them.
+                else => try writeJsonString(w, text),
+            }
+        },
+    }
 }
 
 // Tests

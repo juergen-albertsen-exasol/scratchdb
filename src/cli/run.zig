@@ -296,6 +296,26 @@ test "timestamps with time zone in every format" {
     try expectRun(&.{ "--format", "csv", "-c", "SET TimeZone = 'Asia/Tokyo'; SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AS t; SET TimeZone = 'UTC'; SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AS t" }, "", 0, "t\n2024-07-01 21:00:00+09\n\nt\n2024-07-01 12:00:00+00\n");
 }
 
+test "Binary strings and lists in table output" {
+    try expectRun(&.{ "-c", "SELECT X'AB01' AS b, i FROM 'testdata/lists.parquet' WHERE n = 1" }, "", 0,
+        \\+--------+-----------+
+        \\| b      | i         |
+        \\+--------+-----------+
+        \\| \xab01 | [1, 2, 3] |
+        \\+--------+-----------+
+        \\
+    );
+}
+
+test "Binary strings and lists in CSV output" {
+    try expectRun(&.{ "--format", "csv", "-c", "SELECT X'AB01' AS b, i, r FROM 'testdata/lists.parquet' WHERE n = 1 OR n = 3 ORDER BY n" }, "", 0, "b,i,r\n\\xab01,\"[1, 2, 3]\",[1]\n\\xab01,,\"[2, 3]\"\n");
+}
+
+test "Binary strings and lists in JSON output" {
+    try expectRun(&.{ "--format", "json", "-c", "SELECT i, s, nn, d, bb FROM 'testdata/lists.parquet' WHERE n = 1 OR n = 3 ORDER BY n" }, "", 0, "[{\"i\":[1,2,3],\"s\":[\"a\",\"b c\"],\"nn\":[[1],[2,3]],\"d\":[\"2024-01-15\",\"2024-02-29\"],\"bb\":[\"\\\\xab\",\"\\\\x\"]},{\"i\":null,\"s\":null,\"nn\":null,\"d\":null,\"bb\":null}]\n");
+    try expectRun(&.{ "--format", "json", "-c", "SELECT X'0A' AS b, s FROM 'testdata/lists.parquet' WHERE n = 4" }, "", 0, "[{\"b\":\"\\\\x0a\",\"s\":[null,\"it's\",\"\"]}]\n");
+}
+
 test "-c with a terminal on stdin runs no shell" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();

@@ -80,3 +80,14 @@ SELECT k, typeof(k) FROM read_parquet('testdata/widen_time/*.parquet')
 
 query error Error \[binding\]: .*date_int/1\.parquet.*date_int/2\.parquet|.*date_int/2\.parquet.*date_int/1\.parquet
 SELECT * FROM read_parquet('testdata/date_int/*.parquet')
+
+# Scenario: List columns widen their elements
+query ?T
+SELECT l, typeof(l) FROM 'testdata/list_widen/*.parquet' ORDER BY filename
+----
+[1, NULL] BIGINT[]
+[9223372036854775807] BIGINT[]
+
+# Scenario: A list and a scalar do not combine
+statement error Error \[binding\]: .*list_clash/1\.parquet.*list_clash/2\.parquet.*l
+SELECT * FROM 'testdata/list_clash/*.parquet'

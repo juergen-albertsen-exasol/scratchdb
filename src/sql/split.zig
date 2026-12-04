@@ -101,6 +101,7 @@ test "splits at semicolons" {
 test "semicolons in strings, quoted names and comments" {
     try expectSplit("SELECT 'x;y' AS s; -- a; comment", &.{"SELECT 'x;y' AS s"});
     try expectSplit("SELECT 1 AS \"a;b\"; /* ; */ SELECT 2", &.{ "SELECT 1 AS \"a;b\"", "SELECT 2" });
+    try expectSplit("SELECT X';' AS b; SELECT x'0a'", &.{ "SELECT X';' AS b", "SELECT x'0a'" });
 }
 
 test "empty statements are dropped" {

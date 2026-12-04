@@ -45,6 +45,8 @@ pub fn hashValue(v: *const Vector, row: u32, seed: u64) u64 {
             const x = types.interval.normalized(d[s]);
             break :blk mix(seed, std.mem.asBytes(&x));
         },
+        // Lists are never keys: the binder refuses them (design D7).
+        .list => mix(seed, std.mem.asBytes(&null_hash)),
     };
 }
 
@@ -90,6 +92,8 @@ pub fn equalAt(x: *const Vector, i: u32, y: *const Vector, j: u32) bool {
         },
         .string => |d| std.mem.eql(u8, d[a].slice(), y.data.string[b].slice()),
         .interval => |d| types.interval.compare(d[a], y.data.interval[b]) == .eq,
+        // Never keys (design D7).
+        .list => false,
     };
 }
 

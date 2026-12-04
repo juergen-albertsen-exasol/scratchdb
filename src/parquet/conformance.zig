@@ -65,7 +65,7 @@ const Opened = struct {
                 .f32 => .{ .f32 = try a.alloc(f32, rows) },
                 .f64 => .{ .f64 = try a.alloc(f64, rows) },
                 .string => .{ .string = try a.alloc(StringView, rows) },
-                .none, .interval => return error.TestUnexpectedResult,
+                .none, .interval, .list => return error.TestUnexpectedResult,
             },
         };
         @memset(out.validity, 0);
@@ -296,8 +296,9 @@ test "byte_stream_split.zstd.parquet and byte_stream_split_extended.gzip.parquet
         }
         compared += 1;
     }
-    // float, double, int32, int64 and the decimal; FLOAT16 is unsupported.
-    try testing.expectEqual(5, compared);
+    // float, double, int32, int64, the decimal and the binary
+    // FIXED_LEN_BYTE_ARRAY (step 5.4.1); FLOAT16 is unsupported.
+    try testing.expectEqual(6, compared);
 }
 
 test "Impala files with dictionary pages" {
@@ -423,18 +424,23 @@ fn readEverything(name: []const u8, bytes: []const u8, step: u32) !void {
     var validity: [2048 / 64]u64 = undefined;
     for (f.columns, 0..) |c, ci| {
         if (c.kind != .supported) continue;
-        const out: file.Output = .{ .validity = &validity, .data = switch (c.kind.supported.type.physical()) {
-            .boolean => .{ .boolean = try a.alloc(u8, 2048) },
-            .i8 => .{ .i8 = try a.alloc(i8, 2048) },
-            .i16 => .{ .i16 = try a.alloc(i16, 2048) },
-            .i32 => .{ .i32 = try a.alloc(i32, 2048) },
-            .i64 => .{ .i64 = try a.alloc(i64, 2048) },
-            .i128 => .{ .i128 = try a.alloc(i128, 2048) },
-            .f32 => .{ .f32 = try a.alloc(f32, 2048) },
-            .f64 => .{ .f64 = try a.alloc(f64, 2048) },
-            .string => .{ .string = try a.alloc(StringView, 2048) },
-            .none, .interval => continue,
-        } };
+        const out: file.Output = .{
+            .validity = &validity,
+            .data = switch (c.kind.supported.type.physical()) {
+                .boolean => .{ .boolean = try a.alloc(u8, 2048) },
+                .i8 => .{ .i8 = try a.alloc(i8, 2048) },
+                .i16 => .{ .i16 = try a.alloc(i16, 2048) },
+                .i32 => .{ .i32 = try a.alloc(i32, 2048) },
+                .i64 => .{ .i64 = try a.alloc(i64, 2048) },
+                .i128 => .{ .i128 = try a.alloc(i128, 2048) },
+                .f32 => .{ .f32 = try a.alloc(f32, 2048) },
+                .f64 => .{ .f64 = try a.alloc(f64, 2048) },
+                .string => .{ .string = try a.alloc(StringView, 2048) },
+                .none, .interval => continue,
+                // Read by readLists into the arena.
+                .list => .{ .boolean = &.{} },
+            },
+        };
         groups: for (0..f.row_groups.len) |g| {
             var r = file.ColumnReader.initWhole(&f, bytes, ci, g, testing.allocator, &d) catch |err| switch (err) {
                 error.Sql => break :groups,
@@ -445,7 +451,10 @@ fn readEverything(name: []const u8, bytes: []const u8, step: u32) !void {
             while (left > 0) {
                 const n: u32 = @intCast(@min(step, left));
                 @memset(&validity, 0);
-                r.read(n, out, 0) catch |err| switch (err) {
+                const read: file.Error!void = if (c.kind.supported.list != null) blk: {
+                    _ = r.readLists(a, n) catch |err| break :blk err;
+                } else r.read(n, out, 0);
+                read catch |err| switch (err) {
                     error.Sql => {
                         try testing.expectEqual(types.Category.io, d.category);
                         break :groups;
@@ -471,13 +480,105 @@ const all_files = [_][]const u8{
     "rle_boolean_encoding.parquet",                 "bad_data/ARROW-GH-41317.parquet",              "bad_data/ARROW-GH-41321.parquet",
     "bad_data/ARROW-GH-43605.parquet",              "bad_data/ARROW-GH-45185.parquet",              "bad_data/ARROW-GH-47662.parquet",
     "bad_data/ARROW-RS-GH-11261-FLBA-DICT.parquet", "bad_data/ARROW-RS-GH-6229-DICTHEADER.parquet", "bad_data/ARROW-RS-GH-6229-LEVELS.parquet",
-    "bad_data/PARQUET-1481.parquet",
+    "bad_data/PARQUET-1481.parquet",                "lz4_raw_compressed.parquet",                   "lz4_raw_compressed_larger.parquet",
+    "hadoop_lz4_compressed.parquet",                "list_columns.parquet",                         "nested_lists.snappy.parquet",
+    "null_list.parquet",                            "old_list_structure.parquet",                   "repeated_primitive_no_list.parquet",
+    "repeated_no_annotation.parquet",
 };
 
 test "damaged files never end the process" {
     inline for (all_files) |name| {
         for ([_]u32{ 1, 2048 }) |step| try readEverything(name, fixture(name), step);
     }
+}
+
+/// The rows of list column `name`, as `file.zig`'s tests render them.
+fn listRows(o: *Opened, name: []const u8) ![]const []const u8 {
+    const a = o.arena_state.allocator();
+    var rows: std.ArrayList([]const u8) = .empty;
+    for (0..o.file.row_groups.len) |g| {
+        var r = try file.ColumnReader.initWhole(&o.file, o.bytes, o.column(name), g, testing.allocator, &o.d);
+        defer r.deinit();
+        const n: u32 = @intCast(o.file.row_groups[g].num_rows);
+        const lists = try r.readLists(a, n);
+        for (0..n) |i| {
+            var out: std.Io.Writer.Allocating = .init(a);
+            try writeList(&out.writer, lists, 0, @intCast(i));
+            try rows.append(a, out.written());
+        }
+    }
+    return rows.items;
+}
+
+fn writeList(w: *std.Io.Writer, lists: file.Lists, k: usize, i: u32) !void {
+    const level = lists.levels[k];
+    if ((level.validity[i / 64] >> @intCast(i % 64)) & 1 == 0) return w.writeAll("NULL");
+    try w.writeByte('[');
+    for (0..level.sizes[i]) |j| {
+        if (j > 0) try w.writeAll(", ");
+        const e: u32 = level.offsets[i] + @as(u32, @intCast(j));
+        if (k + 1 < lists.levels.len) {
+            try writeList(w, lists, k + 1, e);
+        } else if ((lists.leaf.validity[e / 64] >> @intCast(e % 64)) & 1 == 0) {
+            try w.writeAll("NULL");
+        } else switch (lists.leaf.data) {
+            .i32 => |x| try w.print("{d}", .{x[e]}),
+            .i64 => |x| try w.print("{d}", .{x[e]}),
+            .string => |x| try w.writeAll(x[e].slice()),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try w.writeByte(']');
+}
+
+fn expectRows(expected: []const []const u8, got: []const []const u8) !void {
+    try testing.expectEqual(expected.len, got.len);
+    for (expected, got) |e, g| try testing.expectEqualStrings(e, g);
+}
+
+test "list files: values as DuckDB 2.0.1 reads them" {
+    var o: Opened = undefined;
+    try o.open("list_columns.parquet", fixture("list_columns.parquet"));
+    try expectRows(&.{ "[1, 2, 3]", "[NULL, 1]", "[4]" }, try listRows(&o, "int64_list"));
+    try expectRows(&.{ "[abc, efg, hij]", "NULL", "[efg, NULL, hij, xyz]" }, try listRows(&o, "utf8_list"));
+    o.deinit();
+    try o.open("nested_lists.snappy.parquet", fixture("nested_lists.snappy.parquet"));
+    try expectRows(&.{ "[[[a, b], [c]], [NULL, [d]]]", "[[[a, b], [c, d]], [NULL, [e]]]", "[[[a, b], [c, d], [e]], [NULL, [f]]]" }, try listRows(&o, "a"));
+    o.deinit();
+    try o.open("old_list_structure.parquet", fixture("old_list_structure.parquet"));
+    try expectRows(&.{"[[1, 2], [3, 4]]"}, try listRows(&o, "a"));
+    o.deinit();
+    try o.open("repeated_primitive_no_list.parquet", fixture("repeated_primitive_no_list.parquet"));
+    try expectRows(&.{ "[0, 1, 2, 3]", "[]", "[4]", "[5, 6, 7, 8]" }, try listRows(&o, "Int32_list"));
+    try expectRows(&.{ "[foo, zero, one, two]", "[three]", "[four]", "[five, six, seven, eight]" }, try listRows(&o, "String_list"));
+    try testing.expect(o.file.columns[o.column("group_of_lists")].kind == .unsupported);
+    o.deinit();
+    try o.open("repeated_no_annotation.parquet", fixture("repeated_no_annotation.parquet"));
+    defer o.deinit();
+    try testing.expectEqualStrings("STRUCT", o.file.columns[o.column("phoneNumbers")].kind.unsupported);
+}
+
+test "LZ4_RAW files; the Hadoop-framed LZ4 codec stays unsupported" {
+    var o: Opened = undefined;
+    try o.open("lz4_raw_compressed.parquet", fixture("lz4_raw_compressed.parquet"));
+    const c0 = try o.readAll(o.column("c0"), 3);
+    try testing.expectEqualSlices(i64, &.{ 1593604800, 1593604800, 1593604801, 1593604801 }, c0.data.i64);
+    const c1 = try o.readAll(o.column("c1"), 3);
+    try testing.expectEqualStrings("abc", c1.data.string[0].slice());
+    try testing.expectEqualStrings("def", c1.data.string[3].slice());
+    const v11 = try o.readAll(o.column("v11"), 3);
+    try testing.expectEqualSlices(f64, &.{ 42.0, 7.7, 42.125, 7.7 }, v11.data.f64);
+    o.deinit();
+    try o.open("lz4_raw_compressed_larger.parquet", fixture("lz4_raw_compressed_larger.parquet"));
+    const a = try o.readAll(o.column("a"), 2048);
+    try testing.expectEqual(10000, a.len());
+    try testing.expectEqualStrings("c7ce6bef-d5b0-4863-b199-8ea8c7fb117b", a.data.string[0].slice());
+    try testing.expectEqualStrings("e8fb9197-cb9f-4118-b67f-fbfa65f61843", a.data.string[1].slice());
+    o.deinit();
+    try o.open("hadoop_lz4_compressed.parquet", fixture("hadoop_lz4_compressed.parquet"));
+    defer o.deinit();
+    try testing.expectError(error.Sql, o.readAll(o.column("c0"), 3));
+    try testing.expect(std.mem.indexOf(u8, o.d.message, "LZ4") != null);
 }
 
 test "PARQUET-1481.parquet: corrupt schema" {

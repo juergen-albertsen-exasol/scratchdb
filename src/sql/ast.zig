@@ -88,6 +88,8 @@ pub const Expr = struct {
         float: []const u8,
         /// The string's value (quotes removed).
         string: []const u8,
+        /// `X'...'`: the bytes its digits give.
+        bytes: []const u8,
         boolean: bool,
         null,
         column: struct { qualifier: ?Name, name: Name },

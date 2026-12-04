@@ -28,6 +28,9 @@ pub const Env = struct {
     functions: ?*const functions.Registry = null,
     /// Without one, only the built-in type names exist.
     types: ?*const types.TypeRegistry = null,
+    /// List types of Parquet columns are interned here; without it they
+    /// live in the statement's arena (tests).
+    lists: ?*types.ListTypes = null,
     /// The session's zone: local times are read and shown in it.
     time_zone: types.Zone = .utc,
     /// Zone names; without them only `UTC`, `Z` and offsets exist.
@@ -237,7 +240,7 @@ fn anyAggregate(exprs: []const *const bound.Expr) bool {
 /// The first column reference in `e`, if any.
 fn firstColumn(e: *const ast.Expr) ?*const ast.Expr {
     return switch (e.kind) {
-        .integer, .decimal, .float, .string, .boolean, .null => null,
+        .integer, .decimal, .float, .string, .bytes, .boolean, .null => null,
         .column => e,
         .unary => |u| firstColumn(u.operand),
         .binary => |x| firstColumn(x.left) orelse firstColumn(x.right),
@@ -267,7 +270,7 @@ fn firstColumn(e: *const ast.Expr) ?*const ast.Expr {
 /// zig-correlated-subqueries).
 fn collectColumns(a: std.mem.Allocator, e: *const ast.Expr, out: *std.ArrayList(*const ast.Expr)) error{OutOfMemory}!bool {
     switch (e.kind) {
-        .integer, .decimal, .float, .string, .boolean, .null => return true,
+        .integer, .decimal, .float, .string, .bytes, .boolean, .null => return true,
         .column => {
             try out.append(a, e);
             return true;
@@ -364,6 +367,8 @@ fn sameValue(x: Value, y: Value) bool {
         .double => |v| @as(u64, @bitCast(v)) == @as(u64, @bitCast(y.double)),
         .varchar => |v| std.mem.eql(u8, v, y.varchar),
         .interval => |v| v.eqlParts(y.interval),
+        // Lists are never constants (no list literals before step 10).
+        .list => false,
     };
 }
 
@@ -468,48 +473,54 @@ const Schema = struct {
             },
             .supported => |x| {
                 if (t.unsupported != null) return s.clash(files, fi, t, old_desc, try describe(b.arena, x.type, null));
-                if (t.type.eql(x.type)) return;
-                // Lossless widenings only (design D8 of numeric-types):
-                // integers to the wider, integers and decimals to a decimal
-                // of up to 38 digits, REAL to DOUBLE.
-                if (t.type.isInteger() and x.type.isInteger()) {
-                    t.type = types.sql_type.commonType(t.type, x.type).?;
-                    t.type_file = fi;
-                    return;
-                }
-                if (t.type.isFloat() and x.type.isFloat()) {
-                    t.type = .double;
-                    t.type_file = fi;
-                    return;
-                }
-                // A date becomes its midnight (design D10 of dates-and-times);
-                // local times and instants do not combine (design D1 of
-                // time-zones): the conversion would depend on the session.
-                const zoned = (t.type == .timestamptz) != (x.type == .timestamptz);
-                if (t.type.family() == .datetime and x.type.family() == .datetime and !zoned) {
-                    t.type = .timestamp;
-                    t.type_file = fi;
-                    return;
-                }
-                const exact_t = t.type.isInteger() or t.type == .decimal;
-                const exact_x = x.type.isInteger() or x.type == .decimal;
-                if (exact_t and exact_x) {
-                    const p = t.type.asDecimal().?;
-                    const q = x.type.asDecimal().?;
-                    const scale = @max(p.scale, q.scale);
-                    const digits = @as(u16, @max(p.integerDigits(), q.integerDigits())) + scale;
-                    if (digits > types.sql_type.max_decimal_precision) {
-                        return b.d.fail(.binding, "column \"{s}\" cannot hold both {f} of \"{s}\" and {f} of \"{s}\": that needs {d} digits, more than 38", .{
-                            t.name, t.type, files[t.type_file].path, x.type, files[fi].path, digits,
-                        });
-                    }
-                    t.type = types.sql_type.decimal(@intCast(digits), scale);
-                    t.type_file = fi;
-                    return;
+                switch (try s.widen(t.type, x.type)) {
+                    .type => |w| {
+                        if (!w.eql(t.type)) {
+                            t.type = w;
+                            t.type_file = fi;
+                        }
+                        return;
+                    },
+                    .too_wide => |digits| return b.d.fail(.binding, "column \"{s}\" cannot hold both {f} of \"{s}\" and {f} of \"{s}\": that needs {d} digits, more than 38", .{
+                        t.name, t.type, files[t.type_file].path, x.type, files[fi].path, digits,
+                    }),
+                    .none => {},
                 }
                 return s.clash(files, fi, t, old_desc, try describe(b.arena, x.type, null));
             },
         }
+    }
+
+    const Widened = union(enum) { type: SqlType, none, too_wide: u16 };
+
+    /// The type that holds the values of both `p` and `q` losslessly
+    /// (design D8 of numeric-types): integers to the wider, integers and
+    /// decimals to a decimal of up to 38 digits, REAL to DOUBLE, a date to
+    /// its midnight; two list types to the list of their elements' type
+    /// (design D5 of binary-lists-lz4).
+    fn widen(s: *Schema, p: SqlType, q: SqlType) Error!Widened {
+        if (p.eql(q)) return .{ .type = p };
+        if (p.isInteger() and q.isInteger()) return .{ .type = types.sql_type.commonType(p, q).? };
+        if (p.isFloat() and q.isFloat()) return .{ .type = .double };
+        // Local times and instants do not combine (design D1 of
+        // time-zones): the conversion would depend on the session.
+        const zoned = (p == .timestamptz) != (q == .timestamptz);
+        if (p.family() == .datetime and q.family() == .datetime and !zoned) return .{ .type = .timestamp };
+        const exact_p = p.isInteger() or p == .decimal;
+        const exact_q = q.isInteger() or q == .decimal;
+        if (exact_p and exact_q) {
+            const x = p.asDecimal().?;
+            const y = q.asDecimal().?;
+            const scale = @max(x.scale, y.scale);
+            const digits = @as(u16, @max(x.integerDigits(), y.integerDigits())) + scale;
+            if (digits > types.sql_type.max_decimal_precision) return .{ .too_wide = digits };
+            return .{ .type = types.sql_type.decimal(@intCast(digits), scale) };
+        }
+        if (p == .list and q == .list) return switch (try s.widen(p.list.*, q.list.*)) {
+            .type => |e| .{ .type = try types.registry.listOf(s.b.env.lists, s.b.arena, e) },
+            else => |other| other,
+        };
+        return .none;
     }
 
     fn clash(s: *Schema, files: []const bound.ParquetFile, fi: usize, t: *const TableColumn, old: []const u8, new: []const u8) Error {
@@ -910,6 +921,7 @@ const Binder = struct {
                 try projections.append(b.arena, bound_key);
             }
         }
+        for (keys, items) |k, item| try b.refuseList(projections.items[k.column].type, "ordering by", item.expr.span);
         return keys;
     }
 
@@ -1103,6 +1115,7 @@ const Binder = struct {
             }
             try joins.markRead(b.arena, &source, read);
         }
+        if (s.distinct) for (projections.items[0..visible]) |p| try b.refuseList(p.type, "SELECT DISTINCT over", p.span);
         return .{
             .source = source,
             .source_types = source_types,
@@ -1168,6 +1181,7 @@ const Binder = struct {
             if (k.untyped) k = try b.coerce(k, .varchar);
             key.* = k;
         }
+        for (keys, items) |k, e| try b.refuseList(k.type, "grouping by", e.span);
         return keys;
     }
 
@@ -1455,7 +1469,7 @@ const Binder = struct {
             for (file_values, key_types, columns[file_width..width]) |v, t, *fill| {
                 fill.* = .{ .constant = try b.partitionValue(f.path, v, t) };
             }
-            if (filename) |i| columns[i] = .{ .constant = .{ .varchar = f.path } };
+            if (filename) |i| columns[i] = .{ .constant = .{ .varchar = try types.text.sanitizeUtf8(b.arena, f.path) } };
             f.columns = columns;
         }
         b.table_columns = schema.columns;
@@ -1529,7 +1543,7 @@ const Binder = struct {
             try f.readAtOrFail(tail, f.size - tail.len, b.d);
         }
         const file = try b.arena.create(parquet.File);
-        file.* = try parquet.File.open(b.arena, path, tail, f.size, b.d);
+        file.* = try parquet.File.open(b.arena, path, tail, f.size, b.env.lists, b.d);
         return file;
     }
 
@@ -1608,6 +1622,8 @@ const Binder = struct {
                 return b.d.failHint(.binding, "{s} cannot reference columns of the query around the subquery: {s}", .{ floor.clause, b.spanText(span) }, "{s} must be a constant", .{floor.clause});
             };
             try b.checkSupported(c);
+            // A parameter is a key of the subquery's domain.
+            try b.refuseList(c.type, "referencing outer", span);
             return try b.chain(k, try b.newExpr(.{ .type = c.type, .span = span, .kind = .{ .column = c.index } }));
         }
         return null;
@@ -2002,6 +2018,7 @@ const Binder = struct {
                 return b.constant(.double, .{ .double = v }, span);
             },
             .string => |s| return b.newExpr(.{ .type = .varchar, .span = span, .kind = .{ .constant = .{ .varchar = s } }, .untyped = true }),
+            .bytes => |s| return b.constant(.bytea, .{ .varchar = s }, span),
             .boolean => |v| return b.constant(.boolean, .{ .boolean = v }, span),
             .null => return b.constant(.null, .null, span),
             .column => |c| {
@@ -2572,7 +2589,16 @@ const Binder = struct {
         return b.newExpr(.{ .type = .interval, .span = span, .kind = .{ .temporal = .{ .op = .interval_mul, .left = one, .right = factor } } });
     }
 
+    /// Lists are values only until step 10 (design D7 of
+    /// binary-lists-lz4): as an operand or key they fail with `type`.
+    fn refuseList(b: *Binder, t: SqlType, what: []const u8, span: ast.Span) Error!void {
+        if (t != .list) return;
+        return b.d.failHint(.type, "{s} {f} values is not supported yet: {s}", .{ what, t, b.spanText(span) }, "lists can be selected, carried through queries and cast to VARCHAR; comparing, ordering and grouping them comes in a later step", .{});
+    }
+
     fn compare(b: *Binder, op: bound.CompareOp, left_in: *const bound.Expr, right_in: *const bound.Expr, span: ast.Span) Error!*const bound.Expr {
+        try b.refuseList(left_in.type, "comparing", span);
+        try b.refuseList(right_in.type, "comparing", span);
         var left = try b.adaptTo(left_in, if (right_in.untyped) .varchar else right_in.type);
         var right = try b.adaptTo(right_in, left.type);
         const common = types.sql_type.commonType(left.type, right.type) orelse
@@ -2593,12 +2619,25 @@ const Binder = struct {
     }
 
     fn concat(b: *Binder, left_in: *const bound.Expr, right_in: *const bound.Expr, span: ast.Span) Error!*const bound.Expr {
+        try b.refuseList(left_in.type, "concatenating", span);
+        try b.refuseList(right_in.type, "concatenating", span);
+        // Two `BYTEA` operands (a literal or NULL next to one counts as
+        // one) concatenate their bytes.
+        if ((left_in.type == .bytea and bytesOperand(right_in)) or (right_in.type == .bytea and bytesOperand(left_in))) {
+            const left = try b.coerce(left_in, .bytea);
+            const right = try b.coerce(right_in, .bytea);
+            return b.newExpr(.{ .type = .bytea, .span = span, .kind = .{ .concat = .{ .left = left, .right = right } } });
+        }
         if (left_in.type != .varchar and right_in.type != .varchar) {
             return b.d.fail(.type, "operator || needs a VARCHAR operand, not {f} and {f}", .{ left_in.type, right_in.type });
         }
         const left = try b.toVarchar(left_in);
         const right = try b.toVarchar(right_in);
         return b.newExpr(.{ .type = .varchar, .span = span, .kind = .{ .concat = .{ .left = left, .right = right } } });
+    }
+
+    fn bytesOperand(e: *const bound.Expr) bool {
+        return e.type == .bytea or e.untyped or e.type == .null;
     }
 
     /// Any value as `VARCHAR` (its value text), for `||`.
@@ -2713,14 +2752,17 @@ const Binder = struct {
         };
         switch (f) {
             .upper, .lower, .length => {
-                if (args[0].type != .varchar and args[0].type != .null) {
+                // `length` also counts the bytes of a `BYTEA`.
+                const bytes = f == .length and args[0].type == .bytea;
+                if (args[0].type != .varchar and args[0].type != .null and !bytes) {
                     return b.d.fail(.type, "function {s} needs a VARCHAR argument, not {f}", .{ k.name, args[0].type });
                 }
-                args[0] = try b.coerce(args[0], .varchar);
+                if (!bytes) args[0] = try b.coerce(args[0], .varchar);
                 const result: SqlType = if (f == .length) .bigint else .varchar;
                 return b.newExpr(.{ .type = result, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
             },
             .coalesce, .nullif => {
+                if (f == .nullif) for (args) |a| try b.refuseList(a.type, "comparing", span);
                 const t = try b.unify(args, k.name);
                 for (args) |*a| a.* = try b.coerce(a.*, t);
                 return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
@@ -2931,6 +2973,10 @@ const Binder = struct {
 
         const args = try b.arena.alloc(*const bound.Expr, c.args.len);
         for (c.args, args) |a, *o| o.* = try b.expr(a, scope);
+        // Only count(l) takes a list (design D7 of binary-lists-lz4).
+        if (f != .count or c.distinct) for (args) |a| {
+            try b.refuseList(a.type, if (c.distinct) "aggregating DISTINCT" else "aggregating", a.span);
+        };
 
         var result: SqlType = undefined;
         switch (f) {
@@ -3314,6 +3360,7 @@ const Binder = struct {
         }
         var k = try b.windowPart(e, plain);
         if (k.untyped) k = try b.coerce(k, .varchar);
+        try b.refuseList(k.type, "partitioning or ordering a window by", e.span);
         return k;
     }
 
@@ -4712,4 +4759,37 @@ test "LATERAL: parameters, joins, errors" {
     try expectError("SELECT * FROM (VALUES (1)) AS a(x), (VALUES (2)) AS b(y) FULL JOIN LATERAL (SELECT a.x AS z) AS l ON true", .binding, &.{ "LATERAL", "FULL JOIN" });
     // Aggregates of the items before it: not in FROM.
     try expectError("SELECT * FROM (VALUES (1)) AS o(x), LATERAL (SELECT sum(o.x) AS s) AS l", .binding, &.{ "aggregate", "FROM" });
+}
+
+test "lists: carried as values, refused as keys and operands" {
+    // sql-types spec, "List values" (design D7 of binary-lists-lz4).
+    const t = "FROM 'testdata/lists.parquet'";
+    try expectColumns("SELECT i, nn, s, CAST(i AS VARCHAR) AS c, coalesce(i, r) AS k " ++ t, "i | nn | s | c | k", "INTEGER[] | BIGINT[][] | VARCHAR[] | VARCHAR | INTEGER[]");
+    try expectColumns("SELECT count(i), count(*) " ++ t, "count(i) | count(*)", "BIGINT | BIGINT");
+    try expectError("SELECT i = r " ++ t, .type, &.{ "INTEGER[]", "not supported yet" });
+    try expectError("SELECT i IN (r) " ++ t, .type, &.{ "INTEGER[]", "not supported yet" });
+    try expectError("SELECT i BETWEEN r AND r " ++ t, .type, &.{"INTEGER[]"});
+    try expectError("SELECT nullif(i, r) " ++ t, .type, &.{"INTEGER[]"});
+    try expectError("SELECT n " ++ t ++ " ORDER BY i", .type, &.{ "ordering", "INTEGER[]" });
+    try expectError("SELECT count(*) " ++ t ++ " GROUP BY i", .type, &.{ "grouping", "INTEGER[]" });
+    try expectError("SELECT DISTINCT s " ++ t, .type, &.{ "DISTINCT", "VARCHAR[]" });
+    try expectError("SELECT row_number() OVER (PARTITION BY s) " ++ t, .type, &.{"VARCHAR[]"});
+    try expectError("SELECT row_number() OVER (ORDER BY r) " ++ t, .type, &.{"INTEGER[]"});
+    try expectError("SELECT * FROM 'testdata/lists.parquet' AS a JOIN 'testdata/lists.parquet' AS b USING (i)", .type, &.{"INTEGER[]"});
+    try expectError("SELECT min(i) " ++ t, .type, &.{"INTEGER[]"});
+    try expectError("SELECT count(DISTINCT i) " ++ t, .type, &.{ "DISTINCT", "INTEGER[]" });
+    try expectError("SELECT i || 'x' " ++ t, .type, &.{"INTEGER[]"});
+    try expectError("SELECT CAST(i AS INTEGER) " ++ t, .type, &.{ "INTEGER[]", "INTEGER" });
+    try expectError("SELECT coalesce(i, nn) " ++ t, .type, &.{ "INTEGER[]", "BIGINT[][]" });
+    try expectError("SELECT (SELECT o.i) FROM 'testdata/lists.parquet' AS o", .type, &.{ "outer", "INTEGER[]" });
+}
+
+test "BYTEA: literals, concatenation, length and refused mixes" {
+    try expectColumns("SELECT X'01' AS a, X'01' || '\\x02' AS b, 'id: ' || X'AB' AS c, length(X'01') AS d, CAST('x' AS BLOB) AS e", "a | b | c | d | e", "BYTEA | BYTEA | BYTEA | BIGINT | BYTEA");
+    try expectColumns("SELECT s || X'AB' AS c FROM (VALUES ('a')) AS t(s)", "c", "VARCHAR");
+    try expectError("SELECT b = s FROM (VALUES (X'61', 'a')) AS t(b, s)", .type, &.{ "BYTEA", "VARCHAR", "CAST" });
+    try expectError("SELECT X'01' || 1", .type, &.{"||"});
+    try expectError("SELECT upper(X'01')", .type, &.{ "upper", "BYTEA" });
+    try expectError("SELECT CAST(X'01' AS INTEGER)", .type, &.{ "BYTEA", "INTEGER" });
+    try expectError("SELECT X'01' = '\\xzz'", .type, &.{"\\xzz"});
 }

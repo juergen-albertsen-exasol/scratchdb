@@ -22,6 +22,7 @@ pub const SqlType = sql_type.SqlType;
 pub const Decimal = sql_type.Decimal;
 pub const AddedType = sql_type.AddedType;
 pub const TypeRegistry = registry.Registry;
+pub const ListTypes = registry.ListTypes;
 pub const Value = value.Value;
 pub const Interval = interval.Interval;
 pub const Zone = timezone.Zone;

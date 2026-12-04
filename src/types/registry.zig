@@ -20,6 +20,9 @@ const Params = enum {
     float,
     /// `VARCHAR[(n)]`: a length is accepted and ignored, as DuckDB does.
     varchar,
+    /// `BINARY`, `VARBINARY`: a length is refused with `binding`, as the
+    /// name with a length is no type scratchdb has (fixed-length binary).
+    binary,
     /// `TIME`, `TIMESTAMP`, `TIMESTAMP WITH TIME ZONE`: a precision is
     /// refused, values always have microseconds.
     no_precision,
@@ -51,6 +54,10 @@ const builtins = [_]Builtin{
     .{ .name = "VARCHAR", .type = .varchar, .params = .varchar },
     .{ .name = "TEXT", .type = .varchar, .params = .varchar },
     .{ .name = "STRING", .type = .varchar, .params = .varchar },
+    .{ .name = "BYTEA", .type = .bytea },
+    .{ .name = "BLOB", .type = .bytea },
+    .{ .name = "VARBINARY", .type = .bytea, .params = .binary },
+    .{ .name = "BINARY", .type = .bytea, .params = .binary },
     .{ .name = "DATE", .type = .date },
     .{ .name = "TIME", .type = .time, .params = .no_precision },
     .{ .name = "TIME WITHOUT TIME ZONE", .type = .time, .params = .no_precision },
@@ -68,6 +75,49 @@ const refused = [_]struct { name: []const u8, use: []const u8 }{
     .{ .name = "TIME WITH TIME ZONE", .use = "TIMESTAMP WITH TIME ZONE" },
     .{ .name = "TIMETZ", .use = "TIMESTAMP WITH TIME ZONE" },
 };
+
+/// List types, interned (design D5 of binary-lists-lz4): every element type
+/// gets one stable `*const SqlType`, allocated in `gpa` and freed with the
+/// interner, so list types outlive the statement that found them (a
+/// Parquet footer is decoded in the statement's arena; the `Result` keeps
+/// its column types). A `Database` owns one; lookups lock.
+pub const ListTypes = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    elements: std.ArrayList(*SqlType) = .empty,
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io) ListTypes {
+        return .{ .gpa = gpa, .io = io };
+    }
+
+    pub fn deinit(l: *ListTypes) void {
+        for (l.elements.items) |e| l.gpa.destroy(e);
+        l.elements.deinit(l.gpa);
+        l.* = undefined;
+    }
+
+    /// The type `element[]`.
+    pub fn of(l: *ListTypes, element: SqlType) error{OutOfMemory}!SqlType {
+        l.mutex.lockUncancelable(l.io);
+        defer l.mutex.unlock(l.io);
+        for (l.elements.items) |e| if (e.eql(element)) return .{ .list = e };
+        const e = try l.gpa.create(SqlType);
+        errdefer l.gpa.destroy(e);
+        e.* = element;
+        try l.elements.append(l.gpa, e);
+        return .{ .list = e };
+    }
+};
+
+/// `element[]` through `lists`, or without an interner with the element
+/// in `arena` (tests, where the arena outlives every use of the type).
+pub fn listOf(lists: ?*ListTypes, arena: std.mem.Allocator, element: SqlType) error{OutOfMemory}!SqlType {
+    if (lists) |l| return l.of(element);
+    const e = try arena.create(SqlType);
+    e.* = element;
+    return .{ .list = e };
+}
 
 pub const AddError = error{
     /// A built-in or added type has the name.
@@ -143,6 +193,10 @@ fn builtinType(b: *const Builtin, params: []const u32, text: []const u8, d: *Dia
             return b.type;
         },
         .varchar => return b.type,
+        .binary => {
+            if (params.len > 0) return d.fail(.binding, "type {s} does not exist: binary strings have no length, use {s} or BYTEA", .{ text, b.name });
+            return b.type;
+        },
         .no_precision => {
             if (params.len > 0) return d.fail(.type, "type {f} takes no precision: its values always have microseconds", .{b.type});
             return b.type;
@@ -203,7 +257,9 @@ test "every built-in name and alias" {
         .{ "DATE", .date },                             .{ "TIME", .time },
         .{ "TIME WITHOUT TIME ZONE", .time },           .{ "TIMESTAMP", .timestamp },
         .{ "TIMESTAMP WITHOUT TIME ZONE", .timestamp }, .{ "DATETIME", .timestamp },
-        .{ "INTERVAL", .interval },
+        .{ "INTERVAL", .interval },                     .{ "BYTEA", .bytea },
+        .{ "BLOB", .bytea },                            .{ "VARBINARY", .bytea },
+        .{ "BINARY", .bytea },
     };
     for (cases) |c| try expectType(&r, c[1], c[0], none);
     try expectType(&r, sql_type.decimal(10, 2), "DECIMAL", &.{ 10, 2 });
@@ -232,6 +288,9 @@ test "unknown names and wrong parameters" {
     try expectFailure(&r, .type, "REAL", "REAL", &.{4}, "REAL(4)");
     try expectFailure(&r, .type, "DECIMAL(39,0)", "DECIMAL", &.{ 39, 0 }, "DECIMAL(39,0)");
     try expectFailure(&r, .type, "DECIMAL(5,6)", "DECIMAL", &.{ 5, 6 }, "DECIMAL(5,6)");
+    try expectFailure(&r, .binding, "BINARY", "BINARY", &.{4}, "BINARY(4)");
+    try expectFailure(&r, .binding, "VARBINARY", "VARBINARY", &.{4}, "varbinary(4)");
+    try expectFailure(&r, .type, "BYTEA", "BYTEA", &.{4}, "BYTEA(4)");
 }
 
 test "date and time names" {
@@ -246,6 +305,18 @@ test "date and time names" {
     try expectFailure(&r, .binding, "TIME ZONE", "TIME WITH TIME ZONE", &.{}, "TIME WITH TIME ZONE");
     try expectFailure(&r, .binding, "TIME ZONE", "TIMETZ", &.{}, "TIMETZ");
     try testing.expectError(error.NameTaken, r.add(testing.allocator, "timestamptz", .bigint));
+}
+
+test "list types are interned" {
+    var l: ListTypes = .init(testing.allocator, testing.io);
+    defer l.deinit();
+    const a = try l.of(.integer);
+    const b = try l.of(.integer);
+    try testing.expect(a.list == b.list);
+    const nested = try l.of(a);
+    try testing.expect(nested.list.eql(a));
+    try testing.expect((try l.of(.bigint)).list != a.list);
+    try testing.expectEqual(3, l.elements.items.len);
 }
 
 test "added types" {

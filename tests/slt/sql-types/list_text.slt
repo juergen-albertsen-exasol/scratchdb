@@ -1,0 +1,21 @@
+# spec: openspec/specs/sql-types/spec.md — List text
+
+# Scenario: Lists as text
+# (DuckDB 2.0.1 writes [a, b c] and 'it\'s'; PostgreSQL {a,"b c"})
+query TTTTT
+SELECT CAST(i AS VARCHAR) AS i, CAST(s AS VARCHAR) AS s, CAST(nn AS VARCHAR) AS nn, CAST(d AS VARCHAR) AS d, CAST(bb AS VARCHAR) AS bb FROM 'testdata/lists.parquet' WHERE n = 1 OR n = 4 ORDER BY n
+----
+[1, 2, 3] ['a', 'b c'] [[1], [2, 3]] ['2024-01-15', '2024-02-29'] ['\xab', '\x']
+[NULL, -5] [NULL, 'it''s', ''] [NULL, [], [NULL]] [NULL] [NULL]
+
+query T
+SELECT 'list: ' || CAST(r AS VARCHAR) FROM 'testdata/lists.parquet' WHERE n = 3
+----
+list: [2, 3]
+
+# Scenario: Empty and NULL lists as text
+query TT
+SELECT CAST(i AS VARCHAR) AS a, typeof(CAST(i AS VARCHAR)) AS t FROM 'testdata/lists.parquet' WHERE n = 2 OR n = 3 ORDER BY n
+----
+[] VARCHAR
+NULL VARCHAR

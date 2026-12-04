@@ -187,6 +187,8 @@ pub fn orderAt(a: *const Vector, i: u32, b: *const Vector, j: u32) std.math.Orde
         .f64 => |d| eval.orderDouble(d[x], b.data.f64[y]),
         .string => |d| d[x].order(&b.data.string[y]),
         .interval => |d| types.interval.compare(d[x], b.data.interval[y]),
+        // Never sort keys: the binder refuses them (design D7).
+        .list => .eq,
     };
 }
 
@@ -275,7 +277,7 @@ fn refOrder(x: Value, y: Value) std.math.Order {
         .varchar => |s| std.mem.order(u8, s, y.varchar),
         .boolean => |b| std.math.order(@intFromBool(b), @intFromBool(y.boolean)),
         .interval => |i| types.interval.compare(i, y.interval),
-        .null => .eq,
+        .null, .list => .eq,
     };
 }
 

@@ -371,7 +371,63 @@ any of them with struct elements is used as an "unsupported" case.
 | `LZ4_RAW` page corrupt | `io` | path, `LZ4_RAW` |
 | Hadoop `LZ4` page | `io` | path, `LZ4` |
 | list levels inconsistent (rep > max, first rep ≠ 0, …) | `io` | path, column |
-| more than 2³²−1 elements in one vector | `resources` | `list` |
+| more than 2³²−1 elements in one vector | `resources` | (the out-of-memory message; see "Implementation notes") |
+
+## Implementation notes
+
+What implementation changed or revealed (2026-12-04):
+
+- **D1: no `Value.bytes`.** `BYTEA` values travel in `Value.varchar`, as
+  `DATE` travels in `.int`; the type tells them apart (`writeText`,
+  `toText`, JSON output). A separate tag would have made every sink that
+  copies strings (`subquery.zig`, the result sink, the SLT collector,
+  `distinct`, aggregation states) need a second arm, and a missed one is
+  a silent dangling slice, not a compile error. Family `binary` keeps
+  `BYTEA` apart from `VARCHAR` as planned.
+- **D4: no `concat_bytes` kernel.** `||` of two `BYTEA` operands is the
+  `concat` node with type `BYTEA`; the kernel concatenates bytes either
+  way and builds its output in the node's type. `BINARY(n)` and
+  `VARBINARY(n)` fail through a registry parameter rule of their own
+  (`Params.binary`, category `binding` as the spec says), not the generic
+  "takes no parameters" (`type`).
+- **D3: digits checked by the parser.** The tokenizer emits
+  `binary_string` for `X'...'`/`x'...'`; the parser checks the digits and
+  decodes them into the AST (`Expr.bytes`), because tokenizer messages
+  are static strings and the spec wants the literal in the message
+  (`binary string X'ABC' needs two hexadecimal digits per byte`).
+- **D6: `Value.list` without `Vector`.** `types` cannot import `exec`, so
+  `ListRef` is `{ ctx, get, offset, len }`: `get` reads an element from
+  the child vector `ctx` points to. `value.writeText` writes list text
+  through it. `vector.ownValue` copies a string or a list into an
+  allocator for values kept beyond a push (scalar subquery results);
+  `window.copySlot` takes the destination's allocator for lists.
+- **D10: the reader returns arrays, the scan makes vectors.** `parquet`
+  cannot import `exec` either: `ColumnReader.readLists` returns
+  `parquet.Lists` (per level offsets, sizes, validity; the leaf `Output`)
+  and `scan.listVector` wraps them as nested list vectors without copying.
+  The flat decoders are reused through a buffer of leaf presence
+  (`present()` reads it while a page segment's values are decoded).
+- **D7 additions.** Outer references of a list type are refused too
+  (a subquery's parameters are keys of its domain), and `||` refuses a
+  list explicitly (a literal operand would otherwise turn the list into
+  its text). Kernels whose functions return no error (`hash.hashValue`,
+  `hash.equalAt`, `sort.orderAt`, `eval.orderValue`) get list arms that
+  return a harmless constant; `eval.compare` returns an `internal`
+  error.
+- **D15: list size limit.** More than 2^32 − 1 elements in one vector
+  fail as running out of memory (category `resources`, the static
+  out-of-memory message), not with a message naming `list`: `Vector.set`
+  keeps its error set `error{OutOfMemory}`.
+- **D14: fixtures.** `null_list.parquet` turned out to hold `INT32`
+  elements with the `UNKNOWN` (always NULL) logical type, which stays
+  unsupported (`LIST<UNKNOWN>`); it is a test of that. The scenarios of
+  `tasks.md` 1.11 to 1.13 went into the existing files
+  `encodings_and_codecs.slt`, `combining_schemas.slt` and `pruning.slt`.
+  In SQL logic tests list columns take the type letter `?` (like dates),
+  `BYTEA` columns `T`.
+- **D13 confirmed on Linux** (Debian 10 in Podman): `region=M\xFCnchen`
+  gives `M�nchen`, a key `k\xFF` the column `k�`; the Zig test skips on
+  macOS, whose file systems refuse such names.
 
 ## Risks / Trade-offs
 

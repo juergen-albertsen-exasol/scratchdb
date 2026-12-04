@@ -15,6 +15,9 @@ pub const Kind = enum {
     float,
     /// `'text'`; the span includes the quotes, `''` stands for one quote.
     string,
+    /// `X'AB01'` or `x'ab01'` (no space before the quote); the span
+    /// includes the letter and the quotes. The parser checks the digits.
+    binary_string,
     plus,
     minus,
     star,
@@ -85,7 +88,14 @@ pub const Tokenizer = struct {
         const c = s[t.pos];
         t.pos += 1;
         const kind: Kind = switch (c) {
-            'a'...'z', 'A'...'Z', '_', 0x80...0xff => blk: {
+            'x', 'X' => if (t.eat('\'')) blk: {
+                try t.quoted('\'', start, failure, "unterminated binary string");
+                break :blk .binary_string;
+            } else blk: {
+                while (t.pos < s.len and isIdentChar(s[t.pos])) t.pos += 1;
+                break :blk .identifier;
+            },
+            'a'...'w', 'y', 'z', 'A'...'W', 'Y', 'Z', '_', 0x80...0xff => blk: {
                 while (t.pos < s.len and isIdentChar(s[t.pos])) t.pos += 1;
                 break :blk .identifier;
             },
@@ -270,6 +280,14 @@ test "strings" {
     try testing.expectEqualStrings("it's", v);
     try testing.expectEqualStrings("abc", try unquote(arena, "'abc'"));
     try testing.expectEqualStrings("", try unquote(arena, "''"));
+}
+
+test "binary strings" {
+    try expectKinds("X'AB01' x'' X 'a' xy'a' x", &.{ .binary_string, .binary_string, .identifier, .string, .identifier, .string, .identifier });
+    try expectIncomplete("SELECT X'AB", 7, "unterminated binary string");
+    var failure: Failure = .{};
+    var t = try Tokenizer.init("x'0a'", &failure);
+    try testing.expectEqualStrings("x'0a'", (try t.next(&failure)).text(t.source));
 }
 
 test "operators" {

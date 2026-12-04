@@ -431,10 +431,10 @@ pub const Window = struct {
                 const target = (if (call.function == .lag) std.math.sub(i64, here, offset) else std.math.add(i64, here, offset)) catch null;
                 if (target) |t| if (t >= ps and t < pe) {
                     const tr = refs[positions[@intCast(t)]];
-                    copySlot(out, pos, w.column(tr, x_col), tr.row);
+                    try copySlot(w.storage.allocator(), out, pos, w.column(tr, x_col), tr.row);
                     continue;
                 };
-                if (default_col) |dc| copySlot(out, pos, w.column(r, dc), r.row);
+                if (default_col) |dc| try copySlot(w.storage.allocator(), out, pos, w.column(r, dc), r.row);
             }
         }
     }
@@ -492,7 +492,7 @@ pub const Window = struct {
                 if (offset_value == .null) continue;
                 const offset: i128 = offset_value.int;
                 if (offset == 0) {
-                    copySlot(out, pos, w.column(r, x_col), r.row);
+                    try copySlot(w.storage.allocator(), out, pos, w.column(r, x_col), r.row);
                     continue;
                 }
                 const back = (offset > 0) == (call.function == .lag);
@@ -500,10 +500,10 @@ pub const Window = struct {
                 const index: i128 = if (back) @as(i128, nn.nn[k]) - distance else @as(i128, nn.nn[k + 1]) + distance - 1;
                 if (index >= nn.nn[ps] and index < nn.nn[pe]) {
                     const tr = refs[positions[nn.list[@intCast(index)]]];
-                    copySlot(out, pos, w.column(tr, x_col), tr.row);
+                    try copySlot(w.storage.allocator(), out, pos, w.column(tr, x_col), tr.row);
                     continue;
                 }
-                if (default_col) |dc| copySlot(out, pos, w.column(r, dc), r.row);
+                if (default_col) |dc| try copySlot(w.storage.allocator(), out, pos, w.column(r, dc), r.row);
             }
         }
     }
@@ -680,7 +680,7 @@ pub const Window = struct {
             };
             const t = target orelse continue;
             const tr = w.refs.items[spec.positions[t]];
-            copySlot(out, pos, w.column(tr, x_col), tr.row);
+            try copySlot(w.storage.allocator(), out, pos, w.column(tr, x_col), tr.row);
         }
     }
 
@@ -844,7 +844,7 @@ pub const Window = struct {
             v.* = try Vector.init(ba, e.type, m);
             for (positions, 0..) |pos, i| {
                 const r = w.refs.items[pos];
-                copySlot(v, @intCast(i), w.column(r, c), r.row);
+                try copySlot(ba, v, @intCast(i), w.column(r, c), r.row);
             }
         }
         return args;
@@ -865,12 +865,12 @@ pub const Window = struct {
                 col.* = try Vector.init(ba, t, len);
                 for (slice, 0..) |pos, i| {
                     const r = w.refs.items[pos];
-                    copySlot(col, @intCast(i), w.column(r, @intCast(c)), r.row);
+                    try copySlot(ba, col, @intCast(i), w.column(r, @intCast(c)), r.row);
                 }
             }
             for (columns[width..], results) |*col, *res| {
                 col.* = try Vector.init(ba, res.type, len);
-                for (slice, 0..) |pos, i| copySlot(col, @intCast(i), res, pos);
+                for (slice, 0..) |pos, i| try copySlot(ba, col, @intCast(i), res, pos);
             }
             const batch: Batch = .{ .len = len, .columns = columns };
             if (try downstream.send(&batch) == .stop) return;
@@ -1224,14 +1224,17 @@ fn setInt(out: *Vector, row: u32, v: i64) void {
 }
 
 /// Copies the value at row `j` of `src` to row `i` of `dst` (same
-/// physical type); string views keep pointing into `src`'s storage.
-fn copySlot(dst: *Vector, i: u32, src: *const Vector, j: u32) void {
+/// physical type); string views keep pointing into `src`'s storage. A
+/// list's elements are copied into `a`, `dst`'s allocator (chunks and
+/// outputs have children of their own).
+fn copySlot(a: std.mem.Allocator, dst: *Vector, i: u32, src: *const Vector, j: u32) error{OutOfMemory}!void {
     const valid = src.isValid(j);
     dst.setValid(i, valid);
     if (!valid) return;
     const s = if (src.constant) 0 else j;
     switch (src.data) {
         .none => {},
+        .list => try dst.set(a, i, src.get(j)),
         inline else => |d, tag| @field(dst.data, @tagName(tag))[i] = d[s],
     }
 }

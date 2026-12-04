@@ -111,8 +111,12 @@ pub fn push(
                 const columns = try a.alloc(Vector, column_types.len);
                 for (columns, column_types, readers, f.columns) |*col, t, *r, fill| {
                     if (r.*) |*cr| {
-                        col.* = try Vector.init(a, t, n);
-                        try cr.read(n, output(col), 0);
+                        if (t == .list) {
+                            col.* = try listVector(a, t, try cr.readLists(a, n), 0);
+                        } else {
+                            col.* = try Vector.init(a, t, n);
+                            try cr.read(n, output(col), 0);
+                        }
                     } else {
                         // Constants, and file columns the query does not use.
                         const v: types.Value = switch (fill) {
@@ -161,6 +165,9 @@ fn rowGroupStats(a: std.mem.Allocator, f: bound.ParquetFile, g: usize, source: b
             .supported => |x| x,
             .unsupported => continue,
         };
+        // Statistics of a list column describe its elements (and count
+        // NULL elements as NULLs): never used.
+        if (s.list != null) continue;
         const b = parquet.metadata.bounds(rg.columns[s.leaf].statistics, s);
         st.* = .{
             // File types widen to table types; no zone is involved.
@@ -169,6 +176,23 @@ fn rowGroupStats(a: std.mem.Allocator, f: bound.ParquetFile, g: usize, source: b
             .null_count = b.null_count,
         };
     }
+}
+
+/// Vectors over the levels and values a list reader produced, without
+/// copying: level `k` of `lists` as a vector of type `t`, whose child is
+/// level `k + 1` or the leaf values.
+fn listVector(a: std.mem.Allocator, t: types.SqlType, lists: parquet.Lists, k: usize) Error!Vector {
+    const level = lists.levels[k];
+    const element = t.list.*;
+    const child_vector: Vector = if (k + 1 < lists.levels.len)
+        try listVector(a, element, lists, k + 1)
+    else
+        .{ .type = element, .len = lists.leaf_len, .constant = false, .validity = lists.leaf.validity, .data = switch (lists.leaf.data) {
+            inline else => |x, tag| @unionInit(vector.Data, @tagName(tag), x),
+        } };
+    const child = try a.create(vector.Child);
+    child.* = .{ .vector = child_vector, .used = child_vector.len };
+    return .{ .type = t, .len = level.len, .constant = false, .validity = level.validity, .data = .{ .list = .{ .offsets = level.offsets, .sizes = level.sizes, .child = child } } };
 }
 
 fn output(v: *Vector) parquet.Output {
@@ -185,8 +209,8 @@ fn output(v: *Vector) parquet.Output {
             .f64 => |x| .{ .f64 = x },
             .string => |x| .{ .string = x },
             // Columns of the NULL type are unsupported and never read; no
-            // Parquet column is an interval.
-            .none, .interval => .{ .boolean = &.{} },
+            // Parquet column is an interval; lists are read by `readLists`.
+            .none, .interval, .list => .{ .boolean = &.{} },
         },
     };
 }
@@ -268,9 +292,9 @@ test "a pruned row group is never read" {
     const a = arena_state.allocator();
     var d: Diagnostic = .{ .arena = a };
     const bytes = @embedFile("fixtures/pruning.parquet");
-    const read = [_]bool{ true, true, false, false, false, false, false, false, false, false, false, false, false };
+    const read = [_]bool{ true, true, false, false, false, false, false, false, false, false, false, false, false, false };
     const source = try memorySource(a, "pruning.parquet", bytes, &read, &d);
-    const column_types = [_]types.SqlType{ .bigint, .varchar, .double, types.sql_type.decimal(38, 10), .boolean, .integer, .smallint, .bigint, types.sql_type.decimal(20, 0), .real, .date, .timestamp, .time };
+    const column_types = [_]types.SqlType{ .bigint, .varchar, .double, types.sql_type.decimal(38, 10), .boolean, .integer, .smallint, .bigint, types.sql_type.decimal(20, 0), .real, .date, .timestamp, .time, .bytea };
     const n: bound.Expr = .{ .type = .bigint, .span = .{ .start = 0, .end = 0 }, .kind = .{ .column = 0 } };
     const k: bound.Expr = .{ .type = .bigint, .span = .{ .start = 0, .end = 0 }, .kind = .{ .constant = .{ .int = 3 } } };
     const lt: bound.Expr = .{ .type = .boolean, .span = .{ .start = 0, .end = 0 }, .kind = .{ .compare = .{ .op = .lt, .left = &n, .right = &k } } };
@@ -292,9 +316,9 @@ test "a stop from the sink ends the scan before the next row group" {
     const a = arena_state.allocator();
     var d: Diagnostic = .{ .arena = a };
     const bytes = @embedFile("fixtures/pruning.parquet");
-    const read = [_]bool{ true, true, false, false, false, false, false, false, false, false, false, false, false };
+    const read = [_]bool{ true, true, false, false, false, false, false, false, false, false, false, false, false, false };
     const source = try memorySource(a, "pruning.parquet", bytes, &read, &d);
-    const column_types = [_]types.SqlType{ .bigint, .varchar, .double, types.sql_type.decimal(38, 10), .boolean, .integer, .smallint, .bigint, types.sql_type.decimal(20, 0), .real, .date, .timestamp, .time };
+    const column_types = [_]types.SqlType{ .bigint, .varchar, .double, types.sql_type.decimal(38, 10), .boolean, .integer, .smallint, .bigint, types.sql_type.decimal(20, 0), .real, .date, .timestamp, .time, .bytea };
     var sink: CountingSink = .{ .stop_after = 1 };
     try push(testing.allocator, .{ .memory = &.{bytes} }, source, &column_types, null, .{}, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch });
     try testing.expectEqual(1, sink.batches);

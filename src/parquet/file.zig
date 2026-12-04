@@ -59,7 +59,8 @@ pub const File = struct {
     /// Opens a file of `size` bytes from `tail`, its last bytes, which must
     /// include the whole footer (`footerSize`). `a` holds the metadata,
     /// which points into `tail`; `path` and `tail` must outlive the file.
-    pub fn open(a: Allocator, path: []const u8, tail: []const u8, size: u64, d: *Diagnostic) Error!File {
+    /// List types are interned in `lists` (without it, allocated in `a`).
+    pub fn open(a: Allocator, path: []const u8, tail: []const u8, size: u64, lists: ?*types.ListTypes, d: *Diagnostic) Error!File {
         const magic = "PAR1";
         const footer_size = try footerSize(path, tail, size, d);
         if (footer_size > tail.len or tail.len > size) return corrupt(d, path, "the footer was not read completely");
@@ -75,7 +76,7 @@ pub const File = struct {
             error.OutOfMemory => return error.OutOfMemory,
         };
         var leaf_count: u32 = 0;
-        const columns = metadata.mapSchema(a, &r, meta.schema, &leaf_count) catch |err| switch (err) {
+        const columns = metadata.mapSchema(a, &r, meta.schema, &leaf_count, lists) catch |err| switch (err) {
             error.Invalid => return corrupt(d, path, r.why),
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -97,7 +98,7 @@ pub const File = struct {
 
     /// Opens a file held completely in memory (tests, fuzzing).
     pub fn openWhole(a: Allocator, path: []const u8, bytes: []const u8, d: *Diagnostic) Error!File {
-        return open(a, path, bytes, bytes.len, d);
+        return open(a, path, bytes, bytes.len, null, d);
     }
 
     /// The bytes of column `column`'s chunk in `row_group`; empty for a
@@ -145,6 +146,93 @@ pub const Output = struct {
     data: Values,
 };
 
+/// A batch of a list column (design D10 of binary-lists-lz4), in Arrow's
+/// `ListView` layout per nesting level: `levels[0]` has one entry per row,
+/// `levels[k + 1]` one per element of the lists of `levels[k]`, and the
+/// elements of the innermost lists are `leaf_len` values of `leaf`.
+pub const Lists = struct {
+    levels: []const ListLevel,
+    leaf: Output,
+    leaf_len: u32,
+};
+
+pub const ListLevel = struct {
+    offsets: []u32,
+    sizes: []u32,
+    validity: []u64,
+    len: u32,
+};
+
+/// A list batch being assembled from levels.
+const ListBuild = struct {
+    a: Allocator,
+    shape: *const metadata.ListShape,
+    offsets: [][]u32 = &.{},
+    sizes: [][]u32 = &.{},
+    valid: [][]u64 = &.{},
+    lens: []u32 = &.{},
+    leaf_len: u32 = 0,
+    /// Whether each leaf slot of the current page segment holds a value.
+    present: std.ArrayList(bool) = .empty,
+
+    fn depth(b: *const ListBuild) usize {
+        return b.shape.present.len;
+    }
+
+    fn push(b: *ListBuild, k: usize, offset: u32) Allocator.Error!void {
+        const n = b.lens[k];
+        if (n == b.offsets[k].len) {
+            const capacity = @max(16, n * 2);
+            b.offsets[k] = try grow(u32, b.a, b.offsets[k], capacity);
+            b.sizes[k] = try grow(u32, b.a, b.sizes[k], capacity);
+            const words = try b.a.alloc(u64, (capacity + 63) / 64);
+            @memset(words, 0);
+            @memcpy(words[0..b.valid[k].len], b.valid[k]);
+            b.valid[k] = words;
+        }
+        b.offsets[k][n] = offset;
+        b.sizes[k][n] = 0;
+        b.lens[k] = n + 1;
+    }
+
+    /// A new list at level `k`, its elements starting after those so far.
+    fn newEntry(b: *ListBuild, k: usize) Allocator.Error!void {
+        try b.push(k, if (k + 1 < b.depth()) b.lens[k + 1] else b.leaf_len);
+    }
+
+    fn last(b: *const ListBuild, k: usize) u32 {
+        return b.lens[k] - 1;
+    }
+
+    fn setValid(b: *ListBuild, k: usize) void {
+        const i = b.last(k);
+        b.valid[k][i / 64] |= @as(u64, 1) << @intCast(i % 64);
+    }
+
+    fn isValid(b: *const ListBuild, k: usize) bool {
+        const i = b.last(k);
+        return (b.valid[k][i / 64] >> @intCast(i % 64)) & 1 == 1;
+    }
+
+    /// One more element in the current list at level `k`: a new list at
+    /// level `k + 1`, or a leaf slot.
+    fn addElement(b: *ListBuild, k: usize) Allocator.Error!void {
+        b.sizes[k][b.last(k)] += 1;
+        if (k + 1 < b.depth()) try b.newEntry(k + 1);
+    }
+};
+
+fn grow(comptime T: type, a: Allocator, old: []T, capacity: usize) Allocator.Error![]T {
+    const new = try a.alloc(T, capacity);
+    @memcpy(new[0..old.len], old);
+    return new;
+}
+
+/// Bits needed for levels up to `max`.
+fn levelWidth(max: u8) u6 {
+    return if (max == 0) 0 else @intCast(std.math.log2_int(u8, max) + 1);
+}
+
 /// How values are decoded: physical type × output layout.
 const Kind = enum {
     boolean,
@@ -169,6 +257,9 @@ const Kind = enum {
     float_double,
     double,
     string,
+    /// Binary columns (`BYTEA`): no UTF-8 check.
+    bytes,
+    flba_bytes,
     int32_dec64,
     int32_dec128,
     int64_dec64,
@@ -193,8 +284,8 @@ const Kind = enum {
             .int64, .int64_dec64, .int64_dec128, .int64_to_dec64, .int64_to_dec128 => .int64,
             .float, .float_double => .float,
             .double => .double,
-            .string => .byte_array,
-            .flba_dec64, .flba_dec128 => .fixed_len_byte_array,
+            .string, .bytes => .byte_array,
+            .flba_dec64, .flba_dec128, .flba_bytes => .fixed_len_byte_array,
             .int32_date, .int32_date_ts, .int32_time_ms => .int32,
             .int64_temporal => .int64,
             .int96_ts => .int96,
@@ -213,7 +304,7 @@ const Kind = enum {
             .int32_dec128, .int64_dec128, .flba_dec128, .int32_to_dec128, .int64_to_dec128 => .i128,
             .float => .f32,
             .float_double, .double => .f64,
-            .string => .string,
+            .string, .bytes, .flba_bytes => .string,
         };
     }
 };
@@ -318,6 +409,20 @@ pub const ColumnReader = struct {
     retired: std.ArrayList([]u8) = .empty,
     /// One `FIXED_LEN_BYTE_ARRAY` value gathered from `BYTE_STREAM_SPLIT`.
     gathered: [16]u8 = undefined,
+    /// For a list column: its levels, the current page's repetition
+    /// levels, the next (repetition, definition) pair when already decoded
+    /// (the start of the next batch's first row), and while values are
+    /// decoded, which leaf slots hold one.
+    shape: ?*const metadata.ListShape = null,
+    rep_levels: levels.Decoder = undefined,
+    pending: ?Level = null,
+    list_present: ?[]const bool = null,
+    list_pos: usize = 0,
+    /// Whether a row has been read from the chunk (the first repetition
+    /// level must be 0).
+    started_rows: bool = false,
+
+    const Level = struct { rep: u32, def: u32 };
 
     /// A reader of column `column` in `row_group` over `chunk`, the bytes
     /// `File.chunkRange` names, producing values of type `output`: the
@@ -325,12 +430,16 @@ pub const ColumnReader = struct {
     /// with at least as many integer digits and as large a scale).
     pub fn init(file: *const File, column: usize, row_group: usize, chunk: []const u8, output: types.SqlType, gpa: Allocator, d: *Diagnostic) Error!ColumnReader {
         const col = file.columns[column];
-        const s = col.kind.supported;
+        // A list column is read as its leaf, into its leaf type.
+        var s = col.kind.supported;
+        s.type = s.type.leaf();
         const rg = file.row_groups[row_group];
         const meta = rg.columns[s.leaf];
         if (meta.type != s.physical) return corrupt(d, file.path, "a column chunk's type differs from the schema");
-        if (meta.num_values != rg.num_rows) return corrupt(d, file.path, "a column chunk's number of values differs from its row group's");
-        const kind = kindOf(s, output) orelse
+        if (if (s.list != null) meta.num_values < rg.num_rows else meta.num_values != rg.num_rows) {
+            return corrupt(d, file.path, "a column chunk's number of values differs from its row group's");
+        }
+        const kind = kindOf(s, output.leaf()) orelse
             return d.fail(.internal, "column \"{s}\" of \"{s}\" cannot be read as {f}", .{ col.name, file.path, output });
         var r: ColumnReader = .{
             .file = file,
@@ -344,15 +453,17 @@ pub const ColumnReader = struct {
             .pos = 0,
             .end = 0,
             .chunk_values_left = meta.num_values,
+            .shape = s.list,
         };
+        const leaf_output = output.leaf();
         r.unsigned = s.integer.isUnsigned();
         r.int_min = s.integer.min();
         r.int_max = s.integer.max();
         if (s.type == .decimal) {
             r.decimal_limit = std.math.pow(i128, 10, s.type.decimal.precision);
-            r.scale_factor = std.math.pow(i128, 10, output.decimal.scale - s.type.decimal.scale);
-        } else if (output == .decimal) {
-            r.scale_factor = std.math.pow(i128, 10, output.decimal.scale);
+            r.scale_factor = std.math.pow(i128, 10, leaf_output.decimal.scale - s.type.decimal.scale);
+        } else if (leaf_output == .decimal) {
+            r.scale_factor = std.math.pow(i128, 10, leaf_output.decimal.scale);
         }
         if (meta.num_values == 0) return r;
         if (!codec.supported(meta.codec)) {
@@ -419,6 +530,140 @@ pub const ColumnReader = struct {
             r.page_left -= count;
             if (r.page_left == 0) try r.finishPage();
         }
+    }
+
+    /// Reads the next `n` rows of a list column (design D10 of
+    /// binary-lists-lz4), allocating the batch's levels and values in `a`.
+    /// A row's values may continue on the next page; reading stops before
+    /// the value that starts row `n + 1`, which stays for the next call.
+    pub fn readLists(r: *ColumnReader, a: Allocator, n: u32) Error!Lists {
+        const shape = r.shape orelse return r.failCorrupt("internal: lists read from a flat column");
+        const depth = shape.present.len;
+        var b: ListBuild = .{ .a = a, .shape = shape };
+        b.offsets = try a.alloc([]u32, depth);
+        b.sizes = try a.alloc([]u32, depth);
+        b.valid = try a.alloc([]u64, depth);
+        b.lens = try a.alloc(u32, depth);
+        for (b.offsets, b.sizes, b.valid, b.lens) |*o, *z, *v, *l| {
+            o.* = &.{};
+            z.* = &.{};
+            v.* = &.{};
+            l.* = 0;
+        }
+        var leaf: Output = .{ .validity = &.{}, .data = try allocValues(a, r.kind.field(), 0) };
+        var segment_start: u32 = 0;
+        var rows: u32 = 0;
+        while (true) {
+            if (r.pending == null) {
+                if (r.page_left == 0) {
+                    // The page's values go before the page is released.
+                    try r.flushLeaf(&b, &leaf, &segment_start);
+                    try r.finishPage();
+                    if (r.chunk_values_left <= 0) break;
+                    try r.nextPage();
+                    continue;
+                }
+                r.pending = try r.nextLevels(shape);
+            }
+            const lv = r.pending.?;
+            if (lv.rep == 0) {
+                if (rows == n) break;
+                rows += 1;
+            } else if (rows == 0 and b.lens[0] == 0 and !r.started_rows) {
+                return r.failCorrupt("the first repetition level of a column chunk is not 0");
+            }
+            r.pending = null;
+            r.started_rows = true;
+            try r.assemble(&b, lv);
+        }
+        try r.flushLeaf(&b, &leaf, &segment_start);
+        if (rows != n) return r.failCorrupt("fewer rows in pages than the row group declares");
+        const result = try a.alloc(ListLevel, depth);
+        for (result, b.offsets, b.sizes, b.valid, b.lens) |*l, o, z, v, len| {
+            l.* = .{ .offsets = o, .sizes = z, .validity = v, .len = len };
+        }
+        return .{ .levels = result, .leaf = leaf, .leaf_len = b.leaf_len };
+    }
+
+    /// The next (repetition, definition) pair of the current page.
+    fn nextLevels(r: *ColumnReader, shape: *const metadata.ListShape) Error!Level {
+        const rep = r.rep_levels.next() catch return r.failCorrupt("invalid repetition levels");
+        const def = r.def_levels.next() catch return r.failCorrupt("invalid definition levels");
+        if (rep > shape.present.len) return r.failCorrupt("a repetition level exceeds the column's nesting");
+        if (def > shape.max_def) return r.failCorrupt("a definition level exceeds the column's maximum");
+        r.page_left -= 1;
+        return .{ .rep = rep, .def = def };
+    }
+
+    /// One value's levels into the lists (the Dremel assembly): a
+    /// repetition level of 0 starts a row; otherwise the list at level
+    /// `rep - 1` gets an element. Below that, the definition level says
+    /// where the lists end: NULL, empty, or holding an element.
+    fn assemble(r: *ColumnReader, b: *ListBuild, lv: Level) Error!void {
+        const shape = b.shape;
+        const depth = b.depth();
+        var k: usize = 0;
+        if (lv.rep == 0) {
+            try b.newEntry(0);
+        } else {
+            const p: usize = lv.rep - 1;
+            if (b.lens[p] == 0 or !b.isValid(p) or b.sizes[p][b.last(p)] == 0 or lv.def <= shape.present[p]) {
+                return r.failCorrupt("a repetition level continues a list that has no elements");
+            }
+            try b.addElement(p);
+            if (p + 1 == depth) return r.leafSlot(b, lv.def);
+            k = p + 1;
+        }
+        while (true) {
+            if (lv.def < shape.present[k]) return;
+            b.setValid(k);
+            if (lv.def == shape.present[k]) return;
+            try b.addElement(k);
+            if (k + 1 == depth) return r.leafSlot(b, lv.def);
+            k += 1;
+        }
+    }
+
+    fn leafSlot(r: *ColumnReader, b: *ListBuild, def: u32) Error!void {
+        const shape = b.shape;
+        const is_value = def == shape.max_def;
+        if (!is_value and !(shape.element_optional and def + 1 == shape.max_def)) {
+            return r.failCorrupt("a definition level between a list and its element");
+        }
+        try b.present.append(b.a, is_value);
+        b.leaf_len = std.math.add(u32, b.leaf_len, 1) catch return error.OutOfMemory;
+    }
+
+    /// Decodes the values of the leaf slots assembled since the last
+    /// flush, from the current page.
+    fn flushLeaf(r: *ColumnReader, b: *ListBuild, leaf: *Output, segment_start: *u32) Error!void {
+        const count: u32 = @intCast(b.present.items.len);
+        if (count == 0) return;
+        const need = segment_start.* + count;
+        const have: usize = switch (leaf.data) {
+            inline else => |x| x.len,
+        };
+        if (need > have) {
+            const capacity = @max(need, have * 2, 64);
+            const values = try allocValues(b.a, r.kind.field(), capacity);
+            switch (leaf.data) {
+                inline else => |old, tag| @memcpy(@field(values, @tagName(tag))[0..segment_start.*], old[0..segment_start.*]),
+            }
+            const validity = try b.a.alloc(u64, (capacity + 63) / 64);
+            @memset(validity, 0);
+            @memcpy(validity[0..leaf.validity.len], leaf.validity);
+            leaf.* = .{ .validity = validity, .data = values };
+        }
+        r.list_present = b.present.items;
+        r.list_pos = 0;
+        defer r.list_present = null;
+        switch (r.kind) {
+            inline else => |k| switch (r.decoder) {
+                inline else => |_, tag| try r.decode(k, tag, count, leaf.*, segment_start.*),
+            },
+        }
+        segment_start.* = need;
+        b.present.clearRetainingCapacity();
     }
 
     /// Releases the current page: its buffer is retired (batches may point
@@ -492,6 +737,18 @@ pub const ColumnReader = struct {
         r.seen_data_page = true;
         if (dp.num_values == 0) return false;
         var data = try r.decompress(body, @intCast(h.uncompressed_page_size), &r.page_buf);
+        if (r.shape) |shape| {
+            // Repetition levels, then definition levels, each with a
+            // 4-byte length.
+            r.has_levels = false;
+            r.rep_levels = try r.levelSection(&data, levelWidth(@intCast(shape.present.len)), "repetition");
+            if (dp.definition_level_encoding != .rle) {
+                return r.failUnsupported("definition level encoding {f}", .{dp.definition_level_encoding});
+            }
+            r.def_levels = try r.levelSection(&data, levelWidth(shape.max_def), "definition");
+            try r.startValues(dp.encoding, data, @intCast(dp.num_values), null);
+            return true;
+        }
         r.has_levels = r.column.optional;
         if (r.column.optional) {
             // Repetition levels never occur (flat columns), so their
@@ -509,6 +766,17 @@ pub const ColumnReader = struct {
         return true;
     }
 
+    /// A section of levels with a 4-byte length at the start of `data`,
+    /// which moves past it.
+    fn levelSection(r: *ColumnReader, data: *[]const u8, width: u6, comptime what: []const u8) Error!levels.Decoder {
+        if (data.len < 4) return r.failCorrupt("a page is too short for its " ++ what ++ " levels");
+        const len = std.mem.readInt(u32, data.*[0..4], .little);
+        if (len > data.len - 4) return r.failCorrupt(what ++ " levels extend beyond their page");
+        const dec = levels.Decoder.init(data.*[4..][0..len], width) catch return r.failCorrupt("invalid " ++ what ++ " levels");
+        data.* = data.*[4 + len ..];
+        return dec;
+    }
+
     /// A data page of format version 2 (design D3): levels before the
     /// values, outside compression.
     fn startPageV2(r: *ColumnReader, h: metadata.PageHeader, body: []const u8) Error!bool {
@@ -516,7 +784,7 @@ pub const ColumnReader = struct {
         if (v.num_values > r.chunk_values_left) return r.failCorrupt("more values in pages than the column chunk declares");
         r.seen_data_page = true;
         if (v.num_values == 0) return false;
-        if (v.num_rows != v.num_values) return r.failCorrupt("a data page's number of rows differs from its number of values");
+        if (r.shape == null and v.num_rows != v.num_values) return r.failCorrupt("a data page's number of rows differs from its number of values");
         if (v.num_nulls > v.num_values) return r.failCorrupt("a data page has more NULLs than values");
         // Flat columns have no repetition levels; some writers still store
         // a few bytes of them (rle_boolean_encoding), which are skipped.
@@ -534,9 +802,15 @@ pub const ColumnReader = struct {
             if (values_size != 0) return r.failCorrupt("a page has no values section");
             break :blk &.{};
         } else try r.decompress(section, values_size, &r.page_buf);
-        r.has_levels = r.column.optional;
-        if (r.column.optional) {
-            r.def_levels = levels.Decoder.init(body[rep_len..levels_len], 1) catch return r.failCorrupt("invalid definition levels");
+        if (r.shape) |shape| {
+            r.has_levels = false;
+            r.rep_levels = levels.Decoder.init(body[0..rep_len], levelWidth(@intCast(shape.present.len))) catch return r.failCorrupt("invalid repetition levels");
+            r.def_levels = levels.Decoder.init(body[rep_len..levels_len], levelWidth(shape.max_def)) catch return r.failCorrupt("invalid definition levels");
+        } else {
+            r.has_levels = r.column.optional;
+            if (r.column.optional) {
+                r.def_levels = levels.Decoder.init(body[rep_len..levels_len], 1) catch return r.failCorrupt("invalid definition levels");
+            }
         }
         try r.startValues(v.encoding, data, @intCast(v.num_values), @intCast(v.num_nulls));
         return true;
@@ -628,6 +902,11 @@ pub const ColumnReader = struct {
     }
 
     fn present(r: *ColumnReader) Error!bool {
+        if (r.list_present) |buf| {
+            if (r.list_pos >= buf.len) return r.failCorrupt("internal: more list values than slots");
+            r.list_pos += 1;
+            return buf[r.list_pos - 1];
+        }
         if (!r.has_levels) return true;
         const level = r.def_levels.next() catch return r.failCorrupt("invalid definition levels");
         return level == 1;
@@ -771,6 +1050,13 @@ pub const ColumnReader = struct {
                 }
                 return StringView.init(v);
             },
+            .bytes => StringView.init(v),
+            .flba_bytes => {
+                if (v.len != r.column.type_length) return r.failCorrupt("a value's length differs from its column's");
+                // Delta and byte-stream-split decoders reuse their buffer.
+                const reused = r.decoder == .delta_byte_array or r.decoder == .byte_stream_split;
+                return StringView.init(if (reused and v.len > StringView.max_inline) try r.keep(v) else v);
+            },
             .int32_dec64, .int64_dec64 => @intCast(try r.checkDecimal(v)),
             .int32_dec128, .int64_dec128 => try r.checkDecimal(v),
             .flba_dec64, .flba_dec128 => {
@@ -854,6 +1140,7 @@ fn kindOf(s: Column.Supported, output: types.SqlType) ?Kind {
         .boolean => .boolean,
         .double => .double,
         .varchar => .string,
+        .bytea => if (s.physical == .byte_array) .bytes else .flba_bytes,
         else => null,
     };
     if (s.type == .decimal and output == .decimal) {
@@ -922,7 +1209,7 @@ const TestFile = struct {
                 .f32 => .{ .f32 = try a.alloc(f32, rows) },
                 .f64 => .{ .f64 = try a.alloc(f64, rows) },
                 .string => .{ .string = try a.alloc(StringView, rows) },
-                .none, .interval => unreachable,
+                .none, .interval, .list => unreachable,
             },
         };
         @memset(out.validity, 0);
@@ -1315,6 +1602,8 @@ const HandColumn = struct {
     /// UTF8 for strings, DECIMAL(4,0) for FIXED_LEN_BYTE_ARRAY(2).
     converted: ?metadata.ConvertedType = null,
     codec: metadata.Codec = .uncompressed,
+    /// A repeated primitive: a list column (levels of width 1 each).
+    repeated: bool = false,
 };
 
 /// A file of one column "c" and one row group of `rows` rows.
@@ -1374,7 +1663,7 @@ fn handMade(buf: []u8, col: HandColumn, rows: u32, pages: []const HandPage) []co
     t.element();
     t.int(1, @backingInt(col.physical));
     if (col.physical == .fixed_len_byte_array) t.int(2, 2);
-    t.int(3, if (col.optional) 1 else 0);
+    t.int(3, if (col.repeated) 2 else if (col.optional) 1 else 0);
     t.binary(4, "c");
     if (col.converted) |c| {
         t.int(6, @backingInt(c));
@@ -1392,7 +1681,14 @@ fn handMade(buf: []u8, col: HandColumn, rows: u32, pages: []const HandPage) []co
     t.begin(3);
     t.int(1, @backingInt(col.physical));
     t.int(4, @backingInt(col.codec));
-    t.long(5, rows);
+    // A list column has a value per level, at least one per row.
+    var values: u32 = 0;
+    for (pages) |page| values += switch (page.spec) {
+        .v1 => |v| v.values,
+        .v2 => |v| v.values,
+        .dictionary => 0,
+    };
+    t.long(5, if (col.repeated) @max(values, rows) else rows);
     t.long(7, @intCast(data_end - 4));
     t.long(9, 4);
     t.end();
@@ -1436,6 +1732,150 @@ fn readHand(col: HandColumn, rows: u32, pages: []const HandPage, step: u32) !Rea
 var hand_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
 
 const i32x2 = "\x01\x00\x00\x00\x02\x00\x00\x00";
+
+/// Writes row `i` of level `k` of `lists` as list text (`INTEGER`,
+/// `BIGINT` and string leaves).
+fn writeListRow(w: *std.Io.Writer, lists: Lists, k: usize, i: u32) !void {
+    const level = lists.levels[k];
+    if ((level.validity[i / 64] >> @intCast(i % 64)) & 1 == 0) return w.writeAll("NULL");
+    try w.writeByte('[');
+    for (0..level.sizes[i]) |j| {
+        if (j > 0) try w.writeAll(", ");
+        const e: u32 = level.offsets[i] + @as(u32, @intCast(j));
+        if (k + 1 < lists.levels.len) {
+            try writeListRow(w, lists, k + 1, e);
+            continue;
+        }
+        if ((lists.leaf.validity[e / 64] >> @intCast(e % 64)) & 1 == 0) {
+            try w.writeAll("NULL");
+            continue;
+        }
+        switch (lists.leaf.data) {
+            .i32 => |x| try w.print("{d}", .{x[e]}),
+            .i64 => |x| try w.print("{d}", .{x[e]}),
+            .string => |x| try w.print("'{s}'", .{x[e].slice()}),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try w.writeByte(']');
+}
+
+/// Reads list column `c` of every row group in steps of `step` rows, as
+/// the text of each row.
+fn readListText(t: *TestFile, c: usize, step: u32) ![]const []const u8 {
+    const a = t.arena_state.allocator();
+    var rows: std.ArrayList([]const u8) = .empty;
+    for (0..t.file.row_groups.len) |g| {
+        var r: ColumnReader = try .initWhole(&t.file, t.bytes, c, g, testing.allocator, &t.d);
+        defer r.deinit();
+        var left: u32 = @intCast(t.file.row_groups[g].num_rows);
+        while (left > 0) {
+            const n = @min(step, left);
+            const lists = try r.readLists(a, n);
+            try testing.expectEqual(n, lists.levels[0].len);
+            for (0..n) |i| {
+                var out: std.Io.Writer.Allocating = .init(a);
+                try writeListRow(&out.writer, lists, 0, @intCast(i));
+                try rows.append(a, out.written());
+            }
+            r.releaseRetired();
+            left -= n;
+        }
+    }
+    return rows.items;
+}
+
+fn expectListRows(path: []const u8, bytes: []const u8, column: []const u8, expected: []const []const u8) !void {
+    for ([_]u32{ 1, 3, 2048 }) |step| {
+        var t: TestFile = undefined;
+        try openFixture(&t, path, bytes);
+        defer t.deinit();
+        const c = for (t.file.columns, 0..) |col, i| {
+            if (std.mem.eql(u8, col.name, column)) break i;
+        } else return error.TestUnexpectedResult;
+        const rows = try readListText(&t, c, step);
+        try testing.expectEqual(expected.len, rows.len);
+        for (expected, rows) |want, got| try testing.expectEqualStrings(want, got);
+    }
+}
+
+test "list columns: every element type, NULL and empty lists, nesting" {
+    const bytes = @embedFile("fixtures/lists.parquet");
+    try expectListRows("lists.parquet", bytes, "i", &.{ "[1, 2, 3]", "[]", "NULL", "[NULL, -5]" });
+    try expectListRows("lists.parquet", bytes, "s", &.{ "['a', 'b c']", "[]", "NULL", "[NULL, 'it's', '']" });
+    try expectListRows("lists.parquet", bytes, "nn", &.{ "[[1], [2, 3]]", "[]", "NULL", "[NULL, [], [NULL]]" });
+    try expectListRows("lists.parquet", bytes, "r", &.{ "[1]", "[]", "[2, 3]", "[4]" });
+    const legacy = @embedFile("fixtures/lists_legacy.parquet");
+    try expectListRows("lists_legacy.parquet", legacy, "two", &.{ "[1, 2]", "[]", "NULL" });
+    try expectListRows("lists_legacy.parquet", legacy, "bare", &.{ "[1, 2]", "[]", "[3]" });
+}
+
+test "list columns over many pages and row groups, in batches of any size" {
+    var expected: [5000][]const u8 = undefined;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for (&expected, 0..) |*e, n| {
+        if (n % 11 == 0) {
+            e.* = "NULL";
+            continue;
+        }
+        var out: std.Io.Writer.Allocating = .init(a);
+        try out.writer.writeByte('[');
+        for (0..n % 7) |k| try out.writer.print("{s}{d}", .{ if (k > 0) ", " else "", n + k });
+        try out.writer.writeByte(']');
+        e.* = out.written();
+    }
+    try expectListRows("lists_long.parquet", @embedFile("fixtures/lists_long.parquet"), "l", &expected);
+    try expectListRows("lists_long_v2.parquet", @embedFile("fixtures/lists_long_v2.parquet"), "l", &expected);
+    try expectListRows("lists_long_lz4.parquet", @embedFile("fixtures/lists_long_lz4.parquet"), "l", &expected);
+}
+
+test "hand-made list pages: rows across pages, inconsistent levels" {
+    const list: HandColumn = .{ .physical = .int32, .repeated = true };
+    // Levels (rep, def): (0,1) (1,1) | (0,0) | (0,1): [1, 2], [], [3],
+    // the first row's second value and the next rows on a second page.
+    // Each level is one RLE run of width 1.
+    const first = "\x02\x00\x00\x00\x02\x00" ++ "\x02\x00\x00\x00\x02\x01" ++ "\x01\x00\x00\x00";
+    const second = "\x06\x00\x00\x00\x02\x01\x02\x00\x02\x00" ++ "\x06\x00\x00\x00\x02\x01\x02\x00\x02\x01" ++ "\x02\x00\x00\x00\x03\x00\x00\x00";
+    const pages = [_]HandPage{
+        .{ .spec = .{ .v1 = .{ .values = 1, .encoding = .plain } }, .body = first },
+        .{ .spec = .{ .v1 = .{ .values = 3, .encoding = .plain } }, .body = second },
+    };
+    for ([_]u32{ 1, 2, 2048 }) |step| {
+        var buf: [4096]u8 = undefined;
+        var t: TestFile = undefined;
+        try openFixture(&t, "hand.parquet", handMade(&buf, list, 3, &pages));
+        defer t.deinit();
+        const rows = try readListText(&t, 0, step);
+        try testing.expectEqual(3, rows.len);
+        try testing.expectEqualStrings("[1, 2]", rows[0]);
+        try testing.expectEqualStrings("[]", rows[1]);
+        try testing.expectEqualStrings("[3]", rows[2]);
+    }
+    // The first repetition level is 1.
+    try expectListError(list, 1, &.{.{ .spec = .{ .v1 = .{ .values = 1, .encoding = .plain } }, .body = "\x02\x00\x00\x00\x02\x01" ++ "\x02\x00\x00\x00\x02\x01" ++ "\x01\x00\x00\x00" }}, "first repetition level");
+    // A repetition level continues an empty list: (0,0) (1,1).
+    try expectListError(list, 1, &.{.{ .spec = .{ .v1 = .{ .values = 2, .encoding = .plain } }, .body = "\x04\x00\x00\x00\x02\x00\x02\x01" ++ "\x04\x00\x00\x00\x02\x00\x02\x01" ++ "\x01\x00\x00\x00" }}, "no elements");
+    // Fewer rows in the pages than the row group declares.
+    try expectListError(list, 2, &.{.{ .spec = .{ .v1 = .{ .values = 1, .encoding = .plain } }, .body = "\x02\x00\x00\x00\x02\x00" ++ "\x02\x00\x00\x00\x02\x01" ++ "\x01\x00\x00\x00" }}, "fewer");
+    // A level beyond the column's maximum (width 1 allows 1; RLE value 2
+    // is out of the width and invalid).
+    try expectListError(list, 1, &.{.{ .spec = .{ .v1 = .{ .values = 1, .encoding = .plain } }, .body = "\x02\x00\x00\x00\x02\x00" ++ "\x02\x00\x00\x00\x02\x02" ++ "\x01\x00\x00\x00" }}, "definition levels");
+}
+
+fn expectListError(col: HandColumn, rows: u32, pages: []const HandPage, fragment: []const u8) !void {
+    var buf: [4096]u8 = undefined;
+    var t: TestFile = undefined;
+    try openFixture(&t, "hand.parquet", handMade(&buf, col, rows, pages));
+    defer t.deinit();
+    try testing.expectError(error.Sql, readListText(&t, 0, 2048));
+    try testing.expectEqual(types.Category.io, t.d.category);
+    if (std.mem.indexOf(u8, t.d.message, fragment) == null) {
+        std.debug.print("'{s}' not in: {s}\n", .{ fragment, t.d.message });
+        return error.TestUnexpectedResult;
+    }
+}
 
 test "hand-made pages: the builder reads back" {
     const r = try readHand(.{ .physical = .int32 }, 2, &.{.{ .spec = .{ .v1 = .{ .values = 2, .encoding = .plain } }, .body = i32x2 }}, 1);
@@ -1561,6 +2001,8 @@ fn fuzzPage(_: void, smith: *testing.Smith) anyerror!void {
         .{ .physical = .fixed_len_byte_array, .converted = .decimal },
         .{ .physical = .int32, .optional = true, .codec = .zstd },
         .{ .physical = .byte_array, .converted = .utf8, .codec = .gzip },
+        .{ .physical = .int32, .repeated = true },
+        .{ .physical = .byte_array, .converted = .utf8, .repeated = true, .codec = .lz4_raw },
     };
     const encodings = [_]metadata.Encoding{ .plain, .rle_dictionary, .rle, .delta_binary_packed, .delta_length_byte_array, .delta_byte_array, .byte_stream_split };
     const col = columns[input[0] % columns.len];
@@ -1589,15 +2031,25 @@ fn fuzzPage(_: void, smith: *testing.Smith) anyerror!void {
         return if (err == error.Sql) {} else err;
     };
     defer t.deinit();
-    for ([_]u32{ 1, 2048 }) |step| _ = t.readAll(0, step) catch |err| switch (err) {
-        error.Sql => {},
-        else => |e| return e,
-    };
+    for ([_]u32{ 1, 2048 }) |step| {
+        if (col.repeated) {
+            _ = readListText(&t, 0, step) catch |err| switch (err) {
+                error.Sql => {},
+                else => |e| return e,
+            };
+        } else _ = t.readAll(0, step) catch |err| switch (err) {
+            error.Sql => {},
+            else => |e| return e,
+        };
+    }
 }
 
 test "fuzz: hand-made pages of every encoding never panic" {
     try testing.fuzz({}, fuzzPage, .{
         .corpus = &.{
+            // A list of INT32 (a repeated column), levels (0,1) (1,1):
+            // one row [1, 2].
+            &.{ 8, 0, 2, 0, 4, 0, 0, 0, 2, 0, 2, 1, 4, 0, 0, 0, 2, 1, 2, 1, 1, 0, 0, 0, 2, 0, 0, 0 },
             // INT32 byte-stream-split, 2 values.
             &.{ 1, 6, 2, 0, 1, 2, 0, 0, 0, 0, 0, 0 },
             // INT32 dictionary: 2 entries, 3 indices.
@@ -2017,12 +2469,12 @@ test "a footer read from the tail; files whose footer is not complete" {
     const a = arena_state.allocator();
     var d: Diagnostic = .{ .arena = a };
     const need = try File.footerSize("p.parquet", people[people.len - 8 ..], people.len, &d);
-    const f = try File.open(a, "p.parquet", people[people.len - need ..], people.len, &d);
+    const f = try File.open(a, "p.parquet", people[people.len - need ..], people.len, null, &d);
     try testing.expectEqual(3, f.columns.len);
     try testing.expectEqual(people.len, f.size);
-    try testing.expectError(error.Sql, File.open(a, "p.parquet", people[people.len - need + 1 ..], people.len, &d));
+    try testing.expectError(error.Sql, File.open(a, "p.parquet", people[people.len - need + 1 ..], people.len, null, &d));
     try testing.expect(std.mem.indexOf(u8, d.message, "p.parquet") != null);
     // A size that does not fit the chunk offsets.
-    try testing.expectError(error.Sql, File.open(a, "p.parquet", people[people.len - need ..], need + 4, &d));
+    try testing.expectError(error.Sql, File.open(a, "p.parquet", people[people.len - need ..], need + 4, null, &d));
     try testing.expect(std.mem.indexOf(u8, d.message, "outside the file") != null);
 }

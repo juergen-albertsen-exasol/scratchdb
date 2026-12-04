@@ -20,7 +20,7 @@ pub const Pair = struct {
 /// directory (the segments between `/` except the last one) whose name has
 /// exactly one `=` with text before it. A key that equals an earlier one
 /// case-insensitively is left out (the outermost wins). Strings are slices
-/// of `path` or copies in `a`.
+/// of `path` or copies in `a`, with invalid UTF-8 replaced by U+FFFD.
 pub fn parse(a: std.mem.Allocator, path: []const u8) error{OutOfMemory}![]const Pair {
     var pairs: std.ArrayList(Pair) = .empty;
     const dirs = path[0 .. std.mem.lastIndexOfScalar(u8, path, '/') orelse 0];
@@ -29,12 +29,14 @@ pub fn parse(a: std.mem.Allocator, path: []const u8) error{OutOfMemory}![]const 
         if (std.mem.count(u8, segment, "=") != 1) continue;
         const eq = std.mem.indexOfScalar(u8, segment, '=') orelse continue;
         if (eq == 0) continue;
-        const key = try decode(a, segment[0..eq]);
+        // Paths need not be UTF-8 (Linux); values are (design D13 of
+        // binary-lists-lz4).
+        const key = try types.text.sanitizeUtf8(a, try decode(a, segment[0..eq]));
         for (pairs.items) |p| {
             if (std.ascii.eqlIgnoreCase(p.key, key)) continue :segments;
         }
         const raw = segment[eq + 1 ..];
-        const value: ?[]const u8 = if (std.mem.eql(u8, raw, null_marker)) null else try decode(a, raw);
+        const value: ?[]const u8 = if (std.mem.eql(u8, raw, null_marker)) null else try types.text.sanitizeUtf8(a, try decode(a, raw));
         try pairs.append(a, .{ .key = key, .value = value });
     }
     return pairs.items;
@@ -171,6 +173,13 @@ test "parse: the NULL marker, keys and values decoded" {
     try expectPairs("my%20key=a%2Fb/x.parquet", &.{.{ .key = "my key", .value = "a/b" }});
     // The marker is compared before decoding.
     try expectPairs("y=%5F_HIVE_DEFAULT_PARTITION__/x.parquet", &.{.{ .key = "y", .value = "__HIVE_DEFAULT_PARTITION__" }});
+}
+
+test "parse: invalid UTF-8 in keys and values is replaced" {
+    try expectPairs("t/region=M\xFCnchen/x.parquet", &.{.{ .key = "region", .value = "M\u{FFFD}nchen" }});
+    try expectPairs("t/k\xFF=1/x.parquet", &.{.{ .key = "k\u{FFFD}", .value = "1" }});
+    // An escape that would not be UTF-8 stays as written: nothing to replace.
+    try expectPairs("t/v=%FF/x.parquet", &.{.{ .key = "v", .value = "%FF" }});
 }
 
 fn expectDecoded(text: []const u8, expected: []const u8) !void {

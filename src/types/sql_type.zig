@@ -49,6 +49,9 @@ pub const SqlType = union(enum) {
     double,
     decimal: Decimal,
     varchar,
+    /// A string of bytes; stored like `VARCHAR` (string views), a family of
+    /// its own.
+    bytea,
     /// Days since 1970-01-01 (`i32`), years 1 to 9999.
     date,
     /// Microseconds since midnight (`i64`), 0 to 24:00:00.
@@ -62,11 +65,14 @@ pub const SqlType = union(enum) {
     interval,
     /// A type added at runtime.
     added: *const AddedType,
+    /// A list of elements of the type pointed to (`INTEGER[]`). Element
+    /// types are interned (`registry.ListTypes`) so they outlive statements.
+    list: *const SqlType,
 
     /// `datetime` holds `DATE`, `TIMESTAMP` and `TIMESTAMP WITH TIME
     /// ZONE`, which combine; `TIME` and `INTERVAL` combine only with
     /// themselves.
-    pub const Family = enum { null, boolean, numeric, text, datetime, time, interval };
+    pub const Family = enum { null, boolean, numeric, text, binary, datetime, time, interval, list };
 
     pub fn family(t: SqlType) Family {
         return switch (t) {
@@ -74,10 +80,12 @@ pub const SqlType = union(enum) {
             .boolean => .boolean,
             .tinyint, .smallint, .integer, .bigint, .real, .double, .decimal => .numeric,
             .varchar => .text,
+            .bytea => .binary,
             .date, .timestamp, .timestamptz => .datetime,
             .time => .time,
             .interval => .interval,
             .added => |a| a.storage.family(),
+            .list => .list,
         };
     }
 
@@ -115,6 +123,7 @@ pub const SqlType = union(enum) {
         return switch (a) {
             .decimal => |d| b == .decimal and d.eql(b.decimal),
             .added => |x| b == .added and x == b.added,
+            .list => |e| b == .list and e.eql(b.list.*),
             else => std.meta.activeTag(a) == std.meta.activeTag(b),
         };
     }
@@ -146,12 +155,14 @@ pub const SqlType = union(enum) {
             .double => try w.writeAll("DOUBLE"),
             .decimal => |d| try w.print("DECIMAL({d},{d})", .{ d.precision, d.scale }),
             .varchar => try w.writeAll("VARCHAR"),
+            .bytea => try w.writeAll("BYTEA"),
             .date => try w.writeAll("DATE"),
             .time => try w.writeAll("TIME"),
             .timestamp => try w.writeAll("TIMESTAMP"),
             .timestamptz => try w.writeAll("TIMESTAMP WITH TIME ZONE"),
             .interval => try w.writeAll("INTERVAL"),
             .added => |a| try w.writeAll(a.name),
+            .list => |e| try w.print("{f}[]", .{e.*}),
         }
     }
 
@@ -167,12 +178,20 @@ pub const SqlType = union(enum) {
             .real => .f32,
             .double => .f64,
             .decimal => |d| if (d.precision <= max_small_decimal_precision) .i64 else .i128,
-            .varchar => .string,
+            .varchar, .bytea => .string,
             .date => .i32,
             .time, .timestamp, .timestamptz => .i64,
             .interval => .interval,
             .added => |a| a.storage.physical(),
+            .list => .list,
         };
+    }
+
+    /// The element type of a list type, through every nesting level.
+    pub fn leaf(t: SqlType) SqlType {
+        var x = t;
+        while (x == .list) x = x.list.*;
+        return x;
     }
 };
 
@@ -193,6 +212,9 @@ pub const Physical = enum {
     string,
     /// An `interval.Interval`: months, days, microseconds (16 bytes).
     interval,
+    /// Offsets and sizes into a child vector of the element type (Arrow's
+    /// `ListView` layout).
+    list,
 };
 
 pub fn decimal(precision: u8, scale: u8) SqlType {
@@ -208,11 +230,12 @@ pub fn decimal(precision: u8, scale: u8) SqlType {
 /// `TIMESTAMP` combine to `TIMESTAMP`, and either with `TIMESTAMP WITH TIME
 /// ZONE` to `TIMESTAMP WITH TIME ZONE` (the conversion depends on the
 /// session's zone; the binder makes it an explicit cast). An added type
-/// combines only with itself (and `NULL`).
+/// combines only with itself (and `NULL`), a list type only with the same
+/// list type.
 pub fn commonType(a: SqlType, b: SqlType) ?SqlType {
     if (a == .null) return b;
     if (b == .null) return a;
-    if (a == .added or b == .added) return if (a.eql(b)) a else null;
+    if (a == .added or b == .added or a == .list or b == .list) return if (a.eql(b)) a else null;
     if (a.family() != b.family()) return null;
     if (a.family() == .datetime) {
         if (a == .date and b == .date) return .date;
@@ -253,6 +276,7 @@ test "type names" {
     try expectName("DECIMAL(2,1)", decimal(2, 1));
     try expectName("DECIMAL(38,0)", decimal(38, 0));
     try expectName("VARCHAR", .varchar);
+    try expectName("BYTEA", .bytea);
     try expectName("DATE", .date);
     try expectName("TIME", .time);
     try expectName("TIMESTAMP", .timestamp);
@@ -265,6 +289,7 @@ test "physical representation" {
     try testing.expectEqual(Physical.i128, decimal(19, 0).physical());
     try testing.expectEqual(Physical.i32, (SqlType{ .integer = {} }).physical());
     try testing.expectEqual(Physical.string, (SqlType{ .varchar = {} }).physical());
+    try testing.expectEqual(Physical.string, (SqlType{ .bytea = {} }).physical());
     try testing.expectEqual(Physical.boolean, (SqlType{ .boolean = {} }).physical());
     try testing.expectEqual(Physical.i8, (SqlType{ .tinyint = {} }).physical());
     try testing.expectEqual(Physical.i16, (SqlType{ .smallint = {} }).physical());
@@ -292,6 +317,26 @@ test "added types" {
     try testing.expect(commonType(t, .varchar) == null);
     try testing.expect(commonType(.varchar, t) == null);
     try testing.expect(commonType(t, .{ .added = &other }) == null);
+}
+
+test "list types" {
+    const int: SqlType = .integer;
+    const big: SqlType = .bigint;
+    const ints: SqlType = .{ .list = &int };
+    const ints2: SqlType = .{ .list = &int };
+    const bigs: SqlType = .{ .list = &big };
+    const nested: SqlType = .{ .list = &bigs };
+    try expectName("INTEGER[]", ints);
+    try expectName("BIGINT[][]", nested);
+    try testing.expectEqual(Physical.list, nested.physical());
+    try testing.expectEqual(SqlType.Family.list, ints.family());
+    try testing.expect(ints.eql(ints2) and !ints.eql(bigs) and !ints.eql(.integer) and !nested.eql(bigs));
+    try testing.expect(commonType(ints, ints2).?.eql(ints));
+    try testing.expect(commonType(.null, nested).?.eql(nested));
+    try testing.expect(commonType(ints, bigs) == null);
+    try testing.expect(commonType(ints, .integer) == null);
+    try testing.expect(commonType(.varchar, ints) == null);
+    try testing.expect(nested.leaf().eql(.bigint));
 }
 
 test "common types" {
@@ -339,6 +384,11 @@ test "common types" {
         .{ .a = .date, .b = .bigint, .want = null },
         .{ .a = .date, .b = .varchar, .want = null },
         .{ .a = .interval, .b = .boolean, .want = null },
+        .{ .a = .bytea, .b = .bytea, .want = .bytea },
+        .{ .a = .bytea, .b = .null, .want = .bytea },
+        .{ .a = .bytea, .b = .varchar, .want = null },
+        .{ .a = .varchar, .b = .bytea, .want = null },
+        .{ .a = .bigint, .b = .bytea, .want = null },
     };
     for (cases) |case| {
         const got = commonType(case.a, case.b);

@@ -1,0 +1,80 @@
+# spec: openspec/specs/parquet-reader/spec.md — Parquet list columns
+
+# Scenario: Every element type
+query I??????
+SELECT n, i, s, nn, d, bb, r FROM 'testdata/lists.parquet'
+----
+1 [1, 2, 3] ['a', 'b c'] [[1], [2, 3]] ['2024-01-15', '2024-02-29'] ['\xab', '\x'] [1]
+2 [] [] [] [] [] []
+3 NULL NULL NULL NULL NULL [2, 3]
+4 [NULL, -5] [NULL, 'it''s', ''] [NULL, [], [NULL]] [NULL] [NULL] [4]
+
+# Scenario: Legacy list forms
+query I??TT
+SELECT n, two, bare, typeof(two), typeof(bare) FROM 'testdata/lists_legacy.parquet'
+----
+1 [1, 2] [1, 2] INTEGER[] INTEGER[]
+2 [] [] INTEGER[] INTEGER[]
+3 NULL [3] INTEGER[] INTEGER[]
+
+# Scenario: Lists of structs and maps stay unsupported
+statement error Error \[binding\]: .*ls.*LIST<STRUCT>
+SELECT ls FROM 'testdata/lists_unsupported.parquet'
+
+statement error Error \[binding\]: .*m.*MAP
+SELECT m FROM 'testdata/lists_unsupported.parquet'
+
+query I?
+SELECT n, l FROM 'testdata/lists_unsupported.parquet'
+----
+1 [1]
+
+# Scenario: Counting NULL lists
+query I
+SELECT count(*) FROM 'testdata/lists_long.parquet' WHERE l IS NULL
+----
+455
+
+# Files of other writers (apache/parquet-testing; values checked in DuckDB 2.0.1)
+query ??
+SELECT int64_list, utf8_list FROM 'testdata/parquet-testing/list_columns.parquet'
+----
+[1, 2, 3] ['abc', 'efg', 'hij']
+[NULL, 1] NULL
+[4] ['efg', NULL, 'hij', 'xyz']
+
+query ?I
+SELECT a, b FROM 'testdata/parquet-testing/nested_lists.snappy.parquet'
+----
+[[['a', 'b'], ['c']], [NULL, ['d']]] 1
+[[['a', 'b'], ['c', 'd']], [NULL, ['e']]] 1
+[[['a', 'b'], ['c', 'd'], ['e']], [NULL, ['f']]] 1
+
+# An empty list whose elements have the UNKNOWN (always NULL) logical
+# type, which scratchdb does not map
+statement error Error \[binding\]: .*emptylist.*LIST<UNKNOWN>
+SELECT emptylist FROM 'testdata/parquet-testing/null_list.parquet'
+
+query ?T
+SELECT a, typeof(a) FROM 'testdata/parquet-testing/old_list_structure.parquet'
+----
+[[1, 2], [3, 4]] INTEGER[][]
+
+query ??
+SELECT "Int32_list", "String_list" FROM 'testdata/parquet-testing/repeated_primitive_no_list.parquet'
+----
+[0, 1, 2, 3] ['foo', 'zero', 'one', 'two']
+[] ['three']
+[4] ['four']
+[5, 6, 7, 8] ['five', 'six', 'seven', 'eight']
+
+statement error Error \[binding\]: .*group_of_lists
+SELECT group_of_lists FROM 'testdata/parquet-testing/repeated_primitive_no_list.parquet'
+
+query I
+SELECT id FROM 'testdata/parquet-testing/repeated_no_annotation.parquet' ORDER BY id DESC LIMIT 1
+----
+6
+
+statement error Error \[binding\]: .*phoneNumbers
+SELECT phoneNumbers FROM 'testdata/parquet-testing/repeated_no_annotation.parquet'

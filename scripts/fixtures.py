@@ -293,6 +293,7 @@ def pruning() -> pa.Table:
             pa.field("dt", pa.date32()),
             pa.field("ts", pa.timestamp("ms")),
             pa.field("tm", pa.time64("us")),
+            pa.field("bin", pa.binary()),
         ]
     )
     return pa.table(
@@ -310,9 +311,123 @@ def pruning() -> pa.Table:
             "dt": [days(2024, 1, 1) + i for i in n],
             "ts": [micros(2024, 1, 1) // 1000 + i * 3_600_000 for i in n],
             "tm": [i * 1_000_000 for i in n],
+            "bin": [i.to_bytes(2, "big") for i in n],
         },
         schema=schema,
     )
+
+
+def binary() -> pa.Table:
+    schema = pa.schema(
+        [
+            pa.field("n", pa.int64(), nullable=False),
+            pa.field("b", pa.binary()),
+            pa.field("f", pa.binary(4)),
+            pa.field("raw", pa.binary()),
+        ]
+    )
+    return pa.table(
+        {
+            "n": [1, 2, 3, 4],
+            "b": [b"\x00\xff", b"", b"abc", None],
+            "f": [b"\xde\xad\xbe\xef", b"\x00\x00\x00\x01", b"abcd", None],
+            "raw": [b"\xff\xfe", None, None, None],
+        },
+        schema=schema,
+    )
+
+
+def list_of(t: pa.DataType, nullable_elements: bool = True) -> pa.DataType:
+    return pa.list_(pa.field("element", t, nullable=nullable_elements))
+
+
+def lists() -> pa.Table:
+    schema = pa.schema(
+        [
+            pa.field("n", pa.int64(), nullable=False),
+            pa.field("i", list_of(pa.int32())),
+            pa.field("s", list_of(pa.string())),
+            pa.field("nn", list_of(list_of(pa.int64()))),
+            pa.field("d", list_of(pa.date32())),
+            pa.field("bb", list_of(pa.binary())),
+            pa.field("r", list_of(pa.int32(), nullable_elements=False), nullable=False),
+        ]
+    )
+    return pa.table(
+        {
+            "n": [1, 2, 3, 4],
+            "i": [[1, 2, 3], [], None, [None, -5]],
+            "s": [["a", "b c"], [], None, [None, "it's", ""]],
+            "nn": [[[1], [2, 3]], [], None, [None, [], [None]]],
+            "d": [[days(2024, 1, 15), days(2024, 2, 29)], [], None, [None]],
+            "bb": [[b"\xab", b""], [], None, [None]],
+            "r": [[1], [], [2, 3], [4]],
+        },
+        schema=schema,
+    )
+
+
+def lists_long() -> pa.Table:
+    n = list(range(5000))
+    l = [None if i % 11 == 0 else [i + k for k in range(i % 7)] for i in n]
+    schema = pa.schema([pa.field("n", pa.int64(), nullable=False), pa.field("l", list_of(pa.int64()))])
+    return pa.table({"n": n, "l": l}, schema=schema)
+
+
+def lists_legacy() -> pa.Table:
+    """Written in the three-level form with REQUIRED elements; the footer is
+    then rewritten into the legacy forms (lists_legacy_footer)."""
+    schema = pa.schema(
+        [
+            pa.field("n", pa.int64(), nullable=False),
+            pa.field("two", list_of(pa.int32(), nullable_elements=False)),
+            pa.field("bare", list_of(pa.int32(), nullable_elements=False), nullable=False),
+        ]
+    )
+    return pa.table({"n": [1, 2, 3], "two": [[1, 2], [], None], "bare": [[1, 2], [], [3]]}, schema=schema)
+
+
+def lists_unsupported() -> pa.Table:
+    schema = pa.schema(
+        [
+            pa.field("n", pa.int64(), nullable=False),
+            pa.field("ls", pa.list_(pa.struct([pa.field("a", pa.int32())]))),
+            pa.field("m", pa.map_(pa.string(), pa.int32())),
+            pa.field("l", list_of(pa.int32())),
+        ]
+    )
+    return pa.table({"n": [1], "ls": [[{"a": 1}]], "m": [[("k", 1)]], "l": [[1]]}, schema=schema)
+
+
+def lists_legacy_footer(path: pathlib.Path) -> None:
+    """`two`: the middle group removed, the element made REPEATED (a LIST
+    group whose repeated child is a primitive); `bare`: both groups removed,
+    the leaf named `bare` and REPEATED, no annotation. The levels are the
+    same before and after, so the pages stay valid."""
+    data = path.read_bytes()
+    length = struct.unpack("<I", data[-8:-4])[0]
+    start = len(data) - 8 - length
+    meta, _ = thrift_struct(data, start)
+    et, schema = get_field(meta, 2)[2]
+    names = [get_field(e, 4)[2].decode() for e in schema]
+    # n, two, list, element, bare, list, element (after the root)
+    assert names == ["schema", "n", "two", "list", "element", "bare", "list", "element"], names
+    two_element = schema[4]
+    get_field(two_element, 3)[2] = 2  # repetition_type REPEATED
+    bare_leaf = schema[7]
+    get_field(bare_leaf, 3)[2] = 2
+    get_field(bare_leaf, 4)[2] = b"bare"
+    get_field(meta, 2)[2] = (et, [schema[0], schema[1], schema[2], two_element, bare_leaf])
+    paths = {b"two": [b"two", b"element"], b"bare": [b"bare"]}
+    for row_group in get_field(meta, 4)[2][1]:
+        for chunk in get_field(row_group, 1)[2][1]:
+            column = get_field(chunk, 3)[2]
+            path_field = get_field(column, 3)
+            first = path_field[2][1][0]
+            if first in paths:
+                path_field[2] = (path_field[2][0], paths[first])
+    footer = thrift_encode_struct(meta)
+    path.write_bytes(data[:start] + footer + struct.pack("<I", len(footer)) + b"PAR1")
 
 
 def numeric() -> pa.Table:
@@ -634,6 +749,7 @@ def main() -> None:
     write(out, "people_brotli.parquet", people(), compression="brotli")
     write(out, "people_gzip.parquet", people(), compression="gzip")
     write(out, "people_zstd.parquet", people(), compression="zstd")
+    write(out, "people_lz4.parquet", people(), compression="lz4")
     table, options = encodings()
     write(out, "encodings.parquet", table, **options)
     write(out, "encodings_v2.parquet", table, **{**options, "data_page_version": "2.0", "compression": "zstd"})
@@ -714,6 +830,19 @@ def main() -> None:
     damage_row_group(out / "zoned_pruning.parquet", 1)
     write(out, "zones_mixed/a.parquet", one_column("ts", [micros(2024, 1, 1)], pa.timestamp("us")))
     write(out, "zones_mixed/b.parquet", one_column("ts", [micros(2024, 1, 1)], utc_us))
+    write(out, "binary.parquet", binary())
+    write(out, "lists.parquet", lists())
+    long_options = dict(row_group_size=3000, data_page_size=1024, write_batch_size=128)
+    write(out, "lists_long.parquet", lists_long(), **long_options)
+    write(out, "lists_long_v2.parquet", lists_long(), **long_options, data_page_version="2.0", compression="zstd")
+    write(out, "lists_long_lz4.parquet", lists_long(), **long_options, compression="lz4")
+    write(out, "lists_legacy.parquet", lists_legacy())
+    lists_legacy_footer(out / "lists_legacy.parquet")
+    write(out, "lists_unsupported.parquet", lists_unsupported())
+    write(out, "list_widen/1.parquet", one_column("l", [[1, None]], list_of(pa.int32())))
+    write(out, "list_widen/2.parquet", one_column("l", [[2**63 - 1]], list_of(pa.int64())))
+    write(out, "list_clash/1.parquet", one_column("l", [[1]], list_of(pa.int32())))
+    write(out, "list_clash/2.parquet", one_column("l", [1], pa.int32()))
     zoneinfo(out)
     (out / "not_parquet.parquet").write_bytes(b"this is plain text, not a Parquet file\n")
     (out / "corrupt.parquet").write_bytes(corrupt())

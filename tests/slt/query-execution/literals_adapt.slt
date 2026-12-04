@@ -68,3 +68,26 @@ SELECT DATE '2024-01-01' = 'yesterday'
 
 query error Error \[type\]: .*DATE.*VARCHAR.*CAST
 SELECT d = s FROM (VALUES (DATE '2024-01-01', '2024-01-01')) AS t(d, s)
+
+# Scenario: Literals adapt to binary strings
+query T
+SELECT b FROM (VALUES (X'01'), (X'AB')) AS t(b) WHERE b = '\xab'
+----
+\xab
+
+query T
+SELECT typeof(x) AS t FROM (VALUES ('abc'), (X'01')) AS v(x) LIMIT 1
+----
+BYTEA
+
+query T
+SELECT s || X'AB' AS c FROM (VALUES ('id: ')) AS t(s)
+----
+id: \xab
+
+query T
+SELECT x FROM (VALUES ('abc'), (X'01'), (NULL)) AS v(x) ORDER BY x
+----
+\x01
+\x616263
+NULL
