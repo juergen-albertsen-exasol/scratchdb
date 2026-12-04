@@ -23,16 +23,16 @@ flowchart LR
 
     subgraph proc [scratchdb process: one binary]
         cli[CLI<br/>src/cli]
-        flight[Flight SQL server<br/>step 14]:::planned
-        mcp[MCP server<br/>extension, step 21]:::planned
+        flight[Flight SQL server<br/>step 15]:::planned
+        mcp[MCP server<br/>extension, step 22]:::planned
         session[Session layer<br/>src/session]
         engine[Engine<br/>sql → plan → exec]
         ext[Loaded extensions<br/>.sdbx via dlopen]
     end
 
     files[(Parquet files<br/>local disk)]
-    datadir[(Data directory<br/>Iceberg tables, WAL,<br/>catalog, settings<br/>step 8.2)]:::planned
-    s3[(Object storage<br/>step 20)]:::planned
+    datadir[(Data directory<br/>Iceberg tables, WAL,<br/>catalog, settings<br/>step 10.2)]:::planned
+    s3[(Object storage<br/>step 21)]:::planned
 
     user --> cli
     script --> cli
@@ -55,7 +55,7 @@ Interfaces are thin: they turn their input into SQL text, call
 `Session.execute`, and present the `Result` or `Failure`. Everything a user
 can do goes through SQL (principle 7 in `AGENTS.md`); interfaces only add
 presentation. The single exception is process bootstrap (data directory,
-ports, config file), decided for steps 8.2 and 14.
+ports, config file), decided for steps 10.2 and 15.
 
 ## Modules
 
@@ -104,7 +104,7 @@ flowchart TD
 | `types` | SQL types and their physical layout, the type registry (names, aliases, types added at runtime; owned by the `Database`), interned list types (`ListTypes`, owned by the `Database`), decimal arithmetic, calendar math and date/time text (`datetime.zig`), intervals (`interval.zig`), time zones (`timezone.zig`: the TZif reader, POSIX footer rules, local ↔ UTC conversion, the zone cache a `Database` owns), casts, value text, `Diagnostic` and error categories | everything else (imports `std` only; it reads zone files through `std.Io`) |
 | `sql` | Tokens with byte spans, splitting scripts at `;`, the AST, the recursive-descent parser (Pratt for expressions) | types, files, execution (imports `std` only) |
 | `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (an own LZ4 block decoder among them), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values) | vectors, plans, SQL |
-| `fs` | Opening files, reading byte ranges, expanding glob patterns | Parquet, SQL; the seam for object storage (step 20) and the byte cache (step 13) |
+| `fs` | Opening files, reading byte ranges, expanding glob patterns | Parquet, SQL; the seam for object storage (step 21) and the byte cache (step 14) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
 | `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions | SQL text, sessions |
 | `session` | `Database` (allocator, I/O, extensions, zones, default settings) and `Session` (its settings, `execute`); `SET`/`SHOW`/`RESET` (`settings.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
@@ -171,7 +171,7 @@ sequenceDiagram
 - **Execute** (`src/exec/`): the plan runs as one push pipeline (next
   section). The session's sink copies each batch into the `Result`'s arena,
   so a result is complete when `execute` returns; streaming results to a
-  client comes with Flight SQL (step 14).
+  client comes with Flight SQL (step 15).
 
 The full walkthrough, clause by clause, is "How a statement runs" under
 "Engine notes" in `AGENTS.md`.
@@ -306,7 +306,7 @@ microseconds; Flight SQL will convert). Sort, hash, comparison and
 type) uses its storage type's layout, so operators never see it. Arithmetic
 has kernels for `BIGINT`, `DOUBLE` and decimals only: the binder casts
 narrower integers to `BIGINT` and `REAL` to `DOUBLE` first. Lists are
-payload only until step 10: the binder refuses them as keys and operands,
+payload only until step 11: the binder refuses them as keys and operands,
 so hash, sort and comparison kernels never see them; operators that copy
 rows (`Vector.set` of a `get`) copy a list's elements into their own
 child. List types (`SqlType.list`, a pointer to the element type) are
@@ -366,7 +366,7 @@ and are fuzz-tested.
 | Interned list types (`types.ListTypes`) | the backing allocator (as the zones) | the `Database` closes |
 
 The accounting allocator counts every byte that will count against
-`memory_limit`; step 12 adds the limit and spilling, step 13 turns memory
+`memory_limit`; step 13 adds the limit and spilling, step 14 turns memory
 into a cache of Parquet bytes. Out of memory is reported with static
 strings, since anything else would allocate.
 
@@ -422,17 +422,18 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 5.4.2 | Parquet files from several writers, TPC-H at SF1 (binary data, lists and `LZ4_RAW`: step 5.4.1, done) | conformance tests over the `parquet` reader; an on-demand `zig build conformance` step |
-| 6 | In-memory tables, transactions | new catalog and table storage below `session`; `plan` resolves table names there |
-| 7 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |
-| 8.1–8.3 | Persistent tables, DML | data directory with Iceberg metadata, write-ahead log, persisted settings, config file; `fs` writes |
-| 11 | Settings and introspection | more settings in `session/settings.zig` (`SET GLOBAL`, `SHOW ALL`), system table functions, through `session` |
-| 12–13 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
-| 14 | Flight SQL | a second interface over `session`; batches leave in Arrow layout; streaming results |
-| 18 | Users and permissions | permissions checked in `session`/`plan` |
-| 19 | Extensions | the registries built so far (table functions, types, codecs, settings, `COPY TO` writers, catalogs, services, authentication) are opened through the host function table |
-| 20 | Object storage | `fs` gains remote file systems through an extension |
-| 22 | Scale-out | shared storage, then distributed plans; nothing may assume one process owns the data |
+| 6 | SQL breadth | set operations, grouping sets and `DISTINCT ON` as operators in `exec`; the function library (`LIKE`, `substring`, ...) in `types` and `exec/eval.zig`; `plan/joins.zig` takes join keys from conditions shared by every branch of an `OR` |
+| 7 | Parquet files from several writers, TPC-H at SF1 (binary data, lists and `LZ4_RAW`: step 5.4.1, done) | conformance tests over the `parquet` reader; an on-demand `zig build conformance` step |
+| 8 | In-memory tables, transactions | new catalog and table storage below `session`; `plan` resolves table names there |
+| 9 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |
+| 10.1–10.3 | Persistent tables, DML | data directory with Iceberg metadata, write-ahead log, persisted settings, config file; `fs` writes |
+| 12 | Settings and introspection | more settings in `session/settings.zig` (`SET GLOBAL`, `SHOW ALL`), system table functions, through `session` |
+| 13–14 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
+| 15 | Flight SQL | a second interface over `session`; batches leave in Arrow layout; streaming results |
+| 19 | Users and permissions | permissions checked in `session`/`plan` |
+| 20 | Extensions | the registries built so far (table functions, types, codecs, settings, `COPY TO` writers, catalogs, services, authentication) are opened through the host function table |
+| 21 | Object storage | `fs` gains remote file systems through an extension |
+| 23 | Scale-out | shared storage, then distributed plans; nothing may assume one process owns the data |
 
 ## Keeping this document current
 

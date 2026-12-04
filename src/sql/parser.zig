@@ -56,7 +56,7 @@ const later_statements = [_][]const u8{
     "create", "insert", "update",   "delete",    "drop",    "alter", "copy",    "describe", "begin",      "start",
     "commit", "end",    "rollback", "savepoint", "release", "abort", "explain", "attach",   "checkpoint",
 };
-/// Words after `SHOW` that a later step gives a meaning (step 11).
+/// Words after `SHOW` that a later step gives a meaning (step 12).
 const later_show = [_][]const u8{ "all", "tables", "databases", "schemas", "columns", "functions", "views", "create" };
 const later_clauses = [_][]const u8{ "union", "intersect", "except", "qualify" };
 
@@ -164,7 +164,7 @@ const Parser = struct {
 
     /// `SET [GLOBAL] name {= | TO} {expr | DEFAULT}`, `SET TIME ZONE {expr |
     /// LOCAL | DEFAULT}`. `SET GLOBAL` of a name other than `TimeZone`
-    /// comes with step 11.
+    /// comes with step 12.
     fn set(p: *Parser) Error!ast.Set {
         const first = p.advance();
         if (p.atKeyword("time") and p.isKeyword(p.peekAt(1), "zone")) {
@@ -222,7 +222,7 @@ const Parser = struct {
         }
     }
 
-    /// `LOAD '<path>'`; loading by name comes later (step 19).
+    /// `LOAD '<path>'`; loading by name comes later (step 20).
     fn load(p: *Parser) Error!ast.Load {
         const first = p.advance();
         const token = p.peek();

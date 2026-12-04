@@ -367,7 +367,7 @@ fn sameValue(x: Value, y: Value) bool {
         .double => |v| @as(u64, @bitCast(v)) == @as(u64, @bitCast(y.double)),
         .varchar => |v| std.mem.eql(u8, v, y.varchar),
         .interval => |v| v.eqlParts(y.interval),
-        // Lists are never constants (no list literals before step 10).
+        // Lists are never constants (no list literals before step 11).
         .list => false,
     };
 }
@@ -2589,7 +2589,7 @@ const Binder = struct {
         return b.newExpr(.{ .type = .interval, .span = span, .kind = .{ .temporal = .{ .op = .interval_mul, .left = one, .right = factor } } });
     }
 
-    /// Lists are values only until step 10 (design D7 of
+    /// Lists are values only until step 11 (design D7 of
     /// binary-lists-lz4): as an operand or key they fail with `type`.
     fn refuseList(b: *Binder, t: SqlType, what: []const u8, span: ast.Span) Error!void {
         if (t != .list) return;

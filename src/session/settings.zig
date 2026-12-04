@@ -1,7 +1,7 @@
 //! Session settings (sql-admin spec, "Session time zone"; design D4, D8 of
 //! time-zones): the values a session keeps between statements and the
 //! statements that read and change them, `SET`, `RESET`, `SHOW` and
-//! `current_setting`. `TimeZone` is the only setting; step 11 turns
+//! `current_setting`. `TimeZone` is the only setting; step 12 turns
 //! `Settings` into a table of named settings, and the functions here
 //! already address them by name.
 const std = @import("std");

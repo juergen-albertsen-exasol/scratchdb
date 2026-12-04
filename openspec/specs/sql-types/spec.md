@@ -774,7 +774,7 @@ A list type `T[]` SHALL hold, per row, NULL or a list of zero or more
 elements of type `T`, each of which may be NULL; `T` may itself be a list
 type. In this step lists come only from Parquet files (see the
 `parquet-reader` spec, "Parquet list columns"); list literals, list
-functions, element access and `UNNEST` are step 10. List values SHALL be
+functions, element access and `UNNEST` are step 11. List values SHALL be
 selected (also through `*`), carried through filters, joins, sorts,
 `LIMIT`, CTEs, derived tables, subqueries (scalar subqueries included),
 `LATERAL`, and the window functions `lag`, `lead`, `first_value`,
@@ -786,7 +786,7 @@ them. Two list types combine only when their element types are the same
 or a window's `ORDER BY`, aggregates other than `count(l)`, `||`,
 arithmetic, functions, casts to types other than `VARCHAR`) SHALL fail
 with category `type` and a message containing the list type's name; for
-the operations step 10 brings, the message SHALL say that lists do not
+the operations step 11 brings, the message SHALL say that lists do not
 support it yet.
 
 Fixture for this requirement and "List text" (in `testdata/`, Snappy):
@@ -832,7 +832,7 @@ output: `[`, the elements separated by `, `, `]`; the empty list is
 text; a nested list is its list text; any other element (`VARCHAR`,
 `BYTEA`, dates, times, intervals) is its value text as a quoted SQL
 string, with `'` doubled (`['a', 'it''s']`, `['\xab']`,
-`['2024-01-15']`). So output reads back as a list literal of step 10, and
+`['2024-01-15']`). So output reads back as a list literal of step 11, and
 the string `'NULL'` never looks like NULL. ClickHouse quotes strings in
 arrays the same way (from documentation). Rejected: DuckDB 2.0.1's
 `[a, b c, NULL, 'it\'s']`, quoting only where needed, and PostgreSQL's

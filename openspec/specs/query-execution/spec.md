@@ -397,7 +397,7 @@ these type names: `BOOLEAN` (`BOOL`), the names of the numeric types in the
 take their parameters as follows (`DECIMAL(p)` means scale 0; `DECIMAL`
 alone means `DECIMAL(18,3)`), `VARCHAR` (`TEXT`, `STRING`), `BYTEA` (`BLOB`, `VARBINARY`, `BINARY`), and
 the names of the date and time types in the `sql-types` spec ("Date and
-time types"). List types have no name in casts until step 10.
+time types"). List types have no name in casts until step 11.
 Conversions:
 - between `VARCHAR` and `BYTEA`: as the `sql-types` spec says ("Binary
   string text"); surrounding whitespace is part of the text;
@@ -2464,7 +2464,7 @@ is named after its text, `OVER w` included (see "Result column names").
 ### Requirement: Date and time functions
 The system SHALL provide these functions over the date and time types of
 the `sql-types` spec (decided 2026-12-03; the rest of the date and time
-library comes with step 9; the clock functions are in "Clock
+library comes with step 6; the clock functions are in "Clock
 functions"). Their names SHALL match case-insensitively, a NULL argument SHALL
 give NULL, and an argument of another type SHALL fail with category `type`
 and a message containing the function name and the type.
@@ -2647,7 +2647,7 @@ The system SHALL provide the clock functions of PostgreSQL and DuckDB
 
 The instant SHALL be read from the operating system's clock once per
 statement, in microseconds, so every use in a statement (every row, every
-subquery) sees the same value. There are no transactions yet; step 6
+subquery) sees the same value. There are no transactions yet; step 8
 revisits whether it becomes the transaction's start, as in PostgreSQL and
 DuckDB. `current_timestamp`, `localtimestamp` and `current_date` are
 written without parentheses, as in the SQL standard, `now` with empty

@@ -4,14 +4,14 @@
 Administration through SQL: the settings of a session and of a database,
 and the statements that read and change them (`SET`, `SHOW`, `RESET`,
 `current_setting`). Today this is the session's time zone (`TimeZone`);
-step 11 adds the other settings, `SET GLOBAL`, `SHOW ALL` and the system
+step 12 adds the other settings, `SET GLOBAL`, `SHOW ALL` and the system
 tables, from the reference capability `openspec/reference/sql-admin/`.
 ## Requirements
 ### Requirement: Session time zone
 Every session SHALL have a time zone, the setting `TimeZone`, which decides
 how `TIMESTAMP WITH TIME ZONE` values are read, shown, cast and taken apart
 (see the `sql-types` spec, "Timestamps with time zone"). It is the first
-setting; step 11 brings the others, `SET GLOBAL` and `SHOW ALL` (decided
+setting; step 12 brings the others, `SET GLOBAL` and `SHOW ALL` (decided
 2026-12-04). The setting's name SHALL match case-insensitively
 (`TimeZone`, `timezone`, `TIMEZONE`) and is shown as `TimeZone`.
 
@@ -29,7 +29,7 @@ SESSION SET TIMEZONE`, from documentation):
   and `value`: `('TimeZone', <zone>)`, the zone as "Time zone names" shows
   it. PostgreSQL and DuckDB 2.0.1 (tested) return one column named
   `TimeZone`; scratchdb returns the `name`/`value` row every setting will
-  have (the reference spec's form, so step 11's `SHOW ALL` lists the same
+  have (the reference spec's form, so step 12's `SHOW ALL` lists the same
   columns);
 - `current_setting('<name>')` SHALL return the setting's value as
   `VARCHAR`, as PostgreSQL and DuckDB (tested); the name SHALL be a
@@ -49,7 +49,7 @@ the zone of that path), otherwise the zone that `/etc/localtime` links to
 (the part of the link's target after its last `zoneinfo/`), otherwise the
 name in `/etc/timezone`, otherwise `UTC`. A value that names no zone
 SHALL fall back to the next source without an error. The SQL logic test
-runner opens its databases with `UTC`. A server (step 14) shows its host's
+runner opens its databases with `UTC`. A server (step 15) shows its host's
 zone unless a client sets one.
 
 A value that names no zone SHALL fail with category `binding` and a

@@ -441,9 +441,9 @@ implements each, are in `known_labels` (`src/slt/runner.zig`); an unknown
 label fails the run. A change that implements a feature adds its label to
 `SessionEngine.supported` (`src/slt.zig`). Remove the `onlyif` lines once a
 label is supported. Labels: `order_by`, `limit` (step 4.1);
-`aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5.1); `types` (lists and series, steps 5.4 and 9: the records left use `make_array`, `array_agg` and `generate_series`); `settings`,
-`introspection` (step 11); `tables`, `transactions` (step 6); `copy` (step 7);
-`memory_limit` (step 12); `server` (step 14).
+`aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5.1); `types` (lists and series, steps 5.4 and 6: the records left use `make_array`, `array_agg` and `generate_series`); `settings`,
+`introspection` (step 12); `tables`, `transactions` (step 8); `copy` (step 9);
+`memory_limit` (step 13); `server` (step 15).
 
 **Fixtures:** keep files in `testdata/` small (KBs, not MBs). Parquet
 fixtures are written by `scripts/fixtures.py` (`zig build fixtures`); add a
@@ -550,7 +550,7 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    element type) is interned in the `Database`'s `types.ListTypes`
    (through `Env.lists` into `parquet.File.open`), since a footer is
    decoded in the statement's arena and the `Result` keeps its column
-   types. Lists are values only until step 10: `Binder.refuseList` fails
+   types. Lists are values only until step 11: `Binder.refuseList` fails
    them with `type` as comparison operands (also `IN`, `BETWEEN`,
    `nullif`, join conditions), `ORDER BY`, `GROUP BY`, `DISTINCT` and
    window keys, aggregates other than `count(l)`, `||` and outer
