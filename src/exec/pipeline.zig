@@ -49,6 +49,7 @@ const distinct_mod = @import("distinct.zig");
 const aggregate_mod = @import("aggregate.zig");
 const join_mod = @import("join.zig");
 const window_mod = @import("window.zig");
+const setop_mod = @import("setop.zig");
 const subquery = @import("subquery.zig");
 const hash = @import("hash.zig");
 const Vector = vector.Vector;
@@ -130,7 +131,9 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     var distinct: ?distinct_mod.Distinct = null;
     defer if (distinct) |*di| di.deinit();
     if (q.distinct) {
-        distinct = .init(gpa, projected, head);
+        // Only the output columns decide; hidden sort keys travel along
+        // (design D6 of set-operations).
+        distinct = .init(gpa, projected[0..q.columns.len], head);
         head = distinct.?.sink();
     }
 
@@ -174,11 +177,46 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
                 if (try sink.send(batch) == .stop) break;
             }
         } else try runQuery(x, c.query, sink),
+        .set_operation => |so| try runSetOperation(x, so, q.source_types, sink),
     }
     if (aggregate) |*ag| try ag.finish(stage.asSink());
     if (window) |*wi| try wi.finish(post.asSink());
     if (sort) |*so| try so.finish(tail);
 }
+
+/// Runs a set operation (design D7 of set-operations): `UNION` runs both
+/// inputs into `sink` (the level's distinct removes duplicates), stopping
+/// when it says `stop`; `INTERSECT` and `EXCEPT` run the right input into
+/// the operator's build side, then the left one through it.
+fn runSetOperation(x: *const Exec, so: *const bound.SetOperation, column_types: []const types.SqlType, sink: Sink) Error!void {
+    if (so.op == .@"union") {
+        var watch: StopWatch = .{ .downstream = sink };
+        try runQuery(x, so.left, watch.asSink());
+        if (!watch.stopped) try runQuery(x, so.right, watch.asSink());
+        return;
+    }
+    var op = setop_mod.SetOp.init(x.gpa, column_types, so.op, so.all, sink);
+    defer op.deinit();
+    try runQuery(x, so.right, op.buildSink());
+    if (op.probeNeeded()) try runQuery(x, so.left, op.probeSink());
+}
+
+/// Passes batches on and remembers whether the downstream said `stop`.
+const StopWatch = struct {
+    downstream: Sink,
+    stopped: bool = false,
+
+    fn asSink(w: *StopWatch) Sink {
+        return .{ .ctx = w, .push = push };
+    }
+
+    fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
+        const w: *StopWatch = @ptrCast(@alignCast(ctx));
+        const flow = try w.downstream.send(batch);
+        if (flow == .stop) w.stopped = true;
+        return flow;
+    }
+};
 
 /// Runs a join source (design D5 of zig-joins): the right input into the
 /// join's build side, then the left input through its probe side into

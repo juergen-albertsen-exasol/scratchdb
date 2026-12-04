@@ -16,7 +16,8 @@ Its target behavior is specified in `openspec/reference/`. It is at the beginnin
 functions such as `substring`, `position`, `trim`, `lpad`, `replace`,
 `split_part`, `concat` and `initcap`), joins (inner, left, right, full and cross, with
 `ON`, `USING` or `NATURAL`, and comma lists) of derived tables and Parquet
-files, common table expressions (`WITH`, not recursive), subqueries
+files, set operations (`UNION`, `INTERSECT`, `EXCEPT`, each with `ALL`,
+and `UNION BY NAME`), common table expressions (`WITH`, not recursive), subqueries
 (scalar, `IN`, `EXISTS`, `ANY`/`SOME`/`ALL`), also correlated ones that
 reference the queries around them, `LATERAL` derived tables, window
 functions (`row_number`, `rank`, `dense_rank`, `lag`, `lead`,
@@ -33,6 +34,7 @@ scratchdb -c "SELECT name, age + 1 AS next FROM 'testdata/people.parquet' WHERE 
 scratchdb -c "SELECT n, s FROM 'testdata/many_rows.parquet' WHERE n BETWEEN 10 AND 99 ORDER BY s DESC LIMIT 3"
 scratchdb -c "SELECT region, count(*) AS n, sum(amount) AS total FROM 'testdata/sales/*.parquet' GROUP BY region ORDER BY total DESC"
 scratchdb -c "SELECT p.name, v.tag FROM 'testdata/people.parquet' AS p LEFT JOIN (VALUES (1, 'x')) AS v(id, tag) USING (id)"
+scratchdb -c "SELECT id FROM 'testdata/people.parquet' EXCEPT SELECT 2 UNION ALL BY NAME SELECT 9 AS id, 'new' AS note ORDER BY id"
 scratchdb -c "WITH p AS (SELECT * FROM 'testdata/people.parquet') SELECT name FROM p WHERE age > (SELECT avg(age) FROM p)"
 scratchdb -c "SELECT region, sum(amount) AS total, rank() OVER (ORDER BY sum(amount) DESC) AS r FROM 'testdata/sales/*.parquet' GROUP BY region"
 echo "SELECT x, x / 3 AS third FROM (VALUES (1), (2)) AS t(x);" | scratchdb --format csv
@@ -223,6 +225,17 @@ The SQL dialect aims to do what people and agents expect:
   an error that suggests `CROSS JOIN`, not a silent cross product; in
   `FROM a, b JOIN c ON ...` the condition may also use `a`, as DuckDB and
   SQLite allow; the same alias twice in one `FROM` is an error;
+- `UNION`, `INTERSECT` and `EXCEPT` remove duplicate rows (NULLs count as
+  equal), with `ALL` they keep them as multisets; `INTERSECT` binds tighter
+  than the others, and parentheses group, also around an operand with its
+  own `ORDER BY` or `LIMIT`; columns take the first operand's names and a
+  common type as `VALUES` columns do, so `SELECT 1 UNION SELECT 'x'` is an
+  error, not text (as in PostgreSQL; DuckDB returns `VARCHAR`); `ORDER BY`
+  after the last operand takes output names, positions and expressions
+  over them (`ORDER BY lower(name)`, as in DuckDB; PostgreSQL takes only
+  names and positions); `UNION [ALL] BY NAME` matches columns by name and
+  fills a missing one with NULL (DuckDB's spelling); `MINUS` is not a
+  synonym for `EXCEPT`;
 - `WITH` names queries for the rest of the statement; a CTE used more than
   once runs once (`MATERIALIZED` and `NOT MATERIALIZED` decide it
   explicitly); a scalar subquery that returns more than one row is an

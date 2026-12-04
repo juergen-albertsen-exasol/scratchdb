@@ -1,0 +1,66 @@
+# spec: openspec/specs/query-execution/spec.md — Set operations in subqueries
+
+# Scenario: Derived tables, CTEs and uncorrelated subqueries
+query R
+WITH u AS (SELECT 1 AS a UNION ALL SELECT 2) SELECT sum(a) FROM u
+----
+3
+
+query I
+SELECT x FROM (VALUES (1), (2), (3)) AS t(x) WHERE x IN (SELECT 1 UNION SELECT 3) ORDER BY x
+----
+1
+3
+
+query I
+SELECT (SELECT 1 INTERSECT SELECT 1) AS s
+----
+1
+
+query I
+SELECT x FROM (VALUES (1), (2), (3)) AS t(x) WHERE x > ALL (SELECT 1 UNION ALL SELECT 2) ORDER BY x
+----
+3
+
+query I
+WITH u AS (SELECT 1 AS a UNION SELECT 2) SELECT count(*) FROM u AS p, u AS q
+----
+4
+
+# Scenario: Correlated operands
+query II
+SELECT x, (SELECT count(*) FROM (SELECT y FROM (VALUES (1), (2), (2)) AS s(y) WHERE y >= t.x UNION SELECT t.x * 10) AS z) AS c FROM (VALUES (1), (2), (3)) AS t(x) ORDER BY x
+----
+1 3
+2 2
+3 1
+
+# Scenario: Correlated INTERSECT ALL and EXCEPT
+query II
+SELECT x, (SELECT count(*) FROM (SELECT y FROM (VALUES (1), (1), (2)) AS s(y) INTERSECT ALL SELECT t.x) AS z) AS c FROM (VALUES (1), (2), (3)) AS t(x) ORDER BY x
+----
+1 1
+2 1
+3 0
+
+query I
+SELECT x FROM (VALUES (1), (2), (3)) AS t(x) WHERE EXISTS (SELECT t.x EXCEPT SELECT 2) ORDER BY x
+----
+1
+3
+
+query II
+SELECT x, (SELECT max(v) FROM (SELECT v FROM (VALUES (1), (2), (3)) AS s(v) EXCEPT ALL SELECT t.x ORDER BY v DESC LIMIT 1) AS z) AS m FROM (VALUES (1), (3), (NULL)) AS t(x) ORDER BY x
+----
+1 3
+3 2
+NULL 3
+
+# Scenario: LATERAL input with a set operation
+query II
+SELECT t.x, l.v FROM (VALUES (1), (2)) AS t(x), LATERAL (SELECT t.x AS v UNION ALL SELECT t.x * 100) AS l ORDER BY 1, 2
+----
+1 1
+1 100
+2 2
+2 200

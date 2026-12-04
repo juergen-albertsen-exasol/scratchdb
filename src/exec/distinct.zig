@@ -25,8 +25,11 @@ pub const Distinct = struct {
     /// Per batch: the vectors pushed downstream.
     batch_arena: std.heap.ArenaAllocator,
 
-    pub fn init(gpa: std.mem.Allocator, column_types: []const SqlType, downstream: Sink) Distinct {
-        return .{ .downstream = downstream, .rows = .init(gpa, column_types), .batch_arena = .init(gpa) };
+    /// `key_types` are the types of the first columns of each batch, the
+    /// ones that decide; further columns travel along with the first row
+    /// of each group (design D6 of set-operations).
+    pub fn init(gpa: std.mem.Allocator, key_types: []const SqlType, downstream: Sink) Distinct {
+        return .{ .downstream = downstream, .rows = .init(gpa, key_types), .batch_arena = .init(gpa) };
     }
 
     pub fn deinit(s: *Distinct) void {
@@ -43,17 +46,18 @@ pub const Distinct = struct {
         _ = s.batch_arena.reset(.retain_capacity);
         const a = s.batch_arena.allocator();
         const sel = try a.alloc(u16, batch.len);
+        const keys = batch.columns[0..s.rows.column_types.len];
         var n: u32 = 0;
         for (0..batch.len) |ii| {
             const i: u32 = @intCast(ii);
-            if ((try s.rows.findOrInsert(batch.columns, i)).new) {
+            if ((try s.rows.findOrInsert(keys, i)).new) {
                 sel[n] = @intCast(i);
                 n += 1;
             }
         }
         if (n == 0) return .more;
         // Keep the new rows, then pass them on.
-        try s.rows.commit(batch.columns, sel[0..n]);
+        try s.rows.commit(keys, sel[0..n]);
         if (n == batch.len) return s.downstream.send(batch);
         const columns = try a.alloc(Vector, batch.columns.len);
         for (columns, batch.columns) |*dst, *src| dst.* = try eval.gather(a, src, .{ .count = n, .sel = sel[0..n] });
@@ -158,4 +162,29 @@ test "a stop from downstream is passed on" {
     const columns = [_]Vector{v};
     const batch: Batch = .{ .len = 2, .columns = @constCast(&columns) };
     try testing.expectEqual(Flow.stop, try d.sink().send(&batch));
+}
+
+test "only the key columns decide; the others come from the first row of each group" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Key: a double; carried: its text, which tells -0.0 from 0.0 (a
+    // hidden ORDER BY key of a set operation, design D6 of set-operations).
+    const key_types = [_]SqlType{.double};
+    var out: Collect = .{ .a = a };
+    var d = Distinct.init(testing.allocator, &key_types, out.sink());
+    defer d.deinit();
+    var kv = try Vector.init(a, .double, 4);
+    var tv = try Vector.init(a, .varchar, 4);
+    for ([_]f64{ 0.0, -0.0, 1.0, -0.0 }, [_][]const u8{ "0.0", "-0.0", "1.0", "-0.0 again" }, 0..) |k, t, i| {
+        try kv.set(a, @intCast(i), .{ .double = k });
+        try tv.set(a, @intCast(i), .{ .varchar = t });
+    }
+    const columns = [_]Vector{ kv, tv };
+    const batch: Batch = .{ .len = 4, .columns = @constCast(&columns) };
+    try testing.expectEqual(Flow.more, try d.sink().send(&batch));
+    try testing.expectEqual(2, out.rows.items.len);
+    try testing.expectEqual(2, out.rows.items[0].len);
+    try testing.expectEqualStrings("0.0", out.rows.items[0][1].varchar);
+    try testing.expectEqualStrings("1.0", out.rows.items[1][1].varchar);
 }

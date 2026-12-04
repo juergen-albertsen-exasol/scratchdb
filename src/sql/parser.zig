@@ -59,7 +59,8 @@ const later_statements = [_][]const u8{
 };
 /// Words after `SHOW` that a later step gives a meaning (step 12).
 const later_show = [_][]const u8{ "all", "tables", "databases", "schemas", "columns", "functions", "views", "create" };
-const later_clauses = [_][]const u8{ "union", "intersect", "except", "qualify" };
+const later_clauses = [_][]const u8{"qualify"};
+const set_operators = [_][]const u8{ "union", "intersect", "except" };
 
 fn isOneOf(word: []const u8, list: []const []const u8) bool {
     for (list) |w| {
@@ -74,6 +75,10 @@ const Parser = struct {
     tokens: []const Token,
     i: usize = 0,
     failure: *Failure,
+    /// The token after the last `ORDER BY`, `LIMIT`, `OFFSET` or `FETCH`
+    /// clause a query ended with: a set operator there gets a message about
+    /// parentheses (design D2 of set-operations).
+    clauses_end: ?usize = null,
 
     fn peek(p: *const Parser) Token {
         return p.tokens[p.i];
@@ -143,6 +148,9 @@ const Parser = struct {
         const token = p.peek();
         if (token.kind == .eof) return p.fail(token.start, "syntax error at end of input", .{});
         const word = token.text(p.source);
+        if (token.kind == .identifier and p.clauses_end == p.i and isOneOf(word, &set_operators)) {
+            return p.fail(token.start, "{s} cannot follow ORDER BY, LIMIT, OFFSET or FETCH; put the query before it in parentheses", .{upper(p.arena, word) catch word});
+        }
         if (token.kind == .identifier and isOneOf(word, &later_clauses)) {
             return p.fail(token.start, "{s} is not supported yet", .{upper(p.arena, word) catch word});
         }
@@ -235,17 +243,14 @@ const Parser = struct {
         return .{ .path = try tokenizer.unquote(p.arena, token.text(p.source)), .span = .{ .start = first.start, .end = token.end } };
     }
 
-    /// An optional `WITH`, a `SELECT` or `VALUES` and the clauses after it:
+    /// An optional `WITH`, a set expression (a `SELECT`, `VALUES` or query
+    /// in parentheses, combined by set operators) and the clauses after it:
     /// `ORDER BY`, then `LIMIT` and `OFFSET` in either order, or `OFFSET
-    /// ... FETCH ...` (design D1).
+    /// ... FETCH ...` (design D1; design D2 of set-operations).
     fn query(p: *Parser) Error!ast.Query {
         const with = try p.withClause();
-        var q: ast.Query = .{ .with = with, .body = if (p.atKeyword("select"))
-            .{ .select = try p.select() }
-        else if (p.atKeyword("values"))
-            .{ .values = try p.values() }
-        else
-            return p.unexpected() };
+        const body = try p.setExpression(0);
+        var q: ast.Query = .{ .with = with, .body = undefined };
         if (p.atKeyword("order") and p.isKeyword(p.peekAt(1), "by")) {
             _ = p.advance();
             _ = p.advance();
@@ -301,6 +306,74 @@ const Parser = struct {
                 try p.expectKeyword("only");
             } else break;
         }
+        const clauses = q.order_by.len > 0 or q.limit != null or q.offset != null or q.limit_all;
+        if (clauses) p.clauses_end = p.i;
+        if (with.len == 0 and !clauses) return body.*;
+        if (plainQuery(body)) {
+            // `(SELECT 1) ORDER BY 1` is `SELECT 1 ORDER BY 1`.
+            q.body = body.body;
+        } else {
+            q.body = .{ .query = body };
+        }
+        return q;
+    }
+
+    /// Whether a query is only its body, without `WITH` or later clauses.
+    fn plainQuery(q: *const ast.Query) bool {
+        return q.with.len == 0 and q.order_by.len == 0 and q.limit == null and q.offset == null and !q.limit_all;
+    }
+
+    /// Operands combined by set operators, by precedence climbing:
+    /// `INTERSECT` binds tighter than `UNION` and `EXCEPT`, all associate
+    /// to the left (design D2 of set-operations).
+    fn setExpression(p: *Parser, min_power: u8) Error!*const ast.Query {
+        var left = try p.setPrimary();
+        while (true) {
+            const token = p.peek();
+            const op: ast.SetOp = if (p.isKeyword(token, "union"))
+                .@"union"
+            else if (p.isKeyword(token, "intersect"))
+                .intersect
+            else if (p.isKeyword(token, "except"))
+                .except
+            else
+                break;
+            const power: u8 = if (op == .intersect) 2 else 1;
+            if (power < min_power) break;
+            _ = p.advance();
+            const all = p.eatKeyword("all");
+            if (!all) _ = p.eatKeyword("distinct");
+            var by_name = false;
+            if (p.atKeyword("by")) {
+                if (op != .@"union") return p.fail(p.peek().start, "BY NAME is only supported with UNION", .{});
+                _ = p.advance();
+                try p.expectKeyword("name");
+                by_name = true;
+            }
+            const span: ast.Span = .{ .start = token.start, .end = p.previousEnd() };
+            const right = try p.setExpression(power + 1);
+            const set_op = try p.arena.create(ast.SetOperation);
+            set_op.* = .{ .op = op, .all = all, .by_name = by_name, .left = left, .right = right, .span = span };
+            const combined = try p.arena.create(ast.Query);
+            combined.* = .{ .body = .{ .set_operation = set_op } };
+            left = combined;
+        }
+        return left;
+    }
+
+    /// An operand of a set operation: `SELECT`, `VALUES` or a query in
+    /// parentheses (returned as the inner query).
+    fn setPrimary(p: *Parser) Error!*const ast.Query {
+        const q = try p.arena.create(ast.Query);
+        if (p.atKeyword("select")) {
+            q.* = .{ .body = .{ .select = try p.select() } };
+        } else if (p.atKeyword("values")) {
+            q.* = .{ .body = .{ .values = try p.values() } };
+        } else if (p.peek().kind == .lparen) {
+            _ = p.advance();
+            q.* = try p.query();
+            _ = try p.expect(.rparen);
+        } else return p.unexpected();
         return q;
     }
 
@@ -591,8 +664,7 @@ const Parser = struct {
             _ = p.advance();
             if (!p.queryAhead(0)) return p.unexpected();
             const q = try p.query();
-            const plain = q.with.len == 0 and q.order_by.len == 0 and q.limit == null and q.offset == null and !q.limit_all;
-            if (q.body == .values and plain) {
+            if (q.body == .values and plainQuery(&q)) {
                 ref.kind = .{ .values = q.body.values };
             } else {
                 const copy = try p.arena.create(ast.Query);
@@ -1780,7 +1852,7 @@ test "syntax errors" {
     try expectSyntaxError("SELECT 'abc", "unterminated string");
     try expectSyntaxError("VALUES (1, 2), (3)", "VALUES lists must all be the same length");
     try expectSyntaxError("SELECT 1 FROM", "syntax error at end of input");
-    try expectSyntaxError("SELECT x FROM (VALUES (1)) AS t UNION SELECT 1", "UNION is not supported yet");
+    try expectSyntaxError("SELECT x FROM (VALUES (1)) AS t QUALIFY true", "QUALIFY is not supported yet");
     try expectSyntaxError("CREATE TABLE t (a INTEGER)", "CREATE statements are not supported yet");
     try expectSyntaxError("SELECT CASE END", "syntax error at or near \"END\"");
     try expectSyntaxError("SELECT 1 AS select", "syntax error at or near \"select\"");
@@ -2140,7 +2212,75 @@ test "subqueries: scalar, EXISTS, IN, quantified; precedence" {
     try expectSyntaxError("SELECT (SELECT 1) AS", "syntax error at end of input");
     try expectSyntaxError("SELECT 1 IN (SELECT 1, )", "syntax error at or near \")\"");
     try expectSyntaxError("SELECT EXISTS (SELECT 1", "syntax error at end of input");
-    try expectSyntaxError("SELECT (SELECT 1 UNION SELECT 2)", "UNION is not supported yet");
+    try expectSyntaxError("SELECT (SELECT 1 ORDER BY 1 UNION SELECT 2)", "UNION cannot follow ORDER BY, LIMIT, OFFSET or FETCH; put the query before it in parentheses");
+}
+
+/// The tree of a query's set operations: `(l OP r)` per operation, `[q]`
+/// for a parenthesized query under clauses, `+` after a query with
+/// `WITH`, `ORDER BY` or `LIMIT`; a `SELECT` shows its first item.
+fn renderSet(w: *std.Io.Writer, source: []const u8, q: *const ast.Query) !void {
+    switch (q.body) {
+        .select => |sel| try w.writeAll(sel.items[0].expr.expr.span.text(source)),
+        .values => try w.writeAll("VALUES"),
+        .set_operation => |so| {
+            try w.writeAll("(");
+            try renderSet(w, source, so.left);
+            try w.print(" {s}{s}{s} ", .{ so.op.keyword(), if (so.all) " ALL" else "", if (so.by_name) " BY NAME" else "" });
+            try renderSet(w, source, so.right);
+            try w.writeAll(")");
+        },
+        .query => |inner| {
+            try w.writeAll("[");
+            try renderSet(w, source, inner);
+            try w.writeAll("]");
+        },
+    }
+    if (!Parser.plainQuery(q)) try w.writeAll("+");
+}
+
+fn expectSet(source: []const u8, expected: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const q = try parseQuery(arena_state.allocator(), source);
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try renderSet(&w, source, &q);
+    try testing.expectEqualStrings(expected, w.buffered());
+}
+
+test "set operations: precedence, associativity, parentheses" {
+    try expectSet("SELECT 1 UNION SELECT 2 INTERSECT SELECT 3", "(1 UNION (2 INTERSECT 3))");
+    try expectSet("SELECT 1 INTERSECT SELECT 2 UNION SELECT 3", "((1 INTERSECT 2) UNION 3)");
+    try expectSet("SELECT 1 UNION ALL SELECT 2 EXCEPT SELECT 3", "((1 UNION ALL 2) EXCEPT 3)");
+    try expectSet("SELECT 1 EXCEPT SELECT 2 UNION SELECT 3", "((1 EXCEPT 2) UNION 3)");
+    try expectSet("SELECT 1 INTERSECT ALL SELECT 2 INTERSECT SELECT 3", "((1 INTERSECT ALL 2) INTERSECT 3)");
+    try expectSet("(SELECT 1 UNION SELECT 2) INTERSECT SELECT 3", "((1 UNION 2) INTERSECT 3)");
+    try expectSet("SELECT 1 UNION DISTINCT SELECT 2", "(1 UNION 2)");
+    try expectSet("SELECT 1 EXCEPT DISTINCT VALUES (2)", "(1 EXCEPT VALUES)");
+    try expectSet("SELECT 1 UNION ALL BY NAME SELECT 2 UNION BY NAME SELECT 3", "((1 UNION ALL BY NAME 2) UNION BY NAME 3)");
+    // ORDER BY and LIMIT after the last operand belong to the whole query.
+    try expectSet("SELECT 1 UNION SELECT 2 ORDER BY 1 LIMIT 1", "(1 UNION 2)+");
+    try expectSet("(SELECT 1 ORDER BY 1 LIMIT 1) UNION ALL (SELECT 2)", "(1+ UNION ALL 2)");
+    // Parentheses collapse unless outer clauses apply to them.
+    try expectSet("((SELECT 1))", "1");
+    try expectSet("((SELECT 1 ORDER BY 1))", "1+");
+    try expectSet("(SELECT 1 LIMIT 1) ORDER BY 1", "[1+]+");
+    try expectSet("(SELECT 1) ORDER BY 1", "1+");
+    try expectSet("WITH a AS (SELECT 1) (SELECT 2 UNION SELECT 3)", "(2 UNION 3)+");
+    try expectSet("WITH a AS (SELECT 1) (WITH b AS (SELECT 2) SELECT 3)", "[3+]+");
+    try expectSet("SELECT (SELECT 1 UNION SELECT 2) FROM (SELECT 3 INTERSECT (SELECT 4)) AS t", "(SELECT 1 UNION SELECT 2)");
+    // MINUS is a column alias, not EXCEPT.
+    try expectSyntaxError("SELECT 1 MINUS SELECT 2", "syntax error at or near \"SELECT\"");
+    try expectSyntaxError("SELECT 1 INTERSECT BY NAME SELECT 1", "BY NAME is only supported with UNION");
+    try expectSyntaxError("SELECT 1 EXCEPT ALL BY NAME SELECT 1", "BY NAME is only supported with UNION");
+    try expectSyntaxError("SELECT 1 UNION BY SELECT 1", "syntax error at or near \"SELECT\"");
+    try expectSyntaxError("SELECT 1 ORDER BY 1 UNION SELECT 2", "UNION cannot follow ORDER BY, LIMIT, OFFSET or FETCH; put the query before it in parentheses");
+    try expectSyntaxError("SELECT 1 LIMIT 1 intersect SELECT 2", "INTERSECT cannot follow ORDER BY, LIMIT, OFFSET or FETCH; put the query before it in parentheses");
+    try expectSyntaxError("SELECT 1 OFFSET 1 ROWS EXCEPT SELECT 2", "EXCEPT cannot follow ORDER BY, LIMIT, OFFSET or FETCH; put the query before it in parentheses");
+    try expectSyntaxError("SELECT (1 UNION SELECT 2)", "syntax error at or near \"UNION\"");
+    try expectSyntaxError("SELECT 1 UNION", "syntax error at end of input");
+    try expectSyntaxError("SELECT * FROM ((SELECT 1) UNION SELECT 2) AS t", "syntax error at or near \"UNION\"");
+    try expectSyntaxError("(SELECT 1", "syntax error at end of input");
 }
 
 const split = @import("split.zig");
@@ -2361,6 +2501,7 @@ test "fuzz: splitting and parsing never panic or leak" {
         "SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), count(*) OVER w, f() OVER (RANGE UNBOUNDED PRECEDING) FROM t WINDOW w AS (); SELECT 1 over; SELECT x OVER ()",
         "SELECT sum(x) OVER (w ORDER BY y GROUPS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES), avg(x) OVER (RANGE BETWEEN CURRENT ROW AND 1.5 FOLLOWING EXCLUDE NO OTHERS) FROM t GROUP BY x HAVING true WINDOW w AS (PARTITION BY g), v AS (w ROWS 1 PRECEDING EXCLUDE GROUP) ORDER BY 1",
         "SELECT DATE '2024-01-01' + INTERVAL '1 day', TIME '10:00', TIMESTAMP 'x', INTERVAL 3 DAY, INTERVAL (n) hour, INTERVAL -1.5 seconds, EXTRACT(year FROM d), CAST(x AS TIMESTAMP WITH TIME ZONE), date, interval - 1; SELECT INTERVAL 1 x; SELECT EXTRACT(year FROM)",
+        "SELECT 1 UNION ALL SELECT 2 INTERSECT (SELECT 3 ORDER BY 1 LIMIT 1) EXCEPT DISTINCT VALUES (4) ORDER BY 1; ((SELECT 1)) UNION BY NAME SELECT 2; SELECT 1 LIMIT 1 UNION SELECT 2; SELECT 1 INTERSECT BY NAME SELECT 1",
         "SELECT lag(x IGNORE NULLS) OVER w, lead(x, 1) RESPECT NULLS OVER (ORDER BY x ROWS CURRENT ROW EXCLUDE CURRENT ROW), lag(x) ignore, nth_value(x IGNORE NULLS) IGNORE NULLS OVER (), f(x) ignore nulls; SELECT sum(x) OVER (ROWS UNBOUNDED FOLLOWING EXCLUDE)",
     } });
 }

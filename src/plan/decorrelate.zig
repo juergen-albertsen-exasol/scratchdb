@@ -291,6 +291,7 @@ pub const Context = struct {
             .cte => |cte| try c.fromLevel(try c.level(cte.query)),
             .values => |rows| try c.fromLevel(try c.valuesLevel(rows, q.source_types)),
             .join => |j| try c.joinSource(j),
+            .set_operation => |so| try c.setOperationSource(so, q.source_types),
             // Never correlated.
             .one_row, .parquet, .domain => unreachable,
         };
@@ -298,6 +299,18 @@ pub const Context = struct {
         // domain LEFT JOIN source', null-safe on the domain (step 4).
         const right = try c.wrap(inner.source, inner.types, true);
         return c.leftDomain(right, inner.domain, false, q.filter, inner.map);
+    }
+
+    /// A correlated set operation (design D8 of set-operations): both
+    /// operands over the domain (an uncorrelated one as `domain ×
+    /// operand`), so rows compare with their domain columns and each
+    /// domain row gets its own set operation.
+    fn setOperationSource(c: *Context, so: *const bound.SetOperation, source_types: []const SqlType) Error!Source {
+        const left = if (correlated(so.left)) try c.level(so.left) else try c.domainCross(so.left);
+        const right = if (correlated(so.right)) try c.level(so.right) else try c.domainCross(so.right);
+        const out = try c.arena.create(bound.SetOperation);
+        out.* = .{ .op = so.op, .all = so.all, .left = left, .right = right };
+        return .{ .source = .{ .set_operation = out }, .types = try c.concatTypes(c.params, source_types), .map = try c.offsetMap(source_types.len, c.width()), .domain = 0 };
     }
 
     fn fromLevel(c: *Context, d: *Query) Error!Source {
@@ -347,7 +360,7 @@ pub const Context = struct {
 
     /// An uncorrelated query `q` as `domain × q`: domain columns, then
     /// `q`'s; `q`'s rows are kept across runs.
-    fn domainCross(c: *Context, q: *Query) Error!*Query {
+    fn domainCross(c: *Context, q: *const Query) Error!*Query {
         const q_types = try c.columnTypes(q.columns);
         const right = try c.wrap(.{ .query = q }, q_types, false);
         const j = try c.newJoin(.cross, try c.domainLevel(), right);
@@ -538,6 +551,7 @@ fn sourceCorrelated(s: bound.Source) bool {
         .cte => |cte| correlated(cte.query),
         .join => |j| correlated(j.left) or correlated(j.right) or anyParam(j.left_keys) or
             anyParam(j.right_keys) or optParam(j.residual) or anyParam(j.merged),
+        .set_operation => |so| correlated(so.left) or correlated(so.right),
     };
 }
 
@@ -644,6 +658,10 @@ pub fn usedParams(q: *const Query, used: []bool) void {
             if (j.residual) |r| markParam(used, r);
             markAll(used, j.merged);
         },
+        .set_operation => |so| {
+            usedParams(so.left, used);
+            usedParams(so.right, used);
+        },
     }
 }
 
@@ -697,6 +715,13 @@ pub fn remap(a: std.mem.Allocator, q: *const Query, map: []const u32) Error!*Que
             nj.residual = if (j.residual) |r| try mapExpr(a, r, &m) else null;
             nj.merged = try mapAll(a, j.merged, &m);
             break :blk .{ .join = nj };
+        },
+        .set_operation => |so| blk: {
+            const copy = try a.create(bound.SetOperation);
+            copy.* = so.*;
+            if (correlated(so.left)) copy.left = try remap(a, so.left, map);
+            if (correlated(so.right)) copy.right = try remap(a, so.right, map);
+            break :blk .{ .set_operation = copy };
         },
     };
     const result = try a.create(Query);
@@ -853,5 +878,37 @@ test "windows: the domain columns lead the inputs and every partition" {
         const arg = w.calls[0].function.aggregate.args[0];
         try testing.expect(w.inputs[arg.kind.column].kind == .column);
         try testing.expectEqual(0, w.inputs[arg.kind.column].kind.column);
+    }
+}
+
+test "set operations: both operands over the domain (design D8 of set-operations)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        // A correlated left operand and an uncorrelated right one: domain × right.
+        const q = try decorrelated(a, "SELECT (SELECT count(*) FROM (SELECT y FROM (VALUES (1)) AS s(y) WHERE y >= o.x UNION SELECT 2) AS z) FROM (VALUES (1)) AS o(x)");
+        const level = q.source.join.right.source.query;
+        const so = level.source.set_operation;
+        try testing.expectEqual(.@"union", so.op);
+        // Both operands start with the domain column.
+        try testing.expectEqual(2, so.left.columns.len);
+        try testing.expectEqual(2, so.right.columns.len);
+        const cross = so.right.source.join;
+        try testing.expectEqual(@import("../sql/ast.zig").JoinKind.cross, cross.kind);
+        try testing.expect(cross.left.source == .domain);
+        try testing.expect(cross.keep_build != null);
+        // The level removes duplicates over the domain column and its own.
+        try testing.expect(level.distinct);
+        try testing.expectEqual(2, level.columns.len);
+    }
+    {
+        // Both operands correlated, INTERSECT ALL.
+        const q = try decorrelated(a, "SELECT EXISTS (SELECT o.x INTERSECT ALL SELECT o.x + 0) FROM (VALUES (1)) AS o(x)");
+        const so = q.source.set_operation;
+        try testing.expectEqual(.intersect, so.op);
+        try testing.expect(so.all);
+        try testing.expect(so.left.source == .domain and so.right.source == .domain);
+        try testing.expect(!q.distinct);
     }
 }

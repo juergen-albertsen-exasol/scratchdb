@@ -237,6 +237,49 @@ unit tests for precedence, parentheses and the error messages; a unit test
 in `exec/setop.zig` over batches larger than `batch_size`; a fuzz seed with
 set operations for the parser fuzz test.
 
+## Implementation notes
+
+What applying the change revealed or settled (2026-12-04):
+
+- **Parser message (D2):** a set operator is reachable after more than an
+  operand's clauses (`SELECT (1 UNION SELECT 2)`), so the "cannot follow
+  ORDER BY, LIMIT, OFFSET or FETCH" message is given only when the
+  operator comes right after such a clause (`Parser.clauses_end`, the
+  token index where a query's clauses ended); elsewhere it is the usual
+  "syntax error at or near".
+- **Untyped literals (D4):** `keep_untyped` applies only to an operand
+  that is a `SELECT` without its own `ORDER BY`/`LIMIT`/`OFFSET`, and
+  `select` honors it only without `GROUP BY` and `HAVING` (a key or a
+  `HAVING` operand must not stay untyped). A nested set operation
+  resolves its literals before the operation around it sees them: `SELECT
+  1 UNION ALL (SELECT '2' UNION ALL SELECT '3')` is a `type` error, as in
+  PostgreSQL 18 (tested; DuckDB 2.0.1 returns `VARCHAR`). This is the
+  spec's "operation by operation" rule; a record in
+  `set_operation_columns.slt` pins it.
+- **BY NAME (D5):** instead of always wrapping both sides in a level,
+  `matchByName` rearranges an operand's projections and columns in place
+  (a missing column becomes a NULL constant, typed by `unify`); only an
+  operand with `ORDER BY` (whose sort keys index its projections) gets a
+  level around it first.
+- **ORDER BY (D6):** names are checked before binding (every column
+  reference must be an unqualified output column name, or a clock word
+  such as `current_date`), so outer references never resolve there. The
+  message is "ORDER BY of a UNION can only use its output columns: a, b"
+  with the hint "use a column position, or wrap the query in a derived
+  table: SELECT ... FROM (...) AS t ORDER BY ...". A parenthesized query
+  under outer `ORDER BY`/`LIMIT` gets the same level (`resultLevel`),
+  with "ORDER BY of a query in parentheses" in its messages.
+- **Distinct key width (D6):** `Distinct.init` takes the key types (the
+  first `columns.len` projections); keys are hashed and committed alone,
+  the other columns pass through with the first row of each group.
+- **Executor (D7):** `exec/setop.zig` imports `bound` (for `SetOp`, which
+  `bound` re-exports from `ast`) rather than `sql`, keeping `exec`'s
+  imports as they were.
+- **Ported tests:** `ported_set_operations.slt` inlines PostgreSQL's
+  `int8_tbl` as a CTE; two cases differ between PostgreSQL 18 and DuckDB
+  2.0.1 (an `ORDER BY` name that is no output column; `'3.4'::numeric
+  UNION SELECT 'foo'`), and scratchdb follows PostgreSQL in both.
+
 ## Risks / Trade-offs
 
 - [`keep_untyped` leaks to places that expect typed projections] → set only

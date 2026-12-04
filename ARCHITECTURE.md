@@ -106,7 +106,7 @@ flowchart TD
 | `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (an own LZ4 block decoder among them), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values) | vectors, plans, SQL |
 | `fs` | Opening files, reading byte ranges, expanding glob patterns | Parquet, SQL; the seam for object storage (step 21) and the byte cache (step 14) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
-| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions | SQL text, sessions |
+| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions | SQL text, sessions |
 | `session` | `Database` (allocator, I/O, extensions, zones, default settings) and `Session` (its settings, `execute`); `SET`/`SHOW`/`RESET` (`settings.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode (the only platform code there) | engine internals |
 | `extension` | The C boundary to extensions (`abi`: function table, Arrow C Data Interface) and the Zig wrapper extension authors use | the engine (a leaf like `types`) |
@@ -165,8 +165,8 @@ sequenceDiagram
   one instant and one zone, and clock functions are folded at bind time.
 - **Bind** (`src/plan/`): resolves names, types every expression, inserts
   explicit `cast` nodes, names the output columns, expands Parquet paths
-  and globs into file sets (reading only footers), binds joins, CTEs and
-  subqueries, and pushes join conditions down. The result is a
+  and globs into file sets (reading only footers), binds joins, set
+  operations, CTEs and subqueries, and pushes join conditions down. The result is a
   `bound.Plan`: a tree of query levels, each with a source and its clauses
   as column indexes and typed expressions.
 - **Execute** (`src/exec/`): the plan runs as one push pipeline (next
@@ -194,6 +194,7 @@ flowchart LR
         scan[Parquet scan]
         cte[CTE: inline<br/>or buffered rows]
         join[Join]
+        setop[Set operation:<br/>UNION ALL, INTERSECT,<br/>EXCEPT]
     end
 
     subgraph level [One query level]
@@ -228,8 +229,8 @@ flowchart LR
 **Pipeline breakers** (shaded) are sinks for their input whose `finish`
 pushes rows on once the source has ended: the sort (all rows, or the best
 `limit + offset` in a heap), hash aggregation (one row per group), the
-window operator (every row with its window results), and the build side
-of a join.
+window operator (every row with its window results), and the build sides
+of a join and of `INTERSECT`/`EXCEPT`.
 
 A level with window functions (`exec/window.zig`) projects its window
 inputs (the calls' arguments and keys, and the columns its projections
@@ -268,8 +269,30 @@ statement's `subquery.Runner`, which keeps each result for the rest of the
 statement; a materialized CTE fills a row buffer there once and pushes it
 to every reference.
 
+A set operation is the source of a level of its own, whose projections
+are the identity and whose `distinct` removes duplicates for the forms
+without `ALL`. `UNION` runs both operand pipelines into that level, one
+after the other (no operator, no copies). `INTERSECT` and `EXCEPT`
+(`exec/setop.zig`) run the right operand into a build side, a
+`GroupTable` over all columns with a count per distinct row, then push the
+left operand through a probe that keeps a row by its count (and counts it
+down for `ALL`). The level's distinct compares only the output columns, so
+hidden `ORDER BY` keys of a set operation travel along.
+
+```mermaid
+flowchart LR
+    r[right operand<br/>pipeline] -->|push| b[build side:<br/>GroupTable + counts]:::breaker
+    l[left operand<br/>pipeline] -->|push| p[probe: keep by count]
+    b -. "ready before probing" .-> p
+    p --> lvl[level: distinct<br/>unless ALL, sort, limit]
+    ul[UNION: left, then right<br/>operand pipeline] --> lvl
+
+    classDef breaker fill:#fde2c8,stroke:#c66
+```
+
 The shared hash table is `exec/hash.zig`'s `GroupTable`, used by
-`DISTINCT`, hash aggregation, the join's build side, and subquery sets. It
+`DISTINCT`, hash aggregation, the build sides of joins and of
+`INTERSECT`/`EXCEPT`, and subquery sets. It
 compares by "not distinct": NULL equals NULL, NaN equals NaN, -0.0 equals
 0.0.
 
@@ -362,7 +385,7 @@ and are fuzz-tested.
 |---|---|---|
 | AST, bound plan, per-statement state | statement arena (`Session.execute`) | the statement ends |
 | Vectors of one batch | batch arena of the operator that made them | the batch has been pushed |
-| Rows held by breakers (sort, distinct, aggregation, join build side, subquery results, CTE buffers) | the database's accounting allocator | the query level or statement ends, also after errors |
+| Rows held by breakers (sort, distinct, aggregation, join build side, `INTERSECT`/`EXCEPT` build side, subquery results, CTE buffers) | the database's accounting allocator | the query level or statement ends, also after errors |
 | Parquet chunk buffers, decompressed pages | accounting allocator | the row group, or the batch that references them, is done |
 | `Result` columns and batches; `Failure` text | their own arenas | the interface frees the outcome |
 | Extension registry, `dlopen` handles | accounting allocator | the `Database` closes |
@@ -426,7 +449,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 6 | SQL breadth (`LIKE` and string functions: step 6.1, done; `OR` conditions as join keys: step 6.2, done) | set operations, grouping sets and `DISTINCT ON` as operators in `exec`; more of the function library in `types` and `exec/eval.zig` |
+| 6 | SQL breadth (`LIKE` and string functions: step 6.1, done; `OR` conditions as join keys: step 6.2, done; set operations: step 6.3, done) | grouping sets and `DISTINCT ON` as operators in `exec`; more of the function library in `types` and `exec/eval.zig` |
 | 7 | Parquet files from several writers, TPC-H at SF1 (binary data, lists and `LZ4_RAW`: step 5.4.1, done) | conformance tests over the `parquet` reader; an on-demand `zig build conformance` step |
 | 8 | In-memory tables, transactions | new catalog and table storage below `session`; `plan` resolves table names there |
 | 9 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |

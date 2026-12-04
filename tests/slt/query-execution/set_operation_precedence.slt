@@ -1,0 +1,73 @@
+# spec: openspec/specs/query-execution/spec.md — Set operation precedence and parentheses
+
+# Scenario: INTERSECT before UNION
+query I
+SELECT 1 AS x UNION SELECT 2 INTERSECT SELECT 2 ORDER BY 1
+----
+1
+2
+
+query I
+(SELECT 1 AS x UNION SELECT 2) INTERSECT SELECT 2
+----
+2
+
+# Scenario: UNION and EXCEPT from left to right
+query I
+SELECT 1 AS x UNION ALL SELECT 1 EXCEPT SELECT 1
+----
+
+query I
+SELECT 1 AS x EXCEPT SELECT 1 UNION ALL SELECT 1
+----
+1
+
+# Scenario: Parenthesized operands with their own ORDER BY and LIMIT
+query I
+(SELECT x FROM (VALUES (3), (1), (2)) AS t(x) ORDER BY x LIMIT 2) UNION ALL (SELECT 9) ORDER BY 1 DESC
+----
+9
+2
+1
+
+# Scenario: A parenthesized query as a statement
+query I
+(SELECT 1 AS a)
+----
+1
+
+query I
+((SELECT 2 AS b ORDER BY 1))
+----
+2
+
+# Scenario: WITH applies to every operand
+query I
+WITH t(x) AS (VALUES (1), (2)) SELECT x FROM t UNION ALL SELECT x + 10 FROM t ORDER BY x
+----
+1
+2
+11
+12
+
+query I
+(WITH t(x) AS (VALUES (5)) SELECT x FROM t) UNION ALL SELECT 6 ORDER BY 1
+----
+5
+6
+
+# Scenario: An operand with ORDER BY needs parentheses
+statement error Error \[syntax\]: .*parentheses
+SELECT 1 AS a ORDER BY 1 UNION SELECT 2
+
+statement error Error \[syntax\]: .*parentheses
+SELECT 1 AS a LIMIT 1 UNION ALL SELECT 2
+
+# Scenario: A first operand in parentheses inside FROM
+query I
+SELECT count(*) FROM (SELECT 1 UNION ALL (SELECT 2)) AS t
+----
+2
+
+statement error Error \[syntax\]:
+SELECT count(*) FROM ((SELECT 1) UNION ALL SELECT 2) AS t

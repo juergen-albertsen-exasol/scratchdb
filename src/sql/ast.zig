@@ -218,9 +218,45 @@ pub const WindowDef = struct {
     over: *const Over,
 };
 
+/// `UNION`, `INTERSECT` or `EXCEPT`.
+pub const SetOp = enum {
+    @"union",
+    intersect,
+    except,
+
+    /// The operator as written in SQL, for messages.
+    pub fn keyword(op: SetOp) []const u8 {
+        return switch (op) {
+            .@"union" => "UNION",
+            .intersect => "INTERSECT",
+            .except => "EXCEPT",
+        };
+    }
+};
+
+/// `left op [ALL | DISTINCT] [BY NAME] right` (design D1 of
+/// set-operations). An operand without parentheses is a query with only a
+/// body; one in parentheses keeps its own `WITH`, `ORDER BY` and `LIMIT`.
+pub const SetOperation = struct {
+    op: SetOp,
+    /// `ALL`; `DISTINCT` and nothing are false.
+    all: bool,
+    /// `UNION [ALL] BY NAME`.
+    by_name: bool,
+    left: *const Query,
+    right: *const Query,
+    /// The operator's words, for messages.
+    span: Span,
+};
+
 pub const Body = union(enum) {
     select: Select,
     values: Values,
+    set_operation: *const SetOperation,
+    /// A query in parentheses, `(SELECT ... LIMIT 3)`, under clauses of
+    /// the query around it (otherwise the parser returns the inner query
+    /// itself).
+    query: *const Query,
 };
 
 /// One key of `ORDER BY`.
@@ -284,8 +320,8 @@ pub const Cte = struct {
     span: Span,
 };
 
-/// A `SELECT` or `VALUES` with the `WITH` before it and the clauses that
-/// may follow it.
+/// A `SELECT`, `VALUES`, set operation or parenthesized query with the
+/// `WITH` before it and the clauses that may follow it.
 pub const Query = struct {
     /// The CTEs of `WITH`, in order; empty without `WITH`.
     with: []const Cte = &.{},

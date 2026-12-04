@@ -1,6 +1,6 @@
 //! Execution: vectors and batches, kernels, the expression evaluator, push
 //! pipelines and their operators (sort, distinct, hash aggregation, window
-//! functions, hash and nested-loop joins, limit), the statement's subqueries and CTE buffers,
+//! functions, hash and nested-loop joins, `INTERSECT`/`EXCEPT`, limit), the statement's subqueries and CTE buffers,
 //! hashing, the Parquet scan and its pruning, calls of functions from
 //! loaded extensions.
 //! Imports: `types`, `parquet`, `fs`, `plan`, `extension`.
@@ -16,6 +16,7 @@ pub const sort = @import("exec/sort.zig");
 pub const distinct = @import("exec/distinct.zig");
 pub const aggregate = @import("exec/aggregate.zig");
 pub const join = @import("exec/join.zig");
+pub const setop = @import("exec/setop.zig");
 pub const window = @import("exec/window.zig");
 pub const subquery = @import("exec/subquery.zig");
 
@@ -31,5 +32,6 @@ test {
     _ = distinct;
     _ = aggregate;
     _ = join;
+    _ = setop;
     _ = window;
 }

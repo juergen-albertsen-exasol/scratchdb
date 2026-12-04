@@ -1,0 +1,84 @@
+# spec: openspec/specs/query-execution/spec.md — ORDER BY and LIMIT on set operations
+
+# Scenario: Names, positions and expressions
+query I
+SELECT 2 AS a UNION SELECT 1 UNION SELECT 3 ORDER BY a
+----
+1
+2
+3
+
+query I
+SELECT 2 AS a UNION SELECT 1 UNION SELECT 3 ORDER BY 1 DESC
+----
+3
+2
+1
+
+query I
+SELECT 2 AS a UNION SELECT 1 UNION SELECT 3 ORDER BY -a
+----
+3
+2
+1
+
+query II
+SELECT 1 AS a, 20 AS b UNION ALL SELECT 2, 10 ORDER BY a + b DESC, a
+----
+1 20
+2 10
+
+# Scenario: Names match case-insensitively
+query T
+SELECT 'b' AS Name UNION ALL SELECT 'A' ORDER BY lower(name)
+----
+A
+b
+
+# Scenario: Names that are no result column
+statement error Error \[binding\]: .*output column.*a
+SELECT x AS a FROM (VALUES (2)) AS t(x) UNION SELECT 1 ORDER BY x
+
+statement error Error \[binding\]: .*output column.*a
+SELECT 2 AS a UNION SELECT 1 AS b ORDER BY b
+
+statement error Error \[binding\]: .*output column.*a
+SELECT 2 AS a UNION SELECT 1 ORDER BY t.a
+
+statement error Error \[binding\]: .*output column.*a
+SELECT 2 AS a UNION SELECT 1 ORDER BY a + x
+
+# Scenario: Aggregates in ORDER BY of a set operation
+statement error Error \[binding\]:
+SELECT 2 AS a UNION SELECT 1 ORDER BY sum(a)
+
+statement error Error \[binding\]:
+SELECT 2 AS a UNION SELECT 1 ORDER BY row_number() OVER ()
+
+# Scenario: LIMIT and OFFSET apply to the whole result
+query I
+SELECT 3 AS a UNION SELECT 1 UNION SELECT 2 ORDER BY a LIMIT 2 OFFSET 1
+----
+2
+3
+
+query I
+SELECT 1 AS a UNION ALL SELECT 2 ORDER BY a DESC FETCH FIRST 1 ROW ONLY
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT 1 AS a UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT 2) AS t
+----
+2
+
+# A hidden ORDER BY key does not decide which rows are duplicates (design D6).
+query T
+SELECT CAST(a AS VARCHAR) FROM (SELECT a FROM (SELECT CAST('0' AS DOUBLE) AS a UNION SELECT CAST('-0' AS DOUBLE) ORDER BY CAST(a AS VARCHAR)) AS s) AS t
+----
+0.0
+
+query I
+SELECT count(*) FROM (SELECT CAST('0' AS DOUBLE) AS a UNION SELECT CAST('-0' AS DOUBLE) ORDER BY CAST(a AS VARCHAR)) AS t
+----
+1

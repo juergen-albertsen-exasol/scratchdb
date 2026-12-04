@@ -411,6 +411,21 @@ pub const Source = union(enum) {
     /// (slot index): one row per distinct tuple of outer values (design
     /// D5 of zig-correlated-subqueries).
     domain: u32,
+    /// The rows of two queries combined (design D3 of set-operations).
+    set_operation: *const SetOperation,
+};
+
+/// `UNION ALL`, `INTERSECT [ALL]` or `EXCEPT [ALL]` of two queries with
+/// the same number of columns and the same column types (the source's).
+/// `UNION` without `ALL`, and the forms without `ALL` in general, are this
+/// plus the level's `distinct`.
+pub const SetOp = ast.SetOp;
+
+pub const SetOperation = struct {
+    op: SetOp,
+    all: bool,
+    left: *const Query,
+    right: *const Query,
 };
 
 /// A join of two inputs. Its output row is the left input's columns, then
@@ -517,7 +532,9 @@ pub const Query = struct {
     projections: []const *const Expr,
     /// The output columns (without the hidden keys).
     columns: []const Column,
-    /// `SELECT DISTINCT` over the output columns (never with hidden keys).
+    /// `SELECT DISTINCT`, or a set operation without `ALL`: duplicates
+    /// are removed by the output columns only; hidden keys (only on a set
+    /// operation's level) come from the first row of each group.
     distinct: bool = false,
     /// `ORDER BY`, empty for none.
     order: []const SortKey = &.{},

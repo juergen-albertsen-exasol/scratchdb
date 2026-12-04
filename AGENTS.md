@@ -275,8 +275,8 @@ src/types/            # SQL types (interned list types), decimal arithmetic, dat
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
 src/parquet/          # Parquet reader: Thrift compact protocol, metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels) (imports: types)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion (imports: types)
-src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions (imports: types, parquet, fs, plan, extension)
+src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions (imports: types, parquet, fs, plan, extension)
 src/session/          # Database, Session, Result, diagnostics, accounting allocator, extension loader, settings (SET/SHOW/RESET), the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
@@ -503,9 +503,18 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    finds `;` outside strings, quoted names and comments).
 2. `sql/parser.zig` parses one statement into an AST whose nodes keep byte
    spans of their text (column names and error messages quote it). A
-   query is a body (`SELECT` or `VALUES`) plus its `ORDER BY`, `LIMIT`,
-   `OFFSET` and `FETCH` clauses, also inside a derived table, preceded
-   by an optional `WITH` (a list of `ast.Cte`). In expressions, `(` before
+   query is a body (`SELECT`, `VALUES`, an `ast.SetOperation`, or a
+   query in parentheses under outer clauses, `Body.query`) plus its
+   `ORDER BY`, `LIMIT`, `OFFSET` and `FETCH` clauses, also inside a
+   derived table, preceded by an optional `WITH` (a list of `ast.Cte`).
+   `Parser.setExpression` reads operands (`SELECT`, `VALUES`, `(` query
+   `)`) by precedence climbing (`INTERSECT` binds tighter than `UNION`
+   and `EXCEPT`, all left-associative); `((q))` is `q` unless an outer
+   clause applies to it; a set operator right after an operand's `ORDER
+   BY`/`LIMIT`/`OFFSET`/`FETCH` (`Parser.clauses_end`) gets the
+   "parentheses" message. After `(` in `FROM` or an expression a query
+   must start with `SELECT`, `VALUES` or `WITH` (`queryAhead`), so
+   `((SELECT 1) UNION ...)` is a syntax error there. In expressions, `(` before
    `SELECT`, `VALUES` or `WITH` starts a scalar subquery; `EXISTS (`, `IN
    (` with a query, and `ANY`/`SOME`/`ALL (` after a comparison operator
    are the other subquery forms (`ANY` and `SOME` stay names elsewhere).
@@ -672,6 +681,26 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    column type, CTEs in scope and parameters as an earlier one reuses its
    entry, so `GROUP BY` matches it and it runs once (per tuple). The
    expression walkers see the node's operand and parameters.
+   A set operation (`Binder.setOperation`) binds each operand as a query
+   of its own (`setOperand`: a plain `SELECT` operand binds with
+   `keep_untyped`, which `select` reads and clears at once, so only its
+   own select list keeps untyped literals, and not when it groups); `BY
+   NAME` (`matchByName`) rearranges both operands' projections into the
+   result columns (left names, then the right operand's others; a
+   missing column is a NULL constant; an operand with `ORDER BY` gets a
+   level around it first); then each column pair is unified as `VALUES`
+   columns are (`unify`, `UNION column "a"`) and both operands'
+   projections are coerced. The result is a level over a
+   `.set_operation` source (`resultLevel`): identity projections, the
+   left operand's names, `distinct` unless `ALL`, and `ORDER BY` over the
+   output columns only (every name is checked first, so outer
+   references and operand columns get the "can only use its output
+   columns" message; aggregates and window calls are forbidden). `UNION`
+   in a bound plan always runs as `UNION ALL` plus the level's distinct.
+   A parenthesized query under `ORDER BY`, `LIMIT` or `OFFSET` gets the
+   same kind of level over a `.query` source. Decorrelation rewrites
+   both operands over the domain (an uncorrelated one as `domain ×
+   operand`), so rows compare with their domain columns.
    A subquery or LATERAL input with parameters is rewritten by
    `plan/decorrelate.zig` into a query over a domain slot (`.domain`
    source: the distinct parameter tuples), whose output starts with the
@@ -704,7 +733,16 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    run only; the first `null_safe` key pairs match NULL with NULL. A
    LATERAL join (`runLateral`) runs its right input again for every left
    batch, into a fresh build side, with the batch's distinct parameter
-   tuples as the domain. A grouped level pushes into hash
+   tuples as the domain. A `.set_operation` source
+   (`runSetOperation`): `UNION` runs the left operand into the level,
+   then the right one unless a `stop` came back (`StopWatch`);
+   `INTERSECT` and `EXCEPT` run the right operand into the build side of
+   `exec/setop.zig` (a `hash.GroupTable` over all columns, a count per
+   distinct row), then push the left one through its probe, which keeps
+   a row by its count and counts down for `ALL`; an empty build side
+   skips the left operand of `INTERSECT`. Distinct hashes only a level's
+   output columns (its key types); hidden sort keys come with the first
+   row of each group. A grouped level pushes into hash
    aggregation (`exec/aggregate.zig`) instead, which runs the `WHERE`
    itself; its `finish` pushes one row per group into a stage of `HAVING`
    and projection, followed by the rest of the level. A level with a

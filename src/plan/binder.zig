@@ -606,6 +606,11 @@ const Binder = struct {
     /// Domain slots and kept build sides handed out so far.
     domains: u32 = 0,
     kept_builds: u32 = 0,
+    /// Set while a set operation's operand is bound: its select list keeps
+    /// untyped literals untyped, for the set operation to resolve with the
+    /// other side (design D4 of set-operations). `select` clears it at
+    /// once, so its subqueries and derived tables do not see it.
+    keep_untyped: bool = false,
 
     fn newExpr(b: *Binder, e: bound.Expr) Error!*const bound.Expr {
         const p = try b.arena.create(bound.Expr);
@@ -626,6 +631,8 @@ const Binder = struct {
         var result = switch (q.body) {
             .select => |s| try b.select(s, q.order_by),
             .values => |v| try b.valuesQuery(v, q.order_by),
+            .set_operation => |so| try b.setOperation(so, q.order_by),
+            .query => |inner| try b.parenthesized(inner, q),
         };
         if (q.limit) |e| result.limit = try b.limitValue(e, "LIMIT");
         if (q.offset) |e| result.offset = try b.limitValue(e, "OFFSET");
@@ -635,6 +642,179 @@ const Binder = struct {
             entry.cte.materialize = !decorrelate.correlated(entry.cte.query) and (entry.hint orelse (entry.uses > 1));
         }
         return result;
+    }
+
+    /// A query in parentheses under the clauses of the query around it: a
+    /// level over it when those include `ORDER BY`, `LIMIT` or `OFFSET`
+    /// (design D3 of set-operations).
+    fn parenthesized(b: *Binder, inner_ast: *const ast.Query, outer: ast.Query) Error!bound.Query {
+        const inner = try b.arena.create(bound.Query);
+        inner.* = try b.query(inner_ast.*);
+        if (outer.order_by.len == 0 and outer.limit == null and outer.offset == null) return inner.*;
+        return b.resultLevel(.{ .query = inner }, inner.columns, false, outer.order_by, null);
+    }
+
+    /// An operand of a set operation, bound as a query of its own; a plain
+    /// `SELECT` keeps untyped literals in its select list (design D4).
+    fn setOperand(b: *Binder, q: *const ast.Query) Error!*bound.Query {
+        const saved = b.keep_untyped;
+        defer b.keep_untyped = saved;
+        b.keep_untyped = q.body == .select and q.order_by.len == 0 and q.limit == null and q.offset == null;
+        const out = try b.arena.create(bound.Query);
+        out.* = try b.query(q.*);
+        return out;
+    }
+
+    /// `left op [ALL] [BY NAME] right` (design D3, D4, D5 of
+    /// set-operations): both operands bound, matched by position (or by
+    /// name), each column's type the common type of both sides, converted
+    /// in the operands' projections; a level over the operation with the
+    /// left operand's names.
+    fn setOperation(b: *Binder, so: *const ast.SetOperation, order_by: []const ast.OrderItem) Error!bound.Query {
+        const keyword = so.op.keyword();
+        const left = try b.setOperand(so.left);
+        const right = try b.setOperand(so.right);
+        if (so.by_name) try b.matchByName(left, right, keyword);
+        if (left.columns.len != right.columns.len) {
+            return b.d.fail(.binding, "each side of {s} must have the same number of columns: {d} and {d}", .{ keyword, left.columns.len, right.columns.len });
+        }
+        const n = left.columns.len;
+        const left_projections = try b.arena.dupe(*const bound.Expr, left.projections);
+        const right_projections = try b.arena.dupe(*const bound.Expr, right.projections);
+        const left_columns = try b.arena.dupe(bound.Column, left.columns);
+        const right_columns = try b.arena.dupe(bound.Column, right.columns);
+        for (0..n) |i| {
+            var pair = [2]*const bound.Expr{ left_projections[i], right_projections[i] };
+            const what = try std.fmt.allocPrint(b.arena, "{s} column \"{s}\"", .{ keyword, left_columns[i].name });
+            const t = try b.unify(&pair, what);
+            left_projections[i] = try b.coerce(pair[0], t);
+            right_projections[i] = try b.coerce(pair[1], t);
+            left_columns[i].type = t;
+            right_columns[i].type = t;
+            // Only UNION ALL leaves rows uncompared.
+            if (!(so.op == .@"union" and so.all)) try b.refuseList(t, keyword, so.span);
+        }
+        left.projections = left_projections;
+        right.projections = right_projections;
+        left.columns = left_columns;
+        right.columns = right_columns;
+        const op = try b.arena.create(bound.SetOperation);
+        op.* = .{ .op = so.op, .all = so.all, .left = left, .right = right };
+        return b.resultLevel(.{ .set_operation = op }, left_columns, !so.all, order_by, keyword);
+    }
+
+    /// `UNION BY NAME` (design D5): rewrites both operands to the result
+    /// columns, the left operand's then the right operand's other ones
+    /// (names compared case-insensitively), a missing column NULL.
+    fn matchByName(b: *Binder, left: *bound.Query, right: *bound.Query, keyword: []const u8) Error!void {
+        for ([_]*bound.Query{ left, right }) |q| {
+            for (q.columns, 0..) |c, i| {
+                for (q.columns[0..i]) |earlier| {
+                    if (std.ascii.eqlIgnoreCase(earlier.name, c.name)) {
+                        return b.d.fail(.binding, "column name \"{s}\" occurs more than once in {s} BY NAME", .{ c.name, keyword });
+                    }
+                }
+            }
+        }
+        var names: std.ArrayList([]const u8) = .empty;
+        for (left.columns) |c| try names.append(b.arena, c.name);
+        for (right.columns) |c| {
+            if (findName(left.columns, c.name) == null) try names.append(b.arena, c.name);
+        }
+        try b.selectByName(left, names.items);
+        try b.selectByName(right, names.items);
+    }
+
+    fn findName(columns: []const bound.Column, name: []const u8) ?usize {
+        for (columns, 0..) |c, i| {
+            if (std.ascii.eqlIgnoreCase(c.name, name)) return i;
+        }
+        return null;
+    }
+
+    /// Makes `q`'s output the columns `names`: its own column of that name,
+    /// or NULL. Without `ORDER BY` its projections are rearranged in place;
+    /// with one (whose keys index them) it gets a level of its own around.
+    fn selectByName(b: *Binder, q: *bound.Query, names: []const []const u8) Error!void {
+        if (q.order.len > 0 or q.hidden > 0) {
+            const inner = try b.arena.create(bound.Query);
+            inner.* = q.*;
+            const source_types = try b.arena.alloc(SqlType, inner.columns.len);
+            const projections = try b.arena.alloc(*const bound.Expr, inner.columns.len);
+            for (inner.columns, source_types, projections, 0..) |c, *t, *e, i| {
+                t.* = c.type;
+                e.* = try b.newExpr(.{ .type = c.type, .span = .{ .start = 0, .end = 0 }, .kind = .{ .column = @intCast(i) } });
+            }
+            q.* = .{ .source = .{ .query = inner }, .source_types = source_types, .filter = null, .projections = projections, .columns = inner.columns };
+        }
+        const projections = try b.arena.alloc(*const bound.Expr, names.len);
+        const columns = try b.arena.alloc(bound.Column, names.len);
+        for (names, projections, columns) |name, *e, *c| {
+            if (findName(q.columns, name)) |i| {
+                e.* = q.projections[i];
+                c.* = q.columns[i];
+            } else {
+                e.* = try b.constant(.null, .null, .{ .start = 0, .end = 0 });
+                c.* = .{ .name = name, .type = .null };
+            }
+        }
+        q.projections = projections;
+        q.columns = columns;
+    }
+
+    /// The level over a set operation or a parenthesized query: identity
+    /// projections over its columns, `distinct`, and `ORDER BY` over the
+    /// output columns only (positions, names, expressions over them;
+    /// design D6 of set-operations). `keyword` names the set operation in
+    /// messages.
+    fn resultLevel(b: *Binder, source: bound.Source, columns: []const bound.Column, distinct: bool, order_by: []const ast.OrderItem, keyword: ?[]const u8) Error!bound.Query {
+        const n = columns.len;
+        const source_types = try b.arena.alloc(SqlType, n);
+        const scope_columns = try b.arena.alloc(ScopeColumn, n);
+        var projections: std.ArrayList(*const bound.Expr) = .empty;
+        for (columns, source_types, scope_columns, 0..) |c, *t, *sc, i| {
+            t.* = c.type;
+            sc.* = .{ .name = c.name, .qualifier = null, .type = c.type, .index = @intCast(i) };
+            try projections.append(b.arena, try b.newExpr(.{ .type = c.type, .span = .{ .start = 0, .end = 0 }, .kind = .{ .column = @intCast(i) } }));
+        }
+        const what = if (keyword) |k| try std.fmt.allocPrint(b.arena, "a {s}", .{k}) else "a query in parentheses";
+        // Every name must be an output column; outer references and
+        // columns of an operand's FROM are refused with their own message.
+        for (order_by) |item| {
+            var refs: std.ArrayList(*const ast.Expr) = .empty;
+            _ = try collectColumns(b.arena, item.expr, &refs);
+            for (refs.items) |r| {
+                const c = r.kind.column;
+                if (c.qualifier == null and findName(columns, c.name.value) != null) continue;
+                if (c.qualifier == null and try b.clockWord(c.name.value, r.span) != null) continue;
+                var list: std.ArrayList(u8) = .empty;
+                for (columns, 0..) |col, i| {
+                    if (i > 0) try list.appendSlice(b.arena, ", ");
+                    try list.appendSlice(b.arena, col.name);
+                }
+                return b.d.failHint(.binding, "ORDER BY of {s} can only use its output columns: {s}", .{ what, list.items }, "use a column position, or wrap the query in a derived table: SELECT ... FROM (...) AS t ORDER BY ...", .{});
+            }
+        }
+        const saved_agg = b.agg;
+        const saved_win = b.win;
+        defer {
+            b.agg = saved_agg;
+            b.win = saved_win;
+        }
+        const clause = try std.fmt.allocPrint(b.arena, "ORDER BY of {s}", .{what});
+        b.agg = .{ .forbidden = clause };
+        b.win = .{ .forbidden = clause };
+        const order = try b.orderBy(order_by, .{ .columns = scope_columns, .has_from = true }, &projections, columns, false);
+        return .{
+            .source = source,
+            .source_types = source_types,
+            .filter = null,
+            .projections = projections.items,
+            .columns = columns,
+            .distinct = distinct,
+            .order = order,
+            .hidden = @intCast(projections.items.len - n),
+        };
     }
 
     /// Binds the CTEs of a `WITH` in order, each seeing only those before
@@ -905,6 +1085,10 @@ const Binder = struct {
             b.win_aliases = saved_win_aliases;
             b.windows = saved_windows;
         }
+        // Only this select list keeps untyped literals (design D4 of
+        // set-operations), and only without grouping.
+        const keep_untyped = b.keep_untyped and s.group_by.len == 0 and s.having == null;
+        b.keep_untyped = false;
         b.windows = try b.namedWindows(s.windows);
         var source: bound.Source = .one_row;
         var scope: Scope = .{ .columns = &.{}, .has_from = false };
@@ -967,7 +1151,7 @@ const Binder = struct {
             },
             .expr => |e| {
                 var bound_expr = try b.expr(e.expr, scope);
-                if (bound_expr.untyped) bound_expr = try b.coerce(bound_expr, .varchar);
+                if (bound_expr.untyped and !keep_untyped) bound_expr = try b.coerce(bound_expr, .varchar);
                 const name = if (e.alias) |alias|
                     alias.value
                 else if (e.expr.kind == .column and bound_expr.kind == .column)
@@ -4901,4 +5085,66 @@ test "BYTEA: literals, concatenation, length and refused mixes" {
     try expectError("SELECT upper(X'01')", .type, &.{ "upper", "BYTEA" });
     try expectError("SELECT CAST(X'01' AS INTEGER)", .type, &.{ "BYTEA", "INTEGER" });
     try expectError("SELECT X'01' = '\\xzz'", .type, &.{"\\xzz"});
+}
+
+/// Fails if a projection of `q`, of a query below it, or of a subquery
+/// is still an untyped literal.
+fn expectTyped(plan: bound.Plan, q: *const bound.Query) !void {
+    for (q.projections) |p| try testing.expect(!p.untyped);
+    switch (q.source) {
+        .query => |inner| try expectTyped(plan, inner),
+        .cte => |c| try expectTyped(plan, c.query),
+        .join => |j| {
+            try expectTyped(plan, j.left);
+            try expectTyped(plan, j.right);
+        },
+        .set_operation => |so| {
+            try expectTyped(plan, so.left);
+            try expectTyped(plan, so.right);
+            // Both operands have the operation's column types.
+            for (so.left.columns, so.right.columns, q.source_types) |l, r, t| {
+                try testing.expect(l.type.eql(t) and r.type.eql(t));
+            }
+            for (so.left.projections[0..so.left.columns.len], so.right.projections[0..so.right.columns.len], q.source_types) |l, r, t| {
+                try testing.expect(l.type.eql(t) and r.type.eql(t));
+            }
+        },
+        .one_row, .values, .parquet, .domain => {},
+    }
+}
+
+test "set operations: no untyped literal leaves the binder (design D4 of set-operations)" {
+    const cases = [_][]const u8{
+        "SELECT 1 AS a UNION ALL SELECT '2' UNION ALL SELECT NULL",
+        "SELECT 'x' AS a UNION SELECT 'y'",
+        "SELECT 'x' AS a, 1 AS b UNION SELECT 'y', '2' INTERSECT SELECT 'z', 3",
+        "SELECT '2024-01-01' AS d UNION ALL SELECT DATE '2024-01-02'",
+        "SELECT 1 AS a UNION ALL (SELECT '2' UNION ALL SELECT 3)",
+        "SELECT '1' AS a, count(*) AS n UNION SELECT '2', 3",
+        "SELECT '1' AS a GROUP BY 1 UNION SELECT '2'",
+        "SELECT (SELECT 'x' UNION SELECT 'y' LIMIT 1) AS s",
+        "SELECT * FROM (SELECT 'x' AS a UNION ALL BY NAME SELECT 1 AS b) AS t",
+        "(SELECT 'a' AS a ORDER BY 1 LIMIT 1) UNION ALL SELECT 'b'",
+        "SELECT a FROM (SELECT 'x' AS a) AS t UNION SELECT 'y'",
+    };
+    for (cases) |sql| {
+        const r = try bindSql(sql);
+        defer freeBound(r);
+        const plan = r.plan orelse {
+            std.debug.print("{s}: {s}\n", .{ sql, r.d.message });
+            return error.TestUnexpectedResult;
+        };
+        try expectTyped(plan, &plan.query);
+        for (plan.subqueries) |sub| try expectTyped(plan, sub.query);
+    }
+    // A literal adapts to the other side's type; two literals are VARCHAR.
+    try expectColumns("SELECT 1 AS a UNION ALL SELECT '2'", "a", "BIGINT");
+    try expectColumns("SELECT 'x' AS a UNION SELECT 'y'", "a", "VARCHAR");
+    try expectColumns("SELECT 'x' AS a, 1 AS b UNION SELECT 'y', '2' INTERSECT SELECT 'z', 3", "a | b", "VARCHAR | BIGINT");
+    // A GROUP BY operand fixes its literals at once, as a VALUES list does.
+    try expectError("SELECT '1' AS a GROUP BY 1 UNION SELECT 2", .type, &.{ "UNION column \"a\"", "VARCHAR", "BIGINT" });
+    // An inner set operation resolves its literals first (PostgreSQL 18 too).
+    try expectError("SELECT 1 AS a UNION ALL (SELECT '2' UNION ALL SELECT '3')", .type, &.{ "UNION column \"a\"", "BIGINT", "VARCHAR" });
+    try expectError("VALUES ('1') UNION SELECT 2", .type, &.{ "UNION column \"column1\"", "VARCHAR", "BIGINT" });
+    try expectError("SELECT 1 AS a INTERSECT SELECT 'x'", .type, &.{"'x' is not a valid BIGINT"});
 }

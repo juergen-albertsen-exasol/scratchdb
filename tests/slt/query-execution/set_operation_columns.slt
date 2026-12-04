@@ -1,0 +1,100 @@
+# spec: openspec/specs/query-execution/spec.md — Set operation columns and types
+
+# Scenario: Different numbers of columns
+statement error Error \[binding\]: .*UNION.*same number of columns
+SELECT 1, 2 UNION SELECT 1
+
+statement error Error \[binding\]: .*EXCEPT.*same number of columns
+SELECT 1 EXCEPT SELECT 1, 2
+
+statement error Error \[binding\]: .*INTERSECT.*same number of columns
+VALUES (1, 2) INTERSECT VALUES (1)
+
+# Scenario: Names come from the first operand
+query II
+SELECT 1 AS a, 2 AS b UNION ALL SELECT 3 AS c, 4 AS d ORDER BY a
+----
+1 2
+3 4
+
+query I
+SELECT b FROM (SELECT 1 AS b UNION ALL SELECT 3 AS c) AS t ORDER BY b
+----
+1
+3
+
+statement error Error \[binding\]:
+SELECT c FROM (SELECT 1 AS b UNION ALL SELECT 3 AS c) AS t
+
+# Scenario: Types widen to a common type
+query RT
+SELECT a, typeof(a) FROM (SELECT 1 AS a UNION ALL SELECT 2.5) AS t ORDER BY a
+----
+1.0 DECIMAL(20,1)
+2.5 DECIMAL(20,1)
+
+query T
+SELECT typeof(a) FROM (SELECT DATE '2024-01-01' AS a UNION SELECT TIMESTAMP '2024-01-02 03:00') AS t LIMIT 1
+----
+TIMESTAMP
+
+# Scenario: Literals adapt to the other side
+query IT
+SELECT a, typeof(a) FROM (SELECT 1 AS a UNION ALL SELECT '2' UNION ALL SELECT NULL) AS t ORDER BY a
+----
+1 BIGINT
+2 BIGINT
+NULL BIGINT
+
+query T
+SELECT typeof(a) FROM (SELECT 'x' AS a UNION SELECT 'y') AS t LIMIT 1
+----
+VARCHAR
+
+query T
+SELECT typeof(a) FROM (SELECT NULL AS a UNION ALL SELECT DATE '2024-01-01') AS t LIMIT 1
+----
+DATE
+
+query T
+SELECT CAST(a AS VARCHAR) FROM (SELECT '2024-01-01' AS a UNION ALL SELECT DATE '2024-01-02') AS t ORDER BY a
+----
+2024-01-01
+2024-01-02
+
+# Scenario: Types without a common type
+statement error Error \[type\]: .*UNION.*BIGINT.*VARCHAR
+SELECT 1 AS a UNION SELECT CAST('x' AS VARCHAR)
+
+statement error Error \[type\]: .*INTERSECT.*BIGINT.*BOOLEAN
+SELECT 1 AS a INTERSECT SELECT true
+
+statement error Error \[type\]:
+SELECT 1 AS a UNION ALL SELECT 'x'
+
+statement error Error \[type\]:
+VALUES ('1') UNION SELECT 2
+
+# Types combine operation by operation: the parenthesized UNION of two
+# literals is VARCHAR before it meets 1 (PostgreSQL 18 fails too, tested).
+statement error Error \[type\]: .*UNION.*BIGINT.*VARCHAR
+SELECT 1 AS a UNION ALL (SELECT '2' UNION ALL SELECT '3')
+
+query I
+SELECT 1 AS a UNION ALL (SELECT '2' UNION ALL SELECT 3) ORDER BY 1
+----
+1
+2
+3
+
+# Scenario: List columns
+query I
+SELECT count(*) FROM (SELECT i FROM 'testdata/lists.parquet' UNION ALL SELECT i FROM 'testdata/lists.parquet') AS t
+----
+8
+
+statement error Error \[type\]:
+SELECT i FROM 'testdata/lists.parquet' UNION SELECT i FROM 'testdata/lists.parquet'
+
+statement error Error \[type\]:
+SELECT i FROM 'testdata/lists.parquet' EXCEPT ALL SELECT i FROM 'testdata/lists.parquet'

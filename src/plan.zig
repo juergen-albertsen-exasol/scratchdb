@@ -1,5 +1,5 @@
 //! Binder: name resolution, type checking and coercion, output column names;
-//! bound expressions and plan nodes; join
+//! bound expressions and plan nodes (set operations among them); join
 //! pushdown and join conditions; Hive partition directories; the
 //! registry of functions from loaded extensions.
 //! Imports: `types`, `sql`, `parquet`, `fs`, `extension`.
