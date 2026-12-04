@@ -102,6 +102,8 @@ pub const Aggregate = struct {
     d: *Diagnostic,
     text: []const u8,
     subqueries: ?eval_mod.Subqueries,
+    /// The statement's zone; set by the pipeline.
+    tz: types.timezone.Context = .{},
     aggregation: *const bound.Aggregation,
     /// The level's `WHERE`, over the source's columns.
     filter: ?*const bound.Expr,
@@ -151,7 +153,7 @@ pub const Aggregate = struct {
         const a: *Aggregate = @ptrCast(@alignCast(ctx));
         _ = a.batch_arena.reset(.retain_capacity);
         const ba = a.batch_arena.allocator();
-        const ec: eval_mod.Context = .{ .arena = ba, .d = a.d, .text = a.text, .subqueries = a.subqueries };
+        const ec: eval_mod.Context = .{ .arena = ba, .d = a.d, .text = a.text, .subqueries = a.subqueries, .tz = a.tz };
 
         const rows = (try selectRows(&ec, a.filter, input)) orelse return .more;
         const n = rows.count;
@@ -928,7 +930,7 @@ fn testVector(a: std.mem.Allocator, t: SqlType, values: []const types.Value) !Ve
 
 fn resultText(a: std.mem.Allocator, v: *const Vector, i: u32, t: SqlType) ![]const u8 {
     const x = v.get(i);
-    return if (x == .null) "NULL" else types.value.toText(a, x, t);
+    return if (x == .null) "NULL" else types.value.toText(a, x, t, .utc);
 }
 
 /// Groups 0 and 1 of one `States` get `xs` and `ys`; merged into a second

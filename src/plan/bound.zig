@@ -51,6 +51,15 @@ pub const Function = enum {
     /// `DOUBLE`.
     make_time,
     make_timestamp,
+    /// `x AT TIME ZONE zone`, `timezone(zone, x)`: arguments `x` (a
+    /// `TIMESTAMP` or `TIMESTAMP WITH TIME ZONE`) and the zone (`VARCHAR`);
+    /// a constant zone is resolved into the call's `zone`, and then the
+    /// second argument is unused.
+    at_time_zone,
+    /// `make_timestamp`'s arguments, then optionally the zone (`VARCHAR`,
+    /// or resolved into `zone` when constant); without one, the
+    /// statement's zone.
+    make_timestamptz,
 };
 
 /// The operators on dates, times and intervals (design D6 of
@@ -65,8 +74,13 @@ pub const TemporalOp = enum {
     /// `TIMESTAMP ± INTERVAL`: `TIMESTAMP`.
     ts_add,
     ts_sub,
-    /// `TIMESTAMP - TIMESTAMP`: `INTERVAL`.
+    /// `TIMESTAMP - TIMESTAMP`, `TIMESTAMPTZ - TIMESTAMPTZ`: `INTERVAL`
+    /// (elapsed time).
     ts_diff,
+    /// `TIMESTAMP WITH TIME ZONE ± INTERVAL`: months and days on the local
+    /// calendar of the statement's zone, then the microseconds.
+    tstz_add,
+    tstz_sub,
     /// `DATE + TIME`: `TIMESTAMP`.
     date_add_time,
     /// `TIME ± INTERVAL`: `TIME`, wrapping around midnight.
@@ -84,8 +98,8 @@ pub const TemporalOp = enum {
 
     pub fn symbol(op: TemporalOp) []const u8 {
         return switch (op) {
-            .date_add_days, .ts_add, .date_add_time, .time_add, .interval_add => "+",
-            .date_sub_days, .date_diff, .ts_sub, .ts_diff, .time_sub, .time_diff, .interval_sub => "-",
+            .date_add_days, .ts_add, .tstz_add, .date_add_time, .time_add, .interval_add => "+",
+            .date_sub_days, .date_diff, .ts_sub, .tstz_sub, .ts_diff, .time_sub, .time_diff, .interval_sub => "-",
             .interval_mul => "*",
             .interval_div => "/",
         };
@@ -125,7 +139,9 @@ pub const Expr = struct {
         /// Converts the operand to this expression's type.
         cast: *const Expr,
         /// `option`: the field or unit of `date_part` and `date_trunc`.
-        call: struct { function: Function, args: []const *const Expr, option: u8 = 0 },
+        /// `zone`: a zone resolved at bind time (`at_time_zone`,
+        /// `make_timestamptz`).
+        call: struct { function: Function, args: []const *const Expr, option: u8 = 0, zone: ?types.Zone = null },
         /// An operator on dates, times or intervals; operands of the types
         /// `op` names.
         temporal: struct { op: TemporalOp, left: *const Expr, right: *const Expr },

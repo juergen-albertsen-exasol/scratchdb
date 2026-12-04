@@ -30,6 +30,8 @@ pub const Stats = struct {
     /// Per source column; null where nothing is known.
     columns: []const ?ColumnStats,
     rows: u64,
+    /// The statement's zone, for casts between local times and instants.
+    tz: types.timezone.Context = .{},
 };
 
 /// Whether no row described by `s` can satisfy `filter`. `a` holds
@@ -62,14 +64,14 @@ fn skip(a: std.mem.Allocator, e: *const bound.Expr, s: Stats) bool {
                 op = flip(op);
             }
             const col = columnOf(col_side) orelse return false;
-            const k = constantOf(a, const_side) orelse return false;
+            const k = constantOf(a, const_side, s.tz) orelse return false;
             return skipCompare(a, op, col, k, s);
         },
         .in_list => |l| {
             if (l.negated) return false;
             const col = columnOf(l.operand) orelse return false;
             for (l.items) |item| {
-                const k = constantOf(a, item) orelse return false;
+                const k = constantOf(a, item, s.tz) orelse return false;
                 if (!skipCompare(a, .eq, col, k, s)) return false;
             }
             return true;
@@ -85,8 +87,8 @@ fn skipCompare(a: std.mem.Allocator, op: bound.CompareOp, col: ColumnRef, k: Val
     // Every value NULL: no comparison is true.
     if (st.null_count) |n| if (n == s.rows) return true;
     if (col.base.isFloat() and (op == .gt or op == .ge or op == .neq)) return false;
-    const min = if (st.min) |m| convertBound(a, m, col) else null;
-    const max = if (st.max) |m| convertBound(a, m, col) else null;
+    const min = if (st.min) |m| convertBound(a, m, col, s.tz) else null;
+    const max = if (st.max) |m| convertBound(a, m, col, s.tz) else null;
     return switch (op) {
         .eq => (min != null and less(k, min.?)) or (max != null and less(max.?, k)),
         .lt => min != null and !less(min.?, k) and comparable(min.?, k),
@@ -150,21 +152,21 @@ fn widening(from: SqlType, to: SqlType) bool {
     };
 }
 
-fn convertBound(a: std.mem.Allocator, v: Value, col: ColumnRef) ?Value {
+fn convertBound(a: std.mem.Allocator, v: Value, col: ColumnRef, tz: types.timezone.Context) ?Value {
     var cur = v;
     var t = col.base;
     for (col.casts[0..col.n_casts]) |c| {
-        cur = types.value.convert(a, cur, t, c.type) catch return null;
+        cur = types.value.convert(a, cur, t, c.type, tz) catch return null;
         t = c.type;
     }
     return cur;
 }
 
 /// A constant, possibly under casts and negations (`-998`), evaluated.
-fn constantOf(a: std.mem.Allocator, e: *const bound.Expr) ?Value {
+fn constantOf(a: std.mem.Allocator, e: *const bound.Expr, tz: types.timezone.Context) ?Value {
     return switch (e.kind) {
         .constant => |v| v,
-        .neg => |inner| switch (constantOf(a, inner) orelse return null) {
+        .neg => |inner| switch (constantOf(a, inner, tz) orelse return null) {
             .int => |i| .{ .int = std.math.negate(i) catch return null },
             .decimal => |d| .{ .decimal = -d },
             .double => |d| .{ .double = -d },
@@ -172,8 +174,8 @@ fn constantOf(a: std.mem.Allocator, e: *const bound.Expr) ?Value {
             else => null,
         },
         .cast => |inner| {
-            const v = constantOf(a, inner) orelse return null;
-            return types.value.convert(a, v, inner.type, e.type) catch null;
+            const v = constantOf(a, inner, tz) orelse return null;
+            return types.value.convert(a, v, inner.type, e.type, tz) catch null;
         },
         else => null,
     };

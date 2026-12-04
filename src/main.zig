@@ -27,12 +27,18 @@ pub fn main(init: std.process.Init) !u8 {
     );
     defer if (interactive) |*i| i.deinit();
 
+    // The operating system's zone and zoneinfo directory (sql-admin spec,
+    // "Session time zone").
+    var zone_buf: [256]u8 = undefined;
+    const database = scratchdb.session.local_zone.databaseOptions(init.gpa, io, init.environ_map.get("TZ"), init.environ_map.get("TZDIR"), &zone_buf);
+
     const code = try scratchdb.cli.run(init.gpa, args, .{
         .system = io,
         .stdin = &stdin.interface,
         .stdout = &stdout.interface,
         .stderr = &stderr.interface,
         .lines = if (interactive) |*i| i.source() else null,
+        .database = database,
     });
     stdout.interface.flush() catch {};
     stderr.interface.flush() catch {};

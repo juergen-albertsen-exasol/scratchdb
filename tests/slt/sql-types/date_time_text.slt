@@ -45,22 +45,28 @@ SELECT CAST('2024-01-05' AS TIME)
 query error Error \[type\]: .*January 5, 2024
 SELECT CAST(s AS DATE) FROM (VALUES ('January 5, 2024')) AS t(s)
 
-# Scenario: Time zones are refused until step 5.3
-# (DuckDB 2.0.1 drops the zone of a TIMESTAMP silently)
-query error Error \[type\]: .*(?i)time zone
+# Scenario: Time zones in TIMESTAMP and TIME text
+# (PostgreSQL 18 and DuckDB 2.0.1 drop the zone of a TIMESTAMP silently)
+query error Error \[type\]: .*(?i)time zone.* Hint: .*TIMESTAMPTZ
 SELECT TIMESTAMP '2024-01-01 12:00:00+02'
 
-query error Error \[type\]: .*(?i)time zone
+query error Error \[type\]: .*(?i)time zone.* Hint: .*TIMESTAMPTZ
 SELECT TIMESTAMP '2024-01-01T12:00:00Z'
 
-query error Error \[type\]: .*(?i)time zone
+query error Error \[type\]: .*(?i)time zone.* Hint: .*TIMESTAMPTZ
 SELECT CAST('2024-01-01 12:00-05:30' AS TIMESTAMP)
 
-query error Error \[type\]: .*(?i)time zone
+query error Error \[type\]: .*(?i)time zone.* Hint: .*TIMESTAMPTZ
+SELECT TIMESTAMP '2024-01-01 12:00 Europe/Berlin'
+
+query error Error \[type\]: .*(?i)time zone.* Hint: .*TIMESTAMPTZ
 SELECT TIME '10:00Z'
 
-query error Error \[type\]: .*(?i)time zone
+query error Error \[type\]: .*(?i)time zone.* Hint: .*TIMESTAMPTZ
 SELECT CAST(s AS TIMESTAMP) FROM (VALUES ('2024-01-01 12:00 +0200')) AS t(s)
+
+query error Error \[type\]: .*(?i)time zone.* Hint: .*TIMESTAMPTZ
+SELECT DATE '2024-01-01 12:00+02'
 
 # Scenario: The keywords stay names
 query IIII

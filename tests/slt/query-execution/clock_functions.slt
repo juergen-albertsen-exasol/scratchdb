@@ -1,0 +1,54 @@
+# spec: openspec/specs/query-execution/spec.md — Clock functions
+
+# Scenario: Types of the clock functions
+query TTTTT
+SELECT typeof(current_timestamp), typeof(now()), typeof(localtimestamp), typeof(current_date), typeof(CURRENT_TIMESTAMP)
+----
+TIMESTAMP WITH TIME ZONE TIMESTAMP WITH TIME ZONE TIMESTAMP DATE TIMESTAMP WITH TIME ZONE
+
+# Scenario: One instant per statement
+query I????
+SELECT count(DISTINCT now()) AS a, min(now() = current_timestamp) AS b, min(CAST(now() AS DATE) = current_date) AS c, min(localtimestamp = CAST(now() AS TIMESTAMP)) AS d, min((SELECT now()) = now()) AS e FROM (VALUES (1), (2), (3)) AS t(x)
+----
+1 true true true true
+
+# Scenario: The clock is read
+query ?
+SELECT now() > TIMESTAMPTZ '2026-01-01 00:00:00+00' AND now() < TIMESTAMPTZ '2200-01-01 00:00:00+00'
+----
+true
+
+# Scenario: Local values follow the session's time zone
+statement ok
+SET TimeZone = '+14:00'
+
+query ?
+SELECT localtimestamp - (now() AT TIME ZONE 'UTC') AS a
+----
+14:00:00
+
+statement ok
+SET TimeZone = '-12:00'
+
+query ?
+SELECT localtimestamp - (now() AT TIME ZONE 'UTC') AS a
+----
+-12:00:00
+
+statement ok
+SET TimeZone = 'UTC'
+
+# Scenario: Columns take precedence
+query II
+SELECT current_date, current_timestamp FROM (VALUES (1, 2)) AS t(current_date, current_timestamp)
+----
+1 2
+
+query error Error \[binding\]: .*now
+SELECT now(1)
+
+# In a CTE, the name of a CTE column wins too
+query I
+WITH c(localtimestamp) AS (SELECT 5) SELECT localtimestamp FROM c
+----
+5

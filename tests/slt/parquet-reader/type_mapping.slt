@@ -22,20 +22,19 @@ SELECT d1 * 2 AS d12, CAST(d2 AS VARCHAR) AS d2s FROM 'testdata/types.parquet' W
 
 # Scenario: Unsupported column not used
 query ?
-SELECT d FROM 'testdata/temporal.parquet'
+SELECT ts FROM 'testdata/zoned.parquet'
 ----
-2024-01-15
-0001-01-01
+2024-07-01 12:00:00.123456+00
+0001-01-01 00:00:00+00
 NULL
 
 # Scenario: Unsupported column used
-# (DuckDB 2.0.1 reads it as TIMESTAMP WITH TIME ZONE, as step 5.3 will)
-query error Error \[binding\]: .*ts_utc.*TIMESTAMP.*WITH TIME ZONE
-SELECT ts_utc FROM 'testdata/temporal.parquet'
+query error Error \[binding\]: .*"h".*FLOAT16
+SELECT h FROM 'testdata/zoned.parquet'
 
 # Scenario: Unsupported column through star
-query error Error \[binding\]: .*ts_utc
-SELECT * FROM 'testdata/temporal.parquet'
+query error Error \[binding\]: .*"h"
+SELECT * FROM 'testdata/zoned.parquet'
 
 # Scenario: Timestamp columns
 query I?T
@@ -97,3 +96,76 @@ query RI
 SELECT ul + 1 AS a, ui * 2 AS b FROM 'testdata/numeric.parquet' WHERE t = 127
 ----
 18446744073709551616 8589934590
+
+# Scenario: Timestamps adjusted to UTC
+# (DuckDB 2.0.1 reads them as TIMESTAMP WITH TIME ZONE too, and t_utc as
+# TIME WITH TIME ZONE)
+query ????
+SELECT ts, ts_ms, ts_ns, t_utc FROM 'testdata/zoned.parquet'
+----
+2024-07-01 12:00:00.123456+00 2024-07-01 12:00:00.123+00 2024-07-01 12:00:00.123457+00 10:00:01.5
+0001-01-01 00:00:00+00 9999-12-31 23:59:59.999+00 1970-01-01 00:00:00+00 23:59:59.999999
+NULL NULL NULL NULL
+
+query TTTT
+SELECT typeof(ts), typeof(ts_ms), typeof(ts_ns), typeof(t_utc) FROM 'testdata/zoned.parquet' LIMIT 1
+----
+TIMESTAMP WITH TIME ZONE TIMESTAMP WITH TIME ZONE TIMESTAMP WITH TIME ZONE TIME
+
+query ?
+SELECT ts_utc FROM 'testdata/temporal.parquet'
+----
+2024-01-15 10:00:00+00
+2024-01-15 11:00:00+00
+NULL
+
+# Scenario: Instants shown in the session's time zone
+statement ok
+SET TimeZone = 'Europe/Berlin'
+
+query ?
+SELECT ts FROM 'testdata/zoned.parquet' WHERE ts > TIMESTAMP '2024-07-01 14:00:00'
+----
+2024-07-01 14:00:00.123456+02
+
+statement ok
+SET TimeZone = 'UTC'
+
+# Scenario: Legacy timestamps are instants
+# (DuckDB reads them as TIMESTAMP, from its reader's source)
+query ??TT
+SELECT legacy_ms, legacy_us, typeof(legacy_ms), typeof(legacy_us) FROM 'testdata/zoned.parquet'
+----
+2024-07-01 12:00:00.123+00 2024-07-01 12:00:00.123456+00 TIMESTAMP WITH TIME ZONE TIMESTAMP WITH TIME ZONE
+1970-01-01 00:00:00+00 1969-12-31 23:59:59+00 TIMESTAMP WITH TIME ZONE TIMESTAMP WITH TIME ZONE
+NULL NULL TIMESTAMP WITH TIME ZONE TIMESTAMP WITH TIME ZONE
+
+# Scenario: Pruning over instants
+# (the second row group is damaged: reading it would fail)
+statement ok
+SET TimeZone = 'Europe/Berlin'
+
+query ?
+SELECT ts FROM 'testdata/zoned_pruning.parquet' WHERE ts < TIMESTAMPTZ '2024-03-01 00:00:00+00'
+----
+2024-01-01 01:00:00+01
+
+query I
+SELECT count(*) FROM 'testdata/zoned_pruning.parquet' WHERE ts <= TIMESTAMP '2024-01-01 01:00:00'
+----
+1
+
+query I
+SELECT count(*) FROM 'testdata/zoned_pruning.parquet' WHERE ts < DATE '2024-01-02'
+----
+1
+
+statement ok
+SET TimeZone = 'UTC'
+
+# Scenario: Naive and zoned timestamps do not combine
+query error Error \[binding\]: .*zones_mixed/a\.parquet.*zones_mixed/b\.parquet
+SELECT * FROM 'testdata/zones_mixed/*.parquet'
+
+query error Error \[binding\]: .*"ts"
+SELECT * FROM 'testdata/zones_mixed/*.parquet'

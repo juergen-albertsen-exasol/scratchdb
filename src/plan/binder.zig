@@ -21,12 +21,31 @@ const decimal = types.decimal;
 pub const Error = error{ Sql, OutOfMemory };
 
 /// What binding needs from outside: file access for Parquet paths, the
-/// functions of loaded extensions, and the type registry (type names).
+/// functions of loaded extensions, the type registry (type names), and the
+/// statement's time zone, zones and start (design D5 of time-zones).
 pub const Env = struct {
     io: std.Io,
     functions: ?*const functions.Registry = null,
     /// Without one, only the built-in type names exist.
     types: ?*const types.TypeRegistry = null,
+    /// The session's zone: local times are read and shown in it.
+    time_zone: types.Zone = .utc,
+    /// Zone names; without them only `UTC`, `Z` and offsets exist.
+    zones: ?*types.Zones = null,
+    /// The statement's start, microseconds since 1970-01-01 UTC.
+    now: i64 = 0,
+    /// `current_setting`; without it every name is unknown.
+    settings: ?Settings = null,
+
+    pub const Settings = struct {
+        ctx: *anyopaque,
+        value: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, d: *Diagnostic) Error![]const u8,
+    };
+
+    /// The zone context of conversions.
+    pub fn tz(env: Env) types.timezone.Context {
+        return .{ .zone = env.time_zone, .zones = env.zones };
+    }
 };
 
 const no_added_types: types.TypeRegistry = .{};
@@ -39,7 +58,7 @@ pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast
             const top = try b.query(q);
             break :blk .{ .query = top, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = text };
         },
-        .load => d.fail(.internal, "LOAD is not a query", .{}),
+        .load, .set, .show, .reset => d.fail(.internal, "not a query", .{}),
     };
 }
 
@@ -224,6 +243,7 @@ fn firstColumn(e: *const ast.Expr) ?*const ast.Expr {
         .binary => |x| firstColumn(x.left) orelse firstColumn(x.right),
         .is_null => |x| firstColumn(x.operand),
         .cast => |x| firstColumn(x.operand),
+        .at_time_zone => |x| firstColumn(x.operand) orelse if (x.zone) |z| firstColumn(z) else null,
         .interval => |x| firstColumn(x.operand),
         .case => |x| blk: {
             if (x.operand) |o| if (firstColumn(o)) |c| break :blk c;
@@ -256,6 +276,7 @@ fn collectColumns(a: std.mem.Allocator, e: *const ast.Expr, out: *std.ArrayList(
         .binary => |x| return try collectColumns(a, x.left, out) and try collectColumns(a, x.right, out),
         .is_null => |x| return collectColumns(a, x.operand, out),
         .cast => |x| return collectColumns(a, x.operand, out),
+        .at_time_zone => |x| return try collectColumns(a, x.operand, out) and (if (x.zone) |z| try collectColumns(a, z, out) else true),
         .interval => |x| return collectColumns(a, x.operand, out),
         .case => |x| {
             if (x.operand) |o| if (!try collectColumns(a, o, out)) return false;
@@ -461,8 +482,11 @@ const Schema = struct {
                     t.type_file = fi;
                     return;
                 }
-                // A date becomes its midnight (design D10 of dates-and-times).
-                if (t.type.family() == .datetime and x.type.family() == .datetime) {
+                // A date becomes its midnight (design D10 of dates-and-times);
+                // local times and instants do not combine (design D1 of
+                // time-zones): the conversion would depend on the session.
+                const zoned = (t.type == .timestamptz) != (x.type == .timestamptz);
+                if (t.type.family() == .datetime and x.type.family() == .datetime and !zoned) {
                     t.type = .timestamp;
                     t.type_file = fi;
                     return;
@@ -1536,7 +1560,20 @@ const Binder = struct {
             }
             return b.d.fail(.binding, "table \"{s}\" is not in FROM", .{q.value});
         };
+        if (qualifier == null) if (try b.clockWord(name.value, span)) |e| return e;
         return b.d.fail(.binding, "column \"{s}\" does not exist", .{name.value});
+    }
+
+    /// `current_date`, `current_timestamp`, `localtimestamp` as a name that
+    /// is no column (query-execution spec, "Clock functions"): the
+    /// statement's start, folded (design D5 of time-zones).
+    fn clockWord(b: *Binder, name: []const u8, span: ast.Span) Error!?*const bound.Expr {
+        const now = b.env.now;
+        if (std.ascii.eqlIgnoreCase(name, "current_timestamp")) return try b.constant(.timestamptz, .{ .int = now }, span);
+        const local = b.env.time_zone.toLocal(now);
+        if (std.ascii.eqlIgnoreCase(name, "localtimestamp")) return try b.constant(.timestamp, .{ .int = local }, span);
+        if (std.ascii.eqlIgnoreCase(name, "current_date")) return try b.constant(.date, .{ .int = types.datetime.timestampDate(local) }, span);
+        return null;
     }
 
     /// A name not found in its own query's scope, looked up in the queries
@@ -2034,6 +2071,11 @@ const Binder = struct {
                 return b.explicitCast(try b.expr(c.operand, scope), target, span);
             },
             .call => |c| return b.call(c, scope, span),
+            .at_time_zone => |a| {
+                const x = try b.expr(a.operand, scope);
+                const zone = if (a.zone) |z| try b.expr(z, scope) else null;
+                return b.atTimeZone(x, zone, "AT TIME ZONE", span);
+            },
             .interval => |i| return b.intervalLiteral(i.operand, i.unit, i.quoted, scope, span),
             .between => |x| {
                 // x >= low AND x <= high (design D2).
@@ -2283,7 +2325,7 @@ const Binder = struct {
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.OutOfRange => b.d.fail(.type, "'{s}' is out of range for {f}", .{ s, t }),
-            error.TimeZone => b.d.failHint(.type, "'{s}' has a time zone, which {f} does not take", .{ s, t }, "TIMESTAMP WITH TIME ZONE comes with step 5.3", .{}),
+            error.TimeZone => b.d.failHint(.type, "'{s}' has a time zone, which {f} does not take", .{ s, t }, "for text with a time zone, use TIMESTAMPTZ (TIMESTAMP WITH TIME ZONE)", .{}),
             else => b.d.fail(.type, "'{s}' is not a valid {f}", .{ s, t }),
         };
     }
@@ -2293,8 +2335,10 @@ const Binder = struct {
     fn coerce(b: *Binder, e: *const bound.Expr, target: SqlType) Error!*const bound.Expr {
         if (e.type.eql(target) and !e.untyped) return e;
         if (e.untyped or e.kind == .constant) {
-            const v = types.value.convert(b.arena, e.kind.constant, e.type, target) catch |err|
-                return b.literalError(e.kind.constant.varchar, target, err);
+            const v = types.value.convert(b.arena, e.kind.constant, e.type, target, b.env.tz()) catch |err| {
+                const shown = if (e.kind.constant == .varchar) e.kind.constant.varchar else b.spanText(e.span);
+                return b.literalError(shown, target, err);
+            };
             return b.constant(target, v, e.span);
         }
         return b.newExpr(.{ .type = target, .span = e.span, .kind = .{ .cast = e } });
@@ -2394,7 +2438,7 @@ const Binder = struct {
         if (other.untyped) return null;
         return switch (op) {
             .add, .sub => switch (other.type) {
-                .timestamp, .time, .interval => .interval,
+                .timestamp, .timestamptz, .time, .interval => .interval,
                 // `DATE + NULL` stays a date; a quoted literal is an interval.
                 .date => .interval,
                 else => null,
@@ -2418,7 +2462,7 @@ const Binder = struct {
         const rt = right.type;
         const T = bound.TemporalOp;
         // Commutative forms in their normal order.
-        if ((op == .add and (lt.isInteger() or lt == .interval or lt == .time) and (rt == .date or rt == .timestamp or rt == .time)) or
+        if ((op == .add and (lt.isInteger() or lt == .interval or lt == .time) and (rt == .date or rt == .timestamp or rt == .timestamptz or rt == .time)) or
             (op == .mul and lt.family() == .numeric and rt == .interval))
         {
             if (!(lt == .interval and rt == .interval) and !(lt == .time and rt == .time)) {
@@ -2439,6 +2483,11 @@ const Binder = struct {
                 } else if (l == .date and r == .date and !add) {
                     top = .date_diff;
                     result = .bigint;
+                } else if (l == .timestamptz and r == .interval) {
+                    // On the local calendar of the session's zone (design D9
+                    // of time-zones).
+                    top = if (add) .tstz_add else .tstz_sub;
+                    result = .timestamptz;
                 } else if ((l == .date or l == .timestamp) and r == .interval) {
                     top = if (add) .ts_add else .ts_sub;
                     result = .timestamp;
@@ -2447,10 +2496,13 @@ const Binder = struct {
                     top = .date_add_time;
                     result = .timestamp;
                 } else if (l.family() == .datetime and r.family() == .datetime and !add) {
+                    // Elapsed time; a local operand next to an instant is
+                    // read in the session's zone (their common type).
                     top = .ts_diff;
                     result = .interval;
-                    left = try b.coerce(left, .timestamp);
-                    right = try b.coerce(right, .timestamp);
+                    const common: SqlType = if (l == .timestamptz or r == .timestamptz) .timestamptz else .timestamp;
+                    left = try b.coerce(left, common);
+                    right = try b.coerce(right, common);
                 } else if (l == .time and r == .interval) {
                     top = if (add) .time_add else .time_sub;
                     result = .time;
@@ -2511,7 +2563,7 @@ const Binder = struct {
         if (operand.kind == .constant) {
             if (operand.kind.constant == .null) return b.constant(.interval, .null, span);
             // Exact: the number's text read as `INTERVAL '<n>' unit`.
-            const text = try types.value.toText(b.arena, operand.kind.constant, operand.type);
+            const text = try types.value.toText(b.arena, operand.kind.constant, operand.type, b.env.time_zone);
             const i = types.interval.fromText(text, u) catch |err| return b.literalError(b.spanText(span), .interval, err);
             return b.constant(.interval, .{ .interval = i }, span);
         }
@@ -2606,6 +2658,7 @@ const Binder = struct {
         }
         if (c.nulls != .default) return b.nullsError(c);
         if (builtinAggregate(fname)) |f| return b.aggregateCall(f, c, scope, span);
+        // `f` null: folded at bind time.
         const Known = struct { name: []const u8, f: ?bound.Function, min: usize, max: usize };
         const known = [_]Known{
             .{ .name = "upper", .f = .upper, .min = 1, .max = 1 },
@@ -2619,6 +2672,10 @@ const Binder = struct {
             .{ .name = "make_date", .f = .make_date, .min = 3, .max = 3 },
             .{ .name = "make_time", .f = .make_time, .min = 3, .max = 3 },
             .{ .name = "make_timestamp", .f = .make_timestamp, .min = 6, .max = 6 },
+            .{ .name = "timezone", .f = .at_time_zone, .min = 2, .max = 2 },
+            .{ .name = "make_timestamptz", .f = .make_timestamptz, .min = 6, .max = 7 },
+            .{ .name = "now", .f = null, .min = 0, .max = 0 },
+            .{ .name = "current_setting", .f = null, .min = 1, .max = 1 },
         };
         comptime {
             // One list of built-in names: extensions may not take them.
@@ -2640,12 +2697,16 @@ const Binder = struct {
         try b.noQuantifier(c, k.name);
         if (star or args_ast.len < k.min or args_ast.len > k.max) {
             if (k.min == k.max) return b.d.fail(.binding, "function {s} takes {d} argument{s}", .{ k.name, k.min, if (k.min == 1) "" else "s" });
+            if (k.max != std.math.maxInt(usize)) return b.d.fail(.binding, "function {s} takes {d} or {d} arguments", .{ k.name, k.min, k.max });
             return b.d.fail(.binding, "function {s} takes at least {d} argument", .{ k.name, k.min });
         }
         const args = try b.arena.alloc(*const bound.Expr, args_ast.len);
         for (args_ast, args) |a, *o| o.* = try b.expr(a, scope);
 
         const f = k.f orelse {
+            // The statement's start (design D5 of time-zones).
+            if (std.mem.eql(u8, k.name, "now")) return b.constant(.timestamptz, .{ .int = b.env.now }, span);
+            if (std.mem.eql(u8, k.name, "current_setting")) return b.currentSetting(args[0], span);
             // typeof: the argument's type name, known at bind time.
             const t: SqlType = if (args[0].untyped) .varchar else args[0].type;
             return b.constant(.varchar, .{ .varchar = try std.fmt.allocPrint(b.arena, "{f}", .{t}) }, span);
@@ -2665,12 +2726,14 @@ const Binder = struct {
                 return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
             },
             .date_part, .date_trunc => return b.dateFieldCall(f, k.name, args, span),
-            .make_date, .make_time, .make_timestamp => {
+            .at_time_zone => return b.atTimeZone(args[1], args[0], "timezone", span),
+            .make_date, .make_time, .make_timestamp, .make_timestamptz => {
                 // Integers as BIGINT; the second keeps its decimal digits or
                 // is a DOUBLE.
                 const has_second = f != .make_date;
-                for (args, 0..) |*a, i| {
-                    const second = has_second and i == args.len - 1;
+                const numbers = if (f == .make_timestamptz) args[0..6] else args;
+                for (numbers, 0..) |*a, i| {
+                    const second = has_second and i == numbers.len - 1;
                     if (a.*.untyped) a.* = try b.adaptTo(a.*, if (second) types.sql_type.decimal(38, 0) else .bigint);
                     if (a.*.type == .null) a.* = try b.coerce(a.*, .bigint);
                     const t = a.*.type;
@@ -2679,6 +2742,7 @@ const Binder = struct {
                     const target: SqlType = if (t.isInteger()) .bigint else if (t == .decimal) t else .double;
                     a.* = try b.coerce(a.*, target);
                 }
+                if (f == .make_timestamptz) return b.makeTimestampTz(args, span);
                 const result: SqlType = switch (f) {
                     .make_date => .date,
                     .make_time => .time,
@@ -2687,6 +2751,79 @@ const Binder = struct {
                 return b.newExpr(.{ .type = result, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
             },
         }
+    }
+
+    /// A zone named by a constant: an `execution` failure if unknown (the
+    /// category it has when computed per row).
+    fn constantZone(b: *Binder, text: []const u8) Error!types.Zone {
+        if (b.env.zones) |zones| return zones.lookup(text) catch |err| zones.fail(b.d, .execution, err, text);
+        return types.timezone.fixedZone(text) orelse b.d.fail(.execution, "time zone \"{s}\" is not known", .{text});
+    }
+
+    /// The zone argument of `AT TIME ZONE`, `timezone` and
+    /// `make_timestamptz`: `VARCHAR` (a quoted literal adapts); a constant
+    /// is resolved now. Null result: the zone is the constant NULL.
+    fn zoneArgument(b: *Binder, zone_in: *const bound.Expr, what: []const u8) Error!struct { expr: *const bound.Expr, zone: ?types.Zone, is_null: bool } {
+        var z = zone_in;
+        if (z.untyped or z.type == .null) z = try b.coerce(z, .varchar);
+        if (z.type != .varchar) return b.d.fail(.type, "{s} needs a VARCHAR time zone, not {f}", .{ what, z.type });
+        if (z.kind == .constant) {
+            if (z.kind.constant == .null) return .{ .expr = z, .zone = null, .is_null = true };
+            return .{ .expr = z, .zone = try b.constantZone(z.kind.constant.varchar), .is_null = false };
+        }
+        return .{ .expr = z, .zone = null, .is_null = false };
+    }
+
+    /// `x AT TIME ZONE zone`, `x AT LOCAL` (zone null) and `timezone(zone,
+    /// x)` (query-execution spec, "AT TIME ZONE"): a `TIMESTAMP` (or `DATE`,
+    /// as its midnight) becomes the instant of that local time in the zone,
+    /// a `TIMESTAMP WITH TIME ZONE` its local time there. A quoted literal
+    /// is a `TIMESTAMP WITH TIME ZONE`.
+    fn atTimeZone(b: *Binder, x_in: *const bound.Expr, zone_in: ?*const bound.Expr, what: []const u8, span: ast.Span) Error!*const bound.Expr {
+        var x = x_in;
+        if (x.untyped or x.type == .null) x = try b.coerce(x, .timestamptz);
+        if (x.type == .date) x = try b.coerce(x, .timestamp);
+        if (x.type != .timestamp and x.type != .timestamptz) {
+            return b.d.fail(.type, "{s} needs a TIMESTAMP, TIMESTAMP WITH TIME ZONE or DATE value, not {f}", .{ what, x.type });
+        }
+        const result: SqlType = if (x.type == .timestamp) .timestamptz else .timestamp;
+        const args = try b.arena.alloc(*const bound.Expr, 2);
+        args[0] = x;
+        var zone: ?types.Zone = b.env.time_zone;
+        if (zone_in) |z_in| {
+            const z = try b.zoneArgument(z_in, what);
+            if (z.is_null) return b.constant(result, .null, span);
+            args[1] = z.expr;
+            zone = z.zone;
+        } else {
+            args[1] = try b.constant(.varchar, .null, span);
+        }
+        return b.newExpr(.{ .type = result, .span = span, .kind = .{ .call = .{ .function = .at_time_zone, .args = args, .zone = zone } } });
+    }
+
+    /// `make_timestamptz(year, month, day, hour, minute, second [, zone])`
+    /// with its numbers already converted: the local time in the zone, or
+    /// in the statement's zone without one.
+    fn makeTimestampTz(b: *Binder, args: []*const bound.Expr, span: ast.Span) Error!*const bound.Expr {
+        var zone: ?types.Zone = b.env.time_zone;
+        if (args.len == 7) {
+            const z = try b.zoneArgument(args[6], "make_timestamptz");
+            if (z.is_null) return b.constant(.timestamptz, .null, span);
+            args[6] = z.expr;
+            zone = z.zone;
+        }
+        return b.newExpr(.{ .type = .timestamptz, .span = span, .kind = .{ .call = .{ .function = .make_timestamptz, .args = args, .zone = zone } } });
+    }
+
+    /// `current_setting(name)`: the setting's value now, as `VARCHAR`.
+    fn currentSetting(b: *Binder, name_in: *const bound.Expr, span: ast.Span) Error!*const bound.Expr {
+        const name = if (name_in.kind == .constant and name_in.kind.constant == .varchar)
+            name_in.kind.constant.varchar
+        else
+            return b.d.fail(.binding, "function current_setting needs a constant setting name, not {s}", .{b.spanText(name_in.span)});
+        const access = b.env.settings orelse return b.d.fail(.binding, "setting \"{s}\" does not exist", .{name});
+        const value = try access.value(access.ctx, b.arena, name, b.d);
+        return b.constant(.varchar, .{ .varchar = value }, span);
     }
 
     /// `date_part(field, x)` (and `EXTRACT(field FROM x)`) and
@@ -2705,15 +2842,16 @@ const Binder = struct {
         if (x.type == .date) x = try b.coerce(x, .timestamp);
         const t = x.type;
         if (f == .date_trunc) {
-            if (t != .timestamp) return b.d.fail(.type, "function date_trunc needs a DATE or TIMESTAMP argument, not {f}", .{t});
+            if (t != .timestamp and t != .timestamptz) return b.d.fail(.type, "function date_trunc needs a DATE, TIMESTAMP or TIMESTAMP WITH TIME ZONE argument, not {f}", .{t});
             if (!field.isUnit()) return b.d.fail(.binding, "unit \"{s}\" does not exist for date_trunc", .{word});
         } else switch (t) {
-            .timestamp => {},
+            .timestamp => if (field.ofZone()) return b.d.fail(.binding, "field \"{s}\" does not exist for TIMESTAMP: only TIMESTAMP WITH TIME ZONE has it", .{word}),
+            .timestamptz => {},
             .time => if (!field.ofTime()) return b.d.fail(.binding, "field \"{s}\" does not exist for TIME", .{word}),
             .interval => if (!field.ofInterval()) return b.d.fail(.binding, "field \"{s}\" does not exist for INTERVAL", .{word}),
-            else => return b.d.fail(.type, "function {s} needs a DATE, TIME, TIMESTAMP or INTERVAL argument, not {f}", .{ fname, t }),
+            else => return b.d.fail(.type, "function {s} needs a DATE, TIME, TIMESTAMP, TIMESTAMP WITH TIME ZONE or INTERVAL argument, not {f}", .{ fname, t }),
         }
-        const result: SqlType = if (f == .date_trunc) .timestamp else switch (field.result()) {
+        const result: SqlType = if (f == .date_trunc) t else switch (field.result()) {
             .bigint => .bigint,
             .second => types.sql_type.decimal(8, 6),
             .millisecond => types.sql_type.decimal(8, 3),

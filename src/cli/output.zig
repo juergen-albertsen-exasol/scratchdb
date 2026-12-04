@@ -30,10 +30,10 @@ pub fn prints(r: *const Result) bool {
     return r.columns.len > 0;
 }
 
-/// Value text, or null for NULL.
-fn cellText(a: std.mem.Allocator, v: Value, t: types.SqlType) error{OutOfMemory}!?[]const u8 {
+/// Value text, or null for NULL; instants in the result's zone.
+fn cellText(a: std.mem.Allocator, v: Value, t: types.SqlType, zone: types.Zone) error{OutOfMemory}!?[]const u8 {
     if (v == .null) return null;
-    return try types.value.toText(a, v, t);
+    return try types.value.toText(a, v, t, zone);
 }
 
 fn isNumeric(t: types.SqlType) bool {
@@ -53,7 +53,7 @@ fn writeTable(a: std.mem.Allocator, w: *Writer, r: *const Result) Error!void {
     var row: usize = 0;
     while (it.next()) : (row += 1) {
         for (r.columns, 0..) |c, ci| {
-            const text = (try cellText(a, it.value(ci), c.type)) orelse "NULL";
+            const text = (try cellText(a, it.value(ci), c.type, r.time_zone)) orelse "NULL";
             cells[row * n + ci] = text;
             widths[ci] = @max(widths[ci], displayWidth(text));
         }
@@ -113,7 +113,7 @@ fn writeCsv(a: std.mem.Allocator, w: *Writer, r: *const Result) Error!void {
         for (r.columns, 0..) |c, i| {
             if (i > 0) try w.writeByte(',');
             // NULL is an empty field; an empty string is written as "".
-            if (try cellText(a, it.value(i), c.type)) |text| try writeCsvField(w, text);
+            if (try cellText(a, it.value(i), c.type, r.time_zone)) |text| try writeCsvField(w, text);
         }
         try w.writeByte('\n');
     }
@@ -150,7 +150,7 @@ fn writeJson(a: std.mem.Allocator, w: *Writer, r: *const Result) Error!void {
                 .null => try w.writeAll("null"),
                 .varchar => |s| try writeJsonString(w, s),
                 else => {
-                    const text = (try cellText(a, v, c.type)).?;
+                    const text = (try cellText(a, v, c.type, r.time_zone)).?;
                     switch (c.type.family()) {
                         // Dates, times and intervals as strings of their
                         // value text, as DuckDB writes them.

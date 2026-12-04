@@ -1,0 +1,94 @@
+# spec: openspec/specs/sql-types/spec.md — Timestamps with time zone, Time zone arithmetic
+# spec: openspec/specs/query-execution/spec.md — AT TIME ZONE, Date and time functions
+#
+# Cases ported from PostgreSQL's regression tests (src/test/regress/sql/
+# timestamptz.sql: the Europe/Moscow transitions of 2011 and 2014,
+# make_timestamptz; horology.sql: input with zones, arithmetic, date_trunc
+# and EXTRACT in America/Los_Angeles) and DuckDB's test/sql/types/timestamp/
+# and ICU time zone tests (the same kinds of cases), within the surface of
+# step 5.3. The expected values are PostgreSQL 18's (run locally); DuckDB
+# 2.0.1 gives the same except for TIMESTAMPTZ - TIMESTAMPTZ, where it counts
+# calendar days. Adapted to the decided differences: no abbreviations (PST),
+# no TIME WITH TIME ZONE, value text as scratchdb writes it.
+
+# timestamptz.sql: instants around Moscow's 2011 change to +04
+query ????
+SELECT TIMESTAMPTZ '2011-03-26 21:59:59 UTC' AT TIME ZONE 'Europe/Moscow', TIMESTAMPTZ '2011-03-26 22:00:00 UTC' AT TIME ZONE 'Europe/Moscow', TIMESTAMPTZ '2011-03-26 22:59:59 UTC' AT TIME ZONE 'Europe/Moscow', TIMESTAMPTZ '2011-03-26 23:00:00 UTC' AT TIME ZONE 'Europe/Moscow'
+----
+2011-03-27 00:59:59 2011-03-27 01:00:00 2011-03-27 01:59:59 2011-03-27 03:00:00
+
+# timestamptz.sql: instants around Moscow's 2014 change to +03
+query ????
+SELECT TIMESTAMPTZ '2014-10-25 21:59:59 UTC' AT TIME ZONE 'Europe/Moscow', TIMESTAMPTZ '2014-10-25 22:00:00 UTC' AT TIME ZONE 'Europe/Moscow', TIMESTAMPTZ '2014-10-25 22:59:59 UTC' AT TIME ZONE 'Europe/Moscow', TIMESTAMPTZ '2014-10-25 23:00:00 UTC' AT TIME ZONE 'Europe/Moscow'
+----
+2014-10-26 01:59:59 2014-10-26 01:00:00 2014-10-26 01:59:59 2014-10-26 02:00:00
+
+# timestamptz.sql: local times in the gap of 2011 and the overlap of 2014
+query ????
+SELECT TIMESTAMP '2011-03-27 01:59:59' AT TIME ZONE 'Europe/Moscow', TIMESTAMP '2011-03-27 02:00:00' AT TIME ZONE 'Europe/Moscow', TIMESTAMP '2011-03-27 02:59:59' AT TIME ZONE 'Europe/Moscow', TIMESTAMP '2011-03-27 03:00:00' AT TIME ZONE 'Europe/Moscow'
+----
+2011-03-26 22:59:59+00 2011-03-26 23:00:00+00 2011-03-26 23:59:59+00 2011-03-26 23:00:00+00
+
+query ????
+SELECT TIMESTAMP '2014-10-26 00:59:59' AT TIME ZONE 'Europe/Moscow', TIMESTAMP '2014-10-26 01:00:00' AT TIME ZONE 'Europe/Moscow', TIMESTAMP '2014-10-26 01:59:59' AT TIME ZONE 'Europe/Moscow', TIMESTAMP '2014-10-26 02:00:00' AT TIME ZONE 'Europe/Moscow'
+----
+2014-10-25 20:59:59+00 2014-10-25 22:00:00+00 2014-10-25 22:59:59+00 2014-10-25 23:00:00+00
+
+# timestamptz.sql: the same local times as text in a Moscow session
+statement ok
+SET TimeZone = 'Europe/Moscow'
+
+query ????
+SELECT TIMESTAMPTZ '2011-03-27 01:59:59', TIMESTAMPTZ '2011-03-27 02:00:00', TIMESTAMPTZ '2011-03-27 02:59:59', TIMESTAMPTZ '2011-03-27 03:00:00'
+----
+2011-03-27 01:59:59+03 2011-03-27 03:00:00+04 2011-03-27 03:59:59+04 2011-03-27 03:00:00+04
+
+query ????
+SELECT TIMESTAMPTZ '2014-10-26 00:59:59', TIMESTAMPTZ '2014-10-26 01:00:00', TIMESTAMPTZ '2014-10-26 01:59:59', TIMESTAMPTZ '2014-10-26 02:00:00'
+----
+2014-10-26 00:59:59+04 2014-10-26 01:00:00+03 2014-10-26 01:59:59+03 2014-10-26 02:00:00+03
+
+# timestamptz.sql: make_timestamptz in the session's zone and in another
+query ??
+SELECT make_timestamptz(2014, 12, 28, 6, 30, 45.887), make_timestamptz(2008, 12, 10, 10, 10, 10, 'Europe/Berlin')
+----
+2014-12-28 06:30:45.887+03 2008-12-10 12:10:10+03
+
+# horology.sql: input with offsets and zone names, shown in Los Angeles
+statement ok
+SET TimeZone = 'America/Los_Angeles'
+
+query ????
+SELECT TIMESTAMPTZ '1997-02-10 17:32:01-08', TIMESTAMPTZ '1997-02-10 17:32:01 Europe/Paris', TIMESTAMPTZ '1997-07-10 17:32:01 America/New_York', TIMESTAMPTZ '2000-03-15 12:14:03.123456-08'
+----
+1997-02-10 17:32:01-08 1997-02-10 08:32:01-08 1997-07-10 14:32:01-07 2000-03-15 12:14:03.123456-08
+
+# horology.sql: intervals across leap days and year ends
+query ????
+SELECT TIMESTAMPTZ '1996-03-01 12:00:00-08' + INTERVAL '1 year', TIMESTAMPTZ '1996-02-29 12:00:00-08' + INTERVAL '1 year', TIMESTAMPTZ '1999-12-31 12:00:00-08' + INTERVAL '1 day', TIMESTAMPTZ '2000-02-28 12:00:00-08' + INTERVAL '1 day'
+----
+1997-03-01 12:00:00-08 1997-02-28 12:00:00-08 2000-01-01 12:00:00-08 2000-02-29 12:00:00-08
+
+# horology.sql: date_trunc in the session's zone
+query ???
+SELECT date_trunc('week', TIMESTAMPTZ '2004-02-29 15:44:17.71393'), date_trunc('day', TIMESTAMPTZ '2001-02-16 20:38:40+00'), date_trunc('year', TIMESTAMPTZ '2001-02-16 20:38:40+00')
+----
+2004-02-23 00:00:00-08 2001-02-16 00:00:00-08 2001-01-01 00:00:00-08
+
+# horology.sql: EXTRACT in the session's zone
+query RIIII
+SELECT EXTRACT(epoch FROM TIMESTAMPTZ '1970-01-01 00:00:00+00'), EXTRACT(timezone FROM TIMESTAMPTZ '2001-02-16 20:38:40'), EXTRACT(timezone_hour FROM TIMESTAMPTZ '2001-07-16 20:38:40'), EXTRACT(dow FROM TIMESTAMPTZ '2001-02-18 07:00:00+00'), EXTRACT(doy FROM TIMESTAMPTZ '2001-01-01 07:00:00+00')
+----
+0.000000 -28800 -7 6 366
+
+# horology.sql: differences and day arithmetic across the 2005 spring change
+query ????
+SELECT TIMESTAMPTZ '2001-02-16 20:38:40+00' - TIMESTAMPTZ '2001-02-15 20:38:40-08', TIMESTAMPTZ '2005-04-03 12:00' - TIMESTAMPTZ '2005-04-02 12:00', TIMESTAMPTZ '2005-04-03 12:00' - INTERVAL '1 day', TIMESTAMPTZ '2005-04-02 12:00' + INTERVAL '1 day 1 hour'
+----
+16:00:00 23:00:00 2005-04-02 12:00:00-08 2005-04-03 13:00:00-07
+
+# timestamptz.sql and DuckDB's ICU tests: the gap and the overlap of 2005
+query ????
+SELECT TIMESTAMPTZ '2005-04-03 02:30', TIMESTAMPTZ '2005-10-30 01:30', TIMESTAMPTZ '2005-10-30 01:30-07', TIMESTAMP '2005-04-03 02:30' AT TIME ZONE 'America/Los_Angeles'
+----
+2005-04-03 03:30:00-07 2005-10-30 01:30:00-08 2005-10-30 01:30:00-07 2005-04-03 03:30:00-07

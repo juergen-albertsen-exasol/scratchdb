@@ -96,6 +96,10 @@ const RangeKeys = struct {
     floats: []const f64 = &.{},
     descending: bool,
     kind: Kind = .numeric,
+    /// For `TIMESTAMP WITH TIME ZONE` keys: the zone whose local calendar
+    /// interval offsets count in (design D9 of time-zones); null for local
+    /// keys.
+    zone: ?types.Zone = null,
 
     const Kind = enum { numeric, datetime, time, interval };
 };
@@ -151,6 +155,8 @@ pub const Window = struct {
     d: *Diagnostic,
     text: []const u8,
     subqueries: ?eval_mod.Subqueries,
+    /// The statement's zone.
+    tz: types.timezone.Context,
     window: *const bound.Window,
     input_types: []SqlType,
     storage: std.heap.ArenaAllocator,
@@ -158,10 +164,10 @@ pub const Window = struct {
     chunks: std.ArrayList([]Vector) = .empty,
     refs: std.ArrayList(Ref) = .empty,
 
-    pub fn init(gpa: std.mem.Allocator, w: *const bound.Window, text: []const u8, d: *Diagnostic, subqueries: ?eval_mod.Subqueries) Error!Window {
+    pub fn init(gpa: std.mem.Allocator, w: *const bound.Window, text: []const u8, d: *Diagnostic, subqueries: ?eval_mod.Subqueries, tz: types.timezone.Context) Error!Window {
         const input_types = try gpa.alloc(SqlType, w.inputs.len);
         for (input_types, w.inputs) |*t, e| t.* = e.type;
-        return .{ .gpa = gpa, .d = d, .text = text, .subqueries = subqueries, .window = w, .input_types = input_types, .storage = .init(gpa), .batch_arena = .init(gpa) };
+        return .{ .gpa = gpa, .d = d, .text = text, .subqueries = subqueries, .tz = tz, .window = w, .input_types = input_types, .storage = .init(gpa), .batch_arena = .init(gpa) };
     }
 
     pub fn deinit(w: *Window) void {
@@ -250,7 +256,7 @@ pub const Window = struct {
         const calls = w.window.calls;
         const out = try w.storage.allocator().alloc(Offsets, calls.len);
         _ = w.batch_arena.reset(.retain_capacity);
-        const ec: eval_mod.Context = .{ .arena = w.batch_arena.allocator(), .d = w.d, .text = w.text, .subqueries = w.subqueries };
+        const ec: eval_mod.Context = .{ .arena = w.batch_arena.allocator(), .d = w.d, .text = w.text, .subqueries = w.subqueries, .tz = w.tz };
         for (calls, out) |*c, *o| {
             o.* = .{};
             if (!c.function.usesFrame()) continue;
@@ -586,7 +592,7 @@ pub const Window = struct {
                     .time => .time,
                     else => .interval,
                 };
-                return .{ .valid = valid, .ints = ints, .descending = key.descending, .kind = kind };
+                return .{ .valid = valid, .ints = ints, .descending = key.descending, .kind = kind, .zone = if (rt == .timestamptz) w.tz.zone else null };
             },
             else => {},
         }
@@ -1173,8 +1179,11 @@ fn rangeTarget(keys: *const RangeKeys, k: u32, offset: Offset, subtract: bool, i
                 // that direction.
                 .datetime => {
                     const step = if (subtract) types.interval.negate(i) catch return smaller else i;
-                    const r = types.datetime.addInterval(@intCast(x), step) catch return if (subtract) smaller else larger;
-                    return .{ .int = r };
+                    const r = if (keys.zone) |zone| blk: {
+                        var cursor: types.timezone.Cursor = .{ .zone = zone };
+                        break :blk types.timezone.addInterval(&cursor, @intCast(x), step);
+                    } else types.datetime.addInterval(@intCast(x), step);
+                    return .{ .int = r catch return if (subtract) smaller else larger };
                 },
                 // Without wrapping around midnight; intervals by length.
                 .time, .interval, .numeric => {

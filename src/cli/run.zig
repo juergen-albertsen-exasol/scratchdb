@@ -31,6 +31,9 @@ pub const Io = struct {
     /// Set by the caller when stdin is a terminal: the lines the
     /// interactive shell reads. Without it, stdin is read as a script.
     lines: ?shell.LineSource = null,
+    /// How the database is opened: the binary passes the operating
+    /// system's zone and zoneinfo directory (`session.local_zone`).
+    database: session.Database.Options = .{},
 };
 
 /// Runs the command line `args` (without the program name) and returns the
@@ -65,7 +68,7 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
     }
 
     if (command == null) {
-        if (io.lines) |lines| return shell.run(gpa, io.system, lines, format, io.stdout, io.stderr);
+        if (io.lines) |lines| return shell.run(gpa, io.system, io.database, lines, format, io.stdout, io.stderr);
     }
 
     var script_owned: ?[]u8 = null;
@@ -91,7 +94,7 @@ fn usageError(io: Io, comptime fmt: []const u8, args: anytype) !u8 {
 
 /// Runs the statements of `script` in order; stops at the first failure.
 pub fn runScript(gpa: std.mem.Allocator, script: []const u8, format: output.Format, io: Io) !u8 {
-    var db = session.Database.init(gpa, io.system);
+    var db = session.Database.init(gpa, io.system, io.database);
     defer db.deinit();
     var s = db.session();
     const statements = try session.splitScript(gpa, script);
@@ -263,7 +266,7 @@ test "error output with category and hint" {
 }
 
 test "same result through the library and the CLI" {
-    var db = session.Database.init(testing.allocator, testing.io);
+    var db = session.Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
     var s = db.session();
     var outcome = try s.execute("SELECT 1 + 2 AS three");
@@ -274,6 +277,23 @@ test "same result through the library and the CLI" {
     try testing.expect(it.next());
     try testing.expectEqual(session.Result.Rows.value(&it, 0), @import("../types.zig").Value{ .int = 3 });
     try expectRun(&.{ "-c", "SELECT 1 + 2 AS three", "--format", "csv" }, "", 0, "three\n3\n");
+}
+
+test "timestamps with time zone in every format" {
+    // cli-shell spec, "Timestamps with time zone in output": JSON and CSV
+    // output (the zone each statement ran in), table output (left-aligned).
+    try expectRun(&.{ "--format", "json", "-c", "SET TimeZone = 'Asia/Tokyo'; SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AS t, CAST(NULL AS TIMESTAMPTZ) AS n" }, "", 0, "[{\"t\":\"2024-07-01 21:00:00+09\",\"n\":null}]\n");
+    try expectRun(&.{ "--format", "csv", "-c", "SET TimeZone = 'Asia/Kolkata'; SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AS t" }, "", 0, "t\n2024-07-01 17:30:00+05:30\n");
+    try expectRun(&.{ "-c", "SET TimeZone = 'UTC'; SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AS t, 1 AS n" }, "", 0,
+        \\+------------------------+---+
+        \\| t                      | n |
+        \\+------------------------+---+
+        \\| 2024-07-01 12:00:00+00 | 1 |
+        \\+------------------------+---+
+        \\
+    );
+    // A result keeps the zone it was computed in: two statements, two zones.
+    try expectRun(&.{ "--format", "csv", "-c", "SET TimeZone = 'Asia/Tokyo'; SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AS t; SET TimeZone = 'UTC'; SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AS t" }, "", 0, "t\n2024-07-01 21:00:00+09\n\nt\n2024-07-01 12:00:00+00\n");
 }
 
 test "-c with a terminal on stdin runs no shell" {

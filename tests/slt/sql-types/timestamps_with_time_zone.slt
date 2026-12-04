@@ -1,0 +1,178 @@
+# spec: openspec/specs/sql-types/spec.md — Timestamps with time zone
+# (The runner's sessions start in UTC; the file's statements share one
+# session, so a SET holds until the next one.)
+
+# Scenario: Text with and without a zone
+# (PostgreSQL 18 and DuckDB 2.0.1 give the same instants)
+query ???????
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+02' AS a, TIMESTAMPTZ '2024-07-01T12:00:00Z' AS b, TIMESTAMPTZ '2024-07-01 12:00' AS c, TIMESTAMPTZ '2024-07-01 12:00:00.5 -05:30' AS d, CAST('2024-07-01 12:00 Europe/Berlin' AS TIMESTAMPTZ) AS e, TIMESTAMP WITH TIME ZONE '2024-07-01' AS f, timestamptz '2024-07-01 12:00+0530' AS g
+----
+2024-07-01 10:00:00+00 2024-07-01 12:00:00+00 2024-07-01 12:00:00+00 2024-07-01 17:30:00.5+00 2024-07-01 10:00:00+00 2024-07-01 00:00:00+00 2024-07-01 06:30:00+00
+
+# More forms: z, Z after a space, offsets with seconds, a zone without a time
+query ?????
+SELECT TIMESTAMPTZ '2024-07-01 12:00z' AS a, TIMESTAMPTZ '2024-07-01 12:00 Z' AS b, TIMESTAMPTZ '2024-07-01 12:00:00-04:56:02' AS c, TIMESTAMPTZ '2024-07-01 Europe/Berlin' AS d, TIMESTAMPTZ ' 2024-07-01 12:00 utc ' AS e
+----
+2024-07-01 12:00:00+00 2024-07-01 12:00:00+00 2024-07-01 16:56:02+00 2024-06-30 22:00:00+00 2024-07-01 12:00:00+00
+
+# Quoted literals adapt to TIMESTAMPTZ
+query ?
+SELECT x FROM (VALUES (TIMESTAMPTZ '2024-07-01 12:00+00')) AS t(x) WHERE x = '2024-07-01 14:00+02'
+----
+2024-07-01 12:00:00+00
+
+# Scenario: Shown in the session's time zone
+statement ok
+SET TimeZone = 'Europe/Berlin'
+
+query ???
+SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AS a, TIMESTAMPTZ '2024-01-15 12:00+00' AS b, TIMESTAMPTZ '2024-07-01 12:00' AS c
+----
+2024-07-01 14:00:00+02 2024-01-15 13:00:00+01 2024-07-01 12:00:00+02
+
+statement ok
+SET TimeZone = 'Asia/Kolkata'
+
+query ?
+SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AS d
+----
+2024-07-01 17:30:00+05:30
+
+statement ok
+SET TimeZone = 'America/New_York'
+
+# (New York's local mean time before 1883, as PostgreSQL 18 shows it)
+query ?
+SELECT TIMESTAMPTZ '1850-01-01 12:00 Europe/Berlin' AS e
+----
+1850-01-01 06:10:30-04:56:02
+
+statement ok
+SET TimeZone = 'UTC'
+
+# Scenario: Instants compare as instants
+query ????
+SELECT TIMESTAMPTZ '2024-07-01 12:00+02' = TIMESTAMPTZ '2024-07-01 10:00Z' AS a, count(DISTINCT x) AS b, min(x) AS c, max(x) AS d FROM (VALUES (TIMESTAMPTZ '2024-07-01 12:00+02'), (TIMESTAMPTZ '2024-07-01 10:00Z'), (TIMESTAMPTZ '2024-07-01 06:00-04'), (TIMESTAMPTZ '2024-07-01 10:00:01Z'), (NULL)) AS t(x)
+----
+true 2 2024-07-01 10:00:00+00 2024-07-01 10:00:01+00
+
+# Scenario: Every operator
+query ?I
+SELECT a.x, count(*) AS n FROM (VALUES (TIMESTAMPTZ '2024-07-01 12:00+02'), (TIMESTAMPTZ '2024-07-01 10:00Z'), (TIMESTAMPTZ '2024-07-02 00:00Z'), (NULL)) AS a(x) JOIN (VALUES (TIMESTAMPTZ '2024-07-01 06:00-04'), (TIMESTAMPTZ '2024-07-02 02:00+02')) AS b(y) ON a.x = b.y GROUP BY a.x ORDER BY a.x DESC
+----
+2024-07-02 00:00:00+00 1
+2024-07-01 10:00:00+00 2
+
+# DISTINCT, sorting with NULLs, and window keys
+query ?
+SELECT DISTINCT x FROM (VALUES (TIMESTAMPTZ '2024-07-01 12:00+02'), (TIMESTAMPTZ '2024-07-01 10:00Z'), (NULL), (TIMESTAMPTZ '2024-07-01 09:00Z')) AS t(x) ORDER BY x
+----
+2024-07-01 09:00:00+00
+2024-07-01 10:00:00+00
+NULL
+
+query ?I
+SELECT x, count(*) OVER (PARTITION BY x) AS n FROM (VALUES (TIMESTAMPTZ '2024-07-01 12:00+02'), (TIMESTAMPTZ '2024-07-01 10:00Z'), (TIMESTAMPTZ '2024-07-01 09:00Z')) AS t(x) ORDER BY x
+----
+2024-07-01 09:00:00+00 1
+2024-07-01 10:00:00+00 2
+2024-07-01 10:00:00+00 2
+
+# Scenario: Casts in the session's time zone
+statement ok
+SET TimeZone = 'America/New_York'
+
+query ???????
+SELECT CAST(TIMESTAMPTZ '2024-07-01 02:00+00' AS DATE) AS a, CAST(TIMESTAMPTZ '2024-07-01 02:00+00' AS TIME) AS b, CAST(TIMESTAMPTZ '2024-07-01 02:00+00' AS TIMESTAMP) AS c, CAST(TIMESTAMP '2024-07-01 12:00' AS TIMESTAMPTZ) AS d, CAST(DATE '2024-07-01' AS TIMESTAMPTZ) AS e, CAST(TIMESTAMPTZ '2024-07-01 02:00+00' AS VARCHAR) AS f, CAST(CAST(NULL AS TIMESTAMPTZ) AS DATE) AS g
+----
+2024-06-30 22:00:00 2024-06-30 22:00:00 2024-07-01 12:00:00-04 2024-07-01 00:00:00-04 2024-06-30 22:00:00-04 NULL
+
+# The same casts per row
+query ????
+SELECT CAST(x AS DATE) AS a, CAST(x AS TIME) AS b, CAST(CAST(x AS TIMESTAMP) AS TIMESTAMPTZ) AS c, CAST(CAST(x AS VARCHAR) AS TIMESTAMPTZ) AS d FROM (VALUES (TIMESTAMPTZ '2024-07-01 02:00+00'), (TIMESTAMPTZ '2024-01-01 02:00+00'), (NULL)) AS t(x)
+----
+2024-06-30 22:00:00 2024-06-30 22:00:00-04 2024-06-30 22:00:00-04
+2023-12-31 21:00:00 2023-12-31 21:00:00-05 2023-12-31 21:00:00-05
+NULL NULL NULL NULL
+
+statement ok
+SET TimeZone = 'UTC'
+
+# Scenario: Daylight-saving changes
+# (PostgreSQL 18 and DuckDB 2.0.1: a skipped time moves forward by the gap,
+# a repeated one is the later instant)
+statement ok
+SET TimeZone = 'Europe/Berlin'
+
+query ?????
+SELECT TIMESTAMPTZ '2024-03-31 02:30' AS a, TIMESTAMPTZ '2024-10-27 02:30' AS b, TIMESTAMPTZ '2024-10-27 02:30+02' AS c, CAST(TIMESTAMP '2024-03-31 02:30' AS TIMESTAMPTZ) AS d, CAST(TIMESTAMPTZ '2024-10-27 00:30+00' AS TIMESTAMP) AS e
+----
+2024-03-31 03:30:00+02 2024-10-27 02:30:00+01 2024-10-27 02:30:00+02 2024-03-31 03:30:00+02 2024-10-27 02:30:00
+
+statement ok
+SET TimeZone = 'UTC'
+
+# Scenario: Invalid text
+query error Error \[type\]: .*2024-07-01 12:00\+16
+SELECT TIMESTAMPTZ '2024-07-01 12:00+16'
+
+query error Error \[type\]: .*Mars/Olympus
+SELECT TIMESTAMPTZ '2024-07-01 12:00 Mars/Olympus'
+
+query error Error \[type\]: .*now
+SELECT TIMESTAMPTZ 'now'
+
+query error Error \[type\]: .*2024-07-01 12:00\+02 Europe/Berlin
+SELECT TIMESTAMPTZ '2024-07-01 12:00+02 Europe/Berlin'
+
+query error Error \[type\]: .*0001-01-01 00:00:00\+01
+SELECT TIMESTAMPTZ '0001-01-01 00:00:00+01'
+
+query error Error \[type\]: .*2024-07-01 12:00\+02:60
+SELECT CAST(s AS TIMESTAMPTZ) FROM (VALUES ('2024-07-01 12:00+02:60')) AS t(s)
+
+query error Error \[type\]: .*2024-07-01 12:00  Europe/Berlin
+SELECT TIMESTAMPTZ '2024-07-01 12:00  Europe/Berlin'
+
+# Scenario: Local times beyond the years 1 to 9999
+statement ok
+SET TimeZone = '-05:00'
+
+query ?
+SELECT TIMESTAMPTZ '0001-01-01 00:00:00+00'
+----
+0000-12-31 19:00:00-05
+
+statement ok
+SET TimeZone = '+05:00'
+
+query ?
+SELECT TIMESTAMPTZ '9999-12-31 23:00:00+00'
+----
+10000-01-01 04:00:00+05
+
+# Its local time is outside the range of TIMESTAMP
+query error Error \[type\]: .*out of range
+SELECT CAST(TIMESTAMPTZ '9999-12-31 23:00:00+00' AS TIMESTAMP)
+
+statement ok
+SET TimeZone = 'UTC'
+
+# Scenario: Refused casts and aggregates
+query error Error \[type\]: .*TIME.*TIMESTAMP WITH TIME ZONE
+SELECT CAST(TIME '10:00' AS TIMESTAMPTZ)
+
+query error Error \[type\]: .*TIMESTAMP WITH TIME ZONE.*BIGINT
+SELECT CAST(TIMESTAMPTZ '2024-07-01 00:00+00' AS BIGINT)
+
+query error Error \[type\]: .*BIGINT.*TIMESTAMP WITH TIME ZONE
+SELECT CAST(1 AS TIMESTAMPTZ)
+
+query error Error \[type\]: .*sum.*TIMESTAMP WITH TIME ZONE
+SELECT sum(x) FROM (VALUES (TIMESTAMPTZ '2024-07-01 00:00+00')) AS t(x)
+
+query error Error \[type\]: .*avg.*TIMESTAMP WITH TIME ZONE
+SELECT avg(x) FROM (VALUES (TIMESTAMPTZ '2024-07-01 00:00+00')) AS t(x)
+
+query error Error \[type\]: .*BOOLEAN.*TIMESTAMP WITH TIME ZONE
+SELECT CAST(true AS TIMESTAMPTZ)

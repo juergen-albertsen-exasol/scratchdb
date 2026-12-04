@@ -1,6 +1,7 @@
 //! SQL types and their physical representation, the type registry (names,
 //! aliases, types added at runtime), decimal arithmetic (scale rules,
-//! rounding, overflow), calendar math and date/time text, intervals, value
+//! rounding, overflow), calendar math and date/time text, intervals, time zones (TZif files,
+//! POSIX rules, the zone cache), value
 //! text, scalar values and casts, and the error diagnostic every layer
 //! fills.
 //! Imports: std only.
@@ -13,6 +14,7 @@ pub const cast = @import("types/cast.zig");
 pub const value = @import("types/value.zig");
 pub const datetime = @import("types/datetime.zig");
 pub const interval = @import("types/interval.zig");
+pub const timezone = @import("types/timezone.zig");
 pub const diagnostic = @import("types/diagnostic.zig");
 pub const string_view = @import("types/string_view.zig");
 
@@ -22,6 +24,8 @@ pub const AddedType = sql_type.AddedType;
 pub const TypeRegistry = registry.Registry;
 pub const Value = value.Value;
 pub const Interval = interval.Interval;
+pub const Zone = timezone.Zone;
+pub const Zones = timezone.Zones;
 pub const Diagnostic = diagnostic.Diagnostic;
 pub const Category = diagnostic.Category;
 pub const StringView = string_view.StringView;
@@ -35,6 +39,7 @@ test {
     _ = value;
     _ = datetime;
     _ = interval;
+    _ = timezone;
     _ = diagnostic;
     _ = string_view;
 }

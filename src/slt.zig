@@ -81,11 +81,14 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
-/// The engine: a fresh `Database` per file, one `Session`.
+/// The engine: a fresh `Database` per file (in UTC, with the system's
+/// zoneinfo), and one `Session` for all of the file's records, so `SET`
+/// holds until the file ends.
 const SessionEngine = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     db: ?*scratchdb.Database = null,
+    session: scratchdb.Session = undefined,
 
     /// Labels of features the engine supports (see `runner.known_labels`).
     const supported = [_][]const u8{ "parquet", "parquet_files", "order_by", "limit", "aggregates", "joins", "cte", "window" };
@@ -105,13 +108,14 @@ const SessionEngine = struct {
         const e: *SessionEngine = @ptrCast(@alignCast(ctx));
         e.deinit();
         const db = try e.gpa.create(scratchdb.Database);
-        db.* = .init(e.gpa, e.io);
+        db.* = .init(e.gpa, e.io, .{});
         e.db = db;
+        e.session = db.session();
     }
 
     fn execute(ctx: *anyopaque, arena: std.mem.Allocator, sql: []const u8) anyerror!runner.Outcome {
         const e: *SessionEngine = @ptrCast(@alignCast(ctx));
-        var session = e.db.?.session();
+        const session = &e.session;
         const statements = try scratchdb.session.splitScript(arena, sql);
         if (statements.len == 0) return .{ .failure = "Error [syntax]: empty statement" };
         var last: runner.Outcome = undefined;
@@ -144,7 +148,7 @@ const SessionEngine = struct {
             .tinyint, .smallint, .integer, .bigint => .integer,
             .decimal, .real, .double => .real,
             .varchar => .text,
-            .boolean, .null, .added, .date, .time, .timestamp, .interval => .other,
+            .boolean, .null, .added, .date, .time, .timestamp, .timestamptz, .interval => .other,
         };
         const rows = try arena.alloc([]const runner.Cell, r.row_count);
         var it = r.rows();
@@ -153,7 +157,7 @@ const SessionEngine = struct {
             const row = try arena.alloc(runner.Cell, r.columns.len);
             for (row, r.columns, 0..) |*cell, c, ci| {
                 const v = it.value(ci);
-                cell.* = if (v == .null) null else try scratchdb.types.value.toText(arena, v, c.type);
+                cell.* = if (v == .null) null else try scratchdb.types.value.toText(arena, v, c.type, r.time_zone);
                 // Strings point into the result; copy them before it is freed.
                 if (cell.*) |text| cell.* = try arena.dupe(u8, text);
             }

@@ -20,8 +20,8 @@ const Params = enum {
     float,
     /// `VARCHAR[(n)]`: a length is accepted and ignored, as DuckDB does.
     varchar,
-    /// `TIME`, `TIMESTAMP`: a precision is refused, values always have
-    /// microseconds.
+    /// `TIME`, `TIMESTAMP`, `TIMESTAMP WITH TIME ZONE`: a precision is
+    /// refused, values always have microseconds.
     no_precision,
 };
 
@@ -57,16 +57,16 @@ const builtins = [_]Builtin{
     .{ .name = "TIMESTAMP", .type = .timestamp, .params = .no_precision },
     .{ .name = "TIMESTAMP WITHOUT TIME ZONE", .type = .timestamp, .params = .no_precision },
     .{ .name = "DATETIME", .type = .timestamp, .params = .no_precision },
+    .{ .name = "TIMESTAMP WITH TIME ZONE", .type = .timestamptz, .params = .no_precision },
+    .{ .name = "TIMESTAMPTZ", .type = .timestamptz, .params = .no_precision },
     .{ .name = "INTERVAL", .type = .interval },
 };
 
-/// Names of types a later step adds: refused with the step's name rather
-/// than as unknown.
-const later = [_]struct { name: []const u8, why: []const u8 }{
-    .{ .name = "TIMESTAMP WITH TIME ZONE", .why = "TIME ZONE types come with step 5.3" },
-    .{ .name = "TIMESTAMPTZ", .why = "TIME ZONE types come with step 5.3" },
-    .{ .name = "TIME WITH TIME ZONE", .why = "TIME ZONE types come with step 5.3" },
-    .{ .name = "TIMETZ", .why = "TIME ZONE types come with step 5.3" },
+/// Names of types scratchdb does not have, refused with a hint to the type
+/// to use instead (decided 2026-12-04).
+const refused = [_]struct { name: []const u8, use: []const u8 }{
+    .{ .name = "TIME WITH TIME ZONE", .use = "TIMESTAMP WITH TIME ZONE" },
+    .{ .name = "TIMETZ", .use = "TIMESTAMP WITH TIME ZONE" },
 };
 
 pub const AddError = error{
@@ -102,8 +102,8 @@ pub const Registry = struct {
                 return .{ .added = a };
             }
         }
-        for (&later) |l| {
-            if (std.mem.eql(u8, l.name, name)) return d.fail(.binding, "type {s} is not supported yet: {s}", .{ text, l.why });
+        for (&refused) |x| {
+            if (std.mem.eql(u8, x.name, name)) return d.failHint(.binding, "type {s} does not exist: scratchdb has no TIME WITH TIME ZONE", .{text}, "use {s} for instants", .{x.use});
         }
         return d.fail(.binding, "type \"{s}\" does not exist", .{text});
     }
@@ -126,8 +126,8 @@ pub const Registry = struct {
         for (&builtins) |*b| {
             if (std.ascii.eqlIgnoreCase(b.name, name)) return true;
         }
-        for (&later) |l| {
-            if (std.ascii.eqlIgnoreCase(l.name, name)) return true;
+        for (&refused) |x| {
+            if (std.ascii.eqlIgnoreCase(x.name, name)) return true;
         }
         for (r.added.items) |a| {
             if (std.ascii.eqlIgnoreCase(a.name, name)) return true;
@@ -144,7 +144,7 @@ fn builtinType(b: *const Builtin, params: []const u32, text: []const u8, d: *Dia
         },
         .varchar => return b.type,
         .no_precision => {
-            if (params.len > 0) return d.fail(.type, "type {s} takes no precision: its values always have microseconds", .{b.name});
+            if (params.len > 0) return d.fail(.type, "type {f} takes no precision: its values always have microseconds", .{b.type});
             return b.type;
         },
         .float => {
@@ -240,8 +240,9 @@ test "date and time names" {
     try expectFailure(&r, .type, "TIME", "TIME", &.{3}, "TIME(3)");
     try expectFailure(&r, .type, "TIMESTAMP", "TIMESTAMP", &.{0}, "TIMESTAMP(0)");
     try expectFailure(&r, .type, "DATE", "DATE", &.{0}, "DATE(0)");
-    try expectFailure(&r, .binding, "TIME ZONE", "TIMESTAMP WITH TIME ZONE", &.{}, "TIMESTAMP WITH TIME ZONE");
-    try expectFailure(&r, .binding, "TIME ZONE", "TIMESTAMPTZ", &.{}, "timestamptz");
+    try expectType(&r, .timestamptz, "TIMESTAMP WITH TIME ZONE", &.{});
+    try expectType(&r, .timestamptz, "TIMESTAMPTZ", &.{});
+    try expectFailure(&r, .type, "TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ", &.{3}, "TIMESTAMPTZ(3)");
     try expectFailure(&r, .binding, "TIME ZONE", "TIME WITH TIME ZONE", &.{}, "TIME WITH TIME ZONE");
     try expectFailure(&r, .binding, "TIME ZONE", "TIMETZ", &.{}, "TIMETZ");
     try testing.expectError(error.NameTaken, r.add(testing.allocator, "timestamptz", .bigint));

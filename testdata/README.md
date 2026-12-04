@@ -29,6 +29,9 @@ of up to 18 digits stored as `INT32`/`INT64`.
 | `events.parquet` | `id INT64 REQUIRED, ts TIMESTAMP(MICROS)` (not adjusted to UTC) | `(1, 2024-01-01 00:00:00)`, `(2, NULL)` | defaults |
 | `temporal.parquet` | `d DATE, t_ms TIME(MILLIS), t_us TIME(MICROS), t_ns TIME(NANOS), ts_ms TIMESTAMP(MILLIS), ts_us TIMESTAMP(MICROS), ts_ns TIMESTAMP(NANOS)` (not adjusted to UTC), `ts_utc TIMESTAMP(MICROS)` (adjusted to UTC) | the two rows of the `parquet-reader` spec ("Parquet type mapping": range edges, nanoseconds that round, `1969-12-31 23:59:59.999999500`), all NULL | defaults; written from raw integers |
 | `temporal_range.parquet` | `d DATE, ts TIMESTAMP(MICROS)` | `(2024-01-01, 2024-01-01 00:00:00)`, `(10000-01-01, one microsecond before 0001-01-01)` | defaults; values outside the years 1 to 9999 |
+| `zoned.parquet` | `ts TIMESTAMP(MICROS)`, `ts_ms TIMESTAMP(MILLIS)`, `ts_ns TIMESTAMP(NANOS)`, `t_utc TIME(MICROS)`, all adjusted to UTC; `legacy_ms`, `legacy_us` `INT64` with only the converted types `TIMESTAMP_MILLIS`/`TIMESTAMP_MICROS`; `h FLOAT16` | the two rows of the `parquet-reader` spec ("Parquet type mapping"), all NULL | written by pyarrow with every timestamp in UTC, then the footer rewritten (`rewrite_footer`): `legacy_*` lose their `logicalType`, `t_utc` gets `isAdjustedToUTC = true` |
+| `zoned_pruning.parquet` | `ts TIMESTAMP(MICROS)` adjusted to UTC | `2024-01-01 00:00:00`, `2024-07-01 00:00:00` (UTC) | row groups of one row, statistics; the second row group's bytes overwritten with `0xAB` |
+| `zones_mixed/a.parquet`, `zones_mixed/b.parquet` | `ts TIMESTAMP(MICROS)`, not adjusted to UTC in `a`, adjusted in `b` | `2024-01-01 00:00:00` | defaults |
 | `bad_utf8.parquet` | `s STRING` | `'ok'`, bytes `ff fe` (invalid UTF-8) | defaults |
 | `many_rows.parquet` | `n INT64 REQUIRED, s STRING` | `n` 0–4999; `s` NULL where `n % 7 = 0`, else `'value <n>'` plus `' with a long tail'` where `n % 3 = 0` | row groups of 3,000 rows, pages of about 1 KiB |
 | `sales/part-0.parquet` | `region STRING, amount INT32` | `('eu',10)`, `('us',20)` | defaults |
@@ -110,3 +113,16 @@ Left out on purpose: encrypted files, files with only nested, timestamp or
 | `ARROW-GH-43605.parquet` | a dictionary index page with `RLE` bit width 0 |
 | `ARROW-GH-45185.parquet` | repetition levels that start with 1 |
 | `ARROW-GH-47662.parquet` | NULLs in a required column |
+
+## Time zone files
+
+`zoneinfo/` is a small zoneinfo directory for the unit tests of the TZif
+reader (`src/types/timezone.zig`), embedded through `unit_fixtures` in
+`build.zig`. `zig build fixtures` writes it too (it needs `zic`, which macOS
+and Linux distributions ship):
+
+| File | What |
+|---|---|
+| `UTC`, `Europe/Berlin`, `America/New_York`, `Asia/Kolkata` | copies of the system's `/usr/share/zoneinfo` files (tz database, public domain) |
+| `Test/Slim` | `zoneinfo-src/test.zi` compiled by `zic -b slim`: a Berlin-like zone whose transitions end in 1996, so later instants need the footer's POSIX rule |
+| `Test/NoFooter` | the same zone compiled by `zic -b fat`, cut to its 32-bit block and marked version 1: no 64-bit data, no footer |

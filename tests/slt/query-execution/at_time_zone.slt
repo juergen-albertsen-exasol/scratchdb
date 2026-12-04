@@ -1,0 +1,95 @@
+# spec: openspec/specs/query-execution/spec.md — AT TIME ZONE
+# ("Precedence": the column names are checked in src/session/session.zig)
+
+# Scenario: Both directions
+# (PostgreSQL 18 gives the same but for f, 2024-07-01 09:00:00; DuckDB
+# 2.0.1 the same but refuses g as ambiguous)
+query ?
+SELECT TIMESTAMP '2024-07-01 12:00' AT TIME ZONE 'Europe/Berlin' AS a
+----
+2024-07-01 10:00:00+00
+
+query ?TT??
+SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE 'Europe/Berlin' AS b, typeof(TIMESTAMP '2024-07-01 12:00' AT TIME ZONE 'UTC') AS c, typeof(TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE 'UTC') AS d, timezone('America/New_York', TIMESTAMPTZ '2024-07-01 12:00+00') AS e, DATE '2024-07-01' AT TIME ZONE 'Asia/Tokyo' AS f
+----
+2024-07-01 14:00:00 TIMESTAMP WITH TIME ZONE TIMESTAMP 2024-07-01 08:00:00 2024-06-30 15:00:00+00
+
+query ?
+SELECT '2024-07-01 12:00+02' AT TIME ZONE 'UTC' AS g
+----
+2024-07-01 10:00:00
+
+# The function with a TIMESTAMP, and a quoted zone next to a column
+query ??
+SELECT timezone('Europe/Berlin', TIMESTAMP '2024-07-01 12:00') AS a, x AT TIME ZONE 'Asia/Kolkata' AS b FROM (VALUES (TIMESTAMP '2024-07-01 12:00')) AS t(x)
+----
+2024-07-01 10:00:00+00 2024-07-01 06:30:00+00
+
+# Scenario: AT LOCAL
+statement ok
+SET TimeZone = 'Europe/Berlin'
+
+query ??
+SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT LOCAL AS a, TIMESTAMP '2024-07-01 12:00' AT LOCAL AS b
+----
+2024-07-01 14:00:00 2024-07-01 12:00:00+02
+
+statement ok
+SET TimeZone = 'UTC'
+
+# Scenario: Zones per row and NULLs
+query ?
+SELECT x AT TIME ZONE z AS l FROM (VALUES (TIMESTAMPTZ '2024-07-01 12:00+00', 'Europe/Berlin'), (TIMESTAMPTZ '2024-07-01 12:00+00', 'america/new_york'), (TIMESTAMPTZ '2024-07-01 12:00+00', NULL), (NULL, 'UTC')) AS t(x, z)
+----
+2024-07-01 14:00:00
+2024-07-01 08:00:00
+NULL
+NULL
+
+# Local times per row, made instants
+query ?
+SELECT x AT TIME ZONE z FROM (VALUES (TIMESTAMP '2024-07-01 12:00', 'Europe/Berlin'), (TIMESTAMP '2024-01-01 12:00', 'Europe/Berlin'), (TIMESTAMP '2024-07-01 12:00', '+05:30')) AS t(x, z)
+----
+2024-07-01 10:00:00+00
+2024-01-01 11:00:00+00
+2024-07-01 06:30:00+00
+
+# A NULL constant zone
+query ?
+SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE NULL
+----
+NULL
+
+# Scenario: Daylight-saving changes through AT TIME ZONE
+query ??
+SELECT TIMESTAMP '2024-03-31 02:30' AT TIME ZONE 'Europe/Berlin' AS a, TIMESTAMP '2024-10-27 02:30' AT TIME ZONE 'Europe/Berlin' AS b
+----
+2024-03-31 01:30:00+00 2024-10-27 01:30:00+00
+
+# Scenario: Precedence
+query ?I
+SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE 'Europe/Berlin' + INTERVAL '1 hour' AS a, x at FROM (VALUES (1)) AS t(x)
+----
+2024-07-01 15:00:00 1
+
+# Tighter than every binary operator: a comparison of two conversions
+query ?
+SELECT TIMESTAMP '2024-07-01 12:00' AT TIME ZONE 'UTC' = TIMESTAMP '2024-07-01 14:00' AT TIME ZONE 'Europe/Berlin'
+----
+true
+
+# Scenario: AT TIME ZONE errors
+query error Error \[type\]: .*AT TIME ZONE.*TIME
+SELECT TIME '10:00' AT TIME ZONE 'UTC'
+
+query error Error \[type\]: .*AT TIME ZONE.*BIGINT
+SELECT TIMESTAMP '2024-07-01 12:00' AT TIME ZONE 2
+
+query error Error \[execution\]: .*Mars/Olympus
+SELECT timezone('Mars/Olympus', TIMESTAMP '2024-07-01 12:00')
+
+query error Error \[type\]: .*timezone.*BIGINT
+SELECT timezone('UTC', 1)
+
+query error Error \[execution\]: .*Mars/Olympus
+SELECT x AT TIME ZONE z FROM (VALUES (TIMESTAMP '2024-07-01 12:00', 'UTC'), (TIMESTAMP '2024-07-01 12:00', 'Mars/Olympus')) AS t(x, z)

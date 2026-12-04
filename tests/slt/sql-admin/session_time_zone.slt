@@ -1,0 +1,152 @@
+# spec: openspec/specs/sql-admin/spec.md — Session time zone
+# ("Settings are per session": a Zig test in src/session/session.zig;
+# "Default from the operating system": binary checks in build.zig)
+
+# Scenario: Set and show the time zone
+# (PostgreSQL 18 and DuckDB 2.0.1 return SHOW as one column named TimeZone)
+statement ok
+SET TimeZone = 'America/New_York'
+
+query TT
+SHOW TimeZone
+----
+TimeZone America/New_York
+
+query TT
+SELECT current_setting('timezone') AS z, typeof(current_setting('TimeZone')) AS t
+----
+America/New_York VARCHAR
+
+query ?
+SELECT TIMESTAMPTZ '2024-07-01 12:00+00'
+----
+2024-07-01 08:00:00-04
+
+# Scenario: Other spellings
+statement ok
+SET TIME ZONE 'Asia/Tokyo'
+
+query T
+SELECT current_setting('TimeZone')
+----
+Asia/Tokyo
+
+statement ok
+SET timezone TO '+05:30'
+
+query T
+SELECT current_setting('TimeZone')
+----
++05:30
+
+statement ok
+SET TIMEZONE = 'z'
+
+query T
+SELECT current_setting('TimeZone')
+----
+UTC
+
+# A quoted setting name
+statement ok
+SET "TimeZone" = 'Asia/Tokyo'
+
+query TT
+SHOW timezone
+----
+TimeZone Asia/Tokyo
+
+# Scenario: Back to the default
+statement ok
+SET TimeZone = 'Asia/Tokyo'
+
+statement ok
+RESET TimeZone
+
+query TT
+SHOW TimeZone
+----
+TimeZone UTC
+
+statement ok
+SET TIME ZONE 'Asia/Tokyo'
+
+statement ok
+SET TIME ZONE LOCAL
+
+query TT
+SHOW TimeZone
+----
+TimeZone UTC
+
+statement ok
+SET TimeZone = 'Asia/Tokyo'
+
+statement ok
+SET TimeZone TO DEFAULT
+
+query TT
+SHOW TimeZone
+----
+TimeZone UTC
+
+statement ok
+SET TimeZone = 'Asia/Tokyo'
+
+statement ok
+SET TIME ZONE DEFAULT
+
+query TT
+SHOW TimeZone
+----
+TimeZone UTC
+
+statement ok
+SET TimeZone = 'Asia/Tokyo'
+
+statement ok
+SET TimeZone = DEFAULT
+
+query TT
+SHOW TimeZone
+----
+TimeZone UTC
+
+# Scenario: Setting errors
+statement error Error \[binding\]: .*(?i)time zone.*Mars/Olympus
+SET TimeZone = 'Mars/Olympus'
+
+statement error Error \[binding\]: .*TimeZone
+SET TimeZone = 2
+
+statement error Error \[binding\]: .*nope
+SET nope = 1
+
+statement error Error \[binding\]: .*nope
+SHOW nope
+
+statement error Error \[binding\]: .*nope
+RESET nope
+
+query error Error \[binding\]: .*nope
+SELECT current_setting('nope')
+
+statement error Error \[binding\]: .*TimeZone.*not a global setting
+SET GLOBAL TimeZone = 'UTC'
+
+query error Error \[binding\]: .*current_setting.*constant
+SELECT current_setting(x) FROM (VALUES ('TimeZone')) AS t(x)
+
+statement error Error \[syntax\]: .*not supported yet
+SHOW ALL
+
+statement error Error \[syntax\]: .*not supported yet
+SHOW TABLES
+
+statement error Error \[syntax\]: .*not supported yet
+SET GLOBAL memory_limit = '1GiB'
+
+query TT
+SHOW TimeZone
+----
+TimeZone UTC

@@ -1,0 +1,96 @@
+# spec: openspec/specs/sql-types/spec.md — Time zone names
+# ("Without a time zone database": a Zig test in src/session/session.zig)
+
+# Scenario: Names match case-insensitively
+statement ok
+SET TimeZone = 'europe/berlin'
+
+query TT
+SHOW TimeZone
+----
+TimeZone Europe/Berlin
+
+query ?
+SELECT TIMESTAMPTZ '2024-07-01 12:00+00'
+----
+2024-07-01 14:00:00+02
+
+statement ok
+SET TimeZone = 'UTC'
+
+# Names in text and in AT TIME ZONE match the same way
+query ??
+SELECT TIMESTAMPTZ '2024-07-01 12:00 EUROPE/BERLIN' AS a, TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE 'asia/KOLKATA' AS b
+----
+2024-07-01 10:00:00+00 2024-07-01 17:30:00
+
+# Scenario: Offsets are east of UTC
+# (PostgreSQL 18 reads '+02:00' as a POSIX zone west of UTC, 10:00:00;
+# DuckDB 2.0.1 returns NULL)
+query ???????
+SELECT x AT TIME ZONE '+02:00' AS a, x AT TIME ZONE '+0200' AS b, x AT TIME ZONE '-03' AS c, x AT TIME ZONE 'Z' AS d, x AT TIME ZONE 'utc' AS e, x AT TIME ZONE 'Etc/GMT-2' AS f, x AT TIME ZONE 'CET' AS g FROM (VALUES (TIMESTAMPTZ '2024-07-01 12:00+00')) AS t(x)
+----
+2024-07-01 14:00:00 2024-07-01 14:00:00 2024-07-01 09:00:00 2024-07-01 12:00:00 2024-07-01 12:00:00 2024-07-01 14:00:00 2024-07-01 14:00:00
+
+# Offsets and UTC are shown in their own spelling
+statement ok
+SET TimeZone = '+0530'
+
+query T
+SELECT current_setting('TimeZone')
+----
++05:30
+
+statement ok
+SET TimeZone = 'Z'
+
+query T
+SELECT current_setting('TimeZone')
+----
+UTC
+
+# Scenario: Unknown names
+# (PostgreSQL 18 reads UTC+2 as a POSIX zone and PST as an abbreviation)
+query error Error \[execution\]: .*(?i)time zone.*UTC\+2
+SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE z FROM (VALUES ('UTC+2')) AS t(z)
+
+query error Error \[execution\]: .*(?i)time zone.*Mars/Olympus
+SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE 'Mars/Olympus'
+
+query error Error \[execution\]: .*(?i)time zone.*\.\./zoneinfo/UTC
+SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE '../zoneinfo/UTC'
+
+query error Error \[execution\]: .*(?i)time zone.*PST
+SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE 'PST'
+
+query error Error \[execution\]: .*(?i)time zone.*\+16:00
+SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE '+16:00'
+
+query error Error \[execution\]: .*(?i)time zone.*/etc/passwd
+SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE '/etc/passwd'
+
+query error Error \[execution\]: .*(?i)time zone.*Europe//Berlin
+SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE 'Europe//Berlin'
+
+query error Error \[execution\]: .*(?i)time zone.*CET-1CEST
+SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE 'CET-1CEST'
+
+# Not a time zone file: zone.tab is text
+query error Error \[execution\]: .*(?i)time zone.*zone\.tab
+SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE 'zone.tab'
+
+# Scenario: Future daylight-saving changes
+# (after the files' last transitions: the footer's rule)
+statement ok
+SET TimeZone = 'Europe/Berlin'
+
+query ??
+SELECT TIMESTAMPTZ '2060-07-01 12:00+00' AS a, TIMESTAMPTZ '2060-01-01 12:00+00' AS b
+----
+2060-07-01 14:00:00+02 2060-01-01 13:00:00+01
+
+# Daylight-saving changes in 2060, through the footer's rule
+query ??
+SELECT TIMESTAMPTZ '2060-03-28 02:30' AS a, TIMESTAMPTZ '2060-10-31 02:30' AS b
+----
+2060-03-28 03:30:00+02 2060-10-31 02:30:00+01

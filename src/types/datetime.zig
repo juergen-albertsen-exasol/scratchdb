@@ -188,6 +188,11 @@ pub const Field = enum {
     millisecond,
     microsecond,
     epoch,
+    /// `TIMESTAMP WITH TIME ZONE` only: the offset in seconds east of UTC,
+    /// its whole hours, its remaining minutes.
+    timezone,
+    timezone_hour,
+    timezone_minute,
 
     /// The value's type: a scale for `DECIMAL`, or null for `BIGINT`.
     pub const Result = enum {
@@ -220,15 +225,20 @@ pub const Field = enum {
     /// Whether `INTERVAL` values have the field.
     pub fn ofInterval(f: Field) bool {
         return switch (f) {
-            .isoyear, .week, .dow, .isodow, .doy => false,
+            .isoyear, .week, .dow, .isodow, .doy, .timezone, .timezone_hour, .timezone_minute => false,
             else => true,
         };
+    }
+
+    /// Whether only `TIMESTAMP WITH TIME ZONE` values have the field.
+    pub fn ofZone(f: Field) bool {
+        return f == .timezone or f == .timezone_hour or f == .timezone_minute;
     }
 
     /// Whether `date_trunc` takes it as a unit.
     pub fn isUnit(f: Field) bool {
         return switch (f) {
-            .isoyear, .dow, .isodow, .doy, .epoch => false,
+            .isoyear, .dow, .isodow, .doy, .epoch, .timezone, .timezone_hour, .timezone_minute => false,
             else => true,
         };
     }
@@ -271,7 +281,19 @@ pub fn fieldOfTimestamp(ts: i64, f: Field) i128 {
         .dow => dayOfWeek(days),
         .isodow => isoDayOfWeek(days),
         .doy => days - daysFromCivil(c.year, 1, 1) + 1,
-        .hour, .minute, .second, .millisecond, .microsecond, .epoch => 0, // returned above
+        // Returned above, or (zone fields) not fields of a local time.
+        .hour, .minute, .second, .millisecond, .microsecond, .epoch, .timezone, .timezone_hour, .timezone_minute => 0,
+    };
+}
+
+/// A zone field (`Field.ofZone`) of an offset in seconds east of UTC; the
+/// hours and minutes keep the offset's sign.
+pub fn fieldOfOffset(offset: i32, f: Field) i128 {
+    return switch (f) {
+        .timezone => offset,
+        .timezone_hour => @divTrunc(offset, 3600),
+        .timezone_minute => @rem(@divTrunc(offset, 60), 60),
+        else => 0,
     };
 }
 
@@ -351,7 +373,7 @@ pub const ParseError = error{
     InvalidText,
     /// Outside the type's range.
     OutOfRange,
-    /// A time zone after the time (step 5.3).
+    /// A time zone after the time, in text of a type without one.
     TimeZone,
 };
 
@@ -434,39 +456,118 @@ fn readTime(s: []const u8, i: *usize, mode: Mode) ParseError!i64 {
     return total;
 }
 
-/// After a time: the end of the text, or a time zone (`Z`, `+hh`, ...).
-fn expectEnd(s: []const u8, i: usize) ParseError!void {
+/// The zone part of `TIMESTAMP WITH TIME ZONE` text.
+pub const ZoneText = union(enum) {
+    /// `Z` or `z`.
+    utc,
+    /// An offset in seconds east of UTC.
+    offset: i32,
+    /// A time zone name, to be looked up.
+    name: []const u8,
+};
+
+/// Timestamp text: its local time and the zone it names, if any.
+pub const ParsedTimestamp = struct {
+    local: i64,
+    zone: ?ZoneText = null,
+};
+
+fn isNameStart(c: u8) bool {
+    return std.ascii.isAlphabetic(c);
+}
+
+fn isNameChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '/' or c == '+' or c == '-';
+}
+
+/// After a date or time: the end of the text, or a zone. `Z`, `z` and
+/// offsets may follow directly (`after_time`) or after one space; a name
+/// follows one space.
+fn readZone(s: []const u8, i: usize, after_time: bool) ParseError!?ZoneText {
+    if (i == s.len) return null;
     var j = i;
-    while (j < s.len and s[j] == ' ') j += 1;
-    if (j == s.len) {
-        if (j != i) return error.InvalidText;
-        return;
+    if (s[j] == ' ') {
+        j += 1;
+        if (j == s.len) return error.InvalidText;
+    } else if (!after_time) return error.InvalidText;
+    const rest = s[j..];
+    if (rest.len == 1 and (rest[0] == 'Z' or rest[0] == 'z')) return .utc;
+    if (rest[0] == '+' or rest[0] == '-') {
+        // `+hh`, `+hhmm`, `+hh:mm`, `+hh:mm:ss`; anything else is invalid.
+        const offset = parseOffset(rest) orelse return error.InvalidText;
+        return .{ .offset = offset };
     }
-    return switch (s[j]) {
-        'Z', 'z', '+', '-' => error.TimeZone,
-        else => error.InvalidText,
-    };
+    if (j == i) return error.InvalidText;
+    if (!isNameStart(rest[0])) return error.InvalidText;
+    for (rest) |c| if (!isNameChar(c)) return error.InvalidText;
+    return .{ .name = rest };
+}
+
+/// An offset in text: `[+-]hh[[:]mm[:ss]]` (seconds only after `:mm`),
+/// hours up to 15, minutes and seconds up to 59, `+` east of UTC.
+pub fn parseOffset(text: []const u8) ?i32 {
+    if (text.len < 3 or (text[0] != '+' and text[0] != '-')) return null;
+    var i: usize = 1;
+    const hours = readDigits(text, &i, 2, 2) orelse return null;
+    var minutes: i64 = 0;
+    var seconds: i64 = 0;
+    if (i < text.len) {
+        const colon = text[i] == ':';
+        if (colon) i += 1;
+        minutes = readDigits(text, &i, 2, 2) orelse return null;
+        if (i < text.len) {
+            if (!colon or text[i] != ':') return null;
+            i += 1;
+            seconds = readDigits(text, &i, 2, 2) orelse return null;
+        }
+    }
+    if (i != text.len or hours > 15 or minutes > 59 or seconds > 59) return null;
+    const total = hours * 3600 + minutes * 60 + seconds;
+    return @intCast(if (text[0] == '-') -total else total);
+}
+
+/// After a time where no zone may follow: the end of the text, else a
+/// zone (`error.TimeZone`, so the message can point to `TIMESTAMPTZ`) or
+/// invalid text.
+fn expectEnd(s: []const u8, i: usize) ParseError!void {
+    if (try readZone(s, i, true) != null) return error.TimeZone;
 }
 
 fn trimmed(input: []const u8, mode: Mode) []const u8 {
     return if (mode == .normal) std.mem.trim(u8, input, whitespace) else input;
 }
 
-/// `TIMESTAMP` text: a date, optionally followed by one space or `T` and a
-/// time.
-pub fn parseTimestamp(input: []const u8, mode: Mode) ParseError!i64 {
+/// Timestamp text with an optional zone: a date, optionally followed by
+/// one space or `T` and a time, then optionally a zone (see `readZone`).
+/// The local time is in range; the zone is not looked up.
+pub fn parseTimestampZone(input: []const u8, mode: Mode) ParseError!ParsedTimestamp {
     const s = trimmed(input, mode);
     var i: usize = 0;
     const c = try readDate(s, &i, mode);
     var ts = daysFromCivil(c.year, c.month, c.day) * day_us;
-    if (i < s.len) {
-        if (s[i] != ' ' and s[i] != 'T' and s[i] != 't') return error.InvalidText;
+    var zone: ?ZoneText = null;
+    const has_time = i < s.len and (s[i] == 'T' or s[i] == 't' or
+        (s[i] == ' ' and i + 1 < s.len and std.ascii.isDigit(s[i + 1])));
+    if (has_time) {
         i += 1;
         ts += try readTime(s, &i, mode);
-        try expectEnd(s, i);
+        zone = try readZone(s, i, true);
+    } else {
+        zone = try readZone(s, i, false);
+        // Only a name may follow a date alone.
+        if (zone != null and zone.? != .name) return error.InvalidText;
     }
+    if (mode == .partition and zone != null) return error.TimeZone;
     if (!timestampInRange(ts)) return error.OutOfRange;
-    return ts;
+    return .{ .local = ts, .zone = zone };
+}
+
+/// `TIMESTAMP` text: a date, optionally followed by one space or `T` and a
+/// time. A zone is `error.TimeZone`.
+pub fn parseTimestamp(input: []const u8, mode: Mode) ParseError!i64 {
+    const p = try parseTimestampZone(input, mode);
+    if (p.zone != null) return error.TimeZone;
+    return p.local;
 }
 
 /// Whether timestamp text has a time (for Hive inference).
@@ -482,10 +583,14 @@ pub fn parseDate(input: []const u8, mode: Mode) ParseError!i32 {
     const c = try readDate(s, &i, mode);
     if (i < s.len) {
         if (mode == .partition) return error.InvalidText;
-        if (s[i] != ' ' and s[i] != 'T' and s[i] != 't') return error.InvalidText;
-        i += 1;
-        _ = try readTime(s, &i, mode);
-        try expectEnd(s, i);
+        const has_time = s[i] == 'T' or s[i] == 't' or (s[i] == ' ' and i + 1 < s.len and std.ascii.isDigit(s[i + 1]));
+        if (!has_time) {
+            if (try readZone(s, i, false) != null) return error.TimeZone;
+        } else {
+            i += 1;
+            _ = try readTime(s, &i, mode);
+            try expectEnd(s, i);
+        }
     }
     return @intCast(daysFromCivil(c.year, c.month, c.day));
 }
@@ -748,6 +853,30 @@ test "time zones are refused" {
     try testing.expectError(error.TimeZone, parseDate("2024-01-01 10:00Z", .normal));
 }
 
+test "timestamp text with a zone" {
+    const P = ParsedTimestamp;
+    const t = mkTs(2024, 7, 1, 12, 0, 0);
+    try testing.expectEqual(P{ .local = t, .zone = .{ .offset = 7200 } }, try parseTimestampZone("2024-07-01 12:00:00+02", .normal));
+    try testing.expectEqual(P{ .local = t, .zone = .utc }, try parseTimestampZone("2024-07-01T12:00:00Z", .normal));
+    try testing.expectEqual(P{ .local = t, .zone = .utc }, try parseTimestampZone(" 2024-07-01 12:00 z ", .normal));
+    try testing.expectEqual(P{ .local = t, .zone = null }, try parseTimestampZone("2024-07-01 12:00", .normal));
+    try testing.expectEqual(P{ .local = t + 500_000, .zone = .{ .offset = -19800 } }, try parseTimestampZone("2024-07-01 12:00:00.5 -05:30", .normal));
+    try testing.expectEqual(P{ .local = t, .zone = .{ .offset = 19800 } }, try parseTimestampZone("2024-07-01 12:00+0530", .normal));
+    try testing.expectEqual(P{ .local = t, .zone = .{ .offset = -17762 } }, try parseTimestampZone("2024-07-01 12:00-04:56:02", .normal));
+    const named = try parseTimestampZone("2024-07-01 12:00 Europe/Berlin", .normal);
+    try testing.expectEqualStrings("Europe/Berlin", named.zone.?.name);
+    const date_only = try parseTimestampZone("2024-07-01 America/New_York", .normal);
+    try testing.expectEqual(mkTs(2024, 7, 1, 0, 0, 0), date_only.local);
+    try testing.expectEqualStrings("America/New_York", date_only.zone.?.name);
+    for ([_][]const u8{ "2024-07-01 12:00+16", "2024-07-01 12:00+02:60", "2024-07-01 12:00+2", "2024-07-01 12:00Europe/Berlin", "2024-07-01 12:00  Europe/Berlin", "2024-07-01 12:00+02 Europe/Berlin", "2024-07-01 12:00 Europe Berlin", "2024-07-01+02", "2024-07-01 12:00 +02:00:00x", "2024-07-01 12:00+0200:00", "2024-07-01 12:00 " ++ "\x00" }) |bad| {
+        try testing.expectError(error.InvalidText, parseTimestampZone(bad, .normal));
+    }
+    try testing.expectError(error.TimeZone, parseTimestamp("2024-01-01 12:00 Europe/Berlin", .normal));
+    try testing.expectError(error.TimeZone, parseDate("2024-01-01 Europe/Berlin", .normal));
+    try testing.expectError(error.TimeZone, parseTime("10:00 +02"));
+    try testing.expectError(error.TimeZone, parseTimestamp("2024-01-15 10:30:00Z", .partition));
+}
+
 test "partition mode is strict" {
     try testing.expectEqual(mkDate(2024, 1, 15), try parseDate("2024-01-15", .partition));
     try testing.expectError(error.InvalidText, parseDate("2024-1-5", .partition));
@@ -776,6 +905,14 @@ fn fuzzText(_: void, smith: *std.testing.Smith) anyerror!void {
         try writeDate(&w, d);
         try testing.expectEqual(d, try parseDate(w.buffered(), .partition));
     } else |_| {}
+    if (parseTimestampZone(input, .normal)) |p| {
+        try testing.expect(timestampInRange(p.local));
+        if (p.zone) |z| switch (z) {
+            .offset => |o| try testing.expect(@abs(o) < 16 * 3600),
+            .name => |n| try testing.expect(n.len > 0 and isNameStart(n[0])),
+            .utc => {},
+        };
+    } else |_| {}
     if (parseTime(input)) |t| {
         try testing.expect(t >= 0 and t <= max_time);
         var w: std.Io.Writer = .fixed(&out);
@@ -791,6 +928,9 @@ test "fuzz date and time text" {
         "9999-12-31 23:59:59.9999995",
         "23:59:59.9999999",
         "2024-01-01 12:00:00+02",
+        "2024-07-01 12:00:00.5 -05:30",
+        "2024-07-01 12:00 Europe/Berlin",
+        "2024-07-01T12:00:00-04:56:02",
         "0001-01-01",
     } });
 }

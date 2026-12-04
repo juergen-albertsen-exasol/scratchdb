@@ -449,3 +449,52 @@ None. The `DATE AT TIME ZONE` reading (DuckDB's: midnight in that zone;
 PostgreSQL reads the date as an instant in the session's zone) was chosen
 while specifying, as the more natural reading of the expression; the
 owner reviews it with this proposal.
+
+## Implementation notes
+
+What implementing changed or settled, against the decisions above:
+
+- **D2, `toUtc`:** the candidates are the offsets a day before, at and a
+  day after the local time read as UTC (three, not two), so a zone with a
+  large offset still sees the transition near the real instant. Of the
+  valid candidates the smaller wins; with none (a gap) the smaller
+  candidate, which is the offset before the gap. `timezone.Cursor` keeps
+  the interval of the last lookup (also in the footer's years).
+- **D3, finding names:** no directory walk. A name is resolved component
+  by component: an exact entry first, else the only case-insensitive one.
+  Opening the path as given is not enough on case-insensitive file systems
+  (macOS), where `europe/berlin` opens and would be shown in the wrong
+  spelling. A file that is not TZif is unknown, a TZif file that fails a
+  check is "not a valid time zone file".
+- **D3, memory:** `Zones.init` allocates nothing and borrows the directory
+  name; the cache's arena uses the database's backing allocator, not the
+  accounting allocator, because `Database.init` returns the database by
+  value (the accounting allocator's address is not final there) and looks
+  up the default zone. Zone rules are a few KiB.
+- **D4:** `cli.Io` carries `session.Database.Options`; `main` fills them
+  from `TZ` and `TZDIR` through `session.local_zone.databaseOptions`. The
+  spec's case "`TZ=Nowhere/City` while `/etc/localtime` names no zone" is
+  a unit test of `localZoneName` with injected paths only: a build step
+  cannot control the host's `/etc/localtime`.
+- **D6:** `value.convert` takes a `timezone.Context` (the zone and the
+  `Zones` for names in text), `writeText`/`toText` a `Zone`. A cast from
+  `TIMESTAMPTZ` to `TIMESTAMP` or `DATE` whose local time leaves the years
+  1 to 9999 fails with `type` ("out of range"), as every cast does. `DATE`
+  text followed by a zone name is the time-zone error too.
+- **D7:** `SHOW ALL`, `SHOW TABLES` (and the other `SHOW` words of step
+  11) fail with "SHOW ... is not supported yet", `SET GLOBAL` of another
+  name with "SET GLOBAL statements are not supported yet" (`syntax`).
+  `TIMESTAMP(3) WITH TIME ZONE` parses (precision before the words) and is
+  refused like `TIMESTAMPTZ(3)`.
+- **D9, no fixed-offset fast path:** adding months or days to an instant in
+  a fixed-offset zone is not `TIMESTAMP` arithmetic on the UTC value when
+  the offset moves the local date across midnight (`2024-01-30 23:00Z` in
+  `+02` plus a month is `2024-02-28 23:00Z`, not `02-29`). Every zone goes
+  through `timezone.addInterval` with a cursor, which costs a comparison
+  per row for a fixed zone.
+- **D9, contexts:** aggregation, joins and windows build their own
+  `eval.Context`s; each now carries the statement's `timezone.Context`, so
+  casts in `WHERE` under aggregation, join conditions and window inputs use
+  the session's zone.
+- **SQL logic tests:** the runner keeps one session per file (it opened one
+  per record), so a `SET` holds for the rest of the file.

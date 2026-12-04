@@ -99,6 +99,8 @@ pub const Join = struct {
     text: []const u8,
     d: *Diagnostic,
     subqueries: ?eval_mod.Subqueries,
+    /// The statement's zone; set by the pipeline.
+    tz: types.timezone.Context = .{},
     downstream: Sink,
     left_types: []SqlType,
     right_types: []SqlType,
@@ -183,7 +185,7 @@ pub const Join = struct {
     }
 
     fn context(j: *Join, a: std.mem.Allocator) eval_mod.Context {
-        return .{ .arena = a, .d = j.d, .text = j.text, .subqueries = j.subqueries };
+        return .{ .arena = a, .d = j.d, .text = j.text, .subqueries = j.subqueries, .tz = j.tz };
     }
 
     // Build ----------------------------------------------------------------

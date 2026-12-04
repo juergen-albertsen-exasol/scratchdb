@@ -97,17 +97,44 @@ SELECT CAST('10:00' AS TIME(3))
 query error Error \[type\]: .*TIMESTAMP
 SELECT CAST('2024-01-15' AS TIMESTAMP(0))
 
-query error Error \[binding\]: .*TIME ZONE
-SELECT CAST('2024-01-15' AS TIMESTAMP WITH TIME ZONE)
+query error Error \[type\]: .*TIMESTAMP WITH TIME ZONE
+SELECT CAST('2024-01-15' AS TIMESTAMPTZ(3))
 
-query error Error \[binding\]: .*TIME ZONE
-SELECT CAST('2024-01-15' AS TIMESTAMPTZ)
+query error Error \[type\]: .*TIMESTAMP WITH TIME ZONE
+SELECT CAST('2024-01-15' AS TIMESTAMP(3) WITH TIME ZONE)
 
-query error Error \[binding\]: .*TIME ZONE
+# (PostgreSQL 18 and DuckDB 2.0.1 have TIME WITH TIME ZONE)
+query error Error \[binding\]: .*TIME ZONE.* Hint: .*TIMESTAMP WITH TIME ZONE
 SELECT CAST('10:00' AS TIME WITH TIME ZONE)
+
+query error Error \[binding\]: .*TIME ZONE.* Hint: .*TIMESTAMP WITH TIME ZONE
+SELECT CAST('10:00' AS TIMETZ)
 
 # The long names without a time zone
 query ??
 SELECT CAST('10:00' AS TIME WITHOUT TIME ZONE), '2024-01-15'::timestamp without time zone
 ----
 10:00:00 2024-01-15 00:00:00
+
+# Scenario: Timestamps with time zone combine with dates and timestamps
+# (PostgreSQL 18 and DuckDB 2.0.1 give the same)
+statement ok
+SET TimeZone = 'Europe/Berlin'
+
+query T???T
+SELECT typeof(coalesce(DATE '2024-07-01', TIMESTAMPTZ '2024-07-01 00:00:00+00')) AS a, coalesce(DATE '2024-07-01', TIMESTAMPTZ '2024-07-01 00:00:00+00') AS b, TIMESTAMPTZ '2024-07-01 12:00:00+02' = TIMESTAMP '2024-07-01 12:00:00' AS c, DATE '2024-07-01' < TIMESTAMPTZ '2024-06-30 23:00:00+00' AS d, typeof(x) AS e FROM (VALUES (TIMESTAMP '2024-07-01 10:00'), (TIMESTAMPTZ '2024-07-01 10:00+00')) AS t(x) LIMIT 1
+----
+TIMESTAMP WITH TIME ZONE 2024-07-01 00:00:00+02 true true TIMESTAMP WITH TIME ZONE
+
+# In IN lists, CASE and nullif too
+query ??
+SELECT TIMESTAMP '2024-07-01 12:00' IN (TIMESTAMPTZ '2024-07-01 10:00+00') AS a, CASE WHEN true THEN DATE '2024-07-01' ELSE TIMESTAMPTZ '2024-07-01 10:00+00' END AS b
+----
+true 2024-07-01 00:00:00+02
+
+# Not with TIME, numbers or text values
+query error Error \[type\]: .*TIMESTAMP WITH TIME ZONE.* TIME
+SELECT coalesce(TIMESTAMPTZ '2024-07-01 10:00+00', TIME '10:00')
+
+query error Error \[type\]: .*TIMESTAMP WITH TIME ZONE.*BIGINT
+SELECT TIMESTAMPTZ '2024-07-01 10:00+00' = 1

@@ -99,6 +99,8 @@ pub const Expr = struct {
         /// `DATE '...'`, `TIME '...'`, `TIMESTAMP '...'` (a string
         /// operand and the keyword as the type name).
         cast: struct { operand: *const Expr, type_name: TypeName },
+        /// `operand AT TIME ZONE zone`; `AT LOCAL` without a zone.
+        at_time_zone: struct { operand: *const Expr, zone: ?*const Expr },
         /// `INTERVAL 'text'`, `INTERVAL 'number' unit`, `INTERVAL number
         /// unit` or `INTERVAL (expr) unit`. `quoted` is set when the
         /// operand was written as a string right after `INTERVAL`.
@@ -300,7 +302,33 @@ pub const Load = struct {
     span: Span,
 };
 
+/// `SET [GLOBAL] name {= | TO} {value | DEFAULT}`, and `SET TIME ZONE
+/// {value | LOCAL | DEFAULT}` (name `TimeZone`).
+pub const Set = struct {
+    /// As written; dotted parts joined with `.`.
+    name: []const u8,
+    value: Value,
+    global: bool,
+    span: Span,
+
+    pub const Value = union(enum) {
+        expr: *const Expr,
+        default,
+        /// `SET TIME ZONE LOCAL`.
+        local,
+    };
+};
+
+/// `SHOW name` and `RESET name`.
+pub const SettingName = struct {
+    name: []const u8,
+    span: Span,
+};
+
 pub const Statement = union(enum) {
     query: Query,
     load: Load,
+    set: Set,
+    show: SettingName,
+    reset: SettingName,
 };

@@ -53,10 +53,11 @@ const reserved = [_][]const u8{
 /// Statements and clauses later roadmap steps add; reported as "not
 /// supported yet" rather than as a bare syntax error.
 const later_statements = [_][]const u8{
-    "create",   "insert",     "update", "delete", "drop", "alter",    "copy",      "set",     "show",  "reset",
-    "describe", "begin",      "start",  "commit", "end",  "rollback", "savepoint", "release", "abort", "explain",
-    "attach",   "checkpoint",
+    "create", "insert", "update",   "delete",    "drop",    "alter", "copy",    "describe", "begin",      "start",
+    "commit", "end",    "rollback", "savepoint", "release", "abort", "explain", "attach",   "checkpoint",
 };
+/// Words after `SHOW` that a later step gives a meaning (step 11).
+const later_show = [_][]const u8{ "all", "tables", "databases", "schemas", "columns", "functions", "views", "create" };
 const later_clauses = [_][]const u8{ "union", "intersect", "except", "qualify" };
 
 fn isOneOf(word: []const u8, list: []const []const u8) bool {
@@ -153,9 +154,72 @@ const Parser = struct {
             return p.fail(first.start, "{s} statements are not supported yet", .{try upper(p.arena, first.text(p.source))});
         }
         if (p.isKeyword(first, "load")) return .{ .load = try p.load() };
+        if (p.isKeyword(first, "set")) return .{ .set = try p.set() };
+        if (p.isKeyword(first, "show")) return .{ .show = try p.settingStatement() };
+        if (p.isKeyword(first, "reset")) return .{ .reset = try p.settingStatement() };
         const q = try p.query();
         if (p.peek().kind != .eof) return p.unexpected();
         return .{ .query = q };
+    }
+
+    /// `SET [GLOBAL] name {= | TO} {expr | DEFAULT}`, `SET TIME ZONE {expr |
+    /// LOCAL | DEFAULT}`. `SET GLOBAL` of a name other than `TimeZone`
+    /// comes with step 11.
+    fn set(p: *Parser) Error!ast.Set {
+        const first = p.advance();
+        if (p.atKeyword("time") and p.isKeyword(p.peekAt(1), "zone")) {
+            _ = p.advance();
+            _ = p.advance();
+            var value: ast.Set.Value = undefined;
+            if (p.eatKeyword("local")) {
+                value = .local;
+            } else if (p.eatKeyword("default")) {
+                value = .default;
+            } else {
+                value = .{ .expr = try p.expr(0) };
+            }
+            if (p.peek().kind != .eof) return p.unexpected();
+            return .{ .name = "TimeZone", .value = value, .global = false, .span = .{ .start = first.start, .end = p.previousEnd() } };
+        }
+        const global = p.eatKeyword("global");
+        const name_start = p.peek().start;
+        const setting = try p.settingName();
+        if (global and !std.ascii.eqlIgnoreCase(setting, "timezone")) {
+            return p.fail(name_start, "SET GLOBAL statements are not supported yet", .{});
+        }
+        if (!p.eat(.eq) and !p.eatKeyword("to")) return p.unexpected();
+        const value: ast.Set.Value = if (p.eatKeyword("default")) .default else .{ .expr = try p.expr(0) };
+        if (p.peek().kind != .eof) return p.unexpected();
+        return .{ .name = setting, .value = value, .global = global, .span = .{ .start = first.start, .end = p.previousEnd() } };
+    }
+
+    /// `SHOW name` or `RESET name`.
+    fn settingStatement(p: *Parser) Error!ast.SettingName {
+        const first = p.advance();
+        const next = p.peek();
+        if (p.isKeyword(first, "show") and next.kind == .identifier and isOneOf(next.text(p.source), &later_show)) {
+            return p.fail(next.start, "SHOW {s} is not supported yet", .{try upper(p.arena, next.text(p.source))});
+        }
+        const setting = try p.settingName();
+        if (p.peek().kind != .eof) return p.unexpected();
+        return .{ .name = setting, .span = .{ .start = first.start, .end = p.previousEnd() } };
+    }
+
+    /// A setting's name: names (reserved words too) or quoted names,
+    /// dotted parts joined with `.`.
+    fn settingName(p: *Parser) Error![]const u8 {
+        var parts: std.ArrayList(u8) = .empty;
+        while (true) {
+            const token = p.peek();
+            switch (token.kind) {
+                .identifier => try parts.appendSlice(p.arena, token.text(p.source)),
+                .quoted_identifier => try parts.appendSlice(p.arena, try tokenizer.unquote(p.arena, token.text(p.source))),
+                else => return p.unexpected(),
+            }
+            _ = p.advance();
+            if (!p.eat(.dot)) return parts.items;
+            try parts.append(p.arena, '.');
+        }
     }
 
     /// `LOAD '<path>'`; loading by name comes later (step 19).
@@ -583,8 +647,11 @@ const Parser = struct {
 
     /// Binding powers. `BETWEEN` bounds are parsed above `between`, so the
     /// `AND` after the lower bound belongs to `BETWEEN`.
-    const bp_cast = 11;
-    const bp_unary = 10;
+    const bp_cast = 12;
+    const bp_unary = 11;
+    /// `AT TIME ZONE` and `AT LOCAL`: below `::` and unary minus, above
+    /// every binary operator (PostgreSQL's precedence).
+    const bp_at = 10;
     const bp_between = 6;
     const bp_compare = 5;
     const bp_not = 3;
@@ -608,7 +675,10 @@ const Parser = struct {
             .le => .{ .bp = 5, .op = .le },
             .gt => .{ .bp = 5, .op = .gt },
             .ge => .{ .bp = 5, .op = .ge },
-            .identifier => if (p.isKeyword(token, "between") or p.isKeyword(token, "in") or
+            .identifier => if (p.isKeyword(token, "at") and ((p.isKeyword(p.peekAt(1), "time") and p.isKeyword(p.peekAt(2), "zone")) or
+                p.isKeyword(p.peekAt(1), "local")))
+                .{ .bp = bp_at, .op = null }
+            else if (p.isKeyword(token, "between") or p.isKeyword(token, "in") or
                 (p.isKeyword(token, "not") and (p.isKeyword(p.peekAt(1), "between") or p.isKeyword(p.peekAt(1), "in"))))
                 .{ .bp = bp_between, .op = null }
             else if (p.isKeyword(token, "is"))
@@ -631,6 +701,15 @@ const Parser = struct {
             const token = p.advance();
             if (op.bp == bp_between) {
                 left = try p.betweenOrIn(left, token);
+            } else if (op.bp == bp_at) {
+                if (p.eatKeyword("local")) {
+                    left = try p.newExpr(.{ .start = left.span.start, .end = p.previousEnd() }, .{ .at_time_zone = .{ .operand = left, .zone = null } });
+                } else {
+                    _ = p.advance();
+                    _ = p.advance();
+                    const zone = try p.expr(bp_at + 1);
+                    left = try p.newExpr(left.span.join(zone.span), .{ .at_time_zone = .{ .operand = left, .zone = zone } });
+                }
             } else if (token.kind == .double_colon) {
                 const type_name = try p.typeName();
                 left = try p.newExpr(.{ .start = left.span.start, .end = type_name.span.end }, .{ .cast = .{ .operand = left, .type_name = type_name } });
@@ -761,7 +840,9 @@ const Parser = struct {
                 }
                 if (std.ascii.eqlIgnoreCase(word, "case")) return p.caseExpr();
                 if (std.ascii.eqlIgnoreCase(word, "cast")) return p.castExpr();
-                if (isOneOf(word, &.{ "date", "time", "timestamp" }) and p.peekAt(1).kind == .string) return p.typedLiteral();
+                if (isOneOf(word, &.{ "date", "time", "timestamp", "timestamptz" }) and p.peekAt(1).kind == .string) return p.typedLiteral();
+                if (isOneOf(word, &.{ "time", "timestamp" }) and p.isKeyword(p.peekAt(1), "with") and
+                    p.isKeyword(p.peekAt(2), "time") and p.isKeyword(p.peekAt(3), "zone") and p.peekAt(4).kind == .string) return p.typedLiteral();
                 if (std.ascii.eqlIgnoreCase(word, "interval") and p.intervalAhead()) return p.intervalLiteral();
                 if (std.ascii.eqlIgnoreCase(word, "extract") and p.peekAt(1).kind == .lparen and
                     p.peekAt(2).kind == .identifier and p.isKeyword(p.peekAt(3), "from")) return p.extract();
@@ -771,16 +852,25 @@ const Parser = struct {
         }
     }
 
-    /// `DATE '...'`, `TIME '...'` or `TIMESTAMP '...'`, at the keyword: a
-    /// cast of the string to the type (design D5 of dates-and-times).
+    /// `DATE '...'`, `TIME '...'`, `TIMESTAMP '...'`, `TIMESTAMPTZ '...'`
+    /// or `TIMESTAMP WITH TIME ZONE '...'`, at the keyword: a cast of the
+    /// string to the type (design D5 of dates-and-times).
     fn typedLiteral(p: *Parser) Error!*const ast.Expr {
         const keyword = p.advance();
+        var type_words = try upper(p.arena, keyword.text(p.source));
+        if (p.atKeyword("with")) {
+            _ = p.advance();
+            _ = p.advance();
+            _ = p.advance();
+            type_words = try std.mem.concat(p.arena, u8, &.{ type_words, " WITH TIME ZONE" });
+        }
+        const type_end = p.previousEnd();
         const string = p.advance();
         const operand = try p.newExpr(.{ .start = string.start, .end = string.end }, .{ .string = try tokenizer.unquote(p.arena, string.text(p.source)) });
         const type_name: ast.TypeName = .{
-            .name = try upper(p.arena, keyword.text(p.source)),
+            .name = type_words,
             .params = &.{},
-            .span = .{ .start = keyword.start, .end = keyword.end },
+            .span = .{ .start = keyword.start, .end = type_end },
         };
         return p.newExpr(.{ .start = keyword.start, .end = string.end }, .{ .cast = .{ .operand = operand, .type_name = type_name } });
     }
@@ -1086,6 +1176,15 @@ const Parser = struct {
                 if (!p.eat(.comma)) break;
             }
             _ = try p.expect(.rparen);
+            // TIMESTAMP(3) WITH TIME ZONE: the precision before the words.
+            if (isOneOf(first.text(p.source), &.{ "time", "timestamp" }) and words.items.len == first.text(p.source).len and
+                (p.atKeyword("with") or p.atKeyword("without")) and p.isKeyword(p.peekAt(1), "time") and p.isKeyword(p.peekAt(2), "zone"))
+            {
+                const with = p.advance();
+                _ = p.advance();
+                _ = p.advance();
+                try words.appendSlice(p.arena, if (p.isKeyword(with, "with")) " WITH TIME ZONE" else " WITHOUT TIME ZONE");
+            }
         }
         return .{ .name = words.items, .params = params.items, .span = .{ .start = first.start, .end = p.previousEnd() } };
     }
@@ -1151,6 +1250,15 @@ fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) std.Io.Writ
             try w.print(" AS {s}", .{c.type_name.name});
             for (c.type_name.params, 0..) |param, i| try w.print("{s}{d}", .{ if (i == 0) "(" else ",", param });
             if (c.type_name.params.len > 0) try w.writeByte(')');
+            try w.writeByte(')');
+        },
+        .at_time_zone => |a| {
+            try w.writeByte('(');
+            try render(w, source, a.operand);
+            if (a.zone) |z| {
+                try w.writeAll(" AT TIME ZONE ");
+                try render(w, source, z);
+            } else try w.writeAll(" AT LOCAL");
             try w.writeByte(')');
         },
         .call => |c| {
@@ -1347,6 +1455,50 @@ test "CASE and CAST" {
     try expectExpr("CAST(x AS float(24))", "CAST(x AS FLOAT(24))");
     try expectExpr("x::Real", "CAST(x AS REAL)");
     try expectExpr("CAST(x AS int2)", "CAST(x AS INT2)");
+}
+
+test "time zones: typed literals and AT TIME ZONE" {
+    try expectExpr("TIMESTAMPTZ '2024-07-01 12:00+02'", "CAST('2024-07-01 12:00+02' AS TIMESTAMPTZ)");
+    try expectExpr("timestamp with time zone '2024-07-01'", "CAST('2024-07-01' AS TIMESTAMP WITH TIME ZONE)");
+    try expectExpr("x::timestamp(3) with time zone", "CAST(x AS TIMESTAMP WITH TIME ZONE(3))");
+    // Below :: and unary minus, above every binary operator.
+    try expectExpr("x AT TIME ZONE 'UTC' + y", "((x AT TIME ZONE 'UTC') + y)");
+    try expectExpr("a * x AT TIME ZONE z", "(a * (x AT TIME ZONE z))");
+    try expectExpr("x::timestamp AT TIME ZONE 'UTC'", "(CAST(x AS TIMESTAMP) AT TIME ZONE 'UTC')");
+    try expectExpr("-x AT LOCAL", "((neg x) AT LOCAL)");
+    try expectExpr("x AT TIME ZONE 'a' AT TIME ZONE 'b'", "((x AT TIME ZONE 'a') AT TIME ZONE 'b')");
+    try expectExpr("x = y AT LOCAL", "(x = (y AT LOCAL))");
+    // AT is a name otherwise.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const s = try parseSelect(arena_state.allocator(), "SELECT x at FROM (VALUES (1)) AS t(x)");
+    try testing.expectEqualStrings("at", s.items[0].expr.alias.?.value);
+}
+
+test "SET, SHOW and RESET" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var failure: Failure = .{};
+    for ([_][]const u8{ "SET TimeZone = 'UTC'", "set timezone to 'UTC'", "SET \"TimeZone\" = 'UTC'", "SET TIME ZONE 'UTC'" }) |source| {
+        const st = (try parse(arena, source, &failure)).set;
+        try testing.expect(std.ascii.eqlIgnoreCase("TimeZone", st.name));
+        try testing.expectEqualStrings("UTC", st.value.expr.kind.string);
+        try testing.expect(!st.global);
+    }
+    try testing.expect((try parse(arena, "SET TimeZone TO DEFAULT", &failure)).set.value == .default);
+    try testing.expect((try parse(arena, "SET TIME ZONE LOCAL", &failure)).set.value == .local);
+    try testing.expect((try parse(arena, "SET TIME ZONE DEFAULT", &failure)).set.value == .default);
+    try testing.expect((try parse(arena, "SET GLOBAL TimeZone = 'UTC'", &failure)).set.global);
+    try testing.expectEqualStrings("a.b.c", (try parse(arena, "SET a.b.c = 1", &failure)).set.name);
+    try testing.expectEqualStrings("TimeZone", (try parse(arena, "SHOW TimeZone", &failure)).show.name);
+    try testing.expectEqualStrings("timezone", (try parse(arena, "RESET timezone", &failure)).reset.name);
+    try expectSyntaxError("SHOW ALL", "SHOW ALL is not supported yet");
+    try expectSyntaxError("SHOW TABLES", "SHOW TABLES is not supported yet");
+    try expectSyntaxError("SET GLOBAL memory_limit = '1GiB'", "SET GLOBAL statements are not supported yet");
+    try expectSyntaxError("SET TimeZone 'UTC'", "syntax error at or near \"'UTC'\"");
+    try expectSyntaxError("SET TimeZone = 'UTC' x", "syntax error at or near \"x\"");
+    try expectSyntaxError("SHOW", "syntax error at end of input");
 }
 
 test "dates, times and intervals" {

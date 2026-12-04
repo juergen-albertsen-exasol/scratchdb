@@ -63,6 +63,11 @@ pub const Flow = vector.Flow;
 /// (design D4 of zig-parquet-file-sets).
 pub const Env = struct {
     io: std.Io,
+    /// The statement's time zone (design D5 of time-zones).
+    time_zone: types.Zone = .utc,
+    /// Zone names for zones computed per row; without them only `UTC`,
+    /// `Z` and offsets exist.
+    zones: ?*types.Zones = null,
 };
 
 /// What every query of a statement runs with.
@@ -76,7 +81,12 @@ pub const Exec = struct {
 
     /// An expression context over `arena`.
     pub fn context(x: *const Exec, arena: std.mem.Allocator) eval_mod.Context {
-        return .{ .arena = arena, .d = x.d, .text = x.text, .subqueries = x.runner.access() };
+        return .{ .arena = arena, .d = x.d, .text = x.text, .subqueries = x.runner.access(), .tz = x.tz() };
+    }
+
+    /// The statement's zone and the zones to look names up in.
+    pub fn tz(x: *const Exec) types.timezone.Context {
+        return .{ .zone = x.env.time_zone, .zones = x.env.zones };
     }
 };
 
@@ -132,7 +142,7 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     defer post.arena.deinit();
     var window: ?window_mod.Window = null;
     defer if (window) |*wi| wi.deinit();
-    if (q.window) |w| window = try window_mod.Window.init(gpa, w, x.text, x.d, x.runner.access());
+    if (q.window) |w| window = try window_mod.Window.init(gpa, w, x.text, x.d, x.runner.access(), x.tz());
     var stage: Stage = .{
         .arena = .init(gpa),
         .filter = if (q.aggregation != null) q.having else q.filter,
@@ -146,6 +156,7 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     var sink = stage.asSink();
     if (q.aggregation) |g| {
         aggregate = try aggregate_mod.Aggregate.init(gpa, g, q.filter, x.text, x.d, x.runner.access());
+        aggregate.?.tz = x.tz();
         sink = aggregate.?.sink();
     }
     switch (q.source) {
@@ -155,7 +166,7 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
         },
         .values => |rows| try pushValues(x, rows, q.source_types, sink),
         .query => |inner| try runQuery(x, inner, sink),
-        .parquet => |p| try scan.push(gpa, .{ .io = x.env.io }, p, q.source_types, q.filter, x.d, sink),
+        .parquet => |p| try scan.push(gpa, .{ .io = x.env.io }, p, q.source_types, q.filter, x.tz(), x.d, sink),
         .join => |j| try runJoin(x, j, sink),
         .domain => |slot| _ = try sink.send(try x.runner.domain(slot)),
         .cte => |c| if (c.materialize) {
@@ -178,6 +189,7 @@ fn runJoin(x: *const Exec, j: *const bound.Join, sink: Sink) Error!void {
     // zig-correlated-subqueries).
     const kept = if (j.keep_build) |slot| try x.runner.keptBuild(slot, j) else null;
     var op = try join_mod.Join.init(x.gpa, j, x.text, x.d, x.runner.access(), sink, kept);
+    op.tz = x.tz();
     defer op.deinit();
     if (!op.buildReady()) {
         try runQuery(x, j.right, op.buildSink());
@@ -197,6 +209,7 @@ fn runJoin(x: *const Exec, j: *const bound.Join, sink: Sink) Error!void {
 /// runs into a fresh build side; then the batch is probed.
 fn runLateral(x: *const Exec, j: *const bound.Join, slot: u32, sink: Sink) Error!void {
     var op = try join_mod.Join.init(x.gpa, j, x.text, x.d, x.runner.access(), sink, null);
+    op.tz = x.tz();
     defer op.deinit();
     var dep: Dependent = .{ .x = x, .j = j, .slot = slot, .op = &op, .arena = .init(x.gpa) };
     defer dep.arena.deinit();
@@ -448,7 +461,7 @@ const TextSink = struct {
             for (batch.columns, t.types, 0..) |*col, c, ci| {
                 if (ci > 0) try line.append(t.arena, ' ');
                 const v = col.get(i);
-                try line.appendSlice(t.arena, if (v == .null) "NULL" else try types.value.toText(t.arena, v, c.type));
+                try line.appendSlice(t.arena, if (v == .null) "NULL" else try types.value.toText(t.arena, v, c.type, .utc));
             }
             try t.rows.append(t.arena, line.items);
         }

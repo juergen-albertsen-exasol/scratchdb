@@ -13,7 +13,11 @@ PLAIN encoding, data page v1 and Snappy compression.
 import datetime
 import decimal
 import pathlib
+import shutil
+import struct
+import subprocess
 import sys
+import tempfile
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -434,6 +438,188 @@ def corrupt() -> bytes:
     return b"PAR1" + footer + len(footer).to_bytes(4, "little") + b"PAR1"
 
 
+def zoned() -> pa.Table:
+    """Written with every timestamp in UTC and `t_utc` as a naive time;
+    `zoned_footer` then makes `legacy_*` legacy-only and `t_utc` UTC-adjusted."""
+    utc = lambda unit: pa.timestamp(unit, tz="UTC")
+    return pa.table(
+        {
+            "ts": pa.array([micros(2024, 7, 1, 12, 0, 0, 123_456), micros(1, 1, 1), None], utc("us")),
+            "ts_ms": pa.array([micros(2024, 7, 1, 12, 0, 0, 123_000) // 1000, micros(9999, 12, 31, 23, 59, 59, 999_000) // 1000, None], utc("ms")),
+            "ts_ns": pa.array([micros(2024, 7, 1, 12, 0, 0, 123_456) * 1000 + 789, -500, None], utc("ns")),
+            "t_utc": pa.array([tod_micros(10, 0, 1, 500_000), tod_micros(23, 59, 59, 999_999), None], pa.time64("us")),
+            "legacy_ms": pa.array([micros(2024, 7, 1, 12, 0, 0, 123_000) // 1000, 0, None], utc("ms")),
+            "legacy_us": pa.array([micros(2024, 7, 1, 12, 0, 0, 123_456), -1_000_000, None], utc("us")),
+            "h": pa.array([1.5, -2.0, None], pa.float32()).cast(pa.float16()),
+        }
+    )
+
+
+# Thrift compact protocol, enough to rewrite a Parquet footer: a struct is a
+# list of (field id, type, value); values keep their wire types.
+T_TRUE, T_FALSE, T_BYTE, T_I16, T_I32, T_I64, T_DOUBLE, T_BINARY, T_LIST, T_SET, T_MAP, T_STRUCT = range(1, 13)
+
+
+def zigzag(n: int) -> int:
+    return (n >> 1) ^ -(n & 1)
+
+
+def thrift_value(b: bytes, pos: int, t: int):
+    if t in (T_TRUE, T_FALSE):
+        return t == T_TRUE, pos
+    if t == T_BYTE:
+        return b[pos], pos + 1
+    if t in (T_I16, T_I32, T_I64):
+        v, pos = thrift_varint(b, pos)
+        return zigzag(v), pos
+    if t == T_DOUBLE:
+        return b[pos : pos + 8], pos + 8
+    if t == T_BINARY:
+        n, pos = thrift_varint(b, pos)
+        return b[pos : pos + n], pos + n
+    if t in (T_LIST, T_SET):
+        header = b[pos]
+        pos += 1
+        n, et = header >> 4, header & 0x0F
+        if n == 15:
+            n, pos = thrift_varint(b, pos)
+        items = []
+        for _ in range(n):
+            if et in (T_TRUE, T_FALSE):  # one byte per bool in a list
+                items.append(b[pos] == 1)
+                pos += 1
+            else:
+                v, pos = thrift_value(b, pos, et)
+                items.append(v)
+        return (et, items), pos
+    if t == T_STRUCT:
+        return thrift_struct(b, pos)
+    raise ValueError(f"unsupported Thrift type {t}")
+
+
+def thrift_struct(b: bytes, pos: int):
+    fields, field = [], 0
+    while True:
+        header = b[pos]
+        pos += 1
+        if header == 0:
+            return fields, pos
+        delta, t = header >> 4, header & 0x0F
+        if delta == 0:
+            raw, pos = thrift_varint(b, pos)
+            field = zigzag(raw)
+        else:
+            field += delta
+        v, pos = thrift_value(b, pos, t)
+        fields.append([field, t, v])
+
+
+def varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        if n < 0x80:
+            out.append(n)
+            return bytes(out)
+        out.append((n & 0x7F) | 0x80)
+        n >>= 7
+
+
+def zz(n: int) -> int:
+    return (n << 1) ^ (n >> 63)
+
+
+def thrift_encode_value(t: int, v) -> bytes:
+    if t in (T_TRUE, T_FALSE):
+        return b""
+    if t == T_BYTE:
+        return bytes([v])
+    if t in (T_I16, T_I32, T_I64):
+        return varint(zz(v))
+    if t == T_DOUBLE:
+        return v
+    if t == T_BINARY:
+        return varint(len(v)) + v
+    if t in (T_LIST, T_SET):
+        et, items = v
+        out = bytes([(min(len(items), 15) << 4) | et])
+        if len(items) >= 15:
+            out += varint(len(items))
+        for item in items:
+            out += bytes([1 if item else 2]) if et in (T_TRUE, T_FALSE) else thrift_encode_value(et, item)
+        return out
+    if t == T_STRUCT:
+        return thrift_encode_struct(v)
+    raise ValueError(f"unsupported Thrift type {t}")
+
+
+def thrift_encode_struct(fields) -> bytes:
+    out, last = bytearray(), 0
+    for field, t, v in fields:
+        if t in (T_TRUE, T_FALSE):
+            t = T_TRUE if v else T_FALSE
+        delta = field - last
+        if 0 < delta <= 15:
+            out.append((delta << 4) | t)
+        else:
+            out.append(t)
+            out += varint(zz(field))
+        out += thrift_encode_value(t, v)
+        last = field
+    out.append(0)
+    return bytes(out)
+
+
+def get_field(fields, field: int):
+    return next((f for f in fields if f[0] == field), None)
+
+
+def rewrite_footer(path: pathlib.Path, change) -> None:
+    """Decodes the footer's FileMetaData, lets `change` edit its schema
+    elements (SchemaElement field lists, by column name), writes it back."""
+    data = path.read_bytes()
+    assert data[-4:] == b"PAR1"
+    length = struct.unpack("<I", data[-8:-4])[0]
+    start = len(data) - 8 - length
+    meta, end = thrift_struct(data, start)
+    assert end == len(data) - 8
+    _, schema = get_field(meta, 2)[2]  # schema: list<SchemaElement>
+    for element in schema:
+        name = get_field(element, 4)
+        if name is not None:
+            change(name[2].decode(), element)
+    footer = thrift_encode_struct(meta)
+    path.write_bytes(data[:start] + footer + struct.pack("<I", len(footer)) + b"PAR1")
+
+
+def zoned_footer(name: str, element) -> None:
+    if name.startswith("legacy_"):
+        # Keep converted_type (6) TIMESTAMP_MILLIS/MICROS, drop logicalType (10).
+        assert get_field(element, 6)[2] in (9, 10)
+        element[:] = [f for f in element if f[0] != 10]
+    elif name == "t_utc":
+        # logicalType (10) TIME (7): isAdjustedToUTC (1) = true.
+        time = get_field(get_field(element, 10)[2], 7)[2]
+        get_field(time, 1)[2] = True
+
+
+def zoneinfo(out: pathlib.Path) -> None:
+    """Copies of system zones (public-domain tzdata), `Test/Slim` compiled by
+    zic from zoneinfo-src/test.zi, and `Test/NoFooter`: the same zone as a
+    version 1 file (zic -b fat's 32-bit block alone)."""
+    target = out / "zoneinfo"
+    for name in ["UTC", "Europe/Berlin", "America/New_York", "Asia/Kolkata"]:
+        (target / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(pathlib.Path("/usr/share/zoneinfo") / name, target / name)
+    source = out / "zoneinfo-src" / "test.zi"
+    with tempfile.TemporaryDirectory() as tmp:
+        subprocess.run(["zic", "-b", "slim", "-d", str(target), str(source)], check=True)
+        subprocess.run(["zic", "-b", "fat", "-d", tmp, str(source)], check=True)
+        fat = (pathlib.Path(tmp) / "Test/Slim").read_bytes()
+    isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt = struct.unpack(">6I", fat[20:44])
+    v1_len = 44 + timecnt * 5 + typecnt * 6 + charcnt + leapcnt * 8 + isstdcnt + isutcnt
+    (target / "Test/NoFooter").write_bytes(fat[:4] + b"\0" + fat[5:v1_len])
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         sys.exit("usage: fixtures.py <output directory>")
@@ -521,6 +707,14 @@ def main() -> None:
     for name in ["hive/garbage/year=2025/broken.parquet", "hive/garbage/nokey/broken.parquet"]:
         write(out, name, one_column("n", [4, 5, 6], pa.int64()), write_statistics=True)
         damage_row_group(out / name, 0)
+    write(out, "zoned.parquet", zoned())
+    rewrite_footer(out / "zoned.parquet", zoned_footer)
+    utc_us = pa.timestamp("us", tz="UTC")
+    write(out, "zoned_pruning.parquet", one_column("ts", [micros(2024, 1, 1), micros(2024, 7, 1)], utc_us), row_group_size=1, write_statistics=True)
+    damage_row_group(out / "zoned_pruning.parquet", 1)
+    write(out, "zones_mixed/a.parquet", one_column("ts", [micros(2024, 1, 1)], pa.timestamp("us")))
+    write(out, "zones_mixed/b.parquet", one_column("ts", [micros(2024, 1, 1)], utc_us))
+    zoneinfo(out)
     (out / "not_parquet.parquet").write_bytes(b"this is plain text, not a Parquet file\n")
     (out / "corrupt.parquet").write_bytes(corrupt())
 

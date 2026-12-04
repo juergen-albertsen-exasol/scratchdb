@@ -8,13 +8,15 @@ const decimal = @import("decimal.zig");
 const text = @import("text.zig");
 const datetime = @import("datetime.zig");
 const interval = @import("interval.zig");
+const timezone = @import("timezone.zig");
 const SqlType = sql_type.SqlType;
+const Zone = timezone.Zone;
 const Interval = interval.Interval;
 
 /// A value; its `SqlType` travels separately. Every integer type uses
 /// `int`, `REAL` and `DOUBLE` use `double` (every `f32` is exact in `f64`);
-/// decimals are scaled integers. `DATE` (days), `TIME` and `TIMESTAMP`
-/// (microseconds) use `int` too.
+/// decimals are scaled integers. `DATE` (days), `TIME`, `TIMESTAMP` and
+/// `TIMESTAMP WITH TIME ZONE` (microseconds) use `int` too.
 pub const Value = union(enum) {
     null,
     boolean: bool,
@@ -30,13 +32,14 @@ pub const Value = union(enum) {
 };
 
 pub const Error = cast.Error || error{
-    /// Date or time text with a time zone (step 5.3).
+    /// Date or time text with a time zone, for a type without one.
     TimeZone,
     OutOfMemory,
 };
 
-/// Writes the value text of `v` (of type `t`). NULL writes nothing.
-pub fn writeText(w: *std.Io.Writer, v: Value, t: SqlType) std.Io.Writer.Error!void {
+/// Writes the value text of `v` (of type `t`); a `TIMESTAMP WITH TIME
+/// ZONE` in `zone`. NULL writes nothing.
+pub fn writeText(w: *std.Io.Writer, v: Value, t: SqlType, zone: Zone) std.Io.Writer.Error!void {
     switch (v) {
         .null => {},
         .boolean => |b| try text.writeBool(w, b),
@@ -44,6 +47,7 @@ pub fn writeText(w: *std.Io.Writer, v: Value, t: SqlType) std.Io.Writer.Error!vo
             .date => try datetime.writeDate(w, i),
             .time => try datetime.writeTime(w, i),
             .timestamp => try datetime.writeTimestamp(w, i),
+            .timestamptz => try timezone.writeTimestampTz(w, i, zone),
             else => try text.writeInt(w, i),
         },
         .interval => |i| try interval.write(w, i),
@@ -53,17 +57,19 @@ pub fn writeText(w: *std.Io.Writer, v: Value, t: SqlType) std.Io.Writer.Error!vo
     }
 }
 
-/// The value text of `v`, allocated in `arena`.
-pub fn toText(arena: std.mem.Allocator, v: Value, t: SqlType) error{OutOfMemory}![]const u8 {
+/// The value text of `v`, allocated in `arena`; a `TIMESTAMP WITH TIME
+/// ZONE` in `zone`.
+pub fn toText(arena: std.mem.Allocator, v: Value, t: SqlType, zone: Zone) error{OutOfMemory}![]const u8 {
     if (v == .varchar) return v.varchar;
     var out: std.Io.Writer.Allocating = .init(arena);
-    writeText(&out.writer, v, t) catch return error.OutOfMemory;
+    writeText(&out.writer, v, t, zone) catch return error.OutOfMemory;
     return out.written();
 }
 
 /// Whether `CAST` from `from` to `to` exists: between all core types but
 /// the date and time types, which convert only to and from `VARCHAR`,
-/// `DATE` ↔ `TIMESTAMP` and `TIMESTAMP` → `TIME`; for an added type only
+/// `DATE` ↔ `TIMESTAMP`, `TIMESTAMP` → `TIME`, `DATE`/`TIMESTAMP` ↔
+/// `TIMESTAMP WITH TIME ZONE` and that → `TIME`; for an added type only
 /// from `NULL` and to itself (design D3 of numeric-types).
 pub fn castable(from: SqlType, to: SqlType) bool {
     if (from == .null or from.eql(to)) return true;
@@ -74,7 +80,9 @@ pub fn castable(from: SqlType, to: SqlType) bool {
     if (from == .varchar or to == .varchar) return true;
     return (from == .date and to == .timestamp) or
         (from == .timestamp and to == .date) or
-        (from == .timestamp and to == .time);
+        (from == .timestamp and to == .time) or
+        (from == .timestamptz and (to == .date or to == .timestamp or to == .time)) or
+        ((from == .date or from == .timestamp) and to == .timestamptz);
 }
 
 fn isTemporal(t: SqlType) bool {
@@ -92,9 +100,39 @@ fn parseError(err: datetime.ParseError) Error {
     };
 }
 
+/// `TIMESTAMP WITH TIME ZONE` text: a zone it names, else the context's
+/// zone (see the sql-types spec, "Timestamps with time zone"). An unknown
+/// zone is invalid text.
+pub fn parseTimestampTz(s: []const u8, tz: timezone.Context) Error!i64 {
+    const p = datetime.parseTimestampZone(s, .normal) catch |err| return parseError(err);
+    const zone: Zone = if (p.zone) |z| switch (z) {
+        .utc => .utc,
+        .offset => |o| .{ .fixed = o },
+        .name => |n| tz.lookup(n) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidText,
+    } else tz.zone;
+    const utc = zone.toUtc(p.local);
+    if (!datetime.timestampInRange(utc)) return error.OutOfRange;
+    return utc;
+}
+
+/// A local time made an instant in `zone`, checked against the range.
+fn localToInstant(local: i64, zone: Zone) Error!i64 {
+    const utc = zone.toUtc(local);
+    if (!datetime.timestampInRange(utc)) return error.OutOfRange;
+    return utc;
+}
+
+/// An instant's local time in `zone`, checked against the range.
+fn instantToLocal(utc: i64, zone: Zone) Error!i64 {
+    const local = zone.toLocal(utc);
+    if (!datetime.timestampInRange(local)) return error.OutOfRange;
+    return local;
+}
+
 /// Converts `v` from type `from` to type `to`. Text input is parsed; numbers
-/// are rounded as the spec says; values out of range fail.
-pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType) Error!Value {
+/// are rounded as the spec says; values out of range fail. `TIMESTAMP WITH
+/// TIME ZONE` values convert to and from local times in `tz.zone`.
+pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType, tz: timezone.Context) Error!Value {
     if (v == .null or from == .null) return .null;
     if (from.eql(to)) return v;
     if (from == .added) return error.OutOfRange;
@@ -102,20 +140,41 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType) E
     switch (to) {
         .null => return .null,
         .added => return error.OutOfRange,
-        .varchar => return .{ .varchar = try toText(arena, v, from) },
+        .varchar => return .{ .varchar = try toText(arena, v, from, tz.zone) },
         .date => return .{ .int = switch (v) {
             .varchar => |s| datetime.parseDate(s, .normal) catch |err| return parseError(err),
-            .int => |i| if (from == .timestamp) datetime.timestampDate(i) else i,
+            .int => |i| switch (from) {
+                .timestamp => datetime.timestampDate(i),
+                .timestamptz => datetime.timestampDate(try instantToLocal(i, tz.zone)),
+                else => i,
+            },
             else => return error.InvalidText,
         } },
         .timestamp => return .{ .int = switch (v) {
             .varchar => |s| datetime.parseTimestamp(s, .normal) catch |err| return parseError(err),
-            .int => |i| if (from == .date) datetime.dateToTimestamp(@intCast(i)) else i,
+            .int => |i| switch (from) {
+                .date => datetime.dateToTimestamp(@intCast(i)),
+                .timestamptz => try instantToLocal(i, tz.zone),
+                else => i,
+            },
+            else => return error.InvalidText,
+        } },
+        .timestamptz => return .{ .int = switch (v) {
+            .varchar => |s| try parseTimestampTz(s, tz),
+            .int => |i| switch (from) {
+                .date => try localToInstant(datetime.dateToTimestamp(@intCast(i)), tz.zone),
+                .timestamp => try localToInstant(i, tz.zone),
+                else => i,
+            },
             else => return error.InvalidText,
         } },
         .time => return .{ .int = switch (v) {
             .varchar => |s| datetime.parseTime(s) catch |err| return parseError(err),
-            .int => |i| if (from == .timestamp) datetime.timestampTime(i) else i,
+            .int => |i| switch (from) {
+                .timestamp => datetime.timestampTime(i),
+                .timestamptz => datetime.timestampTime(tz.zone.toLocal(i)),
+                else => i,
+            },
             else => return error.InvalidText,
         } },
         .interval => return .{ .interval = switch (v) {
@@ -180,29 +239,34 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType) E
 
 const testing = std.testing;
 
+/// `convert` in UTC, without zone names.
+fn conv(a: std.mem.Allocator, v: Value, from: SqlType, to: SqlType) Error!Value {
+    return convert(a, v, from, to, .{});
+}
+
 test "conversions" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const dec = sql_type.decimal;
 
-    try testing.expectEqual(Value{ .int = 42 }, try convert(a, .{ .varchar = " 42 " }, .varchar, .integer));
-    try testing.expectError(error.OutOfRange, convert(a, .{ .int = 3000000000 }, .bigint, .integer));
-    try testing.expectEqual(Value{ .decimal = 250 }, try convert(a, .{ .varchar = "2.50" }, .varchar, dec(4, 2)));
-    try testing.expectEqual(Value{ .double = 1000 }, try convert(a, .{ .varchar = "1e3" }, .varchar, .double));
-    try testing.expectEqual(Value{ .boolean = true }, try convert(a, .{ .varchar = "Yes" }, .varchar, .boolean));
-    try testing.expectEqual(Value{ .int = 2 }, try convert(a, .{ .double = 2.5 }, .double, .integer));
-    try testing.expectEqual(Value{ .int = 3 }, try convert(a, .{ .decimal = 25 }, dec(2, 1), .integer));
-    try testing.expectEqual(Value{ .decimal = 13 }, try convert(a, .{ .decimal = 125 }, dec(3, 2), dec(3, 1)));
-    try testing.expectEqual(Value{ .decimal = 50 }, try convert(a, .{ .int = 5 }, .bigint, dec(3, 1)));
-    try testing.expectEqual(Value{ .boolean = false }, try convert(a, .{ .int = 0 }, .bigint, .boolean));
-    try testing.expectEqual(Value{ .int = 1 }, try convert(a, .{ .boolean = true }, .boolean, .bigint));
-    try testing.expectEqual(Value.null, try convert(a, .null, .null, .integer));
-    try testing.expectEqualStrings("1.50", (try convert(a, .{ .decimal = 150 }, dec(3, 2), .varchar)).varchar);
-    try testing.expectEqualStrings("3.0", (try convert(a, .{ .double = 3 }, .double, .varchar)).varchar);
-    try testing.expectEqualStrings("false", (try convert(a, .{ .boolean = false }, .boolean, .varchar)).varchar);
-    try testing.expectError(error.InvalidText, convert(a, .{ .varchar = "abc" }, .varchar, .integer));
-    try testing.expectEqual(Value{ .double = 0.5 }, try convert(a, .{ .decimal = 5 }, dec(1, 1), .double));
+    try testing.expectEqual(Value{ .int = 42 }, try conv(a, .{ .varchar = " 42 " }, .varchar, .integer));
+    try testing.expectError(error.OutOfRange, conv(a, .{ .int = 3000000000 }, .bigint, .integer));
+    try testing.expectEqual(Value{ .decimal = 250 }, try conv(a, .{ .varchar = "2.50" }, .varchar, dec(4, 2)));
+    try testing.expectEqual(Value{ .double = 1000 }, try conv(a, .{ .varchar = "1e3" }, .varchar, .double));
+    try testing.expectEqual(Value{ .boolean = true }, try conv(a, .{ .varchar = "Yes" }, .varchar, .boolean));
+    try testing.expectEqual(Value{ .int = 2 }, try conv(a, .{ .double = 2.5 }, .double, .integer));
+    try testing.expectEqual(Value{ .int = 3 }, try conv(a, .{ .decimal = 25 }, dec(2, 1), .integer));
+    try testing.expectEqual(Value{ .decimal = 13 }, try conv(a, .{ .decimal = 125 }, dec(3, 2), dec(3, 1)));
+    try testing.expectEqual(Value{ .decimal = 50 }, try conv(a, .{ .int = 5 }, .bigint, dec(3, 1)));
+    try testing.expectEqual(Value{ .boolean = false }, try conv(a, .{ .int = 0 }, .bigint, .boolean));
+    try testing.expectEqual(Value{ .int = 1 }, try conv(a, .{ .boolean = true }, .boolean, .bigint));
+    try testing.expectEqual(Value.null, try conv(a, .null, .null, .integer));
+    try testing.expectEqualStrings("1.50", (try conv(a, .{ .decimal = 150 }, dec(3, 2), .varchar)).varchar);
+    try testing.expectEqualStrings("3.0", (try conv(a, .{ .double = 3 }, .double, .varchar)).varchar);
+    try testing.expectEqualStrings("false", (try conv(a, .{ .boolean = false }, .boolean, .varchar)).varchar);
+    try testing.expectError(error.InvalidText, conv(a, .{ .varchar = "abc" }, .varchar, .integer));
+    try testing.expectEqual(Value{ .double = 0.5 }, try conv(a, .{ .decimal = 5 }, dec(1, 1), .double));
 }
 
 test "conversions of the small types and REAL" {
@@ -212,28 +276,28 @@ test "conversions of the small types and REAL" {
     const dec = sql_type.decimal;
     const f32_1_1: f64 = @as(f32, 1.1);
 
-    try testing.expectEqual(Value{ .int = -128 }, try convert(a, .{ .varchar = " -128 " }, .varchar, .tinyint));
-    try testing.expectError(error.OutOfRange, convert(a, .{ .int = 128 }, .bigint, .tinyint));
-    try testing.expectError(error.OutOfRange, convert(a, .{ .int = 40000 }, .integer, .smallint));
-    try testing.expectError(error.OutOfRange, convert(a, .{ .varchar = "32768" }, .varchar, .smallint));
-    try testing.expectEqual(Value{ .int = 2 }, try convert(a, .{ .double = 2.5 }, .real, .smallint));
-    try testing.expectEqual(Value{ .int = 4 }, try convert(a, .{ .double = 3.5 }, .real, .tinyint));
-    try testing.expectError(error.OutOfRange, convert(a, .{ .double = -129.4 }, .real, .tinyint));
-    try testing.expectEqual(Value{ .int = -7 }, try convert(a, .{ .decimal = -70 }, dec(2, 1), .tinyint));
-    try testing.expectEqual(Value{ .decimal = -70 }, try convert(a, .{ .int = -7 }, .tinyint, dec(4, 1)));
-    try testing.expectEqual(Value{ .boolean = true }, try convert(a, .{ .int = 1 }, .tinyint, .boolean));
-    try testing.expectEqual(Value{ .int = 1 }, try convert(a, .{ .boolean = true }, .boolean, .smallint));
+    try testing.expectEqual(Value{ .int = -128 }, try conv(a, .{ .varchar = " -128 " }, .varchar, .tinyint));
+    try testing.expectError(error.OutOfRange, conv(a, .{ .int = 128 }, .bigint, .tinyint));
+    try testing.expectError(error.OutOfRange, conv(a, .{ .int = 40000 }, .integer, .smallint));
+    try testing.expectError(error.OutOfRange, conv(a, .{ .varchar = "32768" }, .varchar, .smallint));
+    try testing.expectEqual(Value{ .int = 2 }, try conv(a, .{ .double = 2.5 }, .real, .smallint));
+    try testing.expectEqual(Value{ .int = 4 }, try conv(a, .{ .double = 3.5 }, .real, .tinyint));
+    try testing.expectError(error.OutOfRange, conv(a, .{ .double = -129.4 }, .real, .tinyint));
+    try testing.expectEqual(Value{ .int = -7 }, try conv(a, .{ .decimal = -70 }, dec(2, 1), .tinyint));
+    try testing.expectEqual(Value{ .decimal = -70 }, try conv(a, .{ .int = -7 }, .tinyint, dec(4, 1)));
+    try testing.expectEqual(Value{ .boolean = true }, try conv(a, .{ .int = 1 }, .tinyint, .boolean));
+    try testing.expectEqual(Value{ .int = 1 }, try conv(a, .{ .boolean = true }, .boolean, .smallint));
 
-    try testing.expectEqual(Value{ .double = f32_1_1 }, try convert(a, .{ .decimal = 11 }, dec(2, 1), .real));
-    try testing.expectEqual(Value{ .double = f32_1_1 }, try convert(a, .{ .varchar = "1.1" }, .varchar, .real));
-    try testing.expectEqual(Value{ .double = f32_1_1 }, try convert(a, .{ .double = 1.1 }, .double, .real));
-    try testing.expectEqual(Value{ .double = 16777216 }, try convert(a, .{ .int = 16777217 }, .bigint, .real));
-    try testing.expectError(error.OutOfRange, convert(a, .{ .varchar = "1e39" }, .varchar, .real));
-    try testing.expectError(error.OutOfRange, convert(a, .{ .double = 1e300 }, .double, .real));
-    try testing.expectEqual(Value{ .double = f32_1_1 }, try convert(a, .{ .double = f32_1_1 }, .real, .double));
-    try testing.expectEqualStrings("1.1", (try convert(a, .{ .double = f32_1_1 }, .real, .varchar)).varchar);
-    try testing.expectEqualStrings("1.100000023841858", (try convert(a, .{ .double = f32_1_1 }, .double, .varchar)).varchar);
-    try testing.expectEqualStrings("-128", (try convert(a, .{ .int = -128 }, .tinyint, .varchar)).varchar);
+    try testing.expectEqual(Value{ .double = f32_1_1 }, try conv(a, .{ .decimal = 11 }, dec(2, 1), .real));
+    try testing.expectEqual(Value{ .double = f32_1_1 }, try conv(a, .{ .varchar = "1.1" }, .varchar, .real));
+    try testing.expectEqual(Value{ .double = f32_1_1 }, try conv(a, .{ .double = 1.1 }, .double, .real));
+    try testing.expectEqual(Value{ .double = 16777216 }, try conv(a, .{ .int = 16777217 }, .bigint, .real));
+    try testing.expectError(error.OutOfRange, conv(a, .{ .varchar = "1e39" }, .varchar, .real));
+    try testing.expectError(error.OutOfRange, conv(a, .{ .double = 1e300 }, .double, .real));
+    try testing.expectEqual(Value{ .double = f32_1_1 }, try conv(a, .{ .double = f32_1_1 }, .real, .double));
+    try testing.expectEqualStrings("1.1", (try conv(a, .{ .double = f32_1_1 }, .real, .varchar)).varchar);
+    try testing.expectEqualStrings("1.100000023841858", (try conv(a, .{ .double = f32_1_1 }, .double, .varchar)).varchar);
+    try testing.expectEqualStrings("-128", (try conv(a, .{ .int = -128 }, .tinyint, .varchar)).varchar);
 }
 
 test "casts of added types" {
@@ -246,10 +310,10 @@ test "casts of added types" {
     try testing.expect(castable(t, t));
     try testing.expect(!castable(.varchar, t));
     try testing.expect(!castable(t, .varchar));
-    try testing.expectEqual(Value.null, try convert(a, .null, .null, t));
-    try testing.expectEqualStrings("x", (try convert(a, .{ .varchar = "x" }, t, t)).varchar);
-    try testing.expectError(error.OutOfRange, convert(a, .{ .varchar = "x" }, .varchar, t));
-    try testing.expectError(error.OutOfRange, convert(a, .{ .varchar = "1" }, t, .bigint));
+    try testing.expectEqual(Value.null, try conv(a, .null, .null, t));
+    try testing.expectEqualStrings("x", (try conv(a, .{ .varchar = "x" }, t, t)).varchar);
+    try testing.expectError(error.OutOfRange, conv(a, .{ .varchar = "x" }, .varchar, t));
+    try testing.expectError(error.OutOfRange, conv(a, .{ .varchar = "1" }, t, .bigint));
 }
 
 test "casts of dates, times and intervals" {
@@ -257,19 +321,19 @@ test "casts of dates, times and intervals" {
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const day = datetime.day_us;
-    const d = (try convert(a, .{ .varchar = " 2024-01-05 " }, .varchar, .date)).int;
+    const d = (try conv(a, .{ .varchar = " 2024-01-05 " }, .varchar, .date)).int;
     try testing.expectEqual(datetime.daysFromCivil(2024, 1, 5), d);
-    try testing.expectEqualStrings("2024-01-05", (try convert(a, .{ .int = d }, .date, .varchar)).varchar);
-    try testing.expectEqual(Value{ .int = d * day }, try convert(a, .{ .int = d }, .date, .timestamp));
-    try testing.expectEqual(Value{ .int = d }, try convert(a, .{ .int = d * day + day - 1 }, .timestamp, .date));
-    try testing.expectEqual(Value{ .int = 10 * datetime.hour_us + 500_000 }, try convert(a, .{ .int = d * day + 10 * datetime.hour_us + 500_000 }, .timestamp, .time));
-    try testing.expectEqualStrings("2024-01-05 10:00:00", (try convert(a, (try convert(a, .{ .varchar = "2024-01-05 10:00" }, .varchar, .timestamp)), .timestamp, .varchar)).varchar);
-    try testing.expectEqualStrings("10:30:00", (try convert(a, (try convert(a, .{ .varchar = "10:30" }, .varchar, .time)), .time, .varchar)).varchar);
-    try testing.expectEqualStrings("1 day 02:00:00", (try convert(a, (try convert(a, .{ .varchar = "1 day 2 hours" }, .varchar, .interval)), .interval, .varchar)).varchar);
-    try testing.expectEqual(Value.null, try convert(a, .null, .date, .timestamp));
-    try testing.expectError(error.TimeZone, convert(a, .{ .varchar = "2024-01-01 10:00Z" }, .varchar, .timestamp));
-    try testing.expectError(error.InvalidText, convert(a, .{ .varchar = "now" }, .varchar, .timestamp));
-    try testing.expectError(error.OutOfRange, convert(a, .{ .varchar = "2147483648 days" }, .varchar, .interval));
+    try testing.expectEqualStrings("2024-01-05", (try conv(a, .{ .int = d }, .date, .varchar)).varchar);
+    try testing.expectEqual(Value{ .int = d * day }, try conv(a, .{ .int = d }, .date, .timestamp));
+    try testing.expectEqual(Value{ .int = d }, try conv(a, .{ .int = d * day + day - 1 }, .timestamp, .date));
+    try testing.expectEqual(Value{ .int = 10 * datetime.hour_us + 500_000 }, try conv(a, .{ .int = d * day + 10 * datetime.hour_us + 500_000 }, .timestamp, .time));
+    try testing.expectEqualStrings("2024-01-05 10:00:00", (try conv(a, (try conv(a, .{ .varchar = "2024-01-05 10:00" }, .varchar, .timestamp)), .timestamp, .varchar)).varchar);
+    try testing.expectEqualStrings("10:30:00", (try conv(a, (try conv(a, .{ .varchar = "10:30" }, .varchar, .time)), .time, .varchar)).varchar);
+    try testing.expectEqualStrings("1 day 02:00:00", (try conv(a, (try conv(a, .{ .varchar = "1 day 2 hours" }, .varchar, .interval)), .interval, .varchar)).varchar);
+    try testing.expectEqual(Value.null, try conv(a, .null, .date, .timestamp));
+    try testing.expectError(error.TimeZone, conv(a, .{ .varchar = "2024-01-01 10:00Z" }, .varchar, .timestamp));
+    try testing.expectError(error.InvalidText, conv(a, .{ .varchar = "now" }, .varchar, .timestamp));
+    try testing.expectError(error.OutOfRange, conv(a, .{ .varchar = "2147483648 days" }, .varchar, .interval));
 }
 
 test "refused casts of dates, times and intervals" {
@@ -284,4 +348,26 @@ test "refused casts of dates, times and intervals" {
         .{ sql_type.decimal(5, 1), .timestamp },
     };
     for (refused) |pair| try testing.expect(!castable(pair[0], pair[1]));
+}
+
+test "casts of timestamps with time zone" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const ny: timezone.Context = .{ .zone = .{ .fixed = -4 * 3600 } };
+    const utc_2am = datetime.daysFromCivil(2024, 7, 1) * datetime.day_us + 2 * datetime.hour_us;
+    const t: Value = .{ .int = utc_2am };
+    try testing.expectEqual(Value{ .int = datetime.daysFromCivil(2024, 6, 30) }, try convert(a, t, .timestamptz, .date, ny));
+    try testing.expectEqual(Value{ .int = 22 * datetime.hour_us }, try convert(a, t, .timestamptz, .time, ny));
+    try testing.expectEqual(Value{ .int = utc_2am - 4 * datetime.hour_us }, try convert(a, t, .timestamptz, .timestamp, ny));
+    try testing.expectEqual(t, try convert(a, .{ .int = utc_2am - 4 * datetime.hour_us }, .timestamp, .timestamptz, ny));
+    try testing.expectEqualStrings("2024-06-30 22:00:00-04", (try convert(a, t, .timestamptz, .varchar, ny)).varchar);
+    try testing.expectEqual(t, try convert(a, .{ .varchar = "2024-07-01 02:00Z" }, .varchar, .timestamptz, ny));
+    try testing.expectEqual(t, try convert(a, .{ .varchar = "2024-06-30 22:00" }, .varchar, .timestamptz, ny));
+    try testing.expectEqual(t, try convert(a, .{ .varchar = "2024-07-01 04:00:00 +02" }, .varchar, .timestamptz, ny));
+    try testing.expectError(error.InvalidText, convert(a, .{ .varchar = "2024-07-01 02:00 Mars/Olympus" }, .varchar, .timestamptz, ny));
+    try testing.expectError(error.OutOfRange, convert(a, .{ .varchar = "0001-01-01 00:00:00+01" }, .varchar, .timestamptz, ny));
+    try testing.expectError(error.OutOfRange, convert(a, .{ .int = datetime.max_timestamp }, .timestamptz, .timestamp, .{ .zone = .{ .fixed = 3600 } }));
+    try testing.expect(castable(.date, .timestamptz) and castable(.timestamptz, .time) and castable(.varchar, .timestamptz));
+    try testing.expect(!castable(.time, .timestamptz) and !castable(.timestamptz, .bigint) and !castable(.bigint, .timestamptz) and !castable(.timestamptz, .interval));
 }

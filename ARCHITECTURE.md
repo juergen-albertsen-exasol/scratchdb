@@ -68,13 +68,13 @@ flowchart TD
     main[main.zig<br/>the binary]
     slt[slt<br/>SQL logic test runner,<br/>own executable]
     cli[cli<br/>arguments, output formats,<br/>shell, line editor, terminal]
-    session[session<br/>Database, Session, Result,<br/>accounting allocator, LOAD]
+    session[session<br/>Database, Session, Result,<br/>accounting allocator, LOAD,<br/>settings, OS time zone]
     exec[exec<br/>vectors, eval, pipelines,<br/>operators, Parquet scan]
     plan[plan<br/>binder, bound plans, joins,<br/>partitions, function registry]
     sqlm[sql<br/>tokenizer, splitter,<br/>AST, parser]
     parquet[parquet<br/>Thrift, metadata,<br/>codecs, decoders]
     fs[fs<br/>byte-range reads, globs]
-    types[types<br/>SQL types, decimals, casts,<br/>value text, diagnostics]
+    types[types<br/>SQL types, decimals, casts,<br/>time zones, value text, diagnostics]
     extension[extension<br/>C ABI + Zig wrapper,<br/>package for extension authors]
     ext_lib([an extension .sdbx])
 
@@ -101,13 +101,13 @@ flowchart TD
 
 | Module | Owns | Knows nothing of |
 |---|---|---|
-| `types` | SQL types and their physical layout, the type registry (names, aliases, types added at runtime; owned by the `Database`), decimal arithmetic, calendar math and date/time text (`datetime.zig`), intervals (`interval.zig`), casts, value text, `Diagnostic` and error categories | everything else (imports `std` only) |
+| `types` | SQL types and their physical layout, the type registry (names, aliases, types added at runtime; owned by the `Database`), decimal arithmetic, calendar math and date/time text (`datetime.zig`), intervals (`interval.zig`), time zones (`timezone.zig`: the TZif reader, POSIX footer rules, local ↔ UTC conversion, the zone cache a `Database` owns), casts, value text, `Diagnostic` and error categories | everything else (imports `std` only; it reads zone files through `std.Io`) |
 | `sql` | Tokens with byte spans, splitting scripts at `;`, the AST, the recursive-descent parser (Pratt for expressions) | types, files, execution (imports `std` only) |
 | `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping, codecs, level and value decoders, column readers that fill arrays | vectors, plans, SQL |
 | `fs` | Opening files, reading byte ranges, expanding glob patterns | Parquet, SQL; the seam for object storage (step 20) and the byte cache (step 13) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
 | `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions | SQL text, sessions |
-| `session` | `Database` (allocator, I/O, extensions) and `Session.execute`; turning `error.Sql` into a `Failure` | presentation |
+| `session` | `Database` (allocator, I/O, extensions, zones, default settings) and `Session` (its settings, `execute`); `SET`/`SHOW`/`RESET` (`settings.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode (the only platform code there) | engine internals |
 | `extension` | The C boundary to extensions (`abi`: function table, Arrow C Data Interface) and the Zig wrapper extension authors use | the engine (a leaf like `types`) |
 | `slt` | The `.slt` parser, a small regex matcher for error expectations, the runner | engine internals (uses the public `scratchdb` module) |
@@ -135,8 +135,11 @@ sequenceDiagram
         S->>P: parse into AST (statement arena)
         alt LOAD 'path'
             S->>S: session/extensions: dlopen, build id, init
+        else SET / SHOW / RESET
+            S->>S: session/settings: the session's settings
         else query
-            S->>B: bind(AST, function registry)
+            S->>S: read the clock once; take the session's zone
+            S->>B: bind(AST, function registry, zone, start)
             B->>F: glob paths, read footers only
             F-->>B: schemas, statistics
             B-->>S: bound.Plan (typed, names resolved)
@@ -151,7 +154,14 @@ sequenceDiagram
 
 - **Parse** (`src/sql/`): one statement into an AST. Every node keeps the
   byte span of its text, so column names and error messages quote the SQL
-  as written. Two statement kinds exist: queries and `LOAD`.
+  as written. The statement kinds are queries, `LOAD`, and `SET`, `SHOW`
+  and `RESET` of a setting.
+- **Settings** (`src/session/settings.zig`): a `Session` keeps its settings
+  (today the time zone) between statements; `SET`, `SHOW` and `RESET` are
+  run by the session without binding. A query reads the clock once and
+  takes the session's zone; both travel with it (binder `Env`, pipeline
+  `Env`, `eval.Context`, the `Result`), so every part of a statement sees
+  one instant and one zone, and clock functions are folded at bind time.
 - **Bind** (`src/plan/`): resolves names, types every expression, inserts
   explicit `cast` nodes, names the output columns, expands Parquet paths
   and globs into file sets (reading only footers), binds joins, CTEs and
@@ -331,6 +341,7 @@ and are fuzz-tested.
 | Parquet chunk buffers, decompressed pages | accounting allocator | the row group, or the batch that references them, is done |
 | `Result` columns and batches; `Failure` text | their own arenas | the interface frees the outcome |
 | Extension registry, `dlopen` handles | accounting allocator | the `Database` closes |
+| Loaded time zones (`types.Zones`) | the backing allocator (the zones are set up before the `Database` has its final address; a zone is a few KiB) | the `Database` closes |
 
 The accounting allocator counts every byte that will count against
 `memory_limit`; step 12 adds the limit and spilling, step 13 turns memory
@@ -389,11 +400,11 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 5.3–5.4 | Time zones, binary data and lists (dates and times: step 5.2, done) | `types` (new variants and layouts, registry names), `parquet` type mapping, `exec` kernels |
+| 5.4 | Binary data and lists (dates and times: step 5.2, time zones: step 5.3, done) | `types` (new variants and layouts, registry names), `parquet` type mapping, `exec` kernels |
 | 6 | In-memory tables, transactions | new catalog and table storage below `session`; `plan` resolves table names there |
 | 7 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |
 | 8.1–8.3 | Persistent tables, DML | data directory with Iceberg metadata, write-ahead log, persisted settings, config file; `fs` writes |
-| 11 | Settings and introspection | `SET`/`SHOW`, system table functions, through `session` |
+| 11 | Settings and introspection | more settings in `session/settings.zig` (`SET GLOBAL`, `SHOW ALL`), system table functions, through `session` |
 | 12–13 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
 | 14 | Flight SQL | a second interface over `session`; batches leave in Arrow layout; streaming results |
 | 18 | Users and permissions | permissions checked in `session`/`plan` |

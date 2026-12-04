@@ -37,6 +37,13 @@ const unit_fixtures = [_][]const u8{
     "numeric.parquet",
     "temporal.parquet",
     "temporal_range.parquet",
+    "zoned.parquet",
+    "zoneinfo/UTC",
+    "zoneinfo/Europe/Berlin",
+    "zoneinfo/America/New_York",
+    "zoneinfo/Asia/Kolkata",
+    "zoneinfo/Test/Slim",
+    "zoneinfo/Test/NoFooter",
     "evolve/2024.parquet",
     "evolve/2025.parquet",
     "parquet-testing/alltypes_dictionary.parquet",
@@ -156,6 +163,21 @@ pub fn build(b: *std.Build) void {
     usage_check.addCheck(.{ .expect_stderr_match = "--no-such-flag" });
     usage_check.expectExitCode(2);
     unit_step.dependOn(&usage_check.step);
+    // sql-admin spec, "Default from the operating system", and cli-shell
+    // spec, "The operating system's zone": the binary's sessions start in
+    // the zone of TZ (the fallbacks are unit tests of session/local_zone).
+    for ([_][]const u8{ "Asia/Tokyo", ":Asia/Tokyo", "/usr/share/zoneinfo/Asia/Tokyo" }) |tz| {
+        const tz_check = b.addRunArtifact(exe);
+        tz_check.setEnvironmentVariable("TZ", tz);
+        tz_check.addArgs(&.{ "-c", "SELECT current_setting('TimeZone') AS z", "--format", "csv" });
+        tz_check.expectStdOutEqual("z\nAsia/Tokyo\n");
+        unit_step.dependOn(&tz_check.step);
+    }
+    const tz_output_check = b.addRunArtifact(exe);
+    tz_output_check.setEnvironmentVariable("TZ", "America/New_York");
+    tz_output_check.addArgs(&.{ "--format", "csv", "-c", "SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AS t" });
+    tz_output_check.expectStdOutEqual("t\n2024-07-01 08:00:00-04\n");
+    unit_step.dependOn(&tz_output_check.step);
 
     // Test extensions (tests/extensions/, design D6 of zig-extension-loading):
     // built as `.sdbx` files into one directory; not shipped.

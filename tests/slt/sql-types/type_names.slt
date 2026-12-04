@@ -27,6 +27,13 @@ SELECT typeof(DATE '2024-01-01'), typeof(TIME '10:30:00'), typeof(TIMESTAMP '202
 ----
 DATE TIME TIMESTAMP INTERVAL TIMESTAMP
 
+# Scenario: Timestamps with time zone
+# (DuckDB 2.0.1 gives the same names)
+query TTT
+SELECT typeof(TIMESTAMPTZ '2024-01-01 00:00:00+00'), typeof(CAST('2024-01-01' AS TIMESTAMP WITH TIME ZONE)), typeof(now())
+----
+TIMESTAMP WITH TIME ZONE TIMESTAMP WITH TIME ZONE TIMESTAMP WITH TIME ZONE
+
 # Lists (step 5.4)
 onlyif types
 query T

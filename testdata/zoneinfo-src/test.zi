@@ -1,0 +1,12 @@
+# Source of testdata/zoneinfo/Test/Slim (compiled by zig build fixtures with
+# zic -b slim). A Berlin-like zone: local mean time until 1893, then CET
+# with the EU rules from 1981 on. A slim file keeps only the transitions
+# until the rules settle (1996); later instants need the footer's POSIX
+# rule (CET-1CEST,M3.5.0,M10.5.0/3).
+# Rule	NAME	FROM	TO	-	IN	ON	AT	SAVE	LETTER/S
+Rule	TestEU	1981	max	-	Mar	lastSun	 1:00u	1:00	S
+Rule	TestEU	1979	1995	-	Sep	lastSun	 1:00u	0	-
+Rule	TestEU	1996	max	-	Oct	lastSun	 1:00u	0	-
+# Zone	NAME	STDOFF	RULES	FORMAT	[UNTIL]
+Zone	Test/Slim	0:53:28 -	LMT	1893 Apr
+			1:00	TestEU	CE%sT

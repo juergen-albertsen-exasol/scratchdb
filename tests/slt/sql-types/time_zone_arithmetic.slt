@@ -1,0 +1,78 @@
+# spec: openspec/specs/sql-types/spec.md — Time zone arithmetic
+
+# Scenario: Calendar parts keep the wall clock
+# (PostgreSQL 18 and DuckDB 2.0.1 give the same)
+statement ok
+SET TimeZone = 'America/New_York'
+
+query ?????T
+SELECT TIMESTAMPTZ '2024-03-09 12:00' + INTERVAL '1 day' AS a, TIMESTAMPTZ '2024-03-09 12:00' + INTERVAL '24 hours' AS b, TIMESTAMPTZ '2024-01-31 12:00' + INTERVAL '1 month' AS c, TIMESTAMPTZ '2024-03-10 12:00' - INTERVAL '1 day' AS d, INTERVAL '1 day 1 hour' + TIMESTAMPTZ '2024-03-09 12:00' AS e, typeof(TIMESTAMPTZ '2024-03-09 12:00' + INTERVAL '1 day') AS f
+----
+2024-03-10 12:00:00-04 2024-03-10 13:00:00-04 2024-02-29 12:00:00-05 2024-03-09 12:00:00-05 2024-03-10 13:00:00-04 TIMESTAMP WITH TIME ZONE
+
+# The same per row
+query ?
+SELECT x + i FROM (VALUES (TIMESTAMPTZ '2024-03-09 12:00', INTERVAL '1 day'), (TIMESTAMPTZ '2024-03-09 12:00', INTERVAL '24 hours'), (TIMESTAMPTZ '2024-11-02 12:00', INTERVAL '1 day'), (NULL, INTERVAL '1 day'), (TIMESTAMPTZ '2024-03-09 12:00', NULL)) AS t(x, i)
+----
+2024-03-10 12:00:00-04
+2024-03-10 13:00:00-04
+2024-11-03 12:00:00-05
+NULL
+NULL
+
+# A quoted literal next to a TIMESTAMPTZ in + is an INTERVAL
+query ?
+SELECT TIMESTAMPTZ '2024-03-09 12:00' + '1 day'
+----
+2024-03-10 12:00:00-04
+
+# Scenario: Differences are elapsed time
+# (PostgreSQL 18 gives the same; DuckDB 2.0.1 gives 1 day for the first)
+query ?????
+SELECT TIMESTAMPTZ '2024-03-10 12:00' - TIMESTAMPTZ '2024-03-09 12:00' AS a, TIMESTAMPTZ '2024-03-10 12:00' - TIMESTAMPTZ '2024-03-08 13:00' AS b, TIMESTAMPTZ '2024-03-08 13:00' - TIMESTAMPTZ '2024-03-10 12:00' AS c, TIMESTAMPTZ '2024-03-10 12:00' - TIMESTAMP '2024-03-10 00:00' AS d, TIMESTAMPTZ '2024-03-10 12:00' - CAST(NULL AS TIMESTAMPTZ) AS e
+----
+23:00:00 1 day 22:00:00 -1 day -22:00:00 11:00:00 NULL
+
+# A DATE operand becomes a TIMESTAMPTZ, midnight in the session's zone
+query ?
+SELECT TIMESTAMPTZ '2024-03-10 12:00' - DATE '2024-03-10'
+----
+11:00:00
+
+statement ok
+SET TimeZone = 'UTC'
+
+# Scenario: Arithmetic errors
+query error Error \[type\]: .*\+.*TIMESTAMP WITH TIME ZONE
+SELECT TIMESTAMPTZ '2024-07-01 00:00+00' + 1
+
+query error Error \[type\]: .*\+.*TIMESTAMP WITH TIME ZONE
+SELECT TIMESTAMPTZ '2024-07-01 00:00+00' + TIMESTAMPTZ '2024-07-01 00:00+00'
+
+query error Error \[type\]: .*\*.*TIMESTAMP WITH TIME ZONE
+SELECT TIMESTAMPTZ '2024-07-01 00:00+00' * 2
+
+query error Error \[execution\]: .*out of range
+SELECT TIMESTAMPTZ '9999-12-31 00:00+00' + INTERVAL '1 day'
+
+query error Error \[execution\]: .*out of range
+SELECT x - INTERVAL '1 month' FROM (VALUES (TIMESTAMPTZ '0001-01-15 00:00+00')) AS t(x)
+
+# Scenario: RANGE frames over instants
+query ?I
+SELECT x, count(*) OVER (ORDER BY x RANGE BETWEEN INTERVAL '1 day' PRECEDING AND CURRENT ROW) AS n FROM (VALUES (TIMESTAMPTZ '2024-01-01 00:00Z'), (TIMESTAMPTZ '2024-01-01 12:00Z'), (TIMESTAMPTZ '2024-01-02 06:00Z')) AS t(x) ORDER BY x
+----
+2024-01-01 00:00:00+00 1
+2024-01-01 12:00:00+00 2
+2024-01-02 06:00:00+00 2
+
+# A day of the local calendar: 23 hours across New York's spring change
+statement ok
+SET TimeZone = 'America/New_York'
+
+query ?I
+SELECT x, count(*) OVER (ORDER BY x RANGE BETWEEN CURRENT ROW AND INTERVAL '1 day' FOLLOWING) AS n FROM (VALUES (TIMESTAMPTZ '2024-03-09 12:00'), (TIMESTAMPTZ '2024-03-10 12:00'), (TIMESTAMPTZ '2024-03-10 12:30')) AS t(x) ORDER BY x
+----
+2024-03-09 12:00:00-05 2
+2024-03-10 12:00:00-04 2
+2024-03-10 12:30:00-04 1

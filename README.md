@@ -88,9 +88,10 @@ constants); a `LIMIT` without `ORDER BY` stops reading once it has its
 rows. Columns of type `BOOLEAN`, 8- to 64-bit integers (unsigned ones as
 the next wider signed type: `UINT_8` as `SMALLINT` ... `UINT_64` as
 `DECIMAL(20,0)`), `FLOAT`, `DOUBLE`, `DECIMAL`, strings, `DATE`, `TIME` and
-`TIMESTAMP` of every unit (nanoseconds rounded to microseconds; times and
-timestamps adjusted to UTC wait for step 5.3) and Impala's `INT96`
-timestamps are read, in data pages of version 1 or 2,
+`TIMESTAMP` of every unit (nanoseconds rounded to microseconds; timestamps
+adjusted to UTC, and the legacy `TIMESTAMP_MILLIS`/`TIMESTAMP_MICROS`, are
+`TIMESTAMP WITH TIME ZONE`, times adjusted to UTC their UTC `TIME`) and
+Impala's `INT96` timestamps are read, in data pages of version 1 or 2,
 with every current Parquet encoding (`PLAIN`, dictionary, `RLE` booleans,
 `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`,
 `BYTE_STREAM_SPLIT`), uncompressed or compressed with Snappy, gzip or zstd.
@@ -125,8 +126,9 @@ The types are `BOOLEAN`, `TINYINT` (`INT1`), `SMALLINT` (`INT2`),
 `INTEGER` (`INT`, `INT4`), `BIGINT` (`INT8`), `REAL` (`FLOAT4`, `FLOAT(1)`
 to `FLOAT(24)`), `DOUBLE` (`DOUBLE PRECISION`, `FLOAT8`, `FLOAT`,
 `FLOAT(25)` to `FLOAT(53)`), `DECIMAL(p,s)` (`NUMERIC`), `VARCHAR`
-(`TEXT`, `STRING`), `DATE`, `TIME`, `TIMESTAMP` (`DATETIME`; no time zone
-yet) and `INTERVAL`; `typeof(x)` names a value's type. Dates and
+(`TEXT`, `STRING`), `DATE`, `TIME`, `TIMESTAMP` (`DATETIME`),
+`TIMESTAMP WITH TIME ZONE` (`TIMESTAMPTZ`: an instant, shown in the
+session's time zone) and `INTERVAL`; `typeof(x)` names a value's type. Dates and
 timestamps hold the years 1 to 9999 with microsecond precision; intervals
 keep months, days and microseconds apart and compare by length (a month as
 30 days). There are no unsigned
@@ -150,7 +152,27 @@ The SQL dialect aims to do what people and agents expect:
 - dates and times are written `DATE '2024-01-15'`, `TIME '10:30'`,
   `TIMESTAMP '2024-01-15 10:30:00'`, intervals `INTERVAL '1 year 2 months
   3 days'`, `INTERVAL '3' DAY` or `INTERVAL (n * 2) HOUR`; text is read in
-  ISO forms only, and a time zone in it is an error until step 5.3;
+  ISO forms only, and a time zone in it is an error (its hint points to
+  `TIMESTAMPTZ`);
+- instants are written `TIMESTAMPTZ '2024-07-01 12:00:00+02'` (also `Z`,
+  `-05:30` or a zone name such as `Europe/Berlin`; without one, the
+  session's zone) and shown in the session's time zone, which `SET
+  TimeZone = 'Europe/Berlin'` (or `SET TIME ZONE ...`) changes, `RESET
+  TimeZone` and `SHOW TimeZone` read back, and `current_setting('TimeZone')`
+  returns. The binary starts in the operating system's zone (`TZ`, else
+  `/etc/localtime`), zone names come from the system's zoneinfo
+  (`/usr/share/zoneinfo`, or `TZDIR`), and offsets like `'+02:00'` are east
+  of UTC as in ISO 8601 (PostgreSQL reads them as POSIX zones, west);
+  a local time a daylight-saving change skips moves forward, a repeated one
+  is the later instant;
+- `ts AT TIME ZONE 'Asia/Tokyo'` turns a `TIMESTAMP` into the instant of
+  that local time there and an instant into its local time there (`AT
+  LOCAL`: the session's zone; also `timezone(zone, ts)`), `tstz + INTERVAL
+  '1 day'` keeps the wall-clock time across daylight-saving changes,
+  `tstz - tstz` is the elapsed time, and `EXTRACT`, `date_trunc` and
+  `make_timestamptz` work in the session's zone; `now()` and
+  `current_timestamp`, `localtimestamp` and `current_date` are the
+  statement's start;
 - `date + 1` is a `DATE`, `date - date` the number of days, `ts + INTERVAL
   '1 month'` keeps the day of the month where it can (`2024-01-31` plus a
   month is `2024-02-29`), `ts - ts` is an `INTERVAL`, and a result outside
@@ -171,7 +193,8 @@ The SQL dialect aims to do what people and agents expect:
   `=`; `SELECT DISTINCT` treats NULLs as equal;
 - `sum` widens so that it does not overflow (`sum` of a `BIGINT` column is
   `DECIMAL(38,0)`), `avg` is `DOUBLE`, `min`/`max` also take strings,
-  booleans, dates, times and intervals, and `sum`/`avg` take intervals;
+  booleans, dates, times, instants and intervals, and `sum`/`avg` take
+  intervals;
 - `GROUP BY` takes positions (`GROUP BY 1`), select-list aliases and
   expressions; `HAVING` may use select-list aliases (`HAVING n > 1` with
   `count(*) AS n`); a column that is neither grouped nor aggregated is an

@@ -93,6 +93,8 @@ pub const Context = struct {
     text: []const u8,
     /// The statement's subqueries; null where a plan has none.
     subqueries: ?Subqueries = null,
+    /// The statement's time zone and the zones to look names up in.
+    tz: types.timezone.Context = .{},
 
     fn exprText(ctx: *const Context, e: *const bound.Expr) []const u8 {
         return e.span.text(ctx.text);
@@ -205,17 +207,18 @@ pub fn eval(ctx: *const Context, e: *const bound.Expr, input: *const Batch, rows
         },
         .cast => |operand| {
             const v = try eval(ctx, operand, input, rows);
+            if (zoneCast(operand.type, e.type)) return castInZone(ctx, e, operand.type, &v, n);
             var out = try Vector.init(ctx.arena, e.type, n);
             for (0..n) |ii| {
                 const i: u32 = @intCast(ii);
                 const x = v.get(i);
-                const converted = types.value.convert(ctx.arena, x, operand.type, e.type) catch |err| {
-                    const shown = try types.value.toText(ctx.arena, x, operand.type);
+                const converted = types.value.convert(ctx.arena, x, operand.type, e.type, ctx.tz) catch |err| {
+                    const shown = try types.value.toText(ctx.arena, x, operand.type, ctx.tz.zone);
                     return switch (err) {
                         error.OutOfMemory => error.OutOfMemory,
                         error.OutOfRange => ctx.d.fail(.type, "{s} is out of range for {f}", .{ shown, e.type }),
                         error.InvalidText => ctx.d.fail(.type, "'{s}' is not a valid {f}", .{ shown, e.type }),
-                        error.TimeZone => ctx.d.failHint(.type, "'{s}' has a time zone, which {f} does not take", .{ shown, e.type }, "TIMESTAMP WITH TIME ZONE comes with step 5.3", .{}),
+                        error.TimeZone => ctx.d.failHint(.type, "'{s}' has a time zone, which {f} does not take", .{ shown, e.type }, "for text with a time zone, use TIMESTAMPTZ (TIMESTAMP WITH TIME ZONE)", .{}),
                     };
                 };
                 try out.set(ctx.arena, i, converted);
@@ -742,9 +745,103 @@ fn call(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []co
                 try out.set(ctx.arena, i, if (same == .boolean and same.boolean) .null else a.get(i));
             }
         },
-        .date_part, .date_trunc, .make_date, .make_time, .make_timestamp => try dateTimeCall(ctx, e, f, args, input, rows, &out),
+        .date_part, .date_trunc, .make_date, .make_time, .make_timestamp, .make_timestamptz => try dateTimeCall(ctx, e, f, args, input, rows, &out),
+        .at_time_zone => try atTimeZone(ctx, e, args, input, rows, &out),
     }
     return out;
+}
+
+/// Whether a cast converts between local times and instants: done per
+/// row with a zone cursor instead of `value.convert` (design D6 of
+/// time-zones).
+fn zoneCast(from: SqlType, to: SqlType) bool {
+    return switch (from) {
+        .timestamptz => to == .date or to == .timestamp or to == .time,
+        .date, .timestamp => to == .timestamptz,
+        else => false,
+    };
+}
+
+/// Casts between `TIMESTAMP WITH TIME ZONE` and `DATE`, `TIMESTAMP` or
+/// `TIME` in the statement's zone.
+fn castInZone(ctx: *const Context, e: *const bound.Expr, from: SqlType, v: *const Vector, n: u32) Error!Vector {
+    const dt = types.datetime;
+    var out = try Vector.init(ctx.arena, e.type, n);
+    var cursor: types.timezone.Cursor = .{ .zone = ctx.tz.zone };
+    for (0..n) |ii| {
+        const i: u32 = @intCast(ii);
+        const x = v.get(i);
+        if (x == .null) continue;
+        const result: i64 = switch (from) {
+            .date, .timestamp => blk: {
+                const local = if (from == .date) dt.dateToTimestamp(@intCast(x.int)) else x.int;
+                const utc = cursor.toUtc(local);
+                if (!dt.timestampInRange(utc)) return castOutOfRange(ctx, e, x, from);
+                break :blk utc;
+            },
+            else => blk: {
+                const local = cursor.toLocal(x.int);
+                break :blk switch (e.type) {
+                    .time => dt.timestampTime(local),
+                    else => {
+                        if (!dt.timestampInRange(local)) return castOutOfRange(ctx, e, x, from);
+                        break :blk if (e.type == .date) dt.timestampDate(local) else local;
+                    },
+                };
+            },
+        };
+        try out.set(ctx.arena, i, .{ .int = result });
+    }
+    return out;
+}
+
+fn castOutOfRange(ctx: *const Context, e: *const bound.Expr, x: Value, from: SqlType) Error {
+    const shown = try types.value.toText(ctx.arena, x, from, ctx.tz.zone);
+    return ctx.d.fail(.type, "{s} is out of range for {f}", .{ shown, e.type });
+}
+
+/// The zones a batch names, each looked up once (design D9 of time-zones).
+const ZoneMap = struct {
+    map: std.StringHashMapUnmanaged(types.Zone) = .empty,
+
+    fn get(m: *ZoneMap, ctx: *const Context, name: []const u8) Error!types.Zone {
+        if (m.map.get(name)) |z| return z;
+        const z = ctx.tz.lookup(name) catch |err| {
+            if (ctx.tz.zones) |zones| return zones.fail(ctx.d, .execution, err, name);
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return ctx.d.fail(.execution, "time zone \"{s}\" is not known", .{name});
+        };
+        try m.map.put(ctx.arena, name, z);
+        return z;
+    }
+};
+
+/// `x AT TIME ZONE zone` (query-execution spec, "AT TIME ZONE"): a
+/// `TIMESTAMP` becomes the instant of that local time in the zone, a
+/// `TIMESTAMP WITH TIME ZONE` its local time there.
+fn atTimeZone(ctx: *const Context, e: *const bound.Expr, args: []const *const bound.Expr, input: *const Batch, rows: Rows, out: *Vector) Error!void {
+    const dt = types.datetime;
+    const n = rows.count;
+    const x = try eval(ctx, args[0], input, rows);
+    const fixed = e.kind.call.zone;
+    const zones = if (fixed == null) try eval(ctx, args[1], input, rows) else null;
+    var map: ZoneMap = .{};
+    var cursor: types.timezone.Cursor = .{ .zone = fixed orelse .utc };
+    const to_instant = args[0].type == .timestamp;
+    for (0..n) |ii| {
+        const i: u32 = @intCast(ii);
+        const v = x.get(i);
+        if (v == .null) continue;
+        if (zones) |*zv| {
+            const name = zv.get(i);
+            if (name == .null) continue;
+            const z = try map.get(ctx, name.varchar);
+            if (!z.eql(cursor.zone)) cursor = .{ .zone = z };
+        }
+        const result = if (to_instant) cursor.toUtc(v.int) else cursor.toLocal(v.int);
+        if (!dt.timestampInRange(result)) return ctx.outOfRange(e);
+        try out.set(ctx.arena, i, .{ .int = result });
+    }
 }
 
 /// The operators on dates, times and intervals (design D7 of
@@ -772,6 +869,7 @@ fn temporal(ctx: *const Context, e: *const bound.Expr, op: bound.TemporalOp, l: 
             return out;
         }
     }
+    var cursor: types.timezone.Cursor = .{ .zone = ctx.tz.zone };
     for (0..n) |ii| {
         const i: u32 = @intCast(ii);
         const lv = l.get(i);
@@ -791,6 +889,10 @@ fn temporal(ctx: *const Context, e: *const bound.Expr, op: bound.TemporalOp, l: 
                 break :blk .{ .int = dt.addInterval(lv.int, neg) catch return ctx.outOfRange(e) };
             },
             .ts_diff => .{ .interval = dt.subtractTimestamps(lv.int, rv.int) },
+            .tstz_add, .tstz_sub => blk: {
+                const amount = if (op == .tstz_add) rv.interval else iv.negate(rv.interval) catch return ctx.outOfRange(e);
+                break :blk .{ .int = types.timezone.addInterval(&cursor, lv.int, amount) catch return ctx.outOfRange(e) };
+            },
             .date_add_time => blk: {
                 const t = dt.dateToTimestamp(@intCast(lv.int)) + rv.int;
                 if (!dt.timestampInRange(t)) return ctx.outOfRange(e);
@@ -869,9 +971,11 @@ fn dateTimeCall(ctx: *const Context, e: *const bound.Expr, f: bound.Function, ar
     const vs = try ctx.arena.alloc(Vector, args.len);
     for (vs, args) |*v, a| v.* = try eval(ctx, a, input, rows);
     const option = e.kind.call.option;
+    var cursor: types.timezone.Cursor = .{ .zone = e.kind.call.zone orelse ctx.tz.zone };
+    var map: ZoneMap = .{};
     for (0..n) |ii| {
         const i: u32 = @intCast(ii);
-        var vals: [6]Value = undefined;
+        var vals: [7]Value = undefined;
         var any_null = false;
         for (vs, 0..) |*v, k| {
             vals[k] = v.get(i);
@@ -884,23 +988,49 @@ fn dateTimeCall(ctx: *const Context, e: *const bound.Expr, f: bound.Function, ar
                 const x = switch (args[0].type) {
                     .time => dt.fieldOfTime(vals[0].int, field),
                     .interval => dt.fieldOfInterval(vals[0].interval, field),
+                    // The fields of the local time in the statement's zone,
+                    // but the epoch and the zone's offset.
+                    .timestamptz => if (field.ofZone())
+                        dt.fieldOfOffset(cursor.offsetAt(vals[0].int), field)
+                    else if (field == .epoch)
+                        dt.fieldOfTimestamp(vals[0].int, field)
+                    else
+                        dt.fieldOfTimestamp(cursor.toLocal(vals[0].int), field),
                     else => dt.fieldOfTimestamp(vals[0].int, field),
                 };
                 break :blk if (e.type == .bigint) .{ .int = @intCast(x) } else .{ .decimal = x };
             },
-            .date_trunc => .{ .int = dt.truncate(vals[0].int, @fromBackingInt(@intCast(option))) catch return ctx.outOfRange(e) },
+            .date_trunc => if (args[0].type == .timestamptz) blk: {
+                // Truncated as a local time, made an instant again.
+                const local = dt.truncate(cursor.toLocal(vals[0].int), @fromBackingInt(@intCast(option))) catch return ctx.outOfRange(e);
+                const utc = cursor.toUtc(local);
+                if (!dt.timestampInRange(utc)) return ctx.outOfRange(e);
+                break :blk .{ .int = utc };
+            } else .{ .int = dt.truncate(vals[0].int, @fromBackingInt(@intCast(option))) catch return ctx.outOfRange(e) },
             .make_date => .{ .int = dt.dateFromCivil(vals[0].int, vals[1].int, vals[2].int) catch
                 return ctx.d.fail(.execution, "make_date: {d}-{d}-{d} is not a date from the years 1 to 9999", .{ vals[0].int, vals[1].int, vals[2].int }) },
             .make_time => .{ .int = makeTime(vals[0].int, vals[1].int, vals[2], args[2].type) orelse
                 return ctx.d.fail(.execution, "make_time: {s} is not a time of day", .{ctx.exprText(e)}) },
-            .make_timestamp => blk: {
+            .make_timestamp, .make_timestamptz => blk: {
                 const d = dt.dateFromCivil(vals[0].int, vals[1].int, vals[2].int) catch null;
                 const t = makeTime(vals[3].int, vals[4].int, vals[5], args[5].type);
                 const ts = if (d != null and t != null) dt.dateToTimestamp(d.?) + t.? else 0;
+                const name = @tagName(f);
                 if (d == null or t == null or !dt.timestampInRange(ts)) {
-                    return ctx.d.fail(.execution, "make_timestamp: {s} is not a timestamp from the years 1 to 9999", .{ctx.exprText(e)});
+                    return ctx.d.fail(.execution, "{s}: {s} is not a timestamp from the years 1 to 9999", .{ name, ctx.exprText(e) });
                 }
-                break :blk .{ .int = ts };
+                if (f == .make_timestamp) break :blk .{ .int = ts };
+                // In the zone argument's zone (per row unless constant), else
+                // the statement's.
+                if (e.kind.call.zone == null) {
+                    const z = try map.get(ctx, vals[6].varchar);
+                    if (!z.eql(cursor.zone)) cursor = .{ .zone = z };
+                }
+                const utc = cursor.toUtc(ts);
+                if (!dt.timestampInRange(utc)) {
+                    return ctx.d.fail(.execution, "{s}: {s} is not an instant from the years 1 to 9999", .{ name, ctx.exprText(e) });
+                }
+                break :blk .{ .int = utc };
             },
             else => unreachable, // only the date and time functions come here
         };
@@ -980,7 +1110,7 @@ fn expectValues(sql: []const u8, expected: []const []const u8) !void {
     const plan = try binder.bind(a, .{ .io = testing.io }, sql, statement, &d);
     const t = plan.query.columns[0].type;
     for (expected, values) |want, got| {
-        const text = if (got == .null) "NULL" else try types.value.toText(a, got, t);
+        const text = if (got == .null) "NULL" else try types.value.toText(a, got, t, .utc);
         try testing.expectEqualStrings(want, text);
     }
 }

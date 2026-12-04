@@ -42,6 +42,7 @@ pub fn push(
     source: bound.Parquet,
     column_types: []const types.SqlType,
     filter: ?*const bound.Expr,
+    tz: types.timezone.Context,
     d: *Diagnostic,
     sink: Sink,
 ) Error!void {
@@ -62,7 +63,7 @@ pub fn push(
             var rows: u64 = 0;
             for (f.file.row_groups) |rg| rows += @intCast(rg.num_rows);
             fileStats(f, stats, rows);
-            if (prune.canSkip(prune_state.allocator(), flt, .{ .columns = stats, .rows = rows })) continue;
+            if (prune.canSkip(prune_state.allocator(), flt, .{ .columns = stats, .rows = rows, .tz = tz })) continue;
         }
         var file: ?fs.File = null;
         defer if (file) |*h| h.close();
@@ -71,7 +72,7 @@ pub fn push(
             if (filter) |flt| {
                 _ = prune_state.reset(.retain_capacity);
                 try rowGroupStats(prune_state.allocator(), f, g, source, column_types, stats);
-                if (prune.canSkip(prune_state.allocator(), flt, .{ .columns = stats, .rows = rows })) continue;
+                if (prune.canSkip(prune_state.allocator(), flt, .{ .columns = stats, .rows = rows, .tz = tz })) continue;
             }
             if (rows == 0) continue;
             if (reader == .io and file == null) {
@@ -162,8 +163,9 @@ fn rowGroupStats(a: std.mem.Allocator, f: bound.ParquetFile, g: usize, source: b
         };
         const b = parquet.metadata.bounds(rg.columns[s.leaf].statistics, s);
         st.* = .{
-            .min = if (b.min) |v| types.value.convert(a, v, s.type, t) catch null else null,
-            .max = if (b.max) |v| types.value.convert(a, v, s.type, t) catch null else null,
+            // File types widen to table types; no zone is involved.
+            .min = if (b.min) |v| types.value.convert(a, v, s.type, t, .{}) catch null else null,
+            .max = if (b.max) |v| types.value.convert(a, v, s.type, t, .{}) catch null else null,
             .null_count = b.null_count,
         };
     }
@@ -236,7 +238,7 @@ test "scan pushes every row in batches per row group, without leaks" {
     const source = try memorySource(a, "many_rows.parquet", bytes, &.{ true, true }, &d);
     var sink: CountingSink = .{};
     const column_types = [_]types.SqlType{ .bigint, .varchar };
-    try push(testing.allocator, .{ .memory = &.{bytes} }, source, &column_types, null, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch });
+    try push(testing.allocator, .{ .memory = &.{bytes} }, source, &column_types, null, .{}, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch });
     try testing.expectEqual(5000, sink.rows);
     try testing.expectEqual(4999 * 5000 / 2, sink.sum);
     try testing.expectEqual(715, sink.nulls); // multiples of 7 in 0..4999
@@ -254,7 +256,7 @@ test "columns not read are NULL" {
     const source = try memorySource(a, "many_rows.parquet", bytes, &.{ true, false }, &d);
     var sink: CountingSink = .{};
     const column_types = [_]types.SqlType{ .bigint, .varchar };
-    try push(testing.allocator, .{ .memory = &.{bytes} }, source, &column_types, null, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch });
+    try push(testing.allocator, .{ .memory = &.{bytes} }, source, &column_types, null, .{}, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch });
     try testing.expectEqual(5000, sink.nulls);
 }
 
@@ -273,12 +275,12 @@ test "a pruned row group is never read" {
     const k: bound.Expr = .{ .type = .bigint, .span = .{ .start = 0, .end = 0 }, .kind = .{ .constant = .{ .int = 3 } } };
     const lt: bound.Expr = .{ .type = .boolean, .span = .{ .start = 0, .end = 0 }, .kind = .{ .compare = .{ .op = .lt, .left = &n, .right = &k } } };
     var sink: CountingSink = .{};
-    try push(testing.allocator, .{ .memory = &.{bytes} }, source, &column_types, &lt, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch });
+    try push(testing.allocator, .{ .memory = &.{bytes} }, source, &column_types, &lt, .{}, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch });
     // The filter itself runs later; the scan pushes the first row group.
     try testing.expectEqual(1000, sink.rows);
     // Without a filter, the garbage is read and fails.
     sink = .{};
-    try testing.expectError(error.Sql, push(testing.allocator, .{ .memory = &.{bytes} }, source, &column_types, null, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch }));
+    try testing.expectError(error.Sql, push(testing.allocator, .{ .memory = &.{bytes} }, source, &column_types, null, .{}, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch }));
     try testing.expectEqual(types.Category.io, d.category);
 }
 
@@ -294,7 +296,7 @@ test "a stop from the sink ends the scan before the next row group" {
     const source = try memorySource(a, "pruning.parquet", bytes, &read, &d);
     const column_types = [_]types.SqlType{ .bigint, .varchar, .double, types.sql_type.decimal(38, 10), .boolean, .integer, .smallint, .bigint, types.sql_type.decimal(20, 0), .real, .date, .timestamp, .time };
     var sink: CountingSink = .{ .stop_after = 1 };
-    try push(testing.allocator, .{ .memory = &.{bytes} }, source, &column_types, null, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch });
+    try push(testing.allocator, .{ .memory = &.{bytes} }, source, &column_types, null, .{}, &d, .{ .ctx = &sink, .push = CountingSink.pushBatch });
     try testing.expectEqual(1, sink.batches);
     try testing.expectEqual(@min(1000, vector.batch_size), sink.rows);
     // Over two files, a stop in the first one never reads the second.
@@ -302,6 +304,6 @@ test "a stop from the sink ends the scan before the next row group" {
     two[0] = source.files[0];
     two[1] = source.files[0];
     var stops: CountingSink = .{ .stop_after = 1 };
-    try push(testing.allocator, .{ .memory = &.{ bytes, bytes } }, .{ .files = two, .read = &read, .filename = null }, &column_types, null, &d, .{ .ctx = &stops, .push = CountingSink.pushBatch });
+    try push(testing.allocator, .{ .memory = &.{ bytes, bytes } }, .{ .files = two, .read = &read, .filename = null }, &column_types, null, .{}, &d, .{ .ctx = &stops, .push = CountingSink.pushBatch });
     try testing.expectEqual(1, stops.batches);
 }

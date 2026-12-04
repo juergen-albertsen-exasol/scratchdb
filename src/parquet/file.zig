@@ -1639,7 +1639,31 @@ test "temporal.parquet: every unit, rounding and the range" {
     const ts_ns = try t.readAll(6, 3);
     // 1969-12-31 23:59:59.999999500 rounds up to 1970.
     try testing.expectEqual(0, ts_ns.out.data.i64[1]);
-    try testing.expect(t.file.columns[7].kind == .unsupported);
+    // Adjusted to UTC: an instant (design D10 of time-zones).
+    try testing.expect(t.file.columns[7].kind.supported.type == .timestamptz);
+    const ts_utc = try t.readAll(7, 3);
+    try testing.expectEqual(dt.daysFromCivil(2024, 1, 15) * dt.day_us + 10 * dt.hour_us, ts_utc.out.data.i64[0]);
+}
+
+test "zoned.parquet: instants, legacy timestamps and UTC times" {
+    var t: TestFile = undefined;
+    try openFixture(&t, "zoned.parquet", @embedFile("fixtures/zoned.parquet"));
+    defer t.deinit();
+    const dt = types.datetime;
+    const noon = dt.daysFromCivil(2024, 7, 1) * dt.day_us + 12 * dt.hour_us;
+    // ts, ts_ms, ts_ns, t_utc, legacy_ms, legacy_us, h
+    const want = [_]types.SqlType{ .timestamptz, .timestamptz, .timestamptz, .time, .timestamptz, .timestamptz };
+    for (want, 0..) |w, c| try testing.expect(t.file.columns[c].kind.supported.type.eql(w));
+    try testing.expect(t.file.columns[6].kind == .unsupported);
+    const legacy_ms = try t.readAll(4, 3);
+    try testing.expectEqual(noon + 123_000, legacy_ms.out.data.i64[0]);
+    try testing.expectEqual(0, legacy_ms.out.data.i64[1]);
+    try testing.expect(!legacy_ms.valid[2]);
+    const legacy_us = try t.readAll(5, 3);
+    try testing.expectEqual(noon + 123_456, legacy_us.out.data.i64[0]);
+    try testing.expectEqual(-dt.second_us, legacy_us.out.data.i64[1]);
+    const t_utc = try t.readAll(3, 3);
+    try testing.expectEqual(10 * dt.hour_us + 1_500_000, t_utc.out.data.i64[0]);
 }
 
 test "temporal_range.parquet: values outside the range fail with execution" {

@@ -112,3 +112,73 @@ SELECT make_date(s, 1, 1) FROM (VALUES ('2024')) AS t(s)
 
 query error Error \[execution\]: .*out of range
 SELECT date_trunc('decade', DATE '0005-06-01')
+
+# Scenario: Fields of timestamps with time zone
+# (PostgreSQL 18 gives the same; DuckDB 2.0.1 the same fields)
+statement ok
+SET TimeZone = 'America/New_York'
+
+query IIIIIRI
+SELECT EXTRACT(hour FROM x) AS a, EXTRACT(day FROM x) AS b, EXTRACT(timezone FROM x) AS c, EXTRACT(timezone_hour FROM x) AS d, EXTRACT(timezone_minute FROM x) AS e, EXTRACT(epoch FROM x) AS f, date_part('timezone', TIMESTAMPTZ '2024-01-01 12:00+00') AS g FROM (VALUES (TIMESTAMPTZ '2024-07-01 02:00+00')) AS t(x)
+----
+22 30 -14400 -4 0 1719799200.000000 -18000
+
+statement ok
+SET TimeZone = 'Asia/Kolkata'
+
+query IIR
+SELECT EXTRACT(timezone_hour FROM TIMESTAMPTZ '2024-07-01 00:00+00') AS h, EXTRACT(timezone_minute FROM TIMESTAMPTZ '2024-07-01 00:00+00') AS i, EXTRACT(epoch FROM TIMESTAMPTZ '2024-07-01 02:00+00') AS j
+----
+5 30 1719799200.000000
+
+# Negative offsets with minutes keep the sign in both parts
+statement ok
+SET TimeZone = '-03:30'
+
+query III
+SELECT EXTRACT(timezone FROM x), EXTRACT(timezone_hour FROM x), EXTRACT(timezone_minute FROM x) FROM (VALUES (TIMESTAMPTZ '2024-07-01 00:00+00')) AS t(x)
+----
+-12600 -3 -30
+
+# Scenario: date_trunc of timestamps with time zone
+# (PostgreSQL 18 and DuckDB 2.0.1 give the same)
+statement ok
+SET TimeZone = 'America/New_York'
+
+query ???T
+SELECT date_trunc('day', TIMESTAMPTZ '2024-07-01 02:00+00') AS a, date_trunc('month', TIMESTAMPTZ '2024-03-15 12:00') AS b, date_trunc('hour', TIMESTAMPTZ '2024-11-03 01:30-05') AS c, typeof(date_trunc('day', TIMESTAMPTZ '2024-07-01 02:00+00')) AS d
+----
+2024-06-30 00:00:00-04 2024-03-01 00:00:00-05 2024-11-03 01:00:00-05 TIMESTAMP WITH TIME ZONE
+
+# Per row
+query ?
+SELECT date_trunc('day', x) FROM (VALUES (TIMESTAMPTZ '2024-07-01 02:00+00'), (TIMESTAMPTZ '2024-03-10 12:00'), (NULL)) AS t(x)
+----
+2024-06-30 00:00:00-04
+2024-03-10 00:00:00-05
+NULL
+
+# Scenario: make_timestamptz
+statement ok
+SET TimeZone = 'UTC'
+
+query ???T
+SELECT make_timestamptz(2024, 7, 1, 12, 0, 0) AS a, make_timestamptz(2024, 7, 1, 12, 0, 0.5, 'Europe/Berlin') AS b, make_timestamptz(2024, 7, 1, 12, 0, 0, NULL) AS c, typeof(make_timestamptz(2024, 7, 1, 12, 0, 0)) AS d
+----
+2024-07-01 12:00:00+00 2024-07-01 10:00:00.5+00 NULL TIMESTAMP WITH TIME ZONE
+
+query error Error \[execution\]: .*make_timestamptz
+SELECT make_timestamptz(2024, 2, 30, 12, 0, 0)
+
+# Scenario: Zone fields of other types
+query error Error \[binding\]: .*timezone.*TIMESTAMP
+SELECT EXTRACT(timezone FROM TIMESTAMP '2024-07-01 12:00')
+
+query error Error \[execution\]: .*Mars/Olympus
+SELECT make_timestamptz(2024, 7, 1, 12, 0, 0, 'Mars/Olympus')
+
+query error Error \[binding\]: .*timezone_hour.*TIME
+SELECT EXTRACT(timezone_hour FROM TIME '10:00')
+
+query error Error \[binding\]: .*timezone.*INTERVAL
+SELECT date_part('timezone', INTERVAL '1 hour')

@@ -13,12 +13,14 @@ const plan = @import("../plan.zig");
 const exec = @import("../exec.zig");
 const AccountingAllocator = @import("accounting.zig").AccountingAllocator;
 const Extensions = @import("extensions.zig").Extensions;
+pub const settings = @import("settings.zig");
 
 const Vector = exec.vector.Vector;
 const Batch = exec.vector.Batch;
 pub const Column = plan.bound.Column;
 pub const Value = types.Value;
 pub const Category = types.Category;
+pub const Zone = types.Zone;
 
 pub const Database = struct {
     accounting: AccountingAllocator,
@@ -29,17 +31,45 @@ pub const Database = struct {
     /// Type names and the types added at runtime (design D3 of
     /// numeric-types).
     types: types.TypeRegistry = .{},
+    /// The zoneinfo directory and the zones loaded from it (design D3 of
+    /// time-zones).
+    zones: types.Zones,
+    /// The settings new sessions start with.
+    defaults: settings.Settings,
+
+    /// How a database is opened (design D4 of time-zones).
+    pub const Options = struct {
+        /// The operating system's time zone database; must outlive the
+        /// database.
+        zoneinfo_dir: []const u8 = "/usr/share/zoneinfo",
+        /// The time zone new sessions start in; a name that is no zone
+        /// falls back to `UTC`.
+        time_zone: []const u8 = "UTC",
+    };
 
     /// `backing` provides all memory; the database counts what it uses.
-    /// `io` is used to read files.
-    pub fn init(backing: std.mem.Allocator, io: std.Io) Database {
-        return .{ .accounting = .init(backing), .io = io };
+    /// `io` is used to read files and the clock. The result must not be
+    /// copied once sessions use it.
+    pub fn init(backing: std.mem.Allocator, io: std.Io, options: Options) Database {
+        var db: Database = .{
+            .accounting = .init(backing),
+            .io = io,
+            .zones = undefined,
+            .defaults = .{ .time_zone = .utc },
+        };
+        // The zones' arena allocates through `backing`: the accounting
+        // allocator would point into this function's copy of the database.
+        db.zones = .init(backing, io, options.zoneinfo_dir);
+        db.defaults.time_zone = db.zones.lookup(options.time_zone) catch .utc;
+        return db;
     }
 
-    /// Frees the registries and closes the loaded extensions' libraries.
+    /// Frees the registries and zones and closes the loaded extensions'
+    /// libraries.
     pub fn deinit(db: *Database) void {
         db.extensions.deinit(db.allocator());
         db.types.deinit(db.allocator());
+        db.zones.deinit();
         db.* = undefined;
     }
 
@@ -53,7 +83,7 @@ pub const Database = struct {
     }
 
     pub fn session(db: *Database) Session {
-        return .{ .db = db };
+        return .{ .db = db, .settings = db.defaults };
     }
 };
 
@@ -62,6 +92,9 @@ pub const Result = struct {
     columns: []const Column,
     batches: []const Batch,
     row_count: usize,
+    /// The zone `TIMESTAMP WITH TIME ZONE` values are shown in: the
+    /// session's when the statement ran.
+    time_zone: Zone = .utc,
 
     pub fn deinit(r: *Result) void {
         r.arena.deinit();
@@ -139,6 +172,8 @@ pub fn completeScript(text: []const u8) usize {
 
 pub const Session = struct {
     db: *Database,
+    /// `SET` changes them for the session's later statements.
+    settings: settings.Settings,
 
     /// Executes one statement. Only running out of memory while reporting a
     /// failure is returned as an error.
@@ -149,11 +184,11 @@ pub const Session = struct {
         const a = statement_arena.allocator();
         var d: types.Diagnostic = .{ .arena = a };
 
-        var result: Result = .{ .arena = .init(gpa), .columns = &.{}, .batches = &.{}, .row_count = 0 };
+        var result: Result = .{ .arena = .init(gpa), .columns = &.{}, .batches = &.{}, .row_count = 0, .time_zone = s.settings.time_zone };
         var ok = false;
         defer if (!ok) result.deinit();
 
-        runStatement(s.db, a, text, &d, &result) catch |err| switch (err) {
+        runStatement(s, a, text, &d, &result) catch |err| switch (err) {
             error.Sql => return fail(gpa, d.category, d.message, d.hint),
             // Reporting must not allocate: memory has just run out.
             error.OutOfMemory => return .{ .failure = .{ .arena = .init(gpa), .category = .resources, .message = "out of memory", .hint = null } },
@@ -172,7 +207,8 @@ fn fail(gpa: std.mem.Allocator, category: Category, message: []const u8, hint: ?
     return .{ .failure = f };
 }
 
-fn runStatement(db: *Database, a: std.mem.Allocator, text: []const u8, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+    const db = s.db;
     const gpa = db.allocator();
     const io = db.io;
     var failure: sql.parser.Failure = .{};
@@ -187,16 +223,57 @@ fn runStatement(db: *Database, a: std.mem.Allocator, text: []const u8, d: *types
         .query => {},
         // A result without columns and rows.
         .load => |l| return db.extensions.load(gpa, io, l.path, d),
+        .set => |set| return settings.set(&db.zones, &s.settings, &db.defaults, set, d),
+        .reset => |r| return settings.reset(&s.settings, &db.defaults, r.name, d),
+        .show => |show| return showSetting(s, show.name, d, result),
     }
-    const p = try plan.binder.bind(a, .{ .io = io, .functions = &db.extensions.registry, .types = &db.types }, text, statement, d);
+    // The statement's start and zone (design D5 of time-zones): one instant
+    // and one zone for every part of the statement.
+    const now = @divFloor(std.Io.Clock.real.now(io).nanoseconds, 1000);
+    const env: plan.binder.Env = .{
+        .io = io,
+        .functions = &db.extensions.registry,
+        .types = &db.types,
+        .time_zone = s.settings.time_zone,
+        .zones = &db.zones,
+        .now = @intCast(now),
+        .settings = .{ .ctx = s, .value = settingValue },
+    };
+    const p = try plan.binder.bind(a, env, text, statement, d);
     const ra = result.arena.allocator();
     const columns = try ra.alloc(Column, p.query.columns.len);
     for (columns, p.query.columns) |*c, src| c.* = .{ .name = try ra.dupe(u8, src.name), .type = src.type };
     result.columns = columns;
 
     var sink: ResultSink = .{ .result = result };
-    try exec.pipeline.run(gpa, .{ .io = io }, &p, d, sink.asSink());
+    try exec.pipeline.run(gpa, .{ .io = io, .time_zone = s.settings.time_zone, .zones = &db.zones }, &p, d, sink.asSink());
     result.batches = sink.batches.items;
+}
+
+/// `current_setting(name)` for the binder: the value as text, or a
+/// `binding` failure for an unknown name.
+fn settingValue(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, d: *types.Diagnostic) error{ Sql, OutOfMemory }![]const u8 {
+    const s: *Session = @ptrCast(@alignCast(ctx));
+    return settings.value(a, &s.settings, try settings.findOrFail(name, d));
+}
+
+/// `SHOW name`: one row of the `VARCHAR` columns `name` and `value`.
+fn showSetting(s: *Session, name: []const u8, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+    const setting = try settings.findOrFail(name, d);
+    const ra = result.arena.allocator();
+    const columns = try ra.alloc(Column, 2);
+    columns[0] = .{ .name = "name", .type = .varchar };
+    columns[1] = .{ .name = "value", .type = .varchar };
+    const vectors = try ra.alloc(Vector, 2);
+    vectors[0] = try Vector.init(ra, .varchar, 1);
+    try vectors[0].set(ra, 0, .{ .varchar = setting.name() });
+    vectors[1] = try Vector.init(ra, .varchar, 1);
+    try vectors[1].set(ra, 0, .{ .varchar = try settings.value(ra, &s.settings, setting) });
+    const batches = try ra.alloc(Batch, 1);
+    batches[0] = .{ .len = 1, .columns = vectors };
+    result.columns = columns;
+    result.batches = batches;
+    result.row_count = 1;
 }
 
 /// Copies every pushed batch into the result's arena.
@@ -252,7 +329,7 @@ fn expectColumns(s: *Session, text: []const u8, expected: []const u8) !void {
 }
 
 test "results have named, typed columns and rows" {
-    var db = Database.init(testing.allocator, testing.io);
+    var db = Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
     var s = db.session();
     var outcome = try s.execute("SELECT y, x FROM (VALUES (1, 'a'), (2, 'a string longer than twelve')) AS t(x, y)");
@@ -269,7 +346,7 @@ test "results have named, typed columns and rows" {
 }
 
 test "column names and types through the session API" {
-    var db = Database.init(testing.allocator, testing.io);
+    var db = Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
     var s = db.session();
     // query-execution: Empty result keeps its columns
@@ -294,7 +371,7 @@ test "column names and types through the session API" {
 }
 
 test "failures carry category, message and hint" {
-    var db = Database.init(testing.allocator, testing.io);
+    var db = Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
     var s = db.session();
     const cases = [_]struct { text: []const u8, category: Category, fragment: []const u8, hint: ?[]const u8 }{
@@ -319,9 +396,80 @@ test "failures carry category, message and hint" {
     try testing.expect(std.mem.startsWith(u8, w.buffered(), "Error [execution]: division by zero in 1 / 0\nHint: "));
 }
 
+fn expectText(s: *Session, text: []const u8, expected: []const u8) !void {
+    var outcome = try s.execute(text);
+    defer outcome.deinit();
+    switch (outcome) {
+        .failure => |f| {
+            std.debug.print("{s}: {f}\n", .{ text, &f });
+            return error.TestUnexpectedResult;
+        },
+        .result => |*r| {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            var it = r.rows();
+            try testing.expect(it.next());
+            try testing.expectEqualStrings(expected, try types.value.toText(arena.allocator(), it.value(0), r.columns[0].type, r.time_zone));
+            try testing.expect(!it.next());
+        },
+    }
+}
+
+test "settings are per session" {
+    // sql-admin spec, "Settings are per session"; SET returns no columns
+    // and no rows, SHOW the columns name and value.
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var one = db.session();
+    var two = db.session();
+    {
+        var outcome = try one.execute("SET TimeZone = 'Asia/Tokyo'");
+        defer outcome.deinit();
+        try testing.expectEqual(0, outcome.result.columns.len);
+        try testing.expectEqual(0, outcome.result.row_count);
+    }
+    try expectColumns(&one, "SHOW TimeZone", "name VARCHAR | value VARCHAR");
+    try expectText(&one, "SELECT current_setting('TimeZone')", "Asia/Tokyo");
+    try expectText(&two, "SELECT current_setting('TimeZone')", "UTC");
+    // A database opened with another default.
+    var tokyo = Database.init(testing.allocator, testing.io, .{ .time_zone = "Asia/Tokyo" });
+    defer tokyo.deinit();
+    var three = tokyo.session();
+    try expectText(&three, "SELECT TIMESTAMPTZ '2024-07-01 12:00+00'", "2024-07-01 21:00:00+09");
+    // An unknown default falls back to UTC.
+    var nowhere = Database.init(testing.allocator, testing.io, .{ .time_zone = "Nowhere/City" });
+    defer nowhere.deinit();
+    var four = nowhere.session();
+    try expectText(&four, "SELECT current_setting('TimeZone')", "UTC");
+}
+
+test "without a time zone database" {
+    // sql-types spec, "Without a time zone database": offsets and UTC work,
+    // names fail with a message naming the directory.
+    var db = Database.init(testing.allocator, testing.io, .{ .zoneinfo_dir = ".zig-cache/tmp/no-such-zoneinfo" });
+    defer db.deinit();
+    var s = db.session();
+    try expectText(&s, "SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE '+02:00'", "2024-07-01 14:00:00");
+    try expectText(&s, "SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE 'UTC'", "2024-07-01 12:00:00");
+    var outcome = try s.execute("SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE 'Europe/Berlin'");
+    defer outcome.deinit();
+    try testing.expectEqual(Category.execution, outcome.failure.category);
+    try testing.expect(std.mem.indexOf(u8, outcome.failure.message, "Europe/Berlin") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.failure.message, ".zig-cache/tmp/no-such-zoneinfo") != null);
+}
+
+test "AT TIME ZONE binds tighter than + and leaves AT a name" {
+    // query-execution spec, "Precedence": the column names.
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    try expectColumns(&s, "SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE 'Europe/Berlin' + INTERVAL '1 hour' AS a, x at FROM (VALUES (1)) AS t(x)", "a TIMESTAMP | at BIGINT");
+    try expectText(&s, "SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE 'Europe/Berlin' + INTERVAL '1 hour'", "2024-07-01 15:00:00");
+}
+
 test "a type added at runtime" {
     // Design D3 of numeric-types: only Zig code adds types in this step.
-    var db = Database.init(testing.allocator, testing.io);
+    var db = Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
     _ = try db.types.add(db.allocator(), "label", .varchar);
     try testing.expectError(error.NameTaken, db.types.add(db.allocator(), "INTEGER", .bigint));
@@ -351,7 +499,7 @@ test "a type added at runtime" {
 }
 
 test "statement memory is released" {
-    var db = Database.init(testing.allocator, testing.io);
+    var db = Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
     var s = db.session();
     try testing.expectEqual(0, db.bytesUsed());
@@ -372,7 +520,7 @@ test "running out of memory is a resources failure" {
     var saw_resources = false;
     while (fail_index < 200) : (fail_index += 7) {
         var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
-        var db = Database.init(failing.allocator(), testing.io);
+        var db = Database.init(failing.allocator(), testing.io, .{});
         var s = db.session();
         var outcome = s.execute("SELECT x * 2 FROM (VALUES (1), (2), (3)) AS t(x)") catch continue;
         defer outcome.deinit();

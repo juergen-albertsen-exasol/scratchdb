@@ -478,7 +478,7 @@ const Count = struct {
         const c: *Count = @ptrCast(@alignCast(ctx));
         if (c.out.rows == 0 and batch.len > 0) {
             const v = batch.columns[0].get(0);
-            c.out.first = if (v == .null) "NULL" else try types.value.toText(c.a, v, c.column_type);
+            c.out.first = if (v == .null) "NULL" else try types.value.toText(c.a, v, c.column_type, .utc);
         }
         c.out.rows += batch.len;
         return .more;

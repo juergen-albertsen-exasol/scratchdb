@@ -25,7 +25,7 @@ fn loadHello(s: *scratchdb.Session) !void {
 }
 
 test "Every session of the database sees the function" {
-    var db = scratchdb.Database.init(testing.allocator, testing.io);
+    var db = scratchdb.Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
     var first = db.session();
     var second = db.session();
@@ -41,9 +41,9 @@ test "Every session of the database sees the function" {
 }
 
 test "Another database does not see the function" {
-    var loaded = scratchdb.Database.init(testing.allocator, testing.io);
+    var loaded = scratchdb.Database.init(testing.allocator, testing.io, .{});
     defer loaded.deinit();
-    var other = scratchdb.Database.init(testing.allocator, testing.io);
+    var other = scratchdb.Database.init(testing.allocator, testing.io, .{});
     defer other.deinit();
     var s = loaded.session();
     try loadHello(&s);
@@ -87,7 +87,7 @@ fn firstText(s: *scratchdb.Session, sql: []const u8, expect_failure: bool) ![]u8
 // which fails the test on a leak) and is freed after success and after an
 // error.
 test "Extension aggregates free their states after success and errors" {
-    var db = scratchdb.Database.init(testing.allocator, testing.io);
+    var db = scratchdb.Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
     var s = db.session();
     try loadHello(&s);

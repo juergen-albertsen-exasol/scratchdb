@@ -271,13 +271,13 @@ build.zig.zon         # package manifest: Zig version, dependencies
 src/root.zig          # scratchdb library: public API (Database, Session, Result)
 src/main.zig          # the single scratchdb binary: calls cli.run
 src/extension/        # the scratchdb-extension package: C boundary to extensions (host function table, Arrow C Data Interface) and the Zig wrapper extension authors use (imports: std)
-src/types/            # SQL types, decimal arithmetic, value text, scalar casts (imports: std)
+src/types/            # SQL types, decimal arithmetic, dates and times, time zones (TZif reader, POSIX rules, zone cache), value text, scalar casts (imports: std)
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
 src/parquet/          # Parquet reader: Thrift compact protocol, metadata, statistics and type mapping, codecs (Snappy, gzip, zstd), levels, dictionary and delta decoders, column readers (imports: types)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
 src/exec/             # vectors, batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions (imports: types, parquet, fs, plan, extension)
-src/session/          # Database, Session, Result, diagnostics, accounting allocator, extension loader (imports: all above)
+src/session/          # Database, Session, Result, diagnostics, accounting allocator, extension loader, settings (SET/SHOW/RESET), the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
@@ -305,7 +305,9 @@ only `std`), used by `plan`, `exec` and `session`, and is also the
 Prerequisites: Zig 0.17.1 exactly (`brew install zig`; `minimum_zig_version`
 in `build.zig.zon`) and the `openspec` CLI (`npm install -g
 @fission-ai/openspec`). For `zig build fixtures` and `zig build compat` only: [`uv`](https://docs.astral.sh/uv/)
-(`brew install uv`); for `zig build compat` also a
+(`brew install uv`), and for `zig build fixtures` also `zic` (macOS and
+Linux distributions ship it; it compiles the test zone in
+`testdata/zoneinfo-src/`); for `zig build compat` also a
 JDK (`brew install openjdk`), plus network access to fetch ADBC, pyarrow and
 the Flight SQL JDBC jar. `zig build
 compat` needs `scratchdb serve`, which the Zig engine does not have yet.
@@ -751,7 +753,36 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    (ignoring `stop`) and pushes them to each reference.
 7. The session's result sink copies batches into the `Result`'s arena; the
    statement's arena is freed.
-8. `LOAD '<path>'` is not bound: `session/extensions.zig` opens the file
+8. `SET`, `SHOW` and `RESET` are not bound (nor is `LOAD`, below): `session/settings.zig`
+   runs them against `Session.settings` (today only `TimeZone`, a
+   `types.Zone`; names case-insensitive; `SET` takes a string literal, or
+   `DEFAULT`, `LOCAL` for `SET TIME ZONE`). `SHOW` returns one row of
+   `name`, `value`. Before binding a query, `runStatement` reads the real
+   clock once (`std.Io.Clock.real`, microseconds) and takes the session's
+   zone; `binder.Env` gets `time_zone`, `zones` (the `Database`'s
+   `types.Zones`), `now` and a `settings` callback (`current_setting`),
+   `pipeline.Env` the zone and zones, every `eval.Context` (also those of
+   aggregation, joins and windows) a `timezone.Context`, and the `Result`
+   its `time_zone` for output. The clock words (`current_timestamp`,
+   `localtimestamp`, `current_date`: names that are no column, checked
+   last in `columnRef`), `now()` and `current_setting` fold to constants.
+   `TIMESTAMP WITH TIME ZONE` (`SqlType.timestamptz`) is UTC microseconds
+   in an `i64`, so compare, sort, hash and join need nothing new; every
+   conversion between it and `DATE`/`TIMESTAMP`/`TIME` is an explicit
+   `cast` node (also for common types), folded with `b.env.tz()` or run
+   per row by `eval.castInZone` with a `timezone.Cursor`; value text,
+   `value.convert` and `value.toText` take the zone. `AT TIME ZONE` and
+   `timezone()` bind to `.at_time_zone`, `make_timestamptz` to its own
+   function; a constant zone is resolved into `call.zone` at bind time
+   (unknown: `execution`), otherwise looked up per batch (`ZoneMap`).
+   `tstz ± interval` (`tstz_add`/`tstz_sub`) and `RANGE` bounds over
+   `TIMESTAMPTZ` keys go through `timezone.addInterval` (months and days on
+   the local calendar); `tstz - tstz` is `ts_diff` on UTC values.
+   `types.Zones.lookup` resolves `UTC`/`Z`/ISO offsets without files, then
+   validates the name and reads `<zoneinfo>/<name>`, matching each path
+   component exactly or, if there is exactly one, case-insensitively; the
+   rules are cached for the database's life.
+9. `LOAD '<path>'` is not bound: `session/extensions.zig` opens the file
    with `dlopen`, compares its `scratchdb_extension_build_id` with ours,
    then calls its `scratchdb_extension_init` with the host table;
    registrations are validated as they arrive and added to the
@@ -857,6 +888,17 @@ Pitfalls:
 - **`builtin.link_libc` on macOS:** true for every native macOS build
   (libSystem), so the extension loader is compiled in; only the static
   musl build lacks it.
+- **Zone files and case:** macOS file systems are case-insensitive, so
+  opening `europe/berlin` succeeds and would show the wrong spelling;
+  `Zones` resolves names component by component against directory
+  listings instead. `/etc/localtime` on macOS links to
+  `/var/db/timezone/zoneinfo/<zone>`, so the zone is the part after the
+  last `zoneinfo/`. `zic -b slim` files end their transitions early: later
+  instants need the footer's POSIX rule, whose times may be negative or
+  beyond 24 hours.
+- **`Database` is returned by value:** anything set up in `Database.init`
+  must not capture `&db.accounting`; the zone cache therefore allocates
+  through the backing allocator.
 - **No `**` operator:** Zig 0.17 has no array repetition operator (`"ab" ** 3`
   is a syntax error); build repeated strings with a comptime loop.
 - **Terminal mode switches keep input:** the shell enters raw mode per

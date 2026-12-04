@@ -611,7 +611,7 @@ fn boundValue(bytes: []const u8, s: Column.Supported) ?types.Value {
             if (v >= limit or v <= -limit) return null;
             return .{ .decimal = v };
         },
-        .null, .added, .date, .time, .timestamp, .interval => return null,
+        .null, .added, .date, .time, .timestamp, .timestamptz, .interval => return null,
     }
 }
 
@@ -1031,9 +1031,11 @@ fn mapTemporal(a: std.mem.Allocator, name: []const u8, t: SqlType, physical: Phy
     return .{ .sql = t };
 }
 
+/// A time or timestamp of a unit. Timestamps adjusted to UTC are instants
+/// (`TIMESTAMP WITH TIME ZONE`); times adjusted to UTC are read as `TIME`,
+/// the time of day in UTC (design D10 of time-zones).
 fn mapTime(a: std.mem.Allocator, comptime what: []const u8, t: TimeType, physical: PhysicalType) error{OutOfMemory}!Mapped {
-    const sql: SqlType = if (comptime std.mem.eql(u8, what, "TIME")) .time else .timestamp;
-    if (t.utc) return .{ .unsupported = try std.fmt.allocPrint(a, what ++ "({s}) adjusted to UTC (read as " ++ what ++ " WITH TIME ZONE from step 5.3)", .{unitName(t.unit)}) };
+    const sql: SqlType = if (comptime std.mem.eql(u8, what, "TIME")) .time else if (t.utc) .timestamptz else .timestamp;
     const name = try std.fmt.allocPrint(a, what ++ "({s})", .{unitName(t.unit)});
     return switch (t.unit) {
         .unknown => .{ .unsupported = name },
@@ -1064,13 +1066,13 @@ fn mapType(a: std.mem.Allocator, e: SchemaElement, physical: PhysicalType) error
         .utf8 => if (physical == .byte_array) .{ .sql = .varchar } else .{ .unsupported = try std.fmt.allocPrint(a, "UTF8 on {s}", .{physical.name()}) },
         .decimal => mapDecimal(a, e, physical, e.precision orelse -1, e.scale orelse 0),
         .int_8, .int_16, .int_32, .int_64, .uint_8, .uint_16, .uint_32, .uint_64 => mapInteger(a, intAnnotation(e).?, physical),
-        // The legacy times and timestamps count as naive (design D10 of
-        // dates-and-times; step 5.3 may retype them).
+        // The legacy timestamps are adjusted to UTC by the format's
+        // definition: instants (design D10 of time-zones).
         .date => mapTemporal(a, "DATE", .date, physical, .int32),
         .time_millis => mapTemporal(a, "TIME(MILLIS)", .time, physical, .int32),
         .time_micros => mapTemporal(a, "TIME(MICROS)", .time, physical, .int64),
-        .timestamp_millis => mapTemporal(a, "TIMESTAMP(MILLIS)", .timestamp, physical, .int64),
-        .timestamp_micros => mapTemporal(a, "TIMESTAMP(MICROS)", .timestamp, physical, .int64),
+        .timestamp_millis => mapTemporal(a, "TIMESTAMP(MILLIS)", .timestamptz, physical, .int64),
+        .timestamp_micros => mapTemporal(a, "TIMESTAMP(MICROS)", .timestamptz, physical, .int64),
         .@"enum" => .{ .unsupported = "ENUM" },
         .json => .{ .unsupported = "JSON" },
         .bson => .{ .unsupported = "BSON" },
@@ -1246,11 +1248,14 @@ test "type mapping: dates, times and timestamps" {
         .{ .physical = .int64, .logical = .{ .timestamp = .{ .unit = .millis, .utc = false } }, .want = .timestamp, .temporal = .ts_ms },
         .{ .physical = .int64, .logical = .{ .timestamp = .{ .unit = .micros, .utc = false } }, .want = .timestamp, .temporal = .ts_us },
         .{ .physical = .int64, .logical = .{ .timestamp = .{ .unit = .nanos, .utc = false } }, .want = .timestamp, .temporal = .ts_ns },
-        .{ .physical = .int64, .converted = .timestamp_millis, .want = .timestamp, .temporal = .ts_ms },
-        .{ .physical = .int64, .converted = .timestamp_micros, .want = .timestamp, .temporal = .ts_us },
+        .{ .physical = .int64, .converted = .timestamp_millis, .want = .timestamptz, .temporal = .ts_ms },
+        .{ .physical = .int64, .converted = .timestamp_micros, .want = .timestamptz, .temporal = .ts_us },
         .{ .physical = .int96, .want = .timestamp, .temporal = .int96 },
-        .{ .physical = .int64, .logical = .{ .timestamp = .{ .unit = .micros, .utc = true } }, .want = null, .name = "TIMESTAMP(MICROS) adjusted to UTC (read as TIMESTAMP WITH TIME ZONE from step 5.3)" },
-        .{ .physical = .int64, .logical = .{ .time = .{ .unit = .micros, .utc = true } }, .want = null, .name = "TIME(MICROS) adjusted to UTC (read as TIME WITH TIME ZONE from step 5.3)" },
+        .{ .physical = .int64, .logical = .{ .timestamp = .{ .unit = .millis, .utc = true } }, .want = .timestamptz, .temporal = .ts_ms },
+        .{ .physical = .int64, .logical = .{ .timestamp = .{ .unit = .micros, .utc = true } }, .want = .timestamptz, .temporal = .ts_us },
+        .{ .physical = .int64, .logical = .{ .timestamp = .{ .unit = .nanos, .utc = true } }, .want = .timestamptz, .temporal = .ts_ns },
+        .{ .physical = .int64, .logical = .{ .time = .{ .unit = .micros, .utc = true } }, .want = .time, .temporal = .time_us },
+        .{ .physical = .int32, .logical = .{ .time = .{ .unit = .millis, .utc = true } }, .want = .time, .temporal = .time_ms },
         .{ .physical = .int64, .logical = .date, .want = null, .name = "DATE on INT64" },
         .{ .physical = .int64, .logical = .{ .time = .{ .unit = .millis, .utc = false } }, .want = null, .name = "TIME(MILLIS) on INT64" },
         .{ .physical = .int32, .converted = .timestamp_millis, .want = null, .name = "TIMESTAMP(MILLIS) on INT32" },
