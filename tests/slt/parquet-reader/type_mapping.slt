@@ -21,19 +21,56 @@ SELECT d1 * 2 AS d12, CAST(d2 AS VARCHAR) AS d2s FROM 'testdata/types.parquet' W
 246.90 0.0001
 
 # Scenario: Unsupported column not used
-query I
-SELECT id FROM 'testdata/events.parquet'
+query ?
+SELECT d FROM 'testdata/temporal.parquet'
 ----
-1
-2
+2024-01-15
+0001-01-01
+NULL
 
 # Scenario: Unsupported column used
-query error Error \[binding\]: .*ts.*TIMESTAMP
-SELECT ts FROM 'testdata/events.parquet'
+# (DuckDB 2.0.1 reads it as TIMESTAMP WITH TIME ZONE, as step 5.3 will)
+query error Error \[binding\]: .*ts_utc.*TIMESTAMP.*WITH TIME ZONE
+SELECT ts_utc FROM 'testdata/temporal.parquet'
 
 # Scenario: Unsupported column through star
-query error Error \[binding\]: .*ts
-SELECT * FROM 'testdata/events.parquet'
+query error Error \[binding\]: .*ts_utc
+SELECT * FROM 'testdata/temporal.parquet'
+
+# Scenario: Timestamp columns
+query I?T
+SELECT id, ts, typeof(ts) FROM 'testdata/events.parquet'
+----
+1 2024-01-01 00:00:00 TIMESTAMP
+2 NULL TIMESTAMP
+
+# Scenario: Date and time columns of every unit
+# (DuckDB 2.0.1 keeps nanoseconds in TIME_NS and TIMESTAMP_NS; cast to
+# TIMESTAMP, 2024-01-15 10:00:00.123456789 rounds to .123457 but
+# 1969-12-31 23:59:59.999999500 becomes 23:59:59.999999)
+query ???????
+SELECT d, t_ms, t_us, t_ns, ts_ms, ts_us, ts_ns FROM 'testdata/temporal.parquet'
+----
+2024-01-15 10:00:01.5 10:00:01.5 10:00:01.500001 2024-01-15 10:00:00.123 2024-01-15 10:00:00.123456 2024-01-15 10:00:00.123457
+0001-01-01 00:00:00 23:59:59.999999 24:00:00 9999-12-31 23:59:59.999 0001-01-01 00:00:00 1970-01-01 00:00:00
+NULL NULL NULL NULL NULL NULL NULL
+
+query TTTTT
+SELECT typeof(d), typeof(t_ms), typeof(t_ns), typeof(ts_ms), typeof(ts_ns) FROM 'testdata/temporal.parquet' LIMIT 1
+----
+DATE TIME TIME TIMESTAMP TIMESTAMP
+
+# Scenario: Values outside the range
+query error Error \[execution\]: .*"d".*out of range
+SELECT d FROM 'testdata/temporal_range.parquet'
+
+query error Error \[execution\]: .*"ts".*out of range
+SELECT ts FROM 'testdata/temporal_range.parquet'
+
+query I
+SELECT count(*) FROM 'testdata/temporal_range.parquet'
+----
+2
 
 # Scenario: Invalid UTF-8 in a string column
 query error Error \[io\]: .*"s".*UTF-8

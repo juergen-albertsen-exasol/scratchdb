@@ -1,0 +1,172 @@
+# spec: openspec/specs/sql-types/spec.md — Interval type, Interval literals, Date and time arithmetic
+#
+# Cases ported from PostgreSQL's regression test src/test/regress/sql/
+# interval.sql and DuckDB's test/sql/types/interval, within the surface of
+# step 5.2. Adapted to the decided differences: DuckDB's value text (not
+# PostgreSQL's "mons" and "-1 days"), no "@" or "ago" forms, no ISO 8601
+# text, no infinity.
+
+# PostgreSQL interval.sql: INTERVAL_TBL as unit text
+query ?
+SELECT f1 FROM (VALUES (INTERVAL '1 minute'), (INTERVAL '5 hour'), (INTERVAL '10 day'), (INTERVAL '34 year'), (INTERVAL '3 months'), (INTERVAL '-14 seconds'), (INTERVAL '1 day 2 hours 3 minutes 4 seconds'), (INTERVAL '6 years'), (INTERVAL '5 months'), (INTERVAL '5 months 12 hours')) AS interval_tbl(f1) ORDER BY f1
+----
+-00:00:14
+00:01:00
+05:00:00
+1 day 02:03:04
+10 days
+3 months
+5 months
+5 months 12:00:00
+6 years
+34 years
+
+# PostgreSQL interval.sql: times with and without a sign (PostgreSQL's
+# '-1 +02:03', a number before a time counting as days, is not ported)
+query ??
+SELECT INTERVAL '-08:00', INTERVAL '-1 days +02:03'
+----
+-08:00:00 -1 day 02:03:00
+
+# PostgreSQL interval.sql: comparisons over INTERVAL_TBL
+query I
+SELECT count(*) FROM (VALUES (INTERVAL '1 minute'), (INTERVAL '5 hour'), (INTERVAL '10 day'), (INTERVAL '34 year'), (INTERVAL '3 months'), (INTERVAL '-14 seconds')) AS interval_tbl(f1) WHERE f1 > INTERVAL '5 hours'
+----
+3
+
+query I
+SELECT count(*) FROM (VALUES (INTERVAL '1 minute'), (INTERVAL '5 hour'), (INTERVAL '10 day'), (INTERVAL '34 year'), (INTERVAL '3 months'), (INTERVAL '-14 seconds')) AS interval_tbl(f1) WHERE f1 = INTERVAL '5 hours'
+----
+1
+
+# PostgreSQL interval.sql: a month is 30 days and a day 24 hours in
+# comparisons
+query ???
+SELECT INTERVAL '1 month' = INTERVAL '30 days', INTERVAL '1 day' = INTERVAL '24 hours', INTERVAL '1 month 1 day' > INTERVAL '30 days 23 hours'
+----
+true true true
+
+# PostgreSQL interval.sql: sum and avg of INTERVAL_TBL-like values
+query ??
+SELECT sum(f1), avg(f1) FROM (VALUES (INTERVAL '1 day'), (INTERVAL '2 days'), (INTERVAL '3 days 06:00')) AS t(f1)
+----
+6 days 06:00:00 2 days 02:00:00
+
+# PostgreSQL interval.sql: multiplication and division carry fractions
+# down (interval_mul, interval_div)
+query ???
+SELECT INTERVAL '1 month' * 0.5, INTERVAL '1 day' * 0.5, INTERVAL '1 month 1 day' / 2
+----
+15 days 12:00:00 15 days 12:00:00
+
+query ??
+SELECT INTERVAL '6 months 3 days' * 2, INTERVAL '1 year' / 12
+----
+1 year 6 days 1 month
+
+query ?
+SELECT INTERVAL '1 hour' / 3
+----
+00:20:00
+
+# PostgreSQL interval.sql: overflow of a part
+query error Error \[type\]: .*2147483648 days
+SELECT INTERVAL '2147483648 days'
+
+query error Error \[type\]: .*-2147483649 days
+SELECT INTERVAL '-2147483649 days'
+
+query error Error \[type\]: .*2147483648 months
+SELECT INTERVAL '2147483648 months'
+
+query error Error \[execution\]: .*overflow
+SELECT INTERVAL '2147483647 days' + INTERVAL '1 day'
+
+query error Error \[execution\]: .*overflow
+SELECT INTERVAL '1 day' * 3000000000
+
+# PostgreSQL interval.sql: the largest parts are values
+query ??
+SELECT INTERVAL '2147483647 days', INTERVAL '-2147483648 days'
+----
+2147483647 days -2147483648 days
+
+# PostgreSQL interval.sql: fields of an interval
+query IIIIII
+SELECT EXTRACT(year FROM i), EXTRACT(month FROM i), EXTRACT(day FROM i), EXTRACT(hour FROM i), EXTRACT(minute FROM i), EXTRACT(microsecond FROM i) FROM (VALUES (INTERVAL '2 years 3 months 4 days 05:06:07.5')) AS t(i)
+----
+2 3 4 5 6 7500000
+
+query IIII
+SELECT EXTRACT(decade FROM INTERVAL '100 y'), EXTRACT(century FROM INTERVAL '100 y'), EXTRACT(millennium FROM INTERVAL '2000 y'), EXTRACT(year FROM INTERVAL '-14 months')
+----
+10 1 2 -1
+
+# PostgreSQL interval.sql: units in many spellings
+query ??????
+SELECT INTERVAL '1 millennium', INTERVAL '2 centuries', INTERVAL '3 decades', INTERVAL '4 yrs', INTERVAL '5 mons', INTERVAL '6 w'
+----
+1000 years 200 years 30 years 4 years 5 months 42 days
+
+query ??
+SELECT INTERVAL '7 d 8 h 9 m 10 s', INTERVAL '11 ms 12 us'
+----
+7 days 08:09:10 00:00:00.011012
+
+# PostgreSQL interval.sql: fractions of larger units
+query ???
+SELECT INTERVAL '0.5 years', INTERVAL '0.1 months', INTERVAL '0.5 weeks'
+----
+6 months 3 days 3 days 12:00:00
+
+# DuckDB test/sql/types/interval/test_interval.test: the standard unit form
+query ????
+SELECT INTERVAL '2' YEAR, INTERVAL '2' MONTH, INTERVAL '2' DAY, INTERVAL '2' HOUR
+----
+2 years 2 months 2 days 02:00:00
+
+query ??
+SELECT INTERVAL '2' MINUTE, INTERVAL '2' SECOND
+----
+00:02:00 00:00:02
+
+# DuckDB test/sql/types/interval/test_interval.test: an expression and a
+# unit
+query ??
+SELECT INTERVAL (1 + 1) YEARS, INTERVAL (2 * 3) MINUTES
+----
+2 years 00:06:00
+
+# DuckDB test/sql/types/interval/test_interval_addition.test: adding
+# intervals to dates and timestamps
+query ??
+SELECT DATE '1992-03-01' + INTERVAL '1' YEAR, DATE '1992-03-01' - INTERVAL '1 month'
+----
+1993-03-01 00:00:00 1992-02-01 00:00:00
+
+query ??
+SELECT TIMESTAMP '1992-01-01 10:00:00' + INTERVAL '1' DAY, TIMESTAMP '1992-01-01 10:00:00' - INTERVAL '10:00'
+----
+1992-01-02 10:00:00 1992-01-01 00:00:00
+
+query ?
+SELECT DATE '1993-03-31' + INTERVAL '1 month'
+----
+1993-04-30 00:00:00
+
+# DuckDB test/sql/types/interval/test_interval_comparison.test: ordering
+# by length (equal lengths here ordered by their text)
+query ?
+SELECT i FROM (VALUES (INTERVAL '30 days'), (INTERVAL '29 days'), (INTERVAL '1 month 1 second'), (INTERVAL '720 hours 1 second')) AS t(i) ORDER BY i, CAST(i AS VARCHAR)
+----
+29 days
+30 days
+1 month 00:00:01
+720:00:01
+
+# DuckDB test/sql/types/interval/test_interval.test: invalid text
+query error Error \[type\]: .*1 years 2 bananas
+SELECT INTERVAL '1 years 2 bananas'
+
+query error Error \[type\]: .*year
+SELECT INTERVAL 'year'

@@ -72,19 +72,25 @@ matched only when the pattern spells them out. Columns are matched by name
 across files; a file without a column gives NULL, and integers, decimals
 and floats widen to a common type without losing values (`TINYINT` to
 `SMALLINT` to `INTEGER` to `BIGINT`, an integer and a decimal to a decimal,
-`REAL` to `DOUBLE`). The virtual column `filename` holds
+`REAL` to `DOUBLE`, a `DATE` to a `TIMESTAMP`). The virtual column `filename` holds
 each row's file (`WHERE filename = 'sales/2024.parquet'`). Partitioned
 directories become columns: `key=value` directories in a path
 (`sales/year=2024/region=eu/part-0.parquet`) give the columns `year` and
-`region` after the file's columns, `BIGINT` when every value is an integer
-and `VARCHAR` otherwise; `__HIVE_DEFAULT_PARTITION__` is NULL and `%XX`
+`region` after the file's columns, `BIGINT` when every value is an integer,
+`DATE` when every value is a date written `2024-01-15`, `TIMESTAMP` when
+values have times (`2024-01-15 10:30:00`), and `VARCHAR` otherwise (date
+partitions were `VARCHAR` before step 5.2; apply string functions to them
+through a `CAST`); `__HIVE_DEFAULT_PARTITION__` is NULL and `%XX`
 escapes are decoded. Only the column chunks a query uses are read, and
 files whose partition values, and row groups whose statistics, rule out the
 `WHERE` condition are skipped (also for `BETWEEN` and `IN` lists of
 constants); a `LIMIT` without `ORDER BY` stops reading once it has its
 rows. Columns of type `BOOLEAN`, 8- to 64-bit integers (unsigned ones as
 the next wider signed type: `UINT_8` as `SMALLINT` ... `UINT_64` as
-`DECIMAL(20,0)`), `FLOAT`, `DOUBLE`, `DECIMAL` and strings are read, in data pages of version 1 or 2,
+`DECIMAL(20,0)`), `FLOAT`, `DOUBLE`, `DECIMAL`, strings, `DATE`, `TIME` and
+`TIMESTAMP` of every unit (nanoseconds rounded to microseconds; times and
+timestamps adjusted to UTC wait for step 5.3) and Impala's `INT96`
+timestamps are read, in data pages of version 1 or 2,
 with every current Parquet encoding (`PLAIN`, dictionary, `RLE` booleans,
 `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`,
 `BYTE_STREAM_SPLIT`), uncompressed or compressed with Snappy, gzip or zstd.
@@ -118,8 +124,12 @@ failed, 2 a usage error.
 The types are `BOOLEAN`, `TINYINT` (`INT1`), `SMALLINT` (`INT2`),
 `INTEGER` (`INT`, `INT4`), `BIGINT` (`INT8`), `REAL` (`FLOAT4`, `FLOAT(1)`
 to `FLOAT(24)`), `DOUBLE` (`DOUBLE PRECISION`, `FLOAT8`, `FLOAT`,
-`FLOAT(25)` to `FLOAT(53)`), `DECIMAL(p,s)` (`NUMERIC`) and `VARCHAR`
-(`TEXT`, `STRING`); `typeof(x)` names a value's type. There are no unsigned
+`FLOAT(25)` to `FLOAT(53)`), `DECIMAL(p,s)` (`NUMERIC`), `VARCHAR`
+(`TEXT`, `STRING`), `DATE`, `TIME`, `TIMESTAMP` (`DATETIME`; no time zone
+yet) and `INTERVAL`; `typeof(x)` names a value's type. Dates and
+timestamps hold the years 1 to 9999 with microsecond precision; intervals
+keep months, days and microseconds apart and compare by length (a month as
+30 days). There are no unsigned
 types (as in PostgreSQL; DuckDB has them), and plain `FLOAT` is `DOUBLE`
 (as in PostgreSQL; DuckDB reads it as `REAL`).
 
@@ -134,8 +144,20 @@ The SQL dialect aims to do what people and agents expect:
   `CAST(1.1 AS REAL) = '1.1'` is true;
 - division by zero and overflow are errors whose hint says how to avoid
   them (`x / NULLIF(y, 0)`);
-- quoted literals adapt to their context (`1 = '1'`, `1 + '5'`), while
-  values of different types never convert silently;
+- quoted literals adapt to their context (`1 = '1'`, `1 + '5'`,
+  `WHERE d >= '2024-01-01'`), while values of different types never
+  convert silently;
+- dates and times are written `DATE '2024-01-15'`, `TIME '10:30'`,
+  `TIMESTAMP '2024-01-15 10:30:00'`, intervals `INTERVAL '1 year 2 months
+  3 days'`, `INTERVAL '3' DAY` or `INTERVAL (n * 2) HOUR`; text is read in
+  ISO forms only, and a time zone in it is an error until step 5.3;
+- `date + 1` is a `DATE`, `date - date` the number of days, `ts + INTERVAL
+  '1 month'` keeps the day of the month where it can (`2024-01-31` plus a
+  month is `2024-02-29`), `ts - ts` is an `INTERVAL`, and a result outside
+  the years 1 to 9999 is an error; `EXTRACT(year FROM d)`, `date_part`,
+  `date_trunc('month', ts)`, `make_date`, `make_time` and `make_timestamp`
+  work on them, and `RANGE BETWEEN INTERVAL '7 days' PRECEDING AND CURRENT
+  ROW` frames windows by time;
 - names match case-insensitively and keep their spelling
   (`SELECT customerid` finds `CustomerID`);
 - `ORDER BY` puts NULLs last in both directions (`NULLS FIRST` changes
@@ -148,8 +170,8 @@ The SQL dialect aims to do what people and agents expect:
 - `x BETWEEN a AND b` includes both bounds, and `x IN (...)` compares like
   `=`; `SELECT DISTINCT` treats NULLs as equal;
 - `sum` widens so that it does not overflow (`sum` of a `BIGINT` column is
-  `DECIMAL(38,0)`), `avg` is `DOUBLE`, and `min`/`max` also take strings
-  and booleans;
+  `DECIMAL(38,0)`), `avg` is `DOUBLE`, `min`/`max` also take strings,
+  booleans, dates, times and intervals, and `sum`/`avg` take intervals;
 - `GROUP BY` takes positions (`GROUP BY 1`), select-list aliases and
   expressions; `HAVING` may use select-list aliases (`HAVING n > 1` with
   `count(*) AS n`); a column that is neither grouped nor aggregated is an

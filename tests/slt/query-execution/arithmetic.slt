@@ -76,3 +76,7 @@ SELECT CAST(7 AS TINYINT) / CAST(2 AS TINYINT) AS a, CAST(-7 AS SMALLINT) % CAST
 # (PostgreSQL 18.7 fails the same way; DuckDB 2.0.1 returns inf)
 query error Error \[execution\]: .*(?i:division by zero)
 SELECT CAST(1 AS REAL) / 0
+
+# Scenario: Arithmetic on a date with a number
+query error Error \[type\]: .*\*.*DATE.*BIGINT
+SELECT DATE '2024-01-01' * 2

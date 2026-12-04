@@ -95,7 +95,14 @@ pub const Expr = struct {
         binary: struct { op: BinaryOp, left: *const Expr, right: *const Expr },
         is_null: struct { operand: *const Expr, negated: bool },
         case: struct { operand: ?*const Expr, whens: []const When, else_result: ?*const Expr },
+        /// `CAST(operand AS type)`, `operand::type`, and a typed literal
+        /// `DATE '...'`, `TIME '...'`, `TIMESTAMP '...'` (a string
+        /// operand and the keyword as the type name).
         cast: struct { operand: *const Expr, type_name: TypeName },
+        /// `INTERVAL 'text'`, `INTERVAL 'number' unit`, `INTERVAL number
+        /// unit` or `INTERVAL (expr) unit`. `quoted` is set when the
+        /// operand was written as a string right after `INTERVAL`.
+        interval: struct { operand: *const Expr, unit: ?Name, quoted: bool },
         /// `name(args)`, `name(*)`, or with `DISTINCT`/`ALL` before the
         /// first argument (`count(DISTINCT x)`); `over` is the window of
         /// `name(args) OVER ...` (the span then covers it). `nulls` is

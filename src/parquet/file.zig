@@ -175,6 +175,15 @@ const Kind = enum {
     int64_dec128,
     flba_dec64,
     flba_dec128,
+    /// Dates, times and timestamps (design D10 of dates-and-times),
+    /// range-checked: `INT32` days as `DATE` or (a combined schema) as
+    /// `TIMESTAMP`, `INT32` milliseconds of a `TIME`, `INT64` values in the
+    /// column's unit (`Column.Supported.temporal`), and `INT96`.
+    int32_date,
+    int32_date_ts,
+    int32_time_ms,
+    int64_temporal,
+    int96_ts,
 
     fn physical(k: Kind) metadata.PhysicalType {
         return switch (k) {
@@ -186,6 +195,9 @@ const Kind = enum {
             .double => .double,
             .string => .byte_array,
             .flba_dec64, .flba_dec128 => .fixed_len_byte_array,
+            .int32_date, .int32_date_ts, .int32_time_ms => .int32,
+            .int64_temporal => .int64,
+            .int96_ts => .int96,
         };
     }
 
@@ -195,7 +207,8 @@ const Kind = enum {
             .boolean => .boolean,
             .int32_to_i8 => .i8,
             .int32_to_i16 => .i16,
-            .int32, .int32_to_i32 => .i32,
+            .int32, .int32_to_i32, .int32_date => .i32,
+            .int32_date_ts, .int32_time_ms, .int64_temporal, .int96_ts => .i64,
             .int64, .int32_int64, .int32_to_i64, .int32_dec64, .int64_dec64, .flba_dec64, .int32_to_dec64, .int64_to_dec64 => .i64,
             .int32_dec128, .int64_dec128, .flba_dec128, .int32_to_dec128, .int64_to_dec128 => .i128,
             .float => .f32,
@@ -379,6 +392,12 @@ pub const ColumnReader = struct {
     fn failUnsupported(r: *ColumnReader, comptime what: []const u8, args: anytype) Error {
         const detail = try std.fmt.allocPrint(r.d.arena, what, args);
         return r.d.fail(.io, "\"{s}\": column \"{s}\" uses {s}, which is not supported yet", .{ r.file.path, r.name, detail });
+    }
+
+    /// A date, time or timestamp outside its type's range (decided
+    /// 2026-12-03): `execution`, naming the column.
+    fn failRange(r: *ColumnReader) Error {
+        return r.d.fail(.execution, "\"{s}\": column \"{s}\" has a value out of range for {f}", .{ r.file.path, r.name, r.column.type });
     }
 
     fn failCorrupt(r: *ColumnReader, detail: []const u8) Error {
@@ -678,6 +697,7 @@ pub const ColumnReader = struct {
                 .int64 => std.mem.readInt(i64, (try r.bytesOf(8))[0..8], .little),
                 .float => @bitCast(std.mem.readInt(u32, (try r.bytesOf(4))[0..4], .little)),
                 .double => @bitCast(std.mem.readInt(u64, (try r.bytesOf(8))[0..8], .little)),
+                .int96 => r.bytesOf(12),
                 .byte_array => {
                     const len = std.mem.readInt(u32, (try r.bytesOf(4))[0..4], .little);
                     return r.bytesOf(len);
@@ -758,6 +778,14 @@ pub const ColumnReader = struct {
                 const d = try r.checkDecimal(bigEndian(v));
                 return if (kind == .flba_dec64) @intCast(d) else d;
             },
+            .int32_date => @intCast(metadata.temporalValue(.date, v) orelse return r.failRange()),
+            .int32_date_ts => (metadata.temporalValue(.date, v) orelse return r.failRange()) * types.datetime.day_us,
+            .int32_time_ms => metadata.temporalValue(.time_ms, v) orelse r.failRange(),
+            .int64_temporal => metadata.temporalValue(r.column.temporal, v) orelse r.failRange(),
+            .int96_ts => {
+                if (v.len != 12) return r.failCorrupt("an INT96 value is not 12 bytes");
+                return metadata.int96Value(v[0..12]) orelse r.failRange();
+            },
         };
     }
 };
@@ -781,6 +809,17 @@ const bigEndian = metadata.bigEndian;
 /// (design D8 of numeric-types): a wider integer, a decimal with room for
 /// every value, `DOUBLE` for `REAL`.
 fn kindOf(s: Column.Supported, output: types.SqlType) ?Kind {
+    if (s.temporal != .none) {
+        // A date also reads as its midnight, for a combined schema.
+        if (s.type == .date and output == .timestamp) return .int32_date_ts;
+        if (!s.type.eql(output)) return null;
+        return switch (s.temporal) {
+            .date => .int32_date,
+            .time_ms => .int32_time_ms,
+            .int96 => .int96_ts,
+            else => .int64_temporal,
+        };
+    }
     const checked = s.integer != .plain;
     if (s.type == .real) return switch (output) {
         .real => .float,
@@ -883,7 +922,7 @@ const TestFile = struct {
                 .f32 => .{ .f32 = try a.alloc(f32, rows) },
                 .f64 => .{ .f64 = try a.alloc(f64, rows) },
                 .string => .{ .string = try a.alloc(StringView, rows) },
-                .none => unreachable,
+                .none, .interval => unreachable,
             },
         };
         @memset(out.validity, 0);
@@ -1571,13 +1610,47 @@ test "fuzz: hand-made pages of every encoding never panic" {
     });
 }
 
-test "events.parquet: unsupported column described" {
+test "events.parquet: a timestamp column in microseconds" {
     var t: TestFile = undefined;
     try openFixture(&t, "events.parquet", @embedFile("fixtures/events.parquet"));
     defer t.deinit();
-    try testing.expectEqualStrings("TIMESTAMP(MICROS)", t.file.columns[1].kind.unsupported);
+    try testing.expectEqual(metadata.Temporal.ts_us, t.file.columns[1].kind.supported.temporal);
     const id = try t.readAll(0, 2048);
     try testing.expectEqualSlices(i64, &.{ 1, 2 }, id.out.data.i64);
+    const ts = try t.readAll(1, 1);
+    try testing.expect(ts.valid[0] and !ts.valid[1]);
+    try testing.expectEqual(types.datetime.daysFromCivil(2024, 1, 1) * types.datetime.day_us, ts.out.data.i64[0]);
+}
+
+test "temporal.parquet: every unit, rounding and the range" {
+    var t: TestFile = undefined;
+    try openFixture(&t, "temporal.parquet", @embedFile("fixtures/temporal.parquet"));
+    defer t.deinit();
+    const dt = types.datetime;
+    const d = try t.readAll(0, 2);
+    try testing.expectEqual(@as(i32, @intCast(dt.daysFromCivil(2024, 1, 15))), d.out.data.i32[0]);
+    try testing.expectEqual(dt.min_date, d.out.data.i32[1]);
+    try testing.expect(!d.valid[2]);
+    const t_ms = try t.readAll(1, 3);
+    try testing.expectEqual(10 * dt.hour_us + 1_500_000, t_ms.out.data.i64[0]);
+    const t_ns = try t.readAll(3, 3);
+    try testing.expectEqual(10 * dt.hour_us + 1_500_001, t_ns.out.data.i64[0]);
+    try testing.expectEqual(dt.max_time, t_ns.out.data.i64[1]);
+    const ts_ns = try t.readAll(6, 3);
+    // 1969-12-31 23:59:59.999999500 rounds up to 1970.
+    try testing.expectEqual(0, ts_ns.out.data.i64[1]);
+    try testing.expect(t.file.columns[7].kind == .unsupported);
+}
+
+test "temporal_range.parquet: values outside the range fail with execution" {
+    var t: TestFile = undefined;
+    try openFixture(&t, "temporal_range.parquet", @embedFile("fixtures/temporal_range.parquet"));
+    defer t.deinit();
+    for ([_]usize{ 0, 1 }) |c| {
+        try testing.expectError(error.Sql, t.readAll(c, 2048));
+        try testing.expectEqual(types.Category.execution, t.d.category);
+        try testing.expect(std.mem.indexOf(u8, t.d.message, "out of range") != null);
+    }
 }
 
 fn expectOpenError(bytes: []const u8, fragment: []const u8) !void {

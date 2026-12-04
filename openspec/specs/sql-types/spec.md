@@ -8,7 +8,6 @@ numeric types (`TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `REAL`, `DOUBLE`,
 unsigned types. Dates and times, time zones, binary data and lists join with
 steps 5.2 to 5.4 (their target behavior is in
 `openspec/reference/sql-types/`).
-
 ## Requirements
 ### Requirement: SQL type names
 The system SHALL use these SQL type names wherever it reports a type to
@@ -21,6 +20,10 @@ users (`typeof()`, error messages):
 | 32/64-bit floating point | `REAL`, `DOUBLE` |
 | decimals with precision p and scale s | `DECIMAL(p,s)` |
 | character strings (any internal representation) | `VARCHAR` |
+| dates | `DATE` |
+| times of day | `TIME` |
+| timestamps without time zone | `TIMESTAMP` |
+| intervals | `INTERVAL` |
 | the NULL literal | `NULL` |
 
 There SHALL be no unsigned integer types (decided 2026-12-03, as in
@@ -38,6 +41,10 @@ This deviates from the reference spec, which named `TINYINT UNSIGNED` to
 #### Scenario: Other scalar types
 - **WHEN** `SELECT typeof(true), typeof('a'), typeof(NULL), typeof(CAST(1 AS DOUBLE))` is executed
 - **THEN** the row is `('BOOLEAN', 'VARCHAR', 'NULL', 'DOUBLE')`
+
+#### Scenario: Date and time types
+- **WHEN** `SELECT typeof(DATE '2024-01-01'), typeof(TIME '10:30:00'), typeof(TIMESTAMP '2024-01-01 00:00:00'), typeof(INTERVAL '1 day'), typeof(CAST('2024-01-01' AS DATETIME))` is executed
+- **THEN** the row is `('DATE', 'TIME', 'TIMESTAMP', 'INTERVAL', 'TIMESTAMP')`
 
 #### Scenario: Strings read from Parquet
 - **WHEN** `SELECT typeof(name) FROM 'testdata/people.parquet' LIMIT 1` is executed
@@ -128,4 +135,342 @@ offsets) by their numeric value, as the other numeric types are.
 #### Scenario: RANGE frames over REAL keys
 - **WHEN** `SELECT r, sum(r) OVER (ORDER BY r RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM (VALUES (CAST(0.5 AS REAL)), (CAST(1.0 AS REAL)), (CAST(2.5 AS REAL))) AS v(r) ORDER BY r` is executed
 - **THEN** the rows are `(0.5, 0.5)`, `(1.0, 1.5)`, `(2.5, 2.5)` in that order
+
+### Requirement: Date and time types
+The date and time types SHALL be:
+
+| Type | Values | Names in `CAST` |
+|---|---|---|
+| `DATE` | dates of the proleptic Gregorian calendar from `0001-01-01` to `9999-12-31` | `DATE` |
+| `TIME` | times of day from `00:00:00` to `24:00:00`, in microseconds | `TIME`, `TIME WITHOUT TIME ZONE` |
+| `TIMESTAMP` | a date and a time of day without a time zone, from `0001-01-01 00:00:00` to `9999-12-31 23:59:59.999999`, in microseconds | `TIMESTAMP`, `TIMESTAMP WITHOUT TIME ZONE`, `DATETIME` |
+| `INTERVAL` | see "Interval type" | `INTERVAL` |
+
+The years 1 to 9999 are the SQL standard's range, as in Snowflake and
+Oracle (decided 2026-12-03); PostgreSQL goes from 4713 BC to 294276 AD (or
+5874897 AD for dates) and DuckDB 2.0.1 accepts `0001-12-31 (BC)` and
+`10000-01-01` (tested). There SHALL be no `infinity` or `-infinity` values
+(decided 2026-12-03; PostgreSQL and DuckDB have them). A value outside the
+range SHALL be an error wherever it would arise: in text as described in
+"Date and time text", in arithmetic as described in "Date and time
+arithmetic", and in files as the `parquet-reader` spec describes.
+`TIME '24:00:00'` exists, as in PostgreSQL and DuckDB (tested); no time is
+later.
+
+A precision parameter (`TIMESTAMP(3)`, `TIME(0)`) SHALL fail with category
+`type` and a message containing the type name: values always have
+microsecond precision (PostgreSQL and DuckDB accept the parameter and round
+to it, tested in DuckDB). `TIMESTAMP WITH TIME ZONE`, `TIMESTAMPTZ`, `TIME
+WITH TIME ZONE` and `TIMETZ` SHALL fail with category `binding` and a
+message containing `TIME ZONE` until step 5.3 adds them.
+
+The common type of `DATE` and `TIMESTAMP` (for `CASE` branches,
+`coalesce`, `nullif`, `VALUES` columns, `IN` lists, comparison operands and
+combined file schemas) SHALL be `TIMESTAMP`, a `DATE` becoming midnight of
+its day, as in PostgreSQL and DuckDB (tested). `TIME` and `INTERVAL` SHALL
+combine only with themselves. Combining one of the four types with a
+number, a `VARCHAR` value or a `BOOLEAN`, or `TIME` with `DATE`, SHALL fail
+with category `type` and a message containing both type names (quoted
+literals adapt instead, see the `query-execution` spec, "Literals adapt to
+their context").
+
+Values of `DATE`, `TIME` and `TIMESTAMP` SHALL be compared, sorted,
+grouped, made distinct, joined on and used as window keys in chronological
+order.
+
+#### Scenario: Range edges
+- **WHEN** `SELECT DATE '0001-01-01' AS a, DATE '9999-12-31' AS b, TIMESTAMP '9999-12-31 23:59:59.999999' AS c, TIME '24:00:00' AS d, TIME '00:00:00' AS e` is executed
+- **THEN** the row is `('0001-01-01', '9999-12-31', '9999-12-31 23:59:59.999999', '24:00:00', '00:00:00')`
+
+#### Scenario: No values outside the range
+- **WHEN** `SELECT DATE '10000-01-01'`, `SELECT DATE '0000-12-31'`, `SELECT DATE 'infinity'`, `SELECT TIMESTAMP '-infinity'` and `SELECT TIME '24:00:00.000001'` are executed
+- **THEN** each fails with category `type`, with messages containing `10000-01-01`, `0000-12-31`, `infinity`, `-infinity` and `24:00:00.000001` respectively
+
+#### Scenario: DATE and TIMESTAMP combine
+- **WHEN** `SELECT typeof(coalesce(DATE '2024-01-15', TIMESTAMP '2024-01-15 10:00')) AS a, coalesce(NULL, DATE '2024-01-15', TIMESTAMP '2024-01-16 10:00') AS b, DATE '2024-01-15' = TIMESTAMP '2024-01-15 00:00:00' AS c, DATE '2024-01-15' < TIMESTAMP '2024-01-15 00:00:01' AS d, typeof(x) AS e FROM (VALUES (DATE '2024-01-15'), (TIMESTAMP '2024-01-15 10:00')) AS t(x) LIMIT 1` is executed
+- **THEN** the row is `('TIMESTAMP', '2024-01-15 00:00:00', true, true, 'TIMESTAMP')`
+
+#### Scenario: Other types do not combine
+- **WHEN** `SELECT DATE '2024-01-15' = TIME '10:00'`, `SELECT coalesce(DATE '2024-01-15', 1)` and `SELECT CASE WHEN true THEN INTERVAL '1 day' ELSE TIME '10:00' END` are executed
+- **THEN** each fails with category `type`, with messages containing `DATE` and `TIME`; `DATE` and `BIGINT`; and `INTERVAL` and `TIME` respectively
+
+#### Scenario: Dates in every operator
+- **WHEN** `SELECT d, count(*) AS n, max(ts) AS last FROM (VALUES (DATE '2024-01-02', TIMESTAMP '2024-01-02 10:00'), (DATE '2024-01-01', TIMESTAMP '2024-01-01 09:00'), (DATE '2024-01-02', TIMESTAMP '2024-01-02 08:30'), (NULL, NULL)) AS v(d, ts) GROUP BY d ORDER BY d DESC` is executed
+- **THEN** the rows are `('2024-01-02', 2, '2024-01-02 10:00:00')`, `('2024-01-01', 1, '2024-01-01 09:00:00')`, `(NULL, 1, NULL)` in that order
+
+#### Scenario: Joins and DISTINCT over dates and times
+- **WHEN** `SELECT DISTINCT a.d FROM (VALUES (DATE '2024-01-01'), (DATE '2024-01-02'), (DATE '2024-01-02')) AS a(d) JOIN (VALUES (TIMESTAMP '2024-01-02 00:00'), (TIMESTAMP '2024-01-03 00:00')) AS b(t) ON a.d = b.t` and `SELECT t FROM (VALUES (TIME '10:00'), (TIME '09:59:59.5'), (TIME '24:00'), (NULL)) AS v(t) ORDER BY t` are executed
+- **THEN** the first returns the single row `('2024-01-02')`, and the second `('09:59:59.5')`, `('10:00:00')`, `('24:00:00')`, `(NULL)` in that order
+
+#### Scenario: Refused type names
+- **WHEN** `SELECT CAST('10:00' AS TIME(3))`, `SELECT CAST('2024-01-15' AS TIMESTAMP(0))`, `SELECT CAST('2024-01-15' AS TIMESTAMP WITH TIME ZONE)`, `SELECT CAST('2024-01-15' AS TIMESTAMPTZ)` and `SELECT CAST('10:00' AS TIME WITH TIME ZONE)` are executed
+- **THEN** the first two fail with category `type` and messages containing `TIME` and `TIMESTAMP` respectively, and the other three with category `binding` and a message containing `TIME ZONE`
+
+### Requirement: Date and time text
+Text SHALL become a `DATE`, `TIME` or `TIMESTAMP` value in typed literals
+(`DATE '2024-01-15'`, `TIME '10:30'`, `TIMESTAMP '2024-01-15 10:30'`, the
+keyword in any case), casts from `VARCHAR`, and quoted literals adapting to
+their context, in ISO forms only, as DuckDB 2.0.1 (tested; decided
+2026-12-03):
+- a date is a year of four digits, `-`, a month and `-`, a day, month and
+  day of one or two digits (`2024-01-05`, `2024-1-5`);
+- a time is hours, `:`, minutes, and optionally `:` and seconds, each of
+  one or two digits, the seconds optionally followed by `.` and one or more
+  digits (`7:05`, `10:30:00.250`); hours go up to 23 (or 24 with zero
+  minutes and seconds), minutes and seconds up to 59;
+- `TIMESTAMP` text is a date, optionally followed by one space or `T` and a
+  time; a date alone means midnight;
+- `DATE` text is a date, optionally followed by a time as in `TIMESTAMP`
+  text, which is checked and dropped;
+- `TIME` text is a time;
+- surrounding whitespace is ignored.
+The date SHALL exist (`2024-02-29` does, `2023-02-29` and `2024-04-31` do
+not). Digits beyond microseconds SHALL be rounded to the nearest
+microsecond, a half rounding up (decided 2026-12-03, as PostgreSQL; DuckDB
+2.0.1 truncates, tested); rounding may carry into the next second, day or
+year. Text in any other form (`01/05/2024`, `20240105`, `January 5, 2024`,
+`now`, `infinity`), an impossible date or time, and a result outside the
+type's range SHALL fail with category `type` and a message containing the
+text; PostgreSQL also reads other forms, depending on its `DateStyle`
+setting. A time zone after the time (`Z`, `+02`, `-05:30`, `+0200`) SHALL
+fail with category `type` and a message containing `time zone` (case
+insensitive), until step 5.3 (decided 2026-12-03; PostgreSQL and DuckDB
+silently ignore it in `TIMESTAMP` text, tested in DuckDB).
+
+The words `DATE`, `TIME`, `TIMESTAMP` and `INTERVAL` SHALL stay usable as
+names: they start a literal only when a quoted string (or, for `INTERVAL`,
+a form of "Interval literals") follows.
+
+Value text (see the `query-execution` spec, "Value text"): a `DATE` is
+`YYYY-MM-DD` (four-digit year with leading zeros); a `TIME` is `HH:MM:SS`,
+followed by `.` and the fraction of a second without trailing zeros when it
+is not zero (`10:00:01.5`); a `TIMESTAMP` is its date, a space and its time.
+
+Casts (in addition to text, which reads and writes the forms above):
+`DATE` to `TIMESTAMP` gives midnight; `TIMESTAMP` to `DATE` drops the time;
+`TIMESTAMP` to `TIME` gives the time of day; `NULL` gives `NULL`. `DATE` to
+`TIME`, `TIME` to `DATE` or `TIMESTAMP`, and every cast between these types
+and numbers or `BOOLEAN` SHALL fail with category `type` and a message
+containing both type names, as in PostgreSQL.
+
+#### Scenario: Accepted forms
+- **WHEN** `SELECT DATE '2024-1-5' AS a, DATE ' 2024-01-05 10:30 ' AS b, TIMESTAMP '2024-01-05' AS c, TIMESTAMP '2024-01-05T10:30' AS d, TIMESTAMP '2024-01-05 10:30:00.250' AS e, TIME '7:05' AS f, date '2024-02-29' AS g` is executed
+- **THEN** the row is `('2024-01-05', '2024-01-05', '2024-01-05 00:00:00', '2024-01-05 10:30:00', '2024-01-05 10:30:00.25', '07:05:00', '2024-02-29')`
+
+#### Scenario: Digits beyond microseconds are rounded
+- **WHEN** `SELECT TIMESTAMP '2024-01-01 12:00:00.9999995' AS a, TIMESTAMP '2024-12-31 23:59:59.9999999' AS b, TIME '10:00:00.0000004' AS c, TIME '23:59:59.9999999' AS d, TIMESTAMP '2024-01-01 00:00:00.1234565' AS e` is executed
+- **THEN** the row is `('2024-01-01 12:00:01', '2025-01-01 00:00:00', '10:00:00', '24:00:00', '2024-01-01 00:00:00.123457')`
+
+#### Scenario: Invalid text
+- **WHEN** `SELECT DATE '2023-02-29'`, `SELECT DATE '2024-04-31'`, `SELECT DATE '01/05/2024'`, `SELECT DATE '20240105'`, `SELECT TIME '25:00'`, `SELECT TIMESTAMP '2024-01-01 10:60'`, `SELECT CAST('now' AS TIMESTAMP)`, `SELECT TIMESTAMP '9999-12-31 23:59:59.9999999'` and `SELECT CAST('2024-01-05' AS TIME)` are executed
+- **THEN** each fails with category `type` and a message containing its text (`2023-02-29`, `2024-04-31`, `01/05/2024`, `20240105`, `25:00`, `2024-01-01 10:60`, `now`, `9999-12-31 23:59:59.9999999`, `2024-01-05`)
+
+#### Scenario: Time zones are refused until step 5.3
+- **WHEN** `SELECT TIMESTAMP '2024-01-01 12:00:00+02'`, `SELECT TIMESTAMP '2024-01-01T12:00:00Z'`, `SELECT CAST('2024-01-01 12:00-05:30' AS TIMESTAMP)` and `SELECT TIME '10:00Z'` are executed
+- **THEN** each fails with category `type` and a message containing `time zone` (case-insensitive)
+
+#### Scenario: The keywords stay names
+- **WHEN** `SELECT date, time, timestamp, interval FROM (VALUES (1, 2, 3, 4)) AS t(date, time, timestamp, interval)` is executed
+- **THEN** the row is `(1, 2, 3, 4)`
+
+#### Scenario: Value text
+- **WHEN** `SELECT CAST(DATE '0099-01-05' AS VARCHAR) AS a, 'at ' || TIMESTAMP '2024-01-05 07:08:09.010' AS b, CAST(TIME '00:00:00.000001' AS VARCHAR) AS c, CAST(TIMESTAMP '2024-01-05 00:00' AS VARCHAR) AS d` is executed
+- **THEN** the row is `('0099-01-05', 'at 2024-01-05 07:08:09.01', '00:00:00.000001', '2024-01-05 00:00:00')`
+
+#### Scenario: Casts between date and time types
+- **WHEN** `SELECT CAST(TIMESTAMP '2024-01-05 23:59:59' AS DATE) AS a, CAST(DATE '2024-01-05' AS TIMESTAMP) AS b, CAST(TIMESTAMP '2024-01-05 10:30:00.5' AS TIME) AS c, CAST(' 2024-01-05 ' AS DATE) AS d, '10:30'::TIME AS e, CAST(CAST(NULL AS DATE) AS TIMESTAMP) AS f` is executed
+- **THEN** the row is `('2024-01-05', '2024-01-05 00:00:00', '10:30:00.5', '2024-01-05', '10:30:00', NULL)`
+
+#### Scenario: Refused casts
+- **WHEN** `SELECT CAST(20240105 AS DATE)`, `SELECT CAST(DATE '2024-01-05' AS TIME)`, `SELECT CAST(TIME '10:00' AS TIMESTAMP)` and `SELECT CAST(TIMESTAMP '2024-01-05 10:00' AS DOUBLE)` are executed
+- **THEN** each fails with category `type`, with messages containing `BIGINT` and `DATE`; `DATE` and `TIME`; `TIME` and `TIMESTAMP`; and `TIMESTAMP` and `DOUBLE` respectively
+
+### Requirement: Interval type
+An `INTERVAL` SHALL hold three signed parts, kept apart (decided
+2026-12-03, as PostgreSQL and DuckDB; tested in DuckDB 2.0.1): months
+(32-bit), days (32-bit) and microseconds (64-bit). `INTERVAL '40 days'`
+stays 40 days and `INTERVAL '25 hours'` stays 25 hours; only "Interval
+literals" turn years into months and weeks into days. A part beyond its
+range SHALL fail with category `type` in text and casts, and with category
+`execution` and a message containing `overflow` in arithmetic.
+
+Intervals SHALL be compared, sorted, grouped, made distinct and joined on
+by their length, counting a month as 30 days and a day as 24 hours, as
+PostgreSQL and DuckDB do: `INTERVAL '1 month' = INTERVAL '30 days'` and
+`INTERVAL '1 day' = INTERVAL '24 hours'` are true. Of several equal
+intervals in one group or `DISTINCT` result, which one is returned is
+unspecified.
+
+Value text (decided 2026-12-03, DuckDB's style, tested): the years (months
+divided by 12, truncated toward zero), the remaining months and the days,
+each as `N year`/`N years`, `N month`/`N months`, `N day`/`N days` (singular
+only for 1 and -1) and only when not zero, separated by spaces; then, when
+the microseconds are not zero or nothing was written, the time as
+`[-]HH:MM:SS` with hours of two or more digits and the fraction of a second
+as in `TIME` text. PostgreSQL writes `mons` and `-1 days` instead.
+
+Casts: `VARCHAR` to `INTERVAL` reads the unit text of "Interval
+literals"; `INTERVAL` to `VARCHAR` gives the value text; casts between
+`INTERVAL` and any type other than `VARCHAR` SHALL fail with category `type`
+and a message containing both type names.
+
+#### Scenario: Interval text
+- **WHEN** `SELECT INTERVAL '14 months' AS a, INTERVAL '-14 months' AS b, INTERVAL '1 month -2 days -03:00:00' AS c, INTERVAL '0 days' AS d, INTERVAL '100 hours 0.5 seconds' AS e, INTERVAL '1 day' AS f, INTERVAL '-1 day' AS g, INTERVAL '-1 hour' AS h` is executed
+- **THEN** the row is `('1 year 2 months', '-1 year -2 months', '1 month -2 days -03:00:00', '00:00:00', '100:00:00.5', '1 day', '-1 day', '-01:00:00')`
+
+#### Scenario: Parts are kept apart
+- **WHEN** `SELECT INTERVAL '40 days' AS a, INTERVAL '25 hours' AS b, CAST(INTERVAL '1 month 40 days 25 hours' AS VARCHAR) AS c` is executed
+- **THEN** the row is `('40 days', '25:00:00', '1 month 40 days 25:00:00')`
+
+#### Scenario: Intervals compare by length
+- **WHEN** `SELECT INTERVAL '1 month' = INTERVAL '30 days' AS a, INTERVAL '1 day' = INTERVAL '24 hours' AS b, INTERVAL '1 month' < INTERVAL '31 days' AS c, INTERVAL '-1 day' < INTERVAL '0 days' AS d, INTERVAL '1 year' > INTERVAL '359 days' AS e, INTERVAL '1 year' = INTERVAL '360 days' AS f` is executed
+- **THEN** the row is `(true, true, true, true, true, true)`
+
+#### Scenario: Equal intervals group together
+- **WHEN** `SELECT count(DISTINCT i) AS a, count(*) AS n FROM (VALUES (INTERVAL '1 month'), (INTERVAL '30 days'), (INTERVAL '720 hours'), (INTERVAL '1 day')) AS t(i)`, `SELECT i FROM (VALUES (INTERVAL '2 days'), (INTERVAL '1 month'), (INTERVAL '-1 hour'), (NULL)) AS t(i) ORDER BY i` and `SELECT a.i FROM (VALUES (INTERVAL '1 day')) AS a(i) JOIN (VALUES (INTERVAL '24 hours')) AS b(j) ON a.i = b.j` are executed
+- **THEN** the first returns `(2, 4)`; the second `('-01:00:00')`, `('2 days')`, `('1 month')`, `(NULL)` in that order; and the third `('1 day')`
+
+#### Scenario: Interval casts
+- **WHEN** `SELECT CAST('1 day 2 hours' AS INTERVAL) AS a, CAST(INTERVAL '90 minutes' AS VARCHAR) AS b, CAST(NULL AS INTERVAL) AS c` is executed, and then `SELECT CAST(1 AS INTERVAL)`, `SELECT CAST(INTERVAL '1 day' AS BIGINT)` and `SELECT CAST('2147483648 days' AS INTERVAL)`
+- **THEN** the row is `('1 day 02:00:00', '01:30:00', NULL)`; the next two fail with category `type` and messages containing `BIGINT` and `INTERVAL`, and the last with category `type` and a message containing `2147483648 days`
+
+### Requirement: Interval literals
+An interval SHALL be written in these forms (decided 2026-12-03):
+- **Unit text**, `INTERVAL '<text>'`, also read by casts from `VARCHAR`:
+  a sequence of a signed number (with an optional fraction) followed by a
+  unit, and optionally a time `[-]H:MM[:SS[.f]]`; a number alone means
+  seconds. Units, in any case: `microsecond(s)`, `us`, `millisecond(s)`,
+  `ms`, `second(s)`, `sec(s)`, `s`, `minute(s)`, `min(s)`, `m`, `hour(s)`,
+  `hr(s)`, `h`, `day(s)`, `d`, `week(s)`, `w`, `month(s)`, `mon(s)`,
+  `year(s)`, `yr(s)`, `y`, `decade(s)`, `century`, `centuries`,
+  `millennium`, `millennia`. The same as PostgreSQL, DuckDB and Snowflake,
+  less PostgreSQL's ISO 8601 form (`P1Y2M3DT4H`), which DuckDB 2.0.1 also
+  refuses (tested), and the suffix `ago`.
+- **Standard unit**, `INTERVAL '<number>' <unit>`, as PostgreSQL and
+  DuckDB: the text is a signed number with an optional fraction.
+- **Expression and unit**, `INTERVAL <number> <unit>` and `INTERVAL
+  (<expression>) <unit>`, as DuckDB and MySQL: the expression is any
+  numeric expression (columns included); NULL gives NULL.
+In the last two forms the unit is one of `YEAR`, `QUARTER`, `MONTH`,
+`WEEK`, `DAY`, `HOUR`, `MINUTE`, `SECOND`, `MILLISECOND`, `MICROSECOND` or
+their plurals, in any case; qualifiers such as `YEAR TO MONTH` are not
+accepted (DuckDB refuses them too, tested).
+
+A year SHALL be 12 months, a quarter 3 months, a week 7 days, a decade 10
+years, a century 100 years, a millennium 1000 years. Fractions SHALL carry
+down as PostgreSQL carries them: a fraction of a month into days at 30
+days per month, a fraction of a day into microseconds at 24 hours per day,
+and the microseconds rounded to the nearest whole, a half away from zero
+(`INTERVAL '1.5' HOUR` is 1 hour 30 minutes, as in PostgreSQL; DuckDB 2.0.1
+gives 1 hour, tested). Parts written more than once add up.
+
+Text in another form, an unknown unit and a part beyond its range SHALL
+fail with category `type` and a message containing the text. After
+`INTERVAL <number>` or `INTERVAL (<expression>)`, a word that is not a
+unit SHALL fail with category `syntax`; after a quoted text such a word is
+the column's alias (`SELECT INTERVAL '1 day' d`), as in DuckDB 2.0.1
+(tested). An expression that is not numeric SHALL fail with category
+`type` and a message containing its type and `INTERVAL`.
+
+#### Scenario: Unit text
+- **WHEN** `SELECT INTERVAL '1 year 2 months 3 days 04:05:06.5' AS a, INTERVAL '1 mon 2 hrs 3 mins 4 secs' AS b, INTERVAL '2 weeks' AS c, INTERVAL '1 decade' AS d, INTERVAL '1:30' AS e, INTERVAL '5' AS f, INTERVAL '-1:30' AS g, INTERVAL '1 millisecond 1 microsecond' AS h, INTERVAL '1 DAY 1 day' AS i` is executed
+- **THEN** the row is `('1 year 2 months 3 days 04:05:06.5', '1 month 02:03:04', '14 days', '10 years', '01:30:00', '00:00:05', '-01:30:00', '00:00:00.001001', '2 days')`
+
+#### Scenario: Fractions carry down
+- **WHEN** `SELECT INTERVAL '1.5 years' AS a, INTERVAL '1.5 months' AS b, INTERVAL '1.5 days' AS c, INTERVAL '0.0000005 seconds' AS d, INTERVAL '-0.0000005 seconds' AS e` is executed
+- **THEN** the row is `('1 year 6 months', '1 month 15 days', '1 day 12:00:00', '00:00:00.000001', '-00:00:00.000001')`
+
+#### Scenario: Standard unit
+- **WHEN** `SELECT INTERVAL '3' DAY AS a, INTERVAL '90' MINUTE AS b, INTERVAL '1.5' HOUR AS c, INTERVAL '-2' years AS d, INTERVAL '1' QUARTER AS e` is executed
+- **THEN** the row is `('3 days', '01:30:00', '01:30:00', '-2 years', '3 months')`
+
+#### Scenario: Expression and unit
+- **WHEN** `SELECT n, INTERVAL 3 DAY AS a, INTERVAL (n * 2) HOUR AS b, INTERVAL 1.5 DAY AS c FROM (VALUES (1), (NULL)) AS t(n) ORDER BY n` is executed
+- **THEN** the rows are `(1, '3 days', '02:00:00', '1 day 12:00:00')`, `(NULL, '3 days', NULL, '1 day 12:00:00')` in that order
+
+#### Scenario: Invalid intervals
+- **WHEN** `SELECT INTERVAL '1 fortnight'`, `SELECT INTERVAL 'P1D'`, `SELECT INTERVAL 'abc' DAY`, `SELECT INTERVAL '2147483648 days'`, `SELECT INTERVAL 1 FORTNIGHT` and `SELECT INTERVAL (true) DAY` are executed
+- **THEN** the first four fail with category `type` and messages containing `1 fortnight`, `P1D`, `abc` and `2147483648 days`; the fifth with category `syntax`; the last with category `type` and a message containing `BOOLEAN` and `INTERVAL`
+
+### Requirement: Date and time arithmetic
+The operators `+` and `-` (and `*`, `/` for intervals) SHALL apply to the
+date and time types with these result types (decided 2026-12-03 for
+`date - date` and `date + interval`; the rest as PostgreSQL, and DuckDB
+where it has the operator, tested):
+
+| Expression | Result |
+|---|---|
+| `DATE + integer`, `integer + DATE`, `DATE - integer` | `DATE` |
+| `DATE - DATE` | `BIGINT`, the number of days |
+| `DATE + INTERVAL`, `INTERVAL + DATE`, `DATE - INTERVAL` | `TIMESTAMP` |
+| `DATE + TIME`, `TIME + DATE` | `TIMESTAMP` |
+| `TIMESTAMP + INTERVAL`, `INTERVAL + TIMESTAMP`, `TIMESTAMP - INTERVAL` | `TIMESTAMP` |
+| `TIMESTAMP - TIMESTAMP` (a `DATE` operand widening to `TIMESTAMP`) | `INTERVAL` |
+| `TIME + INTERVAL`, `INTERVAL + TIME`, `TIME - INTERVAL` | `TIME` |
+| `TIME - TIME` | `INTERVAL` |
+| `INTERVAL + INTERVAL`, `INTERVAL - INTERVAL`, `- INTERVAL` | `INTERVAL` |
+| `INTERVAL * number`, `number * INTERVAL`, `INTERVAL / number` | `INTERVAL` |
+
+"Integer" is any integer type; "number" any numeric type. Other
+combinations SHALL fail with category `type` and a message containing the
+operator and both type names. A quoted literal next to a `DATE`,
+`TIMESTAMP` or `TIME` operand of `+` or `-` SHALL be read as an `INTERVAL`
+(`ts + '1 day'`); next to an `INTERVAL`, as an `INTERVAL`; NULL operands
+give NULL.
+
+Adding an interval SHALL add its months first, keeping the day of the
+month unless the month is shorter, in which case the result is its last
+day; then its days; then its microseconds. Subtracting adds the negated
+interval. `TIMESTAMP - TIMESTAMP` SHALL give whole days of 24 hours and
+the remaining microseconds, both with the sign of the difference, and no
+months. `TIME ± INTERVAL` SHALL use only the interval's microseconds and
+wrap around midnight (`TIME '10:00' + INTERVAL '15 hours'` is `01:00:00`).
+`TIME - TIME` gives microseconds only. `DATE + TIME` with `TIME
+'24:00:00'` is midnight of the next day.
+
+Multiplying or dividing an interval by a number SHALL multiply or divide
+each part and carry fractions down as in "Interval literals" (`INTERVAL '1
+month' * 1.5` is 1 month 15 days).
+
+A `DATE` or `TIMESTAMP` result outside the years 1 to 9999 SHALL fail with
+category `execution` and a message containing `out of range`; an interval
+part beyond its range SHALL fail with category `execution` and a message
+containing `overflow`; dividing an interval by zero SHALL fail with
+category `execution` and a message containing `division by zero`.
+
+#### Scenario: Days
+- **WHEN** `SELECT DATE '2024-02-28' + 1 AS a, 2 + DATE '2024-12-31' AS b, DATE '2024-03-01' - 1 AS c, DATE '2024-03-01' - DATE '2024-01-01' AS d, typeof(DATE '2024-03-01' - DATE '2024-01-01') AS t, DATE '2024-01-01' + CAST(3 AS TINYINT) AS e` is executed
+- **THEN** the row is `('2024-02-29', '2025-01-02', '2024-02-29', 60, 'BIGINT', '2024-01-04')`
+
+#### Scenario: Months keep the day where they can
+- **WHEN** `SELECT DATE '2024-01-31' + INTERVAL '1 month' AS a, DATE '2023-01-31' + INTERVAL '1 month' AS b, DATE '2024-03-31' - INTERVAL '1 month' AS c, TIMESTAMP '2024-01-31 10:00' + INTERVAL '1 month 1 day' AS d, typeof(DATE '2024-01-31' + INTERVAL '1 month') AS t, INTERVAL '1 year' + DATE '2024-02-29' AS e` is executed
+- **THEN** the row is `('2024-02-29 00:00:00', '2023-02-28 00:00:00', '2024-02-29 00:00:00', '2024-03-01 10:00:00', 'TIMESTAMP', '2025-02-28 00:00:00')`
+
+#### Scenario: Differences of timestamps
+- **WHEN** `SELECT TIMESTAMP '2024-01-02 01:00' - TIMESTAMP '2024-01-01 00:00' AS a, TIMESTAMP '2024-01-01 00:00' - TIMESTAMP '2024-01-02 01:00:00.5' AS b, TIMESTAMP '2024-03-01 00:00' - DATE '2024-01-01' AS c, typeof(TIMESTAMP '2024-03-01 00:00' - DATE '2024-01-01') AS t` is executed
+- **THEN** the row is `('1 day 01:00:00', '-1 day -01:00:00.5', '60 days', 'INTERVAL')`
+
+#### Scenario: Times wrap around midnight
+- **WHEN** `SELECT TIME '10:00' + INTERVAL '1 day 15 hours' AS a, TIME '10:00' - INTERVAL '11 hours' AS b, TIME '10:00' - TIME '11:30' AS c, DATE '2024-01-05' + TIME '10:30' AS d, TIME '24:00' + DATE '2024-01-05' AS e` is executed
+- **THEN** the row is `('01:00:00', '23:00:00', '-01:30:00', '2024-01-05 10:30:00', '2024-01-06 00:00:00')`
+
+#### Scenario: Interval arithmetic
+- **WHEN** `SELECT INTERVAL '1 day' + INTERVAL '1 hour' AS a, -INTERVAL '1 month 1 day' AS b, INTERVAL '1 month' * 1.5 AS c, INTERVAL '1 day' / 3 AS d, 2 * INTERVAL '1 hour 30 minutes' AS e, INTERVAL '1 month' - INTERVAL '1 day' AS f, INTERVAL '1 month' / 0.5 AS g` is executed
+- **THEN** the row is `('1 day 01:00:00', '-1 month -1 day', '1 month 15 days', '08:00:00', '03:00:00', '1 month -1 day', '2 months')`
+
+#### Scenario: Quoted literals are intervals
+- **WHEN** `SELECT TIMESTAMP '2024-01-01 10:00' + '1 day' AS a, DATE '2024-01-01' - '1 hour' AS b, TIME '10:00' + '30 minutes' AS c, INTERVAL '1 day' + '1 hour' AS d` is executed
+- **THEN** the row is `('2024-01-02 10:00:00', '2023-12-31 23:00:00', '10:30:00', '1 day 01:00:00')`
+
+#### Scenario: NULL operands
+- **WHEN** `SELECT DATE '2024-01-01' + CAST(NULL AS INTEGER) AS a, CAST(NULL AS DATE) - DATE '2024-01-01' AS b, INTERVAL '1 day' * NULL AS c, CAST(NULL AS TIMESTAMP) + INTERVAL '1 day' AS d` is executed
+- **THEN** the row is `(NULL, NULL, NULL, NULL)`
+
+#### Scenario: Results out of range
+- **WHEN** `SELECT DATE '9999-12-31' + 1`, `SELECT TIMESTAMP '0001-01-01 00:00' - INTERVAL '1 second'`, `SELECT DATE '2024-01-01' + 2147483647`, `SELECT DATE '9999-12-01' + INTERVAL '1 month'`, `SELECT INTERVAL '2147483647 months' + INTERVAL '1 month'` and `SELECT INTERVAL '1 day' / 0` are executed
+- **THEN** the first four fail with category `execution` and a message containing `out of range`, the fifth with category `execution` and a message containing `overflow`, and the last with category `execution` and a message containing `division by zero` (case-insensitive)
+
+#### Scenario: Operators that do not exist
+- **WHEN** `SELECT DATE '2024-01-01' + DATE '2024-01-02'`, `SELECT DATE '2024-01-01' + 1.5`, `SELECT TIME '10:00' * 2` and `SELECT INTERVAL '1 day' - DATE '2024-01-01'` are executed
+- **THEN** each fails with category `type`, with messages containing `+` and `DATE`; `DATE` and `DECIMAL(2,1)`; `*` and `TIME`; and `-`, `INTERVAL` and `DATE` respectively
 

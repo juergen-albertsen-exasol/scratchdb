@@ -188,6 +188,7 @@ fn hasAggregate(e: *const bound.Expr) bool {
         .aggregate => true,
         .neg, .not, .cast => |o| hasAggregate(o),
         .arith => |x| hasAggregate(x.left) or hasAggregate(x.right),
+        .temporal => |x| hasAggregate(x.left) or hasAggregate(x.right),
         .compare => |x| hasAggregate(x.left) or hasAggregate(x.right),
         .logic => |x| hasAggregate(x.left) or hasAggregate(x.right),
         .concat => |x| hasAggregate(x.left) or hasAggregate(x.right),
@@ -223,6 +224,7 @@ fn firstColumn(e: *const ast.Expr) ?*const ast.Expr {
         .binary => |x| firstColumn(x.left) orelse firstColumn(x.right),
         .is_null => |x| firstColumn(x.operand),
         .cast => |x| firstColumn(x.operand),
+        .interval => |x| firstColumn(x.operand),
         .case => |x| blk: {
             if (x.operand) |o| if (firstColumn(o)) |c| break :blk c;
             for (x.whens) |w| {
@@ -254,6 +256,7 @@ fn collectColumns(a: std.mem.Allocator, e: *const ast.Expr, out: *std.ArrayList(
         .binary => |x| return try collectColumns(a, x.left, out) and try collectColumns(a, x.right, out),
         .is_null => |x| return collectColumns(a, x.operand, out),
         .cast => |x| return collectColumns(a, x.operand, out),
+        .interval => |x| return collectColumns(a, x.operand, out),
         .case => |x| {
             if (x.operand) |o| if (!try collectColumns(a, o, out)) return false;
             for (x.whens) |w| {
@@ -293,6 +296,7 @@ fn sameExpr(x: *const bound.Expr, y: *const bound.Expr) bool {
         .not => |o| sameExpr(o, y.kind.not),
         .cast => |o| sameExpr(o, y.kind.cast),
         .arith => |a| a.op == y.kind.arith.op and sameExpr(a.left, y.kind.arith.left) and sameExpr(a.right, y.kind.arith.right),
+        .temporal => |a| a.op == y.kind.temporal.op and sameExpr(a.left, y.kind.temporal.left) and sameExpr(a.right, y.kind.temporal.right),
         .compare => |c| c.op == y.kind.compare.op and sameExpr(c.left, y.kind.compare.left) and sameExpr(c.right, y.kind.compare.right),
         .logic => |l| l.is_and == y.kind.logic.is_and and sameExpr(l.left, y.kind.logic.left) and sameExpr(l.right, y.kind.logic.right),
         .concat => |c| sameExpr(c.left, y.kind.concat.left) and sameExpr(c.right, y.kind.concat.right),
@@ -306,7 +310,7 @@ fn sameExpr(x: *const bound.Expr, y: *const bound.Expr) bool {
             if (c.else_result == null or o.else_result == null) break :blk c.else_result == null and o.else_result == null;
             break :blk sameExpr(c.else_result.?, o.else_result.?);
         },
-        .call => |c| c.function == y.kind.call.function and sameExprs(c.args, y.kind.call.args),
+        .call => |c| c.function == y.kind.call.function and c.option == y.kind.call.option and sameExprs(c.args, y.kind.call.args),
         .external_call => |c| c.function == y.kind.external_call.function and sameExprs(c.args, y.kind.external_call.args),
         .in_list => |l| l.negated == y.kind.in_list.negated and sameExpr(l.operand, y.kind.in_list.operand) and sameExprs(l.items, y.kind.in_list.items),
         .aggregate => |j| j == y.kind.aggregate,
@@ -338,6 +342,7 @@ fn sameValue(x: Value, y: Value) bool {
         .decimal => |v| v == y.decimal,
         .double => |v| @as(u64, @bitCast(v)) == @as(u64, @bitCast(y.double)),
         .varchar => |v| std.mem.eql(u8, v, y.varchar),
+        .interval => |v| v.eqlParts(y.interval),
     };
 }
 
@@ -453,6 +458,12 @@ const Schema = struct {
                 }
                 if (t.type.isFloat() and x.type.isFloat()) {
                     t.type = .double;
+                    t.type_file = fi;
+                    return;
+                }
+                // A date becomes its midnight (design D10 of dates-and-times).
+                if (t.type.family() == .datetime and x.type.family() == .datetime) {
+                    t.type = .timestamp;
                     t.type_file = fi;
                     return;
                 }
@@ -1157,6 +1168,7 @@ const Binder = struct {
             .not => |o| out.kind = .{ .not = try b.grouped(o, g, scope) },
             .cast => |o| out.kind = .{ .cast = try b.grouped(o, g, scope) },
             .arith => |x| out.kind = .{ .arith = .{ .op = x.op, .left = try b.grouped(x.left, g, scope), .right = try b.grouped(x.right, g, scope) } },
+            .temporal => |x| out.kind = .{ .temporal = .{ .op = x.op, .left = try b.grouped(x.left, g, scope), .right = try b.grouped(x.right, g, scope) } },
             .compare => |x| out.kind = .{ .compare = .{ .op = x.op, .left = try b.grouped(x.left, g, scope), .right = try b.grouped(x.right, g, scope) } },
             .logic => |x| out.kind = .{ .logic = .{ .is_and = x.is_and, .left = try b.grouped(x.left, g, scope), .right = try b.grouped(x.right, g, scope) } },
             .concat => |x| out.kind = .{ .concat = .{ .left = try b.grouped(x.left, g, scope), .right = try b.grouped(x.right, g, scope) } },
@@ -1166,7 +1178,7 @@ const Binder = struct {
                 for (whens, x.whens) |*w, old| w.* = .{ .condition = try b.grouped(old.condition, g, scope), .result = try b.grouped(old.result, g, scope) };
                 out.kind = .{ .case = .{ .whens = whens, .else_result = if (x.else_result) |r| try b.grouped(r, g, scope) else null } };
             },
-            .call => |x| out.kind = .{ .call = .{ .function = x.function, .args = try b.groupedAll(x.args, g, scope) } },
+            .call => |x| out.kind = .{ .call = .{ .function = x.function, .args = try b.groupedAll(x.args, g, scope), .option = x.option } },
             .external_call => |x| out.kind = .{ .external_call = .{ .function = x.function, .args = try b.groupedAll(x.args, g, scope) } },
             .in_list => |x| out.kind = .{ .in_list = .{ .operand = try b.grouped(x.operand, g, scope), .items = try b.groupedAll(x.items, g, scope), .negated = x.negated } },
             .subquery => |x| {
@@ -1475,12 +1487,8 @@ const Binder = struct {
     /// A partition value as a value of its column's type.
     fn partitionValue(b: *Binder, path: []const u8, text: ?[]const u8, t: SqlType) Error!Value {
         const v = text orelse return .null;
-        return switch (t) {
-            .bigint => .{ .int = partition.parseInteger(v) orelse
-                return b.d.fail(.internal, "partition value \"{s}\" of \"{s}\" is not a BIGINT", .{ v, path }) },
-            .varchar => .{ .varchar = v },
-            else => b.d.fail(.internal, "partition column of type {f}", .{t}),
-        };
+        return partition.parseValue(v, t) orelse
+            b.d.fail(.internal, "partition value \"{s}\" of \"{s}\" is not a {f}", .{ v, path, t });
     }
 
     /// Opens a file and decodes its footer (design D3 of
@@ -1979,6 +1987,10 @@ const Binder = struct {
                     .neg, .plus => {
                         var o = operand;
                         if (o.type == .null) o = try b.coerce(o, .bigint);
+                        if (o.type == .interval) {
+                            if (u.op == .plus) return o;
+                            return b.newExpr(.{ .type = .interval, .span = span, .kind = .{ .neg = o } });
+                        }
                         if (o.type.family() != .numeric or o.type == .added) {
                             return b.d.fail(.type, "operator {s} cannot be applied to {f}", .{ if (u.op == .neg) "-" else "+", o.type });
                         }
@@ -2022,6 +2034,7 @@ const Binder = struct {
                 return b.explicitCast(try b.expr(c.operand, scope), target, span);
             },
             .call => |c| return b.call(c, scope, span),
+            .interval => |i| return b.intervalLiteral(i.operand, i.unit, i.quoted, scope, span),
             .between => |x| {
                 // x >= low AND x <= high (design D2).
                 const operand = try b.expr(x.operand, scope);
@@ -2270,6 +2283,7 @@ const Binder = struct {
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.OutOfRange => b.d.fail(.type, "'{s}' is out of range for {f}", .{ s, t }),
+            error.TimeZone => b.d.failHint(.type, "'{s}' has a time zone, which {f} does not take", .{ s, t }, "TIMESTAMP WITH TIME ZONE comes with step 5.3", .{}),
             else => b.d.fail(.type, "'{s}' is not a valid {f}", .{ s, t }),
         };
     }
@@ -2316,8 +2330,14 @@ const Binder = struct {
     }
 
     fn arith(b: *Binder, op: bound.ArithOp, left_in: *const bound.Expr, right_in: *const bound.Expr, span: ast.Span) Error!*const bound.Expr {
-        var left = try b.adaptTo(left_in, if (right_in.untyped) .varchar else right_in.type);
-        var right = try b.adaptTo(right_in, left.type);
+        // A quoted literal next to a date, time or interval operand of `+`
+        // or `-` is an interval; next to an interval operand of `*` or `/`
+        // a number (design D6 of dates-and-times).
+        const left_ctx = arithContext(op, right_in);
+        const right_ctx = arithContext(op, left_in);
+        var left = try b.adaptTo(left_in, left_ctx orelse if (right_in.untyped) .varchar else right_in.type);
+        var right = try b.adaptTo(right_in, right_ctx orelse left.type);
+        if (isTemporal(left.type) or isTemporal(right.type)) return b.temporalArith(op, left, right, span);
         if (left.type == .null and right.type == .null) {
             left = try b.coerce(left, .bigint);
             right = try b.coerce(right, .bigint);
@@ -2359,6 +2379,145 @@ const Binder = struct {
         left = try b.coerce(left, result);
         right = try b.coerce(right, result);
         return b.newExpr(.{ .type = result, .span = span, .kind = .{ .arith = .{ .op = op, .left = left, .right = right } } });
+    }
+
+    fn isTemporal(t: SqlType) bool {
+        return switch (t.family()) {
+            .datetime, .time, .interval => true,
+            else => false,
+        };
+    }
+
+    /// The type a quoted literal or untyped `NULL` takes as an operand of
+    /// `op` next to `other`, when `other` is a date, time or interval.
+    fn arithContext(op: bound.ArithOp, other: *const bound.Expr) ?SqlType {
+        if (other.untyped) return null;
+        return switch (op) {
+            .add, .sub => switch (other.type) {
+                .timestamp, .time, .interval => .interval,
+                // `DATE + NULL` stays a date; a quoted literal is an interval.
+                .date => .interval,
+                else => null,
+            },
+            .mul, .div => if (other.type == .interval) .double else null,
+            else => null,
+        };
+    }
+
+    /// `+`, `-`, `*`, `/` with a date, time or interval operand (sql-types
+    /// spec, "Date and time arithmetic"; design D6 of dates-and-times):
+    /// operands in a normal order (`integer + DATE` as `DATE + integer`),
+    /// a `DATE` widened to `TIMESTAMP` where the result is one.
+    fn temporalArith(b: *Binder, op: bound.ArithOp, left_in: *const bound.Expr, right_in: *const bound.Expr, span: ast.Span) Error!*const bound.Expr {
+        var left = left_in;
+        var right = right_in;
+        // An untyped NULL takes the type that makes the operator exist.
+        if (left.type == .null) left = try b.coerce(left, nullOperand(op, right.type));
+        if (right.type == .null) right = try b.coerce(right, nullOperand(op, left.type));
+        const lt = left.type;
+        const rt = right.type;
+        const T = bound.TemporalOp;
+        // Commutative forms in their normal order.
+        if ((op == .add and (lt.isInteger() or lt == .interval or lt == .time) and (rt == .date or rt == .timestamp or rt == .time)) or
+            (op == .mul and lt.family() == .numeric and rt == .interval))
+        {
+            if (!(lt == .interval and rt == .interval) and !(lt == .time and rt == .time)) {
+                std.mem.swap(*const bound.Expr, &left, &right);
+            }
+        }
+        const l = left.type;
+        const r = right.type;
+        var result: SqlType = undefined;
+        var top: T = undefined;
+        switch (op) {
+            .add, .sub => {
+                const add = op == .add;
+                if (l == .date and r.isInteger()) {
+                    top = if (add) .date_add_days else .date_sub_days;
+                    result = .date;
+                    right = try b.coerce(right, .bigint);
+                } else if (l == .date and r == .date and !add) {
+                    top = .date_diff;
+                    result = .bigint;
+                } else if ((l == .date or l == .timestamp) and r == .interval) {
+                    top = if (add) .ts_add else .ts_sub;
+                    result = .timestamp;
+                    left = try b.coerce(left, .timestamp);
+                } else if (l == .date and r == .time and add) {
+                    top = .date_add_time;
+                    result = .timestamp;
+                } else if (l.family() == .datetime and r.family() == .datetime and !add) {
+                    top = .ts_diff;
+                    result = .interval;
+                    left = try b.coerce(left, .timestamp);
+                    right = try b.coerce(right, .timestamp);
+                } else if (l == .time and r == .interval) {
+                    top = if (add) .time_add else .time_sub;
+                    result = .time;
+                } else if (l == .time and r == .time and !add) {
+                    top = .time_diff;
+                    result = .interval;
+                } else if (l == .interval and r == .interval) {
+                    top = if (add) .interval_add else .interval_sub;
+                    result = .interval;
+                } else return b.refuseArith(op, lt, rt);
+            },
+            .mul, .div => {
+                if (l != .interval or r.family() != .numeric or r == .added) return b.refuseArith(op, lt, rt);
+                top = if (op == .mul) .interval_mul else .interval_div;
+                result = .interval;
+                right = try b.coerce(right, if (r.isInteger()) .bigint else .double);
+            },
+            else => return b.refuseArith(op, lt, rt),
+        }
+        return b.newExpr(.{ .type = result, .span = span, .kind = .{ .temporal = .{ .op = top, .left = left, .right = right } } });
+    }
+
+    fn refuseArith(b: *Binder, op: bound.ArithOp, l: SqlType, r: SqlType) Error {
+        return b.d.fail(.type, "operator {s} cannot be applied to {f} and {f}", .{ op.symbol(), l, r });
+    }
+
+    fn nullOperand(op: bound.ArithOp, other: SqlType) SqlType {
+        return switch (op) {
+            .add, .sub => switch (other) {
+                .date => .bigint,
+                else => .interval,
+            },
+            else => if (other == .interval) .bigint else .interval,
+        };
+    }
+
+    /// The forms of "Interval literals" (design D6 of dates-and-times):
+    /// unit text and `'<number>' unit` become constants; `<expr> unit` is
+    /// `expr × INTERVAL '1 unit'`, folded when `expr` is a constant.
+    fn intervalLiteral(b: *Binder, operand_ast: *const ast.Expr, unit_name: ?ast.Name, quoted: bool, scope: Scope, span: ast.Span) Error!*const bound.Expr {
+        const unit: ?types.interval.Unit = if (unit_name) |u|
+            types.interval.keywordUnit(u.value) orelse return b.d.fail(.syntax, "unknown interval unit {s}", .{u.value})
+        else
+            null;
+        if (quoted) {
+            const text = operand_ast.kind.string;
+            const v = if (unit) |u| types.interval.fromText(text, u) else types.interval.parse(text);
+            const i = v catch |err| return b.literalError(b.spanText(span), .interval, err);
+            return b.constant(.interval, .{ .interval = i }, span);
+        }
+        const u = unit orelse return b.d.fail(.syntax, "INTERVAL {s} needs a unit", .{b.spanText(operand_ast.span)});
+        var operand = try b.expr(operand_ast, scope);
+        if (operand.untyped) operand = try b.adaptTo(operand, types.sql_type.decimal(38, 0));
+        if (operand.type == .null) return b.constant(.interval, .null, span);
+        if (operand.type.family() != .numeric or operand.type == .added) {
+            return b.d.fail(.type, "INTERVAL needs a numeric value before its unit, not {f}: {s}", .{ operand.type, b.spanText(span) });
+        }
+        if (operand.kind == .constant) {
+            if (operand.kind.constant == .null) return b.constant(.interval, .null, span);
+            // Exact: the number's text read as `INTERVAL '<n>' unit`.
+            const text = try types.value.toText(b.arena, operand.kind.constant, operand.type);
+            const i = types.interval.fromText(text, u) catch |err| return b.literalError(b.spanText(span), .interval, err);
+            return b.constant(.interval, .{ .interval = i }, span);
+        }
+        const one = try b.constant(.interval, .{ .interval = types.interval.ofUnit(u) }, span);
+        const factor = try b.coerce(operand, if (operand.type.isInteger()) .bigint else .double);
+        return b.newExpr(.{ .type = .interval, .span = span, .kind = .{ .temporal = .{ .op = .interval_mul, .left = one, .right = factor } } });
     }
 
     fn compare(b: *Binder, op: bound.CompareOp, left_in: *const bound.Expr, right_in: *const bound.Expr, span: ast.Span) Error!*const bound.Expr {
@@ -2455,6 +2614,11 @@ const Binder = struct {
             .{ .name = "coalesce", .f = .coalesce, .min = 1, .max = std.math.maxInt(usize) },
             .{ .name = "nullif", .f = .nullif, .min = 2, .max = 2 },
             .{ .name = "typeof", .f = null, .min = 1, .max = 1 },
+            .{ .name = "date_part", .f = .date_part, .min = 2, .max = 2 },
+            .{ .name = "date_trunc", .f = .date_trunc, .min = 2, .max = 2 },
+            .{ .name = "make_date", .f = .make_date, .min = 3, .max = 3 },
+            .{ .name = "make_time", .f = .make_time, .min = 3, .max = 3 },
+            .{ .name = "make_timestamp", .f = .make_timestamp, .min = 6, .max = 6 },
         };
         comptime {
             // One list of built-in names: extensions may not take them.
@@ -2500,7 +2664,64 @@ const Binder = struct {
                 for (args) |*a| a.* = try b.coerce(a.*, t);
                 return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
             },
+            .date_part, .date_trunc => return b.dateFieldCall(f, k.name, args, span),
+            .make_date, .make_time, .make_timestamp => {
+                // Integers as BIGINT; the second keeps its decimal digits or
+                // is a DOUBLE.
+                const has_second = f != .make_date;
+                for (args, 0..) |*a, i| {
+                    const second = has_second and i == args.len - 1;
+                    if (a.*.untyped) a.* = try b.adaptTo(a.*, if (second) types.sql_type.decimal(38, 0) else .bigint);
+                    if (a.*.type == .null) a.* = try b.coerce(a.*, .bigint);
+                    const t = a.*.type;
+                    const ok = if (second) t.family() == .numeric and t != .added else t.isInteger();
+                    if (!ok) return b.d.fail(.type, "function {s} needs {s} arguments, not {f}", .{ k.name, if (second) "numeric" else "integer", t });
+                    const target: SqlType = if (t.isInteger()) .bigint else if (t == .decimal) t else .double;
+                    a.* = try b.coerce(a.*, target);
+                }
+                const result: SqlType = switch (f) {
+                    .make_date => .date,
+                    .make_time => .time,
+                    else => .timestamp,
+                };
+                return b.newExpr(.{ .type = result, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+            },
         }
+    }
+
+    /// `date_part(field, x)` (and `EXTRACT(field FROM x)`) and
+    /// `date_trunc(unit, x)`: the field or unit is a constant, resolved
+    /// here into the call's `option` (design D6 of dates-and-times).
+    fn dateFieldCall(b: *Binder, f: bound.Function, fname: []const u8, args: []*const bound.Expr, span: ast.Span) Error!*const bound.Expr {
+        const word_expr = args[0];
+        const word = if (word_expr.kind == .constant and word_expr.kind.constant == .varchar)
+            word_expr.kind.constant.varchar
+        else
+            return b.d.fail(.binding, "function {s} needs a constant {s} as its first argument, not {s}", .{ fname, if (f == .date_part) "field" else "unit", b.spanText(word_expr.span) });
+        const field = types.datetime.fieldFromName(std.mem.trim(u8, word, " ")) orelse
+            return b.d.fail(.binding, "{s} \"{s}\" does not exist", .{ if (f == .date_part) "field" else "unit", word });
+        var x = args[1];
+        if (x.untyped or x.type == .null) x = try b.coerce(x, .timestamp);
+        if (x.type == .date) x = try b.coerce(x, .timestamp);
+        const t = x.type;
+        if (f == .date_trunc) {
+            if (t != .timestamp) return b.d.fail(.type, "function date_trunc needs a DATE or TIMESTAMP argument, not {f}", .{t});
+            if (!field.isUnit()) return b.d.fail(.binding, "unit \"{s}\" does not exist for date_trunc", .{word});
+        } else switch (t) {
+            .timestamp => {},
+            .time => if (!field.ofTime()) return b.d.fail(.binding, "field \"{s}\" does not exist for TIME", .{word}),
+            .interval => if (!field.ofInterval()) return b.d.fail(.binding, "field \"{s}\" does not exist for INTERVAL", .{word}),
+            else => return b.d.fail(.type, "function {s} needs a DATE, TIME, TIMESTAMP or INTERVAL argument, not {f}", .{ fname, t }),
+        }
+        const result: SqlType = if (f == .date_trunc) .timestamp else switch (field.result()) {
+            .bigint => .bigint,
+            .second => types.sql_type.decimal(8, 6),
+            .millisecond => types.sql_type.decimal(8, 3),
+            .epoch => types.sql_type.decimal(24, 6),
+        };
+        const one = try b.arena.alloc(*const bound.Expr, 1);
+        one[0] = x;
+        return b.newExpr(.{ .type = result, .span = span, .kind = .{ .call = .{ .function = f, .args = one, .option = @backingInt(field) } } });
     }
 
     /// `DISTINCT` or `ALL` in a scalar call is an error (decision 9 of
@@ -2583,6 +2804,11 @@ const Binder = struct {
             },
             .sum, .avg => {
                 var a = args[0];
+                if (a.type == .interval) {
+                    // Each part summed (design D8 of dates-and-times).
+                    result = .interval;
+                    return .{ .function = f, .args = args, .distinct = c.distinct, .type = result, .span = span };
+                }
                 if (a.type == .null and !a.untyped) a = try b.coerce(a, .bigint);
                 if (a.untyped or a.type.family() != .numeric or a.type == .added) {
                     return b.d.fail(.type, "function {s} needs a numeric argument, not {f}", .{ fname, if (a.untyped) SqlType.varchar else a.type });
@@ -2843,6 +3069,28 @@ const Binder = struct {
                     return b.d.fail(.binding, "RANGE with an offset PRECEDING or FOLLOWING needs exactly one ORDER BY key in the window, not {d}", .{order.len});
                 }
                 const key_type = order[0].expr.type;
+                if (isTemporal(key_type)) {
+                    // INTERVAL offsets (design D9 of dates-and-times).
+                    out.range_type = key_type;
+                    const starts = [_]?*const ast.Expr{ f.start.offset, f.end.offset };
+                    const outs = [_]*bound.FrameBound{ &out.start, &out.end };
+                    for (starts, outs) |e_opt, o| {
+                        const e = e_opt orelse continue;
+                        var v = try b.constantExpr(e, "window frames", "a frame offset");
+                        if (v.untyped) {
+                            v = b.adaptTo(v, .interval) catch |err| switch (err) {
+                                error.Sql => return b.d.fail(.type, "RANGE offset {s} is not a valid INTERVAL", .{b.spanText(e.span)}),
+                                else => |x| return x,
+                            };
+                        }
+                        if (v.type == .null) v = try b.coerce(v, .interval);
+                        if (v.type != .interval) {
+                            return b.d.fail(.type, "RANGE over a {f} ORDER BY key needs an INTERVAL offset, not {f}", .{ key_type, v.type });
+                        }
+                        o.offset = v;
+                    }
+                    return out;
+                }
                 if (key_type.family() != .numeric) {
                     return b.d.fail(.type, "RANGE with an offset needs a numeric ORDER BY key, not {f}", .{key_type});
                 }
@@ -3099,6 +3347,46 @@ fn bindSql(sql: []const u8) !*Bound {
 fn freeBound(r: *Bound) void {
     r.deinit();
     testing.allocator.destroy(r);
+}
+
+test "dates, times and intervals: literals fold, operators become temporal nodes" {
+    const r = try bindSql("SELECT DATE '2024-01-01', INTERVAL 3 DAY, INTERVAL '1.5' HOUR, d + 1, 2 + d, d - DATE '2024-01-01', d + INTERVAL '1 day', ts - d, '1 day' + ts, x * INTERVAL '1 hour', INTERVAL (x) DAY, -INTERVAL '1 day', EXTRACT(year FROM d), date_trunc('month', d) FROM (VALUES (DATE '2024-01-01', TIMESTAMP '2024-01-01 10:00', 2)) AS t(d, ts, x)");
+    defer freeBound(r);
+    const p = r.plan.?.query.projections;
+    try testing.expectEqual(bound.Expr.Kind.constant, std.meta.activeTag(p[0].kind));
+    try testing.expectEqual(SqlType.date, p[0].type);
+    try testing.expectEqual(types.Interval{ .days = 3 }, p[1].kind.constant.interval);
+    try testing.expectEqual(types.Interval{ .micros = 90 * types.interval.minute_us }, p[2].kind.constant.interval);
+    const ops = [_]struct { usize, bound.TemporalOp, SqlType }{
+        .{ 3, .date_add_days, .date },    .{ 4, .date_add_days, .date },     .{ 5, .date_diff, .bigint },
+        .{ 6, .ts_add, .timestamp },      .{ 7, .ts_diff, .interval },       .{ 8, .ts_add, .timestamp },
+        .{ 9, .interval_mul, .interval }, .{ 10, .interval_mul, .interval },
+    };
+    for (ops) |o| {
+        try testing.expectEqual(o[1], p[o[0]].kind.temporal.op);
+        try testing.expect(p[o[0]].type.eql(o[2]));
+    }
+    // `2 + d` is `d + 2`; `x * INTERVAL` is `INTERVAL * x`; the date of
+    // `ts - d` and `d + INTERVAL` is cast to TIMESTAMP.
+    try testing.expectEqual(SqlType.date, p[4].kind.temporal.left.type);
+    try testing.expectEqual(SqlType.interval, p[9].kind.temporal.left.type);
+    try testing.expect(p[6].kind.temporal.left.kind == .cast);
+    try testing.expect(p[7].kind.temporal.right.kind == .cast);
+    try testing.expect(p[11].kind == .neg);
+    try testing.expectEqual(bound.Function.date_part, p[12].kind.call.function);
+    try testing.expectEqual(@backingInt(types.datetime.Field.year), p[12].kind.call.option);
+    try testing.expectEqual(1, p[12].kind.call.args.len);
+    try testing.expectEqual(@backingInt(types.datetime.Field.month), p[13].kind.call.option);
+}
+
+test "dates, times and intervals: refused forms" {
+    try expectError("SELECT DATE '2024-01-01' + DATE '2024-01-02'", .type, &.{ "+", "DATE" });
+    try expectError("SELECT INTERVAL (true) DAY", .type, &.{ "BOOLEAN", "INTERVAL" });
+    try expectError("SELECT DATE '2023-02-29'", .type, &.{"2023-02-29"});
+    try expectError("SELECT TIMESTAMP '2024-01-01 10:00Z'", .type, &.{"time zone"});
+    try expectError("SELECT date_part('fortnight', DATE '2024-01-01')", .binding, &.{"fortnight"});
+    try expectError("SELECT sum(d) FROM (VALUES (DATE '2024-01-01')) AS t(d)", .type, &.{ "sum", "DATE" });
+    try expectError("SELECT count(*) OVER (ORDER BY d RANGE 1 PRECEDING) FROM (VALUES (DATE '2024-01-01')) AS t(d)", .type, &.{ "RANGE", "INTERVAL" });
 }
 
 fn expectColumns(sql: []const u8, expected_names: []const u8, expected_types: []const u8) !void {

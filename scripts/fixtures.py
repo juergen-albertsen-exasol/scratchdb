@@ -10,6 +10,7 @@ name their schemas and rows. Unless a fixture says otherwise it is written with
 PLAIN encoding, data page v1 and Snappy compression.
 """
 
+import datetime
 import decimal
 import pathlib
 import sys
@@ -77,6 +78,46 @@ def nan() -> pa.Table:
 def events() -> pa.Table:
     schema = pa.schema([pa.field("id", pa.int64(), nullable=False), pa.field("ts", pa.timestamp("us"))])
     return pa.table({"id": [1, 2], "ts": [pa.scalar(1704067200000000, pa.timestamp("us")).as_py(), None]}, schema=schema)
+
+
+EPOCH = datetime.date(1970, 1, 1)
+
+
+def days(y: int, m: int, d: int) -> int:
+    return (datetime.date(y, m, d) - EPOCH).days
+
+
+def micros(y: int, m: int, d: int, hh: int = 0, mm: int = 0, ss: int = 0, us: int = 0) -> int:
+    return days(y, m, d) * 86_400_000_000 + ((hh * 60 + mm) * 60 + ss) * 1_000_000 + us
+
+
+def tod_micros(hh: int, mm: int, ss: int, us: int = 0) -> int:
+    return ((hh * 60 + mm) * 60 + ss) * 1_000_000 + us
+
+
+def temporal() -> pa.Table:
+    # Raw integers, so values beyond Python's datetime precision stay exact.
+    return pa.table(
+        {
+            "d": pa.array([days(2024, 1, 15), days(1, 1, 1), None], pa.date32()),
+            "t_ms": pa.array([tod_micros(10, 0, 1, 500_000) // 1000, 0, None], pa.time32("ms")),
+            "t_us": pa.array([tod_micros(10, 0, 1, 500_000), tod_micros(23, 59, 59, 999_999), None], pa.time64("us")),
+            "t_ns": pa.array([tod_micros(10, 0, 1, 500_000) * 1000 + 500, tod_micros(23, 59, 59, 999_999) * 1000 + 500, None], pa.time64("ns")),
+            "ts_ms": pa.array([micros(2024, 1, 15, 10, 0, 0, 123_000) // 1000, micros(9999, 12, 31, 23, 59, 59, 999_000) // 1000, None], pa.timestamp("ms")),
+            "ts_us": pa.array([micros(2024, 1, 15, 10, 0, 0, 123_456), micros(1, 1, 1), None], pa.timestamp("us")),
+            "ts_ns": pa.array([micros(2024, 1, 15, 10, 0, 0, 123_456) * 1000 + 789, -500, None], pa.timestamp("ns")),
+            "ts_utc": pa.array([micros(2024, 1, 15, 10), micros(2024, 1, 15, 11), None], pa.timestamp("us", tz="UTC")),
+        }
+    )
+
+
+def temporal_range() -> pa.Table:
+    return pa.table(
+        {
+            "d": pa.array([days(2024, 1, 1), days(9999, 12, 31) + 1], pa.date32()),
+            "ts": pa.array([micros(2024, 1, 1), micros(1, 1, 1) - 1], pa.timestamp("us")),
+        }
+    )
 
 
 def bad_utf8() -> pa.Table:
@@ -245,6 +286,9 @@ def pruning() -> pa.Table:
             pa.field("u", pa.uint32()),
             pa.field("ul", pa.uint64()),
             pa.field("f", pa.float32()),
+            pa.field("dt", pa.date32()),
+            pa.field("ts", pa.timestamp("ms")),
+            pa.field("tm", pa.time64("us")),
         ]
     )
     return pa.table(
@@ -259,6 +303,9 @@ def pruning() -> pa.Table:
             "u": [i + 2**31 for i in n],
             "ul": [i + 2**63 for i in n],
             "f": [i * 0.5 for i in n],
+            "dt": [days(2024, 1, 1) + i for i in n],
+            "ts": [micros(2024, 1, 1) // 1000 + i * 3_600_000 for i in n],
+            "tm": [i * 1_000_000 for i in n],
         },
         schema=schema,
     )
@@ -311,6 +358,10 @@ HIVE_IDS = {
     "types/dec/d=1.5/x.parquet": 1,
     "types/dec/d=2/x.parquet": 2,
     "types/date/c=2024-01-15/x.parquet": 1,
+    "types/ts/t=2024-01-15 10%3A30%3A00/x.parquet": 1,
+    "types/ts/t=2024-01-16/x.parquet": 2,
+    "types/baddate/c=2024-02-30/x.parquet": 1,
+    "types/baddate/c=2024-02-28/x.parquet": 2,
     "types/nulls/k=__HIVE_DEFAULT_PARTITION__/x.parquet": 1,
     "text/v=a%2Fb%20c/x.parquet": 1,
     "text/v=%C3%A4/x.parquet": 2,
@@ -446,6 +497,12 @@ def main() -> None:
     write(out, "widen/3.parquet", one_column("a", [70000], pa.int32()))
     write(out, "float_int/1.parquet", one_column("x", [1.5], pa.float32()))
     write(out, "float_int/2.parquet", one_column("x", [2], pa.int32()))
+    write(out, "temporal.parquet", temporal())
+    write(out, "temporal_range.parquet", temporal_range())
+    write(out, "widen_time/1.parquet", one_column("k", [days(2024, 1, 15)], pa.date32()))
+    write(out, "widen_time/2.parquet", one_column("k", [micros(2024, 1, 16, 10)], pa.timestamp("us")))
+    write(out, "date_int/1.parquet", one_column("k", [days(2024, 1, 15)], pa.date32()))
+    write(out, "date_int/2.parquet", one_column("k", [1], pa.int32()))
     write(out, "filename_column.parquet", one_column("filename", ["inside"], pa.string()))
     write(out, "pruning.parquet", pruning(), compression="none", row_group_size=1000, write_statistics=True)
     damage_row_group(out / "pruning.parquet", 1)

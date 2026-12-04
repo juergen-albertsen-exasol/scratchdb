@@ -40,6 +40,11 @@ pub fn hashValue(v: *const Vector, row: u32, seed: u64) u64 {
             break :blk mix(seed, std.mem.asBytes(&x));
         },
         .string => |d| mix(seed, d[s].slice()),
+        // By length, so that `1 month` and `30 days` hash alike.
+        .interval => |d| blk: {
+            const x = types.interval.normalized(d[s]);
+            break :blk mix(seed, std.mem.asBytes(&x));
+        },
     };
 }
 
@@ -84,6 +89,7 @@ pub fn equalAt(x: *const Vector, i: u32, y: *const Vector, j: u32) bool {
             break :blk (std.math.isNan(p) and std.math.isNan(q)) or p == q;
         },
         .string => |d| std.mem.eql(u8, d[a].slice(), y.data.string[b].slice()),
+        .interval => |d| types.interval.compare(d[a], y.data.interval[b]) == .eq,
     };
 }
 
@@ -236,6 +242,23 @@ test "NULLs, NaN and signed zeros are not distinct; hashes agree" {
     try testing.expect(!equalAt(&v, 6, &v, 7));
     try testing.expect(!equalAt(&v, 0, &v, 4)); // NULL vs 0.0
     try testing.expect(!equalAt(&v, 2, &v, 6)); // NaN vs 1.5
+}
+
+test "intervals: equal lengths are not distinct and hash alike" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const day = types.interval.day_us;
+    const values = [_]types.Interval{ .{ .months = 1 }, .{ .days = 30 }, .{ .micros = 30 * day }, .{ .days = 1 }, .{ .micros = day } };
+    var v = try Vector.init(a, .interval, values.len);
+    for (values, 0..) |x, i| try v.set(a, @intCast(i), .{ .interval = x });
+    try testing.expect(equalAt(&v, 0, &v, 1) and equalAt(&v, 1, &v, 2));
+    try testing.expectEqual(hashValue(&v, 0, 3), hashValue(&v, 2, 3));
+    try testing.expect(equalAt(&v, 3, &v, 4));
+    try testing.expectEqual(hashValue(&v, 3, 3), hashValue(&v, 4, 3));
+    try testing.expect(!equalAt(&v, 0, &v, 3));
+    try testing.expectEqual(std.math.Order.eq, sort.orderAt(&v, 0, &v, 1));
+    try testing.expectEqual(std.math.Order.gt, sort.orderAt(&v, 0, &v, 3));
 }
 
 test "REAL: NULLs, NaN and signed zeros are not distinct; small integers" {

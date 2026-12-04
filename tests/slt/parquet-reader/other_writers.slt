@@ -301,3 +301,18 @@ query IRRT
 SELECT count(*), min(long_col), max(long_col), typeof(max(long_col)) FROM 'testdata/parquet-testing/concatenated_gzip_members.parquet'
 ----
 513 1 513 DECIMAL(20,0)
+
+# Scenario: INT96 timestamps from Impala
+# (DuckDB 2.0.1 gives the same values)
+query I?
+SELECT id, timestamp_col FROM 'testdata/parquet-testing/alltypes_plain.parquet' WHERE id IN (0, 1, 7)
+----
+7 2009-04-01 00:01:00
+0 2009-01-01 00:00:00
+1 2009-01-01 00:01:00
+
+query I?T
+SELECT id, timestamp_col, typeof(timestamp_col) FROM 'testdata/parquet-testing/alltypes_dictionary.parquet'
+----
+0 2009-01-01 00:00:00 TIMESTAMP
+1 2009-01-01 00:01:00 TIMESTAMP

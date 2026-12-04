@@ -107,13 +107,30 @@ physical type and its logical (or legacy converted) type annotation decide:
 | `DOUBLE` | `DOUBLE` |
 | `BYTE_ARRAY` annotated as string (`STRING`, legacy `UTF8`) | `VARCHAR` |
 | `DECIMAL(p,s)` on `INT32`, `INT64` or `FIXED_LEN_BYTE_ARRAY`, `p` ≤ 38 | `DECIMAL(p,s)` |
+| `INT32` annotated as `DATE` | `DATE` |
+| `INT32` annotated as `TIME(MILLIS)`, `INT64` annotated as `TIME(MICROS)` or `TIME(NANOS)`, not adjusted to UTC; legacy `TIME_MILLIS`, `TIME_MICROS` without a logical type | `TIME` |
+| `INT64` annotated as `TIMESTAMP(MILLIS)`, `TIMESTAMP(MICROS)` or `TIMESTAMP(NANOS)`, not adjusted to UTC; legacy `TIMESTAMP_MILLIS`, `TIMESTAMP_MICROS` without a logical type | `TIMESTAMP` |
+| `INT96` (nanoseconds of the day and a Julian day, as Impala, Hive and old Spark write timestamps) | `TIMESTAMP` |
 
 Unsigned integers become the next wider signed type, so every value stays
 exact; scratchdb has no unsigned types (see the `sql-types` spec, "SQL type
-names"). An `OPTIONAL` column's missing values SHALL be SQL NULL. A column
-of any other type (for example `DATE`, `TIMESTAMP`, `FLOAT16`, an integer
-annotation on the wrong physical type, unannotated `BYTE_ARRAY`, `INT96`,
-lists, structs, maps) SHALL NOT
+names"). Times and timestamps in milliseconds become microseconds exactly;
+in nanoseconds they are rounded to the nearest microsecond, a half rounding
+up to the later instant (decided 2026-12-03; see the `sql-types` spec,
+"Date and time text"). `INT96` values count as timestamps without a zone,
+as in DuckDB 2.0.1 (tested). So do the legacy converted types, although the
+Parquet format defines them as adjusted to UTC; step 5.3 revisits them. A `DATE` or `TIMESTAMP` value
+outside the years 1 to 9999, or a `TIME` value outside `00:00:00` to
+`24:00:00`, SHALL fail the query that reads it with category `execution`
+and a message containing the column name and `out of range` (decided
+2026-12-03). Times and timestamps adjusted to UTC (`isAdjustedToUTC=true`)
+are not supported until step 5.3 reads them as `TIMESTAMP WITH TIME ZONE`
+(decided 2026-12-03; DuckDB 2.0.1 reads them so, tested): a query using
+such a column SHALL fail as described next, with a message that also
+contains `WITH TIME ZONE`. An `OPTIONAL` column's missing values SHALL be
+SQL NULL. A column of any other type (for example `FLOAT16`, an integer
+annotation on the wrong physical type, unannotated `BYTE_ARRAY`, lists,
+structs, maps) SHALL NOT
 make the file unreadable: a query that uses such a column, including through
 `*`, SHALL fail with category `binding` and a message containing the column
 name and its Parquet type; queries that do not use it SHALL succeed. String
@@ -128,8 +145,22 @@ Fixtures for this requirement (in `testdata/`, `PLAIN`, Snappy):
   `(true, -2147483648, -9223372036854775808, -1.5, '', -999.99, -12345678901234.5678, -1234567890123456789012345678.0123456789)`,
   `(false, 2147483647, 9223372036854775807, 2.25, 'a string longer than twelve bytes', 123.45, 0.0001, 0.0000000001)`,
   and a row of NULLs in every column.
-- `events.parquet`: columns `id INT64 REQUIRED`, `ts TIMESTAMP(MICROS)`;
-  rows `(1, 2024-01-01 00:00:00)`, `(2, NULL)`.
+- `events.parquet`: columns `id INT64 REQUIRED`, `ts TIMESTAMP(MICROS)`
+  (not adjusted to UTC); rows `(1, 2024-01-01 00:00:00)`, `(2, NULL)`.
+- `temporal.parquet`: columns `d DATE`, `t_ms TIME(MILLIS)`, `t_us
+  TIME(MICROS)`, `t_ns TIME(NANOS)`, `ts_ms TIMESTAMP(MILLIS)`, `ts_us
+  TIMESTAMP(MICROS)`, `ts_ns TIMESTAMP(NANOS)`, all not adjusted to UTC,
+  and `ts_utc TIMESTAMP(MICROS)` adjusted to UTC, all `OPTIONAL`; rows
+  `(2024-01-15, 10:00:01.5, 10:00:01.5, 10:00:01.500000500,
+  2024-01-15 10:00:00.123, 2024-01-15 10:00:00.123456,
+  2024-01-15 10:00:00.123456789, 2024-01-15 10:00:00)`,
+  `(0001-01-01, 00:00:00, 23:59:59.999999, 23:59:59.999999500,
+  9999-12-31 23:59:59.999, 0001-01-01 00:00:00,
+  1969-12-31 23:59:59.999999500, 2024-01-15 11:00:00)` and a row of NULLs
+  in every column.
+- `temporal_range.parquet`: columns `d DATE`, `ts TIMESTAMP(MICROS)` (not
+  adjusted to UTC); rows `(2024-01-01, 2024-01-01 00:00:00)` and
+  `(10000-01-01, one microsecond before 0001-01-01 00:00:00)`.
 - `bad_utf8.parquet`: column `s STRING` whose second value is the bytes
   `0xff 0xfe` (not UTF-8).
 - `numeric.parquet`: columns `t INT8`, `s INT16`, `ut UINT8`, `us UINT16`,
@@ -152,16 +183,28 @@ Fixtures for this requirement (in `testdata/`, `PLAIN`, Snappy):
 - **THEN** the result is the single row `(246.90, '0.0001')`
 
 #### Scenario: Unsupported column not used
-- **WHEN** the query `SELECT id FROM 'testdata/events.parquet'` is executed
-- **THEN** the result rows are `(1)`, `(2)` in that order
+- **WHEN** the query `SELECT d FROM 'testdata/temporal.parquet'` is executed
+- **THEN** the result rows are `('2024-01-15')`, `('0001-01-01')`, `(NULL)` in that order
 
 #### Scenario: Unsupported column used
-- **WHEN** the query `SELECT ts FROM 'testdata/events.parquet'` is executed
-- **THEN** an error with category `binding` is returned and its message contains `ts` and `TIMESTAMP`
+- **WHEN** the query `SELECT ts_utc FROM 'testdata/temporal.parquet'` is executed
+- **THEN** an error with category `binding` is returned and its message contains `ts_utc`, `TIMESTAMP` and `WITH TIME ZONE`
 
 #### Scenario: Unsupported column through star
-- **WHEN** the query `SELECT * FROM 'testdata/events.parquet'` is executed
-- **THEN** an error with category `binding` is returned and its message contains `ts`
+- **WHEN** the query `SELECT * FROM 'testdata/temporal.parquet'` is executed
+- **THEN** an error with category `binding` is returned and its message contains `ts_utc`
+
+#### Scenario: Timestamp columns
+- **WHEN** the query `SELECT id, ts, typeof(ts) FROM 'testdata/events.parquet'` is executed
+- **THEN** the result rows are `(1, '2024-01-01 00:00:00', 'TIMESTAMP')`, `(2, NULL, 'TIMESTAMP')` in that order
+
+#### Scenario: Date and time columns of every unit
+- **WHEN** the queries `SELECT d, t_ms, t_us, t_ns, ts_ms, ts_us, ts_ns FROM 'testdata/temporal.parquet'` and `SELECT typeof(d), typeof(t_ms), typeof(t_ns), typeof(ts_ms), typeof(ts_ns) FROM 'testdata/temporal.parquet' LIMIT 1` are executed
+- **THEN** the first returns `('2024-01-15', '10:00:01.5', '10:00:01.5', '10:00:01.500001', '2024-01-15 10:00:00.123', '2024-01-15 10:00:00.123456', '2024-01-15 10:00:00.123457')`, `('0001-01-01', '00:00:00', '23:59:59.999999', '24:00:00', '9999-12-31 23:59:59.999', '0001-01-01 00:00:00', '1970-01-01 00:00:00')`, `(NULL, NULL, NULL, NULL, NULL, NULL, NULL)` in that order, and the second `('DATE', 'TIME', 'TIME', 'TIMESTAMP', 'TIMESTAMP')`
+
+#### Scenario: Values outside the range
+- **WHEN** the queries `SELECT d FROM 'testdata/temporal_range.parquet'`, `SELECT ts FROM 'testdata/temporal_range.parquet'` and `SELECT count(*) FROM 'testdata/temporal_range.parquet'` are executed
+- **THEN** the first two fail with category `execution` and messages containing `d` and `out of range`, and `ts` and `out of range`; the third returns `(2)`
 
 #### Scenario: Invalid UTF-8 in a string column
 - **WHEN** the query `SELECT s FROM 'testdata/bad_utf8.parquet'` is executed
@@ -453,6 +496,10 @@ Fixtures for this requirement are copies of `apache/parquet-testing` files in
 - **WHEN** the queries `SELECT id, float_col FROM 'testdata/parquet-testing/alltypes_plain.parquet' WHERE id IN (0, 1)`, `SELECT count(*), min(f32), max(f32) FROM 'testdata/parquet-testing/byte_stream_split.zstd.parquet'` and `SELECT count(*), sum(CASE WHEN float_plain <> float_byte_stream_split THEN 1 ELSE 0 END), min(float_plain), max(float_plain) FROM 'testdata/parquet-testing/byte_stream_split_extended.gzip.parquet'` are executed
 - **THEN** the first returns `(0, 0.0)`, `(1, 1.1)` in that order, the second `(300, -2.7725928, 2.3831449)`, and the third `(200, 0, 7.4333415, 12.905067)`
 
+#### Scenario: INT96 timestamps from Impala
+- **WHEN** the queries `SELECT id, timestamp_col FROM 'testdata/parquet-testing/alltypes_plain.parquet' WHERE id IN (0, 1, 7)` and `SELECT id, timestamp_col, typeof(timestamp_col) FROM 'testdata/parquet-testing/alltypes_dictionary.parquet'` are executed
+- **THEN** the first returns `(7, '2009-04-01 00:01:00')`, `(0, '2009-01-01 00:00:00')`, `(1, '2009-01-01 00:01:00')` in that order, and the second `(0, '2009-01-01 00:00:00', 'TIMESTAMP')`, `(1, '2009-01-01 00:01:00', 'TIMESTAMP')` in that order
+
 #### Scenario: Unsigned 64-bit column in concatenated gzip members
 - **WHEN** the query `SELECT count(*), min(long_col), max(long_col), typeof(max(long_col)) FROM 'testdata/parquet-testing/concatenated_gzip_members.parquet'` is executed
 - **THEN** the row is `(513, 1, 513, 'DECIMAL(20,0)')`
@@ -577,7 +624,8 @@ combinations that lose no value: two integer types combine to the wider one
 or two decimals, combine to the decimal with scale `max(s1, s2)` and
 `max(p1 - s1, p2 - s2)` integer digits, where an integer type counts as in
 the `sql-types` spec ("Numeric types": `BIGINT` as `DECIMAL(19,0)`), if that
-precision is at most 38; `REAL` and `DOUBLE` combine to `DOUBLE`; equal
+precision is at most 38; `REAL` and `DOUBLE` combine to `DOUBLE`; `DATE`
+and `TIMESTAMP` combine to `TIMESTAMP`, a date becoming its midnight; equal
 types combine to themselves. Any other combination (a floating-point type
 with an integer or a decimal among them), including a column whose type
 scratchdb cannot read in one file and can in another, SHALL fail with
@@ -598,6 +646,11 @@ Fixtures for this requirement (in `testdata/`):
   row `('x')`.
 - `ambiguous/1.parquet`: `Amount INT32`, `AMOUNT INT32`, row `(1, 2)`;
   `ambiguous/2.parquet`: `amount INT32`, row `(3)`.
+- `widen_time/1.parquet`: `k DATE`, row `(2024-01-15)`;
+  `widen_time/2.parquet`: `k TIMESTAMP(MICROS)` (not adjusted to UTC), row
+  `(2024-01-16 10:00:00)`.
+- `date_int/1.parquet`: `k DATE`, row `(2024-01-15)`;
+  `date_int/2.parquet`: `k INT32`, row `(1)`.
 - `wide_decimal/1.parquet`: `x DECIMAL(38,0)`, row `(1)`;
   `wide_decimal/2.parquet`: `x DECIMAL(38,10)`, row `(2)`.
 - `widen/1.parquet`: `a INT8`, `f FLOAT`, `u UINT64`, row `(1, 0.5, 1)`;
@@ -633,6 +686,10 @@ Fixtures for this requirement (in `testdata/`):
 #### Scenario: Small, unsigned and float columns widen
 - **WHEN** the query `SELECT a, f, u, typeof(a) AS ta, typeof(f) AS tf, typeof(u) AS tu FROM read_parquet('testdata/widen/*.parquet')` is executed
 - **THEN** the rows are `(1, 0.5, 1, 'INTEGER', 'DOUBLE', 'DECIMAL(20,0)')`, `(300, 2.5, -1, 'INTEGER', 'DOUBLE', 'DECIMAL(20,0)')`, `(70000, NULL, NULL, 'INTEGER', 'DOUBLE', 'DECIMAL(20,0)')` in that order
+
+#### Scenario: Dates and timestamps combine
+- **WHEN** the queries `SELECT k, typeof(k) FROM read_parquet('testdata/widen_time/*.parquet')` and `SELECT * FROM read_parquet('testdata/date_int/*.parquet')` are executed
+- **THEN** the first returns `('2024-01-15 00:00:00', 'TIMESTAMP')`, `('2024-01-16 10:00:00', 'TIMESTAMP')` in that order, and the second fails with category `binding` and a message containing `date_int/1.parquet`, `date_int/2.parquet` and `k`
 
 #### Scenario: Floats and integers do not combine
 - **WHEN** the query `SELECT * FROM read_parquet('testdata/float_int/*.parquet')` is executed
@@ -681,7 +738,8 @@ a constant `k`: `c = k`, `c < k`, `c <= k`, `c > k`, `c >= k` (either side),
 c <= k2`), and `c IN (k1, ..., kn)` (skipping when every non-NULL `ki`
 would skip as `c = ki`, so a list of only NULLs always skips), where
 `c` may be converted only to a wider type of the same order (an integer to
-a wider integer, a decimal or a double, a `REAL` to a `DOUBLE`); a conjunction (`AND`) SHALL skip a
+a wider integer, a decimal or a double, a `REAL` to a `DOUBLE`, a `DATE` to
+a `TIMESTAMP`); a conjunction (`AND`) SHALL skip a
 row group when any of its parts does, a disjunction (`OR`) only when every
 branch does. Other conditions (arithmetic or functions on a column, two
 columns, `NOT`, `NOT BETWEEN`, `NOT IN`, `IN` with a non-constant item)
@@ -692,7 +750,11 @@ chunk's `min_value`, `max_value` and `null_count`; the deprecated `min` and
 columns without an unsigned annotation (writers wrote them in signed order,
 which is wrong for unsigned values); statistics of unsigned columns SHALL be
 read as unsigned; a `REAL` or `DOUBLE` bound that is NaN SHALL NOT skip
-anything, and -0.0 and +0.0 SHALL count as equal.
+anything, and -0.0 and +0.0 SHALL count as equal. Statistics of `DATE`,
+`TIME` and `TIMESTAMP` columns SHALL be read in the column's unit and
+converted as its values are (nanoseconds rounded); a bound outside the
+type's range SHALL NOT skip anything. Statistics of `INT96` columns SHALL
+NOT be used (their order is undefined in the Parquet format).
 
 Fixtures for this requirement (in `testdata/`): `pruning.parquet`, 2,000 rows
 in two row groups of 1,000, uncompressed, with statistics: `n INT64
@@ -700,7 +762,9 @@ REQUIRED` 0 to 1999 in order; `s STRING` `'v'` followed by `n` as five digits;
 `d DOUBLE` `n * 0.5`; `x DECIMAL(38,10)` (`FIXED_LEN_BYTE_ARRAY`) equal to
 `n`; `b BOOLEAN` `n < 1000`; `z INT32` `n` for `n < 1000`, else NULL; `t INT16` `n - 1000`; `u UINT32`
 `n + 2147483648`; `ul UINT64` `n + 9223372036854775808`; `f FLOAT`
-`n * 0.5`. After
+`n * 0.5`; `dt DATE` `2024-01-01` plus `n` days; `ts TIMESTAMP(MILLIS)` (not
+adjusted to UTC) `2024-01-01 00:00:00` plus `n` hours; `tm TIME(MICROS)`
+(not adjusted to UTC) `n` seconds after midnight. After
 writing, the bytes of every column chunk of the second row group are
 overwritten with `0xAB`, so reading any of them fails with category `io`,
 while the footer and its statistics are intact. `garbage/good.parquet`
@@ -743,6 +807,10 @@ overwritten with `0xAB`.
 #### Scenario: A condition on filename skips files
 - **WHEN** the queries `SELECT n FROM read_parquet('testdata/garbage/*.parquet') WHERE filename = 'testdata/garbage/good.parquet'` and `SELECT n FROM read_parquet('testdata/garbage/*.parquet')` are executed
 - **THEN** the first returns `(1)`, `(2)`, `(3)` in that order, and the second fails with category `io` and a message containing `broken.parquet`
+
+#### Scenario: Date and time columns skip a row group
+- **WHEN** the queries `SELECT n FROM 'testdata/pruning.parquet' WHERE dt < DATE '2024-01-03'`, `... WHERE ts < '2024-01-01 02:00'`, `... WHERE tm <= TIME '00:00:01'`, `... WHERE dt < TIMESTAMP '2024-01-02 12:00'` and `... WHERE dt BETWEEN '2023-12-01' AND '2024-01-02'` (all over `'testdata/pruning.parquet'`) are executed
+- **THEN** each returns `(0)`, `(1)` in that order
 
 #### Scenario: Small, unsigned and float columns skip a row group
 - **WHEN** the queries `SELECT n FROM 'testdata/pruning.parquet' WHERE t < -998`, `... WHERE u < 2147483650`, `... WHERE ul <= 9223372036854775809` and `... WHERE f <= 0.5` (all over `'testdata/pruning.parquet'`) are executed
@@ -826,14 +894,23 @@ partition columns unless stated):
 ### Requirement: Partition value types
 A partition column's type SHALL be inferred from its values in all paths,
 leaving out NULL values (see "Partition value text") and files whose path
-lacks the key: `BIGINT` when every value is an integer written as an
-optional `-` followed by `0` or by digits not starting with `0`, within the
-`BIGINT` range; otherwise `VARCHAR`. A column without any non-NULL value
-SHALL be `VARCHAR`. Inference SHALL use the decoded values. Values SHALL be
-converted to the column's type exactly (a `BIGINT` value is the integer
-written). This is a deliberate difference from DuckDB 2.0.1 only in that
-`DATE` and `TIMESTAMP` are not inferred yet, since scratchdb has no such
-types; step 5.2 adds them.
+lacks the key:
+- `BIGINT` when every value is an integer written as an optional `-`
+  followed by `0` or by digits not starting with `0`, within the `BIGINT`
+  range;
+- `DATE` when every value is a date that exists, written as four digits,
+  `-`, two digits, `-`, two digits (`2024-01-15`);
+- `TIMESTAMP` when every value is such a date, optionally followed by one
+  space or `T` and a time of two-digit hours, minutes and seconds
+  (`10:30:00`, optionally with `.` and a fraction, as in `TIMESTAMP` text),
+  and at least one value has a time; a value without one is its midnight;
+- otherwise `VARCHAR`.
+A column without any non-NULL value SHALL be `VARCHAR`. Inference SHALL use
+the decoded values. Values SHALL be converted to the column's type exactly
+(a `BIGINT` value is the integer written, a `DATE` the date written). This
+follows DuckDB 2.0.1 (tested), except that DuckDB makes a column whose
+values mix dates with and without a time `VARCHAR`, where scratchdb's
+`TIMESTAMP` loses nothing.
 
 Fixtures for this requirement (in `testdata/hive/types/`, each file with the
 single column `id INT32` and one row): `int/n=-3/x.parquet` `(2)`,
@@ -841,7 +918,10 @@ single column `id INT32` and one row): `int/n=-3/x.parquet` `(2)`,
 `(3)`; `zero/m=01/x.parquet` `(1)`, `zero/m=10/x.parquet` `(2)`;
 `big/g=1/x.parquet` `(1)`, `big/g=99999999999999999999/x.parquet` `(2)`;
 `dec/d=1.5/x.parquet` `(1)`, `dec/d=2/x.parquet` `(2)`;
-`date/c=2024-01-15/x.parquet` `(1)`; `nulls/k=__HIVE_DEFAULT_PARTITION__/x.parquet` `(1)`.
+`date/c=2024-01-15/x.parquet` `(1)`; `nulls/k=__HIVE_DEFAULT_PARTITION__/x.parquet` `(1)`;
+`ts/t=2024-01-15 10%3A30%3A00/x.parquet` `(1)`, `ts/t=2024-01-16/x.parquet`
+`(2)`; `baddate/c=2024-02-30/x.parquet` `(1)`,
+`baddate/c=2024-02-28/x.parquet` `(2)`.
 
 #### Scenario: Integers become BIGINT
 - **WHEN** the query `SELECT id, n, n * 2 AS twice FROM 'testdata/hive/types/int/*/*.parquet'` is executed
@@ -851,9 +931,17 @@ single column `id INT32` and one row): `int/n=-3/x.parquet` `(2)`,
 - **WHEN** the queries `SELECT m FROM 'testdata/hive/types/zero/*/*.parquet'`, `SELECT g FROM 'testdata/hive/types/big/*/*.parquet'` and `SELECT d FROM 'testdata/hive/types/dec/*/*.parquet'` are executed
 - **THEN** each result column is text and they return `('01')`, `('10')`; `('1')`, `('99999999999999999999')`; and `('1.5')`, `('2')`, each in that order
 
-#### Scenario: Dates stay text until step 5.2
-- **WHEN** the query `SELECT c FROM 'testdata/hive/types/date/*/*.parquet'` is executed
-- **THEN** the result column is text and the result is the single row `('2024-01-15')`
+#### Scenario: Dates become DATE
+- **WHEN** the queries `SELECT c, typeof(c) FROM 'testdata/hive/types/date/*/*.parquet'` and `SELECT id FROM 'testdata/hive/types/date/*/*.parquet' WHERE c > '2024-01-01'` are executed
+- **THEN** the first returns the single row `('2024-01-15', 'DATE')` and the second `(1)`
+
+#### Scenario: Dates with times become TIMESTAMP
+- **WHEN** the query `SELECT id, t, typeof(t) FROM 'testdata/hive/types/ts/*/*.parquet' ORDER BY id` is executed
+- **THEN** the rows are `(1, '2024-01-15 10:30:00', 'TIMESTAMP')`, `(2, '2024-01-16 00:00:00', 'TIMESTAMP')` in that order
+
+#### Scenario: Dates that do not exist stay text
+- **WHEN** the query `SELECT c, typeof(c) FROM 'testdata/hive/types/baddate/*/*.parquet' ORDER BY id` is executed
+- **THEN** the rows are `('2024-02-30', 'VARCHAR')`, `('2024-02-28', 'VARCHAR')` in that order
 
 #### Scenario: Only NULL values
 - **WHEN** the query `SELECT k, k IS NULL AS missing FROM 'testdata/hive/types/nulls/*/*.parquet'` is executed

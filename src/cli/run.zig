@@ -227,6 +227,18 @@ test "CSV output" {
     try expectRun(&.{ "-c", "SELECT ' padded' AS p, 7 / 2 AS d, true AS b", "--format", "csv" }, "", 0, "p,d,b\n\" padded\",3.500000,true\n");
 }
 
+test "Dates in table and JSON output" {
+    try expectRun(&.{ "-c", "SELECT DATE '2024-01-05' AS d, 1 AS n" }, "", 0,
+        \\+------------+---+
+        \\| d          | n |
+        \\+------------+---+
+        \\| 2024-01-05 | 1 |
+        \\+------------+---+
+        \\
+    );
+    try expectRun(&.{ "-c", "SELECT DATE '2024-01-05' AS d, INTERVAL '1 day' AS i, TIMESTAMP '2024-01-05 10:00' AS ts, TIME '10:00:01.5' AS t", "--format", "json" }, "", 0, "[{\"d\":\"2024-01-05\",\"i\":\"1 day\",\"ts\":\"2024-01-05 10:00:00\",\"t\":\"10:00:01.5\"}]\n");
+}
+
 test "JSON output" {
     try expectRun(&.{ "-c", "SELECT x AS id, y AS amount, z AS ok FROM (VALUES (1, 1.50, true), (2, NULL, false)) AS t(x, y, z)", "--format", "json" }, "", 0, "[{\"id\":1,\"amount\":1.50,\"ok\":true},{\"id\":2,\"amount\":null,\"ok\":false}]\n");
     try expectRun(&.{ "-c", "SELECT 1 AS x WHERE false", "--format", "json" }, "", 0, "[]\n");

@@ -82,17 +82,22 @@ const Spec = struct {
 
 /// The value of a frame offset, evaluated once (design D5): a row or group
 /// count, or a `RANGE` offset in the frame's `range_type`.
-const Offset = union(enum) { none, count: u64, int: i128, float: f64 };
+const Offset = union(enum) { none, count: u64, int: i128, float: f64, interval: types.Interval };
 
 const Offsets = struct { start: Offset = .none, end: Offset = .none };
 
 /// The order keys of a `RANGE` frame with an offset, per sorted index, in
-/// its `range_type`: `DECIMAL(38,s)` values or doubles.
+/// its `range_type`: `DECIMAL(38,s)` values or doubles; for date, time and
+/// interval keys (design D9 of dates-and-times) microseconds in `ints`:
+/// timestamps (a date's midnight), times, or intervals' lengths.
 const RangeKeys = struct {
     valid: []const bool,
     ints: []const i128 = &.{},
     floats: []const f64 = &.{},
     descending: bool,
+    kind: Kind = .numeric,
+
+    const Kind = enum { numeric, datetime, time, interval };
 };
 
 /// A half-open range of sorted indexes.
@@ -274,6 +279,10 @@ pub const Window = struct {
                 if (std.math.isNan(f)) return w.d.fail(.execution, "frame {s} offset must not be NaN: {s}", .{ which, text });
                 if (f < 0) return w.negative(which, text);
                 return .{ .float = f };
+            },
+            .interval => |i| {
+                if (types.interval.normalized(i) < 0) return w.negative(which, text);
+                return .{ .interval = i };
             },
             else => return w.d.fail(.internal, "frame offset {s} has an unexpected type", .{text}),
         }
@@ -558,6 +567,29 @@ pub const Window = struct {
         const valid = try w.gpa.alloc(bool, n);
         errdefer w.gpa.free(valid);
         const rt = call.frame.range_type;
+        switch (rt.family()) {
+            .datetime, .time, .interval => {
+                const ints = try w.gpa.alloc(i128, n);
+                errdefer w.gpa.free(ints);
+                for (spec.positions, 0..) |pos, k| {
+                    const v = w.valueAt(pos, key.column);
+                    valid[k] = v != .null;
+                    ints[k] = switch (v) {
+                        .null => 0,
+                        .int => |i| if (rt == .date) @as(i128, i) * types.datetime.day_us else i,
+                        .interval => |i| types.interval.normalized(i),
+                        else => return w.d.fail(.internal, "a RANGE key of type {f}", .{w.input_types[key.column]}),
+                    };
+                }
+                const kind: RangeKeys.Kind = switch (rt.family()) {
+                    .datetime => .datetime,
+                    .time => .time,
+                    else => .interval,
+                };
+                return .{ .valid = valid, .ints = ints, .descending = key.descending, .kind = kind };
+            },
+            else => {},
+        }
         const key_scale: u8 = switch (w.input_types[key.column]) {
             .decimal => |dt| dt.scale,
             else => 0,
@@ -1133,6 +1165,23 @@ fn rangeTarget(keys: *const RangeKeys, k: u32, offset: Offset, subtract: bool, i
             const r = if (subtract) x - n else x + n;
             if (std.math.isNan(r) and !std.math.isNan(x)) return if (is_start) .before_all else .after_all;
             return .{ .float = r };
+        },
+        .interval => |i| {
+            const x = keys.ints[k];
+            switch (keys.kind) {
+                // By the calendar; beyond the years 1 to 9999, every row in
+                // that direction.
+                .datetime => {
+                    const step = if (subtract) types.interval.negate(i) catch return smaller else i;
+                    const r = types.datetime.addInterval(@intCast(x), step) catch return if (subtract) smaller else larger;
+                    return .{ .int = r };
+                },
+                // Without wrapping around midnight; intervals by length.
+                .time, .interval, .numeric => {
+                    const n = types.interval.normalized(i);
+                    return .{ .int = if (subtract) x - n else x + n };
+                },
+            }
         },
         else => return .before_all,
     }

@@ -1,5 +1,5 @@
 //! SQL types, their names, physical representation, and the rules for a
-//! common type of two values (numeric widening). A type added at runtime
+//! common type of two values (numeric widening, `DATE` to `TIMESTAMP`). A type added at runtime
 //! (`AddedType`, through the type registry) is a name over a core storage
 //! type.
 const std = @import("std");
@@ -48,10 +48,20 @@ pub const SqlType = union(enum) {
     double,
     decimal: Decimal,
     varchar,
+    /// Days since 1970-01-01 (`i32`), years 1 to 9999.
+    date,
+    /// Microseconds since midnight (`i64`), 0 to 24:00:00.
+    time,
+    /// Microseconds since 1970-01-01 00:00:00 (`i64`), no time zone.
+    timestamp,
+    /// Months, days and microseconds kept apart (`interval.Interval`).
+    interval,
     /// A type added at runtime.
     added: *const AddedType,
 
-    pub const Family = enum { null, boolean, numeric, text };
+    /// `datetime` holds `DATE` and `TIMESTAMP`, which combine; `TIME` and
+    /// `INTERVAL` combine only with themselves.
+    pub const Family = enum { null, boolean, numeric, text, datetime, time, interval };
 
     pub fn family(t: SqlType) Family {
         return switch (t) {
@@ -59,6 +69,9 @@ pub const SqlType = union(enum) {
             .boolean => .boolean,
             .tinyint, .smallint, .integer, .bigint, .real, .double, .decimal => .numeric,
             .varchar => .text,
+            .date, .timestamp => .datetime,
+            .time => .time,
+            .interval => .interval,
             .added => |a| a.storage.family(),
         };
     }
@@ -128,6 +141,10 @@ pub const SqlType = union(enum) {
             .double => try w.writeAll("DOUBLE"),
             .decimal => |d| try w.print("DECIMAL({d},{d})", .{ d.precision, d.scale }),
             .varchar => try w.writeAll("VARCHAR"),
+            .date => try w.writeAll("DATE"),
+            .time => try w.writeAll("TIME"),
+            .timestamp => try w.writeAll("TIMESTAMP"),
+            .interval => try w.writeAll("INTERVAL"),
             .added => |a| try w.writeAll(a.name),
         }
     }
@@ -145,6 +162,9 @@ pub const SqlType = union(enum) {
             .double => .f64,
             .decimal => |d| if (d.precision <= max_small_decimal_precision) .i64 else .i128,
             .varchar => .string,
+            .date => .i32,
+            .time, .timestamp => .i64,
+            .interval => .interval,
             .added => |a| a.storage.physical(),
         };
     }
@@ -165,6 +185,8 @@ pub const Physical = enum {
     f64,
     /// A 16-byte string view.
     string,
+    /// An `interval.Interval`: months, days, microseconds (16 bytes).
+    interval,
 };
 
 pub fn decimal(precision: u8, scale: u8) SqlType {
@@ -176,13 +198,15 @@ pub fn decimal(precision: u8, scale: u8) SqlType {
 /// `NULL` adapts to anything; integers widen `TINYINT` → `SMALLINT` →
 /// `INTEGER` → `BIGINT` → `DECIMAL` → `DOUBLE`; two `REAL`s stay `REAL`,
 /// `REAL` with any other number is `DOUBLE`; two decimals keep the larger
-/// integer part and the larger scale, capped at 38 digits. An added type
-/// combines only with itself (and `NULL`).
+/// integer part and the larger scale, capped at 38 digits. `DATE` and
+/// `TIMESTAMP` combine to `TIMESTAMP`. An added type combines only with
+/// itself (and `NULL`).
 pub fn commonType(a: SqlType, b: SqlType) ?SqlType {
     if (a == .null) return b;
     if (b == .null) return a;
     if (a == .added or b == .added) return if (a.eql(b)) a else null;
     if (a.family() != b.family()) return null;
+    if (a.family() == .datetime) return if (a == .date and b == .date) .date else .timestamp;
     if (a.family() != .numeric) return a;
     if (a == .real and b == .real) return .real;
     if (a.isFloat() or b.isFloat()) return .double;
@@ -218,6 +242,10 @@ test "type names" {
     try expectName("DECIMAL(2,1)", decimal(2, 1));
     try expectName("DECIMAL(38,0)", decimal(38, 0));
     try expectName("VARCHAR", .varchar);
+    try expectName("DATE", .date);
+    try expectName("TIME", .time);
+    try expectName("TIMESTAMP", .timestamp);
+    try expectName("INTERVAL", .interval);
 }
 
 test "physical representation" {
@@ -229,6 +257,10 @@ test "physical representation" {
     try testing.expectEqual(Physical.i8, (SqlType{ .tinyint = {} }).physical());
     try testing.expectEqual(Physical.i16, (SqlType{ .smallint = {} }).physical());
     try testing.expectEqual(Physical.f32, (SqlType{ .real = {} }).physical());
+    try testing.expectEqual(Physical.i32, (SqlType{ .date = {} }).physical());
+    try testing.expectEqual(Physical.i64, (SqlType{ .time = {} }).physical());
+    try testing.expectEqual(Physical.i64, (SqlType{ .timestamp = {} }).physical());
+    try testing.expectEqual(Physical.interval, (SqlType{ .interval = {} }).physical());
 }
 
 test "added types" {
@@ -275,6 +307,20 @@ test "common types" {
         .{ .a = .real, .b = .double, .want = .double },
         .{ .a = .real, .b = .null, .want = .real },
         .{ .a = .real, .b = .varchar, .want = null },
+        .{ .a = .date, .b = .date, .want = .date },
+        .{ .a = .date, .b = .timestamp, .want = .timestamp },
+        .{ .a = .timestamp, .b = .date, .want = .timestamp },
+        .{ .a = .timestamp, .b = .timestamp, .want = .timestamp },
+        .{ .a = .date, .b = .null, .want = .date },
+        .{ .a = .time, .b = .time, .want = .time },
+        .{ .a = .interval, .b = .interval, .want = .interval },
+        .{ .a = .date, .b = .time, .want = null },
+        .{ .a = .timestamp, .b = .time, .want = null },
+        .{ .a = .time, .b = .interval, .want = null },
+        .{ .a = .date, .b = .interval, .want = null },
+        .{ .a = .date, .b = .bigint, .want = null },
+        .{ .a = .date, .b = .varchar, .want = null },
+        .{ .a = .interval, .b = .boolean, .want = null },
     };
     for (cases) |case| {
         const got = commonType(case.a, case.b);

@@ -21,6 +21,10 @@ pub fn eachChild(e: *const Expr, ctx: anytype, comptime f: anytype) void {
             f(ctx, x.left);
             f(ctx, x.right);
         },
+        .temporal => |x| {
+            f(ctx, x.left);
+            f(ctx, x.right);
+        },
         .compare => |x| {
             f(ctx, x.left);
             f(ctx, x.right);
@@ -109,6 +113,7 @@ fn rewrite(a: std.mem.Allocator, e: *const Expr, ctx: anytype) Error!*const Expr
         .not => |o| out.kind = .{ .not = try rewrite(a, o, ctx) },
         .cast => |o| out.kind = .{ .cast = try rewrite(a, o, ctx) },
         .arith => |x| out.kind = .{ .arith = .{ .op = x.op, .left = try rewrite(a, x.left, ctx), .right = try rewrite(a, x.right, ctx) } },
+        .temporal => |x| out.kind = .{ .temporal = .{ .op = x.op, .left = try rewrite(a, x.left, ctx), .right = try rewrite(a, x.right, ctx) } },
         .compare => |x| out.kind = .{ .compare = .{ .op = x.op, .left = try rewrite(a, x.left, ctx), .right = try rewrite(a, x.right, ctx) } },
         .logic => |x| out.kind = .{ .logic = .{ .is_and = x.is_and, .left = try rewrite(a, x.left, ctx), .right = try rewrite(a, x.right, ctx) } },
         .concat => |x| out.kind = .{ .concat = .{ .left = try rewrite(a, x.left, ctx), .right = try rewrite(a, x.right, ctx) } },
@@ -118,7 +123,7 @@ fn rewrite(a: std.mem.Allocator, e: *const Expr, ctx: anytype) Error!*const Expr
             for (whens, x.whens) |*w, old| w.* = .{ .condition = try rewrite(a, old.condition, ctx), .result = try rewrite(a, old.result, ctx) };
             out.kind = .{ .case = .{ .whens = whens, .else_result = if (x.else_result) |r| try rewrite(a, r, ctx) else null } };
         },
-        .call => |x| out.kind = .{ .call = .{ .function = x.function, .args = try rewriteAll(a, x.args, ctx) } },
+        .call => |x| out.kind = .{ .call = .{ .function = x.function, .args = try rewriteAll(a, x.args, ctx), .option = x.option } },
         .external_call => |x| out.kind = .{ .external_call = .{ .function = x.function, .args = try rewriteAll(a, x.args, ctx) } },
         .in_list => |x| out.kind = .{ .in_list = .{ .operand = try rewrite(a, x.operand, ctx), .items = try rewriteAll(a, x.items, ctx), .negated = x.negated } },
         .subquery => |x| out.kind = .{ .subquery = .{

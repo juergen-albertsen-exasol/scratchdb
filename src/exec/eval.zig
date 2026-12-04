@@ -103,6 +103,10 @@ pub const Context = struct {
         return ctx.d.failHint(.execution, "division by zero in {s}", .{ctx.exprText(e)}, "to get NULL instead, write {s} {s} NULLIF({s}, 0)", .{ ctx.exprText(a.left), a.op.symbol(), ctx.exprText(a.right) });
     }
 
+    fn outOfRange(ctx: *const Context, e: *const bound.Expr) Error {
+        return ctx.d.fail(.execution, "{s} is out of range: {f} values are from the years 1 to 9999", .{ ctx.exprText(e), e.type });
+    }
+
     fn overflow(ctx: *const Context, e: *const bound.Expr) Error {
         return ctx.d.failHint(.execution, "overflow in {s}: the result does not fit {f}", .{ ctx.exprText(e), e.type }, "CAST an operand to a wider type, e.g. CAST(... AS DECIMAL(38,0))", .{});
     }
@@ -117,6 +121,11 @@ pub fn eval(ctx: *const Context, e: *const bound.Expr, input: *const Batch, rows
             const l = try eval(ctx, a.left, input, rows);
             const r = try eval(ctx, a.right, input, rows);
             return arith(ctx, e, a.op, &l, &r, n);
+        },
+        .temporal => |t| {
+            const l = try eval(ctx, t.left, input, rows);
+            const r = try eval(ctx, t.right, input, rows);
+            return temporal(ctx, e, t.op, &l, &r, n);
         },
         .compare => |c| {
             const l = try eval(ctx, c.left, input, rows);
@@ -173,6 +182,7 @@ pub fn eval(ctx: *const Context, e: *const bound.Expr, input: *const Batch, rows
                     .int => |iv| .{ .int = std.math.negate(iv) catch return ctx.overflow(e) },
                     .decimal => |dv| .{ .decimal = -dv },
                     .double => |dv| .{ .double = -dv },
+                    .interval => |iv| .{ .interval = types.interval.negate(iv) catch return ctx.overflow(e) },
                     else => unreachable,
                 };
                 try out.set(ctx.arena, i, result);
@@ -205,6 +215,7 @@ pub fn eval(ctx: *const Context, e: *const bound.Expr, input: *const Batch, rows
                         error.OutOfMemory => error.OutOfMemory,
                         error.OutOfRange => ctx.d.fail(.type, "{s} is out of range for {f}", .{ shown, e.type }),
                         error.InvalidText => ctx.d.fail(.type, "'{s}' is not a valid {f}", .{ shown, e.type }),
+                        error.TimeZone => ctx.d.failHint(.type, "'{s}' has a time zone, which {f} does not take", .{ shown, e.type }, "TIMESTAMP WITH TIME ZONE comes with step 5.3", .{}),
                     };
                 };
                 try out.set(ctx.arena, i, converted);
@@ -351,6 +362,7 @@ fn orderValue(x: *const Vector, i: u32, v: Value) std.math.Order {
         .f32 => |d| orderDouble(d[k], v.double),
         .f64 => |d| orderDouble(d[k], v.double),
         .string => |d| std.mem.order(u8, d[k].slice(), v.varchar),
+        .interval => |d| types.interval.compare(d[k], v.interval),
     };
 }
 
@@ -629,6 +641,7 @@ fn compare(ctx: *const Context, op: bound.CompareOp, l: *const Vector, r: *const
             .f32 => |d| orderDouble(d[slot(l, i)], r.data.f32[slot(r, i)]),
             .f64 => |d| orderDouble(d[slot(l, i)], r.data.f64[slot(r, i)]),
             .string => |d| d[slot(l, i)].order(&r.data.string[slot(r, i)]),
+            .interval => |d| types.interval.compare(d[slot(l, i)], r.data.interval[slot(r, i)]),
         };
         const result = orderHolds(op, ord);
         out.setValid(i, true);
@@ -729,8 +742,170 @@ fn call(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []co
                 try out.set(ctx.arena, i, if (same == .boolean and same.boolean) .null else a.get(i));
             }
         },
+        .date_part, .date_trunc, .make_date, .make_time, .make_timestamp => try dateTimeCall(ctx, e, f, args, input, rows, &out),
     }
     return out;
+}
+
+/// The operators on dates, times and intervals (design D7 of
+/// dates-and-times): one loop over the rows, NULL where an operand is.
+fn temporal(ctx: *const Context, e: *const bound.Expr, op: bound.TemporalOp, l: *const Vector, r: *const Vector, n: u32) Error!Vector {
+    const dt = types.datetime;
+    const iv = types.interval;
+    var out = try Vector.init(ctx.arena, e.type, n);
+    // `ts ± INTERVAL '...'` without months: one offset for every row.
+    if ((op == .ts_add or op == .ts_sub) and r.constant) {
+        const c = r.get(0);
+        if (c == .null) return out;
+        if (c.interval.months == 0) {
+            var offset: i128 = @as(i128, c.interval.days) * dt.day_us + c.interval.micros;
+            if (op == .ts_sub) offset = -offset;
+            const src = l.data.i64;
+            for (0..n) |ii| {
+                const i: u32 = @intCast(ii);
+                if (!l.isValid(i)) continue;
+                const t = @as(i128, src[if (l.constant) 0 else i]) + offset;
+                if (t < dt.min_timestamp or t > dt.max_timestamp) return ctx.outOfRange(e);
+                out.data.i64[i] = @intCast(t);
+                out.setValid(i, true);
+            }
+            return out;
+        }
+    }
+    for (0..n) |ii| {
+        const i: u32 = @intCast(ii);
+        const lv = l.get(i);
+        const rv = r.get(i);
+        if (lv == .null or rv == .null) continue;
+        const result: Value = switch (op) {
+            .date_add_days, .date_sub_days => blk: {
+                const days = if (op == .date_add_days) std.math.add(i64, lv.int, rv.int) else std.math.sub(i64, lv.int, rv.int);
+                const d = days catch return ctx.outOfRange(e);
+                if (!dt.dateInRange(d)) return ctx.outOfRange(e);
+                break :blk .{ .int = d };
+            },
+            .date_diff => .{ .int = lv.int - rv.int },
+            .ts_add => .{ .int = dt.addInterval(lv.int, rv.interval) catch return ctx.outOfRange(e) },
+            .ts_sub => blk: {
+                const neg = iv.negate(rv.interval) catch return ctx.outOfRange(e);
+                break :blk .{ .int = dt.addInterval(lv.int, neg) catch return ctx.outOfRange(e) };
+            },
+            .ts_diff => .{ .interval = dt.subtractTimestamps(lv.int, rv.int) },
+            .date_add_time => blk: {
+                const t = dt.dateToTimestamp(@intCast(lv.int)) + rv.int;
+                if (!dt.timestampInRange(t)) return ctx.outOfRange(e);
+                break :blk .{ .int = t };
+            },
+            .time_add, .time_sub => blk: {
+                const m = rv.interval.micros;
+                if (m == 0) break :blk lv;
+                const shifted = if (op == .time_add) @as(i128, lv.int) + m else @as(i128, lv.int) - m;
+                break :blk .{ .int = @intCast(@mod(shifted, dt.day_us)) };
+            },
+            .time_diff => .{ .interval = .{ .micros = lv.int - rv.int } },
+            .interval_add => .{ .interval = iv.add(lv.interval, rv.interval) catch return ctx.overflow(e) },
+            .interval_sub => .{ .interval = iv.sub(lv.interval, rv.interval) catch return ctx.overflow(e) },
+            .interval_mul => .{ .interval = switch (rv) {
+                .int => |k| iv.mulInt(lv.interval, k),
+                else => iv.mulFloat(lv.interval, rv.double),
+            } catch return ctx.overflow(e) },
+            .interval_div => blk: {
+                const divisor: f64 = switch (rv) {
+                    .int => |k| @floatFromInt(k),
+                    else => rv.double,
+                };
+                break :blk .{ .interval = iv.divFloat(lv.interval, divisor) catch |err| switch (err) {
+                    error.DivisionByZero => {
+                        const t = e.kind.temporal;
+                        return ctx.d.failHint(.execution, "division by zero in {s}", .{ctx.exprText(e)}, "to get NULL instead, write {s} / NULLIF({s}, 0)", .{ ctx.exprText(t.left), ctx.exprText(t.right) });
+                    },
+                    error.Overflow => return ctx.overflow(e),
+                } };
+            },
+        };
+        try out.set(ctx.arena, i, result);
+    }
+    return out;
+}
+
+/// Microseconds of a `make_time`/`make_timestamp` second argument
+/// (`BIGINT`, `DECIMAL` or `DOUBLE`), rounded half away from zero; null
+/// when out of `[0, 60)` seconds.
+fn secondMicros(v: Value, t: SqlType) ?i64 {
+    const us: i128 = switch (v) {
+        .int => |s| @as(i128, s) * types.datetime.second_us,
+        .decimal => |d| blk: {
+            const scale = t.base().decimal.scale;
+            if (scale <= 6) break :blk d * std.math.pow(i128, 10, 6 - scale);
+            const div = std.math.pow(i128, 10, scale - 6);
+            const q = @divTrunc(d, div);
+            const rem = @rem(d, div);
+            break :blk if (2 * @abs(rem) >= div) (if (d < 0) q - 1 else q + 1) else q;
+        },
+        .double => |x| blk: {
+            if (!(x >= 0 and x < 60)) return null;
+            break :blk @intFromFloat(@round(x * 1e6));
+        },
+        else => return null,
+    };
+    if (us < 0 or us >= 60 * types.datetime.second_us) return null;
+    return @intCast(us);
+}
+
+/// The time of day of `make_time` parts, or null if it does not exist.
+fn makeTime(h: i64, m: i64, sec: Value, sec_type: SqlType) ?i64 {
+    if (h < 0 or h > 24 or m < 0 or m > 59) return null;
+    const us = secondMicros(sec, sec_type) orelse return null;
+    const t = h * types.datetime.hour_us + m * types.datetime.minute_us + us;
+    if (t > types.datetime.max_time) return null;
+    return t;
+}
+
+/// `date_part`, `date_trunc` and the `make_*` functions (design D7 of
+/// dates-and-times).
+fn dateTimeCall(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []const *const bound.Expr, input: *const Batch, rows: Rows, out: *Vector) Error!void {
+    const dt = types.datetime;
+    const n = rows.count;
+    const vs = try ctx.arena.alloc(Vector, args.len);
+    for (vs, args) |*v, a| v.* = try eval(ctx, a, input, rows);
+    const option = e.kind.call.option;
+    for (0..n) |ii| {
+        const i: u32 = @intCast(ii);
+        var vals: [6]Value = undefined;
+        var any_null = false;
+        for (vs, 0..) |*v, k| {
+            vals[k] = v.get(i);
+            if (vals[k] == .null) any_null = true;
+        }
+        if (any_null) continue;
+        const result: Value = switch (f) {
+            .date_part => blk: {
+                const field: dt.Field = @fromBackingInt(@intCast(option));
+                const x = switch (args[0].type) {
+                    .time => dt.fieldOfTime(vals[0].int, field),
+                    .interval => dt.fieldOfInterval(vals[0].interval, field),
+                    else => dt.fieldOfTimestamp(vals[0].int, field),
+                };
+                break :blk if (e.type == .bigint) .{ .int = @intCast(x) } else .{ .decimal = x };
+            },
+            .date_trunc => .{ .int = dt.truncate(vals[0].int, @fromBackingInt(@intCast(option))) catch return ctx.outOfRange(e) },
+            .make_date => .{ .int = dt.dateFromCivil(vals[0].int, vals[1].int, vals[2].int) catch
+                return ctx.d.fail(.execution, "make_date: {d}-{d}-{d} is not a date from the years 1 to 9999", .{ vals[0].int, vals[1].int, vals[2].int }) },
+            .make_time => .{ .int = makeTime(vals[0].int, vals[1].int, vals[2], args[2].type) orelse
+                return ctx.d.fail(.execution, "make_time: {s} is not a time of day", .{ctx.exprText(e)}) },
+            .make_timestamp => blk: {
+                const d = dt.dateFromCivil(vals[0].int, vals[1].int, vals[2].int) catch null;
+                const t = makeTime(vals[3].int, vals[4].int, vals[5], args[5].type);
+                const ts = if (d != null and t != null) dt.dateToTimestamp(d.?) + t.? else 0;
+                if (d == null or t == null or !dt.timestampInRange(ts)) {
+                    return ctx.d.fail(.execution, "make_timestamp: {s} is not a timestamp from the years 1 to 9999", .{ctx.exprText(e)});
+                }
+                break :blk .{ .int = ts };
+            },
+            else => unreachable, // only the date and time functions come here
+        };
+        try out.set(ctx.arena, i, result);
+    }
 }
 
 // Tests: bind real SQL over a one-row input and evaluate the first column.

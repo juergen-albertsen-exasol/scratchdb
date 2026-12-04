@@ -60,3 +60,20 @@ query I
 SELECT CAST(CAST(-128.4 AS REAL) AS TINYINT)
 ----
 -128
+
+# Scenario: Casts of dates and times
+query ???
+SELECT CAST('2024-01-05' AS DATE) AS a, '1 day'::INTERVAL AS b, CAST(TIMESTAMP '2024-01-05 10:00' AS DATE) AS c
+----
+2024-01-05 1 day 2024-01-05
+
+query ?T
+SELECT CAST(CAST(NULL AS DATE) AS TIMESTAMP) AS d, CAST(TIME '10:00' AS VARCHAR) AS e
+----
+NULL 10:00:00
+
+query error Error \[type\]: .*BIGINT.*DATE
+SELECT CAST(1 AS DATE)
+
+query error Error \[type\]: .*BOOLEAN.*INTERVAL
+SELECT CAST(true AS INTERVAL)

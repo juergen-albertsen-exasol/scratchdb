@@ -20,6 +20,9 @@ const Params = enum {
     float,
     /// `VARCHAR[(n)]`: a length is accepted and ignored, as DuckDB does.
     varchar,
+    /// `TIME`, `TIMESTAMP`: a precision is refused, values always have
+    /// microseconds.
+    no_precision,
 };
 
 const Builtin = struct { name: []const u8, type: SqlType, params: Params = .none };
@@ -48,6 +51,22 @@ const builtins = [_]Builtin{
     .{ .name = "VARCHAR", .type = .varchar, .params = .varchar },
     .{ .name = "TEXT", .type = .varchar, .params = .varchar },
     .{ .name = "STRING", .type = .varchar, .params = .varchar },
+    .{ .name = "DATE", .type = .date },
+    .{ .name = "TIME", .type = .time, .params = .no_precision },
+    .{ .name = "TIME WITHOUT TIME ZONE", .type = .time, .params = .no_precision },
+    .{ .name = "TIMESTAMP", .type = .timestamp, .params = .no_precision },
+    .{ .name = "TIMESTAMP WITHOUT TIME ZONE", .type = .timestamp, .params = .no_precision },
+    .{ .name = "DATETIME", .type = .timestamp, .params = .no_precision },
+    .{ .name = "INTERVAL", .type = .interval },
+};
+
+/// Names of types a later step adds: refused with the step's name rather
+/// than as unknown.
+const later = [_]struct { name: []const u8, why: []const u8 }{
+    .{ .name = "TIMESTAMP WITH TIME ZONE", .why = "TIME ZONE types come with step 5.3" },
+    .{ .name = "TIMESTAMPTZ", .why = "TIME ZONE types come with step 5.3" },
+    .{ .name = "TIME WITH TIME ZONE", .why = "TIME ZONE types come with step 5.3" },
+    .{ .name = "TIMETZ", .why = "TIME ZONE types come with step 5.3" },
 };
 
 pub const AddError = error{
@@ -83,6 +102,9 @@ pub const Registry = struct {
                 return .{ .added = a };
             }
         }
+        for (&later) |l| {
+            if (std.mem.eql(u8, l.name, name)) return d.fail(.binding, "type {s} is not supported yet: {s}", .{ text, l.why });
+        }
         return d.fail(.binding, "type \"{s}\" does not exist", .{text});
     }
 
@@ -104,6 +126,9 @@ pub const Registry = struct {
         for (&builtins) |*b| {
             if (std.ascii.eqlIgnoreCase(b.name, name)) return true;
         }
+        for (&later) |l| {
+            if (std.ascii.eqlIgnoreCase(l.name, name)) return true;
+        }
         for (r.added.items) |a| {
             if (std.ascii.eqlIgnoreCase(a.name, name)) return true;
         }
@@ -118,6 +143,10 @@ fn builtinType(b: *const Builtin, params: []const u32, text: []const u8, d: *Dia
             return b.type;
         },
         .varchar => return b.type,
+        .no_precision => {
+            if (params.len > 0) return d.fail(.type, "type {s} takes no precision: its values always have microseconds", .{b.name});
+            return b.type;
+        },
         .float => {
             if (params.len == 0) return .double;
             if (params.len > 1 or params[0] < 1 or params[0] > 53) {
@@ -160,17 +189,21 @@ test "every built-in name and alias" {
     defer r.deinit(testing.allocator);
     const none: []const u32 = &.{};
     const cases = [_]struct { []const u8, SqlType }{
-        .{ "BOOLEAN", .boolean },                .{ "BOOL", .boolean },
-        .{ "TINYINT", .tinyint },                .{ "INT1", .tinyint },
-        .{ "SMALLINT", .smallint },              .{ "INT2", .smallint },
-        .{ "INTEGER", .integer },                .{ "INT", .integer },
-        .{ "INT4", .integer },                   .{ "BIGINT", .bigint },
-        .{ "INT8", .bigint },                    .{ "REAL", .real },
-        .{ "FLOAT4", .real },                    .{ "DOUBLE", .double },
-        .{ "DOUBLE PRECISION", .double },        .{ "FLOAT8", .double },
-        .{ "FLOAT", .double },                   .{ "VARCHAR", .varchar },
-        .{ "TEXT", .varchar },                   .{ "STRING", .varchar },
-        .{ "DECIMAL", sql_type.decimal(18, 3) }, .{ "NUMERIC", sql_type.decimal(18, 3) },
+        .{ "BOOLEAN", .boolean },                       .{ "BOOL", .boolean },
+        .{ "TINYINT", .tinyint },                       .{ "INT1", .tinyint },
+        .{ "SMALLINT", .smallint },                     .{ "INT2", .smallint },
+        .{ "INTEGER", .integer },                       .{ "INT", .integer },
+        .{ "INT4", .integer },                          .{ "BIGINT", .bigint },
+        .{ "INT8", .bigint },                           .{ "REAL", .real },
+        .{ "FLOAT4", .real },                           .{ "DOUBLE", .double },
+        .{ "DOUBLE PRECISION", .double },               .{ "FLOAT8", .double },
+        .{ "FLOAT", .double },                          .{ "VARCHAR", .varchar },
+        .{ "TEXT", .varchar },                          .{ "STRING", .varchar },
+        .{ "DECIMAL", sql_type.decimal(18, 3) },        .{ "NUMERIC", sql_type.decimal(18, 3) },
+        .{ "DATE", .date },                             .{ "TIME", .time },
+        .{ "TIME WITHOUT TIME ZONE", .time },           .{ "TIMESTAMP", .timestamp },
+        .{ "TIMESTAMP WITHOUT TIME ZONE", .timestamp }, .{ "DATETIME", .timestamp },
+        .{ "INTERVAL", .interval },
     };
     for (cases) |c| try expectType(&r, c[1], c[0], none);
     try expectType(&r, sql_type.decimal(10, 2), "DECIMAL", &.{ 10, 2 });
@@ -199,6 +232,19 @@ test "unknown names and wrong parameters" {
     try expectFailure(&r, .type, "REAL", "REAL", &.{4}, "REAL(4)");
     try expectFailure(&r, .type, "DECIMAL(39,0)", "DECIMAL", &.{ 39, 0 }, "DECIMAL(39,0)");
     try expectFailure(&r, .type, "DECIMAL(5,6)", "DECIMAL", &.{ 5, 6 }, "DECIMAL(5,6)");
+}
+
+test "date and time names" {
+    var r: Registry = .{};
+    defer r.deinit(testing.allocator);
+    try expectFailure(&r, .type, "TIME", "TIME", &.{3}, "TIME(3)");
+    try expectFailure(&r, .type, "TIMESTAMP", "TIMESTAMP", &.{0}, "TIMESTAMP(0)");
+    try expectFailure(&r, .type, "DATE", "DATE", &.{0}, "DATE(0)");
+    try expectFailure(&r, .binding, "TIME ZONE", "TIMESTAMP WITH TIME ZONE", &.{}, "TIMESTAMP WITH TIME ZONE");
+    try expectFailure(&r, .binding, "TIME ZONE", "TIMESTAMPTZ", &.{}, "timestamptz");
+    try expectFailure(&r, .binding, "TIME ZONE", "TIME WITH TIME ZONE", &.{}, "TIME WITH TIME ZONE");
+    try expectFailure(&r, .binding, "TIME ZONE", "TIMETZ", &.{}, "TIMETZ");
+    try testing.expectError(error.NameTaken, r.add(testing.allocator, "timestamptz", .bigint));
 }
 
 test "added types" {

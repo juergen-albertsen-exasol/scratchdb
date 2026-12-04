@@ -1,0 +1,108 @@
+# spec: openspec/specs/sql-types/spec.md — Date and time text
+
+# Scenario: Accepted forms
+query ???????
+SELECT DATE '2024-1-5' AS a, DATE ' 2024-01-05 10:30 ' AS b, TIMESTAMP '2024-01-05' AS c, TIMESTAMP '2024-01-05T10:30' AS d, TIMESTAMP '2024-01-05 10:30:00.250' AS e, TIME '7:05' AS f, date '2024-02-29' AS g
+----
+2024-01-05 2024-01-05 2024-01-05 00:00:00 2024-01-05 10:30:00 2024-01-05 10:30:00.25 07:05:00 2024-02-29
+
+# Scenario: Digits beyond microseconds are rounded
+# (DuckDB 2.0.1 truncates: 12:00:00.999999, 23:59:59.999999, ...)
+query ?????
+SELECT TIMESTAMP '2024-01-01 12:00:00.9999995' AS a, TIMESTAMP '2024-12-31 23:59:59.9999999' AS b, TIME '10:00:00.0000004' AS c, TIME '23:59:59.9999999' AS d, TIMESTAMP '2024-01-01 00:00:00.1234565' AS e
+----
+2024-01-01 12:00:01 2025-01-01 00:00:00 10:00:00 24:00:00 2024-01-01 00:00:00.123457
+
+# Scenario: Invalid text
+query error Error \[type\]: .*2023-02-29
+SELECT DATE '2023-02-29'
+
+query error Error \[type\]: .*2024-04-31
+SELECT DATE '2024-04-31'
+
+query error Error \[type\]: .*01/05/2024
+SELECT DATE '01/05/2024'
+
+query error Error \[type\]: .*20240105
+SELECT DATE '20240105'
+
+query error Error \[type\]: .*25:00
+SELECT TIME '25:00'
+
+query error Error \[type\]: .*2024-01-01 10:60
+SELECT TIMESTAMP '2024-01-01 10:60'
+
+query error Error \[type\]: .*now
+SELECT CAST('now' AS TIMESTAMP)
+
+query error Error \[type\]: .*9999-12-31 23:59:59\.9999999
+SELECT TIMESTAMP '9999-12-31 23:59:59.9999999'
+
+query error Error \[type\]: .*2024-01-05
+SELECT CAST('2024-01-05' AS TIME)
+
+# Text read from a column fails the same way, at execution
+query error Error \[type\]: .*January 5, 2024
+SELECT CAST(s AS DATE) FROM (VALUES ('January 5, 2024')) AS t(s)
+
+# Scenario: Time zones are refused until step 5.3
+# (DuckDB 2.0.1 drops the zone of a TIMESTAMP silently)
+query error Error \[type\]: .*(?i)time zone
+SELECT TIMESTAMP '2024-01-01 12:00:00+02'
+
+query error Error \[type\]: .*(?i)time zone
+SELECT TIMESTAMP '2024-01-01T12:00:00Z'
+
+query error Error \[type\]: .*(?i)time zone
+SELECT CAST('2024-01-01 12:00-05:30' AS TIMESTAMP)
+
+query error Error \[type\]: .*(?i)time zone
+SELECT TIME '10:00Z'
+
+query error Error \[type\]: .*(?i)time zone
+SELECT CAST(s AS TIMESTAMP) FROM (VALUES ('2024-01-01 12:00 +0200')) AS t(s)
+
+# Scenario: The keywords stay names
+query IIII
+SELECT date, time, timestamp, interval FROM (VALUES (1, 2, 3, 4)) AS t(date, time, timestamp, interval)
+----
+1 2 3 4
+
+query II
+SELECT date + 1, interval - 1 FROM (VALUES (1, 2)) AS t(date, interval)
+----
+2 1
+
+# Scenario: Value text
+query TTTT
+SELECT CAST(DATE '0099-01-05' AS VARCHAR) AS a, 'at ' || TIMESTAMP '2024-01-05 07:08:09.010' AS b, CAST(TIME '00:00:00.000001' AS VARCHAR) AS c, CAST(TIMESTAMP '2024-01-05 00:00' AS VARCHAR) AS d
+----
+0099-01-05 at 2024-01-05 07:08:09.01 00:00:00.000001 2024-01-05 00:00:00
+
+# Scenario: Casts between date and time types
+query ??????
+SELECT CAST(TIMESTAMP '2024-01-05 23:59:59' AS DATE) AS a, CAST(DATE '2024-01-05' AS TIMESTAMP) AS b, CAST(TIMESTAMP '2024-01-05 10:30:00.5' AS TIME) AS c, CAST(' 2024-01-05 ' AS DATE) AS d, '10:30'::TIME AS e, CAST(CAST(NULL AS DATE) AS TIMESTAMP) AS f
+----
+2024-01-05 2024-01-05 00:00:00 10:30:00.5 2024-01-05 10:30:00 NULL
+
+# Before 1970 a timestamp's date is its day, not the next one
+query ??
+SELECT CAST(TIMESTAMP '1969-12-31 23:59:59' AS DATE), CAST(TIMESTAMP '1969-12-31 23:59:59' AS TIME)
+----
+1969-12-31 23:59:59
+
+# Scenario: Refused casts
+query error Error \[type\]: .*BIGINT.*DATE
+SELECT CAST(20240105 AS DATE)
+
+query error Error \[type\]: .*DATE.*TIME
+SELECT CAST(DATE '2024-01-05' AS TIME)
+
+query error Error \[type\]: .*TIME.*TIMESTAMP
+SELECT CAST(TIME '10:00' AS TIMESTAMP)
+
+query error Error \[type\]: .*TIMESTAMP.*DOUBLE
+SELECT CAST(TIMESTAMP '2024-01-05 10:00' AS DOUBLE)
+
+query error Error \[type\]: .*BOOLEAN.*TIMESTAMP
+SELECT CAST(true AS TIMESTAMP)

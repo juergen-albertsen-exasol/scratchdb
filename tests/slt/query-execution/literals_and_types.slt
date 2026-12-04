@@ -28,3 +28,9 @@ query TI
 SELECT 'it''s' AS s, length('it''s') AS n
 ----
 it's 4
+
+# Scenario: Date and time literal types
+query TTTTTT
+SELECT typeof(DATE '2024-01-01'), typeof(TIME '10:00'), typeof(TIMESTAMP '2024-01-01 10:00'), typeof(INTERVAL '1 day'), typeof(INTERVAL 1 DAY), typeof(INTERVAL '1' DAY)
+----
+DATE TIME TIMESTAMP INTERVAL INTERVAL INTERVAL

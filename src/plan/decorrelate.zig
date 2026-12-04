@@ -577,6 +577,7 @@ pub fn mapExpr(a: std.mem.Allocator, e: *const Expr, m: *const Map) Error!*const
         .not => |o| out.kind = .{ .not = try mapExpr(a, o, m) },
         .cast => |o| out.kind = .{ .cast = try mapExpr(a, o, m) },
         .arith => |x| out.kind = .{ .arith = .{ .op = x.op, .left = try mapExpr(a, x.left, m), .right = try mapExpr(a, x.right, m) } },
+        .temporal => |x| out.kind = .{ .temporal = .{ .op = x.op, .left = try mapExpr(a, x.left, m), .right = try mapExpr(a, x.right, m) } },
         .compare => |x| out.kind = .{ .compare = .{ .op = x.op, .left = try mapExpr(a, x.left, m), .right = try mapExpr(a, x.right, m) } },
         .logic => |x| out.kind = .{ .logic = .{ .is_and = x.is_and, .left = try mapExpr(a, x.left, m), .right = try mapExpr(a, x.right, m) } },
         .concat => |x| out.kind = .{ .concat = .{ .left = try mapExpr(a, x.left, m), .right = try mapExpr(a, x.right, m) } },
@@ -586,7 +587,7 @@ pub fn mapExpr(a: std.mem.Allocator, e: *const Expr, m: *const Map) Error!*const
             for (whens, x.whens) |*w, old| w.* = .{ .condition = try mapExpr(a, old.condition, m), .result = try mapExpr(a, old.result, m) };
             out.kind = .{ .case = .{ .whens = whens, .else_result = if (x.else_result) |r| try mapExpr(a, r, m) else null } };
         },
-        .call => |x| out.kind = .{ .call = .{ .function = x.function, .args = try mapAll(a, x.args, m) } },
+        .call => |x| out.kind = .{ .call = .{ .function = x.function, .args = try mapAll(a, x.args, m), .option = x.option } },
         .external_call => |x| out.kind = .{ .external_call = .{ .function = x.function, .args = try mapAll(a, x.args, m) } },
         .in_list => |x| out.kind = .{ .in_list = .{ .operand = try mapExpr(a, x.operand, m), .items = try mapAll(a, x.items, m), .negated = x.negated } },
         .subquery => |x| out.kind = .{ .subquery = .{

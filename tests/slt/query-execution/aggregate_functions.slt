@@ -140,3 +140,49 @@ query IIRRI
 SELECT min(t), max(s), min(r), avg(t), count(DISTINCT s) FROM (VALUES (CAST(-5 AS TINYINT), CAST(7 AS SMALLINT), CAST(2.5 AS REAL)), (CAST(3 AS TINYINT), CAST(7 AS SMALLINT), CAST(-0.5 AS REAL)), (NULL, NULL, NULL)) AS v(t, s, r)
 ----
 -5 7 -0.5 -1.0 1
+
+# Scenario: Aggregates over dates and intervals
+# (DuckDB 2.0.1 has no sum or avg of INTERVAL, and averages TIMESTAMPs)
+query ????????
+SELECT min(d) AS a, max(d) AS b, min(i) AS c, max(i) AS e, sum(i) AS f, avg(i) AS g, count(DISTINCT i) AS h, max(t) AS k FROM (VALUES (DATE '2024-03-01', INTERVAL '1 month', TIME '10:00'), (DATE '2024-01-15', INTERVAL '1 day', NULL), (NULL, INTERVAL '2 hours', TIME '09:00'), (DATE '2024-02-10', NULL, NULL)) AS t(d, i, t)
+----
+2024-01-15 2024-03-01 02:00:00 1 month 1 month 1 day 02:00:00 10 days 08:40:00 3 10:00:00
+
+query error Error \[type\]: .*sum.*DATE
+SELECT sum(d) FROM (VALUES (DATE '2024-01-01')) AS t(d)
+
+query error Error \[type\]: .*avg.*TIMESTAMP
+SELECT avg(ts) FROM (VALUES (TIMESTAMP '2024-01-01 10:00')) AS t(ts)
+
+query error Error \[type\]: .*sum.*TIME
+SELECT sum(t) FROM (VALUES (TIME '10:00')) AS t(t)
+
+# Result types, per group, and an empty group
+query TTTT??
+SELECT typeof(sum(i)), typeof(avg(i)), typeof(min(d)), typeof(max(t)), sum(i), avg(i) FROM (VALUES (INTERVAL '1 day', DATE '2024-01-01', TIME '10:00')) AS v(i, d, t) WHERE false
+----
+INTERVAL INTERVAL DATE TIME NULL NULL
+
+query I??
+SELECT g, sum(i), max(i) FROM (VALUES (1, INTERVAL '1 month'), (1, INTERVAL '31 days'), (2, INTERVAL '-1 day'), (2, NULL)) AS t(g, i) GROUP BY g ORDER BY g
+----
+1 1 month 31 days 31 days
+2 -1 day -1 day
+
+# A sum whose parts leave their range in between but not at the end
+query ?
+SELECT sum(i) FROM (VALUES (INTERVAL '2147483647 days'), (INTERVAL '1 day'), (INTERVAL '-2 days')) AS t(i)
+----
+2147483646 days
+
+query error Error \[execution\]: .*overflow.*sum
+SELECT sum(i) FROM (VALUES (INTERVAL '2147483647 days'), (INTERVAL '1 day')) AS t(i)
+
+# sum, avg, min and max of intervals as window aggregates over sliding
+# frames (combine)
+query ????
+SELECT i, sum(i) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), min(i) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), avg(i) OVER (ORDER BY k ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING) FROM (VALUES (1, INTERVAL '1 day'), (2, INTERVAL '2 hours'), (3, INTERVAL '1 month')) AS t(k, i) ORDER BY k
+----
+1 day 1 day 02:00:00 02:00:00
+02:00:00 1 day 02:00:00 02:00:00 1 month
+1 month 1 month 02:00:00 02:00:00 NULL

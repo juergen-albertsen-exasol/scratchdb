@@ -6,11 +6,15 @@ const sql_type = @import("sql_type.zig");
 const cast = @import("cast.zig");
 const decimal = @import("decimal.zig");
 const text = @import("text.zig");
+const datetime = @import("datetime.zig");
+const interval = @import("interval.zig");
 const SqlType = sql_type.SqlType;
+const Interval = interval.Interval;
 
 /// A value; its `SqlType` travels separately. Every integer type uses
 /// `int`, `REAL` and `DOUBLE` use `double` (every `f32` is exact in `f64`);
-/// decimals are scaled integers.
+/// decimals are scaled integers. `DATE` (days), `TIME` and `TIMESTAMP`
+/// (microseconds) use `int` too.
 pub const Value = union(enum) {
     null,
     boolean: bool,
@@ -18,20 +22,31 @@ pub const Value = union(enum) {
     double: f64,
     decimal: i128,
     varchar: []const u8,
+    interval: Interval,
 
     pub fn isNull(v: Value) bool {
         return v == .null;
     }
 };
 
-pub const Error = cast.Error || error{OutOfMemory};
+pub const Error = cast.Error || error{
+    /// Date or time text with a time zone (step 5.3).
+    TimeZone,
+    OutOfMemory,
+};
 
 /// Writes the value text of `v` (of type `t`). NULL writes nothing.
 pub fn writeText(w: *std.Io.Writer, v: Value, t: SqlType) std.Io.Writer.Error!void {
     switch (v) {
         .null => {},
         .boolean => |b| try text.writeBool(w, b),
-        .int => |i| try text.writeInt(w, i),
+        .int => |i| switch (t.base()) {
+            .date => try datetime.writeDate(w, i),
+            .time => try datetime.writeTime(w, i),
+            .timestamp => try datetime.writeTimestamp(w, i),
+            else => try text.writeInt(w, i),
+        },
+        .interval => |i| try interval.write(w, i),
         .double => |d| if (t.base() == .real) try text.writeFloat(f32, w, @floatCast(d)) else try text.writeDouble(w, d),
         .decimal => |d| try text.writeDecimal(w, d, t.base().decimal.scale),
         .varchar => |s| try w.writeAll(s),
@@ -46,12 +61,35 @@ pub fn toText(arena: std.mem.Allocator, v: Value, t: SqlType) error{OutOfMemory}
     return out.written();
 }
 
-/// Whether `CAST` from `from` to `to` exists: between all core types, and
-/// for an added type only from `NULL` and to itself (design D3 of
-/// numeric-types).
+/// Whether `CAST` from `from` to `to` exists: between all core types but
+/// the date and time types, which convert only to and from `VARCHAR`,
+/// `DATE` ↔ `TIMESTAMP` and `TIMESTAMP` → `TIME`; for an added type only
+/// from `NULL` and to itself (design D3 of numeric-types).
 pub fn castable(from: SqlType, to: SqlType) bool {
     if (from == .null or from.eql(to)) return true;
-    return from != .added and to != .added;
+    if (from == .added or to == .added) return false;
+    const temporal_from = isTemporal(from);
+    const temporal_to = isTemporal(to);
+    if (!temporal_from and !temporal_to) return true;
+    if (from == .varchar or to == .varchar) return true;
+    return (from == .date and to == .timestamp) or
+        (from == .timestamp and to == .date) or
+        (from == .timestamp and to == .time);
+}
+
+fn isTemporal(t: SqlType) bool {
+    return switch (t.family()) {
+        .datetime, .time, .interval => true,
+        else => false,
+    };
+}
+
+fn parseError(err: datetime.ParseError) Error {
+    return switch (err) {
+        error.InvalidText => error.InvalidText,
+        error.OutOfRange => error.OutOfRange,
+        error.TimeZone => error.TimeZone,
+    };
 }
 
 /// Converts `v` from type `from` to type `to`. Text input is parsed; numbers
@@ -60,10 +98,34 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType) E
     if (v == .null or from == .null) return .null;
     if (from.eql(to)) return v;
     if (from == .added) return error.OutOfRange;
+    if (to != .added and !castable(from, to)) return error.InvalidText;
     switch (to) {
         .null => return .null,
         .added => return error.OutOfRange,
         .varchar => return .{ .varchar = try toText(arena, v, from) },
+        .date => return .{ .int = switch (v) {
+            .varchar => |s| datetime.parseDate(s, .normal) catch |err| return parseError(err),
+            .int => |i| if (from == .timestamp) datetime.timestampDate(i) else i,
+            else => return error.InvalidText,
+        } },
+        .timestamp => return .{ .int = switch (v) {
+            .varchar => |s| datetime.parseTimestamp(s, .normal) catch |err| return parseError(err),
+            .int => |i| if (from == .date) datetime.dateToTimestamp(@intCast(i)) else i,
+            else => return error.InvalidText,
+        } },
+        .time => return .{ .int = switch (v) {
+            .varchar => |s| datetime.parseTime(s) catch |err| return parseError(err),
+            .int => |i| if (from == .timestamp) datetime.timestampTime(i) else i,
+            else => return error.InvalidText,
+        } },
+        .interval => return .{ .interval = switch (v) {
+            .varchar => |s| interval.parse(s) catch |err| return switch (err) {
+                error.InvalidText => error.InvalidText,
+                error.OutOfRange => error.OutOfRange,
+            },
+            .interval => |i| i,
+            else => return error.InvalidText,
+        } },
         .boolean => return .{ .boolean = switch (v) {
             .varchar => |s| try cast.parseBool(s),
             .int => |i| i != 0,
@@ -71,6 +133,7 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType) E
             .double => |d| d != 0,
             .boolean => |b| b,
             .null => return .null,
+            .interval => return error.InvalidText,
         } },
         .tinyint, .smallint, .integer, .bigint => {
             const i: i64 = switch (v) {
@@ -80,6 +143,7 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType) E
                 .double => |d| try cast.doubleToInt(i64, d),
                 .boolean => |b| @intFromBool(b),
                 .null => return .null,
+                .interval => return error.InvalidText,
             };
             if (!cast.intFits(to, i)) return error.OutOfRange;
             return .{ .int = i };
@@ -91,6 +155,7 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType) E
             .double => |d| try cast.doubleToReal(d),
             .boolean => |b| @floatFromInt(@intFromBool(b)),
             .null => return .null,
+            .interval => return error.InvalidText,
         } },
         .double => return .{ .double = switch (v) {
             .varchar => |s| try cast.parseDouble(s),
@@ -99,6 +164,7 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType) E
             .double => |d| d,
             .boolean => |b| @floatFromInt(@intFromBool(b)),
             .null => return .null,
+            .interval => return error.InvalidText,
         } },
         .decimal => |target| return .{ .decimal = switch (v) {
             .varchar => |s| try cast.parseDecimalAs(s, target),
@@ -107,6 +173,7 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType) E
             .double => |d| try cast.doubleToDecimal(d, target),
             .boolean => |b| try cast.intToDecimal(@intFromBool(b), target),
             .null => return .null,
+            .interval => return error.InvalidText,
         } },
     }
 }
@@ -183,4 +250,38 @@ test "casts of added types" {
     try testing.expectEqualStrings("x", (try convert(a, .{ .varchar = "x" }, t, t)).varchar);
     try testing.expectError(error.OutOfRange, convert(a, .{ .varchar = "x" }, .varchar, t));
     try testing.expectError(error.OutOfRange, convert(a, .{ .varchar = "1" }, t, .bigint));
+}
+
+test "casts of dates, times and intervals" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const day = datetime.day_us;
+    const d = (try convert(a, .{ .varchar = " 2024-01-05 " }, .varchar, .date)).int;
+    try testing.expectEqual(datetime.daysFromCivil(2024, 1, 5), d);
+    try testing.expectEqualStrings("2024-01-05", (try convert(a, .{ .int = d }, .date, .varchar)).varchar);
+    try testing.expectEqual(Value{ .int = d * day }, try convert(a, .{ .int = d }, .date, .timestamp));
+    try testing.expectEqual(Value{ .int = d }, try convert(a, .{ .int = d * day + day - 1 }, .timestamp, .date));
+    try testing.expectEqual(Value{ .int = 10 * datetime.hour_us + 500_000 }, try convert(a, .{ .int = d * day + 10 * datetime.hour_us + 500_000 }, .timestamp, .time));
+    try testing.expectEqualStrings("2024-01-05 10:00:00", (try convert(a, (try convert(a, .{ .varchar = "2024-01-05 10:00" }, .varchar, .timestamp)), .timestamp, .varchar)).varchar);
+    try testing.expectEqualStrings("10:30:00", (try convert(a, (try convert(a, .{ .varchar = "10:30" }, .varchar, .time)), .time, .varchar)).varchar);
+    try testing.expectEqualStrings("1 day 02:00:00", (try convert(a, (try convert(a, .{ .varchar = "1 day 2 hours" }, .varchar, .interval)), .interval, .varchar)).varchar);
+    try testing.expectEqual(Value.null, try convert(a, .null, .date, .timestamp));
+    try testing.expectError(error.TimeZone, convert(a, .{ .varchar = "2024-01-01 10:00Z" }, .varchar, .timestamp));
+    try testing.expectError(error.InvalidText, convert(a, .{ .varchar = "now" }, .varchar, .timestamp));
+    try testing.expectError(error.OutOfRange, convert(a, .{ .varchar = "2147483648 days" }, .varchar, .interval));
+}
+
+test "refused casts of dates, times and intervals" {
+    try testing.expect(castable(.varchar, .date) and castable(.date, .varchar));
+    try testing.expect(castable(.varchar, .interval) and castable(.interval, .varchar));
+    try testing.expect(castable(.date, .timestamp) and castable(.timestamp, .date) and castable(.timestamp, .time));
+    try testing.expect(castable(.null, .interval));
+    const refused = [_][2]SqlType{
+        .{ .bigint, .date },                     .{ .date, .bigint },     .{ .date, .time },
+        .{ .time, .date },                       .{ .time, .timestamp },  .{ .timestamp, .double },
+        .{ .boolean, .interval },                .{ .interval, .bigint }, .{ .interval, .time },
+        .{ sql_type.decimal(5, 1), .timestamp },
+    };
+    for (refused) |pair| try testing.expect(!castable(pair[0], pair[1]));
 }

@@ -1,7 +1,8 @@
 //! SQL types and their physical representation, the type registry (names,
 //! aliases, types added at runtime), decimal arithmetic (scale rules,
-//! rounding, overflow), value text, scalar values and casts, and the error
-//! diagnostic every layer fills.
+//! rounding, overflow), calendar math and date/time text, intervals, value
+//! text, scalar values and casts, and the error diagnostic every layer
+//! fills.
 //! Imports: std only.
 
 pub const sql_type = @import("types/sql_type.zig");
@@ -10,6 +11,8 @@ pub const decimal = @import("types/decimal.zig");
 pub const text = @import("types/text.zig");
 pub const cast = @import("types/cast.zig");
 pub const value = @import("types/value.zig");
+pub const datetime = @import("types/datetime.zig");
+pub const interval = @import("types/interval.zig");
 pub const diagnostic = @import("types/diagnostic.zig");
 pub const string_view = @import("types/string_view.zig");
 
@@ -18,6 +21,7 @@ pub const Decimal = sql_type.Decimal;
 pub const AddedType = sql_type.AddedType;
 pub const TypeRegistry = registry.Registry;
 pub const Value = value.Value;
+pub const Interval = interval.Interval;
 pub const Diagnostic = diagnostic.Diagnostic;
 pub const Category = diagnostic.Category;
 pub const StringView = string_view.StringView;
@@ -29,6 +33,8 @@ test {
     _ = text;
     _ = cast;
     _ = value;
+    _ = datetime;
+    _ = interval;
     _ = diagnostic;
     _ = string_view;
 }

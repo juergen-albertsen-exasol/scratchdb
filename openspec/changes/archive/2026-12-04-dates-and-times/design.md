@@ -364,6 +364,25 @@ DuckDB differ, unless noted:
   values adapted to the decided differences (value text of intervals,
   year range, no `infinity`) and a comment naming the source file.
 
+## Found while implementing
+
+- **Spec correction**: "Intervals compare by length" claimed `INTERVAL
+  '1 year' > INTERVAL '364 days'`. With a month of 30 days a year is 360
+  days (PostgreSQL's `interval_cmp` and DuckDB 2.0.1, tested), so the
+  scenario now compares with `359 days` and adds `= INTERVAL '360 days'`.
+- **Spec correction**: "Invalid intervals" had `INTERVAL '1' FORTNIGHT`
+  fail with `syntax`. A word after a quoted literal can only be refused
+  by giving up implicit aliases (`SELECT INTERVAL '1 day' d`), which
+  DuckDB 2.0.1 keeps (tested: `FORTNIGHT` becomes the alias). The syntax
+  error now applies after `INTERVAL <number>` and `INTERVAL (<expr>)`,
+  where a unit is required, and the scenario uses `INTERVAL 1 FORTNIGHT`.
+- Typed literals are parsed as `ast.Expr.cast` of the string to the
+  keyword's type (no separate `typed_literal` node): the binder's cast of
+  an untyped literal already folds it and reports the text in errors.
+- `TimeZone` is a third error of `value.convert` (next to `InvalidText`
+  and `OutOfRange`); the binder and the cast kernel report it as `type`
+  with the hint naming step 5.3.
+
 ## Risks / Trade-offs
 
 - **`INTERVAL` normalization in hash and sort** costs an `i128` multiply

@@ -1,0 +1,63 @@
+# spec: openspec/specs/sql-types/spec.md — Interval literals
+
+# Scenario: Unit text
+query ?????????
+SELECT INTERVAL '1 year 2 months 3 days 04:05:06.5' AS a, INTERVAL '1 mon 2 hrs 3 mins 4 secs' AS b, INTERVAL '2 weeks' AS c, INTERVAL '1 decade' AS d, INTERVAL '1:30' AS e, INTERVAL '5' AS f, INTERVAL '-1:30' AS g, INTERVAL '1 millisecond 1 microsecond' AS h, INTERVAL '1 DAY 1 day' AS i
+----
+1 year 2 months 3 days 04:05:06.5 1 month 02:03:04 14 days 10 years 01:30:00 00:00:05 -01:30:00 00:00:00.001001 2 days
+
+# Scenario: Fractions carry down
+query ?????
+SELECT INTERVAL '1.5 years' AS a, INTERVAL '1.5 months' AS b, INTERVAL '1.5 days' AS c, INTERVAL '0.0000005 seconds' AS d, INTERVAL '-0.0000005 seconds' AS e
+----
+1 year 6 months 1 month 15 days 1 day 12:00:00 00:00:00.000001 -00:00:00.000001
+
+# Scenario: Standard unit
+# (DuckDB 2.0.1 gives 01:00:00 for INTERVAL '1.5' HOUR: it truncates)
+query ?????
+SELECT INTERVAL '3' DAY AS a, INTERVAL '90' MINUTE AS b, INTERVAL '1.5' HOUR AS c, INTERVAL '-2' years AS d, INTERVAL '1' QUARTER AS e
+----
+3 days 01:30:00 01:30:00 -2 years 3 months
+
+# Scenario: Expression and unit
+# (DuckDB 2.0.1 gives 1 day for INTERVAL 1.5 DAY)
+query I???
+SELECT n, INTERVAL 3 DAY AS a, INTERVAL (n * 2) HOUR AS b, INTERVAL 1.5 DAY AS c FROM (VALUES (1), (NULL)) AS t(n) ORDER BY n
+----
+1 3 days 02:00:00 1 day 12:00:00
+NULL 3 days NULL 1 day 12:00:00
+
+# A column with a fraction, a negative number, and a quoted text followed
+# by an alias
+query ???
+SELECT INTERVAL (x) DAY AS a, INTERVAL -3 DAY AS b, INTERVAL '1 day' d FROM (VALUES (CAST(1.5 AS DOUBLE))) AS t(x)
+----
+1 day 12:00:00 -3 days 1 day
+
+# Scenario: Invalid intervals
+query error Error \[type\]: .*1 fortnight
+SELECT INTERVAL '1 fortnight'
+
+# (PostgreSQL reads ISO 8601 text; DuckDB 2.0.1 does not)
+query error Error \[type\]: .*P1D
+SELECT INTERVAL 'P1D'
+
+query error Error \[type\]: .*abc
+SELECT INTERVAL 'abc' DAY
+
+query error Error \[type\]: .*2147483648 days
+SELECT INTERVAL '2147483648 days'
+
+query error Error \[syntax\]: .*FORTNIGHT
+SELECT INTERVAL 1 FORTNIGHT
+
+query error Error \[type\]: .*BOOLEAN.*INTERVAL
+SELECT INTERVAL (true) DAY
+
+# Qualifiers such as YEAR TO MONTH are not accepted
+statement error Error \[syntax\]:
+SELECT INTERVAL '1-2' YEAR TO MONTH
+
+# An expression that overflows a part fails at execution
+query error Error \[execution\]: .*overflow
+SELECT INTERVAL (x) DAY FROM (VALUES (3000000000)) AS t(x)

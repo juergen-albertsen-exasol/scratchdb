@@ -95,7 +95,6 @@ upper(name) VARCHAR YES
 
 # Column types are preserved in Parquet
 onlyif copy
-onlyif types
 query I
 COPY (SELECT CAST(1 AS BIGINT) AS b, CAST('2024-01-02' AS DATE) AS d, CAST(1.50 AS DECIMAL(10,2)) AS m) TO '$__TEST_DIR__/types.parquet'
 ----

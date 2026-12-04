@@ -188,3 +188,38 @@ query I
 SELECT n FROM 'testdata/pruning.parquet' WHERE f <= 0.0
 ----
 0
+
+# Scenario: Date and time columns skip a row group
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE dt < DATE '2024-01-03'
+----
+0
+1
+
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE ts < '2024-01-01 02:00'
+----
+0
+1
+
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE tm <= TIME '00:00:01'
+----
+0
+1
+
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE dt < TIMESTAMP '2024-01-02 12:00'
+----
+0
+1
+
+query I
+SELECT n FROM 'testdata/pruning.parquet' WHERE dt BETWEEN '2023-12-01' AND '2024-01-02'
+----
+0
+1
+
+# A date column read without pruning reaches the damaged row group
+query error Error \[io\]:
+SELECT n FROM 'testdata/pruning.parquet' WHERE dt + 0 < DATE '2024-01-03'

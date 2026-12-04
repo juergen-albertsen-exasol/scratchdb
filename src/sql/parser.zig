@@ -761,10 +761,89 @@ const Parser = struct {
                 }
                 if (std.ascii.eqlIgnoreCase(word, "case")) return p.caseExpr();
                 if (std.ascii.eqlIgnoreCase(word, "cast")) return p.castExpr();
+                if (isOneOf(word, &.{ "date", "time", "timestamp" }) and p.peekAt(1).kind == .string) return p.typedLiteral();
+                if (std.ascii.eqlIgnoreCase(word, "interval") and p.intervalAhead()) return p.intervalLiteral();
+                if (std.ascii.eqlIgnoreCase(word, "extract") and p.peekAt(1).kind == .lparen and
+                    p.peekAt(2).kind == .identifier and p.isKeyword(p.peekAt(3), "from")) return p.extract();
                 return p.columnOrCall();
             },
             else => return p.unexpected(),
         }
+    }
+
+    /// `DATE '...'`, `TIME '...'` or `TIMESTAMP '...'`, at the keyword: a
+    /// cast of the string to the type (design D5 of dates-and-times).
+    fn typedLiteral(p: *Parser) Error!*const ast.Expr {
+        const keyword = p.advance();
+        const string = p.advance();
+        const operand = try p.newExpr(.{ .start = string.start, .end = string.end }, .{ .string = try tokenizer.unquote(p.arena, string.text(p.source)) });
+        const type_name: ast.TypeName = .{
+            .name = try upper(p.arena, keyword.text(p.source)),
+            .params = &.{},
+            .span = .{ .start = keyword.start, .end = keyword.end },
+        };
+        return p.newExpr(.{ .start = keyword.start, .end = string.end }, .{ .cast = .{ .operand = operand, .type_name = type_name } });
+    }
+
+    /// The units after `INTERVAL '<number>'` and `INTERVAL <expr>`.
+    fn isIntervalUnit(p: *const Parser, token: Token) bool {
+        if (token.kind != .identifier) return false;
+        return isOneOf(token.text(p.source), &.{
+            "year",        "years",        "quarter", "quarters", "month",       "months",
+            "week",        "weeks",        "day",     "days",     "hour",        "hours",
+            "minute",      "minutes",      "second",  "seconds",  "millisecond", "milliseconds",
+            "microsecond", "microseconds",
+        });
+    }
+
+    /// Whether `INTERVAL` at the current token starts an interval literal:
+    /// a string, a number, `(`, or `-` and a number before a unit follow.
+    /// Otherwise `interval` is a name.
+    fn intervalAhead(p: *const Parser) bool {
+        return switch (p.peekAt(1).kind) {
+            .string, .integer, .decimal, .float, .lparen => true,
+            .minus => switch (p.peekAt(2).kind) {
+                .integer, .decimal, .float => p.isIntervalUnit(p.peekAt(3)),
+                else => false,
+            },
+            else => false,
+        };
+    }
+
+    /// An interval literal, at `INTERVAL` (design D5 of dates-and-times).
+    /// After a string a unit is optional (another word is an alias, as in
+    /// DuckDB); after a number or an expression it is required.
+    fn intervalLiteral(p: *Parser) Error!*const ast.Expr {
+        const keyword = p.advance();
+        const quoted = p.peek().kind == .string;
+        const operand = if (quoted) try p.prefix() else if (p.peek().kind == .lparen) try p.prefix() else try p.expr(bp_unary);
+        var unit: ?ast.Name = null;
+        const next = p.peek();
+        if (p.isIntervalUnit(next)) {
+            _ = p.advance();
+            unit = .{ .value = next.text(p.source), .quoted = false, .span = .{ .start = next.start, .end = next.end } };
+        } else if (!quoted) {
+            const found = if (next.kind == .eof) "the end" else next.text(p.source);
+            return p.fail(next.start, "INTERVAL {s} needs a unit such as DAY or HOUR, not {s}", .{ operand.span.text(p.source), found });
+        }
+        return p.newExpr(.{ .start = keyword.start, .end = p.previousEnd() }, .{ .interval = .{ .operand = operand, .unit = unit, .quoted = quoted } });
+    }
+
+    /// `EXTRACT(field FROM expr)`, at `EXTRACT`: a call of `date_part`
+    /// with the field as a string (its span is the word).
+    fn extract(p: *Parser) Error!*const ast.Expr {
+        const keyword = p.advance();
+        _ = p.advance(); // (
+        const field = p.advance();
+        _ = p.advance(); // FROM
+        const operand = try p.expr(0);
+        const close = try p.expect(.rparen);
+        const field_expr = try p.newExpr(.{ .start = field.start, .end = field.end }, .{ .string = field.text(p.source) });
+        const args = try p.arena.alloc(*const ast.Expr, 2);
+        args[0] = field_expr;
+        args[1] = operand;
+        const call_name: ast.Name = .{ .value = "date_part", .quoted = false, .span = .{ .start = keyword.start, .end = keyword.end } };
+        return p.newExpr(.{ .start = keyword.start, .end = close.end }, .{ .call = .{ .name = call_name, .args = args, .star = false } });
     }
 
     fn columnOrCall(p: *Parser) Error!*const ast.Expr {
@@ -982,10 +1061,19 @@ const Parser = struct {
         _ = p.advance();
         var words: std.ArrayList(u8) = .empty;
         try words.appendSlice(p.arena, first.text(p.source));
-        // The one two-word type name of step 1.1.
+        // Names of several words: DOUBLE PRECISION, TIME[STAMP] WITH[OUT]
+        // TIME ZONE.
         if (std.ascii.eqlIgnoreCase(first.text(p.source), "double") and p.atKeyword("precision")) {
             _ = p.advance();
             try words.appendSlice(p.arena, " PRECISION");
+        }
+        if (isOneOf(first.text(p.source), &.{ "time", "timestamp" }) and (p.atKeyword("with") or p.atKeyword("without")) and
+            p.isKeyword(p.peekAt(1), "time") and p.isKeyword(p.peekAt(2), "zone"))
+        {
+            const with = p.advance();
+            _ = p.advance();
+            _ = p.advance();
+            try words.appendSlice(p.arena, if (p.isKeyword(with, "with")) " WITH TIME ZONE" else " WITHOUT TIME ZONE");
         }
         for (words.items) |*c| c.* = std.ascii.toUpper(c.*);
         var params: std.ArrayList(u32) = .empty;
@@ -1103,6 +1191,12 @@ fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) std.Io.Writ
                 try render(w, source, item);
             }
             try w.writeAll("])");
+        },
+        .interval => |i| {
+            try w.writeAll("INTERVAL(");
+            try render(w, source, i.operand);
+            if (i.unit) |u| try w.print(" {s}", .{u.value});
+            try w.writeByte(')');
         },
         .subquery => try w.writeAll("(subquery)"),
         .exists => try w.writeAll("EXISTS(subquery)"),
@@ -1253,6 +1347,43 @@ test "CASE and CAST" {
     try expectExpr("CAST(x AS float(24))", "CAST(x AS FLOAT(24))");
     try expectExpr("x::Real", "CAST(x AS REAL)");
     try expectExpr("CAST(x AS int2)", "CAST(x AS INT2)");
+}
+
+test "dates, times and intervals" {
+    try expectExpr("DATE '2024-01-01'", "CAST('2024-01-01' AS DATE)");
+    try expectExpr("timestamp '2024-01-01 10:00'", "CAST('2024-01-01 10:00' AS TIMESTAMP)");
+    try expectExpr("TIME '10:00' + x", "(CAST('10:00' AS TIME) + x)");
+    try expectExpr("date", "date");
+    try expectExpr("date + 1", "(date + 1)");
+    try expectExpr("time(1)", "time(1)");
+    try expectExpr("interval", "interval");
+    try expectExpr("interval - 1", "(interval - 1)");
+    try expectExpr("interval * 2", "(interval * 2)");
+    try expectExpr("INTERVAL '1 day'", "INTERVAL('1 day')");
+    try expectExpr("INTERVAL '3' DAY", "INTERVAL('3' DAY)");
+    try expectExpr("INTERVAL 3 days", "INTERVAL(3 days)");
+    try expectExpr("INTERVAL -3 DAY", "INTERVAL((neg 3) DAY)");
+    try expectExpr("INTERVAL 1.5 HOUR", "INTERVAL(1.5 HOUR)");
+    try expectExpr("INTERVAL (n * 2) HOUR + x", "(INTERVAL((n * 2) HOUR) + x)");
+    try expectExpr("ts - INTERVAL '1 day' * 2", "(ts - (INTERVAL('1 day') * 2))");
+    try expectExpr("EXTRACT(year FROM d)", "date_part('year', d)");
+    try expectExpr("extract(DOW FROM d + 1)", "date_part('DOW', (d + 1))");
+    try expectExpr("extract(x)", "extract(x)");
+    try expectExpr("CAST(x AS timestamp with time zone)", "CAST(x AS TIMESTAMP WITH TIME ZONE)");
+    try expectExpr("x::TIME WITHOUT TIME ZONE", "CAST(x AS TIME WITHOUT TIME ZONE)");
+    try expectExpr("CAST(x AS TIMESTAMP(3))", "CAST(x AS TIMESTAMP(3))");
+    try expectSyntaxError("SELECT INTERVAL 1 FORTNIGHT", "INTERVAL 1 needs a unit such as DAY or HOUR, not FORTNIGHT");
+    try expectSyntaxError("SELECT INTERVAL (1)", "INTERVAL (1) needs a unit such as DAY or HOUR, not the end");
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const source = "SELECT INTERVAL '1 day' foo, EXTRACT(YEAR FROM d), DATE '2024-01-01' d";
+    const s = try parseSelect(arena_state.allocator(), source);
+    try testing.expectEqualStrings("foo", s.items[0].expr.alias.?.value);
+    try testing.expectEqualStrings("INTERVAL '1 day'", s.items[0].expr.expr.span.text(source));
+    try testing.expectEqualStrings("EXTRACT(YEAR FROM d)", s.items[1].expr.expr.span.text(source));
+    try testing.expectEqualStrings("YEAR", s.items[1].expr.expr.kind.call.args[0].span.text(source));
+    try testing.expectEqualStrings("DATE '2024-01-01'", s.items[2].expr.expr.span.text(source));
 }
 
 test "select forms" {
@@ -1842,6 +1973,7 @@ test "fuzz: splitting and parsing never panic or leak" {
         "SELECT g, row_number() OVER (PARTITION BY g, h ORDER BY x DESC NULLS FIRST, y), sum(sum(x)) OVER (), lag(x, 2, 0) OVER (ORDER BY x) FROM t GROUP BY g ORDER BY rank() OVER (ORDER BY g)",
         "SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), count(*) OVER w, f() OVER (RANGE UNBOUNDED PRECEDING) FROM t WINDOW w AS (); SELECT 1 over; SELECT x OVER ()",
         "SELECT sum(x) OVER (w ORDER BY y GROUPS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES), avg(x) OVER (RANGE BETWEEN CURRENT ROW AND 1.5 FOLLOWING EXCLUDE NO OTHERS) FROM t GROUP BY x HAVING true WINDOW w AS (PARTITION BY g), v AS (w ROWS 1 PRECEDING EXCLUDE GROUP) ORDER BY 1",
+        "SELECT DATE '2024-01-01' + INTERVAL '1 day', TIME '10:00', TIMESTAMP 'x', INTERVAL 3 DAY, INTERVAL (n) hour, INTERVAL -1.5 seconds, EXTRACT(year FROM d), CAST(x AS TIMESTAMP WITH TIME ZONE), date, interval - 1; SELECT INTERVAL 1 x; SELECT EXTRACT(year FROM)",
         "SELECT lag(x IGNORE NULLS) OVER w, lead(x, 1) RESPECT NULLS OVER (ORDER BY x ROWS CURRENT ROW EXCLUDE CURRENT ROW), lag(x) ignore, nth_value(x IGNORE NULLS) IGNORE NULLS OVER (), f(x) ignore nulls; SELECT sum(x) OVER (ROWS UNBOUNDED FOLLOWING EXCLUDE)",
     } });
 }

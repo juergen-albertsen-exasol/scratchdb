@@ -33,11 +33,38 @@ SELECT d FROM 'testdata/hive/types/dec/*/*.parquet'
 1.5
 2
 
-# Scenario: Dates stay text until step 5.2
-query T
-SELECT c FROM 'testdata/hive/types/date/*/*.parquet'
+# Scenario: Dates become DATE
+query ?T
+SELECT c, typeof(c) FROM 'testdata/hive/types/date/*/*.parquet'
 ----
-2024-01-15
+2024-01-15 DATE
+
+query I
+SELECT id FROM 'testdata/hive/types/date/*/*.parquet' WHERE c > '2024-01-01'
+----
+1
+
+# Scenario: Dates with times become TIMESTAMP
+# (DuckDB 2.0.1 makes this column VARCHAR: it mixes dates with and without
+# a time)
+query I?T
+SELECT id, t, typeof(t) FROM 'testdata/hive/types/ts/*/*.parquet' ORDER BY id
+----
+1 2024-01-15 10:30:00 TIMESTAMP
+2 2024-01-16 00:00:00 TIMESTAMP
+
+# Scenario: Dates that do not exist stay text
+query TT
+SELECT c, typeof(c) FROM 'testdata/hive/types/baddate/*/*.parquet' ORDER BY id
+----
+2024-02-30 VARCHAR
+2024-02-28 VARCHAR
+
+# A condition on a date partition skips files
+query I
+SELECT id FROM read_parquet('testdata/hive/types/ts/*/*.parquet') WHERE t >= DATE '2024-01-16'
+----
+2
 
 # Scenario: Only NULL values
 query T?

@@ -291,6 +291,38 @@ fn Avg(comptime T: type) type {
     };
 }
 
+/// Per group: the sums of an interval's parts, unbounded until `finalize`
+/// checks them (design D8 of dates-and-times), and the count for `avg`.
+const IntervalSum = struct {
+    const Wide = struct { months: i128 = 0, days: i128 = 0, micros: i128 = 0 };
+
+    sum: std.ArrayList(Wide) = .empty,
+    count: std.ArrayList(i64) = .empty,
+
+    fn grow(s: *IntervalSum, gpa: std.mem.Allocator, n: u32) error{OutOfMemory}!void {
+        const old = s.sum.items.len;
+        try s.sum.resize(gpa, n);
+        try s.count.resize(gpa, n);
+        @memset(s.sum.items[old..], .{});
+        @memset(s.count.items[old..], 0);
+    }
+
+    fn deinit(s: *IntervalSum, gpa: std.mem.Allocator) void {
+        s.sum.deinit(gpa);
+        s.count.deinit(gpa);
+    }
+
+    /// Adds `x` to group `g`; i128 sums of i32/i64 parts cannot overflow
+    /// before 2^63 rows.
+    fn add(s: *IntervalSum, g: u32, months: i128, days: i128, micros: i128, count: i64) void {
+        const w = &s.sum.items[g];
+        w.months += months;
+        w.days += days;
+        w.micros += micros;
+        s.count.items[g] += count;
+    }
+};
+
 /// A `VARCHAR` minimum or maximum, owned by the aggregate's storage.
 const OwnedString = struct {
     ptr: ?[*]u8 = null,
@@ -344,6 +376,10 @@ const State = struct {
         min_max_int: Acc(i128),
         min_max_double: Acc(f64),
         min_max_string: Acc(OwnedString),
+        /// `min`/`max` of `INTERVAL`, ordered by length.
+        min_max_interval: Acc(types.Interval),
+        /// `sum`/`avg` of `INTERVAL`.
+        sum_interval: IntervalSum,
         /// `min`/`max` of NULL: always NULL.
         min_max_null,
         external: External,
@@ -354,15 +390,17 @@ const State = struct {
         const kind: Kind = switch (call.function) {
             .count_star, .count => .{ .count = .empty },
             .sum => switch (arg_type) {
+                .interval => .{ .sum_interval = .{} },
                 .integer => .{ .sum_bigint = .{} },
                 .double => .{ .sum_double = .{} },
                 else => .{ .sum_decimal = .{} },
             },
-            .avg => if (arg_type == .double) .{ .avg_double = .{} } else .{ .avg_decimal = .{} },
+            .avg => if (arg_type == .interval) .{ .sum_interval = .{} } else if (arg_type == .double) .{ .avg_double = .{} } else .{ .avg_decimal = .{} },
             .min, .max => switch (arg_type.physical()) {
                 .none => .min_max_null,
                 .f32, .f64 => .{ .min_max_double = .{} },
                 .string => .{ .min_max_string = .{} },
+                .interval => .{ .min_max_interval = .{} },
                 else => .{ .min_max_int = .{} },
             },
             .external => |f| blk: {
@@ -561,6 +599,29 @@ const State = struct {
                     acc.seen.items[g] = true;
                 }
             },
+            .min_max_interval => |*acc| {
+                const want: std.math.Order = if (s.call.function == .min) .lt else .gt;
+                const v = &args[0];
+                const data = v.data.interval;
+                for (0..rows.count) |ii| {
+                    const r = rows.index(@intCast(ii));
+                    const g = ids[r];
+                    const x = data[slot(v, r)];
+                    if (!acc.seen.items[g] or types.interval.compare(x, acc.value.items[g]) == want) {
+                        acc.value.items[g] = x;
+                        acc.seen.items[g] = true;
+                    }
+                }
+            },
+            .sum_interval => |*acc| {
+                const v = &args[0];
+                const data = v.data.interval;
+                for (0..rows.count) |ii| {
+                    const r = rows.index(@intCast(ii));
+                    const x = data[slot(v, r)];
+                    acc.add(ids[r], x.months, x.days, x.micros, 1);
+                }
+            },
             .min_max_null => {},
             .external => |*e| {
                 const m = rows.count;
@@ -666,6 +727,24 @@ const State = struct {
                     if (acc.seen.items[y] and std.mem.order(u8, v, cur.slice()) != want) continue;
                     try setString(storage, cur, v);
                     acc.seen.items[y] = true;
+                }
+            },
+            .min_max_interval => |*acc| {
+                const f = &from.kind.min_max_interval;
+                const want: std.math.Order = if (s.call.function == .min) .lt else .gt;
+                for (src, dst) |x, y| {
+                    if (!f.seen.items[x]) continue;
+                    if (!acc.seen.items[y] or types.interval.compare(f.value.items[x], acc.value.items[y]) == want) {
+                        acc.value.items[y] = f.value.items[x];
+                        acc.seen.items[y] = true;
+                    }
+                }
+            },
+            .sum_interval => |*acc| {
+                const f = &from.kind.sum_interval;
+                for (src, dst) |x, y| {
+                    const w = f.sum.items[x];
+                    acc.add(y, w.months, w.days, w.micros, f.count.items[x]);
                 }
             },
             .min_max_null => {},
@@ -781,6 +860,22 @@ const State = struct {
             .min_max_string => |acc| for (0..len) |i| {
                 if (!acc.seen.items[start + i]) continue;
                 try out.set(ba, @intCast(i), .{ .varchar = acc.value.items[start + i].slice() });
+            },
+            .min_max_interval => |acc| for (0..len) |i| {
+                if (!acc.seen.items[start + i]) continue;
+                out.data.interval[i] = acc.value.items[start + i];
+                out.setValid(@intCast(i), true);
+            },
+            .sum_interval => |acc| for (0..len) |i| {
+                const count = acc.count.items[start + i];
+                if (count == 0) continue;
+                const w = acc.sum.items[start + i];
+                const result = if (s.call.function == .avg)
+                    types.interval.divWide(w.months, w.days, w.micros, @floatFromInt(count)) catch return a.overflow(s.call)
+                else
+                    types.interval.fromWide(w.months, w.days, w.micros) catch return a.overflow(s.call);
+                out.data.interval[i] = result;
+                out.setValid(@intCast(i), true);
             },
             .min_max_null => {},
             .external => |*e| return e.calls.finalize(ba, a.d, try e.range(ba, start, len)),

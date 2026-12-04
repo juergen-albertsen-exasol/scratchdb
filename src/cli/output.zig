@@ -149,9 +149,17 @@ fn writeJson(a: std.mem.Allocator, w: *Writer, r: *const Result) Error!void {
             switch (v) {
                 .null => try w.writeAll("null"),
                 .varchar => |s| try writeJsonString(w, s),
-                // Numbers (decimals with their exact digits) and booleans as
-                // their value text, which is valid JSON.
-                else => try w.writeAll((try cellText(a, v, c.type)).?),
+                else => {
+                    const text = (try cellText(a, v, c.type)).?;
+                    switch (c.type.family()) {
+                        // Dates, times and intervals as strings of their
+                        // value text, as DuckDB writes them.
+                        .datetime, .time, .interval => try writeJsonString(w, text),
+                        // Numbers (decimals with their exact digits) and
+                        // booleans as their value text, which is valid JSON.
+                        else => try w.writeAll(text),
+                    }
+                },
             }
         }
         try w.writeByte('}');

@@ -439,7 +439,7 @@ implements each, are in `known_labels` (`src/slt/runner.zig`); an unknown
 label fails the run. A change that implements a feature adds its label to
 `SessionEngine.supported` (`src/slt.zig`). Remove the `onlyif` lines once a
 label is supported. Labels: `order_by`, `limit` (step 4.1);
-`aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5.1); `types` (steps 5.2–5.4: the records left use `DATE`, `TIMESTAMP`, `make_array` and `generate_series`; a sub-step may split off a label of its own); `settings`,
+`aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5.1); `types` (lists and series, steps 5.4 and 9: the records left use `make_array`, `array_agg` and `generate_series`); `settings`,
 `introspection` (step 11); `tables`, `transactions` (step 6); `copy` (step 7);
 `memory_limit` (step 12); `server` (step 14).
 
@@ -537,6 +537,22 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    gets a `bound.Fill` per table column: one of its columns, or a
    constant (its partition value, its path, or NULL where it lacks the
    column); the bound source records which columns the query uses.
+   `DATE`, `TIME` and `TIMESTAMP` reuse the `i32`/`i64` layouts (days,
+   microseconds), so they compare, sort, hash and join as integers; an
+   `INTERVAL` (`types/interval.zig`: months, days, microseconds) has its
+   own layout, compared, sorted and hashed by its length
+   (`interval.normalized`, a month as 30 days), so `1 month` and `30
+   days` group together. A typed literal (`DATE '...'`) is parsed as a
+   cast of the string and folds to a constant; interval literals fold at
+   bind time (`INTERVAL expr unit` is `expr × INTERVAL '1 unit'`). `+`, `-`,
+   `*`, `/` with a date, time or interval operand become a `temporal`
+   node (`bound.TemporalOp`, operands in a normal order, a `DATE` cast to
+   `TIMESTAMP` where the result is one); a quoted literal next to such an
+   operand of `+`/`-` is an `INTERVAL` (`arithContext`). `date_part`
+   (`EXTRACT` is parsed as a call of it) and `date_trunc` resolve their
+   field into `call.option` (`types.datetime.Field`); every rewrite of a
+   `call` keeps it. Calendar math and date/time text live in
+   `types/datetime.zig`.
    `BETWEEN` becomes `>= AND <=`; `IN` an `in_list` with one comparison
    type (or an `OR` chain of `=`). `ORDER BY` keys become column indexes
    into the projections: a key that is no output column is appended as a
@@ -786,6 +802,15 @@ Pitfalls:
   were written in signed order by old writers and are never used; their
   `min_value`/`max_value` are read as unsigned. pyarrow writes no
   deprecated statistics for them at all.
+- **Parquet dates and times:** `Column.Supported.temporal` names the
+  stored unit; values and statistics convert through
+  `metadata.temporalValue` (nanoseconds round half up to the later
+  instant, `floor((ns + 500) / 1000)`), and a value outside the years 1
+  to 9999 fails with `execution` naming the column. pyarrow writes
+  `TIME` and naive `TIMESTAMP` with `isAdjustedToUTC=false`; UTC-adjusted
+  ones stay unsupported until step 5.3. `INT96` (Impala) is 12 bytes:
+  nanoseconds of the day, then the Julian day (2,440,588 is 1970-01-01);
+  its statistics are never used.
 - **What the Parquet reader reads:** data pages v1 and v2, a dictionary page
   per chunk (decoded once, then indexed), and every current value encoding,
   each chosen per page (`ValueDecoder` in `src/parquet/file.zig`); codecs in

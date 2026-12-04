@@ -138,12 +138,14 @@ fn columnOf(e: *const bound.Expr) ?ColumnRef {
 
 /// Conversions that keep the order of values (never reverse two values),
 /// so bounds convert to bounds: an integer to a wider integer, a decimal
-/// or a double; a decimal to a decimal or a double; a `REAL` to a double.
+/// or a double; a decimal to a decimal or a double; a `REAL` to a double;
+/// a `DATE` to a `TIMESTAMP`.
 fn widening(from: SqlType, to: SqlType) bool {
     return switch (from) {
         .tinyint, .smallint, .integer, .bigint => (to.isInteger() and to.asDecimal().?.precision > from.asDecimal().?.precision) or to == .decimal or to == .double,
         .decimal => to == .decimal or to == .double,
         .real => to == .double,
+        .date => to == .timestamp,
         else => false,
     };
 }
@@ -184,6 +186,7 @@ fn order(x: Value, y: Value) ?std.math.Order {
         .double => |d| if (y == .double and !std.math.isNan(d) and !std.math.isNan(y.double)) std.math.order(d, y.double) else null,
         .varchar => |s| if (y == .varchar) std.mem.order(u8, s, y.varchar) else null,
         .boolean => |b| if (y == .boolean) std.math.order(@intFromBool(b), @intFromBool(y.boolean)) else null,
+        .interval => |i| if (y == .interval) types.interval.compare(i, y.interval) else null,
         .null => null,
     };
 }
@@ -333,6 +336,21 @@ test "widening casts of the column" {
     try expectSkip(true, T.cmp(.lt, T.cast(n, dec), T.k(.{ .decimal = 95 }, dec)), ints);
     try expectSkip(false, T.cmp(.lt, T.cast(n, dec), T.k(.{ .decimal = 105 }, dec)), ints);
     try expectSkip(true, T.cmp(.gt, T.cast(T.cast(n, .bigint), .double), T.k(.{ .double = 20.5 }, .double)), ints);
+}
+
+test "dates: their own bounds and as timestamps" {
+    T.n = 0;
+    const d = T.col(0, .date);
+    // Days 10..20.
+    try expectSkip(true, T.cmp(.lt, d, T.k(.{ .int = 10 }, .date)), ints);
+    try expectSkip(false, T.cmp(.le, d, T.k(.{ .int = 10 }, .date)), ints);
+    const day = types.datetime.day_us;
+    try expectSkip(true, T.cmp(.lt, T.cast(d, .timestamp), T.k(.{ .int = 10 * day }, .timestamp)), ints);
+    try expectSkip(false, T.cmp(.lt, T.cast(d, .timestamp), T.k(.{ .int = 10 * day + 1 }, .timestamp)), ints);
+    try expectSkip(true, T.cmp(.gt, T.cast(d, .timestamp), T.k(.{ .int = 20 * day }, .timestamp)), ints);
+    // TIMESTAMP to DATE drops the time: not a widening.
+    const ts = T.col(0, .timestamp);
+    try expectSkip(false, T.cmp(.lt, T.cast(ts, .date), T.k(.{ .int = 0 }, .date)), ints);
 }
 
 test "IS NULL and IS NOT NULL; all-NULL chunks" {

@@ -1,0 +1,74 @@
+# spec: openspec/specs/sql-types/spec.md — Interval type
+
+# Scenario: Interval text
+# (DuckDB 2.0.1 writes the same; PostgreSQL writes "1 year 2 mons" and
+# "-1 days")
+query ????????
+SELECT INTERVAL '14 months' AS a, INTERVAL '-14 months' AS b, INTERVAL '1 month -2 days -03:00:00' AS c, INTERVAL '0 days' AS d, INTERVAL '100 hours 0.5 seconds' AS e, INTERVAL '1 day' AS f, INTERVAL '-1 day' AS g, INTERVAL '-1 hour' AS h
+----
+1 year 2 months -1 year -2 months 1 month -2 days -03:00:00 00:00:00 100:00:00.5 1 day -1 day -01:00:00
+
+# Scenario: Parts are kept apart
+query ??T
+SELECT INTERVAL '40 days' AS a, INTERVAL '25 hours' AS b, CAST(INTERVAL '1 month 40 days 25 hours' AS VARCHAR) AS c
+----
+40 days 25:00:00 1 month 40 days 25:00:00
+
+# Scenario: Intervals compare by length
+# (a year is 12 months of 30 days: 360 days, as in PostgreSQL and DuckDB
+# 2.0.1)
+query ??????
+SELECT INTERVAL '1 month' = INTERVAL '30 days' AS a, INTERVAL '1 day' = INTERVAL '24 hours' AS b, INTERVAL '1 month' < INTERVAL '31 days' AS c, INTERVAL '-1 day' < INTERVAL '0 days' AS d, INTERVAL '1 year' > INTERVAL '359 days' AS e, INTERVAL '1 year' = INTERVAL '360 days' AS f
+----
+true true true true true true
+
+# Scenario: Equal intervals group together
+query II
+SELECT count(DISTINCT i) AS a, count(*) AS n FROM (VALUES (INTERVAL '1 month'), (INTERVAL '30 days'), (INTERVAL '720 hours'), (INTERVAL '1 day')) AS t(i)
+----
+2 4
+
+query ?
+SELECT i FROM (VALUES (INTERVAL '2 days'), (INTERVAL '1 month'), (INTERVAL '-1 hour'), (NULL)) AS t(i) ORDER BY i
+----
+-01:00:00
+2 days
+1 month
+NULL
+
+query ?
+SELECT a.i FROM (VALUES (INTERVAL '1 day')) AS a(i) JOIN (VALUES (INTERVAL '24 hours')) AS b(j) ON a.i = b.j
+----
+1 day
+
+# Equal intervals are one group, and IN finds them; which of the equal
+# values a group shows is unspecified
+query I
+SELECT count(*) FROM (SELECT i FROM (VALUES (INTERVAL '1 month'), (INTERVAL '30 days'), (INTERVAL '1 day')) AS t(i) GROUP BY i) AS g
+----
+2
+
+query I
+SELECT count(*) FROM (VALUES (INTERVAL '30 days'), (INTERVAL '2 days')) AS t(i) WHERE i IN (INTERVAL '1 month', INTERVAL '1 week')
+----
+1
+
+query I
+SELECT count(*) FROM (VALUES (INTERVAL '30 days'), (INTERVAL '2 days')) AS t(i) WHERE i IN (SELECT INTERVAL '1 month')
+----
+1
+
+# Scenario: Interval casts
+query ?T?
+SELECT CAST('1 day 2 hours' AS INTERVAL) AS a, CAST(INTERVAL '90 minutes' AS VARCHAR) AS b, CAST(NULL AS INTERVAL) AS c
+----
+1 day 02:00:00 01:30:00 NULL
+
+query error Error \[type\]: .*BIGINT.*INTERVAL
+SELECT CAST(1 AS INTERVAL)
+
+query error Error \[type\]: .*INTERVAL.*BIGINT
+SELECT CAST(INTERVAL '1 day' AS BIGINT)
+
+query error Error \[type\]: .*2147483648 days
+SELECT CAST('2147483648 days' AS INTERVAL)

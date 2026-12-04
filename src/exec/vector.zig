@@ -27,6 +27,7 @@ pub const Data = union(enum) {
     f32: []f32,
     f64: []f64,
     string: []StringView,
+    interval: []types.Interval,
 };
 
 pub const Vector = struct {
@@ -64,6 +65,7 @@ pub const Vector = struct {
             .f32 => .{ .f32 = try a.alloc(f32, slots) },
             .f64 => .{ .f64 = try a.alloc(f64, slots) },
             .string => .{ .string = try a.alloc(StringView, slots) },
+            .interval => .{ .interval = try a.alloc(types.Interval, slots) },
         };
         return .{ .type = t, .len = len, .constant = constant, .validity = validity, .data = data };
     }
@@ -98,6 +100,7 @@ pub const Vector = struct {
             .f32 => |d| .{ .double = d[s] },
             .f64 => |d| .{ .double = d[s] },
             .string => |d| .{ .varchar = d[s].slice() },
+            .interval => |d| .{ .interval = d[s] },
         };
     }
 
@@ -126,6 +129,7 @@ pub const Vector = struct {
                 const bytes = value.varchar;
                 d[s] = StringView.init(if (bytes.len > StringView.max_inline) try a.dupe(u8, bytes) else bytes);
             },
+            .interval => |d| d[s] = value.interval,
         }
     }
 };
@@ -209,6 +213,16 @@ test "flat vectors with validity" {
     try testing.expect(r.data == .f32);
     try testing.expectEqual(Value{ .double = f32_1_1 }, r.get(0));
     try testing.expect(std.math.isNan(r.get(1).double));
+
+    var iv = try Vector.init(a, .interval, 2);
+    try iv.set(a, 1, .{ .interval = .{ .months = 1, .days = -2, .micros = 3 } });
+    try testing.expect(iv.data == .interval);
+    try testing.expectEqual(Value{ .interval = .{ .months = 1, .days = -2, .micros = 3 } }, iv.get(1));
+    try testing.expectEqual(Value.null, iv.get(0));
+    var dt = try Vector.init(a, .date, 1);
+    try dt.set(a, 0, .{ .int = -719162 });
+    try testing.expect(dt.data == .i32);
+    try testing.expectEqual(Value{ .int = -719162 }, dt.get(0));
 
     var n = try Vector.init(a, .null, 3);
     try testing.expectEqual(Value.null, n.get(2));

@@ -101,9 +101,10 @@ with category `binding` and a message containing `*`.
 ### Requirement: Literals and their types
 The system SHALL support the types `BOOLEAN`, the numeric types of the
 `sql-types` spec ("Numeric types": `TINYINT`, `SMALLINT`, `INTEGER`,
-`BIGINT`, `REAL`, `DOUBLE`, `DECIMAL(p,s)`), `VARCHAR` (UTF-8 text), and the
-type `NULL` of the `NULL` literal; `typeof(expr)` reports their names (see
-the `sql-types` spec, "typeof function").
+`BIGINT`, `REAL`, `DOUBLE`, `DECIMAL(p,s)`), `VARCHAR` (UTF-8 text), the
+date and time types of the `sql-types` spec (`DATE`, `TIME`, `TIMESTAMP`,
+`INTERVAL`), and the type `NULL` of the `NULL` literal; `typeof(expr)`
+reports their names (see the `sql-types` spec, "typeof function").
 Literals SHALL have these types:
 - an integer literal is `BIGINT`; if it does not fit in 64 bits, it is
   `DECIMAL(p,0)` with p its number of digits; more than 38 digits is an
@@ -115,7 +116,10 @@ Literals SHALL have these types:
 - `TRUE` and `FALSE` are `BOOLEAN`; `NULL` has the type `NULL`;
 - a quoted string literal (`'it''s'`, with `''` for a quote) is `VARCHAR`
   unless its context gives it another type (see "Literals adapt to their
-  context").
+  context");
+- `DATE '...'`, `TIME '...'` and `TIMESTAMP '...'` are constants of that
+  type (see the `sql-types` spec, "Date and time text"), and the forms of
+  "Interval literals" in the `sql-types` spec are `INTERVAL`.
 SQL text SHALL be valid UTF-8; otherwise the statement fails with category
 `syntax`.
 
@@ -134,6 +138,10 @@ SQL text SHALL be valid UTF-8; otherwise the statement fails with category
 #### Scenario: Literal with too many digits
 - **WHEN** `SELECT 123456789012345678901234567890123456789` (39 digits) is executed
 - **THEN** an error with category `type` is returned and its message contains `123456789012345678901234567890123456789`
+
+#### Scenario: Date and time literal types
+- **WHEN** `SELECT typeof(DATE '2024-01-01'), typeof(TIME '10:00'), typeof(TIMESTAMP '2024-01-01 10:00'), typeof(INTERVAL '1 day'), typeof(INTERVAL 1 DAY), typeof(INTERVAL '1' DAY)` is executed
+- **THEN** the row is `('DATE', 'TIME', 'TIMESTAMP', 'INTERVAL', 'INTERVAL', 'INTERVAL')`
 
 #### Scenario: Quotes inside strings
 - **WHEN** `SELECT 'it''s' AS s, length('it''s') AS n` is executed
@@ -169,7 +177,9 @@ containing `CAST`. Division (`/`, `//`, `%`) by zero, for every numeric type,
 SHALL fail with category `execution`, a message containing `division by
 zero` and the expression, and a hint containing `NULLIF`. Arithmetic on a
 non-numeric typed operand SHALL fail with category `type` and a message
-containing the operator and both type names.
+containing the operator and both type names, except for the operators on
+dates, times and intervals in the `sql-types` spec ("Date and time
+arithmetic").
 
 #### Scenario: Division never truncates
 - **WHEN** `SELECT 7 / 2 AS a, 7.0 / 2 AS b, 1.0 / 3 AS c, 0.3 / 3 = 0.1 AS d, typeof(7 / 2) AS t` is executed
@@ -210,6 +220,10 @@ containing the operator and both type names.
 #### Scenario: Small integers and REAL widen
 - **WHEN** `SELECT CAST(127 AS TINYINT) + CAST(1 AS TINYINT) AS a, typeof(CAST(1 AS SMALLINT) * CAST(2 AS SMALLINT)) AS b, typeof(-CAST(1 AS TINYINT)) AS c, typeof(CAST(1 AS REAL) + CAST(1 AS REAL)) AS d, CAST(0.1 AS REAL) * 3 AS e, typeof(CAST(7 AS TINYINT) / CAST(2 AS TINYINT)) AS f, CAST(7 AS SMALLINT) // 2 AS g` is executed
 - **THEN** the row is `(128, 'BIGINT', 'BIGINT', 'DOUBLE', 0.30000000447034836, 'DECIMAL(9,6)', 3)`
+
+#### Scenario: Arithmetic on a date with a number
+- **WHEN** `SELECT DATE '2024-01-01' * 2` is executed
+- **THEN** an error with category `type` is returned and its message contains `*`, `DATE` and `BIGINT`
 
 #### Scenario: REAL division by zero
 - **WHEN** `SELECT CAST(1 AS REAL) / 0` is executed
@@ -274,13 +288,18 @@ valid T value the statement fails with category `type` and a message
 containing the text. `NULL` likewise takes the type its context needs. The
 values of one `VALUES` column are each other's context: their common type
 decides, and a column of only quoted literals is `VARCHAR`. A literal whose
-context gives no type (`SELECT '5'`) is `VARCHAR`. Typed
+context gives no type (`SELECT '5'`) is `VARCHAR`. Next to a
+`DATE`, `TIME`, `TIMESTAMP` or `INTERVAL` it is read as a literal of that
+type, except as an operand of `+` or `-` next to a `DATE`, `TIMESTAMP` or
+`TIME`, where it is an `INTERVAL` (see the `sql-types` spec, "Date and time
+arithmetic"). Typed
 values SHALL never convert implicitly between type families (numbers,
-`VARCHAR`, `BOOLEAN`): such a mix fails with category `type`, with a message
-containing both type names and the hint `CAST`. Within the numbers, values
+`VARCHAR`, `BOOLEAN`, dates and timestamps, `TIME`, `INTERVAL`): such a mix
+fails with category `type`, with a message containing both type names and
+the hint `CAST`. Within the numbers, values
 widen to their common type (see the `sql-types` spec, "Numeric types"):
 `TINYINT` to `SMALLINT` to `INTEGER` to `BIGINT` to `DECIMAL` to `DOUBLE`,
-and `REAL` to `DOUBLE`. `||` SHALL accept one non-`VARCHAR` operand and use its value text;
+and `REAL` to `DOUBLE`; a `DATE` widens to `TIMESTAMP`. `||` SHALL accept one non-`VARCHAR` operand and use its value text;
 `||` with no `VARCHAR` operand fails with category `type`.
 
 #### Scenario: Literal adapts in comparison and arithmetic
@@ -302,6 +321,14 @@ and `REAL` to `DOUBLE`. `||` SHALL accept one non-`VARCHAR` operand and use its 
 #### Scenario: Concatenation with a number
 - **WHEN** `SELECT 'a' || 1 AS a, 'v' || 1.50 AS b, NULL || 'x' AS c` is executed
 - **THEN** the row is `('a1', 'v1.50', NULL)`
+
+#### Scenario: Literals adapt to dates and times
+- **WHEN** `SELECT d FROM (VALUES (DATE '2024-01-01'), (DATE '2024-02-01')) AS t(d) WHERE d >= '2024-01-15'`, `SELECT typeof(x) AS t FROM (VALUES ('2024-01-01'), (DATE '2024-02-01')) AS v(x) LIMIT 1`, `SELECT i FROM (VALUES (INTERVAL '1 day'), (INTERVAL '2 days')) AS t(i) WHERE i IN ('48 hours')` and `SELECT TIME '10:00' < '9:30' AS a` are executed
+- **THEN** they return `('2024-02-01')`; `('DATE')`; `('2 days')`; and `(false)`
+
+#### Scenario: Dates and text do not mix
+- **WHEN** `SELECT DATE '2024-01-01' = 'yesterday'` and `SELECT d = s FROM (VALUES (DATE '2024-01-01', '2024-01-01')) AS t(d, s)` are executed
+- **THEN** the first fails with category `type` and a message containing `yesterday`, and the second with category `type` and a message containing `DATE`, `VARCHAR` and `CAST`
 
 #### Scenario: Literals adapt to the small types
 - **WHEN** `SELECT CAST(1 AS TINYINT) = '1' AS a, CAST(1.1 AS REAL) = '1.1' AS b, CAST(1.1 AS REAL) = 1.1 AS c, typeof(coalesce(CAST(1 AS SMALLINT), '2')) AS d` is executed, and then `SELECT CAST(1 AS TINYINT) = '300'`
@@ -340,7 +367,8 @@ return its first non-NULL argument; `nullif(a, b)` SHALL return NULL if
 these type names: `BOOLEAN` (`BOOL`), the names of the numeric types in the
 `sql-types` spec ("Numeric types"), where `DECIMAL(p,s)` and `NUMERIC(p,s)`
 take their parameters as follows (`DECIMAL(p)` means scale 0; `DECIMAL`
-alone means `DECIMAL(18,3)`), and `VARCHAR` (`TEXT`, `STRING`).
+alone means `DECIMAL(18,3)`), `VARCHAR` (`TEXT`, `STRING`), and the names
+of the date and time types in the `sql-types` spec ("Date and time types").
 Conversions:
 - from `VARCHAR`: surrounding whitespace is ignored; numbers are read in
   decimal or exponent notation; `BOOLEAN` accepts `true`, `false`, `t`, `f`,
@@ -351,6 +379,11 @@ Conversions:
   integers, decimals, `DOUBLE` and text to `REAL` round to the nearest
   `REAL`; integers to `BOOLEAN` give `false` for 0 and `true` otherwise,
   and back 0 and 1;
+- from and to `DATE`, `TIME`, `TIMESTAMP` and `INTERVAL`: as the
+  `sql-types` spec says ("Date and time text", "Interval type"); no
+  conversions exist between them and numbers or `BOOLEAN`, so such a cast
+  SHALL fail with category `type` and a message containing both type
+  names;
 - NULL converts to NULL of the target type.
 Text that is not a valid value, and values out of the target type's range
 (a finite value beyond the largest `REAL` included, as in PostgreSQL and
@@ -387,6 +420,10 @@ category `type`.
 #### Scenario: Casts between numeric types
 - **WHEN** `SELECT CAST(CAST(2.5 AS REAL) AS SMALLINT) AS a, CAST(CAST(3.5 AS REAL) AS TINYINT) AS b, CAST(' -128 ' AS TINYINT) AS c, CAST(1.1 AS REAL) AS d, CAST(CAST(16777217 AS BIGINT) AS REAL) AS e, CAST(CAST(1 AS TINYINT) AS BOOLEAN) AS f, CAST(true AS SMALLINT) AS g, CAST(CAST(-7 AS TINYINT) AS DECIMAL(4,1)) AS h` is executed
 - **THEN** the row is `(2, 4, -128, 1.1, 16777216.0, true, 1, -7.0)`
+
+#### Scenario: Casts of dates and times
+- **WHEN** `SELECT CAST('2024-01-05' AS DATE) AS a, '1 day'::INTERVAL AS b, CAST(TIMESTAMP '2024-01-05 10:00' AS DATE) AS c, CAST(CAST(NULL AS DATE) AS TIMESTAMP) AS d, CAST(TIME '10:00' AS VARCHAR) AS e` is executed, and then `SELECT CAST(1 AS DATE)` and `SELECT CAST(true AS INTERVAL)`
+- **THEN** the row is `('2024-01-05', '1 day', '2024-01-05', NULL, '10:00:00')`, and the other two fail with category `type`, with messages containing `BIGINT` and `DATE`, and `BOOLEAN` and `INTERVAL`
 
 #### Scenario: Narrowing out of range
 - **WHEN** `SELECT CAST(128 AS TINYINT)`, `SELECT CAST(CAST(40000 AS INTEGER) AS SMALLINT)`, `SELECT CAST('1e39' AS REAL)` and `SELECT CAST(CAST('1e300' AS DOUBLE) AS REAL)` are executed
@@ -428,6 +465,10 @@ A value shown as text SHALL be written as follows, wherever it is shown
   the notation of `DOUBLE` (`1.1`, `16777216.0`), as DuckDB prints it
   (tested);
 - `BOOLEAN`: `true` or `false`;
+- `DATE`, `TIME`, `TIMESTAMP`: as the `sql-types` spec says ("Date and
+  time text": `2024-01-05`, `10:00:01.5`, `2024-01-05 10:00:00`);
+- `INTERVAL`: as the `sql-types` spec says ("Interval type": `1 year 2
+  months 3 days 04:05:06.5`);
 - `VARCHAR`: the text itself.
 NULL has no text: `CAST(NULL AS VARCHAR)` is NULL, and each interface shows
 NULL in its own way.
@@ -443,6 +484,10 @@ NULL in its own way.
 #### Scenario: Booleans as text
 - **WHEN** `SELECT CAST(true AS VARCHAR) AS a, 'is ' || false AS b` is executed
 - **THEN** the row is `('true', 'is false')`
+
+#### Scenario: Dates, times and intervals as text
+- **WHEN** `SELECT CAST(DATE '2024-01-05' AS VARCHAR) AS a, 'at ' || TIME '10:00:01.50' AS b, CAST(TIMESTAMP '2024-01-05 10:00' AS VARCHAR) AS c, 'took ' || INTERVAL '1 day 2 hours' AS d` is executed
+- **THEN** the row is `('2024-01-05', 'at 10:00:01.5', '2024-01-05 10:00:00', 'took 1 day 02:00:00')`
 
 #### Scenario: REAL values as text
 - **WHEN** `SELECT CAST(CAST(1.1 AS REAL) AS VARCHAR) AS a, CAST(CAST(3 AS REAL) AS VARCHAR) AS b, CAST(CAST(1e-5 AS REAL) AS VARCHAR) AS c, CAST(CAST(1e16 AS REAL) AS VARCHAR) AS d, CAST(CAST(16777217 AS REAL) AS VARCHAR) AS e, 'x' || CAST(-0.5 AS REAL) AS f, CAST(CAST(-128 AS TINYINT) AS VARCHAR) AS g` is executed
@@ -750,9 +795,14 @@ call SHALL compute one value per group of rows (see "GROUP BY"; without
   every numeric argument, as in DuckDB and ClickHouse (a deliberate
   deviation from PostgreSQL, which gives `numeric` for integers and
   decimals);
+- `sum(x)` and `avg(x)` of an `INTERVAL` argument: an `INTERVAL`, summing
+  each part, and for `avg` dividing the sum by the count as `INTERVAL /
+  number` does (see the `sql-types` spec, "Date and time arithmetic"), as
+  in PostgreSQL (DuckDB 2.0.1 has neither, tested);
 - `min(x)` and `max(x)`: the smallest and the largest non-NULL value, of
   the argument's type, ordered as the comparison operators order them.
-  They accept numbers, `VARCHAR` and `BOOLEAN`; PostgreSQL has no
+  They accept numbers, `VARCHAR`, `BOOLEAN`, `DATE`, `TIME`, `TIMESTAMP`
+  and `INTERVAL` (intervals ordered by length); PostgreSQL has no
   `min(boolean)`, DuckDB does.
 
 Rows whose argument is NULL SHALL be ignored. Over a group without non-NULL
@@ -760,15 +810,16 @@ arguments, `count` SHALL give 0 and the other functions SHALL give NULL.
 `DISTINCT` before the argument (`count(DISTINCT x)`, `sum(DISTINCT x)`,
 ...) SHALL make the function see each distinct non-NULL value once, with
 values compared as `SELECT DISTINCT` compares them. `ALL` SHALL be accepted
-and is the default. A `sum` beyond 38 digits, or a `DOUBLE` sum that becomes
-infinite, SHALL fail with category `execution` and a message containing
-`overflow` and `sum`; an `avg` whose `DOUBLE` sum becomes infinite SHALL
+and is the default. A `sum` beyond 38 digits, a `DOUBLE` sum that becomes
+infinite, or an `INTERVAL` sum with a part beyond its range, SHALL fail
+with category `execution` and a message containing `overflow` and `sum`; an `avg` whose `DOUBLE` sum becomes infinite SHALL
 fail the same way, with `avg` in the message.
 
 Argument errors:
-- `sum` or `avg` of a `VARCHAR` or `BOOLEAN` argument, including a quoted
-  literal, SHALL fail with category `type` and a message containing the
-  function name and the type;
+- `sum` or `avg` of a `VARCHAR`, `BOOLEAN`, `DATE`, `TIME` or `TIMESTAMP`
+  argument, including a quoted literal, SHALL fail with category `type`
+  and a message containing the function name and the type (PostgreSQL
+  refuses dates too; DuckDB 2.0.1 averages timestamps, tested);
 - a call with the wrong number of arguments, `*` in any function other
   than `count`, and `count()` SHALL fail with category `binding` and a
   message containing the function name;
@@ -783,6 +834,10 @@ partial result.
 #### Scenario: Aggregates ignore NULL
 - **WHEN** the query `SELECT COUNT(x) AS c, COUNT(*) AS n, SUM(x) AS s FROM (VALUES (1), (NULL), (2)) AS t(x)` is executed
 - **THEN** the result is one row with `c = 2`, `n = 3`, `s = 3`
+
+#### Scenario: Aggregates over dates and intervals
+- **WHEN** `SELECT min(d) AS a, max(d) AS b, min(i) AS c, max(i) AS e, sum(i) AS f, avg(i) AS g, count(DISTINCT i) AS h, max(t) AS k FROM (VALUES (DATE '2024-03-01', INTERVAL '1 month', TIME '10:00'), (DATE '2024-01-15', INTERVAL '1 day', NULL), (NULL, INTERVAL '2 hours', TIME '09:00'), (DATE '2024-02-10', NULL, NULL)) AS t(d, i, t)` is executed, and then `SELECT sum(d) FROM (VALUES (DATE '2024-01-01')) AS t(d)` and `SELECT avg(ts) FROM (VALUES (TIMESTAMP '2024-01-01 10:00')) AS t(ts)`
+- **THEN** the row is `('2024-01-15', '2024-03-01', '02:00:00', '1 month', '1 month 1 day 02:00:00', '10 days 08:40:00', 3, '10:00:00')`, and the other two fail with category `type`, with messages containing `sum` and `DATE`, and `avg` and `TIMESTAMP`
 
 #### Scenario: Aggregate over only NULLs
 - **WHEN** the query `SELECT SUM(x) AS s FROM (VALUES (CAST(NULL AS INTEGER))) AS t(x)` is executed
@@ -2041,14 +2096,25 @@ standard; DuckDB also allows column references (tested, decided
 - For `ROWS` and `GROUPS` it SHALL be a number converted as by `CAST(n AS
   BIGINT)`, as `LIMIT` values are (`ROWS 1.5 PRECEDING` is `ROWS 2
   PRECEDING`, as in PostgreSQL and DuckDB, tested).
-- For `RANGE` it SHALL be a number. It is added to and subtracted from
-  the key as by `+` and `-`, without overflow errors. A decimal offset
-  over an integer key is allowed, as in DuckDB; PostgreSQL refuses it
-  (tested). A quoted literal adapts to the key's type.
+- For `RANGE` over a numeric key it SHALL be a number. It is added to
+  and subtracted from the key as by `+` and `-`, without overflow errors.
+  A decimal offset over an integer key is allowed, as in DuckDB;
+  PostgreSQL refuses it (tested). A quoted literal adapts to the key's
+  type.
+- For `RANGE` over a `DATE`, `TIMESTAMP`, `TIME` or `INTERVAL` key it
+  SHALL be an `INTERVAL`, added to and subtracted from the key as by `+`
+  and `-` (months by the calendar, see the `sql-types` spec, "Date and
+  time arithmetic"), without range errors: a bound beyond the years 1 to
+  9999 includes every row in that direction. Over a `TIME` key the bound
+  does not wrap around midnight. A quoted literal adapts to `INTERVAL`. A
+  number SHALL fail with category `type` and a message containing `RANGE`
+  and `INTERVAL`, as in PostgreSQL (from documentation).
 - Evaluated once when the query starts, a negative offset SHALL fail with
   category `execution` and a message containing `negative`. A NULL offset
   SHALL fail with category `execution` and a message containing `NULL`.
-  A NaN offset SHALL fail with category `execution`.
+  A NaN offset SHALL fail with category `execution`. An interval offset
+  is negative when it is shorter than `INTERVAL '0 days'` (see the
+  `sql-types` spec, "Interval type").
 
 These frames SHALL fail with category `syntax`, as in PostgreSQL and DuckDB
 (tested):
@@ -2086,6 +2152,14 @@ window order, including none.
 #### Scenario: RANGE offsets of other types and at the edges
 - **WHEN** `SELECT x, sum(x) OVER (ORDER BY x RANGE BETWEEN 0.5 PRECEDING AND 0.5 FOLLOWING) AS a, count(*) OVER (ORDER BY x RANGE '1' PRECEDING) AS b FROM (VALUES (1), (2), (2)) AS t(x) ORDER BY x` and `SELECT x, sum(x) OVER (ORDER BY x RANGE BETWEEN 9223372036854775807 PRECEDING AND 9223372036854775807 FOLLOWING) AS b, count(*) OVER (ORDER BY x DESC RANGE BETWEEN 9223372036854775807 PRECEDING AND CURRENT ROW) AS c FROM (VALUES (-9223372036854775807), (2), (9223372036854775806)) AS t(x) ORDER BY x` are executed
 - **THEN** the first returns `(1, 1, 1)`, `(2, 4, 3)`, `(2, 4, 3)`; the second `(-9223372036854775807, -9223372036854775807, 1)`, `(2, 9223372036854775808, 2)`, `(9223372036854775806, 9223372036854775808, 1)`, each in that order
+
+#### Scenario: RANGE over dates, times and intervals
+- **WHEN** `SELECT d, count(*) OVER (ORDER BY d RANGE BETWEEN INTERVAL '1 day' PRECEDING AND CURRENT ROW) AS a, count(*) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND '1 month' FOLLOWING) AS b FROM (VALUES (DATE '2024-01-30'), (DATE '2024-01-31'), (DATE '2024-02-29'), (DATE '2024-03-01'), (NULL)) AS t(d) ORDER BY d`, `SELECT t, count(*) OVER (ORDER BY t RANGE BETWEEN INTERVAL '1 hour' PRECEDING AND INTERVAL '1 hour' FOLLOWING) AS c FROM (VALUES (TIME '00:30'), (TIME '01:00'), (TIME '23:45')) AS v(t) ORDER BY t`, `SELECT ts, sum(v) OVER (ORDER BY ts DESC RANGE BETWEEN INTERVAL '90 minutes' PRECEDING AND CURRENT ROW) AS s FROM (VALUES (TIMESTAMP '9999-12-31 23:00', 1), (TIMESTAMP '9999-12-31 22:00', 2), (TIMESTAMP '9999-12-31 20:00', 4)) AS v(ts, v) ORDER BY ts` and `SELECT i, count(*) OVER (ORDER BY i RANGE INTERVAL '1 day' PRECEDING) AS n FROM (VALUES (INTERVAL '1 day'), (INTERVAL '36 hours'), (INTERVAL '3 days')) AS v(i) ORDER BY i` are executed
+- **THEN** the first returns `('2024-01-30', 1, 3)`, `('2024-01-31', 2, 2)`, `('2024-02-29', 1, 2)`, `('2024-03-01', 2, 1)`, `(NULL, 1, 1)`; the second `('00:30:00', 2)`, `('01:00:00', 2)`, `('23:45:00', 1)`; the third `('9999-12-31 20:00:00', 4)`, `('9999-12-31 22:00:00', 3)`, `('9999-12-31 23:00:00', 1)`; and the fourth `('1 day', 1)`, `('36:00:00', 2)`, `('3 days', 1)`, each in that order
+
+#### Scenario: RANGE offsets over dates must be intervals
+- **WHEN** `SELECT count(*) OVER (ORDER BY d RANGE 1 PRECEDING) FROM (VALUES (DATE '2024-01-01')) AS t(d)`, `SELECT count(*) OVER (ORDER BY i RANGE INTERVAL '1 day' PRECEDING) FROM (VALUES (1)) AS t(i)` and `SELECT count(*) OVER (ORDER BY d RANGE INTERVAL '-1 day' PRECEDING) FROM (VALUES (DATE '2024-01-01')) AS t(d)` are executed
+- **THEN** the first fails with category `type` and a message containing `RANGE` and `INTERVAL`, the second with category `type` and a message containing `RANGE`, and the third with category `execution` and a message containing `negative`
 
 #### Scenario: RANGE over doubles
 - **WHEN** over `testdata/nan.parquet` (`(id, d)`: `(1, 1.5)`, `(2, NaN)`, `(3, NULL)`), `SELECT x, count(*) OVER (ORDER BY y RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS n FROM (SELECT t.x, CASE WHEN t.x = 3 THEN p.d ELSE CAST(t.x AS DOUBLE) / 2 + 1 END AS y FROM (VALUES (1), (2), (3)) AS t(x), 'testdata/nan.parquet' AS p WHERE p.id = 2) AS s ORDER BY x` is executed (keys 1.5, 2.0 and NaN)
@@ -2333,4 +2407,95 @@ is named after its text, `OVER w` included (see "Result column names").
 #### Scenario: Unused definitions are bound
 - **WHEN** `SELECT 1 FROM (VALUES (1)) AS t(i) WINDOW w AS (ORDER BY nope)` and `SELECT i FROM (VALUES (1, 2)) AS t(i, j) GROUP BY i WINDOW w AS (ORDER BY j)` are executed
 - **THEN** each fails with category `binding`; the messages contain `nope`, and `j` and `GROUP BY` respectively
+
+### Requirement: Date and time functions
+The system SHALL provide these functions over the date and time types of
+the `sql-types` spec (decided 2026-12-03; the rest of the date and time
+library comes with step 9, `current_date` and the clock functions with
+step 5.3). Their names SHALL match case-insensitively, a NULL argument SHALL
+give NULL, and an argument of another type SHALL fail with category `type`
+and a message containing the function name and the type.
+
+`EXTRACT(field FROM x)` and `date_part('field', x)` SHALL return the field
+of `x`, a `DATE`, `TIMESTAMP`, `TIME` or `INTERVAL`. The field is a name in
+`EXTRACT` and a constant `VARCHAR` in `date_part`, matched
+case-insensitively, singular or plural:
+
+| Field | Value | Type |
+|---|---|---|
+| `millennium`, `century`, `decade` | `DATE`/`TIMESTAMP`: the millennium and century counted from 1 (2001 is the first year of the 21st century), the year divided by 10; `INTERVAL`: years divided by 1000, 100, 10 | `BIGINT` |
+| `year`, `quarter`, `month`, `day` | the date's parts, the quarter 1 to 4; `INTERVAL`: months / 12, (months mod 12) / 3 + 1, months mod 12, days | `BIGINT` |
+| `isoyear`, `week` | the ISO 8601 week-numbering year and week (1 to 53, weeks start on Monday) | `BIGINT` |
+| `dow`, `isodow`, `doy` | the day of the week, 0 (Sunday) to 6; 1 (Monday) to 7; the day of the year, 1 to 366 | `BIGINT` |
+| `hour`, `minute` | the time's parts (`TIME '24:00'` has hour 24); `INTERVAL`: the microseconds' whole hours, and their minutes 0 to 59 | `BIGINT` |
+| `second` | the seconds including their fraction | `DECIMAL(8,6)` |
+| `millisecond` | the seconds times 1000, including the fraction | `DECIMAL(8,3)` |
+| `microsecond` | the seconds times 1,000,000 | `BIGINT` |
+| `epoch` | the seconds since `1970-01-01 00:00:00` (`DATE`: from its midnight), since midnight (`TIME`), or the interval's length counting a year as 365.25 days and the remaining months as 30 days (as PostgreSQL) | `DECIMAL(24,6)` |
+
+A `DATE` has the time fields of its midnight (all 0). Interval fields keep
+the sign of their part (`EXTRACT(hour FROM INTERVAL '-25 hours')` is -25).
+`TIME` SHALL have only `hour`, `minute`, `second`, `millisecond`,
+`microsecond` and `epoch`, and `INTERVAL` no `isoyear`, `week`, `dow`,
+`isodow` or `doy`: another field, or an unknown one, SHALL fail with
+category `binding` and a message containing the field (and the type, for a
+known field). PostgreSQL returns `numeric` from `EXTRACT` and `double
+precision` from `date_part`; DuckDB 2.0.1 returns `BIGINT` from both, the
+`second` without its fraction, and `epoch` as `DOUBLE` (tested). scratchdb
+gives both functions the types above: integers where the value is whole,
+exact decimals where it is not.
+
+`date_trunc('unit', x)` SHALL return `x`, a `DATE` or `TIMESTAMP`, as a
+`TIMESTAMP` with every part smaller than the unit set to its start: units
+`millennium`, `century`, `decade`, `year`, `quarter`, `month`, `week` (its
+Monday), `day`, `hour`, `minute`, `second`, `millisecond`, `microsecond`,
+matched as fields are. A century starts with its year 1 (`date_trunc
+('century', DATE '2024-05-06')` is `2001-01-01 00:00:00`, as PostgreSQL;
+DuckDB 2.0.1 gives `2000-01-01`, tested), and so does a millennium. As in
+PostgreSQL and DuckDB, a `DATE` gives a `TIMESTAMP`.
+
+The field of `date_part` and the unit of `date_trunc` SHALL be constant;
+another expression SHALL fail with category `binding` and a message
+containing the function name and `constant`. An unknown unit SHALL fail
+with category `binding` and a message containing it.
+
+`make_date(year, month, day)` SHALL return a `DATE`, `make_time(hour,
+minute, second)` a `TIME` and `make_timestamp(year, month, day, hour,
+minute, second)` a `TIMESTAMP`, as in PostgreSQL and DuckDB; every argument
+but `second` is an integer, `second` a number whose fraction is rounded to
+microseconds. A date or time that does not exist, or is outside the type's
+range, SHALL fail with category `execution` and a message containing the
+function name.
+
+#### Scenario: Calendar fields
+- **WHEN** `SELECT d, EXTRACT(YEAR FROM d) AS y, EXTRACT(quarter FROM d) AS q, extract(month FROM d) AS m, EXTRACT(DAY FROM d) AS dd, EXTRACT(dow FROM d) AS dow, EXTRACT(isodow FROM d) AS isodow, EXTRACT(doy FROM d) AS doy, EXTRACT(week FROM d) AS w, EXTRACT(isoyear FROM d) AS iy, typeof(EXTRACT(year FROM d)) AS t FROM (VALUES (DATE '2024-12-29'), (DATE '2024-12-30'), (NULL)) AS t(d) ORDER BY d` is executed
+- **THEN** the rows are `('2024-12-29', 2024, 4, 12, 29, 0, 7, 364, 52, 2024, 'BIGINT')`, `('2024-12-30', 2024, 4, 12, 30, 1, 1, 365, 1, 2025, 'BIGINT')`, `(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'BIGINT')` in that order
+
+#### Scenario: Time fields
+- **WHEN** `SELECT EXTRACT(hour FROM ts) AS h, EXTRACT(minute FROM ts) AS mi, EXTRACT(second FROM ts) AS s, EXTRACT(millisecond FROM ts) AS ms, EXTRACT(microseconds FROM ts) AS us, EXTRACT(epoch FROM ts) AS e, typeof(EXTRACT(second FROM ts)) AS ts_type, typeof(EXTRACT(epoch FROM ts)) AS e_type FROM (VALUES (TIMESTAMP '2024-01-01 10:20:30.5')) AS t(ts)` is executed
+- **THEN** the row is `(10, 20, 30.500000, 30500.000, 30500000, 1704104430.500000, 'DECIMAL(8,6)', 'DECIMAL(24,6)')`
+
+#### Scenario: Centuries, dates and epochs
+- **WHEN** `SELECT EXTRACT(century FROM DATE '2000-12-31') AS a, EXTRACT(centuries FROM DATE '2001-01-01') AS b, EXTRACT(millennium FROM DATE '2024-01-01') AS c, EXTRACT(decade FROM DATE '2024-01-01') AS d, EXTRACT(hour FROM DATE '2024-01-01') AS e, EXTRACT(epoch FROM DATE '1969-12-31') AS f` is executed
+- **THEN** the row is `(20, 21, 3, 202, 0, -86400.000000)`
+
+#### Scenario: Fields of times and intervals
+- **WHEN** `SELECT EXTRACT(hour FROM TIME '24:00:00') AS a, EXTRACT(second FROM TIME '10:00:01.25') AS b, EXTRACT(epoch FROM TIME '01:00:00') AS c, EXTRACT(year FROM INTERVAL '14 months') AS d, EXTRACT(month FROM INTERVAL '14 months') AS e, EXTRACT(day FROM INTERVAL '40 days') AS f, EXTRACT(hour FROM INTERVAL '-25 hours') AS g, EXTRACT(epoch FROM INTERVAL '1 month 1 day') AS h, EXTRACT(epoch FROM INTERVAL '1 year') AS i, EXTRACT(quarter FROM INTERVAL '14 months') AS j` is executed
+- **THEN** the row is `(24, 1.250000, 3600.000000, 1, 2, 40, -25, 2678400.000000, 31557600.000000, 1)`
+
+#### Scenario: date_part
+- **WHEN** `SELECT date_part('year', DATE '2024-05-06') AS a, date_part('DOW', TIMESTAMP '2024-05-06 10:00') AS b, typeof(date_part('second', TIME '10:00')) AS c, DATE_PART('days', INTERVAL '3 days') AS d` is executed
+- **THEN** the row is `(2024, 1, 'DECIMAL(8,6)', 3)`
+
+#### Scenario: date_trunc
+- **WHEN** `SELECT date_trunc('month', DATE '2024-05-06') AS a, date_trunc('hour', TIMESTAMP '2024-05-06 10:30:15') AS b, date_trunc('week', DATE '2024-05-08') AS c, date_trunc('quarter', TIMESTAMP '2024-05-06 10:30') AS d, date_trunc('YEAR', DATE '2024-05-06') AS e, date_trunc('decade', DATE '2024-05-06') AS f, date_trunc('century', DATE '2024-05-06') AS g, date_trunc('millisecond', TIMESTAMP '2024-05-06 10:30:15.123456') AS h, typeof(date_trunc('day', DATE '2024-05-06')) AS t, date_trunc('day', CAST(NULL AS DATE)) AS n` is executed
+- **THEN** the row is `('2024-05-01 00:00:00', '2024-05-06 10:00:00', '2024-05-06 00:00:00', '2024-04-01 00:00:00', '2024-01-01 00:00:00', '2020-01-01 00:00:00', '2001-01-01 00:00:00', '2024-05-06 10:30:15.123', 'TIMESTAMP', NULL)`
+
+#### Scenario: make_date, make_time and make_timestamp
+- **WHEN** `SELECT make_date(2024, 2, 29) AS a, make_time(1, 2, 3.25) AS b, make_timestamp(2024, 2, 3, 4, 5, 6.5) AS c, make_date(2024, NULL, 1) AS d, make_time(24, 0, 0) AS e, MAKE_TIMESTAMP(2024, 1, 1, 0, 0, 59.0000005) AS f` is executed
+- **THEN** the row is `('2024-02-29', '01:02:03.25', '2024-02-03 04:05:06.5', NULL, '24:00:00', '2024-01-01 00:00:59.000001')`
+
+#### Scenario: Function errors
+- **WHEN** `SELECT EXTRACT(fortnight FROM DATE '2024-01-01')`, `SELECT EXTRACT(dow FROM TIME '10:00')`, `SELECT EXTRACT(week FROM INTERVAL '1 day')`, `SELECT EXTRACT(year FROM 1)`, `SELECT date_part(f, DATE '2024-01-01') FROM (VALUES ('year')) AS t(f)`, `SELECT date_trunc('fortnight', DATE '2024-01-01')`, `SELECT date_trunc('hour', TIME '10:00')`, `SELECT make_date(2024, 2, 30)`, `SELECT make_time(25, 0, 0)` and `SELECT make_date(10000, 1, 1)` are executed
+- **THEN** the first fails with category `binding` and a message containing `fortnight`; the second and third with category `binding` and messages containing `dow` and `TIME`, and `week` and `INTERVAL`; the fourth with category `type` and a message containing `BIGINT`; the fifth with category `binding` and a message containing `date_part` and `constant`; the sixth with category `binding` and a message containing `fortnight`; the seventh with category `type` and a message containing `date_trunc` and `TIME`; and the last three with category `execution` and messages containing `make_date`, `make_time` and `make_date` respectively
 

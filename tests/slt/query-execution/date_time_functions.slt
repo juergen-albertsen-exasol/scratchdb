@@ -1,0 +1,114 @@
+# spec: openspec/specs/query-execution/spec.md — Date and time functions
+
+# Scenario: Calendar fields
+query ?IIIIIIIIIT
+SELECT d, EXTRACT(YEAR FROM d) AS y, EXTRACT(quarter FROM d) AS q, extract(month FROM d) AS m, EXTRACT(DAY FROM d) AS dd, EXTRACT(dow FROM d) AS dow, EXTRACT(isodow FROM d) AS isodow, EXTRACT(doy FROM d) AS doy, EXTRACT(week FROM d) AS w, EXTRACT(isoyear FROM d) AS iy, typeof(EXTRACT(year FROM d)) AS t FROM (VALUES (DATE '2024-12-29'), (DATE '2024-12-30'), (NULL)) AS t(d) ORDER BY d
+----
+2024-12-29 2024 4 12 29 0 7 364 52 2024 BIGINT
+2024-12-30 2024 4 12 30 1 1 365 1 2025 BIGINT
+NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL BIGINT
+
+# Scenario: Time fields
+# (DuckDB 2.0.1: second 30 as BIGINT, millisecond 30500, epoch 1704104430.5
+# as DOUBLE)
+query IIRRIRTT
+SELECT EXTRACT(hour FROM ts) AS h, EXTRACT(minute FROM ts) AS mi, EXTRACT(second FROM ts) AS s, EXTRACT(millisecond FROM ts) AS ms, EXTRACT(microseconds FROM ts) AS us, EXTRACT(epoch FROM ts) AS e, typeof(EXTRACT(second FROM ts)) AS ts_type, typeof(EXTRACT(epoch FROM ts)) AS e_type FROM (VALUES (TIMESTAMP '2024-01-01 10:20:30.5')) AS t(ts)
+----
+10 20 30.500000 30500.000 30500000 1704104430.500000 DECIMAL(8,6) DECIMAL(24,6)
+
+# Scenario: Centuries, dates and epochs
+# (2001 is the first year of the 21st century, as in PostgreSQL and DuckDB)
+query IIIIIR
+SELECT EXTRACT(century FROM DATE '2000-12-31') AS a, EXTRACT(centuries FROM DATE '2001-01-01') AS b, EXTRACT(millennium FROM DATE '2024-01-01') AS c, EXTRACT(decade FROM DATE '2024-01-01') AS d, EXTRACT(hour FROM DATE '2024-01-01') AS e, EXTRACT(epoch FROM DATE '1969-12-31') AS f
+----
+20 21 3 202 0 -86400.000000
+
+# Scenario: Fields of times and intervals
+query IRRIIIIRRI
+SELECT EXTRACT(hour FROM TIME '24:00:00') AS a, EXTRACT(second FROM TIME '10:00:01.25') AS b, EXTRACT(epoch FROM TIME '01:00:00') AS c, EXTRACT(year FROM INTERVAL '14 months') AS d, EXTRACT(month FROM INTERVAL '14 months') AS e, EXTRACT(day FROM INTERVAL '40 days') AS f, EXTRACT(hour FROM INTERVAL '-25 hours') AS g, EXTRACT(epoch FROM INTERVAL '1 month 1 day') AS h, EXTRACT(epoch FROM INTERVAL '1 year') AS i, EXTRACT(quarter FROM INTERVAL '14 months') AS j
+----
+24 1.250000 3600.000000 1 2 40 -25 2678400.000000 31557600.000000 1
+
+# Before 1970 and before the first ISO week of a year
+query III
+SELECT EXTRACT(dow FROM DATE '1969-12-31'), EXTRACT(week FROM DATE '2021-01-03'), EXTRACT(isoyear FROM DATE '2021-01-03')
+----
+3 53 2020
+
+# Scenario: date_part
+query IIT?
+SELECT date_part('year', DATE '2024-05-06') AS a, date_part('DOW', TIMESTAMP '2024-05-06 10:00') AS b, typeof(date_part('second', TIME '10:00')) AS c, DATE_PART('days', INTERVAL '3 days') AS d
+----
+2024 1 DECIMAL(8,6) 3
+
+# Scenario: date_trunc
+# (DuckDB 2.0.1 gives 2000-01-01 for the century)
+query ????????T?
+SELECT date_trunc('month', DATE '2024-05-06') AS a, date_trunc('hour', TIMESTAMP '2024-05-06 10:30:15') AS b, date_trunc('week', DATE '2024-05-08') AS c, date_trunc('quarter', TIMESTAMP '2024-05-06 10:30') AS d, date_trunc('YEAR', DATE '2024-05-06') AS e, date_trunc('decade', DATE '2024-05-06') AS f, date_trunc('century', DATE '2024-05-06') AS g, date_trunc('millisecond', TIMESTAMP '2024-05-06 10:30:15.123456') AS h, typeof(date_trunc('day', DATE '2024-05-06')) AS t, date_trunc('day', CAST(NULL AS DATE)) AS n
+----
+2024-05-01 00:00:00 2024-05-06 10:00:00 2024-05-06 00:00:00 2024-04-01 00:00:00 2024-01-01 00:00:00 2020-01-01 00:00:00 2001-01-01 00:00:00 2024-05-06 10:30:15.123 TIMESTAMP NULL
+
+# Grouping by a truncated timestamp
+query ?I
+SELECT date_trunc('month', ts) AS m, count(*) FROM (VALUES (TIMESTAMP '2024-01-05 10:00'), (TIMESTAMP '2024-01-31 23:59'), (TIMESTAMP '2024-02-01 00:00')) AS t(ts) GROUP BY date_trunc('month', ts) ORDER BY m
+----
+2024-01-01 00:00:00 2
+2024-02-01 00:00:00 1
+
+# Scenario: make_date, make_time and make_timestamp
+query ??????
+SELECT make_date(2024, 2, 29) AS a, make_time(1, 2, 3.25) AS b, make_timestamp(2024, 2, 3, 4, 5, 6.5) AS c, make_date(2024, NULL, 1) AS d, make_time(24, 0, 0) AS e, MAKE_TIMESTAMP(2024, 1, 1, 0, 0, 59.0000005) AS f
+----
+2024-02-29 01:02:03.25 2024-02-03 04:05:06.5 NULL 24:00:00 2024-01-01 00:00:59.000001
+
+# Over columns, the second as a DOUBLE
+query ??
+SELECT make_date(y, m, 1), make_time(h, 0, s) FROM (VALUES (2024, 12, 23, CAST(1.5 AS DOUBLE)), (1, 1, 0, CAST(59 AS DOUBLE))) AS t(y, m, h, s)
+----
+2024-12-01 23:00:01.5
+0001-01-01 00:00:59
+
+# Scenario: Function errors
+query error Error \[binding\]: .*fortnight
+SELECT EXTRACT(fortnight FROM DATE '2024-01-01')
+
+query error Error \[binding\]: .*dow.*TIME
+SELECT EXTRACT(dow FROM TIME '10:00')
+
+query error Error \[binding\]: .*week.*INTERVAL
+SELECT EXTRACT(week FROM INTERVAL '1 day')
+
+query error Error \[type\]: .*BIGINT
+SELECT EXTRACT(year FROM 1)
+
+query error Error \[binding\]: .*date_part.*constant
+SELECT date_part(f, DATE '2024-01-01') FROM (VALUES ('year')) AS t(f)
+
+query error Error \[binding\]: .*fortnight
+SELECT date_trunc('fortnight', DATE '2024-01-01')
+
+query error Error \[type\]: .*date_trunc.*TIME
+SELECT date_trunc('hour', TIME '10:00')
+
+query error Error \[execution\]: .*make_date
+SELECT make_date(2024, 2, 30)
+
+query error Error \[execution\]: .*make_time
+SELECT make_time(25, 0, 0)
+
+query error Error \[execution\]: .*make_date
+SELECT make_date(10000, 1, 1)
+
+# More errors: a field date_trunc does not take, a second out of range,
+# an argument of another type, and the date_trunc of year 5's decade
+query error Error \[binding\]: .*dow
+SELECT date_trunc('dow', DATE '2024-01-01')
+
+query error Error \[execution\]: .*make_timestamp
+SELECT make_timestamp(2024, 1, 1, 0, 0, 60)
+
+query error Error \[type\]: .*make_date.*VARCHAR
+SELECT make_date(s, 1, 1) FROM (VALUES ('2024')) AS t(s)
+
+query error Error \[execution\]: .*out of range
+SELECT date_trunc('decade', DATE '0005-06-01')

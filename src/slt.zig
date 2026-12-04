@@ -144,7 +144,7 @@ const SessionEngine = struct {
             .tinyint, .smallint, .integer, .bigint => .integer,
             .decimal, .real, .double => .real,
             .varchar => .text,
-            .boolean, .null, .added => .other,
+            .boolean, .null, .added, .date, .time, .timestamp, .interval => .other,
         };
         const rows = try arena.alloc([]const runner.Cell, r.row_count);
         var it = r.rows();

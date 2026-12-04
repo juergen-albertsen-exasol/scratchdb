@@ -238,8 +238,8 @@ and a message containing both type names.
 - **THEN** the row is `('40 days', '25:00:00', '1 month 40 days 25:00:00')`
 
 #### Scenario: Intervals compare by length
-- **WHEN** `SELECT INTERVAL '1 month' = INTERVAL '30 days' AS a, INTERVAL '1 day' = INTERVAL '24 hours' AS b, INTERVAL '1 month' < INTERVAL '31 days' AS c, INTERVAL '-1 day' < INTERVAL '0 days' AS d, INTERVAL '1 year' > INTERVAL '364 days' AS e` is executed
-- **THEN** the row is `(true, true, true, true, true)`
+- **WHEN** `SELECT INTERVAL '1 month' = INTERVAL '30 days' AS a, INTERVAL '1 day' = INTERVAL '24 hours' AS b, INTERVAL '1 month' < INTERVAL '31 days' AS c, INTERVAL '-1 day' < INTERVAL '0 days' AS d, INTERVAL '1 year' > INTERVAL '359 days' AS e, INTERVAL '1 year' = INTERVAL '360 days' AS f` is executed
+- **THEN** the row is `(true, true, true, true, true, true)`
 
 #### Scenario: Equal intervals group together
 - **WHEN** `SELECT count(DISTINCT i) AS a, count(*) AS n FROM (VALUES (INTERVAL '1 month'), (INTERVAL '30 days'), (INTERVAL '720 hours'), (INTERVAL '1 day')) AS t(i)`, `SELECT i FROM (VALUES (INTERVAL '2 days'), (INTERVAL '1 month'), (INTERVAL '-1 hour'), (NULL)) AS t(i) ORDER BY i` and `SELECT a.i FROM (VALUES (INTERVAL '1 day')) AS a(i) JOIN (VALUES (INTERVAL '24 hours')) AS b(j) ON a.i = b.j` are executed
@@ -280,10 +280,12 @@ and the microseconds rounded to the nearest whole, a half away from zero
 gives 1 hour, tested). Parts written more than once add up.
 
 Text in another form, an unknown unit and a part beyond its range SHALL
-fail with category `type` and a message containing the text; an unknown
-unit after the literal SHALL fail with category `syntax`; an expression
-that is not numeric SHALL fail with category `type` and a message
-containing its type and `INTERVAL`.
+fail with category `type` and a message containing the text. After
+`INTERVAL <number>` or `INTERVAL (<expression>)`, a word that is not a
+unit SHALL fail with category `syntax`; after a quoted text such a word is
+the column's alias (`SELECT INTERVAL '1 day' d`), as in DuckDB 2.0.1
+(tested). An expression that is not numeric SHALL fail with category
+`type` and a message containing its type and `INTERVAL`.
 
 #### Scenario: Unit text
 - **WHEN** `SELECT INTERVAL '1 year 2 months 3 days 04:05:06.5' AS a, INTERVAL '1 mon 2 hrs 3 mins 4 secs' AS b, INTERVAL '2 weeks' AS c, INTERVAL '1 decade' AS d, INTERVAL '1:30' AS e, INTERVAL '5' AS f, INTERVAL '-1:30' AS g, INTERVAL '1 millisecond 1 microsecond' AS h, INTERVAL '1 DAY 1 day' AS i` is executed
@@ -302,7 +304,7 @@ containing its type and `INTERVAL`.
 - **THEN** the rows are `(1, '3 days', '02:00:00', '1 day 12:00:00')`, `(NULL, '3 days', NULL, '1 day 12:00:00')` in that order
 
 #### Scenario: Invalid intervals
-- **WHEN** `SELECT INTERVAL '1 fortnight'`, `SELECT INTERVAL 'P1D'`, `SELECT INTERVAL 'abc' DAY`, `SELECT INTERVAL '2147483648 days'`, `SELECT INTERVAL '1' FORTNIGHT` and `SELECT INTERVAL (true) DAY` are executed
+- **WHEN** `SELECT INTERVAL '1 fortnight'`, `SELECT INTERVAL 'P1D'`, `SELECT INTERVAL 'abc' DAY`, `SELECT INTERVAL '2147483648 days'`, `SELECT INTERVAL 1 FORTNIGHT` and `SELECT INTERVAL (true) DAY` are executed
 - **THEN** the first four fail with category `type` and messages containing `1 fortnight`, `P1D`, `abc` and `2147483648 days`; the fifth with category `syntax`; the last with category `type` and a message containing `BOOLEAN` and `INTERVAL`
 
 ### Requirement: Date and time arithmetic

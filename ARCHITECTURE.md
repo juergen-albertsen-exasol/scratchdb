@@ -101,7 +101,7 @@ flowchart TD
 
 | Module | Owns | Knows nothing of |
 |---|---|---|
-| `types` | SQL types and their physical layout, the type registry (names, aliases, types added at runtime; owned by the `Database`), decimal arithmetic, casts, value text, `Diagnostic` and error categories | everything else (imports `std` only) |
+| `types` | SQL types and their physical layout, the type registry (names, aliases, types added at runtime; owned by the `Database`), decimal arithmetic, calendar math and date/time text (`datetime.zig`), intervals (`interval.zig`), casts, value text, `Diagnostic` and error categories | everything else (imports `std` only) |
 | `sql` | Tokens with byte spans, splitting scripts at `;`, the AST, the recursive-descent parser (Pratt for expressions) | types, files, execution (imports `std` only) |
 | `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping, codecs, level and value decoders, column readers that fill arrays | vectors, plans, SQL |
 | `fs` | Opening files, reading byte ranges, expanding glob patterns | Parquet, SQL; the seam for object storage (step 20) and the byte cache (step 13) |
@@ -280,8 +280,12 @@ flowchart LR
 
 The physical layouts are Arrow's: `boolean` (one byte per value),
 `i8`, `i16`, `i32`, `i64` (`TINYINT` to `BIGINT`, and decimals up to 18
-digits), `i128` (wider decimals), `f32` (`REAL`), `f64` (`DOUBLE`), and
-string views. A type added at runtime (`SqlType.added`, a name over a core
+digits; `i32` also holds `DATE` as days since 1970-01-01, `i64` `TIME`
+and `TIMESTAMP` as microseconds), `i128` (wider decimals), `f32` (`REAL`),
+`f64` (`DOUBLE`), string views, and `interval` (16 bytes: months `i32`,
+days `i32`, microseconds `i64`, as Arrow's `month_day_nano` but in
+microseconds; Flight SQL will convert). Sort, hash, comparison and
+`min`/`max` order intervals by their length, a month counting 30 days. A type added at runtime (`SqlType.added`, a name over a core
 type) uses its storage type's layout, so operators never see it. Arithmetic
 has kernels for `BIGINT`, `DOUBLE` and decimals only: the binder casts
 narrower integers to `BIGINT` and `REAL` to `DOUBLE` first.
@@ -385,7 +389,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 5.2–5.4 | Dates and times, time zones, binary data and lists | `types` (new variants and layouts, registry names), `parquet` type mapping, `exec` kernels |
+| 5.3–5.4 | Time zones, binary data and lists (dates and times: step 5.2, done) | `types` (new variants and layouts, registry names), `parquet` type mapping, `exec` kernels |
 | 6 | In-memory tables, transactions | new catalog and table storage below `session`; `plan` resolves table names there |
 | 7 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |
 | 8.1–8.3 | Persistent tables, DML | data directory with Iceberg metadata, write-ahead log, persisted settings, config file; `fs` writes |

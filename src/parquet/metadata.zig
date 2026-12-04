@@ -110,8 +110,8 @@ pub const LogicalType = union(enum) {
     @"enum",
     decimal: struct { scale: i32, precision: i32 },
     date,
-    time: TimeUnit,
-    timestamp: TimeUnit,
+    time: TimeType,
+    timestamp: TimeType,
     integer: struct { bit_width: i8, signed: bool },
     unknown,
     json,
@@ -122,6 +122,9 @@ pub const LogicalType = union(enum) {
 };
 
 pub const TimeUnit = enum { millis, micros, nanos, unknown };
+
+/// The parameters of the `TIME` and `TIMESTAMP` logical types.
+pub const TimeType = struct { unit: TimeUnit, utc: bool };
 
 /// Legacy converted types, by their Thrift value.
 pub const ConvertedType = enum(i32) {
@@ -384,10 +387,12 @@ fn decodeDecimal(r: *Reader) thrift.Error!LogicalType {
     return .{ .decimal = .{ .scale = scale orelse return missing(r), .precision = precision orelse return missing(r) } };
 }
 
-fn decodeTimeUnit(r: *Reader) thrift.Error!TimeUnit {
+fn decodeTimeUnit(r: *Reader) thrift.Error!TimeType {
     var unit: TimeUnit = .unknown;
+    var utc = false;
     try r.beginStruct();
     while (try r.nextField()) |f| switch (f.id) {
+        1 => utc = try f.boolean(),
         2 => {
             try r.expect(f, .@"struct");
             try r.beginStruct();
@@ -403,7 +408,7 @@ fn decodeTimeUnit(r: *Reader) thrift.Error!TimeUnit {
         },
         else => try r.skip(f.type, false),
     };
-    return unit;
+    return .{ .unit = unit, .utc = utc };
 }
 
 fn decodeInteger(r: *Reader) thrift.Error!LogicalType {
@@ -570,6 +575,15 @@ pub fn bounds(st: Statistics, s: Column.Supported) Bounds {
 /// A bound as a value of the column's type; null if malformed or outside
 /// the column's integer annotation. Unsigned columns are read as unsigned.
 fn boundValue(bytes: []const u8, s: Column.Supported) ?types.Value {
+    if (s.temporal != .none) {
+        // INT96 statistics have no defined order: never used.
+        const raw: i64 = switch (s.physical) {
+            .int32 => if (bytes.len == 4) std.mem.readInt(i32, bytes[0..4], .little) else return null,
+            .int64 => if (bytes.len == 8) std.mem.readInt(i64, bytes[0..8], .little) else return null,
+            else => return null,
+        };
+        return .{ .int = temporalValue(s.temporal, raw) orelse return null };
+    }
     if (s.type.isInteger() or s.integer != .plain) {
         const unsigned = s.integer.isUnsigned();
         const v: i128 = switch (s.physical) {
@@ -597,7 +611,7 @@ fn boundValue(bytes: []const u8, s: Column.Supported) ?types.Value {
             if (v >= limit or v <= -limit) return null;
             return .{ .decimal = v };
         },
-        .null, .added => return null,
+        .null, .added, .date, .time, .timestamp, .interval => return null,
     }
 }
 
@@ -760,7 +774,56 @@ pub const Column = struct {
         optional: bool,
         /// Index of the column's chunk in every row group.
         leaf: u32,
+        /// For `DATE`, `TIME` and `TIMESTAMP` columns: how the stored
+        /// values convert (design D10 of dates-and-times).
+        temporal: Temporal = .none,
     };
+};
+
+/// A stored date, time or timestamp in the SQL type's unit (days, or
+/// microseconds), or null if it is outside the type's range (design D10
+/// of dates-and-times). Nanoseconds round half up to the later instant.
+pub fn temporalValue(t: Temporal, raw: i64) ?i64 {
+    const dt = types.datetime;
+    const v: i128 = switch (t) {
+        .none, .int96 => return null,
+        .date => return if (dt.dateInRange(raw)) raw else null,
+        .time_ms, .ts_ms => @as(i128, raw) * 1000,
+        .time_us, .ts_us => raw,
+        .time_ns, .ts_ns => @divFloor(@as(i128, raw) + 500, 1000),
+    };
+    const ok = switch (t) {
+        .time_ms, .time_us, .time_ns => v >= 0 and v <= dt.max_time,
+        else => v >= dt.min_timestamp and v <= dt.max_timestamp,
+    };
+    return if (ok) @intCast(v) else null;
+}
+
+/// An `INT96` timestamp (12 bytes: little-endian nanoseconds of the day,
+/// then the Julian day) in microseconds, or null outside the range.
+pub fn int96Value(bytes: *const [12]u8) ?i64 {
+    const nanos = std.mem.readInt(i64, bytes[0..8], .little);
+    const julian = std.mem.readInt(i32, bytes[8..12], .little);
+    const v = (@as(i128, julian) - 2_440_588) * types.datetime.day_us + @divFloor(@as(i128, nanos) + 500, 1000);
+    if (v < types.datetime.min_timestamp or v > types.datetime.max_timestamp) return null;
+    return @intCast(v);
+}
+
+/// The storage of a date, time or timestamp column.
+pub const Temporal = enum {
+    none,
+    /// `INT32` days.
+    date,
+    /// `INT32` milliseconds, `INT64` micro- or nanoseconds since midnight.
+    time_ms,
+    time_us,
+    time_ns,
+    /// `INT64` milli-, micro- or nanoseconds since 1970-01-01.
+    ts_ms,
+    ts_us,
+    ts_ns,
+    /// `INT96`: nanoseconds of the day and a Julian day.
+    int96,
 };
 
 /// The integer annotation of a column, as far as its values need checks:
@@ -850,6 +913,7 @@ pub fn mapSchema(a: std.mem.Allocator, r: *Reader, schema: []const SchemaElement
         if (rep != .required and rep != .optional) return r.fail("invalid repetition");
         c.kind = switch (try mapType(a, e, physical)) {
             .sql => |t| .{ .supported = .{
+                .temporal = temporalOf(e, physical),
                 .type = t,
                 .physical = physical,
                 .integer = if (intAnnotation(e)) |int| integerOf(int) else .plain,
@@ -930,17 +994,65 @@ fn mapInteger(a: std.mem.Allocator, int: IntAnnotation, physical: PhysicalType) 
     return .{ .sql = t.? };
 }
 
+/// The storage of a column `mapType` maps to `DATE`, `TIME` or
+/// `TIMESTAMP`, or `.none`.
+fn temporalOf(e: SchemaElement, physical: PhysicalType) Temporal {
+    if (e.logical) |l| return switch (l) {
+        .date => .date,
+        .time => |t| switch (t.unit) {
+            .millis => .time_ms,
+            .micros => .time_us,
+            .nanos => .time_ns,
+            .unknown => .none,
+        },
+        .timestamp => |t| switch (t.unit) {
+            .millis => .ts_ms,
+            .micros => .ts_us,
+            .nanos => .ts_ns,
+            .unknown => .none,
+        },
+        else => .none,
+    };
+    if (e.converted) |c| return switch (c) {
+        .date => .date,
+        .time_millis => .time_ms,
+        .time_micros => .time_us,
+        .timestamp_millis => .ts_ms,
+        .timestamp_micros => .ts_us,
+        else => .none,
+    };
+    return if (physical == .int96) .int96 else .none;
+}
+
+/// A date, time or timestamp annotation on its physical type, or the
+/// reason it is unsupported.
+fn mapTemporal(a: std.mem.Allocator, name: []const u8, t: SqlType, physical: PhysicalType, want: PhysicalType) error{OutOfMemory}!Mapped {
+    if (physical != want) return .{ .unsupported = try std.fmt.allocPrint(a, "{s} on {s}", .{ name, physical.name() }) };
+    return .{ .sql = t };
+}
+
+fn mapTime(a: std.mem.Allocator, comptime what: []const u8, t: TimeType, physical: PhysicalType) error{OutOfMemory}!Mapped {
+    const sql: SqlType = if (comptime std.mem.eql(u8, what, "TIME")) .time else .timestamp;
+    if (t.utc) return .{ .unsupported = try std.fmt.allocPrint(a, what ++ "({s}) adjusted to UTC (read as " ++ what ++ " WITH TIME ZONE from step 5.3)", .{unitName(t.unit)}) };
+    const name = try std.fmt.allocPrint(a, what ++ "({s})", .{unitName(t.unit)});
+    return switch (t.unit) {
+        .unknown => .{ .unsupported = name },
+        .millis => mapTemporal(a, name, sql, physical, if (sql == .time) .int32 else .int64),
+        .micros, .nanos => mapTemporal(a, name, sql, physical, .int64),
+    };
+}
+
 fn mapType(a: std.mem.Allocator, e: SchemaElement, physical: PhysicalType) error{OutOfMemory}!Mapped {
     if (e.logical) |l| return switch (l) {
         .string => if (physical == .byte_array) .{ .sql = .varchar } else .{ .unsupported = try std.fmt.allocPrint(a, "STRING on {s}", .{physical.name()}) },
         .decimal => |d| mapDecimal(a, e, physical, d.precision, d.scale),
         .integer => |int| mapInteger(a, .{ .bit_width = int.bit_width, .signed = int.signed }, physical),
-        .time => |u| .{ .unsupported = try std.fmt.allocPrint(a, "TIME({s})", .{unitName(u)}) },
-        .timestamp => |u| .{ .unsupported = try std.fmt.allocPrint(a, "TIMESTAMP({s})", .{unitName(u)}) },
+        .time => |t| mapTime(a, "TIME", t, physical),
+        .timestamp => |t| mapTime(a, "TIMESTAMP", t, physical),
         .map => .{ .unsupported = "MAP" },
         .list => .{ .unsupported = "LIST" },
         .@"enum" => .{ .unsupported = "ENUM" },
-        .date => .{ .unsupported = "DATE" },
+        .date => mapTemporal(a, "DATE", .date, physical, .int32),
         .unknown => .{ .unsupported = "UNKNOWN" },
         .json => .{ .unsupported = "JSON" },
         .bson => .{ .unsupported = "BSON" },
@@ -952,11 +1064,13 @@ fn mapType(a: std.mem.Allocator, e: SchemaElement, physical: PhysicalType) error
         .utf8 => if (physical == .byte_array) .{ .sql = .varchar } else .{ .unsupported = try std.fmt.allocPrint(a, "UTF8 on {s}", .{physical.name()}) },
         .decimal => mapDecimal(a, e, physical, e.precision orelse -1, e.scale orelse 0),
         .int_8, .int_16, .int_32, .int_64, .uint_8, .uint_16, .uint_32, .uint_64 => mapInteger(a, intAnnotation(e).?, physical),
-        .date => .{ .unsupported = "DATE" },
-        .time_millis => .{ .unsupported = "TIME(MILLIS)" },
-        .time_micros => .{ .unsupported = "TIME(MICROS)" },
-        .timestamp_millis => .{ .unsupported = "TIMESTAMP(MILLIS)" },
-        .timestamp_micros => .{ .unsupported = "TIMESTAMP(MICROS)" },
+        // The legacy times and timestamps count as naive (design D10 of
+        // dates-and-times; step 5.3 may retype them).
+        .date => mapTemporal(a, "DATE", .date, physical, .int32),
+        .time_millis => mapTemporal(a, "TIME(MILLIS)", .time, physical, .int32),
+        .time_micros => mapTemporal(a, "TIME(MICROS)", .time, physical, .int64),
+        .timestamp_millis => mapTemporal(a, "TIMESTAMP(MILLIS)", .timestamp, physical, .int64),
+        .timestamp_micros => mapTemporal(a, "TIMESTAMP(MICROS)", .timestamp, physical, .int64),
         .@"enum" => .{ .unsupported = "ENUM" },
         .json => .{ .unsupported = "JSON" },
         .bson => .{ .unsupported = "BSON" },
@@ -971,6 +1085,7 @@ fn mapType(a: std.mem.Allocator, e: SchemaElement, physical: PhysicalType) error
         .int64 => .{ .sql = .bigint },
         .float => .{ .sql = .real },
         .double => .{ .sql = .double },
+        .int96 => .{ .sql = .timestamp },
         else => .{ .unsupported = physical.name() },
     };
 }
@@ -1094,22 +1209,67 @@ test "type mapping: integer annotations, logical and legacy" {
     try expectMapped(odd, null, "INT12");
 }
 
+test "date, time and timestamp values and their ranges" {
+    const dt = types.datetime;
+    try testing.expectEqual(@as(?i64, dt.min_date), temporalValue(.date, dt.min_date));
+    try testing.expectEqual(@as(?i64, null), temporalValue(.date, dt.max_date + 1));
+    try testing.expectEqual(@as(?i64, 1_500_000), temporalValue(.time_ms, 1500));
+    try testing.expectEqual(@as(?i64, dt.max_time), temporalValue(.time_ns, dt.max_time * 1000 - 500));
+    try testing.expectEqual(@as(?i64, null), temporalValue(.time_us, dt.max_time + 1));
+    try testing.expectEqual(@as(?i64, null), temporalValue(.time_us, -1));
+    // Halves round to the later instant, before 1970 too.
+    try testing.expectEqual(@as(?i64, 0), temporalValue(.ts_ns, -500));
+    try testing.expectEqual(@as(?i64, -1), temporalValue(.ts_ns, -501));
+    try testing.expectEqual(@as(?i64, 1), temporalValue(.ts_ns, 500));
+    try testing.expectEqual(@as(?i64, 0), temporalValue(.ts_ns, 499));
+    try testing.expectEqual(@as(?i64, null), temporalValue(.ts_ms, std.math.maxInt(i64)));
+    try testing.expectEqual(@as(?i64, null), temporalValue(.ts_us, dt.min_timestamp - 1));
+    try testing.expectEqual(@as(?i64, std.math.maxInt(i64) / 1000 + 1), temporalValue(.ts_ns, std.math.maxInt(i64)));
+    var b: [12]u8 = undefined;
+    std.mem.writeInt(i64, b[0..8], 60_000_000_000, .little);
+    std.mem.writeInt(i32, b[8..12], 2_454_833, .little); // 2009-01-01
+    try testing.expectEqual(@as(?i64, (dt.daysFromCivil(2009, 1, 1)) * dt.day_us + 60_000_000), int96Value(&b));
+    std.mem.writeInt(i32, b[8..12], 0, .little);
+    try testing.expectEqual(@as(?i64, null), int96Value(&b));
+}
+
+test "type mapping: dates, times and timestamps" {
+    const Case = struct { physical: PhysicalType, logical: ?LogicalType = null, converted: ?ConvertedType = null, want: ?SqlType, temporal: Temporal = .none, name: []const u8 = "" };
+    const cases = [_]Case{
+        .{ .physical = .int32, .logical = .date, .want = .date, .temporal = .date },
+        .{ .physical = .int32, .converted = .date, .want = .date, .temporal = .date },
+        .{ .physical = .int32, .logical = .{ .time = .{ .unit = .millis, .utc = false } }, .want = .time, .temporal = .time_ms },
+        .{ .physical = .int64, .logical = .{ .time = .{ .unit = .micros, .utc = false } }, .want = .time, .temporal = .time_us },
+        .{ .physical = .int64, .logical = .{ .time = .{ .unit = .nanos, .utc = false } }, .want = .time, .temporal = .time_ns },
+        .{ .physical = .int32, .converted = .time_millis, .want = .time, .temporal = .time_ms },
+        .{ .physical = .int64, .converted = .time_micros, .want = .time, .temporal = .time_us },
+        .{ .physical = .int64, .logical = .{ .timestamp = .{ .unit = .millis, .utc = false } }, .want = .timestamp, .temporal = .ts_ms },
+        .{ .physical = .int64, .logical = .{ .timestamp = .{ .unit = .micros, .utc = false } }, .want = .timestamp, .temporal = .ts_us },
+        .{ .physical = .int64, .logical = .{ .timestamp = .{ .unit = .nanos, .utc = false } }, .want = .timestamp, .temporal = .ts_ns },
+        .{ .physical = .int64, .converted = .timestamp_millis, .want = .timestamp, .temporal = .ts_ms },
+        .{ .physical = .int64, .converted = .timestamp_micros, .want = .timestamp, .temporal = .ts_us },
+        .{ .physical = .int96, .want = .timestamp, .temporal = .int96 },
+        .{ .physical = .int64, .logical = .{ .timestamp = .{ .unit = .micros, .utc = true } }, .want = null, .name = "TIMESTAMP(MICROS) adjusted to UTC (read as TIMESTAMP WITH TIME ZONE from step 5.3)" },
+        .{ .physical = .int64, .logical = .{ .time = .{ .unit = .micros, .utc = true } }, .want = null, .name = "TIME(MICROS) adjusted to UTC (read as TIME WITH TIME ZONE from step 5.3)" },
+        .{ .physical = .int64, .logical = .date, .want = null, .name = "DATE on INT64" },
+        .{ .physical = .int64, .logical = .{ .time = .{ .unit = .millis, .utc = false } }, .want = null, .name = "TIME(MILLIS) on INT64" },
+        .{ .physical = .int32, .converted = .timestamp_millis, .want = null, .name = "TIMESTAMP(MILLIS) on INT32" },
+    };
+    for (cases) |c| {
+        var e = element("t", c.physical, .optional);
+        e.logical = c.logical;
+        e.converted = c.converted;
+        try expectMapped(e, c.want, c.name);
+        if (c.want != null) try testing.expectEqual(c.temporal, temporalOf(e, c.physical));
+    }
+}
+
 test "type mapping: unsupported types" {
-    var t = element("ts", .int64, .optional);
-    t.logical = .{ .timestamp = .micros };
-    try expectMapped(t, null, "TIMESTAMP(MICROS)");
-    t.logical = null;
-    t.converted = .timestamp_millis;
-    try expectMapped(t, null, "TIMESTAMP(MILLIS)");
-    try expectMapped(element("x", .int96, .optional), null, "INT96");
     try expectMapped(element("x", .byte_array, .optional), null, "BYTE_ARRAY");
     var half = element("x", .fixed_len_byte_array, .optional);
     half.type_length = 2;
     half.logical = .float16;
     try expectMapped(half, null, "FLOAT16");
-    var date = element("x", .int32, .optional);
-    date.logical = .date;
-    try expectMapped(date, null, "DATE");
     var wide = element("x", .fixed_len_byte_array, .optional);
     wide.type_length = 32;
     wide.logical = .{ .decimal = .{ .precision = 40, .scale = 0 } };

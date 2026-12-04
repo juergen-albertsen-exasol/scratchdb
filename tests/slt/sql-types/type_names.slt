@@ -1,4 +1,4 @@
-# spec: openspec/specs/sql-types/spec.md — SQL type names, typeof function
+# spec: openspec/specs/sql-types/spec.md — SQL type names, typeof function, Date and time types
 
 # Scenario: Numeric types
 # (PostgreSQL has no typeof; DuckDB 2.0.1 gives DECIMAL(2,1) for 1.5 and
@@ -15,11 +15,17 @@ SELECT typeof(true), typeof('a'), typeof(NULL), typeof(CAST(1 AS DOUBLE))
 BOOLEAN VARCHAR NULL DOUBLE
 
 # Dates and timestamps (step 5.2)
-onlyif types
 query TTTTT
 SELECT typeof(true), typeof('a'), typeof(DATE '2024-01-01'), typeof(TIMESTAMP '2024-01-01 00:00:00'), typeof(NULL)
 ----
 BOOLEAN VARCHAR DATE TIMESTAMP NULL
+
+# Scenario: Date and time types
+# (DuckDB 2.0.1 gives the same names; DATETIME is its alias too)
+query TTTTT
+SELECT typeof(DATE '2024-01-01'), typeof(TIME '10:30:00'), typeof(TIMESTAMP '2024-01-01 00:00:00'), typeof(INTERVAL '1 day'), typeof(CAST('2024-01-01' AS DATETIME))
+----
+DATE TIME TIMESTAMP INTERVAL TIMESTAMP
 
 # Lists (step 5.4)
 onlyif types

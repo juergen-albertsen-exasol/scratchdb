@@ -65,7 +65,7 @@ const Opened = struct {
                 .f32 => .{ .f32 = try a.alloc(f32, rows) },
                 .f64 => .{ .f64 = try a.alloc(f64, rows) },
                 .string => .{ .string = try a.alloc(StringView, rows) },
-                .none => return error.TestUnexpectedResult,
+                .none, .interval => return error.TestUnexpectedResult,
             },
         };
         @memset(out.validity, 0);
@@ -433,7 +433,7 @@ fn readEverything(name: []const u8, bytes: []const u8, step: u32) !void {
             .f32 => .{ .f32 = try a.alloc(f32, 2048) },
             .f64 => .{ .f64 = try a.alloc(f64, 2048) },
             .string => .{ .string = try a.alloc(StringView, 2048) },
-            .none => continue,
+            .none, .interval => continue,
         } };
         groups: for (0..f.row_groups.len) |g| {
             var r = file.ColumnReader.initWhole(&f, bytes, ci, g, testing.allocator, &d) catch |err| switch (err) {

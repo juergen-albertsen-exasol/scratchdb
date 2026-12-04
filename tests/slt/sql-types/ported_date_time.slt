@@ -1,0 +1,247 @@
+# spec: openspec/specs/sql-types/spec.md — Date and time types, Date and time text, Date and time arithmetic
+# spec: openspec/specs/query-execution/spec.md — Date and time functions
+#
+# Cases ported from PostgreSQL's regression tests (src/test/regress/sql/
+# date.sql, time.sql, timestamp.sql) and DuckDB's test/sql/types/{date,
+# time,timestamp}, within the surface of step 5.2. Adapted to the decided
+# differences: years 1 to 9999 only (no BC dates, no infinity), ISO text
+# only, value text as scratchdb writes it.
+
+# PostgreSQL date.sql: DATE_TBL (the AD rows) and days since 2000-01-01
+query ?I
+SELECT f1, f1 - date '2000-01-01' AS "Days From 2K" FROM (VALUES (DATE '1957-04-09'), (DATE '1957-06-13'), (DATE '1996-02-28'), (DATE '1996-02-29'), (DATE '1996-03-01'), (DATE '1997-02-28'), (DATE '2000-04-01'), (DATE '2038-04-08'), (DATE '2040-04-10')) AS date_tbl(f1) ORDER BY f1
+----
+1957-04-09 -15607
+1957-06-13 -15542
+1996-02-28 -1403
+1996-02-29 -1402
+1996-03-01 -1401
+1997-02-28 -1037
+2000-04-01 91
+2038-04-08 13977
+2040-04-10 14710
+
+# PostgreSQL date.sql: comparisons over DATE_TBL
+query ?
+SELECT f1 FROM (VALUES (DATE '1957-04-09'), (DATE '1996-02-28'), (DATE '2000-04-01'), (DATE '2038-04-08')) AS date_tbl(f1) WHERE f1 BETWEEN '2000-01-01' AND '2001-01-01'
+----
+2000-04-01
+
+# PostgreSQL date.sql: date + integer across a leap day and a year end
+query ???
+SELECT DATE '1996-02-28' + 1, DATE '1997-02-28' + 1, DATE '1999-12-31' + 1
+----
+1996-02-29 1997-03-01 2000-01-01
+
+# PostgreSQL date.sql: centuries, millennia and decades
+query IIIIII
+SELECT EXTRACT(CENTURY FROM DATE '0101-12-31'), EXTRACT(CENTURY FROM DATE '0100-12-31'), EXTRACT(CENTURY FROM DATE '1900-12-31'), EXTRACT(CENTURY FROM DATE '1901-01-01'), EXTRACT(CENTURY FROM DATE '2000-12-31'), EXTRACT(CENTURY FROM DATE '2001-01-01')
+----
+2 1 19 20 20 21
+
+query IIII
+SELECT EXTRACT(MILLENNIUM FROM DATE '1000-12-31'), EXTRACT(MILLENNIUM FROM DATE '1001-01-01'), EXTRACT(MILLENNIUM FROM DATE '2000-12-31'), EXTRACT(MILLENNIUM FROM DATE '2001-01-01')
+----
+1 2 2 3
+
+query III
+SELECT EXTRACT(DECADE FROM DATE '1994-12-25'), EXTRACT(DECADE FROM DATE '0010-01-01'), EXTRACT(DECADE FROM DATE '0009-12-31')
+----
+199 1 0
+
+# PostgreSQL date.sql: epoch of a date
+query RR
+SELECT EXTRACT(EPOCH FROM DATE '1970-01-01'), EXTRACT(EPOCH FROM DATE '2020-08-11')
+----
+0.000000 1597104000.000000
+
+# PostgreSQL date.sql: date_trunc to millennium, century and decade
+query ????
+SELECT date_trunc('MILLENNIUM', TIMESTAMP '1970-03-20 04:30:00.00000'), date_trunc('CENTURY', TIMESTAMP '1970-03-20 04:30:00.00000'), date_trunc('CENTURY', DATE '2004-08-10'), date_trunc('DECADE', DATE '1993-12-25')
+----
+1001-01-01 00:00:00 1901-01-01 00:00:00 2001-01-01 00:00:00 1990-01-01 00:00:00
+
+# PostgreSQL date.sql: make_date and make_time
+query ??
+SELECT make_date(2013, 7, 15), make_time(8, 20, 0.0)
+----
+2013-07-15 08:20:00
+
+query error Error \[execution\]: .*make_date
+SELECT make_date(2013, 2, 30)
+
+query error Error \[execution\]: .*make_date
+SELECT make_date(2013, 13, 1)
+
+query error Error \[execution\]: .*make_date
+SELECT make_date(2013, 11, -1)
+
+query error Error \[execution\]: .*make_time
+SELECT make_time(10, 55, 100.1)
+
+query error Error \[execution\]: .*make_time
+SELECT make_time(24, 0, 2.1)
+
+# PostgreSQL date.sql: impossible dates in text
+query error Error \[type\]: .*1997-02-29
+SELECT DATE '1997-02-29'
+
+# PostgreSQL time.sql: comparisons, 24:00:00 the latest time
+query ???
+SELECT TIME '23:59:59.999999' < TIME '24:00:00', TIME '00:00' < TIME '00:00:00.000001', TIME '24:00:00' = TIME '24:00'
+----
+true true true
+
+query ?
+SELECT f1 FROM (VALUES (TIME '00:00'), (TIME '01:00'), (TIME '02:03'), (TIME '11:59'), (TIME '12:00'), (TIME '12:01'), (TIME '23:59'), (TIME '11:59:59.99'), (TIME '15:36:39')) AS time_tbl(f1) WHERE f1 < '05:06:07' ORDER BY f1
+----
+00:00:00
+01:00:00
+02:03:00
+
+# PostgreSQL time.sql: fields of a time
+query IIRRI
+SELECT EXTRACT(HOUR FROM TIME '13:30:25.575401'), EXTRACT(MINUTE FROM TIME '13:30:25.575401'), EXTRACT(SECOND FROM TIME '13:30:25.575401'), EXTRACT(MILLISECOND FROM TIME '13:30:25.575401'), EXTRACT(MICROSECOND FROM TIME '13:30:25.575401')
+----
+13 30 25.575401 25575.401 25575401
+
+query R
+SELECT EXTRACT(EPOCH FROM TIME '13:30:25.575401')
+----
+48625.575401
+
+query error Error \[binding\]: .*DAY.*TIME
+SELECT EXTRACT(DAY FROM TIME '13:30:25.575401')
+
+# PostgreSQL time.sql: time - time and time + interval
+query ??
+SELECT TIME '13:30' - TIME '01:00', TIME '23:00' + INTERVAL '2 hours'
+----
+12:30:00 01:00:00
+
+# PostgreSQL timestamp.sql: differences of timestamps
+query ?
+SELECT TIMESTAMP '1997-02-10 17:32:01' - TIMESTAMP '1997-01-02'
+----
+39 days 17:32:01
+
+query ?
+SELECT TIMESTAMP '1997-01-02' - TIMESTAMP '1997-02-10 17:32:01'
+----
+-39 days -17:32:01
+
+# PostgreSQL timestamp.sql: the fields of 2004-02-29 15:44:17.71393
+query IIIIII
+SELECT EXTRACT(year FROM t), EXTRACT(month FROM t), EXTRACT(day FROM t), EXTRACT(hour FROM t), EXTRACT(minute FROM t), EXTRACT(quarter FROM t) FROM (VALUES (TIMESTAMP '2004-02-29 15:44:17.71393')) AS v(t)
+----
+2004 2 29 15 44 1
+
+query RRIR
+SELECT EXTRACT(second FROM t), EXTRACT(millisecond FROM t), EXTRACT(microsecond FROM t), EXTRACT(epoch FROM t) FROM (VALUES (TIMESTAMP '2004-02-29 15:44:17.71393')) AS v(t)
+----
+17.713930 17713.930 17713930 1078069457.713930
+
+query IIIII
+SELECT EXTRACT(dow FROM t), EXTRACT(isodow FROM t), EXTRACT(doy FROM t), EXTRACT(week FROM t), EXTRACT(isoyear FROM t) FROM (VALUES (TIMESTAMP '2004-02-29 15:44:17.71393')) AS v(t)
+----
+0 7 60 9 2004
+
+# PostgreSQL timestamp.sql: date_trunc to the week
+query ?
+SELECT date_trunc('week', TIMESTAMP '2004-02-29 15:44:17.71393')
+----
+2004-02-23 00:00:00
+
+# PostgreSQL timestamp.sql: ISO weeks at year ends
+query IIII
+SELECT EXTRACT(week FROM DATE '2005-01-01'), EXTRACT(isoyear FROM DATE '2005-01-01'), EXTRACT(week FROM DATE '2006-01-01'), EXTRACT(week FROM DATE '2008-12-29')
+----
+53 2004 52 1
+
+# PostgreSQL timestamp.sql: make_timestamp
+query ?
+SELECT make_timestamp(2014, 12, 28, 6, 30, 45.887)
+----
+2014-12-28 06:30:45.887
+
+# PostgreSQL timestamp.sql: the T separator and fractions
+query ??
+SELECT TIMESTAMP '1997-02-10T17:32:01', TIMESTAMP '1997-02-10 17:32:01.4'
+----
+1997-02-10 17:32:01 1997-02-10 17:32:01.4
+
+# DuckDB test/sql/types/date/test_date.test: dates order and group
+query ?I
+SELECT d, count(*) FROM (VALUES (DATE '1992-01-01'), (DATE '1992-03-03'), (DATE '1992-01-01'), (NULL)) AS t(d) GROUP BY d ORDER BY d
+----
+1992-01-01 2
+1992-03-03 1
+NULL 1
+
+# DuckDB test/sql/types/date/date_parsing.test: leading zeros and short parts
+query ???
+SELECT DATE '1992-1-1', DATE '0001-01-01', DATE '1992-09-20'
+----
+1992-01-01 0001-01-01 1992-09-20
+
+# DuckDB test/sql/types/date/test_incorrect_dates.test: dates that do not exist
+query error Error \[type\]: .*1993-02-29
+SELECT DATE '1993-02-29'
+
+query error Error \[type\]: .*1900-02-29
+SELECT DATE '1900-02-29'
+
+query ?
+SELECT DATE '2000-02-29'
+----
+2000-02-29
+
+query error Error \[type\]: .*1992-13-01
+SELECT DATE '1992-13-01'
+
+query error Error \[type\]: .*1992-01-32
+SELECT DATE '1992-01-32'
+
+# DuckDB test/sql/types/time/test_time.test: times and their order
+query ?
+SELECT t FROM (VALUES (TIME '00:01:20'), (TIME '20:08:10.998'), (TIME '20:08:10.33'), (TIME '20:08:10.001'), (NULL)) AS v(t) ORDER BY t
+----
+00:01:20
+20:08:10.001
+20:08:10.33
+20:08:10.998
+NULL
+
+query error Error \[type\]: .*25:00:00
+SELECT TIME '25:00:00'
+
+query error Error \[type\]: .*00:60:00
+SELECT TIME '00:60:00'
+
+# DuckDB test/sql/types/timestamp/test_timestamp.test: timestamps, their
+# dates and times, and arithmetic
+query ???
+SELECT t, CAST(t AS DATE), CAST(t AS TIME) FROM (VALUES (TIMESTAMP '2008-01-01 00:00:01'), (TIMESTAMP '2007-01-01 00:00:01'), (TIMESTAMP '2008-02-01 00:00:01')) AS v(t) ORDER BY t
+----
+2007-01-01 00:00:01 2007-01-01 00:00:01
+2008-01-01 00:00:01 2008-01-01 00:00:01
+2008-02-01 00:00:01 2008-02-01 00:00:01
+
+query ??
+SELECT max(t), min(t) FROM (VALUES (TIMESTAMP '2008-01-01 00:00:01'), (TIMESTAMP '2007-01-01 00:00:01'), (NULL)) AS v(t)
+----
+2008-01-01 00:00:01 2007-01-01 00:00:01
+
+query ?
+SELECT TIMESTAMP '2008-01-01 00:00:01' - TIMESTAMP '2007-01-01 00:00:01'
+----
+365 days
+
+query error Error \[type\]: .*\+.*TIMESTAMP
+SELECT TIMESTAMP '2008-01-01 00:00:01' + TIMESTAMP '2007-01-01 00:00:01'
+
+# DuckDB test/sql/types/timestamp/test_timestamp_ms.test: millisecond digits
+query ?
+SELECT CAST('2001-04-20 14:42:11.123' AS TIMESTAMP)
+----
+2001-04-20 14:42:11.123

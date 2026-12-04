@@ -71,16 +71,47 @@ pub fn decode(a: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const
 
 /// The type of a partition column with these values (NULL values left
 /// out): `BIGINT` when every one is an integer written as an optional `-`
-/// and `0` or digits without a leading `0`, within range; else `VARCHAR`,
-/// also when there is none.
+/// and `0` or digits without a leading `0`, within range; `DATE` when
+/// every one is a date that exists written `YYYY-MM-DD`; `TIMESTAMP` when
+/// every one is such a date, optionally with a time of two-digit parts
+/// (`10:30:00`), and one has a time (design D10 of dates-and-times); else
+/// `VARCHAR`, also when there is none.
 pub fn inferType(values: []const ?[]const u8) SqlType {
     var any = false;
+    var integers = true;
+    var dates = true;
+    var timestamps = true;
+    var any_time = false;
     for (values) |value| {
         const v = value orelse continue;
-        if (!isInteger(v)) return .varchar;
         any = true;
+        if (integers and !isInteger(v)) integers = false;
+        if (dates) _ = types.datetime.parseDate(v, .partition) catch {
+            dates = false;
+        };
+        if (timestamps) {
+            if (types.datetime.parseTimestamp(v, .partition)) |_| {
+                if (types.datetime.hasTime(v)) any_time = true;
+            } else |_| timestamps = false;
+        }
     }
-    return if (any) .bigint else .varchar;
+    if (!any) return .varchar;
+    if (integers) return .bigint;
+    if (dates) return .date;
+    if (timestamps and any_time) return .timestamp;
+    return .varchar;
+}
+
+/// The value of `text` in a partition column of type `t` (`inferType`
+/// accepted it), or null.
+pub fn parseValue(text: []const u8, t: SqlType) ?types.Value {
+    return switch (t) {
+        .bigint => .{ .int = parseInteger(text) orelse return null },
+        .date => .{ .int = types.datetime.parseDate(text, .partition) catch return null },
+        .timestamp => .{ .int = types.datetime.parseTimestamp(text, .partition) catch return null },
+        .varchar => .{ .varchar = text },
+        else => null,
+    };
 }
 
 /// The integer `text` is written as, if it is one `inferType` accepts.
@@ -187,6 +218,22 @@ test "inferType" {
     try testing.expectEqual(SqlType.varchar, inferType(&.{"1.5"}));
     try testing.expectEqual(SqlType.varchar, inferType(&.{ null, null }));
     try testing.expectEqual(SqlType.varchar, inferType(&.{}));
+}
+
+test "dates and timestamps" {
+    const day = types.datetime.day_us;
+    try testing.expectEqual(SqlType.date, inferType(&.{ "2024-01-15", null, "2024-02-29" }));
+    try testing.expectEqual(SqlType.timestamp, inferType(&.{ "2024-01-15 10:30:00", "2024-01-16" }));
+    try testing.expectEqual(SqlType.timestamp, inferType(&.{"2024-01-15T10:30:00.5"}));
+    try testing.expectEqual(SqlType.varchar, inferType(&.{ "2024-02-30", "2024-02-28" }));
+    try testing.expectEqual(SqlType.varchar, inferType(&.{"2024-1-5"}));
+    try testing.expectEqual(SqlType.varchar, inferType(&.{"2024-01-15 10:30"}));
+    try testing.expectEqual(SqlType.varchar, inferType(&.{ "2024-01-15", "x" }));
+    try testing.expectEqual(SqlType.bigint, inferType(&.{"20240115"}));
+    try testing.expectEqual(types.Value{ .int = types.datetime.daysFromCivil(2024, 1, 15) }, parseValue("2024-01-15", .date).?);
+    try testing.expectEqual(types.Value{ .int = types.datetime.daysFromCivil(2024, 1, 16) * day }, parseValue("2024-01-16", .timestamp).?);
+    try testing.expectEqual(types.Value{ .int = types.datetime.daysFromCivil(2024, 1, 15) * day + 10 * types.datetime.hour_us + 30 * types.datetime.minute_us }, parseValue("2024-01-15 10:30:00", .timestamp).?);
+    try testing.expect(parseValue("2024-02-30", .date) == null);
 }
 
 test "parseInteger" {

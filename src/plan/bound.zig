@@ -33,7 +33,64 @@ pub const ArithOp = enum {
 
 pub const CompareOp = enum { eq, neq, lt, le, gt, ge };
 
-pub const Function = enum { upper, lower, length, coalesce, nullif };
+pub const Function = enum {
+    upper,
+    lower,
+    length,
+    coalesce,
+    nullif,
+    /// One argument (`TIMESTAMP`, `TIME` or `INTERVAL`; a `DATE` is cast
+    /// to `TIMESTAMP`); the field is the call's `option`
+    /// (`types.datetime.Field`).
+    date_part,
+    /// One argument (`TIMESTAMP`); the unit is the call's `option`.
+    date_trunc,
+    /// `BIGINT` arguments.
+    make_date,
+    /// `BIGINT` hour and minute; the second is `BIGINT`, `DECIMAL` or
+    /// `DOUBLE`.
+    make_time,
+    make_timestamp,
+};
+
+/// The operators on dates, times and intervals (design D6 of
+/// dates-and-times), with the operand types each takes; the result type is
+/// the expression's.
+pub const TemporalOp = enum {
+    /// `DATE + BIGINT`, `DATE - BIGINT`: `DATE`.
+    date_add_days,
+    date_sub_days,
+    /// `DATE - DATE`: `BIGINT` days.
+    date_diff,
+    /// `TIMESTAMP ± INTERVAL`: `TIMESTAMP`.
+    ts_add,
+    ts_sub,
+    /// `TIMESTAMP - TIMESTAMP`: `INTERVAL`.
+    ts_diff,
+    /// `DATE + TIME`: `TIMESTAMP`.
+    date_add_time,
+    /// `TIME ± INTERVAL`: `TIME`, wrapping around midnight.
+    time_add,
+    time_sub,
+    /// `TIME - TIME`: `INTERVAL`.
+    time_diff,
+    /// `INTERVAL ± INTERVAL`.
+    interval_add,
+    interval_sub,
+    /// `INTERVAL * BIGINT` (exact) or `INTERVAL * DOUBLE`.
+    interval_mul,
+    /// `INTERVAL / BIGINT` or `INTERVAL / DOUBLE`.
+    interval_div,
+
+    pub fn symbol(op: TemporalOp) []const u8 {
+        return switch (op) {
+            .date_add_days, .ts_add, .date_add_time, .time_add, .interval_add => "+",
+            .date_sub_days, .date_diff, .ts_sub, .ts_diff, .time_sub, .time_diff, .interval_sub => "-",
+            .interval_mul => "*",
+            .interval_div => "/",
+        };
+    }
+};
 
 pub const When = struct {
     condition: *const Expr,
@@ -67,7 +124,11 @@ pub const Expr = struct {
         case: struct { whens: []const When, else_result: ?*const Expr },
         /// Converts the operand to this expression's type.
         cast: *const Expr,
-        call: struct { function: Function, args: []const *const Expr },
+        /// `option`: the field or unit of `date_part` and `date_trunc`.
+        call: struct { function: Function, args: []const *const Expr, option: u8 = 0 },
+        /// An operator on dates, times or intervals; operands of the types
+        /// `op` names.
+        temporal: struct { op: TemporalOp, left: *const Expr, right: *const Expr },
         /// A function of a loaded extension; arguments have its argument types.
         external_call: struct { function: *const functions.ExternalFunction, args: []const *const Expr },
         /// `operand [NOT] IN (items)`: the operand and every item have the
@@ -240,7 +301,9 @@ pub const Frame = struct {
     end: FrameBound,
     exclude: ast.FrameExclude = .no_others,
     /// `RANGE` with an offset: the type the order key and the offsets are
-    /// compared in (`DOUBLE` or `DECIMAL(38,s)`); offsets have it.
+    /// compared in (`DOUBLE` or `DECIMAL(38,s)`); offsets have it. For a
+    /// `DATE`, `TIMESTAMP`, `TIME` or `INTERVAL` key it is the key's type
+    /// and the offsets are `INTERVAL`s (design D9 of dates-and-times).
     range_type: SqlType = .null,
 
     /// `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`: the frame
