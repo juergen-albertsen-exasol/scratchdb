@@ -4,7 +4,7 @@
 //!
 //! Added types are append-only: an entry lives until the registry is freed,
 //! so `SqlType.added` pointers stay valid while the database is open. Only
-//! Zig code adds types in this step (SQL and the extension ABI: step 20).
+//! Zig code adds types in this step (SQL and the extension ABI: step 21).
 const std = @import("std");
 const sql_type = @import("sql_type.zig");
 const Diagnostic = @import("diagnostic.zig").Diagnostic;

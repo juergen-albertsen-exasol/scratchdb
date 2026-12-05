@@ -49,7 +49,7 @@ the zone of that path), otherwise the zone that `/etc/localtime` links to
 (the part of the link's target after its last `zoneinfo/`), otherwise the
 name in `/etc/timezone`, otherwise `UTC`. A value that names no zone
 SHALL fall back to the next source without an error. The SQL logic test
-runner opens its databases with `UTC`. A server (step 15) shows its host's
+runner opens its databases with `UTC`. A server (step 16) shows its host's
 zone unless a client sets one.
 
 A value that names no zone SHALL fail with category `binding` and a

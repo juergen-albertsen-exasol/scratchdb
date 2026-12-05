@@ -1,6 +1,6 @@
 //! File access: positional reads of byte ranges, and glob patterns expanded
 //! over directories (design D1 of zig-parquet-file-sets). The boundary that
-//! object storage (step 22) and the byte cache (step 14) extend.
+//! object storage (step 23) and the byte cache (step 15) extend.
 //! Imports: `types`.
 
 pub const file = @import("fs/file.zig");

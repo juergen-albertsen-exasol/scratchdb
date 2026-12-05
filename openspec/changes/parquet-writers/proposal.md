@@ -67,7 +67,7 @@ None.
 - Writing Parquet (step 9), LZO, the LZ4 frame format, and Brotli's
   non-standard large-window streams.
 - How Flight SQL sends `UUID` (Arrow's `arrow.uuid` extension type over
-  `FixedSizeBinary(16)`): step 15 decides.
+  `FixedSizeBinary(16)`): step 16 decides.
 
 ## Impact
 
