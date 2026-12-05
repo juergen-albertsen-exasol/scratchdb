@@ -44,8 +44,9 @@ a yes. See "Dependencies" under "Code conventions".
 database expects without asking: common SQL syntax and functions, Parquet,
 CSV and JSON, our table format, Flight SQL, users. Common SQL never becomes
 an extension. Dynamically loaded extensions are for domains (geospatial,
-vector search), external systems (object storage, other databases, MCP) and
-heavy third-party code. When the extension architecture cannot express such
+vector indexes; vector types and distance functions are core), external
+systems (object storage, other databases, MCP) and heavy third-party code.
+When the extension architecture cannot express such
 an extension, the architecture grows rather than the feature moving into
 core. Extension points and which roadmap items are extensions: `ROADMAP.md`.
 
