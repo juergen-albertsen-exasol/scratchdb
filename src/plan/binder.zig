@@ -107,6 +107,9 @@ fn nameOf(columns: []const ScopeColumn, index: u32) []const u8 {
 const Alias = struct {
     name: []const u8,
     expr: *const bound.Expr,
+    /// The select-list item the alias names (design D1 of
+    /// grouping-keys-per-item).
+    index: u32,
 };
 
 /// Where aggregate calls may appear while an expression is bound (design
@@ -212,6 +215,17 @@ const max_grouping_sets = 4096;
 const Grouping = struct {
     keys: []const *const bound.Expr = &.{},
     sets: []const []const u32 = &.{},
+    /// Per visible projection, the index of the key that is that
+    /// select-list item, or null; empty without grouping sets (design D1
+    /// of grouping-keys-per-item).
+    item_keys: []const ?u32 = &.{},
+};
+
+/// A bound `GROUP BY` key and the select-list item it belongs to, if any
+/// (design D1 of grouping-keys-per-item).
+const GroupKey = struct {
+    expr: *const bound.Expr,
+    item: ?u32,
 };
 
 /// Whether `e` contains a window function call.
@@ -845,7 +859,7 @@ const Binder = struct {
         const clause = try std.fmt.allocPrint(b.arena, "ORDER BY of {s}", .{what});
         b.agg = .{ .forbidden = clause };
         b.win = .{ .forbidden = clause };
-        const order = try b.orderBy(order_by, .{ .columns = scope_columns, .has_from = true }, &projections, columns, false);
+        const order = try b.orderBy(order_by, .{ .columns = scope_columns, .has_from = true }, &projections, columns, false, &.{});
         return .{
             .source = source,
             .source_types = source_types,
@@ -1026,7 +1040,7 @@ const Binder = struct {
         }
         b.agg = .{ .forbidden = "VALUES" };
         b.win = .{ .forbidden = "VALUES" };
-        const order = try b.orderBy(order_by, .{ .columns = scope_columns, .has_from = true }, &projections, columns.items, false);
+        const order = try b.orderBy(order_by, .{ .columns = scope_columns, .has_from = true }, &projections, columns.items, false, &.{});
         return .{
             .source = .{ .values = bv.rows },
             .source_types = bv.types,
@@ -1045,7 +1059,11 @@ const Binder = struct {
     /// columns are appended to `projections` as hidden columns. `ORDER BY
     /// ALL` sorts by every output column from left to right (design D6 of
     /// grouping-extensions).
-    fn orderBy(b: *Binder, order: OrderClause, scope: Scope, projections: *std.ArrayList(*const bound.Expr), columns: []const bound.Column, distinct: bool) Error![]const bound.SortKey {
+    /// `item_keys` (from `groupBy`) marks the select-list items that are
+    /// keys of their own under grouping sets: an expression key equal to
+    /// one is not matched to it (it may be NULL where the expression is
+    /// not, design D2 of grouping-keys-per-item), except under `DISTINCT`.
+    fn orderBy(b: *Binder, order: OrderClause, scope: Scope, projections: *std.ArrayList(*const bound.Expr), columns: []const bound.Column, distinct: bool, item_keys: []const ?u32) Error![]const bound.SortKey {
         const visible = columns.len;
         if (order.all) |all| {
             const keys = try b.arena.alloc(bound.SortKey, visible);
@@ -1082,6 +1100,7 @@ const Binder = struct {
             var bound_key = try b.expr(e, scope);
             if (bound_key.untyped) bound_key = try b.coerce(bound_key, .varchar);
             for (projections.items, 0..) |p, i| {
+                if (!distinct and i < item_keys.len and item_keys[i] != null) continue;
                 if (bound.sameExpr(p, bound_key)) {
                     key.column = @intCast(i);
                     break;
@@ -1214,7 +1233,7 @@ const Binder = struct {
                     try b.expressionName(e.expr.span, columns.items);
                 try projections.append(b.arena, bound_expr);
                 try columns.append(b.arena, .{ .name = name, .type = bound_expr.type });
-                if (e.alias) |alias| try aliases.append(b.arena, .{ .name = alias.value, .expr = bound_expr });
+                if (e.alias) |alias| try aliases.append(b.arena, .{ .name = alias.value, .expr = bound_expr, .index = @intCast(projections.items.len - 1) });
             },
         };
         const visible = columns.items.len;
@@ -1238,7 +1257,7 @@ const Binder = struct {
 
         b.agg = .{ .collect = &aggregates };
         b.win = .{ .collect = &windows };
-        const order = try b.orderBy(order_by, alias_scope, &projections, columns.items, s.distinct);
+        const order = try b.orderBy(order_by, alias_scope, &projections, columns.items, s.distinct, group_keys.item_keys);
 
         // Every WINDOW definition is bound, also an unused one, for its
         // errors (design D3 of window-frames); its parts are dropped.
@@ -1267,7 +1286,16 @@ const Binder = struct {
             // Rewrite onto the grouped row (design D2 step 5).
             const g = try b.arena.create(bound.Aggregation);
             g.* = .{ .keys = group_keys.keys, .aggregates = aggregates.items, .sets = group_keys.sets };
-            for (projections.items) |*p| p.* = try b.grouped(p.*, g, scope);
+            // A select-list item that is a key is that key's column; any
+            // other expression may equal several keys (design D2 of
+            // grouping-keys-per-item).
+            for (projections.items, 0..) |*p, i| {
+                const item_key = if (i < group_keys.item_keys.len) group_keys.item_keys[i] else null;
+                p.* = if (item_key) |k|
+                    try b.newExpr(.{ .type = g.keys[k].type, .span = p.*.span, .kind = .{ .column = k } })
+                else
+                    try b.grouped(p.*, g, scope);
+            }
             if (having) |h| having = try b.grouped(h, g, scope);
             // The window calls' parts too (design D4 of zig-window-functions).
             for (windows.items) |*w| {
@@ -1369,10 +1397,26 @@ const Binder = struct {
                     }
                     acc = next;
                 }
-                const keys = ctx.keys.items;
-                // One set of all keys is a plain GROUP BY.
-                if (plain or (acc.len == 1 and acc[0].len == keys.len)) return .{ .keys = keys };
-                return .{ .keys = keys, .sets = acc };
+                const keys = try b.arena.alloc(*const bound.Expr, ctx.keys.items.len);
+                for (keys, ctx.keys.items) |*o, k| o.* = k.expr;
+                // One set of all keys is a plain GROUP BY, where keys per
+                // select-list item change nothing: equal keys are one
+                // (design D3 of grouping-keys-per-item).
+                if (plain or (acc.len == 1 and acc[0].len == keys.len)) {
+                    var merged: std.ArrayList(*const bound.Expr) = .empty;
+                    for (keys) |k| {
+                        for (merged.items) |m| {
+                            if (bound.sameExpr(m, k)) break;
+                        } else try merged.append(b.arena, k);
+                    }
+                    return .{ .keys = merged.items };
+                }
+                const item_keys = try b.arena.alloc(?u32, projections.len);
+                @memset(item_keys, null);
+                for (ctx.keys.items, 0..) |k, i| {
+                    if (k.item) |item| item_keys[item] = @intCast(i);
+                }
+                return .{ .keys = keys, .sets = acc, .item_keys = item_keys };
             },
         }
     }
@@ -1381,7 +1425,7 @@ const Binder = struct {
         scope: Scope,
         projections: []const *const bound.Expr,
         aliases: []const Alias,
-        keys: std.ArrayList(*const bound.Expr) = .empty,
+        keys: std.ArrayList(GroupKey) = .empty,
     };
 
     /// The number of grouping sets an element expands to, at most one
@@ -1444,7 +1488,9 @@ const Binder = struct {
         }
     }
 
-    /// The key indexes of a key or a list, sorted, each once.
+    /// The key indexes of a key or a list, sorted, each once. Keys of the
+    /// same select-list item are one, as are equal keys of no item (design
+    /// D1 of grouping-keys-per-item).
     fn itemKeys(b: *Binder, ctx: *GroupContext, el: ast.GroupingElement) Error![]const u32 {
         const exprs: []const *const ast.Expr = switch (el) {
             .expr => |e| &.{e},
@@ -1455,9 +1501,13 @@ const Binder = struct {
         var set: []const u32 = &.{};
         for (exprs) |e| {
             const k = try b.groupKey(e, ctx.scope, ctx.projections, ctx.aliases);
-            try b.refuseList(k.type, "grouping by", e.span);
+            try b.refuseList(k.expr.type, "grouping by", e.span);
             const index: u32 = for (ctx.keys.items, 0..) |existing, i| {
-                if (bound.sameExpr(existing, k)) break @intCast(i);
+                const same = if (existing.item != null or k.item != null)
+                    existing.item == k.item
+                else
+                    bound.sameExpr(existing.expr, k.expr);
+                if (same) break @intCast(i);
             } else blk: {
                 try ctx.keys.append(b.arena, k);
                 break :blk @intCast(ctx.keys.items.len - 1);
@@ -1486,7 +1536,10 @@ const Binder = struct {
     /// One `GROUP BY` key (design D2 step 2 of zig-aggregation): a position
     /// names a select-list expression, a bare name an input column or else
     /// an alias, anything else is an expression over the input columns.
-    fn groupKey(b: *Binder, e: *const ast.Expr, scope: Scope, projections: []const *const bound.Expr, aliases: []const Alias) Error!*const bound.Expr {
+    /// The key belongs to the item a position or alias names, else to the
+    /// first select-list item equal to it, if any (design D1 of
+    /// grouping-keys-per-item).
+    fn groupKey(b: *Binder, e: *const ast.Expr, scope: Scope, projections: []const *const bound.Expr, aliases: []const Alias) Error!GroupKey {
         switch (e.kind) {
             .integer => |digits| {
                 const position = std.fmt.parseInt(u64, digits, 10) catch std.math.maxInt(u64);
@@ -1500,17 +1553,18 @@ const Binder = struct {
                 if (hasAggregate(p)) {
                     return b.d.fail(.binding, "GROUP BY position {s} refers to {s}, which contains an aggregate function", .{ digits, b.spanText(p.span) });
                 }
-                return p;
+                return .{ .expr = p, .item = @intCast(position - 1) };
             },
             .column => |c| if (c.qualifier == null and !hasColumn(scope, c.name.value)) {
-                if (try b.resolveAlias(c.name, aliases)) |a| {
+                if (try b.findAlias(c.name, aliases)) |alias| {
+                    const a = alias.expr;
                     if (hasWindow(a)) {
                         return b.d.fail(.binding, "window functions are not allowed in GROUP BY: {s} refers to {s}", .{ c.name.value, b.spanText(a.span) });
                     }
                     if (hasAggregate(a)) {
                         return b.d.fail(.binding, "GROUP BY {s} refers to {s}, which contains an aggregate function", .{ c.name.value, b.spanText(a.span) });
                     }
-                    return a;
+                    return .{ .expr = a, .item = alias.index };
                 }
             },
             else => {},
@@ -1519,7 +1573,10 @@ const Binder = struct {
         defer b.group_aliases = &.{};
         var k = try b.expr(e, scope);
         if (k.untyped) k = try b.coerce(k, .varchar);
-        return k;
+        for (projections, 0..) |p, i| {
+            if (bound.sameExpr(p, k)) return .{ .expr = k, .item = @intCast(i) };
+        }
+        return .{ .expr = k, .item = null };
     }
 
     /// Checks the `grouping()` calls of a level (design D3 of
@@ -1538,11 +1595,20 @@ const Binder = struct {
     }
 
     /// `e` (over the input columns, with aggregate placeholders) over the
-    /// grouped row: parts equal to a key become key columns, aggregates
-    /// their result columns; any other input column is an error.
+    /// grouped row: parts equal to a key become key columns (equal to
+    /// several keys, `coalesce` of their columns in key order: the value
+    /// while any of them is in the row's set, design D2 of
+    /// grouping-keys-per-item), aggregates their result columns; any other
+    /// input column is an error.
     fn grouped(b: *Binder, e: *const bound.Expr, g: *const bound.Aggregation, scope: Scope) Error!*const bound.Expr {
+        var equal: std.ArrayList(*const bound.Expr) = .empty;
         for (g.keys, 0..) |key, i| {
-            if (bound.sameExpr(e, key)) return b.newExpr(.{ .type = e.type, .span = e.span, .kind = .{ .column = @intCast(i) } });
+            if (bound.sameExpr(e, key)) try equal.append(b.arena, try b.newExpr(.{ .type = e.type, .span = e.span, .kind = .{ .column = @intCast(i) } }));
+        }
+        switch (equal.items.len) {
+            0 => {},
+            1 => return equal.items[0],
+            else => return b.newExpr(.{ .type = e.type, .span = e.span, .kind = .{ .call = .{ .function = .coalesce, .args = equal.items } } }),
         }
         var out = e.*;
         switch (e.kind) {
@@ -2610,14 +2676,20 @@ const Binder = struct {
     /// spelling first, else case-insensitively; several are fine when they
     /// stand for the same expression).
     fn resolveAlias(b: *Binder, name: ast.Name, aliases: []const Alias) Error!?*const bound.Expr {
+        return if (try b.findAlias(name, aliases)) |a| a.expr else null;
+    }
+
+    /// The alias `resolveAlias` finds; of several with the same
+    /// expression, the first.
+    fn findAlias(b: *Binder, name: ast.Name, aliases: []const Alias) Error!?Alias {
         for ([_]bool{ true, false }) |exact| {
-            var found: ?*const bound.Expr = null;
+            var found: ?Alias = null;
             for (aliases) |alias| {
                 const match = if (exact) std.mem.eql(u8, alias.name, name.value) else std.ascii.eqlIgnoreCase(alias.name, name.value);
                 if (!match) continue;
                 if (found) |f| {
-                    if (!bound.sameExpr(f, alias.expr)) return b.d.fail(.binding, "\"{s}\" is ambiguous: several select-list aliases have that name", .{name.value});
-                } else found = alias.expr;
+                    if (!bound.sameExpr(f.expr, alias.expr)) return b.d.fail(.binding, "\"{s}\" is ambiguous: several select-list aliases have that name", .{name.value});
+                } else found = alias;
             }
             if (found) |f| return f;
         }
@@ -4866,6 +4938,49 @@ test "grouping sets: expansion order, cross product, dedup of keys" {
     try expectSets("SELECT a + 1 AS p" ++ t ++ "GROUP BY ROLLUP (1, p, a + 1)", 1, &.{ &.{0}, &.{0}, &.{0}, &.{} });
     // One set of all keys is a plain GROUP BY.
     try expectSets("SELECT 1" ++ t ++ "GROUP BY GROUPING SETS ((a, b))", 2, &.{});
+}
+
+/// Binds `sql` and checks the number of keys, the sets, and, per visible
+/// projection, the key column it became (`null`: something else).
+fn expectItemKeys(sql: []const u8, keys: usize, sets: []const []const u32, columns: []const ?u32) !void {
+    const r = try bindSql(sql);
+    defer freeBound(r);
+    const g = grouping(r);
+    try testing.expectEqual(keys, g.keys.len);
+    try testing.expectEqual(sets.len, g.sets.len);
+    for (sets, g.sets) |e, set| try testing.expectEqualSlices(u32, e, set);
+    for (columns, r.plan.?.query.projections[0..columns.len]) |c, p| {
+        if (c) |k| {
+            try testing.expectEqual(k, p.kind.column);
+        } else try testing.expect(p.kind != .column);
+    }
+}
+
+test "grouping sets: keys per select-list item; equal keys under coalesce" {
+    const t = " FROM (VALUES (1)) AS t(g) ";
+    // Aliases and positions of equal expressions are keys of their own.
+    try expectItemKeys("SELECT g AS a1, g AS a2" ++ t ++ "GROUP BY a1, ROLLUP (a2)", 2, &.{ &.{ 0, 1 }, &.{0} }, &.{ 0, 1 });
+    try expectItemKeys("SELECT g AS a1, g AS a2" ++ t ++ "GROUP BY 1, ROLLUP (2)", 2, &.{ &.{ 0, 1 }, &.{0} }, &.{ 0, 1 });
+    // An expression key is the first equal item's key.
+    try expectItemKeys("SELECT g AS a1, g AS a2" ++ t ++ "GROUP BY g, ROLLUP (a2)", 2, &.{ &.{ 0, 1 }, &.{0} }, &.{ 0, 1 });
+    // ... so a1 and g are one key, and a2 is no key: g's only key column.
+    try expectItemKeys("SELECT g AS a1, g AS a2" ++ t ++ "GROUP BY a1, ROLLUP (g)", 1, &.{ &.{0}, &.{0} }, &.{ 0, 0 });
+    // A plain GROUP BY merges equal keys.
+    try expectItemKeys("SELECT g AS a1, g AS a2" ++ t ++ "GROUP BY a1, a2", 1, &.{}, &.{ 0, 0 });
+    // Not a key itself, g * 10 sees coalesce(a2, a1) in key order.
+    const r = try bindSql("SELECT g AS a1, g AS a2, g * 10 AS h" ++ t ++ "GROUP BY ROLLUP (a2, a1)");
+    defer freeBound(r);
+    const g = grouping(r);
+    try testing.expectEqual(2, g.keys.len);
+    const h = r.plan.?.query.projections[2].kind.arith;
+    const call = h.left.kind.call;
+    try testing.expectEqual(bound.Function.coalesce, call.function);
+    try testing.expectEqual(2, call.args.len);
+    try testing.expectEqual(0, call.args[0].kind.column);
+    try testing.expectEqual(1, call.args[1].kind.column);
+    // a1 is key 1 (bound second), a2 key 0.
+    try testing.expectEqual(1, r.plan.?.query.projections[0].kind.column);
+    try testing.expectEqual(0, r.plan.?.query.projections[1].kind.column);
 }
 
 test "grouping sets: at most 4096, checked before expanding" {

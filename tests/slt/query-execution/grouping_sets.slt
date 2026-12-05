@@ -120,3 +120,127 @@ value 1 0 1
 value 2 0 1
 NULL 0 715
 NULL 1 717
+
+# Scenario: Equal keys through different aliases and positions
+query II
+SELECT g AS alias1, g AS alias2 FROM (VALUES (1), (2), (3)) AS t(g) GROUP BY alias1, ROLLUP (alias2) ORDER BY alias1, alias2
+----
+1 1
+1 NULL
+2 2
+2 NULL
+3 3
+3 NULL
+
+query III
+SELECT g AS a1, g AS a2, count(*) AS n FROM (VALUES (1), (1), (2)) AS t(g) GROUP BY 1, ROLLUP (2) ORDER BY 1, 2
+----
+1 1 2
+1 NULL 2
+2 2 1
+2 NULL 1
+
+query III
+SELECT g AS a1, g AS a2, count(*) AS n FROM (VALUES (1), (1), (2)) AS t(g) GROUP BY CUBE (a1, a2) ORDER BY 1, 2
+----
+1 1 2
+1 NULL 2
+2 2 1
+2 NULL 1
+NULL 1 2
+NULL 2 1
+NULL NULL 3
+
+# Scenario: An expression key belongs to the first equal select-list item
+query III
+SELECT g AS a1, g AS a2, count(*) AS n FROM (VALUES (1), (1), (2)) AS t(g) GROUP BY g, ROLLUP (a2) ORDER BY 1, 2
+----
+1 1 2
+1 NULL 2
+2 2 1
+2 NULL 1
+
+query III
+SELECT g AS a1, g AS a2, count(*) AS n FROM (VALUES (1), (1), (2)) AS t(g) GROUP BY a1, ROLLUP (g) ORDER BY 1, 2, 3
+----
+1 1 2
+1 1 2
+2 2 1
+2 2 1
+
+# Scenario: Other expressions see a value while an equal key is in the set
+# (PostgreSQL 18 and DuckDB 2.0.1 return h as NULL in the set (a2))
+query IIII
+SELECT g AS a1, g AS a2, g * 10 AS h, g AS a3 FROM (VALUES (1), (1), (2)) AS t(g) GROUP BY ROLLUP (a2, a1) ORDER BY 2, 1
+----
+1 1 10 1
+NULL 1 10 1
+2 2 20 2
+NULL 2 20 2
+NULL NULL NULL NULL
+
+query III
+SELECT g AS a1, g AS a2, count(*) AS n FROM (VALUES (1), (1), (2)) AS t(g) GROUP BY ROLLUP (a1, a2) HAVING g IS NULL
+----
+NULL NULL 3
+
+# ORDER BY an expression equal to several keys sorts by its value while
+# any of them is in the set (not by a1's key); under DISTINCT it is the
+# select-list item a1, which DISTINCT needs
+query II
+SELECT g AS a1, g AS a2 FROM (VALUES (1), (2)) AS t(g) GROUP BY ROLLUP (a2, a1) ORDER BY g, a1
+----
+1 1
+NULL 1
+2 2
+NULL 2
+NULL NULL
+
+query II
+SELECT DISTINCT g AS a1, g AS a2 FROM (VALUES (1), (2)) AS t(g) GROUP BY ROLLUP (a2, a1) ORDER BY g, a2
+----
+1 1
+2 2
+NULL 1
+NULL 2
+NULL NULL
+
+# Scenario: Equal keys from different aliases under a plain GROUP BY
+query III
+SELECT g AS a1, g AS a2, count(*) AS n FROM (VALUES (1), (1), (NULL)) AS t(g) GROUP BY a1, a2 ORDER BY 1
+----
+1 1 2
+NULL NULL 1
+
+# Repeated keys: a NULL in the data next to the subtotals' NULLs (as in
+# PostgreSQL 18)
+query IIII
+SELECT g AS a1, g AS a2, grouping(g) AS gg, count(*) AS n FROM (VALUES (1), (NULL)) AS t(g) GROUP BY ROLLUP (a2, a1) ORDER BY 3, 4, 2, 1
+----
+1 1 0 1
+NULL 1 0 1
+NULL NULL 0 1
+NULL NULL 0 1
+NULL NULL 1 2
+
+# Repeated keys: a window function orders by the expression (as in
+# PostgreSQL 18)
+query III
+SELECT g AS a1, g AS a2, rank() OVER (ORDER BY g) AS k FROM (VALUES (1), (2)) AS t(g) GROUP BY ROLLUP (a1, a2) ORDER BY 3, 2
+----
+1 1 1
+1 NULL 1
+2 2 3
+2 NULL 3
+NULL NULL 5
+
+# Repeated keys: a correlated subquery sees g while a2 is in the set
+# (PostgreSQL 18 passes NULL in the set (a2), by a1's key)
+query III
+SELECT g AS a1, g AS a2, (SELECT count(*) FROM (VALUES (1), (2), (3)) AS u(x) WHERE x <= g) AS s FROM (VALUES (1), (2)) AS t(g) GROUP BY ROLLUP (a2, a1) ORDER BY 2, 1
+----
+1 1 1
+NULL 1 1
+2 2 2
+NULL 2 2
+NULL NULL 0

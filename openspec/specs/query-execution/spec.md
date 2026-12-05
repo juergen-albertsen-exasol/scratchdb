@@ -3276,6 +3276,30 @@ whose keys it takes in their place (`((a, b))` is `(a, b)`, `(a, (b, c))`
 is `(a, b, c)`), as in PostgreSQL 18 and DuckDB 2.0.1 (tested); `()` inside
 a list fails with category `syntax`, as in PostgreSQL 18.
 
+Each key SHALL belong to a select-list item where it can: a `GROUP BY`
+item given as a position or a select-list alias is the key of that
+select-list item; an item given as an expression equal to the expression
+of a select-list item is the key of the first such item (as in PostgreSQL
+18, tested); any other expression is a key of its own. `GROUP BY` items
+that resolve to the same select-list item, or to equal expressions
+belonging to no select-list item, SHALL be one key. So the same expression
+can be several keys: in `SELECT g AS a1, g AS a2 ... GROUP BY a1, ROLLUP
+(a2)` the keys are `a1` and `a2`, and in the set `(a1)` the item `a2` is
+NULL, as in PostgreSQL 18 and DuckDB 2.0.1 (tested). Under a `GROUP BY`
+without grouping sets this makes no difference.
+
+A select-list item that is a key SHALL be NULL in a row whose set leaves
+its key out. Every other expression (another select-list item, `HAVING`,
+`ORDER BY`, the arguments and keys of window functions) that contains a
+part equal to one or more keys SHALL see that part's value when at least
+one of those keys is in the row's set, and NULL only when all of them are
+outside it. PostgreSQL 18 instead takes the key of the first select-list
+item equal to the part, and DuckDB 2.0.1 the key bound last (both
+tested); in `SELECT g AS a1, g AS a2, g * 10 AS h ... GROUP BY ROLLUP
+(a2, a1)` both return `h` as NULL in the set `(a2)`, where scratchdb
+returns `g * 10`. scratchdb's rule does not depend on the order of the
+items, and it agrees with `grouping()` in all three databases.
+
 A `GROUP BY` that expands to more than 4096 grouping sets SHALL fail with
 category `binding` and a message containing `4096` (PostgreSQL 18's limit,
 tested; DuckDB 2.0.1 allows 65535, tested).
@@ -3316,6 +3340,22 @@ at the start of a `GROUP BY` element and before `(`; elsewhere `grouping`,
 - **WHEN** `SELECT rollup, cube, count(*) AS c FROM (VALUES (1, 2), (1, 2)) AS t(rollup, cube) GROUP BY rollup, cube` is executed
 - **THEN** the only row is `(1, 2, 2)`
 
+#### Scenario: Equal keys through different aliases and positions
+- **WHEN** `SELECT g AS alias1, g AS alias2 FROM (VALUES (1), (2), (3)) AS t(g) GROUP BY alias1, ROLLUP (alias2) ORDER BY alias1, alias2`, `SELECT g AS a1, g AS a2, count(*) AS n FROM (VALUES (1), (1), (2)) AS t(g) GROUP BY 1, ROLLUP (2) ORDER BY 1, 2` and `SELECT g AS a1, g AS a2, count(*) AS n FROM (VALUES (1), (1), (2)) AS t(g) GROUP BY CUBE (a1, a2) ORDER BY 1, 2` are executed
+- **THEN** the first returns `(1, 1)`, `(1, NULL)`, `(2, 2)`, `(2, NULL)`, `(3, 3)`, `(3, NULL)` in that order; the second `(1, 1, 2)`, `(1, NULL, 2)`, `(2, 2, 1)`, `(2, NULL, 1)` in that order; the third `(1, 1, 2)`, `(1, NULL, 2)`, `(2, 2, 1)`, `(2, NULL, 1)`, `(NULL, 1, 2)`, `(NULL, 2, 1)`, `(NULL, NULL, 3)` in that order
+
+#### Scenario: An expression key belongs to the first equal select-list item
+- **WHEN** `SELECT g AS a1, g AS a2, count(*) AS n FROM (VALUES (1), (1), (2)) AS t(g) GROUP BY g, ROLLUP (a2) ORDER BY 1, 2` and `SELECT g AS a1, g AS a2, count(*) AS n FROM (VALUES (1), (1), (2)) AS t(g) GROUP BY a1, ROLLUP (g) ORDER BY 1, 2, 3` are executed
+- **THEN** the first returns `(1, 1, 2)`, `(1, NULL, 2)`, `(2, 2, 1)`, `(2, NULL, 1)` in that order; the second (where `g` is the key of `a1`, so `a2` is no key) `(1, 1, 2)`, `(1, 1, 2)`, `(2, 2, 1)`, `(2, 2, 1)` in that order
+
+#### Scenario: Other expressions see a value while an equal key is in the set
+- **WHEN** `SELECT g AS a1, g AS a2, g * 10 AS h, g AS a3 FROM (VALUES (1), (1), (2)) AS t(g) GROUP BY ROLLUP (a2, a1) ORDER BY 2, 1` and `SELECT g AS a1, g AS a2, count(*) AS n FROM (VALUES (1), (1), (2)) AS t(g) GROUP BY ROLLUP (a1, a2) HAVING g IS NULL` are executed
+- **THEN** the first returns `(1, 1, 10, 1)`, `(NULL, 1, 10, 1)`, `(2, 2, 20, 2)`, `(NULL, 2, 20, 2)`, `(NULL, NULL, NULL, NULL)` in that order; the second the single row `(NULL, NULL, 3)`
+
+#### Scenario: Equal keys from different aliases under a plain GROUP BY
+- **WHEN** `SELECT g AS a1, g AS a2, count(*) AS n FROM (VALUES (1), (1), (NULL)) AS t(g) GROUP BY a1, a2 ORDER BY 1` is executed
+- **THEN** the rows are `(1, 1, 2)`, `(NULL, NULL, 1)` in that order
+
 ### Requirement: ROLLUP and CUBE
 `ROLLUP (e1, e2, ..., en)` SHALL be the grouping sets `(e1, ..., en)`,
 `(e1, ..., en-1)`, ..., `(e1)`, `()`: subtotals from the right and a grand
@@ -3344,7 +3384,12 @@ from a NULL in the data. Each argument SHALL be an expression identical to a
 category `binding` and a message containing `grouping` and `GROUP BY`. It
 takes 1 to 31 arguments; more fail with category `binding` and a message
 containing `31`. The type and the limit follow PostgreSQL 18 (tested);
-DuckDB 2.0.1 returns `BIGINT` (tested).
+DuckDB 2.0.1 returns `BIGINT` (tested). When an argument is equal to
+several keys (the same expression as the keys of different select-list
+items, see "Grouping sets"), its bit SHALL be 1 only when all of those
+keys are outside the row's set, as in PostgreSQL 18 (tested). An argument
+is an expression over the input columns; a select-list alias is no
+argument, as in PostgreSQL 18 (DuckDB 2.0.1 accepts one; both tested).
 
 `grouping()` SHALL be allowed where aggregate calls are allowed (the select
 list, `HAVING`, `ORDER BY`, and the arguments and keys of window functions
@@ -3366,6 +3411,10 @@ grouping sets it SHALL return 0.
 #### Scenario: grouping() in HAVING, ORDER BY and window functions
 - **WHEN** `SELECT r, sum(n) AS s FROM (VALUES ('eu', 10), ('us', 5)) AS t(r, n) GROUP BY ROLLUP (r) HAVING grouping(r) = 1` and `SELECT r, sum(n) AS s, rank() OVER (ORDER BY grouping(r), sum(n) DESC) AS k FROM (VALUES ('eu', 10), ('us', 5), ('eu', 1)) AS t(r, n) GROUP BY ROLLUP (r) ORDER BY k` are executed
 - **THEN** the first returns the single row `(NULL, 15)`; the second `('eu', 11, 1)`, `('us', 5, 2)`, `(NULL, 16, 3)` in that order
+
+#### Scenario: grouping() of an expression that is several keys
+- **WHEN** `SELECT g AS a1, g AS a2, grouping(g) AS gg FROM (VALUES (1), (2)) AS t(g) GROUP BY ROLLUP (a2, a1) ORDER BY 2, 1` and `SELECT g AS a1, g AS a2, grouping(g, g) AS gg FROM (VALUES (1)) AS t(g) GROUP BY ROLLUP (a1, a2) ORDER BY 3, 2` are executed
+- **THEN** the first returns `(1, 1, 0)`, `(NULL, 1, 0)`, `(2, 2, 0)`, `(NULL, 2, 0)`, `(NULL, NULL, 1)` in that order; the second `(1, 1, 0)`, `(1, NULL, 0)`, `(NULL, NULL, 3)` in that order
 
 #### Scenario: grouping() under a plain GROUP BY
 - **WHEN** `SELECT x, grouping(x) AS g FROM (VALUES (1), (NULL)) AS t(x) GROUP BY x ORDER BY x` is executed

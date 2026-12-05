@@ -258,6 +258,17 @@ NULL NULL 3 172 2
 query error Error \[binding\]: .*d.*GROUP BY
 WITH gstest3(a, b, c, d) AS (VALUES (1, 1, 1, 1), (2, 2, 2, 2)) SELECT a, d, grouping(a,b,c) FROM gstest3 GROUP BY GROUPING SETS ((a,b), (a,c))
 
+# groupingsets.sql:152 (equal keys through different aliases stay apart)
+query II rowsort
+SELECT g AS alias1, g AS alias2 FROM (VALUES (1), (2), (3)) AS t(g) GROUP BY alias1, ROLLUP (alias2)
+----
+1 1
+1 NULL
+2 2
+2 NULL
+3 3
+3 NULL
+
 # groupingsets.sql:172
 query IR rowsort
 SELECT (x+y)*1, sum(z) FROM (SELECT 1 AS x, 2 AS y, 3 AS z) s GROUP BY GROUPING SETS (x+y, x)

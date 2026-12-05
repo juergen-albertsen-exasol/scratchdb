@@ -137,6 +137,17 @@ uses `grouped`, so a parameter equal to several keys becomes a `coalesce`
 of them; parameters must be key columns or expressions over them, which
 holds.
 
+### D6. `ORDER BY` expressions equal to an item key (found while applying)
+
+`orderBy` matched an expression key to the first visible projection
+`sameExpr` to it, so `ORDER BY g` sorted by `a1`'s output column, which is
+NULL in sets without `a1`: PostgreSQL's rule, not D2. With grouping sets,
+`orderBy` now skips projections that are item keys (`item_keys`), so the
+expression becomes a hidden projection and goes through `grouped`
+(`coalesce` of the equal keys). Under `DISTINCT` an `ORDER BY` expression
+must be a select-list item, so there it still matches the first equal
+item. Tested in `grouping_sets.slt`.
+
 ## Risks / Trade-offs
 
 - [Equal keys hashed twice] A grouping-set query with repeated keys hashes

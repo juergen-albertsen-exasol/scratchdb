@@ -608,14 +608,25 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    equal to a key (`sameExpr`) becomes a key column, a placeholder its
    result column, any other input column is the "must appear in GROUP BY"
    error. `Binder.groupBy` binds each key of the `GROUP BY` elements once
-   (`groupKey`, deduplicated by `sameExpr`) and expands the elements into
-   `Aggregation.sets` (sorted key indexes; the elements combined by cross
-   product; at most 4096, counted before anything is expanded); keys and
-   lists alone leave `sets` empty, a plain `GROUP BY`. In a set's rows the
-   keys outside it are NULL, so the grouped rewrite needs nothing new.
+   (`groupKey`) and expands the elements into `Aggregation.sets` (sorted
+   key indexes; the elements combined by cross product; at most 4096,
+   counted before anything is expanded); keys and lists alone leave
+   `sets` empty, a plain `GROUP BY`. A key belongs to a select-list item
+   (`GroupKey.item`: the one its position or alias names, else the first
+   visible projection `sameExpr` to it), and keys are one when their
+   items are, or, without an item, when they are `sameExpr`; so `g AS
+   a1, g AS a2` gives two keys. With sets, `Grouping.item_keys` maps each
+   visible projection to its own key, which the projection becomes in
+   the grouped rewrite; without sets, equal keys are merged again and
+   `item_keys` is empty. In a set's rows the keys outside it are NULL.
+   Any other part equal to several keys becomes `coalesce` of their
+   columns in `grouped` (the value while any of them is in the set), and
+   `orderBy` does not match an expression key to an item-key projection
+   (except under `DISTINCT`), so it goes through `grouped` too.
    `grouping(...)` is the stateless aggregate `AggregateFunction.grouping`,
    collected and placed like any aggregate; `checkGrouping` requires a
-   `GROUP BY` and keys as its arguments. An aggregate's `FILTER` is
+   `GROUP BY` and keys as its arguments; an argument's bit is 1 only when
+   none of the keys equal to it is in the set. An aggregate's `FILTER` is
    `AggregateCall.filter`, bound with `agg` and `win` forbidden as
    `FILTER`, part of the call's identity (`AggregateCall.same`), and counted
    by `aggregateLevel` like the arguments; a window aggregate takes it as

@@ -124,9 +124,11 @@ pub const Aggregate = struct {
     /// The first `sets_ready` are initialized.
     sets: []SetState,
     sets_ready: usize = 0,
-    /// Per aggregate call: for `grouping()`, the key index of each
-    /// argument; empty for the others.
-    grouping_keys: [][]u32,
+    /// Per aggregate call: for `grouping()`, per argument the indexes of
+    /// every key equal to it (several when select-list items repeat an
+    /// expression, design D4 of grouping-keys-per-item); empty for the
+    /// others.
+    grouping_keys: [][][]u32,
     batch_arena: std.heap.ArenaAllocator,
 
     pub fn init(gpa: std.mem.Allocator, g: *const bound.Aggregation, filter: ?*const bound.Expr, text: []const u8, d: *Diagnostic, subqueries: ?eval_mod.Subqueries) Error!Aggregate {
@@ -145,15 +147,23 @@ pub const Aggregate = struct {
         errdefer a.deinit();
         a.key_types = try gpa.alloc(SqlType, g.keys.len);
         for (a.key_types, g.keys) |*t, k| t.* = k.type;
-        a.grouping_keys = try gpa.alloc([]u32, g.aggregates.len);
+        a.grouping_keys = try gpa.alloc([][]u32, g.aggregates.len);
         @memset(a.grouping_keys, &.{});
         for (a.grouping_keys, g.aggregates) |*o, call| {
             if (call.function != .grouping) continue;
-            o.* = try gpa.alloc(u32, call.args.len);
-            for (o.*, call.args) |*k, arg| {
-                k.* = for (g.keys, 0..) |key, i| {
-                    if (bound.sameExpr(key, arg)) break @intCast(i);
-                } else return d.fail(.internal, "grouping() argument is no key: {s}", .{arg.span.text(text)});
+            o.* = try gpa.alloc([]u32, call.args.len);
+            @memset(o.*, &.{});
+            for (o.*, call.args) |*keys, arg| {
+                var n: usize = 0;
+                for (g.keys) |key| n += @intFromBool(bound.sameExpr(key, arg));
+                if (n == 0) return d.fail(.internal, "grouping() argument is no key: {s}", .{arg.span.text(text)});
+                keys.* = try gpa.alloc(u32, n);
+                n = 0;
+                for (g.keys, 0..) |key, i| {
+                    if (!bound.sameExpr(key, arg)) continue;
+                    keys.*[n] = @intCast(i);
+                    n += 1;
+                }
             }
         }
         const all_keys = try a.batch_arena.allocator().alloc(u32, g.keys.len);
@@ -188,7 +198,10 @@ pub const Aggregate = struct {
             a.gpa.free(set.keys);
         }
         a.gpa.free(a.sets);
-        for (a.grouping_keys) |k| a.gpa.free(k);
+        for (a.grouping_keys) |args| {
+            for (args) |keys| a.gpa.free(keys);
+            a.gpa.free(args);
+        }
         a.gpa.free(a.grouping_keys);
         a.gpa.free(a.key_types);
         a.batch_arena.deinit();
@@ -307,8 +320,12 @@ pub const Aggregate = struct {
                         continue;
                     }
                     var bits: i64 = 0;
-                    for (gk) |key| {
-                        bits = (bits << 1) | @intFromBool(std.mem.indexOfScalar(u32, set.keys, key) == null);
+                    // 1 only when no key equal to the argument is in the set.
+                    for (gk) |keys| {
+                        const in_set = for (keys) |key| {
+                            if (std.mem.indexOfScalar(u32, set.keys, key) != null) break true;
+                        } else false;
+                        bits = (bits << 1) | @intFromBool(!in_set);
                     }
                     col.* = try Vector.initConstant(ba, .integer, .{ .int = bits }, len);
                 }

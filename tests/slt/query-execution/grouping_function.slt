@@ -59,6 +59,23 @@ SELECT x, grouping(x) AS g FROM (VALUES (1), (NULL)) AS t(x) GROUP BY x ORDER BY
 1 0
 NULL 0
 
+# Scenario: grouping() of an expression that is several keys
+query III
+SELECT g AS a1, g AS a2, grouping(g) AS gg FROM (VALUES (1), (2)) AS t(g) GROUP BY ROLLUP (a2, a1) ORDER BY 2, 1
+----
+1 1 0
+NULL 1 0
+2 2 0
+NULL 2 0
+NULL NULL 1
+
+query III
+SELECT g AS a1, g AS a2, grouping(g, g) AS gg FROM (VALUES (1)) AS t(g) GROUP BY ROLLUP (a1, a2) ORDER BY 3, 2
+----
+1 1 0
+1 NULL 0
+NULL NULL 3
+
 # Scenario: Misplaced grouping()
 query error Error \[binding\]: .*grouping.*GROUP BY
 SELECT grouping(n) FROM (VALUES ('eu', 1)) AS t(r, n) GROUP BY r

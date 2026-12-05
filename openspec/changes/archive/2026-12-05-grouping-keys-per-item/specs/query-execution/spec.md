@@ -148,3 +148,5 @@ grouping sets it SHALL return 0.
 - **THEN** the rows are `(1, 0)`, `(NULL, 0)` in that order
 
 #### Scenario: Misplaced grouping()
+- **WHEN** `SELECT grouping(n) FROM (VALUES ('eu', 1)) AS t(r, n) GROUP BY r`, `SELECT grouping(r) FROM (VALUES ('eu')) AS t(r)`, `SELECT r FROM (VALUES ('eu')) AS t(r) WHERE grouping(r) = 0 GROUP BY r`, `SELECT sum(grouping(r)) FROM (VALUES ('eu')) AS t(r) GROUP BY r`, `SELECT grouping(r) OVER () FROM (VALUES ('eu')) AS t(r) GROUP BY r` and `SELECT grouping(x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x) FROM (VALUES (1)) AS t(x) GROUP BY x` are executed
+- **THEN** each fails with category `binding`; the messages contain `grouping` and `GROUP BY`; `grouping` and `GROUP BY`; `WHERE`; `nested`; `grouping`; and `31` respectively
