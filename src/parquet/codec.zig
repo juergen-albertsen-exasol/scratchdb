@@ -1,6 +1,8 @@
 //! Page decompression (design D2 of zig-parquet-encodings): Snappy and
-//! `LZ4_RAW` (own decoders, design D12 of binary-lists-lz4), gzip (`std.compress.flate`) and zstd (`std.compress.zstd`),
-//! behind one function. The output is exactly the page's uncompressed size;
+//! `LZ4_RAW` (own decoders, design D12 of binary-lists-lz4), the
+//! deprecated `LZ4` codec (Hadoop's framing around LZ4 blocks, or one raw
+//! block; design D3 of parquet-writers), Brotli (own decoder, `brotli.zig`), gzip (`std.compress.flate`) and
+//! zstd (`std.compress.zstd`), behind one function. The output is exactly the page's uncompressed size;
 //! any other size is a corrupt page. Input is untrusted.
 //!
 //! std's decoders write into a fixed writer over the output buffer
@@ -13,6 +15,7 @@ const std = @import("std");
 const metadata = @import("metadata.zig");
 const snappy = @import("snappy.zig");
 const lz4 = @import("lz4.zig");
+const brotli = @import("brotli.zig");
 const Allocator = std.mem.Allocator;
 const flate = std.compress.flate;
 const zstd = std.compress.zstd;
@@ -22,8 +25,7 @@ pub const Error = error{ Corrupt, OutOfMemory };
 /// Whether `decompress` reads `codec`.
 pub fn supported(codec: metadata.Codec) bool {
     return switch (codec) {
-        // The deprecated Hadoop-framed `LZ4` stays unsupported.
-        .uncompressed, .snappy, .gzip, .zstd, .lz4_raw => true,
+        .uncompressed, .snappy, .gzip, .zstd, .lz4_raw, .lz4, .brotli => true,
         else => false,
     };
 }
@@ -34,8 +36,16 @@ const zstd_window_max = zstd.default_window_len;
 
 /// Decompresses `src` into a new buffer of exactly `len` bytes, owned by
 /// the caller. `codec` must be `supported` and not `uncompressed`.
-pub fn decompress(gpa: Allocator, codec: metadata.Codec, src: []const u8, len: usize) Error![]u8 {
+/// `dict` is Brotli's static dictionary (`brotli.Dictionary.get`); without
+/// it a Brotli page that refers to the dictionary is corrupt.
+pub fn decompress(gpa: Allocator, codec: metadata.Codec, src: []const u8, len: usize, dict: ?[]const u8) Error![]u8 {
     switch (codec) {
+        .brotli => {
+            const buf = try gpa.alloc(u8, len);
+            errdefer gpa.free(buf);
+            try brotli.decode(gpa, buf, src, dict);
+            return buf;
+        },
         .snappy => {
             const declared = snappy.decodedLen(src) catch return error.Corrupt;
             if (declared != len) return error.Corrupt;
@@ -48,6 +58,12 @@ pub fn decompress(gpa: Allocator, codec: metadata.Codec, src: []const u8, len: u
             const buf = try gpa.alloc(u8, len);
             errdefer gpa.free(buf);
             lz4.decode(buf, src) catch return error.Corrupt;
+            return buf;
+        },
+        .lz4 => {
+            const buf = try gpa.alloc(u8, len);
+            errdefer gpa.free(buf);
+            if (!lz4Hadoop(buf, src)) lz4.decode(buf, src) catch return error.Corrupt;
             return buf;
         },
         .gzip => {
@@ -74,6 +90,29 @@ pub fn decompress(gpa: Allocator, codec: metadata.Codec, src: []const u8, len: u
         },
         else => return error.Corrupt,
     }
+}
+
+/// A page of the deprecated `LZ4` codec in Hadoop's framing (design D3 of
+/// parquet-writers, as Arrow C++'s `Lz4HadoopCodec`): blocks of a 4-byte
+/// big-endian decompressed length, a 4-byte big-endian compressed length
+/// and that many bytes of one LZ4 block, which together fill `dst` and
+/// consume `src` exactly. False when `src` is no such sequence; `dst` is
+/// then garbage, and the caller reads `src` as one raw block instead.
+fn lz4Hadoop(dst: []u8, src: []const u8) bool {
+    var ip: usize = 0;
+    var op: usize = 0;
+    while (src.len - ip >= 8) {
+        const out_len = std.mem.readInt(u32, src[ip..][0..4], .big);
+        const in_len = std.mem.readInt(u32, src[ip + 4 ..][0..4], .big);
+        ip += 8;
+        if (in_len > src.len - ip or out_len > dst.len - op) return false;
+        lz4.decode(dst[op..][0..out_len], src[ip..][0..in_len]) catch return false;
+        ip += in_len;
+        op += out_len;
+    }
+    // A raw block is never empty, so empty input is no Hadoop page unless
+    // the page is empty too.
+    return ip == src.len and op == dst.len and (src.len > 0 or dst.len == 0);
 }
 
 /// gzip members back to back, filling `dst` exactly.
@@ -129,7 +168,7 @@ fn text() [292]u8 {
 }
 
 fn expectDecompressed(codec: metadata.Codec, src: []const u8, expected: []const u8) !void {
-    const out = try decompress(testing.allocator, codec, src, expected.len);
+    const out = try decompress(testing.allocator, codec, src, expected.len, null);
     defer testing.allocator.free(out);
     try testing.expectEqualStrings(expected, out);
 }
@@ -150,53 +189,97 @@ test "zstd: one frame, several frames, skippable and empty frames" {
 
 test "output must have exactly the page size" {
     const a = testing.allocator;
-    try testing.expectError(error.Corrupt, decompress(a, .gzip, gzip_hello, 6));
-    try testing.expectError(error.Corrupt, decompress(a, .gzip, gzip_hello, 8));
-    try testing.expectError(error.Corrupt, decompress(a, .zstd, zstd_hello, 6));
-    try testing.expectError(error.Corrupt, decompress(a, .zstd, zstd_hello, 8));
-    try testing.expectError(error.Corrupt, decompress(a, .zstd, zstd_empty, 1));
+    try testing.expectError(error.Corrupt, decompress(a, .gzip, gzip_hello, 6, null));
+    try testing.expectError(error.Corrupt, decompress(a, .gzip, gzip_hello, 8, null));
+    try testing.expectError(error.Corrupt, decompress(a, .zstd, zstd_hello, 6, null));
+    try testing.expectError(error.Corrupt, decompress(a, .zstd, zstd_hello, 8, null));
+    try testing.expectError(error.Corrupt, decompress(a, .zstd, zstd_empty, 1, null));
 }
 
 test "truncated and trailing input" {
     const a = testing.allocator;
-    try testing.expectError(error.Corrupt, decompress(a, .gzip, gzip_hello[0 .. gzip_hello.len - 1], 7));
-    try testing.expectError(error.Corrupt, decompress(a, .gzip, gzip_hello[0 .. gzip_hello.len - 8], 7));
-    try testing.expectError(error.Corrupt, decompress(a, .gzip, gzip_hello ++ "\x00", 7));
-    try testing.expectError(error.Corrupt, decompress(a, .gzip, "", 7));
-    try testing.expectError(error.Corrupt, decompress(a, .zstd, zstd_hello[0 .. zstd_hello.len - 1], 7));
-    try testing.expectError(error.Corrupt, decompress(a, .zstd, zstd_hello ++ "\x28\xb5", 7));
-    try testing.expectError(error.Corrupt, decompress(a, .zstd, zstd_text[0 .. zstd_text.len - 3], 292));
+    try testing.expectError(error.Corrupt, decompress(a, .gzip, gzip_hello[0 .. gzip_hello.len - 1], 7, null));
+    try testing.expectError(error.Corrupt, decompress(a, .gzip, gzip_hello[0 .. gzip_hello.len - 8], 7, null));
+    try testing.expectError(error.Corrupt, decompress(a, .gzip, gzip_hello ++ "\x00", 7, null));
+    try testing.expectError(error.Corrupt, decompress(a, .gzip, "", 7, null));
+    try testing.expectError(error.Corrupt, decompress(a, .zstd, zstd_hello[0 .. zstd_hello.len - 1], 7, null));
+    try testing.expectError(error.Corrupt, decompress(a, .zstd, zstd_hello ++ "\x28\xb5", 7, null));
+    try testing.expectError(error.Corrupt, decompress(a, .zstd, zstd_text[0 .. zstd_text.len - 3], 292, null));
 }
 
 test "gzip trailers are checked" {
     const a = testing.allocator;
     var bad_crc = gzip_hello.*;
     bad_crc[bad_crc.len - 8] ^= 1;
-    try testing.expectError(error.Corrupt, decompress(a, .gzip, &bad_crc, 7));
+    try testing.expectError(error.Corrupt, decompress(a, .gzip, &bad_crc, 7, null));
     var bad_len = gzip_hello.*;
     bad_len[bad_len.len - 4] ^= 1;
-    try testing.expectError(error.Corrupt, decompress(a, .gzip, &bad_len, 7));
+    try testing.expectError(error.Corrupt, decompress(a, .gzip, &bad_len, 7, null));
 }
 
 test "a zstd window above the limit is corrupt" {
     // Frame header without single segment: window descriptor 0xf8 asks
     // for 2^41 bytes.
     const big = "\x28\xb5\x2f\xfd\x00\xf8\x01\x00\x00";
-    try testing.expectError(error.Corrupt, decompress(testing.allocator, .zstd, big, 0));
+    try testing.expectError(error.Corrupt, decompress(testing.allocator, .zstd, big, 0, null));
+}
+
+/// The Hadoop framing of one LZ4 block: decompressed and compressed
+/// lengths, big-endian.
+fn hadoop(comptime out_len: u32, comptime block: []const u8) [8 + block.len]u8 {
+    var out: [8 + block.len]u8 = undefined;
+    std.mem.writeInt(u32, out[0..4], out_len, .big);
+    std.mem.writeInt(u32, out[4..8], block.len, .big);
+    @memcpy(out[8..], block);
+    return out;
+}
+
+const hadoop_abc = hadoop(3, "\x30abc");
+/// A match that copies within its own block.
+const hadoop_xy = hadoop(8, "\x22xy\x02\x00\x00");
+const hadoop_empty = hadoop(0, "\x00");
+const hadoop_hi = hadoop(2, "\x20hi");
+
+test "LZ4: Hadoop framing with one and several blocks" {
+    try expectDecompressed(.lz4, &hadoop_abc, "abc");
+    try expectDecompressed(.lz4, &(hadoop_abc ++ hadoop_xy), "abcxyxyxyxy");
+    try expectDecompressed(.lz4, &(hadoop_empty ++ hadoop_hi), "hi");
+    try expectDecompressed(.lz4, "", "");
+}
+
+test "LZ4: a page that is no Hadoop frame is one raw block" {
+    // Old Arrow C++ files: the first bytes do not form consistent lengths.
+    try expectDecompressed(.lz4, "\x30abc", "abc");
+    try expectDecompressed(.lz4, "\x15a\x01\x00\x00", "aaaaaaaaaa");
+    // A frame that fills too little of the page falls back, and fails.
+    try testing.expectError(error.Corrupt, decompress(testing.allocator, .lz4, &hadoop_abc, 4, null));
+}
+
+test "LZ4: neither framing nor raw block is corrupt" {
+    const a = testing.allocator;
+    // Declared lengths beyond the input or the page, trailing bytes, a
+    // block that decodes to another length, an empty page for output.
+    try testing.expectError(error.Corrupt, decompress(a, .lz4, hadoop_abc[0..10], 3, null));
+    try testing.expectError(error.Corrupt, decompress(a, .lz4, &(hadoop_abc ++ "\x00".*), 3, null));
+    try testing.expectError(error.Corrupt, decompress(a, .lz4, &hadoop(4, "\x30abc"), 4, null));
+    try testing.expectError(error.Corrupt, decompress(a, .lz4, "\x40abc", 3, null));
+    try testing.expectError(error.Corrupt, decompress(a, .lz4, "", 3, null));
 }
 
 fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
     var buf: [512]u8 = undefined;
     const input = buf[0..smith.slice(&buf)];
     if (input.len < 3) return;
-    const codec: metadata.Codec = switch (input[0] % 4) {
+    const codec: metadata.Codec = switch (input[0] % 6) {
         0 => .gzip,
         1 => .zstd,
         2 => .snappy,
-        else => .lz4_raw,
+        3 => .lz4_raw,
+        4 => .brotli,
+        else => .lz4,
     };
     const len = std.mem.readInt(u16, input[1..3], .little) % 4096;
-    const out = decompress(testing.allocator, codec, input[3..], len) catch |err| switch (err) {
+    const out = decompress(testing.allocator, codec, input[3..], len, null) catch |err| switch (err) {
         error.Corrupt => return,
         else => |e| return e,
     };
@@ -214,5 +297,9 @@ test "fuzz: decompressing arbitrary input never panics" {
         "\x01\x00\x00" ++ zstd_empty,
         "\x01\x24\x01" ++ zstd_text,
         "\x03\x0a\x00\x15a\x01\x00\x00",
+        "\x04\x05\x00\x0b\x02\x80xyzzy\x03",
+        "\x05\x03\x00" ++ hadoop_abc,
+        "\x05\x08\x00" ++ hadoop_xy,
+        "\x05\x03\x00\x30abc",
     } });
 }

@@ -1,7 +1,7 @@
 //! The Parquet reader (design D1 of zig-parquet-one-file and of
 //! zig-parquet-encodings): the Thrift compact protocol, file metadata and
 //! the schema's mapping to SQL types, codecs (Snappy, gzip, zstd,
-//! `LZ4_RAW`), the
+//! `LZ4_RAW`, the deprecated `LZ4`, Brotli with its static dictionary), the
 //! `RLE`/bit-packed hybrid encoding, dictionary and delta decoders, and
 //! column readers that decode pages into arrays. It knows nothing of
 //! vectors or plans.
@@ -11,6 +11,7 @@ pub const thrift = @import("parquet/thrift.zig");
 pub const metadata = @import("parquet/metadata.zig");
 pub const snappy = @import("parquet/snappy.zig");
 pub const lz4 = @import("parquet/lz4.zig");
+pub const brotli = @import("parquet/brotli.zig");
 pub const codec = @import("parquet/codec.zig");
 pub const levels = @import("parquet/levels.zig");
 pub const delta = @import("parquet/delta.zig");
@@ -28,6 +29,7 @@ test {
     _ = metadata;
     _ = snappy;
     _ = lz4;
+    _ = brotli;
     _ = codec;
     _ = levels;
     _ = file;

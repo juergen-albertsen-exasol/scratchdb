@@ -11,6 +11,7 @@ const types = @import("../types.zig");
 const sql = @import("../sql.zig");
 const plan = @import("../plan.zig");
 const exec = @import("../exec.zig");
+const parquet_mod = @import("../parquet.zig");
 const AccountingAllocator = @import("accounting.zig").AccountingAllocator;
 const Extensions = @import("extensions.zig").Extensions;
 pub const settings = @import("settings.zig");
@@ -36,6 +37,9 @@ pub const Database = struct {
     zones: types.Zones,
     /// List types, interned (design D5 of binary-lists-lz4).
     lists: types.ListTypes,
+    /// RFC 7932's dictionary for Brotli pages, unpacked on first use
+    /// (design D2 of parquet-writers).
+    brotli: parquet_mod.brotli.Dictionary,
     /// The settings new sessions start with.
     defaults: settings.Settings,
 
@@ -58,6 +62,9 @@ pub const Database = struct {
             .io = io,
             .zones = undefined,
             .lists = undefined,
+            // Through `backing`, like the zones: a fixed part of the engine,
+            // not counted against `memory_limit`.
+            .brotli = .init(backing),
             .defaults = .{ .time_zone = .utc },
         };
         // The zones' arena allocates through `backing`: the accounting
@@ -76,6 +83,7 @@ pub const Database = struct {
         db.types.deinit(db.allocator());
         db.zones.deinit();
         db.lists.deinit();
+        db.brotli.deinit();
         db.* = undefined;
     }
 
@@ -253,7 +261,7 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
     result.columns = columns;
 
     var sink: ResultSink = .{ .result = result };
-    try exec.pipeline.run(gpa, .{ .io = io, .time_zone = s.settings.time_zone, .zones = &db.zones }, &p, d, sink.asSink());
+    try exec.pipeline.run(gpa, .{ .io = io, .time_zone = s.settings.time_zone, .zones = &db.zones, .brotli = &db.brotli }, &p, d, sink.asSink());
     result.batches = sink.batches.items;
 }
 

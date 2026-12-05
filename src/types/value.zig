@@ -8,6 +8,7 @@ const decimal = @import("decimal.zig");
 const text = @import("text.zig");
 const datetime = @import("datetime.zig");
 const interval = @import("interval.zig");
+const uuid = @import("uuid.zig");
 const timezone = @import("timezone.zig");
 const SqlType = sql_type.SqlType;
 const Zone = timezone.Zone;
@@ -16,7 +17,8 @@ const Interval = interval.Interval;
 /// A value; its `SqlType` travels separately. Every integer type uses
 /// `int`, `REAL` and `DOUBLE` use `double` (every `f32` is exact in `f64`);
 /// decimals are scaled integers. `DATE` (days), `TIME`, `TIMESTAMP` and
-/// `TIMESTAMP WITH TIME ZONE` (microseconds) use `int` too. `varchar` holds
+/// `TIMESTAMP WITH TIME ZONE` (microseconds) use `int` too, `UUID`
+/// (`types/uuid.zig`) uses `decimal`. `varchar` holds
 /// the bytes of `VARCHAR` and `BYTEA` values alike (one string layout).
 pub const Value = union(enum) {
     null,
@@ -68,7 +70,7 @@ pub fn writeText(w: *std.Io.Writer, v: Value, t: SqlType, zone: Zone) std.Io.Wri
         },
         .interval => |i| try interval.write(w, i),
         .double => |d| if (t.base() == .real) try text.writeFloat(f32, w, @floatCast(d)) else try text.writeDouble(w, d),
-        .decimal => |d| try text.writeDecimal(w, d, t.base().decimal.scale),
+        .decimal => |d| if (t.base() == .uuid) try uuid.write(d, w) else try text.writeDecimal(w, d, t.base().decimal.scale),
         .varchar => |s| if (t.base() == .bytea) try text.writeBytea(w, s) else try w.writeAll(s),
         .list => |l| try writeList(w, l, t.list.*, zone),
     }
@@ -124,6 +126,8 @@ pub fn castable(from: SqlType, to: SqlType) bool {
     if (from == .added or to == .added) return false;
     // `BYTEA` only to and from `VARCHAR`; a list only to `VARCHAR`.
     if (from == .bytea or to == .bytea) return from == .varchar or to == .varchar;
+    // `UUID` likewise.
+    if (from == .uuid or to == .uuid) return from == .varchar or to == .varchar;
     if (from == .list or to == .list) return to == .varchar;
     const temporal_from = isTemporal(from);
     const temporal_to = isTemporal(to);
@@ -231,6 +235,10 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType, t
                 .timestamptz => datetime.timestampTime(tz.zone.toLocal(i)),
                 else => i,
             },
+            else => return error.InvalidText,
+        } },
+        .uuid => return .{ .decimal = switch (v) {
+            .varchar => |s| uuid.parse(s) orelse return error.InvalidText,
             else => return error.InvalidText,
         } },
         .interval => return .{ .interval = switch (v) {
@@ -367,6 +375,19 @@ test "casts of BYTEA" {
     try testing.expectError(error.InvalidText, conv(a, .{ .varchar = "\\xabc" }, .varchar, .bytea));
     try testing.expect(castable(.varchar, .bytea) and castable(.bytea, .varchar) and castable(.null, .bytea));
     try testing.expect(!castable(.bigint, .bytea) and !castable(.bytea, .integer) and !castable(.bytea, .date) and !castable(.boolean, .bytea));
+}
+
+test "casts of UUID" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const text_in = "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11";
+    const v = try conv(a, .{ .varchar = text_in }, .varchar, .uuid);
+    try testing.expectEqual(uuid.parse(text_in).?, v.decimal);
+    try testing.expectEqualStrings("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", (try conv(a, v, .uuid, .varchar)).varchar);
+    try testing.expectError(error.InvalidText, conv(a, .{ .varchar = " a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11" }, .varchar, .uuid));
+    try testing.expect(castable(.varchar, .uuid) and castable(.uuid, .varchar) and castable(.null, .uuid));
+    try testing.expect(!castable(.bigint, .uuid) and !castable(.uuid, .bytea) and !castable(.bytea, .uuid) and !castable(.uuid, sql_type.decimal(38, 0)));
 }
 
 test "casts of added types" {

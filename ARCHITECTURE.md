@@ -103,7 +103,7 @@ flowchart TD
 |---|---|---|
 | `types` | SQL types and their physical layout, the type registry (names, aliases, types added at runtime; owned by the `Database`), interned list types (`ListTypes`, owned by the `Database`), decimal arithmetic, calendar math and date/time text (`datetime.zig`), intervals (`interval.zig`), time zones (`timezone.zig`: the TZif reader, POSIX footer rules, local ↔ UTC conversion, the zone cache a `Database` owns), Unicode simple case mapping (`case.zig` over the generated `unicode_case.zig`), tolerant UTF-8 stepping (`utf8.zig`), the `LIKE` matcher (`like.zig`), regular expressions (`regex.zig`: parser, compiler, Pike VM, `SIMILAR TO` translation) and the string functions (`strings.zig`), casts, value text, `Diagnostic` and error categories | everything else (imports `std` only; it reads zone files through `std.Io`) |
 | `sql` | Tokens with byte spans, splitting scripts at `;`, the AST, the recursive-descent parser (Pratt for expressions) | types, files, execution (imports `std` only) |
-| `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (an own LZ4 block decoder among them), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values) | vectors, plans, SQL |
+| `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (own LZ4 block and Brotli decoders among them; Brotli's static dictionary embedded compressed, unpacked once per `Database`), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values) | vectors, plans, SQL |
 | `fs` | Opening files, reading byte ranges, expanding glob patterns | Parquet, SQL; the seam for object storage (step 24) and the byte cache (step 15) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
 | `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions | SQL text, sessions |
@@ -349,7 +349,9 @@ flowchart LR
 The physical layouts are Arrow's: `boolean` (one byte per value),
 `i8`, `i16`, `i32`, `i64` (`TINYINT` to `BIGINT`, and decimals up to 18
 digits; `i32` also holds `DATE` as days since 1970-01-01, `i64` `TIME`
-and `TIMESTAMP` as microseconds), `i128` (wider decimals), `f32` (`REAL`),
+and `TIMESTAMP` as microseconds), `i128` (wider decimals, and `UUID`: its
+16 bytes big-endian with the top bit flipped, so signed order is byte
+order), `f32` (`REAL`),
 `f64` (`DOUBLE`), string views (`VARCHAR` and `BYTEA`, which differ only
 in their type: `BYTEA` is a family of its own and compares bytes
 unsigned), `list` (Arrow's `ListView`: an offset and a size per row into a
@@ -388,7 +390,7 @@ flowchart TD
     prunef -->|may match| rg{per row group}
     rg --> pruner[prune: row group statistics]
     pruner -->|may match| read[read byte ranges of<br/>the used column chunks]
-    read --> pages[pages: decompress<br/>Snappy / gzip / zstd / LZ4_RAW]
+    read --> pages[pages: decompress<br/>Snappy / gzip / zstd / Brotli /<br/>LZ4_RAW / LZ4]
     pages --> decode[decode levels and values:<br/>plain, dictionary, RLE,<br/>delta, byte stream split;<br/>lists: repetition levels,<br/>assembled per level]
     decode --> vec[vectors in the<br/>table's types]
     vec --> push[push batches<br/>never span row groups]
@@ -403,7 +405,9 @@ the next batch stays as a lookahead), assembles per nesting level an
 offset, a size and a validity bit per list, then decodes the leaf values
 of each page segment with the flat decoders; the scan wraps these arrays
 as nested list vectors without copying. Statistics of list columns are
-never used. Besides comparisons, `IS NULL` and `IN` lists, pruning uses
+never used, nor the bounds of `UUID` and `INTERVAL` columns. Brotli pages
+need the static dictionary, which the `Database` owns (`Database.brotli`,
+unpacked on first use) and the scan hands to each column reader. Besides comparisons, `IS NULL` and `IN` lists, pruning uses
 `c LIKE 'prefix...'` on a `VARCHAR` column: it skips when no value
 between the bounds can start with the pattern's literal prefix (`max <
 prefix` or `min >= succ(prefix)`). Pruning is conservative: any case it
@@ -481,7 +485,6 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 7 | Parquet files from several writers, TPC-H at SF1 (binary data, lists and `LZ4_RAW`: step 5.4.1, done) | conformance tests over the `parquet` reader; an on-demand `zig build conformance` step |
 | 8 | In-memory tables, transactions | new catalog and table storage below `session`; `plan` resolves table names there |
 | 9 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |
 | 10.1–10.3 | Persistent tables, DML | data directory with Iceberg metadata, write-ahead log, persisted settings, config file; `fs` writes |

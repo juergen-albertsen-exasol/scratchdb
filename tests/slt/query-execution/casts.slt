@@ -92,3 +92,12 @@ SELECT CAST(1 AS BYTEA)
 
 statement error Error \[type\]: .*BYTEA.*DATE
 SELECT CAST(X'01' AS DATE)
+
+# Scenario: UUID casts in both directions
+query T?
+SELECT CAST(CAST('{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}' AS UUID) AS VARCHAR) AS a, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::UUID AS b
+----
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+
+statement error Error \[type\]: .*UUID.*INTEGER
+SELECT CAST(CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID) AS INTEGER)

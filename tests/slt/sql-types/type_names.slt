@@ -72,3 +72,10 @@ query TTTT
 SELECT typeof(X'AB'), typeof(i), typeof(nn), typeof(bb) FROM 'testdata/lists.parquet' LIMIT 1
 ----
 BYTEA INTEGER[] BIGINT[][] BYTEA[]
+
+# Scenario: UUID type name
+# (PostgreSQL 18 and DuckDB 2.0.1 name it UUID too)
+query TTT
+SELECT typeof(CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID)), typeof('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid), typeof(u) FROM 'testdata/uuid.parquet' LIMIT 1
+----
+UUID UUID UUID

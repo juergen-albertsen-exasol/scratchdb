@@ -613,7 +613,7 @@ fn boundValue(bytes: []const u8, s: Column.Supported) ?types.Value {
             return .{ .decimal = v };
         },
         // List statistics describe the elements, not the lists.
-        .null, .added, .date, .time, .timestamp, .timestamptz, .interval, .list => return null,
+        .null, .added, .date, .time, .timestamp, .timestamptz, .interval, .uuid, .list => return null,
     }
 }
 
@@ -1191,7 +1191,7 @@ fn mapType(a: std.mem.Allocator, e: SchemaElement, physical: PhysicalType) error
         .unknown => .{ .unsupported = "UNKNOWN" },
         .json => .{ .unsupported = "JSON" },
         .bson => .{ .unsupported = "BSON" },
-        .uuid => .{ .unsupported = "UUID" },
+        .uuid => if (physical == .fixed_len_byte_array and e.type_length == 16) .{ .sql = .uuid } else .{ .unsupported = try flbaName(a, "UUID", e, physical) },
         .float16 => .{ .unsupported = "FLOAT16" },
         .other => |id| .{ .unsupported = try std.fmt.allocPrint(a, "logical type {d}", .{id}) },
     };
@@ -1209,7 +1209,7 @@ fn mapType(a: std.mem.Allocator, e: SchemaElement, physical: PhysicalType) error
         .@"enum" => .{ .unsupported = "ENUM" },
         .json => .{ .unsupported = "JSON" },
         .bson => .{ .unsupported = "BSON" },
-        .interval => .{ .unsupported = "INTERVAL" },
+        .interval => if (physical == .fixed_len_byte_array and e.type_length == 12) .{ .sql = .interval } else .{ .unsupported = try flbaName(a, "INTERVAL", e, physical) },
         .map, .map_key_value => .{ .unsupported = "MAP" },
         .list => .{ .unsupported = "LIST" },
         _ => .{ .unsupported = try std.fmt.allocPrint(a, "converted type {d}", .{@backingInt(c)}) },
@@ -1225,6 +1225,13 @@ fn mapType(a: std.mem.Allocator, e: SchemaElement, physical: PhysicalType) error
         .byte_array, .fixed_len_byte_array => .{ .sql = .bytea },
         else => .{ .unsupported = physical.name() },
     };
+}
+
+/// An annotation on the wrong physical type or length, for messages:
+/// `UUID on INT32`, `UUID on FIXED_LEN_BYTE_ARRAY(8)`.
+fn flbaName(a: std.mem.Allocator, name: []const u8, e: SchemaElement, physical: PhysicalType) error{OutOfMemory}![]const u8 {
+    if (physical == .fixed_len_byte_array) return std.fmt.allocPrint(a, "{s} on {s}({d})", .{ name, physical.name(), e.type_length orelse 0 });
+    return std.fmt.allocPrint(a, "{s} on {s}", .{ name, physical.name() });
 }
 
 fn unitName(u: TimeUnit) []const u8 {
@@ -1412,6 +1419,29 @@ test "type mapping: binary columns" {
     // Statistics compare as unsigned bytes; only min_value/max_value count.
     const s: Column.Supported = .{ .type = .bytea, .physical = .byte_array, .type_length = 0, .optional = true, .leaf = 0 };
     try testing.expectEqualStrings("\x00\xff", boundValue("\x00\xff", s).?.varchar);
+}
+
+test "type mapping: UUID and INTERVAL" {
+    var u = element("u", .fixed_len_byte_array, .optional);
+    u.type_length = 16;
+    u.logical = .uuid;
+    try expectMapped(u, .uuid, "");
+    u.type_length = 8;
+    try expectMapped(u, null, "UUID on FIXED_LEN_BYTE_ARRAY(8)");
+    var on_int = element("u", .int32, .optional);
+    on_int.logical = .uuid;
+    try expectMapped(on_int, null, "UUID on INT32");
+    var iv = element("iv", .fixed_len_byte_array, .optional);
+    iv.type_length = 12;
+    iv.converted = .interval;
+    try expectMapped(iv, .interval, "");
+    iv.type_length = 16;
+    try expectMapped(iv, null, "INTERVAL on FIXED_LEN_BYTE_ARRAY(16)");
+    // Their statistics are never used.
+    const su: Column.Supported = .{ .type = .uuid, .physical = .fixed_len_byte_array, .type_length = 16, .optional = true, .leaf = 0 };
+    try testing.expectEqual(null, boundValue(&@as([16]u8, @splat(0)), su));
+    const si: Column.Supported = .{ .type = .interval, .physical = .fixed_len_byte_array, .type_length = 12, .optional = true, .leaf = 0 };
+    try testing.expectEqual(null, boundValue(&@as([12]u8, @splat(0)), si));
 }
 
 test "type mapping: unsupported types" {

@@ -113,6 +113,8 @@ physical type and its logical (or legacy converted) type annotation decide:
 | `INT64` annotated as `TIMESTAMP(MILLIS)`, `TIMESTAMP(MICROS)` or `TIMESTAMP(NANOS)`, not adjusted to UTC | `TIMESTAMP` |
 | `INT64` annotated as `TIMESTAMP(MILLIS)`, `TIMESTAMP(MICROS)` or `TIMESTAMP(NANOS)`, adjusted to UTC; legacy `TIMESTAMP_MILLIS`, `TIMESTAMP_MICROS` without a logical type | `TIMESTAMP WITH TIME ZONE` |
 | `INT96` (nanoseconds of the day and a Julian day, as Impala, Hive and old Spark write timestamps) | `TIMESTAMP` |
+| `FIXED_LEN_BYTE_ARRAY(16)` annotated as `UUID` | `UUID` |
+| `FIXED_LEN_BYTE_ARRAY(12)` annotated with the converted type `INTERVAL` (months, days and milliseconds, each an unsigned 32-bit little-endian integer) | `INTERVAL` |
 | a `LIST` of elements of type T (see "Parquet list columns") | `T[]` |
 
 Unsigned integers become the next wider signed type, so every value stays
@@ -138,10 +140,18 @@ and a message containing the column name and `out of range` (decided
 statistics of `TIMESTAMP WITH TIME ZONE` columns as instants, including
 against `TIMESTAMP` and `DATE` constants, which are read in the session's
 time zone. An `OPTIONAL` column's missing values SHALL be
-SQL NULL. Binary columns are `BYTEA` as in DuckDB 2.0.1 (tested), where they are
+SQL NULL. A `UUID` column's 16 bytes are the UUID's bytes in order, so
+the value text is their hexadecimal digits (see the `sql-types` spec,
+"UUID type"), as DuckDB 2.0.1 reads them (tested). An `INTERVAL` column's
+milliseconds become microseconds exactly; its months and days are kept
+apart (see the `sql-types` spec, "Interval type"), as DuckDB 2.0.1 reads
+them (tested). A month or day count above 2,147,483,647, which an
+`INTERVAL` cannot hold, SHALL fail the query that reads it with category
+`execution` and a message containing the column name and `out of range`.
+Binary columns are `BYTEA` as in DuckDB 2.0.1 (tested), where they are
 `BLOB`; their values are not checked for UTF-8. A column of any other type
-(for example `FLOAT16`, `UUID`, `JSON`, `ENUM`, an integer annotation on
-the wrong physical type, structs, maps, lists of structs or maps) SHALL
+(for example `FLOAT16`, `JSON`, `ENUM`, an integer, `UUID` or `INTERVAL`
+annotation on the wrong physical type or length, structs, maps, lists of structs or maps) SHALL
 NOT
 make the file unreadable: a query that uses such a column, including through
 `*`, SHALL fail with category `binding` and a message containing the column
@@ -205,6 +215,20 @@ Fixtures for this requirement (in `testdata/`, `PLAIN`, Snappy):
   `(-128, -32768, 0, 0, 0, 0, -3.4028235e38)`,
   `(127, 32767, 255, 65535, 4294967295, 18446744073709551615, 1.1)` and a
   row of NULLs in every column.
+- `uuid.parquet`: columns `n INT64 REQUIRED` and `u` (`OPTIONAL`
+  `FIXED_LEN_BYTE_ARRAY(16)` annotated as `UUID`); rows `(1,
+  a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11)`, `(2,
+  00000000-0000-0000-0000-000000000000)`, `(3,
+  ffffffff-ffff-ffff-ffff-ffffffffffff)`, `(4, NULL)`, `(5,
+  a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11)`.
+- `interval.parquet`: columns `n INT64 REQUIRED` and `iv` (`OPTIONAL`
+  `FIXED_LEN_BYTE_ARRAY(12)` with the converted type `INTERVAL`); rows (as
+  months, days, milliseconds) `(1, 1, 2, 3000)`, `(2, 0, 0, 0)`, `(3, 14,
+  0, 86400000)`, `(4, 0, 0, 4294967295)`, `(5, NULL)`.
+- `interval_range.parquet`: as `interval.parquet` with the rows `(1, 1,
+  0, 0)` and `(2, 2147483648, 0, 0)`.
+- `testdata/writers/duckdb_extra.parquet` (see "Parquet files from other
+  writers"): `UUID` and `INTERVAL` columns written by DuckDB.
 
 #### Scenario: Every supported type
 - **WHEN** the query `SELECT b, i, l, d, s, d1, d2, d3 FROM 'testdata/types.parquet'` is executed
@@ -282,6 +306,30 @@ Fixtures for this requirement (in `testdata/`, `PLAIN`, Snappy):
 - **WHEN** the queries `SELECT n, b, f FROM 'testdata/binary.parquet'` and `SELECT typeof(b), typeof(f), raw FROM 'testdata/binary.parquet' WHERE n = 1` are executed
 - **THEN** the first returns `(1, '\x00ff', '\xdeadbeef')`, `(2, '\x', '\x00000001')`, `(3, '\x616263', '\x61626364')`, `(4, NULL, NULL)` in that order, and the second `('BYTEA', 'BYTEA', '\xfffe')`
 
+#### Scenario: UUID columns
+- **WHEN** the queries `SELECT n, u, typeof(u) FROM 'testdata/uuid.parquet'` and `SELECT u, count(*) AS c FROM 'testdata/uuid.parquet' GROUP BY u ORDER BY u` are executed
+- **THEN** the first returns `(1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'UUID')`, `(2, '00000000-0000-0000-0000-000000000000', 'UUID')`, `(3, 'ffffffff-ffff-ffff-ffff-ffffffffffff', 'UUID')`, `(4, NULL, 'UUID')`, `(5, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'UUID')` in that order, and the second `('00000000-0000-0000-0000-000000000000', 1)`, `('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 2)`, `('ffffffff-ffff-ffff-ffff-ffffffffffff', 1)`, `(NULL, 1)` in that order
+
+#### Scenario: UUID columns in conditions
+- **WHEN** the query `SELECT n FROM 'testdata/uuid.parquet' WHERE u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' OR u > 'f0000000-0000-0000-0000-000000000000'` is executed
+- **THEN** the result rows are `(1)`, `(3)`, `(5)` in that order
+
+#### Scenario: UUID annotation on the wrong physical type
+- **WHEN** the query `SELECT int32_uuid FROM 'testdata/parquet-testing/int32_with_uuid_logical_type.parquet'` is executed
+- **THEN** an error with category `binding` is returned and its message contains `int32_uuid` and `UUID`
+
+#### Scenario: Interval columns
+- **WHEN** the queries `SELECT n, iv, typeof(iv) FROM 'testdata/interval.parquet'` and `SELECT n FROM 'testdata/interval.parquet' WHERE iv > INTERVAL '1 month' ORDER BY iv` are executed
+- **THEN** the first returns `(1, '1 month 2 days 00:00:03', 'INTERVAL')`, `(2, '00:00:00', 'INTERVAL')`, `(3, '1 year 2 months 24:00:00', 'INTERVAL')`, `(4, '1193:02:47.295', 'INTERVAL')`, `(5, NULL, 'INTERVAL')` in that order, and the second `(1)`, `(4)`, `(3)` in that order
+
+#### Scenario: Interval parts beyond the range
+- **WHEN** the queries `SELECT iv FROM 'testdata/interval_range.parquet'` and `SELECT count(*) FROM 'testdata/interval_range.parquet'` are executed
+- **THEN** the first fails with category `execution` and a message containing `iv` and `out of range`; the second returns `(2)`
+
+#### Scenario: UUID and interval columns from DuckDB
+- **WHEN** the queries `SELECT id, u, iv FROM 'testdata/writers/duckdb_extra.parquet' WHERE id IN (0, 1, 3, 49) ORDER BY id` and `SELECT count(u), count(DISTINCT u), min(u), max(u), count(iv), max(iv) FROM 'testdata/writers/duckdb_extra.parquet'` are executed
+- **THEN** the first returns `(0, 'cfcd2084-95d5-65ef-66e7-dff9f98764da', '00:00:00')`, `(1, 'c4ca4238-a0b9-2382-0dcc-509a6f75849b', '1 month 3 days 00:00:01.001')`, `(3, NULL, NULL)`, `(49, 'f457c545-a9de-d88f-18ec-ee47145a72c0', '4 years 1 month 147 days 00:00:49.049')` in that order, and the second `(43, 43, '02e74f10-e032-7ad8-68d1-38f2b4fdd6f0', 'f7177163-c833-dff4-b38f-c8d2872f1ec6', 43, '4 years 1 month 147 days 00:00:49.049')`
+
 #### Scenario: Binary columns in conditions
 - **WHEN** the query `SELECT n FROM 'testdata/binary.parquet' WHERE b = 'abc' OR f = X'00000001'` is executed
 - **THEN** the result rows are `(2)`, `(3)` in that order
@@ -305,17 +353,28 @@ of pages per column chunk:
   `DOUBLE` and `FIXED_LEN_BYTE_ARRAY`; each for every column type of
   "Parquet type mapping" stored in those physical types, list elements
   included;
-- pages that are uncompressed or compressed with Snappy, gzip, zstd or
-  `LZ4_RAW` (LZ4 blocks without framing), including gzip pages of several
-  members and zstd pages of several frames. `LZ4_RAW` is read by
-  scratchdb's own decoder (decided 2026-12-02).
+- pages that are uncompressed or compressed with Snappy, gzip, zstd,
+  `LZ4_RAW` (LZ4 blocks without framing), Brotli, or the deprecated `LZ4`
+  codec, including gzip pages of several members and zstd pages of several
+  frames. `LZ4_RAW` is read by scratchdb's own decoder (decided
+  2026-12-02), and so is Brotli (RFC 7932, decided 2026-12-05), as DuckDB,
+  ClickHouse, Arrow C++, Polars, arrow-rs and Spark read it (from
+  documentation; DuckDB 2.0.1 tested). A page of the `LZ4` codec is read in
+  Hadoop's framing, as Spark and arrow-rs write it: blocks of a 4-byte
+  big-endian decompressed length, a 4-byte big-endian compressed length and
+  that many bytes of LZ4 data, together exactly the page's decompressed
+  size; a page that is not such a sequence is read as one raw LZ4 block, as
+  old versions of Arrow C++ wrote it and as Arrow C++ and arrow-rs read it
+  (from their documentation and source).
 
 Page checksums (CRC32) SHALL be ignored. A file that needs anything else to
 answer the query (the deprecated `BIT_PACKED` level encoding, an encoding the
 reader does not know such as `ALP`, an encoding used for a physical type it
-does not apply to, or another compression codec: Brotli, the deprecated
-Hadoop-framed `LZ4`, or LZO) SHALL fail with category `io` and a message containing the
-file path and the name of the encoding, page type or codec.
+does not apply to, or another compression codec such as LZO) SHALL fail with category `io` and a message containing the
+file path and the name of the encoding, page type or codec. A page whose
+compressed data is not valid for its codec, or decompresses to another size
+than the page header says, SHALL fail with category `io` and a message
+containing the file path, as for any corrupt file.
 
 Fixtures for this requirement (in `testdata/`):
 - `people_uncompressed.parquet`: as `people.parquet`, uncompressed.
@@ -328,6 +387,16 @@ Fixtures for this requirement (in `testdata/`):
 - `people_gzip.parquet`, `people_zstd.parquet`: as `people.parquet`,
   compressed with gzip and zstd.
 - `people_brotli.parquet`: as `people.parquet`, compressed with Brotli.
+- `brotli_long.parquet`: as `many_rows.parquet`, compressed with Brotli at
+  its highest quality (11), so pages use the static dictionary, context
+  modeling and long back-references.
+- `people_lzo.parquet`: as `people_uncompressed.parquet`, with the codec of
+  the `name` column's chunk changed to LZO (3) in the footer.
+- `brotli_damaged.parquet`: as `people_brotli.parquet`, with the compressed
+  bytes of each data page overwritten after their first byte (the page
+  headers intact).
+- `lz4_damaged.parquet`: `parquet-testing/hadoop_lz4_compressed_larger.parquet`
+  with the middle third of its column chunk's compressed bytes overwritten.
 - `people_lz4.parquet`: as `people.parquet`, compressed with `LZ4_RAW`.
 - `lists_long.parquet`: columns `n INT64 REQUIRED` with values 0 to 4999
   in order and `l` a list of `INT64` (list and elements `OPTIONAL`), NULL
@@ -436,8 +505,12 @@ Fixtures for this requirement (in `testdata/`):
 - **THEN** the result rows are `(1, 34)`, `(2, NULL)`, `(3, 27)` in that order
 
 #### Scenario: Unsupported codec
-- **WHEN** the query `SELECT name FROM 'testdata/people_brotli.parquet'` is executed
-- **THEN** an error with category `io` is returned and its message contains `people_brotli.parquet` and `BROTLI`
+- **WHEN** the queries `SELECT name FROM 'testdata/people_lzo.parquet'` and `SELECT id, age FROM 'testdata/people_lzo.parquet'` are executed
+- **THEN** the first fails with category `io` and a message containing `people_lzo.parquet` and `LZO`; the second returns `(1, 34)`, `(2, NULL)`, `(3, 27)` in that order
+
+#### Scenario: Brotli pages
+- **WHEN** the queries `SELECT id, name, age FROM 'testdata/people_brotli.parquet'`, `SELECT count(*), count(s), sum(n), sum(length(s)) FROM 'testdata/brotli_long.parquet'` and `SELECT n, s FROM 'testdata/brotli_long.parquet' WHERE n IN (0, 1, 3, 2999, 3000, 4999)` are executed
+- **THEN** the first returns `(1, 'alice', 34)`, `(2, 'bob', NULL)`, `(3, 'carol', 27)` in that order; the second the same row as `SELECT count(*), count(s), sum(n), sum(length(s)) FROM 'testdata/many_rows.parquet'`; the third `(0, NULL)`, `(1, 'value 1')`, `(3, 'value 3 with a long tail')`, `(2999, 'value 2999 with a long tail')`, `(3000, 'value 3000 with a long tail')`, `(4999, 'value 4999')` in that order
 
 #### Scenario: LZ4_RAW pages
 - **WHEN** the queries `SELECT id, name, age FROM 'testdata/people_lz4.parquet'` and `SELECT count(*), count(l) FROM 'testdata/lists_long_lz4.parquet'` are executed
@@ -447,9 +520,13 @@ Fixtures for this requirement (in `testdata/`):
 - **WHEN** for each of `testdata/lists_long.parquet`, `testdata/lists_long_v2.parquet` and `testdata/lists_long_lz4.parquet` the queries `SELECT n, l FROM <file> WHERE n IN (0, 1, 6, 13, 2999, 3000, 4999)` and `SELECT count(*) FROM <file> WHERE (l IS NULL) <> (n % 11 = 0) OR CAST(l AS VARCHAR) <> <the expected text of l>` (the text built from `n` with `CASE n % 7` and `||`) are executed
 - **THEN** the first returns `(0, NULL)`, `(1, '[1]')`, `(6, '[6, 7, 8, 9, 10, 11]')`, `(13, '[13, 14, 15, 16, 17, 18]')`, `(2999, '[2999, 3000, 3001]')`, `(3000, '[3000, 3001, 3002, 3003]')`, `(4999, '[4999]')` in that order, and the second `(0)`
 
-#### Scenario: The Hadoop-framed LZ4 codec
-- **WHEN** the query `SELECT * FROM 'testdata/parquet-testing/hadoop_lz4_compressed.parquet'` is executed
-- **THEN** an error with category `io` is returned and its message contains `hadoop_lz4_compressed.parquet` and `LZ4`
+#### Scenario: The deprecated LZ4 codec
+- **WHEN** the queries `SELECT c0, c1, v11 FROM 'testdata/parquet-testing/hadoop_lz4_compressed.parquet'`, the same over `non_hadoop_lz4_compressed.parquet`, and `SELECT count(*), count(a), min(a), max(a) FROM 'testdata/parquet-testing/hadoop_lz4_compressed_larger.parquet'` are executed
+- **THEN** the first two each return `(1593604800, '\x616263', 42.0)`, `(1593604800, '\x646566', 7.7)`, `(1593604801, '\x616263', 42.125)`, `(1593604801, '\x646566', 7.7)` in that order (`c1` has no string annotation, so it is `BYTEA`), and the third `(10000, 10000, '00087de7-10df-4979-94cf-79279f9745ce', 'ffffe6a0-e0c0-4e65-a9d4-f7f4c176aea2')`, as DuckDB 2.0.1 returns (tested)
+
+#### Scenario: Damaged compressed pages
+- **WHEN** every column of `testdata/brotli_damaged.parquet` and of `testdata/lz4_damaged.parquet` is queried on its own (`SELECT <column> FROM '<file>'`)
+- **THEN** each query returns rows or fails with category `io` and a message containing the file's name, and the session stays usable for the next query
 
 ### Requirement: Parquet read failures
 Reading a missing, unreadable, non-Parquet or corrupt file SHALL fail with
@@ -498,8 +575,10 @@ ends with the Parquet magic `PAR1` but its footer is not valid file metadata.
 ### Requirement: Parquet files from other writers
 The system SHALL read the files of `apache/parquet-testing` listed below
 (written by parquet-mr, Spark, Impala, Arrow C++ and arrow-rs) with the
-values their `*_expect.csv` files or the project's documentation give, for
-every column whose type "Parquet type mapping" supports. Columns of other
+values their `*_expect.csv` files or the project's documentation give, and
+the files of `testdata/writers/` (written by DuckDB, Polars, arrow-rs and
+Spark) with the values they were written with, for every column whose type
+"Parquet type mapping" supports. Columns of other
 types fail on use with category `binding`, as for any file. A damaged file
 SHALL either return correct rows or fail with category `io` (or `binding`
 for an unsupported column type), and SHALL never end the process.
@@ -515,9 +594,65 @@ Fixtures for this requirement are copies of `apache/parquet-testing` files in
 `dict-page-offset-zero`, `empty_data_pages_v1`, `empty_data_pages_v2`,
 `fixed_length_decimal`, `fixed_length_decimal_legacy`, `int32_decimal`,
 `int32_with_null_pages`, `int64_decimal`, `nation.dict-malformed`,
-`nulls.snappy`, `page_v2_empty_compressed`, `rle_boolean_encoding` (all
-`.parquet`) and the `*_expect.csv` files of the delta files; and the
-`.parquet` files at the top level of `bad_data/`.
+`nulls.snappy`, `page_v2_empty_compressed`, `rle_boolean_encoding`,
+`hadoop_lz4_compressed`, `hadoop_lz4_compressed_larger`,
+`non_hadoop_lz4_compressed`, `int32_with_uuid_logical_type`,
+`int96_from_spark` (all `.parquet`) and the `*_expect.csv` files of the
+delta files; and the `.parquet` files at the top level of `bad_data/`.
+
+The files of `testdata/writers/` are written once by `scripts/writers.py`
+(pyarrow 26.0.1, DuckDB 2.0.1, Polars 2.2.0, DataFusion 55.0.0 with
+arrow-rs, pyspark 4.3.0 with parquet-java; Spark's session time zone UTC)
+and checked in. Each holds the same 50 rows: `id` 0 to 49, and, NULL where
+`id % 7 = 3` and otherwise computed from `id` (`i`): `b BOOLEAN` (`i` even),
+`i8 TINYINT` (`i % 100 - 50`), `i16 SMALLINT` (`i * 300 - 7000`), `i32
+INTEGER` (`i * 100000 - 2000000`), `i64 BIGINT` (`i * 10^12 - 10^13`),
+`f32 REAL` (`i / 4`), `f64 DOUBLE` (`i / 8`), `dec DECIMAL(9,2)` (`(i *
+1234 - 30000) / 100`), `decw DECIMAL(30,4)` (`(i * 10^20 + 1) / 10^4`), `s
+VARCHAR` (`'str'`, `i % 5`, then `i % 20` times `x`), `bin BYTEA` (the
+bytes `i`, 0, 255), `d DATE` (2020-01-01 plus `i * 37` days), `ts`
+(2021-03-04 05:06:07 plus `i * 12345` seconds and `i * 17`
+microseconds, without time zone), `tstz` (2021-03-04 05:06:07 UTC plus `i
+* 5` hours, adjusted to UTC), `t TIME` (`i % 24` hours, `i % 60` minutes,
+`i * 7 % 60` seconds, `i` milliseconds; not in Spark's files, Spark has no
+time type) and `l BIGINT[]` (the empty list where `i % 5 = 0`, otherwise
+the first `i % 3 + 1` of `i`, NULL, `i + 1`). The files:
+- `duckdb_snappy` (DuckDB's default), `duckdb_brotli`, `duckdb_v2`
+  (DuckDB's `PARQUET_VERSION v2`: data page v2, `DELTA_BINARY_PACKED`,
+  `DELTA_LENGTH_BYTE_ARRAY`, `BYTE_STREAM_SPLIT`), and `duckdb_extra`:
+  `id`, and, NULL where `id % 7 = 3`, `u UUID` (the MD5 digest of `id`'s
+  text as a UUID) and `iv INTERVAL` (`id` months, `id * 3` days and `id *
+  1001` milliseconds);
+- `polars_zstd` (Polars's default), `polars_brotli`, `polars_lz4` (written
+  as `LZ4_RAW`), `polars_small_groups` (row groups of 8 rows, pages of 64
+  bytes: 7 row groups);
+- `arrowrs_snappy`, `arrowrs_brotli`, `arrowrs_lz4` (the deprecated `LZ4`
+  codec, Hadoop framing);
+- `spark_snappy` (Spark's default: `ts` and `tstz` as `INT96`),
+  `spark_lz4` (`LZ4`, Hadoop framing), `spark_millis` (`ts` and `tstz` as
+  `TIMESTAMP(MILLIS)` adjusted to UTC, truncated to milliseconds),
+  `spark_legacy` (Spark's `writeLegacyFormat`: `PLAIN_DICTIONARY`,
+  two-level lists, decimals as `FIXED_LEN_BYTE_ARRAY`).
+
+#### Scenario: The same values from every writer
+- **WHEN** the session's time zone is `UTC` and, for each file of `testdata/writers/` except `duckdb_extra.parquet`, the query `SELECT count(*), count(b), sum(CASE WHEN b THEN 1 ELSE 0 END), sum(i8), sum(i16), sum(i32), sum(i64), sum(f32), sum(f64), sum(dec), sum(decw), min(s), max(s), sum(length(s)), sum(length(bin)), min(d), max(d), CAST(min(ts) AS VARCHAR), CAST(max(ts) AS VARCHAR), count(l), sum(length(CAST(l AS VARCHAR))) FROM <file>` is executed
+- **THEN** each returns `(50, 43, 22, -1093, 16100, 19700000, 627000000000000, 264.25, 132.125, 143.38, 10570000000000000000.0043, 'str0', 'str4xxxxxxxxxxxxxxxxxxx', 529, 129, '2020-01-01', '2024-12-18', '2021-03-04 05:06:07', '2021-03-11 05:07:52.000833', 43, 335)`, except `spark_millis.parquet`, whose two timestamp texts are `'2021-03-04 05:06:07+00'` and `'2021-03-11 05:07:52+00'`
+
+#### Scenario: Rows from a writer's file
+- **WHEN** the session's time zone is `UTC` and the query `SELECT id, b, i8, f32, dec, decw, s, bin, d, ts, tstz, t, l FROM <file> WHERE id IN (0, 3, 49) ORDER BY id` is executed for `testdata/writers/duckdb_snappy.parquet`, `polars_zstd.parquet` and `arrowrs_lz4.parquet`
+- **THEN** each returns `(0, true, -50, 0.0, -300.00, 0.0001, 'str0', '\x0000ff', '2020-01-01', '2021-03-04 05:06:07', '2021-03-04 05:06:07+00', '00:00:00', '[]')`, `(3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)`, `(49, false, -1, 12.25, 304.66, 490000000000000000.0001, 'str4xxxxxxxxx', '\x3100ff', '2024-12-18', '2021-03-11 05:07:52.000833', '2021-03-14 10:06:07+00', '01:49:43.049', '[49, NULL]')` in that order
+
+#### Scenario: Spark's timestamps
+- **WHEN** the session's time zone is `UTC` and the queries `SELECT id, ts, tstz, typeof(ts), typeof(tstz) FROM 'testdata/writers/spark_snappy.parquet' WHERE id IN (1, 49) ORDER BY id` and the same over `spark_millis.parquet` are executed
+- **THEN** the first returns `(1, '2021-03-04 08:31:52.000017', '2021-03-04 10:06:07', 'TIMESTAMP', 'TIMESTAMP')`, `(49, '2021-03-11 05:07:52.000833', '2021-03-14 10:06:07', 'TIMESTAMP', 'TIMESTAMP')` in that order (`INT96`), and the second `(1, '2021-03-04 08:31:52+00', '2021-03-04 10:06:07+00', 'TIMESTAMP WITH TIME ZONE', 'TIMESTAMP WITH TIME ZONE')`, `(49, '2021-03-11 05:07:52+00', '2021-03-14 10:06:07+00', 'TIMESTAMP WITH TIME ZONE', 'TIMESTAMP WITH TIME ZONE')` in that order
+
+#### Scenario: Pruning with Polars's statistics
+- **WHEN** the query `SELECT count(*), sum(id) FROM 'testdata/writers/polars_small_groups.parquet' WHERE i32 > 1500000 OR s = 'str3'` is executed
+- **THEN** the result is `(12, 512)`, as DuckDB 2.0.1 returns (tested)
+
+#### Scenario: INT96 timestamps beyond the range from Spark
+- **WHEN** the queries `SELECT a FROM 'testdata/parquet-testing/int96_from_spark.parquet'` and `SELECT count(*) FROM 'testdata/parquet-testing/int96_from_spark.parquet'` are executed
+- **THEN** the first fails with category `execution` and a message containing `a` and `out of range` (a value in the year 290000; DuckDB 2.0.1 fails too, tested), and the second returns `(6)`
 
 #### Scenario: Delta-encoded integers from parquet-mr
 - **WHEN** the query `SELECT bitwidth0, bitwidth1, bitwidth63, bitwidth64, int_value FROM 'testdata/parquet-testing/delta_binary_packed.parquet' WHERE int_value = -2070986743 OR int_value = 697406929` is executed

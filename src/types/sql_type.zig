@@ -63,6 +63,10 @@ pub const SqlType = union(enum) {
     timestamptz,
     /// Months, days and microseconds kept apart (`interval.Interval`).
     interval,
+    /// A 128-bit identifier (`i128`): its 16 bytes as a big-endian number
+    /// with the top bit flipped, so signed order is byte order
+    /// (`types/uuid.zig`). A family of its own.
+    uuid,
     /// A type added at runtime.
     added: *const AddedType,
     /// A list of elements of the type pointed to (`INTEGER[]`). Element
@@ -72,7 +76,7 @@ pub const SqlType = union(enum) {
     /// `datetime` holds `DATE`, `TIMESTAMP` and `TIMESTAMP WITH TIME
     /// ZONE`, which combine; `TIME` and `INTERVAL` combine only with
     /// themselves.
-    pub const Family = enum { null, boolean, numeric, text, binary, datetime, time, interval, list };
+    pub const Family = enum { null, boolean, numeric, text, binary, datetime, time, interval, uuid, list };
 
     pub fn family(t: SqlType) Family {
         return switch (t) {
@@ -84,6 +88,7 @@ pub const SqlType = union(enum) {
             .date, .timestamp, .timestamptz => .datetime,
             .time => .time,
             .interval => .interval,
+            .uuid => .uuid,
             .added => |a| a.storage.family(),
             .list => .list,
         };
@@ -161,6 +166,7 @@ pub const SqlType = union(enum) {
             .timestamp => try w.writeAll("TIMESTAMP"),
             .timestamptz => try w.writeAll("TIMESTAMP WITH TIME ZONE"),
             .interval => try w.writeAll("INTERVAL"),
+            .uuid => try w.writeAll("UUID"),
             .added => |a| try w.writeAll(a.name),
             .list => |e| try w.print("{f}[]", .{e.*}),
         }
@@ -182,6 +188,7 @@ pub const SqlType = union(enum) {
             .date => .i32,
             .time, .timestamp, .timestamptz => .i64,
             .interval => .interval,
+            .uuid => .i128,
             .added => |a| a.storage.physical(),
             .list => .list,
         };
@@ -282,6 +289,7 @@ test "type names" {
     try expectName("TIMESTAMP", .timestamp);
     try expectName("TIMESTAMP WITH TIME ZONE", .timestamptz);
     try expectName("INTERVAL", .interval);
+    try expectName("UUID", .uuid);
 }
 
 test "physical representation" {
@@ -299,6 +307,7 @@ test "physical representation" {
     try testing.expectEqual(Physical.i64, (SqlType{ .timestamp = {} }).physical());
     try testing.expectEqual(Physical.i64, (SqlType{ .timestamptz = {} }).physical());
     try testing.expectEqual(Physical.interval, (SqlType{ .interval = {} }).physical());
+    try testing.expectEqual(Physical.i128, (SqlType{ .uuid = {} }).physical());
 }
 
 test "added types" {
@@ -389,6 +398,11 @@ test "common types" {
         .{ .a = .bytea, .b = .varchar, .want = null },
         .{ .a = .varchar, .b = .bytea, .want = null },
         .{ .a = .bigint, .b = .bytea, .want = null },
+        .{ .a = .uuid, .b = .uuid, .want = .uuid },
+        .{ .a = .null, .b = .uuid, .want = .uuid },
+        .{ .a = .uuid, .b = .varchar, .want = null },
+        .{ .a = .uuid, .b = .bytea, .want = null },
+        .{ .a = decimal(38, 0), .b = .uuid, .want = null },
     };
     for (cases) |case| {
         const got = commonType(case.a, case.b);

@@ -1,0 +1,129 @@
+# spec: openspec/specs/parquet-reader/spec.md — Parquet files from other writers (testdata/writers/, Spark's INT96)
+
+statement ok
+SET TimeZone = 'UTC'
+
+# Scenario: The same values from every writer
+
+query IIRIIIRRRRRTTRR??TTIR
+SELECT count(*), count(b), sum(CASE WHEN b THEN 1 ELSE 0 END), sum(i8), sum(i16), sum(i32), sum(i64), sum(f32), sum(f64), sum(dec), sum(decw), min(s), max(s), sum(length(s)), sum(length(bin)), min(d), max(d), CAST(min(ts) AS VARCHAR), CAST(max(ts) AS VARCHAR), count(l), sum(length(CAST(l AS VARCHAR))) FROM 'testdata/writers/duckdb_snappy.parquet'
+----
+50 43 22 -1093 16100 19700000 627000000000000 264.25 132.125 143.38 10570000000000000000.0043 str0 str4xxxxxxxxxxxxxxxxxxx 529 129 2020-01-01 2024-12-18 2021-03-04 05:06:07 2021-03-11 05:07:52.000833 43 335
+
+query IIRIIIRRRRRTTRR??TTIR
+SELECT count(*), count(b), sum(CASE WHEN b THEN 1 ELSE 0 END), sum(i8), sum(i16), sum(i32), sum(i64), sum(f32), sum(f64), sum(dec), sum(decw), min(s), max(s), sum(length(s)), sum(length(bin)), min(d), max(d), CAST(min(ts) AS VARCHAR), CAST(max(ts) AS VARCHAR), count(l), sum(length(CAST(l AS VARCHAR))) FROM 'testdata/writers/duckdb_brotli.parquet'
+----
+50 43 22 -1093 16100 19700000 627000000000000 264.25 132.125 143.38 10570000000000000000.0043 str0 str4xxxxxxxxxxxxxxxxxxx 529 129 2020-01-01 2024-12-18 2021-03-04 05:06:07 2021-03-11 05:07:52.000833 43 335
+
+query IIRIIIRRRRRTTRR??TTIR
+SELECT count(*), count(b), sum(CASE WHEN b THEN 1 ELSE 0 END), sum(i8), sum(i16), sum(i32), sum(i64), sum(f32), sum(f64), sum(dec), sum(decw), min(s), max(s), sum(length(s)), sum(length(bin)), min(d), max(d), CAST(min(ts) AS VARCHAR), CAST(max(ts) AS VARCHAR), count(l), sum(length(CAST(l AS VARCHAR))) FROM 'testdata/writers/duckdb_v2.parquet'
+----
+50 43 22 -1093 16100 19700000 627000000000000 264.25 132.125 143.38 10570000000000000000.0043 str0 str4xxxxxxxxxxxxxxxxxxx 529 129 2020-01-01 2024-12-18 2021-03-04 05:06:07 2021-03-11 05:07:52.000833 43 335
+
+query IIRIIIRRRRRTTRR??TTIR
+SELECT count(*), count(b), sum(CASE WHEN b THEN 1 ELSE 0 END), sum(i8), sum(i16), sum(i32), sum(i64), sum(f32), sum(f64), sum(dec), sum(decw), min(s), max(s), sum(length(s)), sum(length(bin)), min(d), max(d), CAST(min(ts) AS VARCHAR), CAST(max(ts) AS VARCHAR), count(l), sum(length(CAST(l AS VARCHAR))) FROM 'testdata/writers/polars_zstd.parquet'
+----
+50 43 22 -1093 16100 19700000 627000000000000 264.25 132.125 143.38 10570000000000000000.0043 str0 str4xxxxxxxxxxxxxxxxxxx 529 129 2020-01-01 2024-12-18 2021-03-04 05:06:07 2021-03-11 05:07:52.000833 43 335
+
+query IIRIIIRRRRRTTRR??TTIR
+SELECT count(*), count(b), sum(CASE WHEN b THEN 1 ELSE 0 END), sum(i8), sum(i16), sum(i32), sum(i64), sum(f32), sum(f64), sum(dec), sum(decw), min(s), max(s), sum(length(s)), sum(length(bin)), min(d), max(d), CAST(min(ts) AS VARCHAR), CAST(max(ts) AS VARCHAR), count(l), sum(length(CAST(l AS VARCHAR))) FROM 'testdata/writers/polars_brotli.parquet'
+----
+50 43 22 -1093 16100 19700000 627000000000000 264.25 132.125 143.38 10570000000000000000.0043 str0 str4xxxxxxxxxxxxxxxxxxx 529 129 2020-01-01 2024-12-18 2021-03-04 05:06:07 2021-03-11 05:07:52.000833 43 335
+
+query IIRIIIRRRRRTTRR??TTIR
+SELECT count(*), count(b), sum(CASE WHEN b THEN 1 ELSE 0 END), sum(i8), sum(i16), sum(i32), sum(i64), sum(f32), sum(f64), sum(dec), sum(decw), min(s), max(s), sum(length(s)), sum(length(bin)), min(d), max(d), CAST(min(ts) AS VARCHAR), CAST(max(ts) AS VARCHAR), count(l), sum(length(CAST(l AS VARCHAR))) FROM 'testdata/writers/polars_lz4.parquet'
+----
+50 43 22 -1093 16100 19700000 627000000000000 264.25 132.125 143.38 10570000000000000000.0043 str0 str4xxxxxxxxxxxxxxxxxxx 529 129 2020-01-01 2024-12-18 2021-03-04 05:06:07 2021-03-11 05:07:52.000833 43 335
+
+query IIRIIIRRRRRTTRR??TTIR
+SELECT count(*), count(b), sum(CASE WHEN b THEN 1 ELSE 0 END), sum(i8), sum(i16), sum(i32), sum(i64), sum(f32), sum(f64), sum(dec), sum(decw), min(s), max(s), sum(length(s)), sum(length(bin)), min(d), max(d), CAST(min(ts) AS VARCHAR), CAST(max(ts) AS VARCHAR), count(l), sum(length(CAST(l AS VARCHAR))) FROM 'testdata/writers/polars_small_groups.parquet'
+----
+50 43 22 -1093 16100 19700000 627000000000000 264.25 132.125 143.38 10570000000000000000.0043 str0 str4xxxxxxxxxxxxxxxxxxx 529 129 2020-01-01 2024-12-18 2021-03-04 05:06:07 2021-03-11 05:07:52.000833 43 335
+
+query IIRIIIRRRRRTTRR??TTIR
+SELECT count(*), count(b), sum(CASE WHEN b THEN 1 ELSE 0 END), sum(i8), sum(i16), sum(i32), sum(i64), sum(f32), sum(f64), sum(dec), sum(decw), min(s), max(s), sum(length(s)), sum(length(bin)), min(d), max(d), CAST(min(ts) AS VARCHAR), CAST(max(ts) AS VARCHAR), count(l), sum(length(CAST(l AS VARCHAR))) FROM 'testdata/writers/arrowrs_snappy.parquet'
+----
+50 43 22 -1093 16100 19700000 627000000000000 264.25 132.125 143.38 10570000000000000000.0043 str0 str4xxxxxxxxxxxxxxxxxxx 529 129 2020-01-01 2024-12-18 2021-03-04 05:06:07 2021-03-11 05:07:52.000833 43 335
+
+query IIRIIIRRRRRTTRR??TTIR
+SELECT count(*), count(b), sum(CASE WHEN b THEN 1 ELSE 0 END), sum(i8), sum(i16), sum(i32), sum(i64), sum(f32), sum(f64), sum(dec), sum(decw), min(s), max(s), sum(length(s)), sum(length(bin)), min(d), max(d), CAST(min(ts) AS VARCHAR), CAST(max(ts) AS VARCHAR), count(l), sum(length(CAST(l AS VARCHAR))) FROM 'testdata/writers/arrowrs_brotli.parquet'
+----
+50 43 22 -1093 16100 19700000 627000000000000 264.25 132.125 143.38 10570000000000000000.0043 str0 str4xxxxxxxxxxxxxxxxxxx 529 129 2020-01-01 2024-12-18 2021-03-04 05:06:07 2021-03-11 05:07:52.000833 43 335
+
+query IIRIIIRRRRRTTRR??TTIR
+SELECT count(*), count(b), sum(CASE WHEN b THEN 1 ELSE 0 END), sum(i8), sum(i16), sum(i32), sum(i64), sum(f32), sum(f64), sum(dec), sum(decw), min(s), max(s), sum(length(s)), sum(length(bin)), min(d), max(d), CAST(min(ts) AS VARCHAR), CAST(max(ts) AS VARCHAR), count(l), sum(length(CAST(l AS VARCHAR))) FROM 'testdata/writers/arrowrs_lz4.parquet'
+----
+50 43 22 -1093 16100 19700000 627000000000000 264.25 132.125 143.38 10570000000000000000.0043 str0 str4xxxxxxxxxxxxxxxxxxx 529 129 2020-01-01 2024-12-18 2021-03-04 05:06:07 2021-03-11 05:07:52.000833 43 335
+
+query IIRIIIRRRRRTTRR??TTIR
+SELECT count(*), count(b), sum(CASE WHEN b THEN 1 ELSE 0 END), sum(i8), sum(i16), sum(i32), sum(i64), sum(f32), sum(f64), sum(dec), sum(decw), min(s), max(s), sum(length(s)), sum(length(bin)), min(d), max(d), CAST(min(ts) AS VARCHAR), CAST(max(ts) AS VARCHAR), count(l), sum(length(CAST(l AS VARCHAR))) FROM 'testdata/writers/spark_snappy.parquet'
+----
+50 43 22 -1093 16100 19700000 627000000000000 264.25 132.125 143.38 10570000000000000000.0043 str0 str4xxxxxxxxxxxxxxxxxxx 529 129 2020-01-01 2024-12-18 2021-03-04 05:06:07 2021-03-11 05:07:52.000833 43 335
+
+query IIRIIIRRRRRTTRR??TTIR
+SELECT count(*), count(b), sum(CASE WHEN b THEN 1 ELSE 0 END), sum(i8), sum(i16), sum(i32), sum(i64), sum(f32), sum(f64), sum(dec), sum(decw), min(s), max(s), sum(length(s)), sum(length(bin)), min(d), max(d), CAST(min(ts) AS VARCHAR), CAST(max(ts) AS VARCHAR), count(l), sum(length(CAST(l AS VARCHAR))) FROM 'testdata/writers/spark_lz4.parquet'
+----
+50 43 22 -1093 16100 19700000 627000000000000 264.25 132.125 143.38 10570000000000000000.0043 str0 str4xxxxxxxxxxxxxxxxxxx 529 129 2020-01-01 2024-12-18 2021-03-04 05:06:07 2021-03-11 05:07:52.000833 43 335
+
+query IIRIIIRRRRRTTRR??TTIR
+SELECT count(*), count(b), sum(CASE WHEN b THEN 1 ELSE 0 END), sum(i8), sum(i16), sum(i32), sum(i64), sum(f32), sum(f64), sum(dec), sum(decw), min(s), max(s), sum(length(s)), sum(length(bin)), min(d), max(d), CAST(min(ts) AS VARCHAR), CAST(max(ts) AS VARCHAR), count(l), sum(length(CAST(l AS VARCHAR))) FROM 'testdata/writers/spark_millis.parquet'
+----
+50 43 22 -1093 16100 19700000 627000000000000 264.25 132.125 143.38 10570000000000000000.0043 str0 str4xxxxxxxxxxxxxxxxxxx 529 129 2020-01-01 2024-12-18 2021-03-04 05:06:07+00 2021-03-11 05:07:52+00 43 335
+
+query IIRIIIRRRRRTTRR??TTIR
+SELECT count(*), count(b), sum(CASE WHEN b THEN 1 ELSE 0 END), sum(i8), sum(i16), sum(i32), sum(i64), sum(f32), sum(f64), sum(dec), sum(decw), min(s), max(s), sum(length(s)), sum(length(bin)), min(d), max(d), CAST(min(ts) AS VARCHAR), CAST(max(ts) AS VARCHAR), count(l), sum(length(CAST(l AS VARCHAR))) FROM 'testdata/writers/spark_legacy.parquet'
+----
+50 43 22 -1093 16100 19700000 627000000000000 264.25 132.125 143.38 10570000000000000000.0043 str0 str4xxxxxxxxxxxxxxxxxxx 529 129 2020-01-01 2024-12-18 2021-03-04 05:06:07 2021-03-11 05:07:52.000833 43 335
+
+# Scenario: Rows from a writer's file
+
+query I?IRRRTT?????
+SELECT id, b, i8, f32, dec, decw, s, bin, d, ts, tstz, t, l FROM 'testdata/writers/duckdb_snappy.parquet' WHERE id IN (0, 3, 49) ORDER BY id
+----
+0 true -50 0.0 -300.00 0.0001 str0 \x0000ff 2020-01-01 2021-03-04 05:06:07 2021-03-04 05:06:07+00 00:00:00 []
+3 NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
+49 false -1 12.25 304.66 490000000000000000.0001 str4xxxxxxxxx \x3100ff 2024-12-18 2021-03-11 05:07:52.000833 2021-03-14 10:06:07+00 01:49:43.049 [49, NULL]
+
+query I?IRRRTT?????
+SELECT id, b, i8, f32, dec, decw, s, bin, d, ts, tstz, t, l FROM 'testdata/writers/polars_zstd.parquet' WHERE id IN (0, 3, 49) ORDER BY id
+----
+0 true -50 0.0 -300.00 0.0001 str0 \x0000ff 2020-01-01 2021-03-04 05:06:07 2021-03-04 05:06:07+00 00:00:00 []
+3 NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
+49 false -1 12.25 304.66 490000000000000000.0001 str4xxxxxxxxx \x3100ff 2024-12-18 2021-03-11 05:07:52.000833 2021-03-14 10:06:07+00 01:49:43.049 [49, NULL]
+
+query I?IRRRTT?????
+SELECT id, b, i8, f32, dec, decw, s, bin, d, ts, tstz, t, l FROM 'testdata/writers/arrowrs_lz4.parquet' WHERE id IN (0, 3, 49) ORDER BY id
+----
+0 true -50 0.0 -300.00 0.0001 str0 \x0000ff 2020-01-01 2021-03-04 05:06:07 2021-03-04 05:06:07+00 00:00:00 []
+3 NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
+49 false -1 12.25 304.66 490000000000000000.0001 str4xxxxxxxxx \x3100ff 2024-12-18 2021-03-11 05:07:52.000833 2021-03-14 10:06:07+00 01:49:43.049 [49, NULL]
+
+# Scenario: Spark's timestamps
+query I??TT
+SELECT id, ts, tstz, typeof(ts), typeof(tstz) FROM 'testdata/writers/spark_snappy.parquet' WHERE id IN (1, 49) ORDER BY id
+----
+1 2021-03-04 08:31:52.000017 2021-03-04 10:06:07 TIMESTAMP TIMESTAMP
+49 2021-03-11 05:07:52.000833 2021-03-14 10:06:07 TIMESTAMP TIMESTAMP
+
+query I??TT
+SELECT id, ts, tstz, typeof(ts), typeof(tstz) FROM 'testdata/writers/spark_millis.parquet' WHERE id IN (1, 49) ORDER BY id
+----
+1 2021-03-04 08:31:52+00 2021-03-04 10:06:07+00 TIMESTAMP WITH TIME ZONE TIMESTAMP WITH TIME ZONE
+49 2021-03-11 05:07:52+00 2021-03-14 10:06:07+00 TIMESTAMP WITH TIME ZONE TIMESTAMP WITH TIME ZONE
+
+# Scenario: Pruning with Polars's statistics
+# (as DuckDB 2.0.1 returns, tested)
+query IR
+SELECT count(*), sum(id) FROM 'testdata/writers/polars_small_groups.parquet' WHERE i32 > 1500000 OR s = 'str3'
+----
+12 512
+
+# Scenario: INT96 timestamps beyond the range from Spark
+# (a value in the year 290000; DuckDB 2.0.1 fails too, tested)
+query error Error \[execution\]: .*"a".*out of range
+SELECT a FROM 'testdata/parquet-testing/int96_from_spark.parquet'
+
+query I
+SELECT count(*) FROM 'testdata/parquet-testing/int96_from_spark.parquet'
+----
+6

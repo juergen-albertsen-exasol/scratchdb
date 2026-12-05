@@ -1,0 +1,64 @@
+# spec: openspec/specs/sql-types/spec.md — UUID type
+
+# Scenario: Comparing and sorting UUIDs
+# (PostgreSQL 18 and DuckDB 2.0.1 order the same way)
+query ?
+SELECT u FROM (VALUES (CAST('ffffffff-ffff-ffff-ffff-ffffffffffff' AS UUID)), ('80000000-0000-0000-0000-000000000000'), (NULL), ('7fffffff-ffff-ffff-ffff-ffffffffffff'), ('00000000-0000-0000-0000-000000000000')) AS t(u) ORDER BY u
+----
+00000000-0000-0000-0000-000000000000
+7fffffff-ffff-ffff-ffff-ffffffffffff
+80000000-0000-0000-0000-000000000000
+ffffffff-ffff-ffff-ffff-ffffffffffff
+NULL
+
+# Scenario: Literals adapt to UUID
+query ?????
+SELECT u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' AS a, u < 'b0000000-0000-0000-0000-000000000000' AS b, u IN ('a0eebc999c0b4ef8bb6d6bb9bd380a11', NULL) AS c, u = NULL AS d, coalesce(NULL, u) AS e FROM (VALUES (CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID))) AS t(u)
+----
+true true true NULL a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+
+# Scenario: Grouping, joining and aggregating UUIDs
+query ?I
+SELECT u, count(*) AS c FROM (VALUES (CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID)), ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'), ('00000000-0000-0000-0000-000000000001')) AS t(u) GROUP BY u ORDER BY u
+----
+00000000-0000-0000-0000-000000000001 1
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 2
+
+query I
+SELECT k FROM (VALUES (CAST('00000000-0000-0000-0000-000000000001' AS UUID), 1), ('00000000-0000-0000-0000-000000000002', 2)) AS a(u, k) JOIN (VALUES (CAST('00000000-0000-0000-0000-000000000002' AS UUID))) AS b(u) USING (u)
+----
+2
+
+query ??II
+SELECT min(u) AS lo, max(u) AS hi, count(u) AS n, count(DISTINCT u) AS d FROM 'testdata/uuid.parquet'
+----
+00000000-0000-0000-0000-000000000000 ffffffff-ffff-ffff-ffff-ffffffffffff 4 3
+
+# Scenario: UUID casts
+query T?T
+SELECT CAST(CAST('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' AS UUID) AS VARCHAR) AS a, CAST(CAST(NULL AS VARCHAR) AS UUID) AS b, 'id: ' || CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID) AS c
+----
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 NULL id: a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+
+statement error Error \[type\]: .*BIGINT.*UUID
+SELECT CAST(1 AS UUID)
+
+statement error Error \[type\]: .*UUID.*BYTEA
+SELECT CAST(CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID) AS BYTEA)
+
+statement error Error \[type\]: .*BYTEA.*UUID
+SELECT CAST(X'00' AS UUID)
+
+# Scenario: UUIDs and other types do not mix
+# (PostgreSQL 18 refuses this too; DuckDB 2.0.1 compares them, tested)
+statement error Error \[type\]: .*(UUID.*VARCHAR|VARCHAR.*UUID).*CAST
+SELECT u = s FROM (VALUES (CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID), 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')) AS t(u, s)
+
+statement error Error \[type\]: .*(UUID.*BIGINT|BIGINT.*UUID)
+SELECT CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID) = 1
+
+statement error Error \[type\]:
+SELECT CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID) + 1
+
+statement error Error \[type\]:
+SELECT upper(CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID))

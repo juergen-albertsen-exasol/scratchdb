@@ -67,6 +67,7 @@ const builtins = [_]Builtin{
     .{ .name = "TIMESTAMP WITH TIME ZONE", .type = .timestamptz, .params = .no_precision },
     .{ .name = "TIMESTAMPTZ", .type = .timestamptz, .params = .no_precision },
     .{ .name = "INTERVAL", .type = .interval },
+    .{ .name = "UUID", .type = .uuid },
 };
 
 /// Names of types scratchdb does not have, refused with a hint to the type
@@ -259,7 +260,7 @@ test "every built-in name and alias" {
         .{ "TIMESTAMP WITHOUT TIME ZONE", .timestamp }, .{ "DATETIME", .timestamp },
         .{ "INTERVAL", .interval },                     .{ "BYTEA", .bytea },
         .{ "BLOB", .bytea },                            .{ "VARBINARY", .bytea },
-        .{ "BINARY", .bytea },
+        .{ "BINARY", .bytea },                          .{ "UUID", .uuid },
     };
     for (cases) |c| try expectType(&r, c[1], c[0], none);
     try expectType(&r, sql_type.decimal(10, 2), "DECIMAL", &.{ 10, 2 });

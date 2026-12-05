@@ -1,0 +1,84 @@
+# spec: openspec/specs/parquet-reader/spec.md — Parquet encodings and codecs (Brotli, the deprecated LZ4 codec, unsupported codecs)
+
+# Scenario: Unsupported codec
+query error Error \[io\]: .*people_lzo\.parquet.*LZO
+SELECT name FROM 'testdata/people_lzo.parquet'
+
+query II
+SELECT id, age FROM 'testdata/people_lzo.parquet'
+----
+1 34
+2 NULL
+3 27
+
+# Scenario: Brotli pages
+query ITI
+SELECT id, name, age FROM 'testdata/people_brotli.parquet'
+----
+1 alice 34
+2 bob NULL
+3 carol 27
+
+query IIRR
+SELECT count(*), count(s), sum(n), sum(length(s)) FROM 'testdata/many_rows.parquet'
+----
+5000 4285 12497500 66176
+
+query IIRR
+SELECT count(*), count(s), sum(n), sum(length(s)) FROM 'testdata/brotli_long.parquet'
+----
+5000 4285 12497500 66176
+
+query IT
+SELECT n, s FROM 'testdata/brotli_long.parquet' WHERE n IN (0, 1, 3, 2999, 3000, 4999)
+----
+0 NULL
+1 value 1
+3 value 3 with a long tail
+2999 value 2999
+3000 value 3000 with a long tail
+4999 value 4999
+
+# Scenario: The deprecated LZ4 codec
+# (c1 has no string annotation, so it is BYTEA)
+query ITR
+SELECT c0, c1, v11 FROM 'testdata/parquet-testing/hadoop_lz4_compressed.parquet'
+----
+1593604800 \x616263 42.0
+1593604800 \x646566 7.7
+1593604801 \x616263 42.125
+1593604801 \x646566 7.7
+
+query ITR
+SELECT c0, c1, v11 FROM 'testdata/parquet-testing/non_hadoop_lz4_compressed.parquet'
+----
+1593604800 \x616263 42.0
+1593604800 \x646566 7.7
+1593604801 \x616263 42.125
+1593604801 \x646566 7.7
+
+# (as DuckDB 2.0.1 returns, tested)
+query IITT
+SELECT count(*), count(a), min(a), max(a) FROM 'testdata/parquet-testing/hadoop_lz4_compressed_larger.parquet'
+----
+10000 10000 00087de7-10df-4979-94cf-79279f9745ce ffffe6a0-e0c0-4e65-a9d4-f7f4c176aea2
+
+# Scenario: Damaged compressed pages
+# Each column fails with io (none of them happens to decode), and the
+# session stays usable.
+statement error Error \[io\]: .*brotli_damaged\.parquet
+SELECT id FROM 'testdata/brotli_damaged.parquet'
+
+statement error Error \[io\]: .*brotli_damaged\.parquet
+SELECT name FROM 'testdata/brotli_damaged.parquet'
+
+statement error Error \[io\]: .*brotli_damaged\.parquet
+SELECT age FROM 'testdata/brotli_damaged.parquet'
+
+statement error Error \[io\]: .*lz4_damaged\.parquet
+SELECT a FROM 'testdata/lz4_damaged.parquet'
+
+query I
+SELECT 1
+----
+1

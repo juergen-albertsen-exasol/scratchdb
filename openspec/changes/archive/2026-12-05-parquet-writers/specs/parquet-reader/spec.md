@@ -493,7 +493,7 @@ the first `i % 3 + 1` of `i`, NULL, `i + 1`). The files:
   1001` milliseconds);
 - `polars_zstd` (Polars's default), `polars_brotli`, `polars_lz4` (written
   as `LZ4_RAW`), `polars_small_groups` (row groups of 8 rows, pages of 64
-  bytes: 119 row groups in all);
+  bytes: 7 row groups);
 - `arrowrs_snappy`, `arrowrs_brotli`, `arrowrs_lz4` (the deprecated `LZ4`
   codec, Hadoop framing);
 - `spark_snappy` (Spark's default: `ts` and `tstz` as `INT96`),

@@ -109,15 +109,15 @@ the next wider signed type: `UINT_8` as `SMALLINT` ... `UINT_64` as
 adjusted to UTC, and the legacy `TIMESTAMP_MILLIS`/`TIMESTAMP_MICROS`, are
 `TIMESTAMP WITH TIME ZONE`, times adjusted to UTC their UTC `TIME`),
 Impala's `INT96` timestamps, binary data (`BYTE_ARRAY` without a string
-annotation, as `BYTEA`) and lists of any of these, also nested (`LIST`
+annotation, as `BYTEA`), `UUID`, `INTERVAL` and lists of any of these, also nested (`LIST`
 columns in the standard and the legacy forms, as `INTEGER[]`,
 `VARCHAR[][]`, ...) are read, in data pages of version 1 or 2,
 with every current Parquet encoding (`PLAIN`, dictionary, `RLE` booleans,
 `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`,
-`BYTE_STREAM_SPLIT`), uncompressed or compressed with Snappy, gzip, zstd
-or `LZ4_RAW`. Other column types (structs, maps, lists of them) are an
-error only when a query uses them; Brotli, the deprecated Hadoop-framed
-LZ4, LZO and the `ALP` encoding are not read. Lists can be selected,
+`BYTE_STREAM_SPLIT`), uncompressed or compressed with Snappy, gzip, zstd,
+Brotli, `LZ4_RAW` or the deprecated `LZ4` (Hadoop-framed or raw). Other
+column types (structs, maps, lists of them) are an error only when a
+query uses them; LZO and the `ALP` encoding are not read. Lists can be selected,
 carried through filters, joins, sorts, subqueries and window value
 functions, counted, tested with `IS NULL` and cast to `VARCHAR` (their
 text is the SQL literal form, `[1, NULL]`, `['a', 'it''s']`; JSON output
@@ -128,6 +128,12 @@ Binary strings are `BYTEA` (also `BLOB`, `VARBINARY`, `BINARY`), written
 `X'AB01'` or cast from text (`'\xab01'::BYTEA` reads hex, other text its
 UTF-8 bytes) and shown as PostgreSQL does, `\xab01`; they compare byte by
 byte, concatenate with `||` and have a `length`.
+
+`UUID` values are written as text (`'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::UUID`,
+in either case, with or without hyphens after groups of four digits or
+braces) and shown in lower case, grouped 8-4-4-4-12. They compare, sort,
+group and join in the order of their bytes; a quoted literal next to a
+`UUID` becomes one, and they cast only to and from `VARCHAR`.
 
 Extensions add scalar and aggregate functions from a shared library:
 `LOAD '<path>'` loads an extension file (by convention `name.sdbx`; the path

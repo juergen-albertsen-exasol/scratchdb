@@ -688,22 +688,32 @@ def get_field(fields, field: int):
     return next((f for f in fields if f[0] == field), None)
 
 
-def rewrite_footer(path: pathlib.Path, change) -> None:
-    """Decodes the footer's FileMetaData, lets `change` edit its schema
-    elements (SchemaElement field lists, by column name), writes it back."""
+def rewrite_meta(path: pathlib.Path, change) -> None:
+    """Decodes the footer's FileMetaData, lets `change` edit its field list,
+    writes it back."""
     data = path.read_bytes()
     assert data[-4:] == b"PAR1"
     length = struct.unpack("<I", data[-8:-4])[0]
     start = len(data) - 8 - length
     meta, end = thrift_struct(data, start)
     assert end == len(data) - 8
-    _, schema = get_field(meta, 2)[2]  # schema: list<SchemaElement>
-    for element in schema:
-        name = get_field(element, 4)
-        if name is not None:
-            change(name[2].decode(), element)
+    change(meta)
     footer = thrift_encode_struct(meta)
     path.write_bytes(data[:start] + footer + struct.pack("<I", len(footer)) + b"PAR1")
+
+
+def rewrite_footer(path: pathlib.Path, change) -> None:
+    """Lets `change` edit the footer's schema elements (SchemaElement field
+    lists, by column name)."""
+
+    def schema(meta) -> None:
+        _, elements = get_field(meta, 2)[2]  # schema: list<SchemaElement>
+        for element in elements:
+            name = get_field(element, 4)
+            if name is not None:
+                change(name[2].decode(), element)
+
+    rewrite_meta(path, schema)
 
 
 def zoned_footer(name: str, element) -> None:
@@ -733,6 +743,78 @@ def zoneinfo(out: pathlib.Path) -> None:
     isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt = struct.unpack(">6I", fat[20:44])
     v1_len = 44 + timecnt * 5 + typecnt * 6 + charcnt + leapcnt * 8 + isstdcnt + isutcnt
     (target / "Test/NoFooter").write_bytes(fat[:4] + b"\0" + fat[5:v1_len])
+
+
+def uuid_table() -> pa.Table:
+    u = lambda text: bytes.fromhex(text.replace("-", ""))
+    a = u("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
+    values = [a, u("00000000-0000-0000-0000-000000000000"), u("ffffffff-ffff-ffff-ffff-ffffffffffff"), None, a]
+    return pa.table(
+        {"n": pa.array([1, 2, 3, 4, 5], pa.int64()), "u": pa.array(values, pa.uuid())},
+        schema=pa.schema([pa.field("n", pa.int64(), nullable=False), pa.field("u", pa.uuid())]),
+    )
+
+
+def interval_table(rows) -> pa.Table:
+    """`rows` of (months, days, milliseconds) or None, as Parquet INTERVAL
+    values: three unsigned 32-bit little-endian integers. Written as
+    fixed_size_binary(12); `interval_footer` adds the converted type."""
+    values = [None if r is None else struct.pack("<3I", *r) for r in rows]
+    return pa.table(
+        {"n": pa.array(range(1, len(rows) + 1), pa.int64()), "iv": pa.array(values, pa.binary(12))},
+        schema=pa.schema([pa.field("n", pa.int64(), nullable=False), pa.field("iv", pa.binary(12))]),
+    )
+
+
+def interval_footer(name: str, element) -> None:
+    if name == "iv":
+        # converted_type (6) INTERVAL (21), kept in field order.
+        assert get_field(element, 6) is None and get_field(element, 10) is None
+        element.append([6, T_I32, 21])
+        element.sort(key=lambda f: f[0])
+
+
+def lzo_footer(meta) -> None:
+    """The codec (4) of the `name` column chunk's ColumnMetaData becomes LZO (3)."""
+    _, groups = get_field(meta, 4)[2]  # row_groups: list<RowGroup>
+    for group in groups:
+        _, chunks = get_field(group, 1)[2]  # columns: list<ColumnChunk>
+        for chunk in chunks:
+            column = get_field(chunk, 3)[2]  # meta_data: ColumnMetaData
+            _, path = get_field(column, 3)[2]  # path_in_schema
+            if path == [b"name"]:
+                get_field(column, 4)[2] = 3
+
+
+def damage_pages(path: pathlib.Path) -> None:
+    """Overwrites the compressed bytes of every page after their first byte
+    with 0xAB; page headers and footer stay intact."""
+    meta = pq.ParquetFile(path).metadata
+    data = bytearray(path.read_bytes())
+    for g in range(meta.num_row_groups):
+        for c in range(meta.num_columns):
+            col = meta.row_group(g).column(c)
+            pos = col.data_page_offset
+            if col.has_dictionary_page and col.dictionary_page_offset:
+                pos = min(pos, col.dictionary_page_offset)
+            end = pos + col.total_compressed_size
+            while pos < end:
+                header, body = thrift_struct(bytes(data), pos)
+                size = get_field(header, 3)[2]  # compressed_page_size
+                data[body + 1 : body + size] = b"\xab" * max(size - 1, 0)
+                pos = body + size
+    path.write_bytes(bytes(data))
+
+
+def damage_middle(source: pathlib.Path, target: pathlib.Path) -> None:
+    """A copy of `source` with the middle third of its first column chunk
+    overwritten with 0xAB."""
+    col = pq.ParquetFile(source).metadata.row_group(0).column(0)
+    data = bytearray(source.read_bytes())
+    start = col.data_page_offset + col.total_compressed_size // 3
+    n = col.total_compressed_size // 3
+    data[start : start + n] = b"\xab" * n
+    target.write_bytes(bytes(data))
 
 
 def main() -> None:
@@ -843,6 +925,26 @@ def main() -> None:
     write(out, "list_widen/2.parquet", one_column("l", [[2**63 - 1]], list_of(pa.int64())))
     write(out, "list_clash/1.parquet", one_column("l", [[1]], list_of(pa.int32())))
     write(out, "list_clash/2.parquet", one_column("l", [1], pa.int32()))
+    write(out, "uuid.parquet", uuid_table())
+    write(out, "interval.parquet", interval_table([(1, 2, 3000), (0, 0, 0), (14, 0, 86400000), (0, 0, 4294967295), None]))
+    rewrite_footer(out / "interval.parquet", interval_footer)
+    write(out, "interval_range.parquet", interval_table([(1, 0, 0), (2147483648, 0, 0)]))
+    rewrite_footer(out / "interval_range.parquet", interval_footer)
+    write(
+        out,
+        "brotli_long.parquet",
+        many_rows(),
+        row_group_size=3000,
+        data_page_size=1024,
+        write_batch_size=128,
+        compression="brotli",
+        compression_level=11,
+    )
+    shutil.copyfile(out / "people_uncompressed.parquet", out / "people_lzo.parquet")
+    rewrite_meta(out / "people_lzo.parquet", lzo_footer)
+    shutil.copyfile(out / "people_brotli.parquet", out / "brotli_damaged.parquet")
+    damage_pages(out / "brotli_damaged.parquet")
+    damage_middle(out / "parquet-testing/hadoop_lz4_compressed_larger.parquet", out / "lz4_damaged.parquet")
     zoneinfo(out)
     (out / "not_parquet.parquet").write_bytes(b"this is plain text, not a Parquet file\n")
     (out / "corrupt.parquet").write_bytes(corrupt())

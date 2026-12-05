@@ -14,6 +14,7 @@ const types = @import("../types.zig");
 const thrift = @import("thrift.zig");
 const metadata = @import("metadata.zig");
 const codec = @import("codec.zig");
+const brotli_mod = @import("brotli.zig");
 const levels = @import("levels.zig");
 const delta = @import("delta.zig");
 const dictionary = @import("dictionary.zig");
@@ -137,6 +138,7 @@ pub const Values = union(enum) {
     f32: []f32,
     f64: []f64,
     string: []StringView,
+    interval: []types.Interval,
 };
 
 /// Where a column reader puts values: a validity bitmap (bits set for
@@ -275,6 +277,11 @@ const Kind = enum {
     int32_time_ms,
     int64_temporal,
     int96_ts,
+    /// `FIXED_LEN_BYTE_ARRAY(16)` `UUID`s (`types.uuid.fromBytes`) and
+    /// `FIXED_LEN_BYTE_ARRAY(12)` intervals (months, days, milliseconds;
+    /// months and days range-checked).
+    flba_uuid,
+    flba_interval,
 
     fn physical(k: Kind) metadata.PhysicalType {
         return switch (k) {
@@ -285,7 +292,7 @@ const Kind = enum {
             .float, .float_double => .float,
             .double => .double,
             .string, .bytes => .byte_array,
-            .flba_dec64, .flba_dec128, .flba_bytes => .fixed_len_byte_array,
+            .flba_dec64, .flba_dec128, .flba_bytes, .flba_uuid, .flba_interval => .fixed_len_byte_array,
             .int32_date, .int32_date_ts, .int32_time_ms => .int32,
             .int64_temporal => .int64,
             .int96_ts => .int96,
@@ -301,7 +308,8 @@ const Kind = enum {
             .int32, .int32_to_i32, .int32_date => .i32,
             .int32_date_ts, .int32_time_ms, .int64_temporal, .int96_ts => .i64,
             .int64, .int32_int64, .int32_to_i64, .int32_dec64, .int64_dec64, .flba_dec64, .int32_to_dec64, .int64_to_dec64 => .i64,
-            .int32_dec128, .int64_dec128, .flba_dec128, .int32_to_dec128, .int64_to_dec128 => .i128,
+            .int32_dec128, .int64_dec128, .flba_dec128, .int32_to_dec128, .int64_to_dec128, .flba_uuid => .i128,
+            .flba_interval => .interval,
             .float => .f32,
             .float_double, .double => .f64,
             .string, .bytes, .flba_bytes => .string,
@@ -374,6 +382,8 @@ pub const ColumnReader = struct {
     int_min: i128 = 0,
     int_max: i128 = 0,
     codec: metadata.Codec,
+    /// The dictionary for Brotli pages, set by whoever opens the reader.
+    brotli: ?*brotli_mod.Dictionary = null,
     gpa: Allocator,
     d: *Diagnostic,
     /// The chunk's bytes (`File.chunkRange`); the caller keeps them alive
@@ -718,7 +728,15 @@ pub const ColumnReader = struct {
     /// `src` decompressed to `len` bytes; the buffer is stored in `slot`.
     fn decompress(r: *ColumnReader, src: []const u8, len: usize, slot: *?[]u8) Error![]const u8 {
         if (r.codec == .uncompressed) return src;
-        const buf = codec.decompress(r.gpa, r.codec, src, len) catch |err| switch (err) {
+        var words: ?[]const u8 = null;
+        if (r.codec == .brotli) {
+            const dict = r.brotli orelse return r.d.fail(.internal, "no dictionary for Brotli pages", .{});
+            words = dict.get() catch |err| switch (err) {
+                error.Corrupt => return r.d.fail(.internal, "the embedded Brotli dictionary is corrupt", .{}),
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+        }
+        const buf = codec.decompress(r.gpa, r.codec, src, len, words) catch |err| switch (err) {
             error.Corrupt => {
                 const detail = try std.fmt.allocPrint(r.d.arena, "invalid {s} data", .{r.codec.name()});
                 return r.failCorrupt(detail);
@@ -1072,6 +1090,21 @@ pub const ColumnReader = struct {
                 if (v.len != 12) return r.failCorrupt("an INT96 value is not 12 bytes");
                 return metadata.int96Value(v[0..12]) orelse r.failRange();
             },
+            .flba_uuid => {
+                if (v.len != 16) return r.failCorrupt("a value's length differs from its column's");
+                return types.uuid.fromBytes(v[0..16]);
+            },
+            .flba_interval => {
+                if (v.len != 12) return r.failCorrupt("a value's length differs from its column's");
+                const months = std.mem.readInt(u32, v[0..4], .little);
+                const days = std.mem.readInt(u32, v[4..8], .little);
+                const millis = std.mem.readInt(u32, v[8..12], .little);
+                return .{
+                    .months = std.math.cast(i32, months) orelse return r.failRange(),
+                    .days = std.math.cast(i32, days) orelse return r.failRange(),
+                    .micros = @as(i64, millis) * 1000,
+                };
+            },
         };
     }
 };
@@ -1141,6 +1174,8 @@ fn kindOf(s: Column.Supported, output: types.SqlType) ?Kind {
         .double => .double,
         .varchar => .string,
         .bytea => if (s.physical == .byte_array) .bytes else .flba_bytes,
+        .uuid => .flba_uuid,
+        .interval => .flba_interval,
         else => null,
     };
     if (s.type == .decimal and output == .decimal) {
@@ -1209,7 +1244,8 @@ const TestFile = struct {
                 .f32 => .{ .f32 = try a.alloc(f32, rows) },
                 .f64 => .{ .f64 = try a.alloc(f64, rows) },
                 .string => .{ .string = try a.alloc(StringView, rows) },
-                .none, .interval, .list => unreachable,
+                .interval => .{ .interval = try a.alloc(types.Interval, rows) },
+                .none, .list => unreachable,
             },
         };
         @memset(out.validity, 0);
@@ -1350,7 +1386,7 @@ fn expectReadError(fixture: []const u8, bytes: []const u8, column: []const u8, f
 
 test "unsupported encodings and codecs, invalid UTF-8" {
     try expectReadError("unknown_encoding.parquet", @embedFile("fixtures/unknown_encoding.parquet"), "name", &.{ "unknown_encoding.parquet", "\"name\"", "ALP" });
-    try expectReadError("people_brotli.parquet", @embedFile("fixtures/people_brotli.parquet"), "name", &.{ "people_brotli.parquet", "BROTLI" });
+    try expectReadError("people_lzo.parquet", @embedFile("fixtures/people_lzo.parquet"), "name", &.{ "people_lzo.parquet", "LZO" });
     try expectReadError("bad_utf8.parquet", @embedFile("fixtures/bad_utf8.parquet"), "s", &.{ "\"s\"", "UTF-8" });
     // The other columns of unknown_encoding.parquet read.
     var t: TestFile = undefined;
@@ -2127,6 +2163,43 @@ test "temporal_range.parquet: values outside the range fail with execution" {
         try testing.expectEqual(types.Category.execution, t.d.category);
         try testing.expect(std.mem.indexOf(u8, t.d.message, "out of range") != null);
     }
+}
+
+test "uuid.parquet and interval.parquet: UUID and INTERVAL columns" {
+    var t: TestFile = undefined;
+    try openFixture(&t, "uuid.parquet", @embedFile("fixtures/uuid.parquet"));
+    defer t.deinit();
+    const u = try t.readAll(columnIndex(&t.file, "u"), 2);
+    try testing.expectEqualSlices(bool, &.{ true, true, true, false, true }, u.valid);
+    const id = types.uuid.parse("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11").?;
+    try testing.expectEqual(id, u.out.data.i128[0]);
+    try testing.expectEqual(std.math.minInt(i128), u.out.data.i128[1]);
+    try testing.expectEqual(std.math.maxInt(i128), u.out.data.i128[2]);
+    try testing.expectEqual(id, u.out.data.i128[4]);
+
+    var ti: TestFile = undefined;
+    try openFixture(&ti, "interval.parquet", @embedFile("fixtures/interval.parquet"));
+    defer ti.deinit();
+    const iv = try ti.readAll(columnIndex(&ti.file, "iv"), 3);
+    try testing.expectEqualSlices(bool, &.{ true, true, true, true, false }, iv.valid);
+    const want = [_]types.Interval{
+        .{ .months = 1, .days = 2, .micros = 3_000_000 },
+        .{},
+        .{ .months = 14, .days = 0, .micros = 86_400_000_000 },
+        // The largest milliseconds, 2^32 - 1.
+        .{ .months = 0, .days = 0, .micros = 4_294_967_295_000 },
+    };
+    for (want, iv.out.data.interval[0..4]) |w, g| try testing.expect(w.eqlParts(g));
+}
+
+test "interval_range.parquet: months or days beyond INTEGER fail with execution" {
+    var t: TestFile = undefined;
+    try openFixture(&t, "interval_range.parquet", @embedFile("fixtures/interval_range.parquet"));
+    defer t.deinit();
+    try testing.expectError(error.Sql, t.readAll(columnIndex(&t.file, "iv"), 2048));
+    try testing.expectEqual(types.Category.execution, t.d.category);
+    try testing.expect(std.mem.indexOf(u8, t.d.message, "\"iv\"") != null);
+    try testing.expect(std.mem.indexOf(u8, t.d.message, "out of range") != null);
 }
 
 fn expectOpenError(bytes: []const u8, fragment: []const u8) !void {

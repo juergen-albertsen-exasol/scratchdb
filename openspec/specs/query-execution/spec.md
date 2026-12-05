@@ -102,7 +102,8 @@ with category `binding` and a message containing `*`.
 The system SHALL support the types `BOOLEAN`, the numeric types of the
 `sql-types` spec ("Numeric types": `TINYINT`, `SMALLINT`, `INTEGER`,
 `BIGINT`, `REAL`, `DOUBLE`, `DECIMAL(p,s)`), `VARCHAR` (UTF-8 text), `BYTEA`
-(binary strings, see the `sql-types` spec, "Binary strings"), list types
+(binary strings, see the `sql-types` spec, "Binary strings"), `UUID`
+(see the `sql-types` spec, "UUID type"), list types
 `T[]` (values only from files, see the `sql-types` spec, "List values"), the
 date and time types of the `sql-types` spec (`DATE`, `TIME`, `TIMESTAMP`,
 `INTERVAL`), and the type `NULL` of the `NULL` literal; `typeof(expr)`
@@ -314,10 +315,11 @@ arithmetic"). Typed
 values SHALL never convert implicitly between type families (numbers,
 `VARCHAR`, `BOOLEAN`, dates and timestamps, `TIME`, `INTERVAL`): such a mix
 fails with category `type`, with a message containing both type names and
-the hint `CAST`; `BYTEA` and each list type are families of their own
-(see the `sql-types` spec, "Binary strings" and "List values"). Next to a
-`BYTEA` a quoted literal is read as `BYTEA` text (see the `sql-types`
-spec, "Binary string text"). Within the numbers, values
+the hint `CAST`; `BYTEA`, `UUID` and each list type are families of their
+own (see the `sql-types` spec, "Binary strings", "UUID type" and "List
+values"). Next to a `BYTEA` a quoted literal is read as `BYTEA` text (see
+the `sql-types` spec, "Binary string text"), next to a `UUID` as `UUID`
+text (see the `sql-types` spec, "UUID text"). Within the numbers, values
 widen to their common type (see the `sql-types` spec, "Numeric types"):
 `TINYINT` to `SMALLINT` to `INTEGER` to `BIGINT` to `DECIMAL` to `DOUBLE`,
 and `REAL` to `DOUBLE`; a `DATE` widens to `TIMESTAMP`. `||` of two `BYTEA` operands (a quoted literal next to a `BYTEA` is one)
@@ -358,6 +360,10 @@ to a `BYTEA` gives text with the hex text of the bytes); `||` with no
 - **WHEN** `SELECT CAST(1 AS TINYINT) = '1' AS a, CAST(1.1 AS REAL) = '1.1' AS b, CAST(1.1 AS REAL) = 1.1 AS c, typeof(coalesce(CAST(1 AS SMALLINT), '2')) AS d` is executed, and then `SELECT CAST(1 AS TINYINT) = '300'`
 - **THEN** the row is `(true, true, false, 'SMALLINT')`, and the second fails with category `type` and a message containing `300`
 
+#### Scenario: Literals adapt to UUIDs
+- **WHEN** `SELECT u FROM (VALUES (CAST('00000000-0000-0000-0000-000000000002' AS UUID)), ('00000000-0000-0000-0000-000000000001')) AS t(u) ORDER BY u` and `SELECT typeof(x) FROM (VALUES (CAST(NULL AS UUID)), ('00000000-0000-0000-0000-000000000001')) AS t(x) LIMIT 1` are executed
+- **THEN** the first returns `('00000000-0000-0000-0000-000000000001')`, `('00000000-0000-0000-0000-000000000002')` in that order, and the second `('UUID')`
+
 #### Scenario: Literals adapt to binary strings
 - **WHEN** `SELECT b FROM (VALUES (X'01'), (X'AB')) AS t(b) WHERE b = '\xab'`, `SELECT typeof(x) AS t FROM (VALUES ('abc'), (X'01')) AS v(x) LIMIT 1` and `SELECT s || X'AB' AS c FROM (VALUES ('id: ')) AS t(s)` are executed
 - **THEN** they return `('\xab')`; `('BYTEA')`; and `('id: \xab')`
@@ -395,7 +401,7 @@ return its first non-NULL argument; `nullif(a, b)` SHALL return NULL if
 these type names: `BOOLEAN` (`BOOL`), the names of the numeric types in the
 `sql-types` spec ("Numeric types"), where `DECIMAL(p,s)` and `NUMERIC(p,s)`
 take their parameters as follows (`DECIMAL(p)` means scale 0; `DECIMAL`
-alone means `DECIMAL(18,3)`), `VARCHAR` (`TEXT`, `STRING`), `BYTEA` (`BLOB`, `VARBINARY`, `BINARY`), and
+alone means `DECIMAL(18,3)`), `VARCHAR` (`TEXT`, `STRING`), `BYTEA` (`BLOB`, `VARBINARY`, `BINARY`), `UUID`, and
 the names of the date and time types in the `sql-types` spec ("Date and
 time types"). List types have no name in casts until step 11.
 Conversions:
@@ -403,7 +409,9 @@ Conversions:
   string text"); surrounding whitespace is part of the text;
 - from a list type to `VARCHAR`: the list text (see the `sql-types` spec,
   "List text");
-- `BYTEA` and list types convert to and from no other type, so such a cast
+- between `VARCHAR` and `UUID`: as the `sql-types` spec says ("UUID
+  text"); surrounding whitespace is refused;
+- `BYTEA`, `UUID` and list types convert to and from no other type, so such a cast
   SHALL fail with category `type` and a message containing both type
   names;
 - from `VARCHAR` to the other types: surrounding whitespace is ignored; numbers are read in
@@ -465,6 +473,10 @@ category `type`.
 - **WHEN** `SELECT CAST(128 AS TINYINT)`, `SELECT CAST(CAST(40000 AS INTEGER) AS SMALLINT)`, `SELECT CAST('1e39' AS REAL)` and `SELECT CAST(CAST('1e300' AS DOUBLE) AS REAL)` are executed
 - **THEN** each fails with category `type`, with messages containing `128`, `40000`, `1e39` and `1e+300` respectively
 
+#### Scenario: UUID casts in both directions
+- **WHEN** `SELECT CAST(CAST('{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}' AS UUID) AS VARCHAR) AS a, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::UUID AS b` is executed, and then `SELECT CAST(CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID) AS INTEGER)`
+- **THEN** the row is `('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')`, and the second fails with category `type` and a message containing `UUID` and `INTEGER`
+
 #### Scenario: Binary casts
 - **WHEN** `SELECT CAST(CAST(X'6869' AS VARCHAR) AS BYTEA) AS a, 'ff'::BLOB AS b` is executed, and then `SELECT CAST(X'01' AS INTEGER)` and `SELECT CAST(1 AS BYTEA)`
 - **THEN** the row is `('\x6869', '\x6666')`, and the other two fail with category `type`, with messages containing `BYTEA` and `INTEGER`, and `BIGINT` and `BYTEA`
@@ -524,6 +536,8 @@ A value shown as text SHALL be written as follows, wherever it is shown
 - `VARCHAR`: the text itself;
 - `BYTEA`: `\x` and two lower-case hexadecimal digits per byte, as the
   `sql-types` spec says ("Binary string text");
+- `UUID`: 32 lower-case hexadecimal digits grouped 8-4-4-4-12 by hyphens,
+  as the `sql-types` spec says ("UUID text");
 - list types: the SQL literal form, as the `sql-types` spec says ("List
   text").
 NULL has no text: `CAST(NULL AS VARCHAR)` is NULL, and each interface shows
@@ -548,6 +562,10 @@ NULL in its own way.
 #### Scenario: REAL values as text
 - **WHEN** `SELECT CAST(CAST(1.1 AS REAL) AS VARCHAR) AS a, CAST(CAST(3 AS REAL) AS VARCHAR) AS b, CAST(CAST(1e-5 AS REAL) AS VARCHAR) AS c, CAST(CAST(1e16 AS REAL) AS VARCHAR) AS d, CAST(CAST(16777217 AS REAL) AS VARCHAR) AS e, 'x' || CAST(-0.5 AS REAL) AS f, CAST(CAST(-128 AS TINYINT) AS VARCHAR) AS g` is executed
 - **THEN** the row is `('1.1', '3.0', '1e-05', '1e+16', '16777216.0', 'x-0.5', '-128')`
+
+#### Scenario: UUIDs as text
+- **WHEN** `SELECT CAST(u AS VARCHAR) AS a, u AS b FROM 'testdata/uuid.parquet' WHERE n IN (1, 3)` is executed
+- **THEN** the rows are `('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')`, `('ffffffff-ffff-ffff-ffff-ffffffffffff', 'ffffffff-ffff-ffff-ffff-ffffffffffff')` in that order
 
 #### Scenario: Binary strings and lists as text
 - **WHEN** `SELECT 'b=' || CAST(X'00FF' AS VARCHAR) AS a, CAST(s AS VARCHAR) AS b FROM 'testdata/lists.parquet' WHERE n = 1` is executed

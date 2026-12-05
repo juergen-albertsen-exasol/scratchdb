@@ -67,6 +67,13 @@ of up to 18 digits stored as `INT32`/`INT64`.
 | `lists_unsupported.parquet` | `n INT64 REQUIRED`, `ls` list of struct `{a INT32}`, `m` map `STRING` → `INT32`, `l` list of `INT32` | `(1, [{a: 1}], {'k': 1}, [1])` | defaults |
 | `list_widen/1.parquet`, `list_widen/2.parquet` | `l` list of `INT32`; `l` list of `INT64` | `([1, NULL])`; `([9223372036854775807])` | defaults; list elements widen across files |
 | `list_clash/1.parquet`, `list_clash/2.parquet` | `l` list of `INT32`; `l INT32` | `([1])`; `(1)` | defaults; a list and a scalar do not combine |
+| `uuid.parquet` | `n INT64 REQUIRED`, `u FIXED_LEN_BYTE_ARRAY(16)` annotated as `UUID` | `(1, a0eebc99-…)`, `(2, 00000000-…)`, `(3, ffffffff-…)`, `(4, NULL)`, `(5, a0eebc99-…)` (see the `parquet-reader` spec) | defaults; pyarrow's `pa.uuid()` |
+| `interval.parquet` | `n INT64 REQUIRED`, `iv FIXED_LEN_BYTE_ARRAY(12)` with the converted type `INTERVAL` | (months, days, ms) `(1, 1, 2, 3000)`, `(2, 0, 0, 0)`, `(3, 14, 0, 86400000)`, `(4, 0, 0, 4294967295)`, `(5, NULL)` | written as `fixed_size_binary(12)`, then the footer rewritten (`interval_footer`): converted type 21 added |
+| `interval_range.parquet` | as `interval.parquet` | `(1, 1, 0, 0)`, `(2, 2147483648, 0, 0)` (a month count beyond `INTEGER`) | as `interval.parquet` |
+| `brotli_long.parquet` | as `many_rows.parquet` | as `many_rows.parquet` | as `many_rows.parquet`, Brotli at level 11 (static dictionary, context modeling, long back-references) |
+| `people_lzo.parquet` | as `people.parquet` | as `people.parquet` | the bytes of `people_uncompressed.parquet` with the `name` column chunk's codec rewritten to LZO (3) in the footer (`lzo_footer`) |
+| `brotli_damaged.parquet` | as `people.parquet` | — | the bytes of `people_brotli.parquet` with every page's compressed bytes after the first overwritten with `0xAB` (`damage_pages`; headers intact) |
+| `lz4_damaged.parquet` | as `parquet-testing/hadoop_lz4_compressed_larger.parquet` | — | that file with the middle third of its column chunk overwritten with `0xAB` (`damage_middle`) |
 | `not_parquet.parquet` | plain text | — | raw bytes |
 | `corrupt.parquet` | `PAR1` magic at both ends around a truncated footer | — | raw bytes |
 
@@ -86,10 +93,11 @@ git checkout FETCH_HEAD
 # then copy the files below from data/ and bad_data/, and LICENSE.txt
 ```
 
-Left out on purpose: encrypted files, files with only nested, timestamp or
-`INT96` columns, Brotli files and the other LZ4 files, the tiny-pages files, and
-`bad_data/variants/` (a logical type the reader does not map). The LZ4 and
-list files were added at the same commit in step 5.4.1.
+Left out on purpose: encrypted files, files with only nested or timestamp
+columns, Brotli files, the tiny-pages files, and `bad_data/variants/` (a
+logical type the reader does not map). The LZ4 and list files were added at
+the same commit in step 5.4.1, the files for the `LZ4` codec, `UUID` and
+`INT96` in step 7.
 
 | File (`data/` in the source) | Writer (`created_by`; — if none) | Covers |
 |---|---|---|
@@ -112,7 +120,11 @@ list files were added at the same commit in step 5.4.1.
 | `page_v2_empty_compressed.parquet` | Arrow C++ | a v2 zstd page that decompresses to zero bytes |
 | `rle_boolean_encoding.parquet` | — | `RLE` booleans, gzip |
 | `lz4_raw_compressed.parquet`, `lz4_raw_compressed_larger.parquet` | Arrow C++ | `LZ4_RAW` pages, small and 10,000 strings |
-| `hadoop_lz4_compressed.parquet` | Arrow C++ | the deprecated Hadoop-framed `LZ4` codec (unsupported) |
+| `hadoop_lz4_compressed.parquet` | Arrow C++ | the deprecated `LZ4` codec in Hadoop's framing |
+| `hadoop_lz4_compressed_larger.parquet` | Arrow C++ | the deprecated `LZ4` codec in Hadoop's framing, 10,000 UUID strings in several blocks |
+| `non_hadoop_lz4_compressed.parquet` | Arrow C++ (old) | the deprecated `LZ4` codec as one raw LZ4 block (no framing) |
+| `int32_with_uuid_logical_type.parquet` | — | the `UUID` logical type on an `INT32` column (unsupported) |
+| `int96_from_spark.parquet` | Spark | `INT96` timestamps, one beyond the year 9999 |
 | `list_columns.parquet` | Arrow C++ | three-level lists (`list`/`item`) of `INT64` and `STRING` with NULL lists and elements |
 | `nested_lists.snappy.parquet` | parquet-mr | lists of lists of lists of `STRING` |
 | `null_list.parquet` | Arrow C++ | an empty list of `INT32` with the `UNKNOWN` (always NULL) logical type (unsupported) |
@@ -131,6 +143,71 @@ list files were added at the same commit in step 5.4.1.
 | `ARROW-GH-43605.parquet` | a dictionary index page with `RLE` bit width 0 |
 | `ARROW-GH-45185.parquet` | repetition levels that start with 1 |
 | `ARROW-GH-47662.parquet` | NULLs in a required column |
+
+## `writers/`
+
+Files written by other Parquet writers, for the `parquet-reader` spec's
+"Parquet files from other writers". `scripts/writers.py` writes them; it is
+a `uv` script with exact versions (pyarrow 26.0.1, DuckDB 2.0.1, Polars
+2.2.0, DataFusion 55.0.0 with arrow-rs, pyspark 4.3.0 with parquet-java,
+pandas 2.3.3) and needs a JDK for Spark, so `zig build fixtures` does not
+run it. The files are checked in and rewritten only on purpose:
+
+```sh
+export PATH="/opt/homebrew/opt/openjdk/bin:$PATH"   # if java is the macOS stub
+uv run scripts/writers.py testdata/writers
+```
+
+Every file but `duckdb_extra` holds the same 50 rows (`id` 0–49; the other
+columns NULL where `id % 7 = 3`; formulas in the spec and the script):
+`id, b, i8, i16, i32, i64, f32, f64, dec DECIMAL(9,2), decw DECIMAL(30,4),
+s, bin, d, ts` (no zone), `tstz` (UTC), `t TIME` (not in Spark's files) and
+`l BIGINT[]`. One row group each unless the row says otherwise.
+
+| File | Writer | Written with |
+|---|---|---|
+| `duckdb_snappy.parquet` | DuckDB 2.0.1 | defaults (Snappy) |
+| `duckdb_brotli.parquet` | DuckDB 2.0.1 | `COMPRESSION brotli` |
+| `duckdb_v2.parquet` | DuckDB 2.0.1 | `PARQUET_VERSION v2`: data page v2, delta encodings, `BYTE_STREAM_SPLIT` |
+| `duckdb_extra.parquet` | DuckDB 2.0.1 | `id`, `u UUID` (the MD5 digest of `id`'s text), `iv INTERVAL` (`id` months, `id * 3` days, `id * 1001` ms); Parquet `UUID` and `INTERVAL` columns |
+| `polars_zstd.parquet` | Polars 2.2.0 | defaults (zstd) |
+| `polars_brotli.parquet` | Polars 2.2.0 | Brotli |
+| `polars_lz4.parquet` | Polars 2.2.0 | `lz4`, written as `LZ4_RAW` |
+| `polars_small_groups.parquet` | Polars 2.2.0 | row groups of 8 rows (7 in all), pages of 64 bytes, zstd, statistics |
+| `arrowrs_snappy.parquet` | arrow-rs (DataFusion 55.0.0) | Snappy |
+| `arrowrs_brotli.parquet` | arrow-rs (DataFusion 55.0.0) | Brotli |
+| `arrowrs_lz4.parquet` | arrow-rs (DataFusion 55.0.0) | the deprecated `LZ4` codec, Hadoop framing |
+| `spark_snappy.parquet` | Spark 4.3.0 | defaults: Snappy, `ts` and `tstz` as `INT96` |
+| `spark_lz4.parquet` | Spark 4.3.0 | the deprecated `LZ4` codec, Hadoop framing |
+| `spark_millis.parquet` | Spark 4.3.0 | `ts` and `tstz` as `TIMESTAMP(MILLIS)` adjusted to UTC |
+| `spark_legacy.parquet` | Spark 4.3.0 | `writeLegacyFormat`: `PLAIN_DICTIONARY`, two-level lists, decimals as `FIXED_LEN_BYTE_ARRAY` |
+
+## `brotli/`
+
+Test vectors of the Brotli decoder (`src/parquet/brotli.zig`), from
+[`google/brotli`](https://github.com/google/brotli) `tests/testdata/` at
+commit `717514a67b3f8abf53365d4471a102a60fff8ef5`, under the MIT license
+(`brotli/LICENSE`); test data only, not part of the binary. Only the
+compressed files are kept: the unit tests check each output's length and
+SHA-256, listed in the test. Copied by hand, once:
+
+```sh
+git init br && cd br
+git remote add origin https://github.com/google/brotli.git
+git fetch --depth 1 origin 717514a67b3f8abf53365d4471a102a60fff8ef5
+git checkout FETCH_HEAD
+# then copy the files below from tests/testdata/, and LICENSE
+```
+
+The files: `empty.compressed` and its variants `.00` to `.16` (padding,
+metadata and uncompressed meta-blocks, window sizes), `x.compressed` and
+`.00` to `.03`, and the `.compressed` files of `xyzzy`, `10x10y`, `64x`,
+`zeros`, `backward65536`, `quickfox`, `quickfox_repeated`, `ukkonooa`,
+`zerosukkanooa`, `monkey`, `cp852-utf8`, `cp1251-utf16le`,
+`random_org_10k.bin` and `alice29.txt` (long back-references, context
+modeling, dictionary words with transforms). The same commit's
+`c/common/dictionary.bin.br` is embedded in the binary as
+`src/parquet/brotli_dictionary.bin.br` (see the decoder's doc comment).
 
 ## Time zone files
 

@@ -1,0 +1,30 @@
+# spec: openspec/specs/sql-types/spec.md — UUID text
+
+# Scenario: Accepted spellings
+# (as PostgreSQL 18 accepts them, tested)
+query ????
+SELECT CAST('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' AS UUID) AS a, CAST('{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}' AS UUID) AS b, CAST('a0eebc999c0b4ef8bb6d6bb9bd380a11' AS UUID) AS c, CAST('a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11' AS UUID) AS d
+----
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+
+# Scenario: Invalid UUID text
+statement error Error \[type\]: .* a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11.*UUID
+SELECT CAST(' a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID)
+
+statement error Error \[type\]: .*a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1.*UUID
+SELECT CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1' AS UUID)
+
+statement error Error \[type\]: .*a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11-.*UUID
+SELECT CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11-' AS UUID)
+
+statement error Error \[type\]: .*\{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11.*UUID
+SELECT CAST('{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID)
+
+statement error Error \[type\]: .*g0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11.*UUID
+SELECT CAST('g0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID)
+
+statement error Error \[type\]: .*a0eeb-c99-9c0b-4ef8-bb6d-6bb9bd380a11.*UUID
+SELECT CAST('a0eeb-c99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID)
+
+statement error Error \[type\]: .*zz.*UUID
+SELECT u = 'zz' FROM 'testdata/uuid.parquet'

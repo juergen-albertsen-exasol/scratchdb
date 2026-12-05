@@ -1,6 +1,6 @@
 //! SQL types and their physical representation, the type registry (names,
 //! aliases, types added at runtime), decimal arithmetic (scale rules,
-//! rounding, overflow), calendar math and date/time text, intervals, time zones (TZif files,
+//! rounding, overflow), calendar math and date/time text, intervals, UUIDs, time zones (TZif files,
 //! POSIX rules, the zone cache), Unicode case mapping, `LIKE` patterns, regular
 //! expressions and string functions, value
 //! text, scalar values and casts, and the error diagnostic every layer
@@ -15,6 +15,7 @@ pub const cast = @import("types/cast.zig");
 pub const value = @import("types/value.zig");
 pub const datetime = @import("types/datetime.zig");
 pub const interval = @import("types/interval.zig");
+pub const uuid = @import("types/uuid.zig");
 pub const timezone = @import("types/timezone.zig");
 pub const diagnostic = @import("types/diagnostic.zig");
 pub const string_view = @import("types/string_view.zig");
@@ -46,6 +47,7 @@ test {
     _ = value;
     _ = datetime;
     _ = interval;
+    _ = uuid;
     _ = timezone;
     _ = diagnostic;
     _ = string_view;

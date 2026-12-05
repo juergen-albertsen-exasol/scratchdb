@@ -272,9 +272,9 @@ build.zig.zon         # package manifest: Zig version, dependencies
 src/root.zig          # scratchdb library: public API (Database, Session, Result)
 src/main.zig          # the single scratchdb binary: calls cli.run
 src/extension/        # the scratchdb-extension package: C boundary to extensions (host function table, Arrow C Data Interface) and the Zig wrapper extension authors use (imports: std)
-src/types/            # SQL types (interned list types), decimal arithmetic, dates and times, time zones (TZif reader, POSIX rules, zone cache), Unicode case table (generated), LIKE matcher, regular expressions (Pike VM), string functions, value text, scalar casts (imports: std)
+src/types/            # SQL types (interned list types), decimal arithmetic, dates and times, UUIDs, time zones (TZif reader, POSIX rules, zone cache), Unicode case table (generated), LIKE matcher, regular expressions (Pike VM), string functions, value text, scalar casts (imports: std)
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
-src/parquet/          # Parquet reader: Thrift compact protocol, metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels) (imports: types)
+src/parquet/          # Parquet reader: Thrift compact protocol, metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW, the deprecated LZ4, Brotli with its embedded dictionary), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels) (imports: types)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
 src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions (imports: types, parquet, fs, plan, extension)
@@ -288,6 +288,7 @@ tests/conformance/    # known failures per conformance suite (zig build conforma
 testdata/             # small, checked-in fixtures (see testdata/README.md)
 scripts/check-docs.sh # mechanical doc-drift checks, part of zig build check
 scripts/fixtures.py   # writes the Parquet fixtures in testdata/ (zig build fixtures)
+scripts/writers.py    # writes testdata/writers/ with DuckDB, Polars, DataFusion, arrow-rs, Spark (run by hand; needs uv and a JDK)
 scripts/unicode.py    # writes src/types/unicode_case.zig from the Unicode Character Database (zig build unicode)
 scripts/compat.sh     # client compatibility tests over Flight SQL (zig build compat)
 scripts/conformance.py # external conformance suites, e.g. TPC-H (zig build conformance)
@@ -316,7 +317,8 @@ extension), and for `zig build fixtures` also `zic` (macOS and
 Linux distributions ship it; it compiles the test zone in
 `testdata/zoneinfo-src/`); for `zig build compat` also a
 JDK (`brew install openjdk`), plus network access to fetch ADBC, pyarrow and
-the Flight SQL JDBC jar. `zig build
+the Flight SQL JDBC jar. `scripts/writers.py` (run by hand, see
+"Fixtures" below) needs `uv`, a JDK and network access too. `zig build
 compat` needs `scratchdb serve`, which the Zig engine does not have yet.
 
 Every task is a `zig build` step, defined in `build.zig`; `zig build -l`
@@ -471,7 +473,12 @@ label is supported. Labels: `order_by`, `limit` (step 4.1);
 
 **Fixtures:** keep files in `testdata/` small (KBs, not MBs). Parquet
 fixtures are written by `scripts/fixtures.py` (`zig build fixtures`); add a
-new one there and describe it in `testdata/README.md`. Unit tests embed the
+new one there and describe it in `testdata/README.md`. The files of other
+writers in `testdata/writers/` come from `scripts/writers.py`, run by hand
+(`uv run scripts/writers.py testdata/writers`; it needs a JDK for Spark,
+`PATH` with Homebrew's `openjdk` first, and network access), not by `zig
+build fixtures`; it pins every writer's version, so a rewrite is
+deliberate. Unit tests embed the
 fixtures listed in `unit_fixtures` in `build.zig` with
 `@embedFile("fixtures/<name>")`, so they need no file access. Large
 benchmark data is generated, never committed.
@@ -601,7 +608,12 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `X'..'` is a `binary_string` token whose digits the parser checks; a
    quoted literal next to a `BYTEA` adapts through `text.parseBytea`; `||`
    of two `BYTEA` operands is a `concat` node of type `BYTEA`, and
-   `length` counts bytes. A list type (`SqlType.list`, a pointer to the
+   `length` counts bytes. `UUID` (`SqlType.uuid`, family `uuid`) is an
+   `i128` in `Value.decimal`: the 16 bytes as a big-endian number with
+   the top bit flipped (`types/uuid.zig`: `parse`, `format`, `fromBytes`,
+   `toBytes`), so the `i128` kernels compare, sort, hash and join it in
+   byte order; only value text, casts (to and from `VARCHAR` only) and
+   the Parquet reader know the encoding. A list type (`SqlType.list`, a pointer to the
    element type) is interned in the `Database`'s `types.ListTypes`
    (through `Env.lists` into `parquet.File.open`), since a footer is
    decoded in the statement's arena and the `Result` keeps its column
@@ -1106,7 +1118,20 @@ Pitfalls:
 - **What the Parquet reader reads:** data pages v1 and v2, a dictionary page
   per chunk (decoded once, then indexed), and every current value encoding,
   each chosen per page (`ValueDecoder` in `src/parquet/file.zig`); codecs in
-  `src/parquet/codec.zig`. Nothing is allocated in proportion to counts a
+  `src/parquet/codec.zig`. Brotli (`src/parquet/brotli.zig`, RFC 7932)
+  decodes a whole page into its output buffer, without a ring buffer;
+  its 122,784-byte static dictionary is embedded Brotli-compressed
+  (`brotli_dictionary.bin.br`, which makes no dictionary reference),
+  unpacked on first use into `Database.brotli` and passed to every
+  `ColumnReader` through `pipeline.Env.brotli` (without it a Brotli page
+  fails with `internal`). Bytes after the last meta-block are refused,
+  as the `brotli` CLI does. The deprecated `LZ4` codec is read as Arrow
+  C++ does: Hadoop frames (8-byte big-endian lengths, each block on its
+  own) if they fill the page exactly, else one raw LZ4 block. `UUID`
+  (`FIXED_LEN_BYTE_ARRAY(16)`) and `INTERVAL` (`FIXED_LEN_BYTE_ARRAY(12)`,
+  converted type 21: months, days, milliseconds, unsigned little-endian;
+  months or days above `i32` fail with `execution`) never use their
+  statistics' bounds. Nothing is allocated in proportion to counts a
   page header declares: delta byte arrays are decoded in two streaming
   passes (check, then read).
 - **std decompressors:** `std.compress.zstd.Decompress` in direct mode needs
@@ -1187,7 +1212,13 @@ Pitfalls:
   must not capture `&db.accounting`; the zone cache therefore allocates
   through the backing allocator.
 - **No `**` operator:** Zig 0.17 has no array repetition operator (`"ab" ** 3`
-  is a syntax error); build repeated strings with a comptime loop.
+  is a syntax error); build repeated strings with a comptime loop, or
+  `@splat` for an array of one value.
+- **An array literal that reads its own target:** `d.last = .{ x,
+  d.last[0], d.last[1], d.last[2] }` writes the target's slots before it
+  reads them (result location semantics), so the values shift wrongly;
+  copy first (`const prev = d.last;`). The Brotli distance ring buffer
+  hit this.
 - **Terminal mode switches keep input:** the shell enters raw mode per
   line and leaves it while a statement runs; `tcsetattr` uses `.DRAIN`
   (TCSADRAIN), never `.FLUSH` (TCSAFLUSH), which discards input that has

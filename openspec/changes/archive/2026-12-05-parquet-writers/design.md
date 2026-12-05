@@ -16,9 +16,27 @@ filters over small row groups returned DuckDB's counts. The gaps found:
 | Parquet `UUID` columns | DuckDB |
 | Parquet `INTERVAL` columns | DuckDB |
 
-The owner decided on 2026-12-05 (`ROADMAP.md`, "Decided" row of step 7):
-Brotli in core with our own decoder, and a new SQL type `UUID`. The
-`LZ4` codec and `INTERVAL` come along, since each maps onto what exists.
+The owner decided on 2026-12-05 (moved here from the "Decided" table of
+`ROADMAP.md`):
+
+- **Brotli in core with our own decoder.** Brotli is part of the Parquet
+  format, which is core, and DuckDB, ClickHouse, Arrow C++, Polars,
+  arrow-rs and Spark all build it in (from documentation); RFC 7932's
+  122 KB dictionary costs binary size, so it is stored compressed (D2).
+  Rejected: a codec extension once step 23 opens codecs (Brotli files
+  unreadable until then, and only after `INSTALL`); refusing Brotli for
+  good. This revises the 2026-12-02 decision that Brotli would come as an
+  extension.
+- **Parquet `UUID` columns become a new SQL type `UUID`:** lower-case
+  text with hyphens on output, any case accepted from text, compared and
+  sorted in byte order, usable as `GROUP BY` and join keys, casts to and
+  from `VARCHAR`, on the existing 128-bit layout; `gen_random_uuid()` can
+  come later. As PostgreSQL, DuckDB (tested) and ClickHouse (from
+  documentation). Rejected: reading them as `VARCHAR` text or as 16-byte
+  `BYTEA` (arrow-rs and DataFusion read `FixedSizeBinary(16)`, from
+  documentation), both breaking once a `UUID` type came.
+- The `LZ4` codec (around the `LZ4_RAW` decoder) and `INTERVAL` (to our
+  `INTERVAL`) come along, since each maps onto what exists.
 
 Code today: `src/parquet/codec.zig` decompresses a page into a buffer of
 exactly the page header's size (`decompress(gpa, codec, src, len)`), with
@@ -223,6 +241,45 @@ framing (several blocks, fallback, both failing), UUID text and
 encoding (order of `00..`, `7f..`, `80..`, `ff..`), interval conversion.
 Fuzz tests: the Brotli decoder on its own (seeds: the test vectors), and
 the existing codec fuzz test extended to the two codecs.
+
+### Found while implementing
+
+- **D2's assumption holds:** our decoder unpacks
+  `src/parquet/brotli_dictionary.bin.br` with no dictionary at all (the
+  stream makes no dictionary reference), so the zstd fallback is not
+  needed. The dictionary type is `parquet.brotli.Dictionary` (in the
+  decoder's own file), not `parquet.BrotliDictionary`; `Database.brotli`
+  owns it and `pipeline.Env.brotli` passes it to every `ColumnReader`.
+  Without it (unit tests that read no Brotli page), a Brotli page fails
+  with `internal`.
+- **Bytes after the last meta-block (D1):** the reference `brotli` CLI
+  refuses them ("corrupt input"); the one-shot `BrotliDecoderDecompress`,
+  which Arrow C++ calls, ignores them. We refuse them, as the CLI does.
+  None of the Brotli pages of the writer fixtures (DuckDB, Polars,
+  arrow-rs, parquet-java) carries any, so this costs no file we know.
+  A metadata meta-block is accepted with ISLAST set, as the reference
+  decoder does.
+- **Arrow C++'s `Lz4HadoopCodec::TryDecompressHadoop` (D3)** matches D3:
+  8-byte big-endian length pairs, every block decompressed on its own
+  subslice (so a match never reaches into an earlier block), the frames
+  must fill the output exactly, else the raw LZ4 block format is tried.
+- **Test vectors:** `empty.compressed.17` and `.18` of google/brotli are
+  left out: 260 KB of padding meta-blocks that test nothing the others
+  do not.
+- **Statistics of `UUID` and `INTERVAL` columns (D5):** their bounds are
+  never read (`metadata.boundValue` returns none for both types), so
+  comparisons never prune; their null counts still prune `IS NULL` and
+  all-NULL row groups, as for every flat column, since a flat column's
+  null count is exact whatever its type. The binder needed nothing new
+  for `UUID`: `Family.uuid` falls under the rules `binary` already had
+  (no implicit conversion, quoted literals adapt, signatures refuse it),
+  and `greatest`/`least` and `string_agg` take it as they take `DATE`
+  (DuckDB 2.0.1 does the same, tested).
+- **Zig pitfall:** assigning an array literal that reads the array being
+  assigned (`d.last = .{ x, d.last[0], d.last[1], d.last[2] }`) writes
+  slots before it reads them (result location semantics); the distance
+  ring buffer copies `d.last` first. Recorded under "Pitfalls" in
+  `AGENTS.md`.
 
 ## Risks / Trade-offs
 

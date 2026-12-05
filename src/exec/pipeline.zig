@@ -56,6 +56,7 @@
 //! allocator given to `run` (the session's accounting allocator).
 const std = @import("std");
 const types = @import("../types.zig");
+const parquet = @import("../parquet.zig");
 const bound = @import("../plan/bound.zig");
 const vector = @import("vector.zig");
 const eval_mod = @import("eval.zig");
@@ -85,6 +86,9 @@ pub const Env = struct {
     /// Zone names for zones computed per row; without them only `UTC`,
     /// `Z` and offsets exist.
     zones: ?*types.Zones = null,
+    /// The dictionary for Brotli pages (design D2 of parquet-writers);
+    /// without it a Brotli page fails with `internal`.
+    brotli: ?*parquet.brotli.Dictionary = null,
     /// The most runs of a recursive CTE's recursive part (design D5 of
     /// recursive-ctes); lowered by unit tests, a setting in step 12.
     recursion_limit: u64 = default_recursion_limit,
@@ -210,7 +214,7 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
         },
         .values => |rows| try pushValues(x, rows, q.source_types, sink),
         .query => |inner| try runQuery(x, inner, sink),
-        .parquet => |p| try scan.push(gpa, .{ .io = x.env.io }, p, q.source_types, q.filter, x.tz(), x.d, sink),
+        .parquet => |p| try scan.push(gpa, .{ .io = x.env.io }, p, q.source_types, q.filter, x.tz(), x.env.brotli, x.d, sink),
         .join => |j| try runJoin(x, j, sink),
         .domain => |slot| _ = try sink.send(try x.runner.domain(slot)),
         .cte => |c| if (c.materialize) {

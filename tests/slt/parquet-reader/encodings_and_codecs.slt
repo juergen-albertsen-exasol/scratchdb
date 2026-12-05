@@ -1,4 +1,6 @@
 # spec: openspec/specs/parquet-reader/spec.md — Parquet encodings and codecs
+#
+# Brotli, the deprecated LZ4 codec and unsupported codecs: codecs_brotli_lz4.slt
 
 # Scenario: Uncompressed pages
 query ITI
@@ -181,10 +183,6 @@ SELECT id, age FROM 'testdata/unknown_encoding.parquet'
 2 NULL
 3 27
 
-# Scenario: Unsupported codec
-query error Error \[io\]: .*people_brotli\.parquet.*BROTLI
-SELECT name FROM 'testdata/people_brotli.parquet'
-
 # Scenario: LZ4_RAW pages
 query ITI
 SELECT id, name, age FROM 'testdata/people_lz4.parquet'
@@ -259,7 +257,3 @@ query I
 SELECT count(*) FROM 'testdata/lists_long_lz4.parquet' WHERE (l IS NULL) <> (n % 11 = 0) OR CAST(l AS VARCHAR) <> CASE n % 7 WHEN 0 THEN '[]' WHEN 1 THEN '[' || n || ']' WHEN 2 THEN '[' || n || ', ' || (n + 1) || ']' WHEN 3 THEN '[' || n || ', ' || (n + 1) || ', ' || (n + 2) || ']' WHEN 4 THEN '[' || n || ', ' || (n + 1) || ', ' || (n + 2) || ', ' || (n + 3) || ']' WHEN 5 THEN '[' || n || ', ' || (n + 1) || ', ' || (n + 2) || ', ' || (n + 3) || ', ' || (n + 4) || ']' ELSE '[' || n || ', ' || (n + 1) || ', ' || (n + 2) || ', ' || (n + 3) || ', ' || (n + 4) || ', ' || (n + 5) || ']' END
 ----
 0
-
-# Scenario: The Hadoop-framed LZ4 codec
-statement error Error \[io\]: .*hadoop_lz4_compressed\.parquet.*LZ4
-SELECT * FROM 'testdata/parquet-testing/hadoop_lz4_compressed.parquet'

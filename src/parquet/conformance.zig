@@ -115,6 +115,7 @@ const Column = struct {
             .string => |s| return s[i].slice(),
             .f32 => |s| try types.text.writeFloat(f32, &w, s[i]),
             .f64 => |s| try types.text.writeDouble(&w, s[i]),
+            .interval => |s| try types.interval.write(&w, s[i]),
             inline .i8, .i16, .i32, .i64, .i128 => |s| if (c.scale == 0)
                 try types.text.writeInt(&w, s[i])
             else
@@ -404,7 +405,7 @@ test "concatenated_gzip_members.parquet: one page of several gzip members" {
     const v2 = h.data_page_v2.?;
     const levels_len: usize = @intCast(v2.definition_levels_byte_length + v2.repetition_levels_byte_length);
     const body = o.bytes[start + tr.pos ..][0..@intCast(h.compressed_page_size)];
-    const values = try codec.decompress(testing.allocator, .gzip, body[levels_len..], @as(usize, @intCast(h.uncompressed_page_size)) - levels_len);
+    const values = try codec.decompress(testing.allocator, .gzip, body[levels_len..], @as(usize, @intCast(h.uncompressed_page_size)) - levels_len, null);
     defer testing.allocator.free(values);
     try testing.expectEqual(513 * 8, values.len);
     for (0..513) |i| try testing.expectEqual(i + 1, std.mem.readInt(u64, values[i * 8 ..][0..8], .little));
@@ -558,7 +559,7 @@ test "list files: values as DuckDB 2.0.1 reads them" {
     try testing.expectEqualStrings("STRUCT", o.file.columns[o.column("phoneNumbers")].kind.unsupported);
 }
 
-test "LZ4_RAW files; the Hadoop-framed LZ4 codec stays unsupported" {
+test "LZ4_RAW files and the deprecated LZ4 codec in Hadoop's framing" {
     var o: Opened = undefined;
     try o.open("lz4_raw_compressed.parquet", fixture("lz4_raw_compressed.parquet"));
     const c0 = try o.readAll(o.column("c0"), 3);
@@ -577,8 +578,10 @@ test "LZ4_RAW files; the Hadoop-framed LZ4 codec stays unsupported" {
     o.deinit();
     try o.open("hadoop_lz4_compressed.parquet", fixture("hadoop_lz4_compressed.parquet"));
     defer o.deinit();
-    try testing.expectError(error.Sql, o.readAll(o.column("c0"), 3));
-    try testing.expect(std.mem.indexOf(u8, o.d.message, "LZ4") != null);
+    const h0 = try o.readAll(o.column("c0"), 3);
+    try testing.expectEqualSlices(i64, &.{ 1593604800, 1593604800, 1593604801, 1593604801 }, h0.data.i64);
+    const h11 = try o.readAll(o.column("v11"), 3);
+    try testing.expectEqualSlices(f64, &.{ 42.0, 7.7, 42.125, 7.7 }, h11.data.f64);
 }
 
 test "PARQUET-1481.parquet: corrupt schema" {
