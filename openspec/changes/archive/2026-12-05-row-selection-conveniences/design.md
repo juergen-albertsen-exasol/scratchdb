@@ -248,3 +248,35 @@ parser test is replaced by tests of the clause.
 ## Open Questions
 
 None.
+
+## Implementation notes
+
+What implementation showed, beyond the decisions above:
+
+- **The sort already had an output width** (`Sort.visible`). `DISTINCT
+  ON` passes `projections.len` there; no new parameter was needed.
+- **`REPLACE` names are unqualified** (`expr AS name`); the name of a
+  `Replacement` is an `ast.ColumnName` without qualifier, so it matches
+  every star column of that name.
+- **`keyColumn`** is the per-key part of `orderBy`, shared with `DISTINCT
+  ON`. `outputColumn` takes the clause name for its ambiguity messages.
+- **`assembleWindow`** takes the `QUALIFY` condition as `extra`: its
+  columns become window inputs and it is mapped onto the window's row
+  like the projections.
+- **Decorrelation of a `DISTINCT ON` level** keeps its sort (domain
+  columns first) even without `LIMIT`, since the sort decides which row
+  survives, and keeps its hidden projections without `ORDER BY`, since
+  keys may be hidden. `limit_groups` is set only when there is a `LIMIT`
+  or `OFFSET`.
+- **Outer stars** (`o.*` of an enclosing query) now collect their
+  columns first (`outerStarColumns`) and create outer references only
+  for the columns `EXCLUDE` leaves, so excluded columns add no parameter.
+- **Tests:** SQL logic tests have no column-name records, so the column
+  names of the star scenarios are asserted in `src/session/session.zig`.
+  NaN keys come from `testdata/nan.parquet` (a `'NaN'` string does not
+  cast to `DOUBLE`). The ported PostgreSQL cases build `onek`, `tenk1`
+  and `distinct_on_tbl` as CTEs over `testdata/many_rows.parquet`
+  (`onek.string4` from `n % 3`, since its real values come from a data
+  file), and `floor(random())` becomes `0 * f1` (no `random()` or
+  `floor()` yet); results were checked against PostgreSQL 18.7 over the
+  same rows and DuckDB 2.0.1.

@@ -32,6 +32,10 @@ SELECT sum(row_number() OVER ()) OVER () FROM (VALUES (1)) AS t(x)
 query error Error \[binding\]: .*nested
 SELECT row_number() OVER () AS r, sum(x) OVER (ORDER BY r) FROM (VALUES (1)) AS t(x)
 
+# Scenario: Window functions inside a window function in QUALIFY
+query error Error \[binding\]: .*nested
+SELECT x FROM (VALUES (1)) AS t(x) QUALIFY sum(row_number() OVER ()) OVER () > 0
+
 # Scenario: OVER after a scalar function
 query error Error \[binding\]: .*upper.*OVER
 SELECT upper('a') OVER ()

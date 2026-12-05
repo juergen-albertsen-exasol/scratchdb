@@ -195,6 +195,15 @@ pub const Context = struct {
             row_map = .{ .columns = try c.offsetMap(w.inputs.len + w.calls.len, p), .domain = 0 };
             row_domain = 0;
         }
+        out.qualify = if (q.qualify) |e| try mapExpr(a, e, &row_map) else null;
+        // DISTINCT ON per domain row: the domain columns are its first keys
+        // (design D6 of row-selection-conveniences).
+        if (q.distinct_on.len > 0) {
+            const keys = try a.alloc(u32, p + q.distinct_on.len);
+            for (keys[0..p], 0..) |*k, i| k.* = @intCast(i);
+            for (keys[p..], q.distinct_on) |*k, old| k.* = old + p;
+            out.distinct_on = keys;
+        }
         var projections: std.ArrayList(*const Expr) = .empty;
         for (c.params, 0..) |t, i| try projections.append(a, try c.column(t, row_domain + @as(u32, @intCast(i))));
         for (q.projections) |e| try projections.append(a, try mapExpr(a, e, &row_map));
@@ -203,13 +212,19 @@ pub const Context = struct {
         @memcpy(columns[p..], q.columns);
         out.columns = columns;
 
-        if (q.limit != null or q.offset != null) {
+        const limited = q.limit != null or q.offset != null;
+        if (limited or (q.distinct_on.len > 0 and q.order.len > 0)) {
             // Per domain row: sort by the domain first, limit per group.
+            // DISTINCT ON keeps the first row per key in ORDER BY order.
             const order = try a.alloc(bound.SortKey, p + q.order.len);
             for (order[0..p], 0..) |*k, i| k.* = .{ .column = @intCast(i), .descending = false, .nulls_first = false };
             for (order[p..], q.order) |*k, old| k.* = .{ .column = old.column + p, .descending = old.descending, .nulls_first = old.nulls_first };
             out.order = order;
-            out.limit_groups = p;
+            out.limit_groups = if (limited) p else 0;
+            out.projections = projections.items;
+        } else if (q.distinct_on.len > 0) {
+            // Its keys may be hidden projections.
+            out.order = &.{};
             out.projections = projections.items;
         } else {
             // A subquery's row order is not observable.
@@ -539,7 +554,7 @@ fn optParam(e: ?*const Expr) bool {
 /// Whether a parameter occurs in `q`'s expressions or, recursively, in its
 /// source.
 pub fn correlated(q: *const Query) bool {
-    if (optParam(q.filter) or optParam(q.having) or optParam(q.limit) or optParam(q.offset)) return true;
+    if (optParam(q.filter) or optParam(q.having) or optParam(q.qualify) or optParam(q.limit) or optParam(q.offset)) return true;
     if (anyParam(q.projections)) return true;
     if (q.aggregation) |g| {
         if (anyParam(g.keys)) return true;
@@ -651,6 +666,7 @@ fn markAll(used: []bool, exprs: []const *const Expr) void {
 pub fn usedParams(q: *const Query, used: []bool) void {
     if (q.filter) |f| markParam(used, f);
     if (q.having) |h| markParam(used, h);
+    if (q.qualify) |e| markParam(used, e);
     markAll(used, q.projections);
     if (q.aggregation) |g| {
         markAll(used, g.keys);
@@ -688,6 +704,7 @@ pub fn remap(a: std.mem.Allocator, q: *const Query, map: []const u32) Error!*Que
     var out = q.*;
     out.filter = if (q.filter) |f| try mapExpr(a, f, &m) else null;
     out.having = if (q.having) |h| try mapExpr(a, h, &m) else null;
+    out.qualify = if (q.qualify) |e| try mapExpr(a, e, &m) else null;
     out.projections = try mapAll(a, q.projections, &m);
     if (q.aggregation) |g| {
         const ng = try a.create(bound.Aggregation);
@@ -972,4 +989,62 @@ test "set operations: both operands over the domain (design D8 of set-operations
         try testing.expect(so.left.source == .domain and so.right.source == .domain);
         try testing.expect(!q.distinct);
     }
+}
+
+test "DISTINCT ON and QUALIFY per domain row (design D6 of row-selection-conveniences)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        // The domain column comes first in the keys and the sort; the
+        // hidden key g stays.
+        const q = try decorrelated(a, "SELECT (SELECT DISTINCT ON (g) x FROM (VALUES (1, 2)) AS i(g, x) WHERE i.x > o.k ORDER BY g, x DESC) FROM (VALUES (1)) AS o(k)");
+        try testing.expectEqualSlices(u32, &.{ 0, 2 }, q.distinct_on);
+        try testing.expectEqual(3, q.projections.len);
+        try testing.expectEqual(2, q.columns.len);
+        try testing.expectEqual(3, q.order.len);
+        try testing.expectEqual(0, q.order[0].column);
+        try testing.expectEqual(2, q.order[1].column);
+        try testing.expectEqual(0, q.limit_groups);
+    }
+    {
+        // Without ORDER BY the order is dropped, the keys kept.
+        const q = try decorrelated(a, "SELECT (SELECT count(*) FROM (SELECT DISTINCT ON (g) x FROM (VALUES (1, 2)) AS i(g, x) WHERE i.x > o.k) AS s) FROM (VALUES (1)) AS o(k)");
+        const inner = findLevel(q, hasDistinctOn).?;
+        try testing.expectEqualSlices(u32, &.{ 0, 2 }, inner.distinct_on);
+        try testing.expectEqual(0, inner.order.len);
+    }
+    {
+        // QUALIFY with an outer reference: over the window's row, the
+        // parameter gone.
+        const q = try decorrelated(a, "SELECT (SELECT count(*) FROM (SELECT x FROM (VALUES (1, 2)) AS i(g, x) QUALIFY row_number() OVER (ORDER BY x) <= o.k) AS s) FROM (VALUES (1)) AS o(k)");
+        const level = findLevel(q, hasQualify).?;
+        const w = level.window.?;
+        // The domain column is the first window input and partition key;
+        // the condition compares the call's result with it.
+        try testing.expectEqualSlices(u32, &.{0}, w.calls[0].partition);
+        const cmp = level.qualify.?.kind.compare;
+        try testing.expectEqual(w.inputs.len, cmp.left.kind.column);
+        try testing.expectEqual(0, cmp.right.kind.column);
+    }
+}
+
+fn hasDistinctOn(q: *const Query) bool {
+    return q.distinct_on.len > 0;
+}
+
+fn hasQualify(q: *const Query) bool {
+    return q.qualify != null;
+}
+
+/// The first level under `q` (itself included) for which `pred` holds.
+fn findLevel(q: *const Query, pred: *const fn (*const Query) bool) ?*const Query {
+    if (pred(q)) return q;
+    return switch (q.source) {
+        .query => |d| findLevel(d, pred),
+        .cte => |c| findLevel(c.query, pred),
+        .join => |j| findLevel(j.left, pred) orelse findLevel(j.right, pred),
+        .set_operation => |so| findLevel(so.left, pred) orelse findLevel(so.right, pred),
+        else => null,
+    };
 }

@@ -1,0 +1,113 @@
+# spec: openspec/specs/query-execution/spec.md — QUALIFY
+
+# Scenario: The first row per partition
+query II
+SELECT g, x FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) QUALIFY row_number() OVER (PARTITION BY g ORDER BY x) = 1 ORDER BY g
+----
+1 1
+2 5
+NULL 2
+
+# Scenario: Through a select-list alias and a named window
+query III
+SELECT g, x, row_number() OVER (PARTITION BY g ORDER BY x DESC) AS rn FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) QUALIFY rn = 1 ORDER BY g
+----
+1 3 1
+2 5 1
+NULL 7 1
+
+query II
+SELECT g, x FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) WINDOW w AS (PARTITION BY g ORDER BY x) QUALIFY row_number() OVER w = 1 ORDER BY g
+----
+1 1
+2 5
+NULL 2
+
+# Scenario: Window functions only in QUALIFY, with other conditions
+query I
+SELECT g FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) QUALIFY sum(x) OVER (PARTITION BY g) > 3 AND x = 1
+----
+1
+
+# Scenario: A NULL condition drops the row
+query T
+SELECT y FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) QUALIFY lag(x) OVER (ORDER BY y) > 2 ORDER BY y
+----
+b
+d
+f
+
+# Scenario: QUALIFY in a grouped query
+query IR
+SELECT g, sum(x) AS s FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) GROUP BY g QUALIFY rank() OVER (ORDER BY sum(x) DESC) = 1
+----
+NULL 9
+
+# An aggregate only in QUALIFY groups the level
+query I
+SELECT g FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) GROUP BY g QUALIFY count(*) OVER () = 3 AND max(x) < 6 ORDER BY g
+----
+1
+2
+
+# Scenario: DISTINCT, ORDER BY and LIMIT come after QUALIFY
+query I
+SELECT DISTINCT g FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) QUALIFY x > 4 AND count(*) OVER () = 6 ORDER BY g
+----
+2
+NULL
+
+query II
+SELECT g, x FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) QUALIFY row_number() OVER (ORDER BY x) <= 2 ORDER BY x DESC LIMIT 1
+----
+NULL 2
+
+query I
+SELECT g FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) QUALIFY g > 1 ORDER BY row_number() OVER ()
+----
+2
+2
+
+# Scenario: QUALIFY without FROM
+query I
+SELECT 1 AS a QUALIFY row_number() OVER () = 1
+----
+1
+
+# Scenario: Invalid QUALIFY
+statement error Error \[binding\]: .*QUALIFY.*window
+SELECT g FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) QUALIFY x > 2
+
+statement error Error \[type\]: .*QUALIFY.*BOOLEAN
+SELECT g FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) QUALIFY row_number() OVER ()
+
+statement error Error \[syntax\]:
+SELECT g FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) QUALIFY row_number() OVER w = 1 WINDOW w AS ()
+
+statement error Error \[syntax\]:
+SELECT g FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) QUALIFY true HAVING true
+
+statement error Error \[syntax\]:
+SELECT 1 AS qualify
+
+# A window function in QUALIFY may not be in an aggregate
+statement error Error \[binding\]: .*aggregate
+SELECT g FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) GROUP BY g QUALIFY sum(row_number() OVER ()) > 0
+
+# An ungrouped column in QUALIFY of a grouped query
+statement error Error \[binding\]: .*GROUP BY
+SELECT g FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) GROUP BY g QUALIFY x > row_number() OVER ()
+
+# QUALIFY together with DISTINCT ON
+query II
+SELECT DISTINCT ON (g) g, x FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) QUALIFY row_number() OVER (PARTITION BY g ORDER BY x) > 1 ORDER BY g, x
+----
+1 3
+2 NULL
+NULL 7
+
+# QUALIFY over a Parquet file, more rows than a batch
+query I
+SELECT count(*) FROM (SELECT n FROM 'testdata/many_rows.parquet' QUALIFY row_number() OVER (PARTITION BY n % 10 ORDER BY n DESC) <= 3) AS s
+----
+30

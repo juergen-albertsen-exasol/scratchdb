@@ -137,8 +137,34 @@ pub const Nulls = enum { default, respect, ignore };
 
 pub const SelectItem = union(enum) {
     expr: struct { expr: *const Expr, alias: ?Name },
-    star: Span,
-    qualified_star: struct { qualifier: Name, span: Span },
+    /// `*` with its modifiers; `span` covers only the `*`.
+    star: Star,
+    /// `t.*` with its modifiers; `span` covers only `t.*`.
+    qualified_star: struct { qualifier: Name, span: Span, modifiers: StarModifiers = .{} },
+
+    pub const Star = struct { span: Span, modifiers: StarModifiers = .{} };
+};
+
+/// `EXCLUDE (name, ...)` and `REPLACE (expr AS name, ...)` after a star;
+/// both empty when not written.
+pub const StarModifiers = struct {
+    exclude: []const ColumnName = &.{},
+    replace: []const Replacement = &.{},
+};
+
+/// A column name in `EXCLUDE`, optionally qualified (`t.x`).
+pub const ColumnName = struct {
+    qualifier: ?Name,
+    name: Name,
+    span: Span,
+};
+
+/// `expr AS name` in `REPLACE`: the expression that takes the place of the
+/// star's column `name`.
+pub const Replacement = struct {
+    expr: *const Expr,
+    name: ColumnName,
+    span: Span,
 };
 
 pub const Values = struct {
@@ -200,8 +226,11 @@ pub const Join = struct {
 };
 
 pub const Select = struct {
-    /// `SELECT DISTINCT`; `SELECT ALL` is the default.
+    /// `SELECT DISTINCT`; `SELECT ALL` is the default. False under
+    /// `DISTINCT ON`.
     distinct: bool = false,
+    /// The keys of `SELECT DISTINCT ON (key, ...)`; empty without `ON`.
+    distinct_on: []const *const Expr = &.{},
     items: []const SelectItem,
     /// The comma-separated items of `FROM`; empty without `FROM`.
     from: []const FromItem = &.{},
@@ -211,6 +240,8 @@ pub const Select = struct {
     having: ?*const Expr = null,
     /// The definitions of `WINDOW name AS (...), ...`, in order.
     windows: []const WindowDef = &.{},
+    /// `QUALIFY condition`, after `WINDOW`.
+    qualify: ?*const Expr = null,
     span: Span,
 };
 

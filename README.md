@@ -12,7 +12,8 @@ Its target behavior is specified in `openspec/reference/`. It is at the beginnin
 `SELECT` and `VALUES` with `WHERE`, `GROUP BY` and `HAVING` (`count`,
 `sum`, `avg`, `min`, `max`, also with `DISTINCT` and `FILTER (WHERE ...)`;
 `GROUPING SETS`, `ROLLUP`, `CUBE` and `grouping()`; `GROUP BY ALL`),
-`SELECT DISTINCT`, `ORDER BY` (also `ORDER BY ALL`), `LIMIT` and `OFFSET`, expressions over literals (including
+`SELECT DISTINCT` and `DISTINCT ON (...)`, `SELECT * EXCLUDE (...)` and
+`REPLACE (expr AS name)`, `ORDER BY` (also `ORDER BY ALL`), `LIMIT` and `OFFSET`, expressions over literals (including
 `BETWEEN` and `IN` lists, `LIKE` and `ILIKE` with `ESCAPE`, and string
 functions such as `substring`, `position`, `trim`, `lpad`, `replace`,
 `split_part`, `concat` and `initcap`), joins (inner, left, right, full and cross, with
@@ -25,7 +26,7 @@ functions (`row_number`, `rank`, `dense_rank`, `lag`, `lead`,
 `first_value`, `last_value`, `nth_value`, `ntile`, `percent_rank`,
 `cume_dist` and every aggregate, with `OVER (PARTITION BY ... ORDER BY
 ...)`, `ROWS`/`RANGE`/`GROUPS` frames with `EXCLUDE`, `IGNORE NULLS` and
-named windows of a `WINDOW` clause), and scalar and aggregate functions
+named windows of a `WINDOW` clause; `QUALIFY` filters on their results), and scalar and aggregate functions
 from extensions loaded with `LOAD`;
 tables and the server come with the next roadmap steps.
 

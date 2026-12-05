@@ -370,6 +370,22 @@ test "column names and types through the session API" {
     try expectColumns(&s, "SELECT 1 + 2 AS three, 'a' || 'b' AS s", "three BIGINT | s VARCHAR");
     try expectColumns(&s, "VALUES (1, 'a'), (2, 'b')", "column1 BIGINT | column2 VARCHAR");
     try expectColumns(&s, "SELECT t.*, 0 AS z FROM (VALUES (1, 'a')) AS t(x, y)", "x BIGINT | y VARCHAR | z BIGINT");
+    // query-execution spec, "SELECT * EXCLUDE and REPLACE" and "DISTINCT ON".
+    try expectColumns(&s, "SELECT * EXCLUDE (X, \"y\") FROM (VALUES (1, 3, 'a')) AS t(g, x, y)", "g BIGINT");
+    try expectColumns(&s, "SELECT * EXCLUDE x FROM (VALUES (1, 3, 'a')) AS t(g, x, y)", "g BIGINT | y VARCHAR");
+    try expectColumns(&s, "SELECT * EXCLUDE (g) FROM (VALUES (1, 3, 'a')) AS t(g, x, y) JOIN (VALUES (1, 9)) AS u(g, z) ON t.g = u.g", "x BIGINT | y VARCHAR | z BIGINT");
+    try expectColumns(&s, "SELECT * EXCLUDE (t.g) FROM (VALUES (1, 3, 'a')) AS t(g, x, y) JOIN (VALUES (1, 9)) AS u(g, z) ON t.g = u.g", "x BIGINT | y VARCHAR | g BIGINT | z BIGINT");
+    try expectColumns(&s, "SELECT * EXCLUDE (g) FROM (VALUES (1, 3, 'a')) AS t(g, x, y) JOIN (VALUES (1, 9)) AS u(g, z) USING (g)", "x BIGINT | y VARCHAR | z BIGINT");
+    try expectColumns(&s, "SELECT t.* EXCLUDE (x), u.* FROM (VALUES (1, 3, 'a')) AS t(g, x, y), (VALUES (1, 9)) AS u(g, z)", "g BIGINT | y VARCHAR | g BIGINT | z BIGINT");
+    try expectColumns(&s, "SELECT * REPLACE (x * 10 AS x) FROM (VALUES (1, 3, 'a')) AS t(g, x, y)", "g BIGINT | x BIGINT | y VARCHAR");
+    try expectColumns(&s, "SELECT * REPLACE (upper(y) AS y, 'q' AS g) FROM (VALUES (1, 3, 'a')) AS t(g, x, y)", "g VARCHAR | x BIGINT | y VARCHAR");
+    try expectColumns(&s, "SELECT * EXCLUDE (g) REPLACE (x + 1 AS x) FROM (VALUES (1, 3, 'a')) AS t(g, x, y)", "x BIGINT | y VARCHAR");
+    try expectColumns(&s, "SELECT * REPLACE (t.g * 10 AS g) FROM (VALUES (1, 3, 'a')) AS t(g, x, y) JOIN (VALUES (1, 9)) AS u(g, z) ON t.g = u.g", "g BIGINT | x BIGINT | y VARCHAR | g BIGINT | z BIGINT");
+    try expectColumns(&s, "SELECT * EXCLUDE (g, x, y), 0 AS zero FROM (VALUES (1, 3, 'a')) AS t(g, x, y)", "zero BIGINT");
+    try expectColumns(&s, "SELECT 1 AS exclude, replace('ab', 'a', 'c') AS replace", "exclude BIGINT | replace VARCHAR");
+    try expectColumns(&s, "SELECT 2 exclude", "exclude BIGINT");
+    try expectColumns(&s, "SELECT DISTINCT ON (a) g AS a, x FROM (VALUES (1, 3)) AS t(g, x) ORDER BY a, x", "a BIGINT | x BIGINT");
+    try expectColumns(&s, "SELECT DISTINCT ON (g) x FROM (VALUES (1, 3)) AS t(g, x) ORDER BY g % 2", "x BIGINT");
     // Aggregate functions: columns named after their text
     try expectColumns(&s, "SELECT 1 + 2, upper('a'), count(*) FROM (VALUES (1)) AS t(x)", "1 + 2 BIGINT | upper('a') VARCHAR | count(*) BIGINT");
     // GROUP BY: grouping and ordering by expressions; no rows keep their columns

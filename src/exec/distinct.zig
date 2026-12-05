@@ -1,5 +1,7 @@
 //! `SELECT DISTINCT` (design D5 of zig-filters-sorting-limits): a streaming
-//! hash set over all columns of a query level's output (`hash.GroupTable`).
+//! hash set over all columns of a query level's output (`hash.GroupTable`),
+//! or over chosen key columns for `DISTINCT ON` (design D4 of
+//! row-selection-conveniences), passing on only the first `width` columns.
 //! Each pushed row is probed; a row not seen before is copied into the
 //! set's storage and passed downstream (through a selection), so the first
 //! row of each group is the one kept. Rows are duplicates when every column
@@ -24,12 +26,25 @@ pub const Distinct = struct {
     rows: hash.GroupTable,
     /// Per batch: the vectors pushed downstream.
     batch_arena: std.heap.ArenaAllocator,
+    /// The columns that decide; empty: the leading ones.
+    key_columns: []const u32 = &.{},
+    /// The leading columns passed downstream; null: all of them.
+    width: ?usize = null,
 
     /// `key_types` are the types of the first columns of each batch, the
     /// ones that decide; further columns travel along with the first row
     /// of each group (design D6 of set-operations).
     pub fn init(gpa: std.mem.Allocator, key_types: []const SqlType, downstream: Sink) Distinct {
         return .{ .downstream = downstream, .rows = .init(gpa, key_types), .batch_arena = .init(gpa) };
+    }
+
+    /// `DISTINCT ON`: the columns `key_columns` (of types `key_types`)
+    /// decide, and only the first `width` columns go downstream.
+    pub fn initOn(gpa: std.mem.Allocator, key_types: []const SqlType, key_columns: []const u32, width: usize, downstream: Sink) Distinct {
+        var d = init(gpa, key_types, downstream);
+        d.key_columns = key_columns;
+        d.width = width;
+        return d;
     }
 
     pub fn deinit(s: *Distinct) void {
@@ -46,7 +61,12 @@ pub const Distinct = struct {
         _ = s.batch_arena.reset(.retain_capacity);
         const a = s.batch_arena.allocator();
         const sel = try a.alloc(u16, batch.len);
-        const keys = batch.columns[0..s.rows.column_types.len];
+        const keys = if (s.key_columns.len == 0) batch.columns[0..s.rows.column_types.len] else blk: {
+            const picked = try a.alloc(Vector, s.key_columns.len);
+            for (picked, s.key_columns) |*dst, c| dst.* = batch.columns[c];
+            break :blk picked;
+        };
+        const width = s.width orelse batch.columns.len;
         var n: u32 = 0;
         for (0..batch.len) |ii| {
             const i: u32 = @intCast(ii);
@@ -58,9 +78,13 @@ pub const Distinct = struct {
         if (n == 0) return .more;
         // Keep the new rows, then pass them on.
         try s.rows.commit(keys, sel[0..n]);
-        if (n == batch.len) return s.downstream.send(batch);
-        const columns = try a.alloc(Vector, batch.columns.len);
-        for (columns, batch.columns) |*dst, *src| dst.* = try eval.gather(a, src, .{ .count = n, .sel = sel[0..n] });
+        if (n == batch.len) {
+            if (width == batch.columns.len) return s.downstream.send(batch);
+            const narrow: Batch = .{ .len = batch.len, .columns = batch.columns[0..width] };
+            return s.downstream.send(&narrow);
+        }
+        const columns = try a.alloc(Vector, width);
+        for (columns, batch.columns[0..width]) |*dst, *src| dst.* = try eval.gather(a, src, .{ .count = n, .sel = sel[0..n] });
         const out: Batch = .{ .len = n, .columns = columns };
         return s.downstream.send(&out);
     }
@@ -187,4 +211,60 @@ test "only the key columns decide; the others come from the first row of each gr
     try testing.expectEqual(2, out.rows.items[0].len);
     try testing.expectEqualStrings("0.0", out.rows.items[0][1].varchar);
     try testing.expectEqualStrings("1.0", out.rows.items[1][1].varchar);
+}
+
+test "DISTINCT ON: keys that are not the leading columns, a width that drops the rest" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Columns (v, k1, k2): keys k2 and k1 (in that order), width 1.
+    const key_types = [_]SqlType{ .varchar, .bigint };
+    var out: Collect = .{ .a = a };
+    var d = Distinct.initOn(testing.allocator, &key_types, &.{ 2, 1 }, 1, out.sink());
+    defer d.deinit();
+    const vs = [_]i64{ 10, 11, 12, 13, 14, 15 };
+    const k1 = [_]?i64{ 1, 1, 2, null, null, 1 };
+    const k2 = [_]?[]const u8{ "a", "a", "a", null, null, "b" };
+    for (0..2) |half| {
+        var v = try Vector.init(a, .bigint, 3);
+        var c1 = try Vector.init(a, .bigint, 3);
+        var c2 = try Vector.init(a, .varchar, 3);
+        for (0..3) |j| {
+            const i = half * 3 + j;
+            try v.set(a, @intCast(j), .{ .int = vs[i] });
+            try c1.set(a, @intCast(j), if (k1[i]) |x| .{ .int = x } else .null);
+            try c2.set(a, @intCast(j), if (k2[i]) |x| .{ .varchar = x } else .null);
+        }
+        const columns = [_]Vector{ v, c1, c2 };
+        const batch: Batch = .{ .len = 3, .columns = @constCast(&columns) };
+        try testing.expectEqual(Flow.more, try d.sink().send(&batch));
+    }
+    // (1, a) first at 10, (2, a) at 12, (NULL, NULL) at 13, (1, b) at 15.
+    try testing.expectEqual(4, out.rows.items.len);
+    for (out.rows.items, [_]i64{ 10, 12, 13, 15 }) |row, want| {
+        try testing.expectEqual(1, row.len);
+        try testing.expectEqual(want, row[0].int);
+    }
+}
+
+test "DISTINCT ON: a batch of new rows only is passed on narrowed" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const key_types = [_]SqlType{.bigint};
+    var out: Collect = .{ .a = a };
+    var d = Distinct.initOn(testing.allocator, &key_types, &.{1}, 1, out.sink());
+    defer d.deinit();
+    var v = try Vector.init(a, .bigint, 2);
+    var k = try Vector.init(a, .bigint, 2);
+    try v.set(a, 0, .{ .int = 7 });
+    try v.set(a, 1, .{ .int = 8 });
+    try k.set(a, 0, .{ .int = 1 });
+    try k.set(a, 1, .{ .int = 2 });
+    const columns = [_]Vector{ v, k };
+    const batch: Batch = .{ .len = 2, .columns = @constCast(&columns) };
+    try testing.expectEqual(Flow.more, try d.sink().send(&batch));
+    try testing.expectEqual(2, out.rows.items.len);
+    try testing.expectEqual(1, out.rows.items[0].len);
+    try testing.expectEqual(@as(i64, 8), out.rows.items[1][0].int);
 }

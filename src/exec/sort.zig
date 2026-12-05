@@ -358,6 +358,25 @@ test "hidden columns are dropped and stop is honored" {
     try testing.expectEqual(2, out.rows.items[0].len);
 }
 
+test "the output width: hidden keys dropped, or kept in sorted order for DISTINCT ON" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const keys = [_]bound.SortKey{.{ .column = 6, .descending = true, .nulls_first = false }};
+    for ([_]usize{ 2, test_types.len }) |width| {
+        var s = Sort.init(testing.allocator, &test_types, &keys, width, null);
+        defer s.deinit();
+        try feed(a, &s, 99, vector.batch_size + 5);
+        var out: Collect = .{ .a = a };
+        try s.finish(out.sink());
+        try testing.expectEqual(vector.batch_size + 5, out.rows.items.len);
+        for (out.rows.items) |row| try testing.expectEqual(width, row.len);
+        if (width == test_types.len) {
+            for (out.rows.items[1..], 0..) |row, i| try testing.expect(refCompare(&keys, out.rows.items[i], row) != .gt);
+        }
+    }
+}
+
 test "top-N equals the first rows of the full sort, with ties and NULLs" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

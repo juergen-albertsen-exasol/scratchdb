@@ -1,0 +1,171 @@
+# spec: openspec/specs/query-execution/spec.md — DISTINCT ON
+#
+# Ported from PostgreSQL's src/test/regress/sql/select_distinct_on.sql
+# (REL_18_STABLE); the line of each case is named. Results were checked
+# against PostgreSQL 18.7 (over the same rows from generate_series) and
+# DuckDB 2.0.1, which agree unless a record says otherwise. The regression
+# tables are CTEs over testdata/many_rows.parquet: onek with string4 from
+# n % 3 (its real values come from a data file), two and ten as in
+# PostgreSQL; tenk1 with four and two; distinct_on_tbl as the test script
+# fills it. `USING <` and `USING >` are ASC and DESC. EXPLAIN-only cases are
+# run as plain queries; SET enable_hashagg is left out.
+
+# select_distinct_on.sql:5
+query TII
+WITH onek AS (SELECT CASE n % 3 WHEN 0 THEN 'AAAA' WHEN 1 THEN 'HHHH' ELSE 'OOOO' END AS string4, n % 2 AS two, n % 10 AS ten FROM 'testdata/many_rows.parquet' WHERE n < 1000) SELECT DISTINCT ON (string4) string4, two, ten FROM onek ORDER BY string4, two DESC, ten
+----
+AAAA 1 1
+HHHH 1 1
+OOOO 1 1
+
+# select_distinct_on.sql:10
+# PostgreSQL fails here ("SELECT DISTINCT ON expressions must match initial
+# ORDER BY expressions"); any ORDER BY is allowed here, as in DuckDB, whose
+# result this is.
+query TII
+WITH onek AS (SELECT CASE n % 3 WHEN 0 THEN 'AAAA' WHEN 1 THEN 'HHHH' ELSE 'OOOO' END AS string4, n % 2 AS two, n % 10 AS ten FROM 'testdata/many_rows.parquet' WHERE n < 1000) SELECT DISTINCT ON (string4, ten) string4, two, ten FROM onek ORDER BY string4, two, ten
+----
+AAAA 0 0
+AAAA 0 2
+AAAA 0 4
+AAAA 0 6
+AAAA 0 8
+AAAA 1 1
+AAAA 1 3
+AAAA 1 5
+AAAA 1 7
+AAAA 1 9
+HHHH 0 0
+HHHH 0 2
+HHHH 0 4
+HHHH 0 6
+HHHH 0 8
+HHHH 1 1
+HHHH 1 3
+HHHH 1 5
+HHHH 1 7
+HHHH 1 9
+OOOO 0 0
+OOOO 0 2
+OOOO 0 4
+OOOO 0 6
+OOOO 0 8
+OOOO 1 1
+OOOO 1 3
+OOOO 1 5
+OOOO 1 7
+OOOO 1 9
+
+# select_distinct_on.sql:14
+query TII
+WITH onek AS (SELECT CASE n % 3 WHEN 0 THEN 'AAAA' WHEN 1 THEN 'HHHH' ELSE 'OOOO' END AS string4, n % 2 AS two, n % 10 AS ten FROM 'testdata/many_rows.parquet' WHERE n < 1000) SELECT DISTINCT ON (string4, ten) string4, ten, two FROM onek ORDER BY string4, ten DESC, two
+----
+AAAA 9 1
+AAAA 8 0
+AAAA 7 1
+AAAA 6 0
+AAAA 5 1
+AAAA 4 0
+AAAA 3 1
+AAAA 2 0
+AAAA 1 1
+AAAA 0 0
+HHHH 9 1
+HHHH 8 0
+HHHH 7 1
+HHHH 6 0
+HHHH 5 1
+HHHH 4 0
+HHHH 3 1
+HHHH 2 0
+HHHH 1 1
+HHHH 0 0
+OOOO 9 1
+OOOO 8 0
+OOOO 7 1
+OOOO 6 0
+OOOO 5 1
+OOOO 4 0
+OOOO 3 1
+OOOO 2 0
+OOOO 1 1
+OOOO 0 0
+
+# select_distinct_on.sql:19
+# floor(random()) is 0 * f1 here: there is no random() or floor() yet.
+query II
+select distinct on (1) 0 * f1 as r, f1 from (VALUES (0), (123456), (-123456), (2147483647), (-2147483647)) AS int4_tbl(f1) order by 1,2
+----
+0 -2147483647
+
+# select_distinct_on.sql:32
+query II
+WITH tenk1 AS (SELECT n % 4 AS four, n % 2 AS two FROM 'testdata/many_rows.parquet') SELECT DISTINCT ON (four) four,two FROM tenk1 WHERE four = 0 ORDER BY 1
+----
+0 0
+
+# select_distinct_on.sql:37 (the query under EXPLAIN)
+query II
+WITH tenk1 AS (SELECT n % 4 AS four, n % 2 AS two FROM 'testdata/many_rows.parquet') SELECT DISTINCT ON (four) four,two FROM tenk1 WHERE four = 0 ORDER BY 1,2
+----
+0 0
+
+# select_distinct_on.sql:63
+query II rowsort
+WITH distinct_on_tbl AS (SELECT n % 10 AS x, n % 10 AS y, n % 10 AS z FROM 'testdata/many_rows.parquet' WHERE n BETWEEN 1 AND 1000) SELECT DISTINCT ON (y, x) x, y FROM distinct_on_tbl
+----
+0 0
+1 1
+2 2
+3 3
+4 4
+5 5
+6 6
+7 7
+8 8
+9 9
+
+# select_distinct_on.sql:69
+query II rowsort
+WITH distinct_on_tbl AS (SELECT n % 10 AS x, n % 10 AS y, n % 10 AS z FROM 'testdata/many_rows.parquet' WHERE n BETWEEN 1 AND 1000) SELECT DISTINCT ON (y, x) x, y FROM (SELECT * FROM distinct_on_tbl ORDER BY x) s
+----
+0 0
+1 1
+2 2
+3 3
+4 4
+5 5
+6 6
+7 7
+8 8
+9 9
+
+# select_distinct_on.sql:75
+query II
+WITH distinct_on_tbl AS (SELECT n % 10 AS x, n % 10 AS y, n % 10 AS z FROM 'testdata/many_rows.parquet' WHERE n BETWEEN 1 AND 1000) SELECT DISTINCT ON (y, x) x, y FROM distinct_on_tbl ORDER BY y
+----
+0 0
+1 1
+2 2
+3 3
+4 4
+5 5
+6 6
+7 7
+8 8
+9 9
+
+# select_distinct_on.sql:80
+query II
+WITH distinct_on_tbl AS (SELECT n % 10 AS x, n % 10 AS y, n % 10 AS z FROM 'testdata/many_rows.parquet' WHERE n BETWEEN 1 AND 1000) SELECT DISTINCT ON (y, x) x, y FROM (select * from distinct_on_tbl order by x, z, y) s ORDER BY y, x, z
+----
+0 0
+1 1
+2 2
+3 3
+4 4
+5 5
+6 6
+7 7
+8 8
+9 9

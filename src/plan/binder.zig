@@ -84,6 +84,13 @@ const ScopeColumn = struct {
     virtual: bool = false,
 };
 
+/// A column of a star before `EXCLUDE`/`REPLACE`: of this query's scope,
+/// or (`outer`) of a query around it.
+const StarColumn = struct {
+    column: ScopeColumn,
+    outer: bool = false,
+};
+
 const Scope = struct {
     columns: []const ScopeColumn,
     has_from: bool,
@@ -1077,50 +1084,50 @@ const Binder = struct {
         if (items.len == 0) return &.{};
         const keys = try b.arena.alloc(bound.SortKey, items.len);
         for (items, keys) |item, *key| {
-            key.* = .{ .column = undefined, .descending = item.descending, .nulls_first = item.nulls_first orelse false };
-            const e = item.expr;
-            switch (e.kind) {
-                .integer => |digits| {
-                    const position = std.fmt.parseInt(u64, digits, 10) catch std.math.maxInt(u64);
-                    if (position < 1 or position > visible) {
-                        return b.d.fail(.binding, "ORDER BY position {s} is not in the select list, which has {d} column{s}", .{ digits, visible, if (visible == 1) "" else "s" });
-                    }
-                    key.column = @intCast(position - 1);
-                    continue;
-                },
-                .decimal, .float, .string, .boolean, .null => return b.d.failHint(.binding, "non-integer constant {s} in ORDER BY", .{b.spanText(e.span)}, "write a column position, such as ORDER BY 1, or an expression", .{}),
-                .column => |c| if (c.qualifier == null) {
-                    if (try b.outputColumn(c.name, projections.items[0..visible], columns)) |i| {
-                        key.column = i;
-                        continue;
-                    }
-                },
-                else => {},
-            }
-            var bound_key = try b.expr(e, scope);
-            if (bound_key.untyped) bound_key = try b.coerce(bound_key, .varchar);
-            for (projections.items, 0..) |p, i| {
-                if (!distinct and i < item_keys.len and item_keys[i] != null) continue;
-                if (bound.sameExpr(p, bound_key)) {
-                    key.column = @intCast(i);
-                    break;
-                }
-            } else {
-                if (distinct) {
-                    return b.d.failHint(.binding, "for SELECT DISTINCT, ORDER BY expressions must appear in the select list: {s}", .{b.spanText(e.span)}, "add {s} to the select list", .{b.spanText(e.span)});
-                }
-                key.column = @intCast(projections.items.len);
-                try projections.append(b.arena, bound_key);
-            }
+            key.* = .{ .column = try b.keyColumn("ORDER BY", item.expr, scope, projections, columns, distinct, item_keys), .descending = item.descending, .nulls_first = item.nulls_first orelse false };
         }
         for (keys, items) |k, item| try b.refuseList(projections.items[k.column].type, "ordering by", item.expr.span);
         return keys;
     }
 
+    /// The projection an `ORDER BY` or `DISTINCT ON` key (`clause`)
+    /// stands for: a bare integer is a select-list position, a bare name an
+    /// output column, anything else an expression over the input columns
+    /// (aliases as a fallback), matched against the projections or
+    /// appended as a hidden one (design D3 of row-selection-conveniences).
+    fn keyColumn(b: *Binder, clause: []const u8, e: *const ast.Expr, scope: Scope, projections: *std.ArrayList(*const bound.Expr), columns: []const bound.Column, distinct: bool, item_keys: []const ?u32) Error!u32 {
+        const visible = columns.len;
+        switch (e.kind) {
+            .integer => |digits| {
+                const position = std.fmt.parseInt(u64, digits, 10) catch std.math.maxInt(u64);
+                if (position < 1 or position > visible) {
+                    return b.d.fail(.binding, "{s} position {s} is not in the select list, which has {d} column{s}", .{ clause, digits, visible, if (visible == 1) "" else "s" });
+                }
+                return @intCast(position - 1);
+            },
+            .decimal, .float, .string, .boolean, .null => return b.d.failHint(.binding, "non-integer constant {s} in {s}", .{ b.spanText(e.span), clause }, "write a column position, such as {s} 1, or an expression", .{clause}),
+            .column => |c| if (c.qualifier == null) {
+                if (try b.outputColumn(clause, c.name, projections.items[0..visible], columns)) |i| return i;
+            },
+            else => {},
+        }
+        var bound_key = try b.expr(e, scope);
+        if (bound_key.untyped) bound_key = try b.coerce(bound_key, .varchar);
+        for (projections.items, 0..) |p, i| {
+            if (!distinct and i < item_keys.len and item_keys[i] != null) continue;
+            if (bound.sameExpr(p, bound_key)) return @intCast(i);
+        }
+        if (distinct) {
+            return b.d.failHint(.binding, "for SELECT DISTINCT, ORDER BY expressions must appear in the select list: {s}", .{b.spanText(e.span)}, "add {s} to the select list", .{b.spanText(e.span)});
+        }
+        try projections.append(b.arena, bound_key);
+        return @intCast(projections.items.len - 1);
+    }
+
     /// The output column a bare name in `ORDER BY` names, as in "Name
     /// matching": the same spelling first, else case-insensitively. Several
     /// matches are fine when they are the same expression.
-    fn outputColumn(b: *Binder, name: ast.Name, projections: []const *const bound.Expr, columns: []const bound.Column) Error!?u32 {
+    fn outputColumn(b: *Binder, clause: []const u8, name: ast.Name, projections: []const *const bound.Expr, columns: []const bound.Column) Error!?u32 {
         var exact: ?u32 = null;
         var any: ?u32 = null;
         var exact_ambiguous = false;
@@ -1138,10 +1145,10 @@ const Binder = struct {
             } else any = i;
         }
         if (exact) |i| {
-            if (exact_ambiguous) return b.d.fail(.binding, "ORDER BY \"{s}\" is ambiguous: several output columns have that name", .{name.value});
+            if (exact_ambiguous) return b.d.fail(.binding, "{s} \"{s}\" is ambiguous: several output columns have that name", .{ clause, name.value });
             return i;
         }
-        if (any_ambiguous) return b.d.failHint(.binding, "ORDER BY \"{s}\" is ambiguous: several output columns match it", .{name.value}, "write the name with its exact spelling in double quotes", .{});
+        if (any_ambiguous) return b.d.failHint(.binding, "{s} \"{s}\" is ambiguous: several output columns match it", .{ clause, name.value }, "write the name with its exact spelling in double quotes", .{});
         return any;
     }
 
@@ -1202,23 +1209,23 @@ const Binder = struct {
         var aliases: std.ArrayList(Alias) = .empty;
         b.win_aliases = &aliases;
         for (s.items) |item| switch (item) {
-            .star => |span| {
+            .star => |star| {
                 if (!scope.has_from) return b.d.fail(.binding, "SELECT * needs a FROM clause", .{});
+                var list: std.ArrayList(StarColumn) = .empty;
                 for (scope.columns) |c| {
-                    if (!c.virtual and !c.merged_away) try b.addColumnRef(&projections, &columns, c, span);
+                    if (!c.virtual and !c.merged_away) try list.append(b.arena, .{ .column = c });
                 }
+                try b.expandStar(list.items, null, star.modifiers, star.span, scope, keep_untyped, &projections, &columns);
             },
             .qualified_star => |qs| {
-                var any = false;
+                var list: std.ArrayList(StarColumn) = .empty;
                 for (scope.columns) |c| {
                     if (c.virtual) continue;
-                    if (c.qualifier) |q| if (std.ascii.eqlIgnoreCase(q, qs.qualifier.value)) {
-                        try b.addColumnRef(&projections, &columns, c, qs.span);
-                        any = true;
-                    };
+                    if (c.qualifier) |q| if (std.ascii.eqlIgnoreCase(q, qs.qualifier.value)) try list.append(b.arena, .{ .column = c });
                 }
-                if (!any) any = try b.outerStar(qs.qualifier, qs.span, &projections, &columns);
-                if (!any) return b.d.fail(.binding, "table \"{s}\" is not in FROM", .{qs.qualifier.value});
+                if (list.items.len == 0) try b.outerStarColumns(qs.qualifier, &list);
+                if (list.items.len == 0) return b.d.fail(.binding, "table \"{s}\" is not in FROM", .{qs.qualifier.value});
+                try b.expandStar(list.items, qs.qualifier, qs.modifiers, qs.span, scope, keep_untyped, &projections, &columns);
             },
             .expr => |e| {
                 var bound_expr = try b.expr(e.expr, scope);
@@ -1237,6 +1244,7 @@ const Binder = struct {
             },
         };
         const visible = columns.items.len;
+        if (visible == 0) return b.d.fail(.binding, "SELECT list is empty after EXCLUDE", .{});
         var alias_scope = scope;
         alias_scope.aliases = aliases.items;
 
@@ -1255,9 +1263,30 @@ const Binder = struct {
             having = condition;
         }
 
+        var qualify: ?*const bound.Expr = null;
+        if (s.qualify) |q| {
+            b.agg = .{ .collect = &aggregates };
+            b.win = .{ .collect = &windows };
+            const condition = try b.booleanOperand(try b.expr(q, alias_scope));
+            if (condition.type != .boolean) {
+                return b.d.fail(.type, "QUALIFY condition must be BOOLEAN, not {f}", .{condition.type});
+            }
+            qualify = condition;
+        }
+
         b.agg = .{ .collect = &aggregates };
         b.win = .{ .collect = &windows };
         const order = try b.orderBy(order_by, alias_scope, &projections, columns.items, s.distinct, group_keys.item_keys);
+        if (s.qualify) |q| if (windows.items.len == 0) {
+            return b.d.failHint(.binding, "QUALIFY needs a window function in the select list, QUALIFY or ORDER BY: {s}", .{b.spanText(q.span)}, "use WHERE or HAVING to filter without one", .{});
+        };
+        // Bound like ORDER BY keys, after them, so they share hidden
+        // projections (design D3 of row-selection-conveniences).
+        const distinct_on = try b.arena.alloc(u32, s.distinct_on.len);
+        for (distinct_on, s.distinct_on) |*k, e| {
+            k.* = try b.keyColumn("DISTINCT ON", e, alias_scope, &projections, columns.items, false, group_keys.item_keys);
+            try b.refuseList(projections.items[k.*].type, "DISTINCT ON over", e.span);
+        }
 
         // Every WINDOW definition is bound, also an unused one, for its
         // errors (design D3 of window-frames); its parts are dropped.
@@ -1297,6 +1326,7 @@ const Binder = struct {
                     try b.grouped(p.*, g, scope);
             }
             if (having) |h| having = try b.grouped(h, g, scope);
+            if (qualify) |q| qualify = try b.grouped(q, g, scope);
             // The window calls' parts too (design D4 of zig-window-functions).
             for (windows.items) |*w| {
                 for (w.args) |*e| e.* = try b.grouped(e.*, g, scope);
@@ -1309,7 +1339,13 @@ const Binder = struct {
         var window: ?*const bound.Window = null;
         if (windows.items.len > 0) {
             const level_types = if (aggregation) |g| try bound.groupedTypes(b.arena, g) else source_types;
-            window = try b.assembleWindow(windows.items, projections.items, level_types);
+            var extra = [_]*const bound.Expr{undefined};
+            const extras: []*const bound.Expr = if (qualify) |q| blk: {
+                extra[0] = q;
+                break :blk extra[0..1];
+            } else extra[0..0];
+            window = try b.assembleWindow(windows.items, projections.items, extras, level_types);
+            if (qualify != null) qualify = extra[0];
         }
         if (source == .parquet or source == .join) {
             // Only the columns the query uses are read.
@@ -1336,10 +1372,12 @@ const Binder = struct {
             .filter = filter,
             .aggregation = aggregation,
             .having = having,
+            .qualify = qualify,
             .window = window,
             .projections = projections.items,
             .columns = columns.items,
             .distinct = s.distinct,
+            .distinct_on = distinct_on,
             .order = order,
             .hidden = @intCast(projections.items.len - visible),
         };
@@ -2063,7 +2101,9 @@ const Binder = struct {
 
     /// `t.*` for a table of a query around this one: each of its columns
     /// as an outer reference. False if no frame has the table.
-    fn outerStar(b: *Binder, qualifier: ast.Name, span: ast.Span, projections: *std.ArrayList(*const bound.Expr), columns: *std.ArrayList(bound.Column)) Error!bool {
+    /// The columns of `qualifier.*` when the qualifier is a table of a
+    /// query around this one (an outer star); none otherwise.
+    fn outerStarColumns(b: *Binder, qualifier: ast.Name, out: *std.ArrayList(StarColumn)) Error!void {
         var k = b.frames.items.len;
         while (k > 0) {
             k -= 1;
@@ -2080,14 +2120,75 @@ const Binder = struct {
                 if (c.virtual) continue;
                 const cq = c.qualifier orelse continue;
                 if (!std.ascii.eqlIgnoreCase(cq, qualifier.value)) continue;
+                try out.append(b.arena, .{ .column = c, .outer = true });
+            }
+            return;
+        }
+    }
+
+    /// Emits the projections of a star (design D2 of
+    /// row-selection-conveniences): its columns in order, without those
+    /// `EXCLUDE` names, and with the bound expression of `REPLACE` in place
+    /// of those it names. An unqualified name matches every column of the
+    /// star with that name (the exact spelling first, else
+    /// case-insensitively), a qualified one only that table's.
+    fn expandStar(b: *Binder, list: []const StarColumn, qualifier: ?ast.Name, m: ast.StarModifiers, span: ast.Span, scope: Scope, keep_untyped: bool, projections: *std.ArrayList(*const bound.Expr), columns: *std.ArrayList(bound.Column)) Error!void {
+        // Per star column: excluded, or the index of its replacement.
+        const excluded = try b.arena.alloc(bool, list.len);
+        @memset(excluded, false);
+        const replaced = try b.arena.alloc(?u32, list.len);
+        @memset(replaced, null);
+        const star_text = if (qualifier) |q| try std.fmt.allocPrint(b.arena, "{s}.*", .{q.value}) else "*";
+        for (m.exclude) |n| {
+            for (try b.starMatches(list, n, "EXCLUDE", star_text)) |i| {
+                if (excluded[i]) return b.d.fail(.binding, "column \"{s}\" is named twice in EXCLUDE", .{list[i].column.name});
+                excluded[i] = true;
+            }
+        }
+        for (m.replace, 0..) |r, ri| {
+            for (try b.starMatches(list, r.name, "REPLACE", star_text)) |i| {
+                if (excluded[i]) return b.d.fail(.binding, "column \"{s}\" is in both EXCLUDE and REPLACE", .{list[i].column.name});
+                if (replaced[i] != null) return b.d.fail(.binding, "column \"{s}\" is named twice in REPLACE", .{list[i].column.name});
+                replaced[i] = @intCast(ri);
+            }
+        }
+        for (list, excluded, replaced) |sc, ex, rep| {
+            if (ex) continue;
+            const c = sc.column;
+            if (rep) |ri| {
+                var e = try b.expr(m.replace[ri].expr, scope);
+                if (e.untyped and !keep_untyped) e = try b.coerce(e, .varchar);
+                try projections.append(b.arena, e);
+                try columns.append(b.arena, .{ .name = c.name, .type = e.type });
+            } else if (sc.outer) {
+                const q = qualifier orelse return b.d.fail(.internal, "outer star without a qualifier", .{});
                 const name: ast.Name = .{ .value = c.name, .quoted = true, .span = span };
-                const e = try b.outerReference(qualifier, name, span) orelse return false;
+                const e = try b.outerReference(q, name, span) orelse
+                    return b.d.fail(.binding, "table \"{s}\" is not in FROM", .{q.value});
                 try projections.append(b.arena, e);
                 try columns.append(b.arena, .{ .name = c.name, .type = c.type });
-            }
-            return true;
+            } else try b.addColumnRef(projections, columns, c, span);
         }
-        return false;
+    }
+
+    /// The positions in a star's columns that an `EXCLUDE` or `REPLACE`
+    /// name (`clause`) matches; at least one, else a `binding` error.
+    fn starMatches(b: *Binder, list: []const StarColumn, n: ast.ColumnName, clause: []const u8, star_text: []const u8) Error![]const u32 {
+        var exact: std.ArrayList(u32) = .empty;
+        var any: std.ArrayList(u32) = .empty;
+        for (list, 0..) |sc, i| {
+            const c = sc.column;
+            if (n.qualifier) |q| {
+                const cq = c.qualifier orelse continue;
+                if (!std.ascii.eqlIgnoreCase(cq, q.value)) continue;
+            }
+            if (!std.ascii.eqlIgnoreCase(c.name, n.name.value)) continue;
+            try any.append(b.arena, @intCast(i));
+            if (std.mem.eql(u8, c.name, n.name.value)) try exact.append(b.arena, @intCast(i));
+        }
+        if (exact.items.len > 0) return exact.items;
+        if (any.items.len > 0) return any.items;
+        return b.d.fail(.binding, "column \"{s}\" in {s} is not a column of {s}", .{ b.spanText(n.span), clause, star_text });
     }
 
     /// Passes `e` (over frame `k`'s row) into the innermost query as a
@@ -3937,7 +4038,8 @@ const Binder = struct {
     /// The window of a level (design D4): the calls' arguments and keys
     /// and the level columns the projections use become `inputs`; the
     /// projections are rewritten over the window's row.
-    fn assembleWindow(b: *Binder, pending: []const PendingWindow, projections: []*const bound.Expr, level_types: []const SqlType) Error!*const bound.Window {
+    /// `extra` (the `QUALIFY` condition) is rewritten like the projections.
+    fn assembleWindow(b: *Binder, pending: []const PendingWindow, projections: []*const bound.Expr, extra: []*const bound.Expr, level_types: []const SqlType) Error!*const bound.Window {
         var inputs: std.ArrayList(*const bound.Expr) = .empty;
         const calls = try b.arena.alloc(bound.WindowCall, pending.len);
         for (pending, calls) |w, *wc| {
@@ -3958,6 +4060,7 @@ const Binder = struct {
         const used = try b.arena.alloc(bool, level_types.len);
         @memset(used, false);
         for (projections) |p| joins.markColumns(p, used);
+        for (extra) |p| joins.markColumns(p, used);
         const map = try b.arena.alloc(u32, level_types.len);
         for (map, used, level_types, 0..) |*o, u, t, i| {
             if (!u) continue;
@@ -3966,6 +4069,7 @@ const Binder = struct {
         }
         const m: decorrelate.Map = .{ .columns = map, .domain = 0, .keep_params = true, .window_base = @intCast(inputs.items.len) };
         for (projections) |*p| p.* = try decorrelate.mapExpr(b.arena, p.*, &m);
+        for (extra) |*p| p.* = try decorrelate.mapExpr(b.arena, p.*, &m);
         const w = try b.arena.create(bound.Window);
         w.* = .{ .inputs = inputs.items, .calls = calls };
         return w;
@@ -5648,4 +5752,113 @@ test "set operations: no untyped literal leaves the binder (design D4 of set-ope
     try expectError("SELECT 1 AS a UNION ALL (SELECT '2' UNION ALL SELECT '3')", .type, &.{ "UNION column \"a\"", "BIGINT", "VARCHAR" });
     try expectError("VALUES ('1') UNION SELECT 2", .type, &.{ "UNION column \"column1\"", "VARCHAR", "BIGINT" });
     try expectError("SELECT 1 AS a INTERSECT SELECT 'x'", .type, &.{"'x' is not a valid BIGINT"});
+}
+
+test "star modifiers: column names, types, replacements bound as items" {
+    {
+        const r = try bindSql("SELECT * EXCLUDE (x) REPLACE (upper(y) AS y, 'q' AS g) FROM (VALUES (1, 3, 'a')) AS t(g, x, y)");
+        defer freeBound(r);
+        const q = r.plan.?.query;
+        try testing.expectEqual(2, q.columns.len);
+        try testing.expectEqualStrings("g", q.columns[0].name);
+        try testing.expectEqual(SqlType.varchar, q.columns[0].type);
+        try testing.expect(q.projections[0].kind == .constant);
+        try testing.expectEqualStrings("y", q.columns[1].name);
+        try testing.expect(q.projections[1].kind == .call);
+    }
+    {
+        // An unqualified name matches both g columns; a qualified one only t's.
+        const r = try bindSql("SELECT * REPLACE (t.g * 10 AS g) FROM (VALUES (1, 3)) AS t(g, x) JOIN (VALUES (1, 9)) AS u(g, z) ON t.g = u.g");
+        defer freeBound(r);
+        const q = r.plan.?.query;
+        try testing.expectEqual(4, q.columns.len);
+        try testing.expectEqualStrings("g", q.columns[0].name);
+        try testing.expectEqualStrings("g", q.columns[2].name);
+        try testing.expect(q.projections[0].kind == .arith);
+        try testing.expect(bound.sameExpr(q.projections[0], q.projections[2]));
+        const e = try bindSql("SELECT * EXCLUDE (u.g) FROM (VALUES (1, 3)) AS t(g, x) JOIN (VALUES (1, 9)) AS u(g, z) ON t.g = u.g");
+        defer freeBound(e);
+        try testing.expectEqual(3, e.plan.?.query.columns.len);
+        try testing.expectEqualStrings("x", e.plan.?.query.columns[1].name);
+    }
+    {
+        // Exact spelling first: "A" excludes only A.
+        const r = try bindSql("SELECT * EXCLUDE (\"A\") FROM (SELECT 1 AS a, 2 AS \"A\") AS t");
+        defer freeBound(r);
+        try testing.expectEqual(1, r.plan.?.query.columns.len);
+        try testing.expectEqualStrings("a", r.plan.?.query.columns[0].name);
+    }
+    {
+        // A replacement is no alias: ORDER BY x is the output column x.
+        const r = try bindSql("SELECT * REPLACE (-x AS x) FROM (VALUES (1)) AS v(x) ORDER BY x");
+        defer freeBound(r);
+        try testing.expectEqual(0, r.plan.?.query.hidden);
+        try testing.expectEqual(0, r.plan.?.query.order[0].column);
+    }
+    try expectError("SELECT * EXCLUDE (nope) FROM (VALUES (1)) AS t(x)", .binding, &.{ "\"nope\"", "EXCLUDE", "of *" });
+    try expectError("SELECT t.* REPLACE (1 AS nope) FROM (VALUES (1)) AS t(x)", .binding, &.{ "\"nope\"", "REPLACE", "of t.*" });
+    try expectError("SELECT * EXCLUDE (x, X) FROM (VALUES (1, 2)) AS t(x, y)", .binding, &.{ "\"x\"", "twice", "EXCLUDE" });
+    try expectError("SELECT * EXCLUDE (x) REPLACE (1 AS x) FROM (VALUES (1, 2)) AS t(x, y)", .binding, &.{ "\"x\"", "EXCLUDE and REPLACE" });
+    try expectError("SELECT * EXCLUDE x FROM (VALUES (1)) AS t(x)", .binding, &.{"EXCLUDE"});
+    try expectError("SELECT * EXCLUDE x", .binding, &.{"FROM"});
+}
+
+test "DISTINCT ON keys: positions, names, expressions, hidden keys shared with ORDER BY" {
+    const values = "(VALUES (1, 2, 3)) AS t(g, x, y)";
+    {
+        const r = try bindSql("SELECT DISTINCT ON (2, a) g AS a, x FROM " ++ values);
+        defer freeBound(r);
+        const q = r.plan.?.query;
+        try testing.expect(!q.distinct);
+        try testing.expectEqualSlices(u32, &.{ 1, 0 }, q.distinct_on);
+        try testing.expectEqual(0, q.hidden);
+    }
+    {
+        // y and g % 2 are hidden; g % 2 is ORDER BY's hidden key too.
+        const r = try bindSql("SELECT DISTINCT ON (g % 2, y) x FROM " ++ values ++ " ORDER BY g % 2, x");
+        defer freeBound(r);
+        const q = r.plan.?.query;
+        try testing.expectEqual(2, q.hidden);
+        try testing.expectEqual(1, q.order[0].column);
+        try testing.expectEqualSlices(u32, &.{ 1, 2 }, q.distinct_on);
+        try testing.expectEqual(3, q.projections.len);
+    }
+    {
+        // A key equal to an output column is that column.
+        const r = try bindSql("SELECT DISTINCT ON (g + 1) g + 1 AS h FROM " ++ values);
+        defer freeBound(r);
+        try testing.expectEqualSlices(u32, &.{0}, r.plan.?.query.distinct_on);
+        try testing.expectEqual(0, r.plan.?.query.hidden);
+    }
+    try expectError("SELECT DISTINCT ON (3) g, x FROM " ++ values, .binding, &.{ "DISTINCT ON position 3", "2 columns" });
+    try expectError("SELECT DISTINCT ON ('a') g FROM " ++ values, .binding, &.{ "non-integer constant", "DISTINCT ON" });
+    try expectError("SELECT DISTINCT ON (nope) g FROM " ++ values, .binding, &.{"nope"});
+}
+
+test "QUALIFY: over the window's row, grouped, and its errors" {
+    const values = "(VALUES (1, 2)) AS t(g, x)";
+    {
+        const r = try bindSql("SELECT g FROM " ++ values ++ " QUALIFY row_number() OVER (ORDER BY x) = 1");
+        defer freeBound(r);
+        const q = r.plan.?.query;
+        const w = q.window.?;
+        // Inputs: x (the window's key), g (the projection); the call's
+        // result follows them.
+        try testing.expectEqual(2, w.inputs.len);
+        const left = q.qualify.?.kind.compare.left;
+        try testing.expectEqual(w.inputs.len, left.kind.column);
+    }
+    {
+        // Through an alias, in a grouped level: over the window's row.
+        const r = try bindSql("SELECT g, sum(x) AS s FROM " ++ values ++ " GROUP BY g QUALIFY rank() OVER (ORDER BY s DESC) = 1 AND max(x) > 0");
+        defer freeBound(r);
+        const q = r.plan.?.query;
+        try testing.expectEqual(2, grouping(r).aggregates.len);
+        try testing.expect(q.qualify != null);
+        try testing.expect(q.window != null);
+    }
+    try expectError("SELECT g FROM " ++ values ++ " QUALIFY x > 1", .binding, &.{ "QUALIFY", "window function" });
+    try expectError("SELECT g FROM " ++ values ++ " QUALIFY row_number() OVER ()", .type, &.{ "QUALIFY", "BOOLEAN", "BIGINT" });
+    try expectError("SELECT g FROM " ++ values ++ " GROUP BY g QUALIFY x > row_number() OVER ()", .binding, &.{ "\"x\"", "GROUP BY" });
+    try expectError("SELECT g FROM " ++ values ++ " QUALIFY sum(row_number() OVER ()) OVER () > 0", .binding, &.{"nested"});
 }

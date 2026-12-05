@@ -562,6 +562,9 @@ pub const Query = struct {
     aggregation: ?*const Aggregation = null,
     /// `HAVING`, over the grouped row.
     having: ?*const Expr = null,
+    /// `QUALIFY`, over the same row as `projections`: rows pass to the
+    /// projections only where it is true. Set only with `window`.
+    qualify: ?*const Expr = null,
     /// Set for a level with window functions. Then `projections` are over
     /// the window's row: its `inputs`, then one column per call.
     window: ?*const Window = null,
@@ -575,9 +578,14 @@ pub const Query = struct {
     /// are removed by the output columns only; hidden keys (only on a set
     /// operation's level) come from the first row of each group.
     distinct: bool = false,
+    /// `SELECT DISTINCT ON`: indexes into `projections` (visible or
+    /// hidden) of the keys; one row per distinct tuple of them, the first
+    /// in `ORDER BY` order. Empty for none.
+    distinct_on: []const u32 = &.{},
     /// `ORDER BY`, empty for none.
     order: []const SortKey = &.{},
-    /// Number of trailing projections that are only sort keys.
+    /// Number of trailing projections that are only sort or `DISTINCT ON`
+    /// keys.
     hidden: u32 = 0,
     /// `LIMIT` and `OFFSET`: constant `BIGINT` expressions without
     /// columns, evaluated once before the query runs (NULL means no limit,

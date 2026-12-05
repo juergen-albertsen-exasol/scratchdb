@@ -4,7 +4,9 @@
 //!
 //!     filter → project (+ hidden sort keys) → [distinct] → [sort | top-N] → [offset/limit]
 //!
-//! (design D3 of zig-filters-sorting-limits). A derived table does not
+//! (design D3 of zig-filters-sorting-limits). `DISTINCT ON` (design D4 of
+//! row-selection-conveniences) takes distinct's place without `ORDER BY`
+//! and follows a full sort with it: `→ sort → distinct on → [offset/limit]`. A derived table does not
 //! break the pipeline: its last operator pushes into the first one of the
 //! query around it. A grouped level (design D3 of zig-aggregation) runs as
 //!
@@ -14,7 +16,7 @@
 //! A level with window functions (design D5 of zig-window-functions) runs
 //!
 //!     filter → [aggregate → HAVING] → project(window inputs) → window
-//!         ...source done...   window.finish → project → [distinct] → [sort | top-N] → [offset/limit]
+//!         ...source done...   window.finish → [QUALIFY] → project → [distinct] → [sort | top-N] → [offset/limit]
 //!
 //! A join source (design D5 of zig-joins) runs its right input into the
 //! join's build side first, then pushes its left input through the join
@@ -118,15 +120,34 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     defer gpa.free(projected);
     for (projected, q.projections) |*t, p| t.* = p.type;
 
+    // DISTINCT ON (design D4 of row-selection-conveniences): its keys
+    // decide, its hidden keys are dropped; after the sort when there is
+    // ORDER BY, so the first row per key in ORDER BY order is kept.
+    var distinct_on: ?distinct_mod.Distinct = null;
+    defer if (distinct_on) |*di| di.deinit();
+    const on_types = try gpa.alloc(types.SqlType, q.distinct_on.len);
+    defer gpa.free(on_types);
+    for (on_types, q.distinct_on) |*t, k| t.* = projected[k];
+    var after_sort = tail;
+    if (q.distinct_on.len > 0 and q.order.len > 0) {
+        distinct_on = .initOn(gpa, on_types, q.distinct_on, q.columns.len, tail);
+        after_sort = distinct_on.?.sink();
+    }
+
     var sort: ?sort_mod.Sort = null;
     defer if (sort) |*so| so.deinit();
-    var head = tail;
+    var head = after_sort;
     if (q.order.len > 0) {
         // Top-N keeps limit + offset rows; without a limit, every row.
-        // With a limit per group (design D8 of zig-correlated-subqueries), every row.
-        const keep: ?u64 = if (q.limit_groups > 0) null else if (limit) |n| std.math.add(u64, n, offset) catch null else null;
-        sort = .init(gpa, projected, q.order, q.columns.len, keep);
+        // With a limit per group (design D8 of zig-correlated-subqueries)
+        // or DISTINCT ON, every row; under DISTINCT ON the sort passes on
+        // every projection.
+        const keep: ?u64 = if (q.limit_groups > 0 or q.distinct_on.len > 0) null else if (limit) |n| std.math.add(u64, n, offset) catch null else null;
+        sort = .init(gpa, projected, q.order, if (q.distinct_on.len > 0) projected.len else q.columns.len, keep);
         head = sort.?.sink();
+    } else if (q.distinct_on.len > 0) {
+        distinct_on = .initOn(gpa, on_types, q.distinct_on, q.columns.len, tail);
+        head = distinct_on.?.sink();
     }
     var distinct: ?distinct_mod.Distinct = null;
     defer if (distinct) |*di| di.deinit();
@@ -141,7 +162,8 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     // runs in the aggregate, HAVING and projection after it. With a
     // window (design D5 of zig-window-functions): filter or HAVING and the
     // window's inputs, the window, then the projections.
-    var post: Stage = .{ .arena = .init(gpa), .filter = null, .projections = q.projections, .x = x, .downstream = head };
+    // QUALIFY filters the window's rows before the projections.
+    var post: Stage = .{ .arena = .init(gpa), .filter = q.qualify, .projections = q.projections, .x = x, .downstream = head };
     defer post.arena.deinit();
     var window: ?window_mod.Window = null;
     defer if (window) |*wi| wi.deinit();
@@ -181,7 +203,7 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     }
     if (aggregate) |*ag| try ag.finish(stage.asSink());
     if (window) |*wi| try wi.finish(post.asSink());
-    if (sort) |*so| try so.finish(tail);
+    if (sort) |*so| try so.finish(after_sort);
 }
 
 /// Runs a set operation (design D7 of set-operations): `UNION` runs both

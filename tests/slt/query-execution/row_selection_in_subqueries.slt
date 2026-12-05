@@ -1,0 +1,52 @@
+# spec: openspec/specs/query-execution/spec.md — Row selection conveniences in subqueries
+
+# Scenario: DISTINCT ON in a correlated subquery
+query II
+SELECT o.k, (SELECT DISTINCT ON (g) x FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) WHERE g = o.k ORDER BY g, x DESC) AS x FROM (VALUES (1), (2), (3)) AS o(k) ORDER BY o.k
+----
+1 3
+2 5
+3 NULL
+
+# DISTINCT ON keyed by an outer reference, per outer row
+query II
+SELECT o.k, (SELECT count(*) FROM (SELECT DISTINCT ON (x % o.k) x FROM (VALUES (1), (2), (3), (4), (5)) AS t(x)) AS s) AS n FROM (VALUES (1), (2), (3)) AS o(k) ORDER BY o.k
+----
+1 1
+2 2
+3 3
+
+# Scenario: QUALIFY in a LATERAL input and with an outer reference
+query II
+SELECT o.k, l.x FROM (VALUES (1), (2)) AS o(k), LATERAL (SELECT x FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) WHERE g = o.k QUALIFY row_number() OVER (ORDER BY x DESC) = 1) AS l ORDER BY o.k
+----
+1 3
+2 5
+
+query II
+SELECT o.k, (SELECT count(*) FROM (SELECT x FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) QUALIFY row_number() OVER (ORDER BY x) <= o.k) AS s) AS n FROM (VALUES (1), (3)) AS o(k) ORDER BY o.k
+----
+1 1
+3 3
+
+# Scenario: EXCLUDE and REPLACE over a CTE, DISTINCT ON in a set operation
+query II
+WITH c AS (SELECT * EXCLUDE (y) FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y)) SELECT * REPLACE (x * 2 AS x) FROM c WHERE g = 1 ORDER BY x
+----
+1 2
+1 6
+
+query I
+SELECT DISTINCT ON (g) g FROM (VALUES (1, 3, 'a'), (1, 1, 'b'), (2, 5, 'c'), (2, NULL, 'd'), (NULL, 7, 'e'), (NULL, 2, 'f')) AS t(g, x, y) UNION ALL SELECT 9 ORDER BY 1
+----
+1
+2
+9
+NULL
+
+# The star of an outer frame with EXCLUDE, in a correlated subquery
+query II
+SELECT o.k, (SELECT max(m) FROM (SELECT o.* EXCLUDE (j), t.x AS m FROM (VALUES (1), (2)) AS t(x)) AS s WHERE s.k = o.k) AS n FROM (VALUES (1, 10), (2, 20)) AS o(k, j) ORDER BY o.k
+----
+1 2
+2 2

@@ -169,7 +169,10 @@ sequenceDiagram
   operations, CTEs and subqueries, and pushes join conditions down. It
   expands `GROUP BY` elements (`ROLLUP`, `CUBE`, `GROUPING SETS`) into
   deduplicated keys and grouping sets of key indexes, and `GROUP BY ALL`
-  and `ORDER BY ALL` into keys and sort keys. The result is a
+  and `ORDER BY ALL` into keys and sort keys. It expands `*` and `t.*`
+  with their `EXCLUDE` and `REPLACE` lists, and binds `DISTINCT ON` keys
+  as projections (like `ORDER BY` keys) and `QUALIFY` as a condition over
+  the window's row. The result is a
   `bound.Plan`: a tree of query levels, each with a source and its clauses
   as column indexes and typed expressions.
 - **Execute** (`src/exec/`): the plan runs as one push pipeline (next
@@ -205,6 +208,7 @@ flowchart LR
         project[project<br/>+ hidden sort keys]
         distinct[distinct]
         sort[sort / top-N]:::breaker
+        distinct_on[DISTINCT ON<br/>after a full sort]
         limit[offset / limit]
     end
 
@@ -216,15 +220,17 @@ flowchart LR
     subgraph windowed [Level with window functions: before project]
         inputs[project<br/>window inputs]
         window[window: sort positions<br/>per specification]:::breaker
+        qualify[QUALIFY]
     end
 
     sink[sink: result,<br/>or the level above]
 
     sources --> filter --> project --> distinct --> sort --> limit --> sink
+    sort -.-> distinct_on --> limit
     sources -.-> agg -->|finish: one row per group| having --> project
     filter -.-> inputs
     having -.-> inputs
-    inputs --> window -->|finish: rows + one column per call| project
+    inputs --> window -->|finish: rows + one column per call| qualify --> project
 
     classDef breaker fill:#fde2c8,stroke:#c66
 ```
@@ -254,7 +260,14 @@ one result per end); other frames through a segment tree over the sorted
 rows (fanout 16: `update` for the ragged ends of a frame, `combine` for
 whole nodes, batched per output batch of fresh states); and, for
 `DISTINCT` over such frames, every row of every frame. The level's
-projections then run over the window's rows.
+projections then run over the window's rows, behind `QUALIFY`'s filter
+when the level has one.
+
+`DISTINCT ON` uses distinct's hash set over its key columns (projections,
+visible or hidden) and passes on only the output columns. Without `ORDER
+BY` it takes distinct's place; with it, it follows a full sort (no top-N:
+`LIMIT` counts rows after it) that passes on every projection, so the
+first row per key it sees is the first in `ORDER BY` order.
 
 ```mermaid
 flowchart LR
@@ -454,7 +467,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 6 | SQL breadth (`LIKE` and string functions: step 6.1, done; `OR` conditions as join keys: step 6.2, done; set operations: step 6.3, done) | grouping sets and `DISTINCT ON` as operators in `exec`; more of the function library in `types` and `exec/eval.zig` |
+| 6 | SQL breadth (`LIKE` and string functions: step 6.1, done; `OR` conditions as join keys: step 6.2, done; set operations: step 6.3, done; grouping extensions: step 6.4, done; `DISTINCT ON`, `QUALIFY`, star modifiers: step 6.5, done) | more of the function library in `types` and `exec/eval.zig` |
 | 7 | Parquet files from several writers, TPC-H at SF1 (binary data, lists and `LZ4_RAW`: step 5.4.1, done) | conformance tests over the `parquet` reader; an on-demand `zig build conformance` step |
 | 8 | In-memory tables, transactions | new catalog and table storage below `session`; `plan` resolves table names there |
 | 9 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |

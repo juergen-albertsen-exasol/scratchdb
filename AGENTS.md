@@ -535,7 +535,15 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    else an expression (`(a + b) * 2`). `ORDER BY ALL` is
    `Query.order_all`. A call's `FILTER (WHERE ...)` (`call.filter`) comes
    after `)` or `IGNORE NULLS` and before `OVER`, only when `(` follows
-   `filter`, so `count(*) filter` keeps it as an alias.
+   `filter`, so `count(*) filter` keeps it as an alias. `SELECT DISTINCT
+   ON (...)` fills `Select.distinct_on` (`distinct` stays false);
+   `QUALIFY` comes after `WINDOW` (`Select.qualify`). A star (`*`, `t.*`)
+   carries `ast.StarModifiers`: `EXCLUDE` names (`ast.ColumnName`,
+   optionally qualified) and `REPLACE` items (`expr AS name`), each one
+   item or a list in parentheses. `exclude` and `replace` are no
+   keywords: `starModifiers` reads them only right after a star (which
+   takes no alias), `EXCLUDE` before `(` or a name, `REPLACE` before
+   anything but a clause end.
 3. `plan/binder.zig` resolves names (case-insensitive, exact spelling wins),
    types every expression, adapts quoted literals to their context, makes
    conversions explicit `cast` nodes, and names output columns. Type
@@ -633,11 +641,27 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    its last argument (`WindowCall.args`). `GROUP BY ALL` takes the visible
    projections with a source column and no aggregate or window as keys
    (none: no `GROUP BY`); `ORDER BY ALL` becomes one sort key per output
-   column (`OrderClause`).
+   column (`OrderClause`). A star expands through `expandStar`: its
+   columns (`StarColumn`, an outer star's from `outerStarColumns`), each
+   `EXCLUDE`/`REPLACE` name matched by `starMatches` (a qualified name
+   only that table's columns; otherwise every column of that name, exact
+   spelling first), excluded ones skipped, replaced ones bound as select
+   items named after the column (no alias); a select list left empty is
+   a `binding` error. `DISTINCT ON` keys are bound after `ORDER BY` by the
+   same `keyColumn` (position, output name, or expression matched by
+   `sameExpr` or appended as a hidden projection) into
+   `bound.Query.distinct_on`. `QUALIFY` is bound after `HAVING` against
+   the alias scope with aggregates and window calls collected, into
+   `bound.Query.qualify`; a level without any window call fails after
+   `ORDER BY`. It is rewritten by `grouped` and by `assembleWindow` (its
+   `extra` expressions) like the projections, so it is over the window's
+   row; decorrelation maps it with the projections and puts the domain
+   columns first in `distinct_on` (keeping the sort and hidden keys a
+   `DISTINCT ON` needs).
    A call with `OVER` (`Binder.windowCall`) is bound like an aggregate,
    to a placeholder (`window: index`) into the level's list of pending
    window calls (identical calls once); `Binder.win` says where they may
-   appear (collected in a `SELECT`'s select list and `ORDER BY`; refused
+   appear (collected in a `SELECT`'s select list, `QUALIFY` and `ORDER BY`; refused
    with the clause's name elsewhere; `in_aggregate` inside an aggregate's
    argument, `nested` inside a window call). An aggregate with `OVER`
    goes through `aggregateSignature` but is not collected, so it does not
@@ -780,7 +804,12 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    a row by its count and counts down for `ALL`; an empty build side
    skips the left operand of `INTERSECT`. Distinct hashes only a level's
    output columns (its key types); hidden sort keys come with the first
-   row of each group. A grouped level pushes into hash
+   row of each group. `DISTINCT ON` is a `Distinct` over its key columns
+   that passes on only the output columns (`Distinct.initOn`): in
+   distinct's place without `ORDER BY`, else after a full sort (no top-N)
+   that passes on every projection, so the first row per key in `ORDER
+   BY` order survives. `QUALIFY` is the filter of the stage after the
+   window (`post`). A grouped level pushes into hash
    aggregation (`exec/aggregate.zig`) instead, which runs the `WHERE`
    itself and keeps one `SetState` (group table and `States`) per
    grouping set, all filled on the same pass (keys and arguments

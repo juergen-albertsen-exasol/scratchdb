@@ -1,0 +1,159 @@
+# spec: openspec/specs/query-execution/spec.md — SELECT * EXCLUDE and REPLACE
+
+# Scenario: Excluding columns
+query IT
+SELECT * EXCLUDE (x) FROM (VALUES (1, 3, 'a')) AS t(g, x, y)
+----
+1 a
+
+query I
+SELECT * EXCLUDE (X, "y") FROM (VALUES (1, 3, 'a')) AS t(g, x, y)
+----
+1
+
+query IT
+SELECT * EXCLUDE x FROM (VALUES (1, 3, 'a')) AS t(g, x, y)
+----
+1 a
+
+# Scenario: Excluding a name that several columns have
+query ITI
+SELECT * EXCLUDE (g) FROM (VALUES (1, 3, 'a')) AS t(g, x, y) JOIN (VALUES (1, 9)) AS u(g, z) ON t.g = u.g
+----
+3 a 9
+
+query ITII
+SELECT * EXCLUDE (t.g) FROM (VALUES (1, 3, 'a')) AS t(g, x, y) JOIN (VALUES (1, 9)) AS u(g, z) ON t.g = u.g
+----
+3 a 1 9
+
+query ITI
+SELECT * EXCLUDE (g) FROM (VALUES (1, 3, 'a')) AS t(g, x, y) JOIN (VALUES (1, 9)) AS u(g, z) USING (g)
+----
+3 a 9
+
+query ITII
+SELECT t.* EXCLUDE (x), u.* FROM (VALUES (1, 3, 'a')) AS t(g, x, y), (VALUES (1, 9)) AS u(g, z)
+----
+1 a 1 9
+
+# Scenario: Replacing columns
+query IIT
+SELECT * REPLACE (x * 10 AS x) FROM (VALUES (1, 3, 'a')) AS t(g, x, y)
+----
+1 30 a
+
+query TIT
+SELECT * REPLACE (upper(y) AS y, 'q' AS g) FROM (VALUES (1, 3, 'a')) AS t(g, x, y)
+----
+q 3 A
+
+query T
+SELECT typeof(g) FROM (SELECT * REPLACE (upper(y) AS y, 'q' AS g) FROM (VALUES (1, 3, 'a')) AS t(g, x, y)) AS s
+----
+VARCHAR
+
+query ITT
+SELECT * REPLACE (y || g AS x) FROM (VALUES (1, 3, 'a')) AS t(g, x, y)
+----
+1 a1 a
+
+query IT
+SELECT * EXCLUDE (g) REPLACE (x + 1 AS x) FROM (VALUES (1, 3, 'a')) AS t(g, x, y)
+----
+4 a
+
+# Scenario: Replacing a name that several columns have
+query IITII
+SELECT * REPLACE (t.g * 10 AS g) FROM (VALUES (1, 3, 'a')) AS t(g, x, y) JOIN (VALUES (1, 9)) AS u(g, z) ON t.g = u.g
+----
+10 3 a 10 9
+
+# Scenario: ORDER BY and GROUP BY ALL see the output columns
+query I
+SELECT * REPLACE (-x AS x) FROM (VALUES (1), (2)) AS v(x) ORDER BY x
+----
+-2
+-1
+
+query IT
+SELECT * EXCLUDE (x) FROM (VALUES (1, 3, 'a'), (1, 4, 'a')) AS t(g, x, y) GROUP BY ALL
+----
+1 a
+
+# Scenario: Invalid EXCLUDE and REPLACE
+statement error Error \[binding\]: .*nope.*EXCLUDE
+SELECT * EXCLUDE (nope) FROM (VALUES (1, 3, 'a')) AS t(g, x, y)
+
+statement error Error \[binding\]: .*nope.*REPLACE
+SELECT * REPLACE (1 AS nope) FROM (VALUES (1, 3, 'a')) AS t(g, x, y)
+
+statement error Error \[binding\]: .*g.*EXCLUDE
+SELECT * EXCLUDE (u.g) FROM (VALUES (1, 3, 'a')) AS t(g, x, y)
+
+statement error Error \[binding\]: .*z.*EXCLUDE
+SELECT t.* EXCLUDE (z) FROM (VALUES (1, 3, 'a')) AS t(g, x, y), (VALUES (1, 9)) AS u(g, z)
+
+statement error Error \[binding\]: .*x.*EXCLUDE
+SELECT * EXCLUDE (x, X) FROM (VALUES (1, 3, 'a')) AS t(g, x, y)
+
+statement error Error \[binding\]: .*x.*REPLACE
+SELECT * EXCLUDE (x) REPLACE (x + 1 AS x) FROM (VALUES (1, 3, 'a')) AS t(g, x, y)
+
+statement error Error \[binding\]: .*EXCLUDE
+SELECT * EXCLUDE (g, x, y) FROM (VALUES (1, 3, 'a')) AS t(g, x, y)
+
+statement error Error \[binding\]: .*x.*REPLACE
+SELECT * REPLACE (1 AS x, 2 AS x) FROM (VALUES (1, 3, 'a')) AS t(g, x, y)
+
+# REPLACE needs AS, and the lists come in the order EXCLUDE, REPLACE
+statement error Error \[syntax\]:
+SELECT * REPLACE (1 x) FROM (VALUES (1, 3, 'a')) AS t(g, x, y)
+
+statement error Error \[syntax\]:
+SELECT * REPLACE (x + 1 AS x) EXCLUDE (g) FROM (VALUES (1, 3, 'a')) AS t(g, x, y)
+
+# Scenario: Excluding every star column next to other items
+query I
+SELECT * EXCLUDE (g, x, y), 0 AS zero FROM (VALUES (1, 3, 'a')) AS t(g, x, y)
+----
+0
+
+# Scenario: The words stay names
+query IT
+SELECT 1 AS exclude, replace('ab', 'a', 'c') AS replace
+----
+1 cb
+
+query I
+SELECT 2 exclude
+----
+2
+
+query II
+SELECT exclude, replace FROM (VALUES (1, 2)) AS t(exclude, replace)
+----
+1 2
+
+# EXCLUDE and REPLACE over a Parquet file
+query IT
+SELECT * EXCLUDE (age) REPLACE (upper(name) AS name) FROM 'testdata/people.parquet' ORDER BY id
+----
+1 ALICE
+2 BOB
+3 CAROL
+
+# A REPLACE with an aggregate under GROUP BY
+query IRT
+SELECT * REPLACE (sum(x) AS x) FROM (VALUES (1, 3, 'a'), (1, 4, 'a'), (2, 5, 'b')) AS t(g, x, y) GROUP BY g, y ORDER BY g
+----
+1 7 a
+2 5 b
+
+# A REPLACE with a window function
+query IR
+SELECT * REPLACE (sum(x) OVER (PARTITION BY g) AS x) FROM (VALUES (1, 3), (1, 4), (2, 5)) AS t(g, x) ORDER BY g
+----
+1 7
+1 7
+2 5

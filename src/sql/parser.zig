@@ -59,7 +59,6 @@ const later_statements = [_][]const u8{
 };
 /// Words after `SHOW` that a later step gives a meaning (step 12).
 const later_show = [_][]const u8{ "all", "tables", "databases", "schemas", "columns", "functions", "views", "create" };
-const later_clauses = [_][]const u8{"qualify"};
 const set_operators = [_][]const u8{ "union", "intersect", "except" };
 
 fn isOneOf(word: []const u8, list: []const []const u8) bool {
@@ -150,9 +149,6 @@ const Parser = struct {
         const word = token.text(p.source);
         if (token.kind == .identifier and p.clauses_end == p.i and isOneOf(word, &set_operators)) {
             return p.fail(token.start, "{s} cannot follow ORDER BY, LIMIT, OFFSET or FETCH; put the query before it in parentheses", .{upper(p.arena, word) catch word});
-        }
-        if (token.kind == .identifier and isOneOf(word, &later_clauses)) {
-            return p.fail(token.start, "{s} is not supported yet", .{upper(p.arena, word) catch word});
         }
         return p.fail(token.start, "syntax error at or near \"{s}\"", .{word});
     }
@@ -471,8 +467,16 @@ const Parser = struct {
     fn select(p: *Parser) Error!ast.Select {
         const start = p.advance().start;
         var distinct = false;
+        var distinct_on: std.ArrayList(*const ast.Expr) = .empty;
         if (p.eatKeyword("distinct")) {
-            distinct = true;
+            if (p.eatKeyword("on")) {
+                _ = try p.expect(.lparen);
+                while (true) {
+                    try distinct_on.append(p.arena, try p.expr(0));
+                    if (!p.eat(.comma)) break;
+                }
+                _ = try p.expect(.rparen);
+            } else distinct = true;
         } else _ = p.eatKeyword("all");
         var items: std.ArrayList(ast.SelectItem) = .empty;
         while (true) {
@@ -517,14 +521,18 @@ const Parser = struct {
                 if (!p.eat(.comma)) break;
             }
         }
+        var qualify: ?*const ast.Expr = null;
+        if (p.eatKeyword("qualify")) qualify = try p.expr(0);
         return .{
             .distinct = distinct,
+            .distinct_on = distinct_on.items,
             .items = items.items,
             .from = from.items,
             .where = where,
             .group_by = group_by,
             .having = having,
             .windows = windows.items,
+            .qualify = qualify,
             .span = .{ .start = start, .end = p.previousEnd() },
         };
     }
@@ -632,7 +640,7 @@ const Parser = struct {
         const token = p.peek();
         if (token.kind == .star) {
             _ = p.advance();
-            return .{ .star = .{ .start = token.start, .end = token.end } };
+            return .{ .star = .{ .span = .{ .start = token.start, .end = token.end }, .modifiers = try p.starModifiers() } };
         }
         if ((token.kind == .identifier or token.kind == .quoted_identifier) and
             p.peekAt(1).kind == .dot and p.peekAt(2).kind == .star)
@@ -640,10 +648,68 @@ const Parser = struct {
             const qualifier = try p.name();
             _ = p.advance();
             const star = p.advance();
-            return .{ .qualified_star = .{ .qualifier = qualifier, .span = .{ .start = token.start, .end = star.end } } };
+            return .{ .qualified_star = .{ .qualifier = qualifier, .span = .{ .start = token.start, .end = star.end }, .modifiers = try p.starModifiers() } };
         }
         const e = try p.expr(0);
         return .{ .expr = .{ .expr = e, .alias = try p.optionalAlias() } };
+    }
+
+    /// `[EXCLUDE ...] [REPLACE ...]` after a star. Neither word is
+    /// reserved: a star takes no alias, so after one they can only be
+    /// modifiers. `EXCLUDE` counts as one before `(` or a name, `REPLACE`
+    /// before `(` or anything that is no clause end.
+    fn starModifiers(p: *Parser) Error!ast.StarModifiers {
+        var m: ast.StarModifiers = .{};
+        if (p.atKeyword("exclude") and (p.peekAt(1).kind == .lparen or p.isNameAt(p.i + 1))) {
+            _ = p.advance();
+            var names: std.ArrayList(ast.ColumnName) = .empty;
+            if (p.eat(.lparen)) {
+                while (true) {
+                    try names.append(p.arena, try p.columnName());
+                    if (!p.eat(.comma)) break;
+                }
+                _ = try p.expect(.rparen);
+            } else try names.append(p.arena, try p.columnName());
+            m.exclude = names.items;
+        }
+        if (p.atKeyword("replace") and !p.clauseEndAt(p.i + 1)) {
+            _ = p.advance();
+            var list: std.ArrayList(ast.Replacement) = .empty;
+            if (p.eat(.lparen)) {
+                while (true) {
+                    try list.append(p.arena, try p.replaceItem());
+                    if (!p.eat(.comma)) break;
+                }
+                _ = try p.expect(.rparen);
+            } else try list.append(p.arena, try p.replaceItem());
+            m.replace = list.items;
+        }
+        return m;
+    }
+
+    /// Whether the token at `i` can be a name (unreserved or quoted).
+    fn isNameAt(p: *const Parser, i: usize) bool {
+        const token = p.tokens[@min(i, p.tokens.len - 1)];
+        return token.kind == .quoted_identifier or
+            (token.kind == .identifier and !isOneOf(token.text(p.source), &reserved));
+    }
+
+    /// `name` or `qualifier.name` in `EXCLUDE`.
+    fn columnName(p: *Parser) Error!ast.ColumnName {
+        const first = try p.name();
+        if (p.eat(.dot)) {
+            const n = try p.name();
+            return .{ .qualifier = first, .name = n, .span = first.span.join(n.span) };
+        }
+        return .{ .qualifier = null, .name = first, .span = first.span };
+    }
+
+    /// `expr AS name` in `REPLACE`.
+    fn replaceItem(p: *Parser) Error!ast.Replacement {
+        const e = try p.expr(0);
+        try p.expectKeyword("as");
+        const n = try p.name();
+        return .{ .expr = e, .name = .{ .qualifier = null, .name = n, .span = n.span }, .span = e.span.join(n.span) };
     }
 
     /// `[AS] name`; without `AS`, only a non-reserved name.
@@ -1996,7 +2062,7 @@ test "syntax errors" {
     try expectSyntaxError("SELECT 'abc", "unterminated string");
     try expectSyntaxError("VALUES (1, 2), (3)", "VALUES lists must all be the same length");
     try expectSyntaxError("SELECT 1 FROM", "syntax error at end of input");
-    try expectSyntaxError("SELECT x FROM (VALUES (1)) AS t QUALIFY true", "QUALIFY is not supported yet");
+    try expectSyntaxError("SELECT 1 AS qualify", "syntax error at or near \"qualify\"");
     try expectSyntaxError("CREATE TABLE t (a INTEGER)", "CREATE statements are not supported yet");
     try expectSyntaxError("SELECT CASE END", "syntax error at or near \"END\"");
     try expectSyntaxError("SELECT 1 AS select", "syntax error at or near \"select\"");
@@ -2491,6 +2557,73 @@ test "named windows: OVER name, a base inside the parentheses, the WINDOW clause
     try expectSyntaxError("SELECT sum(x) OVER FROM t", "syntax error at or near \"FROM\"");
 }
 
+test "DISTINCT ON and QUALIFY: keys, clause order, spans" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source = "SELECT DISTINCT ON ( g, x  % 2 ) g FROM t GROUP BY g HAVING true WINDOW w AS () QUALIFY  rank() OVER w = 1 ORDER BY 1";
+    const q = try parseQuery(arena, source);
+    const s = q.body.select;
+    try testing.expect(!s.distinct);
+    try testing.expectEqual(2, s.distinct_on.len);
+    try testing.expectEqualStrings("g", s.distinct_on[0].span.text(source));
+    try testing.expectEqualStrings("x  % 2", s.distinct_on[1].span.text(source));
+    try testing.expectEqualStrings("rank() OVER w = 1", s.qualify.?.span.text(source));
+    try testing.expectEqual(1, q.order_by.len);
+
+    const d = try parseSelect(arena, "SELECT DISTINCT x FROM t");
+    try testing.expect(d.distinct and d.distinct_on.len == 0 and d.qualify == null);
+
+    try expectSyntaxError("SELECT DISTINCT ON () g FROM t", "syntax error at or near \")\"");
+    try expectSyntaxError("SELECT DISTINCT ON g FROM t", "syntax error at or near \"g\"");
+    try expectSyntaxError("SELECT g FROM t QUALIFY true HAVING true", "syntax error at or near \"HAVING\"");
+    try expectSyntaxError("SELECT g FROM t QUALIFY true WINDOW w AS ()", "syntax error at or near \"WINDOW\"");
+    try expectSyntaxError("SELECT g FROM t QUALIFY", "syntax error at end of input");
+}
+
+test "star modifiers: EXCLUDE and REPLACE, spans, the words as names" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source = "SELECT * EXCLUDE (a, t.b, \"C\") REPLACE (x  + 1 AS x, 'q' AS \"Y\"), t.* EXCLUDE c REPLACE upper(d) AS d, u.* FROM t";
+    const s = try parseSelect(arena, source);
+    const star = s.items[0].star;
+    try testing.expectEqualStrings("*", star.span.text(source));
+    try testing.expectEqual(3, star.modifiers.exclude.len);
+    try testing.expectEqualStrings("a", star.modifiers.exclude[0].name.value);
+    try testing.expect(star.modifiers.exclude[0].qualifier == null);
+    try testing.expectEqualStrings("t", star.modifiers.exclude[1].qualifier.?.value);
+    try testing.expectEqualStrings("t.b", star.modifiers.exclude[1].span.text(source));
+    try testing.expect(star.modifiers.exclude[2].name.quoted);
+    try testing.expectEqual(2, star.modifiers.replace.len);
+    try testing.expectEqualStrings("x  + 1 AS x", star.modifiers.replace[0].span.text(source));
+    try testing.expectEqualStrings("x  + 1", star.modifiers.replace[0].expr.span.text(source));
+    try testing.expectEqualStrings("Y", star.modifiers.replace[1].name.name.value);
+    const qs = s.items[1].qualified_star;
+    try testing.expectEqualStrings("t.*", qs.span.text(source));
+    try testing.expectEqual(1, qs.modifiers.exclude.len);
+    try testing.expectEqualStrings("c", qs.modifiers.exclude[0].name.value);
+    try testing.expectEqual(1, qs.modifiers.replace.len);
+    try testing.expectEqualStrings("upper(d)", qs.modifiers.replace[0].expr.span.text(source));
+    try testing.expectEqual(0, s.items[2].qualified_star.modifiers.exclude.len);
+    try testing.expectEqual(0, s.items[2].qualified_star.modifiers.replace.len);
+
+    // The words stay names, and replace(...) a call.
+    const names_source = "SELECT exclude, replace, 1 AS exclude, 2 replace, replace('a', 'b', 'c') FROM t";
+    const names = try parseSelect(arena, names_source);
+    try testing.expectEqualStrings("exclude", names.items[0].expr.expr.kind.column.name.value);
+    try testing.expectEqualStrings("replace", names.items[1].expr.expr.kind.column.name.value);
+    try testing.expectEqualStrings("exclude", names.items[2].expr.alias.?.value);
+    try testing.expectEqualStrings("replace", names.items[3].expr.alias.?.value);
+    try testing.expectEqualStrings("replace", names.items[4].expr.expr.kind.call.name.value);
+
+    try expectSyntaxError("SELECT * REPLACE (1 x) FROM t", "syntax error at or near \"x\"");
+    try expectSyntaxError("SELECT * REPLACE (x + 1 AS x) EXCLUDE (g) FROM t", "syntax error at or near \"EXCLUDE\"");
+    try expectSyntaxError("SELECT * EXCLUDE () FROM t", "syntax error at or near \")\"");
+    try expectSyntaxError("SELECT * EXCLUDE FROM t", "syntax error at or near \"EXCLUDE\"");
+    try expectSyntaxError("SELECT * AS s FROM t", "syntax error at or near \"AS\"");
+}
+
 test "window frames: units, bounds, exclusions, spans and order errors" {
     try expectExpr("sum(x) OVER (ORDER BY x ROWS UNBOUNDED PRECEDING)", "sum(x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)");
     try expectExpr("sum(x) OVER (range current row)", "sum(x) OVER (RANGE BETWEEN CURRENT ROW AND CURRENT ROW)");
@@ -2751,6 +2884,8 @@ test "fuzz: splitting and parsing never panic or leak" {
         "SELECT 1 UNION ALL SELECT 2 INTERSECT (SELECT 3 ORDER BY 1 LIMIT 1) EXCEPT DISTINCT VALUES (4) ORDER BY 1; ((SELECT 1)) UNION BY NAME SELECT 2; SELECT 1 LIMIT 1 UNION SELECT 2; SELECT 1 INTERSECT BY NAME SELECT 1",
         "SELECT lag(x IGNORE NULLS) OVER w, lead(x, 1) RESPECT NULLS OVER (ORDER BY x ROWS CURRENT ROW EXCLUDE CURRENT ROW), lag(x) ignore, nth_value(x IGNORE NULLS) IGNORE NULLS OVER (), f(x) ignore nulls; SELECT sum(x) OVER (ROWS UNBOUNDED FOLLOWING EXCLUDE)",
         "SELECT a, b, grouping(a, b), count(*) FILTER (WHERE c > 1), sum(c) FILTER (WHERE true) OVER () FROM t GROUP BY a, ROLLUP (b, (c, d)), CUBE ((a + 1) * 2, ()), GROUPING SETS ((), (a), GROUPING SETS (b, ROLLUP (c))) ORDER BY ALL DESC NULLS FIRST",
+        "SELECT DISTINCT ON (g, x % 2) g, x FROM t QUALIFY row_number() OVER (PARTITION BY g ORDER BY x) = 1 ORDER BY x; SELECT DISTINCT ON () 1; SELECT DISTINCT ON g; SELECT 1 QUALIFY",
+        "SELECT * EXCLUDE (a, t.b, \"C\") REPLACE (x + 1 AS x, 'y' AS y), t.* EXCLUDE c REPLACE upper(d) AS d, 1 AS exclude, replace('a', 'b', 'c') replace FROM t; SELECT * EXCLUDE (); SELECT * REPLACE (1 x); SELECT * EXCLUDE",
         "SELECT rollup, cube, grouping, sets, filter FROM t GROUP BY ALL; SELECT 1 GROUP BY ALL, a; SELECT 1 ORDER BY ALL, 1; SELECT count(*) FILTER (x) FROM t GROUP BY ROLLUP (, (a,), GROUPING SETS",
     } });
 }
