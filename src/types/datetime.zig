@@ -167,6 +167,82 @@ pub fn isoWeek(days: i64) IsoWeek {
     return .{ .year = year, .week = @divFloor(thursday - jan1, 7) + 1 };
 }
 
+/// The English names of the days of the week (from Sunday) and of the
+/// months.
+pub const day_names = [_][]const u8{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+pub const month_names = [_][]const u8{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+
+/// The last day of the month of `days`.
+pub fn lastDayOfMonth(days: i32) i32 {
+    const c = civilFromDays(days);
+    return @intCast(daysFromCivil(c.year, c.month, daysInMonth(c.year, c.month)));
+}
+
+/// The position of `ts` on the scale of `unit`, for `date_diff`: calendar
+/// counts for the units from `month` up, whole units since the epoch
+/// (rounded down) below (design D1 of date-time-library). `week` counts
+/// days; `date_diff` divides their difference.
+pub fn unitPosition(ts: i64, unit: Field) i128 {
+    const us: i128 = ts;
+    return switch (unit) {
+        .millennium, .century, .decade, .year => fieldOfTimestamp(ts, unit),
+        .quarter => fieldOfTimestamp(ts, .year) * 4 + fieldOfTimestamp(ts, .quarter),
+        .month => fieldOfTimestamp(ts, .year) * 12 + fieldOfTimestamp(ts, .month),
+        .week, .day => @divFloor(us, day_us),
+        .hour => @divFloor(us, hour_us),
+        .minute => @divFloor(us, minute_us),
+        .second => @divFloor(us, second_us),
+        .millisecond => @divFloor(us, 1000),
+        else => us,
+    };
+}
+
+/// `date_diff(unit, a, b)`: the boundaries of `unit` from `a` to `b`.
+pub fn unitDifference(a: i64, b: i64, unit: Field) i128 {
+    const d = unitPosition(b, unit) - unitPosition(a, unit);
+    return if (unit == .week) @divTrunc(d, 7) else d;
+}
+
+/// `age(end, start)` (design D2 of date-time-library, PostgreSQL's
+/// `timestamp_age`): field differences, negative fields borrowing from
+/// the next larger one, a day the length of the earlier value's month.
+pub fn age(end: i64, start: i64) Interval {
+    const Fields = struct {
+        year: i64,
+        month: i64,
+        day: i64,
+        micros: i64,
+        fn of(ts: i64) @This() {
+            const c = civilFromDays(timestampDate(ts));
+            return .{ .year = c.year, .month = c.month, .day = c.day, .micros = timestampTime(ts) };
+        }
+    };
+    const a = Fields.of(end);
+    const b = Fields.of(start);
+    const negative = end < start;
+    const sign: i64 = if (negative) -1 else 1;
+    var micros = sign * (a.micros - b.micros);
+    var day = sign * (a.day - b.day);
+    var month = sign * (a.month - b.month);
+    var year = sign * (a.year - b.year);
+    if (micros < 0) {
+        micros += day_us;
+        day -= 1;
+    }
+    while (day < 0) {
+        // The month of the earlier value.
+        const m = if (negative) a else b;
+        day += daysInMonth(m.year, @intCast(m.month));
+        month -= 1;
+    }
+    while (month < 0) {
+        month += 12;
+        year -= 1;
+    }
+    // Years 1 to 9999: every part fits.
+    return .{ .months = @intCast(sign * (year * 12 + month)), .days = @intCast(sign * day), .micros = sign * micros };
+}
+
 /// The fields of `EXTRACT` and `date_part`, and (a subset) the units of
 /// `date_trunc`.
 pub const Field = enum {
@@ -933,4 +1009,37 @@ test "fuzz date and time text" {
         "2024-07-01T12:00:00-04:56:02",
         "0001-01-01",
     } });
+}
+
+test "age borrows like PostgreSQL" {
+    const ts = struct {
+        fn f(y: i64, m: i64, d: i64, h: i64) i64 {
+            return dateToTimestamp(dateFromCivil(y, m, d) catch unreachable) + h * hour_us;
+        }
+    }.f;
+    // 1 year 1 month 30 days 22:00:00
+    try std.testing.expectEqual(Interval{ .months = 13, .days = 30, .micros = 22 * hour_us }, age(ts(2024, 3, 31, 10), ts(2023, 1, 31, 12)));
+    try std.testing.expectEqual(Interval{ .months = 0, .days = 29, .micros = 0 }, age(ts(2024, 2, 29, 0), ts(2024, 1, 31, 0)));
+    try std.testing.expectEqual(Interval{ .months = -14, .days = -14, .micros = 0 }, age(ts(2023, 1, 1, 0), ts(2024, 3, 15, 0)));
+    try std.testing.expectEqual(Interval{ .months = 1, .days = 1, .micros = 0 }, age(ts(2024, 3, 1, 0), ts(2024, 1, 31, 0)));
+    try std.testing.expectEqual(Interval{ .months = -1, .days = -1, .micros = 0 }, age(ts(2024, 1, 31, 0), ts(2024, 3, 1, 0)));
+    try std.testing.expectEqual(Interval{}, age(ts(2024, 1, 1, 0), ts(2024, 1, 1, 0)));
+}
+
+test "unitDifference counts boundaries" {
+    const d = struct {
+        fn f(y: i64, m: i64, day: i64) i64 {
+            return dateToTimestamp(dateFromCivil(y, m, day) catch unreachable);
+        }
+    }.f;
+    try std.testing.expectEqual(@as(i128, 1), unitDifference(d(2024, 1, 31), d(2024, 2, 1), .month));
+    try std.testing.expectEqual(@as(i128, -1), unitDifference(d(2024, 12, 31), d(2023, 1, 1), .year));
+    try std.testing.expectEqual(@as(i128, 0), unitDifference(d(2024, 1, 6), d(2024, 1, 8), .week));
+    try std.testing.expectEqual(@as(i128, -2), unitDifference(d(2024, 1, 15), d(2024, 1, 1), .week));
+    try std.testing.expectEqual(@as(i128, 1), unitDifference(d(2024, 3, 31), d(2024, 4, 1), .quarter));
+    try std.testing.expectEqual(@as(i128, 1), unitDifference(d(2000, 6, 1), d(2001, 6, 1), .century));
+    try std.testing.expectEqual(@as(i128, 1), unitDifference(d(2019, 12, 31), d(2020, 1, 1), .decade));
+    try std.testing.expectEqual(@as(i128, 1), unitDifference(-1, 0, .microsecond));
+    try std.testing.expectEqual(@as(i128, 1), unitDifference(-1, 0, .day));
+    try std.testing.expectEqual(@as(i32, 19782), lastDayOfMonth(19760));
 }

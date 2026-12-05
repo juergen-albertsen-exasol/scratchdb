@@ -1,0 +1,61 @@
+# spec: openspec/specs/query-execution/spec.md — Date differences and ages
+
+# Scenario: Boundaries between two values
+query IIIIIIII
+SELECT date_diff('month', DATE '2024-01-31', DATE '2024-02-01'), datediff('day', TIMESTAMP '2024-01-01 23:00', TIMESTAMP '2024-01-02 01:00'), date_diff('YEARS', DATE '2024-12-31', DATE '2023-01-01'), date_diff('week', DATE '2024-01-01', DATE '2024-01-15'), date_diff('week', DATE '2024-01-06', DATE '2024-01-08'), date_diff('hour', TIMESTAMP '2024-01-01 10:59', TIMESTAMP '2024-01-01 11:00'), date_diff('quarter', DATE '2024-03-31', TIMESTAMP '2024-04-01 12:00'), date_diff('second', TIMESTAMP '2024-01-01 00:00:00.9', TIMESTAMP '2024-01-01 00:00:01.1')
+----
+1 1 -1 2 0 1 1 1
+
+# Scenario: Invalid date_diff calls
+query error Error \[binding\]: .*dow
+SELECT date_diff('dow', DATE '2024-01-01', DATE '2024-01-02')
+
+query error Error \[binding\]:
+SELECT date_diff(u, DATE '2024-01-01', DATE '2024-01-02') FROM (VALUES ('day')) AS t(u)
+
+query error Error \[type\]:
+SELECT date_diff('day', TIME '10:00', TIME '11:00')
+
+# Scenario: Ages
+query ????
+SELECT age(TIMESTAMP '2024-03-31 10:00', TIMESTAMP '2023-01-31 12:00'), age(DATE '2024-02-29', DATE '2024-01-31'), age(TIMESTAMP '2023-01-01', TIMESTAMP '2024-03-15'), age(CAST(NULL AS DATE), DATE '2024-01-01')
+----
+1 year 1 month 30 days 22:00:00 29 days -1 year -2 months -14 days NULL
+
+# Scenario: Age from today and date_add
+query ???
+SELECT age(current_date) = INTERVAL '0 days', age(current_date - 1) = INTERVAL '1 day', date_add(DATE '2024-01-31', INTERVAL '1 month')
+----
+true true 2024-02-29 00:00:00
+
+# Other units: decades, centuries (the 21st starts in 2001), millennia, microseconds, minutes backwards.
+query IIIII
+SELECT date_diff('decade', DATE '2019-12-31', DATE '2020-01-01'), date_diff('century', DATE '2000-06-01', DATE '2001-06-01'), date_diff('microsecond', TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-01 00:00:00.000123'), date_diff('millennium', DATE '1999-01-01', DATE '2001-01-01'), date_diff('minute', TIMESTAMP '2024-01-01 10:00:59', TIMESTAMP '2024-01-01 09:59:00')
+----
+1 1 123 1 -1
+
+# Borrowing across month ends, both directions.
+query ??
+SELECT age(DATE '2024-03-01', DATE '2024-01-31'), age(TIMESTAMP '2024-01-31', TIMESTAMP '2024-03-01')
+----
+1 month 1 day -1 month -1 day
+
+# TIMESTAMP WITH TIME ZONE values count on their local calendar.
+statement ok
+SET TIME ZONE 'Europe/Berlin'
+
+query I?
+SELECT date_diff('day', TIMESTAMPTZ '2024-01-01 22:30:00+00', TIMESTAMPTZ '2024-01-01 23:30:00+00'), age(TIMESTAMPTZ '2024-04-01 00:00:00+02', TIMESTAMPTZ '2024-03-01 00:00:00+01')
+----
+1 1 month
+
+statement ok
+SET TIME ZONE 'UTC'
+
+# Over a Parquet column.
+query ?I
+SELECT age(ts_us, TIMESTAMP '0001-01-01'), date_diff('year', TIMESTAMP '0001-01-01', ts_us) FROM 'testdata/temporal.parquet' ORDER BY ts_us NULLS LAST
+----
+00:00:00 0
+2023 years 14 days 10:00:00.123456 2023
+NULL NULL

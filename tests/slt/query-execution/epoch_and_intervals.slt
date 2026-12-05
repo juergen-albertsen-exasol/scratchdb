@@ -1,0 +1,31 @@
+# spec: openspec/specs/query-execution/spec.md — Epoch conversions and interval construction
+
+# Scenario: Epochs both ways
+query R??T
+SELECT epoch(TIMESTAMP '2024-01-01 00:00:01.5'), to_timestamp(1700000000.5), to_timestamp(0) = TIMESTAMPTZ '1970-01-01 00:00:00+00', typeof(to_timestamp(1))
+----
+1704067201.500000 2023-11-14 22:13:20.5+00 true TIMESTAMP WITH TIME ZONE
+
+# Scenario: Out of range
+query error Error \[execution\]: .*to_timestamp
+SELECT to_timestamp(1e15)
+
+# Scenario: Building intervals
+query ????
+SELECT make_interval(1, 2, 3, 4, 5, 6, 7.5), make_interval(0, 0, 0, 10), make_interval(), make_interval(1, NULL)
+----
+1 year 2 months 25 days 05:06:07.5 10 days 00:00:00 NULL
+
+query error Error \[execution\]: .*make_interval
+SELECT make_interval(300000000)
+
+# Negative and DOUBLE seconds, NULL.
+query ???
+SELECT to_timestamp(-1.25), to_timestamp(CAST(1.5 AS DOUBLE)), to_timestamp(NULL)
+----
+1969-12-31 23:59:58.75+00 1970-01-01 00:00:01.5+00 NULL
+
+query ?
+SELECT make_interval(0, 0, 0, 0, 0, 0, -1.5)
+----
+-00:00:01.5

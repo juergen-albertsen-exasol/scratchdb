@@ -30,7 +30,10 @@ position of a timestamp on the unit's scale is the calendar's count of
 the unit (`year`, `decade`, `century`, `millennium`: `fieldOfTimestamp`;
 `quarter`: `year × 4 + quarter`; `month`: `year × 12 + month`) or the
 number of whole units since the epoch, rounded down (`day` to
-`microsecond`). `week` is the day difference divided by 7, toward zero,
+`microsecond`). Centuries and millennia count as `date_part` and
+`date_trunc` do (PostgreSQL's: the 21st century starts in 2001), so the
+boundaries are where `date_trunc` changes; DuckDB counts `year / 100`
+(2000 to 2001 is 0 centuries there, 1 here; tested). `week` is the day difference divided by 7, toward zero,
 which is what DuckDB does (tested: Saturday to the next Monday is 0
 weeks). The unit resolves like `date_trunc`'s into `call.option`;
 `TIMESTAMP WITH TIME ZONE` values are first made local in the statement's

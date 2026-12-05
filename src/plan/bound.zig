@@ -131,6 +131,20 @@ pub const Function = enum {
     /// Arguments of one common type, NULLs ignored.
     greatest,
     least,
+    // Date functions (design of date-time-library).
+    /// `date_diff(unit, a, b)`: `a` and `b` of one type (`TIMESTAMP` or
+    /// `TIMESTAMP WITH TIME ZONE`); the unit is the call's `option`.
+    date_diff,
+    /// `age(end, start)`: as `date_diff`'s arguments.
+    age,
+    /// One `DATE` argument.
+    last_day,
+    dayname,
+    monthname,
+    /// `DECIMAL(38,6)` seconds: `TIMESTAMP WITH TIME ZONE`.
+    to_timestamp,
+    /// Up to six `BIGINT` arguments, then `DECIMAL(38,6)` seconds.
+    make_interval,
 };
 
 /// The operators on dates, times and intervals (design D6 of

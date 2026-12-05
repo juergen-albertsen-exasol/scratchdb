@@ -603,7 +603,12 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    operand of `+`/`-` is an `INTERVAL` (`arithContext`). `date_part`
    (`EXTRACT` is parsed as a call of it) and `date_trunc` resolve their
    field into `call.option` (`types.datetime.Field`); every rewrite of a
-   `call` keeps it. Calendar math and date/time text live in
+   `call` keeps it. `date_diff` puts its unit there too
+   (`Binder.dateLibraryCall`, which also binds `age`, `last_day`,
+   `dayname`, `monthname`, `to_timestamp` and `make_interval`; a `DATE`
+   becomes a `TIMESTAMP`, one-argument `age` gets the `current_date`
+   constant); `date_add` binds as `+` and `epoch(x)` as `date_part('epoch',
+   x)`. Calendar math (`age`, `unitDifference`) and date/time text live in
    `types/datetime.zig`.
    `BETWEEN` becomes `>= AND <=`; `IN` an `in_list` with one comparison
    type (or an `OR` chain of `=`). `ORDER BY` keys become column indexes

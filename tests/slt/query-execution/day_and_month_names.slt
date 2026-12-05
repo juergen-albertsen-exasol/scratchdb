@@ -1,0 +1,37 @@
+# spec: openspec/specs/query-execution/spec.md — Days and month names
+
+# Scenario: Month ends and names
+query ???TTT
+SELECT last_day(DATE '2024-02-10'), last_day(TIMESTAMP '2023-02-10 12:00'), last_day(DATE '2024-12-31'), dayname(DATE '2024-01-01'), monthname(TIMESTAMP '2024-09-30 23:59'), dayname(NULL)
+----
+2024-02-29 2023-02-28 2024-12-31 Monday September NULL
+
+# Scenario: Names of a time zone's local date
+statement ok
+SET TIME ZONE 'Europe/Berlin'
+
+query T
+SELECT dayname(TIMESTAMPTZ '2024-01-07 23:30:00+00')
+----
+Monday
+
+statement ok
+SET TIME ZONE 'UTC'
+
+# Scenario: Not a date
+query error Error \[type\]: .*last_day
+SELECT last_day(TIME '10:00')
+
+query error Error \[type\]: .*monthname
+SELECT monthname(1)
+
+# Every day and month once.
+query T
+SELECT string_agg(dayname(d), ',' ORDER BY d) FROM (VALUES (DATE '2024-01-01'), (DATE '2024-01-02'), (DATE '2024-01-03'), (DATE '2024-01-04'), (DATE '2024-01-05'), (DATE '2024-01-06'), (DATE '2024-01-07')) AS t(d)
+----
+Monday,Tuesday,Wednesday,Thursday,Friday,Saturday,Sunday
+
+query T
+SELECT string_agg(monthname(make_date(2024, m, 1)) || '=' || CAST(extract(day FROM last_day(make_date(2024, m, 1))) AS VARCHAR), ' ' ORDER BY m) FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12)) AS t(m)
+----
+January=31 February=29 March=31 April=30 May=31 June=30 July=31 August=31 September=30 October=31 November=30 December=31

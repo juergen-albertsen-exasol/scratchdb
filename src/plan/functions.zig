@@ -19,7 +19,8 @@ pub const scalar_names = [_][]const u8{
     "ceiling",         "floor",        "sqrt",        "cbrt",             "power",     "pow",              "exp",
     "ln",              "log",          "log10",       "log2",             "pi",        "degrees",          "radians",
     "sin",             "cos",          "tan",         "cot",              "asin",      "acos",             "atan",
-    "atan2",           "mod",          "greatest",    "least",
+    "atan2",           "mod",          "greatest",    "least",            "date_diff", "datediff",         "age",
+    "date_add",        "last_day",     "dayname",     "monthname",        "epoch",     "to_timestamp",     "make_interval",
 };
 /// Built-in aggregate functions.
 pub const aggregate_names = [_][]const u8{ "count", "sum", "avg", "min", "max", "grouping", "stddev_samp", "stddev", "stddev_pop", "var_samp", "variance", "var_pop", "bool_and", "bool_or", "string_agg", "percentile_cont", "percentile_disc", "median" };

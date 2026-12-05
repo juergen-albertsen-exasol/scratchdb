@@ -755,7 +755,8 @@ fn call(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []co
                 try out.set(ctx.arena, i, if (same == .boolean and same.boolean) .null else a.get(i));
             }
         },
-        .date_part, .date_trunc, .make_date, .make_time, .make_timestamp, .make_timestamptz => try dateTimeCall(ctx, e, f, args, input, rows, &out),
+        .date_part, .date_trunc, .make_date, .make_time, .make_timestamp, .make_timestamptz, .date_diff, .age, .last_day, .dayname, .monthname, .to_timestamp => try dateTimeCall(ctx, e, f, args, input, rows, &out),
+        .make_interval => try makeInterval(ctx, e, args, input, rows, &out),
         .at_time_zone => try atTimeZone(ctx, e, args, input, rows, &out),
         .like, .ilike => try likeCall(ctx, f == .ilike, args, input, rows, &out),
         .concat, .concat_ws => try concatCall(ctx, f, args, input, rows, &out),
@@ -781,6 +782,33 @@ fn call(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []co
         else => try stringCall(ctx, f, args, input, rows, &out),
     }
     return out;
+}
+
+/// `make_interval(years, months, weeks, days, hours, mins, secs)` (design
+/// D3 of date-time-library): missing arguments are 0, a NULL one gives
+/// NULL; a part that does not fit fails.
+fn makeInterval(ctx: *const Context, e: *const bound.Expr, args: []const *const bound.Expr, input: *const Batch, rows: Rows, out: *Vector) Error!void {
+    const vs = try ctx.arena.alloc(Vector, args.len);
+    for (vs, args) |*v, a| v.* = try eval(ctx, a, input, rows);
+    const dt = types.datetime;
+    row: for (0..rows.count) |ii| {
+        const i: u32 = @intCast(ii);
+        var parts: [7]i128 = @splat(0);
+        for (vs, 0..) |*v, k| {
+            const x = v.get(i);
+            if (x == .null) continue :row;
+            parts[k] = if (k == 6) x.decimal else x.int;
+        }
+        const months = parts[0] * 12 + parts[1];
+        const days = parts[2] * 7 + parts[3];
+        const micros = parts[4] * dt.hour_us + parts[5] * dt.minute_us + parts[6];
+        const iv: types.Interval = .{
+            .months = std.math.cast(i32, months) orelse return ctx.overflow(e),
+            .days = std.math.cast(i32, days) orelse return ctx.overflow(e),
+            .micros = std.math.cast(i64, micros) orelse return ctx.overflow(e),
+        };
+        try out.set(ctx.arena, i, .{ .interval = iv });
+    }
 }
 
 /// `abs`, `sign`, `round`, `trunc`, `ceil` and `floor` over `BIGINT`,
@@ -1332,6 +1360,28 @@ fn dateTimeCall(ctx: *const Context, e: *const bound.Expr, f: bound.Function, ar
                     return ctx.d.fail(.execution, "{s}: {s} is not an instant from the years 1 to 9999", .{ name, ctx.exprText(e) });
                 }
                 break :blk .{ .int = utc };
+            },
+            .date_diff, .age => blk: {
+                // Local times for TIMESTAMP WITH TIME ZONE (design D1, D2 of
+                // date-time-library).
+                var a = vals[0].int;
+                var b = vals[1].int;
+                if (args[0].type == .timestamptz) {
+                    a = cursor.toLocal(a);
+                    b = cursor.toLocal(b);
+                }
+                if (f == .age) break :blk .{ .interval = dt.age(a, b) };
+                break :blk .{ .int = @intCast(dt.unitDifference(a, b, @fromBackingInt(@intCast(option)))) };
+            },
+            .last_day => .{ .int = dt.lastDayOfMonth(@intCast(vals[0].int)) },
+            .dayname => .{ .varchar = dt.day_names[@intCast(dt.dayOfWeek(vals[0].int))] },
+            .monthname => .{ .varchar = dt.month_names[dt.civilFromDays(vals[0].int).month - 1] },
+            .to_timestamp => blk: {
+                const us = vals[0].decimal;
+                if (us < dt.min_timestamp or us > dt.max_timestamp) {
+                    return ctx.d.fail(.execution, "to_timestamp: {s} is not an instant from the years 1 to 9999", .{ctx.exprText(e)});
+                }
+                break :blk .{ .int = @intCast(us) };
             },
             else => unreachable, // only the date and time functions come here
         };

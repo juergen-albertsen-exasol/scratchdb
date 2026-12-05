@@ -207,7 +207,12 @@ The SQL dialect aims to do what people and agents expect:
   the years 1 to 9999 is an error; `EXTRACT(year FROM d)`, `date_part`,
   `date_trunc('month', ts)`, `make_date`, `make_time` and `make_timestamp`
   work on them, and `RANGE BETWEEN INTERVAL '7 days' PRECEDING AND CURRENT
-  ROW` frames windows by time;
+  ROW` frames windows by time; `date_diff('month', a, b)` counts the
+  month boundaries between two values, `age(b, a)` is the difference in
+  years, months and days (`age(d)`: from today), and `last_day`,
+  `dayname`, `monthname`, `epoch`, `to_timestamp(seconds)`, `date_add`
+  and `make_interval(years, months, weeks, days, hours, mins, secs)` fill
+  in the rest;
 - names match case-insensitively and keep their spelling
   (`SELECT customerid` finds `CustomerID`);
 - `ORDER BY` puts NULLs last in both directions (`NULLS FIRST` changes

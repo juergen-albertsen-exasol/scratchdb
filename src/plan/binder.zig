@@ -3539,6 +3539,18 @@ const Binder = struct {
             .{ .name = "mod", .f = null, .min = 2, .max = 2 },
             .{ .name = "greatest", .f = .greatest, .min = 1, .max = many },
             .{ .name = "least", .f = .least, .min = 1, .max = many },
+            .{ .name = "date_diff", .f = .date_diff, .min = 3, .max = 3 },
+            .{ .name = "datediff", .f = .date_diff, .min = 3, .max = 3 },
+            .{ .name = "age", .f = .age, .min = 1, .max = 2 },
+            // `x + i`.
+            .{ .name = "date_add", .f = null, .min = 2, .max = 2 },
+            .{ .name = "last_day", .f = .last_day, .min = 1, .max = 1 },
+            .{ .name = "dayname", .f = .dayname, .min = 1, .max = 1 },
+            .{ .name = "monthname", .f = .monthname, .min = 1, .max = 1 },
+            // `date_part('epoch', x)`.
+            .{ .name = "epoch", .f = null, .min = 1, .max = 1 },
+            .{ .name = "to_timestamp", .f = .to_timestamp, .min = 1, .max = 1 },
+            .{ .name = "make_interval", .f = .make_interval, .min = 0, .max = 7 },
         };
         comptime {
             // One list of built-in names: extensions may not take them.
@@ -3573,6 +3585,13 @@ const Binder = struct {
             if (std.mem.eql(u8, k.name, "current_setting")) return b.currentSetting(args[0], span);
             if (std.mem.eql(u8, k.name, "pi")) return b.constant(.double, .{ .double = std.math.pi }, span);
             if (std.mem.eql(u8, k.name, "mod")) return b.arith(.mod, args[0], args[1], span);
+            if (std.mem.eql(u8, k.name, "date_add")) return b.arith(.add, args[0], args[1], span);
+            if (std.mem.eql(u8, k.name, "epoch")) {
+                const two = try b.arena.alloc(*const bound.Expr, 2);
+                two[0] = try b.constant(.varchar, .{ .varchar = "epoch" }, span);
+                two[1] = args[0];
+                return b.dateFieldCall(.date_part, "epoch", two, span);
+            }
             // typeof: the argument's type name, known at bind time.
             const t: SqlType = if (args[0].untyped) .varchar else args[0].type;
             return b.constant(.varchar, .{ .varchar = try std.fmt.allocPrint(b.arena, "{f}", .{t}) }, span);
@@ -3602,6 +3621,7 @@ const Binder = struct {
                 return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
             },
             .abs, .sign, .round, .trunc, .ceil, .floor => return b.roundingCall(f, k.name, args, span),
+            .date_diff, .age, .last_day, .dayname, .monthname, .to_timestamp, .make_interval => return b.dateLibraryCall(f, k.name, args, span),
             .sqrt, .cbrt, .power, .exp, .ln, .log, .log10, .log2, .degrees, .radians, .sin, .cos, .tan, .cot, .asin, .acos, .atan, .atan2 => {
                 for (args) |*a| a.* = try b.coerce(try b.numericArgument(a.*, k.name, .double), .double);
                 // `log(x)` is base 10.
@@ -3634,6 +3654,80 @@ const Binder = struct {
                 return b.newExpr(.{ .type = result, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
             },
         }
+    }
+
+    /// A `DATE`, `TIMESTAMP` or `TIMESTAMP WITH TIME ZONE` argument as a
+    /// timestamp (a `DATE` as its midnight; quoted literals and NULL as
+    /// `TIMESTAMP`).
+    fn timestampArgument(b: *Binder, a_in: *const bound.Expr, name: []const u8) Error!*const bound.Expr {
+        var a = a_in;
+        if (a.untyped or a.type == .null or a.type == .date) a = try b.coerce(a, .timestamp);
+        if (a.type != .timestamp and a.type != .timestamptz) {
+            return b.d.fail(.type, "function {s} needs a DATE, TIMESTAMP or TIMESTAMP WITH TIME ZONE argument, not {f}", .{ name, a.type });
+        }
+        return a;
+    }
+
+    /// The date functions of date-time-library (query-execution spec,
+    /// "Date differences and ages", "Days and month names", "Epoch
+    /// conversions and interval construction").
+    fn dateLibraryCall(b: *Binder, f: bound.Function, name: []const u8, args_in: []*const bound.Expr, span: ast.Span) Error!*const bound.Expr {
+        var args = args_in;
+        var option: u8 = 0;
+        const result: SqlType = switch (f) {
+            .date_diff, .age => blk: {
+                if (f == .date_diff) {
+                    const word_expr = args[0];
+                    const word = if (word_expr.kind == .constant and word_expr.kind.constant == .varchar)
+                        word_expr.kind.constant.varchar
+                    else
+                        return b.d.fail(.binding, "function {s} needs a constant unit as its first argument, not {s}", .{ name, b.spanText(word_expr.span) });
+                    const field = types.datetime.fieldFromName(std.mem.trim(u8, word, " ")) orelse
+                        return b.d.fail(.binding, "unit \"{s}\" does not exist", .{word});
+                    if (!field.isUnit()) return b.d.fail(.binding, "unit \"{s}\" does not exist for {s}", .{ word, name });
+                    option = @backingInt(field);
+                    args = args[1..];
+                } else if (args.len == 1) {
+                    // From the current date's midnight (design D2).
+                    const two = try b.arena.alloc(*const bound.Expr, 2);
+                    two[0] = (try b.clockWord("current_date", span)).?;
+                    two[1] = args[0];
+                    args = two;
+                }
+                for (args) |*a| a.* = try b.timestampArgument(a.*, name);
+                // One type: a TIMESTAMP next to a TIMESTAMP WITH TIME ZONE
+                // becomes one in the statement's zone.
+                const t = try b.unify(args, name);
+                for (args) |*a| a.* = try b.coerce(a.*, t);
+                break :blk if (f == .date_diff) .bigint else .interval;
+            },
+            .last_day, .dayname, .monthname => blk: {
+                var a = args[0];
+                if (a.untyped or a.type == .null) a = try b.coerce(a, .date);
+                if (a.type == .timestamp or a.type == .timestamptz) a = try b.coerce(a, .date);
+                if (a.type != .date) return b.d.fail(.type, "function {s} needs a DATE, TIMESTAMP or TIMESTAMP WITH TIME ZONE argument, not {f}", .{ name, a.type });
+                args[0] = a;
+                break :blk if (f == .last_day) .date else .varchar;
+            },
+            .to_timestamp => blk: {
+                args[0] = try b.coerce(try b.numericArgument(args[0], name, .bigint), types.sql_type.decimal(38, 6));
+                break :blk .timestamptz;
+            },
+            .make_interval => blk: {
+                for (args, 0..) |*a, i| {
+                    if (i < 6) {
+                        if (a.*.untyped) a.* = try b.adaptTo(a.*, .bigint);
+                        if (a.*.type != .null and !a.*.type.isInteger()) {
+                            return b.d.fail(.type, "function make_interval needs integer arguments before the seconds, not {f}", .{a.*.type});
+                        }
+                        a.* = try b.coerce(a.*, .bigint);
+                    } else a.* = try b.coerce(try b.numericArgument(a.*, name, .bigint), types.sql_type.decimal(38, 6));
+                }
+                break :blk .interval;
+            },
+            else => unreachable, // only the date library comes here
+        };
+        return b.newExpr(.{ .type = result, .span = span, .kind = .{ .call = .{ .function = f, .args = args, .option = option } } });
     }
 
     /// A numeric argument of a math function: a quoted literal is read as
