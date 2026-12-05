@@ -24,7 +24,7 @@ flowchart LR
     subgraph proc [scratchdb process: one binary]
         cli[CLI<br/>src/cli]
         flight[Flight SQL server<br/>step 15]:::planned
-        mcp[MCP server<br/>extension, step 22]:::planned
+        mcp[MCP server<br/>extension, step 23]:::planned
         session[Session layer<br/>src/session]
         engine[Engine<br/>sql → plan → exec]
         ext[Loaded extensions<br/>.sdbx via dlopen]
@@ -32,7 +32,7 @@ flowchart LR
 
     files[(Parquet files<br/>local disk)]
     datadir[(Data directory<br/>Iceberg tables, WAL,<br/>catalog, settings<br/>step 10.2)]:::planned
-    s3[(Object storage<br/>step 21)]:::planned
+    s3[(Object storage<br/>step 22)]:::planned
 
     user --> cli
     script --> cli
@@ -104,7 +104,7 @@ flowchart TD
 | `types` | SQL types and their physical layout, the type registry (names, aliases, types added at runtime; owned by the `Database`), interned list types (`ListTypes`, owned by the `Database`), decimal arithmetic, calendar math and date/time text (`datetime.zig`), intervals (`interval.zig`), time zones (`timezone.zig`: the TZif reader, POSIX footer rules, local ↔ UTC conversion, the zone cache a `Database` owns), Unicode simple case mapping (`case.zig` over the generated `unicode_case.zig`), tolerant UTF-8 stepping (`utf8.zig`), the `LIKE` matcher (`like.zig`), regular expressions (`regex.zig`: parser, compiler, Pike VM, `SIMILAR TO` translation) and the string functions (`strings.zig`), casts, value text, `Diagnostic` and error categories | everything else (imports `std` only; it reads zone files through `std.Io`) |
 | `sql` | Tokens with byte spans, splitting scripts at `;`, the AST, the recursive-descent parser (Pratt for expressions) | types, files, execution (imports `std` only) |
 | `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (an own LZ4 block decoder among them), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values) | vectors, plans, SQL |
-| `fs` | Opening files, reading byte ranges, expanding glob patterns | Parquet, SQL; the seam for object storage (step 21) and the byte cache (step 14) |
+| `fs` | Opening files, reading byte ranges, expanding glob patterns | Parquet, SQL; the seam for object storage (step 22) and the byte cache (step 14) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
 | `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions | SQL text, sessions |
 | `session` | `Database` (allocator, I/O, extensions, zones, default settings) and `Session` (its settings, `execute`); `SET`/`SHOW`/`RESET` (`settings.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
@@ -490,8 +490,8 @@ the engine" in `ROADMAP.md`.
 | 15 | Flight SQL | a second interface over `session`; batches leave in Arrow layout; streaming results |
 | 19 | Users and permissions | permissions checked in `session`/`plan` |
 | 20 | Extensions | the registries built so far (table functions, types, codecs, settings, `COPY TO` writers, catalogs, services, authentication) are opened through the host function table |
-| 21 | Object storage | `fs` gains remote file systems through an extension |
-| 23 | Scale-out | shared storage, then distributed plans; nothing may assume one process owns the data |
+| 22 | Object storage | `fs` gains remote file systems through an extension |
+| 24 | Scale-out | shared storage, then distributed plans; nothing may assume one process owns the data |
 
 ## Keeping this document current
 
