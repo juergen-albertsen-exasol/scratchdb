@@ -351,7 +351,8 @@ scripts, so they need a Unix shell.
 and every pull request runs `zig build check` on Linux. Nightly and on
 demand (Actions → CI → "Run workflow", with the number of fuzz
 iterations) it also runs on macOS, where runners queue long and local work
-already runs the gate, and the fuzz tests run on Linux; a nightly run is
+already runs the gate, and the fuzz tests and `zig build conformance` run
+on Linux (`uv` installed by `pipx` at a pinned version); a nightly run is
 skipped when `main` is still at the commit of the last successful one.
 Those runs also load the test extension into a stripped release build:
 on macOS as the last step of the gate, on Linux in the job

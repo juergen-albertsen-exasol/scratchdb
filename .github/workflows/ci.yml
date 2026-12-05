@@ -1,6 +1,7 @@
-# The full gate on Linux for every push and pull request; on macOS, fuzzing
-# and loading an extension into a release build, nightly and on demand
-# (Actions -> CI -> "Run workflow").
+# The full gate on Linux for every push and pull request. Nightly and on
+# demand (Actions -> CI -> "Run workflow"): the gate on macOS, fuzzing and
+# the conformance suites on Linux, and loading an extension into a release
+# build on both.
 # Zig's version comes from minimum_zig_version in build.zig.zon.
 name: CI
 
@@ -95,6 +96,21 @@ jobs:
           out=$(docker run --rm -v "$PWD/zig-out:/x:ro" debian:10 /x/bin/scratchdb -c "LOAD '/x/test-extensions/hello.sdbx'; SELECT hello('world') AS g" --format csv)
           printf '%s\n' "$out"
           [ "$out" = "$(printf 'g\n"Hello, world!"')" ]
+
+  # External conformance suites (zig build conformance: TPC-H at SF1, ...);
+  # uv fetches DuckDB, which generates the data and the expected results.
+  conformance:
+    needs: changed
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && needs.changed.outputs.run != 'false')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - name: Install uv
+        run: pipx install uv==0.13.13
+      - name: zig build conformance
+        run: zig build conformance
 
   fuzz:
     needs: changed
