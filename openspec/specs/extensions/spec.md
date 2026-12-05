@@ -8,7 +8,7 @@ with `LOAD '<path>'`, the build-id lock that refuses an extension built for
 another scratchdb build, the scope of what is loaded (the database) and
 repeated loads, how load failures are reported, and calling the scalar
 functions an extension registers. Loading by name, the extension settings
-and `scratchdb_extensions()` come later (roadmap step 21).
+and `scratchdb_extensions()` come later (roadmap step 23).
 ## Requirements
 ### Requirement: Load an extension file
 The statement `LOAD '<path>'` SHALL load the extension file at `<path>` into
