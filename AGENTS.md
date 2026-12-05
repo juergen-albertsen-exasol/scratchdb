@@ -468,7 +468,7 @@ label fails the run. A change that implements a feature adds its label to
 `SessionEngine.supported` (`src/slt.zig`). Remove the `onlyif` lines once a
 label is supported. Labels: `order_by`, `limit` (step 4.1);
 `aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5.1); `types` (lists and series, steps 5.4 and 6: the records left use `make_array`, `array_agg` and `generate_series`); `settings`,
-`introspection` (step 12); `tables`, `transactions` (step 8); `copy` (step 9);
+`introspection` (step 12); `tables` (step 8.1; views and schemas 8.2), `transactions` (step 8.3); `copy` (step 9);
 `memory_limit` (step 14); `server` (step 16).
 
 **Fixtures:** keep files in `testdata/` small (KBs, not MBs). Parquet

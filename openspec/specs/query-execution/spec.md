@@ -2683,7 +2683,7 @@ The system SHALL provide the clock functions of PostgreSQL and DuckDB
 
 The instant SHALL be read from the operating system's clock once per
 statement, in microseconds, so every use in a statement (every row, every
-subquery) sees the same value. There are no transactions yet; step 8
+subquery) sees the same value. There are no transactions yet; step 8.3
 revisits whether it becomes the transaction's start, as in PostgreSQL and
 DuckDB. `current_timestamp`, `localtimestamp` and `current_date` are
 written without parentheses, as in the SQL standard, `now` with empty
