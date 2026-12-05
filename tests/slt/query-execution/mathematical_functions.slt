@@ -1,0 +1,89 @@
+# spec: openspec/specs/query-execution/spec.md — Mathematical functions
+
+# Scenario: Roots, powers and logarithms
+query RRRRRRRRRR
+SELECT sqrt(16), cbrt(-27), power(2, 10), pow(2.0, -1), exp(0), ln(1), log10(1000), log2(8), log(100), log(2, 8)
+----
+4.0 -3.0 1024.0 0.5 1.0 0.0 3.0 3.0 2.0 3.0
+
+# Scenario: Trigonometry and angles
+query RR?RR??RRR
+SELECT pi(), degrees(pi()), radians(180) = pi(), sin(0), cos(0), atan2(1, 1) * 4 = pi(), asin(1) * 2 = pi(), acos(1), atan(0), tan(0)
+----
+3.141592653589793 180.0 true 0.0 1.0 true true 0.0 0.0 0.0
+
+# Scenario: Integer arguments give DOUBLE
+query TTTRR
+SELECT typeof(sqrt(4)), typeof(power(CAST(2 AS INTEGER), 3)), typeof(ln(2.5)), sqrt(NULL), power(2, NULL)
+----
+DOUBLE DOUBLE DOUBLE NULL NULL
+
+# Scenario: Arguments outside the domain
+query error Error \[execution\]: sqrt
+SELECT sqrt(-1)
+
+query error Error \[execution\]: ln
+SELECT ln(0)
+
+query error Error \[execution\]: log10
+SELECT log10(-5)
+
+query error Error \[execution\]: log
+SELECT log(1, 8)
+
+query error Error \[execution\]: log
+SELECT log(0, 8)
+
+query error Error \[execution\]: power
+SELECT power(0, -1)
+
+query error Error \[execution\]: power
+SELECT power(-8, 0.5)
+
+query error Error \[execution\]: asin
+SELECT asin(2)
+
+query error Error \[execution\]: acos
+SELECT acos(-1.5)
+
+query error Error \[execution\]: exp
+SELECT exp(1000)
+
+query error Error \[execution\]: cot
+SELECT cot(0)
+
+# Scenario: Domain errors per row
+query error Error \[execution\]: sqrt
+SELECT sqrt(x) FROM (VALUES (4), (-4)) AS t(x)
+
+query R
+SELECT sqrt(x) FROM (VALUES (4), (-4)) AS t(x) WHERE x > 0
+----
+2.0
+
+# Scenario: NaN passes through
+query RRRR
+SELECT sqrt(d), sign(d), round(d), greatest(d, 0) FROM 'testdata/nan.parquet' WHERE id = 2
+----
+NaN NaN NaN NaN
+
+# Scenario: Invalid arguments
+query error Error \[type\]: 'abc'
+SELECT sqrt('abc')
+
+query error Error \[type\]: .*sin
+SELECT sin(DATE '2024-01-01')
+
+query error Error \[binding\]: .*pi
+SELECT pi(1)
+
+# A quoted number, a negative base with a whole power, cot and the inverse functions.
+query RR?R
+SELECT sqrt('2.25'), power(-2, 3), cot(pi() / 4) BETWEEN 0.9999999 AND 1.0000001, ln(exp(2))
+----
+1.5 -8.0 true 2.0
+
+query ?
+SELECT sum(sqrt(n)) BETWEEN 235666 AND 235667 FROM 'testdata/many_rows.parquet'
+----
+true

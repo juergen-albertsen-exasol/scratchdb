@@ -1,0 +1,99 @@
+# spec: openspec/specs/query-execution/spec.md — Rounding functions
+
+# Scenario: Halfway values round away from zero
+query RRRRIR
+SELECT round(2.5), round(-2.5), round(CAST(2.5 AS DOUBLE)), round(CAST(-0.5 AS DOUBLE)), round(7), round('2.5')
+----
+3 -3 3.0 -1.0 7 3
+
+# Scenario: Decimal places, also negative
+query RRRRIRI
+SELECT round(1.2345, 2), trunc(1.789, 2), trunc(-1.789, 2), round(1234.5, -2), trunc(1299, -2), round(CAST(1.25 AS DOUBLE), 1), round(1250, -2)
+----
+1.23 1.78 -1.78 1200 1200 1.3 1300
+
+# Scenario: Ceiling and floor
+query RRRRRIR
+SELECT ceil(1.2), ceiling(-1.2), floor(1.8), floor(-1.2), ceil(CAST(1.5 AS DOUBLE)), floor(5), trunc(-1.8)
+----
+2 -1 1 -2 2.0 5 -1
+
+# Scenario: Result types
+query TTTTTTTT
+SELECT typeof(round(1.234, 2)), typeof(round(9.99, 1)), typeof(round(1.234)), typeof(round(1.234, 5)), typeof(round(1234.5, -2)), typeof(ceil(12.34)), typeof(floor(CAST(1 AS INTEGER))), typeof(trunc(CAST(1.5 AS REAL)))
+----
+DECIMAL(4,2) DECIMAL(3,1) DECIMAL(2,0) DECIMAL(4,3) DECIMAL(5,0) DECIMAL(3,0) BIGINT DOUBLE
+
+# A carry into the extra digit.
+query RRR
+SELECT round(9.99, 1), round(-9.95, 1), ceil(9.01)
+----
+10.0 -10.0 10
+
+# Scenario: Rounding to a non-constant number of places
+query RT
+SELECT round(1.2345, n), typeof(round(1.2345, n)) FROM (VALUES (1), (3)) AS t(n) ORDER BY n
+----
+1.2000 DECIMAL(6,4)
+1.2350 DECIMAL(6,4)
+
+query RI
+SELECT trunc(x, n), round(1250, n) FROM (VALUES (5.678, -1), (5.678, 2), (5.678, 9)) AS t(x, n) ORDER BY n
+----
+0.000 1250
+5.670 1250
+5.678 1250
+
+query RR
+SELECT round(CAST(x AS DOUBLE), n), trunc(CAST(x AS DOUBLE), n) FROM (VALUES (5.678, -1), (5.678, 2), (-5.678, 1)) AS t(x, n) ORDER BY n
+----
+10.0 0.0
+-5.7 -5.6
+5.68 5.67
+
+# Scenario: Rounding past the type's range
+query error Error \[execution\]: .*round
+SELECT round(9223372036854775807, -1)
+
+query error Error \[execution\]: .*round
+SELECT round(CAST(99999999999999999999999999999999999999 AS DECIMAL(38,0)), -1)
+
+# Scenario: Invalid arguments
+query error Error \[type\]: 'abc'
+SELECT round('abc')
+
+query error Error \[type\]: .*round
+SELECT round(1.5, 1.5)
+
+query error Error \[type\]: .*ceil
+SELECT ceil(DATE '2024-01-01')
+
+query error Error \[binding\]: .*round
+SELECT round(1, 2, 3)
+
+# NULL arguments.
+query IRIR
+SELECT round(NULL), round(1.5, NULL), floor(NULL), trunc(CAST(NULL AS DOUBLE), 1)
+----
+NULL NULL NULL NULL
+
+# Far negative places: integers become 0, decimals too; 10^19 does not fit.
+query IIR
+SELECT round(9223372036854775807, -20), round(-4, -1), round(123.45, -40)
+----
+0 0 0
+
+query error Error \[execution\]: .*round
+SELECT round(9223372036854775807, -19)
+
+# Many places on a double change nothing.
+query RR
+SELECT round(CAST(1.5 AS DOUBLE), 400), round(CAST(1e300 AS DOUBLE), 10)
+----
+1.5 1e+300
+
+# Over a Parquet column, more rows than a batch.
+query RI
+SELECT sum(round(n, -2)), count(DISTINCT floor(n / 100)) FROM 'testdata/many_rows.parquet'
+----
+12500000 50

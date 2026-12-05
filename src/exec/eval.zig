@@ -759,9 +759,176 @@ fn call(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []co
         .at_time_zone => try atTimeZone(ctx, e, args, input, rows, &out),
         .like, .ilike => try likeCall(ctx, f == .ilike, args, input, rows, &out),
         .concat, .concat_ws => try concatCall(ctx, f, args, input, rows, &out),
+        .greatest, .least => {
+            var current = try eval(ctx, args[0], input, rows);
+            const op: bound.CompareOp = if (f == .greatest) .gt else .lt;
+            for (args[1..]) |arg| {
+                const next = try eval(ctx, arg, input, rows);
+                const wins = try compare(ctx, op, &next, &current, n);
+                var merged = try Vector.init(ctx.arena, e.type, n);
+                for (0..n) |ii| {
+                    const i: u32 = @intCast(ii);
+                    const w = wins.get(i);
+                    const take = !current.isValid(i) or (w == .boolean and w.boolean);
+                    try merged.set(ctx.arena, i, if (take) next.get(i) else current.get(i));
+                }
+                current = merged;
+            }
+            return current;
+        },
+        .abs, .sign, .round, .trunc, .ceil, .floor => try roundingCall(ctx, e, f, args, input, rows, &out),
+        .sqrt, .cbrt, .power, .exp, .ln, .log, .log10, .log2, .degrees, .radians, .sin, .cos, .tan, .cot, .asin, .acos, .atan, .atan2 => try doubleCall(ctx, e, f, args, input, rows, &out),
         else => try stringCall(ctx, f, args, input, rows, &out),
     }
     return out;
+}
+
+/// `abs`, `sign`, `round`, `trunc`, `ceil` and `floor` over `BIGINT`,
+/// `DOUBLE` or decimal arguments (design D1 and D2 of math-functions); the
+/// result type was chosen by the binder.
+fn roundingCall(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []const *const bound.Expr, input: *const Batch, rows: Rows, out: *Vector) Error!void {
+    const x = try eval(ctx, args[0], input, rows);
+    const places: ?Vector = if (args.len > 1) try eval(ctx, args[1], input, rows) else null;
+    const mode: decimal.RoundMode = switch (f) {
+        .trunc => .toward_zero,
+        .ceil => .up,
+        .floor => .down,
+        else => .half_away,
+    };
+    for (0..rows.count) |ii| {
+        const i: u32 = @intCast(ii);
+        const v = x.get(i);
+        if (v == .null) continue;
+        var n: i64 = 0;
+        if (places) |*p| n = intAt(p, i) orelse continue;
+        const result: Value = switch (args[0].type) {
+            .double => .{ .double = switch (f) {
+                .abs => @abs(v.double),
+                .sign => if (std.math.isNan(v.double)) v.double else if (v.double > 0) 1 else if (v.double < 0) -1 else 0,
+                else => roundDouble(v.double, n, mode),
+            } },
+            .decimal => |d| switch (f) {
+                .abs => .{ .decimal = @intCast(@abs(v.decimal)) },
+                .sign => .{ .int = @intCast(std.math.sign(v.decimal)) },
+                else => .{ .decimal = decimal.roundScaled(v.decimal, d.scale, n, mode, e.type.decimal.scale, e.type.decimal.precision) catch return ctx.overflow(e) },
+            },
+            else => switch (f) {
+                .abs => .{ .int = if (v.int == std.math.minInt(i64)) return ctx.overflow(e) else @intCast(@abs(v.int)) },
+                .sign => .{ .int = std.math.sign(v.int) },
+                // Integers have no decimal places: only a negative `n` changes them.
+                else => .{ .int = if (n >= 0) v.int else blk: {
+                    const r = decimal.roundScaled(v.int, 0, n, mode, 0, 19) catch return ctx.overflow(e);
+                    break :blk std.math.cast(i64, r) orelse return ctx.overflow(e);
+                } },
+            },
+        };
+        try out.set(ctx.arena, i, result);
+    }
+}
+
+/// `x` rounded by `mode` to `n` decimal places: scaled by 10^n, rounded,
+/// scaled back; a value with no digits at that place is returned as it is
+/// (design D1 of math-functions).
+pub fn roundDouble(x: f64, n: i64, mode: decimal.RoundMode) f64 {
+    if (!std.math.isFinite(x)) return x;
+    const apply = struct {
+        fn f(y: f64, m: decimal.RoundMode) f64 {
+            return switch (m) {
+                .half_away => @round(y),
+                .toward_zero => @trunc(y),
+                .up => @ceil(y),
+                .down => @floor(y),
+            };
+        }
+    }.f;
+    if (n == 0) return apply(x, mode);
+    const scale = std.math.pow(f64, 10, @floatFromInt(@min(@abs(n), 400)));
+    if (n > 0) {
+        const y = x * scale;
+        if (!std.math.isFinite(scale) or !std.math.isFinite(y)) return x;
+        return apply(y, mode) / scale;
+    }
+    if (!std.math.isFinite(scale)) return std.math.copysign(@as(f64, 0), x);
+    return apply(x / scale, mode) * scale;
+}
+
+/// The functions with `DOUBLE` arguments and result (design D3 and D4 of
+/// math-functions): with finite arguments, a result that is no real
+/// number fails.
+fn doubleCall(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []const *const bound.Expr, input: *const Batch, rows: Rows, out: *Vector) Error!void {
+    const fname = calledName(ctx, e);
+    const xs = try eval(ctx, args[0], input, rows);
+    const ys: ?Vector = if (args.len > 1) try eval(ctx, args[1], input, rows) else null;
+    for (0..rows.count) |ii| {
+        const i: u32 = @intCast(ii);
+        const xv = xs.get(i);
+        if (xv == .null) continue;
+        var y: f64 = 0;
+        if (ys) |*v| {
+            const yv = v.get(i);
+            if (yv == .null) continue;
+            y = yv.double;
+        }
+        const x = xv.double;
+        const finite = std.math.isFinite(x) and std.math.isFinite(y);
+        if (finite) try checkDomain(ctx, f, fname, x, y);
+        const r: f64 = switch (f) {
+            .sqrt => @sqrt(x),
+            .cbrt => std.math.cbrt(x),
+            .power => std.math.pow(f64, x, y),
+            .exp => @exp(x),
+            .ln => @log(x),
+            .log10 => @log10(x),
+            .log2 => @log2(x),
+            // `log(base, x)`.
+            .log => @log(y) / @log(x),
+            .degrees => x * (180.0 / std.math.pi),
+            .radians => x * (std.math.pi / 180.0),
+            .sin => @sin(x),
+            .cos => @cos(x),
+            .tan => @tan(x),
+            .cot => 1.0 / @tan(x),
+            .asin => std.math.asin(x),
+            .acos => std.math.acos(x),
+            .atan => std.math.atan(x),
+            .atan2 => std.math.atan2(x, y),
+            else => unreachable, // only the DOUBLE functions come here
+        };
+        if (finite and !std.math.isFinite(r)) {
+            return ctx.d.fail(.execution, "{s}: the result of {s} does not fit DOUBLE", .{ fname, ctx.exprText(e) });
+        }
+        try out.set(ctx.arena, i, .{ .double = r });
+    }
+}
+
+/// The function's name as the call spells it (`log`, `pow`), for messages.
+fn calledName(ctx: *const Context, e: *const bound.Expr) []const u8 {
+    const text = ctx.exprText(e);
+    const end = std.mem.indexOfScalar(u8, text, '(') orelse text.len;
+    return std.mem.trim(u8, text[0..end], " \t\r\n");
+}
+
+/// The arguments for which a `DOUBLE` function has no real result
+/// (design D4 of math-functions); `x` and `y` are finite.
+fn checkDomain(ctx: *const Context, f: bound.Function, fname: []const u8, x: f64, y: f64) Error!void {
+    switch (f) {
+        .sqrt => if (x < 0) return ctx.d.fail(.execution, "{s}: cannot take the square root of a negative number", .{fname}),
+        .ln, .log10, .log2, .log => {
+            // `log(base, x)`: the base first.
+            for ([_]f64{ x, y }, 0..) |v, k| {
+                if (k == 1 and f != .log) break;
+                if (v == 0) return ctx.d.fail(.execution, "{s}: cannot take the logarithm of zero", .{fname});
+                if (v < 0) return ctx.d.fail(.execution, "{s}: cannot take the logarithm of a negative number", .{fname});
+            }
+            if (f == .log and x == 1) return ctx.d.fail(.execution, "{s}: the base must not be 1", .{fname});
+        },
+        .power => {
+            if (x == 0 and y < 0) return ctx.d.fail(.execution, "{s}: zero raised to a negative power is undefined", .{fname});
+            if (x < 0 and y != @trunc(y)) return ctx.d.fail(.execution, "{s}: a negative number raised to a non-integer power has no real result", .{fname});
+        },
+        .asin, .acos => if (x < -1 or x > 1) return ctx.d.fail(.execution, "{s}: the argument must be between -1 and 1", .{fname}),
+        else => {},
+    }
 }
 
 /// An error of a string function as an `execution` failure (design D5 of
@@ -1527,4 +1694,26 @@ test "IN, NOT IN, ANY and ALL: every form against its definition, with NULLs and
     const five = try Vector.initConstant(a, .bigint, .{ .int = 5 }, 3);
     try testing.expectEqual(Value{ .boolean = true }, decideSet(.{ .in = .{ .negated = false } }, set, &five, 2));
     try testing.expectEqual(Value.null, decideSet(.{ .quantified = .{ .op = .lt, .all = false } }, set, &five, 1));
+}
+
+test "roundDouble: half away from zero, negative places, no digits to round (design D1 of math-functions)" {
+    try testing.expectEqual(@as(f64, 3), roundDouble(2.5, 0, .half_away));
+    try testing.expectEqual(@as(f64, -3), roundDouble(-2.5, 0, .half_away));
+    try testing.expectEqual(@as(f64, 1.3), roundDouble(1.25, 1, .half_away));
+    try testing.expectEqual(@as(f64, -5.6), roundDouble(-5.678, 1, .toward_zero));
+    try testing.expectEqual(@as(f64, 1300), roundDouble(1250, -2, .half_away));
+    try testing.expectEqual(@as(f64, 2), roundDouble(1.5, 0, .up));
+    try testing.expectEqual(@as(f64, -2), roundDouble(-1.5, 0, .down));
+    try testing.expectEqual(@as(f64, 1e300), roundDouble(1e300, 10, .half_away));
+    try testing.expectEqual(@as(f64, 1.5), roundDouble(1.5, std.math.maxInt(i64), .half_away));
+    try testing.expectEqual(@as(f64, 0), roundDouble(123, std.math.minInt(i64), .half_away));
+    try testing.expect(std.math.isNan(roundDouble(std.math.nan(f64), 2, .half_away)));
+}
+
+test "math functions name themselves as written in their errors (design D4 of math-functions)" {
+    try expectFailure("SELECT sqrt(x) FROM (VALUES (-1)) AS t(x)", .execution, "sqrt: cannot take the square root of a negative number");
+    try expectFailure("SELECT log(x) FROM (VALUES (0)) AS t(x)", .execution, "log: cannot take the logarithm of zero");
+    try expectFailure("SELECT pow(0, x) FROM (VALUES (-1)) AS t(x)", .execution, "pow: zero raised");
+    try expectFailure("SELECT exp(x) FROM (VALUES (1000)) AS t(x)", .execution, "exp: the result of exp(x) does not fit DOUBLE");
+    try expectFailure("SELECT abs(x) FROM (VALUES (-9223372036854775807 - 1)) AS t(x)", .execution, "overflow in abs(x)");
 }

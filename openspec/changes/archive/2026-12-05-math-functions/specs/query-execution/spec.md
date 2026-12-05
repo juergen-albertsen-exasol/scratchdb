@@ -97,7 +97,7 @@ At least one argument SHALL be given (category `binding`).
 
 #### Scenario: Numbers, strings and dates
 - **WHEN** `SELECT greatest(1, 2.5, 2), least(3, 1, 2), greatest('apple', 'pear'), least(DATE '2024-01-02', DATE '2023-12-31'), typeof(greatest(1, 2.5))` is executed
-- **THEN** the row is `(2.5, 1, 'pear', 2023-12-31, 'DECIMAL(19,1)')`
+- **THEN** the row is `(2.5, 1, 'pear', 2023-12-31, 'DECIMAL(20,1)')`
 
 #### Scenario: NULLs are ignored
 - **WHEN** `SELECT greatest(1, NULL, 3), least(NULL, 2), greatest(NULL, NULL)` is executed

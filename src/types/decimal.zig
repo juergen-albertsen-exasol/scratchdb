@@ -127,6 +127,65 @@ pub fn mod(a: i128, a_scale: u8, b: i128, b_scale: u8, result: Decimal) Error!i1
     return @intCast(r);
 }
 
+/// How `roundScaled` treats the digits it drops (query-execution spec,
+/// "Rounding functions").
+pub const RoundMode = enum {
+    /// `round`: halfway values away from zero.
+    half_away,
+    /// `trunc`.
+    toward_zero,
+    /// `ceil`.
+    up,
+    /// `floor`.
+    down,
+};
+
+/// `v` (at scale `scale`) rounded by `mode` to `places` decimal places
+/// (negative: to tens, hundreds, ...), returned at scale `to`, which must
+/// be at least `max(places, 0)`; the result must fit `precision`
+/// (design D2 of math-functions). With `places` ≥ `scale` nothing is
+/// dropped.
+pub fn roundScaled(v: i128, scale: u8, places: i64, mode: RoundMode, to: u8, precision: u8) Error!i128 {
+    const kept: i64 = @min(places, scale);
+    // Clamped: beyond 38 digits only the direction matters.
+    const drop: u64 = @intCast(@min(@as(i128, scale) - kept, 1000));
+    const q: i256 = dropDigits(v, drop, mode);
+    // q counts units of 10^-kept; the result counts units of 10^-to.
+    const up: u64 = @intCast(@min(@as(i128, to) - kept, 1000));
+    if (q == 0) return 0;
+    if (up > 2 * max_precision) return error.Overflow;
+    var r: i256 = q;
+    var e = up;
+    while (e > 0) {
+        const step: u8 = @intCast(@min(e, max_precision));
+        r = std.math.mul(i256, r, pow10(step)) catch return error.Overflow;
+        e -= step;
+    }
+    if (!fits(r, precision)) return error.Overflow;
+    return @intCast(r);
+}
+
+/// `v` divided by 10^`n`, rounded by `mode`. Every `i128` is below half of
+/// 10^39, so beyond 38 digits only the direction is left.
+pub fn dropDigits(v: i128, n: u64, mode: RoundMode) i128 {
+    if (n == 0) return v;
+    if (n > max_precision) return switch (mode) {
+        .half_away, .toward_zero => 0,
+        .up => @intFromBool(v > 0),
+        .down => -@as(i128, @intFromBool(v < 0)),
+    };
+    const divisor = pow10(@intCast(n));
+    const q = @divTrunc(v, divisor);
+    const r = @rem(v, divisor);
+    if (r == 0) return q;
+    return switch (mode) {
+        .toward_zero => q,
+        .half_away => if (@abs(r) * 2 >= @abs(divisor)) (if (v < 0) q - 1 else q + 1) else q,
+        .up => if (v > 0) q + 1 else q,
+        .down => if (v < 0) q - 1 else q,
+    };
+}
+
 const testing = std.testing;
 
 fn d(p: u8, s: u8) Decimal {
@@ -215,4 +274,32 @@ test "property: add and mul agree with i256 reference" {
         const product = try mul(a, b, d(38, sa + sb));
         try testing.expectEqual(@as(i256, a) * b, @as(i256, product));
     }
+}
+
+test "roundScaled" {
+    // 1.2345 to 2 places at scale 2; kept at scale 4.
+    try testing.expectEqual(@as(i128, 123), try roundScaled(12345, 4, 2, .half_away, 2, 4));
+    try testing.expectEqual(@as(i128, 12300), try roundScaled(12345, 4, 2, .toward_zero, 4, 6));
+    // Halfway away from zero, both signs; a carry into a new digit.
+    try testing.expectEqual(@as(i128, 3), try roundScaled(25, 1, 0, .half_away, 0, 2));
+    try testing.expectEqual(@as(i128, -3), try roundScaled(-25, 1, 0, .half_away, 0, 2));
+    try testing.expectEqual(@as(i128, 100), try roundScaled(999, 2, 1, .half_away, 1, 3));
+    // Negative places: 1234.5 to hundreds.
+    try testing.expectEqual(@as(i128, 1200), try roundScaled(12345, 1, -2, .half_away, 0, 5));
+    try testing.expectEqual(@as(i128, 1300), try roundScaled(1250, 0, -2, .half_away, 0, 5));
+    // ceil and floor.
+    try testing.expectEqual(@as(i128, 2), try roundScaled(12, 1, 0, .up, 0, 2));
+    try testing.expectEqual(@as(i128, -1), try roundScaled(-12, 1, 0, .up, 0, 2));
+    try testing.expectEqual(@as(i128, -2), try roundScaled(-12, 1, 0, .down, 0, 2));
+    // More places than the scale change nothing; far beyond 38 digits.
+    try testing.expectEqual(@as(i128, 12345), try roundScaled(12345, 4, 9, .half_away, 4, 5));
+    try testing.expectEqual(@as(i128, 0), try roundScaled(12345, 2, -40, .half_away, 0, 4));
+    try testing.expectEqual(@as(i128, 0), try roundScaled(12345, 2, std.math.minInt(i64) + 100, .half_away, 0, 4));
+    // A carry beyond the precision.
+    const nines = pow10(38) - 1;
+    try testing.expectError(error.Overflow, roundScaled(nines, 0, -1, .half_away, 0, 38));
+    try testing.expectError(error.Overflow, roundScaled(-nines, 0, -1, .half_away, 0, 38));
+    try testing.expectEqual(@as(i128, 0), dropDigits(nines, 39, .half_away));
+    try testing.expectEqual(@as(i128, 1), dropDigits(nines, 39, .up));
+    try testing.expectEqual(@as(i128, -1), dropDigits(-nines, 39, .down));
 }

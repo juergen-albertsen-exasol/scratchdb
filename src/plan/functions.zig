@@ -15,7 +15,11 @@ pub const scalar_names = [_][]const u8{
     "right",           "overlay",      "split_part",  "strpos",           "position",  "starts_with",      "ends_with",
     "contains",        "btrim",        "trim",        "ltrim",            "rtrim",     "lpad",             "rpad",
     "repeat",          "concat",       "concat_ws",   "replace",          "translate", "reverse",          "initcap",
-    "ascii",           "chr",
+    "ascii",           "chr",          "abs",         "sign",             "round",     "trunc",            "ceil",
+    "ceiling",         "floor",        "sqrt",        "cbrt",             "power",     "pow",              "exp",
+    "ln",              "log",          "log10",       "log2",             "pi",        "degrees",          "radians",
+    "sin",             "cos",          "tan",         "cot",              "asin",      "acos",             "atan",
+    "atan2",           "mod",          "greatest",    "least",
 };
 /// Built-in aggregate functions.
 pub const aggregate_names = [_][]const u8{ "count", "sum", "avg", "min", "max", "grouping" };

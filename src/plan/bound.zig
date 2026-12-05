@@ -93,6 +93,44 @@ pub const Function = enum {
     initcap,
     ascii,
     chr,
+    // Math functions (query-execution spec; design of math-functions).
+    /// One numeric argument; the result type is the argument's
+    /// (`BIGINT`, `DOUBLE` or the decimal).
+    abs,
+    /// One numeric argument: `BIGINT` -1, 0 or 1, or `DOUBLE` for a
+    /// `DOUBLE` argument.
+    sign,
+    /// The argument (`BIGINT`, `DOUBLE` or `DECIMAL`), then optionally the
+    /// decimal places (`BIGINT`); the result type is chosen by the binder
+    /// (design D2 of math-functions).
+    round,
+    trunc,
+    /// One argument; decimals give scale 0.
+    ceil,
+    floor,
+    // `DOUBLE` arguments and result (design D3 of math-functions).
+    sqrt,
+    cbrt,
+    power,
+    exp,
+    ln,
+    log10,
+    log2,
+    /// `log(base, x)`.
+    log,
+    degrees,
+    radians,
+    sin,
+    cos,
+    tan,
+    cot,
+    asin,
+    acos,
+    atan,
+    atan2,
+    /// Arguments of one common type, NULLs ignored.
+    greatest,
+    least,
 };
 
 /// The operators on dates, times and intervals (design D6 of

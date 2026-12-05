@@ -1,0 +1,42 @@
+# spec: openspec/specs/query-execution/spec.md — greatest and least
+
+# Scenario: Numbers, strings and dates
+query RIT?T
+SELECT greatest(1, 2.5, 2), least(3, 1, 2), greatest('apple', 'pear'), least(DATE '2024-01-02', DATE '2023-12-31'), typeof(greatest(1, 2.5))
+----
+2.5 1 pear 2023-12-31 DECIMAL(20,1)
+
+# Scenario: NULLs are ignored
+query II?
+SELECT greatest(1, NULL, 3), least(NULL, 2), greatest(NULL, NULL)
+----
+3 2 NULL
+
+# Scenario: Per row
+query I
+SELECT least(a, b) FROM (VALUES (1, 5), (7, 2), (NULL, 4)) AS t(a, b) ORDER BY 1
+----
+1
+2
+4
+
+# Scenario: Types that do not combine
+query error Error \[type\]:
+SELECT greatest(1, DATE '2024-01-01')
+
+query error Error \[binding\]: .*least
+SELECT least()
+
+query error Error \[type\]:
+SELECT greatest(i, i) FROM 'testdata/lists.parquet'
+
+# One argument, and a quoted literal next to a date.
+query I?
+SELECT greatest(5), least(DATE '2024-01-02', '2024-01-01')
+----
+5 2024-01-01
+
+query RR
+SELECT sum(greatest(n, 4000)), sum(least(n, 10)) FROM 'testdata/many_rows.parquet'
+----
+20499500 49945

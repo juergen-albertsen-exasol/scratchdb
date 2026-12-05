@@ -62,8 +62,8 @@ arithmetic). The values are computed on the scaled `i128`
 the carry, then multiply back when the scale is kept).
 
 Integers stay `BIGINT`: `round(x, n)` with `n` < 0 rounds to multiples of
-10^-n with a checked multiply (`n` < -18 gives 0, since every `BIGINT` is
-below half of 10^19). `ceil`/`floor`/`round`/`trunc` without negative `n`
+10^-n with a checked multiply (`n` < -19 gives 0, since every `BIGINT` is
+below half of 10^20; `round(9223372036854775807, -19)` overflows). `ceil`/`floor`/`round`/`trunc` without negative `n`
 return the argument cast to `BIGINT`. PostgreSQL and DuckDB keep the
 integer type too (DuckDB the same width, PostgreSQL converts to `NUMERIC`
 or `DOUBLE` for `ceil`/`floor`).

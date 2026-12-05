@@ -16,7 +16,8 @@ Its target behavior is specified in `openspec/reference/`. It is at the beginnin
 `REPLACE (expr AS name)`, `ORDER BY` (also `ORDER BY ALL`), `LIMIT` and `OFFSET`, expressions over literals (including
 `BETWEEN` and `IN` lists, `LIKE` and `ILIKE` with `ESCAPE`, and string
 functions such as `substring`, `position`, `trim`, `lpad`, `replace`,
-`split_part`, `concat` and `initcap`), joins (inner, left, right, full and cross, with
+`split_part`, `concat` and `initcap`, and math functions such as `round`,
+`abs`, `sqrt`, `power`, `ln`, `greatest` and `least`), joins (inner, left, right, full and cross, with
 `ON`, `USING` or `NATURAL`, and comma lists) of derived tables and Parquet
 files, set operations (`UNION`, `INTERSECT`, `EXCEPT`, each with `ALL`,
 and `UNION BY NAME`), common table expressions (`WITH`, also `WITH RECURSIVE`), subqueries

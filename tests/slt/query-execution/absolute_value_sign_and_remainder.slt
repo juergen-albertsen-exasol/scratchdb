@@ -1,0 +1,36 @@
+# spec: openspec/specs/query-execution/spec.md — Absolute value, sign and remainder
+
+# Scenario: Absolute value and sign
+query IRRIIIRTT
+SELECT abs(-2), abs(-2.50), abs(CAST(-1.5 AS DOUBLE)), sign(-7), sign(0), sign(2.5), sign(CAST(-0.5 AS DOUBLE)), typeof(abs(-2.50)), typeof(sign(2.5))
+----
+2 2.50 1.5 -1 0 1 -1.0 DECIMAL(3,2) BIGINT
+
+# Scenario: mod is the remainder operator
+query IRI
+SELECT mod(-7, 3), mod(7.5, 2), mod(NULL, 2)
+----
+-1 1.5 NULL
+
+query error Error \[execution\]: .*division by zero
+SELECT mod(7, 0)
+
+# Scenario: abs overflows like negation
+query error Error \[execution\]: .*overflow
+SELECT abs(-9223372036854775807 - 1)
+
+query error Error \[type\]: .*abs
+SELECT abs('x' || 'y')
+
+query error Error \[type\]: .*sign
+SELECT sign(DATE '2024-01-01')
+
+query IIT
+SELECT abs(NULL), sign(NULL), typeof(abs(CAST(-3 AS SMALLINT)))
+----
+NULL NULL BIGINT
+
+query R
+SELECT sum(abs(n - 2500)) FROM 'testdata/many_rows.parquet'
+----
+6250000

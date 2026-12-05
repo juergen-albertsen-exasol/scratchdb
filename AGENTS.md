@@ -914,7 +914,17 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    points; `types/utf8.zig` steps through invalid UTF-8 one byte per
    character. `upper`, `lower`, `ILIKE` and `initcap` use Unicode simple
    case mapping (`types/case.zig` over the generated
-   `types/unicode_case.zig`, `zig build unicode`). `IN` lists compare item by item, or, for more than
+   `types/unicode_case.zig`, `zig build unicode`). The math functions bind
+   in `Binder.call`: `abs`, `sign` and the rounding functions through
+   `roundingCall` (integers become `BIGINT`, `REAL` `DOUBLE`; a decimal's
+   result scale comes from a constant number of places, `constantInt`
+   also folding `-2`), the others with `DOUBLE` arguments; `pi()` folds,
+   `mod` binds as `%` and `log(x)` as `log10`. `exec/eval.zig` rounds
+   decimals with `decimal.roundScaled` (half away from zero, as doubles
+   by `roundDouble`) and checks the `DOUBLE` functions' domains per row
+   (`checkDomain`; a non-finite result from finite arguments fails),
+   naming the function as the call spells it (`calledName`).
+   `greatest`/`least` fold the arguments with the comparison kernel. `IN` lists compare item by item, or, for more than
    16 constant items, probe a hash set (`exec/hash.zig`, built per batch).
 6. Subqueries and CTEs (`exec/subquery.zig`): `pipeline.run` creates a
    `subquery.Runner` per statement and passes it, with the allocator,

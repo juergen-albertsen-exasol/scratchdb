@@ -3506,6 +3506,38 @@ const Binder = struct {
             .{ .name = "initcap", .f = .initcap, .min = 1, .max = 1, .args = sig_t },
             .{ .name = "ascii", .f = .ascii, .min = 1, .max = 1, .args = sig_t, .result = .bigint },
             .{ .name = "chr", .f = .chr, .min = 1, .max = 1, .args = &.{.int} },
+            .{ .name = "abs", .f = .abs, .min = 1, .max = 1 },
+            .{ .name = "sign", .f = .sign, .min = 1, .max = 1 },
+            .{ .name = "round", .f = .round, .min = 1, .max = 2 },
+            .{ .name = "trunc", .f = .trunc, .min = 1, .max = 2 },
+            .{ .name = "ceil", .f = .ceil, .min = 1, .max = 1 },
+            .{ .name = "ceiling", .f = .ceil, .min = 1, .max = 1 },
+            .{ .name = "floor", .f = .floor, .min = 1, .max = 1 },
+            .{ .name = "sqrt", .f = .sqrt, .min = 1, .max = 1 },
+            .{ .name = "cbrt", .f = .cbrt, .min = 1, .max = 1 },
+            .{ .name = "power", .f = .power, .min = 2, .max = 2 },
+            .{ .name = "pow", .f = .power, .min = 2, .max = 2 },
+            .{ .name = "exp", .f = .exp, .min = 1, .max = 1 },
+            .{ .name = "ln", .f = .ln, .min = 1, .max = 1 },
+            // One argument: base 10.
+            .{ .name = "log", .f = .log, .min = 1, .max = 2 },
+            .{ .name = "log10", .f = .log10, .min = 1, .max = 1 },
+            .{ .name = "log2", .f = .log2, .min = 1, .max = 1 },
+            .{ .name = "pi", .f = null, .min = 0, .max = 0 },
+            .{ .name = "degrees", .f = .degrees, .min = 1, .max = 1 },
+            .{ .name = "radians", .f = .radians, .min = 1, .max = 1 },
+            .{ .name = "sin", .f = .sin, .min = 1, .max = 1 },
+            .{ .name = "cos", .f = .cos, .min = 1, .max = 1 },
+            .{ .name = "tan", .f = .tan, .min = 1, .max = 1 },
+            .{ .name = "cot", .f = .cot, .min = 1, .max = 1 },
+            .{ .name = "asin", .f = .asin, .min = 1, .max = 1 },
+            .{ .name = "acos", .f = .acos, .min = 1, .max = 1 },
+            .{ .name = "atan", .f = .atan, .min = 1, .max = 1 },
+            .{ .name = "atan2", .f = .atan2, .min = 2, .max = 2 },
+            // `a % b`.
+            .{ .name = "mod", .f = null, .min = 2, .max = 2 },
+            .{ .name = "greatest", .f = .greatest, .min = 1, .max = many },
+            .{ .name = "least", .f = .least, .min = 1, .max = many },
         };
         comptime {
             // One list of built-in names: extensions may not take them.
@@ -3538,6 +3570,8 @@ const Binder = struct {
             // The statement's start (design D5 of time-zones).
             if (std.mem.eql(u8, k.name, "now")) return b.constant(.timestamptz, .{ .int = b.env.now }, span);
             if (std.mem.eql(u8, k.name, "current_setting")) return b.currentSetting(args[0], span);
+            if (std.mem.eql(u8, k.name, "pi")) return b.constant(.double, .{ .double = std.math.pi }, span);
+            if (std.mem.eql(u8, k.name, "mod")) return b.arith(.mod, args[0], args[1], span);
             // typeof: the argument's type name, known at bind time.
             const t: SqlType = if (args[0].untyped) .varchar else args[0].type;
             return b.constant(.varchar, .{ .varchar = try std.fmt.allocPrint(b.arena, "{f}", .{t}) }, span);
@@ -3560,6 +3594,19 @@ const Binder = struct {
                 return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
             },
             .date_part, .date_trunc => return b.dateFieldCall(f, k.name, args, span),
+            .greatest, .least => {
+                for (args) |a| try b.refuseList(a.type, "comparing", span);
+                const t = try b.unify(args, k.name);
+                for (args) |*a| a.* = try b.coerce(a.*, t);
+                return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+            },
+            .abs, .sign, .round, .trunc, .ceil, .floor => return b.roundingCall(f, k.name, args, span),
+            .sqrt, .cbrt, .power, .exp, .ln, .log, .log10, .log2, .degrees, .radians, .sin, .cos, .tan, .cot, .asin, .acos, .atan, .atan2 => {
+                for (args) |*a| a.* = try b.coerce(try b.numericArgument(a.*, k.name, .double), .double);
+                // `log(x)` is base 10.
+                const g: bound.Function = if (f == .log and args.len == 1) .log10 else f;
+                return b.newExpr(.{ .type = .double, .span = span, .kind = .{ .call = .{ .function = g, .args = args } } });
+            },
             else => return b.d.fail(.internal, "function {s} has no binding", .{k.name}),
             .at_time_zone => return b.atTimeZone(args[1], args[0], "timezone", span),
             .make_date, .make_time, .make_timestamp, .make_timestamptz => {
@@ -3586,6 +3633,67 @@ const Binder = struct {
                 return b.newExpr(.{ .type = result, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
             },
         }
+    }
+
+    /// A numeric argument of a math function: a quoted literal is read as
+    /// a decimal (keeping its digits) or, for `DOUBLE` functions, a
+    /// `DOUBLE`; NULL takes `null_type`. Integers become `BIGINT` and `REAL`
+    /// `DOUBLE` (design D6 of math-functions).
+    fn numericArgument(b: *Binder, a_in: *const bound.Expr, name: []const u8, null_type: SqlType) Error!*const bound.Expr {
+        var a = a_in;
+        if (a.untyped) a = try b.adaptTo(a, if (null_type == .double) .double else types.sql_type.decimal(38, 0));
+        if (a.type == .null) a = try b.coerce(a, null_type);
+        const t = a.type;
+        if (t.family() != .numeric or t == .added) {
+            return b.d.fail(.type, "function {s} needs a numeric argument, not {f}", .{ name, t });
+        }
+        if (t.isInteger()) return b.coerce(a, .bigint);
+        if (t.isFloat()) return b.coerce(a, .double);
+        return a;
+    }
+
+    /// The value of an integer constant, also a negated one (`-2`).
+    fn constantInt(e: *const bound.Expr) ?i64 {
+        switch (e.kind) {
+            .constant => |v| return if (v == .int) v.int else null,
+            .neg => |o| {
+                const v = constantInt(o) orelse return null;
+                return std.math.negate(v) catch null;
+            },
+            else => return null,
+        }
+    }
+
+    /// `abs`, `sign`, `round`, `trunc`, `ceil` and `floor` (query-execution
+    /// spec, "Rounding functions" and "Absolute value, sign and
+    /// remainder"; design D2 of math-functions): the result type follows
+    /// the argument's, a decimal's scale the decimal places.
+    fn roundingCall(b: *Binder, f: bound.Function, name: []const u8, args: []*const bound.Expr, span: ast.Span) Error!*const bound.Expr {
+        args[0] = try b.numericArgument(args[0], name, .bigint);
+        var places: ?i64 = 0;
+        if (args.len > 1) {
+            var n = args[1];
+            if (n.untyped) n = try b.adaptTo(n, .bigint);
+            if (n.type != .null and !n.type.isInteger()) {
+                return b.d.fail(.type, "function {s} needs an integer number of decimal places, not {f}", .{ name, n.type });
+            }
+            args[1] = try b.coerce(n, .bigint);
+            places = constantInt(args[1]);
+        }
+        const t = args[0].type;
+        const result: SqlType = switch (f) {
+            .sign => if (t == .double) .double else .bigint,
+            .abs => t,
+            else => if (t != .decimal) t else blk: {
+                const p = t.decimal.precision;
+                const s = t.decimal.scale;
+                const n = places orelse break :blk types.sql_type.decimal(@min(p + 1, 38), s);
+                if (n >= s) break :blk t;
+                if (n >= 0) break :blk types.sql_type.decimal(@intCast(@min(p - s + n + 1, 38)), @intCast(n));
+                break :blk types.sql_type.decimal(@min(p - s + 1, 38), 0);
+            },
+        };
+        return b.newExpr(.{ .type = result, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
     }
 
     /// A call checked by its signature (design D2 of
@@ -6230,4 +6338,33 @@ test "recursive references in subqueries are refused, also through an inner CTE;
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "math functions: result types of rounding, mod as %, log(x) as log10 (design D2, D6 of math-functions)" {
+    const cases = [_]struct { sql: []const u8, type: SqlType }{
+        .{ .sql = "SELECT round(1.234, 2)", .type = types.sql_type.decimal(4, 2) },
+        .{ .sql = "SELECT round(1234.5, -2)", .type = types.sql_type.decimal(5, 0) },
+        .{ .sql = "SELECT trunc(1.234, 7)", .type = types.sql_type.decimal(4, 3) },
+        .{ .sql = "SELECT round(1.2345, n) FROM (VALUES (1)) AS t(n)", .type = types.sql_type.decimal(6, 4) },
+        .{ .sql = "SELECT round(CAST(1 AS DECIMAL(38,2)), 1)", .type = types.sql_type.decimal(38, 1) },
+        .{ .sql = "SELECT ceil(12.34)", .type = types.sql_type.decimal(3, 0) },
+        .{ .sql = "SELECT floor(CAST(1 AS SMALLINT))", .type = .bigint },
+        .{ .sql = "SELECT abs(CAST(1 AS REAL))", .type = .double },
+        .{ .sql = "SELECT sign(-2.5)", .type = .bigint },
+        .{ .sql = "SELECT sqrt(2)", .type = .double },
+        .{ .sql = "SELECT mod(7.5, 2)", .type = types.sql_type.decimal(20, 1) },
+    };
+    for (cases) |c| {
+        const r = try bindSql(c.sql);
+        defer freeBound(r);
+        try testing.expect(r.plan.?.query.columns[0].type.eql(c.type));
+    }
+    const m = try bindSql("SELECT mod(x, 3), log(x) FROM (VALUES (7)) AS t(x)");
+    defer freeBound(m);
+    const p = m.plan.?.query.projections;
+    try testing.expect(p[0].kind == .arith and p[0].kind.arith.op == .mod);
+    try testing.expect(p[1].kind.call.function == .log10);
+    try expectError("SELECT round(1, 0.5)", .type, &.{ "round", "decimal places" });
+    try expectError("SELECT sqrt(DATE '2024-01-01')", .type, &.{ "sqrt", "numeric" });
+    try expectError("SELECT greatest(1, 'a' || 'b')", .type, &.{"greatest"});
 }
