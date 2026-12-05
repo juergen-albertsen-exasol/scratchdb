@@ -69,11 +69,11 @@ WITH t AS (SELECT 1 AS x), T AS (SELECT 2 AS x) SELECT * FROM t
 query error Error \[binding\]: .*"b"
 WITH a AS (SELECT * FROM b), b AS (SELECT 1 AS x) SELECT * FROM a
 
+query error Error \[binding\]: .*"b"
+WITH RECURSIVE a AS (SELECT * FROM b), b AS (SELECT 1 AS x) SELECT * FROM a
+
 query error Error \[binding\]: .*"a"
 WITH t AS (SELECT 1 AS x) SELECT * FROM t AS a(p, q)
-
-statement error Error \[syntax\]: .*RECURSIVE
-WITH RECURSIVE t AS (SELECT 1 AS x) SELECT * FROM t
 
 # A materialized CTE under LIMIT, read by two references.
 query II rowsort

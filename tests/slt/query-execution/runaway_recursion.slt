@@ -1,0 +1,31 @@
+# spec: openspec/specs/query-execution/spec.md — Runaway recursion
+
+# Scenario: The limit
+query II
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 1000000) SELECT count(*), max(n) FROM t
+----
+1000000 1000000
+
+query error Error \[execution\]: .*"t".*1000000
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 1000001) SELECT count(*) FROM t
+
+# Scenario: No stopping condition
+query error Error \[execution\]: .*"t".*1000000
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT count(*) FROM t
+
+# Scenario: LIMIT and EXISTS stop the recursion
+query I rowsort
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT n FROM t LIMIT 3
+----
+1
+2
+3
+
+query ?
+SELECT EXISTS (WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT * FROM t WHERE n = 5) AS e
+----
+true
+
+# Scenario: A materialized recursive CTE runs to its end
+query error Error \[execution\]: .*"t".*1000000
+WITH RECURSIVE t(n) AS MATERIALIZED (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT n FROM t LIMIT 3

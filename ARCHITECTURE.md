@@ -172,7 +172,9 @@ sequenceDiagram
   and `ORDER BY ALL` into keys and sort keys. It expands `*` and `t.*`
   with their `EXCLUDE` and `REPLACE` lists, and binds `DISTINCT ON` keys
   as projections (like `ORDER BY` keys) and `QUALIFY` as a condition over
-  the window's row. The result is a
+  the window's row. A recursive CTE becomes a level over a recursive
+  source (starting part, recursive part, the CTE's slot), whose recursive
+  part reads the previous run's rows through a working-table source. The result is a
   `bound.Plan`: a tree of query levels, each with a source and its clauses
   as column indexes and typed expressions.
 - **Execute** (`src/exec/`): the plan runs as one push pipeline (next
@@ -199,6 +201,8 @@ flowchart LR
         one[one empty row]
         scan[Parquet scan]
         cte[CTE: inline<br/>or buffered rows]
+        recursive[Recursive CTE:<br/>starting part, then<br/>recursive part per run]
+        working[Working table:<br/>previous run's rows]
         join[Join]
         setop[Set operation:<br/>UNION ALL, INTERSECT,<br/>EXCEPT]
     end
@@ -286,6 +290,16 @@ expressions run as pipelines of their own, on first need, through the
 statement's `subquery.Runner`, which keeps each result for the rest of the
 statement; a materialized CTE fills a row buffer there once and pushes it
 to every reference.
+
+A recursive CTE (`runRecursive` in `exec/pipeline.zig`) runs its starting
+part once, then its recursive part again and again; each run reads the
+rows the previous run added from the runner's working table for the CTE's
+slot, and every row goes downstream in the push that made it, through a
+`Distinct` for `UNION` and a copy into the next working table. It ends
+when a run adds no rows, when the downstream says `stop`, or with an
+`execution` error after 1,000,000 runs. Before each run the CTE buffers
+and kept build sides bound inside the recursive part are reset, and its
+pipelines allocate from an arena that the next run resets.
 
 A set operation is the source of a level of its own, whose projections
 are the identity and whose `distinct` removes duplicates for the forms
@@ -403,7 +417,7 @@ and are fuzz-tested.
 |---|---|---|
 | AST, bound plan, per-statement state | statement arena (`Session.execute`) | the statement ends |
 | Vectors of one batch | batch arena of the operator that made them | the batch has been pushed |
-| Rows held by breakers (sort, distinct, aggregation, join build side, `INTERSECT`/`EXCEPT` build side, subquery results, CTE buffers) | the database's accounting allocator | the query level or statement ends, also after errors |
+| Rows held by breakers (sort, distinct, aggregation, join build side, `INTERSECT`/`EXCEPT` build side, subquery results, CTE buffers, a recursive CTE's last two runs) | the database's accounting allocator | the query level or statement ends, also after errors |
 | Parquet chunk buffers, decompressed pages | accounting allocator | the row group, or the batch that references them, is done |
 | `Result` columns and batches; `Failure` text | their own arenas | the interface frees the outcome |
 | Extension registry, `dlopen` handles | accounting allocator | the `Database` closes |
@@ -467,7 +481,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 6 | SQL breadth (`LIKE` and string functions: step 6.1, done; `OR` conditions as join keys: step 6.2, done; set operations: step 6.3, done; grouping extensions: step 6.4, done; `DISTINCT ON`, `QUALIFY`, star modifiers: step 6.5, done) | more of the function library in `types` and `exec/eval.zig` |
+| 6 | SQL breadth (`LIKE` and string functions: step 6.1, done; `OR` conditions as join keys: step 6.2, done; set operations: step 6.3, done; grouping extensions: step 6.4, done; `DISTINCT ON`, `QUALIFY`, star modifiers: step 6.5, done; recursive CTEs: step 6.6, done) | more of the function library in `types` and `exec/eval.zig` |
 | 7 | Parquet files from several writers, TPC-H at SF1 (binary data, lists and `LZ4_RAW`: step 5.4.1, done) | conformance tests over the `parquet` reader; an on-demand `zig build conformance` step |
 | 8 | In-memory tables, transactions | new catalog and table storage below `session`; `plan` resolves table names there |
 | 9 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |

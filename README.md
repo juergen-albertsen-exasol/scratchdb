@@ -19,7 +19,7 @@ functions such as `substring`, `position`, `trim`, `lpad`, `replace`,
 `split_part`, `concat` and `initcap`), joins (inner, left, right, full and cross, with
 `ON`, `USING` or `NATURAL`, and comma lists) of derived tables and Parquet
 files, set operations (`UNION`, `INTERSECT`, `EXCEPT`, each with `ALL`,
-and `UNION BY NAME`), common table expressions (`WITH`, not recursive), subqueries
+and `UNION BY NAME`), common table expressions (`WITH`, also `WITH RECURSIVE`), subqueries
 (scalar, `IN`, `EXISTS`, `ANY`/`SOME`/`ALL`), also correlated ones that
 reference the queries around them, `LATERAL` derived tables, window
 functions (`row_number`, `rank`, `dense_rank`, `lag`, `lead`,
@@ -38,6 +38,7 @@ scratchdb -c "SELECT region, count(*) AS n, sum(amount) AS total FROM 'testdata/
 scratchdb -c "SELECT p.name, v.tag FROM 'testdata/people.parquet' AS p LEFT JOIN (VALUES (1, 'x')) AS v(id, tag) USING (id)"
 scratchdb -c "SELECT id FROM 'testdata/people.parquet' EXCEPT SELECT 2 UNION ALL BY NAME SELECT 9 AS id, 'new' AS note ORDER BY id"
 scratchdb -c "WITH p AS (SELECT * FROM 'testdata/people.parquet') SELECT name FROM p WHERE age > (SELECT avg(age) FROM p)"
+scratchdb -c "WITH RECURSIVE e(a, b) AS (VALUES (1, 2), (2, 3), (3, 1), (3, 4)), r(n) AS (SELECT 1 UNION SELECT e.b FROM r JOIN e ON e.a = r.n) SELECT n FROM r ORDER BY n"
 scratchdb -c "SELECT region, sum(amount) AS total, rank() OVER (ORDER BY sum(amount) DESC) AS r FROM 'testdata/sales/*.parquet' GROUP BY region"
 scratchdb -c "SELECT region, grouping(region) AS g, count(*) FILTER (WHERE amount > 5) AS big FROM 'testdata/sales/*.parquet' GROUP BY ROLLUP (region) ORDER BY ALL"
 echo "SELECT x, x / 3 AS third FROM (VALUES (1), (2)) AS t(x);" | scratchdb --format csv
@@ -257,7 +258,16 @@ The SQL dialect aims to do what people and agents expect:
   synonym for `EXCEPT`;
 - `WITH` names queries for the rest of the statement; a CTE used more than
   once runs once (`MATERIALIZED` and `NOT MATERIALIZED` decide it
-  explicitly); a scalar subquery that returns more than one row is an
+  explicitly); `WITH RECURSIVE` runs `starting part UNION [ALL] recursive
+  part`, the recursive part again and again over the rows its last run
+  added, until a run adds none (`UNION` drops rows seen before, so cycles
+  in graph data end); the recursive part may read the CTE anywhere in
+  `FROM` (several times, in joins, under aggregates, as in DuckDB; not in
+  a subquery in an expression); its values convert to the starting
+  part's column types only without loss (a decimal column takes 38
+  digits), else the error asks for a `CAST`; after 1,000,000 runs that
+  still add rows the query fails, and an outer `LIMIT` stops a recursion
+  early; a scalar subquery that returns more than one row is an
   error whose hint suggests `LIMIT 1` or an aggregate; `x NOT IN
   (subquery)` follows the standard, so a NULL in the subquery makes it
   NULL, never true;

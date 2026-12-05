@@ -307,6 +307,48 @@ Every switch over `bound.Source` gets the two kinds:
 | type mismatch | type | D4 |
 | limit | execution | D5 |
 
+## What implementation changed or revealed
+
+- **The body's own `WITH`.** A candidate's query may carry a `WITH` of its
+  own (`WITH RECURSIVE t AS (WITH s AS (...) SELECT ... UNION ALL SELECT
+  ... FROM t)`, PostgreSQL's with.sql:1158). It stays a candidate; its
+  CTEs are bound in the `starting` state, before the left operand, and
+  are in scope in both operands. So a self-reference inside them is the
+  "starting part" error (PostgreSQL says "within a subquery", DuckDB
+  refuses it too; with.sql:977 and 1198).
+- **`FETCH`** is merged into `ast.Query.limit` by the parser; the new
+  flag `ast.Query.fetch` lets the clause error name it.
+- **`working_refs`.** References in the `working` state are counted apart
+  from `uses`, so they do not make the CTE materialized, and the count
+  decides the ordinary-`UNION` fallback (D3, step 3).
+- **Decorrelation.** `decorrelate.zig` has no diagnostic and returns only
+  `OutOfMemory`; since the binder refuses a correlated recursive CTE
+  before any rewrite, `.recursive` and `.working` join the existing
+  "never correlated" arm (as `.domain` does) instead of an `internal`
+  error (D6).
+- **CTE buffers per slot.** Materialized CTE rows lived in the runner's
+  statement arena, which a reset cannot free piecemeal. Each CTE slot now
+  has its own arena, so `resetSlots` frees a slot's rows.
+- **Cost per run.** In a debug build a run of `SELECT n + 1 FROM t WHERE
+  n < ...` took 0.3 ms (2 µs in a `safe` build): Zig's debug allocator
+  records a stack trace per allocation, and each run set up its
+  pipeline's arenas from the session allocator. The recursive part now
+  runs with an `Exec` whose `gpa` is an arena that each run resets
+  (`retain_capacity`), which makes 1,000,000 runs take seconds in debug
+  builds too, so the spec's 1,000,000-run scenarios stay SLT records (the
+  "Risks" fallback was not needed). Everything a run's pipelines hold is
+  freed when the run ends; what outlives a run (Rounds, the `UNION`
+  duplicate table, the runner's buffers and kept build sides) uses the
+  session allocator.
+- **A latent allocator mismatch.** `join.Join` grew a kept build side's
+  lists with its own `gpa` instead of the build's; harmless while both
+  were the session allocator, it broke once the join ran in the per-run
+  arena. The build's lists now always grow with `Build.gpa`.
+- **Aggregates in the recursive part.** `sum` over `BIGINT` is
+  `DECIMAL(38,0)`, so `SELECT 1 UNION ALL SELECT sum(n) FROM t` is the
+  `type` error of D4 (DuckDB returns `1` forever; PostgreSQL refuses
+  aggregates). `count(*)` (`BIGINT`) and `max(n)` keep the column type.
+
 ## Risks / Trade-offs
 
 - [The 1,000,000-run scenarios take long in a debug build] → Measure them

@@ -452,6 +452,33 @@ pub const Source = union(enum) {
     domain: u32,
     /// The rows of two queries combined (design D3 of set-operations).
     set_operation: *const SetOperation,
+    /// A recursive CTE's rows (design D2 of recursive-ctes): the source of
+    /// the level that is the CTE's query.
+    recursive: *const Recursive,
+    /// The rows the previous run of a recursive CTE added (its CTE slot):
+    /// a reference to the CTE inside its recursive part.
+    working: u32,
+};
+
+/// `starting part UNION [ALL] recursive part` of a recursive CTE (design
+/// D2 of recursive-ctes). Both parts' projections are of the CTE's
+/// column types.
+pub const Recursive = struct {
+    /// The CTE's name, for messages.
+    name: []const u8,
+    /// The starting part, run once.
+    anchor: *const Query,
+    /// The recursive part, run until a run adds no rows; its `.working`
+    /// sources of `slot` read the previous run's rows.
+    step: *const Query,
+    /// `UNION ALL`; otherwise a row equal to one already added is dropped.
+    all: bool,
+    /// The CTE's slot: the index of its working table in the runner.
+    slot: u32,
+    /// `[first, end)` of the CTE slots and of the kept build sides bound
+    /// inside `step`, reset before each run.
+    cte_slots: [2]u32,
+    kept_builds: [2]u32,
 };
 
 /// `UNION ALL`, `INTERSECT [ALL]` or `EXCEPT [ALL]` of two queries with

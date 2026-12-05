@@ -1,0 +1,508 @@
+# spec: openspec/specs/query-execution/spec.md — Recursive CTEs
+#
+# Ported from PostgreSQL's src/test/regress/sql/with.sql (REL_18_STABLE);
+# the line of each case is named. Results were checked against PostgreSQL
+# 18.7 and DuckDB 2.0.1, which agree unless a record says otherwise. The
+# tables department and y are CTEs with the rows the test file gives them;
+# SEARCH/CYCLE cases and those over arrays are left out. Where PostgreSQL
+# refuses several references, aggregates or outer joins in the recursive
+# part, scratchdb follows DuckDB (spec "Recursive references").
+
+# with.sql:20
+query R
+WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM t WHERE n < 100) SELECT sum(n) FROM t
+----
+5050
+
+# with.sql:27
+query I
+WITH RECURSIVE t(n) AS (SELECT (VALUES(1)) UNION ALL SELECT n+1 FROM t WHERE n < 5) SELECT * FROM t ORDER BY 1
+----
+1
+2
+3
+4
+5
+
+# with.sql:58 — an infinite loop with UNION ALL, but not with UNION
+query I
+WITH RECURSIVE t(n) AS (SELECT 1 UNION SELECT 10-n FROM t) SELECT * FROM t ORDER BY 1
+----
+1
+9
+
+# with.sql:65 — the outer LIMIT reads only as much as needed
+query I rowsort
+WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM t) SELECT * FROM t LIMIT 10
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+
+# with.sql:72 — the same with UNION
+query I rowsort
+WITH RECURSIVE t(n) AS (SELECT 1 UNION SELECT n+1 FROM t) SELECT * FROM t LIMIT 10
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+
+# with.sql:82 — a quoted literal in the starting part is VARCHAR (PostgreSQL: text)
+query TT
+WITH RECURSIVE t(n) AS (SELECT 'foo' UNION ALL SELECT n || ' bar' FROM t WHERE length(n) < 20) SELECT n, typeof(n) FROM t ORDER BY 1
+----
+foo VARCHAR
+foo bar VARCHAR
+foo bar bar VARCHAR
+foo bar bar bar VARCHAR
+foo bar bar bar bar VARCHAR
+foo bar bar bar bar bar VARCHAR
+
+# with.sql:91 — VARCHAR + INTEGER fails, as in both
+query error Error \[type\]:
+WITH RECURSIVE t(n) AS (SELECT '7' UNION ALL SELECT n+1 FROM t WHERE n < 10) SELECT n FROM t
+
+# with.sql:100 — deeply nested WITH
+query I
+WITH RECURSIVE w1(c1) AS (WITH w2(c2) AS (WITH w3(c3) AS (WITH w4(c4) AS (WITH w5(c5) AS (WITH RECURSIVE w6(c6) AS (WITH w6(c6) AS (WITH w8(c8) AS (SELECT 1) SELECT * FROM w8) SELECT * FROM w6) SELECT * FROM w6) SELECT * FROM w5) SELECT * FROM w4) SELECT * FROM w3) SELECT * FROM w2) SELECT * FROM w1
+----
+1
+
+# with.sql:118
+query I
+WITH RECURSIVE outermost(x) AS (SELECT 1 UNION (WITH innermost1 AS (SELECT 2 UNION (WITH innermost2 AS (SELECT 3 UNION (WITH innermost3 AS (SELECT 4 UNION (WITH innermost4 AS (SELECT 5 UNION (WITH innermost5 AS (SELECT 6 UNION (WITH innermost6 AS (SELECT 7) SELECT * FROM innermost6)) SELECT * FROM innermost5)) SELECT * FROM innermost4)) SELECT * FROM innermost3)) SELECT * FROM innermost2)) SELECT * FROM outermost UNION SELECT * FROM innermost1)) SELECT * FROM outermost ORDER BY 1
+----
+1
+2
+3
+4
+5
+6
+7
+
+# with.sql:169
+query TIIT
+WITH RECURSIVE department(id, parent_department, name) AS (VALUES (0, NULL, 'ROOT'), (1, 0, 'A'), (2, 1, 'B'), (3, 2, 'C'), (4, 2, 'D'), (5, 0, 'E'), (6, 4, 'F'), (7, 5, 'G')), subdepartment AS (SELECT name as root_name, * FROM department WHERE name = 'A' UNION ALL SELECT sd.root_name, d.* FROM department AS d, subdepartment AS sd WHERE d.parent_department = sd.id) SELECT * FROM subdepartment ORDER BY name
+----
+A 1 0 A
+A 2 1 B
+A 3 2 C
+A 4 2 D
+A 6 4 F
+
+# with.sql:183
+query IIIT
+WITH RECURSIVE department(id, parent_department, name) AS (VALUES (0, NULL, 'ROOT'), (1, 0, 'A'), (2, 1, 'B'), (3, 2, 'C'), (4, 2, 'D'), (5, 0, 'E'), (6, 4, 'F'), (7, 5, 'G')), subdepartment(level, id, parent_department, name) AS (SELECT 1, * FROM department WHERE name = 'A' UNION ALL SELECT sd.level + 1, d.* FROM department AS d, subdepartment AS sd WHERE d.parent_department = sd.id) SELECT * FROM subdepartment ORDER BY name
+----
+1 1 0 A
+2 2 1 B
+3 3 2 C
+3 4 2 D
+4 6 4 F
+
+# with.sql:198
+query IIIT
+WITH RECURSIVE department(id, parent_department, name) AS (VALUES (0, NULL, 'ROOT'), (1, 0, 'A'), (2, 1, 'B'), (3, 2, 'C'), (4, 2, 'D'), (5, 0, 'E'), (6, 4, 'F'), (7, 5, 'G')), subdepartment(level, id, parent_department, name) AS (SELECT 1, * FROM department WHERE name = 'A' UNION ALL SELECT sd.level + 1, d.* FROM department AS d, subdepartment AS sd WHERE d.parent_department = sd.id) SELECT * FROM subdepartment WHERE level >= 2 ORDER BY name
+----
+2 2 1 B
+3 3 2 C
+3 4 2 D
+4 6 4 F
+
+# with.sql:212 — RECURSIVE is ignored without a self-reference
+query IIT
+WITH RECURSIVE department(id, parent_department, name) AS (VALUES (0, NULL, 'ROOT'), (1, 0, 'A'), (2, 1, 'B'), (3, 2, 'C'), (4, 2, 'D'), (5, 0, 'E'), (6, 4, 'F'), (7, 5, 'G')), subdepartment AS (SELECT * FROM department WHERE name = 'A') SELECT * FROM subdepartment ORDER BY name
+----
+1 0 A
+
+# with.sql:220
+query IIT
+WITH RECURSIVE department(id, parent_department, name) AS (VALUES (0, NULL, 'ROOT'), (1, 0, 'A'), (2, 1, 'B'), (3, 2, 'C'), (4, 2, 'D'), (5, 0, 'E'), (6, 4, 'F'), (7, 5, 'G')), subdepartment AS (SELECT id, parent_department, name FROM department WHERE name = 'A' UNION SELECT d.id, d.parent_department, d.name FROM department AS d INNER JOIN subdepartment AS sd ON d.parent_department = sd.id) SELECT * FROM subdepartment ORDER BY name
+----
+1 0 A
+2 1 B
+3 2 C
+4 2 D
+6 4 F
+
+# with.sql:234 — inside subqueries
+query I
+SELECT count(*) FROM (WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 500) SELECT * FROM t) AS t WHERE n < (SELECT count(*) FROM (WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 100) SELECT * FROM t WHERE n < 50000) AS t WHERE n < 100)
+----
+98
+
+# with.sql:283 — the outer query's LIMIT, wrapped in count(*)
+query I
+WITH RECURSIVE department(id, parent_department, name) AS (VALUES (0, NULL, 'ROOT'), (1, 0, 'A'), (2, 1, 'B'), (3, 2, 'C'), (4, 2, 'D'), (5, 0, 'E'), (6, 4, 'F'), (7, 5, 'G')), q AS (SELECT * FROM department UNION ALL (WITH x AS (SELECT * FROM q) SELECT * FROM x)) SELECT count(*) FROM (SELECT * FROM q LIMIT 24) AS s
+----
+24
+
+# with.sql:291 — a recursive CTE in the recursive part reading the outer one (DuckDB does not end)
+query I
+WITH RECURSIVE department(id, parent_department, name) AS (VALUES (0, NULL, 'ROOT'), (1, 0, 'A'), (2, 1, 'B'), (3, 2, 'C'), (4, 2, 'D'), (5, 0, 'E'), (6, 4, 'F'), (7, 5, 'G')), q AS (SELECT * FROM department UNION ALL (WITH RECURSIVE x AS (SELECT * FROM department UNION ALL (SELECT * FROM q UNION ALL SELECT * FROM x)) SELECT * FROM x)) SELECT count(*) FROM (SELECT * FROM q LIMIT 32) AS s
+----
+32
+
+# with.sql:304 — the recursive part has a UNION ALL of its own
+query II
+WITH RECURSIVE t(i,j) AS (VALUES (1,2) UNION ALL SELECT t2.i, t.j+1 FROM (SELECT 2 AS i UNION ALL SELECT 3 AS i) AS t2 JOIN t ON (t2.i = t.i+1)) SELECT * FROM t ORDER BY 1
+----
+1 2
+2 3
+3 4
+
+# with.sql:369 — UNION removes duplicates of the starting part too
+query I
+WITH RECURSIVE duplicates(a) AS (VALUES (1), (1)), cte (a) as (SELECT a FROM duplicates UNION SELECT a FROM cte) SELECT a FROM cte
+----
+1
+
+# with.sql:863 — several WITH queries
+query I
+WITH RECURSIVE y (id) AS (VALUES (1)), x (id) AS (SELECT * FROM y UNION ALL SELECT id+1 FROM x WHERE id < 5) SELECT * FROM x ORDER BY 1
+----
+1
+2
+3
+4
+5
+
+# with.sql:869 — a forward reference: PostgreSQL allows it, DuckDB and scratchdb refuse it
+query error Error \[binding\]: .*"y"
+WITH RECURSIVE x(id) AS (SELECT * FROM y UNION ALL SELECT id+1 FROM x WHERE id < 5), y(id) AS (values (1)) SELECT * FROM x
+
+# with.sql:874
+query II
+WITH RECURSIVE x(id) AS (VALUES (1) UNION ALL SELECT id+1 FROM x WHERE id < 5), y(id) AS (VALUES (1) UNION ALL SELECT id+1 FROM y WHERE id < 10) SELECT y.*, x.* FROM y LEFT JOIN x USING (id) ORDER BY 1
+----
+1 1
+2 2
+3 3
+4 4
+5 5
+6 NULL
+7 NULL
+8 NULL
+9 NULL
+10 NULL
+
+# with.sql:881
+query II
+WITH RECURSIVE x(id) AS (VALUES (1) UNION ALL SELECT id+1 FROM x WHERE id < 5), y(id) AS (VALUES (1) UNION ALL SELECT id+1 FROM x WHERE id < 10) SELECT y.*, x.* FROM y LEFT JOIN x USING (id) ORDER BY 1
+----
+1 1
+2 2
+3 3
+4 4
+5 5
+6 NULL
+
+# with.sql:888
+query I
+WITH RECURSIVE x(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM x WHERE id < 3 ), y(id) AS (SELECT * FROM x UNION ALL SELECT * FROM x), z(id) AS (SELECT * FROM x UNION ALL SELECT id+1 FROM z WHERE id < 10) SELECT * FROM z ORDER BY 1
+----
+1
+2
+2
+3
+3
+3
+4
+4
+4
+5
+5
+5
+6
+6
+6
+7
+7
+7
+8
+8
+8
+9
+9
+9
+10
+10
+10
+
+# with.sql:897
+query I
+WITH RECURSIVE x(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM x WHERE id < 3 ), y(id) AS (SELECT * FROM x UNION ALL SELECT * FROM x), z(id) AS (SELECT * FROM y UNION ALL SELECT id+1 FROM z WHERE id < 10) SELECT * FROM z ORDER BY 1
+----
+1
+1
+2
+2
+2
+2
+3
+3
+3
+3
+3
+3
+4
+4
+4
+4
+4
+4
+5
+5
+5
+5
+5
+5
+6
+6
+6
+6
+6
+6
+7
+7
+7
+7
+7
+7
+8
+8
+8
+8
+8
+8
+9
+9
+9
+9
+9
+9
+10
+10
+10
+10
+10
+10
+
+# with.sql:947
+query error Error \[binding\]: .*"x".*UNION
+WITH RECURSIVE x(n) AS (SELECT 1 INTERSECT SELECT n+1 FROM x) SELECT * FROM x
+
+# with.sql:950
+query error Error \[binding\]: .*"x".*UNION
+WITH RECURSIVE x(n) AS (SELECT 1 INTERSECT ALL SELECT n+1 FROM x) SELECT * FROM x
+
+# with.sql:954
+query error Error \[binding\]: .*"x".*UNION
+WITH RECURSIVE x(n) AS (SELECT 1 EXCEPT SELECT n+1 FROM x) SELECT * FROM x
+
+# with.sql:957
+query error Error \[binding\]: .*"x".*UNION
+WITH RECURSIVE x(n) AS (SELECT 1 EXCEPT ALL SELECT n+1 FROM x) SELECT * FROM x
+
+# with.sql:961
+query error Error \[binding\]: .*"x".*UNION
+WITH RECURSIVE x(n) AS (SELECT n FROM x) SELECT * FROM x
+
+# with.sql:965
+query error Error \[binding\]: .*"x".*starting part
+WITH RECURSIVE x(n) AS (SELECT n FROM x UNION ALL SELECT 1) SELECT * FROM x
+
+# with.sql:969 — a WITH inside the CTE without a self-reference
+query I
+WITH RECURSIVE x(n) AS (WITH x1 AS (SELECT 1 AS n) SELECT 0 UNION SELECT * FROM x1) SELECT * FROM x ORDER BY 1
+----
+0
+1
+
+# with.sql:977 — a WITH inside the CTE belongs to the starting part (PostgreSQL: "within a subquery")
+query error Error \[binding\]: .*"x".*starting part
+WITH RECURSIVE x(n) AS (WITH x1 AS (SELECT 1 FROM x) SELECT 0 UNION SELECT * FROM x1) SELECT * FROM x
+
+# with.sql:985
+query error Error \[binding\]: .*"x".*starting part
+WITH RECURSIVE x(n) AS ((WITH x1 AS (SELECT 1 FROM x) SELECT * FROM x1) UNION SELECT 0) SELECT * FROM x
+
+# with.sql:992
+query error Error \[binding\]: ORDER BY .*"x"
+WITH RECURSIVE x(n) AS (SELECT 0 UNION SELECT 1 ORDER BY (SELECT n FROM x)) SELECT * FROM x
+
+# with.sql:1009 — an outer join: PostgreSQL refuses it, DuckDB and scratchdb allow it
+query I
+WITH RECURSIVE y(a) AS (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)), x(n) AS (SELECT a FROM y WHERE a = 1 UNION ALL SELECT x.n+1 FROM y LEFT JOIN x ON x.n = y.a WHERE n < 10) SELECT * FROM x ORDER BY 1
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+
+# with.sql:1015 — an outer join: PostgreSQL refuses it, DuckDB and scratchdb allow it
+query I
+WITH RECURSIVE y(a) AS (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)), x(n) AS (SELECT a FROM y WHERE a = 1 UNION ALL SELECT x.n+1 FROM x RIGHT JOIN y ON x.n = y.a WHERE n < 10) SELECT * FROM x ORDER BY 1
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+
+# with.sql:1021 — an outer join: PostgreSQL refuses it, DuckDB and scratchdb allow it
+query I
+WITH RECURSIVE y(a) AS (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)), x(n) AS (SELECT a FROM y WHERE a = 1 UNION ALL SELECT x.n+1 FROM x FULL JOIN y ON x.n = y.a WHERE n < 10) SELECT * FROM x ORDER BY 1
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+
+# with.sql:1027 — PostgreSQL refuses it too; DuckDB does not end
+query error Error \[binding\]: .*"x".*subquery
+WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x WHERE n IN (SELECT * FROM x)) SELECT * FROM x
+
+# with.sql:1032 — aggregates: PostgreSQL refuses them, DuckDB and scratchdb allow them (LIMIT 5 added, as the recursion never ends)
+query I
+WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT count(*) FROM x) SELECT * FROM x LIMIT 5
+----
+1
+1
+1
+1
+1
+
+# with.sql:1035 — sum of a BIGINT is a DECIMAL(38,0), which a BIGINT column does not take (DuckDB: 1 five times)
+query error Error \[type\]: .*"x".*"n".*Hint: .*CAST
+WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT sum(n) FROM x) SELECT * FROM x LIMIT 5
+
+# with.sql:1039
+query error Error \[binding\]: ORDER BY .*"x"
+WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x ORDER BY 1) SELECT * FROM x
+
+# with.sql:1043
+query error Error \[binding\]: LIMIT .*"x"
+WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x LIMIT 10 OFFSET 1) SELECT * FROM x
+
+# with.sql:1051 — PostgreSQL refuses it too; DuckDB does not end
+query error Error \[binding\]: .*"x".*subquery
+WITH RECURSIVE x(id) AS (values (1) UNION ALL SELECT (SELECT * FROM x) FROM x WHERE id < 5) SELECT * FROM x
+
+# with.sql:1057 — mutual recursion is a forward reference
+query error Error \[binding\]: .*"y"
+WITH RECURSIVE x (id) AS (SELECT 1 UNION ALL SELECT id+1 FROM y WHERE id < 5), y (id) AS (SELECT 1 UNION ALL SELECT id+1 FROM x WHERE id < 5) SELECT * FROM x
+
+# with.sql:1063 — several references: PostgreSQL refuses them, DuckDB and scratchdb allow them (count and max instead of the rows)
+query II
+WITH RECURSIVE foo(i) AS (values (1) UNION ALL (SELECT i+1 FROM foo WHERE i < 10 UNION ALL SELECT i+1 FROM foo WHERE i < 5)) SELECT count(*), max(i) FROM foo
+----
+111 10
+
+# with.sql:1071
+query II
+WITH RECURSIVE foo(i) AS (values (1) UNION ALL SELECT * FROM (SELECT i+1 FROM foo WHERE i < 10 UNION ALL SELECT i+1 FROM foo WHERE i < 5) AS t) SELECT count(*), max(i) FROM foo
+----
+111 10
+
+# with.sql:1080
+query I
+WITH RECURSIVE foo(i) AS (values (1) UNION ALL (SELECT i+1 FROM foo WHERE i < 10 EXCEPT SELECT i+1 FROM foo WHERE i < 5)) SELECT * FROM foo ORDER BY 1
+----
+1
+
+# with.sql:1088
+query I
+WITH RECURSIVE foo(i) AS (values (1) UNION ALL (SELECT i+1 FROM foo WHERE i < 10 INTERSECT SELECT i+1 FROM foo WHERE i < 5)) SELECT * FROM foo ORDER BY 1
+----
+1
+2
+3
+4
+5
+
+# with.sql:1097 — as in PostgreSQL; DuckDB casts silently
+query error Error \[type\]: .*"foo".*"i".*Hint: .*CAST
+WITH RECURSIVE foo(i) AS (SELECT i FROM (VALUES(1),(2)) t(i) UNION ALL SELECT CAST(i+1 AS numeric(10,0)) FROM foo WHERE i < 10) SELECT * FROM foo
+
+# with.sql:1104 — the column is DECIMAL(38,0), which holds DECIMAL(10,0): PostgreSQL refuses it, DuckDB agrees (count and max instead of the rows)
+query IR
+WITH RECURSIVE foo(i) AS (SELECT CAST(i AS numeric(3,0)) FROM (VALUES(1),(2)) t(i) UNION ALL SELECT CAST(i+1 AS numeric(10,0)) FROM foo WHERE i < 10) SELECT count(*), max(i) FROM foo
+----
+19 10
+
+# with.sql:1158 — a recursive CTE in the starting part of another
+query IR
+WITH RECURSIVE t(j) AS (WITH RECURSIVE s(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM s WHERE i < 10) SELECT i FROM s UNION ALL SELECT j+1 FROM t WHERE j < 10) SELECT count(*), sum(j) FROM t
+----
+55 385
+
+# with.sql:1182 — without RECURSIVE
+query error Error \[binding\]: .*"outermost"
+WITH outermost(x) AS (SELECT 1 UNION (WITH innermost as (SELECT 2) SELECT * FROM outermost UNION SELECT * FROM innermost)) SELECT * FROM outermost ORDER BY 1
+
+# with.sql:1190
+query I
+WITH RECURSIVE outermost(x) AS (SELECT 1 UNION (WITH innermost as (SELECT 2) SELECT * FROM outermost UNION SELECT * FROM innermost)) SELECT * FROM outermost ORDER BY 1
+----
+1
+2
+
+# with.sql:1198 — PostgreSQL: "within a subquery"
+query error Error \[binding\]: .*"outermost".*starting part
+WITH RECURSIVE outermost(x) AS (WITH innermost as (SELECT 2 FROM outermost) SELECT * FROM innermost UNION SELECT * from outermost) SELECT * FROM outermost ORDER BY 1
+
+# with.sql:1223 — CTEs read in non-initialization orders
+query ITI
+WITH RECURSIVE tab(id_key,link) AS (VALUES (1,17), (2,17), (3,17), (4,17), (6,17), (5,17)), iter (id_key, row_type, link) AS (SELECT 0, 'base', 17 UNION ALL (WITH remaining(id_key, row_type, link, min) AS (SELECT tab.id_key, 'true'::text, iter.link, MIN(tab.id_key) OVER () FROM tab INNER JOIN iter USING (link) WHERE tab.id_key > iter.id_key), first_remaining AS (SELECT id_key, row_type, link FROM remaining WHERE id_key=min), effect AS (SELECT tab.id_key, 'new'::text, tab.link FROM first_remaining e INNER JOIN tab ON e.id_key=tab.id_key WHERE e.row_type = 'false') SELECT * FROM first_remaining UNION ALL SELECT * FROM effect)) SELECT * FROM iter ORDER BY 1
+----
+0 base 17
+1 true 17
+2 true 17
+3 true 17
+4 true 17
+5 true 17
+6 true 17
+
+# with.sql:1249
+query ITI
+WITH RECURSIVE tab(id_key,link) AS (VALUES (1,17), (2,17), (3,17), (4,17), (6,17), (5,17)), iter (id_key, row_type, link) AS (SELECT 0, 'base', 17 UNION (WITH remaining(id_key, row_type, link, min) AS (SELECT tab.id_key, 'true'::text, iter.link, MIN(tab.id_key) OVER () FROM tab INNER JOIN iter USING (link) WHERE tab.id_key > iter.id_key), first_remaining AS (SELECT id_key, row_type, link FROM remaining WHERE id_key=min), effect AS (SELECT tab.id_key, 'new'::text, tab.link FROM first_remaining e INNER JOIN tab ON e.id_key=tab.id_key WHERE e.row_type = 'false') SELECT * FROM first_remaining UNION ALL SELECT * FROM effect)) SELECT * FROM iter ORDER BY 1
+----
+0 base 17
+1 true 17
+2 true 17
+3 true 17
+4 true 17
+5 true 17
+6 true 17

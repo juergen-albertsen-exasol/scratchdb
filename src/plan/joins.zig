@@ -482,7 +482,7 @@ pub fn markRead(a: std.mem.Allocator, source: *bound.Source, used: []const bool)
             try markInput(a, j.left, pair[0..lw]);
             try markInput(a, j.right, pair[lw..]);
         },
-        .one_row, .values, .query, .cte, .domain, .set_operation => {},
+        .one_row, .values, .query, .cte, .domain, .set_operation, .recursive, .working => {},
     }
 }
 

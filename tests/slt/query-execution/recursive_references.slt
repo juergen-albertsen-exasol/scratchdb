@@ -1,0 +1,96 @@
+# spec: openspec/specs/query-execution/spec.md — Recursive references
+
+# Scenario: Two references in one run
+query I
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT a.n + b.n FROM t AS a, t AS b WHERE a.n < 10) SELECT n FROM t ORDER BY n
+----
+1
+2
+4
+8
+16
+
+# Scenario: Two recursive branches in parentheses
+query I
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL (SELECT n + 1 FROM t WHERE n < 3 UNION ALL SELECT n + 10 FROM t WHERE n < 3)) SELECT n FROM t ORDER BY n
+----
+1
+2
+3
+11
+12
+
+# Scenario: Aggregates, window functions and outer joins over the previous run
+query I
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT max(n) + 1 FROM t HAVING max(n) < 3) SELECT n FROM t ORDER BY n
+----
+1
+2
+3
+
+query I
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + row_number() OVER () FROM t WHERE n < 3) SELECT n FROM t ORDER BY n
+----
+1
+2
+3
+
+query I
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM (SELECT 1 AS x) AS s LEFT JOIN t ON true WHERE n < 3) SELECT n FROM t ORDER BY n
+----
+1
+2
+3
+
+# Scenario: Derived tables, LATERAL inputs and inner CTEs
+query I
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM (SELECT * FROM t) AS s WHERE n < 3) SELECT n FROM t ORDER BY n
+----
+1
+2
+3
+
+query I
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT s.m FROM (VALUES (1)) AS v(x), LATERAL (SELECT n + x AS m FROM t WHERE n < 3) AS s) SELECT n FROM t ORDER BY n
+----
+1
+2
+3
+
+query I
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL (WITH u AS MATERIALIZED (SELECT n FROM t) SELECT a.n + 1 FROM u AS a JOIN u AS b ON a.n = b.n WHERE a.n < 3)) SELECT n FROM t ORDER BY n
+----
+1
+2
+3
+
+# Scenario: Subqueries that do not read the CTE
+query I
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < (SELECT max(x) FROM (VALUES (2), (4)) AS v(x)) AND EXISTS (SELECT 1 FROM (VALUES (1), (2), (3)) AS w(y) WHERE y = n)) SELECT n FROM t ORDER BY n
+----
+1
+2
+3
+4
+
+# A correlated subquery over the previous run's column.
+query I
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE EXISTS (SELECT 1 FROM (VALUES (1), (2), (4)) AS w(y) WHERE y = t.n)) SELECT n FROM t ORDER BY n
+----
+1
+2
+3
+
+# Scenario: A reference inside a subquery
+query error Error \[binding\]: .*"t".*subquery
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT 2 WHERE EXISTS (SELECT 1 FROM t WHERE n < 2)) SELECT * FROM t
+
+query error Error \[binding\]: .*"t".*subquery
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL (WITH u AS (SELECT n FROM t) SELECT n + 1 FROM u WHERE n < (SELECT max(n) FROM u) + 1 AND n < 3)) SELECT * FROM t
+
+# An IN subquery and a scalar subquery reading the CTE.
+query error Error \[binding\]: .*"t".*subquery
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM (VALUES (1), (2)) AS v(n) WHERE n IN (SELECT n FROM t)) SELECT * FROM t
+
+query error Error \[binding\]: .*"t".*subquery
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT (SELECT max(n) FROM t) + 1 FROM (VALUES (1)) AS v(x)) SELECT * FROM t

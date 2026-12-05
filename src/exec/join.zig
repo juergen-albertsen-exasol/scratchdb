@@ -206,14 +206,14 @@ pub const Join = struct {
         if (j.plan.right_keys.len == 0) {
             for (stored, 0..) |*s, i| s.* = @intCast(i);
             n = batch.len;
-            try b.next.appendNTimes(j.gpa, none, n);
+            try b.next.appendNTimes(b.gpa, none, n);
         } else {
             const keys = try a.alloc(Vector, j.plan.right_keys.len);
             for (keys, j.plan.right_keys) |*k, e| k.* = try eval_mod.eval(&ec, e, batch, .{ .count = batch.len });
             const new = try a.alloc(u16, batch.len);
             var new_count: usize = 0;
             const first: u32 = @intCast(b.refs.items.len);
-            try b.next.ensureUnusedCapacity(j.gpa, batch.len);
+            try b.next.ensureUnusedCapacity(b.gpa, batch.len);
             for (0..batch.len) |ii| {
                 const i: u32 = @intCast(ii);
                 if (anyNull(keys[j.plan.null_safe..], i)) {
@@ -225,7 +225,7 @@ pub const Join = struct {
                     if (found.new) {
                         new[new_count] = @intCast(i);
                         new_count += 1;
-                        try b.heads.append(j.gpa, none);
+                        try b.heads.append(b.gpa, none);
                     }
                     b.next.appendAssumeCapacity(b.heads.items[found.id]);
                     b.heads.items[found.id] = first + n;
@@ -237,9 +237,9 @@ pub const Join = struct {
         }
         if (n == 0) return .more;
         const chunk: u32 = @intCast(b.chunks.items.len);
-        try b.chunks.ensureUnusedCapacity(j.gpa, 1);
+        try b.chunks.ensureUnusedCapacity(b.gpa, 1);
         b.chunks.appendAssumeCapacity(try sort.copyRows(b.storage.allocator(), j.right_types, batch.columns, n, stored[0..n]));
-        try b.refs.ensureUnusedCapacity(j.gpa, n);
+        try b.refs.ensureUnusedCapacity(b.gpa, n);
         for (0..n) |r| b.refs.appendAssumeCapacity(.{ .chunk = chunk, .row = @intCast(r) });
         return .more;
     }

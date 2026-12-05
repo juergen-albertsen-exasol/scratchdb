@@ -552,7 +552,32 @@ const CteEntry = struct {
     /// uses those of the innermost of them (decision 10 of
     /// zig-correlated-subqueries).
     depth: usize,
+    /// What a reference does while the CTE's own body is bound (design D3
+    /// of recursive-ctes); `ready` once it is bound.
+    state: CteState = .ready,
+    /// References bound as the working table (`working` state).
+    working_refs: u32 = 0,
 };
+
+/// The states of a CTE of a `WITH RECURSIVE` list while its body is bound
+/// (design D3 of recursive-ctes).
+const CteState = union(enum) {
+    /// A reference is a `.cte` source.
+    ready,
+    /// The body is no `UNION [ALL]`: a reference is an error.
+    wrong_form,
+    /// The body is `UNION [ALL]` under this clause: a reference is an
+    /// error naming it.
+    clause: []const u8,
+    /// The starting part (and the body's own `WITH`) is being bound.
+    starting,
+    /// The recursive part is being bound: a reference reads the working
+    /// table.
+    working,
+};
+
+/// A recursive CTE whose recursive part is being bound.
+const OpenRecursion = struct { slot: u32, name: []const u8 };
 
 /// Two subqueries with the same key have the same result: the same text,
 /// kind and column type, the same CTEs in scope and the same parameters
@@ -613,6 +638,34 @@ const BoundSubquery = struct {
     params: []const *const bound.Expr,
 };
 
+/// Whether a recursive part's value of type `from` converts to its
+/// column's type `to` (design D4 of recursive-ctes): within a family and
+/// without loss of digits.
+fn recursiveConversion(from: SqlType, to: SqlType) bool {
+    if (from.eql(to) or from == .null) return true;
+    if (from.isInteger()) return to.isInteger() or to == .decimal;
+    if (from == .decimal) return to == .decimal and from.decimal.scale <= to.decimal.scale;
+    if (from == .real) return to == .double;
+    return false;
+}
+
+/// The name of an open recursion whose working table `q` reads, at any
+/// depth of its sources and CTE bodies (design D3 of recursive-ctes).
+fn readsWorking(q: *const bound.Query, open: []const OpenRecursion) ?[]const u8 {
+    if (open.len == 0) return null;
+    return switch (q.source) {
+        .working => |slot| for (open) |o| {
+            if (o.slot == slot) break o.name;
+        } else null,
+        .query => |d| readsWorking(d, open),
+        .cte => |c| readsWorking(c.query, open),
+        .join => |j| readsWorking(j.left, open) orelse readsWorking(j.right, open),
+        .set_operation => |so| readsWorking(so.left, open) orelse readsWorking(so.right, open),
+        .recursive => |r| readsWorking(r.anchor, open) orelse readsWorking(r.step, open),
+        .one_row, .values, .parquet, .domain => null,
+    };
+}
+
 const Binder = struct {
     arena: std.mem.Allocator,
     env: Env,
@@ -668,6 +721,10 @@ const Binder = struct {
     /// Domain slots and kept build sides handed out so far.
     domains: u32 = 0,
     kept_builds: u32 = 0,
+    /// The recursive CTEs whose recursive part is being bound, innermost
+    /// last; a subquery bound meanwhile must not read their working tables
+    /// (design D3 of recursive-ctes).
+    open_recursions: std.ArrayList(OpenRecursion) = .empty,
     /// Set while a set operation's operand is bound: its select list keeps
     /// untyped literals untyped, for the set operation to resolve with the
     /// other side (design D4 of set-operations). `select` clears it at
@@ -689,7 +746,7 @@ const Binder = struct {
     fn query(b: *Binder, q: ast.Query) Error!bound.Query {
         const base = b.ctes.items.len;
         defer b.ctes.shrinkRetainingCapacity(base);
-        try b.withClause(q.with);
+        try b.withClause(q.with, q.recursive);
         var result = switch (q.body) {
             .select => |s| try b.select(s, OrderClause.of(q)),
             .values => |v| try b.valuesQuery(v, OrderClause.of(q)),
@@ -698,12 +755,18 @@ const Binder = struct {
         };
         if (q.limit) |e| result.limit = try b.limitValue(e, "LIMIT");
         if (q.offset) |e| result.offset = try b.limitValue(e, "OFFSET");
-        // Without a hint, a CTE used more than once runs once (design D3).
+        b.decideMaterialize(base);
+        return result;
+    }
+
+    /// Whether the CTEs in scope from `base` on are materialized: without a
+    /// hint, a CTE used more than once runs once (design D3 of
+    /// zig-ctes-subqueries).
+    fn decideMaterialize(b: *Binder, base: usize) void {
         for (b.ctes.items[base..]) |entry| {
             // A body with parameters is always inlined (decision 10).
             entry.cte.materialize = !decorrelate.correlated(entry.cte.query) and (entry.hint orelse (entry.uses > 1));
         }
-        return result;
     }
 
     /// A query in parentheses under the clauses of the query around it: a
@@ -733,9 +796,16 @@ const Binder = struct {
     /// in the operands' projections; a level over the operation with the
     /// left operand's names.
     fn setOperation(b: *Binder, so: *const ast.SetOperation, order_by: OrderClause) Error!bound.Query {
-        const keyword = so.op.keyword();
         const left = try b.setOperand(so.left);
         const right = try b.setOperand(so.right);
+        return b.combineSetOperation(so, left, right, order_by);
+    }
+
+    /// The set operation `so` over its operands, bound already: a
+    /// candidate for a recursive CTE without a self-reference ends here too
+    /// (design D3 of recursive-ctes).
+    fn combineSetOperation(b: *Binder, so: *const ast.SetOperation, left: *bound.Query, right: *bound.Query, order_by: OrderClause) Error!bound.Query {
+        const keyword = so.op.keyword();
         if (so.by_name) try b.matchByName(left, right, keyword);
         if (left.columns.len != right.columns.len) {
             return b.d.fail(.binding, "each side of {s} must have the same number of columns: {d} and {d}", .{ keyword, left.columns.len, right.columns.len });
@@ -881,8 +951,9 @@ const Binder = struct {
 
     /// Binds the CTEs of a `WITH` in order, each seeing only those before
     /// it, and leaves them in scope (design D3 of zig-ctes-subqueries).
-    /// Every CTE is bound, also one that is never used.
-    fn withClause(b: *Binder, with: []const ast.Cte) Error!void {
+    /// Every CTE is bound, also one that is never used. Under `RECURSIVE`,
+    /// a CTE also sees itself (design D3 of recursive-ctes).
+    fn withClause(b: *Binder, with: []const ast.Cte, recursive: bool) Error!void {
         const saved_later = b.later_ctes;
         defer b.later_ctes = saved_later;
         for (with, 0..) |c, i| {
@@ -892,23 +963,158 @@ const Binder = struct {
                 }
             }
             b.later_ctes = with[i + 1 ..];
+            if (recursive) {
+                try b.recursiveCte(c);
+                continue;
+            }
             const inner = try b.arena.create(bound.Query);
             inner.* = try b.query(c.query.*);
-            if (c.columns.len > inner.columns.len) {
-                return b.d.fail(.binding, "common table expression \"{s}\" has {d} column{s} but {d} names were given", .{
-                    c.name.value,
-                    inner.columns.len,
-                    if (inner.columns.len == 1) "" else "s",
-                    c.columns.len,
-                });
-            }
-            const columns = try b.arena.dupe(bound.Column, inner.columns);
-            for (c.columns, columns[0..c.columns.len]) |n, *col| col.name = n.value;
+            const columns = try b.cteColumns(c, inner.columns);
             const cte = try b.arena.create(bound.Cte);
             cte.* = .{ .query = inner, .slot = b.cte_slots, .materialize = false };
             b.cte_slots += 1;
             try b.ctes.append(b.arena, .{ .name = c.name.value, .columns = columns, .cte = cte, .hint = c.materialized, .depth = b.frames.items.len });
         }
+    }
+
+    /// A CTE's columns: its query's, renamed by its column list.
+    fn cteColumns(b: *Binder, c: ast.Cte, query_columns: []const bound.Column) Error![]bound.Column {
+        if (c.columns.len > query_columns.len) {
+            return b.d.fail(.binding, "common table expression \"{s}\" has {d} column{s} but {d} names were given", .{
+                c.name.value,
+                query_columns.len,
+                if (query_columns.len == 1) "" else "s",
+                c.columns.len,
+            });
+        }
+        const columns = try b.arena.dupe(bound.Column, query_columns);
+        for (c.columns, columns[0..c.columns.len]) |n, *col| col.name = n.value;
+        return columns;
+    }
+
+    /// A CTE of a `WITH RECURSIVE` list (design D3 of recursive-ctes). Its
+    /// entry is in scope while its body is bound, in a state that says
+    /// what a reference does. A body of the form `starting part UNION
+    /// [ALL] recursive part` is a candidate: the starting part is bound,
+    /// gives the CTE its columns, and the recursive part is bound with
+    /// references reading the working table. Without such a reference it
+    /// is an ordinary `UNION`.
+    fn recursiveCte(b: *Binder, c: ast.Cte) Error!void {
+        const cte = try b.arena.create(bound.Cte);
+        cte.* = .{ .query = undefined, .slot = b.cte_slots, .materialize = false };
+        b.cte_slots += 1;
+        const index = b.ctes.items.len;
+        const q = c.query;
+        const form: ?*const ast.SetOperation = switch (q.body) {
+            .set_operation => |so| if (so.op == .@"union" and !so.by_name) so else null,
+            else => null,
+        };
+        const clause: ?[]const u8 = if (q.order_by.len > 0 or q.order_all != null)
+            "ORDER BY"
+        else if (q.limit != null or q.limit_all)
+            (if (q.fetch) "FETCH" else "LIMIT")
+        else if (q.offset != null) "OFFSET" else null;
+        var entry: CteEntry = .{ .name = c.name.value, .columns = &.{}, .cte = cte, .hint = c.materialized, .depth = b.frames.items.len };
+        if (form == null or clause != null) {
+            entry.state = if (form == null) .wrong_form else .{ .clause = clause.? };
+            try b.ctes.append(b.arena, entry);
+            const inner = try b.arena.create(bound.Query);
+            inner.* = try b.query(q.*);
+            cte.query = inner;
+            b.ctes.items[index].columns = try b.cteColumns(c, inner.columns);
+            b.ctes.items[index].state = .ready;
+            return;
+        }
+        const so = form.?;
+        entry.state = .starting;
+        try b.ctes.append(b.arena, entry);
+        // The body's own WITH belongs to the starting part; its CTEs are
+        // in scope in both parts.
+        const base = b.ctes.items.len;
+        defer b.ctes.shrinkRetainingCapacity(base);
+        try b.withClause(q.with, q.recursive);
+        defer b.decideMaterialize(base);
+
+        // The CTE's columns: the starting part's, a decimal widened to 38
+        // digits (design D4).
+        const left = try b.setOperand(so.left);
+        const n = left.columns.len;
+        const columns = try b.cteColumns(c, left.columns);
+        const anchor = try b.arena.create(bound.Query);
+        anchor.* = left.*;
+        const anchor_projections = try b.arena.dupe(*const bound.Expr, left.projections);
+        for (columns, anchor_projections[0..n]) |*col, *e| {
+            var t: SqlType = if (e.*.untyped) .varchar else e.*.type;
+            if (t == .decimal) t = .{ .decimal = .{ .precision = 38, .scale = t.decimal.scale } };
+            e.* = try b.coerce(e.*, t);
+            col.type = t;
+        }
+        anchor.projections = anchor_projections;
+        anchor.columns = columns;
+        b.ctes.items[index].columns = columns;
+        b.ctes.items[index].state = .working;
+
+        const cte_first = b.cte_slots;
+        const kept_first = b.kept_builds;
+        try b.open_recursions.append(b.arena, .{ .slot = cte.slot, .name = c.name.value });
+        const right = blk: {
+            defer _ = b.open_recursions.pop();
+            break :blk try b.setOperand(so.right);
+        };
+        if (b.ctes.items[index].working_refs == 0) {
+            // An ordinary UNION, typed as without RECURSIVE.
+            const inner = try b.arena.create(bound.Query);
+            inner.* = try b.combineSetOperation(so, left, right, .{});
+            cte.query = inner;
+            b.ctes.items[index].columns = try b.cteColumns(c, inner.columns);
+            b.ctes.items[index].state = .ready;
+            return;
+        }
+        if (decorrelate.correlated(anchor) or decorrelate.correlated(right)) {
+            return b.d.fail(.binding, "recursive query \"{s}\" cannot use columns of an outer query yet", .{c.name.value});
+        }
+        if (right.columns.len != n) {
+            return b.d.fail(.binding, "each side of UNION must have the same number of columns: {d} and {d}", .{ n, right.columns.len });
+        }
+        const step = try b.arena.create(bound.Query);
+        step.* = right.*;
+        const step_projections = try b.arena.dupe(*const bound.Expr, right.projections);
+        const step_columns = try b.arena.dupe(bound.Column, right.columns);
+        for (columns, step_projections[0..n], step_columns) |col, *e, *sc| {
+            e.* = try b.recursiveValue(c.name.value, col, e.*);
+            sc.type = col.type;
+            if (!so.all) try b.refuseList(col.type, "UNION", so.span);
+        }
+        step.projections = step_projections;
+        step.columns = step_columns;
+        const r = try b.arena.create(bound.Recursive);
+        r.* = .{
+            .name = c.name.value,
+            .anchor = anchor,
+            .step = step,
+            .all = so.all,
+            .slot = cte.slot,
+            .cte_slots = .{ cte_first, b.cte_slots },
+            .kept_builds = .{ kept_first, b.kept_builds },
+        };
+        const level = try b.arena.create(bound.Query);
+        level.* = try b.resultLevel(.{ .recursive = r }, columns, false, .{}, null);
+        cte.query = level;
+        b.ctes.items[index].state = .ready;
+    }
+
+    /// A value of a recursive part converted to its column's type (design
+    /// D4 of recursive-ctes), or the `type` error naming both types.
+    fn recursiveValue(b: *Binder, name: []const u8, column: bound.Column, e: *const bound.Expr) Error!*const bound.Expr {
+        const to = column.type;
+        if (e.untyped and to != .null) return b.coerce(try b.adaptTo(e, to), to);
+        if (!e.untyped and recursiveConversion(e.type, to)) return b.coerce(e, to);
+        const message = "recursive query \"{s}\" column \"{s}\" has type {f} in its starting part but {f} in its recursive part";
+        const args = .{ name, column.name, to, e.type };
+        if (types.sql_type.commonType(to, e.type)) |common| {
+            if (common != .null) return b.d.failHint(.type, message, args, "cast the starting part's column to a type that holds both, e.g. CAST(... AS {f})", .{common});
+        }
+        return b.d.failHint(.type, message, args, "cast the starting part's column with CAST to the type of the recursive part's", .{});
     }
 
     /// A CTE as seen from where it is referenced: a body with parameters,
@@ -1811,8 +2017,19 @@ const Binder = struct {
                     }
                     return b.d.fail(.binding, "table \"{s}\" does not exist", .{n.value});
                 };
-                entry.uses += 1;
-                source = .{ .cte = try b.cteReference(entry) };
+                switch (entry.state) {
+                    .ready => {
+                        entry.uses += 1;
+                        source = .{ .cte = try b.cteReference(entry) };
+                    },
+                    .working => {
+                        entry.working_refs += 1;
+                        source = .{ .working = entry.cte.slot };
+                    },
+                    .wrong_form => return b.d.failHint(.binding, "recursive query \"{s}\" must have the form: starting part UNION [ALL] recursive part", .{entry.name}, "only the recursive part, after the last UNION [ALL], may refer to \"{s}\"", .{entry.name}),
+                    .clause => |clause| return b.d.failHint(.binding, "{s} is not allowed on recursive query \"{s}\"", .{ clause, entry.name }, "put the recursive part in parentheses to apply {s} to each run: ... UNION ALL (SELECT ... {s} ...)", .{ clause, clause }),
+                    .starting => return b.d.failHint(.binding, "recursive query \"{s}\" refers to itself in its starting part", .{entry.name}, "the recursive part is what follows the last UNION [ALL]; for several recursive branches write: starting part UNION ALL (branch UNION ALL branch)", .{}),
+                }
                 for (entry.columns) |c| {
                     try names.append(b.arena, c.name);
                     try column_types.append(b.arena, c.type);
@@ -2676,7 +2893,11 @@ const Binder = struct {
         b.from_aliases = &.{};
         b.outer = null;
         b.join_condition = null;
-        return b.framed(.{ .kind = .subquery, .scope = scope, .agg = saved_agg, .join_condition = saved_join_condition }, q);
+        const sub = try b.framed(.{ .kind = .subquery, .scope = scope, .agg = saved_agg, .join_condition = saved_join_condition }, q);
+        if (readsWorking(sub.query, b.open_recursions.items)) |name| {
+            return b.d.fail(.binding, "recursive reference to \"{s}\" must not appear in a subquery", .{name});
+        }
+        return sub;
     }
 
     /// Binds `q` with `frame` as the innermost frame.
@@ -5714,7 +5935,11 @@ fn expectTyped(plan: bound.Plan, q: *const bound.Query) !void {
                 try testing.expect(l.type.eql(t) and r.type.eql(t));
             }
         },
-        .one_row, .values, .parquet, .domain => {},
+        .recursive => |r| {
+            try expectTyped(plan, r.anchor);
+            try expectTyped(plan, r.step);
+        },
+        .one_row, .values, .parquet, .domain, .working => {},
     }
 }
 
@@ -5861,4 +6086,148 @@ test "QUALIFY: over the window's row, grouped, and its errors" {
     try expectError("SELECT g FROM " ++ values ++ " QUALIFY row_number() OVER ()", .type, &.{ "QUALIFY", "BOOLEAN", "BIGINT" });
     try expectError("SELECT g FROM " ++ values ++ " GROUP BY g QUALIFY x > row_number() OVER ()", .binding, &.{ "\"x\"", "GROUP BY" });
     try expectError("SELECT g FROM " ++ values ++ " QUALIFY sum(row_number() OVER ()) OVER () > 0", .binding, &.{"nested"});
+}
+
+/// The recursive source of the CTE the bound query reads first.
+fn recursiveOf(q: *const bound.Query) !*const bound.Recursive {
+    const cte = switch (q.source) {
+        .cte => |c| c,
+        else => return error.TestUnexpectedResult,
+    };
+    return switch (cte.query.source) {
+        .recursive => |r| r,
+        else => error.TestUnexpectedResult,
+    };
+}
+
+test "recursive CTEs: a level over the recursive source, the working table in the recursive part, slot ranges (design D2, D3 of recursive-ctes)" {
+    {
+        const r = try bindSql("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT n FROM t");
+        defer freeBound(r);
+        const plan = r.plan.?;
+        const rec = try recursiveOf(&plan.query);
+        try testing.expectEqualStrings("t", rec.name);
+        try testing.expect(rec.all);
+        try testing.expectEqual(0, rec.slot);
+        try testing.expect(rec.step.source == .working and rec.step.source.working == rec.slot);
+        try testing.expectEqual([2]u32{ 1, 1 }, rec.cte_slots);
+        try testing.expectEqual([2]u32{ 0, 0 }, rec.kept_builds);
+        // The CTE's level has no distinct of its own.
+        try testing.expect(!plan.query.source.cte.query.distinct);
+        try testing.expectEqual(SqlType.bigint, plan.query.columns[0].type);
+    }
+    {
+        // A materialized CTE and a LATERAL build side inside the
+        // recursive part are in its ranges; a CTE before it is not.
+        const r = try bindSql("WITH RECURSIVE c AS MATERIALIZED (SELECT 1 AS k), t(n) AS (SELECT 1 UNION (WITH u AS MATERIALIZED (SELECT n FROM t) SELECT a.n + 1 FROM u AS a, u AS b, LATERAL (SELECT a.n + k AS m FROM c) AS l WHERE a.n < 3)) SELECT n FROM t");
+        defer freeBound(r);
+        const plan = r.plan.?;
+        const rec = try recursiveOf(&plan.query);
+        try testing.expect(!rec.all);
+        try testing.expectEqual(1, rec.slot);
+        try testing.expectEqual([2]u32{ 2, 3 }, rec.cte_slots);
+        try testing.expectEqual([2]u32{ 0, 1 }, rec.kept_builds);
+    }
+}
+
+test "recursive CTEs: a UNION without a self-reference types as without RECURSIVE (design D3 of recursive-ctes)" {
+    const cases = [_][2][]const u8{
+        .{ "WITH RECURSIVE t(n) AS (SELECT 1 UNION SELECT 2.5) SELECT n FROM t", "WITH t(n) AS (SELECT 1 UNION SELECT 2.5) SELECT n FROM t" },
+        .{ "WITH RECURSIVE t AS (SELECT 'a' AS s UNION ALL SELECT NULL) SELECT s FROM t", "WITH t AS (SELECT 'a' AS s UNION ALL SELECT NULL) SELECT s FROM t" },
+        .{ "WITH RECURSIVE t AS (SELECT 1.5 AS x) SELECT x FROM t", "WITH t AS (SELECT 1.5 AS x) SELECT x FROM t" },
+    };
+    for (cases) |c| {
+        const with = try bindSql(c[0]);
+        defer freeBound(with);
+        const without = try bindSql(c[1]);
+        defer freeBound(without);
+        try testing.expect(with.plan.?.query.source.cte.query.source != .recursive);
+        try testing.expect(with.plan.?.query.columns[0].type.eql(without.plan.?.query.columns[0].type));
+    }
+}
+
+test "recursive CTEs: errors of the form, the starting part, clauses, outer references (design D3, D7 of recursive-ctes)" {
+    try expectError("WITH RECURSIVE t(n) AS (SELECT n FROM t) SELECT * FROM t", .binding, &.{ "\"t\"", "UNION [ALL]" });
+    try expectError("WITH RECURSIVE t(n) AS (SELECT 1 EXCEPT SELECT n FROM t) SELECT * FROM t", .binding, &.{ "\"t\"", "UNION [ALL]" });
+    try expectError("WITH RECURSIVE t(n) AS (SELECT 1 AS n UNION BY NAME SELECT n FROM t) SELECT * FROM t", .binding, &.{ "\"t\"", "UNION [ALL]" });
+    try expectError("WITH RECURSIVE t(n) AS (SELECT n FROM t UNION SELECT 1) SELECT * FROM t", .binding, &.{ "\"t\"", "starting part" });
+    try expectError("WITH RECURSIVE t(n) AS (WITH u AS (SELECT n FROM t) SELECT 1 UNION SELECT n FROM u) SELECT * FROM t", .binding, &.{ "\"t\"", "starting part" });
+    try expectError("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n FROM t ORDER BY n) SELECT * FROM t", .binding, &.{ "ORDER BY is not allowed", "\"t\"", "parentheses" });
+    try expectError("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n FROM t LIMIT 1) SELECT * FROM t", .binding, &.{ "LIMIT is not allowed", "\"t\"" });
+    try expectError("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n FROM t OFFSET 1) SELECT * FROM t", .binding, &.{ "OFFSET is not allowed", "\"t\"" });
+    try expectError("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n FROM t FETCH FIRST 1 ROW ONLY) SELECT * FROM t", .binding, &.{ "FETCH is not allowed", "\"t\"" });
+    try expectError("SELECT (WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < k) SELECT count(*) FROM t) FROM (VALUES (2)) AS v(k)", .binding, &.{ "\"t\"", "outer query" });
+    try expectError("WITH RECURSIVE t(n, m) AS (SELECT 1, 2 UNION ALL SELECT n FROM t) SELECT * FROM t", .binding, &.{ "same number of columns", "2 and 1" });
+    try expectError("WITH RECURSIVE t(a, b) AS (SELECT 1 UNION ALL SELECT a FROM t) SELECT * FROM t", .binding, &.{ "\"t\"", "2 names" });
+    // A forward reference stays one under RECURSIVE.
+    try expectError("WITH RECURSIVE a AS (SELECT * FROM b), b AS (SELECT 1 AS x) SELECT * FROM a", .binding, &.{ "\"b\"", "defined later" });
+}
+
+test "recursive CTEs: the starting part's types decide; lossless conversions only (design D4 of recursive-ctes)" {
+    const ok = [_]struct { sql: []const u8, t: SqlType }{
+        .{ .sql = "WITH RECURSIVE t(n) AS (SELECT 1.0 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT n FROM t", .t = .{ .decimal = .{ .precision = 38, .scale = 1 } } },
+        .{ .sql = "WITH RECURSIVE t(n) AS (SELECT CAST(1 AS SMALLINT) UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT n FROM t", .t = .smallint },
+        .{ .sql = "WITH RECURSIVE t(s) AS (SELECT 'a' UNION ALL SELECT s || 'b' FROM t WHERE s < 'abb') SELECT s FROM t", .t = .varchar },
+        .{ .sql = "WITH RECURSIVE t(x) AS (SELECT CAST(1 AS DOUBLE) UNION ALL SELECT CAST(x AS REAL) FROM t WHERE x < 1) SELECT x FROM t", .t = .double },
+        .{ .sql = "WITH RECURSIVE t(d) AS (SELECT DATE '2024-01-01' UNION ALL SELECT '2024-01-02' FROM t WHERE d < DATE '2024-01-02') SELECT d FROM t", .t = .date },
+    };
+    for (ok) |c| {
+        const r = try bindSql(c.sql);
+        defer freeBound(r);
+        if (r.plan == null) {
+            std.debug.print("{s}: {s}\n", .{ c.sql, r.d.message });
+            return error.TestUnexpectedResult;
+        }
+        try testing.expect(r.plan.?.query.columns[0].type.eql(c.t));
+        try expectTyped(r.plan.?, &r.plan.?.query);
+    }
+    try expectError("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 0.5 FROM t) SELECT * FROM t", .type, &.{ "\"t\"", "\"n\"", "BIGINT", "DECIMAL(", "CAST(... AS DECIMAL(" });
+    try expectError("WITH RECURSIVE t(d) AS (SELECT DATE '2024-01-01' UNION ALL SELECT d + INTERVAL '1 day' FROM t) SELECT * FROM t", .type, &.{ "\"d\"", "DATE", "TIMESTAMP", "CAST(... AS TIMESTAMP)" });
+    try expectError("WITH RECURSIVE t(n) AS (SELECT NULL UNION ALL SELECT 1 FROM t) SELECT * FROM t", .type, &.{ "\"n\"", "CAST" });
+    try expectError("WITH RECURSIVE t(n) AS (SELECT NULL UNION ALL SELECT 'x' FROM t) SELECT * FROM t", .type, &.{ "\"n\"", "CAST" });
+    try expectError("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT 'x' FROM t) SELECT * FROM t", .type, &.{"'x'"});
+}
+
+test "recursiveConversion over the type families (design D4 of recursive-ctes)" {
+    const d = struct {
+        fn of(p: u8, s: u8) SqlType {
+            return .{ .decimal = .{ .precision = p, .scale = s } };
+        }
+    }.of;
+    const yes = [_][2]SqlType{
+        .{ .bigint, .bigint },     .{ .null, .date },       .{ .null, .varchar },
+        .{ .bigint, .tinyint },    .{ .tinyint, .bigint },  .{ .integer, d(38, 2) },
+        .{ d(10, 1), d(38, 1) },   .{ d(10, 0), d(38, 2) }, .{ .real, .double },
+        .{ .varchar, .varchar },   .{ .bytea, .bytea },     .{ .date, .date },
+        .{ .interval, .interval },
+    };
+    for (yes) |p| try testing.expect(recursiveConversion(p[0], p[1]));
+    const no = [_][2]SqlType{
+        .{ d(10, 2), d(38, 1) },       .{ d(10, 0), .bigint }, .{ .double, .bigint },
+        .{ .double, .real },           .{ .double, d(38, 2) }, .{ .bigint, .double },
+        .{ .timestamp, .date },        .{ .date, .timestamp }, .{ .varchar, .bytea },
+        .{ .bigint, .varchar },        .{ .boolean, .bigint }, .{ .date, .null },
+        .{ .timestamptz, .timestamp },
+    };
+    for (no) |p| try testing.expect(!recursiveConversion(p[0], p[1]));
+}
+
+test "recursive references in subqueries are refused, also through an inner CTE; a recursive CTE in a subquery binds (design D3 of recursive-ctes)" {
+    try expectError("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT 2 WHERE EXISTS (SELECT 1 FROM t)) SELECT * FROM t", .binding, &.{ "\"t\"", "subquery" });
+    try expectError("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n IN (SELECT n FROM t)) SELECT * FROM t", .binding, &.{ "\"t\"", "subquery" });
+    try expectError("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL (WITH u AS (SELECT n FROM t) SELECT n + 1 FROM u WHERE n < (SELECT max(n) FROM u))) SELECT * FROM t", .binding, &.{ "\"t\"", "subquery" });
+    try expectError("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM (SELECT * FROM t) AS d WHERE n < (SELECT max(m) FROM (SELECT n AS m FROM t) AS e)) SELECT * FROM t", .binding, &.{ "\"t\"", "subquery" });
+    const fine = [_][]const u8{
+        "SELECT (WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT sum(n) FROM t)",
+        "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < (WITH RECURSIVE w(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM w WHERE k < 3) SELECT max(k) FROM w)) SELECT n FROM t",
+        "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE EXISTS (SELECT 1 FROM (VALUES (1), (2)) AS v(y) WHERE y = t.n)) SELECT n FROM t",
+    };
+    for (fine) |sql| {
+        const r = try bindSql(sql);
+        defer freeBound(r);
+        if (r.plan == null) {
+            std.debug.print("{s}: {s}\n", .{ sql, r.d.message });
+            return error.TestUnexpectedResult;
+        }
+    }
 }

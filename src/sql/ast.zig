@@ -387,6 +387,8 @@ pub const Cte = struct {
 pub const Query = struct {
     /// The CTEs of `WITH`, in order; empty without `WITH`.
     with: []const Cte = &.{},
+    /// `WITH RECURSIVE`: covers every CTE of `with`.
+    recursive: bool = false,
     body: Body,
     order_by: []const OrderItem = &.{},
     /// `ORDER BY ALL [ASC | DESC] [NULLS FIRST | LAST]`; exclusive with
@@ -398,6 +400,8 @@ pub const Query = struct {
     offset: ?*const Expr = null,
     /// `LIMIT ALL` was written (no limit).
     limit_all: bool = false,
+    /// `limit` was written as `FETCH FIRST ... ONLY` (for messages).
+    fetch: bool = false,
 };
 
 /// `LOAD '<path>'`: loads an extension file (extensions spec).

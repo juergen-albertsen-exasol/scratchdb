@@ -39,9 +39,14 @@ pub const Runner = struct {
     done: []bool,
     /// Sets built so far (their hash tables need `deinit`).
     sets: std.ArrayList(*eval.SubquerySet) = .empty,
-    /// Per CTE slot: its rows, once a materialized CTE ran.
+    /// Per CTE slot: its rows, once a materialized CTE ran, in the slot's
+    /// arena (so a recursive CTE's runs can reset them).
     buffers: []std.ArrayList(Batch),
+    buffer_arenas: []std.heap.ArenaAllocator,
     filled: []bool,
+    /// Per CTE slot: a recursive CTE's working table, the rows its previous
+    /// run added, while it runs (design D5 of recursive-ctes).
+    working: []?[]const Batch,
     /// Scalar values' strings, set bounds and CTE rows.
     storage: std.heap.ArenaAllocator,
     /// Counts runs, for tests.
@@ -65,9 +70,15 @@ pub const Runner = struct {
         const buffers = try gpa.alloc(std.ArrayList(Batch), plan.ctes);
         errdefer gpa.free(buffers);
         @memset(buffers, .empty);
+        const buffer_arenas = try gpa.alloc(std.heap.ArenaAllocator, plan.ctes);
+        errdefer gpa.free(buffer_arenas);
+        for (buffer_arenas) |*a| a.* = .init(gpa);
         const filled = try gpa.alloc(bool, plan.ctes);
         errdefer gpa.free(filled);
         @memset(filled, false);
+        const working = try gpa.alloc(?[]const Batch, plan.ctes);
+        errdefer gpa.free(working);
+        @memset(working, null);
         const domains = try gpa.alloc(?Batch, plan.domains);
         errdefer gpa.free(domains);
         @memset(domains, null);
@@ -76,7 +87,7 @@ pub const Runner = struct {
         @memset(kept, null);
         const correlated = try gpa.alloc(?*Correlated, plan.subqueries.len);
         @memset(correlated, null);
-        return .{ .gpa = gpa, .plan = plan, .results = results, .done = done, .buffers = buffers, .filled = filled, .storage = .init(gpa), .domains = domains, .kept = kept, .correlated = correlated };
+        return .{ .gpa = gpa, .plan = plan, .results = results, .done = done, .buffers = buffers, .buffer_arenas = buffer_arenas, .filled = filled, .working = working, .storage = .init(gpa), .domains = domains, .kept = kept, .correlated = correlated };
     }
 
     pub fn deinit(r: *Runner) void {
@@ -87,7 +98,10 @@ pub const Runner = struct {
         r.sets.deinit(r.gpa);
         for (r.buffers) |*b| b.deinit(r.gpa);
         r.gpa.free(r.buffers);
+        for (r.buffer_arenas) |*a| a.deinit();
+        r.gpa.free(r.buffer_arenas);
         r.gpa.free(r.filled);
+        r.gpa.free(r.working);
         r.gpa.free(r.results);
         r.gpa.free(r.done);
         for (r.kept) |k| if (k) |b| {
@@ -215,13 +229,57 @@ pub const Runner = struct {
         if (cte.slot >= r.buffers.len) return r.exec.d.fail(.internal, "CTE slot {d} is not in the plan", .{cte.slot});
         if (!r.filled[cte.slot]) {
             r.runs += 1;
-            var c: Buffer = .{ .r = r, .rows = &r.buffers[cte.slot], .query = cte.query };
+            var c: Buffer = .{ .r = r, .rows = &r.buffers[cte.slot], .arena = r.buffer_arenas[cte.slot].allocator() };
             try pipeline.runQuery(r.exec, cte.query, c.sink());
             r.filled[cte.slot] = true;
         }
         return r.buffers[cte.slot].items;
     }
+
+    /// The working table of a recursive CTE's slot while it runs.
+    pub fn workingRows(r: *Runner, slot: u32) Error![]const Batch {
+        if (slot >= r.working.len) return r.exec.d.fail(.internal, "CTE slot {d} is not in the plan", .{slot});
+        return r.working[slot] orelse r.exec.d.fail(.internal, "CTE slot {d} has no working table", .{slot});
+    }
+
+    /// Sets (or clears) the working table of a slot; returns the old one.
+    pub fn setWorking(r: *Runner, slot: u32, rows: ?[]const Batch) Error!?[]const Batch {
+        if (slot >= r.working.len) return r.exec.d.fail(.internal, "CTE slot {d} is not in the plan", .{slot});
+        const old = r.working[slot];
+        r.working[slot] = rows;
+        return old;
+    }
+
+    /// Forgets the materialized CTEs and kept build sides of the slot
+    /// ranges `[first, end)`, those bound inside a recursive part, so the
+    /// next run fills them from its own working table (design D5 of
+    /// recursive-ctes).
+    pub fn resetSlots(r: *Runner, cte_slots: [2]u32, kept_builds: [2]u32) Error!void {
+        if (cte_slots[1] > r.buffers.len or kept_builds[1] > r.kept.len or cte_slots[0] > cte_slots[1] or kept_builds[0] > kept_builds[1]) {
+            return r.exec.d.fail(.internal, "slot ranges are not in the plan", .{});
+        }
+        for (cte_slots[0]..cte_slots[1]) |slot| {
+            if (!r.filled[slot]) continue;
+            r.buffers[slot].clearRetainingCapacity();
+            _ = r.buffer_arenas[slot].reset(.retain_capacity);
+            r.filled[slot] = false;
+        }
+        for (r.kept[kept_builds[0]..kept_builds[1]]) |*k| if (k.*) |b| {
+            b.deinit();
+            r.gpa.destroy(b);
+            k.* = null;
+        };
+    }
 };
+
+/// A copy of `batch` in `a`, strings and lists included: for rows kept
+/// beyond the push (CTE buffers, a recursive CTE's working tables).
+pub fn copyBatch(a: std.mem.Allocator, batch: *const Batch) error{OutOfMemory}!Batch {
+    const column_types = try a.alloc(types.SqlType, batch.columns.len);
+    for (column_types, batch.columns) |*t, col| t.* = col.type;
+    const columns = try sort.copyRows(a, column_types, batch.columns, batch.len, null);
+    return .{ .len = batch.len, .columns = columns };
+}
 
 /// A correlated subquery's state for the statement (design D6): its
 /// parameter tuples (NULL is a value) and an entry per tuple.
@@ -428,7 +486,7 @@ const Set = struct {
 const Buffer = struct {
     r: *Runner,
     rows: *std.ArrayList(Batch),
-    query: *const bound.Query,
+    arena: std.mem.Allocator,
 
     fn sink(c: *Buffer) Sink {
         return .{ .ctx = c, .push = push };
@@ -437,11 +495,7 @@ const Buffer = struct {
     fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
         const c: *Buffer = @ptrCast(@alignCast(ctx));
         if (batch.len == 0) return .more;
-        const a = c.r.storage.allocator();
-        const column_types = try a.alloc(types.SqlType, batch.columns.len);
-        for (column_types, batch.columns) |*t, col| t.* = col.type;
-        const columns = try sort.copyRows(a, column_types, batch.columns, batch.len, null);
-        try c.rows.append(c.r.gpa, .{ .len = batch.len, .columns = columns });
+        try c.rows.append(c.r.gpa, try copyBatch(c.arena, batch));
         return .more;
     }
 };
@@ -485,6 +539,11 @@ const Count = struct {
 /// Binds `sql` in `a` and runs it on `gpa`, as `pipeline.run` does but
 /// with the runner in reach.
 fn runCounted(a: std.mem.Allocator, gpa: std.mem.Allocator, sql: []const u8, d: *types.Diagnostic) !Outcome {
+    return runLimited(a, gpa, sql, d, pipeline.default_recursion_limit);
+}
+
+/// `runCounted` with a lower limit for recursive CTEs.
+fn runLimited(a: std.mem.Allocator, gpa: std.mem.Allocator, sql: []const u8, d: *types.Diagnostic, recursion_limit: u64) !Outcome {
     d.* = .{ .arena = a };
     var failure: parser.Failure = .{};
     const statement = try parser.parse(a, sql, &failure);
@@ -492,7 +551,7 @@ fn runCounted(a: std.mem.Allocator, gpa: std.mem.Allocator, sql: []const u8, d: 
     var out: Outcome = .{};
     var runner = try Runner.init(gpa, &plan);
     defer runner.deinit();
-    const x: pipeline.Exec = .{ .gpa = gpa, .env = .{ .io = testing.io }, .text = sql, .d = d, .runner = &runner };
+    const x: pipeline.Exec = .{ .gpa = gpa, .env = .{ .io = testing.io, .recursion_limit = recursion_limit }, .text = sql, .d = d, .runner = &runner };
     runner.exec = &x;
     var c: Count = .{ .a = a, .out = &out, .column_type = plan.query.columns[0].type };
     pipeline.runQuery(&x, &plan.query, c.sink()) catch |err| switch (err) {
@@ -654,6 +713,69 @@ test "out of memory at every allocation of a query with correlated subqueries an
         if (!failing.has_induced_failure) {
             try testing.expect(out.ok);
             try testing.expectEqualStrings("257", out.first);
+            break;
+        }
+    }
+    try testing.expect(fail_index > 10);
+}
+
+test "recursive CTEs: the limit counts runs of the recursive part (design D5 of recursive-ctes)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: types.Diagnostic = undefined;
+    // 999 runs add rows, run 1,000 adds none: within the limit.
+    const ok = try runLimited(a, testing.allocator, "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 1000) SELECT count(*) FROM t", &d, 1000);
+    try testing.expect(ok.ok);
+    try testing.expectEqualStrings("1000", ok.first);
+    // Run 1,000 still adds a row: run 1,001 would be needed. With UNION
+    // and strings too, leaving nothing behind.
+    const sqls = [_][]const u8{
+        "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 1001) SELECT count(*) FROM t",
+        "WITH RECURSIVE t(n, s) AS (SELECT 1, 'a string longer than twelve bytes' UNION SELECT n + 1, s FROM t) SELECT count(*) FROM t",
+        "WITH RECURSIVE t(n) AS MATERIALIZED (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT n FROM t LIMIT 3",
+    };
+    for (sqls) |sql| {
+        const out = try runLimited(a, testing.allocator, sql, &d, 1000);
+        try testing.expect(!out.ok);
+        try testing.expectEqual(types.Category.execution, d.category);
+        try testing.expect(std.mem.indexOf(u8, d.message, "\"t\" did not end after 1000 runs") != null);
+    }
+    // An outer LIMIT stops an inlined recursion long before the limit.
+    const stopped = try runLimited(a, testing.allocator, "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT n FROM t LIMIT 3", &d, 1000);
+    try testing.expect(stopped.ok);
+    try testing.expectEqual(3, stopped.rows);
+}
+
+test "recursive CTEs: materialized CTEs and kept build sides inside the recursive part are refilled every run (design D5 of recursive-ctes)" {
+    // Three runs of the recursive part, each materializing u from its own
+    // working table (the last one finds no row with n < 3).
+    try expectCorrelated("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL (WITH u AS MATERIALIZED (SELECT n FROM t) SELECT a.n + 1 FROM u AS a JOIN u AS b ON a.n = b.n WHERE a.n < 3)) SELECT count(*) FROM t", "3", 3, 0);
+    // A LATERAL input over the working table: its build side refilled per run.
+    try expectCorrelated("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT s.m FROM (VALUES (1)) AS v(x), LATERAL (SELECT n + x AS m FROM t WHERE n < 3) AS s) SELECT count(*) FROM t", "3", 0, 3);
+    // A materialized CTE outside the recursive part runs once.
+    try expectCorrelated("WITH RECURSIVE c AS MATERIALIZED (SELECT 3 AS k), t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t, c WHERE n < k) SELECT count(*) FROM t", "3", 1, 0);
+    // A recursive CTE inside the recursive part, run again per outer run.
+    // t is 1, 4, 7, 10: each run counts w up from n by two.
+    try expectCorrelated("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL (WITH RECURSIVE w(k, base) AS MATERIALIZED (SELECT n, n FROM t WHERE n < 10 UNION ALL SELECT k + 1, base FROM w WHERE k < base + 2) SELECT max(k) + 1 FROM w HAVING count(*) > 0)) SELECT max(n) FROM t", "10", 4, 0);
+}
+
+test "out of memory at every allocation of a recursive CTE with UNION, an inner materialized CTE and a join" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const sql = "WITH RECURSIVE e(a, b) AS (VALUES (1, 2), (2, 3), (3, 1), (3, 4)), r(n, s) AS (SELECT 1, 'a string longer than twelve bytes' UNION (WITH u AS MATERIALIZED (SELECT n, s FROM r) SELECT e.b, u.s FROM u JOIN e ON e.a = u.n)) SELECT count(*) FROM r";
+    var d: types.Diagnostic = undefined;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        const out = runCounted(a, failing.allocator(), sql, &d) catch |err| switch (err) {
+            error.OutOfMemory => continue,
+            else => |e| return e,
+        };
+        if (!failing.has_induced_failure) {
+            try testing.expect(out.ok);
+            try testing.expectEqualStrings("4", out.first);
             break;
         }
     }

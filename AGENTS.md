@@ -506,7 +506,10 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    query is a body (`SELECT`, `VALUES`, an `ast.SetOperation`, or a
    query in parentheses under outer clauses, `Body.query`) plus its
    `ORDER BY`, `LIMIT`, `OFFSET` and `FETCH` clauses, also inside a
-   derived table, preceded by an optional `WITH` (a list of `ast.Cte`).
+   derived table, preceded by an optional `WITH` (a list of `ast.Cte`;
+   `WITH RECURSIVE` sets `Query.recursive`, `recursive` being the
+   keyword only before a name, so `WITH recursive AS (...)` names a CTE;
+   `Query.fetch` remembers that `limit` came from `FETCH`).
    `Parser.setExpression` reads operands (`SELECT`, `VALUES`, `(` query
    `)`) by precedence climbing (`INTERSECT` binds tighter than `UNION`
    and `EXCEPT`, all left-associative); `((q))` is `q` unless an outer
@@ -712,7 +715,26 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    query ends; every CTE is bound, also an unused one. A table name looks
    the stack up innermost first and becomes a `.cte` source; references
    are counted, and when the query ends a CTE is `materialize`d if its
-   hint says so or, without one, if it is used more than once. A
+   hint says so or, without one, if it is used more than once. Under
+   `WITH RECURSIVE` (`recursiveCte`) the entry is pushed before its body
+   is bound, with a `CteState` that says what a reference does:
+   `wrong_form` (no `UNION [ALL]`) and `clause` (`ORDER BY`/`LIMIT`/
+   `OFFSET`/`FETCH` on the whole) are errors, as is `starting` (the left
+   operand and the body's own `WITH`); while the right operand is bound
+   (`working`) a reference is a `.working` source of the CTE's slot,
+   counted in `working_refs`, not `uses`. Without such a reference the
+   body is an ordinary `UNION` (`combineSetOperation`); otherwise the
+   CTE's query is a level over a `.recursive` source (`bound.Recursive`:
+   both parts, `all`, the slot, and the CTE-slot and kept-build ranges
+   bound inside the recursive part). Its column types are the left
+   operand's (a quoted literal `VARCHAR`, a decimal `DECIMAL(38,s)`); the
+   right operand's values convert by `recursiveConversion` (same type,
+   NULL, a fitting literal, integer to integer or decimal, decimal to a
+   scale not smaller, `REAL` to `DOUBLE`), anything else is a `type`
+   error with a `CAST` hint. A correlated body fails (`binding`). While
+   a recursive part is bound its slot is on `open_recursions`, and
+   `subqueryQuery` refuses a subquery that `readsWorking` (through `.cte`
+   bodies too). A
    subquery in an expression (`Binder.subqueryQuery`) is bound as a query
    of its own, with the agg, alias and join state saved and reset, under
    a `Frame` on `Binder.frames`: the scope around it, that level's
@@ -916,7 +938,18 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    last for the statement, so a repeated tuple runs nothing. A `.cte`
    source runs the CTE's query in place when it is inlined; a
    materialized one copies all its rows into the runner on first use
-   (ignoring `stop`) and pushes them to each reference.
+   (ignoring `stop`) and pushes them to each reference, from an arena per
+   slot. A `.recursive` source runs `runRecursive` (`exec/pipeline.zig`):
+   the starting part once into `Rounds` (behind a `Distinct` over all
+   columns for `UNION`), which copies every batch it passes on into the
+   next run's arena (two alternating arenas); then, while the last run
+   added rows and nobody said `stop`, the runner's `working` table of the
+   CTE's slot is set to them (`setWorking`, restored afterwards), the
+   slot ranges are reset (`resetSlots`: CTE buffers and kept build sides
+   bound inside the recursive part), and the recursive part runs with an
+   `Exec` whose `gpa` is an arena reset per run. A `.working` source
+   pushes the working table. Before run `Env.recursion_limit + 1`
+   (1,000,000; unit tests lower it) it fails with `execution`.
 7. The session's result sink copies batches into the `Result`'s arena; the
    statement's arena is freed.
 8. `SET`, `SHOW` and `RESET` are not bound (nor is `LOAD`, below): `session/settings.zig`
@@ -1078,6 +1111,16 @@ Pitfalls:
   last `zoneinfo/`. `zic -b slim` files end their transitions early: later
   instants need the footer's POSIX rule, whose times may be negative or
   beyond 24 hours.
+- **Allocations per run cost in debug builds:** Zig's debug allocator
+  records a stack trace per allocation, which on macOS means DWARF
+  unwinding, about 30 µs each. A recursive part that set up its pipelines
+  from the session allocator took 0.3 ms per run in debug (2 µs in
+  release), so 1,000,000 runs took minutes; it now allocates from an
+  arena reset per run. Code that runs a pipeline many times per statement
+  should do the same.
+- **A kept build side outlives the join that fills it:** `join.Build`'s
+  lists grow with the build's own `gpa` (the runner's), never the join's,
+  which may be a per-run arena.
 - **`Database` is returned by value:** anything set up in `Database.init`
   must not capture `&db.accounting`; the zone cache therefore allocates
   through the backing allocator.

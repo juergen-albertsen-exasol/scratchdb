@@ -319,8 +319,9 @@ pub const Context = struct {
             .values => |rows| try c.fromLevel(try c.valuesLevel(rows, q.source_types)),
             .join => |j| try c.joinSource(j),
             .set_operation => |so| try c.setOperationSource(so, q.source_types),
-            // Never correlated.
-            .one_row, .parquet, .domain => unreachable,
+            // Never correlated; a correlated recursive CTE fails binding
+            // (design D6 of recursive-ctes).
+            .one_row, .parquet, .domain, .working, .recursive => unreachable,
         };
         if (!ungrouped) return inner;
         // domain LEFT JOIN source', null-safe on the domain (step 4).
@@ -570,7 +571,7 @@ pub fn correlated(q: *const Query) bool {
 
 fn sourceCorrelated(s: bound.Source) bool {
     return switch (s) {
-        .one_row, .parquet, .domain => false,
+        .one_row, .parquet, .domain, .working => false,
         .values => |rows| for (rows) |row| {
             if (anyParam(row)) break true;
         } else false,
@@ -579,6 +580,7 @@ fn sourceCorrelated(s: bound.Source) bool {
         .join => |j| correlated(j.left) or correlated(j.right) or anyParam(j.left_keys) or
             anyParam(j.right_keys) or optParam(j.residual) or anyParam(j.merged),
         .set_operation => |so| correlated(so.left) or correlated(so.right),
+        .recursive => |r| correlated(r.anchor) or correlated(r.step),
     };
 }
 
@@ -677,7 +679,7 @@ pub fn usedParams(q: *const Query, used: []bool) void {
     }
     if (q.window) |w| markAll(used, w.inputs);
     switch (q.source) {
-        .one_row, .parquet, .domain => {},
+        .one_row, .parquet, .domain, .working => {},
         .values => |rows| for (rows) |row| markAll(used, row),
         .query => |d| usedParams(d, used),
         .cte => |cte| usedParams(cte.query, used),
@@ -692,6 +694,10 @@ pub fn usedParams(q: *const Query, used: []bool) void {
         .set_operation => |so| {
             usedParams(so.left, used);
             usedParams(so.right, used);
+        },
+        .recursive => |r| {
+            usedParams(r.anchor, used);
+            usedParams(r.step, used);
         },
     }
 }
@@ -725,7 +731,9 @@ pub fn remap(a: std.mem.Allocator, q: *const Query, map: []const u32) Error!*Que
         out.window = nw;
     }
     out.source = switch (q.source) {
-        .one_row, .parquet, .domain => q.source,
+        // A recursive CTE is never correlated (design D6 of
+        // recursive-ctes).
+        .one_row, .parquet, .domain, .working, .recursive => q.source,
         .values => |rows| blk: {
             const copy = try a.alloc([]const *const Expr, rows.len);
             for (copy, rows) |*o, row| o.* = try mapAll(a, row, &m);
@@ -850,6 +858,7 @@ fn withSets(q: *const Query) ?*const Query {
         .cte => |c| withSets(c.query),
         .join => |j| withSets(j.left) orelse withSets(j.right),
         .set_operation => |so| withSets(so.left) orelse withSets(so.right),
+        .recursive => |r| withSets(r.anchor) orelse withSets(r.step),
         else => null,
     };
 }
@@ -1045,6 +1054,7 @@ fn findLevel(q: *const Query, pred: *const fn (*const Query) bool) ?*const Query
         .cte => |c| findLevel(c.query, pred),
         .join => |j| findLevel(j.left, pred) orelse findLevel(j.right, pred),
         .set_operation => |so| findLevel(so.left, pred) orelse findLevel(so.right, pred),
+        .recursive => |r| findLevel(r.anchor, pred) orelse findLevel(r.step, pred),
         else => null,
     };
 }

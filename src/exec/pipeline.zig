@@ -28,6 +28,20 @@
 //! statement's `subquery.Runner`, as pipelines of their own, when an
 //! expression first needs them.
 //!
+//! A recursive CTE's source (design D5 of recursive-ctes) runs its
+//! starting part once, then its recursive part again and again, each run
+//! reading the rows the previous one added (a `.working` source, the
+//! runner's working table of the CTE's slot), until a run adds none or the
+//! run limit (`Env.recursion_limit`) is reached:
+//!
+//!     starting part ─┐
+//!     recursive part ┴→ [distinct, UNION] → rounds (copy as next working table) → level
+//!
+//! Rows go downstream in the push that made them, so a `stop` ends the
+//! recursion. Before each run, the CTEs materialized and the build sides
+//! kept inside the recursive part are reset; its pipelines allocate from
+//! an arena reset per run.
+//!
 //! Sort, hash aggregation, the window and the join's build side are the breakers: sinks for their input whose
 //! `finish` pushes their rows on once the source has ended.
 //!
@@ -71,7 +85,12 @@ pub const Env = struct {
     /// Zone names for zones computed per row; without them only `UTC`,
     /// `Z` and offsets exist.
     zones: ?*types.Zones = null,
+    /// The most runs of a recursive CTE's recursive part (design D5 of
+    /// recursive-ctes); lowered by unit tests, a setting in step 12.
+    recursion_limit: u64 = default_recursion_limit,
 };
+
+pub const default_recursion_limit: u64 = 1_000_000;
 
 /// What every query of a statement runs with.
 pub const Exec = struct {
@@ -200,6 +219,10 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
             }
         } else try runQuery(x, c.query, sink),
         .set_operation => |so| try runSetOperation(x, so, q.source_types, sink),
+        .recursive => |r| try runRecursive(x, r, sink),
+        .working => |slot| for (try x.runner.workingRows(slot)) |*batch| {
+            if (try sink.send(batch) == .stop) break;
+        },
     }
     if (aggregate) |*ag| try ag.finish(stage.asSink());
     if (window) |*wi| try wi.finish(post.asSink());
@@ -222,6 +245,95 @@ fn runSetOperation(x: *const Exec, so: *const bound.SetOperation, column_types: 
     try runQuery(x, so.right, op.buildSink());
     if (op.probeNeeded()) try runQuery(x, so.left, op.probeSink());
 }
+
+/// Runs a recursive CTE (design D5 of recursive-ctes): the starting part
+/// once, then the recursive part with the rows the previous run added as
+/// its working table, until a run adds none. Every row goes downstream in
+/// the push that made it, so an inlined CTE stops when its reader says
+/// `stop`. With `UNION`, one `Distinct` over all runs passes on only rows
+/// not seen before.
+fn runRecursive(x: *const Exec, r: *const bound.Recursive, sink: Sink) Error!void {
+    const column_types = try x.gpa.alloc(types.SqlType, r.anchor.columns.len);
+    defer x.gpa.free(column_types);
+    for (column_types, r.anchor.columns) |*t, c| t.* = c.type;
+    var rounds: Rounds = .{ .gpa = x.gpa, .downstream = sink, .arenas = .{ .init(x.gpa), .init(x.gpa) } };
+    defer rounds.deinit();
+    var head = rounds.asSink();
+    var distinct: ?distinct_mod.Distinct = null;
+    defer if (distinct) |*di| di.deinit();
+    if (!r.all) {
+        distinct = .init(x.gpa, column_types, head);
+        head = distinct.?.sink();
+    }
+    // An outer run of the same CTE (a recursive CTE inside its own
+    // recursive part's subtree runs again per outer run) gets its working
+    // table back.
+    const saved = try x.runner.setWorking(r.slot, null);
+    defer _ = x.runner.setWorking(r.slot, saved) catch {};
+    try runQuery(x, r.anchor, head);
+    // The recursive part's pipelines allocate from an arena that each run
+    // resets: everything they hold is freed when the run ends, and a
+    // million short runs do not each allocate and free their buffers.
+    var step_arena = std.heap.ArenaAllocator.init(x.gpa);
+    defer step_arena.deinit();
+    var step_exec = x.*;
+    step_exec.gpa = step_arena.allocator();
+    var runs: u64 = 0;
+    while (!rounds.stopped and rounds.batches[rounds.next].items.len > 0) {
+        if (runs == x.env.recursion_limit) {
+            return x.d.failHint(.execution, "recursive query \"{s}\" did not end after {d} runs of its recursive part", .{ r.name, runs }, "add a condition to its recursive part that stops it, e.g. WHERE n < 100", .{});
+        }
+        runs += 1;
+        rounds.advance();
+        _ = try x.runner.setWorking(r.slot, rounds.batches[rounds.next ^ 1].items);
+        try x.runner.resetSlots(r.cte_slots, r.kept_builds);
+        _ = step_arena.reset(.retain_capacity);
+        try runQuery(&step_exec, r.step, head);
+    }
+}
+
+/// The rows of a recursive CTE's current and next run: each batch pushed
+/// is copied into the next run's arena and passed on. The two arenas
+/// alternate, so memory holds two runs at a time.
+const Rounds = struct {
+    gpa: std.mem.Allocator,
+    downstream: Sink,
+    arenas: [2]std.heap.ArenaAllocator,
+    batches: [2]std.ArrayList(Batch) = .{ .empty, .empty },
+    /// The index of the run being filled; the other one is the working
+    /// table being read.
+    next: u1 = 0,
+    stopped: bool = false,
+
+    fn deinit(r: *Rounds) void {
+        for (&r.arenas, &r.batches) |*a, *b| {
+            a.deinit();
+            b.deinit(r.gpa);
+        }
+    }
+
+    fn asSink(r: *Rounds) Sink {
+        return .{ .ctx = r, .push = push };
+    }
+
+    /// The run filled last becomes the working table; the one before it
+    /// is freed and filled next.
+    fn advance(r: *Rounds) void {
+        r.next ^= 1;
+        _ = r.arenas[r.next].reset(.retain_capacity);
+        r.batches[r.next].clearRetainingCapacity();
+    }
+
+    fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
+        const r: *Rounds = @ptrCast(@alignCast(ctx));
+        if (batch.len > 0) {
+            try r.batches[r.next].append(r.gpa, try subquery.copyBatch(r.arenas[r.next].allocator(), batch));
+        }
+        const flow = try r.downstream.send(batch);
+        if (flow == .stop) r.stopped = true;
+        return flow;
+    }
+};
 
 /// Passes batches on and remembers whether the downstream said `stop`.
 const StopWatch = struct {

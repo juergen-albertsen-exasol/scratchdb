@@ -244,9 +244,10 @@ const Parser = struct {
     /// `ORDER BY`, then `LIMIT` and `OFFSET` in either order, or `OFFSET
     /// ... FETCH ...` (design D1; design D2 of set-operations).
     fn query(p: *Parser) Error!ast.Query {
+        const recursive = p.atKeyword("with") and p.isKeyword(p.peekAt(1), "recursive") and p.nameAt(2);
         const with = try p.withClause();
         const body = try p.setExpression(0);
-        var q: ast.Query = .{ .with = with, .body = undefined };
+        var q: ast.Query = .{ .with = with, .recursive = recursive, .body = undefined };
         if (p.atKeyword("order") and p.isKeyword(p.peekAt(1), "by")) {
             _ = p.advance();
             _ = p.advance();
@@ -293,6 +294,7 @@ const Parser = struct {
                 if (fetch_seen) return p.fail(token.start, "FETCH is given twice", .{});
                 if (limit_seen) return p.fail(token.start, "LIMIT and FETCH cannot be used together", .{});
                 fetch_seen = true;
+                q.fetch = true;
                 _ = p.advance();
                 if (!p.eatKeyword("first") and !p.eatKeyword("next")) return p.unexpected();
                 if (p.atKeyword("row") or p.atKeyword("rows")) {
@@ -377,11 +379,25 @@ const Parser = struct {
         return q;
     }
 
-    /// `WITH name [(columns)] AS [[NOT] MATERIALIZED] (query), ...`;
-    /// empty without `WITH` (design D1 of zig-ctes-subqueries).
+    /// Whether the token `offset` tokens ahead is a name (a quoted name, or
+    /// a word that is not reserved).
+    fn nameAt(p: *const Parser, offset: usize) bool {
+        const token = p.peekAt(offset);
+        return switch (token.kind) {
+            .quoted_identifier => true,
+            .identifier => !isOneOf(token.text(p.source), &reserved),
+            else => false,
+        };
+    }
+
+    /// `WITH [RECURSIVE] name [(columns)] AS [[NOT] MATERIALIZED] (query),
+    /// ...`; empty without `WITH` (design D1 of zig-ctes-subqueries).
+    /// `RECURSIVE` is the keyword only before a name, so `WITH recursive AS
+    /// (...)` defines a CTE named `recursive` (design D1 of recursive-ctes);
+    /// `query` reads the flag.
     fn withClause(p: *Parser) Error![]const ast.Cte {
         if (!p.eatKeyword("with")) return &.{};
-        if (p.atKeyword("recursive")) return p.fail(p.peek().start, "WITH RECURSIVE is not supported yet", .{});
+        if (p.atKeyword("recursive") and p.nameAt(1)) _ = p.advance();
         var ctes: std.ArrayList(ast.Cte) = .empty;
         while (true) {
             const start = p.peek().start;
@@ -2372,7 +2388,32 @@ test "WITH: column lists, MATERIALIZED hints, several CTEs, in derived tables an
     const names = try parseSelect(arena, "SELECT 1 AS materialized, 2 AS recursive");
     try testing.expectEqualStrings("recursive", names.items[1].expr.alias.?.value);
 
-    try expectSyntaxError("WITH RECURSIVE t AS (SELECT 1) SELECT * FROM t", "WITH RECURSIVE is not supported yet");
+    // `WITH RECURSIVE` sets the flag; before `AS` or `(`, `recursive` is
+    // the CTE's name (design D1 of recursive-ctes).
+    const r = try parseQuery(arena, "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT * FROM t");
+    try testing.expect(r.recursive);
+    try testing.expectEqualStrings("t", r.with[0].name.value);
+    try testing.expect(r.with[0].query.body == .set_operation);
+    const rq = try parseQuery(arena, "WITH RECURSIVE \"T\" AS (SELECT 1), u AS (SELECT 2) SELECT 1");
+    try testing.expect(rq.recursive and rq.with.len == 2);
+    try testing.expectEqualStrings("T", rq.with[0].name.value);
+    const plain = try parseQuery(arena, "WITH t AS (SELECT 1) SELECT 1");
+    try testing.expect(!plain.recursive);
+    const named = try parseQuery(arena, "WITH recursive AS (SELECT 1) SELECT * FROM recursive");
+    try testing.expect(!named.recursive);
+    try testing.expectEqualStrings("recursive", named.with[0].name.value);
+    const columns = try parseQuery(arena, "WITH recursive(x) AS (SELECT 1) SELECT x FROM recursive");
+    try testing.expect(!columns.recursive);
+    try testing.expectEqualStrings("recursive", columns.with[0].name.value);
+    const both = try parseQuery(arena, "WITH RECURSIVE recursive AS (SELECT 1) SELECT 1");
+    try testing.expect(both.recursive);
+    try testing.expectEqualStrings("recursive", both.with[0].name.value);
+    const rsub = try parseSelect(arena, "SELECT (WITH RECURSIVE t AS (SELECT 1) SELECT * FROM t)");
+    try testing.expect(rsub.items[0].expr.expr.kind.subquery.recursive);
+    // `FETCH` is remembered for messages.
+    try testing.expect((try parseQuery(arena, "SELECT 1 FETCH FIRST ROW ONLY")).fetch);
+    try testing.expect(!(try parseQuery(arena, "SELECT 1 LIMIT 1")).fetch);
+    try expectSyntaxError("WITH RECURSIVE t AS SELECT 1", "syntax error at or near \"SELECT\"");
     try expectSyntaxError("WITH t (SELECT 1) SELECT 1", "syntax error at or near \"SELECT\"");
     try expectSyntaxError("WITH t AS SELECT 1 SELECT 1", "syntax error at or near \"SELECT\"");
     try expectSyntaxError("WITH t AS (SELECT 1)", "syntax error at end of input");
@@ -2875,6 +2916,7 @@ test "fuzz: splitting and parsing never panic or leak" {
         "WITH a(x) AS (VALUES (1)), b AS MATERIALIZED (SELECT x FROM a), c AS NOT MATERIALIZED (WITH d AS (SELECT 1) SELECT * FROM d) SELECT * FROM a, b, c",
         "SELECT (SELECT (SELECT 1) + x FROM (VALUES (1)) AS t(x)), EXISTS (VALUES (1)) FROM (WITH w AS (SELECT 1) SELECT 2) AS s WHERE 1 IN (SELECT 1 IN (SELECT 1))",
         "SELECT 1 = ANY (SELECT 1), 2 <> ALL (VALUES (1)), 3 < SOME (WITH a AS (SELECT 1) SELECT * FROM a) LIMIT (SELECT 1); SELECT 1 = ANY (1, 2); WITH RECURSIVE r AS (SELECT 1) SELECT 1",
+        "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3), u AS MATERIALIZED ((SELECT 1 LIMIT 1) UNION (SELECT n FROM t ORDER BY n)) SELECT * FROM u; WITH recursive AS (SELECT 1) SELECT 1; WITH recursive(x) AS (SELECT 1) SELECT 1; WITH RECURSIVE",
         "SELECT o.x, l.z FROM o, LATERAL (SELECT o.x + y AS z FROM i WHERE i.k = o.x) AS l LEFT JOIN LATERAL (VALUES (l.z)) m(v) ON true, lateral; SELECT * FROM o, LATERAL 'p'",
         "SELECT x FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.x AND i.y > (SELECT max(z) FROM j WHERE j.k = i.k AND j.w = o.x)) AND (SELECT sum(o.x)) > 0 ORDER BY (SELECT -o.x) LIMIT 1",
         "SELECT g, row_number() OVER (PARTITION BY g, h ORDER BY x DESC NULLS FIRST, y), sum(sum(x)) OVER (), lag(x, 2, 0) OVER (ORDER BY x) FROM t GROUP BY g ORDER BY rank() OVER (ORDER BY g)",

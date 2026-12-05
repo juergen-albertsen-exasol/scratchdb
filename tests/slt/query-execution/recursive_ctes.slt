@@ -1,0 +1,187 @@
+# spec: openspec/specs/query-execution/spec.md — Recursive CTEs
+
+# Scenario: Counting up
+query I
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT n FROM t ORDER BY n
+----
+1
+2
+3
+4
+5
+
+# Scenario: A path built per row, names from the starting part
+query IT
+WITH RECURSIVE t AS (SELECT 1 AS n, '1' AS path UNION ALL SELECT n + 1, path || '>' || CAST(n + 1 AS VARCHAR) FROM t WHERE n < 3) SELECT n, path FROM t ORDER BY n
+----
+1 1
+2 1>2
+3 1>2>3
+
+# (the names of the columns: n, path)
+query IT
+SELECT n, path FROM (WITH RECURSIVE t AS (SELECT 1 AS n, '1' AS path UNION ALL SELECT n + 1, path || '>' || CAST(n + 1 AS VARCHAR) FROM t WHERE n < 3) SELECT * FROM t) AS s ORDER BY n DESC LIMIT 1
+----
+3 1>2>3
+
+# Scenario: UNION ends cycles in graph data
+query I
+WITH RECURSIVE e(a, b) AS (VALUES (1, 2), (2, 3), (3, 1), (3, 4), (5, 6)), r(n) AS (SELECT 1 UNION SELECT e.b FROM r JOIN e ON e.a = r.n) SELECT n FROM r ORDER BY n
+----
+1
+2
+3
+4
+
+# Scenario: UNION compares NULL as equal
+query II
+WITH RECURSIVE t(n) AS (SELECT CAST(NULL AS BIGINT) UNION SELECT n FROM t) SELECT count(*), count(n) FROM t
+----
+1 0
+
+query I
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT NULL FROM t WHERE n IS NOT NULL) SELECT n FROM t ORDER BY n NULLS LAST
+----
+1
+NULL
+
+# Scenario: An empty starting part
+query I
+WITH RECURSIVE t(n) AS (SELECT 1 WHERE false UNION ALL SELECT n + 1 FROM t) SELECT count(*) FROM t
+----
+0
+
+# Scenario: Over a Parquet file
+query T
+WITH RECURSIVE t(id, names) AS (SELECT id, name FROM 'testdata/people.parquet' WHERE id = 1 UNION ALL SELECT p.id, t.names || ',' || p.name FROM t JOIN 'testdata/people.parquet' AS p ON p.id = t.id + 1) SELECT names FROM t ORDER BY id
+----
+alice
+alice,bob
+alice,bob,carol
+
+# Scenario: Parenthesized parts with ORDER BY and LIMIT per run
+query III
+WITH RECURSIVE t(n) AS ((SELECT x FROM (VALUES (3), (1), (2)) AS v(x) ORDER BY x LIMIT 1) UNION ALL (SELECT n + 1 FROM t WHERE n < 30 ORDER BY n DESC LIMIT 1)) SELECT min(n), max(n), count(*) FROM t
+----
+1 30 30
+
+# Scenario: Referenced several times, materialized or not
+query I
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT count(*) FROM t AS a, t AS b
+----
+9
+
+query I
+WITH RECURSIVE t(n) AS MATERIALIZED (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT count(*) FROM t AS a, t AS b
+----
+9
+
+query I
+WITH RECURSIVE t(n) AS NOT MATERIALIZED (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT count(*) FROM t AS a, t AS b
+----
+9
+
+# Scenario: Recursive and plain CTEs in one list
+query II
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3), u AS (SELECT n * 10 AS m FROM t), w(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM w WHERE k < (SELECT max(m) FROM u)) SELECT max(k), count(*) FROM w
+----
+30 30
+
+# Scenario: WITH RECURSIVE without a recursive CTE
+query I
+WITH RECURSIVE t AS (SELECT 1 AS x) SELECT * FROM t
+----
+1
+
+query I
+WITH RECURSIVE t(n) AS (SELECT 1 UNION SELECT 1) SELECT * FROM t
+----
+1
+
+# Scenario: Inside a subquery and a derived table
+query IR
+SELECT id, (WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT sum(n) FROM t) AS s FROM (WITH RECURSIVE u(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM u WHERE id < 2) SELECT id FROM u) AS d ORDER BY id
+----
+1 6
+2 6
+
+# Scenario: Invalid forms
+query error Error \[binding\]: .*"t".*UNION
+WITH RECURSIVE t(n) AS (SELECT n FROM t) SELECT * FROM t
+
+query error Error \[binding\]: .*"t".*UNION
+WITH RECURSIVE t(n) AS (SELECT 1 INTERSECT SELECT n + 1 FROM t) SELECT * FROM t
+
+query error Error \[binding\]: .*"t".*UNION
+WITH RECURSIVE t(n) AS (SELECT 1 AS n UNION ALL BY NAME SELECT n + 1 AS n FROM t WHERE n < 3) SELECT * FROM t
+
+query error Error \[binding\]: .*"t".*starting part
+WITH RECURSIVE t(n) AS (SELECT 1 FROM t UNION ALL SELECT 1) SELECT * FROM t
+
+query error Error \[binding\]: .*"t".*starting part
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3 UNION ALL SELECT n + 10 FROM t WHERE n < 3) SELECT * FROM t
+
+# Scenario: ORDER BY and LIMIT on the whole recursive query
+query error Error \[binding\]: ORDER BY .*"t"
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3 ORDER BY n) SELECT * FROM t
+
+query error Error \[binding\]: LIMIT .*"t"
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3 LIMIT 2) SELECT * FROM t
+
+# Scenario: Correlated recursive CTE
+query error Error \[binding\]: .*"t".*outer query
+SELECT k, (WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < k) SELECT count(*) FROM t) AS c FROM (VALUES (2), (4)) AS v(k)
+
+# Scenario: The word stays a name
+query I
+SELECT 1 AS recursive
+----
+1
+
+query I
+SELECT recursive FROM (SELECT 1 AS recursive) AS s
+----
+1
+
+# A CTE named recursive.
+query I
+WITH recursive AS (SELECT 1 AS x) SELECT * FROM recursive
+----
+1
+
+query I
+WITH recursive(x) AS (SELECT 2) SELECT x FROM recursive
+----
+2
+
+query R
+WITH RECURSIVE recursive(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM recursive WHERE x < 4) SELECT sum(x) FROM recursive
+----
+10
+
+# More rows than a batch: each run doubles the rows until 8,192.
+query II
+WITH RECURSIVE t(n, k) AS (SELECT 1, 0 UNION ALL SELECT n, k + 1 FROM t, (VALUES (1), (2)) AS v(x) WHERE k < 13) SELECT count(*), count(*) FILTER (WHERE k = 13) FROM t
+----
+16383 8192
+
+# The same with UNION: a new row per (k, x) and run.
+query II
+WITH RECURSIVE t(n, k) AS (SELECT 0, 0 UNION SELECT n * 2 + x, k + 1 FROM t, (VALUES (0), (1)) AS v(x) WHERE k < 12) SELECT count(*), count(DISTINCT n) FROM t WHERE k = 12
+----
+4096 4096
+
+# Duplicates within one run are removed by UNION as well.
+query I
+WITH RECURSIVE t(n) AS (SELECT 1 UNION SELECT n + 1 FROM t, (VALUES (1), (2), (3)) AS v(x) WHERE n < 4) SELECT count(*) FROM t
+----
+4
+
+# UNION over list columns is a type error; UNION ALL keeps them.
+query error Error \[type\]:
+WITH RECURSIVE t(l, n) AS (SELECT i, 1 FROM 'testdata/lists.parquet' WHERE n = 1 UNION SELECT l, n + 1 FROM t WHERE n < 3) SELECT count(*) FROM t
+
+query I
+WITH RECURSIVE t(l, n) AS (SELECT i, 1 FROM 'testdata/lists.parquet' WHERE n = 1 UNION ALL SELECT l, n + 1 FROM t WHERE n < 3) SELECT count(l) FROM t
+----
+3
