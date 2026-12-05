@@ -837,7 +837,11 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    grouping set, all filled on the same pass (keys and arguments
    evaluated once); `States.update` takes a call's `FILTER` as a trailing
    vector and drops the rows where it is not true (so window aggregates
-   get it too), and a `grouping` call has no state. Its `finish` pushes
+   get it too), and a `grouping` call has no state; the variances and
+   standard deviations share one `Moments` state (count, mean, `m2`:
+   Welford's update, Chan's merge, over `DOUBLE`), and `bool_and`/`bool_or`
+   are the minimum and maximum of booleans (`wanted` gives the direction).
+   Its `finish` pushes
    one row per group, set by set (keys outside the set NULL, `grouping()`
    a constant per set), into a stage of `HAVING` and projection, followed
    by the rest of the level. A level with a

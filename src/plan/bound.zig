@@ -292,6 +292,17 @@ pub const AggregateFunction = union(enum) {
     avg,
     min,
     max,
+    /// Statistics over `DOUBLE` arguments, `DOUBLE` results (design D1 of
+    /// statistical-aggregates); `stddev` and `variance` bind to the
+    /// sample forms.
+    stddev_samp,
+    stddev_pop,
+    var_samp,
+    var_pop,
+    /// Over `BOOLEAN`: the minimum and maximum (design D2 of
+    /// statistical-aggregates).
+    bool_and,
+    bool_or,
     /// `grouping(key, ...)`: no state; its `args` are `GROUP BY` keys, and
     /// its value per grouping set is a constant bit mask (design D3 of
     /// grouping-extensions).

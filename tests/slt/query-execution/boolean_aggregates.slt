@@ -1,0 +1,44 @@
+# spec: openspec/specs/query-execution/spec.md — Boolean aggregates
+
+# Scenario: All and any
+query I??
+SELECT g, bool_and(b), bool_or(b) FROM (VALUES (1, true), (1, false), (2, true), (2, NULL), (3, NULL)) AS t(g, b) GROUP BY g ORDER BY g
+----
+1 false true
+2 true true
+3 NULL NULL
+
+# Scenario: Over a condition and as a window aggregate
+query I??
+SELECT x, bool_or(x > 2) OVER (ORDER BY x), bool_and(x < 3) OVER () FROM (VALUES (1), (2), (3)) AS t(x) ORDER BY x
+----
+1 false false
+2 false false
+3 true false
+
+# Scenario: Not a boolean
+query error Error \[type\]: .*bool_and
+SELECT bool_and(1)
+
+query error Error \[type\]: .*bool_or
+SELECT bool_or('x' || 'y')
+
+# DISTINCT, FILTER, a NULL literal and a sliding frame.
+query ????
+SELECT bool_and(DISTINCT b), bool_or(b) FILTER (WHERE b = false), bool_and(NULL), bool_or(true) FROM (VALUES (true), (false), (false)) AS t(b)
+----
+false false NULL true
+
+query I?
+SELECT x, bool_or(x % 2 = 0) OVER (ORDER BY x ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) FROM (VALUES (1), (3), (4), (5), (7)) AS t(x) ORDER BY x
+----
+1 false
+3 true
+4 true
+5 false
+7 false
+
+query ??
+SELECT bool_and(n < 5000), bool_or(s IS NULL AND n = 4998) FROM 'testdata/many_rows.parquet'
+----
+true true

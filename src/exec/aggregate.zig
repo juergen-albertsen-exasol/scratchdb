@@ -406,6 +406,87 @@ fn Avg(comptime T: type) type {
     };
 }
 
+/// Per group: count, mean and the sum of squared differences from the
+/// mean, by Welford's method; merged by Chan's formula (design D1 of
+/// statistical-aggregates).
+const Moments = struct {
+    count: std.ArrayList(i64) = .empty,
+    mean: std.ArrayList(f64) = .empty,
+    m2: std.ArrayList(f64) = .empty,
+
+    fn grow(s: *Moments, gpa: std.mem.Allocator, n: u32) error{OutOfMemory}!void {
+        const old = s.count.items.len;
+        try s.count.resize(gpa, n);
+        try s.mean.resize(gpa, n);
+        try s.m2.resize(gpa, n);
+        @memset(s.count.items[old..], 0);
+        @memset(s.mean.items[old..], 0);
+        @memset(s.m2.items[old..], 0);
+    }
+
+    fn deinit(s: *Moments, gpa: std.mem.Allocator) void {
+        s.count.deinit(gpa);
+        s.mean.deinit(gpa);
+        s.m2.deinit(gpa);
+    }
+
+    /// Adds `x` to group `g`; false when a finite input made the moments
+    /// infinite (overflow).
+    fn add(s: *Moments, g: u32, x: f64) bool {
+        const n = s.count.items[g] + 1;
+        const mean = s.mean.items[g];
+        const delta = x - mean;
+        const new_mean = mean + delta / @as(f64, @floatFromInt(n));
+        const m2 = s.m2.items[g] + delta * (x - new_mean);
+        s.count.items[g] = n;
+        s.mean.items[g] = new_mean;
+        s.m2.items[g] = m2;
+        return !std.math.isFinite(x) or (std.math.isFinite(new_mean) and std.math.isFinite(m2));
+    }
+
+    /// Merges group `x` of `f` into group `y`; false on overflow.
+    fn merge(s: *Moments, y: u32, f: *const Moments, x: u32) bool {
+        const nb = f.count.items[x];
+        if (nb == 0) return true;
+        const na = s.count.items[y];
+        if (na == 0) {
+            s.count.items[y] = nb;
+            s.mean.items[y] = f.mean.items[x];
+            s.m2.items[y] = f.m2.items[x];
+            return true;
+        }
+        const n = na + nb;
+        const fa: f64 = @floatFromInt(na);
+        const fb: f64 = @floatFromInt(nb);
+        const fnn: f64 = @floatFromInt(n);
+        const delta = f.mean.items[x] - s.mean.items[y];
+        const before = std.math.isFinite(s.m2.items[y]) and std.math.isFinite(f.m2.items[x]) and std.math.isFinite(delta);
+        s.mean.items[y] += delta * fb / fnn;
+        s.m2.items[y] += f.m2.items[x] + delta * delta * fa * fb / fnn;
+        s.count.items[y] = n;
+        return !before or (std.math.isFinite(s.mean.items[y]) and std.math.isFinite(s.m2.items[y]));
+    }
+
+    /// The statistic of `f` for group `g`, null with too few values.
+    fn result(s: *const Moments, f: bound.AggregateFunction, g: u32) ?f64 {
+        const n = s.count.items[g];
+        const sample = f == .var_samp or f == .stddev_samp;
+        if (n == 0 or (sample and n < 2)) return null;
+        const divisor: f64 = @floatFromInt(if (sample) n - 1 else n);
+        const v = s.m2.items[g] / divisor;
+        return if (f == .stddev_samp or f == .stddev_pop) @sqrt(v) else v;
+    }
+};
+
+/// The order a new value must have against the current one to replace it:
+/// `bool_and` is the minimum of booleans, `bool_or` the maximum.
+fn wanted(f: bound.AggregateFunction) std.math.Order {
+    return switch (f) {
+        .min, .bool_and => .lt,
+        else => .gt,
+    };
+}
+
 /// Per group: the sums of an interval's parts, unbounded until `finalize`
 /// checks them (design D8 of dates-and-times), and the count for `avg`.
 const IntervalSum = struct {
@@ -487,6 +568,8 @@ const State = struct {
         sum_double: Acc(f64),
         avg_decimal: Avg(i128),
         avg_double: Avg(f64),
+        /// The variances and standard deviations.
+        moments: Moments,
         /// `min`/`max` of integers, decimals and booleans, held as `i128`.
         min_max_int: Acc(i128),
         min_max_double: Acc(f64),
@@ -514,6 +597,8 @@ const State = struct {
                 else => .{ .sum_decimal = .{} },
             },
             .avg => if (arg_type == .interval) .{ .sum_interval = .{} } else if (arg_type == .double) .{ .avg_double = .{} } else .{ .avg_decimal = .{} },
+            .stddev_samp, .stddev_pop, .var_samp, .var_pop => .{ .moments = .{} },
+            .bool_and, .bool_or => .{ .min_max_int = .{} },
             .min, .max => switch (arg_type.physical()) {
                 .none => .min_max_null,
                 .f32, .f64 => .{ .min_max_double = .{} },
@@ -693,8 +778,16 @@ const State = struct {
                     avg.count.items[g] += 1;
                 }
             },
+            .moments => |*m| {
+                const v = &args[0];
+                const data = v.data.f64;
+                for (0..rows.count) |ii| {
+                    const r = rows.index(@intCast(ii));
+                    if (!m.add(ids[r], data[slot(v, r)])) return a.overflow(s.call);
+                }
+            },
             .min_max_int => |*acc| {
-                const want: std.math.Order = if (s.call.function == .min) .lt else .gt;
+                const want = wanted(s.call.function);
                 switch (args[0].data) {
                     inline .boolean, .i8, .i16, .i32, .i64, .i128 => |data| {
                         const v = &args[0];
@@ -712,7 +805,7 @@ const State = struct {
                 }
             },
             .min_max_double => |*acc| {
-                const want: std.math.Order = if (s.call.function == .min) .lt else .gt;
+                const want = wanted(s.call.function);
                 switch (args[0].data) {
                     // A REAL widens exactly; the result narrows back.
                     inline .f32, .f64 => |data| {
@@ -731,7 +824,7 @@ const State = struct {
                 }
             },
             .min_max_string => |*acc| {
-                const want: std.math.Order = if (s.call.function == .min) .lt else .gt;
+                const want = wanted(s.call.function);
                 const v = &args[0];
                 const data = v.data.string;
                 const storage = a.storage.allocator();
@@ -746,7 +839,7 @@ const State = struct {
                 }
             },
             .min_max_interval => |*acc| {
-                const want: std.math.Order = if (s.call.function == .min) .lt else .gt;
+                const want = wanted(s.call.function);
                 const v = &args[0];
                 const data = v.data.interval;
                 for (0..rows.count) |ii| {
@@ -840,9 +933,15 @@ const State = struct {
                     avg.count.items[y] = std.math.add(i64, avg.count.items[y], f.count.items[x]) catch return a.overflow(s.call);
                 }
             },
+            .moments => |*m| {
+                const f = &from.kind.moments;
+                for (src, dst) |x, y| {
+                    if (!m.merge(y, f, x)) return a.overflow(s.call);
+                }
+            },
             .min_max_int => |*acc| {
                 const f = &from.kind.min_max_int;
-                const want: std.math.Order = if (s.call.function == .min) .lt else .gt;
+                const want = wanted(s.call.function);
                 for (src, dst) |x, y| {
                     if (!f.seen.items[x]) continue;
                     if (!acc.seen.items[y] or std.math.order(f.value.items[x], acc.value.items[y]) == want) {
@@ -853,7 +952,7 @@ const State = struct {
             },
             .min_max_double => |*acc| {
                 const f = &from.kind.min_max_double;
-                const want: std.math.Order = if (s.call.function == .min) .lt else .gt;
+                const want = wanted(s.call.function);
                 for (src, dst) |x, y| {
                     if (!f.seen.items[x]) continue;
                     if (!acc.seen.items[y] or eval_mod.orderDouble(f.value.items[x], acc.value.items[y]) == want) {
@@ -864,7 +963,7 @@ const State = struct {
             },
             .min_max_string => |*acc| {
                 const f = &from.kind.min_max_string;
-                const want: std.math.Order = if (s.call.function == .min) .lt else .gt;
+                const want = wanted(s.call.function);
                 const storage = a.storage.allocator();
                 for (src, dst) |x, y| {
                     if (!f.seen.items[x]) continue;
@@ -877,7 +976,7 @@ const State = struct {
             },
             .min_max_interval => |*acc| {
                 const f = &from.kind.min_max_interval;
-                const want: std.math.Order = if (s.call.function == .min) .lt else .gt;
+                const want = wanted(s.call.function);
                 for (src, dst) |x, y| {
                     if (!f.seen.items[x]) continue;
                     if (!acc.seen.items[y] or types.interval.compare(f.value.items[x], acc.value.items[y]) == want) {
@@ -977,6 +1076,11 @@ const State = struct {
                 const count = avg.count.items[start + i];
                 if (count == 0) continue;
                 out.data.f64[i] = avg.sum.items[start + i] / @as(f64, @floatFromInt(count));
+                out.setValid(@intCast(i), true);
+            },
+            .moments => |*m| for (0..len) |i| {
+                const v = m.result(s.call.function, start + @as(u32, @intCast(i))) orelse continue;
+                out.data.f64[i] = v;
                 out.setValid(@intCast(i), true);
             },
             .min_max_int => |acc| for (0..len) |i| {
@@ -1153,6 +1257,18 @@ test "combine: every built-in state kind" {
     try expectCombine(.max, .real, .real, &.{.{ .double = @as(f32, 1.1) }}, &.{.{ .double = -0.5 }}, "1.1");
     try expectCombine(.min, .real, .real, &.{.{ .double = std.math.nan(f64) }}, &.{.{ .double = 2.5 }}, "2.5");
     try expectCombine(.max, .real, .real, &.{.{ .double = std.math.nan(f64) }}, &.{.{ .double = 2.5 }}, "NaN");
+    // Moments merged by Chan's formula (design D1 of statistical-aggregates).
+    const dbl = struct {
+        fn f(x: f64) types.Value {
+            return .{ .double = x };
+        }
+    }.f;
+    try expectCombine(.var_pop, .double, .double, &.{ dbl(1), dbl(2) }, &.{ dbl(3), dbl(4) }, "1.25");
+    try expectCombine(.var_samp, .double, .double, &.{ dbl(1), dbl(2) }, &.{ dbl(3), dbl(4), .null }, "1.6666666666666667");
+    try expectCombine(.stddev_pop, .double, .double, &.{dbl(5)}, &.{}, "0.0");
+    try expectCombine(.stddev_samp, .double, .double, &.{dbl(5)}, &.{.null}, "NULL");
+    try expectCombine(.bool_and, .boolean, .boolean, &.{.{ .boolean = true }}, &.{.{ .boolean = false }}, "false");
+    try expectCombine(.bool_or, .boolean, .boolean, &.{.{ .boolean = false }}, &.{ .{ .boolean = true }, .null }, "true");
 }
 
 test "combine: overflow is an execution error" {
@@ -1239,4 +1355,28 @@ test "grouping() has no state" {
     try st.update(a, 0, &.{try testVector(a, .bigint, &.{.{ .int = 1 }})}, &.{0});
     try testing.expectError(error.Sql, st.finalize(a, 0, 0, 1));
     try testing.expectEqual(types.Category.internal, d.category);
+}
+
+test "moments: merging agrees with adding one by one, and overflow is detected" {
+    var one: Moments = .{};
+    defer one.deinit(testing.allocator);
+    var parts: Moments = .{};
+    defer parts.deinit(testing.allocator);
+    try one.grow(testing.allocator, 1);
+    try parts.grow(testing.allocator, 3);
+    const xs = [_]f64{ 1e9 + 1, 1e9 + 2, 1e9 + 4, 1e9 + 8, 1e9 + 16 };
+    for (xs, 0..) |x, k| {
+        try testing.expect(one.add(0, x));
+        try testing.expect(parts.add(if (k < 2) 0 else 1, x));
+    }
+    try testing.expect(parts.merge(2, &parts, 0));
+    try testing.expect(parts.merge(2, &parts, 1));
+    const expected = one.result(.var_samp, 0).?;
+    try testing.expectApproxEqRel(expected, parts.result(.var_samp, 2).?, 1e-7);
+    try testing.expectApproxEqRel(@as(f64, 37.2), expected, 1e-7);
+    var big: Moments = .{};
+    defer big.deinit(testing.allocator);
+    try big.grow(testing.allocator, 1);
+    try testing.expect(big.add(0, 1e300));
+    try testing.expect(!big.add(0, -1e300));
 }

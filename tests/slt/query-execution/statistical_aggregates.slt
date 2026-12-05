@@ -1,0 +1,60 @@
+# spec: openspec/specs/query-execution/spec.md — Statistical aggregates
+
+# Scenario: Sample and population statistics
+query RRRRRRT
+SELECT stddev_samp(y), stddev(y), var_samp(y), variance(y), stddev_pop(y), var_pop(y), typeof(stddev(y)) FROM (VALUES (1), (2), (3), (4), (NULL)) AS t(y)
+----
+1.2909944487358056 1.2909944487358056 1.6666666666666667 1.6666666666666667 1.118033988749895 1.25 DOUBLE
+
+# Scenario: Few values
+query RRRR
+SELECT var_samp(y), var_pop(y), stddev_samp(y), stddev_pop(y) FROM (VALUES (5)) AS t(y)
+----
+NULL 0.0 NULL 0.0
+
+query RI
+SELECT var_pop(y), count(*) FROM (VALUES (5)) AS t(y) WHERE y > 5
+----
+NULL 0
+
+# Scenario: Per group, with DISTINCT and FILTER
+query IRRR
+SELECT g, var_pop(y), var_pop(DISTINCT y), var_samp(y) FILTER (WHERE y < 4) FROM (VALUES (1, 1), (1, 1), (1, 4), (2, 3)) AS t(g, y) GROUP BY g ORDER BY g
+----
+1 2.0 2.25 0.0
+2 0.0 0.0 NULL
+
+# Scenario: As window aggregates
+query IRR
+SELECT x, var_pop(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), stddev_samp(x) OVER () FROM (VALUES (1), (3), (5)) AS t(x) ORDER BY x
+----
+1 1.0 2.0
+3 2.6666666666666665 2.0
+5 1.0 2.0
+
+# Scenario: Invalid arguments and overflow
+query error Error \[type\]: .*var_pop
+SELECT var_pop('a' || 'b')
+
+query error Error \[type\]: .*stddev
+SELECT stddev(DATE '2024-01-01')
+
+query error Error \[execution\]: .*overflow
+SELECT var_pop(x) FROM (VALUES (CAST(1e300 AS DOUBLE)), (CAST(-1e300 AS DOUBLE))) AS t(x)
+
+# Decimals, a NULL literal, large values with a small spread.
+query RRR
+SELECT var_samp(x), var_pop(NULL), var_samp(x + 1000000000) FROM (VALUES (1.5), (2.5)) AS t(x)
+----
+0.5 NULL 0.5
+
+# A sliding frame over more rows than a batch agrees with the whole partition per window of 3.
+query I
+SELECT count(*) FROM (SELECT n, var_pop(n) OVER (ORDER BY n ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS v FROM 'testdata/many_rows.parquet') AS s WHERE n BETWEEN 1 AND 4998 AND abs(v - 0.6666666666666666) > 1e-9
+----
+0
+
+query RR
+SELECT round(stddev_pop(n), 6), round(var_samp(n), 3) FROM 'testdata/many_rows.parquet'
+----
+1443.375644 2083750.0

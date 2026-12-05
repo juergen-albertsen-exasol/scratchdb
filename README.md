@@ -10,7 +10,8 @@ to become a shippable product.
 
 Its target behavior is specified in `openspec/reference/`. It is at the beginning:
 `SELECT` and `VALUES` with `WHERE`, `GROUP BY` and `HAVING` (`count`,
-`sum`, `avg`, `min`, `max`, also with `DISTINCT` and `FILTER (WHERE ...)`;
+`sum`, `avg`, `min`, `max`, `stddev`, `variance` and their `_samp`/`_pop`
+forms, `bool_and`, `bool_or`, also with `DISTINCT` and `FILTER (WHERE ...)`;
 `GROUPING SETS`, `ROLLUP`, `CUBE` and `grouping()`; `GROUP BY ALL`),
 `SELECT DISTINCT` and `DISTINCT ON (...)`, `SELECT * EXCLUDE (...)` and
 `REPLACE (expr AS name)`, `ORDER BY` (also `ORDER BY ALL`), `LIMIT` and `OFFSET`, expressions over literals (including

@@ -3863,10 +3863,11 @@ const Binder = struct {
     }
 
     fn builtinAggregate(name: []const u8) ?bound.AggregateFunction {
-        const all = [_]bound.AggregateFunction{ .count, .sum, .avg, .min, .max, .grouping };
+        // In the order of `functions.aggregate_names`.
+        const all = [_]bound.AggregateFunction{ .count, .sum, .avg, .min, .max, .grouping, .stddev_samp, .stddev_samp, .stddev_pop, .var_samp, .var_samp, .var_pop, .bool_and, .bool_or };
         comptime std.debug.assert(all.len == functions.aggregate_names.len);
-        for (all) |f| {
-            if (std.ascii.eqlIgnoreCase(name, @tagName(f))) return f;
+        for (all, functions.aggregate_names) |f, n| {
+            if (std.ascii.eqlIgnoreCase(name, n)) return f;
         }
         return null;
     }
@@ -3965,6 +3966,22 @@ const Binder = struct {
             .min, .max => {
                 if (args[0].untyped) args[0] = try b.coerce(args[0], .varchar);
                 result = args[0].type;
+            },
+            .stddev_samp, .stddev_pop, .var_samp, .var_pop => {
+                // Computed in DOUBLE (design D1 of statistical-aggregates).
+                var a = args[0];
+                if (a.type == .null) a = try b.coerce(a, .double);
+                if (a.untyped or a.type.family() != .numeric or a.type == .added) {
+                    return b.d.fail(.type, "function {s} needs a numeric argument, not {f}", .{ c.name.value, if (a.untyped) SqlType.varchar else a.type });
+                }
+                args[0] = try b.coerce(a, .double);
+                result = .double;
+            },
+            .bool_and, .bool_or => {
+                const a = try b.booleanOperand(args[0]);
+                if (a.type != .boolean) return b.d.fail(.type, "function {s} needs a BOOLEAN argument, not {f}", .{ fname, a.type });
+                args[0] = a;
+                result = .boolean;
             },
             .external => |e| {
                 for (args, e.args) |*a, t| {
