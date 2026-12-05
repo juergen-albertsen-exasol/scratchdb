@@ -1,0 +1,3 @@
+# TPC-H queries scratchdb is known to fail (zig build conformance -- tpch).
+# One case per line, e.g. `q07  # wrong rounding of avg`; the list only
+# shrinks: a listed case that passes fails the run until it is removed.

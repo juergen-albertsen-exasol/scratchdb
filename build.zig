@@ -278,6 +278,18 @@ pub fn build(b: *std.Build) void {
     compat.step.dependOn(b.getInstallStep());
     b.step("compat", "Client compatibility tests over Flight SQL (needs uv, a JDK)").dependOn(&compat.step);
 
+    // zig build conformance: external conformance suites (TPC-H, ...);
+    // not in check. Runs its own ReleaseSafe build, since the suites read
+    // large generated data. Arguments after -- go to the runner (suite
+    // names, --sf, --query, --timeout).
+    const conformance_exe = addScratchdb(b, target, .safe, options, ext_options).exe;
+    const conformance = b.addSystemCommand(&.{ "uv", "run", "--quiet", "--script", "scripts/conformance.py", "--scratchdb" });
+    conformance.addArtifactArg(conformance_exe);
+    conformance.addPassthruArgs();
+    conformance.setCwd(b.path("."));
+    conformance.has_side_effects = true;
+    b.step("conformance", "External conformance suites, e.g. TPC-H (needs uv, network; -- [suite ...] [--sf N] [--query N])").dependOn(&conformance.step);
+
     // zig build fixtures: regenerate the Parquet fixtures in testdata/ (needs
     // uv; not in check, the generated files are committed).
     const fixtures = b.addSystemCommand(&.{ "uv", "run", "--quiet", "--script", "scripts/fixtures.py", "testdata" });
