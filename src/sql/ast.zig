@@ -114,7 +114,10 @@ pub const Expr = struct {
         /// or after the closing parenthesis. `filter` is the condition of
         /// `FILTER (WHERE condition)` after the closing parenthesis (and
         /// before `OVER`); the span then reaches its closing parenthesis.
-        call: struct { name: Name, args: []const *const Expr, star: bool, distinct: bool = false, all: bool = false, over: ?*const Over = null, nulls: Nulls = .default, filter: ?*const Expr = null },
+        /// `order_by`: `ORDER BY` after the last argument, inside the
+        /// parentheses; `within_group`: `WITHIN GROUP (ORDER BY ...)` after
+        /// them (design D5 of ordered-aggregates).
+        call: struct { name: Name, args: []const *const Expr, star: bool, distinct: bool = false, all: bool = false, over: ?*const Over = null, nulls: Nulls = .default, filter: ?*const Expr = null, order_by: []const OrderItem = &.{}, within_group: []const OrderItem = &.{} },
         /// `operand [NOT] BETWEEN low AND high`.
         between: struct { operand: *const Expr, low: *const Expr, high: *const Expr, negated: bool },
         /// `operand [NOT] LIKE|ILIKE pattern [ESCAPE escape]`.

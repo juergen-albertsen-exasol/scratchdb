@@ -538,7 +538,9 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    else an expression (`(a + b) * 2`). `ORDER BY ALL` is
    `Query.order_all`. A call's `FILTER (WHERE ...)` (`call.filter`) comes
    after `)` or `IGNORE NULLS` and before `OVER`, only when `(` follows
-   `filter`, so `count(*) filter` keeps it as an alias. `SELECT DISTINCT
+   `filter`, so `count(*) filter` keeps it as an alias. `ORDER BY` after a call's last argument fills
+   `call.order_by`; `WITHIN GROUP (ORDER BY ...)` after `)` (only before
+   `GROUP (`, so `within` stays a name) fills `call.within_group`. `SELECT DISTINCT
    ON (...)` fills `Select.distinct_on` (`distinct` stays false);
    `QUALIFY` comes after `WINDOW` (`Select.qualify`). A star (`*`, `t.*`)
    carries `ast.StarModifiers`: `EXCLUDE` names (`ast.ColumnName`,
@@ -840,7 +842,17 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    get it too), and a `grouping` call has no state; the variances and
    standard deviations share one `Moments` state (count, mean, `m2`:
    Welford's update, Chan's merge, over `DOUBLE`), and `bool_and`/`bool_or`
-   are the minimum and maximum of booleans (`wanted` gives the direction).
+   are the minimum and maximum of booleans (`wanted` gives the direction). An
+   aggregate's `ORDER BY` keys are arguments (`AggregateCall.order_by`
+   indexes `args`, keys not among them appended by `Binder.withOrder`;
+   only `string_agg` keeps them), and `AggregateCall.required` says which
+   leading arguments drop a row when NULL. `string_agg` without keys
+   appends to one string per group (`Concat`); with keys, and for
+   `percentile_cont`/`percentile_disc`/`median` (`percentileSignature`:
+   `args` are the value and the constant fraction), `Ordered` keeps every
+   row and sorts them by group, keys and arrival at the first `finalize`.
+   The window runs `string_agg` over sliding frames on the per-row path
+   (as `DISTINCT`), since tree nodes and rows are fed out of order.
    Its `finish` pushes
    one row per group, set by set (keys outside the set NULL, `grouping()`
    a constant per set), into a stage of `HAVING` and projection, followed

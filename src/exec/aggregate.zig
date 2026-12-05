@@ -26,6 +26,7 @@ const vector = @import("vector.zig");
 const eval_mod = @import("eval.zig");
 const hash = @import("hash.zig");
 const external = @import("external.zig");
+const sort = @import("sort.zig");
 const abi = @import("../plan/functions.zig").abi;
 const Vector = vector.Vector;
 const Batch = vector.Batch;
@@ -90,6 +91,10 @@ pub const States = struct {
     /// The sources stay as they are. Never for `DISTINCT` calls.
     pub fn combine(st: *States, ba: std.mem.Allocator, i: usize, from: *const States, src: []const u32, dst: []const u32) Error!void {
         return st.states[i].combine(st, ba, &from.states[i], src, dst);
+    }
+
+    fn tooLong(st: *const States, call: *const bound.AggregateCall) Error {
+        return st.d.fail(.execution, "{s}: the result is too long (more than 1 GiB) in {s}", .{ call.function.name(), call.span.text(st.text) });
     }
 
     fn overflow(st: *const States, call: *const bound.AggregateCall) Error {
@@ -478,6 +483,127 @@ const Moments = struct {
     }
 };
 
+/// The rows of an aggregate whose result depends on their order
+/// (`string_agg` with `ORDER BY`, the percentiles, `median`): every row is
+/// kept with its group, and sorted by group, keys and arrival before the
+/// first `finalize` after an update (design D3 of ordered-aggregates).
+const Ordered = struct {
+    const Ref = struct { group: u32, chunk: u32, row: u32 };
+
+    /// Copies of the arguments, in the aggregation's storage.
+    chunks: std.ArrayList([]Vector) = .empty,
+    refs: std.ArrayList(Ref) = .empty,
+    groups: u32 = 0,
+    /// After sorting: where each group's rows start (`groups + 1` entries).
+    starts: std.ArrayList(u32) = .empty,
+    sorted: bool = false,
+
+    fn grow(s: *Ordered, gpa: std.mem.Allocator, n: u32) error{OutOfMemory}!void {
+        _ = gpa;
+        s.groups = n;
+        s.sorted = false;
+    }
+
+    fn deinit(s: *Ordered, gpa: std.mem.Allocator) void {
+        s.chunks.deinit(gpa);
+        s.refs.deinit(gpa);
+        s.starts.deinit(gpa);
+    }
+
+    fn add(s: *Ordered, gpa: std.mem.Allocator, storage: std.mem.Allocator, call: *const bound.AggregateCall, args: []const Vector, rows: Rows, ids: []const u32) Error!void {
+        const arg_types = try storage.alloc(SqlType, call.args.len);
+        for (arg_types, call.args) |*t, e| t.* = e.type;
+        const copy = try sort.copyRows(storage, arg_types, args, rows.count, rows.sel);
+        const chunk: u32 = @intCast(s.chunks.items.len);
+        try s.chunks.append(gpa, copy);
+        try s.refs.ensureUnusedCapacity(gpa, rows.count);
+        for (0..rows.count) |i| {
+            s.refs.appendAssumeCapacity(.{ .group = ids[rows.index(@intCast(i))], .chunk = chunk, .row = @intCast(i) });
+        }
+        s.sorted = false;
+    }
+
+    const Context = struct { s: *const Ordered, order: []const bound.AggregateOrder };
+
+    fn lessThan(c: Context, x: Ref, y: Ref) bool {
+        if (x.group != y.group) return x.group < y.group;
+        for (c.order) |k| {
+            const a = &c.s.chunks.items[x.chunk][k.arg];
+            const b = &c.s.chunks.items[y.chunk][k.arg];
+            const av = a.isValid(x.row);
+            const bv = b.isValid(y.row);
+            if (!av or !bv) {
+                if (av == bv) continue;
+                return !av == k.nulls_first;
+            }
+            var ord = sort.orderAt(a, x.row, b, y.row);
+            if (k.descending) ord = ord.invert();
+            if (ord != .eq) return ord == .lt;
+        }
+        if (x.chunk != y.chunk) return x.chunk < y.chunk;
+        return x.row < y.row;
+    }
+
+    fn ensureSorted(s: *Ordered, gpa: std.mem.Allocator, order: []const bound.AggregateOrder) error{OutOfMemory}!void {
+        if (s.sorted) return;
+        std.sort.pdq(Ref, s.refs.items, Context{ .s = s, .order = order }, lessThan);
+        try s.starts.resize(gpa, s.groups + 1);
+        @memset(s.starts.items, 0);
+        for (s.refs.items) |r| s.starts.items[r.group + 1] += 1;
+        for (1..s.starts.items.len) |i| s.starts.items[i] += s.starts.items[i - 1];
+        s.sorted = true;
+    }
+
+    fn rowsOf(s: *const Ordered, g: u32) []const Ref {
+        return s.refs.items[s.starts.items[g]..s.starts.items[g + 1]];
+    }
+
+    fn value(s: *const Ordered, r: Ref, arg: u32) types.Value {
+        return s.chunks.items[r.chunk][arg].get(r.row);
+    }
+};
+
+/// Appends `sep` (unless `cur` is empty) and `x` to `cur`, growing its
+/// buffer in `storage` by doubling; false when the result would pass the
+/// longest string.
+fn appendString(storage: std.mem.Allocator, cur: *OwnedString, sep: []const u8, x: []const u8) error{OutOfMemory}!bool {
+    const add = (if (cur.len > 0) sep.len else 0) + x.len;
+    const need = @as(usize, cur.len) + add;
+    if (need > types.utf8.max_len) return false;
+    if (need > cur.cap) {
+        const cap: u32 = @intCast(@min(@max(need * 2, 16), types.utf8.max_len));
+        const buf = try storage.alloc(u8, cap);
+        if (cur.len > 0) @memcpy(buf[0..cur.len], cur.slice());
+        cur.ptr = buf.ptr;
+        cur.cap = cap;
+    }
+    const p = cur.ptr.?;
+    var at: usize = cur.len;
+    if (cur.len > 0) {
+        @memcpy(p[at .. at + sep.len], sep);
+        at += sep.len;
+    }
+    @memcpy(p[at .. at + x.len], x);
+    cur.len = @intCast(need);
+    return true;
+}
+
+/// `string_agg` without `ORDER BY`: the text per group, and the
+/// separator, a constant (design D2 of ordered-aggregates) copied from the
+/// first row (window inputs make it a column).
+const Concat = struct {
+    acc: Acc(OwnedString) = .{},
+    sep: []const u8 = "",
+
+    fn grow(s: *Concat, gpa: std.mem.Allocator, n: u32) error{OutOfMemory}!void {
+        try s.acc.grow(gpa, n);
+    }
+
+    fn deinit(s: *Concat, gpa: std.mem.Allocator) void {
+        s.acc.deinit(gpa);
+    }
+};
+
 /// The order a new value must have against the current one to replace it:
 /// `bool_and` is the minimum of booleans, `bool_or` the maximum.
 fn wanted(f: bound.AggregateFunction) std.math.Order {
@@ -570,6 +696,10 @@ const State = struct {
         avg_double: Avg(f64),
         /// The variances and standard deviations.
         moments: Moments,
+        /// `string_agg` without `ORDER BY`: the text so far per group.
+        concat: Concat,
+        /// Aggregates over sorted rows.
+        ordered: Ordered,
         /// `min`/`max` of integers, decimals and booleans, held as `i128`.
         min_max_int: Acc(i128),
         min_max_double: Acc(f64),
@@ -599,6 +729,8 @@ const State = struct {
             .avg => if (arg_type == .interval) .{ .sum_interval = .{} } else if (arg_type == .double) .{ .avg_double = .{} } else .{ .avg_decimal = .{} },
             .stddev_samp, .stddev_pop, .var_samp, .var_pop => .{ .moments = .{} },
             .bool_and, .bool_or => .{ .min_max_int = .{} },
+            .string_agg => if (call.order_by.len == 0) .{ .concat = .{} } else .{ .ordered = .{} },
+            .percentile_cont, .percentile_disc, .median => .{ .ordered = .{} },
             .min, .max => switch (arg_type.physical()) {
                 .none => .min_max_null,
                 .f32, .f64 => .{ .min_max_double = .{} },
@@ -703,7 +835,8 @@ const State = struct {
         if (s.call.distinct) {
             rows = try s.distinctRows(a.gpa, ba, args, ids, receive_nulls);
         } else if (!receive_nulls and args.len > 0) {
-            rows = try validRows(ba, args, n);
+            // A NULL `ORDER BY` key keeps its row (design D1 of ordered-aggregates).
+            rows = try validRows(ba, args[0..@min(args.len, s.call.required orelse args.len)], n);
         }
         if (rows.count == 0) return;
         switch (s.kind) {
@@ -777,6 +910,29 @@ const State = struct {
                     avg.sum.items[g] = sum;
                     avg.count.items[g] += 1;
                 }
+            },
+            .concat => |*cat| {
+                const storage = a.storage.allocator();
+                cat.sep = try storage.dupe(u8, args[1].get(rows.index(0)).varchar);
+                const sep = cat.sep;
+                const acc = &cat.acc;
+                for (0..rows.count) |ii| {
+                    const r = rows.index(@intCast(ii));
+                    const g = ids[r];
+                    const x = args[0].get(r).varchar;
+                    if (!try appendString(storage, &acc.value.items[g], if (acc.seen.items[g]) sep else "", x)) return a.tooLong(s.call);
+                    acc.seen.items[g] = true;
+                }
+            },
+            .ordered => |*o| {
+                if (s.call.function != .string_agg) {
+                    // A fraction that was not constant when binding.
+                    for (0..rows.count) |ii| {
+                        const v = args[1].get(rows.index(@intCast(ii))).double;
+                        if (!(v >= 0 and v <= 1)) return a.d.fail(.execution, "percentile value {d} is not between 0 and 1", .{v});
+                    }
+                }
+                try o.add(a.gpa, a.storage.allocator(), s.call, args, rows, ids);
             },
             .moments => |*m| {
                 const v = &args[0];
@@ -933,6 +1089,19 @@ const State = struct {
                     avg.count.items[y] = std.math.add(i64, avg.count.items[y], f.count.items[x]) catch return a.overflow(s.call);
                 }
             },
+            .concat => |*cat| {
+                const f = &from.kind.concat.acc;
+                const storage = a.storage.allocator();
+                const sep = from.kind.concat.sep;
+                const acc = &cat.acc;
+                for (src, dst) |x, y| {
+                    if (!f.seen.items[x]) continue;
+                    const text = f.value.items[x].slice();
+                    if (!try appendString(storage, &acc.value.items[y], if (acc.seen.items[y]) sep else "", text)) return a.tooLong(s.call);
+                    acc.seen.items[y] = true;
+                }
+            },
+            .ordered => return a.d.fail(.internal, "{s} cannot combine groups", .{s.call.function.name()}),
             .moments => |*m| {
                 const f = &from.kind.moments;
                 for (src, dst) |x, y| {
@@ -1077,6 +1246,45 @@ const State = struct {
                 if (count == 0) continue;
                 out.data.f64[i] = avg.sum.items[start + i] / @as(f64, @floatFromInt(count));
                 out.setValid(@intCast(i), true);
+            },
+            .concat => |cat| for (0..len) |i| {
+                const acc = cat.acc;
+                if (!acc.seen.items[start + i]) continue;
+                try out.set(ba, @intCast(i), .{ .varchar = acc.value.items[start + i].slice() });
+            },
+            .ordered => |*o| {
+                try o.ensureSorted(a.gpa, s.call.order_by);
+                for (0..len) |i| {
+                    const refs = o.rowsOf(start + @as(u32, @intCast(i)));
+                    if (refs.len == 0) continue;
+                    const result: types.Value = switch (s.call.function) {
+                        .string_agg => blk: {
+                            const sep = o.value(refs[0], 1).varchar;
+                            var text: OwnedString = .{};
+                            for (refs) |r| {
+                                if (!try appendString(ba, &text, sep, o.value(r, 0).varchar)) return a.tooLong(s.call);
+                            }
+                            break :blk .{ .varchar = text.slice() };
+                        },
+                        .percentile_disc => blk: {
+                            const fraction = o.value(refs[0], 1).double;
+                            const n: f64 = @floatFromInt(refs.len);
+                            const k: usize = @intFromFloat(@max(@ceil(fraction * n), 1));
+                            break :blk o.value(refs[@min(k, refs.len) - 1], 0);
+                        },
+                        else => blk: {
+                            // Interpolated (percentile_cont, median).
+                            const fraction = o.value(refs[0], 1).double;
+                            const p = fraction * @as(f64, @floatFromInt(refs.len - 1));
+                            const lo: usize = @intFromFloat(@floor(p));
+                            const hi: usize = @intFromFloat(@ceil(p));
+                            const vlo = o.value(refs[lo], 0).double;
+                            const vhi = o.value(refs[hi], 0).double;
+                            break :blk .{ .double = if (lo == hi) vlo else vlo + (p - @floor(p)) * (vhi - vlo) };
+                        },
+                    };
+                    try out.set(ba, @intCast(i), result);
+                }
             },
             .moments => |*m| for (0..len) |i| {
                 const v = m.result(s.call.function, start + @as(u32, @intCast(i))) orelse continue;
@@ -1379,4 +1587,54 @@ test "moments: merging agrees with adding one by one, and overflow is detected" 
     try big.grow(testing.allocator, 1);
     try testing.expect(big.add(0, 1e300));
     try testing.expect(!big.add(0, -1e300));
+}
+
+test "appendString: separators between values, the length limit" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var s: OwnedString = .{};
+    for ([_][]const u8{ "a", "", "bcd", "a long value that makes the buffer grow twice" }) |x| try testing.expect(try appendString(a, &s, ", ", x));
+    try testing.expectEqualStrings("a, , bcd, a long value that makes the buffer grow twice", s.slice());
+    var big: OwnedString = .{ .ptr = s.ptr, .len = types.utf8.max_len - 1, .cap = s.cap };
+    try testing.expect(!try appendString(a, &big, ",", "x"));
+}
+
+test "ordered state: rows sorted per group by key and arrival; percentiles" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    const x: bound.Expr = .{ .type = .double, .span = zero_span, .kind = .{ .column = 0 } };
+    const fraction: bound.Expr = .{ .type = .double, .span = zero_span, .kind = .{ .column = 1 } };
+    const args = [_]*const bound.Expr{ &x, &fraction };
+    const order = [_]bound.AggregateOrder{.{ .arg = 0, .descending = false, .nulls_first = false }};
+    const calls = [_]bound.AggregateCall{
+        .{ .function = .percentile_cont, .args = &args, .distinct = false, .type = .double, .span = zero_span, .order_by = &order, .required = 2 },
+        .{ .function = .percentile_disc, .args = &args, .distinct = false, .type = .double, .span = zero_span, .order_by = &order, .required = 2 },
+    };
+    var st = try States.init(testing.allocator, &calls, "", &d);
+    defer st.deinit();
+    try st.grow(a, 2);
+    const dbl = struct {
+        fn f(v: f64) types.Value {
+            return .{ .double = v };
+        }
+    }.f;
+    const xs = try testVector(a, .double, &.{ dbl(4), dbl(1), .null, dbl(3), dbl(9) });
+    const fs = try testVector(a, .double, &.{ dbl(0.5), dbl(0.5), dbl(0.5), dbl(0.5), dbl(0.5) });
+    const ids = [_]u32{ 0, 0, 0, 0, 1 };
+    for (0..2) |k| try st.update(a, @intCast(k), &.{ xs, fs }, &ids);
+    // A second batch after a finalize sorts again.
+    const first = try st.finalize(a, 0, 0, 2);
+    try testing.expectEqualStrings("3.0", try resultText(a, &first, 0, .double));
+    const more = try testVector(a, .double, &.{dbl(2)});
+    const more_f = try testVector(a, .double, &.{dbl(0.5)});
+    for (0..2) |k| try st.update(a, @intCast(k), &.{ more, more_f }, &.{0});
+    const cont = try st.finalize(a, 0, 0, 2);
+    const disc = try st.finalize(a, 1, 0, 2);
+    try testing.expectEqualStrings("2.5", try resultText(a, &cont, 0, .double));
+    try testing.expectEqualStrings("2.0", try resultText(a, &disc, 0, .double));
+    try testing.expectEqualStrings("9.0", try resultText(a, &cont, 1, .double));
+    try testing.expectError(error.Sql, st.combine(a, 0, &st, &.{0}, &.{1}));
 }

@@ -3444,11 +3444,12 @@ const Binder = struct {
         }
         if (c.nulls != .default) return b.nullsError(c);
         if (builtinAggregate(fname)) |f| return b.aggregateCall(f, c, scope, span);
-        if (c.filter != null) {
+        if (c.within_group.len > 0) return b.d.fail(.binding, "WITHIN GROUP is only allowed with percentile_cont and percentile_disc: {s}", .{fname});
+        if (c.filter != null or c.order_by.len > 0) {
             if (b.env.functions) |registry| {
                 if (registry.lookup(fname)) |f| if (f.kind == .aggregate) return b.aggregateCall(.{ .external = f }, c, scope, span);
             }
-            return b.d.fail(.binding, "FILTER is only allowed with aggregate functions: {s}", .{fname});
+            return b.d.fail(.binding, "{s} is only allowed with aggregate functions: {s}", .{ if (c.filter != null) "FILTER" else "ORDER BY inside a call", fname });
         }
         // `f` null: folded at bind time.
         // `args`: the kinds of the arguments (the last repeats) of
@@ -3864,7 +3865,7 @@ const Binder = struct {
 
     fn builtinAggregate(name: []const u8) ?bound.AggregateFunction {
         // In the order of `functions.aggregate_names`.
-        const all = [_]bound.AggregateFunction{ .count, .sum, .avg, .min, .max, .grouping, .stddev_samp, .stddev_samp, .stddev_pop, .var_samp, .var_samp, .var_pop, .bool_and, .bool_or };
+        const all = [_]bound.AggregateFunction{ .count, .sum, .avg, .min, .max, .grouping, .stddev_samp, .stddev_samp, .stddev_pop, .var_samp, .var_samp, .var_pop, .bool_and, .bool_or, .string_agg, .percentile_cont, .percentile_disc, .median };
         comptime std.debug.assert(all.len == functions.aggregate_names.len);
         for (all, functions.aggregate_names) |f, n| {
             if (std.ascii.eqlIgnoreCase(name, n)) return f;
@@ -3910,8 +3911,13 @@ const Binder = struct {
         var f = f_in;
         const fname = f.name();
         if (f == .grouping) return b.groupingSignature(c, scope, span);
+        // Ordered-set aggregates (design D4, D5 of ordered-aggregates).
+        if (f == .percentile_cont or f == .percentile_disc) return b.percentileSignature(f, c, scope, span);
+        if (c.within_group.len > 0) return b.d.fail(.binding, "WITHIN GROUP is only allowed with percentile_cont and percentile_disc: {s}", .{b.spanText(span)});
+        if (c.order_by.len > 0 and f == .external) return b.d.fail(.binding, "ORDER BY inside a call is not allowed with extension aggregates: {s}", .{b.spanText(span)});
         const arity: usize = switch (f) {
             .external => |e| e.args.len,
+            .string_agg => 2,
             else => 1,
         };
         if (c.star) {
@@ -3977,6 +3983,25 @@ const Binder = struct {
                 args[0] = try b.coerce(a, .double);
                 result = .double;
             },
+            .median => {
+                args[0] = try b.coerce(try b.numericAggregateArgument(args[0], fname), .double);
+                const half = try b.constant(.double, .{ .double = 0.5 }, span);
+                return b.withOrder(.{ .function = f, .args = try b.arena.dupe(*const bound.Expr, &.{ args[0], half }), .distinct = c.distinct, .filter = filter, .type = .double, .span = span, .order_by = try b.arena.dupe(bound.AggregateOrder, &.{.{ .arg = 0, .descending = false, .nulls_first = false }}), .required = 2 }, c, scope);
+            },
+            .string_agg => {
+                // The value as its text, a constant separator (design D2 of
+                // ordered-aggregates).
+                if (args[0].untyped) args[0] = try b.coerce(args[0], .varchar);
+                if (args[0].type != .varchar) args[0] = try b.coerce(args[0], .varchar);
+                var sep = args[1];
+                if (sep.untyped or sep.type == .null) sep = try b.coerce(sep, .varchar);
+                if (sep.kind != .constant) return b.d.fail(.binding, "string_agg needs a constant separator, not {s}", .{b.spanText(sep.span)});
+                if (sep.type != .varchar) return b.d.fail(.type, "string_agg needs a VARCHAR separator, not {f}", .{sep.type});
+                if (sep.kind.constant == .null) sep = try b.constant(.varchar, .{ .varchar = "" }, sep.span);
+                args[1] = sep;
+                return b.withOrder(.{ .function = f, .args = args, .distinct = c.distinct, .filter = filter, .type = .varchar, .span = span, .required = 1 }, c, scope);
+            },
+            .percentile_cont, .percentile_disc => unreachable, // bound by percentileSignature
             .bool_and, .bool_or => {
                 const a = try b.booleanOperand(args[0]);
                 if (a.type != .boolean) return b.d.fail(.type, "function {s} needs a BOOLEAN argument, not {f}", .{ fname, a.type });
@@ -3994,7 +4019,80 @@ const Binder = struct {
             },
             .grouping => unreachable, // bound by groupingSignature
         }
-        return .{ .function = f, .args = args, .distinct = c.distinct, .filter = filter, .type = result, .span = span };
+        return b.withOrder(.{ .function = f, .args = args, .distinct = c.distinct, .filter = filter, .type = result, .span = span }, c, scope);
+    }
+
+    /// Binds the keys of `ORDER BY` inside the call (design D1 of
+    /// ordered-aggregates): a key equal to an argument names it, any other
+    /// is appended to the arguments (refused with `DISTINCT`). Only
+    /// `string_agg` keeps them; the other aggregates do not depend on the
+    /// order, so their keys are bound for their errors and dropped.
+    fn withOrder(b: *Binder, agg_in: bound.AggregateCall, c: AstCall, scope: Scope) Error!bound.AggregateCall {
+        var agg = agg_in;
+        if (c.order_by.len == 0) return agg;
+        var args: std.ArrayList(*const bound.Expr) = .empty;
+        try args.appendSlice(b.arena, agg.args);
+        var order: std.ArrayList(bound.AggregateOrder) = .empty;
+        for (c.order_by) |item| {
+            var key = try b.expr(item.expr, scope);
+            if (key.untyped) key = try b.coerce(key, .varchar);
+            try b.refuseList(key.type, "ordering", item.span);
+            const arg: u32 = for (args.items, 0..) |a, i| {
+                if (bound.sameExpr(a, key)) break @intCast(i);
+            } else blk: {
+                if (agg.distinct) {
+                    return b.d.failHint(.binding, "in an aggregate with DISTINCT, the ORDER BY key {s} must be one of its arguments", .{b.spanText(item.span)}, "order by the aggregated value", .{});
+                }
+                try args.append(b.arena, key);
+                break :blk @intCast(args.items.len - 1);
+            };
+            try order.append(b.arena, .{ .arg = arg, .descending = item.descending, .nulls_first = item.nulls_first orelse false });
+        }
+        if (agg.function != .string_agg) return agg;
+        agg.args = args.items;
+        agg.order_by = order.items;
+        return agg;
+    }
+
+    /// A numeric argument of an aggregate computed in `DOUBLE`.
+    fn numericAggregateArgument(b: *Binder, a_in: *const bound.Expr, name: []const u8) Error!*const bound.Expr {
+        var a = a_in;
+        if (a.type == .null) a = try b.coerce(a, .double);
+        if (a.untyped or a.type.family() != .numeric or a.type == .added) {
+            return b.d.fail(.type, "function {s} needs a numeric argument, not {f}", .{ name, if (a.untyped) SqlType.varchar else a.type });
+        }
+        return a;
+    }
+
+    /// `percentile_cont(f)` and `percentile_disc(f)` `WITHIN GROUP (ORDER BY
+    /// x)` (design D3, D4 of ordered-aggregates): `args` are `x` and the
+    /// fraction, a constant `DOUBLE`.
+    fn percentileSignature(b: *Binder, f: bound.AggregateFunction, c: AstCall, scope: Scope, span: ast.Span) Error!bound.AggregateCall {
+        const fname = f.name();
+        if (c.within_group.len == 0) return b.d.failHint(.binding, "{s} needs WITHIN GROUP (ORDER BY ...)", .{fname}, "write {s}(0.5) WITHIN GROUP (ORDER BY x)", .{fname});
+        if (c.within_group.len != 1) return b.d.fail(.binding, "WITHIN GROUP of {s} takes exactly one ORDER BY key", .{fname});
+        if (c.order_by.len > 0) return b.d.fail(.binding, "{s} takes its order in WITHIN GROUP, not inside the call", .{fname});
+        if (c.star or c.args.len != 1) return b.d.fail(.binding, "function {s} takes 1 argument", .{fname});
+        if (c.distinct or c.all) return b.d.fail(.binding, "{s} cannot take DISTINCT or ALL: {s}", .{ fname, b.spanText(span) });
+        var fraction = try b.constantExpr(c.args[0], "the fraction of a percentile", "the fraction");
+        if (fraction.untyped or fraction.type == .null) fraction = try b.coerce(fraction, .double);
+        if (fraction.type.family() != .numeric or fraction.type == .added) {
+            return b.d.fail(.type, "the fraction of {s} must be numeric, not {f}", .{ fname, fraction.type });
+        }
+        fraction = try b.coerce(fraction, .double);
+        if (fraction.kind == .constant and fraction.kind.constant != .null) {
+            const v = fraction.kind.constant.double;
+            if (!(v >= 0 and v <= 1)) return b.d.fail(.execution, "percentile value {d} is not between 0 and 1", .{v});
+        }
+        const key = c.within_group[0];
+        var x = try b.expr(key.expr, scope);
+        const filter = try b.filterCondition(c, scope);
+        try b.refuseList(x.type, "ordering", key.span);
+        if (f == .percentile_cont) {
+            x = try b.coerce(try b.numericAggregateArgument(x, fname), .double);
+        } else if (x.untyped) x = try b.coerce(x, .varchar);
+        const order = try b.arena.dupe(bound.AggregateOrder, &.{.{ .arg = 0, .descending = key.descending, .nulls_first = key.nulls_first orelse false }});
+        return .{ .function = f, .args = try b.arena.dupe(*const bound.Expr, &.{ x, fraction }), .distinct = false, .filter = filter, .type = if (f == .percentile_cont) .double else x.type, .span = span, .order_by = order, .required = 2 };
     }
 
     /// The condition of `FILTER (WHERE ...)` (design D5 of
@@ -4057,6 +4155,12 @@ const Binder = struct {
             .nested => return b.d.fail(.binding, "window function calls cannot be nested: {s}", .{b.spanText(span)}),
         };
         const over = try b.resolveOver(over_in, b.windows);
+        if (c.order_by.len > 0) return b.d.fail(.binding, "ORDER BY inside a call is not allowed with OVER: {s}", .{b.spanText(span)});
+        if (builtinAggregate(c.name.value)) |f| switch (f) {
+            .percentile_cont, .percentile_disc, .median => return b.d.fail(.binding, "{s} is not supported as a window function: {s}", .{ c.name.value, b.spanText(span) }),
+            else => {},
+        };
+        if (c.within_group.len > 0) return b.d.fail(.binding, "WITHIN GROUP is not allowed with OVER: {s}", .{b.spanText(span)});
         if (c.nulls != .default) {
             const f = windowFunction(c.name.value) orelse return b.nullsError(c);
             switch (f) {
@@ -6384,4 +6488,35 @@ test "math functions: result types of rounding, mod as %, log(x) as log10 (desig
     try expectError("SELECT round(1, 0.5)", .type, &.{ "round", "decimal places" });
     try expectError("SELECT sqrt(DATE '2024-01-01')", .type, &.{ "sqrt", "numeric" });
     try expectError("SELECT greatest(1, 'a' || 'b')", .type, &.{"greatest"});
+}
+
+test "ordered aggregates: keys name arguments or are appended; others drop them (design D1 of ordered-aggregates)" {
+    const r = try bindSql("SELECT string_agg(x, ',' ORDER BY x DESC), string_agg(x, ',' ORDER BY y NULLS FIRST), sum(y ORDER BY x), percentile_disc(0.25) WITHIN GROUP (ORDER BY x DESC), median(y), string_agg(x, ',' ORDER BY x) FROM (VALUES ('a', 1)) AS t(x, y)");
+    defer freeBound(r);
+    const aggs = r.plan.?.query.aggregation.?.aggregates;
+    try testing.expectEqual(6, aggs.len);
+    // A key equal to the value names it.
+    try testing.expectEqual(2, aggs[0].args.len);
+    try testing.expectEqual(0, aggs[0].order_by[0].arg);
+    try testing.expect(aggs[0].order_by[0].descending);
+    try testing.expectEqual(1, aggs[0].required.?);
+    // Another key is appended.
+    try testing.expectEqual(3, aggs[1].args.len);
+    try testing.expectEqual(2, aggs[1].order_by[0].arg);
+    try testing.expect(aggs[1].order_by[0].nulls_first);
+    // sum keeps no keys.
+    try testing.expectEqual(1, aggs[2].args.len);
+    try testing.expectEqual(0, aggs[2].order_by.len);
+    // The percentile: the value, then the fraction.
+    try testing.expectEqual(2, aggs[3].args.len);
+    try testing.expect(aggs[3].order_by[0].descending);
+    try testing.expect(aggs[3].type == .varchar);
+    try testing.expect(aggs[4].args[1].kind.constant.double == 0.5);
+    try testing.expect(aggs[4].type == .double);
+    // The same call in another direction is another call.
+    try testing.expect(!aggs[0].same(aggs[5]));
+    try expectError("SELECT string_agg(DISTINCT x, ',' ORDER BY y) FROM (VALUES ('a', 1)) AS t(x, y)", .binding, &.{ "DISTINCT", "ORDER BY" });
+    try expectError("SELECT percentile_cont(0.5) FROM (VALUES (1)) AS t(x)", .binding, &.{"WITHIN GROUP"});
+    try expectError("SELECT percentile_cont(2) WITHIN GROUP (ORDER BY x) FROM (VALUES (1)) AS t(x)", .execution, &.{"between 0 and 1"});
+    try expectError("SELECT string_agg(x, x) FROM (VALUES ('a')) AS t(x)", .binding, &.{"separator"});
 }

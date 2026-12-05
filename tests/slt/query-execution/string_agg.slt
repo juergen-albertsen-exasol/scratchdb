@@ -1,0 +1,59 @@
+# spec: openspec/specs/query-execution/spec.md — string_agg
+
+# Scenario: Concatenating per group
+query IT
+SELECT g, string_agg(x, ', ' ORDER BY x) FROM (VALUES (1, 'b'), (1, 'a'), (1, NULL), (2, 'c'), (3, NULL)) AS t(g, x) GROUP BY g ORDER BY g
+----
+1 a, b
+2 c
+3 NULL
+
+# Scenario: Values of other types and a NULL separator
+query TTT
+SELECT string_agg(n, '-' ORDER BY n), string_agg(d, ' ' ORDER BY d), string_agg(CAST(n AS VARCHAR), NULL ORDER BY n) FROM (VALUES (2, DATE '2024-01-02'), (1, DATE '2024-01-01')) AS t(n, d)
+----
+1-2 2024-01-01 2024-01-02 12
+
+# Scenario: As a window aggregate
+query TTT
+SELECT x, string_agg(x, ',') OVER (ORDER BY x), string_agg(x, ',') OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES ('a'), ('b'), ('c')) AS t(x) ORDER BY x
+----
+a a a
+b a,b a,b
+c a,b,c b,c
+
+# Scenario: Invalid string_agg calls
+query error Error \[binding\]: .*separator
+SELECT string_agg(x, y) FROM (VALUES ('a', ',')) AS t(x, y)
+
+query error Error \[binding\]:
+SELECT string_agg(x) FROM (VALUES ('a')) AS t(x)
+
+query error Error \[type\]:
+SELECT string_agg(i, ',') FROM 'testdata/lists.parquet'
+
+# DISTINCT and FILTER without ORDER BY: one value, so the order does not matter.
+query TT
+SELECT string_agg(DISTINCT x, ','), string_agg(x, ',') FILTER (WHERE x > 'a') FROM (VALUES ('a'), ('a'), ('b')) AS t(x)
+----
+a,b b
+
+# A sliding frame that leaves out the current row; whole partitions.
+query TTT
+SELECT x, string_agg(x, '') OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW), string_agg(x, '') OVER (PARTITION BY x > 'a' ORDER BY x DESC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM (VALUES ('a'), ('b'), ('c'), ('d')) AS t(x) ORDER BY x
+----
+a b a
+b ac dcb
+c bd dcb
+d c dcb
+
+# More rows than a batch, in order.
+query IIT
+SELECT length(string_agg(CAST(n AS VARCHAR), ',' ORDER BY n)), length(string_agg(s, '')), left(string_agg(CAST(n AS VARCHAR), ',' ORDER BY n DESC), 15) FROM 'testdata/many_rows.parquet'
+----
+23889 66176 4999,4998,4997,
+
+query IT
+SELECT n, right(string_agg(CAST(n AS VARCHAR), ',') OVER (ORDER BY n ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), 20) FROM 'testdata/many_rows.parquet' ORDER BY n DESC LIMIT 1
+----
+4999 4997,4998,4999

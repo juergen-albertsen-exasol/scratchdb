@@ -463,6 +463,18 @@ const Parser = struct {
         return item;
     }
 
+    /// `ORDER BY item, ...` at `ORDER`.
+    fn orderByList(p: *Parser) Error![]const ast.OrderItem {
+        _ = p.advance();
+        try p.expectKeyword("by");
+        var items: std.ArrayList(ast.OrderItem) = .empty;
+        while (true) {
+            try items.append(p.arena, try p.orderItem());
+            if (!p.eat(.comma)) break;
+        }
+        return items.items;
+    }
+
     fn orderItem(p: *Parser) Error!ast.OrderItem {
         const e = try p.expr(0);
         var item: ast.OrderItem = .{ .expr = e, .descending = false, .nulls_first = null, .span = e.span };
@@ -1417,6 +1429,9 @@ const Parser = struct {
                     if (!p.eat(.comma)) break;
                 }
             }
+            // ORDER BY after the last argument (design D5 of ordered-aggregates).
+            var order_by: []const ast.OrderItem = &.{};
+            if (args.items.len > 0 and nulls == .default and p.atKeyword("order")) order_by = try p.orderByList();
             const close = try p.expect(.rparen);
             var end = close.end;
             const after = p.peek();
@@ -1424,6 +1439,15 @@ const Parser = struct {
                 if (nulls != .default) return p.fail(after.start, "IGNORE NULLS or RESPECT NULLS is given twice", .{});
                 nulls = n;
                 end = p.previousEnd();
+            }
+            var within_group: []const ast.OrderItem = &.{};
+            if (p.atKeyword("within") and p.isKeyword(p.peekAt(1), "group") and p.peekAt(2).kind == .lparen) {
+                _ = p.advance();
+                _ = p.advance();
+                _ = p.advance();
+                if (!p.atKeyword("order")) return p.unexpected();
+                within_group = try p.orderByList();
+                end = (try p.expect(.rparen)).end;
             }
             var filter: ?*const ast.Expr = null;
             if (p.atKeyword("filter") and p.peekAt(1).kind == .lparen) {
@@ -1439,7 +1463,7 @@ const Parser = struct {
                 end = w.span.end;
                 window = w;
             }
-            return p.newExpr(.{ .start = first.span.start, .end = end }, .{ .call = .{ .name = first, .args = args.items, .star = star, .distinct = distinct, .all = all, .over = window, .nulls = nulls, .filter = filter } });
+            return p.newExpr(.{ .start = first.span.start, .end = end }, .{ .call = .{ .name = first, .args = args.items, .star = star, .distinct = distinct, .all = all, .over = window, .nulls = nulls, .filter = filter, .order_by = order_by, .within_group = within_group } });
         }
     }
 
@@ -2929,5 +2953,29 @@ test "fuzz: splitting and parsing never panic or leak" {
         "SELECT DISTINCT ON (g, x % 2) g, x FROM t QUALIFY row_number() OVER (PARTITION BY g ORDER BY x) = 1 ORDER BY x; SELECT DISTINCT ON () 1; SELECT DISTINCT ON g; SELECT 1 QUALIFY",
         "SELECT * EXCLUDE (a, t.b, \"C\") REPLACE (x + 1 AS x, 'y' AS y), t.* EXCLUDE c REPLACE upper(d) AS d, 1 AS exclude, replace('a', 'b', 'c') replace FROM t; SELECT * EXCLUDE (); SELECT * REPLACE (1 x); SELECT * EXCLUDE",
         "SELECT rollup, cube, grouping, sets, filter FROM t GROUP BY ALL; SELECT 1 GROUP BY ALL, a; SELECT 1 ORDER BY ALL, 1; SELECT count(*) FILTER (x) FROM t GROUP BY ROLLUP (, (a,), GROUPING SETS",
+        "SELECT string_agg(x, ',' ORDER BY y DESC NULLS FIRST, z), percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FILTER (WHERE y), median(x) within FROM t; SELECT f(ORDER BY x); SELECT f(x ORDER BY); SELECT f(x) WITHIN GROUP (x); SELECT f(x) WITHIN GROUP ()",
     } });
+}
+
+test "ORDER BY inside calls and WITHIN GROUP (design D5 of ordered-aggregates)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source = "SELECT string_agg(x, ',' ORDER BY y DESC, z NULLS FIRST), percentile_disc(0.5)  WITHIN GROUP ( ORDER BY x ) FILTER (WHERE y), count(*) within FROM t";
+    const s = try parseSelect(arena, source);
+    const first = s.items[0].expr.expr.kind.call;
+    try testing.expectEqual(2, first.args.len);
+    try testing.expectEqual(2, first.order_by.len);
+    try testing.expect(first.order_by[0].descending);
+    try testing.expectEqual(true, first.order_by[1].nulls_first.?);
+    try testing.expectEqualStrings("z NULLS FIRST", first.order_by[1].span.text(source));
+    const second = s.items[1].expr.expr;
+    try testing.expectEqualStrings("percentile_disc(0.5)  WITHIN GROUP ( ORDER BY x ) FILTER (WHERE y)", second.span.text(source));
+    try testing.expectEqual(1, second.kind.call.within_group.len);
+    try testing.expect(second.kind.call.filter != null);
+    // `within` stays a name unless `GROUP (` follows.
+    try testing.expectEqualStrings("within", s.items[2].expr.alias.?.value);
+    try expectSyntaxError("SELECT f(ORDER BY x) FROM t", "syntax error at or near \"ORDER\"");
+    try expectSyntaxError("SELECT f(x) WITHIN GROUP (x) FROM t", "syntax error at or near \"x\"");
+    try expectSyntaxError("SELECT f(x ORDER BY) FROM t", "syntax error at or near \")\"");
 }

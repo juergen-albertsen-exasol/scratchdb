@@ -1,0 +1,51 @@
+# spec: openspec/specs/query-execution/spec.md — Percentiles and median
+
+# Scenario: Continuous and discrete percentiles
+query RIRIRR
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x), percentile_disc(0.5) WITHIN GROUP (ORDER BY x), percentile_cont(0.25) WITHIN GROUP (ORDER BY x DESC), percentile_disc(0) WITHIN GROUP (ORDER BY x), percentile_cont(1) WITHIN GROUP (ORDER BY x), median(x) FROM (VALUES (1), (2), (3), (4), (NULL)) AS t(x)
+----
+2.5 2 3.25 1 4.0 2.5
+
+# Scenario: Per group, with strings and FILTER
+query IRTR
+SELECT g, median(x), percentile_disc(0.5) WITHIN GROUP (ORDER BY s), percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FILTER (WHERE x > 1) FROM (VALUES (1, 1, 'b'), (1, 2, 'a'), (1, 4, 'c'), (2, 7, 'z')) AS t(g, x, s) GROUP BY g ORDER BY g
+----
+1 2.0 b 3.0
+2 7.0 z 7.0
+
+# Scenario: Fractions that are NULL or out of range
+query R
+SELECT percentile_cont(NULL) WITHIN GROUP (ORDER BY x) FROM (VALUES (1)) AS t(x)
+----
+NULL
+
+query error Error \[execution\]: .*between 0 and 1
+SELECT percentile_cont(1.5) WITHIN GROUP (ORDER BY x) FROM (VALUES (1)) AS t(x)
+
+# Scenario: Invalid percentile calls
+query error Error \[binding\]:
+SELECT percentile_cont(x) WITHIN GROUP (ORDER BY x) FROM (VALUES (0.5)) AS t(x)
+
+query error Error \[binding\]: .*WITHIN GROUP
+SELECT percentile_cont(0.5) FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]: .*WITHIN GROUP
+SELECT sum(x) WITHIN GROUP (ORDER BY x) FROM (VALUES (1)) AS t(x)
+
+query error Error \[binding\]:
+SELECT median(x) OVER () FROM (VALUES (1)) AS t(x)
+
+query error Error \[type\]:
+SELECT median(s) FROM (VALUES ('a')) AS t(s)
+
+# Decimals, doubles, dates, one value, no values.
+query RR?RR
+SELECT median(x), percentile_cont(0.1) WITHIN GROUP (ORDER BY CAST(x AS DOUBLE)), percentile_disc(0.7) WITHIN GROUP (ORDER BY d), median(CAST(x AS INTEGER)) FILTER (WHERE x = 1.5), median(x) FILTER (WHERE false) FROM (VALUES (1.5, DATE '2024-01-01'), (2.5, DATE '2024-03-01'), (4.0, DATE '2024-02-01')) AS t(x, d)
+----
+2.5 1.7 2024-03-01 2.0 NULL
+
+# Many groups over more rows than a batch.
+query IRR
+SELECT count(*), sum(m), sum(p) FROM (SELECT n % 10 AS g, median(n) AS m, percentile_disc(0.9) WITHIN GROUP (ORDER BY n) AS p FROM 'testdata/many_rows.parquet' GROUP BY n % 10) AS s
+----
+10 24995.0 44945

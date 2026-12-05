@@ -303,6 +303,18 @@ pub const AggregateFunction = union(enum) {
     /// statistical-aggregates).
     bool_and,
     bool_or,
+    /// `string_agg(value, separator)`: the value cast to `VARCHAR`, the
+    /// separator a `VARCHAR` constant (design D2 of ordered-aggregates).
+    string_agg,
+    /// `percentile_cont(f) WITHIN GROUP (ORDER BY x)`: `args` are `x`
+    /// (`DOUBLE`) and `f` (a `DOUBLE` constant), ordered by `x` (design D3
+    /// and D4 of ordered-aggregates).
+    percentile_cont,
+    /// As `percentile_cont`, `x` of any orderable type.
+    percentile_disc,
+    /// `median(x)`: `args` are `x` (`DOUBLE`) and the constant 0.5, as
+    /// `percentile_cont`.
+    median,
     /// `grouping(key, ...)`: no state; its `args` are `GROUP BY` keys, and
     /// its value per grouping set is a constant bit mask (design D3 of
     /// grouping-extensions).
@@ -327,6 +339,13 @@ pub const AggregateFunction = union(enum) {
     }
 };
 
+/// One key of an aggregate's order: an argument and its direction.
+pub const AggregateOrder = struct {
+    arg: u32,
+    descending: bool,
+    nulls_first: bool,
+};
+
 pub const AggregateCall = struct {
     function: AggregateFunction,
     /// Over the source's columns; none for `count(*)`.
@@ -342,11 +361,22 @@ pub const AggregateCall = struct {
     type: SqlType,
     /// The call's text (messages).
     span: Span,
+    /// `ORDER BY` inside the call or `WITHIN GROUP`, for the functions
+    /// whose result depends on it: keys as indexes into `args` (design D1
+    /// of ordered-aggregates).
+    order_by: []const AggregateOrder = &.{},
+    /// The leading arguments whose NULL drops a row; null: all of them
+    /// (a NULL `ORDER BY` key must not drop its row).
+    required: ?u32 = null,
 
     /// Whether two calls are the same call: function, `DISTINCT`,
-    /// arguments and filter.
+    /// arguments, filter and order.
     pub fn same(x: AggregateCall, y: AggregateCall) bool {
         if (!x.function.eql(y.function) or x.distinct != y.distinct or x.args.len != y.args.len) return false;
+        if (x.order_by.len != y.order_by.len) return false;
+        for (x.order_by, y.order_by) |p, q| {
+            if (p.arg != q.arg or p.descending != q.descending or p.nulls_first != q.nulls_first) return false;
+        }
         for (x.args, y.args) |p, q| {
             if (!sameExpr(p, q)) return false;
         }

@@ -1,0 +1,39 @@
+# spec: openspec/specs/query-execution/spec.md — ORDER BY inside aggregate calls
+
+# Scenario: Ordering the values of string_agg
+query TT
+SELECT string_agg(x, ',' ORDER BY x DESC), string_agg(x, ',' ORDER BY y NULLS FIRST, x) FROM (VALUES ('b', 2), ('a', NULL), ('c', 1)) AS t(x, y)
+----
+c,b,a a,c,b
+
+# Scenario: Ignored by aggregates that do not depend on order
+query RII
+SELECT sum(x ORDER BY x DESC), count(*), max(x ORDER BY x) FROM (VALUES (1), (2), (3)) AS t(x)
+----
+6 3 3
+
+# Scenario: Invalid ORDER BY inside a call
+query error Error \[binding\]: .*DISTINCT.*ORDER BY
+SELECT string_agg(DISTINCT x, ',' ORDER BY y) FROM (VALUES ('a', 1)) AS t(x, y)
+
+query error Error \[binding\]:
+SELECT string_agg(x, ',' ORDER BY x) OVER () FROM (VALUES ('a')) AS t(x)
+
+query error Error \[binding\]:
+SELECT upper(x ORDER BY x) FROM (VALUES ('a')) AS t(x)
+
+query T
+SELECT string_agg(DISTINCT x, ',' ORDER BY x) FROM (VALUES ('b'), ('a'), ('b')) AS t(x)
+----
+a,b
+
+# Keys may be expressions, also in grouped queries and with an outer ORDER BY.
+query IT
+SELECT g, string_agg(x, '' ORDER BY length(x) DESC, x) FROM (VALUES (1, 'bb'), (1, 'a'), (1, 'ccc'), (2, 'z')) AS t(g, x) GROUP BY g ORDER BY g DESC
+----
+2 z
+1 cccbba
+
+# An aggregate in a key is nested.
+query error Error \[binding\]: .*nested
+SELECT string_agg(x, ',' ORDER BY count(*)) FROM (VALUES ('a')) AS t(x)
