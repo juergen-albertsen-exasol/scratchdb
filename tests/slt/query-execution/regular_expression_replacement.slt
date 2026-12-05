@@ -1,0 +1,46 @@
+# spec: openspec/specs/query-execution/spec.md — Regular expression replacement and extraction
+
+# Scenario: Replacing
+query TTTTTTT
+SELECT regexp_replace('banana', 'a', 'o'), regexp_replace('banana', 'a', 'o', 'g'), regexp_replace('Hello World', '(\w+) (\w+)', '\2 \1'), regexp_replace('abc', 'b', '[\0|\&]'), regexp_replace('abc', '', '-', 'g'), regexp_replace('ABC', 'b', 'x', 'i'), regexp_replace('a1b22', '\d+', '#', 'g')
+----
+bonana bonono World Hello a[b|b]c -a-b-c- AxC a#b#
+
+# Scenario: Extracting and counting
+query TTTTTIII
+SELECT regexp_substr('banana', 'an.'), regexp_substr('banana', 'an', 1, 2), regexp_substr('banana', 'x'), regexp_extract('alice@example.com', '@(.+)$', 1), regexp_extract('abcd', 'a|ab'), regexp_count('banana', 'an'), regexp_count('aaaa', 'aa'), regexp_count('abc', '')
+----
+ana an NULL example.com a 2 2 4
+
+# Scenario: Positions and groups
+query TITTT
+SELECT regexp_substr('banana', 'a', 3), regexp_count('banana', 'a', 3), regexp_substr('äbä', 'ä', 2), regexp_substr('ab', '(a)(x)?', 1, 1, '', 2), regexp_extract('ab', '(a)', 5)
+----
+a 2 ä NULL NULL
+
+statement error Error \[execution\]:
+SELECT regexp_substr('a', 'a', 0)
+
+statement error Error \[execution\]:
+SELECT regexp_substr('a', 'a', 1, 0)
+
+statement error Error \[execution\]:
+SELECT regexp_extract('a', 'a', -1)
+
+# Replacement details: missing groups, a lone backslash, \\, lazy quantifiers.
+query TTTT
+SELECT regexp_replace('abc', '(b)', '\2'), regexp_replace('abc', 'b', '\q'), regexp_replace('abc', 'b', '\\'), regexp_replace('<a><b>', '<.+?>', 'X', 'g')
+----
+ac a\qc a\c XX
+
+# NULL arguments, column values, flags per row.
+query TTI rowsort
+SELECT s, regexp_replace(s, 'o', '0', f), regexp_count(s, 'o') FROM (VALUES ('foo', 'g'), ('bOo', 'gi'), ('zoo', NULL), (NULL, 'g')) AS t(s, f)
+----
+NULL NULL NULL
+bOo b00 1
+foo f00 2
+zoo NULL 2
+
+query error Error \[execution\]: .*regexp_count does not support the global option
+SELECT regexp_count('a', 'a', 1, 'g')

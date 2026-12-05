@@ -49,7 +49,7 @@ is not allowed, SHALL fail with category `execution`.
 - **THEN** the row is `true, true, true, false, true, false, true, true, true`
 
 #### Scenario: Flags and newlines
-- **WHEN** `SELECT E'a\nb' ~ 'a.b', regexp_like(E'a\nb', 'a.b', 'n'), regexp_like(E'x\nb', '^b', 'n'), E'x\nb' ~ '^b', regexp_like('ÄB', 'äb', 'i'), regexp_like('AB', 'ab', 'ic')` is run
+- **WHEN** `SELECT 'a' || chr(10) || 'b' ~ 'a.b', regexp_like('a' || chr(10) || 'b', 'a.b', 'n'), regexp_like('x' || chr(10) || 'b', '^b', 'n'), 'x' || chr(10) || 'b' ~ '^b', regexp_like('ÄB', 'äb', 'i'), regexp_like('AB', 'ab', 'ic')` is run
 - **THEN** the row is `true, false, true, false, true, false`
 
 #### Scenario: Invalid patterns and flags

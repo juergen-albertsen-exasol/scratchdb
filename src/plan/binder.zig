@@ -2840,7 +2840,7 @@ const Binder = struct {
                 return b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .not = both } });
             },
             .in_list => |x| return b.inList(x.operand, x.items, x.negated, scope, span),
-            .like => |x| return b.likeExpr(x.operand, x.pattern, x.escape, x.negated, x.insensitive, scope, span),
+            .like => |x| return b.likeExpr(x.operand, x.pattern, x.escape, x.negated, x.kind, scope, span),
             .subquery => |q| {
                 const inner = try b.subqueryQuery(q, scope);
                 try b.oneColumn(inner.query, "a scalar subquery");
@@ -3551,6 +3551,11 @@ const Binder = struct {
             .{ .name = "epoch", .f = null, .min = 1, .max = 1 },
             .{ .name = "to_timestamp", .f = .to_timestamp, .min = 1, .max = 1 },
             .{ .name = "make_interval", .f = .make_interval, .min = 0, .max = 7 },
+            .{ .name = "regexp_like", .f = .regexp_like, .min = 2, .max = 3, .args = sig_ttt, .result = .boolean },
+            .{ .name = "regexp_replace", .f = .regexp_replace, .min = 3, .max = 4, .args = &.{ .text, .text, .text, .text } },
+            .{ .name = "regexp_count", .f = .regexp_count, .min = 2, .max = 4, .args = &.{ .text, .text, .int, .text }, .result = .bigint },
+            .{ .name = "regexp_substr", .f = .regexp_substr, .min = 2, .max = 6, .args = &.{ .text, .text, .int, .int, .text, .int } },
+            .{ .name = "regexp_extract", .f = .regexp_extract, .min = 2, .max = 4, .args = &.{ .text, .text, .int, .text } },
         };
         comptime {
             // One list of built-in names: extensions may not take them.
@@ -3826,16 +3831,29 @@ const Binder = struct {
     /// `s [NOT] LIKE|ILIKE p [ESCAPE e]`: a call of `like` or `ilike` with
     /// three `VARCHAR` arguments, under `NOT` when negated; a NULL constant
     /// argument makes it NULL.
-    fn likeExpr(b: *Binder, operand: *const ast.Expr, pattern: *const ast.Expr, escape: ?*const ast.Expr, negated: bool, insensitive: bool, scope: Scope, span: ast.Span) Error!*const bound.Expr {
-        const what = if (insensitive) "ILIKE" else "LIKE";
+    /// `LIKE`, `ILIKE`, `SIMILAR TO` (with the escape `'\'` when none is
+    /// written) and the regular expression operators, which become
+    /// `regexp_like(s, p, flags)` (design D5 of regular-expressions).
+    fn likeExpr(b: *Binder, operand: *const ast.Expr, pattern: *const ast.Expr, escape: ?*const ast.Expr, negated: bool, kind: ast.LikeKind, scope: Scope, span: ast.Span) Error!*const bound.Expr {
+        const what = kind.word();
         const args = try b.arena.alloc(*const bound.Expr, 3);
         args[0] = try b.textArgument(try b.expr(operand, scope), what);
         args[1] = try b.textArgument(try b.expr(pattern, scope), what);
-        args[2] = if (escape) |e| try b.textArgument(try b.expr(e, scope), what) else try b.constant(.varchar, .{ .varchar = "\\" }, span);
+        args[2] = switch (kind) {
+            .regex => try b.constant(.varchar, .{ .varchar = "" }, span),
+            .iregex => try b.constant(.varchar, .{ .varchar = "i" }, span),
+            else => if (escape) |e| try b.textArgument(try b.expr(e, scope), what) else try b.constant(.varchar, .{ .varchar = "\\" }, span),
+        };
         for (args) |a| {
             if (a.kind == .constant and a.kind.constant == .null) return b.constant(.boolean, .null, span);
         }
-        const call_expr = try b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .call = .{ .function = if (insensitive) .ilike else .like, .args = args } } });
+        const function: bound.Function = switch (kind) {
+            .like => .like,
+            .ilike => .ilike,
+            .similar => .similar_to,
+            .regex, .iregex => .regexp_like,
+        };
+        const call_expr = try b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .call = .{ .function = function, .args = args } } });
         if (!negated) return call_expr;
         return b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .not = call_expr } });
     }

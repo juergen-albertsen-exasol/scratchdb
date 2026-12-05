@@ -9,18 +9,19 @@ const SqlType = types.SqlType;
 
 /// Built-in scalar functions (the binder's table must match).
 pub const scalar_names = [_][]const u8{
-    "upper",           "lower",        "length",      "coalesce",         "nullif",    "typeof",           "date_part",
-    "date_trunc",      "make_date",    "make_time",   "make_timestamp",   "timezone",  "make_timestamptz", "now",
-    "current_setting", "octet_length", "char_length", "character_length", "substring", "substr",           "left",
-    "right",           "overlay",      "split_part",  "strpos",           "position",  "starts_with",      "ends_with",
-    "contains",        "btrim",        "trim",        "ltrim",            "rtrim",     "lpad",             "rpad",
-    "repeat",          "concat",       "concat_ws",   "replace",          "translate", "reverse",          "initcap",
-    "ascii",           "chr",          "abs",         "sign",             "round",     "trunc",            "ceil",
-    "ceiling",         "floor",        "sqrt",        "cbrt",             "power",     "pow",              "exp",
-    "ln",              "log",          "log10",       "log2",             "pi",        "degrees",          "radians",
-    "sin",             "cos",          "tan",         "cot",              "asin",      "acos",             "atan",
-    "atan2",           "mod",          "greatest",    "least",            "date_diff", "datediff",         "age",
-    "date_add",        "last_day",     "dayname",     "monthname",        "epoch",     "to_timestamp",     "make_interval",
+    "upper",           "lower",          "length",       "coalesce",         "nullif",         "typeof",           "date_part",
+    "date_trunc",      "make_date",      "make_time",    "make_timestamp",   "timezone",       "make_timestamptz", "now",
+    "current_setting", "octet_length",   "char_length",  "character_length", "substring",      "substr",           "left",
+    "right",           "overlay",        "split_part",   "strpos",           "position",       "starts_with",      "ends_with",
+    "contains",        "btrim",          "trim",         "ltrim",            "rtrim",          "lpad",             "rpad",
+    "repeat",          "concat",         "concat_ws",    "replace",          "translate",      "reverse",          "initcap",
+    "ascii",           "chr",            "abs",          "sign",             "round",          "trunc",            "ceil",
+    "ceiling",         "floor",          "sqrt",         "cbrt",             "power",          "pow",              "exp",
+    "ln",              "log",            "log10",        "log2",             "pi",             "degrees",          "radians",
+    "sin",             "cos",            "tan",          "cot",              "asin",           "acos",             "atan",
+    "atan2",           "mod",            "greatest",     "least",            "date_diff",      "datediff",         "age",
+    "date_add",        "last_day",       "dayname",      "monthname",        "epoch",          "to_timestamp",     "make_interval",
+    "regexp_like",     "regexp_replace", "regexp_count", "regexp_substr",    "regexp_extract",
 };
 /// Built-in aggregate functions.
 pub const aggregate_names = [_][]const u8{ "count", "sum", "avg", "min", "max", "grouping", "stddev_samp", "stddev", "stddev_pop", "var_samp", "variance", "var_pop", "bool_and", "bool_or", "string_agg", "percentile_cont", "percentile_disc", "median" };

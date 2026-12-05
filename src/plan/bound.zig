@@ -145,6 +145,20 @@ pub const Function = enum {
     to_timestamp,
     /// Up to six `BIGINT` arguments, then `DECIMAL(38,6)` seconds.
     make_interval,
+    // Regular expressions (design of regular-expressions): `VARCHAR`
+    // arguments, `BIGINT` positions; optional ones as written.
+    /// `(s, p [, flags])`.
+    regexp_like,
+    /// `(s, p, replacement [, flags])`.
+    regexp_replace,
+    /// `(s, p [, start [, flags]])`.
+    regexp_count,
+    /// `(s, p [, start [, n [, flags [, group]]]])`.
+    regexp_substr,
+    /// `(s, p [, group [, flags]])`.
+    regexp_extract,
+    /// `(s, pattern, escape)`: `SIMILAR TO`.
+    similar_to,
 };
 
 /// The operators on dates, times and intervals (design D6 of

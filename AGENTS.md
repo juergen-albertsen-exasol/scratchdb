@@ -271,7 +271,7 @@ build.zig.zon         # package manifest: Zig version, dependencies
 src/root.zig          # scratchdb library: public API (Database, Session, Result)
 src/main.zig          # the single scratchdb binary: calls cli.run
 src/extension/        # the scratchdb-extension package: C boundary to extensions (host function table, Arrow C Data Interface) and the Zig wrapper extension authors use (imports: std)
-src/types/            # SQL types (interned list types), decimal arithmetic, dates and times, time zones (TZif reader, POSIX rules, zone cache), Unicode case table (generated), LIKE matcher, string functions, value text, scalar casts (imports: std)
+src/types/            # SQL types (interned list types), decimal arithmetic, dates and times, time zones (TZif reader, POSIX rules, zone cache), Unicode case table (generated), LIKE matcher, regular expressions (Pike VM), string functions, value text, scalar casts (imports: std)
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
 src/parquet/          # Parquet reader: Thrift compact protocol, metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels) (imports: types)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion (imports: types)
@@ -945,7 +945,17 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    by `roundDouble`) and checks the `DOUBLE` functions' domains per row
    (`checkDomain`; a non-finite result from finite arguments fails),
    naming the function as the call spells it (`calledName`).
-   `greatest`/`least` fold the arguments with the comparison kernel. `IN` lists compare item by item, or, for more than
+   `greatest`/`least` fold the arguments with the comparison kernel.
+   `~`, `~*`, `!~`, `!~*` (tokens of their own, parsed at `||`'s power)
+   and `SIMILAR TO` (read only before `TO`) are `ast.like` nodes with a
+   `LikeKind`; `likeExpr` binds the operators as `regexp_like(s, p,
+   '' | 'i')` and `SIMILAR TO` as `similar_to(s, p, escape)`.
+   `eval.regexCall` runs every regex function: a `RegexCache` keeps the
+   previous row's compiled pattern (`types/regex.zig`: parser, compiler,
+   Pike VM with capture slots, `similarToRegex`) and its `Matcher`
+   (thread lists, reused per row), so a constant pattern compiles once
+   per batch. Searches continue after an empty match one character later
+   (`nextSearch`); results are slices of the input. `IN` lists compare item by item, or, for more than
    16 constant items, probe a hash set (`exec/hash.zig`, built per batch).
 6. Subqueries and CTEs (`exec/subquery.zig`): `pipeline.run` creates a
    `subquery.Runner` per statement and passes it, with the allocator,

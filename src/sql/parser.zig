@@ -1,7 +1,7 @@
 //! Recursive-descent parser for one statement, with a Pratt parser for
 //! expressions (design D6). Operator precedence, from tightest: `::`, unary
-//! `-`/`+`, `* / // %`, `+ -`, `||`, `[NOT] BETWEEN`, `[NOT] IN` and
-//! `[NOT] LIKE|ILIKE`,
+//! `-`/`+`, `* / // %`, `+ -`, `||` and `~ ~* !~ !~*`, `[NOT] BETWEEN`,
+//! `[NOT] IN` and `[NOT] LIKE|ILIKE|SIMILAR TO`,
 //! comparisons, `IS [NOT] NULL`, `NOT`, `AND`, `OR`. Keywords match case-insensitively; reserved words cannot be
 //! unquoted names. The AST is allocated in the arena passed to `parse`.
 const std = @import("std");
@@ -973,10 +973,12 @@ const Parser = struct {
             .le => .{ .bp = 5, .op = .le },
             .gt => .{ .bp = 5, .op = .gt },
             .ge => .{ .bp = 5, .op = .ge },
+            // PostgreSQL's "any other operator", like `||`.
+            .tilde, .tilde_star, .not_tilde, .not_tilde_star => .{ .bp = 7, .op = null },
             .identifier => if (p.isKeyword(token, "at") and ((p.isKeyword(p.peekAt(1), "time") and p.isKeyword(p.peekAt(2), "zone")) or
                 p.isKeyword(p.peekAt(1), "local")))
                 .{ .bp = bp_at, .op = null }
-            else if (isBetweenWord(p, token) or (p.isKeyword(token, "not") and isBetweenWord(p, p.peekAt(1))))
+            else if (isBetweenWord(p, 0) or (p.isKeyword(token, "not") and isBetweenWord(p, 1)))
                 .{ .bp = bp_between, .op = null }
             else if (p.isKeyword(token, "is"))
                 .{ .bp = 4, .op = null }
@@ -991,9 +993,13 @@ const Parser = struct {
     }
 
     /// The words of operators at `bp_between`.
-    fn isBetweenWord(p: *const Parser, token: Token) bool {
+    /// The token `k` ahead; `SIMILAR` only before `TO`, so it stays an
+    /// alias elsewhere.
+    fn isBetweenWord(p: *const Parser, k: usize) bool {
+        const token = p.peekAt(k);
         return p.isKeyword(token, "between") or p.isKeyword(token, "in") or
-            p.isKeyword(token, "like") or p.isKeyword(token, "ilike");
+            p.isKeyword(token, "like") or p.isKeyword(token, "ilike") or
+            (p.isKeyword(token, "similar") and p.isKeyword(p.peekAt(k + 1), "to"));
     }
 
     /// Parses an expression whose operators bind at least `min_bp`.
@@ -1018,6 +1024,16 @@ const Parser = struct {
                     const zone = try p.expr(bp_at + 1);
                     left = try p.newExpr(left.span.join(zone.span), .{ .at_time_zone = .{ .operand = left, .zone = zone } });
                 }
+            } else if (op.bp == 7 and op.op == null) {
+                // `~`, `~*`, `!~`, `!~*` (design D5 of regular-expressions).
+                const right = try p.expr(op.bp + 1);
+                left = try p.newExpr(left.span.join(right.span), .{ .like = .{
+                    .operand = left,
+                    .pattern = right,
+                    .escape = null,
+                    .negated = token.kind == .not_tilde or token.kind == .not_tilde_star,
+                    .kind = if (token.kind == .tilde_star or token.kind == .not_tilde_star) .iregex else .regex,
+                } });
             } else if (token.kind == .double_colon) {
                 const type_name = try p.typeName();
                 left = try p.newExpr(.{ .start = left.span.start, .end = type_name.span.end }, .{ .cast = .{ .operand = left, .type_name = type_name } });
@@ -1065,9 +1081,12 @@ const Parser = struct {
     fn betweenOrIn(p: *Parser, operand: *const ast.Expr, first: Token) Error!*const ast.Expr {
         const negated = p.isKeyword(first, "not");
         const word = if (negated) p.advance() else first;
-        if (p.isKeyword(word, "like") or p.isKeyword(word, "ilike")) {
+        const similar = p.isKeyword(word, "similar");
+        if (similar) _ = p.advance(); // TO
+        if (similar or p.isKeyword(word, "like") or p.isKeyword(word, "ilike")) {
             // `[NOT] LIKE pattern [ESCAPE escape]` (design D1 of
-            // like-and-string-functions).
+            // like-and-string-functions), also `SIMILAR TO` (design D6 of
+            // regular-expressions).
             const pattern = try p.expr(bp_between + 1);
             var escape: ?*const ast.Expr = null;
             if (p.eatKeyword("escape")) escape = try p.expr(bp_between + 1);
@@ -1077,7 +1096,7 @@ const Parser = struct {
                 .pattern = pattern,
                 .escape = escape,
                 .negated = negated,
-                .insensitive = p.isKeyword(word, "ilike"),
+                .kind = if (similar) .similar else if (p.isKeyword(word, "ilike")) .ilike else .like,
             } });
         }
         if (p.isKeyword(word, "between")) {
@@ -1784,8 +1803,11 @@ fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) std.Io.Writ
         .like => |l| {
             try w.writeByte('(');
             try render(w, source, l.operand);
-            try w.writeAll(if (l.negated) " NOT " else " ");
-            try w.writeAll(if (l.insensitive) "ILIKE " else "LIKE ");
+            if (l.kind == .regex or l.kind == .iregex) {
+                try w.writeAll(if (l.negated) " !" else " ");
+            } else try w.writeAll(if (l.negated) " NOT " else " ");
+            try w.writeAll(l.kind.word());
+            try w.writeByte(' ');
             try render(w, source, l.pattern);
             if (l.escape) |escape| {
                 try w.writeAll(" ESCAPE ");
@@ -2760,6 +2782,18 @@ test "LIKE and ILIKE: precedence, NOT and ESCAPE" {
     try expectExpr("x LIKE y ESCAPE e || 'z'", "(x LIKE y ESCAPE (e || 'z'))");
     try expectSyntaxError("SELECT x LIKE", "syntax error at end of input");
     try expectSyntaxError("SELECT x LIKE 'a' ESCAPE", "syntax error at end of input");
+}
+
+test "regular expression operators and SIMILAR TO" {
+    try expectExpr("x ~ 'a'", "(x ~ 'a')");
+    try expectExpr("x !~* 'a'", "(x !~* 'a')");
+    try expectExpr("'a' || 'b' ~ 'ab' || 'c'", "((('a' || 'b') ~ 'ab') || 'c')");
+    try expectExpr("x ~ 'a' = true", "((x ~ 'a') = TRUE)");
+    try expectExpr("x + 1 ~ y", "((x + 1) ~ y)");
+    try expectExpr("x NOT SIMILAR TO 'a%' ESCAPE '#'", "(x NOT SIMILAR TO 'a%' ESCAPE '#')");
+    try expectExpr("x similar to 'a' AND y", "((x SIMILAR TO 'a') AND y)");
+    try expectSyntaxError("SELECT x ~", "syntax error at end of input");
+    try expectSyntaxError("SELECT x SIMILAR 'a'", "syntax error at or near \"'a'\"");
 }
 
 test "special call forms become ordinary calls" {

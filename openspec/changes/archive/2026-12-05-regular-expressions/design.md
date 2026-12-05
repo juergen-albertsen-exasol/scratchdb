@@ -47,8 +47,12 @@ capture slots are flat arrays of `program size × slots` entries. A
 `Matcher` owns these buffers and is reused for every row of a batch.
 
 Limits keep memory bounded too: at most 10,000 instructions ("too
-large"), repetition counts up to 1,000 (RE2's limit), nesting depth up to
-1,000. Text is read as UTF-8 code points. An invalid byte counts as one
+large"), repetition counts up to 1,000 (RE2's limit), and at most 1,000
+groups and quantifiers together. That last limit bounds the tree's depth,
+so the recursion of parser and compiler (implementation showed that
+stacked quantifiers such as `a****` nest as deeply as groups do). Thread
+memory is capped too: waiting instructions × capture slots at most 2^20
+per thread list (8 MiB). Text is read as UTF-8 code points. An invalid byte counts as one
 character that matches only `.` and negated classes (as the other string
 functions treat it, design D9 of like-and-string-functions).
 
@@ -103,7 +107,7 @@ newline-sensitive (`.` and negated classes do not match `\n`, `^` and `$`
 also match next to a newline), `s` undoes that, `g` replaces every match.
 A later letter overrides an earlier one. Without flags `.` matches a
 newline and `^`/`$` match only at the ends, as in PostgreSQL (tested:
-`E'a\nb' ~ 'a.b'` is true; DuckDB says false, tested). `g` with any
+`'a' || chr(10) || 'b' ~ 'a.b'` is true; DuckDB says false, tested). `g` with any
 function but `regexp_replace` fails (`regexp_like does not support the
 global option`, as PostgreSQL), as does an unknown letter (`invalid
 regular expression option: "z"`), both `execution`.
@@ -159,9 +163,13 @@ set-returning functions and list results.
 
 - Leftmost-first differs from PostgreSQL's longest match on some
   extractions (D2). The spec says so.
-- Per-thread capture slots cost memory: 10,000 instructions × 2 lists ×
-  20 slots × 8 bytes is about 3 MiB for the largest program with ten
-  groups, allocated once per pattern per batch.
+- Per-thread capture slots cost memory: at most 2^20 slots per thread
+  list (D1), allocated once per pattern per batch; patterns that differ
+  per row allocate per row, in the batch's arena.
+- `AND` evaluates both operands for every row, so an invalid constant
+  pattern behind a false condition still fails; `CASE` evaluates a
+  branch only on the rows that reach it (implementation found this; the
+  same holds for `LIKE`).
 - No DFA: a Pike VM is slower per character than RE2's DFA. The literal
   prefix (D1) covers the common case. A DFA can come later behind the
   same interface.

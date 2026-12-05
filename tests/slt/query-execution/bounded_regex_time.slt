@@ -1,0 +1,17 @@
+# spec: openspec/specs/query-execution/spec.md — Bounded regular expression matching time
+
+# Scenario: No catastrophic backtracking
+query ??
+SELECT repeat('a', 100000) ~ '(a+)+b', repeat('a', 100000) ~ '(a|aa)*$'
+----
+false true
+
+# Scenario: Too large
+query error Error \[execution\]: .*too large
+SELECT 'a' ~ '((a{1000}){1000}){1000}'
+
+# Empty loops end.
+query ??
+SELECT 'b' ~ '^(a*)*b$', 'aab' ~ '^(a*?)+b$'
+----
+true true

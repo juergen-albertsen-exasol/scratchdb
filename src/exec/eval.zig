@@ -759,6 +759,7 @@ fn call(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []co
         .make_interval => try makeInterval(ctx, e, args, input, rows, &out),
         .at_time_zone => try atTimeZone(ctx, e, args, input, rows, &out),
         .like, .ilike => try likeCall(ctx, f == .ilike, args, input, rows, &out),
+        .regexp_like, .regexp_replace, .regexp_count, .regexp_substr, .regexp_extract, .similar_to => try regexCall(ctx, f, args, input, rows, &out),
         .concat, .concat_ws => try concatCall(ctx, f, args, input, rows, &out),
         .greatest, .least => {
             var current = try eval(ctx, args[0], input, rows);
@@ -1006,6 +1007,178 @@ fn likeCall(ctx: *const Context, insensitive: bool, args: []const *const bound.E
         const subject = if (insensitive) like.lowerString(ctx.arena, text) catch |err| return stringError(ctx, err, name) else text;
         try out.set(ctx.arena, i, .{ .boolean = compiled.matches(subject) });
     }
+}
+
+/// The compiled pattern of the previous row (design D5 of
+/// regular-expressions): a row with the same pattern and options (flags,
+/// or the escape of `SIMILAR TO`) reuses it, so a constant pattern
+/// compiles once per batch.
+const RegexCache = struct {
+    pattern: []const u8 = "",
+    options: []const u8 = "",
+    valid: bool = false,
+    re: types.regex.Regex = undefined,
+    matcher: types.regex.Matcher = undefined,
+
+    fn get(c: *RegexCache, ctx: *const Context, f: bound.Function, pattern: []const u8, options: []const u8) Error!*types.regex.Matcher {
+        if (c.valid and std.mem.eql(u8, c.pattern, pattern) and std.mem.eql(u8, c.options, options)) return &c.matcher;
+        const regex = types.regex;
+        const name = regexName(f);
+        var flags: regex.Flags = .{};
+        var source = pattern;
+        if (f == .similar_to) {
+            source = regex.similarToRegex(ctx.arena, pattern, options) catch |err| return stringError(ctx, err, name);
+        } else for (options) |letter| switch (letter) {
+            'i' => flags.insensitive = true,
+            'c' => flags.insensitive = false,
+            'n', 'm' => flags.newline = true,
+            's' => flags.newline = false,
+            'g' => if (f != .regexp_replace) return ctx.d.fail(.execution, "{s} does not support the global option", .{name}),
+            else => return ctx.d.fail(.execution, "invalid regular expression option: \"{s}\"", .{options[std.mem.indexOfScalar(u8, options, letter).?..][0..1]}),
+        };
+        var problem: []const u8 = "";
+        c.re = regex.compile(ctx.arena, source, flags, &problem) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidPattern => ctx.d.fail(.execution, "invalid regular expression: {s}", .{problem}),
+            error.Backreference => ctx.d.failHint(.execution, "invalid regular expression: backreferences (\\1 to \\9) are not supported", .{}, "they would make matching time unbounded", .{}),
+            error.TooLarge => ctx.d.failHint(.execution, "invalid regular expression: the pattern is too large", .{}, "at most 10,000 instructions and 1,000 groups and quantifiers", .{}),
+        };
+        c.matcher = try regex.Matcher.init(ctx.arena, &c.re);
+        c.pattern = pattern;
+        c.options = options;
+        c.valid = true;
+        return &c.matcher;
+    }
+};
+
+fn regexName(f: bound.Function) []const u8 {
+    return if (f == .similar_to) "SIMILAR TO" else @tagName(f);
+}
+
+/// The regular expression functions and `SIMILAR TO` (design D5, D6 of
+/// regular-expressions): NULL when any argument is NULL.
+fn regexCall(ctx: *const Context, f: bound.Function, args: []const *const bound.Expr, input: *const Batch, rows: Rows, out: *Vector) Error!void {
+    const vs = try ctx.arena.alloc(Vector, args.len);
+    for (args, vs) |a, *v| v.* = try eval(ctx, a, input, rows);
+    const name = regexName(f);
+    var cache: RegexCache = .{};
+    // Argument positions of the options and the optional numbers.
+    const options_at: ?usize = switch (f) {
+        .regexp_like, .similar_to => 2,
+        .regexp_replace => 3,
+        .regexp_count, .regexp_extract => 3,
+        .regexp_substr => 4,
+        else => unreachable, // only the regex functions come here
+    };
+    row: for (0..rows.count) |ii| {
+        const i: u32 = @intCast(ii);
+        for (vs) |*v| if (!v.isValid(i)) continue :row;
+        const s = textAt(&vs[0], i).?;
+        const pattern = textAt(&vs[1], i).?;
+        const options: []const u8 = if (options_at) |k| (if (k < vs.len) textAt(&vs[k], i).? else "") else "";
+        const m = try cache.get(ctx, f, pattern, options);
+        const result: Value = switch (f) {
+            .regexp_like, .similar_to => .{ .boolean = try m.find(s, 0) != null },
+            .regexp_replace => blk: {
+                const global = std.mem.indexOfScalar(u8, options, 'g') != null;
+                break :blk .{ .varchar = try regexReplace(ctx, m, s, textAt(&vs[2], i).?, global) };
+            },
+            .regexp_count => blk: {
+                const start = try regexPosition(ctx, name, "start", if (vs.len > 2) intAt(&vs[2], i).? else 1, 1);
+                var count: i64 = 0;
+                var pos = types.utf8.offset(s, start - 1);
+                while (pos <= s.len) {
+                    const caps = try m.find(s, pos) orelse break;
+                    count += 1;
+                    pos = nextSearch(s, caps) orelse break;
+                }
+                break :blk .{ .int = count };
+            },
+            .regexp_substr, .regexp_extract => blk: {
+                var start: usize = 1;
+                var nth: usize = 1;
+                var group: i64 = 0;
+                if (f == .regexp_substr) {
+                    if (vs.len > 2) start = try regexPosition(ctx, name, "start", intAt(&vs[2], i).?, 1);
+                    if (vs.len > 3) nth = try regexPosition(ctx, name, "n", intAt(&vs[3], i).?, 1);
+                    if (vs.len > 5) group = intAt(&vs[5], i).?;
+                } else if (vs.len > 2) group = intAt(&vs[2], i).?;
+                if (group < 0) return ctx.d.fail(.execution, "{s}: group must not be negative, not {d}", .{ name, group });
+                var pos = types.utf8.offset(s, start - 1);
+                var found: ?[]const usize = null;
+                var k: usize = 0;
+                while (pos <= s.len) {
+                    const caps = try m.find(s, pos) orelse break;
+                    k += 1;
+                    if (k == nth) {
+                        found = caps;
+                        break;
+                    }
+                    pos = nextSearch(s, caps) orelse break;
+                }
+                const caps = found orelse break :blk .null;
+                const g: usize = @intCast(group);
+                if (g >= caps.len / 2 or caps[2 * g] == std.math.maxInt(usize)) break :blk .null;
+                break :blk .{ .varchar = s[caps[2 * g]..caps[2 * g + 1]] };
+            },
+            else => unreachable, // only the regex functions come here
+        };
+        try out.set(ctx.arena, i, result);
+    }
+}
+
+/// A 1-based position argument: at least `min`, else an `execution` error.
+fn regexPosition(ctx: *const Context, name: []const u8, what: []const u8, v: i64, min: i64) Error!usize {
+    if (v < min) return ctx.d.fail(.execution, "{s}: invalid value for {s}: {d} (must be at least {d})", .{ name, what, v, min });
+    return std.math.cast(usize, v) orelse std.math.maxInt(usize) / 2;
+}
+
+/// Where the search after the match `caps` continues: its end, or one
+/// character later after an empty match; null at the end of `s`.
+fn nextSearch(s: []const u8, caps: []const usize) ?usize {
+    if (caps[1] > caps[0]) return caps[1];
+    if (caps[1] >= s.len) return null;
+    return caps[1] + types.utf8.next(s, caps[1]).len;
+}
+
+/// `regexp_replace`: the first match, or every one (`global`), replaced;
+/// `\0` and `\&` insert the match, `\1`..`\9` a group, `\\` a backslash.
+fn regexReplace(ctx: *const Context, m: *types.regex.Matcher, s: []const u8, replacement: []const u8, global: bool) Error![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    var pos: usize = 0;
+    while (pos <= s.len) {
+        const caps = try m.find(s, pos) orelse break;
+        try buf.appendSlice(ctx.arena, s[copied..caps[0]]);
+        var k: usize = 0;
+        while (k < replacement.len) : (k += 1) {
+            const c = replacement[k];
+            if (c != '\\' or k + 1 == replacement.len) {
+                try buf.append(ctx.arena, c);
+                continue;
+            }
+            const d = replacement[k + 1];
+            const group: ?usize = switch (d) {
+                '0'...'9' => d - '0',
+                '&' => 0,
+                else => null,
+            };
+            if (group) |g| {
+                if (2 * g + 1 < caps.len and caps[2 * g] != std.math.maxInt(usize)) try buf.appendSlice(ctx.arena, s[caps[2 * g]..caps[2 * g + 1]]);
+                k += 1;
+            } else if (d == '\\') {
+                try buf.append(ctx.arena, '\\');
+                k += 1;
+            } else try buf.append(ctx.arena, c);
+        }
+        if (buf.items.len > types.utf8.max_len) return stringError(ctx, error.TooLong, "regexp_replace");
+        copied = caps[1];
+        if (!global) break;
+        pos = nextSearch(s, caps) orelse break;
+    }
+    try buf.appendSlice(ctx.arena, s[copied..]);
+    if (buf.items.len > types.utf8.max_len) return stringError(ctx, error.TooLong, "regexp_replace");
+    return buf.items;
 }
 
 /// `concat(x, ...)` and `concat_ws(sep, x, ...)`: the value texts of the

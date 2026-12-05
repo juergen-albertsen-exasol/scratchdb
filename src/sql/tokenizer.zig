@@ -31,6 +31,11 @@ pub const Kind = enum {
     le,
     gt,
     ge,
+    /// `~`, `~*`, `!~`, `!~*`: regular expression matches.
+    tilde,
+    tilde_star,
+    not_tilde,
+    not_tilde_star,
     lparen,
     rparen,
     comma,
@@ -120,7 +125,13 @@ pub const Tokenizer = struct {
             '%' => .percent,
             '|' => if (t.eat('|')) .concat else return fail(failure, start, "unexpected character \"|\""),
             '=' => .eq,
-            '!' => if (t.eat('=')) .neq else return fail(failure, start, "unexpected character \"!\""),
+            '!' => if (t.eat('='))
+                .neq
+            else if (t.eat('~'))
+                (if (t.eat('*')) .not_tilde_star else .not_tilde)
+            else
+                return fail(failure, start, "unexpected character \"!\""),
+            '~' => if (t.eat('*')) .tilde_star else .tilde,
             '<' => if (t.eat('=')) .le else if (t.eat('>')) .neq else .lt,
             '>' => if (t.eat('=')) .ge else .gt,
             '(' => .lparen,
@@ -295,6 +306,7 @@ test "operators" {
         .plus, .minus, .star, .slash, .slash_slash, .percent, .concat, .eq,  .neq,       .neq,
         .lt,   .le,    .gt,   .ge,    .lparen,      .rparen,  .comma,  .dot, .semicolon, .double_colon,
     });
+    try expectKinds("~ ~* !~ !~* a~b", &.{ .tilde, .tilde_star, .not_tilde, .not_tilde_star, .identifier, .tilde, .identifier });
     try expectKinds("1-2", &.{ .integer, .minus, .integer });
     try expectKinds("x::INT", &.{ .identifier, .double_colon, .identifier });
 }

@@ -25,6 +25,28 @@ pub const Name = struct {
 
 pub const UnaryOp = enum { neg, plus, not };
 
+/// What an `ast.like` node matches with.
+pub const LikeKind = enum {
+    like,
+    ilike,
+    similar,
+    /// `~`: a regular expression.
+    regex,
+    /// `~*`: a regular expression, ignoring case.
+    iregex,
+
+    /// The operator as written (without `NOT` or `!`).
+    pub fn word(k: LikeKind) []const u8 {
+        return switch (k) {
+            .like => "LIKE",
+            .ilike => "ILIKE",
+            .similar => "SIMILAR TO",
+            .regex => "~",
+            .iregex => "~*",
+        };
+    }
+};
+
 pub const BinaryOp = enum {
     add,
     sub,
@@ -121,7 +143,9 @@ pub const Expr = struct {
         /// `operand [NOT] BETWEEN low AND high`.
         between: struct { operand: *const Expr, low: *const Expr, high: *const Expr, negated: bool },
         /// `operand [NOT] LIKE|ILIKE pattern [ESCAPE escape]`.
-        like: struct { operand: *const Expr, pattern: *const Expr, escape: ?*const Expr, negated: bool, insensitive: bool },
+        /// `operand [NOT] LIKE|ILIKE|SIMILAR TO pattern [ESCAPE escape]`, and
+        /// `operand ~|~*|!~|!~* pattern` (no escape).
+        like: struct { operand: *const Expr, pattern: *const Expr, escape: ?*const Expr, negated: bool, kind: LikeKind },
         /// `operand [NOT] IN (items)`; at least one item.
         in_list: struct { operand: *const Expr, items: []const *const Expr, negated: bool },
         /// `(SELECT ...)` as a value: a scalar subquery.

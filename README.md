@@ -17,7 +17,10 @@ also with `DISTINCT` and `FILTER (WHERE ...)`;
 `GROUPING SETS`, `ROLLUP`, `CUBE` and `grouping()`; `GROUP BY ALL`),
 `SELECT DISTINCT` and `DISTINCT ON (...)`, `SELECT * EXCLUDE (...)` and
 `REPLACE (expr AS name)`, `ORDER BY` (also `ORDER BY ALL`), `LIMIT` and `OFFSET`, expressions over literals (including
-`BETWEEN` and `IN` lists, `LIKE` and `ILIKE` with `ESCAPE`, and string
+`BETWEEN` and `IN` lists, `LIKE` and `ILIKE` with `ESCAPE`, `SIMILAR
+TO`, regular expressions (`~`, `~*`, `regexp_like`, `regexp_replace`,
+`regexp_substr`, `regexp_extract`, `regexp_count`, on our own engine with
+linear matching time), and string
 functions such as `substring`, `position`, `trim`, `lpad`, `replace`,
 `split_part`, `concat` and `initcap`, and math functions such as `round`,
 `abs`, `sqrt`, `power`, `ln`, `greatest` and `least`), joins (inner, left, right, full and cross, with

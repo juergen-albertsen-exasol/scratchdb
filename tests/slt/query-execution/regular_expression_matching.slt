@@ -1,0 +1,91 @@
+# spec: openspec/specs/query-execution/spec.md — Regular expression matching
+
+# Scenario: Operators and regexp_like
+query ???????
+SELECT 'abc' ~ 'b', 'abc' ~* 'B', 'abc' !~ 'b', 'abc' !~* 'X', regexp_like('abc', '^a'), regexp_like('ABC', 'b', 'i'), NULL ~ 'a'
+----
+true true false true true true NULL
+
+# Scenario: Syntax
+query ?????????
+SELECT 'AB-1234' ~ '^[A-Z]{2}-\d{4}$', 'ab' ~ '[[:alpha:]]+', 'a.b' ~ 'a\.b', 'axb' ~ 'a\.b', 'cat dog' ~ '\bdog', 'catdog' ~ '\bdog', 'a{b' ~ 'a{b', 'color' ~ 'colou?r', 'xyz' ~ '^(?:x|y)+z$'
+----
+true true true false true false true true true
+
+# Scenario: Flags and newlines
+query ??????
+SELECT 'a' || chr(10) || 'b' ~ 'a.b', regexp_like('a' || chr(10) || 'b', 'a.b', 'n'), regexp_like('x' || chr(10) || 'b', '^b', 'n'), 'x' || chr(10) || 'b' ~ '^b', regexp_like('ÄB', 'äb', 'i'), regexp_like('AB', 'ab', 'ic')
+----
+true false true false true false
+
+# Scenario: Invalid patterns and flags
+query error Error \[execution\]: invalid regular expression: missing \)
+SELECT 'x' ~ '(a'
+
+query error Error \[execution\]: .*backreferences
+SELECT 'aa' ~ '(a)\1'
+
+query error Error \[execution\]: .*invalid regular expression option
+SELECT regexp_like('a', 'a', 'z')
+
+query error Error \[execution\]: .*does not support the global option
+SELECT regexp_like('a', 'a', 'g')
+
+# More syntax: classes, negation, ranges, escapes, quantifiers, lazy forms.
+query ??????????
+SELECT 'x9' ~ '^[^0-8]+$', 'a-b' ~ '^[a-]+b$', ']' ~ '[]]', 'A_1' ~ '^\w+$', 'a b' ~ '\s', 'ab' ~ '\S\S', 'aaa' ~ '^a{2,3}$', 'aaaa' ~ '^a{2,3}$', 'aa' ~ '^a{2,}$', 'tab' || chr(9) ~ '\t$'
+----
+true true true true true true true false true true
+
+query ????
+SELECT 'café' ~ '^caf.$', 'A' ~ '\x41', 'ab' ~ '^(a|ab)$', '' ~ ''
+----
+true true true true
+
+# Precedence: || binds like ~, left to right; ~ binds tighter than = and LIKE.
+query ??
+SELECT 'a' || 'b' ~ 'ab', ('abc' ~ 'b') = true
+----
+true true
+
+# Column values, NULLs, a pattern per row.
+query T? rowsort
+SELECT s, s ~ p FROM (VALUES ('apple', '^a'), ('banana', 'n{2}'), (NULL, 'a'), ('cherry', NULL), ('date', 'a.e')) AS t(s, p)
+----
+NULL NULL
+apple true
+banana false
+cherry NULL
+date true
+
+# Not text.
+statement error Error \[type\]:
+SELECT 1 ~ '1'
+
+# Further pattern errors.
+query error Error \[execution\]: invalid regular expression: unmatched \)
+SELECT 'a' ~ 'a)'
+
+query error Error \[execution\]: invalid regular expression: nothing to repeat
+SELECT 'a' ~ '*a'
+
+query error Error \[execution\]: invalid regular expression: missing \]
+SELECT 'a' ~ '[a'
+
+query error Error \[execution\]: invalid regular expression: invalid range
+SELECT 'a' ~ '[z-a]'
+
+query error Error \[execution\]: invalid regular expression: unknown class
+SELECT 'a' ~ '[[:foo:]]'
+
+query error Error \[execution\]: invalid regular expression: repetition count
+SELECT 'a' ~ 'a{1001}'
+
+query error Error \[execution\]: invalid regular expression: invalid escape
+SELECT 'a' ~ '\q'
+
+# A pattern no row reaches is never compiled.
+query ?
+SELECT CASE WHEN s = 'b' THEN s ~ '(' END FROM (VALUES ('a')) AS t(s)
+----
+NULL

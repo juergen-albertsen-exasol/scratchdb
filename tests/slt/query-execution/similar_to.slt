@@ -1,0 +1,28 @@
+# spec: openspec/specs/query-execution/spec.md — SIMILAR TO
+
+# Scenario: Standard patterns
+query ?????????
+SELECT 'abc' SIMILAR TO 'a%', 'abc' SIMILAR TO 'b%', 'abc' SIMILAR TO '(a|b)*c', 'ab' SIMILAR TO 'a_', 'a.' SIMILAR TO 'a.', 'ax' SIMILAR TO 'a.', 'aXb' SIMILAR TO 'a[A-Z]b', 'abc' NOT SIMILAR TO 'a%', NULL SIMILAR TO 'a'
+----
+true false true true true false true false NULL
+
+# Scenario: Escapes
+query ????
+SELECT 'a%' SIMILAR TO 'a#%' ESCAPE '#', 'ab' SIMILAR TO 'a#%' ESCAPE '#', 'a%' SIMILAR TO 'a\%', 'a\b' SIMILAR TO 'a\b' ESCAPE ''
+----
+true false true true
+
+statement error Error \[execution\]:
+SELECT 'a' SIMILAR TO 'a' ESCAPE '##'
+
+# Whole-string match; ^ and $ are literals.
+query ????
+SELECT 'xabcx' SIMILAR TO 'abc', 'a^b$' SIMILAR TO 'a^b$', 'aaa' SIMILAR TO 'a{2,3}', 'ab' SIMILAR TO 'a+b?'
+----
+false true true true
+
+# similar stays usable as an alias.
+query I
+SELECT 1 similar
+----
+1
