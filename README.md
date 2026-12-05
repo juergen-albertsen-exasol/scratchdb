@@ -124,6 +124,47 @@ text is the SQL literal form, `[1, NULL]`, `['a', 'it''s']`; JSON output
 writes arrays); comparing, ordering and grouping them comes in a later
 step.
 
+Tables are held in memory for the life of the process (storing them
+comes in a later step). `CREATE TABLE` declares columns with `NOT NULL`,
+`DEFAULT <expr>` (evaluated by each `INSERT`, so `DEFAULT now()` gives the
+inserting statement's time), `PRIMARY KEY` and `UNIQUE` (also over several
+columns); `CREATE OR REPLACE TABLE` and `IF NOT EXISTS` are accepted, and
+`CREATE TABLE name AS <query>` copies a query's result, e.g. a Parquet
+file into memory. `INSERT INTO name [(columns)]` takes `VALUES` (with
+`DEFAULT` for a value), a query or `DEFAULT VALUES` and returns the number
+of rows inserted as `count`; values convert to the column types as `CAST`
+would where no information is lost by surprise (numbers to numbers, any
+value to text, dates to timestamps), anything else needs an explicit
+`CAST`. A statement that fails (a duplicate key, a NULL in a `NOT NULL`
+column, an error in any row) inserts nothing, and every statement reads
+the tables as they were when it started. `DROP TABLE [IF EXISTS] name`
+removes a table. Table names, like column names, match without regard to
+case and keep their spelling.
+
+```
+scratchdb> CREATE TABLE items (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL, price DECIMAL(10,2) DEFAULT 0);
+scratchdb> INSERT INTO items (id, name) VALUES (1, 'pen'), (2, 'ink');
++-------+
+| count |
++-------+
+|     2 |
++-------+
+
+scratchdb> INSERT INTO items VALUES (3, 'paper', 4.5);
+scratchdb> SELECT * FROM items ORDER BY id;
++----+-------+-------+
+| id | name  | price |
++----+-------+-------+
+|  1 | pen   |  0.00 |
+|  2 | ink   |  0.00 |
+|  3 | paper |  4.50 |
++----+-------+-------+
+
+scratchdb> INSERT INTO items VALUES (3, 'card', 1);
+Error [constraint]: duplicate key (id) = (3) violates the PRIMARY KEY constraint of table "items"
+scratchdb> CREATE TABLE people AS SELECT * FROM 'testdata/people.parquet';
+```
+
 Binary strings are `BYTEA` (also `BLOB`, `VARBINARY`, `BINARY`), written
 `X'AB01'` or cast from text (`'\xab01'::BYTEA` reads hex, other text its
 UTF-8 bytes) and shown as PostgreSQL does, `\xab01`; they compare byte by

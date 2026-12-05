@@ -38,6 +38,10 @@ pub const Kind = enum {
     not_tilde_star,
     lparen,
     rparen,
+    /// `[` and `]`: only the parser's message for list columns uses them
+    /// so far (design D1 of in-memory-tables).
+    lbracket,
+    rbracket,
     comma,
     dot,
     semicolon,
@@ -136,6 +140,8 @@ pub const Tokenizer = struct {
             '>' => if (t.eat('=')) .ge else .gt,
             '(' => .lparen,
             ')' => .rparen,
+            '[' => .lbracket,
+            ']' => .rbracket,
             ',' => .comma,
             ';' => .semicolon,
             ':' => if (t.eat(':')) .double_colon else return fail(failure, start, "unexpected character \":\""),

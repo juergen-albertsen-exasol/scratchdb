@@ -42,6 +42,9 @@ pub const Database = struct {
     brotli: parquet_mod.brotli.Dictionary,
     /// The settings new sessions start with.
     defaults: settings.Settings,
+    /// The tables (design D2 of in-memory-tables), through the accounting
+    /// allocator.
+    tables: exec.table.Catalog = .{},
 
     /// How a database is opened (design D4 of time-zones).
     pub const Options = struct {
@@ -79,6 +82,7 @@ pub const Database = struct {
     /// Frees the registries and zones and closes the loaded extensions'
     /// libraries.
     pub fn deinit(db: *Database) void {
+        db.tables.deinit(db.allocator());
         db.extensions.deinit(db.allocator());
         db.types.deinit(db.allocator());
         db.zones.deinit();
@@ -234,13 +238,17 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
         error.OutOfMemory => return error.OutOfMemory,
     };
     switch (statement) {
-        .query => {},
+        .query, .create_table, .insert, .drop_table => {},
         // A result without columns and rows.
         .load => |l| return db.extensions.load(gpa, io, l.path, d),
         .set => |set| return settings.set(&db.zones, &s.settings, &db.defaults, set, d),
         .reset => |r| return settings.reset(&s.settings, &db.defaults, r.name, d),
         .show => |show| return showSetting(s, show.name, d, result),
     }
+    // The table versions the statement reads, held until it ends (design
+    // D2 of in-memory-tables), also after a failure.
+    var held: Held = .{ .db = db, .arena = a };
+    defer held.release();
     // The statement's start and zone (design D5 of time-zones): one instant
     // and one zone for every part of the statement.
     const now = @divFloor(std.Io.Clock.real.now(io).nanoseconds, 1000);
@@ -253,7 +261,24 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
         .lists = &db.lists,
         .now = @intCast(now),
         .settings = .{ .ctx = s, .value = settingValue },
+        .tables = .{ .ctx = &held, .find = Held.find },
     };
+    const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.settings.time_zone, .zones = &db.zones, .brotli = &db.brotli };
+    switch (statement) {
+        .create_table => |ct| return createTable(db, a, env, exec_env, text, ct, d, result),
+        .insert => |ins| {
+            const ip = try plan.binder.bindInsert(a, env, text, ins, d);
+            const t = db.tables.find(ip.table.name) orelse return d.fail(.internal, "table \"{s}\" vanished", .{ip.table.name});
+            return countResult(result, try insertRows(gpa, t, exec_env, &ip.plan, d));
+        },
+        .drop_table => |dt| {
+            if (!db.tables.drop(gpa, dt.name.value) and !dt.if_exists) {
+                return d.fail(.binding, "table \"{s}\" does not exist", .{dt.name.value});
+            }
+            return;
+        },
+        else => {},
+    }
     const p = try plan.binder.bind(a, env, text, statement, d);
     const ra = result.arena.allocator();
     const columns = try ra.alloc(Column, p.query.columns.len);
@@ -261,8 +286,85 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
     result.columns = columns;
 
     var sink: ResultSink = .{ .result = result };
-    try exec.pipeline.run(gpa, .{ .io = io, .time_zone = s.settings.time_zone, .zones = &db.zones, .brotli = &db.brotli }, &p, d, sink.asSink());
+    try exec.pipeline.run(gpa, exec_env, &p, d, sink.asSink());
     result.batches = sink.batches.items;
+}
+
+/// The table versions a statement has bound (design D2 of
+/// in-memory-tables): each looked-up table's current version, retained
+/// until the statement ends.
+const Held = struct {
+    db: *Database,
+    /// The statement's arena.
+    arena: std.mem.Allocator,
+    versions: std.ArrayList(*exec.table.Version) = .empty,
+
+    fn find(ctx: *anyopaque, name: []const u8) error{OutOfMemory}!?plan.binder.TableInfo {
+        const h: *Held = @ptrCast(@alignCast(ctx));
+        const t = h.db.tables.find(name) orelse return null;
+        const columns = try h.arena.alloc(plan.binder.StoredColumn, t.columns.len);
+        for (columns, t.columns) |*o, c| o.* = .{ .name = c.name, .type = c.type, .not_null = c.not_null };
+        try h.versions.append(h.arena, t.current);
+        t.current.retain();
+        return .{ .name = t.name, .columns = columns, .defaults = t.defaults, .version = t.current };
+    }
+
+    fn release(h: *Held) void {
+        for (h.versions.items) |v| v.release(h.db.allocator());
+    }
+};
+
+/// Runs an insert's plan into `t` and publishes the rows (design D7 of
+/// in-memory-tables); on failure nothing changes. Returns the row count.
+fn insertRows(gpa: std.mem.Allocator, t: *exec.table.Table, env: exec.pipeline.Env, p: *const plan.bound.Plan, d: *types.Diagnostic) error{ Sql, OutOfMemory }!u64 {
+    var ins = try exec.insert.Insert.begin(gpa, t);
+    ins.run(env, p, d) catch |err| {
+        ins.abort();
+        return err;
+    };
+    const rows = ins.rows();
+    try ins.commit();
+    return rows;
+}
+
+/// `CREATE TABLE` (design D4, D7, D9 of in-memory-tables).
+fn createTable(db: *Database, a: std.mem.Allocator, env: plan.binder.Env, exec_env: exec.pipeline.Env, text: []const u8, ct: sql.ast.CreateTable, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+    const gpa = db.allocator();
+    if (db.tables.find(ct.name.value)) |existing| {
+        // IF NOT EXISTS: nothing runs.
+        if (ct.if_not_exists) return if (ct.query != null) countResult(result, 0);
+        if (!ct.or_replace) return d.fail(.binding, "table \"{s}\" already exists", .{existing.name});
+    }
+    const def = try plan.binder.bindCreateTable(a, env, text, ct, d);
+    const columns = try a.alloc(exec.table.Column, def.columns.len);
+    for (columns, def.columns) |*o, c| o.* = .{ .name = c.name, .type = c.type, .not_null = c.not_null };
+    const keys = try a.alloc(exec.table.Definition.KeyDefinition, def.keys.len);
+    for (keys, def.keys) |*o, k| o.* = .{ .primary = k.primary, .columns = k.columns };
+    const t = try exec.table.Table.create(gpa, .{ .name = def.name, .columns = columns, .defaults = def.defaults, .keys = keys });
+    var added = false;
+    defer if (!added) t.destroy(gpa);
+    var rows: u64 = 0;
+    if (def.plan) |*p| rows = try insertRows(gpa, t, exec_env, p, d);
+    // Replacing destroys the old table; statements holding its version
+    // keep reading it.
+    try db.tables.put(gpa, t);
+    added = true;
+    if (def.plan != null) try countResult(result, rows);
+}
+
+/// One row of the `BIGINT` column `count`.
+fn countResult(result: *Result, rows: u64) error{OutOfMemory}!void {
+    const ra = result.arena.allocator();
+    const columns = try ra.alloc(Column, 1);
+    columns[0] = .{ .name = "count", .type = .bigint };
+    const vectors = try ra.alloc(Vector, 1);
+    vectors[0] = try Vector.init(ra, .bigint, 1);
+    try vectors[0].set(ra, 0, .{ .int = @intCast(rows) });
+    const batches = try ra.alloc(Batch, 1);
+    batches[0] = .{ .len = 1, .columns = vectors };
+    result.columns = columns;
+    result.batches = batches;
+    result.row_count = 1;
 }
 
 /// `current_setting(name)` for the binder: the value as text, or a
@@ -607,4 +709,44 @@ test "A partition directory that is not UTF-8" {
     try testing.expect(kit.next());
     try testing.expectEqualStrings("a", kit.value(0).varchar);
     try testing.expectEqual(Value{ .int = 1 }, kit.value(1));
+}
+
+fn expectOk(s: *Session, text: []const u8) !void {
+    var outcome = try s.execute(text);
+    defer outcome.deinit();
+    if (outcome == .failure) {
+        std.debug.print("{s}: {f}\n", .{ text, &outcome.failure });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "tables: names keep their spelling, scans leave segments unchanged, nothing leaks (design D3 of in-memory-tables)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    try expectOk(&s, "CREATE TABLE Items (Id INTEGER, Name VARCHAR, Tags INTEGER)");
+    try expectColumns(&s, "SELECT * FROM items", "Id INTEGER | Name VARCHAR | Tags INTEGER");
+    try expectColumns(&s, "INSERT INTO ITEMS VALUES (1, 'a string longer than twelve', NULL), (2, 'b', 5)", "count BIGINT");
+    try expectColumns(&s, "CREATE TABLE l AS SELECT i FROM 'testdata/lists.parquet'", "count BIGINT");
+    try expectColumns(&s, "SELECT * FROM l", "i INTEGER[]");
+
+    // Filters, projections, sorts, joins and aggregates over the table.
+    const t = db.tables.find("items").?;
+    const segment = t.current.segments[0];
+    try expectOk(&s, "SELECT Id * 10, upper(Name), coalesce(Tags, 0) FROM items WHERE Id > 1 OR Name LIKE 'a%'");
+    try expectOk(&s, "SELECT a.Id, b.Name FROM items a JOIN items b ON a.Id = b.Id ORDER BY b.Name DESC");
+    try expectOk(&s, "SELECT Name, count(*) FROM items GROUP BY Name HAVING count(*) > 0");
+    try expectOk(&s, "SELECT DISTINCT Tags FROM items WHERE Tags IS NULL");
+    try testing.expectEqual(2, segment.len);
+    try testing.expectEqual(Value{ .int = 1 }, segment.columns[0].get(0));
+    try testing.expectEqualStrings("a string longer than twelve", segment.columns[1].get(0).varchar);
+    try testing.expectEqual(Value.null, segment.columns[2].get(0));
+    try testing.expectEqual(Value{ .int = 5 }, segment.columns[2].get(1));
+    try testing.expectEqualStrings("b", segment.columns[1].get(1).varchar);
+
+    // Table data counts against the database's memory; dropping frees it.
+    const with_tables = db.bytesUsed();
+    try expectOk(&s, "DROP TABLE items");
+    try expectOk(&s, "DROP TABLE l");
+    try testing.expect(db.bytesUsed() < with_tables);
 }

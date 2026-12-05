@@ -1,6 +1,7 @@
 //! Push pipelines (design D3): a source pushes batches through a chain of
 //! operators into a sink. A query is one pipeline: a source (`VALUES`, a
-//! single row, or a Parquet scan in `scan.zig`), then per query level
+//! single row, a Parquet scan in `scan.zig`, or a table's segments, each
+//! pushed as a batch over its own vectors), then per query level
 //!
 //!     filter → project (+ hidden sort keys) → [distinct] → [sort | top-N] → [offset/limit]
 //!
@@ -69,6 +70,7 @@ const window_mod = @import("window.zig");
 const setop_mod = @import("setop.zig");
 const subquery = @import("subquery.zig");
 const hash = @import("hash.zig");
+const table_mod = @import("table.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Diagnostic = types.Diagnostic;
@@ -215,6 +217,15 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
         .values => |rows| try pushValues(x, rows, q.source_types, sink),
         .query => |inner| try runQuery(x, inner, sink),
         .parquet => |p| try scan.push(gpa, .{ .io = x.env.io }, p, q.source_types, q.filter, x.tz(), x.env.brotli, x.d, sink),
+        .table => |handle| {
+            // Each segment as a batch over its own vectors (design D3 of
+            // in-memory-tables): operators never write into input batches.
+            const version: *const table_mod.Version = @ptrCast(@alignCast(handle));
+            for (version.segments) |segment| {
+                const batch = segment.batch();
+                if (try sink.send(&batch) == .stop) break;
+            }
+        },
         .join => |j| try runJoin(x, j, sink),
         .domain => |slot| _ = try sink.send(try x.runner.domain(slot)),
         .cte => |c| if (c.materialize) {

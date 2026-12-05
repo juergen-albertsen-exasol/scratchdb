@@ -1,0 +1,142 @@
+# spec: openspec/specs/table-storage/spec.md — Conversions on insert
+
+# Scenario: Numbers convert in either direction
+statement ok
+CREATE TABLE t (i INTEGER, d DECIMAL(5,2), f DOUBLE)
+
+query I
+INSERT INTO t VALUES (3.7, 2, 1)
+----
+1
+
+query IRRT
+SELECT i, d, f, typeof(f) FROM t
+----
+4 2.00 1.0 DOUBLE
+
+# Scenario: Out of range
+statement ok
+CREATE TABLE ti (ti TINYINT)
+
+statement error Error \[type\]: .*TINYINT
+INSERT INTO ti VALUES (300)
+
+query I
+SELECT count(*) FROM ti
+----
+0
+
+# At run time, as CAST does at run time.
+statement error Error \[type\]: 3400 is out of range for TINYINT
+INSERT INTO ti SELECT age * 100 FROM 'testdata/people.parquet'
+
+query I
+SELECT count(*) FROM ti
+----
+0
+
+# Scenario: Anything into VARCHAR
+statement ok
+CREATE TABLE v (v VARCHAR)
+
+statement ok
+INSERT INTO v SELECT 42
+
+statement ok
+INSERT INTO v SELECT DATE '2024-01-02'
+
+query T
+SELECT v FROM v ORDER BY v
+----
+2024-01-02
+42
+
+statement ok
+INSERT INTO v SELECT X'0aff'
+
+statement ok
+INSERT INTO v SELECT CAST('00000000-0000-0000-0000-000000000001' AS UUID)
+
+query T
+SELECT v FROM v WHERE starts_with(v, '\x') OR starts_with(v, '0000') ORDER BY v
+----
+00000000-0000-0000-0000-000000000001
+\x0aff
+
+# Scenario: Literals adapt, expressions do not
+statement ok
+CREATE TABLE dn (d DATE, n INTEGER)
+
+statement ok
+INSERT INTO dn VALUES ('2024-01-02', '5')
+
+query ?I
+SELECT d, n FROM dn
+----
+2024-01-02 5
+
+statement error Error \[type\]: cannot assign VARCHAR to column "n" of type INTEGER Hint: .*CAST
+INSERT INTO dn (n) SELECT CAST('5' AS VARCHAR)
+
+statement ok
+CREATE TABLE uu (u UUID)
+
+statement error Error \[type\]: cannot assign VARCHAR to column "u" of type UUID
+INSERT INTO uu SELECT upper('00000000-0000-0000-0000-000000000001')
+
+# Scenario: Timestamps into dates
+statement ok
+CREATE TABLE tsd (d DATE, ts TIMESTAMP)
+
+statement ok
+INSERT INTO tsd SELECT TIMESTAMP '2024-01-02 10:00:00', DATE '2024-03-04'
+
+query ?
+SELECT d FROM tsd
+----
+2024-01-02
+
+query ?
+SELECT ts FROM tsd
+----
+2024-03-04 00:00:00
+
+# Scenario: Booleans and numbers do not mix
+statement ok
+CREATE TABLE bi (b BOOLEAN, i INTEGER)
+
+statement error Error \[type\]: cannot assign BIGINT to column "b" of type BOOLEAN
+INSERT INTO bi (b) SELECT 1
+
+statement error Error \[type\]: cannot assign BOOLEAN to column "i" of type INTEGER
+INSERT INTO bi (i) SELECT true
+
+# Scenario: Each VALUES row converts on its own
+query I
+INSERT INTO v VALUES (1), ('a')
+----
+2
+
+query T
+SELECT v FROM v WHERE v IN ('1', 'a') ORDER BY v
+----
+1
+a
+
+# TIMESTAMP into TIMESTAMP WITH TIME ZONE, in the session's zone.
+statement ok
+SET TimeZone = 'Asia/Tokyo'
+
+statement ok
+CREATE TABLE tz (tz TIMESTAMP WITH TIME ZONE)
+
+statement ok
+INSERT INTO tz SELECT TIMESTAMP '2024-01-02 09:00:00'
+
+statement ok
+SET TimeZone = 'UTC'
+
+query ?
+SELECT tz FROM tz
+----
+2024-01-02 00:00:00+00

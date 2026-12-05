@@ -46,7 +46,8 @@ statement ok
 ROLLBACK WORK
 
 # Scenario: ROLLBACK undoes nothing
-onlyif tables
+# (contradicts the decided transactions; rewritten in step 8.3)
+onlyif transactions
 statement ok
 CREATE TABLE tx (id INTEGER)
 
@@ -54,7 +55,7 @@ onlyif transactions
 statement ok
 BEGIN
 
-onlyif tables
+onlyif transactions
 statement ok
 INSERT INTO tx VALUES (1)
 
@@ -62,7 +63,7 @@ onlyif transactions
 statement ok
 ROLLBACK
 
-onlyif tables
+onlyif transactions
 query I
 SELECT count(*) AS n FROM tx
 ----

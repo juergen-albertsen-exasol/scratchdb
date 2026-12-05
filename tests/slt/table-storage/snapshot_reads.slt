@@ -1,0 +1,37 @@
+# spec: openspec/specs/table-storage/spec.md — Snapshot reads
+# The scenario "Insert during a scan" needs several sessions and comes with
+# step 8.3.
+
+# Scenario: Insert from the same table
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1), (2)
+
+query I
+INSERT INTO t SELECT a + 10 FROM t
+----
+2
+
+query I
+SELECT a FROM t ORDER BY a
+----
+1
+2
+11
+12
+
+# Over more than one segment: 3,000 rows doubled.
+statement ok
+CREATE TABLE m AS SELECT n FROM 'testdata/dictionary_fallback.parquet'
+
+query I
+INSERT INTO m SELECT n + 3000 FROM m
+----
+3000
+
+query IRI
+SELECT count(*), sum(n), count(DISTINCT n) FROM m
+----
+6000 17997000 6000

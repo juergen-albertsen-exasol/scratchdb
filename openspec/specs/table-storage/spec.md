@@ -1,5 +1,17 @@
-## ADDED Requirements
+# table-storage Specification
 
+## Purpose
+Tables held in memory: `CREATE TABLE` with column types, `NOT NULL`,
+`DEFAULT`, `PRIMARY KEY` and `UNIQUE`; table names (case-insensitive,
+spelling kept, one namespace until schemas); `INSERT` from `VALUES`, a query
+or `DEFAULT VALUES`, with assignment conversions to the column types and
+defaults evaluated per insert; constraints checked on every insert;
+statements that take effect completely or not at all and read every table
+as of their start; `CREATE TABLE ... AS`; `DROP TABLE`. Tables last as long
+as the process (storing them comes with step 10.2); schemas and views,
+transactions, and the scenarios that need several sessions are still in
+`openspec/reference/table-storage`.
+## Requirements
 ### Requirement: Create a table
 The system SHALL create an empty table with `CREATE [OR REPLACE] TABLE [IF
 NOT EXISTS] <name> (<column> <type> [<column constraint> ...], ... [,
@@ -322,7 +334,7 @@ SHALL fail with category `binding` and a message containing the name.
 - **THEN** the rows are `(1, NULL, 'VARCHAR')`, `(2, 'x', 'VARCHAR')`
 
 #### Scenario: List columns are copied
-- **WHEN** `CREATE TABLE l AS SELECT n, i, nn FROM 'testdata/lists.parquet'` and `SELECT n, i, nn, typeof(i) FROM l ORDER BY n` are executed
+- **WHEN** `CREATE TABLE l AS SELECT n, i, nn FROM 'testdata/lists.parquet'` and `SELECT n, i, nn, typeof(i) FROM l WHERE n < 4 ORDER BY n` are executed
 - **THEN** the rows are `(1, [1, 2, 3], [[1], [2, 3]], 'INTEGER[]')`, `(2, [], [], 'INTEGER[]')`, `(3, NULL, NULL, 'INTEGER[]')`
 
 #### Scenario: Empty query
@@ -354,3 +366,4 @@ given.
 #### Scenario: Name free again
 - **WHEN** `CREATE TABLE t (a INTEGER)`, `INSERT INTO t VALUES (1)`, `DROP TABLE T`, `CREATE TABLE t (b VARCHAR)` and `SELECT * FROM t` are executed
 - **THEN** the result has column `b` and no rows
+

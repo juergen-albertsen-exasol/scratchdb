@@ -27,6 +27,7 @@ flowchart LR
         mcp[MCP server<br/>extension, step 25]:::planned
         session[Session layer<br/>src/session]
         engine[Engine<br/>sql → plan → exec]
+        tables[(Tables in memory<br/>catalog, versions)]
         ext[Loaded extensions<br/>.sdbx via dlopen]
     end
 
@@ -42,6 +43,7 @@ flowchart LR
     flight -.-> session
     mcp -.-> session
     session --> engine
+    engine <--> tables
     engine --> files
     engine <--> ext
     engine -.-> datadir
@@ -69,7 +71,7 @@ flowchart TD
     slt[slt<br/>SQL logic test runner,<br/>own executable]
     cli[cli<br/>arguments, output formats,<br/>shell, line editor, terminal]
     session[session<br/>Database, Session, Result,<br/>accounting allocator, LOAD,<br/>settings, OS time zone]
-    exec[exec<br/>vectors, eval, pipelines,<br/>operators, Parquet scan]
+    exec[exec<br/>vectors, eval, pipelines,<br/>operators, Parquet scan,<br/>tables, insert sink]
     plan[plan<br/>binder, bound plans, joins,<br/>partitions, function registry]
     sqlm[sql<br/>tokenizer, splitter,<br/>AST, parser]
     parquet[parquet<br/>Thrift, metadata,<br/>codecs, decoders]
@@ -106,8 +108,8 @@ flowchart TD
 | `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (own LZ4 block and Brotli decoders among them; Brotli's static dictionary embedded compressed, unpacked once per `Database`), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values) | vectors, plans, SQL |
 | `fs` | Opening files, reading byte ranges, expanding glob patterns | Parquet, SQL; the seam for object storage (step 24) and the byte cache (step 15) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
-| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions | SQL text, sessions |
-| `session` | `Database` (allocator, I/O, extensions, zones, default settings) and `Session` (its settings, `execute`); `SET`/`SHOW`/`RESET` (`settings.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
+| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: catalog, versions, segments, key indexes) and the insert sink (`insert.zig`) | SQL text, sessions |
+| `session` | `Database` (allocator, I/O, extensions, zones, default settings, the table catalog) and `Session` (its settings, `execute`); `SET`/`SHOW`/`RESET` (`settings.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode (the only platform code there) | engine internals |
 | `extension` | The C boundary to extensions (`abi`: function table, Arrow C Data Interface) and the Zig wrapper extension authors use | the engine (a leaf like `types`) |
 | `slt` | The `.slt` parser, a small regex matcher for error expectations, the runner | engine internals (uses the public `scratchdb` module) |
@@ -138,6 +140,13 @@ sequenceDiagram
             S->>S: session/extensions: dlopen, build id, init
         else SET / SHOW / RESET
             S->>S: session/settings: the session's settings
+        else DROP TABLE
+            S->>S: remove the table from the catalog
+        else CREATE TABLE / INSERT
+            S->>B: bind the definition, the rows' query
+            B-->>S: table definition, insert plan
+            S->>X: pipeline.run into the insert sink
+            X-->>S: new segments, published as the table's next version
         else query
             S->>S: read the clock once; take the session's zone
             S->>B: bind(AST, function registry, zone, start)
@@ -155,8 +164,8 @@ sequenceDiagram
 
 - **Parse** (`src/sql/`): one statement into an AST. Every node keeps the
   byte span of its text, so column names and error messages quote the SQL
-  as written. The statement kinds are queries, `LOAD`, and `SET`, `SHOW`
-  and `RESET` of a setting.
+  as written. The statement kinds are queries, `CREATE TABLE`, `INSERT`,
+  `DROP TABLE`, `LOAD`, and `SET`, `SHOW` and `RESET` of a setting.
 - **Settings** (`src/session/settings.zig`): a `Session` keeps its settings
   (today the time zone) between statements; `SET`, `SHOW` and `RESET` are
   run by the session without binding. A query reads the clock once and
@@ -200,6 +209,7 @@ flowchart LR
         values[VALUES]
         one[one empty row]
         scan[Parquet scan]
+        tablescan[Table scan:<br/>a version's segments]
         cte[CTE: inline<br/>or buffered rows]
         recursive[Recursive CTE:<br/>starting part, then<br/>recursive part per run]
         working[Working table:<br/>previous run's rows]
@@ -227,7 +237,7 @@ flowchart LR
         qualify[QUALIFY]
     end
 
-    sink[sink: result,<br/>or the level above]
+    sink[sink: result, insert sink,<br/>or the level above]
 
     sources --> filter --> project --> distinct --> sort --> limit --> sink
     sort -.-> distinct_on --> limit
@@ -415,6 +425,51 @@ does not handle keeps the data. Every byte from a file is untrusted input:
 decoders are bounds-checked, fail with an `io` error instead of crashing,
 and are fuzz-tested.
 
+## Tables
+
+Tables live in memory until step 10.2 stores them. `Database.tables`
+(`exec/table.zig`, a `Catalog`) maps names (case-insensitive, spelling kept)
+to `Table`s: columns, defaults kept as SQL text, `PRIMARY KEY`/`UNIQUE`
+keys with a hash index each, and the current `Version`.
+
+```mermaid
+flowchart LR
+    catalog[Catalog] --> table[Table<br/>columns, defaults,<br/>key indexes]
+    table --> current[current Version]
+    current --> s1[Segment<br/>2,048 rows]
+    current --> s2[Segment<br/>2,048 rows]
+    current --> s3[Segment<br/>partly filled]
+    held[Version held by<br/>a running statement] --> s1
+    held --> s2
+    held --> s0[old last segment]
+```
+
+- **Versions and segments.** A version is an immutable list of segments;
+  a segment holds up to `batch_size` rows in the executor's vector layout,
+  with its strings and list elements in its own arena. Both are reference
+  counted. A table scan pushes each segment as a batch over its own
+  vectors, without copying (operators never write into incoming batches).
+- **Snapshot reads.** Binding a table reference retains its current
+  version for the statement, so a statement reads every table as of its
+  start, also one that it inserts into or that a later statement drops.
+- **Inserting.** `INSERT` and `CREATE TABLE ... AS` run their query into
+  the insert sink (`exec/insert.zig`): per batch it checks `NOT NULL`, then
+  each key against its index (adding the new keys), and copies the rows
+  into private segments; the first one starts with a copy of the table's
+  partly filled last segment (copy-on-write). On success the sink
+  publishes a new version (old full segments shared, new ones appended);
+  on failure it frees its segments and truncates the key indexes to their
+  size before the statement, so a statement takes effect completely or
+  not at all. `CREATE TABLE ... AS` builds its table privately and puts it
+  into the catalog only when its rows are in.
+- **Conversions and defaults.** The binder makes the insert's query
+  produce exactly the table's columns: listed values converted by the
+  assignment rules (as explicit casts), defaults parsed and bound again
+  from their text by each `INSERT`, `NULL` for the rest.
+- **One writer.** Statements of a database run one at a time, so
+  reference counts are plain integers and key indexes sit outside
+  versions; transactions (step 8.3) change both.
+
 ## Memory and lifetimes
 
 | Memory | Allocator | Lives until |
@@ -427,6 +482,7 @@ and are fuzz-tested.
 | Extension registry, `dlopen` handles | accounting allocator | the `Database` closes |
 | Loaded time zones (`types.Zones`) | the backing allocator (the zones are set up before the `Database` has its final address; a zone is a few KiB) | the `Database` closes |
 | Interned list types (`types.ListTypes`) | the backing allocator (as the zones) | the `Database` closes |
+| Table segments (rows, strings, list elements), versions, key indexes, table definitions | the database's accounting allocator (a segment's arena over it) | the last version that lists the segment is released: the table is dropped or replaced, or a later version no longer lists it, and no statement holds an older one |
 
 The accounting allocator counts every byte that will count against
 `memory_limit`; step 14 adds the limit and spilling, step 15 turns memory
@@ -485,11 +541,11 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 8.1–8.3 | In-memory tables, schemas and views, transactions | new catalog and table storage below `session`; `plan` resolves table names there |
+| 8.2–8.3 | Schemas and views, transactions | the catalog in `exec/table.zig` gains schemas and views; transactions make versions per transaction (reference counts become atomic, the key index needs versions or a check at commit) |
 | 9 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |
-| 10.1–10.3 | Persistent tables, DML | data directory with Iceberg metadata, write-ahead log, persisted settings, config file; `fs` writes |
+| 10.1–10.3 | Persistent tables, DML | data directory with Iceberg metadata, write-ahead log, persisted settings, config file; `fs` writes; table segments become a cache of Parquet data, the insert sink writes through the log |
 | 12 | Settings and introspection | more settings in `session/settings.zig` (`SET GLOBAL`, `SHOW ALL`), system table functions, through `session` |
-| 13 | Parallel execution | threads run whole pipelines over chunks (morsels) of a source; the operators that collect their input keep per-thread state and merge it; the catalog, registries and the accounting allocator are shared by threads |
+| 13 | Parallel execution | threads run whole pipelines over chunks (morsels) of a source (a table's segments are natural morsels); the operators that collect their input keep per-thread state and merge it; the catalog, registries and the accounting allocator are shared by threads |
 | 14–15 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
 | 16 | Flight SQL | a second interface over `session`; batches leave in Arrow layout; streaming results |
 | 20 | Users and permissions | permissions checked in `session`/`plan` |

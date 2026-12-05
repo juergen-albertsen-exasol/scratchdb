@@ -203,7 +203,7 @@ pub const TableRef = struct {
     kind: union(enum) {
         values: Values,
         subquery: *const Query,
-        /// A name: a common table expression (no stored tables exist yet).
+        /// A name: a common table expression or a table.
         table: Name,
         /// `name(args)` in FROM.
         function: struct { name: Name, args: []const *const Expr },
@@ -461,10 +461,68 @@ pub const SettingName = struct {
     span: Span,
 };
 
+/// One column of `CREATE TABLE name (...)` (design D1 of in-memory-tables).
+pub const ColumnDef = struct {
+    name: Name,
+    type_name: TypeName,
+    not_null: bool = false,
+    /// `DEFAULT expr`; its span is the text a later `INSERT` binds again.
+    default: ?*const Expr = null,
+    primary_key: bool = false,
+    unique: bool = false,
+    span: Span,
+};
+
+/// `PRIMARY KEY (cols)` or `UNIQUE (cols)` after the columns.
+pub const TableKey = struct {
+    primary: bool,
+    columns: []const Name,
+    span: Span,
+};
+
+/// `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] name (columns, keys)` or
+/// `... AS query`.
+pub const CreateTable = struct {
+    name: Name,
+    or_replace: bool,
+    if_not_exists: bool,
+    /// Empty with `query`.
+    columns: []const ColumnDef = &.{},
+    keys: []const TableKey = &.{},
+    query: ?*const Query = null,
+    span: Span,
+};
+
+/// `INSERT INTO name [(columns)] {VALUES ... | query | DEFAULT VALUES}`.
+pub const Insert = struct {
+    table: Name,
+    /// Empty: every column of the table, in order.
+    columns: []const Name,
+    source: Source,
+    span: Span,
+
+    pub const Source = union(enum) {
+        /// Rows of items; `null` is `DEFAULT`. All rows have one length.
+        values: struct { rows: []const []const ?*const Expr, span: Span },
+        query: *const Query,
+        default_values,
+    };
+};
+
+/// `DROP TABLE [IF EXISTS] name`.
+pub const DropTable = struct {
+    name: Name,
+    if_exists: bool,
+    span: Span,
+};
+
 pub const Statement = union(enum) {
     query: Query,
     load: Load,
     set: Set,
     show: SettingName,
     reset: SettingName,
+    create_table: CreateTable,
+    insert: Insert,
+    drop_table: DropTable,
 };

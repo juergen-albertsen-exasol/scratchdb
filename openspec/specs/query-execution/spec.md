@@ -8,15 +8,14 @@ decimals, `/` that never truncates, 64-bit integer arithmetic, quoted
 literals that adapt to their context, case-insensitive names); and errors
 with a stable category (`syntax`, `binding`, `type`, `execution`, `io`,
 `constraint`, `resources`, `internal`) and an optional hint, reported the
-same way by every interface. Queries read literals, derived tables and
-Parquet files (capability `parquet-reader`), also joined to each other, but
-no stored tables yet;
+same way by every interface. Queries read literals, derived tables,
+Parquet files (capability `parquet-reader`) and tables (capability
+`table-storage`), also joined to each other;
 `openspec/reference/query-execution` holds the rest of the target.
 ## Requirements
 ### Requirement: Execute SQL queries without tables
-The system SHALL execute `SELECT` and `VALUES` statements that do not
-reference a stored table and SHALL return every result as named, typed
-columns and rows. A `SELECT` SHALL consist of `SELECT`, optionally `DISTINCT` or `ALL` (see
+The system SHALL execute `SELECT` and `VALUES` statements and SHALL return
+every result as named, typed columns and rows. A `SELECT` SHALL consist of `SELECT`, optionally `DISTINCT` or `ALL` (see
 "SELECT DISTINCT"), a select list (expressions, `*`, `t.*`, each expression
 optionally aliased with or without `AS`), an optional `FROM` with one or
 more items separated by commas, each a table reference or a join of table
@@ -26,7 +25,8 @@ also as a derived table or a subquery, MAY be preceded by `WITH` (see "Common
 table expressions") and MAY be followed by `ORDER BY` (see "ORDER BY") and
 then by `LIMIT`/`OFFSET` or `OFFSET`/`FETCH` (see "LIMIT and OFFSET"). A table
 reference SHALL be a derived table, `(VALUES ...)` or `(SELECT ...)`, the name
-of a common table expression, or a
+of a common table expression, the name of a table (capability
+`table-storage`), or a
 quoted Parquet file path (capability `parquet-reader`), optionally followed by
 `[AS] alias` and an optional column list `alias(c1, c2, ...)` that renames
 the leading columns. Without a column list, the
@@ -97,6 +97,10 @@ with category `binding` and a message containing `*`.
 #### Scenario: A common table expression as table reference
 - **WHEN** the query `WITH t(x) AS (VALUES (1), (2)) SELECT s.x FROM t AS s(x) WHERE s.x > 1` is executed
 - **THEN** the result is one column `x` with the single row `2`
+
+#### Scenario: A table as table reference
+- **WHEN** `CREATE TABLE t (x INTEGER)`, `INSERT INTO t VALUES (1), (2)` and `SELECT s.y FROM t AS s(y) WHERE s.y > 1` are executed
+- **THEN** the result is one column `y` with the single row `2`
 
 ### Requirement: Literals and their types
 The system SHALL support the types `BOOLEAN`, the numeric types of the
@@ -600,6 +604,10 @@ return a partial result. Running out of memory SHALL fail with category
 #### Scenario: No partial result
 - **WHEN** `SELECT 10 / x AS q FROM (VALUES (5), (0), (2)) AS t(x)` is executed
 - **THEN** an error with category `execution` is returned and no rows are returned
+
+#### Scenario: Constraint violation
+- **WHEN** `CREATE TABLE t (id INTEGER NOT NULL)` and `INSERT INTO t VALUES (NULL)` are executed
+- **THEN** the insert fails with category `constraint` and a message containing `id`
 
 ### Requirement: Shared session layer
 All interfaces SHALL execute SQL through one session layer, so that the same

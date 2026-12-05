@@ -1,41 +1,157 @@
 # spec: openspec/specs/table-storage/spec.md — Insert rows
 
 # Scenario: Insert values with defaults
-onlyif tables
 statement ok
 CREATE TABLE items (id INTEGER NOT NULL, name VARCHAR, price DECIMAL(10,2) DEFAULT 0)
 
-onlyif tables
 query I
 INSERT INTO items (id) VALUES (1), (2)
 ----
 2
 
-onlyif tables
 query ITR
 SELECT id, name, price FROM items ORDER BY id
 ----
 1 NULL 0.00
 2 NULL 0.00
 
+# Scenario: Column list in another order
+statement ok
+CREATE TABLE t (a INTEGER, b VARCHAR)
+
+query I
+INSERT INTO t (b, a) VALUES ('x', 1)
+----
+1
+
+query IT
+SELECT a, b FROM t
+----
+1 x
+
+# Scenario: DEFAULT in VALUES and DEFAULT VALUES
+statement ok
+CREATE TABLE d (a INTEGER DEFAULT 7, b VARCHAR)
+
+query I
+INSERT INTO d VALUES (DEFAULT, 'x')
+----
+1
+
+query I
+INSERT INTO d DEFAULT VALUES
+----
+1
+
+query IT
+SELECT a, b FROM d ORDER BY b
+----
+7 x
+7 NULL
+
 # Scenario: Insert from a query
-onlyif tables
 statement ok
 CREATE TABLE people (id INTEGER, name VARCHAR, age INTEGER)
 
-onlyif tables
 query I
 INSERT INTO people SELECT * FROM 'testdata/people.parquet'
 ----
 3
 
-onlyif tables
 query I
 SELECT count(*) FROM people
 ----
 3
 
+# Scenario: Query without rows
+statement ok
+CREATE TABLE z (a INTEGER)
+
+query I
+INSERT INTO z SELECT 1 WHERE false
+----
+0
+
+query I
+SELECT count(*) FROM z
+----
+0
+
 # Scenario: Unknown table
-onlyif tables
-statement error Error \[binding\]: .*nowhere
+statement error Error \[binding\]: table "nowhere" does not exist
 INSERT INTO nowhere VALUES (1)
+
+# Scenario: Unknown or repeated column
+statement ok
+CREATE TABLE u (a INTEGER, b INTEGER)
+
+statement error Error \[binding\]: column "c" of table "u" does not exist
+INSERT INTO u (a, c) VALUES (1, 2)
+
+statement error Error \[binding\]: column "A" is named more than once
+INSERT INTO u (a, A) VALUES (1, 2)
+
+# Scenario: Wrong number of values
+statement error Error \[binding\]: table "u" has 2 columns but 3 values were supplied
+INSERT INTO u VALUES (1, 2, 3)
+
+statement error Error \[binding\]: INSERT INTO "u": the column list names 1 column but 2 values were supplied
+INSERT INTO u (a) VALUES (1, 2)
+
+statement error Error \[binding\]: table "u" has 2 columns but 1 value was supplied
+INSERT INTO u SELECT 1
+
+# More than one batch, then a second insert: its first segment starts
+# with a copy of the partly filled last one.
+statement ok
+CREATE TABLE many (n BIGINT, s VARCHAR)
+
+query I
+INSERT INTO many SELECT * FROM 'testdata/dictionary_fallback.parquet'
+----
+3000
+
+query I
+INSERT INTO many VALUES (3000, 'x'), (3001, 'y'), (3002, 'z')
+----
+3
+
+query IRI
+SELECT count(*), sum(n), count(DISTINCT s) FROM many
+----
+3003 4507503 3003
+
+query IT
+SELECT n, s FROM many WHERE n IN (0, 2047, 2048, 2999, 3002) ORDER BY n
+----
+0 unique string number 0
+2047 unique string number 2047
+2048 unique string number 2048
+2999 unique string number 2999
+3002 z
+
+# WITH, ORDER BY and LIMIT in the query.
+query I
+INSERT INTO z WITH c(x) AS (VALUES (3), (1), (2)) SELECT x FROM c ORDER BY x DESC LIMIT 2
+----
+2
+
+query I rowsort
+SELECT a FROM z
+----
+2
+3
+
+# Long strings and lists outlive the statement that read them.
+statement ok
+CREATE TABLE l AS SELECT n, s, i FROM 'testdata/lists.parquet'
+
+query ?
+SELECT i FROM l WHERE n = 1
+----
+[1, 2, 3]
+
+query ?
+SELECT s FROM l WHERE n = 1
+----
+['a', 'b c']

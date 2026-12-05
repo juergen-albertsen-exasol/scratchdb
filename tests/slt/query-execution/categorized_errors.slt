@@ -28,12 +28,10 @@ SELECT x / 0 FROM (VALUES (1)) AS t(x)
 query error Error \[execution\]:
 SELECT 10 / x AS q FROM (VALUES (5), (0), (2)) AS t(x)
 
-# Scenario: Constraint violation (reference scenario, for step 8.1)
-onlyif tables
+# Scenario: Constraint violation
 statement ok
 CREATE TABLE t (id INTEGER NOT NULL)
 
-onlyif tables
 statement error Error \[constraint\]: .*id
 INSERT INTO t VALUES (NULL)
 

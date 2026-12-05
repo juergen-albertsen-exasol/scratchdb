@@ -1,17 +1,49 @@
 # spec: openspec/specs/table-storage/spec.md — Atomic statements
-# (concurrent inserts: a Zig test (added with the step that implements it))
+# The scenario "Concurrent inserts lose nothing" needs several sessions and
+# comes with step 8.3.
 
 # Scenario: Evaluation error inserts nothing
-onlyif tables
 statement ok
 CREATE TABLE t (a INTEGER)
 
-onlyif tables
 statement error Error \[execution\]:
 INSERT INTO t SELECT 10 / (x - 3) FROM (VALUES (1), (2), (3)) AS v(x)
 
-onlyif tables
 query I
 SELECT count(*) FROM t
 ----
 0
+
+# Scenario: Failure in a later batch inserts nothing
+statement ok
+CREATE TABLE nn (a INTEGER NOT NULL)
+
+statement error Error \[constraint\]:
+INSERT INTO nn SELECT CASE WHEN n = 2999 THEN NULL ELSE n END FROM 'testdata/dictionary_fallback.parquet'
+
+query I
+SELECT count(*) FROM nn
+----
+0
+
+# Scenario: Failed CREATE TABLE AS leaves no table
+statement error Error \[execution\]:
+CREATE TABLE c AS SELECT 10 / (x - 3) AS a FROM (VALUES (1), (2), (3)) AS v(x)
+
+statement error Error \[binding\]:
+SELECT * FROM c
+
+# Scenario: Failed OR REPLACE keeps the old table
+statement ok
+CREATE TABLE r (a INTEGER)
+
+statement ok
+INSERT INTO r VALUES (1)
+
+statement error Error \[execution\]:
+CREATE OR REPLACE TABLE r AS SELECT 1 / 0 AS b
+
+query I
+SELECT a FROM r
+----
+1

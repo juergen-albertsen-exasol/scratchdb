@@ -4,7 +4,7 @@ onlyif memory_limit
 statement ok
 SET GLOBAL memory_limit = '1GiB'
 
-onlyif tables
+onlyif memory_limit
 onlyif types
 statement ok
 CREATE TABLE t AS SELECT value FROM generate_series(1, 1000000)

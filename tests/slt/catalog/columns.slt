@@ -1,7 +1,7 @@
 # spec: openspec/specs/catalog/spec.md — Column metadata with SQL type names
 
 # Scenario: Columns of a table
-onlyif tables
+onlyif introspection
 statement ok
 CREATE TABLE items (id INTEGER NOT NULL, name VARCHAR, price DECIMAL(10,2))
 

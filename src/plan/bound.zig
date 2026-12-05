@@ -549,6 +549,9 @@ pub const Source = union(enum) {
     query: *const Query,
     /// Parquet files read as one table (design D2 of zig-parquet-file-sets).
     parquet: Parquet,
+    /// A table's rows as of binding (design D3 of in-memory-tables): an
+    /// `exec.table.Version`, held for the statement by whoever bound it.
+    table: *anyopaque,
     /// Two inputs joined (design D2 of zig-joins).
     join: *Join,
     /// A common table expression's rows.

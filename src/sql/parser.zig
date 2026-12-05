@@ -155,6 +155,9 @@ const Parser = struct {
 
     fn statement(p: *Parser) Error!ast.Statement {
         const first = p.peek();
+        if (p.isKeyword(first, "create")) return .{ .create_table = try p.createTable() };
+        if (p.isKeyword(first, "insert")) return .{ .insert = try p.insert() };
+        if (p.isKeyword(first, "drop")) return .{ .drop_table = try p.dropTable() };
         if (first.kind == .identifier and isOneOf(first.text(p.source), &later_statements)) {
             return p.fail(first.start, "{s} statements are not supported yet", .{try upper(p.arena, first.text(p.source))});
         }
@@ -237,6 +240,202 @@ const Parser = struct {
         _ = p.advance();
         if (p.peek().kind != .eof) return p.unexpected();
         return .{ .path = try tokenizer.unquote(p.arena, token.text(p.source)), .span = .{ .start = first.start, .end = token.end } };
+    }
+
+    /// "CREATE VIEW statements are not supported yet" and the like, at
+    /// `word`, the token after `CREATE`/`DROP` (and `OR REPLACE`).
+    fn laterObject(p: *Parser, statement_word: []const u8, word: Token) Error {
+        if (word.kind != .identifier) return p.unexpected();
+        return p.fail(word.start, "{s} {s} statements are not supported yet", .{ statement_word, try upper(p.arena, word.text(p.source)) });
+    }
+
+    /// A table's name; qualified names come with schemas (step 8.2).
+    fn tableName(p: *Parser) Error!ast.Name {
+        const n = try p.name();
+        if (p.peek().kind == .dot) return p.fail(p.peek().start, "qualified table names are not supported yet", .{});
+        return n;
+    }
+
+    /// `IF NOT EXISTS` (`not` false: `IF EXISTS`), consumed if present.
+    fn ifExists(p: *Parser, not: bool) bool {
+        if (!p.atKeyword("if")) return false;
+        if (not) {
+            if (!p.isKeyword(p.peekAt(1), "not") or !p.isKeyword(p.peekAt(2), "exists")) return false;
+            p.i += 3;
+        } else {
+            if (!p.isKeyword(p.peekAt(1), "exists")) return false;
+            p.i += 2;
+        }
+        return true;
+    }
+
+    /// `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] name (columns and keys)`
+    /// or `... AS query` (design D1 of in-memory-tables).
+    fn createTable(p: *Parser) Error!ast.CreateTable {
+        const first = p.advance();
+        var or_replace = false;
+        if (p.atKeyword("or") and p.isKeyword(p.peekAt(1), "replace")) {
+            p.i += 2;
+            or_replace = true;
+        }
+        if (!p.atKeyword("table")) return p.laterObject(if (or_replace) "CREATE OR REPLACE" else "CREATE", p.peek());
+        _ = p.advance();
+        const if_token = p.peek();
+        const if_not_exists = p.ifExists(true);
+        if (or_replace and if_not_exists) {
+            return p.fail(if_token.start, "CREATE TABLE takes OR REPLACE or IF NOT EXISTS, not both", .{});
+        }
+        var ct: ast.CreateTable = .{ .name = try p.tableName(), .or_replace = or_replace, .if_not_exists = if_not_exists, .span = undefined };
+        if (p.eatKeyword("as")) {
+            if (!p.queryAhead(0) and p.peek().kind != .lparen) return p.unexpected();
+            const q = try p.arena.create(ast.Query);
+            q.* = try p.query();
+            ct.query = q;
+        } else {
+            const open = try p.expect(.lparen);
+            if (p.peek().kind == .rparen) return p.fail(open.start, "a table needs at least one column", .{});
+            var columns: std.ArrayList(ast.ColumnDef) = .empty;
+            var keys: std.ArrayList(ast.TableKey) = .empty;
+            while (true) {
+                const token = p.peek();
+                if (p.atKeyword("primary") and p.isKeyword(p.peekAt(1), "key") and p.peekAt(2).kind == .lparen) {
+                    p.i += 2;
+                    try keys.append(p.arena, .{ .primary = true, .columns = try p.nameList(), .span = .{ .start = token.start, .end = p.previousEnd() } });
+                } else if (p.atKeyword("unique") and p.peekAt(1).kind == .lparen) {
+                    _ = p.advance();
+                    try keys.append(p.arena, .{ .primary = false, .columns = try p.nameList(), .span = .{ .start = token.start, .end = p.previousEnd() } });
+                } else if (p.atKeyword("constraint") or p.atKeyword("check") or
+                    (p.atKeyword("foreign") and p.isKeyword(p.peekAt(1), "key")))
+                {
+                    return p.unsupportedConstraint(token);
+                } else {
+                    try columns.append(p.arena, try p.columnDef());
+                }
+                if (!p.eat(.comma)) break;
+            }
+            _ = try p.expect(.rparen);
+            if (p.atKeyword("as")) return p.fail(p.peek().start, "CREATE TABLE takes either a column list or AS query, not both", .{});
+            if (columns.items.len == 0) return p.fail(open.start, "a table needs at least one column", .{});
+            ct.columns = columns.items;
+            ct.keys = keys.items;
+        }
+        if (p.peek().kind != .eof) return p.unexpected();
+        ct.span = .{ .start = first.start, .end = p.previousEnd() };
+        return ct;
+    }
+
+    /// `(name, ...)`.
+    fn nameList(p: *Parser) Error![]const ast.Name {
+        _ = try p.expect(.lparen);
+        var names: std.ArrayList(ast.Name) = .empty;
+        while (true) {
+            try names.append(p.arena, try p.name());
+            if (!p.eat(.comma)) break;
+        }
+        _ = try p.expect(.rparen);
+        return names.items;
+    }
+
+    fn unsupportedConstraint(p: *Parser, token: Token) Error {
+        const word = if (p.isKeyword(token, "foreign")) "FOREIGN KEY" else try upper(p.arena, token.text(p.source));
+        return p.fail(token.start, "{s} constraints are not supported", .{word});
+    }
+
+    /// `name type [NOT NULL | NULL | DEFAULT expr | PRIMARY KEY | UNIQUE]...`.
+    fn columnDef(p: *Parser) Error!ast.ColumnDef {
+        const n = try p.name();
+        var c: ast.ColumnDef = .{ .name = n, .type_name = try p.typeName(), .span = undefined };
+        if (p.peek().kind == .lbracket) {
+            p.failure.* = .{
+                .position = p.peek().start,
+                .message = try std.fmt.allocPrint(p.arena, "list columns cannot be declared yet (column \"{s}\")", .{n.value}),
+                .hint = "CREATE TABLE ... AS SELECT copies list columns from a query",
+            };
+            return error.SyntaxError;
+        }
+        var nullable = false;
+        while (true) {
+            const token = p.peek();
+            if (p.atKeyword("not") and p.isKeyword(p.peekAt(1), "null")) {
+                p.i += 2;
+                c.not_null = true;
+            } else if (p.eatKeyword("null")) {
+                nullable = true;
+            } else if (p.eatKeyword("default")) {
+                if (c.default != null) return p.fail(token.start, "column \"{s}\" has more than one DEFAULT", .{n.value});
+                c.default = try p.defaultExpr();
+            } else if (p.atKeyword("primary") and p.isKeyword(p.peekAt(1), "key")) {
+                p.i += 2;
+                c.primary_key = true;
+            } else if (p.eatKeyword("unique")) {
+                c.unique = true;
+            } else if (isOneOf(token.text(p.source), &.{ "check", "references", "constraint", "collate", "generated" }) and token.kind == .identifier) {
+                return p.unsupportedConstraint(token);
+            } else break;
+        }
+        if (nullable and c.not_null) return p.fail(n.span.start, "column \"{s}\" is declared both NULL and NOT NULL", .{n.value});
+        c.span = .{ .start = n.span.start, .end = p.previousEnd() };
+        return c;
+    }
+
+    /// `INSERT INTO name [(columns)] {VALUES ... | query | DEFAULT VALUES}`;
+    /// `DEFAULT` is an item of a `VALUES` row.
+    fn insert(p: *Parser) Error!ast.Insert {
+        const first = p.advance();
+        try p.expectKeyword("into");
+        var ins: ast.Insert = .{ .table = try p.tableName(), .columns = &.{}, .source = undefined, .span = undefined };
+        if (p.peek().kind == .lparen and !p.queryAhead(1) and p.peekAt(1).kind != .lparen) ins.columns = try p.nameList();
+        if (p.atKeyword("default") and p.isKeyword(p.peekAt(1), "values")) {
+            if (ins.columns.len > 0) return p.fail(p.peek().start, "DEFAULT VALUES takes no column list", .{});
+            p.i += 2;
+            ins.source = .default_values;
+        } else if (p.atKeyword("values")) {
+            ins.source = .{ .values = try p.insertValues() };
+        } else if (p.queryAhead(0) or p.peek().kind == .lparen) {
+            const q = try p.arena.create(ast.Query);
+            q.* = try p.query();
+            ins.source = .{ .query = q };
+        } else return p.unexpected();
+        if (p.peek().kind != .eof) return p.unexpected();
+        ins.span = .{ .start = first.start, .end = p.previousEnd() };
+        return ins;
+    }
+
+    /// `VALUES (item, ...), ...` where an item is an expression or `DEFAULT`
+    /// (a `DEFAULT` followed by `,` or `)`).
+    fn insertValues(p: *Parser) Error!@FieldType(ast.Insert.Source, "values") {
+        const start = p.advance().start;
+        var rows: std.ArrayList([]const ?*const ast.Expr) = .empty;
+        while (true) {
+            const open = try p.expect(.lparen);
+            var row: std.ArrayList(?*const ast.Expr) = .empty;
+            while (true) {
+                if (p.atKeyword("default") and (p.peekAt(1).kind == .comma or p.peekAt(1).kind == .rparen)) {
+                    _ = p.advance();
+                    try row.append(p.arena, null);
+                } else try row.append(p.arena, try p.expr(0));
+                if (!p.eat(.comma)) break;
+            }
+            _ = try p.expect(.rparen);
+            if (rows.items.len > 0 and row.items.len != rows.items[0].len) {
+                return p.fail(open.start, "VALUES lists must all be the same length", .{});
+            }
+            try rows.append(p.arena, row.items);
+            if (!p.eat(.comma)) break;
+        }
+        return .{ .rows = rows.items, .span = .{ .start = start, .end = p.previousEnd() } };
+    }
+
+    /// `DROP TABLE [IF EXISTS] name`.
+    fn dropTable(p: *Parser) Error!ast.DropTable {
+        const first = p.advance();
+        if (!p.atKeyword("table")) return p.laterObject("DROP", p.peek());
+        _ = p.advance();
+        const if_exists = p.ifExists(false);
+        const n = try p.tableName();
+        if (p.peek().kind == .comma) return p.fail(p.peek().start, "DROP TABLE drops one table; write one DROP TABLE statement per table", .{});
+        if (p.peek().kind != .eof) return p.unexpected();
+        return .{ .name = n, .if_exists = if_exists, .span = .{ .start = first.start, .end = p.previousEnd() } };
     }
 
     /// An optional `WITH`, a set expression (a `SELECT`, `VALUES` or query
@@ -1053,6 +1252,27 @@ const Parser = struct {
                 try p.expectKeyword("null");
                 left = try p.newExpr(.{ .start = left.span.start, .end = null_token.end }, .{ .is_null = .{ .operand = left, .negated = negated } });
             }
+        }
+        return left;
+    }
+
+    /// A column's `DEFAULT` expression (design D1 of in-memory-tables):
+    /// arithmetic, `||`, casts, calls and comparisons, but outside
+    /// parentheses no operator at or below `BETWEEN`'s power (`LIKE`, `IN`,
+    /// `BETWEEN`, `IS`, `NOT`, `AND`, `OR`), as PostgreSQL's `b_expr`; so
+    /// the default ends before `NOT NULL` and the other constraints.
+    fn defaultExpr(p: *Parser) Error!*const ast.Expr {
+        var left = try p.expr(bp_between + 1);
+        while (p.infix()) |op| {
+            if (op.bp != bp_compare) break;
+            const binary = op.op orelse break;
+            _ = p.advance();
+            if (p.atKeyword("all") or ((p.atKeyword("any") or p.atKeyword("some")) and p.peekAt(1).kind == .lparen)) {
+                left = try p.quantified(left, binary);
+                continue;
+            }
+            const right = try p.expr(bp_between + 1);
+            left = try p.newExpr(left.span.join(right.span), .{ .binary = .{ .op = binary, .left = left, .right = right } });
         }
         return left;
     }
@@ -2125,11 +2345,131 @@ test "syntax errors" {
     try expectSyntaxError("VALUES (1, 2), (3)", "VALUES lists must all be the same length");
     try expectSyntaxError("SELECT 1 FROM", "syntax error at end of input");
     try expectSyntaxError("SELECT 1 AS qualify", "syntax error at or near \"qualify\"");
-    try expectSyntaxError("CREATE TABLE t (a INTEGER)", "CREATE statements are not supported yet");
+    try expectSyntaxError("CREATE VIEW v AS SELECT 1", "CREATE VIEW statements are not supported yet");
     try expectSyntaxError("SELECT CASE END", "syntax error at or near \"END\"");
     try expectSyntaxError("SELECT 1 AS select", "syntax error at or near \"select\"");
     try expectSyntaxError("SELECT 1 2", "syntax error at or near \"2\"");
     try expectSyntaxError("SELECT x IS 1", "syntax error at or near \"1\"");
+}
+
+fn parseStatement(arena: std.mem.Allocator, source: []const u8) !ast.Statement {
+    var failure: Failure = .{};
+    return parse(arena, source, &failure) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ source, failure.message });
+        return err;
+    };
+}
+
+test "CREATE TABLE: columns, constraints in any order, keys, AS query (design D1 of in-memory-tables)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source = "CREATE TABLE Items (id INTEGER NOT NULL PRIMARY KEY, s VARCHAR(10) UNIQUE NOT NULL DEFAULT 1, d DOUBLE PRECISION DEFAULT 1 + 1 NOT NULL, b BOOLEAN DEFAULT (1 < 2 AND true) UNIQUE, n BIGINT NULL, PRIMARY KEY (id, s), UNIQUE (d))";
+    const ct = (try parseStatement(arena, source)).create_table;
+    try testing.expectEqualStrings("Items", ct.name.value);
+    try testing.expect(!ct.or_replace and !ct.if_not_exists and ct.query == null);
+    try testing.expectEqual(5, ct.columns.len);
+    const id = ct.columns[0];
+    try testing.expect(id.not_null and id.primary_key and !id.unique and id.default == null);
+    try testing.expectEqualStrings("INTEGER", id.type_name.name);
+    const s = ct.columns[1];
+    try testing.expect(s.not_null and s.unique and !s.primary_key);
+    try testing.expectEqualStrings("1", s.default.?.span.text(source));
+    try testing.expectEqualSlices(u32, &.{10}, s.type_name.params);
+    const d = ct.columns[2];
+    try testing.expectEqualStrings("DOUBLE PRECISION", d.type_name.name);
+    try testing.expectEqualStrings("1 + 1", d.default.?.span.text(source));
+    try testing.expect(d.not_null);
+    try testing.expectEqualStrings("(1 < 2 AND true)", ct.columns[3].default.?.span.text(source));
+    try testing.expect(ct.columns[3].unique);
+    try testing.expect(!ct.columns[4].not_null);
+    try testing.expectEqual(2, ct.keys.len);
+    try testing.expect(ct.keys[0].primary);
+    try testing.expectEqual(2, ct.keys[0].columns.len);
+    try testing.expectEqualStrings("s", ct.keys[0].columns[1].value);
+    try testing.expect(!ct.keys[1].primary);
+
+    // A comparison in a default needs no parentheses.
+    const cmp = (try parseStatement(arena, "CREATE TABLE t (b BOOLEAN DEFAULT 1 < 2 NOT NULL)")).create_table;
+    try testing.expect(cmp.columns[0].not_null);
+    try testing.expect(cmp.columns[0].default.?.kind == .binary);
+
+    const r = (try parseStatement(arena, "create or replace table t (a int)")).create_table;
+    try testing.expect(r.or_replace and !r.if_not_exists);
+    const e = (try parseStatement(arena, "CREATE TABLE IF NOT EXISTS t AS SELECT 1 AS a")).create_table;
+    try testing.expect(e.if_not_exists and e.query != null and e.columns.len == 0);
+    const p = (try parseStatement(arena, "CREATE TABLE t AS (SELECT 1) UNION ALL SELECT 2 ORDER BY 1")).create_table;
+    try testing.expect(p.query.?.body == .set_operation);
+    // `if` and `table` are names elsewhere.
+    const n = (try parseStatement(arena, "CREATE TABLE if (table INTEGER)")).create_table;
+    try testing.expectEqualStrings("if", n.name.value);
+    try testing.expectEqualStrings("table", n.columns[0].name.value);
+}
+
+test "CREATE TABLE errors" {
+    try expectSyntaxError("CREATE OR REPLACE TABLE IF NOT EXISTS t (a INTEGER)", "CREATE TABLE takes OR REPLACE or IF NOT EXISTS, not both");
+    try expectSyntaxError("CREATE TABLE t ()", "a table needs at least one column");
+    try expectSyntaxError("CREATE TABLE t (PRIMARY KEY (a))", "a table needs at least one column");
+    try expectSyntaxError("CREATE TABLE t (a INTEGER CHECK (a > 0))", "CHECK constraints are not supported");
+    try expectSyntaxError("CREATE TABLE t (a INTEGER REFERENCES u (a))", "REFERENCES constraints are not supported");
+    try expectSyntaxError("CREATE TABLE t (a INTEGER, FOREIGN KEY (a) REFERENCES u (a))", "FOREIGN KEY constraints are not supported");
+    try expectSyntaxError("CREATE TABLE t (a INTEGER, CONSTRAINT k UNIQUE (a))", "CONSTRAINT constraints are not supported");
+    try expectSyntaxError("CREATE TABLE t (a VARCHAR COLLATE \"C\")", "COLLATE constraints are not supported");
+    try expectSyntaxError("CREATE TABLE t (tags VARCHAR[])", "list columns cannot be declared yet (column \"tags\")");
+    try expectSyntaxError("CREATE TABLE t (a INTEGER NULL NOT NULL)", "column \"a\" is declared both NULL and NOT NULL");
+    try expectSyntaxError("CREATE TABLE t (a INTEGER DEFAULT 1 DEFAULT 2)", "column \"a\" has more than one DEFAULT");
+    try expectSyntaxError("CREATE TABLE t (a INTEGER DEFAULT 1 IS NULL)", "syntax error at or near \"IS\"");
+    try expectSyntaxError("CREATE TABLE t (a BOOLEAN DEFAULT true AND false)", "syntax error at or near \"AND\"");
+    try expectSyntaxError("CREATE TABLE t (a BOOLEAN DEFAULT 'a' LIKE 'b')", "syntax error at or near \"LIKE\"");
+    try expectSyntaxError("CREATE TABLE t (a BOOLEAN DEFAULT 1 IN (1, 2))", "syntax error at or near \"IN\"");
+    try expectSyntaxError("CREATE TABLE t (a BOOLEAN DEFAULT 1 = 1 BETWEEN 0 AND 2)", "syntax error at or near \"BETWEEN\"");
+    try expectSyntaxError("CREATE TABLE t (a INTEGER) AS SELECT 1", "CREATE TABLE takes either a column list or AS query, not both");
+    try expectSyntaxError("CREATE TABLE s.t (a INTEGER)", "qualified table names are not supported yet");
+    try expectSyntaxError("CREATE TABLE t (a)", "syntax error at or near \")\"");
+    try expectSyntaxError("CREATE TABLE t", "syntax error at end of input");
+    try expectSyntaxError("CREATE INDEX i ON t (a)", "CREATE INDEX statements are not supported yet");
+    try expectSyntaxError("CREATE OR REPLACE VIEW v AS SELECT 1", "CREATE OR REPLACE VIEW statements are not supported yet");
+    try expectSyntaxError("CREATE TABLE t AS 1", "syntax error at or near \"1\"");
+}
+
+test "INSERT and DROP TABLE (design D1 of in-memory-tables)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const v = (try parseStatement(arena, "INSERT INTO t (b, a) VALUES (1, DEFAULT), (default, 'x')")).insert;
+    try testing.expectEqualStrings("t", v.table.value);
+    try testing.expectEqual(2, v.columns.len);
+    try testing.expectEqualStrings("a", v.columns[1].value);
+    const rows = v.source.values.rows;
+    try testing.expectEqual(2, rows.len);
+    try testing.expect(rows[0][0] != null and rows[0][1] == null and rows[1][0] == null and rows[1][1] != null);
+    // `default` is a name inside an expression.
+    const named = (try parseStatement(arena, "INSERT INTO t VALUES (default + 1)")).insert;
+    try testing.expect(named.source.values.rows[0][0].?.kind == .binary);
+    const dv = (try parseStatement(arena, "INSERT INTO t DEFAULT VALUES")).insert;
+    try testing.expect(dv.source == .default_values and dv.columns.len == 0);
+    const q = (try parseStatement(arena, "INSERT INTO t WITH c AS (SELECT 1) SELECT * FROM c ORDER BY 1 LIMIT 2")).insert;
+    try testing.expectEqual(1, q.source.query.with.len);
+    try testing.expect(q.source.query.limit != null);
+    const pq = (try parseStatement(arena, "INSERT INTO t (a) (SELECT 1)")).insert;
+    try testing.expectEqual(1, pq.columns.len);
+    try testing.expect(pq.source == .query);
+    const pq2 = (try parseStatement(arena, "INSERT INTO t (SELECT 1)")).insert;
+    try testing.expectEqual(0, pq2.columns.len);
+
+    const d = (try parseStatement(arena, "DROP TABLE IF EXISTS Items")).drop_table;
+    try testing.expect(d.if_exists);
+    try testing.expectEqualStrings("Items", d.name.value);
+    try testing.expect(!(try parseStatement(arena, "drop table t")).drop_table.if_exists);
+
+    try expectSyntaxError("INSERT INTO t (a) DEFAULT VALUES", "DEFAULT VALUES takes no column list");
+    try expectSyntaxError("INSERT INTO t VALUES (1, 2), (3)", "VALUES lists must all be the same length");
+    try expectSyntaxError("INSERT t VALUES (1)", "syntax error at or near \"t\"");
+    try expectSyntaxError("INSERT INTO t", "syntax error at end of input");
+    try expectSyntaxError("INSERT INTO t VALUES (1) ORDER BY 1", "syntax error at or near \"ORDER\"");
+    try expectSyntaxError("DROP TABLE a, b", "DROP TABLE drops one table; write one DROP TABLE statement per table");
+    try expectSyntaxError("DROP VIEW v", "DROP VIEW statements are not supported yet");
+    try expectSyntaxError("DROP TABLE s.t", "qualified table names are not supported yet");
 }
 
 test "BETWEEN and IN: precedence and forms" {
@@ -2988,6 +3328,9 @@ test "fuzz: splitting and parsing never panic or leak" {
         "SELECT * EXCLUDE (a, t.b, \"C\") REPLACE (x + 1 AS x, 'y' AS y), t.* EXCLUDE c REPLACE upper(d) AS d, 1 AS exclude, replace('a', 'b', 'c') replace FROM t; SELECT * EXCLUDE (); SELECT * REPLACE (1 x); SELECT * EXCLUDE",
         "SELECT rollup, cube, grouping, sets, filter FROM t GROUP BY ALL; SELECT 1 GROUP BY ALL, a; SELECT 1 ORDER BY ALL, 1; SELECT count(*) FILTER (x) FROM t GROUP BY ROLLUP (, (a,), GROUPING SETS",
         "SELECT string_agg(x, ',' ORDER BY y DESC NULLS FIRST, z), percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FILTER (WHERE y), median(x) within FROM t; SELECT f(ORDER BY x); SELECT f(x ORDER BY); SELECT f(x) WITHIN GROUP (x); SELECT f(x) WITHIN GROUP ()",
+        "CREATE OR REPLACE TABLE t (id INTEGER NOT NULL PRIMARY KEY, s VARCHAR(10) DEFAULT upper('x') UNIQUE, d DECIMAL(5,2) NULL DEFAULT 1 + 1 NOT NULL, PRIMARY KEY (id), UNIQUE (s, d)); CREATE TABLE IF NOT EXISTS u AS SELECT 1 AS a; CREATE TABLE v (); CREATE TABLE w (a INT CHECK (a > 0), b VARCHAR[])",
+        "INSERT INTO t (b, a) VALUES (1, DEFAULT), (DEFAULT, 'x'); INSERT INTO t DEFAULT VALUES; INSERT INTO t WITH c AS (SELECT 1) SELECT * FROM c ORDER BY 1 LIMIT 2; INSERT INTO t (a) DEFAULT VALUES; INSERT t VALUES (1); INSERT INTO s.t VALUES (1)",
+        "DROP TABLE t; DROP TABLE IF EXISTS t; DROP TABLE a, b; DROP VIEW v; CREATE OR REPLACE TABLE IF NOT EXISTS t (a INT); CREATE TABLE t (a INT) AS SELECT 1; CREATE INDEX i ON t (a)",
     } });
 }
 

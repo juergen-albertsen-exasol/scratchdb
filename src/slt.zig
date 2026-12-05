@@ -3,11 +3,13 @@
 //! scratchdb binary.
 //! Imports: the `scratchdb` library module.
 //!
-//! Usage: `scratchdb-slt [--extension-dir <dir>] <directory> [path filter]`
-//! runs every `.slt` file under the directory whose path contains the
-//! filter, prints failures and a summary, and exits with 1 if any record
-//! failed. `__EXTENSION_DIR__` in a record's SQL stands for `<dir>`, the
-//! directory of the built test extensions.
+//! Usage: `scratchdb-slt [--extension-dir <dir>] [--dialect sqlite] <path>
+//! [path filter]` runs every `.slt` file under the directory whose path
+//! contains the filter (or the one file `<path>`), prints failures and a
+//! summary, and exits with 1 if any record failed. `__EXTENSION_DIR__` in a
+//! record's SQL stands for `<dir>`, the directory of the built test
+//! extensions. `--dialect sqlite` runs SQLite's sqllogictest corpus (its
+//! `.test` files) as SQLite's runner does (design D11 of in-memory-tables).
 const std = @import("std");
 const scratchdb = @import("scratchdb");
 
@@ -25,10 +27,18 @@ pub fn main(init: std.process.Init) !u8 {
     const out = &out_file.interface;
     defer out.flush() catch {};
 
-    const usage = "usage: scratchdb-slt [--extension-dir <dir>] <directory> [path filter]\n";
+    const usage = "usage: scratchdb-slt [--extension-dir <dir>] [--dialect sqlite] <path> [path filter]\n";
     var extension_dir: ?[]const u8 = null;
-    if (args.len >= 3 and std.mem.eql(u8, args[1], "--extension-dir")) {
-        extension_dir = args[2];
+    var dialect: parser.Dialect = .scratchdb;
+    while (args.len >= 3) {
+        if (std.mem.eql(u8, args[1], "--extension-dir")) {
+            extension_dir = args[2];
+        } else if (std.mem.eql(u8, args[1], "--dialect")) {
+            dialect = std.meta.stringToEnum(parser.Dialect, args[2]) orelse {
+                try out.writeAll(usage);
+                return 2;
+            };
+        } else break;
         args = args[2..];
     }
     if (args.len < 2 or args.len > 3) {
@@ -39,7 +49,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var engine_state: SessionEngine = .{ .gpa = gpa, .io = io };
     defer engine_state.deinit();
-    var r: runner.Runner = .{ .gpa = gpa, .io = io, .engine = engine_state.engine(), .out = out, .extension_dir = extension_dir };
+    var r: runner.Runner = .{ .gpa = gpa, .io = io, .engine = engine_state.engine(), .out = out, .extension_dir = extension_dir, .dialect = dialect };
     try runDirectory(&r, args[1], filter);
     try runner.writeSummary(r.stats, out);
     return if (r.stats.failed == 0 and r.stats.files > 0) 0 else 1;
@@ -53,13 +63,21 @@ fn runDirectory(r: *runner.Runner, path: []const u8, filter: []const u8) !void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    const extension = if (r.dialect == .sqlite) ".test" else ".slt";
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        // One file.
+        error.NotDir => {
+            const source = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
+            return r.runSource(path, source, ".zig-cache/slt-tmp");
+        },
+        else => |e| return e,
+    };
     defer dir.close(io);
     var files: std.ArrayList([]const u8) = .empty;
     var walker = try dir.walk(arena);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".slt")) continue;
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, extension)) continue;
         if (std.mem.indexOf(u8, entry.path, filter) == null) continue;
         try files.append(arena, try arena.dupe(u8, entry.path));
     }
@@ -91,7 +109,7 @@ const SessionEngine = struct {
     session: scratchdb.Session = undefined,
 
     /// Labels of features the engine supports (see `runner.known_labels`).
-    const supported = [_][]const u8{ "parquet", "parquet_files", "order_by", "limit", "aggregates", "joins", "cte", "window" };
+    const supported = [_][]const u8{ "parquet", "parquet_files", "order_by", "limit", "aggregates", "joins", "cte", "window", "tables" };
 
     fn engine(e: *SessionEngine) runner.Engine {
         return .{ .ctx = e, .vtable = &.{ .reset = reset, .execute = execute, .supports = supports } };

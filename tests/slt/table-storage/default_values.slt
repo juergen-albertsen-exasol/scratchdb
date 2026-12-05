@@ -1,0 +1,97 @@
+# spec: openspec/specs/table-storage/spec.md — Default values
+
+# Scenario: Expressions as defaults
+statement ok
+CREATE TABLE t (id INTEGER, a INTEGER DEFAULT 1 + 1, b VARCHAR DEFAULT upper('x'), c BIGINT DEFAULT NULL)
+
+statement ok
+INSERT INTO t (id) VALUES (1)
+
+query ITI
+SELECT a, b, c FROM t
+----
+2 X NULL
+
+# Scenario: Constraints after a default
+statement ok
+CREATE TABLE k (id INTEGER, a INTEGER DEFAULT 1 + 1 NOT NULL, b BOOLEAN DEFAULT (1 < 2 AND true) UNIQUE)
+
+statement ok
+INSERT INTO k (id) VALUES (1)
+
+query I?
+SELECT a, b FROM k
+----
+2 true
+
+# Scenario: Evaluated at insert
+statement ok
+CREATE TABLE z (id INTEGER, z VARCHAR DEFAULT current_setting('TimeZone'))
+
+statement ok
+SET TimeZone = 'Asia/Tokyo'
+
+statement ok
+INSERT INTO z (id) VALUES (1)
+
+query T
+SELECT z FROM z
+----
+Asia/Tokyo
+
+statement ok
+SET TimeZone = 'UTC'
+
+# Scenario: Clock defaults
+statement ok
+CREATE TABLE c (id INTEGER, at TIMESTAMP WITH TIME ZONE DEFAULT now())
+
+statement ok
+INSERT INTO c (id) VALUES (1)
+
+query ??
+SELECT at <= now(), at > TIMESTAMPTZ '2026-01-01 00:00:00+00' FROM c
+----
+true true
+
+# Scenario: Forbidden default expressions
+statement error Error \[binding\]: column "a" does not exist Hint: a DEFAULT cannot reference columns
+CREATE TABLE f (a INTEGER, b INTEGER DEFAULT a)
+
+statement error Error \[binding\]: subqueries are not allowed in DEFAULT
+CREATE TABLE f (a INTEGER DEFAULT (SELECT 1))
+
+statement error Error \[binding\]: .*DEFAULT
+CREATE TABLE f (a INTEGER DEFAULT count(*))
+
+statement error Error \[binding\]: .*DEFAULT
+CREATE TABLE f (a INTEGER DEFAULT row_number() OVER ())
+
+# Scenario: Default of the wrong type
+statement error Error \[type\]: cannot assign BOOLEAN to column "a" of type INTEGER
+CREATE TABLE f (a INTEGER DEFAULT true)
+
+statement error Error \[type\]: 'abc' is not a valid INTEGER
+CREATE TABLE f (a INTEGER DEFAULT 'abc')
+
+statement error Error \[binding\]: table "f" does not exist
+SELECT * FROM f
+
+# A default used by INSERT ... SELECT with a column list.
+query I
+INSERT INTO t (id, c) SELECT 2, 5
+----
+1
+
+query IITI
+SELECT id, a, b, c FROM t ORDER BY id
+----
+1 2 X NULL
+2 2 X 5
+
+# A default's error comes from the inserting statement.
+statement ok
+CREATE TABLE e (id INTEGER, q INTEGER DEFAULT 1 // 0)
+
+statement error Error \[execution\]: .*division by zero
+INSERT INTO e (id) VALUES (1)

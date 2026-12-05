@@ -1,11 +1,15 @@
 # spec: openspec/specs/table-storage/spec.md — Create a table from a query
 
 # Scenario: Table from a Parquet file
-onlyif tables
 query I
 CREATE TABLE people AS SELECT * FROM 'testdata/people.parquet'
 ----
 3
+
+query TTTI
+SELECT typeof(id), typeof(name), typeof(age), count(*) OVER () FROM people LIMIT 1
+----
+INTEGER VARCHAR INTEGER 3
 
 onlyif introspection
 query TT
@@ -16,12 +20,99 @@ name VARCHAR
 age INTEGER
 
 # Scenario: Expression column names carry over
-onlyif tables
 statement ok
-CREATE TABLE t AS SELECT 1 + 1, upper('a')
+CREATE TABLE e AS SELECT 1 + 1, upper('a')
 
-onlyif tables
 query IT
-SELECT "1 + 1", "upper('a')" FROM t
+SELECT "1 + 1", "upper('a')" FROM e
 ----
 2 A
+
+# Scenario: NULL columns become VARCHAR
+statement ok
+CREATE TABLE n AS SELECT 1 AS id, NULL AS note
+
+statement ok
+INSERT INTO n VALUES (2, 'x')
+
+query ITT
+SELECT id, note, typeof(note) FROM n ORDER BY id
+----
+1 NULL VARCHAR
+2 x VARCHAR
+
+# Scenario: List columns are copied
+statement ok
+CREATE TABLE l AS SELECT n, i, nn FROM 'testdata/lists.parquet'
+
+query I??T
+SELECT n, i, nn, typeof(i) FROM l WHERE n = 3
+----
+3 NULL NULL INTEGER[]
+
+query ?
+SELECT i FROM l WHERE n < 4 ORDER BY n
+----
+[1, 2, 3]
+[]
+NULL
+
+query ?
+SELECT nn FROM l WHERE n < 4 ORDER BY n
+----
+[[1], [2, 3]]
+[]
+NULL
+
+# Scenario: Empty query
+query I
+CREATE TABLE z AS SELECT 1 AS a WHERE false
+----
+0
+
+query I
+SELECT * FROM z
+----
+
+# Scenario: Duplicate column names
+statement error Error \[binding\]: column "A" is named more than once
+CREATE TABLE d AS SELECT 1 AS a, 2 AS A
+
+# Scenario: IF NOT EXISTS keeps the table
+statement ok
+CREATE TABLE k AS SELECT 1 AS a
+
+query I
+CREATE TABLE IF NOT EXISTS k AS SELECT 2 AS b
+----
+0
+
+query I
+SELECT * FROM k
+----
+1
+
+# OR REPLACE reads the old version.
+query I
+CREATE OR REPLACE TABLE k AS SELECT a + 1 AS a FROM k
+----
+1
+
+query I
+SELECT a FROM k
+----
+2
+
+# The new table has no constraints.
+statement ok
+CREATE TABLE c AS SELECT id FROM people
+
+query I
+INSERT INTO c VALUES (NULL), (1)
+----
+2
+
+query I
+SELECT count(*) FROM c
+----
+5

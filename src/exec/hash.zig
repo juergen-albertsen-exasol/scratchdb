@@ -212,6 +212,42 @@ pub const GroupTable = struct {
         return .{ .columns = t.chunks.items[r.chunk], .row = r.row };
     }
 
+    /// Removes the rows with ids `n` and above, newest first (design D8 of
+    /// in-memory-tables: an insert that fails takes its keys back out of
+    /// a key index). Each is unlinked from its probe sequence by backward
+    /// shifting, O(1) expected per row. Chunks holding only removed rows
+    /// are dropped from the list; their bytes stay in the storage arena
+    /// until `deinit`.
+    pub fn truncate(t: *GroupTable, n: u32) void {
+        const mask = t.table.len -% 1;
+        var id = t.refs.items.len;
+        while (id > n) {
+            id -= 1;
+            var pos = t.hashes.items[id] & mask;
+            while (t.table[pos] != id + 1) pos = (pos + 1) & mask;
+            // Backward shift: move later entries of the probe run into the
+            // hole unless their home slot lies cyclically in (hole, entry].
+            var hole = pos;
+            var j = pos;
+            while (true) {
+                j = (j + 1) & mask;
+                if (t.table[j] == 0) break;
+                const home = t.hashes.items[t.table[j] - 1] & mask;
+                const stays = if (hole <= j) (home > hole and home <= j) else (home > hole or home <= j);
+                if (stays) continue;
+                t.table[hole] = t.table[j];
+                hole = j;
+            }
+            t.table[hole] = 0;
+        }
+        t.refs.shrinkRetainingCapacity(n);
+        t.hashes.shrinkRetainingCapacity(n);
+        t.committed = @min(t.committed, n);
+        // Committed ids come first, their chunks in id order.
+        const keep: usize = if (t.committed == 0) 0 else t.refs.items[t.committed - 1].chunk + 1;
+        t.chunks.shrinkRetainingCapacity(keep);
+    }
+
     /// Grows the table so that `n` entries keep it at most half full.
     fn reserve(t: *GroupTable, n: usize) error{OutOfMemory}!void {
         if (n * 2 <= t.table.len) return;
@@ -379,4 +415,47 @@ test "group table: ids in insertion order, rows survive their batch" {
     try testing.expectEqual(1, t.find(&pc, 1).?);
     try testing.expectEqual(null, t.find(&pc, 2));
     try testing.expectEqual(4, t.count());
+}
+
+test "GroupTable.truncate removes the newest rows and keeps the others findable" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const column_types = [_]SqlType{.bigint};
+    var t = GroupTable.init(testing.allocator, &column_types);
+    defer t.deinit();
+    // Three committed batches of 50 (rehashes on the way), then 20 pending.
+    var batch = try Vector.init(a, .bigint, 50);
+    var sel: [50]u16 = undefined;
+    for (0..3) |b| {
+        for (0..50) |i| {
+            try batch.set(a, @intCast(i), .{ .int = @intCast(b * 50 + i) });
+            sel[i] = @intCast(i);
+        }
+        for (0..50) |i| try testing.expect((try t.findOrInsert(&.{batch}, @intCast(i))).new);
+        try t.commit(&.{batch}, &sel);
+    }
+    for (0..20) |i| {
+        try batch.set(a, @intCast(i), .{ .int = @intCast(1000 + i) });
+        try testing.expect((try t.findOrInsert(&.{batch}, @intCast(i))).new);
+    }
+    try testing.expectEqual(170, t.count());
+    t.truncate(70);
+    try testing.expectEqual(70, t.count());
+    try testing.expectEqual(2, t.chunks.items.len);
+    var probe = try Vector.init(a, .bigint, 1);
+    for (0..150) |v| {
+        try probe.set(a, 0, .{ .int = @intCast(v) });
+        const found = t.find(&.{probe}, 0);
+        if (v < 70) try testing.expectEqual(@as(?u32, @intCast(v)), found) else try testing.expectEqual(@as(?u32, null), found);
+    }
+    // Removed keys insert again as new rows; kept ones are found.
+    try probe.set(a, 0, .{ .int = 120 });
+    try testing.expectEqual(GroupTable.Found{ .id = 70, .new = true }, try t.findOrInsert(&.{probe}, 0));
+    try t.commit(&.{probe}, &.{0});
+    try probe.set(a, 0, .{ .int = 3 });
+    try testing.expectEqual(GroupTable.Found{ .id = 3, .new = false }, try t.findOrInsert(&.{probe}, 0));
+    t.truncate(0);
+    try testing.expectEqual(0, t.count());
+    try testing.expectEqual(@as(?u32, null), t.find(&.{probe}, 0));
 }

@@ -82,10 +82,13 @@ column definition starts. `CREATE TABLE t ()` fails in the parser
 followed by `[` fails as "list columns cannot be declared yet" (`syntax`,
 hint: `CREATE TABLE ... AS` copies list columns).
 
-The `DEFAULT` expression is parsed with `Parser.expr(bp)` at the power just
-above `NOT`, `IS`, `LIKE`, `IN` and `BETWEEN`, so it ends before `NOT NULL`
-and the other constraints (PostgreSQL's `b_expr` does the same; DuckDB
-parses `DEFAULT 1 NOT NULL` too). `AND`/`OR` are below that power anyway.
+The `DEFAULT` expression ends before `NOT NULL` and the other constraints:
+outside parentheses it takes no `NOT`, `IS`, `LIKE`, `IN`, `BETWEEN`, `AND`
+or `OR` (PostgreSQL's `b_expr` does the same; DuckDB parses `DEFAULT 1 NOT
+NULL` too). Implementation: one binding power cannot express this, since
+comparisons bind below `LIKE`/`IN`/`BETWEEN` in our parser (as in
+PostgreSQL), so `Parser.defaultExpr` parses operands above `BETWEEN`'s
+power and joins them with comparison operators itself.
 
 Results: `CREATE TABLE` (with columns) and `DROP TABLE` return no columns
 and no rows, like `LOAD` and `SET`; `INSERT` and `CREATE TABLE AS` return
@@ -172,8 +175,9 @@ function `find(name) ?TableInfo`: name as created, column names and types,
 not-null flags, key columns, defaults' text, and the opaque `Version`
 handle (already referenced). `tableRef` looks a name up as a CTE first
 (innermost first, unchanged), then as a table, then fails. The
-case-insensitive lookup folds ASCII and Unicode simple case like column
-names (`types/case.zig`).
+case-insensitive lookup folds ASCII case, as column names do
+(`std.ascii.eqlIgnoreCase`; corrected while applying: column names fold
+ASCII only, not Unicode simple case as first written here).
 
 New binder entry points, each returning a plan the session runs:
 
@@ -219,6 +223,14 @@ the column's type (D6), else `type` naming the column. A constant default
 that fails to convert at `CREATE TABLE` (`DEFAULT 'abc'` for an `INTEGER`)
 fails then, since conversion folds it.
 
+Implementation: spans must point into the text the binder holds (column
+names and messages quote it), but a default's text is not part of the
+inserting statement. `Binder.insertDefaults` therefore parses a source of
+as many spaces as the statement is long, then ` SELECT `, then the
+default's text, and binds it with that combined text as `Binder.text`:
+the statement's own spans still point at the same bytes, and the
+default's spans point at its copy.
+
 Rejected: storing a bound expression (it would hold the statement arena's
 memory and a `now()` folded at `CREATE TABLE`); DuckDB's binding per insert
 is the same approach (from documentation).
@@ -241,7 +253,10 @@ A new binder function `assignConversion(expr, target, column_name)`:
 Each allowed conversion becomes the same explicit `cast` node `CAST`
 produces, so constants fold (`INSERT ... VALUES (300)` into `TINYINT` fails
 at bind time with `type`, as `CAST(300 AS TINYINT)` does) and run-time
-values fail with `execution`. Added types (`SqlType.added`) and list types
+values fail as `CAST` fails at run time: with `type` for a value the
+target cannot hold (corrected while applying; first written here as
+`execution`, but a run-time `CAST` already reports `type`, and both must
+agree). Added types (`SqlType.added`) and list types
 convert only from themselves and `NULL`.
 
 The owner's choice, put as one question: PostgreSQL's assignment casts
@@ -294,9 +309,14 @@ types, holding the key of every stored row without a NULL key column; it
 lives with the `Table` (not the version: only one statement writes at a
 time in step 8.1). An insert inserts its keys straight into it and records
 the group count before it started; on failure, `GroupTable.truncate(n)`
-removes the groups added since, newest first (each one unlinked from its
-bucket chain, which a rehash may have reordered, so it walks the chain;
-O(1) expected per group), and frees their chunk space. On success the new
+removes the groups added since, newest first. `GroupTable` probes
+linearly, so each removal is a backward-shift deletion (the entries after
+it in its cluster move back to keep every key findable; O(1) expected per
+group). Chunks after the last kept group's chunk are taken off the
+list, but their bytes, like the removed keys' bytes in kept chunks, stay
+in the index's storage arena until the index is freed (an arena cannot
+free single allocations). Repeated failing inserts therefore grow the
+index's memory, bounded by what those statements inserted. On success the new
 groups simply stay. A primary-key index needs no NULL handling (the not-null
 check runs first); a `UNIQUE` key skips rows with a NULL in any key column,
 so NULLs never conflict.
@@ -391,6 +411,31 @@ step measures the run on a Mac and on CI and records it here; if the
 nightly job would grow by more than 30 minutes, the nightly run is
 restricted with `--file` and the choice is put to the owner.
 
+Measured while applying (Apple Silicon Mac, ReleaseSafe, one file at a
+time as the suite runs them): 622 files in 703 s, of which 600 s are
+`select5.test` reaching the per-case timeout and the rest about 100 s for
+the other 621 files (16 s when run 8 at a time by hand). `select5.test`
+joins up to 64 tables written in random order in `FROM`; without join
+reordering the comma joins become cross products, so it is listed as a
+whole (no count) until a join-order step. The nightly job grows by about
+12 minutes plus the one-time download of the 116 MB tarball, under the
+30-minute limit, so it runs the whole corpus. CI's time is measured by
+the first nightly run after this change.
+
+Result of the first run: 6 files pass, 616 fail; in the 621 files that
+finish, 5,695,125 records pass and 243,153 fail (counts per file in
+`tests/conformance/sqlite/known-failures.txt`).
+Every failure falls into a group that is a missing feature or a dialect
+difference: `CREATE INDEX`, views, `DELETE`, `UPDATE`, `INSERT OR
+REPLACE`, triggers; integer `/` (SQLite truncates, D11's truncation of
+`I` columns covers only the final value, not intermediate results) and
+division by zero (NULL in SQLite); unary `+` on text; SQLite's lenient
+`GROUP BY`; `IN ()`; `IN` across types. No failure was a bug in what this
+change built (task 5.4): every result difference outside files with
+unsupported statements has a `/` in its query. Two runner fixes came out
+of it: a `#` comment after a condition (`skipif mssql  # this is
+allowed`), and the summary's failure count parsed per file.
+
 Compared: DuckDB runs the corpus in its test suite with its own runner and
 skips files it cannot pass (from documentation); DataFusion and RisingWave
 run it through `sqllogictest-rs` (from documentation).
@@ -420,4 +465,4 @@ tables yet" when archiving.
   write path anyway.
 - **Corpus blind spot.** `I` truncation (D11) can hide wrong fractional
   results in integer-typed corpus columns; our own `.slt` files stay strict.
-- **Corpus runtime.** Unknown until measured (D11).
+- **Corpus runtime.** About 12 minutes on a Mac, 10 of them `select5.test`'s timeout (D11).

@@ -1,23 +1,39 @@
 # spec: openspec/specs/table-storage/spec.md — Drop a table
 
 # Scenario: Drop and re-query
-onlyif tables
 statement ok
 CREATE TABLE t (a INTEGER)
 
-onlyif tables
 statement ok
 DROP TABLE t
 
-onlyif tables
-statement error Error \[binding\]: .*t
+statement error Error \[binding\]: table "t" does not exist
 SELECT * FROM t
 
 # Scenario: Drop unknown table
-onlyif tables
-statement error Error \[binding\]: .*nope
+statement error Error \[binding\]: table "nope" does not exist
 DROP TABLE nope
 
-onlyif tables
 statement ok
 DROP TABLE IF EXISTS nope
+
+# Scenario: Name free again
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement ok
+DROP TABLE T
+
+statement ok
+CREATE TABLE t (b VARCHAR)
+
+query T
+SELECT * FROM t
+----
+
+query T
+SELECT b FROM t
+----

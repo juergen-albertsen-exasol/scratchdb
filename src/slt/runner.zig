@@ -15,6 +15,8 @@ pub const known_labels = [_][]const u8{
     "limit",        "cte",           "window",        "joins",
     "types",        "settings",      "introspection", "tables",
     "transactions", "copy",          "memory_limit",  "server",
+    // Step 8.2: `CREATE SCHEMA` and qualified names; views.
+    "schemas",      "views",
 };
 
 /// How a result column is checked against a type letter: `I` integer types,
@@ -48,6 +50,9 @@ pub const Engine = struct {
     };
 };
 
+/// Our engine's name in the conditions of SQLite's corpus.
+pub const engine_name = "scratchdb";
+
 /// Stands for the directory of the built test extensions in a record's SQL.
 pub const extension_dir_placeholder = "__EXTENSION_DIR__";
 
@@ -68,6 +73,9 @@ pub const Runner = struct {
     /// What `__EXTENSION_DIR__` stands for in every record's SQL: the
     /// directory of the built test extensions (`--extension-dir`).
     extension_dir: ?[]const u8 = null,
+    /// `sqlite`: run SQLite's corpus as its own runner does (design D11 of
+    /// in-memory-tables).
+    dialect: parser.Dialect = .scratchdb,
     stats: Stats = .{},
 
     /// Runs one file's source. `name` is used in reports; `test_dir` is what
@@ -79,7 +87,7 @@ pub const Runner = struct {
 
         r.stats.files += 1;
         var failure: parser.Failure = .{};
-        const records = parser.parse(arena, source, &failure) catch |err| switch (err) {
+        const records = parser.parseDialect(arena, source, &failure, r.dialect) catch |err| switch (err) {
             error.InvalidFile => {
                 r.stats.failed += 1;
                 try r.out.print("{s}:{d}: {s}\n", .{ name, failure.line, failure.message });
@@ -124,6 +132,13 @@ pub const Runner = struct {
 
     /// False if the record must not run now; counts waiting records.
     fn conditionsHold(r: *Runner, name: []const u8, record: parser.Record) !bool {
+        if (r.dialect == .sqlite) {
+            // Conditions name engines; ours is `scratchdb`.
+            for (record.conditions) |condition| {
+                if (condition.only_if != std.mem.eql(u8, condition.label, engine_name)) return false;
+            }
+            return true;
+        }
         var runs = true;
         for (record.conditions) |condition| {
             const index = labelIndex(condition.label) orelse {
@@ -163,7 +178,10 @@ pub const Runner = struct {
             },
             .query => |q| switch (outcome) {
                 .failure => |text| return try std.fmt.allocPrint(arena, "expected rows, got: {s}", .{text}),
-                .rows => |result| return checkRows(arena, q.types, q.sort, q.expected, result.columns, result.rows),
+                .rows => |result| return switch (r.dialect) {
+                    .scratchdb => checkRows(arena, q.types, q.sort, q.expected, result.columns, result.rows),
+                    .sqlite => checkSqlite(arena, q.types, q.sort, q.expected, result.columns, result.rows),
+                },
             },
             .control_substitution, .halt => return null,
         }
@@ -245,6 +263,119 @@ fn checkRows(
         try std.mem.join(arena, "\n    ", expected.items),
         try std.mem.join(arena, "\n    ", actual.items),
     });
+}
+
+/// A value as SQLite's reference driver prints it for a type letter
+/// (design D11 of in-memory-tables): `I` an integer (numbers truncated
+/// toward zero, text by its leading number, booleans 1 and 0), `R` with
+/// three decimals, `T` the text; `NULL`, `(empty)`, and `@` for characters
+/// outside printable ASCII.
+fn sqliteValue(arena: std.mem.Allocator, letter: u8, class: ColumnClass, cell: Cell) ![]const u8 {
+    const text = cell orelse return "NULL";
+    switch (letter) {
+        'I' => {
+            if (class == .integer) return text;
+            const x = leadingNumber(text);
+            if (std.math.isNan(x)) return "0";
+            const t = @trunc(std.math.clamp(x, -9.223372036854775e18, 9.223372036854775e18));
+            return std.fmt.allocPrint(arena, "{d}", .{@as(i64, @intFromFloat(t))});
+        },
+        'R' => return std.fmt.allocPrint(arena, "{d:.3}", .{leadingNumber(text)}),
+        else => {
+            if (text.len == 0) return "(empty)";
+            const out = try arena.dupe(u8, text);
+            for (out) |*c| {
+                if (c.* < 0x20 or c.* > 0x7e) c.* = '@';
+            }
+            return out;
+        },
+    }
+}
+
+/// The number text starts with, as SQLite converts text to a number: the
+/// longest prefix that is one, else 0; `true` and `false` are 1 and 0.
+fn leadingNumber(text: []const u8) f64 {
+    if (std.mem.eql(u8, text, "true")) return 1;
+    if (std.mem.eql(u8, text, "false")) return 0;
+    const trimmed = std.mem.trimStart(u8, text, " ");
+    var end = trimmed.len;
+    while (end > 0) : (end -= 1) {
+        return std.fmt.parseFloat(f64, trimmed[0..end]) catch continue;
+    }
+    return 0;
+}
+
+fn rowLess(_: void, a: []const []const u8, b: []const []const u8) bool {
+    for (a, b) |x, y| {
+        switch (std.mem.order(u8, x, y)) {
+            .lt => return true,
+            .gt => return false,
+            .eq => {},
+        }
+    }
+    return false;
+}
+
+/// SQLite's comparison: one value per expected line, in row order after
+/// `rowsort` (rows by their values) or `valuesort` (every value); an
+/// expected `N values hashing to <md5>` compares the count and the MD5 of
+/// the values, each followed by a newline.
+fn checkSqlite(
+    arena: std.mem.Allocator,
+    types: []const u8,
+    sort: parser.SortMode,
+    expected_lines: []const []const u8,
+    columns: []const ColumnClass,
+    rows: []const []const Cell,
+) !?[]const u8 {
+    if (columns.len != types.len) {
+        return try std.fmt.allocPrint(arena, "expected {d} columns, got {d}", .{ types.len, columns.len });
+    }
+    const formatted = try arena.alloc([]const []const u8, rows.len);
+    for (rows, formatted) |row, *out| {
+        const values = try arena.alloc([]const u8, row.len);
+        for (row, values, types, columns) |cell, *v, letter, class| v.* = try sqliteValue(arena, letter, class, cell);
+        out.* = values;
+    }
+    if (sort == .rowsort) std.mem.sort([]const []const u8, formatted, {}, rowLess);
+    var values: std.ArrayList([]const u8) = .empty;
+    for (formatted) |row| try values.appendSlice(arena, row);
+    if (sort == .valuesort) std.mem.sort([]const u8, values.items, {}, lessThan);
+
+    if (expected_lines.len == 1) {
+        if (hashLine(expected_lines[0])) |h| {
+            var md5 = std.crypto.hash.Md5.init(.{});
+            for (values.items) |v| {
+                md5.update(v);
+                md5.update("\n");
+            }
+            var digest: [16]u8 = undefined;
+            md5.final(&digest);
+            const hex = std.fmt.bytesToHex(digest, .lower);
+            if (h.count == values.items.len and std.mem.eql(u8, h.md5, &hex)) return null;
+            return try std.fmt.allocPrint(arena, "result differs\n  expected: {s}\n  actual: {d} values hashing to {s}", .{ expected_lines[0], values.items.len, &hex });
+        }
+    }
+    const same = values.items.len == expected_lines.len and for (values.items, expected_lines) |a, e| {
+        if (!std.mem.eql(u8, a, std.mem.trim(u8, e, " "))) break false;
+    } else true;
+    if (same) return null;
+    return try std.fmt.allocPrint(arena, "result differs\n  expected:\n    {s}\n  actual:\n    {s}", .{
+        try std.mem.join(arena, "\n    ", expected_lines),
+        try std.mem.join(arena, "\n    ", values.items),
+    });
+}
+
+/// `N values hashing to <md5>`.
+fn hashLine(line: []const u8) ?struct { count: usize, md5: []const u8 } {
+    var it = std.mem.tokenizeScalar(u8, line, ' ');
+    const count = std.fmt.parseInt(usize, it.next() orelse return null, 10) catch return null;
+    if (!std.mem.eql(u8, it.next() orelse "", "values")) return null;
+    if (!std.mem.eql(u8, it.next() orelse "", "hashing")) return null;
+    if (!std.mem.eql(u8, it.next() orelse "", "to")) return null;
+    const md5 = it.next() orelse return null;
+    if (md5.len != 32 or it.next() != null) return null;
+    return .{ .count = count, .md5 = md5 };
 }
 
 /// Writes the summary line and the waiting-per-label report.
@@ -491,4 +622,87 @@ test "the extension directory placeholder" {
     try testing.expectEqual(1, runner.stats.failed);
     try testing.expectEqual(1, fake.executed.items.len);
     try testing.expect(std.mem.indexOf(u8, report.written(), "t.slt:1: the record uses __EXTENSION_DIR__, but the runner was given no --extension-dir") != null);
+}
+
+fn runSqlite(fake: *Fake, source: []const u8, report: *std.Io.Writer.Allocating) !Stats {
+    defer fake.executed.deinit(testing.allocator);
+    var runner: Runner = .{ .gpa = testing.allocator, .io = testing.io, .engine = fake.engine(), .out = &report.writer, .dialect = .sqlite };
+    try runner.runSource("t.test", source, "/tmp/slt-x");
+    return runner.stats;
+}
+
+test "sqlite dialect: engine conditions, values per line, letters format, hashes (design D11 of in-memory-tables)" {
+    // Rows (1, 3.5), (2, 4.25) of an integer and a decimal column, and a
+    // text column with an empty string and a control character.
+    const rows: []const []const Cell = &.{ &.{ "1", "3.5" }, &.{ "2", "4.25" } };
+    const columns: []const ColumnClass = &.{ .integer, .real };
+    const text_rows: []const []const Cell = &.{&.{ "", "a\tb", null, "7.9" }};
+    const text_columns: []const ColumnClass = &.{ .text, .text, .text, .real };
+    var fake: Fake = .{ .answers = &.{
+        .{ .sql = "SELECT a, b FROM t", .outcome = .{ .rows = .{ .columns = columns, .rows = rows } } },
+        .{ .sql = "SELECT s", .outcome = .{ .rows = .{ .columns = text_columns, .rows = text_rows } } },
+        .{ .sql = "CREATE INDEX i ON t (a)", .outcome = .{ .failure = "Error [syntax]: CREATE INDEX statements are not supported yet" } },
+    } };
+    var report: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer report.deinit();
+    const stats = try runSqlite(&fake,
+        \\hash-threshold 8
+        \\
+        \\onlyif mysql
+        \\statement ok
+        \\never run
+        \\
+        \\skipif sqlite
+        \\query II rowsort label-1
+        \\SELECT a, b FROM t
+        \\----
+        \\1
+        \\3
+        \\2
+        \\4
+        \\
+        \\skipif scratchdb
+        \\statement ok
+        \\never run either
+        \\
+        \\query IR nosort
+        \\SELECT a, b FROM t
+        \\----
+        \\1
+        \\3.500
+        \\2
+        \\4.250
+        \\
+        \\query II valuesort
+        \\SELECT a, b FROM t
+        \\----
+        \\4 values hashing to 302c28003d487124d97c242de94da856
+        \\
+        \\query II
+        \\SELECT a, b FROM t
+        \\----
+        \\4 values hashing to 6e17950e04d977be7d60efea4ad221de
+        \\
+        \\query TTTI
+        \\SELECT s
+        \\----
+        \\(empty)
+        \\a@b
+        \\NULL
+        \\7
+        \\
+        \\statement ok
+        \\CREATE INDEX i ON t (a)
+        \\
+        \\query II
+        \\SELECT a, b FROM t
+        \\----
+        \\4 values hashing to 302c28003d487124d97c242de94da856
+        \\
+    , &report);
+    try testing.expectEqual(5, stats.passed);
+    try testing.expectEqual(2, stats.failed);
+    const text = report.written();
+    try testing.expect(std.mem.indexOf(u8, text, "t.test:46: expected success") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "t.test:49: result differs") != null);
 }

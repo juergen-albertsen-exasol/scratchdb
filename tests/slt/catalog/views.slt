@@ -1,26 +1,26 @@
 # spec: openspec/specs/catalog/spec.md — Views
 
 # Scenario: View reflects later inserts
-onlyif tables
+onlyif views
 statement ok
 CREATE TABLE t (a INTEGER)
 
-onlyif tables
+onlyif views
 statement ok
 CREATE VIEW big AS SELECT a FROM t WHERE a > 10
 
-onlyif tables
+onlyif views
 statement ok
 INSERT INTO t VALUES (5), (50)
 
-onlyif tables
+onlyif views
 query I
 SELECT a FROM big
 ----
 50
 
 # Scenario: View metadata
-onlyif tables
+onlyif views
 statement ok
 CREATE VIEW v AS SELECT a, a * 2 FROM t
 
@@ -38,14 +38,14 @@ SELECT table_type FROM information_schema.tables WHERE table_name = 'v'
 VIEW
 
 # Scenario: Drop a view
-onlyif tables
+onlyif views
 statement ok
 CREATE VIEW v2 AS SELECT 1 AS one
 
-onlyif tables
+onlyif views
 statement ok
 DROP VIEW v2
 
-onlyif tables
+onlyif views
 statement error Error \[binding\]: .*v2
 SELECT * FROM v2

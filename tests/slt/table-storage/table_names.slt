@@ -1,0 +1,109 @@
+# spec: openspec/specs/table-storage/spec.md — Table names
+
+# Scenario: Case-insensitive names keep their spelling
+statement ok
+CREATE TABLE Items (Id INTEGER)
+
+query I
+INSERT INTO ITEMS VALUES (1)
+----
+1
+
+query I
+SELECT * FROM "items"
+----
+1
+
+# (The column's spelling `Id` is checked by a unit test in src/session/session.zig.)
+
+statement error Error \[binding\]: .*already exists
+CREATE TABLE "ITEMS" (x INTEGER)
+
+# Scenario: Alias, column list and joins
+statement ok
+CREATE TABLE a (x INTEGER, y VARCHAR)
+
+statement ok
+INSERT INTO a VALUES (1, 'one'), (2, 'two')
+
+query IT
+SELECT p.k, q.y FROM a AS p(k) JOIN a AS q ON p.k = q.x + 1
+----
+2 one
+
+# Scenario: A CTE hides a table
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1)
+
+query I
+WITH t AS (SELECT 2 AS a) SELECT a FROM t
+----
+2
+
+query I
+SELECT a FROM t
+----
+1
+
+# Scenario: Unknown table
+statement error Error \[binding\]: table "nowhere" does not exist
+SELECT * FROM nowhere
+
+# Tables in subqueries: scalar, IN, EXISTS, correlated.
+query II rowsort
+SELECT x, (SELECT max(a) FROM t) FROM a WHERE x IN (SELECT a FROM t) OR EXISTS (SELECT 1 FROM t WHERE t.a = a.x + 1)
+----
+1 1
+
+query IT rowsort
+SELECT x, (SELECT y FROM a AS b WHERE b.x = a.x + 1) FROM a
+----
+1 two
+2 NULL
+
+# LATERAL, set operations, windows, GROUP BY.
+query II rowsort
+SELECT a.x, l.s FROM a, LATERAL (SELECT a.x + t.a AS s FROM t) AS l
+----
+1 2
+2 3
+
+query I rowsort
+SELECT x FROM a UNION ALL SELECT a FROM t EXCEPT SELECT 2
+----
+1
+
+query ITI
+SELECT x, y, sum(x) OVER (ORDER BY x) FROM a ORDER BY x
+----
+1 one 1
+2 two 3
+
+query II
+SELECT x % 2, count(*) FROM a GROUP BY x % 2 ORDER BY 1
+----
+0 1
+1 1
+
+# A table joined with a Parquet file.
+query TT
+SELECT a.y, p.name FROM a JOIN 'testdata/people.parquet' AS p ON p.id = a.x ORDER BY a.x
+----
+one alice
+two bob
+
+# t.* and EXCLUDE over a table.
+query TI
+SELECT a.* EXCLUDE (x), t.* FROM a, t ORDER BY y
+----
+one 1
+two 1
+
+query T
+SELECT * EXCLUDE x FROM a ORDER BY y
+----
+one
+two

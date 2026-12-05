@@ -108,3 +108,15 @@ query II
 SELECT a.x, b.y FROM (VALUES (1)) AS a(x) JOIN (VALUES (2)) AS b(y) ON true, (VALUES (3)) AS c(z)
 ----
 1 2
+
+# Scenario: A table as table reference
+statement ok
+CREATE TABLE t (x INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1), (2)
+
+query I
+SELECT s.y FROM t AS s(y) WHERE s.y > 1
+----
+2

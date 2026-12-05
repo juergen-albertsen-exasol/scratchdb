@@ -1,70 +1,140 @@
 # spec: openspec/specs/table-storage/spec.md — Constraints are enforced
 
 # Scenario: NOT NULL
-onlyif tables
 statement ok
-CREATE TABLE t1 (id INTEGER NOT NULL, v VARCHAR)
+CREATE TABLE t (id INTEGER NOT NULL, v VARCHAR)
 
-onlyif tables
-statement error Error \[constraint\]: .*id
-INSERT INTO t1 (v) VALUES ('x')
+statement error Error \[constraint\]: NULL value in column "id" of table "t" violates NOT NULL
+INSERT INTO t (v) VALUES ('x')
 
-onlyif tables
 query I
-SELECT count(*) FROM t1
+SELECT count(*) FROM t
 ----
 0
 
+# Scenario: NOT NULL with a NULL default
+statement ok
+CREATE TABLE n (id INTEGER NOT NULL DEFAULT NULL)
+
+statement error Error \[constraint\]: .*"id".*NOT NULL
+INSERT INTO n DEFAULT VALUES
+
 # Scenario: Duplicate primary key against existing rows
-onlyif tables
 statement ok
-CREATE TABLE t2 (id INTEGER PRIMARY KEY, v VARCHAR)
+CREATE TABLE p (id INTEGER PRIMARY KEY, v VARCHAR)
 
-onlyif tables
 statement ok
-INSERT INTO t2 VALUES (1, 'a')
+INSERT INTO p VALUES (1, 'a')
 
-onlyif tables
-statement error Error \[constraint\]: .*id
-INSERT INTO t2 VALUES (2, 'b'), (1, 'c')
+statement error Error \[constraint\]: duplicate key \(id\) = \(1\) violates the PRIMARY KEY constraint of table "p"
+INSERT INTO p VALUES (2, 'b'), (1, 'c')
 
-onlyif tables
 query IT
-SELECT id, v FROM t2
+SELECT * FROM p
 ----
 1 a
 
-# Scenario: Duplicate key within one insert
-onlyif tables
+# After a failed insert the key 2 is free again (the index rolled back).
 statement ok
-CREATE TABLE t3 (id INTEGER PRIMARY KEY)
+INSERT INTO p VALUES (2, 'b')
 
-onlyif tables
-statement error Error \[constraint\]:
-INSERT INTO t3 VALUES (1), (1)
-
-onlyif tables
 query I
-SELECT count(*) FROM t3
+SELECT count(*) FROM p
+----
+2
+
+# Scenario: Duplicate key within one insert
+statement ok
+CREATE TABLE w (id INTEGER PRIMARY KEY)
+
+statement error Error \[constraint\]: duplicate key \(id\) = \(1\)
+INSERT INTO w VALUES (1), (1)
+
+query I
+SELECT count(*) FROM w
 ----
 0
 
 # Scenario: Primary key implies NOT NULL
-onlyif tables
-statement error Error \[constraint\]:
-INSERT INTO t3 VALUES (NULL)
+statement error Error \[constraint\]: NULL value in column "id"
+INSERT INTO w VALUES (NULL)
 
 # Scenario: Composite unique key with NULLs
-onlyif tables
 statement ok
-CREATE TABLE t4 (a INTEGER, b INTEGER, UNIQUE (a, b))
+CREATE TABLE u (a INTEGER, b INTEGER, UNIQUE (a, b))
 
-onlyif tables
 query I
-INSERT INTO t4 VALUES (1, NULL), (1, NULL), (1, 2)
+INSERT INTO u VALUES (1, NULL), (1, NULL), (1, 2)
 ----
 3
 
-onlyif tables
-statement error Error \[constraint\]: .*a.*b
-INSERT INTO t4 VALUES (1, 2)
+statement error Error \[constraint\]: duplicate key \(a, b\) = \(1, 2\) violates the UNIQUE constraint
+INSERT INTO u VALUES (1, 2)
+
+# Scenario: Composite primary key
+statement ok
+CREATE TABLE cp (a INTEGER, b VARCHAR, PRIMARY KEY (a, b))
+
+query I
+INSERT INTO cp VALUES (1, 'x'), (1, 'y'), (2, 'x')
+----
+3
+
+statement error Error \[constraint\]: duplicate key \(a, b\) = \(1, y\)
+INSERT INTO cp VALUES (1, 'y')
+
+statement error Error \[constraint\]: NULL value in column "b"
+INSERT INTO cp VALUES (3, NULL)
+
+# Scenario: Keys compare as GROUP BY does
+statement ok
+CREATE TABLE g (s VARCHAR UNIQUE, d DECIMAL(5,2) UNIQUE)
+
+statement ok
+INSERT INTO g VALUES ('a', 1.5)
+
+statement error Error \[constraint\]: duplicate key \(d\) = \(1.50\)
+INSERT INTO g VALUES ('A', 1.50)
+
+# A duplicate in a later batch of one insert.
+statement ok
+CREATE TABLE big (n BIGINT PRIMARY KEY)
+
+statement error Error \[constraint\]: duplicate key \(n\) = \(7\)
+INSERT INTO big SELECT n FROM 'testdata/dictionary_fallback.parquet' UNION ALL SELECT 7
+
+query I
+SELECT count(*) FROM big
+----
+0
+
+query I
+INSERT INTO big SELECT n FROM 'testdata/dictionary_fallback.parquet'
+----
+3000
+
+# Two keys on one table, each violated once.
+statement ok
+CREATE TABLE two (id INTEGER PRIMARY KEY, code VARCHAR UNIQUE)
+
+statement ok
+INSERT INTO two VALUES (1, 'a'), (2, 'b')
+
+statement error Error \[constraint\]: .*\(id\) = \(2\).*PRIMARY KEY
+INSERT INTO two VALUES (3, 'c'), (2, 'd')
+
+statement error Error \[constraint\]: .*\(code\) = \(b\).*UNIQUE
+INSERT INTO two VALUES (3, 'c'), (4, 'b')
+
+# Both failures rolled back: 3 and 'c' insert now.
+query I
+INSERT INTO two VALUES (3, 'c')
+----
+1
+
+query IT
+SELECT * FROM two ORDER BY id
+----
+1 a
+2 b
+3 c

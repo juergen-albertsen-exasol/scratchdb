@@ -1,0 +1,637 @@
+# Known failures of SQLite's sqllogictest corpus (zig build conformance -- sqlite).
+# One file per line: its path under the corpus's test/, the number of records
+# that fail in it (none: the file fails as a whole), and the reasons, most
+# frequent first. The run fails when a file fails more records than listed
+# and when it fails fewer (lower the count), so the counts only shrink.
+#
+# Reasons (design D11 of in-memory-tables):
+#   integer /            SQLite's `/` of integers truncates; scratchdb's gives a
+#                        DECIMAL, and the corpus truncates only the final value
+#   division by zero is NULL in SQLite; an execution error in scratchdb
+#   CREATE INDEX, views, DELETE, UPDATE, INSERT OR REPLACE, triggers
+#                        statements scratchdb does not have (yet)
+#   results after unsupported statements
+#                        query results that differ because such a statement
+#                        did not run
+#   unary + on VARCHAR   SQLite accepts `+ text_column` (PostgreSQL does not)
+#   SQLite's lenient GROUP BY
+#                        ungrouped columns outside aggregates (PostgreSQL and
+#                        DuckDB refuse them too)
+#   empty IN list        `x IN ()`
+#   IN across types      `'hello' IN (SELECT int_column ...)`
+evidence/in1.test 4                           # IN across types
+evidence/in2.test 8                           # empty IN list
+evidence/slt_lang_aggfunc.test 1              # CREATE INDEX
+evidence/slt_lang_createtrigger.test 21       # triggers, CREATE INDEX
+evidence/slt_lang_createview.test 4           # views, CREATE INDEX
+evidence/slt_lang_dropindex.test 2            # CREATE INDEX
+evidence/slt_lang_droptable.test 1            # CREATE INDEX
+evidence/slt_lang_droptrigger.test 4          # triggers, CREATE INDEX
+evidence/slt_lang_dropview.test 6             # views, CREATE INDEX
+evidence/slt_lang_reindex.test 2              # CREATE INDEX
+evidence/slt_lang_replace.test 8              # INSERT OR REPLACE, results after unsupported statements
+evidence/slt_lang_update.test 18              # UPDATE, results after unsupported statements, CREATE INDEX
+index/between/1/slt_good_0.test 12            # CREATE INDEX
+index/between/10/slt_good_0.test 14           # CREATE INDEX
+index/between/10/slt_good_1.test 10           # CREATE INDEX
+index/between/10/slt_good_2.test 13           # CREATE INDEX
+index/between/10/slt_good_3.test 13           # CREATE INDEX
+index/between/10/slt_good_4.test 13           # CREATE INDEX
+index/between/10/slt_good_5.test 12           # CREATE INDEX
+index/between/100/slt_good_0.test 14          # CREATE INDEX
+index/between/100/slt_good_1.test 16          # CREATE INDEX
+index/between/100/slt_good_2.test 12          # CREATE INDEX
+index/between/100/slt_good_3.test 12          # CREATE INDEX
+index/between/100/slt_good_4.test 16          # CREATE INDEX
+index/between/1000/slt_good_0.test 12         # CREATE INDEX
+index/commute/10/slt_good_0.test 15           # CREATE INDEX
+index/commute/10/slt_good_1.test 11           # CREATE INDEX
+index/commute/10/slt_good_10.test 13          # CREATE INDEX
+index/commute/10/slt_good_11.test 13          # CREATE INDEX
+index/commute/10/slt_good_12.test 12          # CREATE INDEX
+index/commute/10/slt_good_13.test 13          # CREATE INDEX
+index/commute/10/slt_good_14.test 13          # CREATE INDEX
+index/commute/10/slt_good_15.test 11          # CREATE INDEX
+index/commute/10/slt_good_16.test 13          # CREATE INDEX
+index/commute/10/slt_good_17.test 12          # CREATE INDEX
+index/commute/10/slt_good_18.test 15          # CREATE INDEX
+index/commute/10/slt_good_19.test 12          # CREATE INDEX
+index/commute/10/slt_good_2.test 14           # CREATE INDEX
+index/commute/10/slt_good_20.test 13          # CREATE INDEX
+index/commute/10/slt_good_21.test 11          # CREATE INDEX
+index/commute/10/slt_good_22.test 14          # CREATE INDEX
+index/commute/10/slt_good_23.test 14          # CREATE INDEX
+index/commute/10/slt_good_24.test 14          # CREATE INDEX
+index/commute/10/slt_good_25.test 11          # CREATE INDEX
+index/commute/10/slt_good_26.test 12          # CREATE INDEX
+index/commute/10/slt_good_27.test 14          # CREATE INDEX
+index/commute/10/slt_good_28.test 14          # CREATE INDEX
+index/commute/10/slt_good_29.test 13          # CREATE INDEX
+index/commute/10/slt_good_3.test 13           # CREATE INDEX
+index/commute/10/slt_good_30.test 13          # CREATE INDEX
+index/commute/10/slt_good_31.test 14          # CREATE INDEX
+index/commute/10/slt_good_32.test 13          # CREATE INDEX
+index/commute/10/slt_good_33.test 15          # CREATE INDEX
+index/commute/10/slt_good_34.test 13          # CREATE INDEX
+index/commute/10/slt_good_4.test 11           # CREATE INDEX
+index/commute/10/slt_good_5.test 13           # CREATE INDEX
+index/commute/10/slt_good_6.test 17           # CREATE INDEX
+index/commute/10/slt_good_7.test 15           # CREATE INDEX
+index/commute/10/slt_good_8.test 13           # CREATE INDEX
+index/commute/10/slt_good_9.test 15           # CREATE INDEX
+index/commute/100/slt_good_0.test 13          # CREATE INDEX
+index/commute/100/slt_good_1.test 11          # CREATE INDEX
+index/commute/100/slt_good_10.test 15         # CREATE INDEX
+index/commute/100/slt_good_11.test 14         # CREATE INDEX
+index/commute/100/slt_good_12.test 14         # CREATE INDEX
+index/commute/100/slt_good_2.test 14          # CREATE INDEX
+index/commute/100/slt_good_3.test 12          # CREATE INDEX
+index/commute/100/slt_good_4.test 15          # CREATE INDEX
+index/commute/100/slt_good_5.test 12          # CREATE INDEX
+index/commute/100/slt_good_6.test 13          # CREATE INDEX
+index/commute/100/slt_good_7.test 14          # CREATE INDEX
+index/commute/100/slt_good_8.test 13          # CREATE INDEX
+index/commute/100/slt_good_9.test 14          # CREATE INDEX
+index/commute/1000/slt_good_0.test 12         # CREATE INDEX
+index/commute/1000/slt_good_1.test 12         # CREATE INDEX
+index/commute/1000/slt_good_2.test 12         # CREATE INDEX
+index/commute/1000/slt_good_3.test 16         # CREATE INDEX
+index/delete/1/slt_good_0.test 5046           # CREATE INDEX, DELETE, results after unsupported statements
+index/delete/10/slt_good_0.test 6314          # results after unsupported statements, DELETE, CREATE INDEX
+index/delete/10/slt_good_1.test 6188          # results after unsupported statements, DELETE, CREATE INDEX
+index/delete/10/slt_good_2.test 5488          # results after unsupported statements, DELETE, CREATE INDEX
+index/delete/10/slt_good_3.test 5829          # results after unsupported statements, DELETE, CREATE INDEX
+index/delete/10/slt_good_4.test 6069          # results after unsupported statements, DELETE, CREATE INDEX
+index/delete/10/slt_good_5.test 6268          # results after unsupported statements, DELETE, CREATE INDEX
+index/delete/100/slt_good_0.test 4575         # results after unsupported statements, DELETE, CREATE INDEX
+index/delete/100/slt_good_1.test 4015         # results after unsupported statements, DELETE, CREATE INDEX
+index/delete/100/slt_good_2.test 4388         # results after unsupported statements, DELETE, CREATE INDEX
+index/delete/100/slt_good_3.test 4140         # results after unsupported statements, DELETE, CREATE INDEX
+index/delete/1000/slt_good_0.test 679         # results after unsupported statements, DELETE, CREATE INDEX
+index/delete/1000/slt_good_1.test 603         # results after unsupported statements, DELETE, CREATE INDEX
+index/delete/10000/slt_good_0.test 297        # results after unsupported statements, DELETE, CREATE INDEX
+index/in/10/slt_good_0.test 11                # CREATE INDEX
+index/in/10/slt_good_1.test 12                # CREATE INDEX
+index/in/10/slt_good_2.test 11                # CREATE INDEX
+index/in/10/slt_good_3.test 13                # CREATE INDEX
+index/in/10/slt_good_4.test 14                # CREATE INDEX
+index/in/10/slt_good_5.test 14                # CREATE INDEX
+index/in/100/slt_good_0.test 14               # CREATE INDEX
+index/in/100/slt_good_1.test 13               # CREATE INDEX
+index/in/100/slt_good_2.test 14               # CREATE INDEX
+index/in/100/slt_good_3.test 12               # CREATE INDEX
+index/in/100/slt_good_4.test 13               # CREATE INDEX
+index/in/1000/slt_good_0.test 14              # CREATE INDEX
+index/in/1000/slt_good_1.test 10              # CREATE INDEX
+index/orderby/10/slt_good_0.test 14           # CREATE INDEX
+index/orderby/10/slt_good_1.test 15           # CREATE INDEX
+index/orderby/10/slt_good_10.test 12          # CREATE INDEX
+index/orderby/10/slt_good_11.test 14          # CREATE INDEX
+index/orderby/10/slt_good_12.test 14          # CREATE INDEX
+index/orderby/10/slt_good_13.test 12          # CREATE INDEX
+index/orderby/10/slt_good_14.test 14          # CREATE INDEX
+index/orderby/10/slt_good_15.test 13          # CREATE INDEX
+index/orderby/10/slt_good_16.test 11          # CREATE INDEX
+index/orderby/10/slt_good_17.test 15          # CREATE INDEX
+index/orderby/10/slt_good_18.test 14          # CREATE INDEX
+index/orderby/10/slt_good_19.test 13          # CREATE INDEX
+index/orderby/10/slt_good_2.test 12           # CREATE INDEX
+index/orderby/10/slt_good_20.test 13          # CREATE INDEX
+index/orderby/10/slt_good_21.test 14          # CREATE INDEX
+index/orderby/10/slt_good_22.test 13          # CREATE INDEX
+index/orderby/10/slt_good_23.test 14          # CREATE INDEX
+index/orderby/10/slt_good_24.test 12          # CREATE INDEX
+index/orderby/10/slt_good_25.test 14          # CREATE INDEX
+index/orderby/10/slt_good_3.test 12           # CREATE INDEX
+index/orderby/10/slt_good_4.test 13           # CREATE INDEX
+index/orderby/10/slt_good_5.test 12           # CREATE INDEX
+index/orderby/10/slt_good_6.test 9            # CREATE INDEX
+index/orderby/10/slt_good_7.test 13           # CREATE INDEX
+index/orderby/10/slt_good_8.test 12           # CREATE INDEX
+index/orderby/10/slt_good_9.test 11           # CREATE INDEX
+index/orderby/100/slt_good_0.test 12          # CREATE INDEX
+index/orderby/100/slt_good_1.test 11          # CREATE INDEX
+index/orderby/100/slt_good_2.test 13          # CREATE INDEX
+index/orderby/100/slt_good_3.test 11          # CREATE INDEX
+index/orderby/1000/slt_good_0.test 14         # CREATE INDEX
+index/orderby_nosort/10/slt_good_0.test 14    # CREATE INDEX
+index/orderby_nosort/10/slt_good_1.test 12    # CREATE INDEX
+index/orderby_nosort/10/slt_good_10.test 12   # CREATE INDEX
+index/orderby_nosort/10/slt_good_11.test 13   # CREATE INDEX
+index/orderby_nosort/10/slt_good_12.test 12   # CREATE INDEX
+index/orderby_nosort/10/slt_good_13.test 14   # CREATE INDEX
+index/orderby_nosort/10/slt_good_14.test 13   # CREATE INDEX
+index/orderby_nosort/10/slt_good_15.test 15   # CREATE INDEX
+index/orderby_nosort/10/slt_good_16.test 14   # CREATE INDEX
+index/orderby_nosort/10/slt_good_17.test 11   # CREATE INDEX
+index/orderby_nosort/10/slt_good_18.test 11   # CREATE INDEX
+index/orderby_nosort/10/slt_good_19.test 14   # CREATE INDEX
+index/orderby_nosort/10/slt_good_2.test 13    # CREATE INDEX
+index/orderby_nosort/10/slt_good_20.test 14   # CREATE INDEX
+index/orderby_nosort/10/slt_good_21.test 13   # CREATE INDEX
+index/orderby_nosort/10/slt_good_22.test 15   # CREATE INDEX
+index/orderby_nosort/10/slt_good_23.test 12   # CREATE INDEX
+index/orderby_nosort/10/slt_good_24.test 15   # CREATE INDEX
+index/orderby_nosort/10/slt_good_25.test 13   # CREATE INDEX
+index/orderby_nosort/10/slt_good_26.test 14   # CREATE INDEX
+index/orderby_nosort/10/slt_good_27.test 12   # CREATE INDEX
+index/orderby_nosort/10/slt_good_28.test 13   # CREATE INDEX
+index/orderby_nosort/10/slt_good_29.test 11   # CREATE INDEX
+index/orderby_nosort/10/slt_good_3.test 12    # CREATE INDEX
+index/orderby_nosort/10/slt_good_30.test 13   # CREATE INDEX
+index/orderby_nosort/10/slt_good_31.test 13   # CREATE INDEX
+index/orderby_nosort/10/slt_good_32.test 13   # CREATE INDEX
+index/orderby_nosort/10/slt_good_33.test 11   # CREATE INDEX
+index/orderby_nosort/10/slt_good_34.test 13   # CREATE INDEX
+index/orderby_nosort/10/slt_good_35.test 10   # CREATE INDEX
+index/orderby_nosort/10/slt_good_36.test 13   # CREATE INDEX
+index/orderby_nosort/10/slt_good_37.test 13   # CREATE INDEX
+index/orderby_nosort/10/slt_good_38.test 13   # CREATE INDEX
+index/orderby_nosort/10/slt_good_39.test 13   # CREATE INDEX
+index/orderby_nosort/10/slt_good_4.test 14    # CREATE INDEX
+index/orderby_nosort/10/slt_good_5.test 13    # CREATE INDEX
+index/orderby_nosort/10/slt_good_6.test 14    # CREATE INDEX
+index/orderby_nosort/10/slt_good_7.test 13    # CREATE INDEX
+index/orderby_nosort/10/slt_good_8.test 15    # CREATE INDEX
+index/orderby_nosort/10/slt_good_9.test 16    # CREATE INDEX
+index/orderby_nosort/100/slt_good_0.test 14   # CREATE INDEX
+index/orderby_nosort/100/slt_good_1.test 12   # CREATE INDEX
+index/orderby_nosort/100/slt_good_2.test 13   # CREATE INDEX
+index/orderby_nosort/100/slt_good_3.test 14   # CREATE INDEX
+index/orderby_nosort/100/slt_good_4.test 12   # CREATE INDEX
+index/orderby_nosort/100/slt_good_5.test 13   # CREATE INDEX
+index/orderby_nosort/100/slt_good_6.test 15   # CREATE INDEX
+index/orderby_nosort/1000/slt_good_0.test 11  # CREATE INDEX
+index/orderby_nosort/1000/slt_good_1.test 14  # CREATE INDEX
+index/random/10/slt_good_0.test 363           # unary + on VARCHAR, CREATE INDEX, integer /
+index/random/10/slt_good_1.test 325           # unary + on VARCHAR, CREATE INDEX
+index/random/10/slt_good_10.test 405          # unary + on VARCHAR, CREATE INDEX, integer /
+index/random/10/slt_good_11.test 422          # unary + on VARCHAR, integer /, CREATE INDEX
+index/random/10/slt_good_12.test 364          # unary + on VARCHAR, CREATE INDEX, integer /
+index/random/10/slt_good_13.test 318          # unary + on VARCHAR, CREATE INDEX, integer /
+index/random/10/slt_good_14.test 417          # unary + on VARCHAR, integer /, CREATE INDEX, division by zero is NULL in SQLite
+index/random/10/slt_good_2.test 390           # unary + on VARCHAR, CREATE INDEX, integer /
+index/random/10/slt_good_3.test 320           # unary + on VARCHAR, CREATE INDEX
+index/random/10/slt_good_4.test 319           # unary + on VARCHAR, CREATE INDEX, integer /
+index/random/10/slt_good_5.test 410           # unary + on VARCHAR, CREATE INDEX, integer /
+index/random/10/slt_good_6.test 365           # unary + on VARCHAR, CREATE INDEX, integer /
+index/random/10/slt_good_7.test 452           # unary + on VARCHAR, CREATE INDEX
+index/random/10/slt_good_8.test 348           # unary + on VARCHAR, CREATE INDEX, integer /
+index/random/10/slt_good_9.test 407           # unary + on VARCHAR, integer /, CREATE INDEX
+index/random/100/slt_good_0.test 389          # unary + on VARCHAR, CREATE INDEX
+index/random/100/slt_good_1.test 429          # unary + on VARCHAR, CREATE INDEX, integer /
+index/random/1000/slt_good_0.test 43          # unary + on VARCHAR, CREATE INDEX
+index/random/1000/slt_good_1.test 12          # CREATE INDEX
+index/random/1000/slt_good_2.test 13          # CREATE INDEX
+index/random/1000/slt_good_3.test 14          # CREATE INDEX
+index/random/1000/slt_good_4.test 13          # CREATE INDEX
+index/random/1000/slt_good_5.test 124         # unary + on VARCHAR, CREATE INDEX
+index/random/1000/slt_good_6.test 412         # unary + on VARCHAR, CREATE INDEX, integer /
+index/random/1000/slt_good_7.test 403         # unary + on VARCHAR, CREATE INDEX, integer /
+index/random/1000/slt_good_8.test 113         # unary + on VARCHAR, CREATE INDEX, integer /
+index/view/10/slt_good_1.test 4984            # views, CREATE INDEX
+index/view/10/slt_good_2.test 5122            # views, CREATE INDEX
+index/view/10/slt_good_3.test 4703            # views, CREATE INDEX
+index/view/10/slt_good_4.test 5265            # views, CREATE INDEX
+index/view/10/slt_good_5.test 5056            # views, CREATE INDEX
+index/view/10/slt_good_6.test 4284            # views, CREATE INDEX
+index/view/10/slt_good_7.test 4845            # views, CREATE INDEX
+index/view/100/slt_good_0.test 5335           # views, CREATE INDEX
+index/view/100/slt_good_1.test 4911           # views, CREATE INDEX
+index/view/100/slt_good_2.test 5052           # views, CREATE INDEX
+index/view/100/slt_good_3.test 4351           # views, CREATE INDEX
+index/view/100/slt_good_4.test 4772           # views, CREATE INDEX
+index/view/100/slt_good_5.test 5051           # views, CREATE INDEX
+index/view/1000/slt_good_0.test 4072          # views, CREATE INDEX
+index/view/10000/slt_good_0.test 431          # views, CREATE INDEX
+random/aggregates/slt_good_0.test 186         # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_1.test 174         # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_10.test 222        # integer /
+random/aggregates/slt_good_100.test 208       # integer /
+random/aggregates/slt_good_101.test 206       # integer /
+random/aggregates/slt_good_102.test 190       # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_103.test 211       # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_104.test 217       # integer /
+random/aggregates/slt_good_105.test 188       # integer /
+random/aggregates/slt_good_106.test 209       # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_107.test 179       # integer /
+random/aggregates/slt_good_108.test 205       # integer /
+random/aggregates/slt_good_109.test 197       # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_11.test 205        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_110.test 205       # integer /
+random/aggregates/slt_good_111.test 243       # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_112.test 190       # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_113.test 200       # integer /
+random/aggregates/slt_good_114.test 185       # integer /
+random/aggregates/slt_good_115.test 177       # integer /
+random/aggregates/slt_good_116.test 225       # integer /
+random/aggregates/slt_good_117.test 175       # integer /
+random/aggregates/slt_good_118.test 192       # integer /
+random/aggregates/slt_good_119.test 228       # integer /
+random/aggregates/slt_good_12.test 195        # integer /
+random/aggregates/slt_good_120.test 206       # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_121.test 196       # integer /
+random/aggregates/slt_good_122.test 190       # integer /
+random/aggregates/slt_good_123.test 225       # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_124.test 207       # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_125.test 200       # integer /
+random/aggregates/slt_good_126.test 215       # integer /
+random/aggregates/slt_good_127.test 193       # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_128.test 218       # integer /
+random/aggregates/slt_good_129.test 19        # integer /
+random/aggregates/slt_good_13.test 182        # integer /
+random/aggregates/slt_good_14.test 212        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_15.test 211        # integer /
+random/aggregates/slt_good_16.test 202        # integer /
+random/aggregates/slt_good_17.test 199        # integer /
+random/aggregates/slt_good_18.test 178        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_19.test 199        # integer /
+random/aggregates/slt_good_2.test 187         # integer /
+random/aggregates/slt_good_20.test 211        # integer /
+random/aggregates/slt_good_21.test 196        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_22.test 205        # integer /
+random/aggregates/slt_good_23.test 195        # integer /
+random/aggregates/slt_good_24.test 185        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_25.test 194        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_26.test 226        # integer /
+random/aggregates/slt_good_27.test 229        # integer /
+random/aggregates/slt_good_28.test 217        # integer /
+random/aggregates/slt_good_29.test 212        # integer /
+random/aggregates/slt_good_3.test 186         # integer /
+random/aggregates/slt_good_30.test 196        # integer /
+random/aggregates/slt_good_31.test 231        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_32.test 204        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_33.test 226        # integer /
+random/aggregates/slt_good_34.test 197        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_35.test 175        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_36.test 193        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_37.test 183        # integer /
+random/aggregates/slt_good_38.test 198        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_39.test 203        # integer /
+random/aggregates/slt_good_4.test 203         # integer /
+random/aggregates/slt_good_40.test 198        # integer /
+random/aggregates/slt_good_41.test 195        # integer /
+random/aggregates/slt_good_42.test 194        # integer /
+random/aggregates/slt_good_43.test 193        # integer /
+random/aggregates/slt_good_44.test 215        # integer /
+random/aggregates/slt_good_45.test 186        # integer /
+random/aggregates/slt_good_46.test 205        # integer /
+random/aggregates/slt_good_47.test 193        # integer /
+random/aggregates/slt_good_48.test 178        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_49.test 218        # integer /
+random/aggregates/slt_good_5.test 214         # integer /
+random/aggregates/slt_good_50.test 189        # integer /
+random/aggregates/slt_good_51.test 198        # integer /
+random/aggregates/slt_good_52.test 185        # integer /
+random/aggregates/slt_good_53.test 205        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_54.test 206        # integer /
+random/aggregates/slt_good_55.test 199        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_56.test 204        # integer /
+random/aggregates/slt_good_57.test 179        # integer /
+random/aggregates/slt_good_58.test 205        # integer /
+random/aggregates/slt_good_59.test 192        # integer /
+random/aggregates/slt_good_6.test 221         # integer /
+random/aggregates/slt_good_60.test 200        # integer /
+random/aggregates/slt_good_61.test 209        # integer /
+random/aggregates/slt_good_62.test 177        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_63.test 202        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_64.test 229        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_65.test 199        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_66.test 186        # integer /
+random/aggregates/slt_good_67.test 176        # integer /
+random/aggregates/slt_good_68.test 190        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_69.test 187        # integer /
+random/aggregates/slt_good_7.test 244         # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_70.test 192        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_71.test 189        # integer /
+random/aggregates/slt_good_72.test 187        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_73.test 183        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_74.test 195        # integer /
+random/aggregates/slt_good_75.test 203        # integer /
+random/aggregates/slt_good_76.test 185        # integer /
+random/aggregates/slt_good_77.test 161        # integer /
+random/aggregates/slt_good_78.test 249        # integer /
+random/aggregates/slt_good_79.test 167        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_8.test 224         # integer /
+random/aggregates/slt_good_80.test 196        # integer /
+random/aggregates/slt_good_81.test 217        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_82.test 187        # integer /
+random/aggregates/slt_good_83.test 199        # integer /
+random/aggregates/slt_good_84.test 203        # integer /
+random/aggregates/slt_good_85.test 176        # integer /
+random/aggregates/slt_good_86.test 187        # integer /
+random/aggregates/slt_good_87.test 202        # integer /
+random/aggregates/slt_good_88.test 188        # integer /
+random/aggregates/slt_good_89.test 190        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_9.test 218         # integer /
+random/aggregates/slt_good_90.test 228        # integer /
+random/aggregates/slt_good_91.test 218        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_92.test 197        # integer /
+random/aggregates/slt_good_93.test 204        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_94.test 192        # integer /
+random/aggregates/slt_good_95.test 205        # integer /
+random/aggregates/slt_good_96.test 176        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_97.test 202        # integer /, division by zero is NULL in SQLite
+random/aggregates/slt_good_98.test 202        # integer /
+random/aggregates/slt_good_99.test 210        # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_0.test 299               # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_1.test 28                # integer /
+random/expr/slt_good_10.test 388              # integer /
+random/expr/slt_good_100.test 376             # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_101.test 349             # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_102.test 369             # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_103.test 332             # integer /
+random/expr/slt_good_104.test 344             # integer /
+random/expr/slt_good_105.test 369             # integer /
+random/expr/slt_good_106.test 351             # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_107.test 353             # integer /
+random/expr/slt_good_108.test 390             # integer /
+random/expr/slt_good_109.test 304             # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_11.test 334              # integer /
+random/expr/slt_good_110.test 360             # integer /
+random/expr/slt_good_111.test 354             # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_112.test 367             # integer /
+random/expr/slt_good_113.test 346             # integer /
+random/expr/slt_good_114.test 371             # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_115.test 334             # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_116.test 358             # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_117.test 318             # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_118.test 335             # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_119.test 303             # integer /
+random/expr/slt_good_12.test 375              # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_13.test 298              # integer /
+random/expr/slt_good_14.test 354              # integer /
+random/expr/slt_good_15.test 390              # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_16.test 347              # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_17.test 357              # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_18.test 363              # integer /
+random/expr/slt_good_19.test 357              # integer /
+random/expr/slt_good_2.test 231               # integer /
+random/expr/slt_good_20.test 352              # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_21.test 348              # integer /
+random/expr/slt_good_22.test 356              # integer /
+random/expr/slt_good_23.test 346              # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_24.test 298              # integer /
+random/expr/slt_good_25.test 313              # integer /
+random/expr/slt_good_26.test 315              # integer /
+random/expr/slt_good_27.test 312              # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_28.test 330              # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_29.test 263              # integer /
+random/expr/slt_good_3.test 343               # integer /
+random/expr/slt_good_30.test 279              # integer /
+random/expr/slt_good_31.test 303              # integer /
+random/expr/slt_good_32.test 37               # integer /
+random/expr/slt_good_33.test 313              # integer /
+random/expr/slt_good_34.test 354              # integer /
+random/expr/slt_good_35.test 300              # integer /
+random/expr/slt_good_36.test 322              # integer /
+random/expr/slt_good_37.test 335              # integer /
+random/expr/slt_good_38.test 307              # integer /
+random/expr/slt_good_39.test 353              # integer /
+random/expr/slt_good_4.test 344               # integer /
+random/expr/slt_good_40.test 340              # integer /
+random/expr/slt_good_41.test 336              # integer /
+random/expr/slt_good_42.test 330              # integer /
+random/expr/slt_good_43.test 51               # integer /
+random/expr/slt_good_44.test 311              # integer /
+random/expr/slt_good_45.test 320              # integer /
+random/expr/slt_good_46.test 362              # integer /
+random/expr/slt_good_47.test 309              # integer /
+random/expr/slt_good_48.test 365              # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_49.test 327              # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_5.test 335               # integer /
+random/expr/slt_good_50.test 342              # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_51.test 313              # integer /
+random/expr/slt_good_52.test 333              # integer /
+random/expr/slt_good_53.test 310              # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_54.test 58               # integer /
+random/expr/slt_good_55.test 397              # integer /
+random/expr/slt_good_56.test 335              # integer /
+random/expr/slt_good_57.test 326              # integer /
+random/expr/slt_good_58.test 335              # integer /
+random/expr/slt_good_59.test 319              # integer /
+random/expr/slt_good_6.test 336               # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_60.test 339              # integer /
+random/expr/slt_good_61.test 326              # integer /
+random/expr/slt_good_62.test 379              # integer /
+random/expr/slt_good_63.test 351              # integer /
+random/expr/slt_good_64.test 352              # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_65.test 65               # integer /
+random/expr/slt_good_66.test 339              # integer /
+random/expr/slt_good_67.test 357              # integer /
+random/expr/slt_good_68.test 322              # integer /
+random/expr/slt_good_69.test 335              # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_7.test 345               # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_70.test 341              # integer /
+random/expr/slt_good_71.test 324              # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_72.test 338              # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_73.test 369              # integer /
+random/expr/slt_good_74.test 335              # integer /
+random/expr/slt_good_75.test 315              # integer /
+random/expr/slt_good_76.test 86               # integer /
+random/expr/slt_good_77.test 353              # integer /
+random/expr/slt_good_78.test 364              # integer /
+random/expr/slt_good_79.test 339              # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_8.test 339               # integer /
+random/expr/slt_good_80.test 363              # integer /
+random/expr/slt_good_81.test 361              # integer /
+random/expr/slt_good_82.test 364              # integer /
+random/expr/slt_good_83.test 343              # integer /
+random/expr/slt_good_84.test 317              # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_85.test 349              # integer /
+random/expr/slt_good_86.test 278              # integer /
+random/expr/slt_good_87.test 87               # integer /
+random/expr/slt_good_88.test 351              # integer /
+random/expr/slt_good_89.test 335              # integer /
+random/expr/slt_good_9.test 377               # integer /
+random/expr/slt_good_90.test 332              # integer /
+random/expr/slt_good_91.test 353              # integer /
+random/expr/slt_good_92.test 339              # integer /
+random/expr/slt_good_93.test 350              # integer /
+random/expr/slt_good_94.test 326              # integer /
+random/expr/slt_good_95.test 354              # integer /
+random/expr/slt_good_96.test 377              # integer /, division by zero is NULL in SQLite
+random/expr/slt_good_97.test 347              # integer /
+random/expr/slt_good_98.test 84               # integer /
+random/expr/slt_good_99.test 322              # integer /, division by zero is NULL in SQLite
+random/groupby/slt_good_0.test 92             # SQLite's lenient GROUP BY, integer /
+random/groupby/slt_good_1.test 165            # SQLite's lenient GROUP BY, integer /
+random/groupby/slt_good_10.test 76            # SQLite's lenient GROUP BY, integer /
+random/groupby/slt_good_11.test 247           # SQLite's lenient GROUP BY, integer /, division by zero is NULL in SQLite
+random/groupby/slt_good_12.test 312           # SQLite's lenient GROUP BY, integer /, division by zero is NULL in SQLite
+random/groupby/slt_good_13.test 56            # SQLite's lenient GROUP BY, integer /
+random/groupby/slt_good_2.test 157            # SQLite's lenient GROUP BY, integer /, division by zero is NULL in SQLite
+random/groupby/slt_good_3.test 195            # SQLite's lenient GROUP BY, integer /
+random/groupby/slt_good_4.test 211            # SQLite's lenient GROUP BY, integer /, division by zero is NULL in SQLite
+random/groupby/slt_good_5.test 209            # SQLite's lenient GROUP BY, integer /
+random/groupby/slt_good_6.test 77             # integer /, SQLite's lenient GROUP BY
+random/groupby/slt_good_7.test 181            # SQLite's lenient GROUP BY, integer /, division by zero is NULL in SQLite
+random/groupby/slt_good_8.test 114            # SQLite's lenient GROUP BY, integer /
+random/groupby/slt_good_9.test 80             # SQLite's lenient GROUP BY, integer /
+random/select/slt_good_0.test 167             # integer /
+random/select/slt_good_1.test 201             # integer /
+random/select/slt_good_10.test 251            # integer /
+random/select/slt_good_100.test 374           # integer /
+random/select/slt_good_101.test 330           # integer /
+random/select/slt_good_102.test 342           # integer /
+random/select/slt_good_103.test 346           # integer /
+random/select/slt_good_104.test 324           # integer /
+random/select/slt_good_105.test 372           # integer /
+random/select/slt_good_106.test 356           # integer /
+random/select/slt_good_107.test 346           # integer /
+random/select/slt_good_108.test 336           # integer /
+random/select/slt_good_109.test 353           # integer /
+random/select/slt_good_11.test 253            # integer /
+random/select/slt_good_110.test 330           # integer /
+random/select/slt_good_111.test 338           # integer /
+random/select/slt_good_112.test 345           # integer /
+random/select/slt_good_113.test 324           # integer /
+random/select/slt_good_114.test 308           # integer /
+random/select/slt_good_115.test 351           # integer /
+random/select/slt_good_116.test 379           # integer /
+random/select/slt_good_117.test 392           # integer /
+random/select/slt_good_118.test 351           # integer /
+random/select/slt_good_119.test 367           # integer /
+random/select/slt_good_12.test 238            # integer /
+random/select/slt_good_120.test 383           # integer /
+random/select/slt_good_121.test 344           # integer /
+random/select/slt_good_122.test 337           # integer /
+random/select/slt_good_123.test 358           # integer /
+random/select/slt_good_124.test 104           # integer /
+random/select/slt_good_13.test 257            # integer /
+random/select/slt_good_14.test 261            # integer /
+random/select/slt_good_15.test 250            # integer /
+random/select/slt_good_16.test 271            # integer /
+random/select/slt_good_17.test 262            # integer /
+random/select/slt_good_18.test 289            # integer /
+random/select/slt_good_19.test 276            # integer /
+random/select/slt_good_2.test 229             # integer /
+random/select/slt_good_20.test 282            # integer /
+random/select/slt_good_21.test 301            # integer /
+random/select/slt_good_22.test 306            # integer /
+random/select/slt_good_23.test 294            # integer /
+random/select/slt_good_24.test 268            # integer /
+random/select/slt_good_25.test 299            # integer /
+random/select/slt_good_26.test 287            # integer /
+random/select/slt_good_27.test 324            # integer /
+random/select/slt_good_28.test 279            # integer /
+random/select/slt_good_29.test 278            # integer /
+random/select/slt_good_3.test 233             # integer /
+random/select/slt_good_30.test 311            # integer /
+random/select/slt_good_31.test 297            # integer /
+random/select/slt_good_32.test 310            # integer /
+random/select/slt_good_33.test 319            # integer /
+random/select/slt_good_34.test 289            # integer /
+random/select/slt_good_35.test 317            # integer /
+random/select/slt_good_36.test 315            # integer /
+random/select/slt_good_37.test 271            # integer /
+random/select/slt_good_38.test 294            # integer /
+random/select/slt_good_39.test 329            # integer /
+random/select/slt_good_4.test 252             # integer /
+random/select/slt_good_40.test 307            # integer /
+random/select/slt_good_41.test 302            # integer /
+random/select/slt_good_42.test 309            # integer /
+random/select/slt_good_43.test 298            # integer /
+random/select/slt_good_44.test 289            # integer /
+random/select/slt_good_45.test 311            # integer /
+random/select/slt_good_46.test 311            # integer /
+random/select/slt_good_47.test 316            # integer /
+random/select/slt_good_48.test 311            # integer /
+random/select/slt_good_49.test 290            # integer /
+random/select/slt_good_5.test 241             # integer /
+random/select/slt_good_50.test 311            # integer /
+random/select/slt_good_51.test 286            # integer /
+random/select/slt_good_52.test 299            # integer /
+random/select/slt_good_53.test 309            # integer /
+random/select/slt_good_54.test 362            # integer /
+random/select/slt_good_55.test 322            # integer /
+random/select/slt_good_56.test 315            # integer /
+random/select/slt_good_57.test 330            # integer /
+random/select/slt_good_58.test 299            # integer /
+random/select/slt_good_59.test 326            # integer /
+random/select/slt_good_6.test 260             # integer /
+random/select/slt_good_60.test 307            # integer /
+random/select/slt_good_61.test 312            # integer /
+random/select/slt_good_62.test 306            # integer /
+random/select/slt_good_63.test 335            # integer /
+random/select/slt_good_64.test 301            # integer /
+random/select/slt_good_65.test 309            # integer /
+random/select/slt_good_66.test 296            # integer /
+random/select/slt_good_67.test 300            # integer /
+random/select/slt_good_68.test 325            # integer /
+random/select/slt_good_69.test 328            # integer /
+random/select/slt_good_7.test 251             # integer /
+random/select/slt_good_70.test 358            # integer /
+random/select/slt_good_71.test 331            # integer /
+random/select/slt_good_72.test 324            # integer /
+random/select/slt_good_73.test 340            # integer /
+random/select/slt_good_74.test 347            # integer /
+random/select/slt_good_75.test 336            # integer /
+random/select/slt_good_76.test 337            # integer /
+random/select/slt_good_77.test 357            # integer /
+random/select/slt_good_78.test 330            # integer /
+random/select/slt_good_79.test 341            # integer /
+random/select/slt_good_8.test 254             # integer /
+random/select/slt_good_80.test 335            # integer /
+random/select/slt_good_81.test 348            # integer /
+random/select/slt_good_82.test 318            # integer /
+random/select/slt_good_83.test 330            # integer /
+random/select/slt_good_84.test 328            # integer /
+random/select/slt_good_85.test 335            # integer /
+random/select/slt_good_86.test 341            # integer /
+random/select/slt_good_87.test 333            # integer /
+random/select/slt_good_88.test 302            # integer /
+random/select/slt_good_89.test 349            # integer /
+random/select/slt_good_9.test 267             # integer /
+random/select/slt_good_90.test 336            # integer /
+random/select/slt_good_91.test 334            # integer /
+random/select/slt_good_92.test 395            # integer /
+random/select/slt_good_93.test 342            # integer /
+random/select/slt_good_94.test 318            # integer /
+random/select/slt_good_95.test 347            # integer /
+random/select/slt_good_96.test 300            # integer /
+random/select/slt_good_97.test 326            # integer /
+random/select/slt_good_98.test 363            # integer /
+random/select/slt_good_99.test 321            # integer /
+select4.test 16                               # CREATE INDEX
+select5.test                                  # timeout: joins of up to 64 tables in FROM order (no join reordering)

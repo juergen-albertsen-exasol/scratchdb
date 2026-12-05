@@ -7,9 +7,17 @@
 //! [regex]`, `control substitution on|off`, `halt`, `hash-threshold <n>`
 //! (ignored). `onlyif <label>` and `skipif <label>` lines before a record are
 //! its conditions. Anything else is an error naming the line.
+//!
+//! In the `sqlite` dialect (SQLite's corpus, design D11 of
+//! in-memory-tables) a query may carry a label after its sort mode
+//! (`query I rowsort label-7`), which is ignored, and a condition may end
+//! in a `#` comment.
 const std = @import("std");
 
 pub const SortMode = enum { nosort, rowsort, valuesort };
+
+/// `scratchdb`: our own `.slt` files; `sqlite`: SQLite's sqllogictest corpus.
+pub const Dialect = enum { scratchdb, sqlite };
 
 pub const Condition = struct {
     only_if: bool,
@@ -51,6 +59,11 @@ pub const Error = error{ InvalidFile, OutOfMemory };
 /// Parses `source`. Allocations come from `arena` and live as long as it.
 /// On `error.InvalidFile`, `failure` names the line and the problem.
 pub fn parse(arena: std.mem.Allocator, source: []const u8, failure: *Failure) Error![]const Record {
+    return parseDialect(arena, source, failure, .scratchdb);
+}
+
+/// `parse` for a dialect.
+pub fn parseDialect(arena: std.mem.Allocator, source: []const u8, failure: *Failure, dialect: Dialect) Error![]const Record {
     var lines: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, source, '\n');
     while (it.next()) |raw| try lines.append(arena, std.mem.trimEnd(u8, raw, "\r"));
@@ -75,7 +88,10 @@ pub fn parse(arena: std.mem.Allocator, source: []const u8, failure: *Failure) Er
 
         if (eql(first, "onlyif") or eql(first, "skipif")) {
             const label = words.next() orelse return fail(failure, line_no, "condition without a label");
-            if (words.next() != null) return fail(failure, line_no, "condition takes one label");
+            // The corpus comments some conditions (`skipif mssql  # this is allowed`).
+            if (words.next()) |rest| {
+                if (dialect != .sqlite or rest[0] != '#') return fail(failure, line_no, "condition takes one label");
+            }
             try conditions.append(arena, .{ .only_if = eql(first, "onlyif"), .label = label });
             continue;
         }
@@ -115,6 +131,8 @@ pub fn parse(arena: std.mem.Allocator, source: []const u8, failure: *Failure) Er
                     sort = std.meta.stringToEnum(SortMode, mode) orelse
                         return fail(failure, line_no, "sort mode must be nosort, rowsort or valuesort");
                 }
+                // SQLite's corpus labels queries after the sort mode.
+                if (dialect == .sqlite) _ = words.next();
                 if (words.next() != null) return fail(failure, line_no, "unexpected text after the sort mode");
                 const body = collect(lines.items, &i, true);
                 if (body.sql.len == 0) return fail(failure, line_no, "query without SQL");
@@ -252,6 +270,26 @@ test "empty error regex, conditions, control records" {
     try testing.expectEqualStrings("tables", records[1].conditions[0].label);
     try testing.expect(!records[1].conditions[1].only_if);
     try testing.expect(records[2].kind == .halt);
+}
+
+test "the sqlite dialect ignores a label after the sort mode" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const source = "query I rowsort label-1\nSELECT 1\n----\n1\n";
+    var failure: Failure = .{};
+    const records = try parseDialect(arena.allocator(), source, &failure, .sqlite);
+    try testing.expectEqual(SortMode.rowsort, records[0].kind.query.sort);
+    try testing.expectError(error.InvalidFile, parse(arena.allocator(), source, &failure));
+}
+
+test "the sqlite dialect allows a comment after a condition" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const source = "skipif mssql  # this is allowed\nstatement ok\nSELECT 1\n";
+    var failure: Failure = .{};
+    const records = try parseDialect(arena.allocator(), source, &failure, .sqlite);
+    try testing.expectEqualStrings("mssql", records[0].conditions[0].label);
+    try testing.expectError(error.InvalidFile, parse(arena.allocator(), source, &failure));
 }
 
 test "errors name the line" {

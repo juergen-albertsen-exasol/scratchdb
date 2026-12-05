@@ -2,17 +2,16 @@
 
 control substitution on
 
-onlyif tables
+onlyif copy
 statement ok
 CREATE TABLE people (id INTEGER NOT NULL, name VARCHAR, age INTEGER)
 
-onlyif tables
+onlyif copy
 statement ok
 INSERT INTO people VALUES (1, 'alice', 34), (2, 'bob', NULL), (3, 'carol', 27)
 
 # Copy a query result to Parquet
 onlyif copy
-onlyif tables
 query I
 COPY (SELECT id, name FROM people WHERE age IS NOT NULL) TO '$__TEST_DIR__/out.parquet'
 ----
@@ -41,15 +40,15 @@ SELECT id, name, age FROM '$__TEST_DIR__/people.parquet' ORDER BY id
 3 carol 27
 
 # Copy a schema-qualified table and a view
-onlyif tables
+onlyif copy
 statement ok
 CREATE SCHEMA s
 
-onlyif tables
+onlyif copy
 statement ok
 CREATE TABLE s.t AS SELECT 1 AS x
 
-onlyif tables
+onlyif copy
 statement ok
 CREATE VIEW v AS SELECT name FROM people WHERE id = 2
 
@@ -79,7 +78,6 @@ bob
 
 # Column names follow result naming
 onlyif copy
-onlyif tables
 query I
 COPY (SELECT id + 1, upper(name) FROM people WHERE id = 1) TO '$__TEST_DIR__/named.parquet'
 ----
@@ -111,7 +109,6 @@ m DECIMAL(10,2) NO
 
 # Empty result
 onlyif copy
-onlyif tables
 query I
 COPY (SELECT id, name FROM people WHERE false) TO '$__TEST_DIR__/empty.parquet'
 ----

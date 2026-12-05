@@ -324,17 +324,30 @@ pub fn build(b: *std.Build) void {
     compat.step.dependOn(b.getInstallStep());
     b.step("compat", "Client compatibility tests over Flight SQL (needs uv, a JDK)").dependOn(&compat.step);
 
-    // zig build conformance: external conformance suites (TPC-H, ...);
-    // not in check. Runs its own ReleaseSafe build, since the suites read
-    // large generated data. Arguments after -- go to the runner (suite
-    // names, --sf, --query, --timeout).
-    const conformance_exe = addScratchdb(b, target, .safe, options, ext_options).exe;
+    // zig build conformance: external conformance suites (TPC-H, SQLite's
+    // sqllogictest corpus); not in check. Runs its own ReleaseSafe builds
+    // of scratchdb and scratchdb-slt, since the suites read large data.
+    // Arguments after -- go to the runner (suite names, --sf, --query,
+    // --file, --timeout).
+    const conformance_build = addScratchdb(b, target, .safe, options, ext_options);
+    const conformance_slt = b.addExecutable(.{
+        .name = "scratchdb-slt",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/slt.zig"),
+            .target = target,
+            .optimize = .safe,
+            .strip = true, // see scratchdb-slt
+            .imports = &.{.{ .name = "scratchdb", .module = conformance_build.lib }},
+        }),
+    });
     const conformance = b.addSystemCommand(&.{ "uv", "run", "--quiet", "--script", "scripts/conformance.py", "--scratchdb" });
-    conformance.addArtifactArg(conformance_exe);
+    conformance.addArtifactArg(conformance_build.exe);
+    conformance.addArg("--slt");
+    conformance.addArtifactArg(conformance_slt);
     conformance.addPassthruArgs();
     conformance.setCwd(b.path("."));
     conformance.has_side_effects = true;
-    b.step("conformance", "External conformance suites, e.g. TPC-H (needs uv, network; -- [suite ...] [--sf N] [--query N])").dependOn(&conformance.step);
+    b.step("conformance", "External conformance suites: tpch, sqlite (needs uv, network; -- [suite ...] [--sf N] [--query N] [--file S])").dependOn(&conformance.step);
 
     // zig build fixtures: regenerate the Parquet fixtures in testdata/ (needs
     // uv; not in check, the generated files are committed).

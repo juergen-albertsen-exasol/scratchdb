@@ -13,6 +13,7 @@ const joins = @import("joins.zig");
 const decorrelate = @import("decorrelate.zig");
 const parquet = @import("../parquet.zig");
 const fs = @import("../fs.zig");
+const parser_mod = @import("../sql/parser.zig");
 const SqlType = types.SqlType;
 /// Argument kinds of the functions the binder checks by signature.
 const ArgKind = enum { text, int, any };
@@ -41,6 +42,16 @@ pub const Env = struct {
     now: i64 = 0,
     /// `current_setting`; without it every name is unknown.
     settings: ?Settings = null,
+    /// The database's tables; without them every table name is unknown.
+    tables: ?Tables = null,
+
+    /// Looks a table up by name (case-insensitively, design D4 of
+    /// in-memory-tables). A table found is held for the statement: its
+    /// `version` stays readable until the statement ends.
+    pub const Tables = struct {
+        ctx: *anyopaque,
+        find: *const fn (ctx: *anyopaque, name: []const u8) error{OutOfMemory}!?TableInfo,
+    };
 
     pub const Settings = struct {
         ctx: *anyopaque,
@@ -55,6 +66,71 @@ pub const Env = struct {
 
 const no_added_types: types.TypeRegistry = .{};
 
+/// A column of a table, as created.
+pub const StoredColumn = struct {
+    name: []const u8,
+    type: SqlType,
+    not_null: bool,
+};
+
+/// A table as the binder sees it.
+pub const TableInfo = struct {
+    name: []const u8,
+    columns: []const StoredColumn,
+    /// Per column: the default's SQL text, or none.
+    defaults: []const ?[]const u8,
+    /// The rows as of the statement's start: an `exec.table.Version`.
+    version: *anyopaque,
+};
+
+/// `CREATE TABLE`, checked (design D4 of in-memory-tables).
+pub const TableDef = struct {
+    name: []const u8,
+    columns: []const StoredColumn,
+    defaults: []const ?[]const u8,
+    keys: []const Key,
+    /// For `AS query`: the plan whose rows fill the table, its
+    /// projections the columns in order.
+    plan: ?bound.Plan = null,
+
+    pub const Key = struct { primary: bool, columns: []const u16 };
+};
+
+/// `INSERT`, bound: the target and the plan whose projections are exactly
+/// the table's columns in order, of their types.
+pub const InsertPlan = struct {
+    table: TableInfo,
+    plan: bound.Plan,
+};
+
+/// Binds `CREATE TABLE`: types, column names, keys, defaults (design D4,
+/// D5 of in-memory-tables), or the query of `AS query`.
+pub fn bindCreateTable(arena: std.mem.Allocator, env: Env, text: []const u8, ct: ast.CreateTable, d: *Diagnostic) Error!TableDef {
+    var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
+    return b.createTable(ct);
+}
+
+/// Binds `INSERT` (design D4 of in-memory-tables).
+pub fn bindInsert(arena: std.mem.Allocator, env: Env, text: []const u8, ins: ast.Insert, d: *Diagnostic) Error!InsertPlan {
+    var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
+    return b.insert(ins);
+}
+
+/// Whether a value of type `from` may be stored in a column of type `to`
+/// (design D6 of in-memory-tables: assignment conversions).
+fn assignable(from: SqlType, to: SqlType) bool {
+    if (from == .null or from.eql(to)) return true;
+    if (from == .added or to == .added or from == .list or to == .list) return to == .varchar and from != .added;
+    if (from.family() == .numeric and to.family() == .numeric) return true;
+    if (to == .varchar) return true;
+    return switch (from) {
+        .date => to == .timestamp or to == .timestamptz,
+        .timestamp => to == .timestamptz or to == .date or to == .time,
+        .timestamptz => to == .timestamp or to == .date or to == .time,
+        else => false,
+    };
+}
+
 /// Binds a query. Other statements are run by the session without binding.
 pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast.Statement, d: *Diagnostic) Error!bound.Plan {
     var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
@@ -63,7 +139,7 @@ pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast
             const top = try b.query(q);
             break :blk .{ .query = top, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = text };
         },
-        .load, .set, .show, .reset => d.fail(.internal, "not a query", .{}),
+        .load, .set, .show, .reset, .create_table, .insert, .drop_table => d.fail(.internal, "not a query", .{}),
     };
 }
 
@@ -662,7 +738,7 @@ fn readsWorking(q: *const bound.Query, open: []const OpenRecursion) ?[]const u8 
         .join => |j| readsWorking(j.left, open) orelse readsWorking(j.right, open),
         .set_operation => |so| readsWorking(so.left, open) orelse readsWorking(so.right, open),
         .recursive => |r| readsWorking(r.anchor, open) orelse readsWorking(r.step, open),
-        .one_row, .values, .parquet, .domain => null,
+        .one_row, .values, .parquet, .table, .domain => null,
     };
 }
 
@@ -730,6 +806,9 @@ const Binder = struct {
     /// other side (design D4 of set-operations). `select` clears it at
     /// once, so its subqueries and derived tables do not see it.
     keep_untyped: bool = false,
+    /// Set while a `DEFAULT` expression is bound: subqueries are refused
+    /// with this clause's name (design D5 of in-memory-tables).
+    no_subqueries: ?[]const u8 = null,
 
     fn newExpr(b: *Binder, e: bound.Expr) Error!*const bound.Expr {
         const p = try b.arena.create(bound.Expr);
@@ -739,6 +818,269 @@ const Binder = struct {
 
     fn spanText(b: *const Binder, span: ast.Span) []const u8 {
         return span.text(b.text);
+    }
+
+    // Tables (design D4-D6 of in-memory-tables) -------------------------
+
+    fn findTable(b: *Binder, name: []const u8) Error!?TableInfo {
+        const tables = b.env.tables orelse return null;
+        return tables.find(tables.ctx, name);
+    }
+
+    fn typeOf(b: *Binder, tn: ast.TypeName) Error!SqlType {
+        const registry = b.env.types orelse &no_added_types;
+        return registry.lookup(tn.name, tn.params, b.spanText(tn.span), b.d);
+    }
+
+    /// `e` converted to a column's type by an assignment conversion (design
+    /// D6): as `CAST` does, but only the conversions `assignable` allows;
+    /// a quoted literal adapts to any type.
+    fn assignConversion(b: *Binder, e: *const bound.Expr, target: SqlType, column: []const u8) Error!*const bound.Expr {
+        if (e.untyped and types.value.castable(.varchar, target)) return b.coerce(e, target);
+        if (!assignable(e.type, target) or !types.value.castable(e.type, target)) {
+            return b.d.failHint(.type, "cannot assign {f} to column \"{s}\" of type {f}", .{ e.type, column, target }, "convert the value explicitly: CAST({s} AS {f})", .{ b.spanText(e.span), target });
+        }
+        if (e.type == .null) return b.coerce(e, target);
+        return b.explicitCast(e, target, e.span);
+    }
+
+    /// A `DEFAULT` expression (design D5): no columns, subqueries,
+    /// aggregates or window calls; converted to the column's type.
+    fn defaultExpr(b: *Binder, e: *const ast.Expr, column: StoredColumn) Error!*const bound.Expr {
+        const saved_agg = b.agg;
+        const saved_win = b.win;
+        const saved_sub = b.no_subqueries;
+        defer {
+            b.agg = saved_agg;
+            b.win = saved_win;
+            b.no_subqueries = saved_sub;
+        }
+        b.agg = .{ .forbidden = "DEFAULT" };
+        b.win = .{ .forbidden = "DEFAULT" };
+        b.no_subqueries = "DEFAULT";
+        const empty: Scope = .{ .columns = &.{}, .has_from = false };
+        const v = b.expr(e, empty) catch |err| {
+            if (err == error.Sql and b.d.category == .binding and std.mem.startsWith(u8, b.d.message, "column \"")) {
+                b.d.hint = "a DEFAULT cannot reference columns";
+            }
+            return err;
+        };
+        return b.assignConversion(v, column.type, column.name);
+    }
+
+    fn createTable(b: *Binder, ct: ast.CreateTable) Error!TableDef {
+        if (ct.query) |q| return b.createTableAs(ct.name.value, q);
+        const n = ct.columns.len;
+        const columns = try b.arena.alloc(StoredColumn, n);
+        const defaults = try b.arena.alloc(?[]const u8, n);
+        var keys: std.ArrayList(TableDef.Key) = .empty;
+        var primary: ?ast.Span = null;
+        for (ct.columns, columns, 0..) |c, *out, i| {
+            for (ct.columns[0..i]) |earlier| {
+                if (std.ascii.eqlIgnoreCase(earlier.name.value, c.name.value)) {
+                    return b.d.fail(.binding, "column \"{s}\" is named more than once in table \"{s}\"", .{ c.name.value, ct.name.value });
+                }
+            }
+            out.* = .{ .name = c.name.value, .type = try b.typeOf(c.type_name), .not_null = c.not_null or c.primary_key };
+            if (c.primary_key) {
+                if (primary != null) return b.d.fail(.binding, "table \"{s}\" has more than one PRIMARY KEY", .{ct.name.value});
+                primary = c.span;
+                try keys.append(b.arena, .{ .primary = true, .columns = try b.arena.dupe(u16, &.{@intCast(i)}) });
+            }
+            if (c.unique) try keys.append(b.arena, .{ .primary = false, .columns = try b.arena.dupe(u16, &.{@intCast(i)}) });
+        }
+        for (ct.keys) |k| {
+            if (k.primary and primary != null) return b.d.fail(.binding, "table \"{s}\" has more than one PRIMARY KEY", .{ct.name.value});
+            if (k.primary) primary = k.span;
+            const indexes = try b.arena.alloc(u16, k.columns.len);
+            const keyword = if (k.primary) "PRIMARY KEY" else "UNIQUE";
+            for (k.columns, indexes, 0..) |name, *ix, j| {
+                ix.* = for (ct.columns, 0..) |c, ci| {
+                    if (std.ascii.eqlIgnoreCase(c.name.value, name.value)) break @intCast(ci);
+                } else return b.d.fail(.binding, "column \"{s}\" of {s} does not exist in table \"{s}\"", .{ name.value, keyword, ct.name.value });
+                if (std.mem.indexOfScalar(u16, indexes[0..j], ix.*) != null) {
+                    return b.d.fail(.binding, "column \"{s}\" appears twice in {s}", .{ name.value, keyword });
+                }
+                if (k.primary) columns[ix.*].not_null = true;
+            }
+            try keys.append(b.arena, .{ .primary = k.primary, .columns = indexes });
+        }
+        for (ct.columns, columns, defaults) |c, col, *dflt| {
+            dflt.* = null;
+            const e = c.default orelse continue;
+            _ = try b.defaultExpr(e, col);
+            // DEFAULT NULL is no default.
+            if (e.kind == .null) continue;
+            dflt.* = b.spanText(e.span);
+        }
+        return .{ .name = ct.name.value, .columns = columns, .defaults = defaults, .keys = keys.items };
+    }
+
+    /// `CREATE TABLE name AS query`: the query's columns (`NULL` ones as
+    /// `VARCHAR`), and a plan over it.
+    fn createTableAs(b: *Binder, name: []const u8, q: *const ast.Query) Error!TableDef {
+        const inner = try b.arena.create(bound.Query);
+        inner.* = try b.query(q.*);
+        const n = inner.columns.len;
+        const columns = try b.arena.alloc(StoredColumn, n);
+        const source_types = try b.arena.alloc(SqlType, n);
+        const projections = try b.arena.alloc(*const bound.Expr, n);
+        const out_columns = try b.arena.alloc(bound.Column, n);
+        for (inner.columns, 0..) |c, i| {
+            for (inner.columns[0..i]) |earlier| {
+                if (std.ascii.eqlIgnoreCase(earlier.name, c.name)) {
+                    return b.d.failHint(.binding, "column \"{s}\" is named more than once in table \"{s}\"", .{ c.name, name }, "give the query's columns distinct names with AS", .{});
+                }
+            }
+            const t: SqlType = if (c.type == .null) .varchar else c.type;
+            columns[i] = .{ .name = c.name, .type = t, .not_null = false };
+            source_types[i] = c.type;
+            const ref = try b.newExpr(.{ .type = c.type, .span = .{ .start = 0, .end = 0 }, .kind = .{ .column = @intCast(i) } });
+            projections[i] = try b.coerce(ref, t);
+            out_columns[i] = .{ .name = c.name, .type = t };
+        }
+        const defaults = try b.arena.alloc(?[]const u8, n);
+        @memset(defaults, null);
+        return .{ .name = name, .columns = columns, .defaults = defaults, .keys = &.{}, .plan = try b.plan(.{
+            .source = .{ .query = inner },
+            .source_types = source_types,
+            .filter = null,
+            .projections = projections,
+            .columns = out_columns,
+        }) };
+    }
+
+    fn plan(b: *Binder, q: bound.Query) Error!bound.Plan {
+        return .{ .query = q, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = b.text };
+    }
+
+    fn insert(b: *Binder, ins: ast.Insert) Error!InsertPlan {
+        const info = (try b.findTable(ins.table.value)) orelse return b.d.fail(.binding, "table \"{s}\" does not exist", .{ins.table.value});
+        const width = info.columns.len;
+        // Per table column: its position among the values, if given.
+        const position = try b.arena.alloc(?usize, width);
+        if (ins.columns.len == 0) {
+            for (position, 0..) |*p, i| p.* = i;
+        } else {
+            @memset(position, null);
+            for (ins.columns, 0..) |name, k| {
+                const i = for (info.columns, 0..) |c, ci| {
+                    if (std.ascii.eqlIgnoreCase(c.name, name.value)) break ci;
+                } else return b.d.fail(.binding, "column \"{s}\" of table \"{s}\" does not exist", .{ name.value, info.name });
+                if (position[i] != null) return b.d.fail(.binding, "column \"{s}\" is named more than once in the column list", .{name.value});
+                position[i] = k;
+            }
+        }
+        const given = if (ins.columns.len == 0) width else ins.columns.len;
+        // The defaults, bound again from their text with this statement.
+        const defaults = try b.insertDefaults(info);
+        const source_types = try b.arena.alloc(SqlType, width);
+        for (source_types, info.columns) |*t, c| t.* = c.type;
+        const out_columns = try b.arena.alloc(bound.Column, width);
+        for (out_columns, info.columns) |*o, c| o.* = .{ .name = c.name, .type = c.type };
+        var q: bound.Query = .{ .source = undefined, .source_types = source_types, .filter = null, .projections = undefined, .columns = out_columns };
+        switch (ins.source) {
+            .default_values => {
+                const row = try b.arena.alloc(*const bound.Expr, width);
+                for (row, defaults) |*o, dflt| o.* = dflt;
+                const rows = try b.arena.alloc([]const *const bound.Expr, 1);
+                rows[0] = row;
+                q.source = .{ .values = rows };
+                q.projections = try b.identity(source_types);
+            },
+            .values => |v| {
+                if (v.rows[0].len != given) return b.countError(info, ins.columns.len, v.rows[0].len);
+                const saved = b.agg;
+                const saved_win = b.win;
+                defer {
+                    b.agg = saved;
+                    b.win = saved_win;
+                }
+                b.agg = .{ .forbidden = "VALUES" };
+                b.win = .{ .forbidden = "VALUES" };
+                const empty: Scope = .{ .columns = &.{}, .has_from = false };
+                const rows = try b.arena.alloc([]const *const bound.Expr, v.rows.len);
+                for (v.rows, rows) |items, *out| {
+                    const row = try b.arena.alloc(*const bound.Expr, width);
+                    for (row, info.columns, position, defaults) |*o, c, p, dflt| {
+                        const item = if (p) |k| items[k] else null;
+                        o.* = if (item) |e| try b.assignConversion(try b.expr(e, empty), c.type, c.name) else dflt;
+                    }
+                    out.* = row;
+                }
+                q.source = .{ .values = rows };
+                q.projections = try b.identity(source_types);
+            },
+            .query => |aq| {
+                const inner = try b.arena.create(bound.Query);
+                inner.* = try b.query(aq.*);
+                if (inner.columns.len != given) return b.countError(info, ins.columns.len, inner.columns.len);
+                const inner_types = try b.arena.alloc(SqlType, inner.columns.len);
+                for (inner_types, inner.columns) |*t, c| t.* = c.type;
+                const projections = try b.arena.alloc(*const bound.Expr, width);
+                for (projections, info.columns, position, defaults) |*o, c, p, dflt| {
+                    if (p) |k| {
+                        const ref = try b.newExpr(.{ .type = inner_types[k], .span = .{ .start = 0, .end = 0 }, .kind = .{ .column = @intCast(k) } });
+                        o.* = try b.assignConversion(ref, c.type, c.name);
+                    } else o.* = dflt;
+                }
+                q.source = .{ .query = inner };
+                q.source_types = inner_types;
+                q.projections = projections;
+            },
+        }
+        return .{ .table = info, .plan = try b.plan(q) };
+    }
+
+    fn identity(b: *Binder, column_types: []const SqlType) Error![]const *const bound.Expr {
+        const out = try b.arena.alloc(*const bound.Expr, column_types.len);
+        for (out, column_types, 0..) |*o, t, i| o.* = try b.newExpr(.{ .type = t, .span = .{ .start = 0, .end = 0 }, .kind = .{ .column = @intCast(i) } });
+        return out;
+    }
+
+    fn countError(b: *Binder, info: TableInfo, listed: usize, supplied: usize) Error {
+        if (listed == 0) {
+            return b.d.fail(.binding, "table \"{s}\" has {d} column{s} but {d} value{s} supplied", .{ info.name, info.columns.len, if (info.columns.len == 1) "" else "s", supplied, if (supplied == 1) " was" else "s were" });
+        }
+        return b.d.fail(.binding, "INSERT INTO \"{s}\": the column list names {d} column{s} but {d} value{s} supplied", .{ info.name, listed, if (listed == 1) "" else "s", supplied, if (supplied == 1) " was" else "s were" });
+    }
+
+    /// Per column: its default (or a typed NULL), bound from the default's
+    /// text (design D5). The texts are parsed after the statement's own
+    /// text, so spans point into the plan's text: `b.text` grows by them.
+    fn insertDefaults(b: *Binder, info: TableInfo) Error![]*const bound.Expr {
+        const out = try b.arena.alloc(*const bound.Expr, info.columns.len);
+        for (out, info.columns, info.defaults) |*o, c, dflt| {
+            const t = dflt orelse {
+                o.* = try b.constant(c.type, .null, .{ .start = 0, .end = 0 });
+                continue;
+            };
+            // `<spaces as long as the text so far> SELECT <default>`: the
+            // expression's spans are positions in `text ++ " SELECT " ++ t`.
+            const prefix = " SELECT ";
+            const combined = try std.mem.concat(b.arena, u8, &.{ b.text, prefix, t });
+            const source = try b.arena.dupe(u8, combined);
+            @memset(source[0..b.text.len], ' ');
+            var failure: parser_mod.Failure = .{};
+            const statement = parser_mod.parse(b.arena, source, &failure) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.SyntaxError => return b.d.fail(.internal, "the default of column \"{s}\" does not parse: {s}", .{ c.name, failure.message }),
+            };
+            const parsed = defaultOf(statement) orelse
+                return b.d.fail(.internal, "the default of column \"{s}\" is not one expression", .{c.name});
+            b.text = combined;
+            o.* = try b.defaultExpr(parsed, c);
+        }
+        return out;
+    }
+
+    /// The expression of `SELECT <default>`, as `insertDefaults` parses it.
+    fn defaultOf(statement: ast.Statement) ?*const ast.Expr {
+        if (statement != .query) return null;
+        const body = statement.query.body;
+        if (body != .select or body.select.items.len != 1) return null;
+        const item = body.select.items[0];
+        return if (item == .expr) item.expr.expr else null;
     }
 
     // Queries -----------------------------------------------------------
@@ -1980,7 +2322,7 @@ const Binder = struct {
         var unsupported: std.ArrayList(struct { index: usize, type: []const u8 }) = .empty;
         var default_alias: ?[]const u8 = null;
         var virtual: ?usize = null;
-        switch (ref.kind) {
+        table_ref: switch (ref.kind) {
             .values => |v| {
                 const depth = b.frames.items.len;
                 try b.frames.append(b.arena, frame);
@@ -2010,6 +2352,17 @@ const Binder = struct {
             },
             .table => |n| {
                 const entry = b.findCte(n.value) orelse {
+                    // A table, if no CTE has the name (design D4 of
+                    // in-memory-tables).
+                    if (try b.findTable(n.value)) |info| {
+                        source = .{ .table = info.version };
+                        for (info.columns) |c| {
+                            try names.append(b.arena, c.name);
+                            try column_types.append(b.arena, c.type);
+                        }
+                        default_alias = n.value;
+                        break :table_ref;
+                    }
                     for (b.later_ctes) |later| {
                         if (std.ascii.eqlIgnoreCase(later.name.value, n.value)) {
                             return b.d.failHint(.binding, "table \"{s}\" does not exist", .{n.value}, "\"{s}\" is a common table expression defined later in WITH; one can use only those before it", .{later.name.value});
@@ -2870,6 +3223,7 @@ const Binder = struct {
     /// around it through a frame, whose parameters it returns (design D3
     /// of zig-correlated-subqueries).
     fn subqueryQuery(b: *Binder, q: *const ast.Query, scope: Scope) Error!BoundSubquery {
+        if (b.no_subqueries) |clause| return b.d.fail(.binding, "subqueries are not allowed in {s}", .{clause});
         const saved_agg = b.agg;
         const saved_win = b.win;
         const saved_win_aliases = b.win_aliases;
@@ -6280,7 +6634,7 @@ fn expectTyped(plan: bound.Plan, q: *const bound.Query) !void {
             try expectTyped(plan, r.anchor);
             try expectTyped(plan, r.step);
         },
-        .one_row, .values, .parquet, .domain, .working => {},
+        .one_row, .values, .parquet, .table, .domain, .working => {},
     }
 }
 

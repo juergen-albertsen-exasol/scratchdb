@@ -321,7 +321,7 @@ pub const Context = struct {
             .set_operation => |so| try c.setOperationSource(so, q.source_types),
             // Never correlated; a correlated recursive CTE fails binding
             // (design D6 of recursive-ctes).
-            .one_row, .parquet, .domain, .working, .recursive => unreachable,
+            .one_row, .parquet, .table, .domain, .working, .recursive => unreachable,
         };
         if (!ungrouped) return inner;
         // domain LEFT JOIN source', null-safe on the domain (step 4).
@@ -571,7 +571,7 @@ pub fn correlated(q: *const Query) bool {
 
 fn sourceCorrelated(s: bound.Source) bool {
     return switch (s) {
-        .one_row, .parquet, .domain, .working => false,
+        .one_row, .parquet, .table, .domain, .working => false,
         .values => |rows| for (rows) |row| {
             if (anyParam(row)) break true;
         } else false,
@@ -679,7 +679,7 @@ pub fn usedParams(q: *const Query, used: []bool) void {
     }
     if (q.window) |w| markAll(used, w.inputs);
     switch (q.source) {
-        .one_row, .parquet, .domain, .working => {},
+        .one_row, .parquet, .table, .domain, .working => {},
         .values => |rows| for (rows) |row| markAll(used, row),
         .query => |d| usedParams(d, used),
         .cte => |cte| usedParams(cte.query, used),
@@ -733,7 +733,7 @@ pub fn remap(a: std.mem.Allocator, q: *const Query, map: []const u32) Error!*Que
     out.source = switch (q.source) {
         // A recursive CTE is never correlated (design D6 of
         // recursive-ctes).
-        .one_row, .parquet, .domain, .working, .recursive => q.source,
+        .one_row, .parquet, .table, .domain, .working, .recursive => q.source,
         .values => |rows| blk: {
             const copy = try a.alloc([]const *const Expr, rows.len);
             for (copy, rows) |*o, row| o.* = try mapAll(a, row, &m);

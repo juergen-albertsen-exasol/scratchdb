@@ -1,9 +1,18 @@
 # spec: openspec/specs/table-storage/spec.md — Create a table
 
-# Scenario: Columns, types and nullability
-onlyif tables
+# Scenario: Columns and types
 statement ok
 CREATE TABLE items (id INTEGER NOT NULL, name VARCHAR, price DECIMAL(10,2) DEFAULT 0)
+
+query I
+INSERT INTO items VALUES (1, 'pen', 1.5)
+----
+1
+
+query TTTR
+SELECT typeof(id), typeof(name), typeof(price), price FROM items
+----
+INTEGER VARCHAR DECIMAL(10,2) 1.50
 
 onlyif introspection
 query TTT
@@ -13,39 +22,44 @@ id INTEGER NO
 name VARCHAR YES
 price DECIMAL(10,2) YES
 
+# Scenario: Empty table
+statement ok
+CREATE TABLE e (a INTEGER, b VARCHAR)
+
+query IT
+SELECT * FROM e
+----
+
 # Scenario: Name already exists
-onlyif tables
-statement error Error \[binding\]: .*items
+statement error Error \[binding\]: .*items.*already exists
 CREATE TABLE items (id INTEGER)
 
 # Scenario: IF NOT EXISTS and OR REPLACE
-onlyif tables
 statement ok
 CREATE TABLE t (a INTEGER)
 
-onlyif tables
 query I
 INSERT INTO t VALUES (1)
 ----
 1
 
-onlyif tables
 statement ok
 CREATE TABLE IF NOT EXISTS t (b VARCHAR)
 
-onlyif tables
 query I
 SELECT * FROM t
 ----
 1
 
-onlyif tables
 statement ok
 CREATE OR REPLACE TABLE t (b VARCHAR)
 
-onlyif tables
 query T
 SELECT * FROM t
+----
+
+query T
+SELECT b FROM t
 ----
 
 onlyif introspection
@@ -54,7 +68,109 @@ DESCRIBE t
 ----
 b VARCHAR YES
 
+# Scenario: Both IF NOT EXISTS and OR REPLACE
+statement error Error \[syntax\]: .*OR REPLACE or IF NOT EXISTS
+CREATE OR REPLACE TABLE IF NOT EXISTS t (a INTEGER)
+
 # Scenario: Unknown type
-onlyif tables
 statement error Error \[binding\]: .*(?i:foobar)
 CREATE TABLE u (a FOOBAR)
+
+# Scenario: Column named twice
+statement error Error \[binding\]: .*"A"
+CREATE TABLE u (a INTEGER, A VARCHAR)
+
+# Scenario: Key over an unknown column
+statement error Error \[binding\]: .*"b"
+CREATE TABLE u (a INTEGER, PRIMARY KEY (b))
+
+statement error Error \[binding\]: .*"c".*UNIQUE
+CREATE TABLE u (a INTEGER, UNIQUE (a, c))
+
+# Scenario: Two primary keys
+statement error Error \[binding\]: .*PRIMARY KEY
+CREATE TABLE u (a INTEGER PRIMARY KEY, b INTEGER PRIMARY KEY)
+
+statement error Error \[binding\]: .*PRIMARY KEY
+CREATE TABLE u (a INTEGER PRIMARY KEY, b INTEGER, PRIMARY KEY (b))
+
+# Scenario: Unsupported column definitions
+statement error Error \[syntax\]: a table needs at least one column
+CREATE TABLE u ()
+
+statement error Error \[syntax\]: CHECK constraints are not supported
+CREATE TABLE u (a INTEGER CHECK (a > 0))
+
+statement error Error \[syntax\]: FOREIGN KEY constraints are not supported
+CREATE TABLE u (a INTEGER, FOREIGN KEY (a) REFERENCES t (b))
+
+statement error Error \[syntax\]: REFERENCES constraints are not supported
+CREATE TABLE u (a INTEGER REFERENCES t (b))
+
+statement error Error \[syntax\]: list columns cannot be declared yet .* Hint: CREATE TABLE \.\.\. AS
+CREATE TABLE u (tags VARCHAR[])
+
+# None of these left a table behind.
+statement error Error \[binding\]: table "u" does not exist
+SELECT * FROM u
+
+# NULL as a column constraint; constraints in any order.
+statement ok
+CREATE TABLE c (a INTEGER NULL, b INTEGER UNIQUE NOT NULL DEFAULT 1, d VARCHAR DEFAULT 'x' NULL)
+
+query I
+INSERT INTO c (a) VALUES (NULL)
+----
+1
+
+query IIT
+SELECT a, b, d FROM c
+----
+NULL 1 x
+
+statement error Error \[constraint\]: duplicate key \(b\) = \(1\)
+INSERT INTO c (a) VALUES (2)
+
+statement error Error \[syntax\]: column "a" is declared both NULL and NOT NULL
+CREATE TABLE u (a INTEGER NULL NOT NULL)
+
+# Every type family as a column type.
+statement ok
+CREATE TABLE every (
+  b BOOLEAN, ti TINYINT, si SMALLINT, i INTEGER, bi BIGINT, r REAL, d DOUBLE, n DECIMAL(5,2),
+  v VARCHAR, bt BYTEA, dt DATE, tm TIME, ts TIMESTAMP, tz TIMESTAMP WITH TIME ZONE, iv INTERVAL, u UUID)
+
+statement ok
+INSERT INTO every VALUES (true, 1, 2, 3, 4, 1.5, 2.5, 3.25, 'text', X'0aff', '2024-01-02', '10:11:12',
+  '2024-01-02 03:04:05', '2024-01-02 03:04:05+00', INTERVAL '1 day', '00000000-0000-0000-0000-000000000001')
+
+query TTTTTTTTTTTTTTTT
+SELECT typeof(b), typeof(ti), typeof(si), typeof(i), typeof(bi), typeof(r), typeof(d), typeof(n),
+  typeof(v), typeof(bt), typeof(dt), typeof(tm), typeof(ts), typeof(tz), typeof(iv), typeof(u) FROM every
+----
+BOOLEAN TINYINT SMALLINT INTEGER BIGINT REAL DOUBLE DECIMAL(5,2) VARCHAR BYTEA DATE TIME TIMESTAMP TIMESTAMP WITH TIME ZONE INTERVAL UUID
+
+query ?IIIIRRRTT??
+SELECT b, ti, si, i, bi, r, d, n, v, bt, dt, u FROM every
+----
+true 1 2 3 4 1.5 2.5 3.25 text \x0aff 2024-01-02 00000000-0000-0000-0000-000000000001
+
+query ?
+SELECT tm FROM every
+----
+10:11:12
+
+query ?
+SELECT ts FROM every
+----
+2024-01-02 03:04:05
+
+query ?
+SELECT tz FROM every
+----
+2024-01-02 03:04:05+00
+
+query ?
+SELECT iv FROM every
+----
+1 day
