@@ -104,7 +104,7 @@ const unit_fixtures = [_][]const u8{
 };
 
 /// Files `zig fmt` formats and checks.
-const fmt_paths = [_][]const u8{ "build.zig", "build.zig.zon", "src", "tests/extensions" };
+const fmt_paths = [_][]const u8{ "build.zig", "build.zig.zon", "src", "tests/extensions", "scripts/clean.zig" };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -289,6 +289,23 @@ pub fn build(b: *std.Build) void {
     const unicode = b.addSystemCommand(&.{ "uv", "run", "--quiet", "--script", "scripts/unicode.py", "src/types/unicode_case.zig" });
     unicode.setCwd(b.path("."));
     b.step("unicode", "Regenerate the Unicode case table in src/types/ (needs uv, network)").dependOn(&unicode.step);
+
+    // zig build clean: delete zig-out and .zig-cache in the repository root,
+    // never the install prefix (`--prefix ~/.local` would name ~/.local) nor
+    // a cache moved elsewhere with --cache-dir.
+    const clean_exe = b.addExecutable(.{
+        .name = "scratchdb-clean",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("scripts/clean.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }),
+    });
+    const clean = b.addRunArtifact(clean_exe);
+    clean.addArgs(&.{ "zig-out", ".zig-cache" });
+    clean.setCwd(b.path("."));
+    clean.has_side_effects = true;
+    b.step("clean", "Delete zig-out and .zig-cache (start from scratch)").dependOn(&clean.step);
 
     // zig build check: the full gate.
     const check = b.step("check", "Full gate: docs, fmt, tests, openspec validate");

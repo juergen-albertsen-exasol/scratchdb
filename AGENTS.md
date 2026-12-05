@@ -288,6 +288,7 @@ scripts/check-docs.sh # mechanical doc-drift checks, part of zig build check
 scripts/fixtures.py   # writes the Parquet fixtures in testdata/ (zig build fixtures)
 scripts/unicode.py    # writes src/types/unicode_case.zig from the Unicode Character Database (zig build unicode)
 scripts/compat.sh     # client compatibility tests over Flight SQL (zig build compat)
+scripts/clean.zig     # deletes zig-out and .zig-cache (zig build clean; Zig's build system has no step that removes a directory)
 openspec/             # specs, reference specs and changes (see above)
 .github/workflows/    # CI: zig build check on Linux on every push; macOS and fuzzing nightly (see "Building and testing")
 ```
@@ -335,7 +336,7 @@ zig build dist                    # size-optimized, stripped release builds for 
 zig build compat                  # ADBC and Flight SQL JDBC against scratchdb serve (not in check)
 zig build -Doptimize=small        # native release build
 zig build -Doptimize=small --prefix ~/.local    # install the release build to ~/.local/bin
-rm -rf zig-out .zig-cache         # start from scratch
+zig build clean                   # start from scratch: delete zig-out and .zig-cache in the repository root
 ```
 
 `zig build check` runs its parts in parallel; a failing part prints its
