@@ -1,0 +1,69 @@
+# spec: openspec/specs/catalog/spec.md — Shared database
+
+# Scenario: Table visible in another session
+session a
+statement ok
+CREATE TABLE shared (a INTEGER)
+
+session a
+statement ok
+INSERT INTO shared VALUES (1)
+
+session b
+query I
+SELECT a FROM shared
+----
+1
+
+# Scenario: Schemas and views visible in another session
+session a
+statement ok
+CREATE SCHEMA s
+
+session a
+statement ok
+CREATE VIEW s.v AS SELECT 1 AS one
+
+session b
+query I
+SELECT one FROM s.v
+----
+1
+
+# Scenario: Settings stay per session
+session a
+statement ok
+SET TimeZone = 'UTC'
+
+session b
+statement ok
+SET TimeZone = 'Europe/Berlin'
+
+session a
+query TT
+SHOW TimeZone
+----
+TimeZone UTC
+
+# A table created inside a transaction is visible to others at COMMIT.
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+CREATE TABLE later (a INTEGER)
+
+session b
+statement error Error \[binding\]: table "later" does not exist
+SELECT * FROM later
+
+session a
+statement ok
+COMMIT
+
+session b
+query I
+SELECT count(*) FROM later
+----
+0

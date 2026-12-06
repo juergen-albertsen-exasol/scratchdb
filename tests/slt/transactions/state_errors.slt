@@ -1,0 +1,38 @@
+# spec: openspec/specs/transactions/spec.md — Transaction state errors
+
+# Scenario: COMMIT and ROLLBACK without a transaction
+statement error Error \[execution\]: .*no transaction
+COMMIT
+
+statement error Error \[execution\]: .*no transaction
+END
+
+statement error Error \[execution\]: .*no transaction
+ROLLBACK
+
+statement error Error \[execution\]: .*no transaction
+ABORT
+
+# Scenario: BEGIN twice
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement error Error \[execution\]: .*already
+BEGIN
+
+statement error Error \[execution\]: .*already
+START TRANSACTION
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM t
+----
+1

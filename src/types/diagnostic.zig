@@ -10,6 +10,9 @@ pub const Category = enum {
     execution,
     io,
     constraint,
+    /// A concurrent transaction's change: retrying may succeed (design D11
+    /// of transactions).
+    conflict,
     resources,
     internal,
 };

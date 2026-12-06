@@ -1,0 +1,271 @@
+# spec: openspec/specs/transactions/spec.md — Inserts and keys under concurrency
+
+# Scenario: Concurrent inserts into one table
+session a
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY)
+
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+BEGIN
+
+session a
+statement ok
+INSERT INTO t VALUES (1)
+
+session b
+statement ok
+INSERT INTO t VALUES (2)
+
+session a
+statement ok
+COMMIT
+
+session b
+statement ok
+COMMIT
+
+query I
+SELECT id FROM t ORDER BY id
+----
+1
+2
+
+# Scenario: Same key in two open transactions
+session a
+statement ok
+CREATE TABLE s (id INTEGER PRIMARY KEY, v VARCHAR)
+
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+BEGIN
+
+session a
+statement ok
+INSERT INTO s VALUES (3, 'a')
+
+session b
+statement ok
+INSERT INTO s VALUES (4, 'x')
+
+session b
+statement ok
+INSERT INTO s VALUES (3, 'b')
+
+session a
+statement ok
+COMMIT
+
+session b
+statement error Error \[constraint\]: duplicate key \(id\) = \(3\) violates the PRIMARY KEY constraint of table "s"
+COMMIT
+
+session b
+statement error Error \[execution\]: .*no transaction
+COMMIT
+
+query IT
+SELECT id, v FROM s ORDER BY id
+----
+3 a
+
+# Scenario: Key committed before the insert
+session a
+statement ok
+CREATE TABLE u (id INTEGER UNIQUE)
+
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+INSERT INTO u VALUES (7)
+
+session a
+statement error Error \[constraint\]: .*\(id\)
+INSERT INTO u VALUES (7)
+
+# The transaction stays open.
+session a
+statement ok
+INSERT INTO u VALUES (8)
+
+session a
+statement ok
+COMMIT
+
+query I
+SELECT id FROM u ORDER BY id
+----
+7
+8
+
+# Scenario: Own duplicate within a transaction
+statement ok
+CREATE TABLE o (id INTEGER PRIMARY KEY)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO o VALUES (1)
+
+statement error Error \[constraint\]: duplicate key \(id\) = \(1\)
+INSERT INTO o VALUES (1)
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM o
+----
+1
+
+# Scenario: A rolled-back key is free again
+session a
+statement ok
+CREATE TABLE r (id INTEGER PRIMARY KEY)
+
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+INSERT INTO r VALUES (1)
+
+session a
+statement ok
+ROLLBACK
+
+session b
+statement ok
+INSERT INTO r VALUES (1)
+
+session b
+query I
+SELECT count(*) FROM r
+----
+1
+
+# Scenario: NULL keys never clash
+session a
+statement ok
+CREATE TABLE n (u INTEGER UNIQUE)
+
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+BEGIN
+
+session a
+statement ok
+INSERT INTO n VALUES (NULL)
+
+session b
+statement ok
+INSERT INTO n VALUES (NULL)
+
+session a
+statement ok
+COMMIT
+
+session b
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM n
+----
+2
+
+# A composite UNIQUE key clashing at commit names both columns.
+session a
+statement ok
+CREATE TABLE c (a INTEGER, b VARCHAR, UNIQUE (a, b))
+
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+BEGIN
+
+session a
+statement ok
+INSERT INTO c VALUES (1, 'x'), (1, 'y')
+
+session b
+statement ok
+INSERT INTO c VALUES (2, 'x'), (1, 'y')
+
+session a
+statement ok
+COMMIT
+
+session b
+statement error Error \[constraint\]: duplicate key \(a, b\) = \(1, y\) violates the UNIQUE constraint of table "c"
+COMMIT
+
+query IT
+SELECT a, b FROM c ORDER BY a, b
+----
+1 x
+1 y
+
+# Two keys on one table: only the second clashes at commit.
+session a
+statement ok
+CREATE TABLE k (id INTEGER PRIMARY KEY, code VARCHAR UNIQUE)
+
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+BEGIN
+
+session a
+statement ok
+INSERT INTO k VALUES (1, 'one')
+
+session b
+statement ok
+INSERT INTO k VALUES (2, 'one')
+
+session a
+statement ok
+COMMIT
+
+session b
+statement error Error \[constraint\]: duplicate key \(code\) = \(one\) violates the UNIQUE constraint of table "k"
+COMMIT
+
+query IT
+SELECT id, code FROM k
+----
+1 one
+
+# After that failed commit both keys are free for session b.
+session b
+statement ok
+INSERT INTO k VALUES (2, 'two')
+
+query I
+SELECT count(*) FROM k
+----
+2

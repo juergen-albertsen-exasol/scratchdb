@@ -368,4 +368,49 @@ counterpart; that is recorded in the reference's error mapping when step
 
 ## Implementation notes
 
-(Filled in while applying.)
+- **No change log (D2, D5).** `Transaction` holds `base`, `work`, the
+  private key indexes and `now`; there is no `changes` list. Commit finds
+  the changes by comparing `base` and `work` (`catalog.merge`): schemas by
+  `id`, entries by name. An entry only in `work` was created, only in
+  `base` dropped, a different object replaced, and the same table with
+  another version had rows inserted (from `base`'s row count on). The
+  conflict rules of D5 apply to that diff unchanged. Creating and
+  dropping the same name within one transaction leaves no trace, and a
+  drop followed by a create of the same name is a replace, which needs
+  the same "unchanged meanwhile" check as a drop. This removes the log's
+  bookkeeping (and its references to objects that later statements of
+  the transaction may free); a failed statement still just restores one
+  `work` pointer.
+- **Private tables (D4).** A table the transaction created has
+  `Table.committed = false` until the commit that publishes it; inserts
+  into it go straight into its own key indexes. Commit marks every table
+  of the published snapshot committed.
+- **Keys taken back by the insert (D4).** `Insert` records each target
+  index's size at `begin`, and `undoKeys` truncates them when the
+  statement fails (also when the new working snapshot cannot be built),
+  so the statement mark needs no key marks. Commit checks each private
+  index against the committed one (`GroupTable.firstIn`) and adds it
+  (`GroupTable.addAll`, chunk by chunk); a partial add is truncated back.
+  Private keys of a table the transaction dropped again are ignored.
+- **Rebase only when needed (D5).** In the merge, a table into which only
+  this transaction inserted keeps the transaction's version; rows are
+  copied (`table.rebase`) only when the current snapshot lists another
+  version of the table than `base` did.
+- **Messages.** A conflict: `table "t" was changed by a concurrent
+  transaction` (also `view`, `schema`; a table outside `public` as
+  `s.t`), hint "retry the transaction". `BEGIN` inside a transaction: `a
+  transaction is already open`; `COMMIT`/`ROLLBACK` without one: `no
+  transaction is open`. Rejected forms: `transaction options are not
+  supported: every transaction runs with snapshot isolation`, and
+  `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO SAVEPOINT is not
+  supported: a transaction commits or rolls back as a whole`.
+- **`END` stays reserved.** It was already a reserved word (it closes
+  `CASE`, as in PostgreSQL), so task 2.1's `SELECT 1 AS end` was never
+  valid; the tests use `"end"` and check that bare `end` is a syntax
+  error. `BEGIN`, `COMMIT`, `ROLLBACK`, `ABORT`, `START`, `SAVEPOINT` and
+  `RELEASE` are names everywhere but as a statement's first word.
+- **The first snapshot** is made by the first statement that runs in a
+  transaction, so tests comparing `bytesUsed` run one statement first.
+- **"Shared database"** got an SLT file of its own
+  (`tests/slt/catalog/shared_database.slt`), using named sessions, next to
+  the unit test.

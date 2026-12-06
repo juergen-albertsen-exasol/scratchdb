@@ -577,13 +577,16 @@ NULL in its own way.
 
 ### Requirement: Categorized errors
 Every failed statement SHALL produce an error with exactly one category from
-`syntax`, `binding`, `type`, `execution`, `io`, `constraint`, `resources`,
-`internal`, and a message, and MAY carry a hint that says how to avoid the
+`syntax`, `binding`, `type`, `execution`, `io`, `constraint`, `conflict`,
+`resources`, `internal`, and a message, and MAY carry a hint that says how to avoid the
 error. Messages that concern a named object (table, column, function, type)
 SHALL contain that name. A failed statement SHALL NOT
 return a partial result. Running out of memory SHALL fail with category
 `resources`; a defect in scratchdb itself SHALL be reported with category
-`internal` rather than ending the process where it can be caught.
+`internal` rather than ending the process where it can be caught. A
+transaction that cannot commit because of a concurrent transaction's change
+SHALL fail with category `conflict` (capability `transactions`), which means
+that retrying the transaction may succeed.
 
 #### Scenario: Syntax error
 - **WHEN** the statement `SELEC 1` is executed
@@ -608,6 +611,10 @@ return a partial result. Running out of memory SHALL fail with category
 #### Scenario: Constraint violation
 - **WHEN** `CREATE TABLE t (id INTEGER NOT NULL)` and `INSERT INTO t VALUES (NULL)` are executed
 - **THEN** the insert fails with category `constraint` and a message containing `id`
+
+#### Scenario: Conflict
+- **WHEN** session A executes `BEGIN` and `CREATE TABLE c (a INTEGER)`, session B executes `CREATE TABLE c (b INTEGER)`, and session A executes `COMMIT`
+- **THEN** the commit fails with category `conflict` and a message containing `c`
 
 ### Requirement: Shared session layer
 All interfaces SHALL execute SQL through one session layer, so that the same
@@ -2685,15 +2692,16 @@ The system SHALL provide the clock functions of PostgreSQL and DuckDB
 
 | Function | Type | Value |
 |---|---|---|
-| `current_timestamp`, `now()` | `TIMESTAMP WITH TIME ZONE` | the instant the statement started |
+| `current_timestamp`, `now()` | `TIMESTAMP WITH TIME ZONE` | the instant the transaction started |
 | `localtimestamp` | `TIMESTAMP` | that instant's local time in the session's time zone |
 | `current_date` | `DATE` | that instant's local date in the session's time zone |
 
 The instant SHALL be read from the operating system's clock once per
-statement, in microseconds, so every use in a statement (every row, every
-subquery) sees the same value. There are no transactions yet; step 8.3
-revisits whether it becomes the transaction's start, as in PostgreSQL and
-DuckDB. `current_timestamp`, `localtimestamp` and `current_date` are
+transaction, in microseconds, when the transaction begins: at `BEGIN`, or,
+outside a transaction, when the statement starts (decided 2026-12-06, as
+PostgreSQL and DuckDB). Every use in a transaction (every statement, row
+and subquery) sees the same value; the local values follow the session's
+time zone at the moment they are evaluated. `current_timestamp`, `localtimestamp` and `current_date` are
 written without parentheses, as in the SQL standard, `now` with empty
 parentheses; names match case-insensitively. A column, alias or CTE
 column of the same name SHALL take precedence over `current_date`,
@@ -2720,6 +2728,10 @@ category `binding` and a message containing `now`.
 #### Scenario: Columns take precedence
 - **WHEN** `SELECT current_date, current_timestamp FROM (VALUES (1, 2)) AS t(current_date, current_timestamp)` and `SELECT now(1)` are executed
 - **THEN** the first returns `(1, 2)`; the second fails with category `binding` and a message containing `now`
+
+#### Scenario: One instant per transaction
+- **WHEN** `BEGIN`, `CREATE TABLE c AS SELECT now() AS t, current_date AS d`, `SELECT count(*) FROM 'testdata/dictionary_fallback.parquet'`, `SELECT t = now() AS a, d = current_date AS b FROM c` and `ROLLBACK` are executed
+- **THEN** the last select returns `(true, true)`
 
 ### Requirement: LIKE and ILIKE
 `s LIKE p` SHALL be true when the string `s` matches the pattern `p`, in

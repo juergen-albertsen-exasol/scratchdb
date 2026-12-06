@@ -589,4 +589,17 @@ pub const Statement = union(enum) {
     drop_schema: DropSchema,
     create_view: CreateView,
     drop_view: DropView,
+    transaction: Transaction,
+};
+
+/// `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT` (each
+/// with an optional `TRANSACTION`/`WORK`, design D8 of transactions), and
+/// the forms that are rejected: transaction options and savepoints.
+pub const Transaction = struct {
+    kind: Kind,
+    /// For `unsupported`: what was named, as the message names it
+    /// (`transaction options`, `SAVEPOINT`, ...).
+    what: []const u8 = "",
+
+    pub const Kind = enum { begin, commit, rollback, unsupported };
 };

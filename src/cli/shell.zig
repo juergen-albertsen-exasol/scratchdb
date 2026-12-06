@@ -84,6 +84,7 @@ pub fn run(gpa: std.mem.Allocator, system: std.Io, options: session.Database.Opt
     var db = session.Database.init(gpa, system, options);
     defer db.deinit();
     var s = db.session();
+    defer s.deinit();
 
     try out.print("scratchdb {s}\nEnter \".help\" for usage hints.\n", .{root.version});
 

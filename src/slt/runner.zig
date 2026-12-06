@@ -41,10 +41,12 @@ pub const Engine = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        /// Starts a fresh database and session.
+        /// Starts a fresh database (ending the sessions of the last one).
         reset: *const fn (ctx: *anyopaque) anyerror!void,
-        /// Executes one record's SQL; allocations come from `arena`.
-        execute: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, sql: []const u8) anyerror!Outcome,
+        /// Executes one record's SQL in the session `session` (empty: the
+        /// default one) of the database, created on first use;
+        /// allocations come from `arena`.
+        execute: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, session: []const u8, sql: []const u8) anyerror!Outcome,
         /// Labels whose features the engine supports.
         supports: *const fn (ctx: *anyopaque, label: []const u8) bool,
     };
@@ -120,7 +122,7 @@ pub const Runner = struct {
                 };
                 sql = try std.mem.replaceOwned(u8, arena, sql, extension_dir_placeholder, dir);
             }
-            const outcome = try r.engine.vtable.execute(r.engine.ctx, arena, sql);
+            const outcome = try r.engine.vtable.execute(r.engine.ctx, arena, record.session, sql);
             if (try r.check(arena, record, outcome)) |problem| {
                 r.stats.failed += 1;
                 try r.out.print("{s}:{d}: {s}\n  SQL: {s}\n", .{ name, record.line, problem, sql });
@@ -398,6 +400,8 @@ const Fake = struct {
     labels: []const []const u8 = &.{},
     resets: usize = 0,
     executed: std.ArrayList([]const u8) = .empty,
+    /// The session of each executed record, in order.
+    sessions: std.ArrayList([]const u8) = .empty,
 
     fn engine(f: *Fake) Engine {
         return .{ .ctx = f, .vtable = &.{ .reset = reset, .execute = execute, .supports = supports } };
@@ -406,9 +410,10 @@ const Fake = struct {
         const f: *Fake = @ptrCast(@alignCast(ctx));
         f.resets += 1;
     }
-    fn execute(ctx: *anyopaque, arena: std.mem.Allocator, sql: []const u8) anyerror!Outcome {
+    fn execute(ctx: *anyopaque, arena: std.mem.Allocator, session: []const u8, sql: []const u8) anyerror!Outcome {
         const f: *Fake = @ptrCast(@alignCast(ctx));
         try f.executed.append(testing.allocator, sql);
+        try f.sessions.append(testing.allocator, session);
         _ = arena;
         for (f.answers) |a| {
             if (std.mem.eql(u8, a.sql, sql)) return a.outcome;
@@ -426,9 +431,43 @@ const Fake = struct {
 
 fn runFake(fake: *Fake, source: []const u8, report: *std.Io.Writer.Allocating) !Stats {
     defer fake.executed.deinit(testing.allocator);
+    defer fake.sessions.deinit(testing.allocator);
     var runner: Runner = .{ .gpa = testing.allocator, .io = testing.io, .engine = fake.engine(), .out = &report.writer };
     try runner.runSource("t.slt", source, "/tmp/slt-x");
     return runner.stats;
+}
+
+test "records run in their named sessions, in order" {
+    var fake: Fake = .{ .answers = &.{
+        .{ .sql = "BEGIN", .outcome = .{ .rows = .{ .columns = &.{}, .rows = &.{} } } },
+        .{ .sql = "COMMIT", .outcome = .{ .rows = .{ .columns = &.{}, .rows = &.{} } } },
+    } };
+    var report: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer report.deinit();
+    defer fake.executed.deinit(testing.allocator);
+    defer fake.sessions.deinit(testing.allocator);
+    var runner: Runner = .{ .gpa = testing.allocator, .io = testing.io, .engine = fake.engine(), .out = &report.writer };
+    try runner.runSource("t.slt",
+        \\session a
+        \\statement ok
+        \\BEGIN
+        \\
+        \\statement ok
+        \\BEGIN
+        \\
+        \\session b
+        \\statement ok
+        \\COMMIT
+        \\
+        \\session a
+        \\statement ok
+        \\COMMIT
+        \\
+    , "/tmp/slt-x");
+    try testing.expectEqual(4, runner.stats.passed);
+    const want = [_][]const u8{ "a", "", "b", "a" };
+    try testing.expectEqual(want.len, fake.sessions.items.len);
+    for (want, fake.sessions.items) |w, got| try testing.expectEqualStrings(w, got);
 }
 
 const one_row: []const []const Cell = &.{&.{ "1", null, "" }};
@@ -531,6 +570,7 @@ test "labels, substitution and halt" {
     defer report.deinit();
     var runner: Runner = .{ .gpa = testing.allocator, .io = testing.io, .engine = fake.engine(), .out = &report.writer };
     defer fake.executed.deinit(testing.allocator);
+    defer fake.sessions.deinit(testing.allocator);
     try runner.runSource("t.slt",
         \\onlyif tables
         \\statement ok
@@ -608,6 +648,7 @@ test "the extension directory placeholder" {
     {
         var runner: Runner = .{ .gpa = testing.allocator, .io = testing.io, .engine = fake.engine(), .out = &report.writer, .extension_dir = "/ext" };
         defer fake.executed.deinit(testing.allocator);
+        defer fake.sessions.deinit(testing.allocator);
         try runner.runSource("t.slt", source, "/tmp/slt-x");
         // The fake knows only the substituted SQL.
         try testing.expectEqual(2, runner.stats.passed);
@@ -615,8 +656,10 @@ test "the extension directory placeholder" {
     }
     // Without a directory, the record fails and is not executed.
     fake.executed = .empty;
+    fake.sessions = .empty;
     var runner: Runner = .{ .gpa = testing.allocator, .io = testing.io, .engine = fake.engine(), .out = &report.writer };
     defer fake.executed.deinit(testing.allocator);
+    defer fake.sessions.deinit(testing.allocator);
     try runner.runSource("t.slt", source, "/tmp/slt-x");
     try testing.expectEqual(1, runner.stats.passed);
     try testing.expectEqual(1, runner.stats.failed);
@@ -626,6 +669,7 @@ test "the extension directory placeholder" {
 
 fn runSqlite(fake: *Fake, source: []const u8, report: *std.Io.Writer.Allocating) !Stats {
     defer fake.executed.deinit(testing.allocator);
+    defer fake.sessions.deinit(testing.allocator);
     var runner: Runner = .{ .gpa = testing.allocator, .io = testing.io, .engine = fake.engine(), .out = &report.writer, .dialect = .sqlite };
     try runner.runSource("t.test", source, "/tmp/slt-x");
     return runner.stats;

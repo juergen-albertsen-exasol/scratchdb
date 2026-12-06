@@ -6,7 +6,10 @@
 //! [nosort|rowsort|valuesort]` with expected rows after `----`, `query error
 //! [regex]`, `control substitution on|off`, `halt`, `hash-threshold <n>`
 //! (ignored). `onlyif <label>` and `skipif <label>` lines before a record are
-//! its conditions. Anything else is an error naming the line.
+//! its conditions. A `session <name>` line before a record (in any order
+//! with its conditions, at most one) runs it in the session `<name>` of the
+//! file's database (design D9 of transactions); records without one run in
+//! the default session. Anything else is an error naming the line.
 //!
 //! In the `sqlite` dialect (SQLite's corpus, design D11 of
 //! in-memory-tables) a query may carry a label after its sort mode
@@ -47,6 +50,8 @@ pub const Record = struct {
     kind: Kind,
     /// The SQL text; empty for control records.
     sql: []const u8,
+    /// The session it runs in (`session <name>`); empty for the default.
+    session: []const u8 = "",
 };
 
 pub const Failure = struct {
@@ -70,6 +75,9 @@ pub fn parseDialect(arena: std.mem.Allocator, source: []const u8, failure: *Fail
 
     var records: std.ArrayList(Record) = .empty;
     var conditions: std.ArrayList(Condition) = .empty;
+    // The pending `session <name>` line: its name and line number.
+    var session: []const u8 = "";
+    var session_line: usize = 0;
     var i: usize = 0;
     while (i < lines.items.len) {
         const line = lines.items[i];
@@ -77,6 +85,9 @@ pub fn parseDialect(arena: std.mem.Allocator, source: []const u8, failure: *Fail
         if (trimmed.len == 0 or trimmed[0] == '#') {
             if (trimmed.len == 0 and conditions.items.len > 0) {
                 return fail(failure, i + 1, "condition without a record");
+            }
+            if (trimmed.len == 0 and session.len > 0) {
+                return fail(failure, i + 1, "session without a record");
             }
             i += 1;
             continue;
@@ -95,13 +106,24 @@ pub fn parseDialect(arena: std.mem.Allocator, source: []const u8, failure: *Fail
             try conditions.append(arena, .{ .only_if = eql(first, "onlyif"), .label = label });
             continue;
         }
+        if (dialect == .scratchdb and eql(first, "session")) {
+            const name = words.next() orelse return fail(failure, line_no, "session without a name");
+            if (words.next() != null) return fail(failure, line_no, "session takes one name");
+            if (session.len > 0) return fail(failure, line_no, "a second session line for one record");
+            session = name;
+            session_line = line_no;
+            continue;
+        }
 
         var record: Record = .{
             .line = line_no,
             .conditions = try conditions.toOwnedSlice(arena),
             .kind = undefined,
             .sql = "",
+            .session = session,
         };
+        const record_session_line = session_line;
+        session = "";
 
         if (eql(first, "statement")) {
             const what = words.next() orelse return fail(failure, line_no, "statement needs ok or error");
@@ -140,6 +162,7 @@ pub fn parseDialect(arena: std.mem.Allocator, source: []const u8, failure: *Fail
                 record.kind = .{ .query = .{ .types = what, .sort = sort, .expected = body.expected } };
             }
         } else if (eql(first, "control")) {
+            if (record.session.len > 0) return fail(failure, record_session_line, "session before a control record");
             const what = words.next() orelse "";
             const value = words.next() orelse "";
             if (!eql(what, "substitution") or !(eql(value, "on") or eql(value, "off")) or words.next() != null) {
@@ -147,9 +170,11 @@ pub fn parseDialect(arena: std.mem.Allocator, source: []const u8, failure: *Fail
             }
             record.kind = .{ .control_substitution = eql(value, "on") };
         } else if (eql(first, "halt")) {
+            if (record.session.len > 0) return fail(failure, record_session_line, "session before a control record");
             record.kind = .halt;
         } else if (eql(first, "hash-threshold")) {
             if (record.conditions.len > 0) return fail(failure, line_no, "condition on hash-threshold");
+            if (record.session.len > 0) return fail(failure, record_session_line, "session before a control record");
             continue;
         } else {
             return fail(failure, line_no, "unknown record");
@@ -157,6 +182,7 @@ pub fn parseDialect(arena: std.mem.Allocator, source: []const u8, failure: *Fail
         try records.append(arena, record);
     }
     if (conditions.items.len > 0) return fail(failure, lines.items.len, "condition without a record");
+    if (session.len > 0) return fail(failure, session_line, "session without a record");
     return records.toOwnedSlice(arena);
 }
 
@@ -292,6 +318,34 @@ test "the sqlite dialect allows a comment after a condition" {
     try testing.expectError(error.InvalidFile, parse(arena.allocator(), source, &failure));
 }
 
+test "session lines name a record's session" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const records = try parseTest(&arena,
+        \\session a
+        \\statement ok
+        \\BEGIN
+        \\
+        \\onlyif tables
+        \\session b
+        \\skipif parquet
+        \\query I
+        \\SELECT 1
+        \\----
+        \\1
+        \\
+        \\statement ok
+        \\COMMIT
+        \\
+    );
+    try testing.expectEqual(3, records.len);
+    try testing.expectEqualStrings("a", records[0].session);
+    try testing.expectEqual(2, records[0].line);
+    try testing.expectEqualStrings("b", records[1].session);
+    try testing.expectEqual(2, records[1].conditions.len);
+    try testing.expectEqualStrings("", records[2].session);
+}
+
 test "errors name the line" {
     const cases = [_]struct { source: []const u8, line: usize }{
         .{ .source = "statement ok\nSELECT 1\n\nfrobnicate\n", .line = 4 },
@@ -301,6 +355,12 @@ test "errors name the line" {
         .{ .source = "onlyif tables\n\nstatement ok\nSELECT 1\n", .line = 2 },
         .{ .source = "statement ok\n\n", .line = 1 },
         .{ .source = "control substitution maybe\n", .line = 1 },
+        .{ .source = "session a\nsession b\nstatement ok\nSELECT 1\n", .line = 2 },
+        .{ .source = "session a\nhalt\n", .line = 1 },
+        .{ .source = "statement ok\nSELECT 1\n\nsession a\ncontrol substitution on\n", .line = 4 },
+        .{ .source = "session\nstatement ok\nSELECT 1\n", .line = 1 },
+        .{ .source = "session a\n\nstatement ok\nSELECT 1\n", .line = 2 },
+        .{ .source = "statement ok\nSELECT 1\n\nsession a\n", .line = 5 },
     };
     for (cases) |case| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);

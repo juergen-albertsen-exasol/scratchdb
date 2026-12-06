@@ -5,7 +5,10 @@
 //! statement and returns either a `Result` (named, typed columns and the
 //! rows, in batches) or a `Failure` (category, message, hint). Scripts are
 //! split with `splitScript`, so every interface splits statements the same
-//! way.
+//! way. Sessions of one database may run on several threads: `execute`
+//! holds the database's lock, so statements run one at a time, and each
+//! runs in the session's open transaction or in one of its own (design D2,
+//! D6 of transactions).
 const std = @import("std");
 const types = @import("../types.zig");
 const sql = @import("../sql.zig");
@@ -15,6 +18,8 @@ const parquet_mod = @import("../parquet.zig");
 const AccountingAllocator = @import("accounting.zig").AccountingAllocator;
 const Extensions = @import("extensions.zig").Extensions;
 pub const settings = @import("settings.zig");
+const Transaction = @import("transaction.zig").Transaction;
+const catalog = exec.catalog;
 
 const Vector = exec.vector.Vector;
 const Batch = exec.vector.Batch;
@@ -42,10 +47,17 @@ pub const Database = struct {
     brotli: parquet_mod.brotli.Dictionary,
     /// The settings new sessions start with.
     defaults: settings.Settings,
-    /// The catalog: schemas with their tables and views (design D1 of
-    /// schemas-and-views), through the accounting allocator; shared by all
-    /// sessions.
-    catalog: exec.catalog.Catalog = .{},
+    /// The catalog's last committed snapshot (design D1 of transactions):
+    /// schemas with their tables and views, through the accounting
+    /// allocator; shared by all sessions. Made on first use.
+    current: ?*catalog.Snapshot = null,
+    /// The next schema identity.
+    next_id: u64 = catalog.public_id + 1,
+    /// Held for the whole of every statement (design D6 of transactions):
+    /// statements of one database run one at a time.
+    lock: std.Io.Mutex = .init,
+    /// Sessions not yet ended; `deinit` requires none.
+    sessions: std.atomic.Value(usize) = .init(0),
 
     /// How a database is opened (design D4 of time-zones).
     pub const Options = struct {
@@ -58,8 +70,10 @@ pub const Database = struct {
     };
 
     /// `backing` provides all memory; the database counts what it uses.
-    /// `io` is used to read files and the clock. The result must not be
-    /// copied once sessions use it.
+    /// It must be thread-safe if sessions run on several threads
+    /// (`std.heap.smp_allocator`, or a `DebugAllocator` with its default
+    /// `thread_safe`). `io` is used to read files, the clock and the lock.
+    /// The result must not be copied once sessions use it.
     pub fn init(backing: std.mem.Allocator, io: std.Io, options: Options) Database {
         var db: Database = .{
             .accounting = .init(backing),
@@ -80,10 +94,11 @@ pub const Database = struct {
         return db;
     }
 
-    /// Frees the registries and zones and closes the loaded extensions'
-    /// libraries.
+    /// Frees the catalog, registries and zones and closes the loaded
+    /// extensions' libraries. Every session must have ended.
     pub fn deinit(db: *Database) void {
-        db.catalog.deinit(db.allocator());
+        std.debug.assert(db.sessions.load(.monotonic) == 0);
+        if (db.current) |c| c.release(db.allocator());
         db.extensions.deinit(db.allocator());
         db.types.deinit(db.allocator());
         db.zones.deinit();
@@ -101,8 +116,24 @@ pub const Database = struct {
         return db.accounting.bytesUsed();
     }
 
+    /// A new session; end it with `Session.deinit`.
     pub fn session(db: *Database) Session {
+        _ = db.sessions.fetchAdd(1, .monotonic);
         return .{ .db = db, .settings = db.defaults };
+    }
+
+    /// The current snapshot, made on first use. Under the lock.
+    fn snapshot(db: *Database) error{OutOfMemory}!*catalog.Snapshot {
+        if (db.current == null) db.current = try catalog.Snapshot.initial(db.allocator());
+        return db.current.?;
+    }
+
+    /// Commits `tx` (design D5 of transactions): its snapshot becomes the
+    /// current one. Under the lock; the caller frees `tx` afterwards.
+    fn commit(db: *Database, tx: *Transaction, zone: Zone, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+        const next = try tx.commit(try db.snapshot(), zone, d) orelse return;
+        db.current.?.release(db.allocator());
+        db.current = next;
     }
 };
 
@@ -193,11 +224,27 @@ pub const Session = struct {
     db: *Database,
     /// `SET` changes them for the session's later statements.
     settings: settings.Settings,
+    /// The open transaction (`BEGIN`), if any.
+    transaction: ?*Transaction = null,
+
+    /// Ends the session; an open transaction is rolled back.
+    pub fn deinit(s: *Session) void {
+        const db = s.db;
+        db.lock.lockUncancelable(db.io);
+        if (s.transaction) |tx| tx.rollback();
+        db.lock.unlock(db.io);
+        _ = db.sessions.fetchSub(1, .monotonic);
+        s.* = undefined;
+    }
 
     /// Executes one statement. Only running out of memory while reporting a
-    /// failure is returned as an error.
+    /// failure is returned as an error. Statements of one database run one
+    /// at a time (design D6 of transactions).
     pub fn execute(s: *Session, text: []const u8) error{OutOfMemory}!Outcome {
-        const gpa = s.db.allocator();
+        const db = s.db;
+        db.lock.lockUncancelable(db.io);
+        defer db.lock.unlock(db.io);
+        const gpa = db.allocator();
         var statement_arena = std.heap.ArenaAllocator.init(gpa);
         defer statement_arena.deinit();
         const a = statement_arena.allocator();
@@ -239,26 +286,85 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
         error.OutOfMemory => return error.OutOfMemory,
     };
     switch (statement) {
-        .query, .create_table, .insert, .create_view => {},
-        // Run against the catalog without binding (design D6 of
-        // schemas-and-views).
-        .drop_table => |dt| return dropObject(db, dt.name, dt.if_exists, .table, d),
-        .drop_view => |dv| return dropObject(db, dv.name, dv.if_exists, .view, d),
-        .create_schema => |cs| return createSchema(db, cs, d),
-        .drop_schema => |ds| return dropSchema(db, ds, d),
-        // A result without columns and rows.
+        .transaction => |t| return transactionStatement(s, t, d),
+        // Not part of transactions (design D8 of transactions); a result
+        // without columns and rows.
         .load => |l| return db.extensions.load(gpa, io, l.path, d),
         .set => |set| return settings.set(&db.zones, &s.settings, &db.defaults, set, d),
         .reset => |r| return settings.reset(&s.settings, &db.defaults, r.name, d),
         .show => |show| return showSetting(s, show.name, d, result),
+        else => {},
     }
-    // The table versions the statement reads, held until it ends (design
-    // D2 of in-memory-tables), also after a failure.
-    var held: Held = .{ .db = db, .arena = a };
+    // Outside a transaction, the statement is one of its own (autocommit,
+    // design D2 of transactions).
+    const own = s.transaction == null;
+    const tx = s.transaction orelse try Transaction.begin(gpa, try db.snapshot(), clock(io));
+    defer if (own) tx.rollback();
+    // A failed statement undoes only itself.
+    const mark = tx.mark();
+    runInTransaction(s, tx, a, text, statement, d, result) catch |err| {
+        tx.restore(mark);
+        return err;
+    };
+    mark.release(gpa);
+    if (own) try db.commit(tx, s.settings.time_zone, d);
+}
+
+/// The real clock in microseconds.
+fn clock(io: std.Io) i64 {
+    return @intCast(@divFloor(std.Io.Clock.real.now(io).nanoseconds, 1000));
+}
+
+/// `BEGIN`, `COMMIT`, `ROLLBACK` and the rejected forms (design D8 of
+/// transactions).
+fn transactionStatement(s: *Session, t: sql.ast.Transaction, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    const db = s.db;
+    switch (t.kind) {
+        .begin => {
+            if (s.transaction != null) return d.failHint(.execution, "a transaction is already open", .{}, "COMMIT or ROLLBACK it first", .{});
+            // The snapshot and the clock are taken at BEGIN (design D3, D7).
+            s.transaction = try Transaction.begin(db.allocator(), try db.snapshot(), clock(db.io));
+        },
+        .commit, .rollback => {
+            const tx = s.transaction orelse return d.failHint(.execution, "no transaction is open", .{}, "BEGIN starts one", .{});
+            // Afterwards the session is outside a transaction, also when
+            // the commit fails.
+            defer {
+                tx.rollback();
+                s.transaction = null;
+            }
+            if (t.kind == .commit) try db.commit(tx, s.settings.time_zone, d);
+        },
+        .unsupported => {
+            if (std.mem.eql(u8, t.what, "transaction options")) {
+                return d.fail(.binding, "transaction options are not supported: every transaction runs with snapshot isolation", .{});
+            }
+            return d.fail(.binding, "{s} is not supported: a transaction commits or rolls back as a whole", .{t.what});
+        },
+    }
+}
+
+/// Runs a statement that reads or changes the catalog in `tx`.
+fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: []const u8, statement: sql.ast.Statement, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+    const db = s.db;
+    const gpa = db.allocator();
+    const io = db.io;
+    switch (statement) {
+        // Run against the catalog without binding (design D6 of
+        // schemas-and-views).
+        .drop_table => |dt| return dropObject(tx, dt.name, dt.if_exists, .table, d),
+        .drop_view => |dv| return dropObject(tx, dv.name, dv.if_exists, .view, d),
+        .create_schema => |cs| return createSchema(db, tx, cs, d),
+        .drop_schema => |ds| return dropSchema(tx, ds, d),
+        else => {},
+    }
+    // The tables the statement reads, held until it ends (design D2 of
+    // in-memory-tables), also after a failure.
+    var held: Held = .{ .gpa = gpa, .snapshot = tx.work, .arena = a };
     defer held.release();
-    // The statement's start and zone (design D5 of time-zones): one instant
-    // and one zone for every part of the statement.
-    const now = @divFloor(std.Io.Clock.real.now(io).nanoseconds, 1000);
+    // The transaction's start and the session's zone (design D5 of
+    // time-zones, D7 of transactions): one instant and one zone for every
+    // part of the statement.
     const env: plan.binder.Env = .{
         .io = io,
         .functions = &db.extensions.registry,
@@ -266,19 +372,19 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
         .time_zone = s.settings.time_zone,
         .zones = &db.zones,
         .lists = &db.lists,
-        .now = @intCast(now),
+        .now = tx.now,
         .settings = .{ .ctx = s, .value = settingValue },
         .tables = .{ .ctx = &held, .find = Held.find },
     };
     const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.settings.time_zone, .zones = &db.zones, .brotli = &db.brotli };
     switch (statement) {
-        .create_table => |ct| return createTable(db, a, env, exec_env, text, ct, d, result),
-        .create_view => |cv| return createView(db, a, env, text, cv, d),
+        .create_table => |ct| return createTable(tx, a, env, exec_env, text, ct, d, result),
+        .create_view => |cv| return createView(tx, a, env, text, cv, d),
         .insert => |ins| {
             const ip = try plan.binder.bindInsert(a, env, text, ins, d);
-            const schema = db.catalog.schema(ip.table.schema) orelse return d.fail(.internal, "schema \"{s}\" vanished", .{ip.table.schema});
-            const t = schema.findTable(ip.table.name) orelse return d.fail(.internal, "table \"{s}\" vanished", .{ip.table.name});
-            return countResult(result, try insertRows(gpa, t, exec_env, &ip.plan, d));
+            const schema = tx.work.schema(ip.table.schema) orelse return d.fail(.internal, "schema \"{s}\" vanished", .{ip.table.schema});
+            const e = schema.findTable(ip.table.name) orelse return d.fail(.internal, "table \"{s}\" vanished", .{ip.table.name});
+            return countResult(result, try insertRows(tx, schema.id, e, exec_env, &ip.plan, d));
         },
         else => {},
     }
@@ -293,32 +399,37 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
     result.batches = sink.batches.items;
 }
 
-/// The table versions a statement has bound (design D2 of
-/// in-memory-tables): each looked-up table's current version, retained
-/// until the statement ends.
+/// The tables a statement has bound (design D2 of in-memory-tables): each
+/// looked-up table and the version its snapshot lists, retained until the
+/// statement ends, so the statement's plan never depends on how long the
+/// snapshot it was bound in lives.
 const Held = struct {
-    db: *Database,
+    gpa: std.mem.Allocator,
+    /// The transaction's working snapshot when the statement started.
+    snapshot: *const catalog.Snapshot,
     /// The statement's arena.
     arena: std.mem.Allocator,
-    versions: std.ArrayList(*exec.table.Version) = .empty,
+    tables: std.ArrayList(catalog.TableEntry) = .empty,
 
-    /// Resolves a name in the catalog (design D3 of schemas-and-views): a
+    /// Resolves a name in the snapshot (design D3 of schemas-and-views): a
     /// table, whose version is retained, or a view, whose text and column
     /// names are copied into the statement's arena.
     fn find(ctx: *anyopaque, name: plan.binder.ObjectName) error{OutOfMemory}!plan.binder.Lookup {
         const h: *Held = @ptrCast(@alignCast(ctx));
-        const schema = switch (h.db.catalog.resolve(name.catalog, name.schema)) {
+        const schema = switch (h.snapshot.resolve(name.catalog, name.schema)) {
             .schema => |sc| sc,
             .no_catalog => return .no_catalog,
             .no_schema => return .no_schema,
         };
         switch (schema.find(name.name) orelse return .missing) {
-            .table => |t| {
+            .table => |e| {
+                const t = e.table;
                 const columns = try h.arena.alloc(plan.binder.StoredColumn, t.columns.len);
                 for (columns, t.columns) |*o, c| o.* = .{ .name = c.name, .type = c.type, .not_null = c.not_null };
-                try h.versions.append(h.arena, t.current);
-                t.current.retain();
-                return .{ .table = .{ .schema = schema.name, .name = t.name, .columns = columns, .defaults = t.defaults, .version = t.current } };
+                try h.tables.append(h.arena, e);
+                t.retain();
+                e.version.retain();
+                return .{ .table = .{ .schema = try h.arena.dupe(u8, schema.name), .name = t.name, .columns = columns, .defaults = t.defaults, .version = e.version } };
             },
             .view => |v| {
                 const columns = try h.arena.alloc([]const u8, v.columns.len);
@@ -334,154 +445,160 @@ const Held = struct {
     }
 
     fn release(h: *Held) void {
-        for (h.versions.items) |v| v.release(h.db.allocator());
+        for (h.tables.items) |e| {
+            e.version.release(h.gpa);
+            e.table.release(h.gpa);
+        }
     }
 };
 
-/// Runs an insert's plan into `t` and publishes the rows (design D7 of
-/// in-memory-tables); on failure nothing changes. Returns the row count.
-fn insertRows(gpa: std.mem.Allocator, t: *exec.table.Table, env: exec.pipeline.Env, p: *const plan.bound.Plan, d: *types.Diagnostic) error{ Sql, OutOfMemory }!u64 {
-    var ins = try exec.insert.Insert.begin(gpa, t);
-    ins.run(env, p, d) catch |err| {
-        ins.abort();
-        return err;
-    };
+/// Runs an insert's plan into the table entry `e` of the schema
+/// `schema_id` in `tx`'s snapshot (design D7 of in-memory-tables, D2 and D4
+/// of transactions), and puts the new version into a new working
+/// snapshot; on failure nothing changes. Returns the row count.
+fn insertRows(tx: *Transaction, schema_id: u64, e: catalog.TableEntry, env: exec.pipeline.Env, p: *const plan.bound.Plan, d: *types.Diagnostic) error{ Sql, OutOfMemory }!u64 {
+    const gpa = tx.gpa;
+    var ins = try exec.insert.Insert.begin(gpa, e.table, e.version, try tx.privateKeys(e.table));
+    defer ins.deinit();
+    errdefer ins.undoKeys();
+    try ins.run(env, p, d);
     const rows = ins.rows();
-    try ins.commit();
+    const v = try ins.finish();
+    defer v.release(gpa);
+    tx.setWork(try tx.work.withEntry(gpa, schema_id, e.table.name, .{ .table = .{ .table = e.table, .version = v } }));
     return rows;
 }
 
 /// The schema a qualified name points to; an unknown catalog or schema is
 /// a `binding` failure (design D6 of schemas-and-views).
-fn schemaOf(db: *Database, catalog: ?sql.ast.Name, schema: ?sql.ast.Name, d: *types.Diagnostic) error{ Sql, OutOfMemory }!*exec.catalog.Schema {
-    return switch (db.catalog.resolve(if (catalog) |c| c.value else null, if (schema) |sc| sc.value else null)) {
+fn schemaOf(snap: *const catalog.Snapshot, catalog_name: ?sql.ast.Name, schema: ?sql.ast.Name, d: *types.Diagnostic) error{ Sql, OutOfMemory }!*catalog.Schema {
+    return switch (snap.resolve(if (catalog_name) |c| c.value else null, if (schema) |sc| sc.value else null)) {
         .schema => |sc| sc,
-        .no_catalog => d.failHint(.binding, "catalog \"{s}\" does not exist", .{catalog.?.value}, "the only catalog is scratchdb", .{}),
+        .no_catalog => d.failHint(.binding, "catalog \"{s}\" does not exist", .{catalog_name.?.value}, "the only catalog is scratchdb", .{}),
         .no_schema => d.fail(.binding, "schema \"{s}\" does not exist", .{schema.?.value}),
     };
 }
 
 /// A table's or view's name in messages: as created, with its schema
 /// unless that is `public`.
-fn displayName(a: std.mem.Allocator, schema: *const exec.catalog.Schema, name: []const u8) error{OutOfMemory}![]const u8 {
-    if (std.ascii.eqlIgnoreCase(schema.name, exec.catalog.Catalog.default_schema)) return name;
+fn displayName(a: std.mem.Allocator, schema: *const catalog.Schema, name: []const u8) error{OutOfMemory}![]const u8 {
+    if (std.ascii.eqlIgnoreCase(schema.name, catalog.default_schema)) return name;
     return std.fmt.allocPrint(a, "{s}.{s}", .{ schema.name, name });
 }
 
 /// The error for a name taken by an object of the other kind under `OR
 /// REPLACE` (design D6 of schemas-and-views).
-fn wrongKind(a: std.mem.Allocator, schema: *const exec.catalog.Schema, object: exec.catalog.Object, statement: []const u8, d: *types.Diagnostic) error{ Sql, OutOfMemory } {
-    return switch (object) {
-        .table => |t| d.failHint(.binding, "\"{s}\" is a table", .{try displayName(a, schema, t.name)}, "{s} works on views; use the statement for tables (DROP TABLE, CREATE OR REPLACE TABLE)", .{statement}),
-        .view => |v| d.failHint(.binding, "\"{s}\" is a view", .{try displayName(a, schema, v.name)}, "{s} works on tables; use the statement for views (DROP VIEW, CREATE OR REPLACE VIEW)", .{statement}),
+fn wrongKind(a: std.mem.Allocator, schema: *const catalog.Schema, entry: catalog.Entry, statement: []const u8, d: *types.Diagnostic) error{ Sql, OutOfMemory } {
+    const name = try displayName(a, schema, entry.name());
+    return switch (entry) {
+        .table => d.failHint(.binding, "\"{s}\" is a table", .{name}, "{s} works on views; use the statement for tables (DROP TABLE, CREATE OR REPLACE TABLE)", .{statement}),
+        .view => d.failHint(.binding, "\"{s}\" is a view", .{name}, "{s} works on tables; use the statement for views (DROP VIEW, CREATE OR REPLACE VIEW)", .{statement}),
     };
 }
 
 /// `name already exists`, naming the existing object's kind.
-fn alreadyExists(a: std.mem.Allocator, schema: *const exec.catalog.Schema, object: exec.catalog.Object, d: *types.Diagnostic) error{ Sql, OutOfMemory } {
-    return switch (object) {
-        .table => |t| d.fail(.binding, "table \"{s}\" already exists", .{try displayName(a, schema, t.name)}),
-        .view => |v| d.fail(.binding, "view \"{s}\" already exists", .{try displayName(a, schema, v.name)}),
-    };
+fn alreadyExists(a: std.mem.Allocator, schema: *const catalog.Schema, entry: catalog.Entry, d: *types.Diagnostic) error{ Sql, OutOfMemory } {
+    return d.fail(.binding, "{s} \"{s}\" already exists", .{ entry.kind(), try displayName(a, schema, entry.name()) });
 }
 
 /// `CREATE TABLE` (design D4, D7, D9 of in-memory-tables; D6 of
-/// schemas-and-views).
-fn createTable(db: *Database, a: std.mem.Allocator, env: plan.binder.Env, exec_env: exec.pipeline.Env, text: []const u8, ct: sql.ast.CreateTable, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
-    const gpa = db.allocator();
-    const schema = try schemaOf(db, ct.name.catalog, ct.name.schema, d);
+/// schemas-and-views), into `tx`'s snapshot.
+fn createTable(tx: *Transaction, a: std.mem.Allocator, env: plan.binder.Env, exec_env: exec.pipeline.Env, text: []const u8, ct: sql.ast.CreateTable, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+    const gpa = tx.gpa;
+    const schema = try schemaOf(tx.work, ct.name.catalog, ct.name.schema, d);
     if (schema.find(ct.name.name.value)) |existing| {
         // IF NOT EXISTS: nothing runs.
         if (ct.if_not_exists) return if (ct.query != null) countResult(result, 0);
         if (!ct.or_replace) return alreadyExists(a, schema, existing, d);
         if (existing == .view) return wrongKind(a, schema, existing, "CREATE OR REPLACE TABLE", d);
     }
+    const schema_id = schema.id;
     const def = try plan.binder.bindCreateTable(a, env, text, ct, d);
     const columns = try a.alloc(exec.table.Column, def.columns.len);
     for (columns, def.columns) |*o, c| o.* = .{ .name = c.name, .type = c.type, .not_null = c.not_null };
     const keys = try a.alloc(exec.table.Definition.KeyDefinition, def.keys.len);
     for (keys, def.keys) |*o, k| o.* = .{ .primary = k.primary, .columns = k.columns };
     const t = try exec.table.Table.create(gpa, .{ .name = def.name, .columns = columns, .defaults = def.defaults, .keys = keys });
-    var added = false;
-    defer if (!added) t.destroy(gpa);
-    var rows: u64 = 0;
-    if (def.plan) |*p| rows = try insertRows(gpa, t, exec_env, p, d);
-    // Replacing destroys the old table; statements holding its version
-    // keep reading it. The schema still exists: statements run one at a
-    // time.
-    try schema.putTable(gpa, t);
-    added = true;
-    if (def.plan != null) try countResult(result, rows);
+    defer t.release(gpa);
+    const empty = try exec.table.Version.create(gpa, &.{});
+    defer empty.release(gpa);
+    // The table is private to the transaction until it commits; replacing
+    // leaves statements and snapshots holding the old one reading it.
+    const entry: catalog.TableEntry = .{ .table = t, .version = empty };
+    if (def.plan) |*p| {
+        try countResult(result, try insertRows(tx, schema_id, entry, exec_env, p, d));
+    } else {
+        tx.setWork(try tx.work.withEntry(gpa, schema_id, t.name, .{ .table = entry }));
+    }
 }
 
 /// `CREATE VIEW` (design D5 of schemas-and-views): the existence checks,
 /// then the query bound once for its errors and column names, then the
 /// text stored.
-fn createView(db: *Database, a: std.mem.Allocator, env: plan.binder.Env, text: []const u8, cv: sql.ast.CreateView, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
-    const gpa = db.allocator();
-    const schema = try schemaOf(db, cv.name.catalog, cv.name.schema, d);
+fn createView(tx: *Transaction, a: std.mem.Allocator, env: plan.binder.Env, text: []const u8, cv: sql.ast.CreateView, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    const gpa = tx.gpa;
+    const schema = try schemaOf(tx.work, cv.name.catalog, cv.name.schema, d);
     if (schema.find(cv.name.name.value)) |existing| {
         if (cv.if_not_exists) return;
         if (!cv.or_replace) return alreadyExists(a, schema, existing, d);
         if (existing == .table) return wrongKind(a, schema, existing, "CREATE OR REPLACE VIEW", d);
     }
     const def = try plan.binder.bindCreateView(a, env, text, cv, schema.name, d);
-    const v = try exec.catalog.View.create(gpa, cv.name.name.value, cv.query_span.text(text), def.columns);
-    errdefer v.destroy(gpa);
-    try schema.putView(gpa, v);
+    const v = try catalog.View.create(gpa, cv.name.name.value, cv.query_span.text(text), def.columns);
+    defer v.release(gpa);
+    tx.setWork(try tx.work.withEntry(gpa, schema.id, v.name, .{ .view = v }));
 }
 
 /// `DROP TABLE` and `DROP VIEW` (design D6 of schemas-and-views): `IF
 /// EXISTS` skips only names (and schemas) that do not exist, never the
 /// other kind.
-fn dropObject(db: *Database, name: sql.ast.QualifiedName, if_exists: bool, kind: std.meta.Tag(exec.catalog.Object), d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
-    const gpa = db.allocator();
+fn dropObject(tx: *Transaction, name: sql.ast.QualifiedName, if_exists: bool, kind: std.meta.Tag(catalog.Entry), d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
     const word = if (kind == .table) "table" else "view";
-    const schema = schemaOf(db, name.catalog, name.schema, d) catch |err| {
+    const schema = schemaOf(tx.work, name.catalog, name.schema, d) catch |err| {
         if (err == error.Sql and if_exists and d.category == .binding) return;
         return err;
     };
-    const object = schema.find(name.name.value) orelse {
+    const entry = schema.find(name.name.value) orelse {
         if (if_exists) return;
         return d.fail(.binding, "{s} \"{s}\" does not exist", .{ word, try displayName(d.arena, schema, name.name.value) });
     };
-    if (object != kind) return wrongKind(d.arena, schema, object, if (kind == .table) "DROP TABLE" else "DROP VIEW", d);
-    switch (object) {
-        .table => |t| _ = schema.dropTable(gpa, t.name),
-        .view => |v| _ = schema.dropView(gpa, v.name),
-    }
+    if (entry != kind) return wrongKind(d.arena, schema, entry, if (kind == .table) "DROP TABLE" else "DROP VIEW", d);
+    tx.setWork(try tx.work.withEntry(tx.gpa, schema.id, entry.name(), null));
 }
 
 /// `CREATE SCHEMA` (design D6 of schemas-and-views).
-fn createSchema(db: *Database, cs: sql.ast.CreateSchema, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
-    if (cs.catalog) |c| if (!std.ascii.eqlIgnoreCase(c.value, exec.catalog.Catalog.name)) {
+fn createSchema(db: *Database, tx: *Transaction, cs: sql.ast.CreateSchema, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    if (cs.catalog) |c| if (!std.ascii.eqlIgnoreCase(c.value, catalog.catalog_name)) {
         return d.failHint(.binding, "catalog \"{s}\" does not exist", .{c.value}, "the only catalog is scratchdb", .{});
     };
-    if (db.catalog.schema(cs.name.value)) |existing| {
+    if (tx.work.schema(cs.name.value)) |existing| {
         if (cs.if_not_exists) return;
         return d.fail(.binding, "schema \"{s}\" already exists", .{existing.name});
     }
-    _ = try db.catalog.createSchema(db.allocator(), cs.name.value);
+    const schema = try catalog.Schema.create(tx.gpa, db.next_id, cs.name.value, &.{});
+    defer schema.release(tx.gpa);
+    tx.setWork(try tx.work.with(tx.gpa, schema.id, schema));
+    db.next_id += 1;
 }
 
 /// `DROP SCHEMA` (design D6 of schemas-and-views): never `public`; a
 /// schema with tables or views only with `CASCADE`.
-fn dropSchema(db: *Database, ds: sql.ast.DropSchema, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
-    if (ds.catalog) |c| if (!std.ascii.eqlIgnoreCase(c.value, exec.catalog.Catalog.name)) {
+fn dropSchema(tx: *Transaction, ds: sql.ast.DropSchema, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    if (ds.catalog) |c| if (!std.ascii.eqlIgnoreCase(c.value, catalog.catalog_name)) {
         if (ds.if_exists) return;
         return d.failHint(.binding, "catalog \"{s}\" does not exist", .{c.value}, "the only catalog is scratchdb", .{});
     };
-    if (std.ascii.eqlIgnoreCase(ds.name.value, exec.catalog.Catalog.default_schema)) {
+    if (std.ascii.eqlIgnoreCase(ds.name.value, catalog.default_schema)) {
         return d.fail(.binding, "schema \"public\" is the default schema and cannot be dropped", .{});
     }
-    const schema = db.catalog.schema(ds.name.value) orelse {
+    const schema = tx.work.schema(ds.name.value) orelse {
         if (ds.if_exists) return;
         return d.fail(.binding, "schema \"{s}\" does not exist", .{ds.name.value});
     };
     if (!ds.cascade and !schema.empty()) {
         return d.failHint(.binding, "schema \"{s}\" is not empty", .{schema.name}, "DROP SCHEMA {s} CASCADE drops its tables and views too", .{schema.name});
     }
-    _ = db.catalog.dropSchema(db.allocator(), ds.name.value);
+    tx.setWork(try tx.work.with(tx.gpa, schema.id, null));
 }
 
 /// One row of the `BIGINT` column `count`.
@@ -581,6 +698,7 @@ test "results have named, typed columns and rows" {
     var db = Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
     var s = db.session();
+    defer s.deinit();
     var outcome = try s.execute("SELECT y, x FROM (VALUES (1, 'a'), (2, 'a string longer than twelve')) AS t(x, y)");
     defer outcome.deinit();
     const r = &outcome.result;
@@ -598,6 +716,7 @@ test "column names and types through the session API" {
     var db = Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
     var s = db.session();
+    defer s.deinit();
     // query-execution: Empty result keeps its columns
     try expectColumns(&s, "SELECT 1 AS x WHERE false", "x BIGINT");
     // Result column names
@@ -639,6 +758,7 @@ test "failures carry category, message and hint" {
     var db = Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
     var s = db.session();
+    defer s.deinit();
     const cases = [_]struct { text: []const u8, category: Category, fragment: []const u8, hint: ?[]const u8 }{
         .{ .text = "SELEC 1", .category = .syntax, .fragment = "SELEC", .hint = null },
         .{ .text = "SELECT foo", .category = .binding, .fragment = "\"foo\"", .hint = null },
@@ -686,7 +806,9 @@ test "settings are per session" {
     var db = Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
     var one = db.session();
+    defer one.deinit();
     var two = db.session();
+    defer two.deinit();
     {
         var outcome = try one.execute("SET TimeZone = 'Asia/Tokyo'");
         defer outcome.deinit();
@@ -700,11 +822,13 @@ test "settings are per session" {
     var tokyo = Database.init(testing.allocator, testing.io, .{ .time_zone = "Asia/Tokyo" });
     defer tokyo.deinit();
     var three = tokyo.session();
+    defer three.deinit();
     try expectText(&three, "SELECT TIMESTAMPTZ '2024-07-01 12:00+00'", "2024-07-01 21:00:00+09");
     // An unknown default falls back to UTC.
     var nowhere = Database.init(testing.allocator, testing.io, .{ .time_zone = "Nowhere/City" });
     defer nowhere.deinit();
     var four = nowhere.session();
+    defer four.deinit();
     try expectText(&four, "SELECT current_setting('TimeZone')", "UTC");
 }
 
@@ -714,6 +838,7 @@ test "without a time zone database" {
     var db = Database.init(testing.allocator, testing.io, .{ .zoneinfo_dir = ".zig-cache/tmp/no-such-zoneinfo" });
     defer db.deinit();
     var s = db.session();
+    defer s.deinit();
     try expectText(&s, "SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE '+02:00'", "2024-07-01 14:00:00");
     try expectText(&s, "SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE 'UTC'", "2024-07-01 12:00:00");
     var outcome = try s.execute("SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE 'Europe/Berlin'");
@@ -728,6 +853,7 @@ test "AT TIME ZONE binds tighter than + and leaves AT a name" {
     var db = Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
     var s = db.session();
+    defer s.deinit();
     try expectColumns(&s, "SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE 'Europe/Berlin' + INTERVAL '1 hour' AS a, x at FROM (VALUES (1)) AS t(x)", "a TIMESTAMP | at BIGINT");
     try expectText(&s, "SELECT TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE 'Europe/Berlin' + INTERVAL '1 hour'", "2024-07-01 15:00:00");
 }
@@ -740,6 +866,7 @@ test "a type added at runtime" {
     try testing.expectError(error.NameTaken, db.types.add(db.allocator(), "INTEGER", .bigint));
     try testing.expectError(error.NameTaken, db.types.add(db.allocator(), "Label", .bigint));
     var s = db.session();
+    defer s.deinit();
     {
         var outcome = try s.execute("SELECT typeof(CAST(NULL AS label)) AS t, CAST(NULL AS label) AS v");
         defer outcome.deinit();
@@ -767,15 +894,19 @@ test "statement memory is released" {
     var db = Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
     var s = db.session();
+    defer s.deinit();
     try testing.expectEqual(0, db.bytesUsed());
+    // The first statement makes the catalog's first snapshot.
+    try expectOk(&s, "SELECT 1");
+    const catalog_bytes = db.bytesUsed();
     var outcome = try s.execute("SELECT x || ' and a long suffix' FROM (VALUES ('a'), ('b')) AS t(x)");
     // Only the result remains allocated.
-    try testing.expect(db.bytesUsed() > 0);
+    try testing.expect(db.bytesUsed() > catalog_bytes);
     outcome.deinit();
-    try testing.expectEqual(0, db.bytesUsed());
+    try testing.expectEqual(catalog_bytes, db.bytesUsed());
     var failed = try s.execute("SELECT 10 / x FROM (VALUES (5), (0)) AS t(x)");
     failed.deinit();
-    try testing.expectEqual(0, db.bytesUsed());
+    try testing.expectEqual(catalog_bytes, db.bytesUsed());
 }
 
 test "running out of memory is a resources failure" {
@@ -786,7 +917,9 @@ test "running out of memory is a resources failure" {
     while (fail_index < 200) : (fail_index += 7) {
         var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
         var db = Database.init(failing.allocator(), testing.io, .{});
+        defer db.deinit();
         var s = db.session();
+        defer s.deinit();
         var outcome = s.execute("SELECT x * 2 FROM (VALUES (1), (2), (3)) AS t(x)") catch continue;
         defer outcome.deinit();
         if (outcome == .failure) {
@@ -818,6 +951,7 @@ test "A partition directory that is not UTF-8" {
     var db = Database.init(testing.allocator, io, .{});
     defer db.deinit();
     var s = db.session();
+    defer s.deinit();
     var sql_buf: [512]u8 = undefined;
     var outcome = try s.execute(try std.fmt.bufPrint(&sql_buf, "SELECT f, region, filename FROM '{s}region=*/*.parquet'", .{root}));
     defer outcome.deinit();
@@ -856,6 +990,7 @@ test "tables: names keep their spelling, scans leave segments unchanged, nothing
     var db = Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
     var s = db.session();
+    defer s.deinit();
     try expectOk(&s, "CREATE TABLE Items (Id INTEGER, Name VARCHAR, Tags INTEGER)");
     try expectColumns(&s, "SELECT * FROM items", "Id INTEGER | Name VARCHAR | Tags INTEGER");
     try expectColumns(&s, "INSERT INTO ITEMS VALUES (1, 'a string longer than twelve', NULL), (2, 'b', 5)", "count BIGINT");
@@ -863,8 +998,7 @@ test "tables: names keep their spelling, scans leave segments unchanged, nothing
     try expectColumns(&s, "SELECT * FROM l", "i INTEGER[]");
 
     // Filters, projections, sorts, joins and aggregates over the table.
-    const t = db.catalog.public.findTable("items").?;
-    const segment = t.current.segments[0];
+    const segment = db.current.?.schema("public").?.findTable("items").?.version.segments[0];
     try expectOk(&s, "SELECT Id * 10, upper(Name), coalesce(Tags, 0) FROM items WHERE Id > 1 OR Name LIKE 'a%'");
     try expectOk(&s, "SELECT a.Id, b.Name FROM items a JOIN items b ON a.Id = b.Id ORDER BY b.Name DESC");
     try expectOk(&s, "SELECT Name, count(*) FROM items GROUP BY Name HAVING count(*) > 0");
@@ -887,7 +1021,9 @@ test "Shared database: catalog shared by sessions, settings per session (catalog
     var db = Database.init(testing.allocator, testing.io, .{ .zoneinfo_dir = "testdata/zoneinfo" });
     defer db.deinit();
     var a = db.session();
+    defer a.deinit();
     var b = db.session();
+    defer b.deinit();
     // Table visible in another session
     try expectOk(&a, "CREATE TABLE shared (a INTEGER)");
     try expectOk(&a, "INSERT INTO shared VALUES (1)");
@@ -911,8 +1047,8 @@ test "views and schemas: memory is freed, names keep their spelling" {
     var db = Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
     var s = db.session();
-    // The catalog's lists keep their capacity after removals (freed by
-    // deinit): grow them once before measuring.
+    defer s.deinit();
+    // Make the first snapshot before measuring.
     try expectOk(&s, "CREATE SCHEMA warm");
     try expectOk(&s, "CREATE VIEW warm AS SELECT 1");
     try expectOk(&s, "DROP VIEW warm");
@@ -923,8 +1059,8 @@ test "views and schemas: memory is freed, names keep their spelling" {
     try expectOk(&s, "CREATE VIEW SALES.Big (Ident) AS SELECT Id FROM sales.orders WHERE Id > 10");
     try expectColumns(&s, "SELECT * FROM sales.big", "Ident INTEGER");
     try expectColumns(&s, "SELECT Id * 2 FROM sales.orders", "Id * 2 BIGINT");
-    try testing.expectEqualStrings("Sales", db.catalog.schema("SALES").?.name);
-    const v = db.catalog.schema("sales").?.find("BIG").?.view;
+    try testing.expectEqualStrings("Sales", db.current.?.schema("SALES").?.name);
+    const v = db.current.?.schema("sales").?.find("BIG").?.view;
     try testing.expectEqualStrings("Big", v.name);
     try testing.expectEqualStrings("SELECT Id FROM sales.orders WHERE Id > 10", v.text);
     try testing.expectEqualStrings("Ident", v.columns[0]);
@@ -938,4 +1074,111 @@ test "views and schemas: memory is freed, names keep their spelling" {
     try expectOk(&s, "DROP VIEW doubled");
     try expectOk(&s, "DROP SCHEMA sales CASCADE");
     try testing.expectEqual(empty, db.bytesUsed());
+}
+
+/// Runs `texts` in order in a session of its own; counts every failure.
+fn runAll(db: *Database, texts: []const []const u8, failures: *std.atomic.Value(u32)) void {
+    var s = db.session();
+    defer s.deinit();
+    for (texts) |text| {
+        var outcome = s.execute(text) catch {
+            _ = failures.fetchAdd(1, .monotonic);
+            continue;
+        };
+        defer outcome.deinit();
+        if (outcome == .failure) {
+            std.debug.print("{s}: {f}\n", .{ text, &outcome.failure });
+            _ = failures.fetchAdd(1, .monotonic);
+        }
+    }
+}
+
+test "Concurrent inserts lose nothing (table-storage spec, Atomic statements)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    {
+        var s = db.session();
+        defer s.deinit();
+        try expectOk(&s, "CREATE TABLE t (a INTEGER)");
+    }
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var failures: std.atomic.Value(u32) = .init(0);
+    var threads: [10]std.Thread = undefined;
+    for (&threads, 0..) |*th, k| {
+        const texts = try arena.alloc([]const u8, 100);
+        for (texts, 0..) |*t, i| t.* = try std.fmt.allocPrint(arena, "INSERT INTO t VALUES ({d})", .{k * 100 + i});
+        th.* = try std.Thread.spawn(.{}, runAll, .{ &db, texts, &failures });
+    }
+    for (threads) |th| th.join();
+    try testing.expectEqual(0, failures.load(.monotonic));
+    var s = db.session();
+    defer s.deinit();
+    try expectText(&s, "SELECT count(*) FROM t", "1000");
+    try expectText(&s, "SELECT count(DISTINCT a) FROM t", "1000");
+}
+
+test "Concurrent transactions lose nothing (transactions spec, Sessions on several threads)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    {
+        var s = db.session();
+        defer s.deinit();
+        try expectOk(&s, "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)");
+    }
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var failures: std.atomic.Value(u32) = .init(0);
+    var threads: [8]std.Thread = undefined;
+    for (&threads, 0..) |*th, k| {
+        var texts: std.ArrayList([]const u8) = .empty;
+        for (0..50) |i| {
+            const id = (k * 50 + i) * 2;
+            try texts.append(arena, "BEGIN");
+            try texts.append(arena, try std.fmt.allocPrint(arena, "INSERT INTO t VALUES ({d}, {d})", .{ id, k }));
+            try texts.append(arena, try std.fmt.allocPrint(arena, "INSERT INTO t VALUES ({d}, {d})", .{ id + 1, k }));
+            try texts.append(arena, "COMMIT");
+        }
+        th.* = try std.Thread.spawn(.{}, runAll, .{ &db, texts.items, &failures });
+    }
+    for (threads) |th| th.join();
+    try testing.expectEqual(0, failures.load(.monotonic));
+    var s = db.session();
+    defer s.deinit();
+    try expectText(&s, "SELECT count(*) FROM t", "800");
+    try expectText(&s, "SELECT count(DISTINCT id) FROM t", "800");
+}
+
+test "Ending a session discards its transaction (transactions spec, Session end rolls back)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var b = db.session();
+    defer b.deinit();
+    {
+        var a = db.session();
+        defer a.deinit();
+        try expectOk(&a, "CREATE TABLE t (a INTEGER)");
+        try expectOk(&a, "BEGIN");
+        try expectOk(&a, "INSERT INTO t VALUES (1)");
+        try expectOk(&a, "CREATE TABLE u (a INTEGER)");
+    }
+    try expectText(&b, "SELECT count(*) FROM t", "0");
+    var gone = try b.execute("SELECT * FROM u");
+    defer gone.deinit();
+    try testing.expectEqual(Category.binding, gone.failure.category);
+}
+
+test "transaction statements return no columns and no rows" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    for ([_][]const u8{ "BEGIN", "COMMIT", "START TRANSACTION", "ROLLBACK" }) |text| {
+        var outcome = try s.execute(text);
+        defer outcome.deinit();
+        try testing.expectEqual(0, outcome.result.columns.len);
+        try testing.expectEqual(0, outcome.result.row_count);
+    }
 }

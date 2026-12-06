@@ -1,11 +1,17 @@
 //! The insert sink (design D7 of in-memory-tables): an `INSERT` or
 //! `CREATE TABLE ... AS` runs its query into it. Each pushed batch is
-//! checked (`NOT NULL`, then every key against the key's index, design D8)
-//! and copied into private segments, the first one starting with a copy
-//! of the table's partly filled last segment. `commit` publishes them as
-//! the table's new version; `abort` frees them and takes the keys added
-//! since `begin` back out of the indexes, so a failed statement leaves the
-//! table as it was.
+//! checked (`NOT NULL`, then every key, design D8) and copied into private
+//! segments, the first one starting with a copy of the partly filled last
+//! segment of the version it builds on. `finish` returns the new version,
+//! which the session puts into its transaction's snapshot; `undoKeys`
+//! takes the keys added since `begin` back out, so a failed statement
+//! leaves the keys as they were.
+//!
+//! Keys (design D4 of transactions): a table that a transaction created is
+//! private to it, and its keys go straight into the table's indexes. For a
+//! committed table, a key must be absent from the committed index (the
+//! newest committed keys) and is added to the transaction's private index
+//! of that key, which the commit checks and merges.
 const std = @import("std");
 const types = @import("../types.zig");
 const bound = @import("../plan/bound.zig");
@@ -14,8 +20,9 @@ const pipeline = @import("pipeline.zig");
 const table_mod = @import("table.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
+const hash = @import("hash.zig");
 const Table = table_mod.Table;
-const Segment = table_mod.Segment;
+const Version = table_mod.Version;
 const Diagnostic = types.Diagnostic;
 
 pub const Error = pipeline.Error;
@@ -23,7 +30,15 @@ pub const Error = pipeline.Error;
 pub const Insert = struct {
     gpa: std.mem.Allocator,
     table: *Table,
-    /// Per key: its index's row count before the insert.
+    /// The version the rows are added to.
+    onto: *const Version,
+    /// Per key: where new keys go (the table's own index, or the
+    /// transaction's private one).
+    targets: []*hash.GroupTable,
+    /// Whether keys are first checked against the table's (committed)
+    /// indexes: false when the targets are those indexes.
+    check_committed: bool,
+    /// Per key: its target's row count before the insert.
     marks: []u32,
     built: table_mod.Built = .{},
     column_types: []types.SqlType,
@@ -34,14 +49,31 @@ pub const Insert = struct {
     /// Values in messages are shown in this zone.
     zone: types.Zone = .utc,
 
-    pub fn begin(gpa: std.mem.Allocator, t: *Table) error{OutOfMemory}!Insert {
+    /// An insert into `t` after the rows of `onto`. `private` holds one
+    /// index per key of `t` for a committed table, null for a table that
+    /// is private to the transaction.
+    pub fn begin(gpa: std.mem.Allocator, t: *Table, onto: *const Version, private: ?[]const *hash.GroupTable) error{OutOfMemory}!Insert {
+        const targets = try gpa.alloc(*hash.GroupTable, t.keys.len);
+        errdefer gpa.free(targets);
+        for (targets, t.keys, 0..) |*target, *k, i| target.* = if (private) |p| p[i] else &k.index;
         const marks = try gpa.alloc(u32, t.keys.len);
         errdefer gpa.free(marks);
-        for (marks, t.keys) |*m, *k| m.* = k.index.count();
-        return .{ .gpa = gpa, .table = t, .marks = marks, .column_types = try t.columnTypes(gpa) };
+        for (marks, targets) |*m, target| m.* = target.count();
+        return .{
+            .gpa = gpa,
+            .table = t,
+            .onto = onto,
+            .targets = targets,
+            .check_committed = private != null,
+            .marks = marks,
+            .column_types = try t.columnTypes(gpa),
+        };
     }
 
-    fn free(ins: *Insert) void {
+    /// Frees the insert and any rows not taken by `finish`.
+    pub fn deinit(ins: *Insert) void {
+        ins.built.deinit(ins.gpa);
+        ins.gpa.free(ins.targets);
         ins.gpa.free(ins.marks);
         ins.gpa.free(ins.column_types);
         ins.key_columns.deinit(ins.gpa);
@@ -61,20 +93,14 @@ pub const Insert = struct {
         return ins.built.rows;
     }
 
-    /// Publishes the rows; on failure the insert is aborted.
-    pub fn commit(ins: *Insert) error{OutOfMemory}!void {
-        ins.table.publish(ins.gpa, &ins.built) catch |err| {
-            ins.abort();
-            return err;
-        };
-        ins.free();
+    /// The version of `onto`'s rows and the inserted ones.
+    pub fn finish(ins: *Insert) error{OutOfMemory}!*Version {
+        return table_mod.extend(ins.gpa, ins.onto, &ins.built);
     }
 
-    /// Frees the private segments and rolls the key indexes back.
-    pub fn abort(ins: *Insert) void {
-        ins.built.deinit(ins.gpa);
-        for (ins.table.keys, ins.marks) |*k, m| k.index.truncate(m);
-        ins.free();
+    /// Takes the keys added since `begin` back out of their indexes.
+    pub fn undoKeys(ins: *Insert) void {
+        for (ins.targets, ins.marks) |target, m| target.truncate(m);
     }
 
     fn push(ctx: *anyopaque, batch: *const Batch) Error!pipeline.Flow {
@@ -100,7 +126,7 @@ pub const Insert = struct {
 
     fn checkKeys(ins: *Insert, batch: *const Batch) Error!void {
         const t = ins.table;
-        for (t.keys) |*k| {
+        for (t.keys, ins.targets) |*k, target| {
             ins.key_columns.clearRetainingCapacity();
             for (k.columns) |c| try ins.key_columns.append(ins.gpa, batch.columns[c]);
             const columns = ins.key_columns.items;
@@ -112,51 +138,19 @@ pub const Insert = struct {
                 for (columns) |*v| {
                     if (!v.isValid(r)) continue :rows;
                 }
-                const found = try k.index.findOrInsert(columns, r);
-                if (!found.new) return ins.duplicate(k, columns, r);
+                if (ins.check_committed and k.index.find(columns, r) != null) return duplicate(ins.d, t, k, columns, r, ins.zone);
+                const found = try target.findOrInsert(columns, r);
+                if (!found.new) return duplicate(ins.d, t, k, columns, r, ins.zone);
                 try ins.new_rows.append(ins.gpa, @intCast(r));
             }
-            try k.index.commit(columns, ins.new_rows.items);
+            try target.commit(columns, ins.new_rows.items);
         }
-    }
-
-    fn duplicate(ins: *Insert, k: *const table_mod.Key, columns: []const Vector, r: u32) Error {
-        const a = ins.d.arena;
-        var names: std.ArrayList(u8) = .empty;
-        var values: std.ArrayList(u8) = .empty;
-        for (k.columns, columns, 0..) |c, *v, i| {
-            const sep = if (i == 0) "" else ", ";
-            try names.print(a, "{s}{s}", .{ sep, ins.table.columns[c].name });
-            try values.print(a, "{s}{s}", .{ sep, try types.value.toText(a, v.get(r), v.type, ins.zone) });
-        }
-        return ins.d.fail(.constraint, "duplicate key ({s}) = ({s}) violates the {s} constraint of table \"{s}\"", .{
-            names.items,
-            values.items,
-            if (k.primary) "PRIMARY KEY" else "UNIQUE",
-            ins.table.name,
-        });
     }
 
     fn copy(ins: *Insert, batch: *const Batch) Error!void {
-        const gpa = ins.gpa;
         var from: u32 = 0;
         while (from < batch.len) {
-            const segments = &ins.built.segments;
-            if (segments.items.len == 0 or segments.items[segments.items.len - 1].full()) {
-                const s = try Segment.create(gpa, ins.column_types);
-                segments.append(gpa, s) catch |err| {
-                    s.release(gpa);
-                    return err;
-                };
-                // Copy-on-write of a partly filled last segment (design D2).
-                const old = ins.table.current.segments;
-                if (segments.items.len == 1 and old.len > 0 and !old[old.len - 1].full()) {
-                    const last = old[old.len - 1];
-                    try s.append(last.columns, 0, last.len);
-                    ins.built.replaces_last = true;
-                }
-            }
-            const s = segments.items[segments.items.len - 1];
+            const s = try ins.built.room(ins.gpa, ins.onto, ins.column_types);
             const take = @min(vector.batch_size - s.len, batch.len - from);
             try s.append(batch.columns, from, take);
             from += take;
@@ -164,3 +158,22 @@ pub const Insert = struct {
         ins.built.rows += batch.len;
     }
 };
+
+/// The `constraint` failure for row `r` of a key's `columns` (design D8 of
+/// in-memory-tables), also at commit (design D4 of transactions).
+pub fn duplicate(d: *Diagnostic, t: *const Table, k: *const table_mod.Key, columns: []const Vector, r: u32, zone: types.Zone) Error {
+    const a = d.arena;
+    var names: std.ArrayList(u8) = .empty;
+    var values: std.ArrayList(u8) = .empty;
+    for (k.columns, columns, 0..) |c, *v, i| {
+        const sep = if (i == 0) "" else ", ";
+        try names.print(a, "{s}{s}", .{ sep, t.columns[c].name });
+        try values.print(a, "{s}{s}", .{ sep, try types.value.toText(a, v.get(r), v.type, zone) });
+    }
+    return d.fail(.constraint, "duplicate key ({s}) = ({s}) violates the {s} constraint of table \"{s}\"", .{
+        names.items,
+        values.items,
+        if (k.primary) "PRIMARY KEY" else "UNIQUE",
+        t.name,
+    });
+}

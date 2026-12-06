@@ -212,6 +212,41 @@ pub const GroupTable = struct {
         return .{ .columns = t.chunks.items[r.chunk], .row = r.row };
     }
 
+    /// The id of the first row of `t` that `other` holds, if any (design
+    /// D4 of transactions: a transaction's keys checked at commit). Every
+    /// row of `t` must be committed.
+    pub fn firstIn(t: *const GroupTable, other: *const GroupTable) ?u32 {
+        for (0..t.count()) |k| {
+            const id: u32 = @intCast(k);
+            const r = t.row(id);
+            if (other.find(r.columns, r.row) != null) return id;
+        }
+        return null;
+    }
+
+    /// Adds every row of `from`, which must all be committed and absent
+    /// from `t`; on failure `t` may hold some of them uncommitted, which
+    /// `truncate` takes back out.
+    pub fn addAll(t: *GroupTable, from: *const GroupTable) error{OutOfMemory}!void {
+        var sel: std.ArrayList(u16) = .empty;
+        defer sel.deinit(t.gpa);
+        var id: u32 = 0;
+        const n = from.count();
+        while (id < n) {
+            // The ids of one chunk come one after another.
+            const chunk = from.refs.items[id].chunk;
+            const columns = from.chunks.items[chunk];
+            sel.clearRetainingCapacity();
+            while (id < n and from.refs.items[id].chunk == chunk) : (id += 1) {
+                const r = from.refs.items[id].row;
+                const found = try t.findOrInsert(columns, r);
+                std.debug.assert(found.new);
+                try sel.append(t.gpa, @intCast(r));
+            }
+            try t.commit(columns, sel.items);
+        }
+    }
+
     /// Removes the rows with ids `n` and above, newest first (design D8 of
     /// in-memory-tables: an insert that fails takes its keys back out of
     /// a key index). Each is unlinked from its probe sequence by backward
@@ -458,4 +493,38 @@ test "GroupTable.truncate removes the newest rows and keeps the others findable"
     t.truncate(0);
     try testing.expectEqual(0, t.count());
     try testing.expectEqual(@as(?u32, null), t.find(&.{probe}, 0));
+}
+
+test "GroupTable.firstIn and addAll: a transaction's keys checked and merged" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const column_types = [_]SqlType{.varchar};
+    var committed = GroupTable.init(testing.allocator, &column_types);
+    defer committed.deinit();
+    var private = GroupTable.init(testing.allocator, &column_types);
+    defer private.deinit();
+    // Committed: k0 .. k9; private: two batches, k10 .. k14 and k15 .. k19.
+    var batch = try Vector.init(a, .varchar, 10);
+    var sel: [10]u16 = undefined;
+    for (0..10) |i| {
+        try batch.set(a, @intCast(i), .{ .varchar = try std.fmt.allocPrint(a, "a key longer than twelve: {d}", .{i}) });
+        sel[i] = @intCast(i);
+        _ = try committed.findOrInsert(&.{batch}, @intCast(i));
+    }
+    try committed.commit(&.{batch}, &sel);
+    for (0..2) |b| {
+        for (0..5) |i| {
+            try batch.set(a, @intCast(i), .{ .varchar = try std.fmt.allocPrint(a, "a key longer than twelve: {d}", .{10 + b * 5 + i}) });
+            _ = try private.findOrInsert(&.{batch}, @intCast(i));
+        }
+        try private.commit(&.{batch}, sel[0..5]);
+    }
+    try testing.expectEqual(@as(?u32, null), private.firstIn(&committed));
+    try committed.addAll(&private);
+    try testing.expectEqual(20, committed.count());
+    try testing.expectEqual(@as(?u32, 0), private.firstIn(&committed));
+    var probe = try Vector.init(a, .varchar, 1);
+    try probe.set(a, 0, .{ .varchar = "a key longer than twelve: 17" });
+    try testing.expectEqual(@as(?u32, 17), committed.find(&.{probe}, 0));
 }

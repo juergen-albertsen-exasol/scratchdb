@@ -97,6 +97,7 @@ pub fn runScript(gpa: std.mem.Allocator, script: []const u8, format: output.Form
     var db = session.Database.init(gpa, io.system, io.database);
     defer db.deinit();
     var s = db.session();
+    defer s.deinit();
     const statements = try session.splitScript(gpa, script);
     defer gpa.free(statements);
     // A blank line between printed results; LOAD prints nothing.
@@ -269,6 +270,7 @@ test "same result through the library and the CLI" {
     var db = session.Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
     var s = db.session();
+    defer s.deinit();
     var outcome = try s.execute("SELECT 1 + 2 AS three");
     defer outcome.deinit();
     const r = &outcome.result;

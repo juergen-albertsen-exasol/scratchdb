@@ -1,0 +1,200 @@
+# spec: openspec/specs/transactions/spec.md — Snapshot isolation
+
+# Scenario: Own inserts are visible
+statement ok
+CREATE TABLE own (a INTEGER)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO own VALUES (1), (2)
+
+query I
+SELECT count(*) FROM own
+----
+2
+
+statement ok
+COMMIT
+
+# Scenario: Later commits of others are invisible
+session a
+statement ok
+CREATE TABLE t (a INTEGER)
+
+session a
+statement ok
+INSERT INTO t VALUES (1), (2), (3)
+
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+INSERT INTO t VALUES (4), (5)
+
+session a
+query I
+SELECT count(*) FROM t
+----
+3
+
+session a
+statement ok
+COMMIT
+
+session a
+query I
+SELECT count(*) FROM t
+----
+5
+
+# Scenario: Tables created by others after BEGIN are invisible
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+CREATE TABLE late (a INTEGER)
+
+session a
+statement error Error \[binding\]: .*late
+SELECT * FROM late
+
+session a
+statement ok
+ROLLBACK
+
+session a
+query I
+SELECT count(*) FROM late
+----
+0
+
+# Scenario: Tables dropped by others stay readable
+session a
+statement ok
+CREATE TABLE gone (a INTEGER)
+
+session a
+statement ok
+INSERT INTO gone VALUES (1)
+
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+DROP TABLE gone
+
+session a
+query I
+SELECT a FROM gone
+----
+1
+
+session a
+statement ok
+COMMIT
+
+session a
+statement error Error \[binding\]: .*gone
+SELECT a FROM gone
+
+# Scenario: The snapshot is taken at BEGIN
+session a
+statement ok
+CREATE TABLE early (a INTEGER)
+
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+INSERT INTO early VALUES (1)
+
+session a
+query I
+SELECT count(*) FROM early
+----
+0
+
+session a
+statement ok
+COMMIT
+
+# A view created by another session after BEGIN is invisible.
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+CREATE VIEW lateview AS SELECT 1 AS one
+
+session a
+statement error Error \[binding\]: .*lateview
+SELECT * FROM lateview
+
+session a
+statement ok
+COMMIT
+
+session a
+query I
+SELECT one FROM lateview
+----
+1
+
+# A view in the snapshot reads the transaction's own inserts.
+statement ok
+CREATE TABLE base (x INTEGER)
+
+statement ok
+CREATE VIEW doubled AS SELECT x * 2 AS y FROM base
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO base VALUES (1), (2), (3)
+
+query I rowsort
+SELECT y FROM doubled
+----
+2
+4
+6
+
+session b
+query I
+SELECT count(*) FROM doubled
+----
+0
+
+# A correlated subquery and a self-join over the transaction's own rows.
+query II
+SELECT x, (SELECT count(*) FROM base b2 WHERE b2.x < b1.x) AS below FROM base b1 ORDER BY x
+----
+1 0
+2 1
+3 2
+
+query II
+SELECT l.x, r.x FROM base l JOIN base r ON r.x = l.x + 1 ORDER BY l.x
+----
+1 2
+2 3
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM doubled
+----
+0

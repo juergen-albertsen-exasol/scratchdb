@@ -1,0 +1,104 @@
+# spec: openspec/specs/transactions/spec.md — Failed statements in a transaction
+
+# Scenario: Earlier changes survive a failed statement
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement error Error \[constraint\]:
+INSERT INTO t VALUES (2), (1)
+
+statement error Error \[execution\]:
+SELECT 1 / 0
+
+statement error Error \[binding\]:
+CREATE TABLE t (b INTEGER)
+
+statement ok
+INSERT INTO t VALUES (3)
+
+statement ok
+COMMIT
+
+query I
+SELECT id FROM t ORDER BY id
+----
+1
+3
+
+# Scenario: Failed CREATE TABLE AS inside a transaction
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE a (i INTEGER)
+
+statement error Error \[execution\]:
+CREATE TABLE b AS SELECT 1 / 0 AS x
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM a
+----
+0
+
+statement error Error \[binding\]: .*"b"
+SELECT * FROM b
+
+# A failed CREATE OR REPLACE TABLE ... AS keeps the transaction's own
+# version of the table.
+statement ok
+CREATE TABLE r (v INTEGER)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO r VALUES (1)
+
+statement ok
+CREATE OR REPLACE TABLE r AS SELECT 2 AS w
+
+statement error Error \[execution\]:
+CREATE OR REPLACE TABLE r AS SELECT 1 / 0 AS z
+
+query I
+SELECT w FROM r
+----
+2
+
+statement ok
+COMMIT
+
+query I
+SELECT w FROM r
+----
+2
+
+# A failed insert whose key was free leaves the key insertable.
+statement ok
+CREATE TABLE k (id INTEGER PRIMARY KEY)
+
+statement ok
+BEGIN
+
+statement error Error \[execution\]:
+INSERT INTO k SELECT 10 / x FROM (VALUES (5), (0)) AS v(x)
+
+statement ok
+INSERT INTO k VALUES (2)
+
+statement ok
+COMMIT
+
+query I
+SELECT id FROM k
+----
+2

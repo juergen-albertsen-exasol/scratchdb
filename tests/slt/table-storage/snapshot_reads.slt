@@ -35,3 +35,42 @@ query IRI
 SELECT count(*), sum(n), count(DISTINCT n) FROM m
 ----
 6000 17997000 6000
+
+# Scenario: Insert during a scan
+session a
+statement ok
+CREATE TABLE s (a INTEGER)
+
+session a
+statement ok
+INSERT INTO s VALUES (1), (2), (3)
+
+session a
+statement ok
+BEGIN
+
+session a
+query I
+SELECT count(*) FROM s
+----
+3
+
+session b
+statement ok
+INSERT INTO s VALUES (4), (5)
+
+session a
+query I
+SELECT count(*) FROM s
+----
+3
+
+session a
+statement ok
+COMMIT
+
+session a
+query I
+SELECT count(*) FROM s
+----
+5

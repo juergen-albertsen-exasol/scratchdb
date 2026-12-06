@@ -1,0 +1,60 @@
+# spec: openspec/specs/transactions/spec.md — Transaction options are rejected
+
+# Scenario: Options and savepoints
+statement error Error \[binding\]: .*transaction
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+statement error Error \[binding\]: .*transaction
+START TRANSACTION READ ONLY
+
+statement error Error \[binding\]: .*transaction
+SAVEPOINT s
+
+statement error Error \[binding\]: .*transaction
+RELEASE SAVEPOINT s
+
+statement error Error \[binding\]: .*transaction
+ROLLBACK TO SAVEPOINT s
+
+statement error Error \[execution\]: .*no transaction
+COMMIT
+
+# More options
+statement error Error \[binding\]: .*transaction
+BEGIN READ WRITE
+
+statement error Error \[binding\]: .*transaction
+START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+
+statement error Error \[binding\]: .*transaction
+BEGIN DEFERRABLE
+
+statement error Error \[binding\]: .*transaction
+begin transaction not deferrable
+
+# Inside an open transaction the state stays as it was.
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement error Error \[binding\]: .*transaction
+RELEASE s
+
+statement error Error \[binding\]: .*transaction
+ROLLBACK TO s
+
+statement error Error \[binding\]: .*transaction
+SAVEPOINT s
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM t
+----
+1

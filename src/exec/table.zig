@@ -1,16 +1,17 @@
 //! Tables held in memory (design D2 of in-memory-tables): per table its
-//! columns, defaults, key indexes and current version. A
+//! columns, defaults and key indexes. Its rows are a version, which the
+//! catalog's snapshots list next to the table (design D1 of transactions),
+//! so that each snapshot sees the rows of its own point in time. A
 //! version is an immutable list of segments; a segment holds up to
 //! `batch_size` rows in the executor's vector layout, its strings and
 //! lists in its own arena, so a scan pushes it as a batch without copying.
-//! Versions and segments are reference counted: a statement holds the
-//! versions it bound until it ends, so it reads every table as of its
-//! start, and a dropped or replaced table's data lives until the last
-//! statement using it is done.
+//! Tables, versions and segments are reference counted: snapshots and
+//! statements hold what they read, and a dropped or replaced table's data
+//! lives until the last of them is done.
 //!
-//! Statements of one database run one at a time (step 8.1), so counts are
-//! plain integers; step 8.3 changes that. The catalog that holds tables is
-//! `catalog.zig`.
+//! Statements of one database run one at a time, under the database's
+//! lock (design D6 of transactions), so counts are plain integers. The
+//! catalog that holds tables is `catalog.zig`.
 const std = @import("std");
 const types = @import("../types.zig");
 const vector = @import("vector.zig");
@@ -144,14 +145,20 @@ pub const Table = struct {
     name: []const u8,
     columns: []Column,
     defaults: []?[]const u8,
+    /// Each key's index holds the keys of the newest committed version
+    /// (design D4 of transactions); while the table is private to the
+    /// transaction that created it, the keys of that transaction's rows.
     keys: []Key,
-    current: *Version,
+    /// False until the transaction that created the table commits: until
+    /// then inserts go straight into the key indexes.
+    committed: bool = false,
+    refs: u32 = 1,
 
     /// An empty table as `def` says (copied).
     pub fn create(gpa: std.mem.Allocator, def: Definition) error{OutOfMemory}!*Table {
         const t = try gpa.create(Table);
         errdefer gpa.destroy(t);
-        t.* = .{ .arena = .init(gpa), .name = undefined, .columns = undefined, .defaults = undefined, .keys = &.{}, .current = undefined };
+        t.* = .{ .arena = .init(gpa), .name = undefined, .columns = undefined, .defaults = undefined, .keys = &.{} };
         errdefer t.arena.deinit();
         const a = t.arena.allocator();
         t.name = try a.dupe(u8, def.name);
@@ -166,15 +173,22 @@ pub const Table = struct {
             k.* = .{ .primary = kd.primary, .columns = try a.dupe(u16, kd.columns), .index = .init(gpa, key_types) };
         }
         t.keys = keys;
-        t.current = try Version.create(gpa, &.{});
         return t;
     }
 
-    pub fn destroy(t: *Table, gpa: std.mem.Allocator) void {
-        t.current.release(gpa);
+    fn destroy(t: *Table, gpa: std.mem.Allocator) void {
         for (t.keys) |*k| k.index.deinit();
         t.arena.deinit();
         gpa.destroy(t);
+    }
+
+    pub fn retain(t: *Table) void {
+        t.refs += 1;
+    }
+
+    pub fn release(t: *Table, gpa: std.mem.Allocator) void {
+        t.refs -= 1;
+        if (t.refs == 0) t.destroy(gpa);
     }
 
     pub fn columnTypes(t: *const Table, a: std.mem.Allocator) error{OutOfMemory}![]SqlType {
@@ -182,26 +196,49 @@ pub const Table = struct {
         for (out, t.columns) |*o, c| o.* = c.type;
         return out;
     }
-
-    /// Makes the rows of `built` visible (design D2): a new version of the
-    /// old one's segments and the new ones, the old version released.
-    /// Consumes `built`'s segments.
-    pub fn publish(t: *Table, gpa: std.mem.Allocator, built: *Built) error{OutOfMemory}!void {
-        if (built.segments.items.len == 0) return built.deinit(gpa);
-        const old = t.current.segments;
-        const kept = if (built.replaces_last) old[0 .. old.len - 1] else old;
-        const all = try gpa.alloc(*Segment, kept.len + built.segments.items.len);
-        defer gpa.free(all);
-        @memcpy(all[0..kept.len], kept);
-        @memcpy(all[kept.len..], built.segments.items);
-        const v = try Version.create(gpa, all);
-        for (kept) |s| s.retain();
-        built.segments.clearRetainingCapacity();
-        built.deinit(gpa);
-        t.current.release(gpa);
-        t.current = v;
-    }
 };
+
+/// The version after `old` with the rows of `built` (design D2 of
+/// in-memory-tables): `old`'s segments and the new ones. Consumes
+/// `built`'s segments; `old` stays as it is.
+pub fn extend(gpa: std.mem.Allocator, old: *const Version, built: *Built) error{OutOfMemory}!*Version {
+    const kept = if (built.replaces_last) old.segments[0 .. old.segments.len - 1] else old.segments;
+    const all = try gpa.alloc(*Segment, kept.len + built.segments.items.len);
+    defer gpa.free(all);
+    @memcpy(all[0..kept.len], kept);
+    @memcpy(all[kept.len..], built.segments.items);
+    const v = try Version.create(gpa, all);
+    for (kept) |seg| seg.retain();
+    built.segments.clearRetainingCapacity();
+    built.deinit(gpa);
+    return v;
+}
+
+/// The version of `onto`'s rows followed by the rows of `from` from row
+/// `offset` on (design D5 of transactions: a commit's rows rebased onto
+/// rows committed meanwhile). A partly filled last segment of `onto` is
+/// copied and filled up, so the table does not fragment.
+pub fn rebase(gpa: std.mem.Allocator, onto: *const Version, from: *const Version, offset: u64, column_types: []const SqlType) error{OutOfMemory}!*Version {
+    var built: Built = .{};
+    defer built.deinit(gpa);
+    var skip = offset;
+    for (from.segments) |src| {
+        if (skip >= src.len) {
+            skip -= src.len;
+            continue;
+        }
+        var at: u32 = @intCast(skip);
+        skip = 0;
+        while (at < src.len) {
+            const target = try built.room(gpa, onto, column_types);
+            const take = @min(vector.batch_size - target.len, src.len - at);
+            try target.append(src.columns, at, take);
+            at += take;
+            built.rows += take;
+        }
+    }
+    return extend(gpa, onto, &built);
+}
 
 /// The private result of an insert (design D7): new segments, the first
 /// one possibly starting with a copy of the table's partly filled last
@@ -213,8 +250,110 @@ pub const Built = struct {
     replaces_last: bool = false,
 
     pub fn deinit(b: *Built, gpa: std.mem.Allocator) void {
-        for (b.segments.items) |s| s.release(gpa);
+        for (b.segments.items) |seg| seg.release(gpa);
         b.segments.deinit(gpa);
         b.* = .{};
     }
+
+    /// The segment new rows go into: the last one, or a new one when it is
+    /// full. The first new segment starts with a copy of `onto`'s partly
+    /// filled last segment (copy-on-write, design D2 of in-memory-tables).
+    pub fn room(b: *Built, gpa: std.mem.Allocator, onto: *const Version, column_types: []const SqlType) error{OutOfMemory}!*Segment {
+        if (b.segments.items.len > 0 and !b.segments.items[b.segments.items.len - 1].full()) {
+            return b.segments.items[b.segments.items.len - 1];
+        }
+        const seg = try Segment.create(gpa, column_types);
+        b.segments.append(gpa, seg) catch |err| {
+            seg.release(gpa);
+            return err;
+        };
+        const old = onto.segments;
+        if (b.segments.items.len == 1 and old.len > 0 and !old[old.len - 1].full()) {
+            const last = old[old.len - 1];
+            try seg.append(last.columns, 0, last.len);
+            b.replaces_last = true;
+        }
+        return seg;
+    }
 };
+
+const testing = std.testing;
+
+/// A version of `n` rows of one `INTEGER` column, `first ..`.
+fn intVersion(gpa: std.mem.Allocator, first: i64, n: u32) !*Version {
+    const empty = try Version.create(gpa, &.{});
+    defer empty.release(gpa);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var built: Built = .{};
+    defer built.deinit(gpa);
+    var col = try Vector.init(a, .integer, vector.batch_size);
+    var done: u32 = 0;
+    while (done < n) {
+        const take = @min(vector.batch_size, n - done);
+        for (0..take) |i| try col.set(a, @intCast(i), .{ .int = first + done + @as(i64, @intCast(i)) });
+        var at: u32 = 0;
+        while (at < take) {
+            const seg = try built.room(gpa, empty, &.{.integer});
+            const k = @min(vector.batch_size - seg.len, take - at);
+            try seg.append(&.{col}, at, k);
+            at += k;
+        }
+        done += take;
+    }
+    built.rows = n;
+    return extend(gpa, empty, &built);
+}
+
+fn expectRows(v: *const Version, want: []const i64) !void {
+    var k: usize = 0;
+    for (v.segments) |seg| {
+        for (0..seg.len) |i| {
+            try testing.expectEqual(want[k], seg.columns[0].get(@intCast(i)).int);
+            k += 1;
+        }
+    }
+    try testing.expectEqual(want.len, k);
+    try testing.expectEqual(want.len, v.rows);
+}
+
+test "rebase refills a partly filled last segment across a segment boundary" {
+    const gpa = testing.allocator;
+    const onto = try intVersion(gpa, 0, 2000);
+    defer onto.release(gpa);
+    // The transaction's version: 10 rows it saw, then 100 of its own.
+    const mine = try intVersion(gpa, 10_000, 110);
+    defer mine.release(gpa);
+    const v = try rebase(gpa, onto, mine, 10, &.{.integer});
+    defer v.release(gpa);
+    try testing.expectEqual(2, v.segments.len);
+    try testing.expectEqual(vector.batch_size, v.segments[0].len);
+    var want: [2100]i64 = undefined;
+    for (want[0..2000], 0..) |*w, i| w.* = @intCast(i);
+    for (want[2000..], 0..) |*w, i| w.* = 10_010 + @as(i64, @intCast(i));
+    try expectRows(v, &want);
+    // `onto` is unchanged.
+    try testing.expectEqual(2000, onto.rows);
+    try testing.expectEqual(1, onto.segments.len);
+}
+
+test "rebase of no rows, and onto an exactly full last segment" {
+    const gpa = testing.allocator;
+    const onto = try intVersion(gpa, 0, vector.batch_size);
+    defer onto.release(gpa);
+    const mine = try intVersion(gpa, 100, 5);
+    defer mine.release(gpa);
+    const same = try rebase(gpa, onto, mine, 5, &.{.integer});
+    defer same.release(gpa);
+    try testing.expectEqual(1, same.segments.len);
+    try testing.expect(same.segments[0] == onto.segments[0]);
+    const v = try rebase(gpa, onto, mine, 2, &.{.integer});
+    defer v.release(gpa);
+    // The full segment is shared, the new rows start a segment of their own.
+    try testing.expectEqual(2, v.segments.len);
+    try testing.expect(v.segments[0] == onto.segments[0]);
+    try testing.expectEqual(3, v.segments[1].len);
+    try testing.expectEqual(102, v.segments[1].columns[0].get(0).int);
+    try testing.expectEqual(vector.batch_size + 3, v.rows);
+}

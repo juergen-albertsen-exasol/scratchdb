@@ -108,8 +108,8 @@ flowchart TD
 | `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (own LZ4 block and Brotli decoders among them; Brotli's static dictionary embedded compressed, unpacked once per `Database`), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values) | vectors, plans, SQL |
 | `fs` | Opening files, reading byte ranges, expanding glob patterns | Parquet, SQL; the seam for object storage (step 24) and the byte cache (step 14) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
-| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes), the catalog of schemas, tables and views (`catalog.zig`) and the insert sink (`insert.zig`) | SQL text, sessions |
-| `session` | `Database` (allocator, I/O, extensions, zones, default settings, the catalog) and `Session` (its settings, `execute`); `SET`/`SHOW`/`RESET` (`settings.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
+| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), and the insert sink (`insert.zig`) | SQL text, sessions |
+| `session` | `Database` (allocator, I/O, extensions, zones, default settings, the catalog's current snapshot, the lock) and `Session` (its settings, its open transaction, `execute`); transactions (`transaction.zig`); `SET`/`SHOW`/`RESET` (`settings.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode (the only platform code there) | engine internals |
 | `extension` | The C boundary to extensions (`abi`: function table, Arrow C Data Interface) and the Zig wrapper extension authors use | the engine (a leaf like `types`) |
 | `slt` | The `.slt` parser, a small regex matcher for error expectations, the runner | engine internals (uses the public `scratchdb` module) |
@@ -135,23 +135,29 @@ sequenceDiagram
     I->>I: session.splitScript (split at semicolons)
     loop each statement
         I->>S: execute(text)
+        S->>S: take the database's lock (one statement at a time)
         S->>P: parse into AST (statement arena)
-        alt LOAD 'path'
+        alt BEGIN / COMMIT / ROLLBACK
+            S->>S: session/transaction: open, commit (validate, merge, publish) or discard
+        else LOAD 'path'
             S->>S: session/extensions: dlopen, build id, init
         else SET / SHOW / RESET
             S->>S: session/settings: the session's settings
-        else DROP TABLE / DROP VIEW / CREATE SCHEMA / DROP SCHEMA
-            S->>S: change the catalog
+        else any other statement
+            S->>S: in the open transaction, or one of its own (autocommit)
+        end
+        alt DROP TABLE / DROP VIEW / CREATE SCHEMA / DROP SCHEMA
+            S->>S: a new working snapshot of the catalog
         else CREATE VIEW
             S->>B: bind the query once (errors, column names)
-            S->>S: store the query's text in the catalog
+            S->>S: store the query's text in a new working snapshot
         else CREATE TABLE / INSERT
             S->>B: bind the definition, the rows' query
             B-->>S: table definition, insert plan
             S->>X: pipeline.run into the insert sink
-            X-->>S: new segments, published as the table's next version
+            X-->>S: new segments: the table's next version, in a new working snapshot
         else query
-            S->>S: read the clock once; take the session's zone
+            S->>S: the transaction's clock; the session's zone
             S->>B: bind(AST, function registry, zone, start)
             B->>F: glob paths, read footers only
             F-->>B: schemas, statistics
@@ -161,6 +167,7 @@ sequenceDiagram
             X->>R: push batches (≤ 2,048 rows)
             R-->>X: Flow (more | stop)
         end
+        S->>S: failed: back to the statement's starting snapshot; autocommit: commit
         S-->>I: Outcome: Result or Failure
     end
 ```
@@ -169,13 +176,16 @@ sequenceDiagram
   byte span of its text, so column names and error messages quote the SQL
   as written. The statement kinds are queries, `CREATE TABLE`, `INSERT`,
   `DROP TABLE`, `CREATE VIEW`, `DROP VIEW`, `CREATE SCHEMA`, `DROP
-  SCHEMA`, `LOAD`, and `SET`, `SHOW` and `RESET` of a setting. Table and
+  SCHEMA`, `LOAD`, `SET`, `SHOW` and `RESET` of a setting, and the
+  transaction statements (`BEGIN`, `COMMIT`, `ROLLBACK` and their
+  synonyms). Table and
   view names take up to three parts (`catalog.schema.name`), column
   references up to four.
 - **Settings** (`src/session/settings.zig`): a `Session` keeps its settings
   (today the time zone) between statements; `SET`, `SHOW` and `RESET` are
-  run by the session without binding. A query reads the clock once and
-  takes the session's zone; both travel with it (binder `Env`, pipeline
+  run by the session without binding, outside transactions. A query takes
+  its transaction's clock (read at `BEGIN`, or when an autocommit
+  statement starts) and the session's zone; both travel with it (binder `Env`, pipeline
   `Env`, `eval.Context`, the `Result`), so every part of a statement sees
   one instant and one zone, and clock functions are folded at bind time.
 - **Bind** (`src/plan/`): resolves names, types every expression, inserts
@@ -433,28 +443,37 @@ and are fuzz-tested.
 
 ## Tables
 
-Tables live in memory until step 10.2 stores them. `Database.catalog`
-(`exec/catalog.zig`, a `Catalog`), shared by all sessions of the database,
-is the one catalog `scratchdb`: a list of `Schema`s, starting with `public`
-(which cannot be dropped). A schema holds `Table`s and `View`s in one
-namespace (names case-insensitive, spelling kept). A `Table`
-(`exec/table.zig`) has columns, defaults kept as SQL text, `PRIMARY
-KEY`/`UNIQUE` keys with a hash index each, and the current `Version`; a
-`View` has its query's text and its column list.
+Tables live in memory until step 10.2 stores them. The catalog
+(`exec/catalog.zig`), shared by all sessions of the database, is the one
+catalog `scratchdb`: a list of schemas, starting with `public` (which
+cannot be dropped). A schema holds tables and views in one namespace
+(names case-insensitive, spelling kept). A `Table` (`exec/table.zig`) has
+columns, defaults kept as SQL text, and `PRIMARY KEY`/`UNIQUE` keys with
+a hash index each; a `View` has its query's text and its column list.
+
+The catalog is a `Snapshot`: an immutable, reference-counted value of all
+schemas, and per schema its entries, each a table with the `Version` of
+its rows, or a view. A change builds a new snapshot that shares every
+schema it leaves alone (copy-on-write); `Database.current` is the last
+committed one. A transaction (`session/transaction.zig`) keeps the
+snapshot it began on (`base`) and its own working snapshot (`work`).
 
 ```mermaid
 flowchart LR
-    catalog[Catalog<br/>scratchdb] --> public[Schema<br/>public]
-    catalog --> other[Schema<br/>sales, ...]
+    current[Database.current<br/>Snapshot] --> public[Schema<br/>public]
+    current --> other[Schema<br/>sales, ...]
+    work[a transaction's work<br/>Snapshot] --> public2[Schema<br/>public, copied]
+    work --> other
     public --> view[View<br/>query text,<br/>column list]
-    public --> table[Table<br/>columns, defaults,<br/>key indexes]
-    table --> current[current Version]
-    current --> s1[Segment<br/>2,048 rows]
-    current --> s2[Segment<br/>2,048 rows]
-    current --> s3[Segment<br/>partly filled]
-    held[Version held by<br/>a running statement] --> s1
-    held --> s2
-    held --> s0[old last segment]
+    public --> e1[Entry: Table + Version]
+    public2 --> view
+    public2 --> e2[Entry: Table + newer Version]
+    e1 --> table[Table<br/>columns, defaults,<br/>committed key indexes]
+    e2 --> table
+    e1 --> s1[Segment<br/>2,048 rows]
+    e1 --> s0[Segment<br/>partly filled]
+    e2 --> s1
+    e2 --> s3[Segment<br/>refilled copy]
 ```
 
 - **Versions and segments.** A version is an immutable list of segments;
@@ -462,19 +481,31 @@ flowchart LR
   with its strings and list elements in its own arena. Both are reference
   counted. A table scan pushes each segment as a batch over its own
   vectors, without copying (operators never write into incoming batches).
-- **Snapshot reads.** Binding a table reference retains its current
-  version for the statement, so a statement reads every table as of its
-  start, also one that it inserts into or that a later statement drops.
+- **Snapshot reads.** Binding a table reference retains the table and
+  the version its transaction's working snapshot lists, so a statement
+  reads every table as of its start, also one that it inserts into or
+  that a later statement drops; a transaction reads the catalog as of
+  its `BEGIN` plus its own changes.
 - **Inserting.** `INSERT` and `CREATE TABLE ... AS` run their query into
   the insert sink (`exec/insert.zig`): per batch it checks `NOT NULL`, then
-  each key against its index (adding the new keys), and copies the rows
-  into private segments; the first one starts with a copy of the table's
-  partly filled last segment (copy-on-write). On success the sink
-  publishes a new version (old full segments shared, new ones appended);
-  on failure it frees its segments and truncates the key indexes to their
-  size before the statement, so a statement takes effect completely or
-  not at all. `CREATE TABLE ... AS` builds its table privately and puts it
-  into the catalog only when its rows are in.
+  each key (against the committed index, then adding it to the
+  transaction's private index; for a table the transaction created, its
+  own index), and copies the rows into private segments; the first one
+  starts with a copy of the version's partly filled last segment
+  (copy-on-write). On success the new version (old full segments shared,
+  new ones appended) goes into a new working snapshot; on failure the
+  segments are freed and the key indexes truncated to their size before
+  the statement, so a statement takes effect completely or not at all.
+  `CREATE TABLE ... AS` builds its table privately and puts it into the
+  snapshot only when its rows are in.
+- **Commit.** Under the lock, a transaction whose `base` is still current
+  publishes `work` as it is (always so for autocommit). Otherwise the
+  changes from `base` to `work` (schemas by identity, entries by name)
+  are validated against the current snapshot, where a change that cannot
+  be combined is a `conflict`, and replayed onto it; rows inserted into a
+  table that others inserted into meanwhile are appended after theirs.
+  The private keys are then checked against the committed indexes (a
+  duplicate is a `constraint` failure) and added to them.
 - **Names.** The session resolves a name through `Env.tables`: an
   unknown catalog or schema, a table (its version retained) or a view
   (its text copied into the statement). Unqualified names mean `public`,
@@ -492,9 +523,10 @@ flowchart LR
   produce exactly the table's columns: listed values converted by the
   assignment rules (as explicit casts), defaults parsed and bound again
   from their text by each `INSERT`, `NULL` for the rest.
-- **One writer.** Statements of a database run one at a time, so
-  reference counts are plain integers and key indexes sit outside
-  versions; transactions (step 8.3) change both.
+- **One statement at a time.** `Session.execute` holds the database's
+  lock for the whole statement, so sessions on several threads interleave
+  statement by statement, reference counts are plain integers, and the
+  committed key indexes sit on the tables, outside versions.
 
 ## Memory and lifetimes
 
@@ -508,7 +540,8 @@ flowchart LR
 | Extension registry, `dlopen` handles | accounting allocator | the `Database` closes |
 | Loaded time zones (`types.Zones`) | the backing allocator (the zones are set up before the `Database` has its final address; a zone is a few KiB) | the `Database` closes |
 | Interned list types (`types.ListTypes`) | the backing allocator (as the zones) | the `Database` closes |
-| Table segments (rows, strings, list elements), versions, key indexes, table definitions | the database's accounting allocator (a segment's arena over it) | the last version that lists the segment is released: the table is dropped or replaced, or a later version no longer lists it, and no statement holds an older one |
+| Catalog snapshots, schemas, tables, views; table segments (rows, strings, list elements), versions, key indexes, table definitions | the database's accounting allocator (a segment's arena over it) | nothing references them any more: snapshots hold schemas, schemas hold tables, views and versions, versions hold segments; the current snapshot, open transactions (`base`, `work`) and running statements hold snapshots or versions |
+| A transaction and its private key indexes | accounting allocator | `COMMIT`, `ROLLBACK`, or the end of the session (or of the statement, for autocommit) |
 
 The accounting allocator counts every byte that will count against
 `memory_limit`; step 13 adds the limit and spilling, step 14 turns memory
@@ -520,8 +553,8 @@ strings, since anything else would allocate.
 Every layer fills a `types.Diagnostic` (category, message, optional hint)
 and returns `error.Sql`; the session turns it into a `Failure`, and
 interfaces render `Error [<category>]: <message>`. The categories are
-`syntax`, `binding`, `type`, `execution`, `io`, `constraint`, `resources`
-and `internal`. Input from SQL, files or extensions never reaches a panic:
+`syntax`, `binding`, `type`, `execution`, `io`, `constraint`, `conflict`
+(a concurrent transaction's change: retry), `resources` and `internal`. Input from SQL, files or extensions never reaches a panic:
 that is a bug.
 
 ## Extensions
@@ -567,7 +600,6 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 8.3 | Transactions | the catalog in `exec/catalog.zig` and the tables' versions become per transaction (reference counts become atomic, the key index needs versions or a check at commit) |
 | 9 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |
 | 10.1–10.3 | Persistent tables, DML | data directory with Iceberg metadata, write-ahead log, persisted settings, config file; `fs` writes; table segments become a cache of Parquet data, the insert sink writes through the log |
 | 12 | Settings and introspection | more settings in `session/settings.zig` (`SET GLOBAL`, `SHOW ALL`), system table functions, through `session` |

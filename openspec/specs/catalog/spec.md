@@ -12,7 +12,8 @@ themselves are specified in `table-storage`. `information_schema`,
 ### Requirement: Shared database
 All sessions of one database SHALL share its catalog: tables, views and
 schemas created in any session SHALL be visible to every session of that
-database. Settings changed with `SET` SHALL remain per session.
+database as soon as the statement creating them commits (at once outside a
+transaction, at `COMMIT` inside one; capability `transactions`). Settings changed with `SET` SHALL remain per session.
 
 #### Scenario: Table visible in another session
 - **WHEN** session A executes `CREATE TABLE shared (a INTEGER)` and `INSERT INTO shared VALUES (1)`, and session B of the same database executes `SELECT a FROM shared`

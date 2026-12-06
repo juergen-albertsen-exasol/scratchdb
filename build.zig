@@ -221,6 +221,13 @@ pub fn build(b: *std.Build) void {
     error_check.addCheck(.{ .expect_stderr_match = "Error [syntax]:" });
     error_check.expectExitCode(1);
     unit_step.dependOn(&error_check.step);
+    // transactions spec, "A CLI script without COMMIT": the open
+    // transaction is rolled back when the script ends, without an error.
+    const open_transaction_check = b.addRunArtifact(exe);
+    open_transaction_check.addArgs(&.{ "-c", "BEGIN; CREATE TABLE t (a INTEGER); SELECT 1 AS one", "--format", "csv" });
+    open_transaction_check.expectStdOutEqual("one\n1\n");
+    open_transaction_check.expectExitCode(0);
+    unit_step.dependOn(&open_transaction_check.step);
     const usage_check = b.addRunArtifact(exe);
     usage_check.addArg("--no-such-flag");
     usage_check.addCheck(.{ .expect_stderr_match = "--no-such-flag" });

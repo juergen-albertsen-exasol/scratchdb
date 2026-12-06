@@ -71,9 +71,10 @@ const reserved = [_][]const u8{
 /// Statements and clauses later roadmap steps add; reported as "not
 /// supported yet" rather than as a bare syntax error.
 const later_statements = [_][]const u8{
-    "create", "insert", "update",   "delete",    "drop",    "alter", "copy",    "describe", "begin",      "start",
-    "commit", "end",    "rollback", "savepoint", "release", "abort", "explain", "attach",   "checkpoint",
+    "create", "insert", "update", "delete", "drop", "alter", "copy", "describe", "explain", "attach", "checkpoint",
 };
+/// Words that open a transaction option after `BEGIN`/`START TRANSACTION`.
+const transaction_options = [_][]const u8{ "isolation", "read", "deferrable", "not" };
 /// Words after `SHOW` that a later step gives a meaning (step 12).
 const later_show = [_][]const u8{ "all", "tables", "databases", "schemas", "columns", "functions", "views", "create" };
 const set_operators = [_][]const u8{ "union", "intersect", "except" };
@@ -175,6 +176,9 @@ const Parser = struct {
         if (p.isKeyword(first, "create")) return p.create();
         if (p.isKeyword(first, "insert")) return .{ .insert = try p.insert() };
         if (p.isKeyword(first, "drop")) return p.drop();
+        if (first.kind == .identifier and isOneOf(first.text(p.source), &transaction_words)) {
+            return .{ .transaction = try p.transaction() };
+        }
         if (first.kind == .identifier and isOneOf(first.text(p.source), &later_statements)) {
             return p.fail(first.start, "{s} statements are not supported yet", .{try upper(p.arena, first.text(p.source))});
         }
@@ -185,6 +189,51 @@ const Parser = struct {
         const q = try p.query();
         if (p.peek().kind != .eof) return p.unexpected();
         return .{ .query = q };
+    }
+
+    const transaction_words = [_][]const u8{ "begin", "start", "commit", "end", "rollback", "abort", "savepoint", "release" };
+
+    /// A transaction statement (design D8 of transactions). None of its
+    /// words is reserved: they are read only as a statement's first word.
+    fn transaction(p: *Parser) Error!ast.Transaction {
+        const first = p.advance();
+        const word = first.text(p.source);
+        var kind: ast.Transaction.Kind = undefined;
+        if (std.ascii.eqlIgnoreCase(word, "savepoint")) {
+            _ = try p.expect(.identifier);
+            return p.endTransaction(.{ .kind = .unsupported, .what = "SAVEPOINT" });
+        } else if (std.ascii.eqlIgnoreCase(word, "release")) {
+            _ = p.eatKeyword("savepoint");
+            _ = try p.expect(.identifier);
+            return p.endTransaction(.{ .kind = .unsupported, .what = "RELEASE SAVEPOINT" });
+        } else if (std.ascii.eqlIgnoreCase(word, "start")) {
+            try p.expectKeyword("transaction");
+            kind = .begin;
+        } else {
+            kind = if (std.ascii.eqlIgnoreCase(word, "begin"))
+                .begin
+            else if (std.ascii.eqlIgnoreCase(word, "commit") or std.ascii.eqlIgnoreCase(word, "end"))
+                .commit
+            else
+                .rollback;
+            if (!p.eatKeyword("transaction")) _ = p.eatKeyword("work");
+        }
+        if (kind == .begin and p.peek().kind == .identifier and isOneOf(p.peek().text(p.source), &transaction_options)) {
+            // The options are read, then refused as a whole.
+            while (p.peek().kind == .identifier or p.peek().kind == .comma) _ = p.advance();
+            return p.endTransaction(.{ .kind = .unsupported, .what = "transaction options" });
+        }
+        if (kind == .rollback and p.eatKeyword("to")) {
+            _ = p.eatKeyword("savepoint");
+            _ = try p.expect(.identifier);
+            return p.endTransaction(.{ .kind = .unsupported, .what = "ROLLBACK TO SAVEPOINT" });
+        }
+        return p.endTransaction(.{ .kind = kind });
+    }
+
+    fn endTransaction(p: *Parser, t: ast.Transaction) Error!ast.Transaction {
+        if (p.peek().kind != .eof) return p.unexpected();
+        return t;
     }
 
     /// `SET [GLOBAL] name {= | TO} {expr | DEFAULT}`, `SET TIME ZONE {expr |
@@ -2514,6 +2563,45 @@ test "syntax errors" {
     try expectSyntaxError("SELECT x IS 1", "syntax error at or near \"1\"");
 }
 
+test "transaction statements; their words stay names elsewhere (design D8 of transactions)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { []const u8, ast.Transaction.Kind, []const u8 }{
+        .{ "BEGIN", .begin, "" },
+        .{ "begin transaction", .begin, "" },
+        .{ "Begin Work", .begin, "" },
+        .{ "START TRANSACTION", .begin, "" },
+        .{ "COMMIT", .commit, "" },
+        .{ "COMMIT WORK", .commit, "" },
+        .{ "END TRANSACTION", .commit, "" },
+        .{ "end work", .commit, "" },
+        .{ "ROLLBACK", .rollback, "" },
+        .{ "ABORT TRANSACTION", .rollback, "" },
+        .{ "BEGIN ISOLATION LEVEL SERIALIZABLE", .unsupported, "transaction options" },
+        .{ "START TRANSACTION READ ONLY", .unsupported, "transaction options" },
+        .{ "START TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ WRITE", .unsupported, "transaction options" },
+        .{ "BEGIN NOT DEFERRABLE", .unsupported, "transaction options" },
+        .{ "SAVEPOINT s", .unsupported, "SAVEPOINT" },
+        .{ "RELEASE s", .unsupported, "RELEASE SAVEPOINT" },
+        .{ "RELEASE SAVEPOINT s", .unsupported, "RELEASE SAVEPOINT" },
+        .{ "ROLLBACK TO s", .unsupported, "ROLLBACK TO SAVEPOINT" },
+        .{ "ROLLBACK WORK TO SAVEPOINT s", .unsupported, "ROLLBACK TO SAVEPOINT" },
+    };
+    for (cases) |case| {
+        const t = (try parseStatement(arena, case[0])).transaction;
+        try testing.expectEqual(case[1], t.kind);
+        try testing.expectEqualStrings(case[2], t.what);
+    }
+    try expectSyntaxError("START", "syntax error at end of input");
+    try expectSyntaxError("START WORK", "syntax error at or near \"WORK\"");
+    try expectSyntaxError("COMMIT 1", "syntax error at or near \"1\"");
+    try expectSyntaxError("BEGIN foo", "syntax error at or near \"foo\"");
+    try expectSyntaxError("SAVEPOINT", "syntax error at end of input");
+    _ = (try parseStatement(arena, "SELECT 1 AS \"end\", 2 AS abort, begin FROM commit")).query;
+    _ = (try parseStatement(arena, "SELECT CASE WHEN true THEN 1 END AS rollback")).query;
+}
+
 fn parseStatement(arena: std.mem.Allocator, source: []const u8) !ast.Statement {
     var failure: Failure = .{};
     return parse(arena, source, &failure) catch |err| {
@@ -3584,6 +3672,7 @@ test "fuzz: splitting and parsing never panic or leak" {
         "SELECT X'AB01', x'', X'ABC', X'GG', x 'a', X'0a' || X'0B'; SELECT X'AB",
         "LOAD 'x'",
         "LOAD x",
+        "BEGIN; END WORK; ROLLBACK TO SAVEPOINT s; START TRANSACTION READ ONLY; START; COMMIT x",
         "SELECT DISTINCT x, y FROM (VALUES (1, 'a') ORDER BY 1 DESC NULLS FIRST LIMIT 2) AS t ORDER BY y ASC NULLS LAST, 1 LIMIT ALL OFFSET 1",
         "VALUES (1) OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY",
         "SELECT x FROM t WHERE x NOT BETWEEN 1 AND 2 AND y IN (1, 'a', NULL) OR NOT z NOT IN (3)",

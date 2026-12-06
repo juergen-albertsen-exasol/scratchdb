@@ -8,9 +8,10 @@ or `DEFAULT VALUES`, with assignment conversions to the column types and
 defaults evaluated per insert; constraints checked on every insert;
 statements that take effect completely or not at all and read every table
 as of their start; `CREATE TABLE ... AS`; `DROP TABLE`. Tables last as long
-as the process (storing them comes with step 10.2); schemas and views,
-transactions, and the scenarios that need several sessions are still in
-`openspec/reference/table-storage`.
+as the process (storing them comes with step 10.2). Schemas and views are
+in `catalog`, transactions in `transactions`; the `DESCRIBE` scenario of
+"Create a table" is still in `openspec/reference/table-storage` (step
+12).
 ## Requirements
 ### Requirement: Create a table
 The system SHALL create an empty table with `CREATE [OR REPLACE] TABLE [IF
@@ -314,13 +315,24 @@ would replace unchanged.
 - **WHEN** `CREATE TABLE t (a INTEGER)`, `INSERT INTO t VALUES (1)`, `CREATE OR REPLACE TABLE t AS SELECT 1 / 0 AS b` and `SELECT * FROM t` are executed
 - **THEN** the replace fails with category `execution` and the select returns column `a` and row `(1)`
 
+#### Scenario: Concurrent inserts lose nothing
+- **WHEN** a table `t (a INTEGER)` exists and 10 sessions of one database, each on its own thread, each insert 100 rows into `t` with 100 single-row `INSERT` statements at the same time
+- **THEN** every insert succeeds and `SELECT count(*) FROM t` returns `1000`
+
 ### Requirement: Snapshot reads
 A statement SHALL read each table as it was when the statement started;
-rows the statement inserts SHALL NOT be visible to its own reads.
+rows the statement inserts SHALL NOT be visible to its own reads. Inside a
+transaction, a statement SHALL read each table as it was when the
+transaction began, together with the rows the transaction's earlier
+statements inserted (capability `transactions`).
 
 #### Scenario: Insert from the same table
 - **WHEN** `CREATE TABLE t (a INTEGER)`, `INSERT INTO t VALUES (1), (2)`, `INSERT INTO t SELECT a + 10 FROM t` and `SELECT a FROM t ORDER BY a` are executed
 - **THEN** the second insert returns `count = 2` and the rows are `1`, `2`, `11`, `12`
+
+#### Scenario: Insert during a scan
+- **WHEN** session A executes `CREATE TABLE t (a INTEGER)`, `INSERT INTO t VALUES (1), (2), (3)`, `BEGIN` and `SELECT count(*) FROM t`; session B executes `INSERT INTO t VALUES (4), (5)`; session A executes `SELECT count(*) FROM t`, `COMMIT` and `SELECT count(*) FROM t`
+- **THEN** session A gets `3`, `3`, then `5`
 
 ### Requirement: Create a table from a query
 `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] <name> AS <query>` SHALL create a

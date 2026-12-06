@@ -1,0 +1,233 @@
+# spec: openspec/specs/transactions/spec.md — Transactional DDL
+
+# Scenario: ROLLBACK undoes CREATE
+statement ok
+BEGIN
+
+statement ok
+CREATE SCHEMA s
+
+statement ok
+CREATE TABLE s.x (i INTEGER)
+
+statement ok
+CREATE VIEW v AS SELECT 1 AS one
+
+statement ok
+INSERT INTO s.x VALUES (1)
+
+query I
+SELECT i FROM s.x
+----
+1
+
+statement ok
+ROLLBACK
+
+statement error Error \[binding\]: .*s
+SELECT * FROM s.x
+
+statement error Error \[binding\]: .*v
+SELECT * FROM v
+
+# Scenario: ROLLBACK undoes DROP and REPLACE
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement ok
+CREATE TABLE u (b INTEGER)
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE t
+
+statement ok
+CREATE OR REPLACE TABLE u AS SELECT 'x' AS c
+
+query T
+SELECT c FROM u
+----
+x
+
+statement ok
+ROLLBACK
+
+query I
+SELECT a FROM t
+----
+1
+
+query I
+SELECT * FROM u
+----
+
+statement error Error \[binding\]: .*c
+SELECT c FROM u
+
+# Scenario: Uncommitted DDL is invisible to others
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+CREATE TABLE fresh (a INTEGER)
+
+session b
+statement error Error \[binding\]: .*fresh
+SELECT * FROM fresh
+
+session a
+statement ok
+COMMIT
+
+session b
+query I
+SELECT count(*) FROM fresh
+----
+0
+
+# Scenario: Name checks see the transaction's own catalog
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE n (a INTEGER)
+
+statement error Error \[binding\]: .*already exists
+CREATE TABLE n (b INTEGER)
+
+statement ok
+DROP TABLE n
+
+statement ok
+CREATE TABLE n (c INTEGER)
+
+statement ok
+CREATE SCHEMA ns
+
+statement ok
+CREATE TABLE ns.y (i INTEGER)
+
+statement error Error \[binding\]: schema "ns" is not empty
+DROP SCHEMA ns
+
+statement ok
+COMMIT
+
+query I
+SELECT * FROM n
+----
+
+query I
+SELECT c FROM n
+----
+
+query I
+SELECT count(*) FROM ns.y
+----
+0
+
+# CREATE TABLE ... AS and DROP SCHEMA ... CASCADE rolled back
+statement ok
+CREATE SCHEMA keep
+
+statement ok
+CREATE TABLE keep.k (i INTEGER)
+
+statement ok
+INSERT INTO keep.k VALUES (1), (2)
+
+statement ok
+CREATE VIEW keep.kv AS SELECT i * 10 AS j FROM keep.k
+
+statement ok
+BEGIN
+
+query I
+CREATE TABLE copy AS SELECT i FROM keep.k
+----
+2
+
+statement ok
+DROP SCHEMA keep CASCADE
+
+statement error Error \[binding\]: schema "keep" does not exist
+SELECT * FROM keep.k
+
+query I
+SELECT count(*) FROM copy
+----
+2
+
+statement ok
+ROLLBACK
+
+statement error Error \[binding\]: .*copy
+SELECT * FROM copy
+
+query I
+SELECT j FROM keep.kv ORDER BY j
+----
+10
+20
+
+# DROP VIEW rolled back
+statement ok
+BEGIN
+
+statement ok
+DROP VIEW keep.kv
+
+statement error Error \[binding\]: .*kv
+SELECT * FROM keep.kv
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM keep.kv
+----
+2
+
+# A table created in a transaction takes inserts there, and from another
+# session after the commit.
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+CREATE TABLE made (id INTEGER PRIMARY KEY)
+
+session a
+statement ok
+INSERT INTO made VALUES (1), (2)
+
+session a
+statement error Error \[constraint\]: duplicate key \(id\) = \(2\)
+INSERT INTO made VALUES (2)
+
+session a
+statement ok
+COMMIT
+
+session b
+statement ok
+INSERT INTO made VALUES (3)
+
+session b
+statement error Error \[constraint\]: duplicate key \(id\) = \(1\)
+INSERT INTO made VALUES (1)
+
+query I
+SELECT id FROM made ORDER BY id
+----
+1
+2
+3

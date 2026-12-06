@@ -259,7 +259,7 @@ missing from the layout or from the module table in `ARCHITECTURE.md`,
 - **Capability names** are user-facing areas: `query-execution`,
   `parquet-reader`, `sql-admin`, `sql-types`, `cli-shell`, `catalog`, `table-storage`,
   `data-export`, `memory-management`, `mcp-server`, `server`, `flight-sql`,
-  `extensions`, …
+  `extensions`, `transactions`, …
 - Useful commands: `openspec list`, `openspec list --specs`, `openspec show <item>`,
   `openspec view`, `openspec validate --all --strict`.
 
@@ -277,8 +277,8 @@ src/sql/              # tokenizer, statement splitter, AST, parser (imports: std
 src/parquet/          # Parquet reader: Thrift compact protocol, metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW, the deprecated LZ4, Brotli with its embedded dictionary), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels) (imports: types)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views, and the insert sink (imports: types, parquet, fs, plan, extension)
-src/session/          # Database (with the table catalog), Session, Result, diagnostics, accounting allocator, extension loader, settings (SET/SHOW/RESET), the operating system's time zone (imports: all above)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), and the insert sink (imports: types, parquet, fs, plan, extension)
+src/session/          # Database (with the catalog's current snapshot and the lock), Session, Result, diagnostics, accounting allocator, transactions, extension loader, settings (SET/SHOW/RESET), the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
@@ -424,7 +424,11 @@ database (so `SET GLOBAL` does not leak between files), with the repository
 root as working directory. `__EXTENSION_DIR__` in a record's SQL stands
 for the directory of the built test extensions (`zig build slt` passes it
 with `--extension-dir`; a record using it fails without one), as in `LOAD
-'__EXTENSION_DIR__/hello.sdbx'`. Errors are rendered as `Error [<category>]:
+'__EXTENSION_DIR__/hello.sdbx'`. A `session <name>` line before a record
+(in any order with its `onlyif`/`skipif` conditions) runs it in the
+session `<name>` of the file's database, created on first use; records
+without one run in the default session, and all end with the file. Tests
+of several sessions (transactions, snapshot reads) use it. Errors are rendered as `Error [<category>]:
 <message>`, so every error expectation also pins the category. Type letters:
 `I` integer, `R` float/decimal, `T` text, `?` anything else; NULL prints as
 `NULL`, an empty string as `(empty)`.
@@ -481,7 +485,7 @@ label fails the run. A change that implements a feature adds its label to
 `SessionEngine.supported` (`src/slt.zig`). Remove the `onlyif` lines once a
 label is supported. Labels: `order_by`, `limit` (step 4.1);
 `aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5.1); `types` (lists and series, steps 5.4 and 6: the records left use `make_array`, `array_agg` and `generate_series`); `settings`,
-`introspection` (step 12); `tables` (step 8.1); `schemas`, `views` (step 8.2); `transactions` (step 8.3); `copy` (step 9);
+`introspection` (step 12); `tables` (step 8.1); `schemas`, `views` (step 8.2); `copy` (step 9);
 `memory_limit` (step 13); `server` (step 16).
 
 **Fixtures:** keep files in `testdata/` small (KBs, not MBs). Parquet
@@ -1089,20 +1093,22 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    batch arena. Errors fill a `types.Diagnostic` (category,
    message, hint) and return `error.Sql`; the session turns it into a
    `Failure`.
-10. Tables (`exec/table.zig`): `Database.catalog` (`exec/catalog.zig`) is
-   the one catalog `scratchdb`: the schema `public` (a field, so
-   `Database.init` allocates nothing; it cannot be dropped) and the other
-   `Schema`s, each with `tables` and `views` in one namespace (names matched
-   ASCII case-insensitively, spelling kept; `Schema.find` returns an
-   `Object`, table or view). A `Table` has columns,
-   defaults as SQL text, keys (`Key`: columns and a `hash.GroupTable`
-   index), and the current `Version`, an immutable list of reference-counted
+10. Tables (`exec/table.zig`): the catalog (`exec/catalog.zig`) is the
+   one catalog `scratchdb`, a `Snapshot` (item 12): schemas (`public`
+   first; it cannot be dropped), each with tables and views as `Entry`s
+   in one namespace (names matched ASCII case-insensitively, spelling
+   kept; `Schema.find` returns an `Entry`: a `TableEntry`, table and
+   version, or a view). A `Table` (reference counted) has columns,
+   defaults as SQL text and keys (`Key`: columns and a `hash.GroupTable`
+   index of the newest committed keys); its rows are the `Version` its
+   snapshot's entry lists, an immutable list of reference-counted
    `Segment`s of up to `batch_size` rows, each with its own arena.
    `runStatement` gives the binder `Env.tables` (a `find` callback over a
    `Held` list, taking a `binder.ObjectName` and returning a
    `binder.Lookup`: table, view, `missing`, `no_schema`, `no_catalog`): a
-   name that is no CTE (only an unqualified name can be one) becomes a
-   `.table` source with the version retained, released when the statement
+   name that is no CTE (only an unqualified name can be one) is looked up
+   in the transaction's working snapshot and becomes a `.table` source
+   with the table and version retained, released when the statement
    ends, so a statement reads every table as of its start; `pipeline` pushes each segment's
    `batch()` (its own vectors: never write into a pushed batch). `CREATE
    TABLE` (`Binder.bindCreateTable`: type names through the registry,
@@ -1113,13 +1119,18 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    (an explicit `cast` as `CAST` makes, an untyped literal adapted, else
    `type`), defaults parsed again from their text by `insertDefaults`)
    return plans that `exec/insert.zig`'s `Insert` runs: per batch `NOT
-   NULL`, then each key's index (`findOrInsert`; a `UNIQUE` key skips rows
-   with a NULL), then a copy into private segments, the first one starting
-   with the table's partly filled last segment. `commit` publishes a new
-   version (`Table.publish`); `abort` frees the segments and
-   `GroupTable.truncate`s each index to its size before the statement.
-   `CREATE TABLE ... AS` and `CREATE OR REPLACE` build the table privately
-   and `Catalog.put` it only after the rows are in. `DROP TABLE` is not
+   NULL`, then each key (a `UNIQUE` key skips rows with a NULL): for a
+   committed table `find` in its index, then `findOrInsert` into the
+   transaction's private index of the key (`Transaction.privateKeys`); for
+   a table the transaction created (`Table.committed` false), straight
+   into the table's index. Then a copy into private segments
+   (`Built.room`), the first one starting with the partly filled last
+   segment of the version it builds on. `finish` returns the new version
+   (`table.extend`), which `insertRows` puts into a new working snapshot;
+   on failure `undoKeys` `GroupTable.truncate`s each target index to its
+   size before the statement. `CREATE TABLE ... AS` and `CREATE OR
+   REPLACE` build the table privately and put it into the snapshot only
+   after the rows are in. `DROP TABLE` is not
    bound. `INSERT` and `CREATE TABLE ... AS` return one `BIGINT` column
    `count`. The parser reads the three statements into `ast.CreateTable`,
    `ast.Insert` and `ast.DropTable` (names are `ast.QualifiedName`s; none
@@ -1152,6 +1163,36 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    holds the views being bound (and the one `CREATE VIEW` creates, pushed
    first by `bindCreateView`); a name on it fails with "refers to itself"
    before any lookup.
+12. Transactions (`transactions`, `session/transaction.zig`): catalog
+   values are immutable and reference counted (`Snapshot` → `Schema`, with
+   an `id` that copies keep → `Entry`); every change builds a new
+   snapshot that shares what it does not change (`Snapshot.with`,
+   `withEntry`, `Schema.with`). `Database.current` is the last committed
+   snapshot (made on first use). `Session.execute` holds `Database.lock`
+   (`std.Io.Mutex`) for the whole statement, so statements of one
+   database run one at a time and plain reference counts suffice; results
+   are freed outside it (the accounting allocator counts atomically).
+   `ast.Transaction` statements (`transactionStatement`) are not bound,
+   nor are `SET`/`RESET`/`SHOW`/`LOAD`, which stay outside transactions.
+   Every other statement runs in `Session.transaction` or, without one,
+   in a `Transaction` of its own that commits at its end (autocommit). A
+   `Transaction` holds `base` (the current snapshot at `BEGIN`), `work`
+   (base plus its changes, which every statement reads and replaces),
+   its private key indexes, and `now`, the clock at its start, which the
+   binder's `Env.now` takes. A failed statement puts back the `work` it
+   started with (`mark`/`restore`) and `Insert.undoKeys` takes its keys
+   out. `commit`: nothing changed, nothing to do; `base` still current,
+   `work` becomes current as it is; otherwise `catalog.merge` compares
+   `base` with `work` (schemas by `id`, entries by name: created,
+   dropped, replaced, or the same table with a new version: rows
+   inserted), validates each change against the current snapshot (a
+   `conflict` names the object) and replays it onto a copy of it, rows
+   inserted meanwhile by others first (`table.rebase` refills a partly
+   filled last segment). Then the private keys are checked against the
+   committed indexes (`GroupTable.firstIn`: `constraint`) and added
+   (`addAll`), and tables the transaction created are marked
+   `committed`. `ROLLBACK`, a failed `COMMIT` and `Session.deinit`
+   release everything.
 
 Pitfalls:
 
@@ -1234,10 +1275,18 @@ Pitfalls:
   inside a statement needs the same arrangement, and the plan must carry
   the grown `Binder.text`, since execution errors quote spans (a view's
   `6 / (a - 2)`).
-- **Catalog lists keep their capacity:** dropping a table, view or schema
-  leaves the `ArrayList`'s capacity allocated until `Catalog.deinit`, so a
-  test that compares `bytesUsed` before and after grows the lists once
-  first.
+- **The catalog's first snapshot:** `Database.current` is made by the
+  first statement that is not `SET`/`SHOW`/`RESET`/`LOAD`, a plain
+  `SELECT 1` included, so a test that compares `bytesUsed` runs one
+  statement before measuring.
+- **Every session ends with `deinit`:** it rolls back an open transaction,
+  and `Database.deinit` asserts (in safe builds) that no session is left.
+  Sessions on several threads need a thread-safe backing allocator
+  (`std.testing.allocator` is one).
+- **`END` is reserved:** it closes `CASE`, so `SELECT 1 AS end` is a
+  syntax error (as in PostgreSQL); `BEGIN`, `COMMIT`, `ROLLBACK`, `ABORT`,
+  `START`, `SAVEPOINT` and `RELEASE` are names everywhere but as a
+  statement's first word.
 - **`sameExpr` and volatile functions:** `joins.splitOr` takes a
   conjunct out of an `OR` when `bound.sameExpr` finds it in every branch,
   and `GROUP BY` matching relies on it too. No function is volatile yet;

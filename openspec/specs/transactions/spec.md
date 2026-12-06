@@ -1,0 +1,278 @@
+# transactions Specification
+
+## Purpose
+Transactions in memory (step 8.3): `BEGIN`/`START TRANSACTION`,
+`COMMIT`/`END`, `ROLLBACK`/`ABORT`, and autocommit outside them; snapshot
+isolation over tables, views and schemas, with the snapshot taken at
+`BEGIN`; inserts that never conflict except on a duplicate key, checked
+again at `COMMIT`; transactional DDL; conflicts that fail `COMMIT` with the
+category `conflict`; failed statements that undo only themselves;
+wrong-state errors; rollback when a session ends; rejected transaction
+options and savepoints; `SET` and `LOAD` outside transactions; sessions of
+one database on several threads, one statement at a time. Commits live in
+memory until step 10.2 makes them durable; `UPDATE`/`DELETE` and their
+conflicts come with step 10.3, Flight SQL transactions with step 16.
+## Requirements
+### Requirement: Transaction statements
+The system SHALL accept these statements on every interface. Each SHALL
+return no columns and no rows, and keywords SHALL match case-insensitively:
+- `BEGIN [TRANSACTION | WORK]` and `START TRANSACTION` open a transaction;
+- `COMMIT [TRANSACTION | WORK]` and `END [TRANSACTION | WORK]` commit it;
+- `ROLLBACK [TRANSACTION | WORK]` and `ABORT [TRANSACTION | WORK]` roll it
+  back.
+
+Outside a transaction every statement SHALL be a transaction of its own
+(autocommit): it takes effect completely when it succeeds, and not at all
+when it fails. Within a transaction, statements SHALL take effect for
+other sessions only at `COMMIT`. This deviates from the reference
+specification, where these statements were no-ops (decided 2026-12-02).
+
+#### Scenario: Statements are accepted
+- **WHEN** `BEGIN`, `COMMIT`, `START TRANSACTION`, `END`, `BEGIN WORK`, `ROLLBACK`, `begin transaction`, `commit work`, `BEGIN`, `END TRANSACTION`, `BEGIN`, `ROLLBACK TRANSACTION`, `BEGIN`, `ROLLBACK WORK`, `BEGIN`, `ABORT`, `BEGIN`, `COMMIT TRANSACTION` are executed one by one
+- **THEN** each succeeds and returns no result columns
+
+#### Scenario: Autocommit outside a transaction
+- **WHEN** session A executes `CREATE TABLE t (a INTEGER)` and `INSERT INTO t VALUES (1)`, and session B of the same database then executes `SELECT a FROM t`
+- **THEN** session B gets the row `(1)`
+
+### Requirement: Commit and rollback
+`COMMIT` SHALL make every change of the transaction visible to other
+sessions at once: rows inserted, and tables, views and schemas created,
+replaced or dropped. `ROLLBACK` SHALL discard every change of the
+transaction. After either, the session SHALL be outside a transaction. A
+transaction without changes SHALL commit and roll back successfully.
+
+#### Scenario: ROLLBACK undoes inserts
+- **WHEN** `CREATE TABLE tx (id INTEGER)`, `INSERT INTO tx VALUES (1)`, `BEGIN`, `INSERT INTO tx VALUES (2)`, `INSERT INTO tx SELECT id + 10 FROM tx`, `ROLLBACK` and `SELECT id FROM tx` are executed
+- **THEN** the select returns the single row `(1)`
+
+#### Scenario: COMMIT keeps inserts
+- **WHEN** `CREATE TABLE tx (id INTEGER)`, `BEGIN`, `INSERT INTO tx VALUES (1)`, `INSERT INTO tx VALUES (2)`, `COMMIT` and `SELECT id FROM tx ORDER BY id` are executed
+- **THEN** the select returns `1` and `2`
+
+#### Scenario: Changes appear at once
+- **WHEN** session A executes `CREATE TABLE t (a INTEGER)`, `BEGIN`, `INSERT INTO t VALUES (1)`, `INSERT INTO t VALUES (2)`; session B executes `SELECT count(*) FROM t`; session A executes `COMMIT`; session B executes `SELECT count(*) FROM t` again
+- **THEN** session B first gets `0`, then `2`
+
+#### Scenario: Empty transactions
+- **WHEN** `BEGIN`, `COMMIT`, `BEGIN`, `ROLLBACK` and `SELECT 1` are executed
+- **THEN** each succeeds and the select returns `(1)`
+
+### Requirement: Snapshot isolation
+A transaction SHALL read every table, view and schema as it was when the
+transaction began (its snapshot), together with its own changes: rows it
+inserted, and objects it created, replaced or dropped. Changes that other
+sessions commit after the transaction began SHALL NOT be visible to it,
+including tables, views and schemas they create or drop. A statement
+outside a transaction reads as of its own start. Parquet and other files
+named in a query are not part of the snapshot: they are read when the
+statement runs.
+
+#### Scenario: Own inserts are visible
+- **WHEN** `CREATE TABLE t (a INTEGER)`, `BEGIN`, `INSERT INTO t VALUES (1), (2)` and `SELECT count(*) FROM t` are executed
+- **THEN** the select returns `2`
+
+#### Scenario: Later commits of others are invisible
+- **WHEN** session A executes `CREATE TABLE t (a INTEGER)`, `INSERT INTO t VALUES (1), (2), (3)` and `BEGIN`; session B executes `INSERT INTO t VALUES (4), (5)`; session A executes `SELECT count(*) FROM t`, `COMMIT` and `SELECT count(*) FROM t`
+- **THEN** session A gets `3`, then `5`
+
+#### Scenario: Tables created by others after BEGIN are invisible
+- **WHEN** session A executes `BEGIN`; session B executes `CREATE TABLE late (a INTEGER)`; session A executes `SELECT * FROM late`, `ROLLBACK` and `SELECT count(*) FROM late`
+- **THEN** the first select fails with category `binding` and a message containing `late`; the second returns `0`
+
+#### Scenario: Tables dropped by others stay readable
+- **WHEN** session A executes `CREATE TABLE t (a INTEGER)`, `INSERT INTO t VALUES (1)` and `BEGIN`; session B executes `DROP TABLE t`; session A executes `SELECT a FROM t`
+- **THEN** session A gets the row `(1)`
+
+#### Scenario: The snapshot is taken at BEGIN
+- **WHEN** session A executes `CREATE TABLE t (a INTEGER)` and `BEGIN`; session B executes `INSERT INTO t VALUES (1)`; session A executes `SELECT count(*) FROM t`
+- **THEN** session A gets `0`
+
+### Requirement: Inserts and keys under concurrency
+Inserts SHALL NOT conflict with each other: transactions that insert into
+the same table SHALL all commit, and every row SHALL be kept. A key
+(`PRIMARY KEY` or `UNIQUE`) SHALL be checked against the rows committed
+when the `INSERT` runs and against the transaction's own rows, and again
+at `COMMIT` against the rows other transactions committed in between. A
+value committed by another transaction before the `INSERT` SHALL fail the
+`INSERT` with category `constraint`. A value that another transaction
+inserted but had not committed SHALL fail this transaction's `COMMIT`
+with category `constraint` if that transaction commits first, with a
+message containing `duplicate key` and the key's columns; the transaction
+SHALL then be rolled back completely. Rows of another transaction that
+are not yet committed SHALL never fail an `INSERT`.
+
+#### Scenario: Concurrent inserts into one table
+- **WHEN** session A executes `CREATE TABLE t (id INTEGER PRIMARY KEY)` and `BEGIN`; session B executes `BEGIN`; session A executes `INSERT INTO t VALUES (1)`; session B executes `INSERT INTO t VALUES (2)`; session A executes `COMMIT`; session B executes `COMMIT`; then `SELECT id FROM t ORDER BY id` is executed
+- **THEN** both commits succeed and the rows are `1` and `2`
+
+#### Scenario: Same key in two open transactions
+- **WHEN** session A executes `CREATE TABLE t (id INTEGER PRIMARY KEY, v VARCHAR)` and `BEGIN`; session B executes `BEGIN`; session A executes `INSERT INTO t VALUES (3, 'a')`; session B executes `INSERT INTO t VALUES (4, 'x')` and `INSERT INTO t VALUES (3, 'b')`; session A executes `COMMIT`; session B executes `COMMIT`, then `COMMIT` again; then `SELECT id, v FROM t ORDER BY id` is executed
+- **THEN** session B's inserts succeed; its first `COMMIT` fails with category `constraint` and a message containing `duplicate key` and `id`; its second `COMMIT` fails with category `execution` (no transaction is open); and the rows are `(3, 'a')` only
+
+#### Scenario: Key committed before the insert
+- **WHEN** session A executes `CREATE TABLE t (id INTEGER UNIQUE)` and `BEGIN`; session B executes `INSERT INTO t VALUES (7)`; session A executes `INSERT INTO t VALUES (7)`
+- **THEN** session A's insert fails with category `constraint` and a message containing `id`, and session A's transaction stays open
+
+#### Scenario: Own duplicate within a transaction
+- **WHEN** `CREATE TABLE t (id INTEGER PRIMARY KEY)`, `BEGIN`, `INSERT INTO t VALUES (1)` and `INSERT INTO t VALUES (1)` are executed
+- **THEN** the second insert fails with category `constraint`
+
+#### Scenario: A rolled-back key is free again
+- **WHEN** session A executes `CREATE TABLE t (id INTEGER PRIMARY KEY)`, `BEGIN`, `INSERT INTO t VALUES (1)` and `ROLLBACK`; session B executes `INSERT INTO t VALUES (1)` and `SELECT count(*) FROM t`
+- **THEN** session B's insert succeeds and the count is `1`
+
+#### Scenario: NULL keys never clash
+- **WHEN** session A executes `CREATE TABLE t (u INTEGER UNIQUE)` and `BEGIN`; session B executes `BEGIN`; both insert `(NULL)`; session A executes `COMMIT`; session B executes `COMMIT`; then `SELECT count(*) FROM t` is executed
+- **THEN** both commits succeed and the count is `2`
+
+### Requirement: Transactional DDL
+DDL inside a transaction SHALL be part of it: `CREATE TABLE` (also `...
+AS` and `OR REPLACE`), `DROP TABLE`, `CREATE VIEW`, `DROP VIEW`, `CREATE
+SCHEMA` and `DROP SCHEMA`; other sessions SHALL see their effect only after
+`COMMIT`, and `ROLLBACK` SHALL undo them, restoring dropped or replaced
+tables with all their rows. Name checks (`already exists`, `does not
+exist`, a non-empty schema) SHALL use the transaction's own view of the
+catalog.
+
+#### Scenario: ROLLBACK undoes CREATE
+- **WHEN** `BEGIN`, `CREATE SCHEMA s`, `CREATE TABLE s.x (i INTEGER)`, `CREATE VIEW v AS SELECT 1 AS one`, `INSERT INTO s.x VALUES (1)`, `SELECT i FROM s.x`, `ROLLBACK`, then `SELECT * FROM s.x` and `SELECT * FROM v` are executed
+- **THEN** the select inside the transaction returns `(1)`; after `ROLLBACK` both selects fail with category `binding`, the first with a message containing `s`, the second containing `v`
+
+#### Scenario: ROLLBACK undoes DROP and REPLACE
+- **WHEN** `CREATE TABLE t (a INTEGER)`, `INSERT INTO t VALUES (1)`, `CREATE TABLE u (b INTEGER)`, `BEGIN`, `DROP TABLE t`, `CREATE OR REPLACE TABLE u AS SELECT 'x' AS c`, `ROLLBACK`, `SELECT a FROM t` and `SELECT * FROM u` are executed
+- **THEN** the first select returns `(1)`; the second returns column `b` and no rows
+
+#### Scenario: Uncommitted DDL is invisible to others
+- **WHEN** session A executes `BEGIN` and `CREATE TABLE fresh (a INTEGER)`; session B executes `SELECT * FROM fresh`; session A executes `COMMIT`; session B executes `SELECT count(*) FROM fresh`
+- **THEN** session B's first select fails with category `binding` and a message containing `fresh`; the second returns `0`
+
+#### Scenario: Name checks see the transaction's own catalog
+- **WHEN** `BEGIN`, `CREATE TABLE t (a INTEGER)`, `CREATE TABLE t (b INTEGER)`, `DROP TABLE t`, `CREATE TABLE t (c INTEGER)`, `CREATE SCHEMA s`, `CREATE TABLE s.y (i INTEGER)`, `DROP SCHEMA s`, `COMMIT` and `SELECT * FROM t` are executed
+- **THEN** the second `CREATE TABLE` fails with category `binding` and a message containing `already exists`; `DROP SCHEMA s` fails with category `binding` (the schema is not empty); the rest succeed and the select returns column `c` and no rows
+
+### Requirement: Conflicts
+A transaction's `COMMIT` SHALL fail with the category `conflict` when
+another transaction committed, after this one began, a change it cannot
+be combined with:
+- this transaction created a table, view or schema whose name another
+  transaction created in the meantime (tables and views of a schema share
+  one namespace);
+- this transaction inserted into, replaced or dropped a table that
+  another transaction replaced or dropped in the meantime;
+- this transaction replaced or dropped a table into which another
+  transaction inserted in the meantime, or replaced or dropped a view
+  that another transaction replaced or dropped;
+- this transaction created, replaced or dropped an object in a schema
+  that another transaction dropped in the meantime, or dropped a schema
+  in which another transaction created or dropped an object.
+
+The message SHALL contain the object's name and `concurrent`. The
+transaction SHALL then be rolled back completely, and the session SHALL be
+outside a transaction. A conflict SHALL be detected only at `COMMIT`,
+never by waiting. Statements outside a transaction SHALL never conflict.
+
+#### Scenario: Two transactions create the same table
+- **WHEN** session A executes `BEGIN` and `CREATE TABLE t (a INTEGER)`; session B executes `BEGIN`, `CREATE TABLE t (b INTEGER)` and `INSERT INTO t VALUES (1)`; session A executes `COMMIT`; session B executes `COMMIT`; then `SELECT * FROM t` is executed
+- **THEN** session B's `CREATE TABLE` succeeds; its `COMMIT` fails with category `conflict` and a message containing `t` and `concurrent`; the select returns column `a` and no rows
+
+#### Scenario: Insert into a table dropped meanwhile
+- **WHEN** session A executes `CREATE TABLE t (a INTEGER)`, `BEGIN` and `INSERT INTO t VALUES (1)`; session B executes `DROP TABLE t`; session A executes `COMMIT` and then `SELECT * FROM t`
+- **THEN** the `COMMIT` fails with category `conflict` and a message containing `t`; the select fails with category `binding`
+
+#### Scenario: Insert into a table replaced meanwhile
+- **WHEN** session A executes `CREATE TABLE t (a INTEGER)`, `BEGIN` and `INSERT INTO t VALUES (1)`; session B executes `CREATE OR REPLACE TABLE t (a INTEGER)`; session A executes `COMMIT` and then `SELECT count(*) FROM t`
+- **THEN** the `COMMIT` fails with category `conflict`; the count is `0`
+
+#### Scenario: Drop a table others inserted into meanwhile
+- **WHEN** session A executes `CREATE TABLE t (a INTEGER)`, `BEGIN` and `DROP TABLE t`; session B executes `INSERT INTO t VALUES (1)`; session A executes `COMMIT` and then `SELECT count(*) FROM t`
+- **THEN** the `COMMIT` fails with category `conflict`; the count is `1`
+
+#### Scenario: Create in a schema dropped meanwhile
+- **WHEN** session A executes `CREATE SCHEMA s`, `BEGIN` and `CREATE TABLE s.x (i INTEGER)`; session B executes `DROP SCHEMA s`; session A executes `COMMIT`
+- **THEN** the `COMMIT` fails with category `conflict` and a message containing `s`
+
+#### Scenario: Drop a schema others created in meanwhile
+- **WHEN** session A executes `CREATE SCHEMA s`, `BEGIN` and `DROP SCHEMA s`; session B executes `CREATE TABLE s.x (i INTEGER)`; session A executes `COMMIT` and then `SELECT count(*) FROM s.x`
+- **THEN** the `COMMIT` fails with category `conflict`; the count is `0`
+
+#### Scenario: Unrelated changes do not conflict
+- **WHEN** session A executes `CREATE TABLE t (a INTEGER)`, `CREATE TABLE u (a INTEGER)` and `BEGIN`; session B executes `BEGIN`, `DROP TABLE u`, `CREATE VIEW w AS SELECT 1 AS one`; session A executes `INSERT INTO t VALUES (1)` and `CREATE TABLE v (a INTEGER)`; session B executes `COMMIT`; session A executes `COMMIT`
+- **THEN** both commits succeed
+
+### Requirement: Failed statements in a transaction
+A statement that fails inside a transaction SHALL undo only its own
+effects; the transaction SHALL stay open, and its earlier changes SHALL be
+kept and committed by a later `COMMIT` (decided 2026-12-06, as SQLite,
+Oracle, MySQL and SQL Server; PostgreSQL and DuckDB abort the whole
+transaction). A `COMMIT` that fails (category `constraint` or `conflict`)
+SHALL roll back the whole transaction.
+
+#### Scenario: Earlier changes survive a failed statement
+- **WHEN** `CREATE TABLE t (id INTEGER PRIMARY KEY)`, `BEGIN`, `INSERT INTO t VALUES (1)`, `INSERT INTO t VALUES (2), (1)`, `SELECT 1 / 0`, `CREATE TABLE t (b INTEGER)`, `INSERT INTO t VALUES (3)`, `COMMIT` and `SELECT id FROM t ORDER BY id` are executed
+- **THEN** the second insert fails with category `constraint`, the division with `execution`, the create with `binding`; the commit succeeds and the rows are `1` and `3`
+
+#### Scenario: Failed CREATE TABLE AS inside a transaction
+- **WHEN** `BEGIN`, `CREATE TABLE a (i INTEGER)`, `CREATE TABLE b AS SELECT 1 / 0 AS x`, `COMMIT`, `SELECT count(*) FROM a` and `SELECT * FROM b` are executed
+- **THEN** the second create fails with category `execution`; the count is `0`; the last select fails with category `binding`
+
+### Requirement: Transaction state errors
+`BEGIN` or `START TRANSACTION` while a transaction is open SHALL fail with
+category `execution` and a message containing `already`; the open
+transaction SHALL stay open with its changes. `COMMIT`, `END`, `ROLLBACK`
+or `ABORT` while no transaction is open SHALL fail with category
+`execution` and a message containing `no transaction` (decided 2026-12-06,
+as DuckDB and SQLite; PostgreSQL warns and succeeds).
+
+#### Scenario: BEGIN twice
+- **WHEN** `CREATE TABLE t (a INTEGER)`, `BEGIN`, `INSERT INTO t VALUES (1)`, `BEGIN`, `COMMIT` and `SELECT count(*) FROM t` are executed
+- **THEN** the second `BEGIN` fails with category `execution` and a message containing `already`; the commit succeeds and the count is `1`
+
+#### Scenario: COMMIT and ROLLBACK without a transaction
+- **WHEN** `COMMIT`, `END`, `ROLLBACK` and `ABORT` are executed in a new session
+- **THEN** each fails with category `execution` and a message containing `no transaction`
+
+### Requirement: Session end rolls back
+When a session ends with a transaction open, the transaction SHALL be
+rolled back. In the CLI, a session ends when a `-c` script or standard
+input has been run, and when the interactive shell exits.
+
+#### Scenario: Ending a session discards its transaction
+- **WHEN** session A executes `CREATE TABLE t (a INTEGER)`, `BEGIN` and `INSERT INTO t VALUES (1)` and ends; session B of the same database executes `SELECT count(*) FROM t`
+- **THEN** session B gets `0`
+
+#### Scenario: A CLI script without COMMIT
+- **WHEN** `scratchdb -c "BEGIN; CREATE TABLE t (a INTEGER); SELECT 1 AS one"` is run
+- **THEN** it exits with status 0 and prints the result `one` / `1`
+
+### Requirement: Transaction options are rejected
+The system SHALL reject transaction options (`ISOLATION LEVEL ...`, `READ ONLY`, `READ WRITE`,
+`[NOT] DEFERRABLE`) after `BEGIN` or `START TRANSACTION`, and the savepoint
+statements `SAVEPOINT`, `RELEASE [SAVEPOINT]` and `ROLLBACK TO
+[SAVEPOINT]`: they SHALL fail with category `binding` and a message containing
+`transaction`, and SHALL leave the session's transaction state unchanged.
+Every transaction runs with snapshot isolation.
+
+#### Scenario: Options and savepoints
+- **WHEN** `BEGIN ISOLATION LEVEL SERIALIZABLE`, `START TRANSACTION READ ONLY`, `SAVEPOINT s`, `RELEASE SAVEPOINT s`, `ROLLBACK TO SAVEPOINT s` and `COMMIT` are executed in a new session
+- **THEN** the first five fail with category `binding` and a message containing `transaction`; `COMMIT` fails with category `execution` (no transaction was opened)
+
+### Requirement: Settings and extensions are not transactional
+`SET`, `RESET` and `LOAD` inside a transaction SHALL take effect at once
+and SHALL NOT be undone by `ROLLBACK`, as in DuckDB; PostgreSQL rolls back
+`SET`. Settings are per session and extensions per process, so neither
+belongs to the data a transaction changes.
+
+#### Scenario: SET survives ROLLBACK
+- **WHEN** `SET TimeZone = 'UTC'`, `BEGIN`, `SET TimeZone = 'Asia/Tokyo'`, `ROLLBACK` and `SHOW TimeZone` are executed
+- **THEN** the value is `Asia/Tokyo`
+
+### Requirement: Sessions on several threads
+Sessions of one database SHALL be usable from different threads at the
+same time. Their statements SHALL behave as if run one after another in
+some order, and every committed change SHALL be kept.
+
+#### Scenario: Concurrent transactions lose nothing
+- **WHEN** a table `t (id INTEGER PRIMARY KEY, n INTEGER)` exists and 8 sessions on 8 threads each run 50 transactions of `BEGIN`, two inserts of fresh ids, and `COMMIT`
+- **THEN** every statement succeeds and `SELECT count(*), count(DISTINCT id) FROM t` returns `(800, 800)`
+

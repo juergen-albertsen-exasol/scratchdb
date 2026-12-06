@@ -100,25 +100,35 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
 }
 
 /// The engine: a fresh `Database` per file (in UTC, with the system's
-/// zoneinfo), and one `Session` for all of the file's records, so `SET`
-/// holds until the file ends.
+/// zoneinfo), and its sessions: the default one and those named by
+/// `session <name>` lines (design D9 of transactions), each created on
+/// first use and kept for the rest of the file, so `SET` and open
+/// transactions hold until the file ends.
 const SessionEngine = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     db: ?*scratchdb.Database = null,
-    session: scratchdb.Session = undefined,
+    sessions: std.ArrayList(Named) = .empty,
+
+    const Named = struct { name: []const u8, session: scratchdb.Session };
 
     /// Labels of features the engine supports (see `runner.known_labels`).
-    const supported = [_][]const u8{ "parquet", "parquet_files", "order_by", "limit", "aggregates", "joins", "cte", "window", "tables", "schemas", "views" };
+    const supported = [_][]const u8{ "parquet", "parquet_files", "order_by", "limit", "aggregates", "joins", "cte", "window", "tables", "schemas", "views", "transactions" };
 
     fn engine(e: *SessionEngine) runner.Engine {
         return .{ .ctx = e, .vtable = &.{ .reset = reset, .execute = execute, .supports = supports } };
     }
 
     fn deinit(e: *SessionEngine) void {
+        for (e.sessions.items) |*n| {
+            n.session.deinit();
+            e.gpa.free(n.name);
+        }
+        e.sessions.clearAndFree(e.gpa);
         if (e.db) |db| {
             db.deinit();
             e.gpa.destroy(db);
+            e.db = null;
         }
     }
 
@@ -128,17 +138,27 @@ const SessionEngine = struct {
         const db = try e.gpa.create(scratchdb.Database);
         db.* = .init(e.gpa, e.io, .{});
         e.db = db;
-        e.session = db.session();
     }
 
-    fn execute(ctx: *anyopaque, arena: std.mem.Allocator, sql: []const u8) anyerror!runner.Outcome {
+    /// The session `name`, created on first use.
+    fn session(e: *SessionEngine, name: []const u8) !*scratchdb.Session {
+        for (e.sessions.items) |*n| {
+            if (std.mem.eql(u8, n.name, name)) return &n.session;
+        }
+        const owned = try e.gpa.dupe(u8, name);
+        errdefer e.gpa.free(owned);
+        try e.sessions.append(e.gpa, .{ .name = owned, .session = e.db.?.session() });
+        return &e.sessions.items[e.sessions.items.len - 1].session;
+    }
+
+    fn execute(ctx: *anyopaque, arena: std.mem.Allocator, name: []const u8, sql: []const u8) anyerror!runner.Outcome {
         const e: *SessionEngine = @ptrCast(@alignCast(ctx));
-        const session = &e.session;
+        const s = try e.session(name);
         const statements = try scratchdb.session.splitScript(arena, sql);
         if (statements.len == 0) return .{ .failure = "Error [syntax]: empty statement" };
         var last: runner.Outcome = undefined;
         for (statements) |statement| {
-            var outcome = try session.execute(statement.text(sql));
+            var outcome = try s.execute(statement.text(sql));
             defer outcome.deinit();
             switch (outcome) {
                 .failure => |*f| {

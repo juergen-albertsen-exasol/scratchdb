@@ -201,6 +201,47 @@ Hint: DROP SCHEMA sales CASCADE drops its tables and views too
 scratchdb> DROP SCHEMA sales CASCADE;
 ```
 
+Transactions group statements: `BEGIN` (or `START TRANSACTION`) opens
+one, `COMMIT` (or `END`) makes all its changes visible to other sessions
+at once, and `ROLLBACK` (or `ABORT`) discards them; outside a transaction
+every statement commits on its own. A transaction reads the tables,
+views and schemas as they were at its `BEGIN`, plus its own changes
+(snapshot isolation), and `CREATE`/`DROP` are part of it. Inserts from
+concurrent transactions never conflict, except on a duplicate key; other
+clashes, such as two transactions creating the same table, fail the later
+`COMMIT` with `Error [conflict]`, and the transaction can be retried. A
+statement that fails inside a transaction undoes only itself. `SET` and
+`LOAD` are not undone by `ROLLBACK`, and a session that ends with a
+transaction open rolls it back.
+
+```
+scratchdb> CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance DECIMAL(10,2));
+scratchdb> INSERT INTO accounts VALUES (1, 100), (2, 50);
+scratchdb> BEGIN;
+scratchdb> INSERT INTO accounts VALUES (3, 75);
+scratchdb> CREATE TABLE audit AS SELECT id FROM accounts;
+scratchdb> SELECT count(*) FROM accounts;
++----------+
+| count(*) |
++----------+
+|        3 |
++----------+
+
+scratchdb> ROLLBACK;
+scratchdb> SELECT count(*) FROM accounts;
++----------+
+| count(*) |
++----------+
+|        2 |
++----------+
+
+scratchdb> SELECT * FROM audit;
+Error [binding]: table "audit" does not exist
+scratchdb> COMMIT;
+Error [execution]: no transaction is open
+Hint: BEGIN starts one
+```
+
 Binary strings are `BYTEA` (also `BLOB`, `VARBINARY`, `BINARY`), written
 `X'AB01'` or cast from text (`'\xab01'::BYTEA` reads hex, other text its
 UTF-8 bytes) and shown as PostgreSQL does, `\xab01`; they compare byte by

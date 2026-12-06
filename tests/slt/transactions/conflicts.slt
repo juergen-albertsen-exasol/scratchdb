@@ -1,0 +1,282 @@
+# spec: openspec/specs/transactions/spec.md — Conflicts
+
+# Scenario: Two transactions create the same table
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+CREATE TABLE t (a INTEGER)
+
+session b
+statement ok
+BEGIN
+
+session b
+statement ok
+CREATE TABLE t (b INTEGER)
+
+session b
+statement ok
+INSERT INTO t VALUES (1)
+
+session a
+statement ok
+COMMIT
+
+session b
+statement error Error \[conflict\]: .*"t".*concurrent
+COMMIT
+
+query I
+SELECT * FROM t
+----
+
+query I
+SELECT a FROM t
+----
+
+# After a conflict no transaction is open, and a new one works.
+session b
+statement error Error \[execution\]: .*no transaction
+COMMIT
+
+session b
+statement ok
+BEGIN
+
+session b
+statement ok
+ROLLBACK
+
+# Scenario: Insert into a table dropped meanwhile
+session a
+statement ok
+CREATE TABLE d (a INTEGER)
+
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+INSERT INTO d VALUES (1)
+
+session b
+statement ok
+DROP TABLE d
+
+session a
+statement error Error \[conflict\]: .*"d".*concurrent
+COMMIT
+
+session a
+statement error Error \[binding\]: .*"d"
+SELECT * FROM d
+
+# Scenario: Insert into a table replaced meanwhile
+session a
+statement ok
+CREATE TABLE r (a INTEGER)
+
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+INSERT INTO r VALUES (1)
+
+session b
+statement ok
+CREATE OR REPLACE TABLE r (a INTEGER)
+
+session a
+statement error Error \[conflict\]: .*"r"
+COMMIT
+
+query I
+SELECT count(*) FROM r
+----
+0
+
+# Scenario: Drop a table others inserted into meanwhile
+session a
+statement ok
+CREATE TABLE i (a INTEGER)
+
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+DROP TABLE i
+
+session b
+statement ok
+INSERT INTO i VALUES (1)
+
+session a
+statement error Error \[conflict\]: .*"i"
+COMMIT
+
+query I
+SELECT count(*) FROM i
+----
+1
+
+# Scenario: Create in a schema dropped meanwhile
+session a
+statement ok
+CREATE SCHEMA s
+
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+CREATE TABLE s.x (i INTEGER)
+
+session b
+statement ok
+DROP SCHEMA s
+
+session a
+statement error Error \[conflict\]: .*"s".*concurrent
+COMMIT
+
+# Scenario: Drop a schema others created in meanwhile
+session a
+statement ok
+CREATE SCHEMA q
+
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+DROP SCHEMA q
+
+session b
+statement ok
+CREATE TABLE q.x (i INTEGER)
+
+session a
+statement error Error \[conflict\]: .*"q"
+COMMIT
+
+query I
+SELECT count(*) FROM q.x
+----
+0
+
+# Scenario: Unrelated changes do not conflict
+session a
+statement ok
+CREATE TABLE ta (a INTEGER)
+
+session a
+statement ok
+CREATE TABLE ua (a INTEGER)
+
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+BEGIN
+
+session b
+statement ok
+DROP TABLE ua
+
+session b
+statement ok
+CREATE VIEW wa AS SELECT 1 AS one
+
+session a
+statement ok
+INSERT INTO ta VALUES (1)
+
+session a
+statement ok
+CREATE TABLE va (a INTEGER)
+
+session b
+statement ok
+COMMIT
+
+session a
+statement ok
+COMMIT
+
+query III
+SELECT (SELECT count(*) FROM ta), (SELECT count(*) FROM va), (SELECT one FROM wa)
+----
+1 0 1
+
+statement error Error \[binding\]: .*ua
+SELECT * FROM ua
+
+# A table and a view of the same name share one namespace.
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+CREATE TABLE same (a INTEGER)
+
+session b
+statement ok
+BEGIN
+
+session b
+statement ok
+CREATE VIEW same AS SELECT 1 AS one
+
+session b
+statement ok
+COMMIT
+
+session a
+statement error Error \[conflict\]: .*"same".*concurrent
+COMMIT
+
+query I
+SELECT one FROM same
+----
+1
+
+# Two transactions dropping the same view.
+statement ok
+CREATE VIEW dv AS SELECT 1 AS one
+
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+DROP VIEW dv
+
+session b
+statement ok
+BEGIN
+
+session b
+statement ok
+DROP VIEW dv
+
+session a
+statement ok
+COMMIT
+
+session b
+statement error Error \[conflict\]: .*"dv".*concurrent
+COMMIT

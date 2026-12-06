@@ -1,0 +1,34 @@
+# spec: openspec/specs/transactions/spec.md — Settings and extensions are not transactional
+
+# Scenario: SET survives ROLLBACK
+statement ok
+SET TimeZone = 'UTC'
+
+statement ok
+BEGIN
+
+statement ok
+SET TimeZone = 'Asia/Tokyo'
+
+statement ok
+ROLLBACK
+
+query TT
+SHOW TimeZone
+----
+TimeZone Asia/Tokyo
+
+# LOAD inside a rolled-back transaction keeps the extension loaded.
+statement ok
+BEGIN
+
+statement ok
+LOAD '__EXTENSION_DIR__/hello.sdbx'
+
+statement ok
+ROLLBACK
+
+query T
+SELECT hello('world')
+----
+Hello, world!

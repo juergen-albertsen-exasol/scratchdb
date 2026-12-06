@@ -1,0 +1,159 @@
+# spec: openspec/specs/transactions/spec.md — Commit and rollback
+
+# Scenario: ROLLBACK undoes inserts
+statement ok
+CREATE TABLE tx (id INTEGER)
+
+statement ok
+INSERT INTO tx VALUES (1)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO tx VALUES (2)
+
+statement ok
+INSERT INTO tx SELECT id + 10 FROM tx
+
+query I rowsort
+SELECT id FROM tx
+----
+1
+11
+12
+2
+
+statement ok
+ROLLBACK
+
+query I
+SELECT id FROM tx
+----
+1
+
+# Scenario: COMMIT keeps inserts
+statement ok
+CREATE TABLE tc (id INTEGER)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO tc VALUES (1)
+
+statement ok
+INSERT INTO tc VALUES (2)
+
+statement ok
+COMMIT
+
+query I
+SELECT id FROM tc ORDER BY id
+----
+1
+2
+
+# Scenario: Changes appear at once
+session a
+statement ok
+CREATE TABLE t (a INTEGER)
+
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+INSERT INTO t VALUES (1)
+
+session a
+statement ok
+INSERT INTO t VALUES (2)
+
+session b
+query I
+SELECT count(*) FROM t
+----
+0
+
+session a
+statement ok
+COMMIT
+
+session b
+query I
+SELECT count(*) FROM t
+----
+2
+
+# Scenario: Empty transactions
+statement ok
+BEGIN
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement ok
+ROLLBACK
+
+query I
+SELECT 1
+----
+1
+
+# More than one segment of rows rolled back, then committed, into a table
+# whose last segment is partly filled.
+statement ok
+CREATE TABLE big (n INTEGER)
+
+statement ok
+INSERT INTO big VALUES (-1), (-2), (-3), (-4), (-5)
+
+statement ok
+BEGIN
+
+query I
+INSERT INTO big SELECT n FROM 'testdata/dictionary_fallback.parquet'
+----
+3000
+
+query I
+SELECT count(*) FROM big
+----
+3005
+
+statement ok
+ROLLBACK
+
+query IIII
+SELECT count(*), min(n), max(n), sum(n) FROM big
+----
+5 -5 -1 -15
+
+statement ok
+BEGIN
+
+query I
+INSERT INTO big SELECT n FROM 'testdata/dictionary_fallback.parquet'
+----
+3000
+
+statement ok
+INSERT INTO big VALUES (5000)
+
+statement ok
+COMMIT
+
+query IIII
+SELECT count(*), min(n), max(n), sum(n) FROM big
+----
+3006 -5 5000 4503485
+
+query I
+SELECT count(DISTINCT n) FROM big
+----
+3006

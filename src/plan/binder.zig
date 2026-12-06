@@ -194,7 +194,7 @@ pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast
             // schemas-and-views).
             break :blk .{ .query = top, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = b.text };
         },
-        .load, .set, .show, .reset, .create_table, .insert, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view => d.fail(.internal, "not a query", .{}),
+        .load, .set, .show, .reset, .create_table, .insert, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction => d.fail(.internal, "not a query", .{}),
     };
 }
 

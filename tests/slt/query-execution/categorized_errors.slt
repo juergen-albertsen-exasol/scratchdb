@@ -44,3 +44,20 @@ onlyif memory_limit
 onlyif types
 query error Error \[resources\]: .*memory limit
 SELECT array_length(array_agg(value)) FROM generate_series(1, 5000000)
+
+# Scenario: Conflict
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+CREATE TABLE c (a INTEGER)
+
+session b
+statement ok
+CREATE TABLE c (b INTEGER)
+
+session a
+statement error Error \[conflict\]: .*"c"
+COMMIT

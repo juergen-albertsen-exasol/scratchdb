@@ -28,7 +28,9 @@ test "Every session of the database sees the function" {
     var db = scratchdb.Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
     var first = db.session();
+    defer first.deinit();
     var second = db.session();
+    defer second.deinit();
     try loadHello(&first);
     var outcome = try second.execute("SELECT hello('x') AS g");
     defer outcome.deinit();
@@ -46,8 +48,10 @@ test "Another database does not see the function" {
     var other = scratchdb.Database.init(testing.allocator, testing.io, .{});
     defer other.deinit();
     var s = loaded.session();
+    defer s.deinit();
     try loadHello(&s);
     var t = other.session();
+    defer t.deinit();
     var outcome = try t.execute("SELECT hello('x')");
     defer outcome.deinit();
     try testing.expectEqual(scratchdb.types.Category.binding, outcome.failure.category);
@@ -90,6 +94,7 @@ test "Extension aggregates free their states after success and errors" {
     var db = scratchdb.Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
     var s = db.session();
+    defer s.deinit();
     try loadHello(&s);
     const cases = [_]struct { sql: []const u8, text: []const u8, fails: bool = false }{
         .{ .sql = "SELECT longest(s) FROM 'testdata/many_rows.parquet'", .text = "value 1002 with a long tail" },

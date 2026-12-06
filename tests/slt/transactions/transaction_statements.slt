@@ -1,0 +1,118 @@
+# spec: openspec/specs/transactions/spec.md — Transaction statements
+
+# Scenario: Statements are accepted
+statement ok
+BEGIN
+
+statement ok
+COMMIT
+
+statement ok
+START TRANSACTION
+
+statement ok
+END
+
+statement ok
+BEGIN WORK
+
+statement ok
+ROLLBACK
+
+statement ok
+begin transaction
+
+statement ok
+commit work
+
+statement ok
+BEGIN
+
+statement ok
+END TRANSACTION
+
+statement ok
+BEGIN
+
+statement ok
+ROLLBACK TRANSACTION
+
+statement ok
+BEGIN
+
+statement ok
+ROLLBACK WORK
+
+statement ok
+BEGIN
+
+statement ok
+ABORT
+
+statement ok
+BEGIN
+
+statement ok
+COMMIT TRANSACTION
+
+# Each returns no result columns.
+query I
+SELECT 1
+----
+1
+
+# Mixed case, END WORK, ABORT TRANSACTION, a trailing semicolon
+statement ok
+Start Transaction
+
+statement ok
+End Work
+
+statement ok
+bEgIn;
+
+statement ok
+abort transaction
+
+# abort, begin, commit and rollback stay names; END is reserved (it ends
+# CASE, as in PostgreSQL) and needs quotes.
+query III
+SELECT 1 AS "end", 2 AS abort, 3 AS begin
+----
+1 2 3
+
+statement error Error \[syntax\]: syntax error at or near "end"
+SELECT 1 AS end
+
+statement ok
+CREATE TABLE abort (a INTEGER)
+
+statement ok
+INSERT INTO abort VALUES (1)
+
+query I
+SELECT CASE WHEN a = 1 THEN 10 END AS begin FROM abort
+----
+10
+
+statement ok
+CREATE TABLE "end" (commit INTEGER, rollback INTEGER)
+
+query II
+SELECT commit, rollback FROM "end"
+----
+
+# Scenario: Autocommit outside a transaction
+session a
+statement ok
+CREATE TABLE t (a INTEGER)
+
+session a
+statement ok
+INSERT INTO t VALUES (1)
+
+session b
+query I
+SELECT a FROM t
+----
+1
