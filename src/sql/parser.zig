@@ -249,6 +249,19 @@ const Parser = struct {
         return p.fail(word.start, "{s} {s} statements are not supported yet", .{ statement_word, try upper(p.arena, word.text(p.source)) });
     }
 
+    /// `CREATE [OR REPLACE] [UNIQUE] INDEX` and `DROP INDEX`, refused at
+    /// `word` whatever follows (design D1 of no-secondary-indexes);
+    /// `statement_word` is what comes before `word`.
+    fn noIndexes(p: *Parser, statement_word: []const u8, word: Token) Error {
+        const unique = p.isKeyword(word, "unique");
+        p.failure.* = .{
+            .position = word.start,
+            .message = try std.fmt.allocPrint(p.arena, "{s} {s}INDEX: scratchdb has no secondary indexes", .{ statement_word, if (unique) "UNIQUE " else "" }),
+            .hint = "columnar scans need no index; declare keys with PRIMARY KEY or UNIQUE in CREATE TABLE",
+        };
+        return error.SyntaxError;
+    }
+
     /// A table's name; qualified names come with schemas (step 8.2).
     fn tableName(p: *Parser) Error!ast.Name {
         const n = try p.name();
@@ -278,7 +291,11 @@ const Parser = struct {
             p.i += 2;
             or_replace = true;
         }
-        if (!p.atKeyword("table")) return p.laterObject(if (or_replace) "CREATE OR REPLACE" else "CREATE", p.peek());
+        const statement_word = if (or_replace) "CREATE OR REPLACE" else "CREATE";
+        if (p.atKeyword("index") or (p.atKeyword("unique") and p.isKeyword(p.peekAt(1), "index"))) {
+            return p.noIndexes(statement_word, p.peek());
+        }
+        if (!p.atKeyword("table")) return p.laterObject(statement_word, p.peek());
         _ = p.advance();
         const if_token = p.peek();
         const if_not_exists = p.ifExists(true);
@@ -429,6 +446,7 @@ const Parser = struct {
     /// `DROP TABLE [IF EXISTS] name`.
     fn dropTable(p: *Parser) Error!ast.DropTable {
         const first = p.advance();
+        if (p.atKeyword("index")) return p.noIndexes("DROP", p.peek());
         if (!p.atKeyword("table")) return p.laterObject("DROP", p.peek());
         _ = p.advance();
         const if_exists = p.ifExists(false);
@@ -2427,9 +2445,29 @@ test "CREATE TABLE errors" {
     try expectSyntaxError("CREATE TABLE s.t (a INTEGER)", "qualified table names are not supported yet");
     try expectSyntaxError("CREATE TABLE t (a)", "syntax error at or near \")\"");
     try expectSyntaxError("CREATE TABLE t", "syntax error at end of input");
-    try expectSyntaxError("CREATE INDEX i ON t (a)", "CREATE INDEX statements are not supported yet");
+    try expectSyntaxError("CREATE UNIQUE i", "CREATE UNIQUE statements are not supported yet");
     try expectSyntaxError("CREATE OR REPLACE VIEW v AS SELECT 1", "CREATE OR REPLACE VIEW statements are not supported yet");
     try expectSyntaxError("CREATE TABLE t AS 1", "syntax error at or near \"1\"");
+}
+
+test "index statements are refused (design D1 of no-secondary-indexes)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { sql: []const u8, message: []const u8, position: u32 }{
+        .{ .sql = "CREATE INDEX i ON t (a)", .message = "CREATE INDEX: scratchdb has no secondary indexes", .position = 7 },
+        .{ .sql = "create unique index i on t (a)", .message = "CREATE UNIQUE INDEX: scratchdb has no secondary indexes", .position = 7 },
+        .{ .sql = "CREATE OR REPLACE INDEX", .message = "CREATE OR REPLACE INDEX: scratchdb has no secondary indexes", .position = 18 },
+        .{ .sql = "CREATE OR REPLACE UNIQUE INDEX i ON t USING hnsw (a) WITH (m = 16)", .message = "CREATE OR REPLACE UNIQUE INDEX: scratchdb has no secondary indexes", .position = 18 },
+        .{ .sql = "DROP INDEX IF EXISTS i", .message = "DROP INDEX: scratchdb has no secondary indexes", .position = 5 },
+    };
+    for (cases) |c| {
+        var failure: Failure = .{};
+        try testing.expectError(error.SyntaxError, parse(arena, c.sql, &failure));
+        try testing.expectEqualStrings(c.message, failure.message);
+        try testing.expectEqual(c.position, failure.position);
+        try testing.expectEqualStrings("columnar scans need no index; declare keys with PRIMARY KEY or UNIQUE in CREATE TABLE", failure.hint.?);
+    }
 }
 
 test "INSERT and DROP TABLE (design D1 of in-memory-tables)" {

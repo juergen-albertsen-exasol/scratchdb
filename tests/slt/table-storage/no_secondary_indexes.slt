@@ -1,0 +1,39 @@
+# spec: openspec/specs/table-storage/spec.md — No secondary indexes
+
+# Scenario: CREATE INDEX is refused
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement error Error \[syntax\]: CREATE INDEX: scratchdb has no secondary indexes Hint: .*PRIMARY KEY or UNIQUE
+CREATE INDEX i ON t (a)
+
+query I
+SELECT count(*) FROM t
+----
+0
+
+# Scenario: Every form of index statement is refused
+statement error Error \[syntax\]: CREATE UNIQUE INDEX: scratchdb has no secondary indexes
+CREATE UNIQUE INDEX i ON t (a)
+
+statement error Error \[syntax\]: CREATE INDEX: scratchdb has no secondary indexes
+CREATE INDEX IF NOT EXISTS i ON t (a)
+
+statement error Error \[syntax\]: CREATE OR REPLACE INDEX: scratchdb has no secondary indexes
+CREATE OR REPLACE INDEX i ON t (a)
+
+statement error Error \[syntax\]: CREATE INDEX: scratchdb has no secondary indexes
+CREATE INDEX i ON t USING hnsw (a)
+
+statement error Error \[syntax\]: CREATE INDEX: scratchdb has no secondary indexes
+CREATE INDEX
+
+statement error Error \[syntax\]: DROP INDEX: scratchdb has no secondary indexes
+DROP INDEX i
+
+statement error Error \[syntax\]: DROP INDEX: scratchdb has no secondary indexes
+DROP INDEX IF EXISTS i
+
+# Case does not matter.
+statement error Error \[syntax\]: CREATE INDEX: scratchdb has no secondary indexes
+create index i on t (a)

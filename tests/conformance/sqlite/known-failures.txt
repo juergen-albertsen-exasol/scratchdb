@@ -8,7 +8,9 @@
 #   integer /            SQLite's `/` of integers truncates; scratchdb's gives a
 #                        DECIMAL, and the corpus truncates only the final value
 #   division by zero is NULL in SQLite; an execution error in scratchdb
-#   CREATE INDEX, views, DELETE, UPDATE, INSERT OR REPLACE, triggers
+#   CREATE INDEX         scratchdb has no secondary indexes, by design
+#                        (change no-secondary-indexes); these stay listed
+#   views, DELETE, UPDATE, INSERT OR REPLACE, triggers
 #                        statements scratchdb does not have (yet)
 #   results after unsupported statements
 #                        query results that differ because such a statement
