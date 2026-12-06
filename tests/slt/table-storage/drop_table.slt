@@ -37,3 +37,52 @@ SELECT * FROM t
 query T
 SELECT b FROM t
 ----
+
+# Scenario: Drop a table in a named schema
+statement ok
+CREATE SCHEMA s
+
+statement ok
+CREATE TABLE s.t (a INTEGER)
+
+statement ok
+DROP TABLE t
+
+statement ok
+CREATE TABLE t (b INTEGER)
+
+statement ok
+DROP TABLE s.t
+
+query I
+SELECT b FROM t
+----
+
+statement error Error \[binding\]: table "s.t" does not exist
+SELECT * FROM s.t
+
+statement error Error \[binding\]: table "s.t" does not exist
+DROP TABLE s.t
+
+statement ok
+DROP TABLE IF EXISTS s.t
+
+statement ok
+DROP TABLE IF EXISTS nowhere.t
+
+# A view survives DROP TABLE of its table.
+statement ok
+CREATE VIEW v AS SELECT b FROM t
+
+statement ok
+DROP TABLE t
+
+statement error Error \[binding\]: view "v": table "t" does not exist
+SELECT * FROM v
+
+statement ok
+CREATE TABLE t (b INTEGER)
+
+query I
+SELECT b FROM v
+----

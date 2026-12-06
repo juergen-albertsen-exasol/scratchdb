@@ -23,6 +23,25 @@ pub const Name = struct {
     span: Span,
 };
 
+/// A table or view name with up to two qualifiers: `name`, `schema.name`
+/// or `catalog.schema.name` (design D2 of schemas-and-views).
+pub const QualifiedName = struct {
+    catalog: ?Name = null,
+    schema: ?Name = null,
+    name: Name,
+    span: Span,
+};
+
+/// A column reference: the column's name, optionally qualified by a table
+/// (or alias), and then by a schema and a catalog (`t.a`, `s.t.a`,
+/// `c.s.t.a`). `schema` and `catalog` are set only with `qualifier`.
+pub const ColumnRef = struct {
+    catalog: ?Name = null,
+    schema: ?Name = null,
+    qualifier: ?Name,
+    name: Name,
+};
+
 pub const UnaryOp = enum { neg, plus, not };
 
 /// What an `ast.like` node matches with.
@@ -114,7 +133,7 @@ pub const Expr = struct {
         bytes: []const u8,
         boolean: bool,
         null,
-        column: struct { qualifier: ?Name, name: Name },
+        column: ColumnRef,
         unary: struct { op: UnaryOp, operand: *const Expr },
         binary: struct { op: BinaryOp, left: *const Expr, right: *const Expr },
         is_null: struct { operand: *const Expr, negated: bool },
@@ -166,8 +185,9 @@ pub const SelectItem = union(enum) {
     expr: struct { expr: *const Expr, alias: ?Name },
     /// `*` with its modifiers; `span` covers only the `*`.
     star: Star,
-    /// `t.*` with its modifiers; `span` covers only `t.*`.
-    qualified_star: struct { qualifier: Name, span: Span, modifiers: StarModifiers = .{} },
+    /// `t.*` (also `s.t.*`, `c.s.t.*`) with its modifiers; `span` covers
+    /// only `t.*`.
+    qualified_star: struct { catalog: ?Name = null, schema: ?Name = null, qualifier: Name, span: Span, modifiers: StarModifiers = .{} },
 
     pub const Star = struct { span: Span, modifiers: StarModifiers = .{} };
 };
@@ -203,8 +223,9 @@ pub const TableRef = struct {
     kind: union(enum) {
         values: Values,
         subquery: *const Query,
-        /// A name: a common table expression or a table.
-        table: Name,
+        /// A name: a common table expression (only unqualified), a table
+        /// or a view.
+        table: QualifiedName,
         /// `name(args)` in FROM.
         function: struct { name: Name, args: []const *const Expr },
         /// A quoted path in FROM: `'data.parquet'`.
@@ -483,7 +504,7 @@ pub const TableKey = struct {
 /// `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] name (columns, keys)` or
 /// `... AS query`.
 pub const CreateTable = struct {
-    name: Name,
+    name: QualifiedName,
     or_replace: bool,
     if_not_exists: bool,
     /// Empty with `query`.
@@ -495,7 +516,7 @@ pub const CreateTable = struct {
 
 /// `INSERT INTO name [(columns)] {VALUES ... | query | DEFAULT VALUES}`.
 pub const Insert = struct {
-    table: Name,
+    table: QualifiedName,
     /// Empty: every column of the table, in order.
     columns: []const Name,
     source: Source,
@@ -511,7 +532,46 @@ pub const Insert = struct {
 
 /// `DROP TABLE [IF EXISTS] name`.
 pub const DropTable = struct {
+    name: QualifiedName,
+    if_exists: bool,
+    span: Span,
+};
+
+/// `CREATE SCHEMA [IF NOT EXISTS] [catalog.]name` (design D2 of
+/// schemas-and-views).
+pub const CreateSchema = struct {
+    catalog: ?Name,
     name: Name,
+    if_not_exists: bool,
+    span: Span,
+};
+
+/// `DROP SCHEMA [IF EXISTS] [catalog.]name [CASCADE | RESTRICT]`.
+pub const DropSchema = struct {
+    catalog: ?Name,
+    name: Name,
+    if_exists: bool,
+    /// `CASCADE`; `RESTRICT` and nothing are false.
+    cascade: bool,
+    span: Span,
+};
+
+/// `CREATE [OR REPLACE] VIEW [IF NOT EXISTS] name [(columns)] AS query`.
+pub const CreateView = struct {
+    name: QualifiedName,
+    /// The column list; empty without one.
+    columns: []const Name,
+    or_replace: bool,
+    if_not_exists: bool,
+    query: *const Query,
+    /// The query's text: from the first token after `AS` to the last one.
+    query_span: Span,
+    span: Span,
+};
+
+/// `DROP VIEW [IF EXISTS] name`.
+pub const DropView = struct {
+    name: QualifiedName,
     if_exists: bool,
     span: Span,
 };
@@ -525,4 +585,8 @@ pub const Statement = union(enum) {
     create_table: CreateTable,
     insert: Insert,
     drop_table: DropTable,
+    create_schema: CreateSchema,
+    drop_schema: DropSchema,
+    create_view: CreateView,
+    drop_view: DropView,
 };

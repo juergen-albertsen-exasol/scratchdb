@@ -1,0 +1,84 @@
+# spec: openspec/specs/catalog/spec.md — Tables and views share a namespace
+
+# Scenario: Dropping the wrong kind
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+CREATE VIEW v AS SELECT 1 AS a
+
+statement error Error \[binding\]: "v" is a view
+DROP TABLE v
+
+statement error Error \[binding\]: "t" is a table
+DROP VIEW t
+
+statement error Error \[binding\]: "v" is a view
+DROP TABLE IF EXISTS v
+
+statement error Error \[binding\]: "t" is a table
+DROP VIEW IF EXISTS t
+
+query II
+SELECT * FROM t, v
+----
+
+# Scenario: No inserts into a view
+statement error Error \[binding\]: "v" is a view
+INSERT INTO v VALUES (2)
+
+# Scenario: Creating over the other kind
+statement error Error \[binding\]: table "t" already exists
+CREATE VIEW t AS SELECT 1
+
+statement error Error \[binding\]: "t" is a table
+CREATE OR REPLACE VIEW t AS SELECT 1
+
+statement error Error \[binding\]: view "v" already exists
+CREATE TABLE v (a INTEGER)
+
+statement error Error \[binding\]: "v" is a view
+CREATE OR REPLACE TABLE v (a INTEGER)
+
+statement error Error \[binding\]: "v" is a view
+CREATE OR REPLACE TABLE v AS SELECT 1 AS a
+
+statement ok
+CREATE VIEW IF NOT EXISTS t AS SELECT 1
+
+statement ok
+CREATE TABLE IF NOT EXISTS v (b INTEGER)
+
+query I
+CREATE TABLE IF NOT EXISTS v AS SELECT 2 AS b
+----
+0
+
+# t is still a table with column a, v still a view with column a.
+query I
+INSERT INTO t VALUES (7)
+----
+1
+
+query II
+SELECT t.a, v.a FROM t, v
+----
+7 1
+
+# The same in another schema.
+statement ok
+CREATE SCHEMA s
+
+statement ok
+CREATE VIEW s.t AS SELECT 2 AS a
+
+statement error Error \[binding\]: "s.t" is a view
+DROP TABLE s.t
+
+statement error Error \[binding\]: "s.t" is a view
+INSERT INTO s.t VALUES (1)
+
+query II
+SELECT public.t.a, s.t.a FROM t, s.t
+----
+7 2

@@ -2,8 +2,8 @@
 //! pipelines and their operators (sort, distinct, hash aggregation, window
 //! functions, hash and nested-loop joins, `INTERSECT`/`EXCEPT`, limit), the statement's subqueries and CTE buffers,
 //! hashing, the Parquet scan and its pruning, calls of functions from
-//! loaded extensions, tables held in memory (catalog, versions, segments)
-//! and the insert sink.
+//! loaded extensions, tables held in memory (versions, segments), the
+//! catalog of schemas, tables and views, and the insert sink.
 //! Imports: `types`, `parquet`, `fs`, `plan`, `extension`.
 
 pub const vector = @import("exec/vector.zig");
@@ -21,6 +21,7 @@ pub const setop = @import("exec/setop.zig");
 pub const window = @import("exec/window.zig");
 pub const subquery = @import("exec/subquery.zig");
 pub const table = @import("exec/table.zig");
+pub const catalog = @import("exec/catalog.zig");
 pub const insert = @import("exec/insert.zig");
 
 test {
@@ -38,5 +39,6 @@ test {
     _ = setop;
     _ = window;
     _ = table;
+    _ = catalog;
     _ = insert;
 }

@@ -23,11 +23,15 @@ order. A column's type SHALL be any type name `CAST` accepts (capability
 until list literals exist (step 11). The statement SHALL return no columns
 and no rows.
 
-Tables live in one namespace per database, shared by all its sessions
-(schemas come with step 8.2). Creating a table whose name exists SHALL fail
-with category `binding` and a message containing the name and `already
-exists`, unless `IF NOT EXISTS` is given (then the statement does nothing)
-or `OR REPLACE` is given (then the table is replaced, its rows dropped).
+Tables live in schemas (capability `catalog`), shared by all sessions of
+the database; an unqualified name creates the table in `public`, a
+qualified one (`s.t`, `scratchdb.s.t`) in that schema. Tables and views of
+one schema share a namespace. Creating a table whose name exists in its
+schema (as a table or a view) SHALL fail with category `binding` and a
+message containing the name and `already exists`, unless `IF NOT EXISTS` is
+given (then the statement does nothing) or `OR REPLACE` is given and the
+name is a table (then the table is replaced, its rows dropped; over a view
+it fails, see "Tables and views share a namespace" in `catalog`).
 Giving both SHALL fail with category `syntax`. The following SHALL fail
 with category `binding` and a message containing the name in question: the
 same column name twice (compared case-insensitively), a `PRIMARY KEY` or
@@ -76,14 +80,21 @@ t ()`) SHALL fail with category `syntax`. `CHECK`, `REFERENCES` and
 - **WHEN** `CREATE TABLE t ()`, `CREATE TABLE t (a INTEGER CHECK (a > 0))` and `CREATE TABLE t (tags VARCHAR[])` are executed
 - **THEN** each fails with category `syntax`
 
+#### Scenario: Table in a named schema
+- **WHEN** `CREATE SCHEMA s`, `CREATE TABLE s.items (id INTEGER)`, `CREATE TABLE items (name VARCHAR)` and `SELECT * FROM s.items, items` are executed
+- **THEN** the result has columns `id` and `name` and no rows
+
 ### Requirement: Table names
 Table names SHALL match case-insensitively, quoted or not, and SHALL keep
-the spelling they were created with. A table name SHALL be usable as a
-table reference in `FROM` wherever a common table expression's name is
-(capability `query-execution`), with an optional alias and column list; a
-common table expression of the same name SHALL hide the table within its
-query. A name that is neither SHALL fail with category `binding` and a
-message containing the name and `does not exist`.
+the spelling they were created with. A table name, unqualified or qualified
+by its schema (capability `catalog`), SHALL be usable as a table reference
+in `FROM` wherever a common table expression's name is (capability
+`query-execution`), with an optional alias and column list; an unqualified
+name SHALL mean, in this order, a common table expression in scope, then a
+table or view in `public`, so a common table expression of the same name
+SHALL hide the table within its query. A name that is none of these SHALL
+fail with category `binding` and a message containing the name and `does
+not exist`.
 
 #### Scenario: Case-insensitive names keep their spelling
 - **WHEN** `CREATE TABLE Items (Id INTEGER)`, `INSERT INTO ITEMS VALUES (1)` and `SELECT * FROM "items"` are executed
@@ -351,9 +362,12 @@ SHALL fail with category `binding` and a message containing the name.
 
 ### Requirement: Drop a table
 `DROP TABLE [IF EXISTS] <name>` SHALL remove the table and its data and
-return no columns and no rows. Dropping an unknown table SHALL fail with
-category `binding` and a message containing the name, unless `IF EXISTS` is
-given.
+return no columns and no rows; the name may be qualified by its schema
+(capability `catalog`). Dropping an unknown table SHALL fail with category
+`binding` and a message containing the name, unless `IF EXISTS` is given.
+Views reading the table SHALL stay; reading them fails until a table of
+that name exists again. `DROP TABLE` of a view SHALL fail (see "Tables and
+views share a namespace" in `catalog`).
 
 #### Scenario: Drop and re-query
 - **WHEN** `CREATE TABLE t (a INTEGER)`, `DROP TABLE t` and `SELECT * FROM t` are executed
@@ -366,6 +380,10 @@ given.
 #### Scenario: Name free again
 - **WHEN** `CREATE TABLE t (a INTEGER)`, `INSERT INTO t VALUES (1)`, `DROP TABLE T`, `CREATE TABLE t (b VARCHAR)` and `SELECT * FROM t` are executed
 - **THEN** the result has column `b` and no rows
+
+#### Scenario: Drop a table in a named schema
+- **WHEN** `CREATE SCHEMA s`, `CREATE TABLE s.t (a INTEGER)`, `CREATE TABLE t (b INTEGER)`, `DROP TABLE s.t` and `SELECT * FROM t` are executed
+- **THEN** the select has column `b` and no rows, and `SELECT * FROM s.t` fails with category `binding`
 
 ### Requirement: No secondary indexes
 scratchdb SHALL refuse `CREATE [OR REPLACE] [UNIQUE] INDEX` and `DROP INDEX`

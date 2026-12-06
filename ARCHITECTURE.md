@@ -27,7 +27,7 @@ flowchart LR
         mcp[MCP server<br/>extension, step 25]:::planned
         session[Session layer<br/>src/session]
         engine[Engine<br/>sql → plan → exec]
-        tables[(Tables in memory<br/>catalog, versions)]
+        tables[(Catalog in memory<br/>schemas, tables, views)]
         ext[Loaded extensions<br/>.sdbx via dlopen]
     end
 
@@ -108,8 +108,8 @@ flowchart TD
 | `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (own LZ4 block and Brotli decoders among them; Brotli's static dictionary embedded compressed, unpacked once per `Database`), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values) | vectors, plans, SQL |
 | `fs` | Opening files, reading byte ranges, expanding glob patterns | Parquet, SQL; the seam for object storage (step 24) and the byte cache (step 15) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
-| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: catalog, versions, segments, key indexes) and the insert sink (`insert.zig`) | SQL text, sessions |
-| `session` | `Database` (allocator, I/O, extensions, zones, default settings, the table catalog) and `Session` (its settings, `execute`); `SET`/`SHOW`/`RESET` (`settings.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
+| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes), the catalog of schemas, tables and views (`catalog.zig`) and the insert sink (`insert.zig`) | SQL text, sessions |
+| `session` | `Database` (allocator, I/O, extensions, zones, default settings, the catalog) and `Session` (its settings, `execute`); `SET`/`SHOW`/`RESET` (`settings.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode (the only platform code there) | engine internals |
 | `extension` | The C boundary to extensions (`abi`: function table, Arrow C Data Interface) and the Zig wrapper extension authors use | the engine (a leaf like `types`) |
 | `slt` | The `.slt` parser, a small regex matcher for error expectations, the runner | engine internals (uses the public `scratchdb` module) |
@@ -140,8 +140,11 @@ sequenceDiagram
             S->>S: session/extensions: dlopen, build id, init
         else SET / SHOW / RESET
             S->>S: session/settings: the session's settings
-        else DROP TABLE
-            S->>S: remove the table from the catalog
+        else DROP TABLE / DROP VIEW / CREATE SCHEMA / DROP SCHEMA
+            S->>S: change the catalog
+        else CREATE VIEW
+            S->>B: bind the query once (errors, column names)
+            S->>S: store the query's text in the catalog
         else CREATE TABLE / INSERT
             S->>B: bind the definition, the rows' query
             B-->>S: table definition, insert plan
@@ -165,7 +168,10 @@ sequenceDiagram
 - **Parse** (`src/sql/`): one statement into an AST. Every node keeps the
   byte span of its text, so column names and error messages quote the SQL
   as written. The statement kinds are queries, `CREATE TABLE`, `INSERT`,
-  `DROP TABLE`, `LOAD`, and `SET`, `SHOW` and `RESET` of a setting.
+  `DROP TABLE`, `CREATE VIEW`, `DROP VIEW`, `CREATE SCHEMA`, `DROP
+  SCHEMA`, `LOAD`, and `SET`, `SHOW` and `RESET` of a setting. Table and
+  view names take up to three parts (`catalog.schema.name`), column
+  references up to four.
 - **Settings** (`src/session/settings.zig`): a `Session` keeps its settings
   (today the time zone) between statements; `SET`, `SHOW` and `RESET` are
   run by the session without binding. A query reads the clock once and
@@ -427,14 +433,21 @@ and are fuzz-tested.
 
 ## Tables
 
-Tables live in memory until step 10.2 stores them. `Database.tables`
-(`exec/table.zig`, a `Catalog`) maps names (case-insensitive, spelling kept)
-to `Table`s: columns, defaults kept as SQL text, `PRIMARY KEY`/`UNIQUE`
-keys with a hash index each, and the current `Version`.
+Tables live in memory until step 10.2 stores them. `Database.catalog`
+(`exec/catalog.zig`, a `Catalog`), shared by all sessions of the database,
+is the one catalog `scratchdb`: a list of `Schema`s, starting with `public`
+(which cannot be dropped). A schema holds `Table`s and `View`s in one
+namespace (names case-insensitive, spelling kept). A `Table`
+(`exec/table.zig`) has columns, defaults kept as SQL text, `PRIMARY
+KEY`/`UNIQUE` keys with a hash index each, and the current `Version`; a
+`View` has its query's text and its column list.
 
 ```mermaid
 flowchart LR
-    catalog[Catalog] --> table[Table<br/>columns, defaults,<br/>key indexes]
+    catalog[Catalog<br/>scratchdb] --> public[Schema<br/>public]
+    catalog --> other[Schema<br/>sales, ...]
+    public --> view[View<br/>query text,<br/>column list]
+    public --> table[Table<br/>columns, defaults,<br/>key indexes]
     table --> current[current Version]
     current --> s1[Segment<br/>2,048 rows]
     current --> s2[Segment<br/>2,048 rows]
@@ -462,6 +475,19 @@ flowchart LR
   size before the statement, so a statement takes effect completely or
   not at all. `CREATE TABLE ... AS` builds its table privately and puts it
   into the catalog only when its rows are in.
+- **Names.** The session resolves a name through `Env.tables`: an
+  unknown catalog or schema, a table (its version retained) or a view
+  (its text copied into the statement). Unqualified names mean `public`,
+  after the CTEs in scope; qualified ones never mean a CTE.
+- **Views are bound at each use.** A view reference parses the view's
+  text after the statement's text (padded with spaces, so spans stay
+  offsets into the plan's text, which grows by it), binds it as a query of
+  its own that sees no CTE or column of the reading statement, applies its
+  column list and becomes an ordinary derived table: nothing after
+  binding knows views. `*` therefore expands to the columns its tables
+  have now, and a view whose table was dropped fails when read, naming
+  the view. The views being expanded (and the one `CREATE VIEW` creates)
+  are on a stack, so a cycle is refused.
 - **Conversions and defaults.** The binder makes the insert's query
   produce exactly the table's columns: listed values converted by the
   assignment rules (as explicit casts), defaults parsed and bound again
@@ -541,7 +567,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 8.2–8.3 | Schemas and views, transactions | the catalog in `exec/table.zig` gains schemas and views; transactions make versions per transaction (reference counts become atomic, the key index needs versions or a check at commit) |
+| 8.3 | Transactions | the catalog in `exec/catalog.zig` and the tables' versions become per transaction (reference counts become atomic, the key index needs versions or a check at commit) |
 | 9 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |
 | 10.1–10.3 | Persistent tables, DML | data directory with Iceberg metadata, write-ahead log, persisted settings, config file; `fs` writes; table segments become a cache of Parquet data, the insert sink writes through the log |
 | 12 | Settings and introspection | more settings in `session/settings.zig` (`SET GLOBAL`, `SHOW ALL`), system table functions, through `session` |

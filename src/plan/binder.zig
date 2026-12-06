@@ -42,15 +42,15 @@ pub const Env = struct {
     now: i64 = 0,
     /// `current_setting`; without it every name is unknown.
     settings: ?Settings = null,
-    /// The database's tables; without them every table name is unknown.
+    /// The database's catalog; without it every table name is unknown.
     tables: ?Tables = null,
 
-    /// Looks a table up by name (case-insensitively, design D4 of
-    /// in-memory-tables). A table found is held for the statement: its
-    /// `version` stays readable until the statement ends.
+    /// Looks a table or view up by its (qualified) name, case-insensitively
+    /// (design D3 of schemas-and-views). A table found is held for the
+    /// statement: its `version` stays readable until the statement ends.
     pub const Tables = struct {
         ctx: *anyopaque,
-        find: *const fn (ctx: *anyopaque, name: []const u8) error{OutOfMemory}!?TableInfo,
+        find: *const fn (ctx: *anyopaque, name: ObjectName) error{OutOfMemory}!Lookup,
     };
 
     pub const Settings = struct {
@@ -73,8 +73,47 @@ pub const StoredColumn = struct {
     not_null: bool,
 };
 
+/// A table's or view's name as written, qualified or not (design D3 of
+/// schemas-and-views).
+pub const ObjectName = struct {
+    catalog: ?[]const u8 = null,
+    schema: ?[]const u8 = null,
+    name: []const u8,
+
+    fn of(qn: ast.QualifiedName) ObjectName {
+        return .{
+            .catalog = if (qn.catalog) |c| c.value else null,
+            .schema = if (qn.schema) |sc| sc.value else null,
+            .name = qn.name.value,
+        };
+    }
+};
+
+/// What a name stands for in the catalog.
+pub const Lookup = union(enum) {
+    table: TableInfo,
+    view: ViewInfo,
+    /// The schema has no object of that name.
+    missing,
+    no_schema,
+    no_catalog,
+};
+
+/// A view as the binder sees it: its text is bound at every use (design D4
+/// of schemas-and-views). Valid for the statement.
+pub const ViewInfo = struct {
+    /// The schema's and the view's names as created.
+    schema: []const u8,
+    name: []const u8,
+    text: []const u8,
+    /// `CREATE VIEW name (columns)`: names for the leading columns.
+    columns: []const []const u8,
+};
+
 /// A table as the binder sees it.
 pub const TableInfo = struct {
+    /// The schema's name as created.
+    schema: []const u8 = "public",
     name: []const u8,
     columns: []const StoredColumn,
     /// Per column: the default's SQL text, or none.
@@ -110,6 +149,20 @@ pub fn bindCreateTable(arena: std.mem.Allocator, env: Env, text: []const u8, ct:
     return b.createTable(ct);
 }
 
+/// `CREATE VIEW`, checked: the view's column names (design D5 of
+/// schemas-and-views).
+pub const ViewDef = struct {
+    columns: []const []const u8,
+};
+
+/// Binds the query of `CREATE VIEW` once, on its own, for its errors and
+/// column names (design D5 of schemas-and-views). `schema` is the name of
+/// the view's schema as created.
+pub fn bindCreateView(arena: std.mem.Allocator, env: Env, text: []const u8, cv: ast.CreateView, schema: []const u8, d: *Diagnostic) Error!ViewDef {
+    var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
+    return b.createView(cv, schema);
+}
+
 /// Binds `INSERT` (design D4 of in-memory-tables).
 pub fn bindInsert(arena: std.mem.Allocator, env: Env, text: []const u8, ins: ast.Insert, d: *Diagnostic) Error!InsertPlan {
     var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
@@ -137,15 +190,21 @@ pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast
     return switch (statement) {
         .query => |q| blk: {
             const top = try b.query(q);
-            break :blk .{ .query = top, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = text };
+            // `b.text` has grown by the views' texts (design D4 of
+            // schemas-and-views).
+            break :blk .{ .query = top, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = b.text };
         },
-        .load, .set, .show, .reset, .create_table, .insert, .drop_table => d.fail(.internal, "not a query", .{}),
+        .load, .set, .show, .reset, .create_table, .insert, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view => d.fail(.internal, "not a query", .{}),
     };
 }
 
 const ScopeColumn = struct {
     name: []const u8,
     qualifier: ?[]const u8,
+    /// For a table or view referenced without an alias: its schema's name,
+    /// which a column reference may name too (`public.t.a`, design D3 of
+    /// schemas-and-views).
+    schema: ?[]const u8 = null,
     type: SqlType,
     /// The column of the source's row it stands for (the scope's order is
     /// the order of `*`, which differs from the row's for joins).
@@ -742,6 +801,37 @@ fn readsWorking(q: *const bound.Query, open: []const OpenRecursion) ?[]const u8 
     };
 }
 
+/// A view by schema and name (both as created), compared
+/// case-insensitively.
+const ViewKey = struct {
+    schema: []const u8,
+    name: []const u8,
+
+    fn matches(k: ViewKey, schema: []const u8, name: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(k.schema, schema) and std.ascii.eqlIgnoreCase(k.name, name);
+    }
+};
+
+/// A view's name in messages: `"v"`, or `"s.v"` outside `public`.
+fn viewDisplay(a: std.mem.Allocator, schema: []const u8, name: []const u8) error{OutOfMemory}![]const u8 {
+    if (std.ascii.eqlIgnoreCase(schema, "public")) return name;
+    return std.fmt.allocPrint(a, "{s}.{s}", .{ schema, name });
+}
+
+/// A qualified name as written, parts joined by dots (values, no quotes).
+fn qualifiedText(a: std.mem.Allocator, qn: ast.QualifiedName) error{OutOfMemory}![]const u8 {
+    if (qn.schema == null) return qn.name.value;
+    if (qn.catalog) |c| return std.fmt.allocPrint(a, "{s}.{s}.{s}", .{ c.value, qn.schema.?.value, qn.name.value });
+    return std.fmt.allocPrint(a, "{s}.{s}", .{ qn.schema.?.value, qn.name.value });
+}
+
+/// A column reference's qualifiers as written, joined by dots, without the
+/// column's name (`s.t`).
+fn qualifierText(a: std.mem.Allocator, ref: ast.ColumnRef) error{OutOfMemory}![]const u8 {
+    const q = ref.qualifier orelse return "";
+    return qualifiedText(a, .{ .catalog = ref.catalog, .schema = ref.schema, .name = q, .span = q.span });
+}
+
 const Binder = struct {
     arena: std.mem.Allocator,
     env: Env,
@@ -809,6 +899,10 @@ const Binder = struct {
     /// Set while a `DEFAULT` expression is bound: subqueries are refused
     /// with this clause's name (design D5 of in-memory-tables).
     no_subqueries: ?[]const u8 = null,
+    /// The views being bound, outermost first (and the view `CREATE VIEW`
+    /// creates): a reference to one of them is a cycle (design D4 of
+    /// schemas-and-views).
+    expanding: std.ArrayList(ViewKey) = .empty,
 
     fn newExpr(b: *Binder, e: bound.Expr) Error!*const bound.Expr {
         const p = try b.arena.create(bound.Expr);
@@ -822,9 +916,21 @@ const Binder = struct {
 
     // Tables (design D4-D6 of in-memory-tables) -------------------------
 
-    fn findTable(b: *Binder, name: []const u8) Error!?TableInfo {
-        const tables = b.env.tables orelse return null;
-        return tables.find(tables.ctx, name);
+    /// The table or view a name stands for (design D3 of
+    /// schemas-and-views).
+    fn lookup(b: *Binder, qn: ast.QualifiedName) Error!Lookup {
+        const tables = b.env.tables orelse return if (qn.catalog != null or qn.schema != null) .no_schema else .missing;
+        return tables.find(tables.ctx, ObjectName.of(qn));
+    }
+
+    /// The error for a name that is no table or view: an unknown catalog,
+    /// schema or name.
+    fn lookupError(b: *Binder, qn: ast.QualifiedName, result: Lookup) Error {
+        return switch (result) {
+            .no_catalog => b.d.failHint(.binding, "catalog \"{s}\" does not exist", .{qn.catalog.?.value}, "the only catalog is scratchdb", .{}),
+            .no_schema => b.d.fail(.binding, "schema \"{s}\" does not exist", .{if (qn.schema) |sc| sc.value else "public"}),
+            else => b.d.fail(.binding, "table \"{s}\" does not exist", .{try qualifiedText(b.arena, qn)}),
+        };
     }
 
     fn typeOf(b: *Binder, tn: ast.TypeName) Error!SqlType {
@@ -869,7 +975,7 @@ const Binder = struct {
     }
 
     fn createTable(b: *Binder, ct: ast.CreateTable) Error!TableDef {
-        if (ct.query) |q| return b.createTableAs(ct.name.value, q);
+        if (ct.query) |q| return b.createTableAs(ct.name.name.value, q);
         const n = ct.columns.len;
         const columns = try b.arena.alloc(StoredColumn, n);
         const defaults = try b.arena.alloc(?[]const u8, n);
@@ -878,26 +984,26 @@ const Binder = struct {
         for (ct.columns, columns, 0..) |c, *out, i| {
             for (ct.columns[0..i]) |earlier| {
                 if (std.ascii.eqlIgnoreCase(earlier.name.value, c.name.value)) {
-                    return b.d.fail(.binding, "column \"{s}\" is named more than once in table \"{s}\"", .{ c.name.value, ct.name.value });
+                    return b.d.fail(.binding, "column \"{s}\" is named more than once in table \"{s}\"", .{ c.name.value, ct.name.name.value });
                 }
             }
             out.* = .{ .name = c.name.value, .type = try b.typeOf(c.type_name), .not_null = c.not_null or c.primary_key };
             if (c.primary_key) {
-                if (primary != null) return b.d.fail(.binding, "table \"{s}\" has more than one PRIMARY KEY", .{ct.name.value});
+                if (primary != null) return b.d.fail(.binding, "table \"{s}\" has more than one PRIMARY KEY", .{ct.name.name.value});
                 primary = c.span;
                 try keys.append(b.arena, .{ .primary = true, .columns = try b.arena.dupe(u16, &.{@intCast(i)}) });
             }
             if (c.unique) try keys.append(b.arena, .{ .primary = false, .columns = try b.arena.dupe(u16, &.{@intCast(i)}) });
         }
         for (ct.keys) |k| {
-            if (k.primary and primary != null) return b.d.fail(.binding, "table \"{s}\" has more than one PRIMARY KEY", .{ct.name.value});
+            if (k.primary and primary != null) return b.d.fail(.binding, "table \"{s}\" has more than one PRIMARY KEY", .{ct.name.name.value});
             if (k.primary) primary = k.span;
             const indexes = try b.arena.alloc(u16, k.columns.len);
             const keyword = if (k.primary) "PRIMARY KEY" else "UNIQUE";
             for (k.columns, indexes, 0..) |name, *ix, j| {
                 ix.* = for (ct.columns, 0..) |c, ci| {
                     if (std.ascii.eqlIgnoreCase(c.name.value, name.value)) break @intCast(ci);
-                } else return b.d.fail(.binding, "column \"{s}\" of {s} does not exist in table \"{s}\"", .{ name.value, keyword, ct.name.value });
+                } else return b.d.fail(.binding, "column \"{s}\" of {s} does not exist in table \"{s}\"", .{ name.value, keyword, ct.name.name.value });
                 if (std.mem.indexOfScalar(u16, indexes[0..j], ix.*) != null) {
                     return b.d.fail(.binding, "column \"{s}\" appears twice in {s}", .{ name.value, keyword });
                 }
@@ -913,7 +1019,7 @@ const Binder = struct {
             if (e.kind == .null) continue;
             dflt.* = b.spanText(e.span);
         }
-        return .{ .name = ct.name.value, .columns = columns, .defaults = defaults, .keys = keys.items };
+        return .{ .name = ct.name.name.value, .columns = columns, .defaults = defaults, .keys = keys.items };
     }
 
     /// `CREATE TABLE name AS query`: the query's columns (`NULL` ones as
@@ -955,7 +1061,11 @@ const Binder = struct {
     }
 
     fn insert(b: *Binder, ins: ast.Insert) Error!InsertPlan {
-        const info = (try b.findTable(ins.table.value)) orelse return b.d.fail(.binding, "table \"{s}\" does not exist", .{ins.table.value});
+        const info = switch (try b.lookup(ins.table)) {
+            .table => |t| t,
+            .view => return b.d.failHint(.binding, "\"{s}\" is a view", .{try qualifiedText(b.arena, ins.table)}, "INSERT writes into tables only", .{}),
+            else => |r| return b.lookupError(ins.table, r),
+        };
         const width = info.columns.len;
         // Per table column: its position among the values, if given.
         const position = try b.arena.alloc(?usize, width);
@@ -1766,14 +1876,14 @@ const Binder = struct {
                 try b.expandStar(list.items, null, star.modifiers, star.span, scope, keep_untyped, &projections, &columns);
             },
             .qualified_star => |qs| {
+                const star: ast.ColumnRef = .{ .catalog = qs.catalog, .schema = qs.schema, .qualifier = qs.qualifier, .name = qs.qualifier };
                 var list: std.ArrayList(StarColumn) = .empty;
                 for (scope.columns) |c| {
-                    if (c.virtual) continue;
-                    if (c.qualifier) |q| if (std.ascii.eqlIgnoreCase(q, qs.qualifier.value)) try list.append(b.arena, .{ .column = c });
+                    if (!c.virtual and qualifierMatches(star, c)) try list.append(b.arena, .{ .column = c });
                 }
-                if (list.items.len == 0) try b.outerStarColumns(qs.qualifier, &list);
-                if (list.items.len == 0) return b.d.fail(.binding, "table \"{s}\" is not in FROM", .{qs.qualifier.value});
-                try b.expandStar(list.items, qs.qualifier, qs.modifiers, qs.span, scope, keep_untyped, &projections, &columns);
+                if (list.items.len == 0) try b.outerStarColumns(star, &list);
+                if (list.items.len == 0) return b.d.fail(.binding, "table \"{s}\" is not in FROM", .{try qualifierText(b.arena, star)});
+                try b.expandStar(list.items, star, qs.modifiers, qs.span, scope, keep_untyped, &projections, &columns);
             },
             .expr => |e| {
                 var bound_expr = try b.expr(e.expr, scope);
@@ -1783,7 +1893,7 @@ const Binder = struct {
                 else if (e.expr.kind == .column and bound_expr.kind == .column)
                     nameOf(scope.columns, bound_expr.kind.column)
                 else if (e.expr.kind == .column and bound_expr.kind == .param)
-                    b.outerName(e.expr.kind.column.qualifier, e.expr.kind.column.name)
+                    b.outerName(e.expr.kind.column)
                 else
                     try b.expressionName(e.expr.span, columns.items);
                 try projections.append(b.arena, bound_expr);
@@ -2321,6 +2431,8 @@ const Binder = struct {
         var column_types: std.ArrayList(SqlType) = .empty;
         var unsupported: std.ArrayList(struct { index: usize, type: []const u8 }) = .empty;
         var default_alias: ?[]const u8 = null;
+        // The schema of a table or view (design D3 of schemas-and-views).
+        var schema_name: ?[]const u8 = null;
         var virtual: ?usize = null;
         table_ref: switch (ref.kind) {
             .values => |v| {
@@ -2350,25 +2462,52 @@ const Binder = struct {
                     try column_types.append(b.arena, c.type);
                 }
             },
-            .table => |n| {
-                const entry = b.findCte(n.value) orelse {
-                    // A table, if no CTE has the name (design D4 of
-                    // in-memory-tables).
-                    if (try b.findTable(n.value)) |info| {
-                        source = .{ .table = info.version };
-                        for (info.columns) |c| {
-                            try names.append(b.arena, c.name);
-                            try column_types.append(b.arena, c.type);
-                        }
-                        default_alias = n.value;
-                        break :table_ref;
-                    }
-                    for (b.later_ctes) |later| {
-                        if (std.ascii.eqlIgnoreCase(later.name.value, n.value)) {
-                            return b.d.failHint(.binding, "table \"{s}\" does not exist", .{n.value}, "\"{s}\" is a common table expression defined later in WITH; one can use only those before it", .{later.name.value});
+            .table => |qn| {
+                const n = qn.name;
+                // Only an unqualified name can be a CTE (design D3 of
+                // schemas-and-views).
+                const cte = if (qn.schema == null) b.findCte(n.value) else null;
+                const entry = cte orelse {
+                    // A table or view, if no CTE has the name (design D4 of
+                    // in-memory-tables, D3 of schemas-and-views).
+                    const in_scratchdb = if (qn.catalog) |c| std.ascii.eqlIgnoreCase(c.value, "scratchdb") else true;
+                    if (in_scratchdb) {
+                        const schema_ref = if (qn.schema) |sc| sc.value else "public";
+                        for (b.expanding.items) |k| {
+                            if (k.matches(schema_ref, n.value)) return b.d.fail(.binding, "view \"{s}\" refers to itself", .{try viewDisplay(b.arena, k.schema, k.name)});
                         }
                     }
-                    return b.d.fail(.binding, "table \"{s}\" does not exist", .{n.value});
+                    const found = try b.lookup(qn);
+                    switch (found) {
+                        .table => |info| {
+                            source = .{ .table = info.version };
+                            for (info.columns) |c| {
+                                try names.append(b.arena, c.name);
+                                try column_types.append(b.arena, c.type);
+                            }
+                            default_alias = n.value;
+                            schema_name = info.schema;
+                            break :table_ref;
+                        },
+                        .view => |info| {
+                            const inner = try b.viewQuery(info);
+                            source = .{ .query = inner };
+                            for (inner.columns) |c| {
+                                try names.append(b.arena, c.name);
+                                try column_types.append(b.arena, c.type);
+                            }
+                            default_alias = n.value;
+                            schema_name = info.schema;
+                            break :table_ref;
+                        },
+                        .missing => if (qn.schema == null) for (b.later_ctes) |later| {
+                            if (std.ascii.eqlIgnoreCase(later.name.value, n.value)) {
+                                return b.d.failHint(.binding, "table \"{s}\" does not exist", .{n.value}, "\"{s}\" is a common table expression defined later in WITH; one can use only those before it", .{later.name.value});
+                            }
+                        },
+                        else => {},
+                    }
+                    return b.lookupError(qn, found);
                 };
                 switch (entry.state) {
                     .ready => {
@@ -2436,7 +2575,8 @@ const Binder = struct {
         }
         for (ref.columns, 0..) |c, i| names.items[i] = c.value;
         const columns = try b.arena.alloc(ScopeColumn, names.items.len);
-        for (columns, names.items, column_types.items[hidden..], 0..) |*c, n, t, i| c.* = .{ .name = n, .qualifier = alias, .type = t, .index = @intCast(hidden + i) };
+        const schema: ?[]const u8 = if (ref.alias == null) schema_name else null;
+        for (columns, names.items, column_types.items[hidden..], 0..) |*c, n, t, i| c.* = .{ .name = n, .qualifier = alias, .schema = schema, .type = t, .index = @intCast(hidden + i) };
         for (unsupported.items) |u| columns[u.index].unsupported = u.type;
         if (virtual) |i| columns[i].virtual = true;
         return .{ .source = source, .columns = columns, .types = column_types.items, .lateral = lateral };
@@ -2448,9 +2588,115 @@ const Binder = struct {
         return switch (ref.kind) {
             .function => |f| if (std.ascii.eqlIgnoreCase(f.name.value, "read_parquet")) "read_parquet" else null,
             .path => |p| if (fs.glob.isPattern(p)) p else std.fs.path.stem(p),
-            .table => |n| n.value,
+            .table => |n| n.name.value,
             else => null,
         };
+    }
+
+    // Views (design D4, D5 of schemas-and-views) ------------------------
+
+    /// A view's query, bound from its text at this use: parsed after the
+    /// text bound so far (so its spans point into the plan's text, which
+    /// grows by it), bound on its own, its column list applied. Errors of
+    /// binding it name the view.
+    fn viewQuery(b: *Binder, info: ViewInfo) Error!*const bound.Query {
+        const display = try viewDisplay(b.arena, info.schema, info.name);
+        // `<spaces as long as the text so far><view text>`: the query's
+        // spans are positions in `text ++ view text`.
+        const combined = try std.mem.concat(b.arena, u8, &.{ b.text, info.text });
+        const source = try b.arena.dupe(u8, combined);
+        @memset(source[0..b.text.len], ' ');
+        var failure: parser_mod.Failure = .{};
+        const q = try b.arena.create(ast.Query);
+        q.* = parser_mod.parseQuery(b.arena, source, &failure) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SyntaxError => return b.d.fail(.internal, "the query of view \"{s}\" does not parse: {s}", .{ display, failure.message }),
+        };
+        b.text = combined;
+        try b.expanding.append(b.arena, .{ .schema = info.schema, .name = info.name });
+        defer _ = b.expanding.pop();
+        const inner = b.isolatedQuery(q) catch |err| {
+            if (err == error.Sql and (b.d.category == .binding or b.d.category == .type)) try b.d.prefix("view \"{s}\": ", .{display});
+            return err;
+        };
+        return b.renameColumns(inner, info.columns, display);
+    }
+
+    /// Binds `q` as a query of its own that sees nothing of the statement
+    /// around it: no CTEs, no outer columns, no aliases or clause state
+    /// (design D4 of schemas-and-views).
+    fn isolatedQuery(b: *Binder, q: *const ast.Query) Error!*const bound.Query {
+        const saved = .{ b.agg, b.win, b.win_aliases, b.windows, b.group_aliases, b.from_aliases, b.outer, b.join_condition, b.lateral, b.ctes, b.later_ctes, b.frames, b.limit_floor, b.keep_untyped, b.no_subqueries };
+        defer {
+            b.agg = saved[0];
+            b.win = saved[1];
+            b.win_aliases = saved[2];
+            b.windows = saved[3];
+            b.group_aliases = saved[4];
+            b.from_aliases = saved[5];
+            b.outer = saved[6];
+            b.join_condition = saved[7];
+            b.lateral = saved[8];
+            b.ctes = saved[9];
+            b.later_ctes = saved[10];
+            b.frames = saved[11];
+            b.limit_floor = saved[12];
+            b.keep_untyped = saved[13];
+            b.no_subqueries = saved[14];
+        }
+        b.agg = .{ .forbidden = "this clause" };
+        b.win = .{ .forbidden = "this clause" };
+        b.win_aliases = null;
+        b.windows = &.{};
+        b.group_aliases = &.{};
+        b.from_aliases = &.{};
+        b.outer = null;
+        b.join_condition = null;
+        b.lateral = null;
+        b.ctes = .empty;
+        b.later_ctes = &.{};
+        b.frames = .empty;
+        b.limit_floor = null;
+        b.keep_untyped = false;
+        b.no_subqueries = null;
+        const inner = try b.arena.create(bound.Query);
+        inner.* = try b.query(q.*);
+        return inner;
+    }
+
+    /// `q` with its leading columns renamed by a view's column list.
+    fn renameColumns(b: *Binder, q: *const bound.Query, names: []const []const u8, display: []const u8) Error!*const bound.Query {
+        if (names.len == 0) return q;
+        const n = q.columns.len;
+        if (names.len > n) {
+            return b.d.fail(.binding, "view \"{s}\" has {d} column{s} but {d} names were given", .{ display, n, if (n == 1) "" else "s", names.len });
+        }
+        const columns = try b.arena.dupe(bound.Column, q.columns);
+        for (columns[0..names.len], names) |*c, name| c.name = name;
+        const copy = try b.arena.create(bound.Query);
+        copy.* = q.*;
+        copy.columns = columns;
+        return copy;
+    }
+
+    /// `CREATE VIEW` (design D5): the query bound on its own, with the
+    /// view's own name on `expanding`, its column list applied and its
+    /// column names checked.
+    fn createView(b: *Binder, cv: ast.CreateView, schema: []const u8) Error!ViewDef {
+        const name = cv.name.name.value;
+        const display = try viewDisplay(b.arena, schema, name);
+        try b.expanding.append(b.arena, .{ .schema = schema, .name = name });
+        const names = try b.arena.alloc([]const u8, cv.columns.len);
+        for (names, cv.columns) |*o, c| o.* = c.value;
+        const q = try b.renameColumns(try b.isolatedQuery(cv.query), names, display);
+        for (q.columns, 0..) |c, i| {
+            for (q.columns[0..i]) |earlier| {
+                if (std.ascii.eqlIgnoreCase(earlier.name, c.name)) {
+                    return b.d.failHint(.binding, "column \"{s}\" is named more than once in view \"{s}\"", .{ c.name, display }, "give the columns distinct names with AS, or name them in a column list: CREATE VIEW {s} (a, b, ...) AS ...", .{display});
+                }
+            }
+        }
+        return .{ .columns = names };
     }
 
     /// The files a path or glob pattern names, their footers and the table
@@ -2583,15 +2829,22 @@ const Binder = struct {
 
     /// A column reference: a column of `scope`, else an outer reference
     /// (a parameter), else an error.
-    fn columnRef(b: *Binder, qualifier: ?ast.Name, name: ast.Name, scope: Scope, span: ast.Span) Error!*const bound.Expr {
-        if (try b.findColumn(qualifier, name, scope.columns)) |c| {
+    fn columnRef(b: *Binder, ref: ast.ColumnRef, scope: Scope, span: ast.Span) Error!*const bound.Expr {
+        const qualifier = ref.qualifier;
+        const name = ref.name;
+        if (try b.findColumn(ref, scope.columns)) |c| {
             try b.checkSupported(c);
             return b.newExpr(.{ .type = c.type, .span = span, .kind = .{ .column = c.index } });
         }
         if (scope.fallback.len > 0) {
-            if (try b.findColumn(qualifier, name, scope.fallback)) |c| return b.commaReference(c, name);
+            if (try b.findColumn(ref, scope.fallback)) |c| return b.commaReference(c, name);
         }
-        if (try b.outerReference(qualifier, name, span)) |e| return e;
+        if (try b.outerReference(ref, span)) |e| return e;
+        if (ref.schema != null) {
+            // A schema-qualified reference matches only a table referenced
+            // without an alias (design D3 of schemas-and-views).
+            return b.d.failHint(.binding, "column \"{s}.{s}\" does not exist", .{ try qualifierText(b.arena, ref), name.value }, "a column qualified by a schema needs its table in FROM without an alias; with an alias, qualify the column by the alias", .{});
+        }
         if (qualifier) |q| if (!qualifierKnown(q.value, scope.columns)) {
             for (b.from_aliases) |alias| {
                 if (std.ascii.eqlIgnoreCase(alias, q.value)) {
@@ -2621,13 +2874,14 @@ const Binder = struct {
     /// zig-correlated-subqueries): a parameter of the innermost subquery
     /// or LATERAL input, passed in through every level; null if no query
     /// has it.
-    fn outerReference(b: *Binder, qualifier: ?ast.Name, name: ast.Name, span: ast.Span) Error!?*const bound.Expr {
+    fn outerReference(b: *Binder, ref: ast.ColumnRef, span: ast.Span) Error!?*const bound.Expr {
+        const name = ref.name;
         var k = b.frames.items.len;
         while (k > 0) {
             k -= 1;
             const f = &b.frames.items[k];
-            const in_columns = try b.findColumn(qualifier, name, f.scope.columns);
-            const in_fallback = if (in_columns == null) try b.findColumn(qualifier, name, f.scope.fallback) else null;
+            const in_columns = try b.findColumn(ref, f.scope.columns);
+            const in_fallback = if (in_columns == null) try b.findColumn(ref, f.scope.fallback) else null;
             const c = in_columns orelse in_fallback orelse continue;
             const table = c.qualifier orelse name.value;
             if (f.kind == .derived) {
@@ -2657,43 +2911,64 @@ const Binder = struct {
 
     /// The name of the column an outer reference stands for (an output
     /// column's name, as for a column of the level's own `FROM`).
-    fn outerName(b: *Binder, qualifier: ?ast.Name, name: ast.Name) []const u8 {
+    fn outerName(b: *Binder, ref: ast.ColumnRef) []const u8 {
         var k = b.frames.items.len;
         while (k > 0) {
             k -= 1;
             const scope = b.frames.items[k].scope;
             for ([_][]const ScopeColumn{ scope.columns, scope.fallback }) |columns| {
-                if (b.findColumn(qualifier, name, columns) catch null) |c| return c.name;
+                if (b.findColumn(ref, columns) catch null) |c| return c.name;
             }
         }
-        return name.value;
+        return ref.name.value;
     }
 
     /// `t.*` for a table of a query around this one: each of its columns
     /// as an outer reference. False if no frame has the table.
     /// The columns of `qualifier.*` when the qualifier is a table of a
     /// query around this one (an outer star); none otherwise.
-    fn outerStarColumns(b: *Binder, qualifier: ast.Name, out: *std.ArrayList(StarColumn)) Error!void {
+    fn outerStarColumns(b: *Binder, star: ast.ColumnRef, out: *std.ArrayList(StarColumn)) Error!void {
         var k = b.frames.items.len;
         while (k > 0) {
             k -= 1;
             const scope = b.frames.items[k].scope;
             // Items before a comma are a fallback: a reference there
             // rebinds the item or fails, as for a single column.
-            const list = if (qualifierKnown(qualifier.value, scope.columns))
+            const list = if (starKnown(star, scope.columns))
                 scope.columns
-            else if (qualifierKnown(qualifier.value, scope.fallback))
+            else if (starKnown(star, scope.fallback))
                 scope.fallback
             else
                 continue;
             for (list) |c| {
-                if (c.virtual) continue;
-                const cq = c.qualifier orelse continue;
-                if (!std.ascii.eqlIgnoreCase(cq, qualifier.value)) continue;
+                if (c.virtual or !qualifierMatches(star, c)) continue;
                 try out.append(b.arena, .{ .column = c, .outer = true });
             }
             return;
         }
+    }
+
+    /// Whether a column belongs to the table a reference's qualifiers
+    /// name: its alias, and for a table without an alias its schema
+    /// (design D3 of schemas-and-views). False without a qualifier.
+    fn qualifierMatches(ref: ast.ColumnRef, c: ScopeColumn) bool {
+        const q = ref.qualifier orelse return false;
+        const cq = c.qualifier orelse return false;
+        if (!std.ascii.eqlIgnoreCase(cq, q.value)) return false;
+        if (ref.schema) |sc| {
+            const cs = c.schema orelse return false;
+            if (!std.ascii.eqlIgnoreCase(cs, sc.value)) return false;
+        }
+        if (ref.catalog) |cat| if (!std.ascii.eqlIgnoreCase(cat.value, "scratchdb")) return false;
+        return true;
+    }
+
+    /// Whether some column of `columns` belongs to the star's table.
+    fn starKnown(star: ast.ColumnRef, columns: []const ScopeColumn) bool {
+        for (columns) |c| {
+            if (qualifierMatches(star, c)) return true;
+        }
+        return false;
     }
 
     /// Emits the projections of a star (design D2 of
@@ -2702,13 +2977,13 @@ const Binder = struct {
     /// of those it names. An unqualified name matches every column of the
     /// star with that name (the exact spelling first, else
     /// case-insensitively), a qualified one only that table's.
-    fn expandStar(b: *Binder, list: []const StarColumn, qualifier: ?ast.Name, m: ast.StarModifiers, span: ast.Span, scope: Scope, keep_untyped: bool, projections: *std.ArrayList(*const bound.Expr), columns: *std.ArrayList(bound.Column)) Error!void {
+    fn expandStar(b: *Binder, list: []const StarColumn, star: ?ast.ColumnRef, m: ast.StarModifiers, span: ast.Span, scope: Scope, keep_untyped: bool, projections: *std.ArrayList(*const bound.Expr), columns: *std.ArrayList(bound.Column)) Error!void {
         // Per star column: excluded, or the index of its replacement.
         const excluded = try b.arena.alloc(bool, list.len);
         @memset(excluded, false);
         const replaced = try b.arena.alloc(?u32, list.len);
         @memset(replaced, null);
-        const star_text = if (qualifier) |q| try std.fmt.allocPrint(b.arena, "{s}.*", .{q.value}) else "*";
+        const star_text = if (star) |st| try std.fmt.allocPrint(b.arena, "{s}.*", .{try qualifierText(b.arena, st)}) else "*";
         for (m.exclude) |n| {
             for (try b.starMatches(list, n, "EXCLUDE", star_text)) |i| {
                 if (excluded[i]) return b.d.fail(.binding, "column \"{s}\" is named twice in EXCLUDE", .{list[i].column.name});
@@ -2731,10 +3006,10 @@ const Binder = struct {
                 try projections.append(b.arena, e);
                 try columns.append(b.arena, .{ .name = c.name, .type = e.type });
             } else if (sc.outer) {
-                const q = qualifier orelse return b.d.fail(.internal, "outer star without a qualifier", .{});
-                const name: ast.Name = .{ .value = c.name, .quoted = true, .span = span };
-                const e = try b.outerReference(q, name, span) orelse
-                    return b.d.fail(.binding, "table \"{s}\" is not in FROM", .{q.value});
+                var ref = star orelse return b.d.fail(.internal, "outer star without a qualifier", .{});
+                ref.name = .{ .value = c.name, .quoted = true, .span = span };
+                const e = try b.outerReference(ref, span) orelse
+                    return b.d.fail(.binding, "table \"{s}\" is not in FROM", .{try qualifierText(b.arena, ref)});
                 try projections.append(b.arena, e);
                 try columns.append(b.arena, .{ .name = c.name, .type = c.type });
             } else try b.addColumnRef(projections, columns, c, span);
@@ -2794,12 +3069,12 @@ const Binder = struct {
     /// The column a name means among `columns` ("Name matching": the same
     /// spelling first, else case-insensitively); null if none. An
     /// unqualified name skips the `USING` columns merged away.
-    fn findColumn(b: *Binder, qualifier: ?ast.Name, name: ast.Name, columns: []const ScopeColumn) Error!?ScopeColumn {
+    fn findColumn(b: *Binder, ref: ast.ColumnRef, columns: []const ScopeColumn) Error!?ScopeColumn {
+        const name = ref.name;
         var candidates: std.ArrayList(u32) = .empty;
         for (columns, 0..) |c, i| {
-            if (qualifier) |q| {
-                const cq = c.qualifier orelse continue;
-                if (!std.ascii.eqlIgnoreCase(cq, q.value)) continue;
+            if (ref.qualifier != null) {
+                if (!qualifierMatches(ref, c)) continue;
             } else if (c.merged_away) continue;
             if (std.ascii.eqlIgnoreCase(c.name, name.value)) try candidates.append(b.arena, @intCast(i));
         }
@@ -2847,14 +3122,19 @@ const Binder = struct {
     /// Binds the items of a `FROM` list, combined left to right as cross
     /// joins (design D3 of zig-joins).
     fn fromList(b: *Binder, items: []const ast.FromItem) Error!Derived {
+        var exposed: std.ArrayList(ExposedName) = .empty;
+        for (items) |it| try collectAliases(b.arena, it, &exposed);
         var aliases: std.ArrayList([]const u8) = .empty;
-        for (items) |it| try collectAliases(b.arena, it, &aliases);
-        for (aliases.items, 0..) |x, i| {
-            for (aliases.items[0..i]) |y| {
-                if (std.ascii.eqlIgnoreCase(x, y)) {
-                    return b.d.failHint(.binding, "table name \"{s}\" is used more than once in FROM", .{y}, "give each table reference its own alias with AS", .{});
+        for (exposed.items, 0..) |x, i| {
+            for (exposed.items[0..i]) |y| {
+                // Tables of different schemas may share a name (design D3
+                // of schemas-and-views): `FROM t, s.t`.
+                const same_schema = if (x.schema != null and y.schema != null) std.ascii.eqlIgnoreCase(x.schema.?, y.schema.?) else true;
+                if (std.ascii.eqlIgnoreCase(x.name, y.name) and same_schema) {
+                    return b.d.failHint(.binding, "table name \"{s}\" is used more than once in FROM", .{y.name}, "give each table reference its own alias with AS", .{});
                 }
             }
+            try aliases.append(b.arena, x.name);
         }
         const saved_aliases = b.from_aliases;
         const saved_outer = b.outer;
@@ -2887,9 +3167,18 @@ const Binder = struct {
         return acc;
     }
 
-    fn collectAliases(a: std.mem.Allocator, item: ast.FromItem, out: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
+    /// The name a `FROM` item exposes; for a table or view without an
+    /// alias, also its schema as written (`public` when unqualified).
+    const ExposedName = struct { name: []const u8, schema: ?[]const u8 = null };
+
+    fn collectAliases(a: std.mem.Allocator, item: ast.FromItem, out: *std.ArrayList(ExposedName)) error{OutOfMemory}!void {
         switch (item) {
-            .table => |t| if (if (t.alias) |al| al.value else defaultAlias(t)) |alias| try out.append(a, alias),
+            .table => |t| if (t.alias) |al| {
+                try out.append(a, .{ .name = al.value });
+            } else if (t.kind == .table) {
+                const qn = t.kind.table;
+                try out.append(a, .{ .name = qn.name.value, .schema = if (qn.schema) |sc| sc.value else "public" });
+            } else if (defaultAlias(t)) |alias| try out.append(a, .{ .name = alias }),
             .join => |j| {
                 try collectAliases(a, j.left, out);
                 try collectAliases(a, j.right, out);
@@ -3117,7 +3406,7 @@ const Binder = struct {
                         return b.d.failHint(.binding, "column \"{s}\" does not exist", .{c.name.value}, "\"{s}\" is a select-list alias; aliases can be used only as a whole GROUP BY key, not inside an expression", .{c.name.value});
                     }
                 }
-                return b.columnRef(c.qualifier, c.name, scope, span);
+                return b.columnRef(c, scope, span);
             },
             .unary => |u| {
                 const operand = try b.expr(u.operand, scope);
@@ -5020,9 +5309,9 @@ const Binder = struct {
             if (ref.qualifier == null) {
                 if (b.resolveAlias(ref.name, scope.aliases) catch return null) |_| return null;
             }
-            if (b.findColumn(ref.qualifier, ref.name, scope.columns) catch return null) |_| return null;
-            if (b.findColumn(ref.qualifier, ref.name, scope.fallback) catch return null) |_| return null;
-            const k = b.frameOf(ref.qualifier, ref.name) orelse return null;
+            if (b.findColumn(ref, scope.columns) catch return null) |_| return null;
+            if (b.findColumn(ref, scope.fallback) catch return null) |_| return null;
+            const k = b.frameOf(ref) orelse return null;
             level = @max(level, k);
         }
         return level;
@@ -5030,13 +5319,13 @@ const Binder = struct {
 
     /// The frame whose own columns have a name, if that frame takes
     /// parameters; null otherwise (then binding reports any error).
-    fn frameOf(b: *Binder, qualifier: ?ast.Name, name: ast.Name) ?usize {
+    fn frameOf(b: *Binder, ref: ast.ColumnRef) ?usize {
         var k = b.frames.items.len;
         while (k > 0) {
             k -= 1;
             const f = &b.frames.items[k];
-            const in_columns = (b.findColumn(qualifier, name, f.scope.columns) catch return null) != null;
-            const in_fallback = (b.findColumn(qualifier, name, f.scope.fallback) catch return null) != null;
+            const in_columns = (b.findColumn(ref, f.scope.columns) catch return null) != null;
+            const in_fallback = (b.findColumn(ref, f.scope.fallback) catch return null) != null;
             if (!in_columns and !in_fallback) continue;
             if (!in_columns or !f.boundary() or f.forbidden != null) return null;
             return k;

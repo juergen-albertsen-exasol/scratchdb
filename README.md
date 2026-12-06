@@ -165,6 +165,42 @@ Error [constraint]: duplicate key (id) = (3) violates the PRIMARY KEY constraint
 scratchdb> CREATE TABLE people AS SELECT * FROM 'testdata/people.parquet';
 ```
 
+Tables and views live in schemas of the one catalog `scratchdb`; all
+sessions of a process share them. Unqualified names mean the default
+schema `public`, which cannot be dropped; names may be qualified
+(`sales.orders`, `scratchdb.sales.orders`, also in column references such
+as `sales.orders.id`). `CREATE SCHEMA [IF NOT EXISTS] name` makes one,
+`DROP SCHEMA [IF EXISTS] name [CASCADE]` removes it (with `CASCADE` also
+its tables and views). `CREATE [OR REPLACE] VIEW [IF NOT EXISTS] name
+[(columns)] AS <query>` names a query and `DROP VIEW [IF EXISTS] name`
+removes it. A view is bound again whenever it is read, so it sees the
+current data and columns (`SELECT *` picks up new columns), and a view
+whose table was dropped fails when read until the table exists again.
+
+```
+scratchdb> CREATE SCHEMA sales;
+scratchdb> CREATE TABLE sales.orders (id INTEGER, amount DECIMAL(10,2));
+scratchdb> INSERT INTO sales.orders VALUES (1, 20), (2, 250), (3, 900);
+scratchdb> CREATE VIEW sales.big_orders AS SELECT id, amount FROM sales.orders WHERE amount > 100;
+scratchdb> INSERT INTO sales.orders VALUES (4, 120);
+scratchdb> SELECT * FROM sales.big_orders ORDER BY id;
++----+--------+
+| id | amount |
++----+--------+
+|  2 | 250.00 |
+|  3 | 900.00 |
+|  4 | 120.00 |
++----+--------+
+
+scratchdb> DROP TABLE sales.orders;
+scratchdb> SELECT * FROM sales.big_orders;
+Error [binding]: view "sales.big_orders": table "sales.orders" does not exist
+scratchdb> DROP SCHEMA sales;
+Error [binding]: schema "sales" is not empty
+Hint: DROP SCHEMA sales CASCADE drops its tables and views too
+scratchdb> DROP SCHEMA sales CASCADE;
+```
+
 Binary strings are `BYTEA` (also `BLOB`, `VARBINARY`, `BINARY`), written
 `X'AB01'` or cast from text (`'\xab01'::BYTEA` reads hex, other text its
 UTF-8 bytes) and shown as PostgreSQL does, `\xab01`; they compare byte by

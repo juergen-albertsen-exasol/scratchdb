@@ -34,6 +34,23 @@ pub fn parse(arena: std.mem.Allocator, source: []const u8, failure: *Failure) Er
     return p.statement();
 }
 
+/// Parses exactly one query (a view's stored text, design D4 of
+/// schemas-and-views), without a trailing `;`.
+pub fn parseQuery(arena: std.mem.Allocator, source: []const u8, failure: *Failure) Error!ast.Query {
+    var tokens: std.ArrayList(Token) = .empty;
+    var tf: tokenizer.Failure = .{};
+    var t = tokenizer.Tokenizer.init(source, &tf) catch return tokenizerFailure(failure, tf);
+    while (true) {
+        const token = t.next(&tf) catch return tokenizerFailure(failure, tf);
+        try tokens.append(arena, token);
+        if (token.kind == .eof) break;
+    }
+    var p: Parser = .{ .arena = arena, .source = source, .tokens = tokens.items, .failure = failure };
+    const q = try p.query();
+    if (p.peek().kind != .eof) return p.unexpected();
+    return q;
+}
+
 fn tokenizerFailure(failure: *Failure, tf: tokenizer.Failure) Error {
     failure.* = .{ .position = tf.position, .message = tf.message };
     return error.SyntaxError;
@@ -155,9 +172,9 @@ const Parser = struct {
 
     fn statement(p: *Parser) Error!ast.Statement {
         const first = p.peek();
-        if (p.isKeyword(first, "create")) return .{ .create_table = try p.createTable() };
+        if (p.isKeyword(first, "create")) return p.create();
         if (p.isKeyword(first, "insert")) return .{ .insert = try p.insert() };
-        if (p.isKeyword(first, "drop")) return .{ .drop_table = try p.dropTable() };
+        if (p.isKeyword(first, "drop")) return p.drop();
         if (first.kind == .identifier and isOneOf(first.text(p.source), &later_statements)) {
             return p.fail(first.start, "{s} statements are not supported yet", .{try upper(p.arena, first.text(p.source))});
         }
@@ -262,11 +279,111 @@ const Parser = struct {
         return error.SyntaxError;
     }
 
-    /// A table's name; qualified names come with schemas (step 8.2).
-    fn tableName(p: *Parser) Error!ast.Name {
-        const n = try p.name();
-        if (p.peek().kind == .dot) return p.fail(p.peek().start, "qualified table names are not supported yet", .{});
-        return n;
+    /// A table's or view's name: `name`, `schema.name` or
+    /// `catalog.schema.name` (design D2 of schemas-and-views).
+    fn tableName(p: *Parser) Error!ast.QualifiedName {
+        return p.qualifiedAfter(try p.name());
+    }
+
+    /// The rest of a table's or view's name after its first part.
+    fn qualifiedAfter(p: *Parser, first: ast.Name) Error!ast.QualifiedName {
+        var parts: [3]ast.Name = undefined;
+        parts[0] = first;
+        var n: usize = 1;
+        while (p.peek().kind == .dot) {
+            if (n == 3) return p.fail(p.peek().start, "a table name has at most three parts: catalog.schema.name", .{});
+            _ = p.advance();
+            parts[n] = try p.name();
+            n += 1;
+        }
+        const span = first.span.join(parts[n - 1].span);
+        return switch (n) {
+            1 => .{ .name = parts[0], .span = span },
+            2 => .{ .schema = parts[0], .name = parts[1], .span = span },
+            else => .{ .catalog = parts[0], .schema = parts[1], .name = parts[2], .span = span },
+        };
+    }
+
+    /// A schema's name, `name` or `catalog.name`.
+    fn schemaName(p: *Parser) Error!struct { catalog: ?ast.Name, name: ast.Name } {
+        const first = try p.name();
+        if (!p.eat(.dot)) return .{ .catalog = null, .name = first };
+        const second = try p.name();
+        if (p.peek().kind == .dot) return p.fail(p.peek().start, "a schema name has at most two parts: catalog.name", .{});
+        return .{ .catalog = first, .name = second };
+    }
+
+    /// `CREATE [OR REPLACE] TABLE|VIEW|SCHEMA ...`; `INDEX` is refused.
+    fn create(p: *Parser) Error!ast.Statement {
+        const first = p.peek();
+        var or_replace = false;
+        if (p.isKeyword(p.peekAt(1), "or") and p.isKeyword(p.peekAt(2), "replace")) or_replace = true;
+        const word = p.peekAt(if (or_replace) 3 else 1);
+        if (p.isKeyword(word, "view")) return .{ .create_view = try p.createView() };
+        if (p.isKeyword(word, "schema")) {
+            if (or_replace) return p.fail(p.peekAt(1).start, "CREATE SCHEMA takes no OR REPLACE", .{});
+            p.i += 2;
+            const if_not_exists = p.ifExists(true);
+            const n = try p.schemaName();
+            if (p.peek().kind != .eof) return p.unexpected();
+            return .{ .create_schema = .{ .catalog = n.catalog, .name = n.name, .if_not_exists = if_not_exists, .span = .{ .start = first.start, .end = p.previousEnd() } } };
+        }
+        return .{ .create_table = try p.createTable() };
+    }
+
+    /// `DROP TABLE|VIEW|SCHEMA ...`; `INDEX` is refused.
+    fn drop(p: *Parser) Error!ast.Statement {
+        const first = p.peek();
+        const word = p.peekAt(1);
+        if (p.isKeyword(word, "view")) {
+            p.i += 2;
+            const if_exists = p.ifExists(false);
+            const n = try p.tableName();
+            if (p.peek().kind == .comma) return p.fail(p.peek().start, "DROP VIEW drops one view; write one DROP VIEW statement per view", .{});
+            if (p.peek().kind != .eof) return p.unexpected();
+            return .{ .drop_view = .{ .name = n, .if_exists = if_exists, .span = .{ .start = first.start, .end = p.previousEnd() } } };
+        }
+        if (p.isKeyword(word, "schema")) {
+            p.i += 2;
+            const if_exists = p.ifExists(false);
+            const n = try p.schemaName();
+            if (p.peek().kind == .comma) return p.fail(p.peek().start, "DROP SCHEMA drops one schema; write one DROP SCHEMA statement per schema", .{});
+            var cascade = false;
+            if (p.eatKeyword("cascade")) {
+                cascade = true;
+            } else _ = p.eatKeyword("restrict");
+            if (p.peek().kind != .eof) return p.unexpected();
+            return .{ .drop_schema = .{ .catalog = n.catalog, .name = n.name, .if_exists = if_exists, .cascade = cascade, .span = .{ .start = first.start, .end = p.previousEnd() } } };
+        }
+        return .{ .drop_table = try p.dropTable() };
+    }
+
+    /// `CREATE [OR REPLACE] VIEW [IF NOT EXISTS] name [(columns)] AS query`
+    /// (design D2 of schemas-and-views).
+    fn createView(p: *Parser) Error!ast.CreateView {
+        const first = p.advance();
+        var or_replace = false;
+        if (p.atKeyword("or")) {
+            p.i += 2;
+            or_replace = true;
+        }
+        _ = p.advance(); // VIEW
+        const if_token = p.peek();
+        const if_not_exists = p.ifExists(true);
+        if (or_replace and if_not_exists) {
+            return p.fail(if_token.start, "CREATE VIEW takes OR REPLACE or IF NOT EXISTS, not both", .{});
+        }
+        const n = try p.tableName();
+        var columns: []const ast.Name = &.{};
+        if (p.peek().kind == .lparen) columns = try p.nameList();
+        try p.expectKeyword("as");
+        if (!p.queryAhead(0) and p.peek().kind != .lparen) return p.unexpected();
+        const start = p.peek().start;
+        const q = try p.arena.create(ast.Query);
+        q.* = try p.query();
+        if (p.peek().kind != .eof) return p.unexpected();
+        const end = p.previousEnd();
+        return .{ .name = n, .columns = columns, .or_replace = or_replace, .if_not_exists = if_not_exists, .query = q, .query_span = .{ .start = start, .end = end }, .span = .{ .start = first.start, .end = end } };
     }
 
     /// `IF NOT EXISTS` (`not` false: `IF EXISTS`), consumed if present.
@@ -887,13 +1004,27 @@ const Parser = struct {
             _ = p.advance();
             return .{ .star = .{ .span = .{ .start = token.start, .end = token.end }, .modifiers = try p.starModifiers() } };
         }
-        if ((token.kind == .identifier or token.kind == .quoted_identifier) and
-            p.peekAt(1).kind == .dot and p.peekAt(2).kind == .star)
+        // `t.*`, `s.t.*` or `c.s.t.*`: up to three names, each followed by
+        // a dot, then `*`.
+        var parts: usize = 0;
+        while (parts < 3 and (p.peekAt(2 * parts).kind == .identifier or p.peekAt(2 * parts).kind == .quoted_identifier) and
+            p.peekAt(2 * parts + 1).kind == .dot) : (parts += 1)
         {
-            const qualifier = try p.name();
-            _ = p.advance();
-            const star = p.advance();
-            return .{ .qualified_star = .{ .qualifier = qualifier, .span = .{ .start = token.start, .end = star.end }, .modifiers = try p.starModifiers() } };
+            if (p.peekAt(2 * parts + 2).kind == .star) {
+                var names: [3]ast.Name = undefined;
+                for (names[0 .. parts + 1]) |*n| {
+                    n.* = try p.name();
+                    _ = p.advance();
+                }
+                const star = p.advance();
+                const span: ast.Span = .{ .start = token.start, .end = star.end };
+                const modifiers = try p.starModifiers();
+                return .{ .qualified_star = switch (parts) {
+                    0 => .{ .qualifier = names[0], .span = span, .modifiers = modifiers },
+                    1 => .{ .schema = names[0], .qualifier = names[1], .span = span, .modifiers = modifiers },
+                    else => .{ .catalog = names[0], .schema = names[1], .qualifier = names[2], .span = span, .modifiers = modifiers },
+                } };
+            }
         }
         const e = try p.expr(0);
         return .{ .expr = .{ .expr = e, .alias = try p.optionalAlias() } };
@@ -1131,9 +1262,7 @@ const Parser = struct {
                 }
                 ref.kind = .{ .function = .{ .name = n, .args = args.items } };
             } else {
-                // Qualified names (schema.table) arrive with catalogs.
-                if (p.peek().kind == .dot) return p.unexpected();
-                ref.kind = .{ .table = n };
+                ref.kind = .{ .table = try p.qualifiedAfter(n) };
             }
         }
         if (try p.optionalAlias()) |alias| {
@@ -1724,12 +1853,25 @@ const Parser = struct {
         }
     }
 
+    /// A column reference after its first name: `name`, `t.name`,
+    /// `s.t.name` or `c.s.t.name` (design D2 of schemas-and-views).
     fn columnAfterName(p: *Parser, first: ast.Name) Error!*const ast.Expr {
-        if (p.eat(.dot)) {
-            const column = try p.name();
-            return p.newExpr(first.span.join(column.span), .{ .column = .{ .qualifier = first, .name = column } });
+        var parts: [4]ast.Name = undefined;
+        parts[0] = first;
+        var n: usize = 1;
+        while (p.peek().kind == .dot) {
+            if (n == 4) return p.fail(p.peek().start, "a column reference has at most four parts: catalog.schema.table.column", .{});
+            _ = p.advance();
+            parts[n] = try p.name();
+            n += 1;
         }
-        return p.newExpr(first.span, .{ .column = .{ .qualifier = null, .name = first } });
+        const span = first.span.join(parts[n - 1].span);
+        return p.newExpr(span, .{ .column = switch (n) {
+            1 => .{ .qualifier = null, .name = parts[0] },
+            2 => .{ .qualifier = parts[0], .name = parts[1] },
+            3 => .{ .schema = parts[0], .qualifier = parts[1], .name = parts[2] },
+            else => .{ .catalog = parts[0], .schema = parts[1], .qualifier = parts[2], .name = parts[3] },
+        } });
     }
 
     /// `IGNORE NULLS` or `RESPECT NULLS` at the current token, consumed;
@@ -1949,6 +2091,8 @@ fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) std.Io.Writ
         .boolean => |b| try w.writeAll(if (b) "TRUE" else "FALSE"),
         .null => try w.writeAll("NULL"),
         .column => |c| {
+            if (c.catalog) |q| try w.print("{s}.", .{q.value});
+            if (c.schema) |q| try w.print("{s}.", .{q.value});
             if (c.qualifier) |q| try w.print("{s}.", .{q.value});
             try w.writeAll(c.name.value);
         },
@@ -2141,7 +2285,7 @@ fn renderBound(w: *std.Io.Writer, source: []const u8, b: ast.Bound) std.Io.Write
     }
 }
 
-fn parseQuery(arena: std.mem.Allocator, source: []const u8) !ast.Query {
+fn parseTestQuery(arena: std.mem.Allocator, source: []const u8) !ast.Query {
     var failure: Failure = .{};
     const statement = parse(arena, source, &failure) catch |err| {
         std.debug.print("parse failed: {s}\n", .{failure.message});
@@ -2331,7 +2475,7 @@ test "select forms" {
     try testing.expect(s3.from[0].table.kind == .subquery);
 
     const s4 = try parseSelect(arena, "SELECT * FROM missing_table");
-    try testing.expectEqualStrings("missing_table", s4.from[0].table.kind.table.value);
+    try testing.expectEqualStrings("missing_table", s4.from[0].table.kind.table.name.value);
 
     const s5 = try parseSelect(arena, "SELECT * FROM 'testdata/people.parquet'");
     try testing.expectEqualStrings("testdata/people.parquet", s5.from[0].table.kind.path);
@@ -2363,7 +2507,7 @@ test "syntax errors" {
     try expectSyntaxError("VALUES (1, 2), (3)", "VALUES lists must all be the same length");
     try expectSyntaxError("SELECT 1 FROM", "syntax error at end of input");
     try expectSyntaxError("SELECT 1 AS qualify", "syntax error at or near \"qualify\"");
-    try expectSyntaxError("CREATE VIEW v AS SELECT 1", "CREATE VIEW statements are not supported yet");
+    try expectSyntaxError("CREATE MATERIALIZED VIEW v AS SELECT 1", "CREATE MATERIALIZED statements are not supported yet");
     try expectSyntaxError("SELECT CASE END", "syntax error at or near \"END\"");
     try expectSyntaxError("SELECT 1 AS select", "syntax error at or near \"select\"");
     try expectSyntaxError("SELECT 1 2", "syntax error at or near \"2\"");
@@ -2384,7 +2528,7 @@ test "CREATE TABLE: columns, constraints in any order, keys, AS query (design D1
     const arena = arena_state.allocator();
     const source = "CREATE TABLE Items (id INTEGER NOT NULL PRIMARY KEY, s VARCHAR(10) UNIQUE NOT NULL DEFAULT 1, d DOUBLE PRECISION DEFAULT 1 + 1 NOT NULL, b BOOLEAN DEFAULT (1 < 2 AND true) UNIQUE, n BIGINT NULL, PRIMARY KEY (id, s), UNIQUE (d))";
     const ct = (try parseStatement(arena, source)).create_table;
-    try testing.expectEqualStrings("Items", ct.name.value);
+    try testing.expectEqualStrings("Items", ct.name.name.value);
     try testing.expect(!ct.or_replace and !ct.if_not_exists and ct.query == null);
     try testing.expectEqual(5, ct.columns.len);
     const id = ct.columns[0];
@@ -2420,7 +2564,7 @@ test "CREATE TABLE: columns, constraints in any order, keys, AS query (design D1
     try testing.expect(p.query.?.body == .set_operation);
     // `if` and `table` are names elsewhere.
     const n = (try parseStatement(arena, "CREATE TABLE if (table INTEGER)")).create_table;
-    try testing.expectEqualStrings("if", n.name.value);
+    try testing.expectEqualStrings("if", n.name.name.value);
     try testing.expectEqualStrings("table", n.columns[0].name.value);
 }
 
@@ -2442,11 +2586,10 @@ test "CREATE TABLE errors" {
     try expectSyntaxError("CREATE TABLE t (a BOOLEAN DEFAULT 1 IN (1, 2))", "syntax error at or near \"IN\"");
     try expectSyntaxError("CREATE TABLE t (a BOOLEAN DEFAULT 1 = 1 BETWEEN 0 AND 2)", "syntax error at or near \"BETWEEN\"");
     try expectSyntaxError("CREATE TABLE t (a INTEGER) AS SELECT 1", "CREATE TABLE takes either a column list or AS query, not both");
-    try expectSyntaxError("CREATE TABLE s.t (a INTEGER)", "qualified table names are not supported yet");
     try expectSyntaxError("CREATE TABLE t (a)", "syntax error at or near \")\"");
     try expectSyntaxError("CREATE TABLE t", "syntax error at end of input");
     try expectSyntaxError("CREATE UNIQUE i", "CREATE UNIQUE statements are not supported yet");
-    try expectSyntaxError("CREATE OR REPLACE VIEW v AS SELECT 1", "CREATE OR REPLACE VIEW statements are not supported yet");
+    try expectSyntaxError("CREATE OR REPLACE SEQUENCE s", "CREATE OR REPLACE SEQUENCE statements are not supported yet");
     try expectSyntaxError("CREATE TABLE t AS 1", "syntax error at or near \"1\"");
 }
 
@@ -2475,7 +2618,7 @@ test "INSERT and DROP TABLE (design D1 of in-memory-tables)" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const v = (try parseStatement(arena, "INSERT INTO t (b, a) VALUES (1, DEFAULT), (default, 'x')")).insert;
-    try testing.expectEqualStrings("t", v.table.value);
+    try testing.expectEqualStrings("t", v.table.name.value);
     try testing.expectEqual(2, v.columns.len);
     try testing.expectEqualStrings("a", v.columns[1].value);
     const rows = v.source.values.rows;
@@ -2497,7 +2640,7 @@ test "INSERT and DROP TABLE (design D1 of in-memory-tables)" {
 
     const d = (try parseStatement(arena, "DROP TABLE IF EXISTS Items")).drop_table;
     try testing.expect(d.if_exists);
-    try testing.expectEqualStrings("Items", d.name.value);
+    try testing.expectEqualStrings("Items", d.name.name.value);
     try testing.expect(!(try parseStatement(arena, "drop table t")).drop_table.if_exists);
 
     try expectSyntaxError("INSERT INTO t (a) DEFAULT VALUES", "DEFAULT VALUES takes no column list");
@@ -2506,8 +2649,113 @@ test "INSERT and DROP TABLE (design D1 of in-memory-tables)" {
     try expectSyntaxError("INSERT INTO t", "syntax error at end of input");
     try expectSyntaxError("INSERT INTO t VALUES (1) ORDER BY 1", "syntax error at or near \"ORDER\"");
     try expectSyntaxError("DROP TABLE a, b", "DROP TABLE drops one table; write one DROP TABLE statement per table");
-    try expectSyntaxError("DROP VIEW v", "DROP VIEW statements are not supported yet");
-    try expectSyntaxError("DROP TABLE s.t", "qualified table names are not supported yet");
+}
+
+test "qualified names: tables, columns and stars (design D2 of schemas-and-views)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const s = (try parseStatement(arena, "SELECT a.b, a.b.c, a.b.c.d, a.b.c.*, a.b.*, a.* FROM t, s.t, \"C\".s.\"T\" AS x")).query.body.select;
+    const two = s.items[0].expr.expr.kind.column;
+    try testing.expectEqualStrings("a", two.qualifier.?.value);
+    try testing.expect(two.schema == null and two.catalog == null);
+    const three = s.items[1].expr.expr.kind.column;
+    try testing.expectEqualStrings("a", three.schema.?.value);
+    try testing.expectEqualStrings("b", three.qualifier.?.value);
+    try testing.expectEqualStrings("c", three.name.value);
+    try testing.expect(three.catalog == null);
+    const four = s.items[2].expr.expr.kind.column;
+    try testing.expectEqualStrings("a", four.catalog.?.value);
+    try testing.expectEqualStrings("b", four.schema.?.value);
+    try testing.expectEqualStrings("c", four.qualifier.?.value);
+    try testing.expectEqualStrings("d", four.name.value);
+    try testing.expectEqualStrings("a.b.c.d", s.items[2].expr.expr.span.text("SELECT a.b, a.b.c, a.b.c.d"));
+    const star3 = s.items[3].qualified_star;
+    try testing.expectEqualStrings("a", star3.catalog.?.value);
+    try testing.expectEqualStrings("b", star3.schema.?.value);
+    try testing.expectEqualStrings("c", star3.qualifier.value);
+    const star2 = s.items[4].qualified_star;
+    try testing.expect(star2.catalog == null);
+    try testing.expectEqualStrings("a", star2.schema.?.value);
+    try testing.expectEqualStrings("b", star2.qualifier.value);
+    const star1 = s.items[5].qualified_star;
+    try testing.expect(star1.catalog == null and star1.schema == null);
+    const t1 = s.from[0].table.kind.table;
+    try testing.expect(t1.schema == null and t1.catalog == null);
+    const t2 = s.from[1].table.kind.table;
+    try testing.expectEqualStrings("s", t2.schema.?.value);
+    try testing.expectEqualStrings("t", t2.name.value);
+    const t3 = s.from[2].table;
+    try testing.expectEqualStrings("C", t3.kind.table.catalog.?.value);
+    try testing.expect(t3.kind.table.catalog.?.quoted);
+    try testing.expectEqualStrings("T", t3.kind.table.name.value);
+    try testing.expectEqualStrings("x", t3.alias.?.value);
+
+    const ins = (try parseStatement(arena, "INSERT INTO s.t (a) VALUES (1)")).insert;
+    try testing.expectEqualStrings("s", ins.table.schema.?.value);
+    const ct = (try parseStatement(arena, "CREATE TABLE scratchdb.s.t (a INTEGER)")).create_table;
+    try testing.expectEqualStrings("scratchdb", ct.name.catalog.?.value);
+    const dt = (try parseStatement(arena, "DROP TABLE IF EXISTS s.t")).drop_table;
+    try testing.expectEqualStrings("s", dt.name.schema.?.value);
+
+    try expectSyntaxError("SELECT * FROM a.b.c.d", "a table name has at most three parts: catalog.schema.name");
+    try expectSyntaxError("SELECT a.b.c.d.e", "a column reference has at most four parts: catalog.schema.table.column");
+    try expectSyntaxError("DROP TABLE a.b.c.d", "a table name has at most three parts: catalog.schema.name");
+    try expectSyntaxError("SELECT * FROM s.read_parquet('x')", "syntax error at or near \"(\"");
+}
+
+test "schemas and views: statements and errors (design D2 of schemas-and-views)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cs = (try parseStatement(arena, "CREATE SCHEMA IF NOT EXISTS scratchdb.Sales")).create_schema;
+    try testing.expect(cs.if_not_exists);
+    try testing.expectEqualStrings("scratchdb", cs.catalog.?.value);
+    try testing.expectEqualStrings("Sales", cs.name.value);
+    const cs2 = (try parseStatement(arena, "create schema s")).create_schema;
+    try testing.expect(!cs2.if_not_exists and cs2.catalog == null);
+    const ds = (try parseStatement(arena, "DROP SCHEMA IF EXISTS s CASCADE")).drop_schema;
+    try testing.expect(ds.if_exists and ds.cascade);
+    const ds2 = (try parseStatement(arena, "DROP SCHEMA s RESTRICT")).drop_schema;
+    try testing.expect(!ds2.if_exists and !ds2.cascade);
+    try testing.expect(!(try parseStatement(arena, "DROP SCHEMA s")).drop_schema.cascade);
+
+    const source = "CREATE OR REPLACE VIEW s.v (x, y) AS WITH c AS (SELECT 1 AS a) SELECT a, a FROM c -- note";
+    const cv = (try parseStatement(arena, source)).create_view;
+    try testing.expect(cv.or_replace and !cv.if_not_exists);
+    try testing.expectEqualStrings("s", cv.name.schema.?.value);
+    try testing.expectEqualStrings("v", cv.name.name.value);
+    try testing.expectEqual(2, cv.columns.len);
+    try testing.expectEqual(1, cv.query.with.len);
+    try testing.expectEqualStrings("WITH c AS (SELECT 1 AS a) SELECT a, a FROM c", cv.query_span.text(source));
+    const cv2 = (try parseStatement(arena, "CREATE VIEW IF NOT EXISTS v AS (SELECT 1) UNION SELECT 2")).create_view;
+    try testing.expect(cv2.if_not_exists and cv2.columns.len == 0);
+    try testing.expect(cv2.query.body == .set_operation);
+    const dv = (try parseStatement(arena, "DROP VIEW IF EXISTS v")).drop_view;
+    try testing.expect(dv.if_exists);
+    try testing.expectEqualStrings("v", dv.name.name.value);
+
+    // None of the words is reserved.
+    const names = (try parseStatement(arena, "SELECT 1 AS schema, 2 AS view, 3 AS cascade, 4 restrict")).query.body.select;
+    try testing.expectEqualStrings("restrict", names.items[3].expr.alias.?.value);
+    _ = (try parseStatement(arena, "CREATE TABLE view (schema INTEGER, cascade VARCHAR)")).create_table;
+    _ = (try parseStatement(arena, "SELECT view.schema FROM view")).query;
+
+    try expectSyntaxError("CREATE OR REPLACE VIEW IF NOT EXISTS v AS SELECT 1", "CREATE VIEW takes OR REPLACE or IF NOT EXISTS, not both");
+    try expectSyntaxError("CREATE OR REPLACE SCHEMA s", "CREATE SCHEMA takes no OR REPLACE");
+    try expectSyntaxError("CREATE SCHEMA a.b.c", "a schema name has at most two parts: catalog.name");
+    try expectSyntaxError("CREATE VIEW v SELECT 1", "syntax error at or near \"SELECT\"");
+    try expectSyntaxError("CREATE VIEW v AS 1", "syntax error at or near \"1\"");
+    try expectSyntaxError("CREATE VIEW v AS SELECT 1 x y", "syntax error at or near \"y\"");
+    try expectSyntaxError("DROP VIEW a, b", "DROP VIEW drops one view; write one DROP VIEW statement per view");
+    try expectSyntaxError("DROP SCHEMA a, b", "DROP SCHEMA drops one schema; write one DROP SCHEMA statement per schema");
+    try expectSyntaxError("DROP SCHEMA s CASCADE RESTRICT", "syntax error at or near \"RESTRICT\"");
+    try expectSyntaxError("DROP SEQUENCE s", "DROP SEQUENCE statements are not supported yet");
+
+    var failure: Failure = .{};
+    const q = try parseQuery(arena, "  SELECT 1 AS a ORDER BY a", &failure);
+    try testing.expect(q.body == .select and q.order_by.len == 1);
+    try testing.expectError(error.SyntaxError, parseQuery(arena, "SELECT 1; SELECT 2", &failure));
 }
 
 test "BETWEEN and IN: precedence and forms" {
@@ -2532,7 +2780,7 @@ test "ORDER BY, LIMIT, OFFSET, FETCH, DISTINCT" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const q1 = try parseQuery(arena, "SELECT x FROM t ORDER BY x DESC NULLS FIRST, y, 2 ASC NULLS LAST LIMIT 5 OFFSET 2");
+    const q1 = try parseTestQuery(arena, "SELECT x FROM t ORDER BY x DESC NULLS FIRST, y, 2 ASC NULLS LAST LIMIT 5 OFFSET 2");
     try testing.expectEqual(3, q1.order_by.len);
     try testing.expect(q1.order_by[0].descending);
     try testing.expectEqual(true, q1.order_by[0].nulls_first.?);
@@ -2543,19 +2791,19 @@ test "ORDER BY, LIMIT, OFFSET, FETCH, DISTINCT" {
     try testing.expectEqualStrings("5", q1.limit.?.kind.integer);
     try testing.expectEqualStrings("2", q1.offset.?.kind.integer);
 
-    const q2 = try parseQuery(arena, "SELECT x FROM t OFFSET 1 LIMIT 2");
+    const q2 = try parseTestQuery(arena, "SELECT x FROM t OFFSET 1 LIMIT 2");
     try testing.expectEqualStrings("2", q2.limit.?.kind.integer);
     try testing.expectEqualStrings("1", q2.offset.?.kind.integer);
 
-    const q3 = try parseQuery(arena, "VALUES (1) OFFSET 1 ROWS FETCH FIRST 2 ROWS ONLY");
+    const q3 = try parseTestQuery(arena, "VALUES (1) OFFSET 1 ROWS FETCH FIRST 2 ROWS ONLY");
     try testing.expect(q3.body == .values);
     try testing.expectEqualStrings("2", q3.limit.?.kind.integer);
-    const q4 = try parseQuery(arena, "VALUES (1) FETCH NEXT ROW ONLY");
+    const q4 = try parseTestQuery(arena, "VALUES (1) FETCH NEXT ROW ONLY");
     try testing.expectEqualStrings("1", q4.limit.?.kind.integer);
     try testing.expect(q4.offset == null);
-    const q5 = try parseQuery(arena, "SELECT 1 LIMIT ALL");
+    const q5 = try parseTestQuery(arena, "SELECT 1 LIMIT ALL");
     try testing.expect(q5.limit_all and q5.limit == null);
-    const q6 = try parseQuery(arena, "SELECT 1 OFFSET 3 ROW");
+    const q6 = try parseTestQuery(arena, "SELECT 1 OFFSET 3 ROW");
     try testing.expectEqualStrings("3", q6.offset.?.kind.integer);
 
     const d = try parseSelect(arena, "SELECT DISTINCT x FROM t");
@@ -2564,7 +2812,7 @@ test "ORDER BY, LIMIT, OFFSET, FETCH, DISTINCT" {
     try testing.expect(!all.distinct);
 
     // Clauses inside a derived table belong to it.
-    const q7 = try parseQuery(arena, "SELECT y FROM (VALUES (3), (1) ORDER BY 1 LIMIT 1) AS t ORDER BY y");
+    const q7 = try parseTestQuery(arena, "SELECT y FROM (VALUES (3), (1) ORDER BY 1 LIMIT 1) AS t ORDER BY y");
     const inner = q7.body.select.from[0].table.kind.subquery;
     try testing.expectEqual(1, inner.order_by.len);
     try testing.expect(inner.limit != null);
@@ -2611,7 +2859,7 @@ test "GROUP BY, HAVING and DISTINCT or ALL in calls" {
     const arena = arena_state.allocator();
 
     const source = "SELECT x % 2 AS p, count(*) FROM t WHERE x > 1 GROUP BY p, x + 1 HAVING count(*) > 1 ORDER BY p";
-    const q = try parseQuery(arena, source);
+    const q = try parseTestQuery(arena, source);
     const s = q.body.select;
     const keys = s.group_by.elements;
     try testing.expectEqual(2, keys.len);
@@ -2674,7 +2922,7 @@ test "LOAD statements" {
 /// Renders a FROM item as a fully parenthesized string, to test structure.
 fn renderFrom(w: *std.Io.Writer, item: ast.FromItem) !void {
     switch (item) {
-        .table => |t| try w.writeAll(if (t.alias) |a| a.value else if (t.kind == .table) t.kind.table.value else "?"),
+        .table => |t| try w.writeAll(if (t.alias) |a| a.value else if (t.kind == .table) t.kind.table.name.value else "?"),
         .join => |j| {
             try w.writeByte('(');
             try renderFrom(w, j.left);
@@ -2781,7 +3029,7 @@ test "WITH: column lists, MATERIALIZED hints, several CTEs, in derived tables an
     const arena = arena_state.allocator();
 
     const source = "WITH a(x, y) AS (VALUES (1, 2)), b AS MATERIALIZED (SELECT x FROM a), \"C\" AS NOT MATERIALIZED (WITH d AS (SELECT 1) SELECT * FROM d) SELECT * FROM a ORDER BY 1 LIMIT 1";
-    const q = try parseQuery(arena, source);
+    const q = try parseTestQuery(arena, source);
     try testing.expectEqual(3, q.with.len);
     try testing.expectEqualStrings("a", q.with[0].name.value);
     try testing.expectEqual(2, q.with[0].columns.len);
@@ -2800,7 +3048,7 @@ test "WITH: column lists, MATERIALIZED hints, several CTEs, in derived tables an
 
     // Before VALUES; in a derived table (never a plain VALUES reference);
     // in a scalar subquery.
-    const v = try parseQuery(arena, "WITH a AS (SELECT 1) VALUES (2)");
+    const v = try parseTestQuery(arena, "WITH a AS (SELECT 1) VALUES (2)");
     try testing.expect(v.body == .values and v.with.len == 1);
     const d = try parseSelect(arena, "SELECT * FROM (WITH a AS (SELECT 1) VALUES (2)) AS t");
     try testing.expectEqual(1, d.from[0].table.kind.subquery.with.len);
@@ -2814,29 +3062,29 @@ test "WITH: column lists, MATERIALIZED hints, several CTEs, in derived tables an
 
     // `WITH RECURSIVE` sets the flag; before `AS` or `(`, `recursive` is
     // the CTE's name (design D1 of recursive-ctes).
-    const r = try parseQuery(arena, "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT * FROM t");
+    const r = try parseTestQuery(arena, "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT * FROM t");
     try testing.expect(r.recursive);
     try testing.expectEqualStrings("t", r.with[0].name.value);
     try testing.expect(r.with[0].query.body == .set_operation);
-    const rq = try parseQuery(arena, "WITH RECURSIVE \"T\" AS (SELECT 1), u AS (SELECT 2) SELECT 1");
+    const rq = try parseTestQuery(arena, "WITH RECURSIVE \"T\" AS (SELECT 1), u AS (SELECT 2) SELECT 1");
     try testing.expect(rq.recursive and rq.with.len == 2);
     try testing.expectEqualStrings("T", rq.with[0].name.value);
-    const plain = try parseQuery(arena, "WITH t AS (SELECT 1) SELECT 1");
+    const plain = try parseTestQuery(arena, "WITH t AS (SELECT 1) SELECT 1");
     try testing.expect(!plain.recursive);
-    const named = try parseQuery(arena, "WITH recursive AS (SELECT 1) SELECT * FROM recursive");
+    const named = try parseTestQuery(arena, "WITH recursive AS (SELECT 1) SELECT * FROM recursive");
     try testing.expect(!named.recursive);
     try testing.expectEqualStrings("recursive", named.with[0].name.value);
-    const columns = try parseQuery(arena, "WITH recursive(x) AS (SELECT 1) SELECT x FROM recursive");
+    const columns = try parseTestQuery(arena, "WITH recursive(x) AS (SELECT 1) SELECT x FROM recursive");
     try testing.expect(!columns.recursive);
     try testing.expectEqualStrings("recursive", columns.with[0].name.value);
-    const both = try parseQuery(arena, "WITH RECURSIVE recursive AS (SELECT 1) SELECT 1");
+    const both = try parseTestQuery(arena, "WITH RECURSIVE recursive AS (SELECT 1) SELECT 1");
     try testing.expect(both.recursive);
     try testing.expectEqualStrings("recursive", both.with[0].name.value);
     const rsub = try parseSelect(arena, "SELECT (WITH RECURSIVE t AS (SELECT 1) SELECT * FROM t)");
     try testing.expect(rsub.items[0].expr.expr.kind.subquery.recursive);
     // `FETCH` is remembered for messages.
-    try testing.expect((try parseQuery(arena, "SELECT 1 FETCH FIRST ROW ONLY")).fetch);
-    try testing.expect(!(try parseQuery(arena, "SELECT 1 LIMIT 1")).fetch);
+    try testing.expect((try parseTestQuery(arena, "SELECT 1 FETCH FIRST ROW ONLY")).fetch);
+    try testing.expect(!(try parseTestQuery(arena, "SELECT 1 LIMIT 1")).fetch);
     try expectSyntaxError("WITH RECURSIVE t AS SELECT 1", "syntax error at or near \"SELECT\"");
     try expectSyntaxError("WITH t (SELECT 1) SELECT 1", "syntax error at or near \"SELECT\"");
     try expectSyntaxError("WITH t AS SELECT 1 SELECT 1", "syntax error at or near \"SELECT\"");
@@ -2917,7 +3165,7 @@ fn renderSet(w: *std.Io.Writer, source: []const u8, q: *const ast.Query) !void {
 fn expectSet(source: []const u8, expected: []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const q = try parseQuery(arena_state.allocator(), source);
+    const q = try parseTestQuery(arena_state.allocator(), source);
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try renderSet(&w, source, &q);
@@ -2999,7 +3247,7 @@ test "named windows: OVER name, a base inside the parentheses, the WINDOW clause
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const source = "SELECT sum(x) OVER  w FROM t GROUP BY x HAVING true WINDOW w AS (ORDER BY x), v AS ( w ROWS 2 PRECEDING ) ORDER BY 1";
-    const q = try parseQuery(arena, source);
+    const q = try parseTestQuery(arena, source);
     const s = q.body.select;
     try testing.expectEqualStrings("sum(x) OVER  w", s.items[0].expr.expr.span.text(source));
     const o = s.items[0].expr.expr.kind.call.over.?;
@@ -3027,7 +3275,7 @@ test "DISTINCT ON and QUALIFY: keys, clause order, spans" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const source = "SELECT DISTINCT ON ( g, x  % 2 ) g FROM t GROUP BY g HAVING true WINDOW w AS () QUALIFY  rank() OVER w = 1 ORDER BY 1";
-    const q = try parseQuery(arena, source);
+    const q = try parseTestQuery(arena, source);
     const s = q.body.select;
     try testing.expect(!s.distinct);
     try testing.expectEqual(2, s.distinct_on.len);
@@ -3266,7 +3514,7 @@ test "grouping elements: ROLLUP, CUBE, GROUPING SETS, lists and expressions" {
     try testing.expectEqual(2, nested[0].list.len);
     try testing.expectEqual(3, nested[1].list.len);
     try expectSyntaxError("SELECT 1 FROM t GROUP BY (a, ())", "syntax error at or near \")\"");
-    const before = try parseQuery(arena, "SELECT * FROM (SELECT 1 FROM t GROUP BY (a, b)) AS s GROUP BY (a) ORDER BY 1");
+    const before = try parseTestQuery(arena, "SELECT * FROM (SELECT 1 FROM t GROUP BY (a, b)) AS s GROUP BY (a) ORDER BY 1");
     try testing.expectEqual(1, before.body.select.group_by.elements[0].list.len);
     try testing.expectEqual(2, before.body.select.from[0].table.kind.subquery.body.select.group_by.elements[0].list.len);
 
@@ -3281,20 +3529,20 @@ test "GROUP BY ALL and ORDER BY ALL stand alone" {
     const arena = arena_state.allocator();
 
     const source = "SELECT a FROM t GROUP BY ALL HAVING true ORDER BY ALL DESC NULLS FIRST LIMIT 1";
-    const q = try parseQuery(arena, source);
+    const q = try parseTestQuery(arena, source);
     try testing.expectEqualStrings("ALL", q.body.select.group_by.all.text(source));
     const o = q.order_all.?;
     try testing.expect(o.descending);
     try testing.expectEqual(true, o.nulls_first.?);
     try testing.expectEqualStrings("ALL DESC NULLS FIRST", o.span.text(source));
     try testing.expectEqual(0, q.order_by.len);
-    const plain = try parseQuery(arena, "VALUES (1) ORDER BY ALL");
+    const plain = try parseTestQuery(arena, "VALUES (1) ORDER BY ALL");
     try testing.expect(!plain.order_all.?.descending);
     try testing.expectEqual(null, plain.order_all.?.nulls_first);
     // A parenthesized query keeps its ORDER BY ALL under outer clauses.
-    const inner = try parseQuery(arena, "(SELECT 1 ORDER BY ALL) LIMIT 1");
+    const inner = try parseTestQuery(arena, "(SELECT 1 ORDER BY ALL) LIMIT 1");
     try testing.expect(inner.body.query.order_all != null);
-    const sub = try parseQuery(arena, "SELECT * FROM (SELECT a FROM t GROUP BY ALL) AS s");
+    const sub = try parseTestQuery(arena, "SELECT * FROM (SELECT a FROM t GROUP BY ALL) AS s");
     try testing.expect(sub.body.select.from[0].table.kind.subquery.body.select.group_by == .all);
 
     try expectSyntaxError("SELECT a FROM t GROUP BY ALL, a", "GROUP BY ALL cannot be combined with other grouping elements");
@@ -3369,6 +3617,9 @@ test "fuzz: splitting and parsing never panic or leak" {
         "CREATE OR REPLACE TABLE t (id INTEGER NOT NULL PRIMARY KEY, s VARCHAR(10) DEFAULT upper('x') UNIQUE, d DECIMAL(5,2) NULL DEFAULT 1 + 1 NOT NULL, PRIMARY KEY (id), UNIQUE (s, d)); CREATE TABLE IF NOT EXISTS u AS SELECT 1 AS a; CREATE TABLE v (); CREATE TABLE w (a INT CHECK (a > 0), b VARCHAR[])",
         "INSERT INTO t (b, a) VALUES (1, DEFAULT), (DEFAULT, 'x'); INSERT INTO t DEFAULT VALUES; INSERT INTO t WITH c AS (SELECT 1) SELECT * FROM c ORDER BY 1 LIMIT 2; INSERT INTO t (a) DEFAULT VALUES; INSERT t VALUES (1); INSERT INTO s.t VALUES (1)",
         "DROP TABLE t; DROP TABLE IF EXISTS t; DROP TABLE a, b; DROP VIEW v; CREATE OR REPLACE TABLE IF NOT EXISTS t (a INT); CREATE TABLE t (a INT) AS SELECT 1; CREATE INDEX i ON t (a)",
+        "CREATE SCHEMA IF NOT EXISTS scratchdb.s; CREATE SCHEMA a.b.c; CREATE OR REPLACE SCHEMA s; DROP SCHEMA IF EXISTS s CASCADE; DROP SCHEMA s RESTRICT; DROP SCHEMA a, b; DROP SCHEMA s CASCADE RESTRICT",
+        "CREATE OR REPLACE VIEW s.v (x, y) AS WITH c AS (SELECT 1) SELECT * FROM c; CREATE VIEW IF NOT EXISTS v AS (SELECT 1) UNION SELECT 2; CREATE OR REPLACE VIEW IF NOT EXISTS v AS SELECT 1; CREATE VIEW v SELECT 1; DROP VIEW IF EXISTS c.s.v; DROP VIEW a, b",
+        "SELECT a.b, a.b.c, c.s.t.a, c.s.t.*, s.t.*, t.* EXCLUDE (x) FROM scratchdb.public.t, s.t AS x; SELECT a.b.c.d.e; SELECT * FROM a.b.c.d; SELECT a.b.c.d.* FROM t; SELECT 1 AS schema, 2 view, 3 cascade",
     } });
 }
 

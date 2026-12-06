@@ -42,9 +42,10 @@ pub const Database = struct {
     brotli: parquet_mod.brotli.Dictionary,
     /// The settings new sessions start with.
     defaults: settings.Settings,
-    /// The tables (design D2 of in-memory-tables), through the accounting
-    /// allocator.
-    tables: exec.table.Catalog = .{},
+    /// The catalog: schemas with their tables and views (design D1 of
+    /// schemas-and-views), through the accounting allocator; shared by all
+    /// sessions.
+    catalog: exec.catalog.Catalog = .{},
 
     /// How a database is opened (design D4 of time-zones).
     pub const Options = struct {
@@ -82,7 +83,7 @@ pub const Database = struct {
     /// Frees the registries and zones and closes the loaded extensions'
     /// libraries.
     pub fn deinit(db: *Database) void {
-        db.tables.deinit(db.allocator());
+        db.catalog.deinit(db.allocator());
         db.extensions.deinit(db.allocator());
         db.types.deinit(db.allocator());
         db.zones.deinit();
@@ -238,7 +239,13 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
         error.OutOfMemory => return error.OutOfMemory,
     };
     switch (statement) {
-        .query, .create_table, .insert, .drop_table => {},
+        .query, .create_table, .insert, .create_view => {},
+        // Run against the catalog without binding (design D6 of
+        // schemas-and-views).
+        .drop_table => |dt| return dropObject(db, dt.name, dt.if_exists, .table, d),
+        .drop_view => |dv| return dropObject(db, dv.name, dv.if_exists, .view, d),
+        .create_schema => |cs| return createSchema(db, cs, d),
+        .drop_schema => |ds| return dropSchema(db, ds, d),
         // A result without columns and rows.
         .load => |l| return db.extensions.load(gpa, io, l.path, d),
         .set => |set| return settings.set(&db.zones, &s.settings, &db.defaults, set, d),
@@ -266,16 +273,12 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
     const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.settings.time_zone, .zones = &db.zones, .brotli = &db.brotli };
     switch (statement) {
         .create_table => |ct| return createTable(db, a, env, exec_env, text, ct, d, result),
+        .create_view => |cv| return createView(db, a, env, text, cv, d),
         .insert => |ins| {
             const ip = try plan.binder.bindInsert(a, env, text, ins, d);
-            const t = db.tables.find(ip.table.name) orelse return d.fail(.internal, "table \"{s}\" vanished", .{ip.table.name});
+            const schema = db.catalog.schema(ip.table.schema) orelse return d.fail(.internal, "schema \"{s}\" vanished", .{ip.table.schema});
+            const t = schema.findTable(ip.table.name) orelse return d.fail(.internal, "table \"{s}\" vanished", .{ip.table.name});
             return countResult(result, try insertRows(gpa, t, exec_env, &ip.plan, d));
-        },
-        .drop_table => |dt| {
-            if (!db.tables.drop(gpa, dt.name.value) and !dt.if_exists) {
-                return d.fail(.binding, "table \"{s}\" does not exist", .{dt.name.value});
-            }
-            return;
         },
         else => {},
     }
@@ -299,14 +302,35 @@ const Held = struct {
     arena: std.mem.Allocator,
     versions: std.ArrayList(*exec.table.Version) = .empty,
 
-    fn find(ctx: *anyopaque, name: []const u8) error{OutOfMemory}!?plan.binder.TableInfo {
+    /// Resolves a name in the catalog (design D3 of schemas-and-views): a
+    /// table, whose version is retained, or a view, whose text and column
+    /// names are copied into the statement's arena.
+    fn find(ctx: *anyopaque, name: plan.binder.ObjectName) error{OutOfMemory}!plan.binder.Lookup {
         const h: *Held = @ptrCast(@alignCast(ctx));
-        const t = h.db.tables.find(name) orelse return null;
-        const columns = try h.arena.alloc(plan.binder.StoredColumn, t.columns.len);
-        for (columns, t.columns) |*o, c| o.* = .{ .name = c.name, .type = c.type, .not_null = c.not_null };
-        try h.versions.append(h.arena, t.current);
-        t.current.retain();
-        return .{ .name = t.name, .columns = columns, .defaults = t.defaults, .version = t.current };
+        const schema = switch (h.db.catalog.resolve(name.catalog, name.schema)) {
+            .schema => |sc| sc,
+            .no_catalog => return .no_catalog,
+            .no_schema => return .no_schema,
+        };
+        switch (schema.find(name.name) orelse return .missing) {
+            .table => |t| {
+                const columns = try h.arena.alloc(plan.binder.StoredColumn, t.columns.len);
+                for (columns, t.columns) |*o, c| o.* = .{ .name = c.name, .type = c.type, .not_null = c.not_null };
+                try h.versions.append(h.arena, t.current);
+                t.current.retain();
+                return .{ .table = .{ .schema = schema.name, .name = t.name, .columns = columns, .defaults = t.defaults, .version = t.current } };
+            },
+            .view => |v| {
+                const columns = try h.arena.alloc([]const u8, v.columns.len);
+                for (columns, v.columns) |*o, c| o.* = try h.arena.dupe(u8, c);
+                return .{ .view = .{
+                    .schema = try h.arena.dupe(u8, schema.name),
+                    .name = try h.arena.dupe(u8, v.name),
+                    .text = try h.arena.dupe(u8, v.text),
+                    .columns = columns,
+                } };
+            },
+        }
     }
 
     fn release(h: *Held) void {
@@ -327,13 +351,50 @@ fn insertRows(gpa: std.mem.Allocator, t: *exec.table.Table, env: exec.pipeline.E
     return rows;
 }
 
-/// `CREATE TABLE` (design D4, D7, D9 of in-memory-tables).
+/// The schema a qualified name points to; an unknown catalog or schema is
+/// a `binding` failure (design D6 of schemas-and-views).
+fn schemaOf(db: *Database, catalog: ?sql.ast.Name, schema: ?sql.ast.Name, d: *types.Diagnostic) error{ Sql, OutOfMemory }!*exec.catalog.Schema {
+    return switch (db.catalog.resolve(if (catalog) |c| c.value else null, if (schema) |sc| sc.value else null)) {
+        .schema => |sc| sc,
+        .no_catalog => d.failHint(.binding, "catalog \"{s}\" does not exist", .{catalog.?.value}, "the only catalog is scratchdb", .{}),
+        .no_schema => d.fail(.binding, "schema \"{s}\" does not exist", .{schema.?.value}),
+    };
+}
+
+/// A table's or view's name in messages: as created, with its schema
+/// unless that is `public`.
+fn displayName(a: std.mem.Allocator, schema: *const exec.catalog.Schema, name: []const u8) error{OutOfMemory}![]const u8 {
+    if (std.ascii.eqlIgnoreCase(schema.name, exec.catalog.Catalog.default_schema)) return name;
+    return std.fmt.allocPrint(a, "{s}.{s}", .{ schema.name, name });
+}
+
+/// The error for a name taken by an object of the other kind under `OR
+/// REPLACE` (design D6 of schemas-and-views).
+fn wrongKind(a: std.mem.Allocator, schema: *const exec.catalog.Schema, object: exec.catalog.Object, statement: []const u8, d: *types.Diagnostic) error{ Sql, OutOfMemory } {
+    return switch (object) {
+        .table => |t| d.failHint(.binding, "\"{s}\" is a table", .{try displayName(a, schema, t.name)}, "{s} works on views; use the statement for tables (DROP TABLE, CREATE OR REPLACE TABLE)", .{statement}),
+        .view => |v| d.failHint(.binding, "\"{s}\" is a view", .{try displayName(a, schema, v.name)}, "{s} works on tables; use the statement for views (DROP VIEW, CREATE OR REPLACE VIEW)", .{statement}),
+    };
+}
+
+/// `name already exists`, naming the existing object's kind.
+fn alreadyExists(a: std.mem.Allocator, schema: *const exec.catalog.Schema, object: exec.catalog.Object, d: *types.Diagnostic) error{ Sql, OutOfMemory } {
+    return switch (object) {
+        .table => |t| d.fail(.binding, "table \"{s}\" already exists", .{try displayName(a, schema, t.name)}),
+        .view => |v| d.fail(.binding, "view \"{s}\" already exists", .{try displayName(a, schema, v.name)}),
+    };
+}
+
+/// `CREATE TABLE` (design D4, D7, D9 of in-memory-tables; D6 of
+/// schemas-and-views).
 fn createTable(db: *Database, a: std.mem.Allocator, env: plan.binder.Env, exec_env: exec.pipeline.Env, text: []const u8, ct: sql.ast.CreateTable, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
     const gpa = db.allocator();
-    if (db.tables.find(ct.name.value)) |existing| {
+    const schema = try schemaOf(db, ct.name.catalog, ct.name.schema, d);
+    if (schema.find(ct.name.name.value)) |existing| {
         // IF NOT EXISTS: nothing runs.
         if (ct.if_not_exists) return if (ct.query != null) countResult(result, 0);
-        if (!ct.or_replace) return d.fail(.binding, "table \"{s}\" already exists", .{existing.name});
+        if (!ct.or_replace) return alreadyExists(a, schema, existing, d);
+        if (existing == .view) return wrongKind(a, schema, existing, "CREATE OR REPLACE TABLE", d);
     }
     const def = try plan.binder.bindCreateTable(a, env, text, ct, d);
     const columns = try a.alloc(exec.table.Column, def.columns.len);
@@ -346,10 +407,81 @@ fn createTable(db: *Database, a: std.mem.Allocator, env: plan.binder.Env, exec_e
     var rows: u64 = 0;
     if (def.plan) |*p| rows = try insertRows(gpa, t, exec_env, p, d);
     // Replacing destroys the old table; statements holding its version
-    // keep reading it.
-    try db.tables.put(gpa, t);
+    // keep reading it. The schema still exists: statements run one at a
+    // time.
+    try schema.putTable(gpa, t);
     added = true;
     if (def.plan != null) try countResult(result, rows);
+}
+
+/// `CREATE VIEW` (design D5 of schemas-and-views): the existence checks,
+/// then the query bound once for its errors and column names, then the
+/// text stored.
+fn createView(db: *Database, a: std.mem.Allocator, env: plan.binder.Env, text: []const u8, cv: sql.ast.CreateView, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    const gpa = db.allocator();
+    const schema = try schemaOf(db, cv.name.catalog, cv.name.schema, d);
+    if (schema.find(cv.name.name.value)) |existing| {
+        if (cv.if_not_exists) return;
+        if (!cv.or_replace) return alreadyExists(a, schema, existing, d);
+        if (existing == .table) return wrongKind(a, schema, existing, "CREATE OR REPLACE VIEW", d);
+    }
+    const def = try plan.binder.bindCreateView(a, env, text, cv, schema.name, d);
+    const v = try exec.catalog.View.create(gpa, cv.name.name.value, cv.query_span.text(text), def.columns);
+    errdefer v.destroy(gpa);
+    try schema.putView(gpa, v);
+}
+
+/// `DROP TABLE` and `DROP VIEW` (design D6 of schemas-and-views): `IF
+/// EXISTS` skips only names (and schemas) that do not exist, never the
+/// other kind.
+fn dropObject(db: *Database, name: sql.ast.QualifiedName, if_exists: bool, kind: std.meta.Tag(exec.catalog.Object), d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    const gpa = db.allocator();
+    const word = if (kind == .table) "table" else "view";
+    const schema = schemaOf(db, name.catalog, name.schema, d) catch |err| {
+        if (err == error.Sql and if_exists and d.category == .binding) return;
+        return err;
+    };
+    const object = schema.find(name.name.value) orelse {
+        if (if_exists) return;
+        return d.fail(.binding, "{s} \"{s}\" does not exist", .{ word, try displayName(d.arena, schema, name.name.value) });
+    };
+    if (object != kind) return wrongKind(d.arena, schema, object, if (kind == .table) "DROP TABLE" else "DROP VIEW", d);
+    switch (object) {
+        .table => |t| _ = schema.dropTable(gpa, t.name),
+        .view => |v| _ = schema.dropView(gpa, v.name),
+    }
+}
+
+/// `CREATE SCHEMA` (design D6 of schemas-and-views).
+fn createSchema(db: *Database, cs: sql.ast.CreateSchema, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    if (cs.catalog) |c| if (!std.ascii.eqlIgnoreCase(c.value, exec.catalog.Catalog.name)) {
+        return d.failHint(.binding, "catalog \"{s}\" does not exist", .{c.value}, "the only catalog is scratchdb", .{});
+    };
+    if (db.catalog.schema(cs.name.value)) |existing| {
+        if (cs.if_not_exists) return;
+        return d.fail(.binding, "schema \"{s}\" already exists", .{existing.name});
+    }
+    _ = try db.catalog.createSchema(db.allocator(), cs.name.value);
+}
+
+/// `DROP SCHEMA` (design D6 of schemas-and-views): never `public`; a
+/// schema with tables or views only with `CASCADE`.
+fn dropSchema(db: *Database, ds: sql.ast.DropSchema, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    if (ds.catalog) |c| if (!std.ascii.eqlIgnoreCase(c.value, exec.catalog.Catalog.name)) {
+        if (ds.if_exists) return;
+        return d.failHint(.binding, "catalog \"{s}\" does not exist", .{c.value}, "the only catalog is scratchdb", .{});
+    };
+    if (std.ascii.eqlIgnoreCase(ds.name.value, exec.catalog.Catalog.default_schema)) {
+        return d.fail(.binding, "schema \"public\" is the default schema and cannot be dropped", .{});
+    }
+    const schema = db.catalog.schema(ds.name.value) orelse {
+        if (ds.if_exists) return;
+        return d.fail(.binding, "schema \"{s}\" does not exist", .{ds.name.value});
+    };
+    if (!ds.cascade and !schema.empty()) {
+        return d.failHint(.binding, "schema \"{s}\" is not empty", .{schema.name}, "DROP SCHEMA {s} CASCADE drops its tables and views too", .{schema.name});
+    }
+    _ = db.catalog.dropSchema(db.allocator(), ds.name.value);
 }
 
 /// One row of the `BIGINT` column `count`.
@@ -731,7 +863,7 @@ test "tables: names keep their spelling, scans leave segments unchanged, nothing
     try expectColumns(&s, "SELECT * FROM l", "i INTEGER[]");
 
     // Filters, projections, sorts, joins and aggregates over the table.
-    const t = db.tables.find("items").?;
+    const t = db.catalog.public.findTable("items").?;
     const segment = t.current.segments[0];
     try expectOk(&s, "SELECT Id * 10, upper(Name), coalesce(Tags, 0) FROM items WHERE Id > 1 OR Name LIKE 'a%'");
     try expectOk(&s, "SELECT a.Id, b.Name FROM items a JOIN items b ON a.Id = b.Id ORDER BY b.Name DESC");
@@ -749,4 +881,61 @@ test "tables: names keep their spelling, scans leave segments unchanged, nothing
     try expectOk(&s, "DROP TABLE items");
     try expectOk(&s, "DROP TABLE l");
     try testing.expect(db.bytesUsed() < with_tables);
+}
+
+test "Shared database: catalog shared by sessions, settings per session (catalog spec)" {
+    var db = Database.init(testing.allocator, testing.io, .{ .zoneinfo_dir = "testdata/zoneinfo" });
+    defer db.deinit();
+    var a = db.session();
+    var b = db.session();
+    // Table visible in another session
+    try expectOk(&a, "CREATE TABLE shared (a INTEGER)");
+    try expectOk(&a, "INSERT INTO shared VALUES (1)");
+    try expectText(&b, "SELECT a FROM shared", "1");
+    // Schemas and views visible in another session
+    try expectOk(&a, "CREATE SCHEMA s");
+    try expectOk(&a, "CREATE VIEW s.v AS SELECT 1 AS one");
+    try expectText(&b, "SELECT one FROM s.v", "1");
+    try expectOk(&b, "DROP SCHEMA s CASCADE");
+    var gone = try a.execute("SELECT one FROM s.v");
+    defer gone.deinit();
+    try testing.expectEqual(Category.binding, gone.failure.category);
+    // Settings stay per session
+    try expectOk(&a, "SET TimeZone = 'UTC'");
+    try expectOk(&b, "SET TimeZone = 'Europe/Berlin'");
+    try expectText(&a, "SELECT current_setting('TimeZone')", "UTC");
+    try expectText(&b, "SELECT current_setting('TimeZone')", "Europe/Berlin");
+}
+
+test "views and schemas: memory is freed, names keep their spelling" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    // The catalog's lists keep their capacity after removals (freed by
+    // deinit): grow them once before measuring.
+    try expectOk(&s, "CREATE SCHEMA warm");
+    try expectOk(&s, "CREATE VIEW warm AS SELECT 1");
+    try expectOk(&s, "DROP VIEW warm");
+    try expectOk(&s, "DROP SCHEMA warm");
+    const empty = db.bytesUsed();
+    try expectOk(&s, "CREATE SCHEMA Sales");
+    try expectOk(&s, "CREATE TABLE sales.Orders (Id INTEGER)");
+    try expectOk(&s, "CREATE VIEW SALES.Big (Ident) AS SELECT Id FROM sales.orders WHERE Id > 10");
+    try expectColumns(&s, "SELECT * FROM sales.big", "Ident INTEGER");
+    try expectColumns(&s, "SELECT Id * 2 FROM sales.orders", "Id * 2 BIGINT");
+    try testing.expectEqualStrings("Sales", db.catalog.schema("SALES").?.name);
+    const v = db.catalog.schema("sales").?.find("BIG").?.view;
+    try testing.expectEqualStrings("Big", v.name);
+    try testing.expectEqualStrings("SELECT Id FROM sales.orders WHERE Id > 10", v.text);
+    try testing.expectEqualStrings("Ident", v.columns[0]);
+    // A view's text is bound with the reading statement's: expression
+    // names quote it, and nothing of it is left after the statement.
+    try expectOk(&s, "CREATE VIEW doubled AS SELECT Ident * 2 FROM sales.big");
+    try expectColumns(&s, "SELECT * FROM doubled", "Ident * 2 BIGINT");
+    const before = db.bytesUsed();
+    try expectOk(&s, "SELECT * FROM doubled d1, doubled d2");
+    try testing.expectEqual(before, db.bytesUsed());
+    try expectOk(&s, "DROP VIEW doubled");
+    try expectOk(&s, "DROP SCHEMA sales CASCADE");
+    try testing.expectEqual(empty, db.bytesUsed());
 }

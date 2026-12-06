@@ -222,6 +222,47 @@ unit test in `src/session/session.zig` opening two `Session`s on one
 `Database`. Parser unit tests cover qualified names and the new statements,
 and the parser's fuzz seeds gain them.
 
+## Implementation notes
+
+What implementation settled or revealed:
+
+- **`public` is a field.** `Catalog.public` is a `Schema` held by value,
+  the other schemas a list of pointers: `Database.init` cannot fail, so
+  creating `public` must not allocate. Dropped tables, views and schemas
+  leave their lists' capacity allocated until `Catalog.deinit`.
+- **`CreateSchema` and `DropSchema`** carry `catalog: ?Name` and `name:
+  Name` instead of a `QualifiedName` (a schema name has at most two
+  parts; a third is `syntax`: "a schema name has at most two parts").
+- **Messages.** A missing qualified table is `table "s.t" does not exist`
+  (the name as written). "Already exists" names the existing object's
+  kind: `table "t" already exists` for `CREATE VIEW t`, `view "v" already
+  exists` for `CREATE TABLE v`. Names in messages are the spelling as
+  created and carry their schema unless it is `public` (`"s.t" is a
+  view`). An unknown catalog gets the hint "the only catalog is
+  scratchdb". `INSERT` into a view: `"v" is a view` with the hint "INSERT
+  writes into tables only".
+- **`IF EXISTS` and unknown schemas.** `DROP TABLE IF EXISTS nowhere.t`,
+  `DROP VIEW IF EXISTS nowhere.v` and `DROP SCHEMA IF EXISTS other.s` do
+  nothing, as PostgreSQL only notices; without `IF EXISTS` they fail with
+  the schema's (or catalog's) message.
+- **Duplicate names in `FROM`.** Each item exposes its alias, or for a
+  table or view without an alias its name and its schema as written
+  (`public` when unqualified). Two items clash when the names match and
+  their schemas match or one has none, so `FROM t, s.t` is allowed (as in
+  PostgreSQL and DuckDB) and `FROM t, public.t` is not; `t.a` then means
+  the table whose columns have `a`, as for any qualifier.
+- **The plan's text.** `bind` used to return the statement's text as the
+  plan's text; with views the text grows, so it returns `Binder.text`
+  (execution errors such as `division by zero in 6 / (a - 2)` quote the
+  view's text).
+- **Self references are checked before the lookup**, so `CREATE VIEW v3 AS
+  SELECT * FROM v3` fails with `view "v3" refers to itself` rather than
+  with "does not exist". Errors from inside nested views get one prefix
+  per view: `view "v2": view "v1": table "tv" does not exist`.
+- **The view's column list** is checked at every use too: a list longer
+  than the columns the query has now fails with `view "vc" has 1 column
+  but 2 names were given`, without the error prefix.
+
 ## Risks / Trade-offs
 
 - [A view breaks silently when a table it reads changes] → the error names

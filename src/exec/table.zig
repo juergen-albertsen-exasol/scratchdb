@@ -1,5 +1,5 @@
-//! Tables held in memory (design D2 of in-memory-tables): the catalog, and
-//! per table its columns, defaults, key indexes and current version. A
+//! Tables held in memory (design D2 of in-memory-tables): per table its
+//! columns, defaults, key indexes and current version. A
 //! version is an immutable list of segments; a segment holds up to
 //! `batch_size` rows in the executor's vector layout, its strings and
 //! lists in its own arena, so a scan pushes it as a batch without copying.
@@ -9,7 +9,8 @@
 //! statement using it is done.
 //!
 //! Statements of one database run one at a time (step 8.1), so counts are
-//! plain integers and the catalog has no lock; step 8.3 changes that.
+//! plain integers; step 8.3 changes that. The catalog that holds tables is
+//! `catalog.zig`.
 const std = @import("std");
 const types = @import("../types.zig");
 const vector = @import("vector.zig");
@@ -217,100 +218,3 @@ pub const Built = struct {
         b.* = .{};
     }
 };
-
-/// The tables of a database, in one namespace (schemas: step 8.2). Names
-/// match case-insensitively (ASCII, as column names do) and keep their
-/// spelling.
-pub const Catalog = struct {
-    tables: std.ArrayList(*Table) = .empty,
-
-    pub fn deinit(c: *Catalog, gpa: std.mem.Allocator) void {
-        for (c.tables.items) |t| t.destroy(gpa);
-        c.tables.deinit(gpa);
-        c.* = .{};
-    }
-
-    fn position(c: *const Catalog, name: []const u8) ?usize {
-        for (c.tables.items, 0..) |t, i| {
-            if (std.ascii.eqlIgnoreCase(t.name, name)) return i;
-        }
-        return null;
-    }
-
-    pub fn find(c: *const Catalog, name: []const u8) ?*Table {
-        return if (c.position(name)) |i| c.tables.items[i] else null;
-    }
-
-    /// Adds `t`, replacing (and destroying) a table of the same name.
-    pub fn put(c: *Catalog, gpa: std.mem.Allocator, t: *Table) error{OutOfMemory}!void {
-        if (c.position(t.name)) |i| {
-            c.tables.items[i].destroy(gpa);
-            c.tables.items[i] = t;
-            return;
-        }
-        try c.tables.append(gpa, t);
-    }
-
-    /// Removes and destroys the table `name`; false if there is none.
-    pub fn drop(c: *Catalog, gpa: std.mem.Allocator, name: []const u8) bool {
-        const i = c.position(name) orelse return false;
-        c.tables.orderedRemove(i).destroy(gpa);
-        return true;
-    }
-};
-
-const testing = std.testing;
-
-test "a version held by a statement outlives DROP TABLE; everything is freed afterwards" {
-    const gpa = testing.allocator;
-    var catalog: Catalog = .{};
-    defer catalog.deinit(gpa);
-    const t = try Table.create(gpa, .{
-        .name = "Items",
-        .columns = &.{ .{ .name = "id", .type = .integer, .not_null = true }, .{ .name = "s", .type = .varchar, .not_null = false } },
-        .defaults = &.{ null, "'x'" },
-        .keys = &.{.{ .primary = true, .columns = &.{0} }},
-    });
-    try catalog.put(gpa, t);
-    try testing.expect(catalog.find("ITEMS") == t);
-
-    // Insert three rows, with a long string.
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ids = try Vector.init(a, .integer, 3);
-    var ss = try Vector.init(a, .varchar, 3);
-    for (0..3) |i| {
-        try ids.set(a, @intCast(i), .{ .int = @intCast(i) });
-        try ss.set(a, @intCast(i), .{ .varchar = "a string longer than twelve bytes" });
-    }
-    var built: Built = .{};
-    const seg = try Segment.create(gpa, &.{ .integer, .varchar });
-    try built.segments.append(gpa, seg);
-    try seg.append(&.{ ids, ss }, 0, 3);
-    built.rows = 3;
-    try t.publish(gpa, &built);
-    try testing.expectEqual(3, t.current.rows);
-
-    // A statement binds the table: it holds the version.
-    const held = t.current;
-    held.retain();
-    // A second insert copies the partly filled segment (copy-on-write).
-    var built2: Built = .{ .replaces_last = true };
-    const seg2 = try Segment.create(gpa, &.{ .integer, .varchar });
-    try built2.segments.append(gpa, seg2);
-    try seg2.append(held.segments[0].columns, 0, held.segments[0].len);
-    try seg2.append(&.{ ids, ss }, 0, 1);
-    try t.publish(gpa, &built2);
-    try testing.expectEqual(4, t.current.rows);
-    try testing.expectEqual(1, t.current.segments.len);
-    // The held version still reads its three rows.
-    try testing.expectEqual(3, held.rows);
-    try testing.expect(catalog.drop(gpa, "items"));
-    try testing.expect(catalog.find("items") == null);
-    const b = held.segments[0].batch();
-    try testing.expectEqual(3, b.len);
-    try testing.expectEqualStrings("a string longer than twelve bytes", b.columns[1].get(2).varchar);
-    held.release(gpa);
-    try testing.expect(!catalog.drop(gpa, "items"));
-}

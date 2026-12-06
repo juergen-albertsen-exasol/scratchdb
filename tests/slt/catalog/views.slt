@@ -1,26 +1,21 @@
 # spec: openspec/specs/catalog/spec.md — Views
 
 # Scenario: View reflects later inserts
-onlyif views
 statement ok
 CREATE TABLE t (a INTEGER)
 
-onlyif views
 statement ok
 CREATE VIEW big AS SELECT a FROM t WHERE a > 10
 
-onlyif views
 statement ok
 INSERT INTO t VALUES (5), (50)
 
-onlyif views
 query I
 SELECT a FROM big
 ----
 50
 
 # Scenario: View metadata
-onlyif views
 statement ok
 CREATE VIEW v AS SELECT a, a * 2 FROM t
 
@@ -37,15 +32,429 @@ SELECT table_type FROM information_schema.tables WHERE table_name = 'v'
 ----
 VIEW
 
+# Scenario: Column names, types and column list
+statement ok
+DROP VIEW v
+
+statement ok
+DROP VIEW big
+
+statement ok
+DROP TABLE t
+
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+INSERT INTO t VALUES (3)
+
+statement ok
+CREATE VIEW v AS SELECT a, a * 2 FROM t
+
+statement ok
+CREATE VIEW w (x, y) AS SELECT a, a * 2 FROM t
+
+query ITI
+SELECT "a * 2", typeof("a * 2"), y FROM v, w
+----
+6 BIGINT 6
+
+# The column list renames the leading columns only; an alias's column list
+# applies on top.
+statement ok
+CREATE VIEW w2 (x) AS SELECT a, a * 2 AS b FROM t
+
+query II
+SELECT x, b FROM w2
+----
+3 6
+
+query II
+SELECT p, q FROM w2 AS r(p, q)
+----
+3 6
+
+# Scenario: Alias, join and filter over a view
+statement ok
+DROP TABLE t
+
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1), (2), (3)
+
+statement ok
+CREATE OR REPLACE VIEW v AS SELECT a, a * 10 AS b FROM t
+
+query II
+SELECT p.a, q.b FROM v AS p JOIN v AS q ON q.a = p.a + 1 WHERE p.a > 1
+----
+2 30
+
+query II
+SELECT v.a, v.b FROM v WHERE v.a = 1
+----
+1 10
+
+# In subqueries and LATERAL.
+query I
+SELECT (SELECT max(b) FROM v)
+----
+30
+
+query I rowsort
+SELECT a FROM t WHERE a IN (SELECT a FROM v WHERE b >= 20)
+----
+2
+3
+
+query II rowsort
+SELECT a, (SELECT b FROM v WHERE v.a = t.a) FROM t
+----
+1 10
+2 20
+3 30
+
+query II rowsort
+SELECT t.a, l.b FROM t, LATERAL (SELECT b FROM v WHERE v.a = t.a + 1) AS l
+----
+1 20
+2 30
+
+# Views with WITH, ORDER BY and LIMIT, GROUP BY, a window function, a set
+# operation and a subquery in their queries.
+statement ok
+CREATE VIEW top2 AS WITH d AS (SELECT a FROM t) SELECT a FROM d ORDER BY a DESC LIMIT 2
+
+query I
+SELECT a FROM top2 ORDER BY a
+----
+2
+3
+
+statement ok
+CREATE VIEW parity AS SELECT a % 2 AS odd, count(*) AS n FROM t GROUP BY a % 2
+
+query II
+SELECT odd, n FROM parity ORDER BY odd
+----
+0 1
+1 2
+
+statement ok
+CREATE VIEW running AS SELECT a, sum(a) OVER (ORDER BY a) AS s FROM t
+
+query II
+SELECT a, s FROM running ORDER BY a
+----
+1 1
+2 3
+3 6
+
+statement ok
+CREATE VIEW both_ AS SELECT a FROM t UNION ALL SELECT a + 10 FROM t
+
+query I
+SELECT count(*) FROM both_
+----
+6
+
+statement ok
+CREATE VIEW above AS SELECT a FROM t WHERE a > (SELECT avg(a) FROM t)
+
+query I
+SELECT a FROM above
+----
+3
+
+# Execution errors quote the view's own text.
+statement ok
+CREATE VIEW inverse AS SELECT 6 / (a - 2) AS q FROM t
+
+query error Error \[execution\]: division by zero in 6 / \(a - 2\)
+SELECT q FROM inverse
+
+# now() is the reading statement's start.
+statement ok
+CREATE VIEW clock AS SELECT now() AS n
+
+query ?
+SELECT n = now() FROM clock
+----
+true
+
+# A view over an empty table: no rows, the columns kept.
+statement ok
+CREATE TABLE e (a INTEGER, b VARCHAR)
+
+statement ok
+CREATE VIEW ve AS SELECT * FROM e
+
+query IT
+SELECT a, b FROM ve
+----
+
+# Scenario: Star expands at each use
+statement ok
+CREATE TABLE s1 (a INTEGER)
+
+statement ok
+CREATE VIEW vs AS SELECT * FROM s1
+
+statement ok
+CREATE OR REPLACE TABLE s1 (a INTEGER, b VARCHAR)
+
+statement ok
+INSERT INTO s1 VALUES (1, 'x')
+
+query IT
+SELECT * FROM vs
+----
+1 x
+
+query IT
+SELECT a, b FROM vs
+----
+1 x
+
+# Scenario: A dropped table breaks the view
+statement ok
+CREATE TABLE d (a INTEGER)
+
+statement ok
+CREATE VIEW vd AS SELECT a FROM d
+
+statement ok
+DROP TABLE d
+
+statement error Error \[binding\]: view "vd": table "d" does not exist
+SELECT * FROM vd
+
+statement ok
+CREATE TABLE d (a VARCHAR)
+
+statement ok
+INSERT INTO d VALUES ('back')
+
+query T
+SELECT * FROM vd
+----
+back
+
+# The view's query is bound on its own: a column it lost is no outer
+# reference to the reading query.
+statement ok
+CREATE TABLE r (q INTEGER)
+
+statement ok
+CREATE VIEW vr AS SELECT q FROM r
+
+statement ok
+CREATE OR REPLACE TABLE r (z INTEGER)
+
+statement error Error \[binding\]: view "vr": column "q" does not exist
+SELECT (SELECT q FROM vr) FROM (VALUES (1)) AS o(q)
+
+# A column list longer than the columns the view has now.
+statement ok
+CREATE TABLE c2 (a INTEGER, b INTEGER)
+
+statement ok
+CREATE VIEW vc (x, y) AS SELECT * FROM c2
+
+statement ok
+CREATE OR REPLACE TABLE c2 (a INTEGER)
+
+statement error Error \[binding\]: view "vc" has 1 column but 2 names were given
+SELECT * FROM vc
+
+# Scenario: Errors at creation
+statement error Error \[binding\]: table "nowhere" does not exist
+CREATE VIEW x AS SELECT * FROM nowhere
+
+statement error Error \[binding\]: column "nope" does not exist
+CREATE VIEW x AS SELECT nope
+
+statement error Error \[binding\]: table "x" does not exist
+SELECT * FROM x
+
+statement error Error \[type\]:
+CREATE VIEW x AS SELECT 1 + 'a'
+
+# Scenario: Column list and duplicate names
+statement error Error \[binding\]: view "x" has 1 column but 2 names were given
+CREATE VIEW x (x, y) AS SELECT 1 AS a
+
+statement error Error \[binding\]: column "A" is named more than once in view "x"
+CREATE VIEW x AS SELECT 1 AS a, 2 AS A
+
+statement ok
+CREATE VIEW x (a, b) AS SELECT 1 AS a, 2 AS A
+
+query II
+SELECT a, b FROM x
+----
+1 2
+
+statement error Error \[binding\]: column "a" is named more than once in view "y"
+CREATE VIEW y (a) AS SELECT 1 AS b, 2 AS a
+
+# Scenario: A view is bound on its own
+statement ok
+CREATE TABLE o (a INTEGER)
+
+statement ok
+INSERT INTO o VALUES (1)
+
+statement ok
+CREATE VIEW vo AS SELECT a FROM o
+
+query I
+WITH o AS (SELECT 2 AS a) SELECT a FROM vo
+----
+1
+
+# Scenario: A CTE hides a view
+statement ok
+CREATE VIEW hidden AS SELECT 1 AS a
+
+query I
+WITH hidden AS (SELECT 2 AS a) SELECT a FROM hidden
+----
+2
+
+query I
+WITH hidden AS (SELECT 2 AS a) SELECT a FROM public.hidden
+----
+1
+
+# Scenario: View over a Parquet file
+statement ok
+CREATE VIEW people AS SELECT id, name FROM 'testdata/people.parquet' WHERE age IS NOT NULL
+
+query T
+SELECT name FROM people ORDER BY id
+----
+alice
+carol
+
+# Scenario: Views over views
+statement ok
+CREATE TABLE tv (a INTEGER)
+
+statement ok
+INSERT INTO tv VALUES (1), (20)
+
+statement ok
+CREATE VIEW v1 AS SELECT a FROM tv WHERE a > 10
+
+statement ok
+CREATE VIEW v2 AS SELECT count(*) AS n FROM v1
+
+query I
+SELECT n FROM v2
+----
+1
+
+statement ok
+DROP TABLE tv
+
+statement error Error \[binding\]: view "v2": view "v1": table "tv" does not exist
+SELECT n FROM v2
+
+statement ok
+CREATE TABLE tv (a INTEGER)
+
+# Scenario: A view that refers to itself
+statement ok
+CREATE OR REPLACE VIEW v1 AS SELECT 1 AS a
+
+statement ok
+CREATE OR REPLACE VIEW v2 AS SELECT a FROM v1
+
+statement error Error \[binding\]: view "v2": view "v1" refers to itself
+CREATE OR REPLACE VIEW v1 AS SELECT a FROM v2
+
+statement error Error \[binding\]: view "v3" refers to itself
+CREATE VIEW v3 AS SELECT * FROM v3
+
+query I
+SELECT a FROM v2
+----
+1
+
+# Scenario: OR REPLACE and IF NOT EXISTS
+statement ok
+CREATE VIEW vx AS SELECT 1 AS a
+
+statement error Error \[binding\]: view "vx" already exists
+CREATE VIEW vx AS SELECT 2 AS b
+
+statement ok
+CREATE VIEW IF NOT EXISTS vx AS SELECT 3 AS c
+
+query I
+SELECT a FROM vx
+----
+1
+
+statement ok
+CREATE OR REPLACE VIEW vx AS SELECT 4 AS d
+
+query I
+SELECT d FROM vx
+----
+4
+
+# Scenario: Both OR REPLACE and IF NOT EXISTS
+statement error Error \[syntax\]: CREATE VIEW takes OR REPLACE or IF NOT EXISTS, not both
+CREATE OR REPLACE VIEW IF NOT EXISTS vy AS SELECT 1
+
 # Scenario: Drop a view
-onlyif views
 statement ok
-CREATE VIEW v2 AS SELECT 1 AS one
+CREATE VIEW v2b AS SELECT 1 AS one
 
-onlyif views
 statement ok
-DROP VIEW v2
+DROP VIEW v2b
 
-onlyif views
-statement error Error \[binding\]: .*v2
-SELECT * FROM v2
+statement error Error \[binding\]: table "v2b" does not exist
+SELECT * FROM v2b
+
+# Scenario: Drop an unknown view
+statement error Error \[binding\]: view "nope" does not exist
+DROP VIEW nope
+
+statement ok
+DROP VIEW IF EXISTS nope
+
+# Scenario: A view in another schema
+statement ok
+CREATE SCHEMA s
+
+statement ok
+CREATE TABLE ts (a INTEGER)
+
+statement ok
+INSERT INTO ts VALUES (5)
+
+statement ok
+CREATE VIEW s.vt AS SELECT a FROM ts
+
+query I
+SELECT a FROM s.vt
+----
+5
+
+statement error Error \[binding\]: table "vt" does not exist
+SELECT * FROM vt
+
+# Errors inside it name the schema.
+statement ok
+DROP TABLE ts
+
+statement error Error \[binding\]: view "s.vt": table "ts" does not exist
+SELECT * FROM s.vt
+
+statement ok
+DROP VIEW s.vt

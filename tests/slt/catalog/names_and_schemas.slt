@@ -1,15 +1,12 @@
 # spec: openspec/specs/catalog/spec.md — Default catalog and schema, Schemas
 
 # Scenario: Qualified and unqualified names
-onlyif schemas
 statement ok
 CREATE TABLE t (a INTEGER)
 
-onlyif schemas
 statement ok
 INSERT INTO public.t VALUES (1)
 
-onlyif schemas
 query I
 SELECT a FROM scratchdb.public.t
 ----
@@ -22,42 +19,261 @@ SELECT table_catalog, table_schema, table_name, table_type FROM information_sche
 ----
 scratchdb public t BASE TABLE
 
+# Scenario: Case-insensitive qualifiers
+query I
+SELECT a FROM "SCRATCHDB".Public.T
+----
+1
+
+# Scenario: Qualified column references
+query III
+SELECT t.a, public.t.a, scratchdb.public.t.a FROM public.t
+----
+1 1 1
+
+query I
+SELECT PUBLIC.T.A FROM t
+----
+1
+
+query I
+SELECT public.t.* FROM t
+----
+1
+
+query I
+SELECT scratchdb.public.t.* FROM t
+----
+1
+
+statement ok
+CREATE TABLE wide (a INTEGER, b VARCHAR, c INTEGER)
+
+statement ok
+INSERT INTO wide VALUES (1, 'x', 3)
+
+query TI
+SELECT public.wide.* EXCLUDE (a) FROM wide
+----
+x 3
+
+query IT
+SELECT public.wide.* EXCLUDE c REPLACE (a * 10 AS a) FROM public.wide
+----
+10 x
+
+# The outer table, qualified by its schema, from a correlated subquery.
+query II
+SELECT a, (SELECT count(*) FROM wide AS w WHERE w.a = public.t.a) FROM t
+----
+1 1
+
+statement error Error \[binding\]: column "other.t.a" does not exist
+SELECT other.t.a FROM t
+
+statement error Error \[binding\]: column "nope.public.t.a" does not exist
+SELECT nope.public.t.a FROM t
+
+statement error Error \[binding\]: table "public.nope" is not in FROM
+SELECT public.nope.* FROM t
+
+# Scenario: Qualified column reference under an alias
+statement error Error \[binding\]: column "public.t.a" does not exist
+SELECT public.t.a FROM t AS x
+
+statement error Error \[binding\]: table "public.t" is not in FROM
+SELECT public.t.* FROM t AS x
+
+# Scenario: Unknown schema or catalog
+statement error Error \[binding\]: schema "nowhere" does not exist
+SELECT * FROM nowhere.t
+
+statement error Error \[binding\]: schema "nowhere" does not exist
+CREATE TABLE nowhere.t (a INTEGER)
+
+statement error Error \[binding\]: catalog "other" does not exist
+SELECT * FROM other.public.t
+
+statement error Error \[binding\]: schema "nowhere" does not exist
+INSERT INTO nowhere.t VALUES (1)
+
+statement error Error \[binding\]: table "public.nope" does not exist
+SELECT * FROM public.nope
+
+# Scenario: Too many parts
+statement error Error \[syntax\]: a table name has at most three parts
+SELECT * FROM a.b.c.d
+
+statement error Error \[syntax\]: a column reference has at most four parts
+SELECT a.b.c.d.e FROM t
+
+# Scenario: A qualified name skips common table expressions
+query II
+WITH t AS (SELECT 2 AS a) SELECT x.a, y.a FROM t AS x, public.t AS y
+----
+2 1
+
+statement error Error \[binding\]: table name "t" is used more than once in FROM
+SELECT * FROM t, public.t
+
 # Scenario: Table in a new schema
-onlyif schemas
 statement ok
 CREATE SCHEMA sales
 
-onlyif schemas
 statement ok
 CREATE TABLE sales.orders (id INTEGER)
 
-onlyif schemas
 statement ok
 INSERT INTO sales.orders VALUES (7)
 
-onlyif schemas
 query I
 SELECT id FROM sales.orders
 ----
 7
 
-# Scenario: Dropping a non-empty schema
-onlyif schemas
+query I
+INSERT INTO sales.orders (id) SELECT id + 1 FROM sales.orders
+----
+1
+
+query I
+CREATE TABLE sales.copy AS SELECT id FROM sales.orders
+----
+2
+
+query I
+SELECT sum(id) FROM scratchdb.sales.copy
+----
+15
+
+statement ok
+CREATE SCHEMA scratchdb.more
+
+statement ok
+CREATE TABLE more.t (z INTEGER)
+
+statement error Error \[binding\]: catalog "other" does not exist
+CREATE SCHEMA other.x
+
+# Scenario: Same name in two schemas
 statement ok
 CREATE SCHEMA s
 
-onlyif schemas
 statement ok
-CREATE TABLE s.t (a INTEGER)
+CREATE TABLE s.t (b VARCHAR)
 
-onlyif schemas
-statement error Error \[binding\]: .*s
+statement ok
+INSERT INTO s.t VALUES ('x')
+
+query IT
+SELECT a, b FROM t, s.t
+----
+1 x
+
+query IT
+SELECT * FROM t, s.t
+----
+1 x
+
+query IT
+SELECT public.t.a, s.t.b FROM t, s.t
+----
+1 x
+
+# Scenario: Schema already exists
+statement error Error \[binding\]: schema "s" already exists
+CREATE SCHEMA S
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS s
+
+# Scenario: Dropping a non-empty schema
+statement error Error \[binding\]: schema "s" is not empty
 DROP SCHEMA s
 
-onlyif schemas
 statement ok
 DROP SCHEMA s CASCADE
 
-onlyif schemas
-statement error Error \[binding\]:
+statement error Error \[binding\]: schema "s" does not exist
 SELECT * FROM s.t
+
+# public.t is untouched.
+query I
+SELECT a FROM t
+----
+1
+
+# A table of the same name in public, created after the schema is gone.
+statement ok
+CREATE SCHEMA gone
+
+statement ok
+CREATE TABLE gone.g (a INTEGER)
+
+statement ok
+DROP SCHEMA gone CASCADE
+
+statement ok
+CREATE TABLE g (b INTEGER)
+
+query I
+SELECT b FROM g
+----
+
+# Scenario: CASCADE drops views too
+statement ok
+CREATE SCHEMA s
+
+statement ok
+CREATE VIEW s.v AS SELECT 1 AS one
+
+statement error Error \[binding\]: schema "s" is not empty
+DROP SCHEMA s RESTRICT
+
+statement ok
+DROP SCHEMA s CASCADE
+
+statement error Error \[binding\]: schema "s" does not exist
+SELECT * FROM s.v
+
+# Scenario: Dropping an empty or unknown schema
+statement ok
+CREATE SCHEMA s
+
+statement ok
+DROP SCHEMA s
+
+statement error Error \[binding\]: schema "s" does not exist
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA IF EXISTS s
+
+# Scenario: The default schema stays
+statement error Error \[binding\]: schema "public" is the default schema and cannot be dropped
+DROP SCHEMA public CASCADE
+
+statement error Error \[binding\]: schema "public" is the default schema and cannot be dropped
+DROP SCHEMA IF EXISTS PUBLIC
+
+statement ok
+CREATE TABLE u (a INTEGER)
+
+# Scenario: Schema names keep their spelling
+statement ok
+DROP SCHEMA sales CASCADE
+
+statement ok
+CREATE SCHEMA Sales
+
+statement ok
+CREATE TABLE SALES.t (a INTEGER)
+
+statement error Error \[binding\]: schema "Sales" is not empty
+DROP SCHEMA "sales"
+
+# The words are no reserved words.
+query III
+SELECT 1 AS schema, 2 AS view, 3 AS cascade
+----
+1 2 3

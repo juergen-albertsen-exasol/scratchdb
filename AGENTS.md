@@ -277,7 +277,7 @@ src/sql/              # tokenizer, statement splitter, AST, parser (imports: std
 src/parquet/          # Parquet reader: Thrift compact protocol, metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW, the deprecated LZ4, Brotli with its embedded dictionary), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels) (imports: types)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (catalog, versions, segments, key indexes) and the insert sink (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views, and the insert sink (imports: types, parquet, fs, plan, extension)
 src/session/          # Database (with the table catalog), Session, Result, diagnostics, accounting allocator, extension loader, settings (SET/SHOW/RESET), the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
@@ -481,7 +481,7 @@ label fails the run. A change that implements a feature adds its label to
 `SessionEngine.supported` (`src/slt.zig`). Remove the `onlyif` lines once a
 label is supported. Labels: `order_by`, `limit` (step 4.1);
 `aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5.1); `types` (lists and series, steps 5.4 and 6: the records left use `make_array`, `array_agg` and `generate_series`); `settings`,
-`introspection` (step 12); `tables` (step 8.1); `schemas`, `views` (step 8.2), `transactions` (step 8.3); `copy` (step 9);
+`introspection` (step 12); `tables` (step 8.1); `schemas`, `views` (step 8.2); `transactions` (step 8.3); `copy` (step 9);
 `memory_limit` (step 14); `server` (step 16).
 
 **Fixtures:** keep files in `testdata/` small (KBs, not MBs). Parquet
@@ -1089,15 +1089,21 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    batch arena. Errors fill a `types.Diagnostic` (category,
    message, hint) and return `error.Sql`; the session turns it into a
    `Failure`.
-10. Tables (`exec/table.zig`): `Database.tables` is a `Catalog` of
-   `Table`s (names matched ASCII case-insensitively, spelling kept): columns,
+10. Tables (`exec/table.zig`): `Database.catalog` (`exec/catalog.zig`) is
+   the one catalog `scratchdb`: the schema `public` (a field, so
+   `Database.init` allocates nothing; it cannot be dropped) and the other
+   `Schema`s, each with `tables` and `views` in one namespace (names matched
+   ASCII case-insensitively, spelling kept; `Schema.find` returns an
+   `Object`, table or view). A `Table` has columns,
    defaults as SQL text, keys (`Key`: columns and a `hash.GroupTable`
    index), and the current `Version`, an immutable list of reference-counted
    `Segment`s of up to `batch_size` rows, each with its own arena.
    `runStatement` gives the binder `Env.tables` (a `find` callback over a
-   `Held` list): a name that is no CTE becomes a `.table` source with the
-   version retained, released when the statement ends, so a statement reads
-   every table as of its start; `pipeline` pushes each segment's
+   `Held` list, taking a `binder.ObjectName` and returning a
+   `binder.Lookup`: table, view, `missing`, `no_schema`, `no_catalog`): a
+   name that is no CTE (only an unqualified name can be one) becomes a
+   `.table` source with the version retained, released when the statement
+   ends, so a statement reads every table as of its start; `pipeline` pushes each segment's
    `batch()` (its own vectors: never write into a pushed batch). `CREATE
    TABLE` (`Binder.bindCreateTable`: type names through the registry,
    column and key checks, each default bound once as a check; `... AS`:
@@ -1116,10 +1122,36 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    and `Catalog.put` it only after the rows are in. `DROP TABLE` is not
    bound. `INSERT` and `CREATE TABLE ... AS` return one `BIGINT` column
    `count`. The parser reads the three statements into `ast.CreateTable`,
-   `ast.Insert` and `ast.DropTable` (none of their words reserved;
+   `ast.Insert` and `ast.DropTable` (names are `ast.QualifiedName`s; none
+   of their words reserved;
    `DEFAULT` in a `VALUES` row is a null item; `Parser.defaultExpr` ends a
    column's default before the next constraint: comparisons, but no
    `LIKE`/`IN`/`BETWEEN`/`IS`/`NOT`/`AND`/`OR` outside parentheses).
+11. Schemas and views (`schemas-and-views`): `Parser.qualifiedAfter` reads
+   a table or view name of one to three parts (`catalog.schema.name`), and
+   `columnAfterName` a column reference of up to four (`ast.ColumnRef`:
+   `catalog`, `schema`, `qualifier`, `name`); `qualified_star` carries the
+   same qualifiers. `SCHEMA`, `VIEW`, `CASCADE` and `RESTRICT` are read
+   only in their statements (`Parser.create`, `Parser.drop`). A table or
+   view referenced without an alias gives its `ScopeColumn`s its schema's
+   name (`ScopeColumn.schema`), which `qualifierMatches` checks for a
+   schema-qualified reference (and the catalog against `scratchdb`);
+   `FROM t, s.t` is allowed, as tables of different schemas
+   (`collectAliases`). `CREATE SCHEMA`, `DROP SCHEMA`, `DROP VIEW` and
+   `DROP TABLE` are not bound (`session.zig`: `createSchema`, `dropSchema`,
+   `dropObject`). A view is stored as the text of its query
+   (`CreateView.query_span`) and its column list; a reference binds it
+   again (`Binder.viewQuery`): parsed with `parser.parseQuery` from
+   `<spaces as long as Binder.text><view text>`, `Binder.text` grown by the
+   text (so `bind` returns `b.text` as the plan's text, not the
+   statement's), bound by `isolatedQuery` (agg, window, alias, join, CTE
+   and frame state saved and emptied: the view sees nothing of the reading
+   statement), its column list applied by `renameColumns`, a `.query`
+   source like a derived table. `binding` and `type` errors inside get the
+   prefix `view "<name>": ` (`Diagnostic.prefix`). `Binder.expanding`
+   holds the views being bound (and the one `CREATE VIEW` creates, pushed
+   first by `bindCreateView`); a name on it fails with "refers to itself"
+   before any lookup.
 
 Pitfalls:
 
@@ -1199,7 +1231,13 @@ Pitfalls:
   `insertDefaults` parses `<spaces as long as the statement> SELECT
   <default>` and binds it with the statement's text plus ` SELECT
   <default>` as `Binder.text`. Anything that re-parses stored SQL text
-  inside a statement needs the same arrangement.
+  inside a statement needs the same arrangement, and the plan must carry
+  the grown `Binder.text`, since execution errors quote spans (a view's
+  `6 / (a - 2)`).
+- **Catalog lists keep their capacity:** dropping a table, view or schema
+  leaves the `ArrayList`'s capacity allocated until `Catalog.deinit`, so a
+  test that compares `bytesUsed` before and after grows the lists once
+  first.
 - **`sameExpr` and volatile functions:** `joins.splitOr` takes a
   conjunct out of an `OR` when `bound.sameExpr` finds it in every branch,
   and `GROUP BY` matching relies on it too. No function is volatile yet;

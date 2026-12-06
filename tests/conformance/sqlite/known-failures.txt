@@ -25,11 +25,11 @@ evidence/in1.test 4                           # IN across types
 evidence/in2.test 8                           # empty IN list
 evidence/slt_lang_aggfunc.test 1              # CREATE INDEX
 evidence/slt_lang_createtrigger.test 21       # triggers, CREATE INDEX
-evidence/slt_lang_createview.test 4           # views, CREATE INDEX
+evidence/slt_lang_createview.test 1           # CREATE INDEX
 evidence/slt_lang_dropindex.test 2            # CREATE INDEX
 evidence/slt_lang_droptable.test 1            # CREATE INDEX
 evidence/slt_lang_droptrigger.test 4          # triggers, CREATE INDEX
-evidence/slt_lang_dropview.test 6             # views, CREATE INDEX
+evidence/slt_lang_dropview.test 1             # CREATE INDEX
 evidence/slt_lang_reindex.test 2              # CREATE INDEX
 evidence/slt_lang_replace.test 8              # INSERT OR REPLACE, results after unsupported statements
 evidence/slt_lang_update.test 18              # UPDATE, results after unsupported statements, CREATE INDEX
@@ -231,21 +231,21 @@ index/random/1000/slt_good_5.test 124         # unary + on VARCHAR, CREATE INDEX
 index/random/1000/slt_good_6.test 412         # unary + on VARCHAR, CREATE INDEX, integer /
 index/random/1000/slt_good_7.test 403         # unary + on VARCHAR, CREATE INDEX, integer /
 index/random/1000/slt_good_8.test 113         # unary + on VARCHAR, CREATE INDEX, integer /
-index/view/10/slt_good_1.test 4984            # views, CREATE INDEX
-index/view/10/slt_good_2.test 5122            # views, CREATE INDEX
-index/view/10/slt_good_3.test 4703            # views, CREATE INDEX
-index/view/10/slt_good_4.test 5265            # views, CREATE INDEX
-index/view/10/slt_good_5.test 5056            # views, CREATE INDEX
-index/view/10/slt_good_6.test 4284            # views, CREATE INDEX
-index/view/10/slt_good_7.test 4845            # views, CREATE INDEX
-index/view/100/slt_good_0.test 5335           # views, CREATE INDEX
-index/view/100/slt_good_1.test 4911           # views, CREATE INDEX
-index/view/100/slt_good_2.test 5052           # views, CREATE INDEX
-index/view/100/slt_good_3.test 4351           # views, CREATE INDEX
-index/view/100/slt_good_4.test 4772           # views, CREATE INDEX
-index/view/100/slt_good_5.test 5051           # views, CREATE INDEX
-index/view/1000/slt_good_0.test 4072          # views, CREATE INDEX
-index/view/10000/slt_good_0.test 431          # views, CREATE INDEX
+index/view/10/slt_good_1.test 14              # CREATE INDEX
+index/view/10/slt_good_2.test 12              # CREATE INDEX
+index/view/10/slt_good_3.test 13              # CREATE INDEX
+index/view/10/slt_good_4.test 15              # CREATE INDEX
+index/view/10/slt_good_5.test 16              # CREATE INDEX
+index/view/10/slt_good_6.test 14              # CREATE INDEX
+index/view/10/slt_good_7.test 15              # CREATE INDEX
+index/view/100/slt_good_0.test 15             # CREATE INDEX
+index/view/100/slt_good_1.test 11             # CREATE INDEX
+index/view/100/slt_good_2.test 12             # CREATE INDEX
+index/view/100/slt_good_3.test 11             # CREATE INDEX
+index/view/100/slt_good_4.test 12             # CREATE INDEX
+index/view/100/slt_good_5.test 11             # CREATE INDEX
+index/view/1000/slt_good_0.test 12            # CREATE INDEX
+index/view/10000/slt_good_0.test 11           # CREATE INDEX
 random/aggregates/slt_good_0.test 186         # integer /, division by zero is NULL in SQLite
 random/aggregates/slt_good_1.test 174         # integer /, division by zero is NULL in SQLite
 random/aggregates/slt_good_10.test 222        # integer /

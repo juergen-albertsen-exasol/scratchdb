@@ -1,0 +1,256 @@
+# catalog Specification
+
+## Purpose
+The database's catalog as SQL sees it: one catalog `scratchdb`, shared by
+all sessions of a database, with the default schema `public` and the schemas
+`CREATE SCHEMA` adds; qualified names for tables, views and columns; and
+views, which store a query's text and bind it again at every use. Tables
+themselves are specified in `table-storage`. `information_schema`,
+`DESCRIBE` and column metadata come with step 12 (still in
+`openspec/reference/catalog`).
+## Requirements
+### Requirement: Shared database
+All sessions of one database SHALL share its catalog: tables, views and
+schemas created in any session SHALL be visible to every session of that
+database. Settings changed with `SET` SHALL remain per session.
+
+#### Scenario: Table visible in another session
+- **WHEN** session A executes `CREATE TABLE shared (a INTEGER)` and `INSERT INTO shared VALUES (1)`, and session B of the same database executes `SELECT a FROM shared`
+- **THEN** session B gets the row `(1)`
+
+#### Scenario: Schemas and views visible in another session
+- **WHEN** session A executes `CREATE SCHEMA s` and `CREATE VIEW s.v AS SELECT 1 AS one`, and session B of the same database executes `SELECT one FROM s.v`
+- **THEN** session B gets the row `(1)`
+
+#### Scenario: Settings stay per session
+- **WHEN** session A executes `SET TimeZone = 'UTC'` and session B of the same database executes `SET TimeZone = 'Europe/Berlin'`, then session A executes `SHOW TimeZone`
+- **THEN** session A gets the value `UTC`
+
+### Requirement: Default catalog and schema
+The database SHALL have one catalog named `scratchdb` with a default schema
+`public`. Wherever a table or view is named (a table reference in `FROM`,
+`CREATE TABLE`, `INSERT INTO`, `DROP TABLE`, `CREATE VIEW`, `DROP VIEW`),
+the name MAY be qualified as `schema.name` or `scratchdb.schema.name`; an
+unqualified name SHALL resolve in `public`, also inside a view's query.
+Catalog and schema names SHALL match case-insensitively, quoted or not, as
+table names do, and SHALL keep the spelling they were created with. A
+qualified name whose schema does not exist SHALL fail with category
+`binding` and a message containing the schema's name and `does not exist`;
+a catalog other than `scratchdb` SHALL fail with category `binding` and a
+message containing the catalog's name and `does not exist`. More than three
+parts SHALL fail with category `syntax`. A qualified name SHALL never refer
+to a common table expression: only an unqualified name does.
+
+A table reference without an alias SHALL be exposed under its unqualified
+name, as before (`FROM public.t` gives columns `t.a`). Column references
+and qualified stars MAY additionally carry the schema, or the catalog and
+schema, of such a reference (`public.t.a`, `scratchdb.public.t.a`,
+`public.t.*`); they SHALL match only a table reference without an alias
+whose table or view is in that schema, and otherwise fail with category
+`binding` and a message containing the qualified name.
+
+#### Scenario: Qualified and unqualified names
+- **WHEN** `CREATE TABLE t (a INTEGER)`, `INSERT INTO public.t VALUES (1)` and `SELECT a FROM scratchdb.public.t` are executed
+- **THEN** the select returns `(1)`
+
+#### Scenario: Case-insensitive qualifiers
+- **WHEN** `CREATE TABLE t (a INTEGER)`, `INSERT INTO t VALUES (1)` and `SELECT a FROM "SCRATCHDB".Public.T` are executed
+- **THEN** the select returns `(1)`
+
+#### Scenario: Qualified column references
+- **WHEN** `CREATE TABLE t (a INTEGER)`, `INSERT INTO t VALUES (1)` and `SELECT t.a, public.t.a, scratchdb.public.t.a FROM public.t` are executed
+- **THEN** the select returns `(1, 1, 1)`
+
+#### Scenario: Qualified column reference under an alias
+- **WHEN** `CREATE TABLE t (a INTEGER)` and `SELECT public.t.a FROM t AS x` are executed
+- **THEN** the select fails with category `binding` and a message containing `public.t`
+
+#### Scenario: Unknown schema or catalog
+- **WHEN** `SELECT * FROM nowhere.t`, `CREATE TABLE nowhere.t (a INTEGER)` and `SELECT * FROM other.public.t` are executed
+- **THEN** the first two fail with category `binding` and a message containing `nowhere` and `does not exist`; the third fails with category `binding` and a message containing `other` and `does not exist`
+
+#### Scenario: Too many parts
+- **WHEN** `SELECT * FROM a.b.c.d` is executed
+- **THEN** an error with category `syntax` is returned
+
+#### Scenario: A qualified name skips common table expressions
+- **WHEN** `CREATE TABLE t (a INTEGER)`, `INSERT INTO t VALUES (1)` and `WITH t AS (SELECT 2 AS a) SELECT x.a, y.a FROM t AS x, public.t AS y` are executed
+- **THEN** the select returns `(2, 1)`
+
+### Requirement: Schemas
+`CREATE SCHEMA [IF NOT EXISTS] <name>` SHALL create an empty schema in
+`scratchdb` and return no columns and no rows; a schema of that name
+existing already SHALL fail with category `binding` and a message containing
+the name and `already exists`, unless `IF NOT EXISTS` is given (then the
+statement does nothing). `CREATE SCHEMA scratchdb.<name>` SHALL be accepted
+too. `DROP SCHEMA [IF EXISTS] <name> [CASCADE | RESTRICT]` SHALL remove an
+empty schema; for a schema holding tables or views it SHALL fail with
+category `binding` and a message containing the schema's name, unless
+`CASCADE` is given, which SHALL drop its tables and views with it.
+`RESTRICT` SHALL be the default. Dropping an unknown schema SHALL fail with
+category `binding` and a message containing the name and `does not exist`,
+unless `IF EXISTS` is given. The default schema `public` SHALL NOT be
+dropped: `DROP SCHEMA public`, with or without `CASCADE`, SHALL fail with
+category `binding` and a message containing `public` (decided 2026-12-06;
+DuckDB refuses dropping its default schema too, PostgreSQL allows it).
+
+#### Scenario: Table in a new schema
+- **WHEN** `CREATE SCHEMA sales`, `CREATE TABLE sales.orders (id INTEGER)`, `INSERT INTO sales.orders VALUES (7)` and `SELECT id FROM sales.orders` are executed
+- **THEN** the select returns `(7)`
+
+#### Scenario: Same name in two schemas
+- **WHEN** `CREATE SCHEMA s`, `CREATE TABLE t (a INTEGER)`, `CREATE TABLE s.t (b VARCHAR)`, `INSERT INTO t VALUES (1)`, `INSERT INTO s.t VALUES ('x')` and `SELECT * FROM t, s.t` are executed
+- **THEN** the result has columns `a` and `b` and the row `(1, 'x')`
+
+#### Scenario: Schema already exists
+- **WHEN** `CREATE SCHEMA s`, `CREATE SCHEMA S` and `CREATE SCHEMA IF NOT EXISTS s` are executed
+- **THEN** the second fails with category `binding` and a message containing `already exists`; the third succeeds
+
+#### Scenario: Dropping a non-empty schema
+- **WHEN** `CREATE SCHEMA s`, `CREATE TABLE s.t (a INTEGER)` and `DROP SCHEMA s` are executed
+- **THEN** the drop fails with category `binding` and a message containing `s`; `DROP SCHEMA s CASCADE` then succeeds and `SELECT * FROM s.t` fails with category `binding`
+
+#### Scenario: CASCADE drops views too
+- **WHEN** `CREATE SCHEMA s`, `CREATE VIEW s.v AS SELECT 1 AS one`, `DROP SCHEMA s RESTRICT` and `DROP SCHEMA s CASCADE` are executed
+- **THEN** the first drop fails with category `binding`; the second succeeds, and `SELECT * FROM s.v` then fails with category `binding` and a message containing `s`
+
+#### Scenario: Dropping an empty or unknown schema
+- **WHEN** `CREATE SCHEMA s`, `DROP SCHEMA s`, `DROP SCHEMA s` and `DROP SCHEMA IF EXISTS s` are executed
+- **THEN** the first drop succeeds; the second fails with category `binding` and a message containing `s` and `does not exist`; the third succeeds
+
+#### Scenario: The default schema stays
+- **WHEN** `DROP SCHEMA public CASCADE` is executed, then `CREATE TABLE t (a INTEGER)`
+- **THEN** the drop fails with category `binding` and a message containing `public`, and the create succeeds
+
+#### Scenario: Schema names keep their spelling
+- **WHEN** `CREATE SCHEMA Sales`, `CREATE TABLE SALES.t (a INTEGER)` and `DROP SCHEMA "sales"` are executed
+- **THEN** the drop fails with category `binding` and a message containing `Sales`
+
+### Requirement: Views
+The system SHALL store a query's text under a name with `CREATE [OR
+REPLACE] VIEW [IF NOT EXISTS] <name> [(<columns>)] AS <query>`, which
+returns no columns and no rows. A view SHALL be usable as a table reference wherever a table is, with
+an optional alias and column list. Selecting from a view SHALL bind its
+stored query again at that moment and run it against the current data
+(decided 2026-12-06, as DuckDB and SQLite; PostgreSQL binds once at
+creation): `*` SHALL expand to the columns its tables have then, and the
+view's columns are those of that binding. The stored query SHALL be bound
+on its own: common table expressions and columns of the statement that
+reads the view SHALL NOT be visible inside it, and its unqualified names
+resolve in `public`.
+
+`CREATE VIEW` SHALL bind the query once and fail as that binding fails (an
+unknown table, column or function), creating nothing. The column list SHALL
+rename the query's leading columns; naming more columns than the query has
+SHALL fail with category `binding` and a message containing the view's
+name. Two columns of the same name (compared case-insensitively) SHALL fail
+with category `binding` and a message containing the name; the column list
+may give them different names. A view whose query, directly or through
+other views, refers to the view itself SHALL fail with category `binding`
+and a message containing the view's name and `itself`.
+
+A name that exists already (a table or a view) SHALL fail with category
+`binding` and a message containing the name and `already exists`, unless
+`IF NOT EXISTS` is given (then the statement does nothing) or `OR REPLACE`
+is given and the name is a view (then the view is replaced). Giving both
+SHALL fail with category `syntax`. When reading a view fails because
+something it reads is gone or changed, the error SHALL be category
+`binding` and its message SHALL name the view and what is missing.
+`DROP VIEW [IF EXISTS] <name>` SHALL remove the view and return no columns
+and no rows; an unknown view SHALL fail with category `binding` and a
+message containing the name and `does not exist`, unless `IF EXISTS` is
+given. Tables the view reads SHALL NOT be affected by dropping it, and
+dropping a table a view reads SHALL be allowed.
+
+#### Scenario: View reflects later inserts
+- **WHEN** `CREATE TABLE t (a INTEGER)`, `CREATE VIEW big AS SELECT a FROM t WHERE a > 10`, `INSERT INTO t VALUES (5), (50)` and `SELECT a FROM big` are executed
+- **THEN** the select returns `(50)`
+
+#### Scenario: Column names, types and column list
+- **WHEN** `CREATE TABLE t (a INTEGER)`, `INSERT INTO t VALUES (3)`, `CREATE VIEW v AS SELECT a, a * 2 FROM t`, `CREATE VIEW w (x, y) AS SELECT a, a * 2 FROM t` and `SELECT "a * 2", typeof("a * 2"), y FROM v, w` are executed
+- **THEN** the select returns `(6, 'BIGINT', 6)`
+
+#### Scenario: Alias, join and filter over a view
+- **WHEN** `CREATE TABLE t (a INTEGER)`, `INSERT INTO t VALUES (1), (2), (3)`, `CREATE VIEW v AS SELECT a, a * 10 AS b FROM t` and `SELECT p.a, q.b FROM v AS p JOIN v AS q ON q.a = p.a + 1 WHERE p.a > 1` are executed
+- **THEN** the only row is `(2, 30)`
+
+#### Scenario: Star expands at each use
+- **WHEN** `CREATE TABLE t (a INTEGER)`, `CREATE VIEW v AS SELECT * FROM t`, `CREATE OR REPLACE TABLE t (a INTEGER, b VARCHAR)`, `INSERT INTO t VALUES (1, 'x')` and `SELECT * FROM v` are executed
+- **THEN** the result has columns `a` and `b` and the row `(1, 'x')`
+
+#### Scenario: A dropped table breaks the view
+- **WHEN** `CREATE TABLE t (a INTEGER)`, `CREATE VIEW v AS SELECT a FROM t`, `DROP TABLE t` and `SELECT * FROM v` are executed
+- **THEN** the drop succeeds; the select fails with category `binding` and a message containing `"v"` and `"t"`; after `CREATE TABLE t (a VARCHAR)` and `INSERT INTO t VALUES ('back')`, `SELECT * FROM v` returns `('back')`
+
+#### Scenario: Errors at creation
+- **WHEN** `CREATE VIEW v AS SELECT * FROM nowhere`, `CREATE VIEW v AS SELECT nope` and `SELECT * FROM v` are executed
+- **THEN** the first fails with category `binding` and a message containing `nowhere`, the second with category `binding` and a message containing `nope`, and the select fails with category `binding` and a message containing `v` and `does not exist`
+
+#### Scenario: Column list and duplicate names
+- **WHEN** `CREATE VIEW v (x, y) AS SELECT 1 AS a`, `CREATE VIEW v AS SELECT 1 AS a, 2 AS A` and `CREATE VIEW v (a, b) AS SELECT 1 AS a, 2 AS A` are executed
+- **THEN** the first fails with category `binding` and a message containing `v`, the second with category `binding` and a message containing `A`, and the third succeeds
+
+#### Scenario: A view is bound on its own
+- **WHEN** `CREATE TABLE t (a INTEGER)`, `INSERT INTO t VALUES (1)`, `CREATE VIEW v AS SELECT a FROM t` and `WITH t AS (SELECT 2 AS a) SELECT a FROM v` are executed
+- **THEN** the select returns `(1)`
+
+#### Scenario: A CTE hides a view
+- **WHEN** `CREATE VIEW v AS SELECT 1 AS a` and `WITH v AS (SELECT 2 AS a) SELECT a FROM v` are executed
+- **THEN** the select returns `(2)`
+
+#### Scenario: View over a Parquet file
+- **WHEN** `CREATE VIEW people AS SELECT id, name FROM 'testdata/people.parquet' WHERE age IS NOT NULL` and `SELECT name FROM people ORDER BY id` are executed
+- **THEN** the rows are `('alice')`, `('carol')`
+
+#### Scenario: Views over views
+- **WHEN** `CREATE TABLE t (a INTEGER)`, `INSERT INTO t VALUES (1), (20)`, `CREATE VIEW v1 AS SELECT a FROM t WHERE a > 10`, `CREATE VIEW v2 AS SELECT count(*) AS n FROM v1` and `SELECT n FROM v2` are executed
+- **THEN** the select returns `(1)`
+
+#### Scenario: A view that refers to itself
+- **WHEN** `CREATE VIEW v1 AS SELECT 1 AS a`, `CREATE VIEW v2 AS SELECT a FROM v1`, `CREATE OR REPLACE VIEW v1 AS SELECT a FROM v2` and `CREATE VIEW v3 AS SELECT * FROM v3` are executed
+- **THEN** the third fails with category `binding` and a message containing `v1` and `itself`, the fourth fails with category `binding` and a message containing `v3`, and `SELECT a FROM v2` still returns `(1)`
+
+#### Scenario: OR REPLACE and IF NOT EXISTS
+- **WHEN** `CREATE VIEW v AS SELECT 1 AS a`, `CREATE VIEW v AS SELECT 2 AS b`, `CREATE VIEW IF NOT EXISTS v AS SELECT 3 AS c`, `SELECT * FROM v`, `CREATE OR REPLACE VIEW v AS SELECT 4 AS d` and `SELECT * FROM v` are executed
+- **THEN** the second create fails with category `binding` and a message containing `already exists`; the first select returns column `a` and row `(1)`, the second column `d` and row `(4)`
+
+#### Scenario: Both OR REPLACE and IF NOT EXISTS
+- **WHEN** `CREATE OR REPLACE VIEW IF NOT EXISTS v AS SELECT 1` is executed
+- **THEN** an error with category `syntax` is returned
+
+#### Scenario: Drop a view
+- **WHEN** `CREATE VIEW v2 AS SELECT 1 AS one`, `DROP VIEW v2` and `SELECT * FROM v2` are executed
+- **THEN** the select fails with category `binding` and a message containing `v2`
+
+#### Scenario: Drop an unknown view
+- **WHEN** `DROP VIEW nope` and `DROP VIEW IF EXISTS nope` are executed
+- **THEN** the first fails with category `binding` and a message containing `nope` and `does not exist`; the second succeeds
+
+#### Scenario: A view in another schema
+- **WHEN** `CREATE SCHEMA s`, `CREATE TABLE t (a INTEGER)`, `INSERT INTO t VALUES (5)`, `CREATE VIEW s.v AS SELECT a FROM t` and `SELECT a FROM s.v` are executed
+- **THEN** the select returns `(5)`, read from `public.t`; and `SELECT * FROM v` fails with category `binding`
+
+### Requirement: Tables and views share a namespace
+Tables and views of one schema SHALL share one namespace. A statement that
+names an object of the other kind SHALL fail with category `binding` and a
+message containing the name and the object's kind: `DROP TABLE` of a view
+(`is a view`) and `DROP VIEW` of a table (`is a table`), also with `IF
+EXISTS`, which skips only names that do not exist; `INSERT INTO` a view
+(`is a view`); `CREATE OR REPLACE VIEW` over a table (`is a table`) and
+`CREATE OR REPLACE TABLE` over a view (`is a view`). Plain `CREATE VIEW`
+over a table and `CREATE TABLE` over a view SHALL fail with `already exists`,
+and `IF NOT EXISTS` SHALL do nothing when an object of either kind has the
+name.
+
+#### Scenario: Dropping the wrong kind
+- **WHEN** `CREATE TABLE t (a INTEGER)`, `CREATE VIEW v AS SELECT 1 AS a`, `DROP TABLE v`, `DROP VIEW t`, `DROP TABLE IF EXISTS v` and `DROP VIEW IF EXISTS t` are executed
+- **THEN** the drops of `v` fail with category `binding` and a message containing `v` and `is a view`, the drops of `t` with category `binding` and a message containing `t` and `is a table`; `SELECT * FROM t, v` still succeeds
+
+#### Scenario: No inserts into a view
+- **WHEN** `CREATE VIEW v AS SELECT 1 AS a` and `INSERT INTO v VALUES (2)` are executed
+- **THEN** the insert fails with category `binding` and a message containing `v` and `is a view`
+
+#### Scenario: Creating over the other kind
+- **WHEN** `CREATE TABLE t (a INTEGER)`, `CREATE VIEW v AS SELECT 1 AS a`, `CREATE VIEW t AS SELECT 1`, `CREATE OR REPLACE VIEW t AS SELECT 1`, `CREATE TABLE v (a INTEGER)`, `CREATE OR REPLACE TABLE v (a INTEGER)`, `CREATE VIEW IF NOT EXISTS t AS SELECT 1` and `CREATE TABLE IF NOT EXISTS v (b INTEGER)` are executed
+- **THEN** `CREATE VIEW t` and `CREATE TABLE v` fail with category `binding` and a message containing `already exists`; `CREATE OR REPLACE VIEW t` fails with category `binding` and a message containing `is a table`; `CREATE OR REPLACE TABLE v` fails with category `binding` and a message containing `is a view`; the last two succeed, and `t` is still a table with column `a`, `v` still a view with column `a`
+

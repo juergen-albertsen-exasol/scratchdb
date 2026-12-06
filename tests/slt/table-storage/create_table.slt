@@ -174,3 +174,27 @@ query ?
 SELECT iv FROM every
 ----
 1 day
+
+# Scenario: Table in a named schema
+statement ok
+DROP TABLE items
+
+statement ok
+CREATE SCHEMA s
+
+statement ok
+CREATE TABLE s.items (id INTEGER)
+
+statement ok
+CREATE TABLE items (name VARCHAR)
+
+query IT
+SELECT * FROM s.items, items
+----
+
+query IT
+SELECT id, name FROM s.items, items
+----
+
+statement error Error \[binding\]: table "s.items" already exists
+CREATE TABLE S.Items (x INTEGER)

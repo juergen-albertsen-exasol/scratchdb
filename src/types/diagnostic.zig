@@ -36,6 +36,12 @@ pub const Diagnostic = struct {
         d.hint = try std.fmt.allocPrint(d.arena, hint_fmt, hint_args);
         return error.Sql;
     }
+
+    /// Puts a formatted prefix before the message, keeping category and
+    /// hint (design D4 of schemas-and-views: errors inside a view name it).
+    pub fn prefix(d: *Diagnostic, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
+        d.message = try std.fmt.allocPrint(d.arena, fmt ++ "{s}", args ++ .{d.message});
+    }
 };
 
 test "fail sets category, message and hint" {
@@ -48,4 +54,9 @@ test "fail sets category, message and hint" {
     try std.testing.expectEqualStrings("use NULLIF", d.hint.?);
     try std.testing.expectEqual(error.Sql, d.fail(.binding, "column \"{s}\" does not exist", .{"foo"}));
     try std.testing.expect(d.hint == null);
+    try std.testing.expectEqual(error.Sql, d.failHint(.binding, "table \"t\" does not exist", .{}, "a hint", .{}));
+    try d.prefix("view \"{s}\": ", .{"v"});
+    try std.testing.expectEqualStrings("view \"v\": table \"t\" does not exist", d.message);
+    try std.testing.expectEqualStrings("a hint", d.hint.?);
+    try std.testing.expectEqual(Category.binding, d.category);
 }
