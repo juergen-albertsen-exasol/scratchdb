@@ -7,7 +7,7 @@ together or not at all. Step 8.3 brings real transactions in memory
 (decided 2026-12-02), before persistence (step 10.2) makes their commits
 durable and DML (step 10.3) adds `UPDATE`/`DELETE` conflicts. It also
 makes the database safe for several sessions on several threads, which
-the server (step 16) and the memory limit (step 14) need.
+the server (step 16) and the memory limit (step 13) need.
 
 ## What Changes
 
@@ -94,7 +94,7 @@ through SQL with step 12's introspection.
 - Savepoints, isolation levels other than snapshot isolation, read-only
   transactions.
 - Statements running in parallel within one database: one statement runs
-  at a time (parallel execution is step 13; finer locking comes with the
+  at a time (parallel execution is step 15; finer locking comes with the
   server, step 16, if it is needed).
 - Flight SQL transactions (step 16; the reference keeps them
   `UNIMPLEMENTED`).

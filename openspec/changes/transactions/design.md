@@ -238,7 +238,7 @@ to be thread-safe (`std.heap.smp_allocator`, or `DebugAllocator` with its
 default `thread_safe`), which `Database.init` documents.
 
 A long query blocks the other sessions until it ends. That is acceptable
-before the server (step 16), and parallel execution (step 13) uses every
+before the server (step 16), and parallel execution (step 15) uses every
 core within the statement anyway. Step 16 revisits finer locking (e.g.
 binding under the lock and executing outside it on retained snapshots,
 which D1 already makes possible) if the server's tests show the need.
@@ -362,7 +362,7 @@ counterpart; that is recorded in the reference's error mapping when step
   see. This is intended, and is how PostgreSQL behaves.
 - **Memory held by old snapshots:** a long-open transaction keeps every
   version it saw alive, plus every dropped table. The memory limit (step
-  14) will count it, since it is in the accounting allocator.
+  13) will count it, since it is in the accounting allocator.
 - **More reference counting** on more object kinds. Leaks show up in the
   unit tests (`std.testing.allocator`) and in `Database.deinit` checks.
 

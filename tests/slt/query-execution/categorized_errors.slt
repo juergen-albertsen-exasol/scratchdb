@@ -35,7 +35,7 @@ CREATE TABLE t (id INTEGER NOT NULL)
 statement error Error \[constraint\]: .*id
 INSERT INTO t VALUES (NULL)
 
-# Scenario: Memory limit exceeded (reference scenario, for step 14)
+# Scenario: Memory limit exceeded (reference scenario, for step 13)
 onlyif memory_limit
 statement ok
 SET GLOBAL memory_limit = '8MiB'
