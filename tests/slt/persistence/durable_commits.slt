@@ -317,3 +317,49 @@ query I
 SELECT a FROM t
 ----
 1
+
+# Scenario: Deletes and updates survive a restart (here with a checkpoint
+# at close; without one: the session test of the same name)
+load $__TEST_DIR__/rewrites
+
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, v VARCHAR)
+
+statement ok
+INSERT INTO t SELECT i, 'v' || i FROM (WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 5000) SELECT i FROM r)
+
+statement ok
+DELETE FROM t WHERE id % 1000 = 0
+
+statement ok
+UPDATE t SET v = 'changed' WHERE id IN (1, 2500, 4999)
+
+statement ok
+DELETE FROM t WHERE id = 3
+
+restart
+
+query II
+SELECT count(*), sum(id) FROM t
+----
+4994 12487497
+
+query IT
+SELECT id, v FROM t WHERE v = 'changed' ORDER BY id
+----
+1 changed
+2500 changed
+4999 changed
+
+query I
+SELECT id FROM t LIMIT 3
+----
+1
+2
+4
+
+statement ok
+INSERT INTO t VALUES (1000, 'again')
+
+statement error Error \[constraint\]: .*duplicate
+INSERT INTO t VALUES (1, 'dup')

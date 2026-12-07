@@ -1,0 +1,332 @@
+# spec: openspec/specs/transactions/spec.md — Deletes and updates under concurrency
+
+# Scenario: Delete and update are invisible until COMMIT
+session a
+statement ok
+CREATE TABLE t (a INTEGER)
+
+session a
+statement ok
+INSERT INTO t VALUES (1), (2)
+
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+DELETE FROM t WHERE a = 1
+
+session a
+statement ok
+UPDATE t SET a = 20
+
+session a
+query I
+SELECT a FROM t
+----
+20
+
+session b
+query I
+SELECT a FROM t ORDER BY a
+----
+1
+2
+
+session a
+statement ok
+COMMIT
+
+session b
+query I
+SELECT a FROM t
+----
+20
+
+session a
+statement ok
+DROP TABLE t
+
+# Scenario: ROLLBACK undoes deletes and updates
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY)
+
+statement ok
+INSERT INTO t VALUES (1), (2)
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM t WHERE id = 1
+
+statement ok
+UPDATE t SET id = 3
+
+statement ok
+ROLLBACK
+
+query I
+SELECT id FROM t ORDER BY id
+----
+1
+2
+
+statement error Error \[constraint\]: .*duplicate
+INSERT INTO t VALUES (1)
+
+statement ok
+DROP TABLE t
+
+# Scenario: Concurrent insert and delete both survive
+session a
+statement ok
+CREATE TABLE t (a INTEGER)
+
+session a
+statement ok
+INSERT INTO t VALUES (1), (2)
+
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+BEGIN
+
+session a
+statement ok
+DELETE FROM t WHERE a > 0
+
+session b
+statement ok
+INSERT INTO t VALUES (3)
+
+session b
+statement ok
+COMMIT
+
+session a
+statement ok
+COMMIT
+
+query I
+SELECT a FROM t
+----
+3
+
+statement ok
+DROP TABLE t
+
+# The same with the insert committed first and the delete's transaction
+# updating rows of several segments.
+statement ok
+CREATE TABLE big AS WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 5000) SELECT i FROM r
+
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+UPDATE big SET i = -i WHERE i % 2 = 0
+
+session b
+statement ok
+INSERT INTO big VALUES (10001), (10002)
+
+session a
+statement ok
+COMMIT
+
+query IRI
+SELECT count(*), sum(i), count(*) FILTER (WHERE i < 0) FROM big
+----
+5002 17503 2500
+
+statement ok
+DROP TABLE big
+
+# Scenario: A deleted key is free within the transaction
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, v VARCHAR)
+
+statement ok
+INSERT INTO t VALUES (1, 'old')
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM t WHERE id = 1
+
+statement ok
+INSERT INTO t VALUES (1, 'new')
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, v FROM t
+----
+1 new
+
+statement ok
+DROP TABLE t
+
+# Scenario: A changed key meets a concurrent insert
+session a
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY)
+
+session a
+statement ok
+INSERT INTO t VALUES (1)
+
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+BEGIN
+
+session a
+statement ok
+UPDATE t SET id = 5
+
+session b
+statement ok
+INSERT INTO t VALUES (5)
+
+session b
+statement ok
+COMMIT
+
+session a
+statement error Error \[constraint\]: .*duplicate
+COMMIT
+
+query I
+SELECT id FROM t ORDER BY id
+----
+1
+5
+
+# Keys stay consistent: both values are taken, 2 is free.
+statement error Error \[constraint\]: .*duplicate
+INSERT INTO t VALUES (1)
+
+statement error Error \[constraint\]: .*duplicate
+INSERT INTO t VALUES (5)
+
+statement ok
+INSERT INTO t VALUES (2)
+
+statement ok
+DROP TABLE t
+
+# A changed key and a concurrent insert of another key both survive.
+session a
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY)
+
+session a
+statement ok
+INSERT INTO t VALUES (1)
+
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+UPDATE t SET id = 5
+
+session b
+statement ok
+INSERT INTO t VALUES (7)
+
+session a
+statement ok
+COMMIT
+
+query I
+SELECT id FROM t ORDER BY id
+----
+5
+7
+
+statement error Error \[constraint\]: .*duplicate
+INSERT INTO t VALUES (6), (7)
+
+statement error Error \[constraint\]: .*duplicate
+INSERT INTO t VALUES (5)
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement ok
+DROP TABLE t
+
+# Scenario: A failed update inside a transaction keeps earlier changes
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY)
+
+statement ok
+INSERT INTO t VALUES (1), (2)
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM t WHERE id = 2
+
+statement error Error \[execution\]: .*(?i)zero
+UPDATE t SET id = 1 / (id - 1)
+
+statement ok
+INSERT INTO t VALUES (2)
+
+statement ok
+COMMIT
+
+query I
+SELECT id FROM t ORDER BY id
+----
+1
+2
+
+# Deletes and updates of a table created in the same transaction.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE fresh (id INTEGER PRIMARY KEY)
+
+statement ok
+INSERT INTO fresh VALUES (1), (2), (3)
+
+statement ok
+DELETE FROM fresh WHERE id = 2
+
+statement ok
+UPDATE fresh SET id = id * 10
+
+statement ok
+INSERT INTO fresh VALUES (2)
+
+statement error Error \[constraint\]: .*duplicate
+INSERT INTO fresh VALUES (30)
+
+statement ok
+COMMIT
+
+query I
+SELECT id FROM fresh ORDER BY id
+----
+2
+10
+30

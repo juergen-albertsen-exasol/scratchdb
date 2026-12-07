@@ -167,7 +167,7 @@ pub const Directory = struct {
     /// (design D7); nothing when nothing changed.
     pub fn commit(self: *Directory, gpa: std.mem.Allocator, old: *const Snapshot, next: *const Snapshot, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
         const list = try changes.compute(gpa, old, next);
-        defer gpa.free(list);
+        defer changes.free(gpa, list);
         if (list.len == 0) return;
         try self.log.append(gpa, list, d);
     }

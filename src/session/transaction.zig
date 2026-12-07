@@ -21,13 +21,16 @@ const GroupTable = exec.hash.GroupTable;
 const Catalog = @import("catalogs.zig").Catalog;
 
 /// One index per key of a committed table: the keys this transaction
-/// inserted into it (design D4 of transactions).
+/// inserted into it (design D4 of transactions), or, once a statement of
+/// it deleted or updated rows of the table, the keys of all the rows its
+/// version holds (`full`, design D6 of delete-and-update).
 const PrivateKeys = struct {
     /// Retained.
     table: *Table,
     indexes: []GroupTable,
     /// `indexes`' addresses, as `Insert.begin` takes them.
     targets: []*GroupTable,
+    full: bool = false,
 };
 
 /// A prepared commit (design D7 of data-directory): the snapshot to
@@ -39,8 +42,13 @@ pub const Commit = struct {
     next: *Snapshot,
     /// Each committed index the commit added keys to, with its size before.
     marks: []Mark,
+    /// Each committed index the commit replaced by a transaction's full
+    /// index (design D6 of delete-and-update): swapped, so the private
+    /// slot holds the old one.
+    swaps: []Swap,
 
     pub const Mark = struct { index: *GroupTable, count: u32 };
+    pub const Swap = struct { committed: *GroupTable, private: *GroupTable };
 
     /// Marks the tables of `next` committed (from here on inserts check
     /// their keys against the committed indexes) and returns `next` for
@@ -52,14 +60,18 @@ pub const Commit = struct {
             };
         }
         c.gpa.free(c.marks);
+        c.gpa.free(c.swaps);
         return c.next;
     }
 
-    /// Takes the keys back out of the committed indexes and releases
-    /// `next`: the database is as before the commit.
+    /// Takes the keys back out of the committed indexes, swaps replaced
+    /// indexes back, and releases `next`: the database is as before the
+    /// commit.
     pub fn undo(c: *Commit) void {
         for (c.marks) |m| m.index.truncate(m.count);
+        for (c.swaps) |sw| std.mem.swap(GroupTable, sw.committed, sw.private);
         c.gpa.free(c.marks);
+        c.gpa.free(c.swaps);
         c.next.release(c.gpa);
     }
 };
@@ -207,10 +219,37 @@ pub const Transaction = struct {
     /// The private indexes for inserts into the committed table `t`, made
     /// on first use; null for a table this transaction created, whose
     /// keys go into its own indexes.
-    pub fn privateKeys(tx: *Transaction, t: *Table) error{OutOfMemory}!?[]const *GroupTable {
+    pub fn privateKeys(tx: *Transaction, t: *Table) error{OutOfMemory}!?exec.insert.Private {
+        const k = try tx.keysOf(t) orelse return null;
+        return .{ .targets = k.targets, .check_committed = !k.full };
+    }
+
+    /// Makes `indexes` (one per key, built over the rows of the
+    /// transaction's version of `t`) `t`'s keys in this transaction
+    /// (design D6 of delete-and-update): the private indexes of a
+    /// committed table, from then on `full`, or the own indexes of a table
+    /// this transaction created. On success the indexes are taken over
+    /// (`indexes` then holds the old ones, freed); on failure nothing
+    /// changed.
+    pub fn setKeys(tx: *Transaction, t: *Table, indexes: []GroupTable) error{OutOfMemory}!void {
+        if (try tx.keysOf(t)) |k| {
+            k.full = true;
+            for (k.indexes, indexes) |*m, *index| {
+                std.mem.swap(GroupTable, m, index);
+                index.deinit();
+            }
+        } else for (t.keys, indexes) |*k, *index| {
+            std.mem.swap(GroupTable, &k.index, index);
+            index.deinit();
+        }
+    }
+
+    /// The private keys of the committed table `t`, made on first use;
+    /// null for a table this transaction created.
+    pub fn keysOf(tx: *Transaction, t: *Table) error{OutOfMemory}!?*PrivateKeys {
         if (!t.committed) return null;
-        for (tx.keys.items) |k| {
-            if (k.table == t) return k.targets;
+        for (tx.keys.items) |*k| {
+            if (k.table == t) return k;
         }
         const gpa = tx.gpa;
         const indexes = try gpa.alloc(GroupTable, t.keys.len);
@@ -223,7 +262,7 @@ pub const Transaction = struct {
         }
         try tx.keys.append(gpa, .{ .table = t, .indexes = indexes, .targets = targets });
         t.retain();
-        return targets;
+        return &tx.keys.items[tx.keys.items.len - 1];
     }
 
     /// Prepares the commit into `db_current` (the database's current
@@ -251,18 +290,30 @@ pub const Transaction = struct {
             },
         }
         errdefer next.release(gpa);
-        const marks = try tx.mergeKeys(p, zone, d);
-        return .{ .gpa = gpa, .next = next, .marks = marks };
+        const merged = try tx.mergeKeys(p, db_current, zone, d);
+        return .{ .gpa = gpa, .next = next, .marks = merged.marks, .swaps = merged.swaps };
     }
+
+    const Merged = struct { marks: []Commit.Mark, swaps: []Commit.Swap };
 
     /// Checks every private key against the committed index of its key,
     /// which may have grown since the insert, then adds them all (design
-    /// D4). Keys of tables the transaction dropped again are ignored.
-    /// Returns what undoes the additions.
-    fn mergeKeys(tx: *Transaction, p: *const Part, zone: types.Zone, d: *types.Diagnostic) error{ Sql, OutOfMemory }![]Commit.Mark {
+    /// D4). A table whose private indexes are `full` (design D6 of
+    /// delete-and-update) instead gets the keys of the rows others
+    /// appended meanwhile added to them, then they replace the committed
+    /// indexes. Keys of tables the transaction dropped again are ignored.
+    /// Returns what undoes the additions and replacements.
+    fn mergeKeys(tx: *Transaction, p: *const Part, db_current: *const Snapshot, zone: types.Zone, d: *types.Diagnostic) error{ Sql, OutOfMemory }!Merged {
+        const gpa = tx.gpa;
         const live = tx.keys.items;
         for (live) |*k| {
             if (!lists(p, k.table)) continue;
+            if (k.full) {
+                const base_v = versionOf(p.base, k.table) orelse continue;
+                const cur_v = versionOf(db_current, k.table) orelse continue;
+                if (cur_v != base_v) try addRows(gpa, k, cur_v, base_v.rows, zone, d);
+                continue;
+            }
             for (k.indexes, k.table.keys) |*private, *key| {
                 if (private.firstIn(&key.index)) |id| {
                     const r = private.row(id);
@@ -272,17 +323,68 @@ pub const Transaction = struct {
         }
         // Remember each committed index's size to undo the merge.
         var marks: std.ArrayList(Commit.Mark) = .empty;
-        errdefer marks.deinit(tx.gpa);
+        errdefer marks.deinit(gpa);
+        var swaps: std.ArrayList(Commit.Swap) = .empty;
+        errdefer swaps.deinit(gpa);
         for (live) |*k| {
             if (!lists(p, k.table)) continue;
-            for (k.table.keys) |*key| try marks.append(tx.gpa, .{ .index = &key.index, .count = key.index.count() });
+            for (k.table.keys, k.indexes) |*key, *private| {
+                if (k.full) {
+                    try swaps.append(gpa, .{ .committed = &key.index, .private = private });
+                } else try marks.append(gpa, .{ .index = &key.index, .count = key.index.count() });
+            }
         }
         errdefer for (marks.items) |m| m.index.truncate(m.count);
         for (live) |*k| {
-            if (!lists(p, k.table)) continue;
+            if (!lists(p, k.table) or k.full) continue;
             for (k.indexes, k.table.keys) |*private, *key| try key.index.addAll(private);
         }
-        return marks.toOwnedSlice(tx.gpa);
+        const owned_marks = try marks.toOwnedSlice(gpa);
+        errdefer gpa.free(owned_marks);
+        const owned_swaps = try swaps.toOwnedSlice(gpa);
+        for (owned_swaps) |sw| std.mem.swap(GroupTable, sw.committed, sw.private);
+        return .{ .marks = owned_marks, .swaps = owned_swaps };
+    }
+
+    /// Adds the keys of `v`'s rows from row `from` on to `k`'s indexes; a
+    /// key already there is a duplicate.
+    fn addRows(gpa: std.mem.Allocator, k: *PrivateKeys, v: *const exec.table.Version, from: u64, zone: types.Zone, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+        var columns: std.ArrayList(exec.vector.Vector) = .empty;
+        defer columns.deinit(gpa);
+        var new_rows: std.ArrayList(u16) = .empty;
+        defer new_rows.deinit(gpa);
+        for (k.table.keys, k.indexes) |*key, *index| {
+            var start: u64 = 0;
+            for (v.segments) |seg| {
+                defer start += seg.len;
+                if (start + seg.len <= from) continue;
+                columns.clearRetainingCapacity();
+                for (key.columns) |c| try columns.append(gpa, seg.columns[c]);
+                new_rows.clearRetainingCapacity();
+                const first: u32 = @intCast(@max(from, start) - start);
+                rows: for (first..seg.len) |rr| {
+                    const r: u32 = @intCast(rr);
+                    for (columns.items) |*col| {
+                        if (!col.isValid(r)) continue :rows;
+                    }
+                    const found = try index.findOrInsert(columns.items, r);
+                    if (!found.new) {
+                        index.truncate(index.committed);
+                        return exec.insert.duplicate(d, k.table, key, columns.items, r, zone);
+                    }
+                    try new_rows.append(gpa, @intCast(r));
+                }
+                try index.commit(columns.items, new_rows.items);
+            }
+        }
+    }
+
+    /// The version of the table `t` that `snap` lists.
+    fn versionOf(snap: *const Snapshot, t: *const Table) ?*exec.table.Version {
+        for (snap.schemas) |s| {
+            for (s.entries) |e| if (e == .table and e.table.table == t) return e.table.version;
+        }
+        return null;
     }
 
     /// Whether `p`'s `work` still lists `t`.

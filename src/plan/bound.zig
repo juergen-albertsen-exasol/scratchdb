@@ -540,6 +540,15 @@ pub const Column = struct {
     type: SqlType,
 };
 
+/// A table's rows as of binding.
+pub const TableScan = struct {
+    /// An `exec.table.Version`, held for the statement by whoever bound it.
+    version: *anyopaque,
+    /// Whether each row is followed by its position in the version, a
+    /// `BIGINT` from 0 (design D2 of delete-and-update).
+    positions: bool = false,
+};
+
 pub const Source = union(enum) {
     /// One row without columns (`SELECT` without `FROM`).
     one_row,
@@ -549,9 +558,8 @@ pub const Source = union(enum) {
     query: *const Query,
     /// Parquet files read as one table (design D2 of zig-parquet-file-sets).
     parquet: Parquet,
-    /// A table's rows as of binding (design D3 of in-memory-tables): an
-    /// `exec.table.Version`, held for the statement by whoever bound it.
-    table: *anyopaque,
+    /// A table's rows as of binding (design D3 of in-memory-tables).
+    table: TableScan,
     /// Two inputs joined (design D2 of zig-joins).
     join: *Join,
     /// A common table expression's rows.

@@ -573,6 +573,33 @@ pub const Insert = struct {
     };
 };
 
+/// `DELETE FROM name [[AS] alias] [USING items] [WHERE condition]`
+/// (design D1 of delete-and-update).
+pub const Delete = struct {
+    table: QualifiedName,
+    alias: ?Name,
+    using: []const FromItem,
+    where: ?*const Expr,
+    span: Span,
+};
+
+/// `UPDATE name [[AS] alias] SET column = {expr | DEFAULT}, ... [FROM
+/// items] [WHERE condition]` (design D1 of delete-and-update).
+pub const Update = struct {
+    table: QualifiedName,
+    alias: ?Name,
+    set: []const Assignment,
+    from: []const FromItem,
+    where: ?*const Expr,
+    span: Span,
+
+    /// `column = value`; a null value is `DEFAULT`.
+    pub const Assignment = struct {
+        column: Name,
+        value: ?*const Expr,
+    };
+};
+
 /// `DROP TABLE [IF EXISTS] name`.
 pub const DropTable = struct {
     name: QualifiedName,
@@ -631,6 +658,8 @@ pub const Statement = union(enum) {
     reset: SettingName,
     create_table: CreateTable,
     insert: Insert,
+    delete: Delete,
+    update: Update,
     drop_table: DropTable,
     create_schema: CreateSchema,
     drop_schema: DropSchema,

@@ -185,6 +185,29 @@ pub fn bindInsert(arena: std.mem.Allocator, env: Env, text: []const u8, ins: ast
     return b.insert(ins);
 }
 
+/// `DELETE` or `UPDATE`, bound (design D2 of delete-and-update): the
+/// target and the plan whose projections are the row's position in the
+/// target's version and, for `UPDATE`, the new value of every column.
+pub const DmlPlan = struct {
+    table: TableInfo,
+    plan: bound.Plan,
+    /// `UPDATE`: per table column, whether `SET` assigns it. Empty for
+    /// `DELETE`.
+    assigned: []const bool,
+};
+
+/// Binds `DELETE` (design D2 of delete-and-update).
+pub fn bindDelete(arena: std.mem.Allocator, env: Env, text: []const u8, del: ast.Delete, d: *Diagnostic) Error!DmlPlan {
+    var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
+    return b.dml(del.table, del.alias, del.using, del.where, null, del.span);
+}
+
+/// Binds `UPDATE` (design D2 of delete-and-update).
+pub fn bindUpdate(arena: std.mem.Allocator, env: Env, text: []const u8, up: ast.Update, d: *Diagnostic) Error!DmlPlan {
+    var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
+    return b.dml(up.table, up.alias, up.from, up.where, up.set, up.span);
+}
+
 /// Whether a value of type `from` may be stored in a column of type `to`
 /// (design D6 of in-memory-tables: assignment conversions).
 fn assignable(from: SqlType, to: SqlType) bool {
@@ -327,7 +350,7 @@ pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast
             // schemas-and-views).
             break :blk .{ .query = top, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = b.text };
         },
-        .load, .checkpoint, .attach, .detach, .set, .show, .reset, .create_table, .insert, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction, .copy => d.fail(.internal, "not a query", .{}),
+        .load, .checkpoint, .attach, .detach, .set, .show, .reset, .create_table, .insert, .delete, .update, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction, .copy => d.fail(.internal, "not a query", .{}),
     };
 }
 
@@ -1031,6 +1054,10 @@ const Binder = struct {
     /// other side (design D4 of set-operations). `select` clears it at
     /// once, so its subqueries and derived tables do not see it.
     keep_untyped: bool = false,
+    /// Set while the target of `DELETE`/`UPDATE` is bound: the next table
+    /// looked up pushes its rows' positions (design D2 of
+    /// delete-and-update).
+    positions_target: bool = false,
     /// Set while a `DEFAULT` expression is bound: subqueries are refused
     /// with this clause's name (design D5 of in-memory-tables).
     no_subqueries: ?[]const u8 = null,
@@ -1286,6 +1313,92 @@ const Binder = struct {
             },
         }
         return .{ .table = info, .plan = try b.plan(q) };
+    }
+
+    /// `DELETE` (`set` null) or `UPDATE` (design D2 of delete-and-update):
+    /// a query over the target, which pushes its rows' positions, and the
+    /// further items, filtered by `WHERE`.
+    fn dml(b: *Binder, target: ast.QualifiedName, alias: ?ast.Name, items: []const ast.FromItem, where: ?*const ast.Expr, set: ?[]const ast.Update.Assignment, span: ast.Span) Error!DmlPlan {
+        const statement = if (set == null) "DELETE" else "UPDATE";
+        const info = switch (try b.lookup(target)) {
+            .table => |t| t,
+            .view => return b.d.failHint(.binding, "\"{s}\" is a view", .{try qualifiedText(b.arena, target)}, "{s} changes tables only", .{statement}),
+            else => |r| return b.lookupError(target, r),
+        };
+        const width = info.columns.len;
+        // Per table column: its assignment, if any.
+        const assignment = try b.arena.alloc(?ast.Update.Assignment, width);
+        @memset(assignment, null);
+        if (set) |list| for (list) |a| {
+            const i = for (info.columns, 0..) |c, ci| {
+                if (std.ascii.eqlIgnoreCase(c.name, a.column.value)) break ci;
+            } else return b.d.fail(.binding, "column \"{s}\" of table \"{s}\" does not exist", .{ a.column.value, info.name });
+            if (assignment[i] != null) return b.d.fail(.binding, "column \"{s}\" is assigned more than once", .{a.column.value});
+            assignment[i] = a;
+        };
+
+        const all = try b.arena.alloc(ast.FromItem, items.len + 1);
+        all[0] = .{ .table = .{ .kind = .{ .table = target }, .alias = alias, .columns = &.{}, .span = span } };
+        @memcpy(all[1..], items);
+        b.positions_target = true;
+        const derived = try b.fromList(all);
+        if (b.positions_target) return b.d.fail(.internal, "the target of {s} was not bound as a table", .{statement});
+        const scope: Scope = .{ .columns = derived.columns, .has_from = true };
+        const position: u32 = for (derived.columns) |c| {
+            if (c.virtual and c.name.len == 0) break c.index;
+        } else return b.d.fail(.internal, "the target of {s} has no positions", .{statement});
+        // The target is the leftmost item: its columns come first.
+        if (position != width) return b.d.fail(.internal, "the columns of the target of {s} are not first", .{statement});
+
+        const source = derived.source;
+        var filter: ?*const bound.Expr = null;
+        if (where) |w| {
+            b.agg = .{ .forbidden = "WHERE" };
+            b.win = .{ .forbidden = "WHERE" };
+            const condition = try b.booleanOperand(try b.expr(w, scope));
+            if (condition.type != .boolean) {
+                return b.d.fail(.type, "WHERE condition must be BOOLEAN, not {f}", .{condition.type});
+            }
+            filter = condition;
+        }
+        if (source == .join) {
+            var list: std.ArrayList(*const bound.Expr) = .empty;
+            if (filter) |f| try joins.conjuncts(b.arena, f, &list);
+            filter = null;
+            for (list.items) |c| {
+                if (try joins.pushWhere(b.arena, source.join, c)) |stays| filter = try joins.andOf(b.arena, filter, stays);
+            }
+            try joins.finish(b.arena, source.join);
+        }
+
+        var projections: std.ArrayList(*const bound.Expr) = .empty;
+        var columns: std.ArrayList(bound.Column) = .empty;
+        try projections.append(b.arena, try b.newExpr(.{ .type = .bigint, .span = .{ .start = 0, .end = 0 }, .kind = .{ .column = position } }));
+        try columns.append(b.arena, .{ .name = "position", .type = .bigint });
+        const assigned = try b.arena.alloc(bool, if (set == null) 0 else width);
+        if (set != null) {
+            b.agg = .{ .forbidden = "UPDATE" };
+            b.win = .{ .forbidden = "UPDATE" };
+            var defaults: ?[]*const bound.Expr = null;
+            for (info.columns, assignment, assigned, 0..) |c, a, *flag, i| {
+                flag.* = a != null;
+                const value = if (a) |as| if (as.value) |e|
+                    try b.assignConversion(try b.expr(e, scope), c.type, c.name)
+                else blk: {
+                    if (defaults == null) defaults = try b.insertDefaults(info);
+                    break :blk defaults.?[i];
+                } else try b.newExpr(.{ .type = c.type, .span = .{ .start = 0, .end = 0 }, .kind = .{ .column = @intCast(i) } });
+                try projections.append(b.arena, value);
+                try columns.append(b.arena, .{ .name = c.name, .type = c.type });
+            }
+        }
+        return .{ .table = info, .assigned = assigned, .plan = try b.plan(.{
+            .source = source,
+            .source_types = derived.types,
+            .filter = filter,
+            .projections = projections.items,
+            .columns = columns.items,
+        }) };
     }
 
     fn identity(b: *Binder, column_types: []const SqlType) Error![]const *const bound.Expr {
@@ -2631,10 +2744,17 @@ const Binder = struct {
                     const found = try b.lookup(qn);
                     switch (found) {
                         .table => |info| {
-                            source = .{ .table = info.version };
+                            source = .{ .table = .{ .version = info.version, .positions = b.positions_target } };
                             for (info.columns) |c| {
                                 try names.append(b.arena, c.name);
                                 try column_types.append(b.arena, c.type);
+                            }
+                            if (b.positions_target) {
+                                // Nameless, so only the binder refers to it.
+                                b.positions_target = false;
+                                virtual = names.items.len;
+                                try names.append(b.arena, "");
+                                try column_types.append(b.arena, .bigint);
                             }
                             default_alias = n.value;
                             schema_name = info.schema;

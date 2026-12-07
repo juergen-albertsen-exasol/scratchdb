@@ -4,7 +4,8 @@
 //! are compared by identity, entries by name, as `catalog.merge` compares
 //! them: a schema created (with all its entries) or dropped; in a schema
 //! of both, an entry created, dropped, replaced by another object (a drop
-//! and a create), or the same table with a longer version (rows appended).
+//! and a create), or the same table with a new version: rows appended, or
+//! rows deleted or updated (a rewrite, design D8 of delete-and-update).
 //!
 //! A change points into the snapshots it was computed from, which must
 //! outlive it. `write` encodes one change into a log record's payload.
@@ -26,6 +27,14 @@ pub const Tag = enum(u8) {
     create_view = 4,
     drop_entry = 5,
     insert = 6,
+    rewrite = 7,
+};
+
+/// One run of a rewrite (design D8 of delete-and-update): rows of the old
+/// version, or new rows (a part of a segment of the new version).
+pub const Run = union(enum) {
+    keep: struct { first: u64, count: u64 },
+    rows: struct { segment: *const exec.table.Segment, from: u32, count: u32 },
 };
 
 pub const Change = union(Tag) {
@@ -36,13 +45,24 @@ pub const Change = union(Tag) {
     drop_entry: struct { schema: u64, name: []const u8 },
     /// The rows of `version` from row `from` on.
     insert: struct { table: *const Table, version: *const Version, from: u64 },
+    /// The table's new version, built from the old one by `runs` in order.
+    rewrite: struct { table: *const Table, runs: []const Run },
 };
 
+/// Frees a list `compute` returned.
+pub fn free(gpa: std.mem.Allocator, list: []Change) void {
+    for (list) |c| if (c == .rewrite) gpa.free(c.rewrite.runs);
+    gpa.free(list);
+}
+
 /// The changes from `old` to `next`, in the order replay applies them;
-/// empty when nothing changed. Free with `gpa`.
+/// empty when nothing changed. Free with `free`.
 pub fn compute(gpa: std.mem.Allocator, old: *const Snapshot, next: *const Snapshot) error{OutOfMemory}![]Change {
     var list: std.ArrayList(Change) = .empty;
-    errdefer list.deinit(gpa);
+    errdefer {
+        for (list.items) |c| if (c == .rewrite) gpa.free(c.rewrite.runs);
+        list.deinit(gpa);
+    }
     if (old == next) return list.toOwnedSlice(gpa);
     for (old.schemas) |o| {
         if (next.schemaById(o.id) == null) try list.append(gpa, .{ .drop_schema = o.id });
@@ -65,10 +85,17 @@ pub fn compute(gpa: std.mem.Allocator, old: *const Snapshot, next: *const Snapsh
         }
         for (n.entries) |ne| {
             if (o.find(ne.name())) |b| if (sameObject(b, ne)) {
-                // The same table: rows appended (versions only grow before
-                // step 10.3).
-                if (ne == .table and b.table.version != ne.table.version and ne.table.version.rows > b.table.version.rows) {
-                    try list.append(gpa, .{ .insert = .{ .table = ne.table.table, .version = ne.table.version, .from = b.table.version.rows } });
+                // The same table with new rows: appended, or rewritten.
+                if (ne == .table and b.table.version != ne.table.version) {
+                    const ov = b.table.version;
+                    const nv = ne.table.version;
+                    if (!exec.table.appended(ov, nv)) {
+                        const runs = try runsOf(gpa, ov, nv);
+                        errdefer gpa.free(runs);
+                        try list.append(gpa, .{ .rewrite = .{ .table = ne.table.table, .runs = runs } });
+                    } else if (nv.rows > ov.rows) {
+                        try list.append(gpa, .{ .insert = .{ .table = ne.table.table, .version = nv, .from = ov.rows } });
+                    }
                 }
                 continue;
             };
@@ -76,6 +103,55 @@ pub fn compute(gpa: std.mem.Allocator, old: *const Snapshot, next: *const Snapsh
         }
     }
     return list.toOwnedSlice(gpa);
+}
+
+/// The runs that build `new` from `old` (design D8 of delete-and-update),
+/// from segment identity: a segment of `old` keeps its rows; a segment of
+/// an old one's lineage, or starting with its rows (`Segment.prefix`),
+/// keeps the rows they share, then adds the rest; any other segment is
+/// new rows. Adjacent kept rows are one run.
+pub fn runsOf(gpa: std.mem.Allocator, old: *const Version, new: *const Version) error{OutOfMemory}![]Run {
+    const Place = struct { first: u64, len: u32 };
+    var by_segment: std.AutoHashMapUnmanaged(*const exec.table.Segment, u64) = .empty;
+    defer by_segment.deinit(gpa);
+    var by_lineage: std.AutoHashMapUnmanaged(u64, Place) = .empty;
+    defer by_lineage.deinit(gpa);
+    var at: u64 = 0;
+    for (old.segments) |seg| {
+        try by_segment.put(gpa, seg, at);
+        try by_lineage.put(gpa, seg.lineage, .{ .first = at, .len = seg.len });
+        at += seg.len;
+    }
+    var runs: std.ArrayList(Run) = .empty;
+    errdefer runs.deinit(gpa);
+    for (new.segments) |seg| {
+        if (seg.len == 0) continue;
+        if (by_segment.get(seg)) |first| {
+            try keepRows(gpa, &runs, first, seg.len);
+            continue;
+        }
+        // The old segment this one shares first rows with, if any.
+        const lineage = if (by_lineage.contains(seg.lineage)) seg.lineage else if (seg.prefix) |p| p.lineage else seg.lineage;
+        var shared: u32 = 0;
+        if (by_lineage.get(lineage)) |place| {
+            shared = exec.table.sharedRows(lineage, place.len, seg);
+            try keepRows(gpa, &runs, place.first, shared);
+        }
+        if (seg.len > shared) try runs.append(gpa, .{ .rows = .{ .segment = seg, .from = shared, .count = seg.len - shared } });
+    }
+    return runs.toOwnedSlice(gpa);
+}
+
+fn keepRows(gpa: std.mem.Allocator, runs: *std.ArrayList(Run), first: u64, count: u64) error{OutOfMemory}!void {
+    if (count == 0) return;
+    if (runs.items.len > 0) {
+        const last = &runs.items[runs.items.len - 1];
+        if (last.* == .keep and last.keep.first + last.keep.count == first) {
+            last.keep.count += count;
+            return;
+        }
+    }
+    try runs.append(gpa, .{ .keep = .{ .first = first, .count = count } });
 }
 
 /// The same table or view object, whatever its rows.
@@ -136,6 +212,35 @@ pub fn write(e: *encoding.Encoder, scratch: std.mem.Allocator, c: Change) encodi
         .drop_entry => |de| {
             try e.int(u64, de.schema);
             try e.string(de.name);
+        },
+        .rewrite => |rw| {
+            try e.int(u64, rw.table.id);
+            // Adjacent pieces of new rows are one run of several chunks.
+            var count: u32 = 0;
+            for (rw.runs, 0..) |r, i| {
+                if (r == .keep or i == 0 or rw.runs[i - 1] == .keep) count += 1;
+            }
+            try e.int(u32, count);
+            var i: usize = 0;
+            while (i < rw.runs.len) {
+                switch (rw.runs[i]) {
+                    .keep => |k| {
+                        try e.int(u8, 0);
+                        try e.int(u64, k.first);
+                        try e.int(u64, k.count);
+                        i += 1;
+                    },
+                    .rows => {
+                        var end = i;
+                        var rows: u64 = 0;
+                        while (end < rw.runs.len and rw.runs[end] == .rows) : (end += 1) rows += rw.runs[end].rows.count;
+                        try e.int(u8, 1);
+                        try e.int(u64, rows);
+                        for (rw.runs[i..end]) |r| try e.chunk(scratch, r.rows.segment.columns, r.rows.from, r.rows.count);
+                        i = end;
+                    },
+                }
+            }
         },
         .insert => |ins| {
             try e.int(u64, ins.table.id);
@@ -212,7 +317,7 @@ fn withSchema(gpa: std.mem.Allocator, snap: *Snapshot, id: u64, name: []const u8
 /// The changes from `old` to `next` as text, one per line.
 fn describe(a: std.mem.Allocator, old: *const Snapshot, next: *const Snapshot) ![]const u8 {
     const list = try compute(testing.allocator, old, next);
-    defer testing.allocator.free(list);
+    defer free(testing.allocator, list);
     var out: std.ArrayList(u8) = .empty;
     for (list) |c| {
         switch (c) {
@@ -222,6 +327,13 @@ fn describe(a: std.mem.Allocator, old: *const Snapshot, next: *const Snapshot) !
             .create_view => |cv| try out.print(a, "create_view {d} {s}", .{ cv.schema, cv.view.name }),
             .drop_entry => |de| try out.print(a, "drop_entry {d} {s}", .{ de.schema, de.name }),
             .insert => |ins| try out.print(a, "insert {d} {d}", .{ ins.table.id, ins.version.rows - ins.from }),
+            .rewrite => |rw| {
+                try out.print(a, "rewrite {d}", .{rw.table.id});
+                for (rw.runs) |r| switch (r) {
+                    .keep => |k| try out.print(a, " keep {d}+{d}", .{ k.first, k.count }),
+                    .rows => |n| try out.print(a, " rows {d}", .{n.count}),
+                };
+            },
         }
         try out.append(a, '\n');
     }
@@ -296,4 +408,75 @@ test "the difference of two snapshots" {
     }, catalog.public_id, "t", null);
     defer no_t.release(gpa);
     try testing.expectEqualStrings("drop_entry 0 t\n", try describe(a, base, no_t));
+}
+
+/// The runs from `old` to `new` as text.
+fn describeRuns(a: std.mem.Allocator, old: *const Version, new: *const Version) ![]const u8 {
+    if (exec.table.appended(old, new)) return "appended";
+    const runs = try runsOf(testing.allocator, old, new);
+    defer testing.allocator.free(runs);
+    var out: std.ArrayList(u8) = .empty;
+    for (runs) |r| switch (r) {
+        .keep => |k| try out.print(a, "keep {d}+{d} ", .{ k.first, k.count }),
+        .rows => |n| try out.print(a, "rows {d} ", .{n.count}),
+    };
+    return out.items;
+}
+
+test "the runs of a rewrite; appends stay appends" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const bs = batch_size;
+    const empty = try Version.create(gpa, &.{});
+    defer empty.release(gpa);
+    const old = try addRows(gpa, empty, 2 * bs + 10);
+    defer old.release(gpa);
+
+    // Appends: a refilled last segment and a new one.
+    const grown = try addRows(gpa, old, bs);
+    defer grown.release(gpa);
+    try testing.expectEqualStrings("appended", try describeRuns(a, old, grown));
+
+    // A delete in the middle: the first segment kept, the second one
+    // compacted (its rows before the deleted one kept), the third (partly
+    // filled) shared.
+    {
+        var r = exec.table.Rewrite.init(gpa, &.{.integer});
+        defer r.deinit();
+        try r.keep(old, 0, bs + 5);
+        try r.keep(old, bs + 6, bs + 4);
+        const v = try r.finish();
+        defer v.release(gpa);
+        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "keep 0+{d} rows {d} keep {d}+10 ", .{ bs + 5, bs - 6, 2 * bs }), try describeRuns(a, old, v));
+    }
+    // An update in place: one row replaced in the second segment.
+    {
+        var r = exec.table.Rewrite.init(gpa, &.{.integer});
+        defer r.deinit();
+        try r.keep(old, 0, bs + 7);
+        try r.copy(old.segments[0].columns, 0, 1);
+        try r.keep(old, bs + 8, bs + 2);
+        const v = try r.finish();
+        defer v.release(gpa);
+        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "keep 0+{d} rows {d} keep {d}+10 ", .{ bs + 7, bs - 7, 2 * bs }), try describeRuns(a, old, v));
+    }
+    // A delete, then an insert refilling the last segment of the rewrite.
+    {
+        var r = exec.table.Rewrite.init(gpa, &.{.integer});
+        defer r.deinit();
+        try r.keep(old, 1, old.rows - 1);
+        const v = try r.finish();
+        defer v.release(gpa);
+        const after = try addRows(gpa, v, 3);
+        defer after.release(gpa);
+        // Rows 1.. of the first segment copied; the other two shared, the
+        // last one refilled by the insert (kept rows, then 3 new ones).
+        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "rows {d} keep {d}+{d} rows 3 ", .{ bs - 1, bs, bs + 10 }), try describeRuns(a, old, after));
+        // From the rewrite to the insert after it: an append.
+        try testing.expectEqualStrings("appended", try describeRuns(a, v, after));
+    }
+    // Every row deleted.
+    try testing.expectEqualStrings("", try describeRuns(a, old, empty));
 }

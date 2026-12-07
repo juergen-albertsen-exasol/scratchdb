@@ -2,8 +2,8 @@
 //! catalog into Iceberg tables and the catalog file, and restoring it
 //! from them when a data directory opens.
 //!
-//! A checkpoint writes every table that gained rows (or is new) since the
-//! last one, then the catalog file; the caller truncates the log. When it
+//! A checkpoint writes every table that gained, lost or changed rows (or
+//! is new) since the last one, then the catalog file; the caller truncates the log. When it
 //! fails, the versions it wrote are removed again (`tables.settle` with
 //! the catalog's commit) and tables it created lose their directories.
 const std = @import("std");
@@ -22,7 +22,10 @@ pub const Stored = std.AutoHashMapUnmanaged(u64, tables.Stored);
 
 pub fn freeStored(gpa: std.mem.Allocator, stored: *Stored) void {
     var it = stored.valueIterator();
-    while (it.next()) |s| gpa.free(s.location);
+    while (it.next()) |s| {
+        gpa.free(s.location);
+        gpa.free(s.layout);
+    }
     stored.deinit(gpa);
 }
 
@@ -107,8 +110,13 @@ pub fn restore(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []cons
                     return err;
                 };
                 const location = try gpa.dupe(u8, ct.location);
-                stored.put(gpa, ct.id, .{ .location = location, .version = ct.version, .rows = ct.rows }) catch |err| {
+                const layout = tables.layoutOf(gpa, v) catch |err| {
                     gpa.free(location);
+                    return err;
+                };
+                stored.put(gpa, ct.id, .{ .location = location, .version = ct.version, .rows = ct.rows, .layout = layout }) catch |err| {
+                    gpa.free(location);
+                    gpa.free(layout);
                     return err;
                 };
             },
@@ -169,15 +177,23 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
                 const prev = stored.get(t.id);
                 const location = if (prev) |p| p.location else try catalog_file.tableLocation(a, s.name, t.name, t.id);
                 var now: tables.Stored = .{ .location = location, .version = if (prev) |p| p.version else 0, .rows = te.version.rows };
-                if (prev == null or prev.?.rows != te.version.rows) {
+                // Rows of the last checkpoint the table still has first
+                // (design D10 of delete-and-update).
+                const unchanged = if (prev) |p| tables.unchangedRows(p.layout, te.version) else 0;
+                if (prev == null or prev.?.rows != te.version.rows or unchanged != prev.?.rows) {
                     if (prev) |p| try tables.settle(gpa, io, root, location, p.version, after, name, d);
                     try touched.append(a, .{ .location = location, .name = name, .prev = if (prev) |p| p.version else null });
-                    now.version = try tables.write(gpa, io, root, location, prev, t, te.version, commit, name, d);
+                    now.version = try tables.write(gpa, io, root, location, prev, unchanged, t, te.version, commit, name, d);
                     touched.items[touched.items.len - 1].version = now.version;
                 }
                 const owned = try gpa.dupe(u8, location);
-                next.put(gpa, t.id, .{ .location = owned, .version = now.version, .rows = now.rows }) catch |err| {
+                const layout = tables.layoutOf(gpa, te.version) catch |err| {
                     gpa.free(owned);
+                    return err;
+                };
+                next.put(gpa, t.id, .{ .location = owned, .version = now.version, .rows = now.rows, .layout = layout }) catch |err| {
+                    gpa.free(owned);
+                    gpa.free(layout);
                     return err;
                 };
                 const columns = try a.alloc(catalog_file.Column, t.columns.len);

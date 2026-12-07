@@ -1,0 +1,238 @@
+# spec: openspec/specs/table-storage/spec.md — Update rows
+
+# Scenario: Update with a condition
+statement ok
+CREATE TABLE t (id INTEGER, price DECIMAL(10,2), name VARCHAR)
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, NULL, 'c')
+
+query I
+UPDATE t SET price = price * 1.1, name = upper(name) WHERE price > 15
+----
+1
+
+query IRT
+SELECT id, price, name FROM t ORDER BY id
+----
+1 10.00 a
+2 22.00 B
+3 NULL c
+
+# Without WHERE, every row.
+query I
+UPDATE t SET name = name || '!'
+----
+3
+
+query T
+SELECT name FROM t ORDER BY id
+----
+a!
+B!
+c!
+
+statement ok
+DROP TABLE t
+
+# Scenario: Expressions see the old row
+statement ok
+CREATE TABLE t (a INTEGER, b INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1, 2)
+
+query I
+UPDATE t SET a = b, b = a
+----
+1
+
+query II
+SELECT a, b FROM t
+----
+2 1
+
+statement ok
+DROP TABLE t
+
+# Scenario: Update keeps the row order
+statement ok
+CREATE TABLE t (a INTEGER, b VARCHAR)
+
+statement ok
+INSERT INTO t SELECT * FROM (VALUES (5, 'p'), (3, 'q'), (8, 'r')) AS v(x, y)
+
+query I
+UPDATE t SET b = 'changed' WHERE a = 3
+----
+1
+
+query IT
+SELECT a, b FROM t
+----
+5 p
+3 changed
+8 r
+
+statement ok
+DROP TABLE t
+
+# Scenario: Conversions and defaults
+statement ok
+CREATE TABLE t (a INTEGER, b VARCHAR DEFAULT 'none', c DOUBLE)
+
+statement ok
+INSERT INTO t VALUES (1, 'x', 0)
+
+query I
+UPDATE t SET a = '42', b = DEFAULT, c = 7
+----
+1
+
+query ITR
+SELECT a, b, c FROM t
+----
+42 none 7.0
+
+statement error Error \[type\]: .*INTEGER
+UPDATE t SET a = 'x'
+
+# A column without a default becomes NULL.
+query I
+UPDATE t SET c = DEFAULT
+----
+1
+
+query R
+SELECT c FROM t
+----
+NULL
+
+statement error Error \[type\]: .*
+UPDATE t SET a = DATE '2024-01-01'
+
+statement ok
+DROP TABLE t
+
+# Scenario: Update with FROM
+statement ok
+CREATE TABLE stock (sku VARCHAR, qty INTEGER)
+
+statement ok
+INSERT INTO stock VALUES ('a', 5), ('b', 2)
+
+statement ok
+CREATE TABLE delivery (sku VARCHAR, qty INTEGER)
+
+statement ok
+INSERT INTO delivery VALUES ('a', 3), ('c', 7)
+
+query I
+UPDATE stock SET qty = stock.qty + d.qty FROM delivery AS d WHERE stock.sku = d.sku
+----
+1
+
+query TI
+SELECT sku, qty FROM stock ORDER BY sku
+----
+a 8
+b 2
+
+# An unqualified name of both tables is ambiguous.
+statement error Error \[binding\]: .*qty
+UPDATE stock SET qty = qty + 1 FROM delivery WHERE stock.sku = delivery.sku
+
+statement ok
+DROP TABLE stock
+
+statement ok
+DROP TABLE delivery
+
+# Scenario: A row matched twice through FROM
+statement ok
+CREATE TABLE t (id INTEGER, v INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1, 0)
+
+statement ok
+CREATE TABLE s (id INTEGER, v INTEGER)
+
+statement ok
+INSERT INTO s VALUES (1, 5), (1, 7)
+
+statement error Error \[execution\]: .*more than one
+UPDATE t SET v = s.v FROM s WHERE t.id = s.id
+
+query I
+SELECT v FROM t
+----
+0
+
+statement ok
+DROP TABLE t
+
+statement ok
+DROP TABLE s
+
+# Scenario: Update without matching rows
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1)
+
+query I
+UPDATE t SET a = 2 WHERE a > 5
+----
+0
+
+# An alias, with and without AS, and a correlated subquery.
+query I
+UPDATE t AS x SET a = x.a + (SELECT count(*) FROM t AS y WHERE y.a = x.a)
+----
+1
+
+query I
+UPDATE t x SET a = x.a * 10 WHERE x.a = 2
+----
+1
+
+query I
+SELECT a FROM t
+----
+20
+
+statement ok
+DROP TABLE t
+
+# Scenario: Wrong SET lists
+statement ok
+CREATE TABLE t (a INTEGER, b INTEGER)
+
+statement error Error \[binding\]: .*"c"
+UPDATE t SET c = 1
+
+statement error Error \[binding\]: .*"A"
+UPDATE t SET a = 1, A = 2
+
+statement error Error \[syntax\]:
+UPDATE t SET t.a = 1
+
+statement error Error \[binding\]: .*UPDATE
+UPDATE t SET a = sum(b)
+
+statement error Error \[binding\]: .*UPDATE
+UPDATE t SET a = row_number() OVER ()
+
+statement error Error \[binding\]: .*"v"
+UPDATE v SET a = 1
+
+statement ok
+CREATE VIEW w AS SELECT 1 AS a
+
+statement error Error \[binding\]: .*"w".*view
+UPDATE w SET a = 1
+
+statement error Error \[type\]: WHERE condition must be BOOLEAN
+UPDATE t SET a = 1 WHERE b

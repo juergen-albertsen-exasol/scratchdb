@@ -74,3 +74,39 @@ query I
 SELECT count(*) FROM s
 ----
 5
+
+# Scenario: Update reads the table as of its start
+statement ok
+CREATE TABLE upd (a INTEGER)
+
+statement ok
+INSERT INTO upd VALUES (1), (2), (3)
+
+query I
+UPDATE upd SET a = a + (SELECT max(a) FROM upd)
+----
+3
+
+query I
+SELECT a FROM upd ORDER BY a
+----
+4
+5
+6
+
+# Scenario: Delete reads the table as of its start
+statement ok
+CREATE TABLE del (a INTEGER)
+
+statement ok
+INSERT INTO del VALUES (1), (2), (3)
+
+query I
+DELETE FROM del WHERE a < (SELECT max(a) FROM del)
+----
+2
+
+query I
+SELECT a FROM del
+----
+3

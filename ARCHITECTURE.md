@@ -125,7 +125,7 @@ flowchart TD
 | `fs` | Opening files, reading byte ranges, expanding glob patterns, writing a file atomically (`output.zig`: checks, a temporary file, moved into place) | Parquet, SQL; the seam for object storage (step 24) and the byte cache (step 14) |
 | `iceberg` | Iceberg tables in a directory (step 10.1, table format spike; since step 10.2.2.2 the tables of checkpoints, through `storage`): Avro object container files (`avro.zig`: schemas, a decoder bounded by its input, a writer), the table schema with field ids and bounds in Iceberg's binary form (`schema.zig`), manifests and manifest lists of format version 2 (`manifest.zig`), and opening and committing a table (`table.zig`: the newest `v<N>.metadata.json`, copy-on-write removal of data files, the next metadata file created only if absent, retried on the newest version when it still applies, else a `conflict`; checkpoints commit without retry, with table properties and extra summary fields; paths under the location the metadata names are relocated to where the table was opened, so a moved directory still reads). Also driven by the test tool `tests/iceberg/tool.zig` in `zig build conformance -- iceberg` | SQL, plans, vectors (data files are written by the caller with the Parquet writer) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
-| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, rows appended to the Parquet writer) | SQL text, sessions |
+| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), the sink of `DELETE` and `UPDATE` (`dml.zig`: row positions, the next version), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, rows appended to the Parquet writer) | SQL text, sessions |
 | `storage` | The data directory (`directory.zig`: setting it up in a safe order, the `flock` on `scratchdb.lock`, the format marker), the write-ahead log (`log.zig`: framing, appending with `fsync`, cutting back a failed write, reading records and telling a torn tail from damage), the difference between two snapshots (`changes.zig`), the encoding of types, definitions and row chunks (`encoding.zig`), replay into a snapshot at startup (`replay.zig`), checkpoints (`checkpoint.zig`: writing and restoring the catalog), the catalog file (`catalog_file.zig`) and tables as Iceberg tables (`tables.zig`: writing new rows as a data file and a version, loading them back, settling interrupted checkpoints) | SQL, sessions, plans (snapshots and tables come from `exec`, Iceberg tables from `iceberg`) |
 | `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` (`settings.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode (the only platform code there) | engine internals |
@@ -179,6 +179,11 @@ sequenceDiagram
             B-->>S: table definition, insert plan
             S->>X: pipeline.run into the insert sink
             X-->>S: new segments: the table's next version, in a new working snapshot
+        else DELETE / UPDATE
+            S->>B: bind the target with row positions, USING/FROM, WHERE, SET
+            B-->>S: plan: positions (and new rows)
+            S->>X: pipeline.run into the DML sink
+            X-->>S: the next version (untouched segments shared); keys rebuilt if needed
         else query
             S->>S: the transaction's clock; the session's zone
             S->>B: bind(AST, function registry, zone, start)
@@ -198,7 +203,7 @@ sequenceDiagram
 - **Parse** (`src/sql/`): one statement into an AST. Every node keeps the
   byte span of its text, so column names and error messages quote the SQL
   as written. The statement kinds are queries, `CREATE TABLE`, `INSERT`,
-  `DROP TABLE`, `CREATE VIEW`, `DROP VIEW`, `CREATE SCHEMA`, `DROP
+  `DELETE`, `UPDATE`, `DROP TABLE`, `CREATE VIEW`, `DROP VIEW`, `CREATE SCHEMA`, `DROP
   SCHEMA`, `COPY ... TO`, `LOAD`, `SET`, `SHOW` and `RESET` of a setting, and the
   transaction statements (`BEGIN`, `COMMIT`, `ROLLBACK` and their
   synonyms). Table and
@@ -544,14 +549,34 @@ flowchart LR
   the statement, so a statement takes effect completely or not at all.
   `CREATE TABLE ... AS` builds its table privately and puts it into the
   snapshot only when its rows are in.
+- **Deleting and updating.** `DELETE` and `UPDATE` bind as a query over
+  the target table with a hidden `BIGINT` column of row positions (and,
+  for `UPDATE`, the new values of every column, joined with `USING`/`FROM`
+  items). The DML sink (`exec/dml.zig`) collects the positions (and new
+  rows), sorts them and builds the next version with `table.Rewrite`:
+  segments without a changed row are shared, the others compacted into
+  fresh segments, rows in their order. A row matched twice by `UPDATE
+  ... FROM` is an error. Keys are checked once per statement: when rows
+  go away or a key column is assigned, the indexes are rebuilt over the
+  new version, and the transaction keeps the rebuilt ones (`full`
+  private keys) until it commits.
+- **Lineage.** Every segment has a `lineage`: a refilled copy of a last
+  segment keeps it, and a fresh segment that starts with an old one's
+  first rows records them as its `prefix`. From pointers, lineages and
+  prefixes alone, `table.unchangedPrefix` tells how many first rows of a
+  version another one still has: whether a version only gained rows
+  (commit merge, log) and where a checkpoint must start writing.
 - **Commit.** Under the lock, a transaction whose `base` is still current
   publishes `work` as it is (always so for autocommit). Otherwise the
   changes from `base` to `work` (schemas by identity, entries by name)
   are validated against the current snapshot, where a change that cannot
   be combined is a `conflict`, and replayed onto it; rows inserted into a
   table that others inserted into meanwhile are appended after theirs.
-  The private keys are then checked against the committed indexes (a
-  duplicate is a `constraint` failure) and added to them.
+  A table rewritten (`DELETE`, `UPDATE`) by both is a `conflict`; a
+  rewrite and rows others appended meanwhile combine (the rewrite, then
+  their rows). The private keys are then checked against the committed
+  indexes (a duplicate is a `constraint` failure) and added to them, or,
+  for a rewritten table, take the rows others appended and replace them.
 - **Names.** The session resolves a name through `Env.tables`: an
   unknown catalog or schema, an ambiguous one, a table (its version
   retained) or a view (its text copied into the statement). Unqualified
@@ -600,7 +625,9 @@ flowchart LR
   current snapshot and the next: schemas created or dropped, tables and
   views created, dropped or replaced (with their definitions and rows),
   rows appended to existing tables (only the new ones, column by column
-  per segment). A commit that changes nothing writes nothing.
+  per segment), and rewrites of tables (`DELETE`, `UPDATE`) as runs of
+  rows kept from the old version (by position) and new rows. A commit
+  that changes nothing writes nothing.
 - **Publish after the log.** The next snapshot becomes current only
   after its record is synced; a failed write is cut back and the
   transaction ends with `io`. If cutting back fails too, the log is
@@ -617,7 +644,10 @@ flowchart LR
   `Directory.checkpoint`: every table that gained rows (or is new) since
   the last checkpoint gets its new rows as one Parquet data file and a
   new Iceberg version in `tables/<schema>/<table>-<id>/`, its snapshot
-  summary marked with the commit number (`scratchdb.commit`); then
+  summary marked with the commit number (`scratchdb.commit`); a table
+  that lost or changed rows keeps its data files up to the first one
+  holding such a row and gets the rest as one new file (an `overwrite`
+  snapshot, or `delete` when nothing is left after the kept files); then
   `scratchdb.catalog` (JSON: commit number, next id, schemas, views,
   tables with columns, SQL types, defaults, keys, location, version and
   row count) replaces the old one atomically, and the log is truncated
@@ -751,7 +781,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 10.3 | DML | `UPDATE`/`DELETE` rewrite data files; table segments become a cache of Parquet data |
+| 10.3.2–10.3.3 | Upserts, `MERGE` | the insert sink and the DML sink (`exec/dml.zig`) together: keys or a join decide which rows are inserted and which rewritten |
 | 12 | Settings and introspection | more settings in `session/settings.zig` (`SET GLOBAL`, `SHOW ALL`), system table functions, through `session` |
 | 13–14 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
 | 15 | Parallel execution | threads run whole pipelines over chunks (morsels) of a source (a table's segments are natural morsels); the operators that collect their input keep per-thread state and merge it; the catalog, registries and the accounting allocator are shared by threads |

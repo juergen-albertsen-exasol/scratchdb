@@ -525,6 +525,8 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
             const e = schema.findTable(ip.table.name) orelse return d.fail(.internal, "table \"{s}\" vanished", .{ip.table.name});
             return countResult(result, try insertRows(tx, part, schema.id, e, exec_env, &ip.plan, d));
         },
+        .delete => |del| return changeStatement(tx, try plan.binder.bindDelete(a, env, text, del, d), .delete, exec_env, d, result),
+        .update => |up| return changeStatement(tx, try plan.binder.bindUpdate(a, env, text, up, d), .update, exec_env, d, result),
         .copy => |c| return countResult(result, try copyTo(a, gpa, env, exec_env, text, c, d)),
         else => {},
     }
@@ -669,6 +671,65 @@ fn insertRows(tx: *Transaction, part: *Part, schema_id: u64, e: catalog.TableEnt
     defer v.release(gpa);
     tx.setWork(part, try part.work.withEntry(gpa, schema_id, e.table.name, .{ .table = .{ .table = e.table, .version = v } }));
     return rows;
+}
+
+/// `DELETE` or `UPDATE`, bound (design D3 of delete-and-update): finds the
+/// target in the transaction, runs the plan, and returns the row count.
+fn changeStatement(tx: *Transaction, dp: plan.binder.DmlPlan, kind: exec.dml.Kind, env: exec.pipeline.Env, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+    const part = tx.partNamed(dp.table.catalog) orelse return d.fail(.internal, "catalog \"{s}\" vanished", .{dp.table.catalog});
+    try tx.writable(part, d);
+    const schema = part.work.schema(dp.table.schema) orelse return d.fail(.internal, "schema \"{s}\" vanished", .{dp.table.schema});
+    const e = schema.findTable(dp.table.name) orelse return d.fail(.internal, "table \"{s}\" vanished", .{dp.table.name});
+    return countResult(result, try changeRows(tx, part, schema.id, e, env, &dp, kind, d));
+}
+
+/// Runs a `DELETE` or `UPDATE` plan over the table entry `e` of the schema
+/// `schema_id` in `tx`'s snapshot (design D3, D5, D6 of delete-and-update):
+/// collects the changed rows, builds the next version, rebuilds the keys
+/// when rows were removed or a key column assigned, and puts the version
+/// into a new working snapshot. Nothing changes on failure, nor when no
+/// row matched. Returns the row count.
+fn changeRows(tx: *Transaction, part: *Part, schema_id: u64, e: catalog.TableEntry, env: exec.pipeline.Env, dp: *const plan.binder.DmlPlan, kind: exec.dml.Kind, d: *types.Diagnostic) error{ Sql, OutOfMemory }!u64 {
+    const gpa = tx.gpa;
+    const t = e.table;
+    var m = try exec.dml.Dml.begin(gpa, t, e.version, kind);
+    defer m.deinit();
+    try m.run(env, &dp.plan, d);
+    const changed = try m.finish();
+    const v = changed.version orelse return 0;
+    defer v.release(gpa);
+    const rebuild = t.keys.len > 0 and (kind == .delete or assignsKey(t, dp.assigned));
+    var indexes: []exec.hash.GroupTable = &.{};
+    defer gpa.free(indexes);
+    var own_indexes = false;
+    defer if (own_indexes) for (indexes) |*index| index.deinit();
+    if (rebuild) {
+        indexes = try gpa.alloc(exec.hash.GroupTable, t.keys.len);
+        if (try exec.table.buildKeys(gpa, t, v, indexes)) |dup| {
+            const key = &t.keys[dup.key];
+            const columns = try d.arena.alloc(exec.vector.Vector, key.columns.len);
+            for (columns, key.columns) |*c, col| c.* = dup.segment.columns[col];
+            return exec.insert.duplicate(d, t, key, columns, dup.row, env.time_zone);
+        }
+        own_indexes = true;
+    }
+    const next = try part.work.withEntry(gpa, schema_id, t.name, .{ .table = .{ .table = t, .version = v } });
+    errdefer next.release(gpa);
+    if (rebuild) {
+        // Swaps the indexes in; `indexes` then holds freed ones.
+        try tx.setKeys(t, indexes);
+        own_indexes = false;
+    }
+    tx.setWork(part, next);
+    return changed.rows;
+}
+
+/// Whether an `UPDATE` assigns a column of one of `t`'s keys.
+fn assignsKey(t: *const exec.table.Table, assigned: []const bool) bool {
+    for (t.keys) |k| {
+        for (k.columns) |c| if (assigned[c]) return true;
+    }
+    return false;
 }
 
 /// The schema a table's or view's qualified name points to, for a
@@ -1803,6 +1864,93 @@ test "Tables survive checkpoints and later commits; a checkpoint empties the log
     try expectOk(&p.s, "CHECKPOINT");
     const names = try listing(a, &t, "db/tables/public");
     try testing.expect(std.mem.indexOf(u8, names, "u-2") != null);
+}
+
+/// Fields of the current Iceberg snapshot of the table at `sub` of `t`'s
+/// temporary directory, as `key=value` joined by spaces.
+fn snapshotSummary(a: std.mem.Allocator, t: *DataDir, sub: []const u8, keys: []const []const u8) ![]const u8 {
+    var d: types.Diagnostic = .{ .arena = a };
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/{s}", .{ t.tmp.sub_path, sub });
+    const version = try iceberg_mod.table.newestVersion(testing.io, a, dir, &d);
+    var parts: std.ArrayList([]const u8) = .empty;
+    for (keys) |k| {
+        const v = try iceberg_mod.table.summaryField(testing.io, a, dir, version, k, &d) orelse "(none)";
+        try parts.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ k, v }));
+    }
+    return std.mem.join(a, " ", parts.items);
+}
+
+const file_counts = [_][]const u8{ "operation", "added-data-files", "deleted-data-files", "total-data-files" };
+
+test "Checkpoints after deletes and updates; a table emptied by DELETE (delete-and-update)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(false);
+        try expectOk(&p.s, "CREATE TABLE t (id INTEGER, v VARCHAR)");
+        try expectOk(&p.s, "INSERT INTO t VALUES (1, 'a'), (2, 'b')");
+        try expectOk(&p.s, "CHECKPOINT");
+        const sub = try tableSub(a, &t, "t");
+        try testing.expectEqualStrings("operation=append added-data-files=1 deleted-data-files=0 total-data-files=1", try snapshotSummary(a, &t, sub, &file_counts));
+        try expectOk(&p.s, "INSERT INTO t VALUES (3, 'c'), (4, 'd')");
+        try expectOk(&p.s, "CHECKPOINT");
+        try testing.expectEqualStrings("operation=append added-data-files=1 deleted-data-files=0 total-data-files=2", try snapshotSummary(a, &t, sub, &file_counts));
+        // The first file holds no changed row: kept; the second one is
+        // written again with the changed row.
+        try expectOk(&p.s, "UPDATE t SET v = 'C' WHERE id = 3");
+        try expectOk(&p.s, "CHECKPOINT");
+        try testing.expectEqualStrings("operation=overwrite added-data-files=1 deleted-data-files=1 total-data-files=2", try snapshotSummary(a, &t, sub, &file_counts));
+        // A deleted first row: no file kept.
+        try expectOk(&p.s, "DELETE FROM t WHERE id = 1");
+        try expectOk(&p.s, "CHECKPOINT");
+        try testing.expectEqualStrings("operation=overwrite added-data-files=1 deleted-data-files=2 total-data-files=1", try snapshotSummary(a, &t, sub, &file_counts));
+        // Nothing changed: no new snapshot.
+        try expectOk(&p.s, "UPDATE t SET v = 'x' WHERE false");
+        try expectOk(&p.s, "CHECKPOINT");
+        try testing.expectEqualStrings("operation=overwrite added-data-files=1 deleted-data-files=2 total-data-files=1", try snapshotSummary(a, &t, sub, &file_counts));
+
+        try expectOk(&p.s, "CREATE TABLE e (a INTEGER)");
+        try expectOk(&p.s, "INSERT INTO e VALUES (1)");
+        try expectOk(&p.s, "CHECKPOINT");
+        try expectOk(&p.s, "DELETE FROM e");
+        try expectOk(&p.s, "CHECKPOINT");
+        try testing.expectEqualStrings("operation=delete added-data-files=0 deleted-data-files=1 total-data-files=0", try snapshotSummary(a, &t, try tableSub(a, &t, "e"), &file_counts));
+    }
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    try expectText(&p.s, "SELECT string_agg(id || v, ',') FROM t", "2b,3C,4d");
+    try expectText(&p.s, "SELECT count(*) FROM e", "0");
+}
+
+test "Deletes and updates survive a restart without a checkpoint (delete-and-update)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(true);
+        try expectOk(&p.s, "CREATE TABLE t (id INTEGER PRIMARY KEY, v VARCHAR)");
+        try expectOk(&p.s, "INSERT INTO t SELECT i, 'v' || i FROM (WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 5000) SELECT i FROM r)");
+        try expectOk(&p.s, "DELETE FROM t WHERE id % 1000 = 0");
+        try expectOk(&p.s, "UPDATE t SET v = 'changed' WHERE id IN (1, 2500, 4999)");
+        try expectOk(&p.s, "DELETE FROM t WHERE id = 3");
+    }
+    // Only the log holds the table.
+    try testing.expectError(error.FileNotFound, t.tmp.dir.statFile(testing.io, "db/scratchdb.catalog", .{}));
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    try expectText(&p.s, "SELECT count(*) || ',' || sum(id) FROM t", "4994,12487497");
+    try expectText(&p.s, "SELECT string_agg(id::VARCHAR, ',' ORDER BY id) FROM t WHERE v = 'changed'", "1,2500,4999");
+    try expectText(&p.s, "SELECT string_agg(id::VARCHAR, ',') FROM (SELECT id FROM t LIMIT 3)", "1,2,4");
+    try expectOk(&p.s, "INSERT INTO t VALUES (1000, 'again')");
+    try expectFailure(&p.s, "INSERT INTO t VALUES (1, 'dup')", .constraint, "duplicate key");
 }
 
 test "Automatic checkpoints" {

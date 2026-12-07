@@ -298,7 +298,9 @@ pub const MergeResult = union(enum) {
 /// transactions), or names the first change that a commit made after
 /// `base` conflicts with. Changes are found by comparing `base` and `work`:
 /// schemas by identity, entries by name. Rows a transaction inserted into
-/// a table that others inserted into meanwhile are copied after theirs.
+/// a table that others inserted into meanwhile are copied after theirs;
+/// rows others inserted into a table the transaction deleted from or
+/// updated are copied after its rows (design D7 of delete-and-update).
 pub fn merge(gpa: std.mem.Allocator, base: *const Snapshot, work: *const Snapshot, current: *const Snapshot) error{OutOfMemory}!MergeResult {
     if (validate(base, work, current)) |conflict| return .{ .conflict = conflict };
     var result = try Snapshot.create(gpa, current.schemas);
@@ -326,14 +328,20 @@ pub fn merge(gpa: std.mem.Allocator, base: *const Snapshot, work: *const Snapsho
             };
             if (be.same(we)) continue;
             if (be.sameObject(we) and we == .table) {
-                // Rows inserted: onto the rows committed meanwhile.
                 const ce = s.find(we.name()).?.table;
                 if (ce.version == be.table.version) {
                     try replaceEntry(gpa, &s, we.name(), we);
                 } else {
                     const types = try we.table.table.columnTypes(gpa);
                     defer gpa.free(types);
-                    const v = try table.rebase(gpa, ce.version, we.table.version, be.table.version.rows, types);
+                    // Rows inserted: onto the rows committed meanwhile.
+                    // Rows deleted or updated (design D7 of
+                    // delete-and-update): followed by the rows others
+                    // appended meanwhile.
+                    const v = if (table.appended(be.table.version, we.table.version))
+                        try table.rebase(gpa, ce.version, we.table.version, be.table.version.rows, types)
+                    else
+                        try table.rebase(gpa, we.table.version, ce.version, be.table.version.rows, types);
                     defer v.release(gpa);
                     try replaceEntry(gpa, &s, we.name(), .{ .table = .{ .table = we.table.table, .version = v } });
                 }
@@ -394,8 +402,12 @@ fn validate(base: *const Snapshot, work: *const Snapshot, current: *const Snapsh
             if (be.same(we)) continue;
             const cur = ce orelse return entryConflict(w, be);
             if (be.sameObject(we)) {
-                // Rows inserted: the table must still be there.
+                // Rows changed: the table must still be there.
                 if (!be.sameObject(cur)) return entryConflict(w, be);
+                // Rows deleted or updated: others may only have appended
+                // rows meanwhile (design D7 of delete-and-update).
+                if (we == .table and !table.appended(be.table.version, we.table.version) and
+                    !table.appended(be.table.version, cur.table.version)) return entryConflict(w, be);
             } else {
                 // Replaced: unchanged meanwhile, rows included.
                 if (!be.same(cur)) return entryConflict(w, be);
@@ -583,6 +595,16 @@ fn insertT(gpa: std.mem.Allocator, snap: *Snapshot) !*Snapshot {
 fn insertX(gpa: std.mem.Allocator, snap: *Snapshot) !*Snapshot {
     return withRows(gpa, snap, 1, "x", 100, 2);
 }
+/// Deletes `t`'s first row (a rewrite: its segment is copied).
+fn deleteT(gpa: std.mem.Allocator, snap: *Snapshot) !*Snapshot {
+    const e = snap.schemaById(public_id).?.findTable("t").?;
+    var r = table.Rewrite.init(gpa, &.{ .integer, .varchar });
+    defer r.deinit();
+    try r.keep(e.version, 1, e.version.rows - 1);
+    const v = try r.finish();
+    defer v.release(gpa);
+    return put(gpa, snap, public_id, "t", .{ .table = .{ .table = e.table, .version = v } });
+}
 fn dropT(gpa: std.mem.Allocator, snap: *Snapshot) !*Snapshot {
     return put(gpa, snap, public_id, "t", null);
 }
@@ -642,6 +664,15 @@ test "merge: every conflict rule, and changes that combine" {
         // Replace or drop a table others inserted into meanwhile.
         .{ .mine = &.{dropT}, .theirs = &.{insertT}, .conflict = "t" },
         .{ .mine = &.{replaceT}, .theirs = &.{insertT}, .conflict = "t" },
+        // Rewrites (DELETE, UPDATE): two of one table conflict; a rewrite
+        // and inserts combine; drops conflict as with inserts.
+        .{ .mine = &.{deleteT}, .theirs = &.{deleteT}, .conflict = "t" },
+        .{ .mine = &.{deleteT}, .theirs = &.{insertT}, .conflict = "" },
+        .{ .mine = &.{insertT}, .theirs = &.{deleteT}, .conflict = "" },
+        .{ .mine = &.{ insertT, deleteT }, .theirs = &.{insertT}, .conflict = "" },
+        .{ .mine = &.{deleteT}, .theirs = &.{dropT}, .conflict = "t" },
+        .{ .mine = &.{dropT}, .theirs = &.{deleteT}, .conflict = "t" },
+        .{ .mine = &.{deleteT}, .theirs = &.{replaceT}, .conflict = "t" },
         // Views.
         .{ .mine = &.{dropV}, .theirs = &.{dropV}, .conflict = "v" },
         // Changes in a schema dropped meanwhile, and dropping a schema
@@ -733,4 +764,56 @@ test "merge: a table only this transaction inserted into keeps its version" {
     const t = merged.?.schema("public").?.findTable("t").?;
     try testing.expect(t.version == work.schema("public").?.findTable("t").?.version);
     try testing.expect(merged.?.schema("s") == current.schema("s"));
+}
+
+test "merge: a rewrite onto rows appended meanwhile, and an append onto a rewrite" {
+    const gpa = testing.allocator;
+    const base = try testBase(gpa);
+    defer base.release(gpa);
+    {
+        // Mine deletes row 0; others appended 50, 51 meanwhile.
+        var work = base;
+        work.retain();
+        defer work.release(gpa);
+        work = try deleteT(gpa, work);
+        var current = base;
+        current.retain();
+        defer current.release(gpa);
+        current = try withRows(gpa, current, public_id, "t", 50, 2);
+        var merged: ?*Snapshot = null;
+        defer if (merged) |m| m.release(gpa);
+        try testing.expectEqualStrings("", try mergeName(gpa, base, work, current, &merged));
+        const t = merged.?.schema("public").?.findTable("t").?;
+        try testing.expectEqual(4, t.version.rows);
+        var k: u32 = 0;
+        for (t.version.segments) |seg| {
+            for (0..seg.len) |i| {
+                try testing.expectEqual(([_]i32{ 1, 2, 50, 51 })[k], seg.columns[0].get(@intCast(i)).int);
+                k += 1;
+            }
+        }
+    }
+    {
+        // Mine appends 100, 101; others deleted row 0 meanwhile.
+        var work = base;
+        work.retain();
+        defer work.release(gpa);
+        work = try insertT(gpa, work);
+        var current = base;
+        current.retain();
+        defer current.release(gpa);
+        current = try deleteT(gpa, current);
+        var merged: ?*Snapshot = null;
+        defer if (merged) |m| m.release(gpa);
+        try testing.expectEqualStrings("", try mergeName(gpa, base, work, current, &merged));
+        const t = merged.?.schema("public").?.findTable("t").?;
+        try testing.expectEqual(4, t.version.rows);
+        var k: u32 = 0;
+        for (t.version.segments) |seg| {
+            for (0..seg.len) |i| {
+                try testing.expectEqual(([_]i32{ 1, 2, 100, 101 })[k], seg.columns[0].get(@intCast(i)).int);
+                k += 1;
+            }
+        }
+    }
 }

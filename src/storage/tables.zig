@@ -81,13 +81,49 @@ pub const Stored = struct {
     /// The Iceberg metadata version.
     version: u32,
     rows: u64,
+    /// The segments of the version written, in memory only (design D10 of
+    /// delete-and-update); owned by the directory.
+    layout: []const Piece = &.{},
 };
 
-/// Writes `t`'s rows of `version` after `prev.rows` into its Iceberg
-/// table at `location` (created when `prev` is null) with a snapshot
-/// marked with `commit`; returns the new metadata version. `name` names
-/// the table in messages.
-pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []const u8, prev: ?Stored, t: *const Table, version: *const Version, commit: u64, name: []const u8, d: *Diagnostic) Error!u32 {
+/// A segment as `Stored.layout` remembers it.
+pub const Piece = struct { lineage: u64, len: u32 };
+
+/// The layout of `v`'s segments (owned by the caller).
+pub fn layoutOf(gpa: std.mem.Allocator, v: *const Version) error{OutOfMemory}![]Piece {
+    const out = try gpa.alloc(Piece, v.segments.len);
+    for (out, v.segments) |*o, seg| o.* = .{ .lineage = seg.lineage, .len = seg.len };
+    return out;
+}
+
+/// How many first rows of the version that `layout` describes are the
+/// first rows of `v` (design D4, D10 of delete-and-update): as
+/// `exec.table.unchangedPrefix`, by lineage alone, since a segment of one
+/// lineage and length holds the same rows.
+pub fn unchangedRows(layout: []const Piece, v: *const Version) u64 {
+    var rows: u64 = 0;
+    for (layout, 0..) |piece, i| {
+        if (i >= v.segments.len) break;
+        const seg = v.segments[i];
+        if (seg.lineage == piece.lineage and seg.len == piece.len) {
+            rows += piece.len;
+            continue;
+        }
+        rows += exec.table.sharedRows(piece.lineage, piece.len, seg);
+        break;
+    }
+    return rows;
+}
+
+/// Writes `t`'s rows of `version` into its Iceberg table at `location`
+/// (created when `prev` is null) with a snapshot marked with `commit`;
+/// returns the new metadata version. `unchanged` is how many of the
+/// stored rows `version` still has first: all of them, and the rows after
+/// `prev.rows` are appended; fewer, and the data files from the first one
+/// holding a changed row on are replaced by one file of the rows from its
+/// start on (design D10 of delete-and-update). `name` names the table in
+/// messages.
+pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []const u8, prev: ?Stored, unchanged: u64, t: *const Table, version: *const Version, commit: u64, name: []const u8, d: *Diagnostic) Error!u32 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -109,13 +145,35 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []c
         break :blk try iceberg.Table.createWith(gpa, io, dir, columns, &properties, d);
     };
     defer ice.deinit();
-    const from: u64 = if (prev) |p| p.rows else 0;
-    if (version.rows <= from) return ice.version;
-    const file = try writeDataFile(gpa, io, a, &ice, t, version, from, d);
+    var from: u64 = if (prev) |p| p.rows else 0;
+    var remove: std.ArrayList([]const u8) = .empty;
+    if (prev != null and unchanged < from) {
+        // Keep the files that end within the unchanged rows, in the order
+        // of their rows; replace the others.
+        const files = try a.dupe(iceberg.table.DataFile, ice.files);
+        std.sort.insertion(iceberg.table.DataFile, files, {}, struct {
+            fn lt(_: void, x: iceberg.table.DataFile, y: iceberg.table.DataFile) bool {
+                return x.sequence_number < y.sequence_number;
+            }
+        }.lt);
+        var start: u64 = 0;
+        for (files) |f| {
+            const end = start + @as(u64, @intCast(f.record_count));
+            if (end <= unchanged and remove.items.len == 0) {
+                start = end;
+                continue;
+            }
+            try remove.append(a, f.location);
+        }
+        from = start;
+    } else if (version.rows <= from) return ice.version;
+    const file: ?iceberg.table.NewFile = if (version.rows > from) try writeDataFile(gpa, io, a, &ice, t, version, from, d) else null;
     const summary = [_]iceberg.table.Property{.{ .key = commit_field, .value = try std.fmt.allocPrint(a, "{d}", .{commit}) }};
-    ice.commit(.{ .operation = .append, .add = &.{file}, .summary = &summary, .retry = false, .keep_snapshots = kept_versions }, d) catch |err| {
+    const operation: iceberg.table.Operation = if (remove.items.len == 0) .append else if (file != null) .overwrite else .delete;
+    const add: []const iceberg.table.NewFile = if (file) |*f| f[0..1] else &.{};
+    ice.commit(.{ .operation = operation, .add = add, .remove = remove.items, .summary = &summary, .retry = false, .keep_snapshots = kept_versions }, d) catch |err| {
         // The data file is no snapshot's.
-        std.Io.Dir.cwd().deleteFile(io, file.path) catch {};
+        if (file) |f| std.Io.Dir.cwd().deleteFile(io, f.path) catch {};
         if (err == error.Sql and d.category == .conflict) return changedByOthers(d, name, ice.version + 1);
         return err;
     };

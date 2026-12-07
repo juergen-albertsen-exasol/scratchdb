@@ -297,6 +297,86 @@ test "A failed write is not committed; a failed cut-back breaks the log" {
     try testing.expectEqualStrings("2\n", try db.rows(f.arena(), "t"));
 }
 
+/// A part of a rewritten version: rows of the current one, or a new row.
+const Part = union(enum) { keep: [2]u64, value: i64 };
+
+/// The current snapshot with table `name` made of `parts`: a `DELETE` or
+/// `UPDATE` result.
+fn rewritten(db: *Db, name: []const u8, parts: []const Part) !*Snapshot {
+    const e = db.current.schemaById(catalog.public_id).?.findTable(name).?;
+    var r = exec.table.Rewrite.init(gpa, &.{.integer});
+    defer r.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    for (parts) |part| switch (part) {
+        .keep => |k| try r.keep(e.version, k[0], k[1]),
+        .value => |x| {
+            var col = try Vector.init(arena_state.allocator(), .integer, 1);
+            try col.set(arena_state.allocator(), 0, .{ .int = x });
+            try r.copy(&.{col}, 0, 1);
+        },
+    };
+    const v = try r.finish();
+    defer v.release(gpa);
+    return db.current.withEntry(gpa, catalog.public_id, name, .{ .table = .{ .table = e.table, .version = v } });
+}
+
+test "rewrites (DELETE, UPDATE) replay in order, also after appends" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    {
+        var db = try f.open();
+        defer db.close();
+        try db.create("t", &int_column);
+        for (1..6) |i| try db.insertInt("t", @intCast(i));
+        // DELETE of 2; 4 updated to 40; DELETE of 1 and 3; then an INSERT.
+        try db.commit(try rewritten(&db, "t", &.{ .{ .keep = .{ 0, 1 } }, .{ .keep = .{ 2, 3 } } }));
+        try db.commit(try rewritten(&db, "t", &.{ .{ .keep = .{ 0, 2 } }, .{ .value = 40 }, .{ .keep = .{ 3, 1 } } }));
+        try db.commit(try rewritten(&db, "t", &.{.{ .keep = .{ 2, 2 } }}));
+        try db.insertInt("t", 6);
+        try testing.expectEqualStrings("40\n5\n6\n", try db.rows(f.arena(), "t"));
+    }
+    var db = try f.open();
+    defer db.close();
+    try testing.expectEqualStrings("40\n5\n6\n", try db.rows(f.arena(), "t"));
+}
+
+test "A rewrite that keeps rows its table does not have is damage" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    {
+        var db = try f.open();
+        defer db.close();
+        try db.create("t", &int_column);
+        try db.insertInt("t", 1);
+        // `batch_size` more rows only in memory, never logged: the
+        // last one fills a segment of its own, which a rewrite keeping it
+        // shares, so the log says "keep row batch_size" of a table of one
+        // row.
+        const n: u32 = exec.vector.batch_size;
+        const e = db.current.schemaById(catalog.public_id).?.findTable("t").?;
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        var col = try Vector.init(arena_state.allocator(), .integer, n);
+        for (0..n) |i| try col.set(arena_state.allocator(), @intCast(i), .{ .int = @intCast(i + 2) });
+        var columns = [_]Vector{col};
+        var ins = try exec.insert.Insert.begin(gpa, e.table, e.version, null);
+        defer ins.deinit();
+        try ins.add(&.{ .len = n, .columns = &columns }, db.d);
+        const v = try ins.finish();
+        defer v.release(gpa);
+        const unlogged = try db.current.withEntry(gpa, catalog.public_id, "t", .{ .table = .{ .table = e.table, .version = v } });
+        db.current.release(gpa);
+        db.current = unlogged;
+        try db.commit(try rewritten(&db, "t", &.{.{ .keep = .{ n, 1 } }}));
+        // A later record, so the damaged one is not the torn tail.
+        try db.insertInt("t", 4);
+    }
+    try f.expectDamaged("keeps rows");
+}
+
 // Fuzzing -----------------------------------------------------------------
 
 /// Three rows of a column of every type, NULLs, empty strings and lists

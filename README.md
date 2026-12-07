@@ -223,6 +223,40 @@ Error [constraint]: duplicate key (id) = (3) violates the PRIMARY KEY constraint
 scratchdb> CREATE TABLE people AS SELECT * FROM 'testdata/people.parquet';
 ```
 
+`DELETE FROM name [[AS] alias] [USING items] [WHERE condition]` removes
+rows, and `UPDATE name [[AS] alias] SET column = {value | DEFAULT}, ...
+[FROM items] [WHERE condition]` changes them; both return the number of
+rows they removed or changed as `count`. `USING` and `FROM` join other
+tables, views or queries to choose the rows (and, for `UPDATE`, to supply
+values); an `UPDATE` that matches one row with several `FROM` rows fails.
+New values convert as in `INSERT`, and keys and `NOT NULL` are checked
+for the statement as a whole, so `UPDATE t SET id = id + 1` works on a
+key. Two transactions that both delete or update rows of one table
+conflict at the later `COMMIT`; rows others inserted meanwhile are kept.
+
+```
+scratchdb> CREATE TABLE price_changes (id INTEGER, price DECIMAL(10,2));
+scratchdb> INSERT INTO price_changes VALUES (1, 1.75), (3, 5);
+scratchdb> UPDATE items SET price = c.price FROM price_changes AS c WHERE items.id = c.id;
++-------+
+| count |
++-------+
+|     2 |
++-------+
+
+scratchdb> DELETE FROM items WHERE name = 'ink';
+scratchdb> SELECT * FROM items ORDER BY id;
++----+-------+-------+
+| id | name  | price |
++----+-------+-------+
+|  1 | pen   |  1.75 |
+|  3 | paper |  5.00 |
++----+-------+-------+
+
+scratchdb> UPDATE items SET id = 3 WHERE id = 1;
+Error [constraint]: duplicate key (id) = (3) violates the PRIMARY KEY constraint of table "items"
+```
+
 Tables and views live in schemas of the one catalog `scratchdb`; all
 sessions of a process share them. Unqualified names mean the default
 schema `public`, which cannot be dropped; names may be qualified
@@ -266,7 +300,8 @@ every statement commits on its own. A transaction reads the tables,
 views and schemas as they were at its `BEGIN`, plus its own changes
 (snapshot isolation), and `CREATE`/`DROP` are part of it. Inserts from
 concurrent transactions never conflict, except on a duplicate key; other
-clashes, such as two transactions creating the same table, fail the later
+clashes, such as two transactions deleting or updating rows of one table
+or creating the same table, fail the later
 `COMMIT` with `Error [conflict]`, and the transaction can be retried. A
 statement that fails inside a transaction undoes only itself. `SET` and
 `LOAD` are not undone by `ROLLBACK`, and a session that ends with a

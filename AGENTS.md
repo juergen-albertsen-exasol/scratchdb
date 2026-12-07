@@ -278,7 +278,7 @@ src/parquet/          # Parquet reader and writer: Thrift compact protocol (read
 src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, table metadata, commits that create the next metadata file atomically (imports: types, parquet)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink, and the sink of `COPY TO` (CSV, JSON, Parquet) (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink, the sink of `DELETE` and `UPDATE` (row positions, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes and rows, replay at startup, checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator, transactions, extension loader, settings (SET/SHOW/RESET), the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
@@ -501,9 +501,9 @@ from an older version (`--base N`); after each step scratchdb, pyiceberg
 fail with `conflict`, and pyiceberg must plan one of three files for a
 filter; then pyiceberg writes a table through a SQLite catalog (appends,
 a delete) and scratchdb must read it as pyiceberg does; finally the CLI
-checkpoints a data directory (`CREATE TABLE ... AS`, `INSERT`,
-`CHECKPOINT`) and pyiceberg and DuckDB must read its table as scratchdb
-does. A case is a step and a reader. A new suite is a function in `SUITES` plus its
+checkpoints a data directory (`CREATE TABLE ... AS`, `INSERT`, `UPDATE`,
+`DELETE`, `CHECKPOINT`) and pyiceberg and DuckDB must read its table as
+scratchdb does. A case is a step and a reader. A new suite is a function in `SUITES` plus its
 known-failures file, named in the step's `design.md`.
 
 **Pending scenarios.** The `.slt` files were written ahead of the engine, so some
@@ -1351,6 +1351,45 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    transaction's parts first, so a transaction keeps reading a catalog
    detached under it. `TableInfo`/`ViewInfo` carry the catalog's name;
    `ViewKey` compares catalog, schema and name.
+17. `DELETE` and `UPDATE` (`table-storage`, change `delete-and-update`):
+   the parser reads `ast.Delete` (`USING` items) and `ast.Update`
+   (`SET` assignments, a null value for `DEFAULT`; `FROM` items); a SET
+   column is a bare name (`SET t.a` is a `syntax` error), and an alias is
+   read only when the next word is not `set`. `Binder.dml` binds both as
+   a query over the target table (never a view) with
+   `positions_target` set, so the target's scan
+   (`bound.TableScan.positions`) adds a nameless `BIGINT` column of row
+   positions (`pipeline.pushWithPositions`), followed by the `USING`/`FROM`
+   items as a `FROM` list and `WHERE` with join pushdown; the projections
+   are the position, then for `UPDATE` each column's new value
+   (`assignConversion`, a default through `insertDefaults`, or the column
+   itself). `exec/dml.zig`'s `Dml` collects positions (and new rows,
+   checking `NOT NULL`), sorts them in `finish` (a repeated position:
+   counted once by `DELETE`, an `execution` error for `UPDATE`) and builds
+   the next version with `table.Rewrite`: untouched segments shared, the
+   rows of touched ones copied, order kept. No row matched: the version
+   stays (`count` 0). `session.changeRows` then rebuilds the key indexes
+   over the new version (`table.buildKeys`; a duplicate is `constraint`)
+   when the table has keys and rows went away or a key column was
+   assigned, and `transaction.setKeys` hands them to the transaction:
+   private keys in mode `full` replace the committed indexes at commit,
+   after taking the rows others appended meanwhile (`mergeKeys`;
+   `Commit.swaps`, undone by `Commit.undo`); a table the transaction
+   created gets them directly. Segment `lineage` (a process-wide
+   counter; `Built.room`'s refilled copy keeps it) and `Segment.prefix`
+   (a fresh segment that `Rewrite.copyRows` starts with an old segment's
+   first rows) make `table.sharedRows`/`unchangedPrefix`/`appended`, which
+   tell whether a version only grew: `catalog.merge` combines a rewrite
+   with rows others appended (and an append onto a rewrite) and
+   `validate` makes two rewrites of a table a `conflict`; `changes.compute`
+   logs a version that did not only grow as `rewrite` (tag 7: `keep`
+   runs of old row positions and `rows` runs of new rows, `runsOf`),
+   which replay applies with `Rewrite` and rebuilt keys (runs outside the
+   old version are damage); `Stored.layout` (per segment lineage and
+   length of what the last checkpoint wrote, in memory, set at opening)
+   gives `tables.unchangedRows`, and `tables.write` keeps the data files
+   that end before it and writes the rest as one file in an `overwrite`
+   (or `delete`) snapshot.
 
 Pitfalls:
 

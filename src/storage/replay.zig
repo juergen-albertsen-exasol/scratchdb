@@ -4,6 +4,8 @@
 //! builders the DDL uses; tables are created with their logged identity
 //! and marked committed; rows go through the insert sink, which refills a
 //! partly filled last segment and adds the keys to the table's indexes.
+//! A rewrite (design D8 of delete-and-update) builds the table's next
+//! version from runs of its rows and new rows, then rebuilds its keys.
 //!
 //! Whatever does not fit is damage: an unknown tag, a length beyond the
 //! payload, an identity or name that names nothing (or is taken), a
@@ -184,6 +186,7 @@ const State = struct {
                 st.set(try st.snap.withEntry(gpa, s.id, e.name(), null));
             },
             .insert => try st.insert(dec, a),
+            .rewrite => try st.rewrite(dec, a),
         }
     }
 
@@ -230,6 +233,55 @@ const State = struct {
             for (s.entries) |e| if (e == .table and e.table.table.id == id) return .{ .schema = s.id, .entry = e.table };
         }
         return null;
+    }
+
+    fn rewrite(st: *State, dec: *Decoder, a: std.mem.Allocator) Error!void {
+        const gpa = st.gpa;
+        const found = st.findTable(try dec.int(u64)) orelse return st.bad("rewrites a table that does not exist");
+        const t = found.entry.table;
+        const old = found.entry.version;
+        const column_types = try t.columnTypes(a);
+        var rw = exec.table.Rewrite.init(gpa, column_types);
+        defer rw.deinit();
+        var chunk_arena = std.heap.ArenaAllocator.init(gpa);
+        defer chunk_arena.deinit();
+        // A run takes at least its kind and a count.
+        const n = try dec.count(u32, 9);
+        for (0..n) |_| switch (try dec.int(u8)) {
+            0 => {
+                const first = try dec.int(u64);
+                const count = try dec.int(u64);
+                if (count == 0 or first > old.rows or count > old.rows - first) return st.bad("keeps rows its table does not have");
+                try rw.keep(old, first, count);
+            },
+            1 => {
+                var rows = try dec.int(u64);
+                if (rows == 0) return st.bad("adds no rows");
+                while (rows > 0) {
+                    defer _ = chunk_arena.reset(.retain_capacity);
+                    const batch = try dec.chunk(chunk_arena.allocator(), column_types, @intCast(@min(rows, batch_size)));
+                    if (batch.len == 0) return st.bad("holds an empty chunk");
+                    for (t.columns, batch.columns) |c, *v| {
+                        if (!c.not_null) continue;
+                        for (0..batch.len) |r| if (!v.isValid(@intCast(r))) return st.bad("breaks a constraint of its table");
+                    }
+                    try rw.copy(batch.columns, 0, batch.len);
+                    rows -= batch.len;
+                }
+            },
+            else => return st.bad("holds an unknown run"),
+        };
+        const v = try rw.finish();
+        defer v.release(gpa);
+        if (t.keys.len > 0) {
+            const indexes = try a.alloc(exec.hash.GroupTable, t.keys.len);
+            if (try exec.table.buildKeys(gpa, t, v, indexes) != null) return st.bad("breaks a constraint of its table");
+            for (t.keys, indexes) |*k, *index| {
+                std.mem.swap(exec.hash.GroupTable, &k.index, index);
+                index.deinit();
+            }
+        }
+        st.set(try st.snap.withEntry(gpa, found.schema, t.name, .{ .table = .{ .table = t, .version = v } }));
     }
 
     fn insert(st: *State, dec: *Decoder, a: std.mem.Allocator) Error!void {

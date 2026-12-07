@@ -96,7 +96,8 @@ commits returns. The commit may be an autocommitted statement or `COMMIT`.
 The changes are:
 - schemas, tables and views created, replaced (`CREATE OR REPLACE`) or
   dropped (`DROP ... CASCADE` included);
-- rows inserted by `INSERT` and `CREATE TABLE ... AS`.
+- rows inserted by `INSERT` and `CREATE TABLE ... AS`;
+- rows deleted by `DELETE` and changed by `UPDATE`.
 
 A commit is durable as a whole: after a crash, a database SHALL hold all of
 a commit's changes or none of them. A transaction that rolls back, a
@@ -107,7 +108,8 @@ types, `NOT NULL`, defaults, `PRIMARY KEY` and `UNIQUE` keys, rows), and
 views (query text and column list). Values of every type the `sql-types`
 spec defines SHALL come back equal, NULLs included. Constraints SHALL
 hold across the restart: a key inserted before it conflicts with the same
-key after it.
+key after it, and a key deleted or changed before it is free after it.
+Each table's rows SHALL come back in the order they had.
 
 Syncing SHALL use the operating system's `fsync` (decided 2026-12-07, as
 DuckDB 2.0.1 and SQLite with its default `fullfsync` off, tested at about
@@ -159,6 +161,10 @@ files written by `COPY ... TO`, and statements that change nothing.
 #### Scenario: Settings and extensions are not restored
 - **WHEN** with a data directory, `SET TimeZone = 'Asia/Tokyo'` and `LOAD` of the test extension `hello` are executed, the database is closed and opened again, and `SHOW TimeZone` and `SELECT hello('x')` are executed
 - **THEN** `SHOW TimeZone` returns the database's default zone, and the select fails with category `binding` and a message containing `hello`
+
+#### Scenario: Deletes and updates survive a restart
+- **WHEN** with a data directory, `CREATE TABLE t (id INTEGER PRIMARY KEY, v VARCHAR)`, `INSERT INTO t SELECT i, 'v' || i FROM (WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 5000) SELECT i FROM r)`, `DELETE FROM t WHERE id % 1000 = 0`, `UPDATE t SET v = 'changed' WHERE id IN (1, 2500, 4999)` and `DELETE FROM t WHERE id = 3` are executed, the process stops (no checkpoint at close), the database is opened again, and `SELECT count(*), sum(id) FROM t`, `SELECT id, v FROM t WHERE v = 'changed' ORDER BY id` and `SELECT id FROM t LIMIT 3` are executed
+- **THEN** the results are `(4994, 12487497)`; `(1, 'changed')`, `(2500, 'changed')`, `(4999, 'changed')`; and `1`, `2`, `4` in this order; and afterwards `INSERT INTO t VALUES (1000, 'again')` succeeds and `INSERT INTO t VALUES (1, 'dup')` fails with category `constraint`
 
 ### Requirement: Recovery after a crash
 Opening a data directory SHALL replay its write-ahead log. A commit whose
@@ -253,7 +259,13 @@ than ASCII letters, digits, `_` and `-` written as `%` and two hex digits.
 The tables SHALL be unpartitioned, their data files Parquet with
 Iceberg field ids, compressed with Snappy (decided 2026-12-07; DuckDB
 writes Snappy by default, from documentation). Each checkpoint of a table
-that gained rows SHALL add one `append` snapshot.
+that only gained rows SHALL add one `append` snapshot with one data file.
+A checkpoint of a table that lost or changed rows (`DELETE`, `UPDATE`)
+SHALL keep the data files before the first one that holds such a row,
+and replace that file and every later one with one new data file holding
+the rows from that file's first row on, in one snapshot: `overwrite`, or
+`delete` when no rows are left to write (copy-on-write, decided
+2026-12-02; no Iceberg delete files). The rows SHALL keep their order.
 
 Columns SHALL be stored as the nearest Iceberg type: `TINYINT`,
 `SMALLINT` and `INTEGER` as `int`, `BIGINT` as `long`, `REAL` as
@@ -286,6 +298,18 @@ read the tables as of the last checkpoint; they SHALL NOT write them
 #### Scenario: Names that are no safe file names
 - **WHEN** with a data directory, `CREATE SCHEMA "a/b"`, `CREATE TABLE "a/b"."x:y" (n INTEGER)`, `INSERT INTO "a/b"."x:y" VALUES (1)` and `CHECKPOINT` are executed, the database is closed and opened again, and `SELECT n FROM "a/b"."x:y"` is executed
 - **THEN** the table's directory is `tables/a%2Fb/x%3Ay-<id>`, and the result is the single row `(1)`
+
+#### Scenario: Checkpoints after deletes and updates
+- **WHEN** with a data directory, `CREATE TABLE t (id INTEGER, v VARCHAR)`, `INSERT INTO t VALUES (1, 'a'), (2, 'b')`, `CHECKPOINT`, `INSERT INTO t VALUES (3, 'c'), (4, 'd')`, `CHECKPOINT`, `UPDATE t SET v = 'C' WHERE id = 3`, `CHECKPOINT`, `DELETE FROM t WHERE id = 1`, `CHECKPOINT` are executed, the database is closed and opened again, and `SELECT id, v FROM t` is executed
+- **THEN** the rows are `(2, 'b')`, `(3, 'C')`, `(4, 'd')` in this order; the third checkpoint's Iceberg snapshot is an `overwrite` that keeps the first data file, and the fourth an `overwrite` that keeps none
+
+#### Scenario: Checkpoint of a table emptied by DELETE
+- **WHEN** with a data directory, `CREATE TABLE t (a INTEGER)`, `INSERT INTO t VALUES (1)`, `CHECKPOINT`, `DELETE FROM t` and `CHECKPOINT` are executed, the database is closed and opened again, and `SELECT count(*) FROM t` is executed
+- **THEN** the count is `0` and the table's last Iceberg snapshot is a `delete` that lists no data files
+
+#### Scenario: Other tools read a table after deletes and updates
+- **WHEN** with a data directory, a table is created, filled, checkpointed, then changed by `UPDATE` and `DELETE`, and checkpointed again, and pyiceberg and DuckDB read its table directory
+- **THEN** both read the same rows as `SELECT * FROM` the table in scratchdb (checked by `zig build conformance -- iceberg`)
 
 ### Requirement: Interrupted and failed checkpoints
 A checkpoint cut off by a crash SHALL lose nothing: opening the directory

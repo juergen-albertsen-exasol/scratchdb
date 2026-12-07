@@ -260,3 +260,97 @@ query I
 SELECT n FROM "a/b"."x:y"
 ----
 1
+
+# Scenario: Checkpoints after deletes and updates (the snapshots'
+# operations and kept files: session tests in src/session/session.zig)
+load $__TEST_DIR__/rewrites
+
+statement ok
+CREATE TABLE t (id INTEGER, v VARCHAR)
+
+statement ok
+INSERT INTO t VALUES (1, 'a'), (2, 'b')
+
+statement ok
+CHECKPOINT
+
+statement ok
+INSERT INTO t VALUES (3, 'c'), (4, 'd')
+
+statement ok
+CHECKPOINT
+
+statement ok
+UPDATE t SET v = 'C' WHERE id = 3
+
+statement ok
+CHECKPOINT
+
+statement ok
+DELETE FROM t WHERE id = 1
+
+statement ok
+CHECKPOINT
+
+restart
+
+query IT
+SELECT id, v FROM t
+----
+2 b
+3 C
+4 d
+
+# Changes after the restart, on the loaded table, checkpointed at close.
+statement ok
+UPDATE t SET v = 'B' WHERE id = 2
+
+statement ok
+INSERT INTO t VALUES (5, 'e')
+
+statement ok
+DELETE FROM t WHERE id = 4
+
+restart
+
+query IT
+SELECT id, v FROM t
+----
+2 B
+3 C
+5 e
+
+# Scenario: Checkpoint of a table emptied by DELETE
+load $__TEST_DIR__/emptied
+
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement ok
+CHECKPOINT
+
+statement ok
+DELETE FROM t
+
+statement ok
+CHECKPOINT
+
+restart
+
+query I
+SELECT count(*) FROM t
+----
+0
+
+statement ok
+INSERT INTO t VALUES (2)
+
+restart
+
+query I
+SELECT a FROM t
+----
+2

@@ -20,6 +20,10 @@ const Vector = vector.Vector;
 const Batch = vector.Batch;
 const SqlType = types.SqlType;
 
+/// The source of lineages (design D4 of delete-and-update): unique in the
+/// process, so databases in one process never share one.
+var next_lineage: std.atomic.Value(u64) = .init(1);
+
 /// Up to `batch_size` rows, immutable once published.
 pub const Segment = struct {
     /// Owns the vectors, their strings and list elements.
@@ -27,11 +31,22 @@ pub const Segment = struct {
     len: u32,
     columns: []Vector,
     refs: u32 = 1,
+    /// Shared by a segment and the copies `Built.room` starts with its
+    /// rows (design D4 of delete-and-update): in committed history, two
+    /// segments of one lineage hold the same first rows, as many as the
+    /// shorter one has.
+    lineage: u64,
+    /// Set when the segment starts with the first rows of a segment of
+    /// another lineage (a `Rewrite` copying an old segment up to its
+    /// first changed row): those rows are the lineage's.
+    prefix: ?Prefix = null,
 
-    /// An empty segment with room for `batch_size` rows.
+    pub const Prefix = struct { lineage: u64, rows: u32 };
+
+    /// An empty segment with room for `batch_size` rows, of a new lineage.
     pub fn create(gpa: std.mem.Allocator, column_types: []const SqlType) error{OutOfMemory}!*Segment {
         const s = try gpa.create(Segment);
-        s.* = .{ .arena = .init(gpa), .len = 0, .columns = &.{} };
+        s.* = .{ .arena = .init(gpa), .len = 0, .columns = &.{}, .lineage = next_lineage.fetchAdd(1, .monotonic) };
         errdefer s.destroy(gpa);
         const a = s.arena.allocator();
         const columns = try a.alloc(Vector, column_types.len);
@@ -277,11 +292,185 @@ pub const Built = struct {
         if (b.segments.items.len == 1 and old.len > 0 and !old[old.len - 1].full()) {
             const last = old[old.len - 1];
             try seg.append(last.columns, 0, last.len);
+            seg.lineage = last.lineage;
+            seg.prefix = last.prefix;
             b.replaces_last = true;
         }
         return seg;
     }
 };
+
+/// How many first rows of `new` are those of a committed segment of
+/// `lineage` and `len` rows: as many as both have when `new` is of that
+/// lineage, the rows of its prefix when that is of it, else none.
+pub fn sharedRows(lineage: u64, len: u32, new: *const Segment) u32 {
+    if (new.lineage == lineage) return @min(len, new.len);
+    if (new.prefix) |p| if (p.lineage == lineage) return @min(len, p.rows);
+    return 0;
+}
+
+/// How many first rows of `old` are the first rows of `new` (design D4
+/// of delete-and-update), decided from segment identity and lineage: the
+/// same segment at the same place keeps its rows; at the first other
+/// segment, the rows it shares with the old one (`sharedRows`) end the
+/// walk.
+pub fn unchangedPrefix(old: *const Version, new: *const Version) u64 {
+    var rows: u64 = 0;
+    for (old.segments, 0..) |o, i| {
+        if (i >= new.segments.len) break;
+        const n = new.segments[i];
+        if (n == o) {
+            rows += o.len;
+            continue;
+        }
+        rows += sharedRows(o.lineage, o.len, n);
+        break;
+    }
+    return rows;
+}
+
+/// Whether `new` holds every row of `old` first: rows were only appended.
+pub fn appended(old: *const Version, new: *const Version) bool {
+    return unchangedPrefix(old, new) == old.rows;
+}
+
+/// Builds a version from whole segments, shared, and rows, copied into
+/// segments of its own that it fills before starting another (design D3,
+/// D8 of delete-and-update). Rows keep the order they are given in.
+pub const Rewrite = struct {
+    gpa: std.mem.Allocator,
+    column_types: []const SqlType,
+    segments: std.ArrayList(*Segment) = .empty,
+    /// The last segment, if it is one of ours with room.
+    open: ?*Segment = null,
+    /// The segment whose first rows `open` holds so far (its `prefix`).
+    prefix_of: ?*const Segment = null,
+
+    pub fn init(gpa: std.mem.Allocator, column_types: []const SqlType) Rewrite {
+        return .{ .gpa = gpa, .column_types = column_types };
+    }
+
+    pub fn deinit(r: *Rewrite) void {
+        for (r.segments.items) |seg| seg.release(r.gpa);
+        r.segments.deinit(r.gpa);
+    }
+
+    /// Adds `seg` as it is (retained).
+    pub fn share(r: *Rewrite, seg: *Segment) error{OutOfMemory}!void {
+        try r.segments.append(r.gpa, seg);
+        seg.retain();
+        r.open = null;
+    }
+
+    /// Copies rows `from .. from + n` of `columns`.
+    pub fn copy(r: *Rewrite, columns: []const Vector, from: u32, n: u32) error{OutOfMemory}!void {
+        return r.copyFrom(null, columns, from, n);
+    }
+
+    /// Copies rows `from .. from + n` of `seg`. A fresh segment that
+    /// starts with `seg`'s first rows records them as its `prefix`.
+    pub fn copyRows(r: *Rewrite, seg: *const Segment, from: u32, n: u32) error{OutOfMemory}!void {
+        return r.copyFrom(seg, seg.columns, from, n);
+    }
+
+    fn copyFrom(r: *Rewrite, source: ?*const Segment, columns: []const Vector, from: u32, n: u32) error{OutOfMemory}!void {
+        var at = from;
+        const end = from + n;
+        while (at < end) {
+            const seg = r.open orelse blk: {
+                const fresh = try Segment.create(r.gpa, r.column_types);
+                r.segments.append(r.gpa, fresh) catch |err| {
+                    fresh.release(r.gpa);
+                    return err;
+                };
+                r.open = fresh;
+                break :blk fresh;
+            };
+            const take = @min(vector.batch_size - seg.len, end - at);
+            const starts = source != null and seg.len == 0 and at == 0;
+            const extends = source != null and r.prefix_of == source and seg.prefix != null and seg.prefix.?.rows == seg.len and at == seg.len;
+            try seg.append(columns, at, take);
+            if (starts) {
+                seg.prefix = .{ .lineage = source.?.lineage, .rows = take };
+                r.prefix_of = source;
+            } else if (extends) {
+                seg.prefix.?.rows += take;
+            } else r.prefix_of = null;
+            at += take;
+            if (seg.full()) r.open = null;
+        }
+    }
+
+    /// Rows `first .. first + n` of `v`: whole segments shared, parts of
+    /// segments copied.
+    pub fn keep(r: *Rewrite, v: *const Version, first: u64, n: u64) error{OutOfMemory}!void {
+        var start: u64 = 0;
+        const end = first + n;
+        for (v.segments) |seg| {
+            const seg_end = start + seg.len;
+            defer start = seg_end;
+            if (seg_end <= first) continue;
+            if (start >= end) break;
+            const from = @max(first, start) - start;
+            const to = @min(end, seg_end) - start;
+            if (from == 0 and to == seg.len) {
+                try r.share(seg);
+            } else {
+                try r.copyRows(seg, @intCast(from), @intCast(to - from));
+            }
+        }
+    }
+
+    /// The version built; the builder is empty afterwards.
+    pub fn finish(r: *Rewrite) error{OutOfMemory}!*Version {
+        const v = try Version.create(r.gpa, r.segments.items);
+        r.segments.clearRetainingCapacity();
+        r.open = null;
+        r.prefix_of = null;
+        return v;
+    }
+};
+
+/// The first row of `v` whose key repeats an earlier row's: a key's index
+/// and the row's segment and place.
+pub const Duplicate = struct { key: usize, segment: *const Segment, row: u32 };
+
+/// Builds one index per key of `t` over the rows of `v` (design D5 of
+/// delete-and-update). On a duplicate, returns it (and frees what it
+/// built); otherwise fills `out` (one `GroupTable` per key, owned by the
+/// caller).
+pub fn buildKeys(gpa: std.mem.Allocator, t: *const Table, v: *const Version, out: []hash.GroupTable) error{OutOfMemory}!?Duplicate {
+    var built: usize = 0;
+    errdefer for (out[0..built]) |*index| index.deinit();
+    var key_columns: std.ArrayList(Vector) = .empty;
+    defer key_columns.deinit(gpa);
+    var new_rows: std.ArrayList(u16) = .empty;
+    defer new_rows.deinit(gpa);
+    for (t.keys, out, 0..) |*k, *index, ki| {
+        index.* = .init(gpa, k.index.column_types);
+        built += 1;
+        for (v.segments) |seg| {
+            key_columns.clearRetainingCapacity();
+            for (k.columns) |c| try key_columns.append(gpa, seg.columns[c]);
+            new_rows.clearRetainingCapacity();
+            rows: for (0..seg.len) |rr| {
+                const row: u32 = @intCast(rr);
+                for (key_columns.items) |*col| {
+                    if (!col.isValid(row)) continue :rows;
+                }
+                const found = try index.findOrInsert(key_columns.items, row);
+                if (!found.new) {
+                    for (out[0..built]) |*o| o.deinit();
+                    built = 0;
+                    return .{ .key = ki, .segment = seg, .row = row };
+                }
+                try new_rows.append(gpa, @intCast(row));
+            }
+            try index.commit(key_columns.items, new_rows.items);
+        }
+    }
+    return null;
+}
 
 const testing = std.testing;
 
@@ -362,4 +551,89 @@ test "rebase of no rows, and onto an exactly full last segment" {
     try testing.expectEqual(3, v.segments[1].len);
     try testing.expectEqual(102, v.segments[1].columns[0].get(0).int);
     try testing.expectEqual(vector.batch_size + 3, v.rows);
+}
+
+test "unchangedPrefix and appended: shared segments, a refilled last segment, a compacted one, empty versions" {
+    const gpa = testing.allocator;
+    const bs = vector.batch_size;
+    const empty = try Version.create(gpa, &.{});
+    defer empty.release(gpa);
+    const old = try intVersion(gpa, 0, bs + 10);
+    defer old.release(gpa);
+    try testing.expectEqual(0, unchangedPrefix(empty, empty));
+    try testing.expect(appended(empty, empty));
+    try testing.expect(appended(empty, old));
+    try testing.expect(!appended(old, empty));
+    try testing.expectEqual(old.rows, unchangedPrefix(old, old));
+
+    // An append: the full segment shared, the last one refilled (same lineage).
+    const more = try intVersion(gpa, 100_000, 5);
+    defer more.release(gpa);
+    const grown = try rebase(gpa, old, more, 0, &.{.integer});
+    defer grown.release(gpa);
+    try testing.expect(grown.segments[0] == old.segments[0]);
+    try testing.expect(grown.segments[1] != old.segments[1]);
+    try testing.expectEqual(old.segments[1].lineage, grown.segments[1].lineage);
+    try testing.expectEqual(old.rows, unchangedPrefix(old, grown));
+    try testing.expect(appended(old, grown));
+    try testing.expect(!appended(grown, old));
+
+    // A rewrite that keeps the first segment and compacts the second one.
+    var r = Rewrite.init(gpa, &.{.integer});
+    defer r.deinit();
+    try r.keep(old, 0, bs + 3);
+    try r.keep(old, bs + 4, 6);
+    const rewritten = try r.finish();
+    defer rewritten.release(gpa);
+    // The compacted segment starts with the first 3 rows of the old one.
+    try testing.expectEqual(bs + 3, unchangedPrefix(old, rewritten));
+    try testing.expectEqual(3, rewritten.segments[1].prefix.?.rows);
+    try testing.expect(!appended(old, rewritten));
+
+    // A rewrite of the first segment changes everything from row 0 on.
+    var r2 = Rewrite.init(gpa, &.{.integer});
+    defer r2.deinit();
+    try r2.keep(old, 1, old.rows - 1);
+    const shifted = try r2.finish();
+    defer shifted.release(gpa);
+    try testing.expectEqual(0, unchangedPrefix(old, shifted));
+}
+
+test "Rewrite: whole segments shared, partial ranges packed in order" {
+    const gpa = testing.allocator;
+    const bs = vector.batch_size;
+    const old = try intVersion(gpa, 0, 2 * bs + 4);
+    defer old.release(gpa);
+    var r = Rewrite.init(gpa, &.{.integer});
+    defer r.deinit();
+    // Rows 1..2, the whole second segment, then rows of the third.
+    try r.keep(old, 1, 2);
+    try r.keep(old, bs, bs);
+    try r.keep(old, 2 * bs + 1, 3);
+    const extra = try intVersion(gpa, -1, 1);
+    defer extra.release(gpa);
+    try r.copy(extra.segments[0].columns, 0, 1);
+    const v = try r.finish();
+    defer v.release(gpa);
+    try testing.expectEqual(3, v.segments.len);
+    try testing.expectEqual(2, v.segments[0].len);
+    try testing.expect(v.segments[1] == old.segments[1]);
+    try testing.expectEqual(4, v.segments[2].len);
+    var want: std.ArrayList(i64) = .empty;
+    defer want.deinit(gpa);
+    try want.appendSlice(gpa, &.{ 1, 2 });
+    for (0..bs) |i| try want.append(gpa, @intCast(bs + i));
+    for (1..4) |i| try want.append(gpa, @intCast(2 * bs + i));
+    try want.append(gpa, -1);
+    try expectRows(v, want.items);
+    // Copies fill a segment before starting another.
+    var r3 = Rewrite.init(gpa, &.{.integer});
+    defer r3.deinit();
+    try r3.keep(old, 1, bs - 1);
+    try r3.keep(old, bs + 1, 2);
+    const packed_v = try r3.finish();
+    defer packed_v.release(gpa);
+    try testing.expectEqual(2, packed_v.segments.len);
+    try testing.expectEqual(bs, packed_v.segments[0].len);
+    try testing.expectEqual(1, packed_v.segments[1].len);
 }

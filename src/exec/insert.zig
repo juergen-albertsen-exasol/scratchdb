@@ -27,6 +27,16 @@ const Diagnostic = types.Diagnostic;
 
 pub const Error = pipeline.Error;
 
+/// A transaction's indexes of a committed table's keys (design D6 of
+/// delete-and-update): the keys it added, checked after the committed
+/// index, or the keys of all its rows, which stand alone.
+pub const Private = struct {
+    /// One per key.
+    targets: []const *hash.GroupTable,
+    /// Whether keys are first looked up in the committed index.
+    check_committed: bool,
+};
+
 pub const Insert = struct {
     gpa: std.mem.Allocator,
     table: *Table,
@@ -49,13 +59,13 @@ pub const Insert = struct {
     /// Values in messages are shown in this zone.
     zone: types.Zone = .utc,
 
-    /// An insert into `t` after the rows of `onto`. `private` holds one
-    /// index per key of `t` for a committed table, null for a table that
-    /// is private to the transaction.
-    pub fn begin(gpa: std.mem.Allocator, t: *Table, onto: *const Version, private: ?[]const *hash.GroupTable) error{OutOfMemory}!Insert {
+    /// An insert into `t` after the rows of `onto`. `private` holds the
+    /// transaction's indexes of `t`'s keys for a committed table, null for
+    /// a table that is private to the transaction.
+    pub fn begin(gpa: std.mem.Allocator, t: *Table, onto: *const Version, private: ?Private) error{OutOfMemory}!Insert {
         const targets = try gpa.alloc(*hash.GroupTable, t.keys.len);
         errdefer gpa.free(targets);
-        for (targets, t.keys, 0..) |*target, *k, i| target.* = if (private) |p| p[i] else &k.index;
+        for (targets, t.keys, 0..) |*target, *k, i| target.* = if (private) |p| p.targets[i] else &k.index;
         const marks = try gpa.alloc(u32, t.keys.len);
         errdefer gpa.free(marks);
         for (marks, targets) |*m, target| m.* = target.count();
@@ -64,7 +74,7 @@ pub const Insert = struct {
             .table = t,
             .onto = onto,
             .targets = targets,
-            .check_committed = private != null,
+            .check_committed = if (private) |p| p.check_committed else false,
             .marks = marks,
             .column_types = try t.columnTypes(gpa),
         };

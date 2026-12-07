@@ -217,10 +217,11 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
         .values => |rows| try pushValues(x, rows, q.source_types, sink),
         .query => |inner| try runQuery(x, inner, sink),
         .parquet => |p| try scan.push(gpa, .{ .io = x.env.io }, p, q.source_types, q.filter, x.tz(), x.env.brotli, x.d, sink),
-        .table => |handle| {
+        .table => |table_scan| {
             // Each segment as a batch over its own vectors (design D3 of
             // in-memory-tables): operators never write into input batches.
-            const version: *const table_mod.Version = @ptrCast(@alignCast(handle));
+            const version: *const table_mod.Version = @ptrCast(@alignCast(table_scan.version));
+            if (table_scan.positions) return pushWithPositions(gpa, version, sink);
             for (version.segments) |segment| {
                 const batch = segment.batch();
                 if (try sink.send(&batch) == .stop) break;
@@ -469,6 +470,28 @@ fn countValue(x: *const Exec, e: ?*const bound.Expr, clause: []const u8) Error!?
             @intCast(i),
         else => d.fail(.internal, "{s} is not a BIGINT", .{clause}),
     };
+}
+
+/// Pushes each segment of `version` followed by a `BIGINT` column of the
+/// rows' positions in the version (design D2 of delete-and-update).
+fn pushWithPositions(gpa: std.mem.Allocator, version: *const table_mod.Version, sink: Sink) Error!void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var positions = try Vector.init(a, .bigint, vector.batch_size);
+    @memset(positions.validity, ~@as(u64, 0));
+    var columns: std.ArrayList(Vector) = .empty;
+    var at: i64 = 0;
+    for (version.segments) |segment| {
+        columns.clearRetainingCapacity();
+        try columns.appendSlice(a, segment.columns);
+        for (positions.data.i64[0..segment.len], 0..) |*p, i| p.* = at + @as(i64, @intCast(i));
+        positions.len = segment.len;
+        try columns.append(a, positions);
+        at += segment.len;
+        const batch: Batch = .{ .len = segment.len, .columns = columns.items };
+        if (try sink.send(&batch) == .stop) break;
+    }
 }
 
 /// Evaluates the constant rows of a `VALUES` list and pushes them in

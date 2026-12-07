@@ -138,3 +138,103 @@ SELECT * FROM two ORDER BY id
 1 a
 2 b
 3 c
+
+# Scenario: Update shifts a key
+statement ok
+CREATE TABLE shift (id INTEGER PRIMARY KEY, v VARCHAR)
+
+statement ok
+INSERT INTO shift VALUES (1, 'a'), (2, 'b'), (3, 'c')
+
+query I
+UPDATE shift SET id = id + 1
+----
+3
+
+query IT
+SELECT id, v FROM shift ORDER BY id
+----
+2 a
+3 b
+4 c
+
+# Scenario: Update makes a duplicate key
+statement ok
+CREATE TABLE dupk (id INTEGER PRIMARY KEY, v VARCHAR)
+
+statement ok
+INSERT INTO dupk VALUES (1, 'a'), (2, 'b')
+
+statement error Error \[constraint\]: .*duplicate.*id
+UPDATE dupk SET id = 1 WHERE id = 2
+
+query IT
+SELECT id, v FROM dupk ORDER BY id
+----
+1 a
+2 b
+
+# The keys are as before the failed update.
+statement error Error \[constraint\]: .*duplicate
+INSERT INTO dupk VALUES (2, 'x')
+
+query I
+INSERT INTO dupk VALUES (3, 'c')
+----
+1
+
+# A UNIQUE key with NULLs never clashes, also after an update.
+statement ok
+CREATE TABLE nullk (u INTEGER UNIQUE, v INTEGER)
+
+statement ok
+INSERT INTO nullk VALUES (1, 1), (2, 2)
+
+query I
+UPDATE nullk SET u = NULL
+----
+2
+
+query I
+INSERT INTO nullk VALUES (1, 3), (NULL, 4)
+----
+2
+
+# Scenario: Update stores NULL in a NOT NULL column
+statement ok
+CREATE TABLE nn (id INTEGER NOT NULL, v INTEGER)
+
+statement ok
+INSERT INTO nn VALUES (1, 1)
+
+statement error Error \[constraint\]: .*id.*NOT NULL
+UPDATE nn SET id = NULL
+
+query I
+SELECT id FROM nn
+----
+1
+
+# Scenario: Deleted and changed keys are free again
+statement ok
+CREATE TABLE freed (id INTEGER PRIMARY KEY, u VARCHAR UNIQUE)
+
+statement ok
+INSERT INTO freed VALUES (1, 'a'), (2, 'b')
+
+statement ok
+DELETE FROM freed WHERE id = 1
+
+statement ok
+UPDATE freed SET u = 'c' WHERE id = 2
+
+query I
+INSERT INTO freed VALUES (1, 'b')
+----
+1
+
+query IT
+SELECT id, u FROM freed ORDER BY id
+----
+1 b
+2 c

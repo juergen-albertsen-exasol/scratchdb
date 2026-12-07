@@ -47,3 +47,35 @@ query I
 SELECT a FROM r
 ----
 1
+
+# Scenario: Failed update changes nothing
+statement ok
+CREATE TABLE upd (a INTEGER, b INTEGER)
+
+statement ok
+INSERT INTO upd VALUES (1, 3), (2, 2), (3, 1)
+
+statement error Error \[execution\]: .*(?i)zero
+UPDATE upd SET b = 10 / (b - 1)
+
+query II
+SELECT a, b FROM upd ORDER BY a
+----
+1 3
+2 2
+3 1
+
+# Scenario: Failed delete removes nothing
+statement ok
+CREATE TABLE del (a INTEGER)
+
+statement ok
+INSERT INTO del VALUES (1), (2), (3)
+
+statement error Error \[execution\]: .*(?i)zero
+DELETE FROM del WHERE 10 / (a - 3) > 0
+
+query I
+SELECT count(*) FROM del
+----
+3

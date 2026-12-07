@@ -71,7 +71,7 @@ const reserved = [_][]const u8{
 /// Statements and clauses later roadmap steps add; reported as "not
 /// supported yet" rather than as a bare syntax error.
 const later_statements = [_][]const u8{
-    "create", "insert", "update", "delete", "drop", "alter", "describe", "explain",
+    "create", "insert", "drop", "alter", "describe", "explain",
 };
 /// Words that open a transaction option after `BEGIN`/`START TRANSACTION`.
 const transaction_options = [_][]const u8{ "isolation", "read", "deferrable", "not" };
@@ -175,6 +175,8 @@ const Parser = struct {
         const first = p.peek();
         if (p.isKeyword(first, "create")) return p.create();
         if (p.isKeyword(first, "insert")) return .{ .insert = try p.insert() };
+        if (p.isKeyword(first, "delete")) return .{ .delete = try p.delete() };
+        if (p.isKeyword(first, "update")) return .{ .update = try p.update() };
         if (p.isKeyword(first, "drop")) return p.drop();
         if (p.isKeyword(first, "copy")) return .{ .copy = try p.copyStatement() };
         if (first.kind == .identifier and isOneOf(first.text(p.source), &transaction_words)) {
@@ -688,6 +690,58 @@ const Parser = struct {
         if (p.peek().kind != .eof) return p.unexpected();
         ins.span = .{ .start = first.start, .end = p.previousEnd() };
         return ins;
+    }
+
+    /// `DELETE FROM name [[AS] alias] [USING items] [WHERE condition]`
+    /// (design D1 of delete-and-update).
+    fn delete(p: *Parser) Error!ast.Delete {
+        const first = p.advance();
+        try p.expectKeyword("from");
+        var del: ast.Delete = .{ .table = try p.tableName(), .alias = try p.optionalAlias(), .using = &.{}, .where = null, .span = undefined };
+        if (p.eatKeyword("using")) del.using = try p.fromItems();
+        if (p.eatKeyword("where")) del.where = try p.expr(0);
+        if (p.peek().kind != .eof) return p.unexpected();
+        del.span = .{ .start = first.start, .end = p.previousEnd() };
+        return del;
+    }
+
+    /// `UPDATE name [[AS] alias] SET column = {expr | DEFAULT}, ... [FROM
+    /// items] [WHERE condition]` (design D1 of delete-and-update). Without
+    /// `AS`, `SET` after the name is the clause, not an alias.
+    fn update(p: *Parser) Error!ast.Update {
+        const first = p.advance();
+        var up: ast.Update = .{ .table = try p.tableName(), .alias = null, .set = &.{}, .from = &.{}, .where = null, .span = undefined };
+        if (!p.atKeyword("set")) up.alias = try p.optionalAlias();
+        try p.expectKeyword("set");
+        var list: std.ArrayList(ast.Update.Assignment) = .empty;
+        while (true) {
+            const column = try p.name();
+            if (p.peek().kind == .dot) return p.fail(p.peek().start, "a SET column is a column name of the table, without a table name", .{});
+            _ = try p.expect(.eq);
+            var value: ?*const ast.Expr = null;
+            const after = p.peekAt(1);
+            if (p.atKeyword("default") and (after.kind == .comma or after.kind == .eof or p.isKeyword(after, "from") or p.isKeyword(after, "where"))) {
+                _ = p.advance();
+            } else value = try p.expr(0);
+            try list.append(p.arena, .{ .column = column, .value = value });
+            if (!p.eat(.comma)) break;
+        }
+        up.set = list.items;
+        if (p.eatKeyword("from")) up.from = try p.fromItems();
+        if (p.eatKeyword("where")) up.where = try p.expr(0);
+        if (p.peek().kind != .eof) return p.unexpected();
+        up.span = .{ .start = first.start, .end = p.previousEnd() };
+        return up;
+    }
+
+    /// `item, ...` of a `FROM` list.
+    fn fromItems(p: *Parser) Error![]const ast.FromItem {
+        var from: std.ArrayList(ast.FromItem) = .empty;
+        while (true) {
+            try from.append(p.arena, try p.joinTree());
+            if (!p.eat(.comma)) break;
+        }
+        return from.items;
     }
 
     /// `VALUES (item, ...), ...` where an item is an expression or `DEFAULT`
@@ -3977,4 +4031,40 @@ test "ATTACH and DETACH statements" {
     // Neither word is reserved.
     const s = try parseSelect(arena, "SELECT attach, detach FROM (VALUES (1, 2)) AS t(attach, detach)");
     try testing.expectEqualStrings("detach", s.items[1].expr.expr.kind.column.name.value);
+}
+
+test "DELETE and UPDATE (design D1 of delete-and-update)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const d = (try parseStatement(arena, "DELETE FROM s.t")).delete;
+    try testing.expectEqualStrings("s", d.table.schema.?.value);
+    try testing.expectEqualStrings("t", d.table.name.value);
+    try testing.expect(d.alias == null and d.where == null and d.using.len == 0);
+    const du = (try parseStatement(arena, "delete from t AS x USING u, (SELECT 1) AS v(a) WHERE x.a = u.a")).delete;
+    try testing.expectEqualStrings("x", du.alias.?.value);
+    try testing.expectEqual(2, du.using.len);
+    try testing.expect(du.where != null);
+    try testing.expectEqualStrings("y", (try parseStatement(arena, "DELETE FROM t y WHERE true")).delete.alias.?.value);
+
+    const u = (try parseStatement(arena, "UPDATE t SET a = a + 1, b = DEFAULT, c = default + 1")).update;
+    try testing.expect(u.alias == null and u.from.len == 0 and u.where == null);
+    try testing.expectEqual(3, u.set.len);
+    try testing.expectEqualStrings("a", u.set[0].column.value);
+    try testing.expect(u.set[0].value != null and u.set[1].value == null);
+    // `default` is a name inside an expression.
+    try testing.expect(u.set[2].value.?.kind == .binary);
+    const uf = (try parseStatement(arena, "update t AS x SET a = DEFAULT FROM u WHERE x.a = u.a")).update;
+    try testing.expectEqualStrings("x", uf.alias.?.value);
+    try testing.expect(uf.set[0].value == null);
+    try testing.expectEqual(1, uf.from.len);
+    try testing.expect(uf.where != null);
+    try testing.expectEqualStrings("y", (try parseStatement(arena, "UPDATE t y SET a = 1")).update.alias.?.value);
+
+    try expectSyntaxError("UPDATE t SET t.a = 1", "a SET column is a column name of the table, without a table name");
+    try expectSyntaxError("UPDATE t SET a 1", "syntax error at or near \"1\"");
+    try expectSyntaxError("UPDATE t", "syntax error at end of input");
+    try expectSyntaxError("DELETE t", "syntax error at or near \"t\"");
+    // `delete` and `update` stay names.
+    _ = (try parseStatement(arena, "SELECT 1 AS update, 2 AS delete FROM update")).query;
 }

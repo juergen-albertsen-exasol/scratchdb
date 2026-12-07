@@ -280,3 +280,72 @@ COMMIT
 session b
 statement error Error \[conflict\]: .*"dv".*concurrent
 COMMIT
+
+# Scenario: Two transactions update one table
+session a
+statement ok
+CREATE TABLE upd (id INTEGER, v INTEGER)
+
+session a
+statement ok
+INSERT INTO upd VALUES (1, 0), (2, 0)
+
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+BEGIN
+
+session a
+statement ok
+UPDATE upd SET v = 1 WHERE id = 1
+
+session b
+statement ok
+DELETE FROM upd WHERE id = 2
+
+session a
+statement ok
+COMMIT
+
+session b
+statement error Error \[conflict\]: .*"upd".*concurrent
+COMMIT
+
+query II
+SELECT id, v FROM upd ORDER BY id
+----
+1 1
+2 0
+
+# Scenario: Drop a table others updated meanwhile
+session a
+statement ok
+CREATE TABLE dropped (a INTEGER)
+
+session a
+statement ok
+INSERT INTO dropped VALUES (1)
+
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+DROP TABLE dropped
+
+session b
+statement ok
+UPDATE dropped SET a = 2
+
+session a
+statement error Error \[conflict\]: .*"dropped"
+COMMIT
+
+query I
+SELECT a FROM dropped
+----
+2

@@ -122,11 +122,22 @@ counter). A segment that `Built.room` starts as a copy of a partly filled
 last segment inherits its lineage; every other new segment has a new one.
 Within committed history a lineage only ever grows at its end: a refilled
 copy holds the same first rows. So "the first `n` rows of `old` are the
-first `n` rows of `new`" can be decided from pointers and lineages alone:
+first `n` rows of `new`" can be decided from pointers and lineages alone.
 
+A segment that `table.Rewrite` fills starting with the first rows of an
+old segment (an `UPDATE` or `DELETE` copies a touched segment up to its
+first changed row) gets a new lineage but records them as its `prefix`
+(the old lineage and the row count); refilled copies inherit it. Found
+in implementation: without it, an `UPDATE` of the last row of a table
+whose rows all sit in one segment counted as changing every row, and
+the checkpoint after it rewrote every data file.
+
+- `table.sharedRows(lineage, len, seg)`: the first rows `seg` shares with
+  a committed segment of that lineage and length: as many as both have
+  when `seg` is of the lineage, its prefix's rows when the prefix is.
 - `table.unchangedPrefix(old, new)`: walking `old`'s segments, the same
-  pointer at the same index adds its rows; the same lineage with at least
-  as many rows adds the old segment's rows and stops; anything else stops.
+  pointer at the same index adds its rows; at the first other segment,
+  `sharedRows` adds its rows and the walk stops.
 - `table.appended(old, new)`: `unchangedPrefix(old, new) == old.rows`.
 
 These replace the "versions only grow" assumption in the merge (D7), the
@@ -210,8 +221,9 @@ run: u8 0 (keep)  u64 first row  u64 row count     -- rows of the old version
 ```
 
 The runs come from segment identity: a new segment that is an old one
-keeps its rows; one with an old segment's lineage keeps that segment's
-rows and adds the rest as new rows; any other segment is new rows.
+keeps its rows; one with an old segment's lineage, or with a prefix of
+it, keeps the rows they share (`sharedRows`) and adds the rest as new
+rows; any other segment is new rows.
 Adjacent runs of one kind are merged. A `DELETE` of one row therefore
 logs the rest of its segment (up to 2,047 rows), not the table. Positions,
 not segments, address rows, since a version loaded from a checkpoint has
@@ -238,7 +250,9 @@ persistence tests simple and avoids surprising users.
 of the version it wrote: per segment its lineage and row count, kept in
 memory only (set from the loaded version when the directory is opened).
 A checkpoint computes the unchanged prefix `p` of the current version
-against that layout (D4):
+against that layout (D4: a segment of the layout's lineage and length
+keeps all its rows; at the first other one, `sharedRows` counts and the
+walk stops):
 - `p == Stored.rows`: rows were only appended; one `append` snapshot as
   before;
 - otherwise: the data files (in sequence-number order, their row counts
