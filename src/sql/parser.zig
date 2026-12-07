@@ -1508,11 +1508,24 @@ const Parser = struct {
                 const right = try p.expr(op.bp + 1);
                 left = try p.newExpr(left.span.join(right.span), .{ .binary = .{ .op = binary, .left = left, .right = right } });
             } else {
-                // IS [NOT] NULL
+                // IS [NOT] NULL, and the boolean tests IS [NOT]
+                // TRUE/FALSE/UNKNOWN (`unknown` is a word only here).
                 const negated = p.eatKeyword("not");
-                const null_token = p.peek();
-                try p.expectKeyword("null");
-                left = try p.newExpr(.{ .start = left.span.start, .end = null_token.end }, .{ .is_null = .{ .operand = left, .negated = negated } });
+                const word_token = p.peek();
+                const is_test: ast.Expr.IsTest = if (p.eatKeyword("null"))
+                    .null
+                else if (p.eatKeyword("true"))
+                    .true
+                else if (p.eatKeyword("false"))
+                    .false
+                else if (p.eatKeyword("unknown"))
+                    .unknown
+                else {
+                    const err = p.unexpected();
+                    p.failure.hint = "IS [NOT] is followed by NULL, TRUE, FALSE or UNKNOWN";
+                    return err;
+                };
+                left = try p.newExpr(.{ .start = left.span.start, .end = word_token.end }, .{ .is_null = .{ .operand = left, .negated = negated, .@"test" = is_test } });
             }
         }
         return left;
@@ -2226,7 +2239,7 @@ fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) std.Io.Writ
         .is_null => |n| {
             try w.writeByte('(');
             try render(w, source, n.operand);
-            try w.writeAll(if (n.negated) " IS NOT NULL)" else " IS NULL)");
+            try w.print(" IS {s}{s})", .{ if (n.negated) "NOT " else "", n.@"test".word() });
         },
         .case => |c| {
             try w.writeAll("(CASE");
@@ -2489,6 +2502,35 @@ test "precedence" {
     try expectExpr("-x::INT", "(neg CAST(x AS INT))");
     try expectExpr("1 <> 2 AND 3 != 4", "((1 <> 2) AND (3 <> 4))");
     try expectExpr("(1 + 2) * 3", "((1 + 2) * 3)");
+}
+
+test "boolean tests: IS [NOT] TRUE/FALSE/UNKNOWN (design D1 of boolean-tests)" {
+    try expectExpr("x IS TRUE", "(x IS TRUE)");
+    try expectExpr("x IS NOT TRUE", "(x IS NOT TRUE)");
+    try expectExpr("x is false", "(x IS FALSE)");
+    try expectExpr("x IS NOT FALSE", "(x IS NOT FALSE)");
+    try expectExpr("x IS Unknown", "(x IS UNKNOWN)");
+    try expectExpr("x IS NOT UNKNOWN", "(x IS NOT UNKNOWN)");
+    // Looser than comparisons, tighter than NOT; chained left to right.
+    try expectExpr("a = b IS TRUE", "((a = b) IS TRUE)");
+    try expectExpr("NOT x IS FALSE", "(not (x IS FALSE))");
+    try expectExpr("x IS NULL IS FALSE", "((x IS NULL) IS FALSE)");
+    // `unknown` stays a name elsewhere.
+    try expectExpr("unknown IS UNKNOWN", "(unknown IS UNKNOWN)");
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const source = "SELECT b IS NOT TRUE, b IS unknown  , 1";
+    const s = try parseSelect(arena_state.allocator(), source);
+    try testing.expectEqualStrings("b IS NOT TRUE", s.items[0].expr.expr.span.text(source));
+    try testing.expectEqualStrings("b IS unknown", s.items[1].expr.expr.span.text(source));
+    try testing.expectEqual(ast.Expr.IsTest.true, s.items[0].expr.expr.kind.is_null.@"test");
+    try testing.expect(s.items[0].expr.expr.kind.is_null.negated);
+
+    try expectSyntaxError("SELECT true IS (TRUE)", "syntax error at or near \"(\"");
+    try expectSyntaxError("SELECT true IS 1", "syntax error at or near \"1\"");
+    try expectSyntaxError("SELECT true IS NOT", "syntax error at end of input");
+    try expectSyntaxError("SELECT true IS DISTINCT FROM false", "syntax error at or near \"DISTINCT\"");
 }
 
 test "literals, names and calls" {
@@ -3775,6 +3817,7 @@ test "fuzz: splitting and parsing never panic or leak" {
         "SELECT 'unterminated",
         "SELECT X'AB01', x'', X'ABC', X'GG', x 'a', X'0a' || X'0B'; SELECT X'AB",
         "LOAD 'x'",
+        "SELECT x IS NOT UNKNOWN, a = b IS TRUE, NOT c IS FALSE IS NOT NULL, d IS (TRUE), e IS",
         "LOAD x",
         "COPY s.t TO 'a.csv' WITH (FORMAT csv, HEADER false, DELIMITER ';', OVERWRITE); COPY (SELECT 1) TO 'b' (format 'JSON', x 1.5)",
         "COPY t FROM 'a'; COPY (SELECT 1) TO x; COPY t TO 'a' STORED AS CSV; COPY t TO 'a' WITH; COPY t TO 'a' (FORMAT csv",

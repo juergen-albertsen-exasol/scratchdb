@@ -122,6 +122,24 @@ pub const Expr = struct {
     span: Span,
     kind: Kind,
 
+    /// The word after `IS [NOT]`.
+    pub const IsTest = enum {
+        null,
+        true,
+        false,
+        unknown,
+
+        /// The word as SQL spells it, upper case.
+        pub fn word(t: IsTest) []const u8 {
+            return switch (t) {
+                .null => "NULL",
+                .true => "TRUE",
+                .false => "FALSE",
+                .unknown => "UNKNOWN",
+            };
+        }
+    };
+
     pub const Kind = union(enum) {
         /// Literal digits; typed by the binder.
         integer: []const u8,
@@ -136,7 +154,9 @@ pub const Expr = struct {
         column: ColumnRef,
         unary: struct { op: UnaryOp, operand: *const Expr },
         binary: struct { op: BinaryOp, left: *const Expr, right: *const Expr },
-        is_null: struct { operand: *const Expr, negated: bool },
+        /// `operand IS [NOT] NULL`, and the boolean tests `IS [NOT]
+        /// TRUE/FALSE/UNKNOWN` (`test`).
+        is_null: struct { operand: *const Expr, negated: bool, @"test": IsTest = .null },
         case: struct { operand: ?*const Expr, whens: []const When, else_result: ?*const Expr },
         /// `CAST(operand AS type)`, `operand::type`, and a typed literal
         /// `DATE '...'`, `TIME '...'`, `TIMESTAMP '...'` (a string

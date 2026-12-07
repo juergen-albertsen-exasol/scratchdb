@@ -3573,7 +3573,8 @@ const Binder = struct {
             },
             .is_null => |n| {
                 const operand = try b.expr(n.operand, scope);
-                return b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .is_null = .{ .operand = operand, .negated = n.negated } } });
+                if (n.@"test" == .null) return b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .is_null = .{ .operand = operand, .negated = n.negated } } });
+                return b.booleanTest(operand, n.@"test", n.negated, span);
             },
             .case => |c| return b.caseExpr(c.operand, c.whens, c.else_result, scope, span),
             .cast => |c| {
@@ -3895,6 +3896,31 @@ const Binder = struct {
     fn booleanOperand(b: *Binder, e: *const bound.Expr) Error!*const bound.Expr {
         if (e.untyped or e.type == .null) return b.coerce(e, .boolean);
         return e;
+    }
+
+    /// `x IS [NOT] TRUE/FALSE/UNKNOWN` as expressions the engine has
+    /// (design D2 of boolean-tests): `IS TRUE` is `coalesce(x, false)`,
+    /// `IS FALSE` `coalesce(NOT x, false)`, `IS NOT FALSE` `coalesce(x,
+    /// true)`, `IS NOT TRUE` `NOT coalesce(x, false)`, `IS [NOT] UNKNOWN`
+    /// `x IS [NOT] NULL`. The operand must be `BOOLEAN` (D3).
+    fn booleanTest(b: *Binder, operand_in: *const bound.Expr, t: ast.Expr.IsTest, negated: bool, span: ast.Span) Error!*const bound.Expr {
+        const x = try b.booleanOperand(operand_in);
+        if (x.type != .boolean) {
+            return b.d.fail(.type, "IS {s}{s} needs a BOOLEAN operand, not {f}", .{ if (negated) "NOT " else "", t.word(), x.type });
+        }
+        switch (t) {
+            .null, .unknown => return b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .is_null = .{ .operand = x, .negated = negated } } }),
+            .true, .false => {
+                // IS TRUE / IS NOT FALSE keep x; IS FALSE / IS NOT TRUE look at NOT x.
+                const flip = (t == .false) != negated;
+                const value = if (flip) try b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .not = x } }) else x;
+                // NULL counts as false, except for IS NOT FALSE (true) and
+                // IS NOT TRUE (NOT coalesce(x, false), written here as
+                // coalesce(NOT x, true)).
+                const fallback = try b.constant(.boolean, .{ .boolean = negated }, span);
+                return b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .call = .{ .function = .coalesce, .args = try b.arena.dupe(*const bound.Expr, &.{ value, fallback }) } } });
+            },
+        }
     }
 
     fn arith(b: *Binder, op: bound.ArithOp, left_in: *const bound.Expr, right_in: *const bound.Expr, span: ast.Span) Error!*const bound.Expr {

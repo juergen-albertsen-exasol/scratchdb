@@ -682,7 +682,14 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    x)`. Calendar math (`age`, `unitDifference`) and date/time text live in
    `types/datetime.zig`.
    `BETWEEN` becomes `>= AND <=`; `IN` an `in_list` with one comparison
-   type (or an `OR` chain of `=`). `ORDER BY` keys become column indexes
+   type (or an `OR` chain of `=`). The parser reads `IS [NOT]
+   TRUE/FALSE/UNKNOWN` into `ast.Expr.is_null` with its `test` field
+   (`unknown` is a word only after `IS [NOT]`); `Binder.booleanTest`
+   requires a `BOOLEAN` operand and binds them as nodes the engine has:
+   `coalesce(x, false)` (`IS TRUE`), `coalesce(NOT x, false)` (`IS
+   FALSE`), `coalesce(x, true)` (`IS NOT FALSE`), `coalesce(NOT x, true)`
+   (`IS NOT TRUE`), and `is_null` for `IS [NOT] UNKNOWN`, so no bound
+   `is_null` carries a test. `ORDER BY` keys become column indexes
    into the projections: a key that is no output column is appended as a
    hidden projection (`bound.Query.hidden`). `LIMIT` and `OFFSET` stay
    constant `BIGINT` expressions, evaluated once when the query starts.

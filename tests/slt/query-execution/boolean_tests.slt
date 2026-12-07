@@ -1,0 +1,130 @@
+# spec: openspec/specs/query-execution/spec.md — Boolean tests
+
+# Scenario: Truth table over true, false and NULL
+query ??????
+SELECT b IS TRUE, b IS NOT TRUE, b IS FALSE, b IS NOT FALSE, b IS UNKNOWN, b IS NOT UNKNOWN FROM (VALUES (true), (false), (NULL)) AS t(b)
+----
+true false false true false true
+false true true false false true
+false true false true true false
+
+# An empty input gives no rows
+query ?
+SELECT b IS NOT TRUE FROM (VALUES (true), (NULL)) AS t(b) WHERE false
+----
+
+# Scenario: IS NOT TRUE keeps the rows a condition does not keep
+query I
+SELECT x FROM (VALUES (1), (2), (NULL)) AS t(x) WHERE x > 1 IS NOT TRUE ORDER BY x
+----
+1
+NULL
+
+# NOT drops the NULL row that IS NOT TRUE keeps
+query I
+SELECT x FROM (VALUES (1), (2), (NULL)) AS t(x) WHERE NOT x > 1 ORDER BY x
+----
+1
+
+# Scenario: Boolean tests bind tighter than NOT and looser than comparisons
+query ???
+SELECT 1 = 1 IS TRUE, NOT false IS TRUE, 2 > NULL IS UNKNOWN
+----
+true true true
+
+# Tests chain left to right
+query ??
+SELECT x IS NULL IS FALSE, x IS TRUE IS NOT FALSE FROM (VALUES (NULL::BOOLEAN)) AS t(x)
+----
+false false
+
+# Scenario: NULL and quoted literals as operands
+query ????
+SELECT NULL IS UNKNOWN, NULL IS NOT FALSE, 'true' IS TRUE, 'f' IS NOT FALSE
+----
+true true true false
+
+# Scenario: A quoted literal that is no BOOLEAN
+query error Error \[type\]: .*'x' is not a valid BOOLEAN
+SELECT 'x' IS TRUE
+
+# Scenario: An operand of another type
+query error Error \[type\]: IS TRUE needs a BOOLEAN operand, not BIGINT
+SELECT 1 IS TRUE
+
+query error Error \[type\]: IS NOT UNKNOWN needs a BOOLEAN operand, not VARCHAR
+SELECT 'x'::VARCHAR IS NOT UNKNOWN
+
+query error Error \[type\]: IS FALSE needs a BOOLEAN operand, not DATE
+SELECT DATE '2024-01-01' IS FALSE
+
+query error Error \[type\]: IS NOT TRUE needs a BOOLEAN operand, not INTEGER\[\]
+SELECT i IS NOT TRUE FROM 'testdata/lists.parquet'
+
+# Scenario: The word after IS is no expression
+statement error Error \[syntax\]:
+SELECT true IS (TRUE)
+
+statement error Error \[syntax\]: syntax error at or near "1"
+SELECT true IS 1
+
+statement error Error \[syntax\]: syntax error at or near "DISTINCT"
+SELECT true IS DISTINCT FROM false
+
+# Scenario: Column names of boolean tests
+query ?
+SELECT "b IS NOT TRUE" FROM (SELECT b IS NOT TRUE FROM (VALUES (true)) AS t(b)) AS s
+----
+false
+
+# unknown stays a column name
+query ?
+SELECT unknown IS UNKNOWN FROM (VALUES (NULL::BOOLEAN)) AS t(unknown)
+----
+true
+
+# A test in GROUP BY, matched by the select list
+query ?I
+SELECT b IS TRUE, count(*) FROM (VALUES (true), (false), (NULL), (true)) AS t(b) GROUP BY b IS TRUE ORDER BY 1
+----
+false 2
+true 2
+
+# A test inside a correlated subquery's WHERE
+query I
+SELECT o.k FROM (VALUES (1), (2), (3)) AS o(k) WHERE EXISTS (SELECT 1 FROM (VALUES (1, true), (2, NULL), (3, false)) AS i(k, b) WHERE i.k = o.k AND i.b IS NOT TRUE) ORDER BY o.k
+----
+2
+3
+
+# A test in an aggregate's FILTER
+query II
+SELECT count(*) FILTER (WHERE b IS UNKNOWN), count(*) FILTER (WHERE b IS NOT FALSE) FROM (VALUES (true), (false), (NULL), (NULL)) AS t(b)
+----
+2 3
+
+# Ported from PostgreSQL's src/test/regress/sql/boolean.sql (booltbl3)
+statement ok
+CREATE TABLE booltbl3 (d VARCHAR, b BOOLEAN, o INTEGER)
+
+statement ok
+INSERT INTO booltbl3 VALUES ('true', true, 1), ('false', false, 2), ('null', NULL, 3)
+
+query T??????
+SELECT d, b IS TRUE AS istrue, b IS NOT TRUE AS isnottrue, b IS FALSE AS isfalse, b IS NOT FALSE AS isnotfalse, b IS UNKNOWN AS isunknown, b IS NOT UNKNOWN AS isnotunknown FROM booltbl3 ORDER BY o
+----
+true true false false true false true
+false false true true false false true
+null false true false true true false
+
+query T
+SELECT d FROM booltbl3 WHERE b IS NOT FALSE ORDER BY o
+----
+true
+null
+
+query T
+SELECT d FROM booltbl3 WHERE b IS UNKNOWN OR b IS FALSE ORDER BY o
+----
+false
+null

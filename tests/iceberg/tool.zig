@@ -126,7 +126,7 @@ const Tool = struct {
                 _ = rows.next();
                 if (rows.value(0).int == 0) continue;
                 try remove.append(t.a, f.location);
-                var kept = try t.query(try std.fmt.allocPrint(t.a, "SELECT {s} FROM {s} WHERE NOT coalesce(({s}), false)", .{ names, try literal(t.a, f.path), sql }));
+                var kept = try t.query(try std.fmt.allocPrint(t.a, "SELECT {s} FROM {s} WHERE ({s}) IS NOT TRUE", .{ names, try literal(t.a, f.path), sql }));
                 defer kept.deinit();
                 if (kept.row_count > 0) try add.append(t.a, try t.writeFile(&table, &kept, table.schema.columns));
             }

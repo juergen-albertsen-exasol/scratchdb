@@ -57,7 +57,7 @@ walker, kernel, pruning rule or decorrelation case changes:
 | test | bound expression |
 |---|---|
 | `x IS TRUE` | `coalesce(x, false)` |
-| `x IS NOT TRUE` | `NOT coalesce(x, false)` |
+| `x IS NOT TRUE` | `coalesce(NOT x, true)` |
 | `x IS FALSE` | `coalesce(NOT x, false)` |
 | `x IS NOT FALSE` | `coalesce(x, true)` |
 | `x IS UNKNOWN` | `x IS NULL` |
@@ -107,4 +107,14 @@ break any query that works today.
 
 ## Implementation notes
 
-(filled in while applying)
+- `IS NOT TRUE` binds as `coalesce(NOT x, true)` rather than `NOT
+  coalesce(x, false)` (same results): every truth test is then
+  `coalesce(x or NOT x, constant)`, the constant being `true` exactly for
+  the negated tests (`Binder.booleanTest`).
+- The AST field is `test`, a Zig keyword, so the code spells it
+  `@"test"`.
+- A word after `IS [NOT]` that is none of the four keeps the existing
+  message (`syntax error at or near "1"`) and gets the hint "IS [NOT] is
+  followed by NULL, TRUE, FALSE or UNKNOWN".
+- The list operand's message names its type as `INTEGER[]`
+  (`testdata/lists.parquet`).
