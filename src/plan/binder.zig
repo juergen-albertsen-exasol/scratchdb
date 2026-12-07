@@ -226,6 +226,25 @@ pub fn bindUpdate(arena: std.mem.Allocator, env: Env, text: []const u8, up: ast.
     return b.dml(up.table, up.alias, up.from, up.where, up.set, up.span);
 }
 
+/// `MERGE`, bound (design D2 of merge): the target and the plan whose
+/// projections are the target row's position (NULL for a row to insert),
+/// the action (`merge_update`, `merge_delete`, `merge_insert`), then every
+/// column's value. Rows without an action are filtered out.
+pub const MergePlan = struct {
+    table: TableInfo,
+    plan: bound.Plan,
+};
+
+pub const merge_update: i64 = 1;
+pub const merge_delete: i64 = 2;
+pub const merge_insert: i64 = 3;
+
+/// Binds `MERGE` (design D2 of merge).
+pub fn bindMerge(arena: std.mem.Allocator, env: Env, text: []const u8, m: ast.Merge, d: *Diagnostic) Error!MergePlan {
+    var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
+    return b.merge(m);
+}
+
 /// Whether a value of type `from` may be stored in a column of type `to`
 /// (design D6 of in-memory-tables: assignment conversions).
 fn assignable(from: SqlType, to: SqlType) bool {
@@ -368,7 +387,7 @@ pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast
             // schemas-and-views).
             break :blk .{ .query = top, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = b.text };
         },
-        .load, .checkpoint, .attach, .detach, .set, .show, .reset, .create_table, .insert, .delete, .update, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction, .copy => d.fail(.internal, "not a query", .{}),
+        .load, .checkpoint, .attach, .detach, .set, .show, .reset, .create_table, .insert, .delete, .update, .merge, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction, .copy => d.fail(.internal, "not a query", .{}),
     };
 }
 
@@ -1262,20 +1281,7 @@ const Binder = struct {
             else => |r| return b.lookupError(ins.table, r),
         };
         const width = info.columns.len;
-        // Per table column: its position among the values, if given.
-        const position = try b.arena.alloc(?usize, width);
-        if (ins.columns.len == 0) {
-            for (position, 0..) |*p, i| p.* = i;
-        } else {
-            @memset(position, null);
-            for (ins.columns, 0..) |name, k| {
-                const i = for (info.columns, 0..) |c, ci| {
-                    if (std.ascii.eqlIgnoreCase(c.name, name.value)) break ci;
-                } else return b.d.fail(.binding, "column \"{s}\" of table \"{s}\" does not exist", .{ name.value, info.name });
-                if (position[i] != null) return b.d.fail(.binding, "column \"{s}\" is named more than once in the column list", .{name.value});
-                position[i] = k;
-            }
-        }
+        const position = try b.columnPositions(info, ins.columns);
         const given = if (ins.columns.len == 0) width else ins.columns.len;
         // The defaults, bound again from their text with this statement.
         const defaults = try b.insertDefaults(info);
@@ -1350,6 +1356,25 @@ const Binder = struct {
                 return .{ .table = info, .plan = upsert, .upsert = .{ .plan = upsert, .key = key } };
             },
         }
+    }
+
+    /// Per table column: its position among the values of an insert with
+    /// the column list `names` (empty: every column in order), if given.
+    fn columnPositions(b: *Binder, info: TableInfo, names: []const ast.Name) Error![]?usize {
+        const position = try b.arena.alloc(?usize, info.columns.len);
+        if (names.len == 0) {
+            for (position, 0..) |*p, i| p.* = i;
+            return position;
+        }
+        @memset(position, null);
+        for (names, 0..) |name, k| {
+            const i = for (info.columns, 0..) |c, ci| {
+                if (std.ascii.eqlIgnoreCase(c.name, name.value)) break ci;
+            } else return b.d.fail(.binding, "column \"{s}\" of table \"{s}\" does not exist", .{ name.value, info.name });
+            if (position[i] != null) return b.d.fail(.binding, "column \"{s}\" is named more than once in the column list", .{name.value});
+            position[i] = k;
+        }
+        return position;
     }
 
     const Conflict = struct {
@@ -1519,13 +1544,174 @@ const Binder = struct {
             try projections.append(b.arena, try b.newExpr(.{ .type = c.type, .span = zero, .kind = .{ .case = .{ .whens = whens, .else_result = changed } } }));
             try out.append(b.arena, .{ .name = c.name, .type = c.type });
         }
+        var upsert_source = source;
+        try b.markRead(&upsert_source, derived.types.len, filter, projections.items);
         return b.plan(.{
-            .source = source,
+            .source = upsert_source,
             .source_types = derived.types,
             .filter = filter,
             .projections = projections.items,
             .columns = out.items,
         });
+    }
+
+    /// `MERGE` (design D2 of merge): `target <kind> JOIN source ON
+    /// condition`, the target with positions; per row the first fitting
+    /// clause's action and values as `CASE` expressions.
+    fn merge(b: *Binder, m: ast.Merge) Error!MergePlan {
+        const info = switch (try b.lookup(m.table)) {
+            .table => |t| t,
+            .view => return b.d.failHint(.binding, "\"{s}\" is a view", .{try qualifiedText(b.arena, m.table)}, "MERGE changes tables only", .{}),
+            else => |r| return b.lookupError(m.table, r),
+        };
+        const width = info.columns.len;
+        var not_matched = false;
+        var by_source = false;
+        for (m.clauses) |c| switch (c.kind) {
+            .matched => {},
+            .not_matched => not_matched = true,
+            .not_matched_by_source => by_source = true,
+        };
+        const kind: ast.JoinKind = if (not_matched and by_source) .full else if (not_matched) .right else if (by_source) .left else .inner;
+
+        // With `BY SOURCE` clauses, a marker tells target rows without a
+        // source row: `(SELECT *, TRUE AS "" FROM source) AS <its name>`.
+        var source_item: ast.FromItem = .{ .table = m.source };
+        if (by_source) {
+            const span = m.source.span;
+            const true_expr = try b.arena.create(ast.Expr);
+            true_expr.* = .{ .span = span, .kind = .{ .boolean = true } };
+            const items = try b.arena.alloc(ast.SelectItem, 2);
+            items[0] = .{ .star = .{ .span = span } };
+            items[1] = .{ .expr = .{ .expr = true_expr, .alias = .{ .value = "", .quoted = true, .span = span } } };
+            const from = try b.arena.alloc(ast.FromItem, 1);
+            from[0] = .{ .table = m.source };
+            const inner = try b.arena.create(ast.Query);
+            inner.* = .{ .body = .{ .select = .{ .items = items, .from = from, .where = null, .span = span } } };
+            const alias: ?ast.Name = m.source.alias orelse switch (m.source.kind) {
+                .table => |qn| qn.name,
+                else => null,
+            };
+            source_item = .{ .table = .{ .kind = .{ .subquery = inner }, .alias = alias, .columns = &.{}, .span = span } };
+        }
+        const tree = try b.arena.create(ast.Join);
+        tree.* = .{
+            .kind = kind,
+            .left = .{ .table = .{ .kind = .{ .table = m.table }, .alias = m.alias, .columns = &.{}, .span = m.table.span } },
+            .right = source_item,
+            .condition = .{ .on = m.condition },
+            .span = m.span,
+        };
+        b.positions_target = true;
+        const derived = try b.fromList(&.{.{ .join = tree }});
+        if (b.positions_target) return b.d.fail(.internal, "the target of MERGE was not bound as a table", .{});
+        const columns = try b.arena.dupe(ScopeColumn, derived.columns);
+        const position: u32 = for (columns) |c| {
+            if (c.virtual and c.name.len == 0) break c.index;
+        } else return b.d.fail(.internal, "the target of MERGE has no positions", .{});
+        if (position != width) return b.d.fail(.internal, "the columns of the target of MERGE are not first", .{});
+        const zero: ast.Span = .{ .start = 0, .end = 0 };
+        var marker: ?*const bound.Expr = null;
+        if (by_source) {
+            // The source's last column, hidden from names and `*`.
+            const index: u32 = @intCast(derived.types.len - 1);
+            for (columns) |*c| {
+                if (c.index == index) c.virtual = true;
+            }
+            marker = try b.newExpr(.{ .type = .boolean, .span = zero, .kind = .{ .column = index } });
+        }
+        const scope: Scope = .{ .columns = columns, .has_from = true };
+        const source = derived.source;
+        if (source == .join) try joins.finish(b.arena, source.join);
+
+        const pos = try b.newExpr(.{ .type = .bigint, .span = zero, .kind = .{ .column = position } });
+        const has_target = try b.newExpr(.{ .type = .boolean, .span = zero, .kind = .{ .is_null = .{ .operand = pos, .negated = true } } });
+        const no_target = try b.newExpr(.{ .type = .boolean, .span = zero, .kind = .{ .is_null = .{ .operand = pos, .negated = false } } });
+        var matched = has_target;
+        var no_source = no_target;
+        if (marker) |mk| {
+            const has_source = try b.newExpr(.{ .type = .boolean, .span = zero, .kind = .{ .is_null = .{ .operand = mk, .negated = true } } });
+            matched = try b.newExpr(.{ .type = .boolean, .span = zero, .kind = .{ .logic = .{ .is_and = true, .left = has_target, .right = has_source } } });
+            no_source = try b.newExpr(.{ .type = .boolean, .span = zero, .kind = .{ .is_null = .{ .operand = mk, .negated = false } } });
+        }
+
+        b.agg = .{ .forbidden = "MERGE" };
+        b.win = .{ .forbidden = "MERGE" };
+        var defaults: ?[]*const bound.Expr = null;
+        // Per clause: its guard (kind and condition) and per column its value.
+        const guards = try b.arena.alloc(*const bound.Expr, m.clauses.len);
+        const clause_values = try b.arena.alloc([]*const bound.Expr, m.clauses.len);
+        const action_whens = try b.arena.alloc(bound.When, m.clauses.len);
+        for (m.clauses, guards, clause_values, action_whens) |c, *guard, *row, *aw| {
+            guard.* = switch (c.kind) {
+                .matched => matched,
+                .not_matched => no_target,
+                .not_matched_by_source => no_source,
+            };
+            if (c.condition) |e| {
+                const condition = try b.booleanOperand(try b.expr(e, scope));
+                if (condition.type != .boolean) return b.d.fail(.type, "WHEN condition must be BOOLEAN, not {f}", .{condition.type});
+                guard.* = try b.newExpr(.{ .type = .boolean, .span = zero, .kind = .{ .logic = .{ .is_and = true, .left = guard.*, .right = condition } } });
+            }
+            row.* = try b.arena.alloc(*const bound.Expr, width);
+            for (row.*, info.columns, 0..) |*v, col, i| v.* = try b.newExpr(.{ .type = col.type, .span = zero, .kind = .{ .column = @intCast(i) } });
+            const code: i64 = switch (c.action) {
+                .nothing => 0,
+                .delete => merge_delete,
+                .update => |set| blk: {
+                    const assignment = try b.assignmentsOf(info, set);
+                    for (row.*, info.columns, assignment, 0..) |*v, col, a, i| {
+                        const as = a orelse continue;
+                        v.* = if (as.value) |e| try b.assignConversion(try b.expr(e, scope), col.type, col.name) else dflt: {
+                            if (defaults == null) defaults = try b.insertDefaults(info);
+                            break :dflt defaults.?[i];
+                        };
+                    }
+                    break :blk merge_update;
+                },
+                .insert => |ins| blk: {
+                    if (defaults == null) defaults = try b.insertDefaults(info);
+                    const items = ins.values orelse {
+                        for (row.*, defaults.?) |*v, dflt| v.* = dflt;
+                        break :blk merge_insert;
+                    };
+                    const position_of = try b.columnPositions(info, ins.columns);
+                    const given = if (ins.columns.len == 0) width else ins.columns.len;
+                    if (items.len != given) return b.countError(info, ins.columns.len, items.len);
+                    for (row.*, info.columns, position_of, defaults.?) |*v, col, p, dflt| {
+                        const item = if (p) |k| items[k] else null;
+                        v.* = if (item) |e| try b.assignConversion(try b.expr(e, scope), col.type, col.name) else dflt;
+                    }
+                    break :blk merge_insert;
+                },
+            };
+            aw.* = .{ .condition = guard.*, .result = try b.constant(.bigint, .{ .int = code }, zero) };
+        }
+        const action = try b.newExpr(.{ .type = .bigint, .span = zero, .kind = .{ .case = .{ .whens = action_whens, .else_result = try b.constant(.bigint, .{ .int = 0 }, zero) } } });
+        const filter = try b.newExpr(.{ .type = .boolean, .span = zero, .kind = .{ .compare = .{ .op = .neq, .left = action, .right = try b.constant(.bigint, .{ .int = 0 }, zero) } } });
+
+        var projections: std.ArrayList(*const bound.Expr) = .empty;
+        var out: std.ArrayList(bound.Column) = .empty;
+        try projections.append(b.arena, pos);
+        try out.append(b.arena, .{ .name = "position", .type = .bigint });
+        try projections.append(b.arena, action);
+        try out.append(b.arena, .{ .name = "action", .type = .bigint });
+        for (info.columns, 0..) |col, i| {
+            const whens = try b.arena.alloc(bound.When, m.clauses.len);
+            for (whens, guards, clause_values) |*w, g, row| w.* = .{ .condition = g, .result = row[i] };
+            const current = try b.newExpr(.{ .type = col.type, .span = zero, .kind = .{ .column = @intCast(i) } });
+            try projections.append(b.arena, try b.newExpr(.{ .type = col.type, .span = zero, .kind = .{ .case = .{ .whens = whens, .else_result = current } } }));
+            try out.append(b.arena, .{ .name = col.name, .type = col.type });
+        }
+        var merge_source = source;
+        try b.markRead(&merge_source, derived.types.len, filter, projections.items);
+        return .{ .table = info, .plan = try b.plan(.{
+            .source = merge_source,
+            .source_types = derived.types,
+            .filter = filter,
+            .projections = projections.items,
+            .columns = out.items,
+        }) };
     }
 
     /// `DELETE` (`set` null) or `UPDATE` (design D2 of delete-and-update):
@@ -1597,13 +1783,27 @@ const Binder = struct {
                 try columns.append(b.arena, .{ .name = c.name, .type = c.type });
             }
         }
+        var dml_source = source;
+        try b.markRead(&dml_source, derived.types.len, filter, projections.items);
         return .{ .table = info, .assigned = assigned, .plan = try b.plan(.{
-            .source = source,
+            .source = dml_source,
             .source_types = derived.types,
             .filter = filter,
             .projections = projections.items,
             .columns = columns.items,
         }) };
+    }
+
+    /// Sets the `read` flags of the Parquet sources of a statement's plan
+    /// whose filter and projections are over `source`'s row of `width`
+    /// columns, as `select` does: only the columns used are read.
+    fn markRead(b: *Binder, source: *bound.Source, width: usize, filter: ?*const bound.Expr, projections: []const *const bound.Expr) Error!void {
+        if (source.* != .parquet and source.* != .join) return;
+        const read = try b.arena.alloc(bool, width);
+        @memset(read, false);
+        if (filter) |f| joins.markColumns(f, read);
+        for (projections) |p| joins.markColumns(p, read);
+        try joins.markRead(b.arena, source, read);
     }
 
     fn identity(b: *Binder, column_types: []const SqlType) Error![]const *const bound.Expr {

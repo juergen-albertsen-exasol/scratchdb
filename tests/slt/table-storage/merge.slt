@@ -1,0 +1,338 @@
+# spec: openspec/specs/table-storage/spec.md — Merge rows
+
+# Scenario: Update, delete and insert in one statement
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, v VARCHAR)
+
+statement ok
+INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')
+
+statement ok
+CREATE TABLE s (id INTEGER, v VARCHAR)
+
+statement ok
+INSERT INTO s VALUES (2, 'B'), (3, NULL), (4, 'D')
+
+query I
+MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.v IS NULL THEN DELETE WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)
+----
+3
+
+query IT
+SELECT id, v FROM t ORDER BY id
+----
+1 a
+2 B
+4 D
+
+# The remaining rows keep their order, inserted rows follow; the key
+# index holds old, updated and inserted keys.
+query IT
+SELECT id, v FROM t
+----
+1 a
+2 B
+4 D
+
+statement error Error \[constraint\]: .*duplicate key
+INSERT INTO t VALUES (4, 'x')
+
+statement ok
+INSERT INTO t VALUES (3, 'again')
+
+statement ok
+DROP TABLE t
+
+statement ok
+DROP TABLE s
+
+# Scenario: Rows the source no longer has
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, v VARCHAR)
+
+statement ok
+INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')
+
+statement ok
+CREATE TABLE s (id INTEGER, v VARCHAR)
+
+statement ok
+INSERT INTO s VALUES (2, 'B'), (3, NULL), (4, 'D')
+
+query I
+MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.v IS NULL THEN DELETE WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED BY TARGET THEN INSERT VALUES (s.id, s.v) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v = 'gone'
+----
+4
+
+query IT
+SELECT id, v FROM t ORDER BY id
+----
+1 gone
+2 B
+4 D
+
+# Only BY SOURCE: a source row with NULLs in every column still matches.
+query I
+MERGE INTO t USING (SELECT NULL::INTEGER AS id UNION ALL SELECT 2) AS z ON t.id = z.id OR (z.id IS NULL AND t.id = 4) WHEN NOT MATCHED BY SOURCE THEN DELETE
+----
+1
+
+query IT
+SELECT id, v FROM t ORDER BY id
+----
+2 B
+4 D
+
+statement ok
+DROP TABLE t
+
+statement ok
+DROP TABLE s
+
+# Scenario: The first fitting clause, or none
+statement ok
+CREATE TABLE t (id INTEGER, v VARCHAR)
+
+statement ok
+INSERT INTO t VALUES (1, 'a'), (2, 'b')
+
+query I
+MERGE INTO t AS x USING (VALUES (1, 'p'), (2, 'q'), (5, 'r')) AS src(id, v) ON x.id = src.id WHEN MATCHED AND x.v = 'a' THEN DO NOTHING WHEN MATCHED THEN UPDATE SET v = x.v || src.v WHEN NOT MATCHED AND src.id > 10 THEN INSERT VALUES (src.id, src.v)
+----
+1
+
+query IT
+SELECT id, v FROM t ORDER BY id
+----
+1 a
+2 bq
+
+# A later clause's expressions are not evaluated for rows an earlier
+# clause took.
+query I
+MERGE INTO t USING (VALUES (1, 0), (2, 1)) AS s(id, n) ON t.id = s.id WHEN MATCHED AND s.n = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET v = CAST(10 / s.n AS VARCHAR)
+----
+2
+
+query IT
+SELECT id, v FROM t
+----
+2 10.000000
+
+# No row fits: nothing changes.
+query I
+MERGE INTO t USING (VALUES (2)) AS s(id) ON t.id = s.id WHEN MATCHED AND false THEN DELETE
+----
+0
+
+statement ok
+DROP TABLE t
+
+# Scenario: Inserts with columns, defaults and DEFAULT VALUES
+statement ok
+CREATE TABLE k (id INTEGER, v VARCHAR DEFAULT 'd')
+
+statement ok
+INSERT INTO k VALUES (1, 'a')
+
+query I
+MERGE INTO k USING (VALUES (2), (3)) AS s(id) ON k.id = s.id WHEN NOT MATCHED AND s.id = 2 THEN INSERT (id) VALUES (s.id) WHEN NOT MATCHED THEN INSERT DEFAULT VALUES
+----
+2
+
+query IT
+SELECT id, v FROM k ORDER BY id NULLS LAST
+----
+1 a
+2 d
+NULL d
+
+# DEFAULT in VALUES and SET; values converted to the column's type.
+query I
+MERGE INTO k USING (VALUES (1, 'x'), (7, 'y')) AS s(id, v) ON k.id = s.id WHEN MATCHED THEN UPDATE SET v = DEFAULT WHEN NOT MATCHED THEN INSERT VALUES ('7', DEFAULT)
+----
+2
+
+query IT
+SELECT id, v FROM k ORDER BY id NULLS LAST
+----
+1 d
+2 d
+7 d
+NULL d
+
+statement error Error \[binding\]: .*nope
+MERGE INTO k USING (VALUES (1)) AS s(id) ON k.id = s.id WHEN NOT MATCHED THEN INSERT (nope) VALUES (1)
+
+statement error Error \[binding\]: .*2 columns but 3 values
+MERGE INTO k USING (VALUES (1)) AS s(id) ON k.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (1, 'a', 'b')
+
+statement error Error \[binding\]: .*nope
+MERGE INTO k USING (VALUES (1)) AS s(id) ON k.id = s.id WHEN MATCHED THEN UPDATE SET nope = 1
+
+statement error Error \[binding\]: .*more than once
+MERGE INTO k USING (VALUES (1)) AS s(id) ON k.id = s.id WHEN MATCHED THEN UPDATE SET v = 'x', v = 'y'
+
+statement error Error \[type\]:
+MERGE INTO k USING (VALUES (1)) AS s(id) ON k.id = s.id WHEN MATCHED THEN UPDATE SET id = DATE '2024-01-01'
+
+statement ok
+DROP TABLE k
+
+# Scenario: A target row matched twice
+statement ok
+CREATE TABLE t (id INTEGER, v VARCHAR)
+
+statement ok
+INSERT INTO t VALUES (1, 'a')
+
+statement error Error \[execution\]: .*second time
+MERGE INTO t USING (VALUES (1, 'x'), (1, 'y')) AS s(id, v) ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v
+
+statement error Error \[execution\]: .*second time
+MERGE INTO t USING (VALUES (1, 'x'), (1, 'y')) AS s(id, v) ON t.id = s.id WHEN MATCHED THEN DELETE
+
+query I
+MERGE INTO t USING (VALUES (1, 'x'), (1, 'y')) AS s(id, v) ON t.id = s.id WHEN MATCHED THEN DO NOTHING
+----
+0
+
+query T
+SELECT v FROM t
+----
+a
+
+statement ok
+DROP TABLE t
+
+# Scenario: Keys checked on the result
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, v VARCHAR)
+
+statement ok
+INSERT INTO t VALUES (1, 'a'), (2, 'b')
+
+query I
+MERGE INTO t USING (VALUES (1, 2), (2, 1)) AS s(old, new) ON t.id = s.old WHEN MATCHED THEN UPDATE SET id = s.new
+----
+2
+
+statement error Error \[constraint\]:
+MERGE INTO t USING (VALUES (7), (7)) AS s(id) ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'n')
+
+# An insert that repeats a key an update leaves.
+statement error Error \[constraint\]:
+MERGE INTO t USING (VALUES (1, 1), (5, 2)) AS s(old, new) ON t.id = s.old WHEN MATCHED THEN UPDATE SET v = 'u' WHEN NOT MATCHED THEN INSERT VALUES (s.new, 'n')
+
+statement error Error \[constraint\]: .*NOT NULL
+MERGE INTO t USING (VALUES (9)) AS s(id) ON t.id = s.id WHEN NOT MATCHED THEN INSERT (v) VALUES ('n')
+
+query IT
+SELECT id, v FROM t ORDER BY id
+----
+1 b
+2 a
+
+statement ok
+DROP TABLE t
+
+# Scenario: Merges over many rows
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)
+
+statement ok
+INSERT INTO t SELECT i, 0 FROM (WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 5000) SELECT i FROM r)
+
+query I
+MERGE INTO t USING (SELECT i * 2 AS id, 1 AS n FROM (WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 5000) SELECT i FROM r)) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = t.n + s.n + 10 WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.n) WHEN NOT MATCHED BY SOURCE THEN DELETE
+----
+7500
+
+query IIII
+SELECT count(*), sum(n), min(id), max(id) FROM t
+----
+5000 30000 2 10000
+
+statement error Error \[constraint\]: .*duplicate key
+INSERT INTO t VALUES (9998, 0)
+
+statement ok
+INSERT INTO t VALUES (9999, 0)
+
+statement ok
+DROP TABLE t
+
+# Scenario: Wrong merges
+statement ok
+CREATE TABLE t (id INTEGER, v VARCHAR)
+
+statement ok
+CREATE VIEW w AS SELECT 1 AS id
+
+statement error Error \[binding\]: .*view
+MERGE INTO w USING t ON w.id = t.id WHEN MATCHED THEN DELETE
+
+statement error Error \[binding\]: .*nope
+MERGE INTO nope USING t ON nope.id = t.id WHEN MATCHED THEN DELETE
+
+statement error Error \[syntax\]:
+MERGE INTO t USING t AS s ON t.id = s.id WHEN MATCHED THEN INSERT VALUES (1, 'x')
+
+statement error Error \[syntax\]:
+MERGE INTO t USING t AS s ON t.id = s.id WHEN NOT MATCHED THEN DELETE
+
+statement error Error \[syntax\]:
+MERGE INTO t USING t AS s ON t.id = s.id WHEN NOT MATCHED BY SOURCE THEN INSERT DEFAULT VALUES
+
+statement error Error \[syntax\]:
+MERGE INTO t USING t AS s ON t.id = s.id
+
+statement error Error \[syntax\]:
+MERGE INTO t USING t AS s JOIN t AS u ON s.id = u.id ON t.id = s.id WHEN MATCHED THEN DELETE
+
+statement error Error \[type\]:
+MERGE INTO t USING t AS s ON t.id WHEN MATCHED THEN DELETE
+
+statement error Error \[type\]:
+MERGE INTO t USING t AS s ON t.id = s.id WHEN MATCHED AND s.v THEN DELETE
+
+statement error Error \[binding\]: .*ambiguous
+MERGE INTO t USING t AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = v
+
+statement error Error \[binding\]:
+MERGE INTO t USING t AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = count(*)
+
+statement error Error \[binding\]:
+MERGE INTO t USING t AS s ON t.id = s.id WHEN MATCHED AND count(*) > 0 THEN DELETE
+
+# Sources: a table, a view, a Parquet file, a subquery; merge and matched
+# stay names.
+statement ok
+CREATE TABLE merge (matched INTEGER)
+
+query I
+MERGE INTO merge USING w ON merge.matched = w.id WHEN NOT MATCHED THEN INSERT VALUES (w.id)
+----
+1
+
+query I
+MERGE INTO merge AS m USING 'testdata/people.parquet' AS p ON m.matched = p.id WHEN NOT MATCHED AND p.id > 1 THEN INSERT VALUES (p.id)
+----
+2
+
+query I
+SELECT matched FROM merge ORDER BY matched
+----
+1
+2
+3
+
+query I
+MERGE INTO merge m USING (SELECT max(matched) AS top FROM merge) x ON m.matched = x.top WHEN MATCHED THEN DELETE
+----
+1
+
+query I
+SELECT count(*) FROM merge
+----
+2

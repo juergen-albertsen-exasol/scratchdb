@@ -1,0 +1,96 @@
+# spec: openspec/specs/transactions/spec.md — Merges under concurrency
+
+# Scenario: Two transactions merge into one table
+session a
+statement ok
+CREATE TABLE t (id INTEGER, v VARCHAR)
+
+session a
+statement ok
+INSERT INTO t VALUES (1, 'a')
+
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+BEGIN
+
+session a
+query I
+MERGE INTO t USING (VALUES (1)) AS s(id) ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = 'x'
+----
+1
+
+session b
+query I
+MERGE INTO t USING (VALUES (1)) AS s(id) ON t.id = s.id WHEN MATCHED THEN DELETE
+----
+1
+
+session a
+statement ok
+COMMIT
+
+session b
+statement error Error \[conflict\]:
+COMMIT
+
+session a
+query IT
+SELECT id, v FROM t
+----
+1 x
+
+session a
+statement ok
+DROP TABLE t
+
+# Scenario: A merge that only inserts combines with others
+session a
+statement ok
+CREATE TABLE t (id INTEGER, v VARCHAR)
+
+session a
+statement ok
+INSERT INTO t VALUES (1, 'a')
+
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+BEGIN
+
+session a
+query I
+MERGE INTO t USING (VALUES (2)) AS s(id) ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'new')
+----
+1
+
+session b
+query I
+UPDATE t SET v = 'b'
+----
+1
+
+session a
+statement ok
+COMMIT
+
+session b
+statement ok
+COMMIT
+
+session a
+query IT
+SELECT id, v FROM t ORDER BY id
+----
+1 b
+2 new
+
+session a
+statement ok
+DROP TABLE t

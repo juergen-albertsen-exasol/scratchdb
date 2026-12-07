@@ -103,6 +103,16 @@ transactions); otherwise the rewrite plus the new rows, every key
 rebuilt (a rewrite for transactions). `count` is rows inserted, updated
 and deleted, as in PostgreSQL.
 
+### D5. Found while implementing
+
+- `INSERT` values in a `NOT MATCHED` clause may name the target's columns;
+  they are NULL there (PostgreSQL refuses such a reference). Likewise the
+  source's columns are NULL in `BY SOURCE` clauses.
+- `DELETE ... USING`, `UPDATE ... FROM` and upserts did not set the
+  `read` flags of a Parquet source (only `select` did), so a Parquet file
+  in `USING`/`FROM` crashed the scan; `Binder.markRead` now does it for
+  every DML plan (tests in `delete.slt`, `update.slt`, `merge.slt`).
+
 ## Risks / Trade-offs
 
 - Every action column repeats the clause conditions: with many clauses

@@ -10,6 +10,10 @@
 //! `ON CONFLICT DO UPDATE` (design D5 of upserts) pushes the same rows,
 //! with a NULL position for a row to insert; the sink keeps those apart
 //! (`new_rows`) for the session to append.
+//!
+//! `MERGE` (design D4 of merge) pushes an action after the position: an
+//! update or a delete has a position, an insert none; a deleted row's
+//! values are its old ones and are not used.
 const std = @import("std");
 const types = @import("../types.zig");
 const bound = @import("../plan/bound.zig");
@@ -23,10 +27,11 @@ const Version = table_mod.Version;
 const Segment = table_mod.Segment;
 const Diagnostic = types.Diagnostic;
 const hash = @import("hash.zig");
+const merge_delete = @import("../plan.zig").binder.merge_delete;
 
 pub const Error = pipeline.Error;
 
-pub const Kind = enum { delete, update, upsert };
+pub const Kind = enum { delete, update, upsert, merge };
 
 pub const Dml = struct {
     gpa: std.mem.Allocator,
@@ -40,7 +45,9 @@ pub const Dml = struct {
     /// `k / batch_size`, place `k % batch_size`.
     rows: std.ArrayList(*Segment) = .empty,
     column_types: []types.SqlType,
-    /// `upsert`: the rows to insert, in push order.
+    /// `merge`: per positioned row, in push order, whether it is deleted.
+    drops: std.ArrayList(bool) = .empty,
+    /// `upsert` and `merge`: the rows to insert, in push order.
     new_rows: std.ArrayList(*Segment) = .empty,
     new_count: u64 = 0,
     /// `upsert`: the arbiter key, an index into the table's keys.
@@ -53,6 +60,7 @@ pub const Dml = struct {
 
     pub fn deinit(m: *Dml) void {
         m.positions.deinit(m.gpa);
+        m.drops.deinit(m.gpa);
         for (m.rows.items) |seg| seg.release(m.gpa);
         m.rows.deinit(m.gpa);
         for (m.new_rows.items) |seg| seg.release(m.gpa);
@@ -60,8 +68,9 @@ pub const Dml = struct {
         m.gpa.free(m.column_types);
     }
 
-    /// Runs `plan` (projections: the position, then for `UPDATE` the
-    /// table's columns in order) into the sink.
+    /// Runs `plan` (projections: the position, for `MERGE` the action,
+    /// then for all but `DELETE` the table's columns in order) into the
+    /// sink.
     pub fn run(m: *Dml, env: pipeline.Env, plan: *const bound.Plan, d: *Diagnostic) Error!void {
         m.d = d;
         try pipeline.run(m.gpa, env, plan, d, .{ .ctx = m, .push = push });
@@ -76,7 +85,7 @@ pub const Dml = struct {
             for (0..batch.len) |r| m.positions.appendAssumeCapacity(@intCast(pos.get(@intCast(r)).int));
             return .more;
         }
-        const values = batch.columns[1..];
+        const values = batch.columns[if (m.kind == .merge) 2 else 1..];
         for (m.table.columns, values) |c, *v| {
             if (!c.not_null) continue;
             for (0..batch.len) |r| {
@@ -97,6 +106,11 @@ pub const Dml = struct {
             } else {
                 try m.positions.ensureUnusedCapacity(m.gpa, end - from);
                 for (from..end) |r| m.positions.appendAssumeCapacity(@intCast(pos.get(@intCast(r)).int));
+                if (m.kind == .merge) {
+                    const action = &batch.columns[1];
+                    try m.drops.ensureUnusedCapacity(m.gpa, end - from);
+                    for (from..end) |r| m.drops.appendAssumeCapacity(action.get(@intCast(r)).int == merge_delete);
+                }
                 try append(m.gpa, &m.rows, m.column_types, values, from, end - from);
             }
             from = end;
@@ -149,6 +163,7 @@ pub const Dml = struct {
     }
 
     fn secondTime(m: *Dml) Error {
+        if (m.kind == .merge) return m.d.failHint(.execution, "MERGE cannot change a row of \"{s}\" a second time", .{m.table.name}, "make the source rows unique per row of \"{s}\" that ON matches", .{m.table.name});
         return m.d.failHint(.execution, "ON CONFLICT DO UPDATE cannot change a row of \"{s}\" a second time", .{m.table.name}, "make the inserted rows unique per key of the conflict target", .{});
     }
 
@@ -180,7 +195,7 @@ pub const Dml = struct {
             const p = m.positions.items[o];
             if (p >= m.onto.rows) return m.d.fail(.internal, "a row position beyond the table", .{});
             if (j > 0 and m.positions.items[order[j - 1]] == p) {
-                if (m.kind == .upsert) return m.secondTime();
+                if (m.kind == .upsert or m.kind == .merge) return m.secondTime();
                 if (m.kind == .update) return m.d.failHint(.execution, "UPDATE matched a row of \"{s}\" with more than one row of FROM", .{m.table.name}, "make the FROM rows unique per row of \"{s}\", e.g. with an aggregate or DISTINCT ON", .{m.table.name});
                 continue;
             }
@@ -203,7 +218,7 @@ pub const Dml = struct {
                 const k = order[j];
                 const row: u32 = @intCast(m.positions.items[k] - start);
                 if (row > at) try rewrite.copyRows(seg, at, row - at);
-                if (m.kind != .delete) {
+                if (m.kind != .delete and !(m.kind == .merge and m.drops.items[k])) {
                     const holder = m.rows.items[k / vector.batch_size];
                     try rewrite.copy(holder.columns, k % vector.batch_size, 1);
                 }

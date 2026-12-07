@@ -621,6 +621,45 @@ pub const Update = struct {
     };
 };
 
+/// `MERGE INTO name [[AS] alias] USING source ON condition when...`
+/// (design D1 of merge).
+pub const Merge = struct {
+    table: QualifiedName,
+    alias: ?Name,
+    /// One table reference: a table, view, path, function, `VALUES` or
+    /// subquery, with its alias.
+    source: TableRef,
+    condition: *const Expr,
+    /// At least one, in order.
+    clauses: []const Clause,
+    span: Span,
+
+    pub const Kind = enum {
+        matched,
+        /// `NOT MATCHED [BY TARGET]`: a source row without a target row.
+        not_matched,
+        /// `NOT MATCHED BY SOURCE`: a target row without a source row.
+        not_matched_by_source,
+    };
+
+    /// `WHEN kind [AND condition] THEN action`.
+    pub const Clause = struct {
+        kind: Kind,
+        condition: ?*const Expr,
+        action: Action,
+        span: Span,
+    };
+
+    pub const Action = union(enum) {
+        update: []const Update.Assignment,
+        delete,
+        /// `INSERT [(columns)] VALUES (items)`; a null item is `DEFAULT`.
+        /// `INSERT DEFAULT VALUES` has no columns and no items.
+        insert: struct { columns: []const Name, values: ?[]const ?*const Expr, span: Span },
+        nothing,
+    };
+};
+
 /// `DROP TABLE [IF EXISTS] name`.
 pub const DropTable = struct {
     name: QualifiedName,
@@ -681,6 +720,7 @@ pub const Statement = union(enum) {
     insert: Insert,
     delete: Delete,
     update: Update,
+    merge: Merge,
     drop_table: DropTable,
     create_schema: CreateSchema,
     drop_schema: DropSchema,

@@ -405,3 +405,43 @@ SELECT id, v FROM u ORDER BY id
 
 statement error Error \[constraint\]: .*duplicate
 INSERT INTO u VALUES (4, 'dup')
+
+# MERGE (change merge): one that updates, deletes and inserts survives a
+# restart, without and with a checkpoint, as do its keys.
+load $__TEST_DIR__/merges
+
+statement ok
+CREATE TABLE m (id INTEGER PRIMARY KEY, v VARCHAR)
+
+statement ok
+INSERT INTO m VALUES (1, 'a'), (2, 'b'), (3, 'c')
+
+statement ok
+MERGE INTO m USING (VALUES (2, 'B'), (3, NULL), (4, 'D')) AS s(id, v) ON m.id = s.id WHEN MATCHED AND s.v IS NULL THEN DELETE WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)
+
+restart
+
+query IT
+SELECT id, v FROM m
+----
+1 a
+2 B
+4 D
+
+statement ok
+MERGE INTO m USING (VALUES (5, 'e')) AS s(id, v) ON m.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v) WHEN NOT MATCHED BY SOURCE AND m.id = 1 THEN DELETE
+
+statement ok
+CHECKPOINT
+
+restart
+
+query IT
+SELECT id, v FROM m ORDER BY id
+----
+2 B
+4 D
+5 e
+
+statement error Error \[constraint\]: .*duplicate
+INSERT INTO m VALUES (5, 'dup')

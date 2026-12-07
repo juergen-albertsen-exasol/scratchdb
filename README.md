@@ -295,6 +295,39 @@ Error [execution]: ON CONFLICT DO UPDATE cannot change a row of "stock" a second
 Hint: make the inserted rows unique per key of the conflict target
 ```
 
+`MERGE INTO table USING source ON condition` brings a table in line with
+a source (a table, view, Parquet file, `VALUES` list or subquery) by any
+match condition. Each row takes the first `WHEN` clause whose kind and
+`AND` condition fit: `WHEN MATCHED` (`UPDATE SET ...`, `DELETE` or `DO
+NOTHING`), `WHEN NOT MATCHED [BY TARGET]` for source rows without a
+target row (`INSERT [(columns)] VALUES (...)`, `INSERT DEFAULT VALUES` or
+`DO NOTHING`), and `WHEN NOT MATCHED BY SOURCE` for target rows without a
+source row. A target row that two source rows would change is an error;
+`count` is the rows inserted, updated and deleted.
+
+```
+scratchdb> CREATE TABLE counted (sku VARCHAR, qty INTEGER);
+scratchdb> INSERT INTO counted VALUES ('pen', 12), ('ink', 0), ('tape', 4);
+scratchdb> MERGE INTO stock USING counted c ON stock.sku = c.sku
+     ->   WHEN MATCHED AND c.qty = 0 THEN DELETE
+     ->   WHEN MATCHED THEN UPDATE SET qty = c.qty
+     ->   WHEN NOT MATCHED THEN INSERT VALUES (c.sku, c.qty)
+     ->   WHEN NOT MATCHED BY SOURCE THEN DELETE;
++-------+
+| count |
++-------+
+|     5 |
++-------+
+
+scratchdb> SELECT * FROM stock ORDER BY sku;
++------+-----+
+| sku  | qty |
++------+-----+
+| pen  |  12 |
+| tape |   4 |
++------+-----+
+```
+
 Tables and views live in schemas of the one catalog `scratchdb`; all
 sessions of a process share them. Unqualified names mean the default
 schema `public`, which cannot be dropped; names may be qualified

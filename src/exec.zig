@@ -4,7 +4,7 @@
 //! hashing, the Parquet scan and its pruning, calls of functions from
 //! loaded extensions, tables held in memory (versions, segments), the
 //! catalog of schemas, tables and views, the insert sink, the sink of
-//! `DELETE` and `UPDATE`, and the sink of `COPY ... TO` with its CSV, JSON and Parquet rows.
+//! `DELETE`, `UPDATE`, upserts and `MERGE`, and the sink of `COPY ... TO` with its CSV, JSON and Parquet rows.
 //! Imports: `types`, `parquet`, `fs`, `plan`, `extension`.
 
 pub const vector = @import("exec/vector.zig");

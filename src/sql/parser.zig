@@ -177,6 +177,7 @@ const Parser = struct {
         if (p.isKeyword(first, "insert")) return .{ .insert = try p.insert() };
         if (p.isKeyword(first, "delete")) return .{ .delete = try p.delete() };
         if (p.isKeyword(first, "update")) return .{ .update = try p.update() };
+        if (p.isKeyword(first, "merge")) return .{ .merge = try p.merge() };
         if (p.isKeyword(first, "drop")) return p.drop();
         if (p.isKeyword(first, "copy")) return .{ .copy = try p.copyStatement() };
         if (first.kind == .identifier and isOneOf(first.text(p.source), &transaction_words)) {
@@ -749,8 +750,9 @@ const Parser = struct {
         return up;
     }
 
-    /// `column = {expr | DEFAULT}, ...` of `UPDATE` and `ON CONFLICT DO
-    /// UPDATE`: `DEFAULT` before `,`, the end, `FROM` or `WHERE`.
+    /// `column = {expr | DEFAULT}, ...` of `UPDATE`, `ON CONFLICT DO
+    /// UPDATE` and `MERGE`: `DEFAULT` before `,`, the end, `FROM`, `WHERE`
+    /// or `WHEN`.
     fn assignments(p: *Parser) Error![]const ast.Update.Assignment {
         var list: std.ArrayList(ast.Update.Assignment) = .empty;
         while (true) {
@@ -759,13 +761,99 @@ const Parser = struct {
             _ = try p.expect(.eq);
             var value: ?*const ast.Expr = null;
             const after = p.peekAt(1);
-            if (p.atKeyword("default") and (after.kind == .comma or after.kind == .eof or p.isKeyword(after, "from") or p.isKeyword(after, "where"))) {
+            if (p.atKeyword("default") and (after.kind == .comma or after.kind == .eof or p.isKeyword(after, "from") or p.isKeyword(after, "where") or p.isKeyword(after, "when"))) {
                 _ = p.advance();
             } else value = try p.expr(0);
             try list.append(p.arena, .{ .column = column, .value = value });
             if (!p.eat(.comma)) break;
         }
         return list.items;
+    }
+
+    /// `MERGE INTO name [[AS] alias] USING source [[AS] alias [(columns)]]
+    /// ON condition` and one or more `WHEN` clauses (design D1 of merge).
+    /// The source is one table reference: a join is refused.
+    fn merge(p: *Parser) Error!ast.Merge {
+        const first = p.advance();
+        try p.expectKeyword("into");
+        var m: ast.Merge = .{ .table = try p.tableName(), .alias = null, .source = undefined, .condition = undefined, .clauses = &.{}, .span = undefined };
+        m.alias = try p.optionalAlias();
+        try p.expectKeyword("using");
+        m.source = try p.tableRef();
+        const after = p.peek();
+        if (after.kind == .comma or (after.kind == .identifier and isOneOf(after.text(p.source), &.{ "join", "inner", "left", "right", "full", "cross", "natural" }))) {
+            p.failure.* = .{
+                .position = after.start,
+                .message = try p.arena.dupe(u8, "the source of MERGE is one table, view or subquery, not a join"),
+                .hint = "write the join as a subquery: USING (SELECT ... FROM a JOIN b ON ...) AS s",
+            };
+            return error.SyntaxError;
+        }
+        try p.expectKeyword("on");
+        m.condition = try p.expr(0);
+        var clauses: std.ArrayList(ast.Merge.Clause) = .empty;
+        while (p.atKeyword("when")) {
+            const start = p.advance().start;
+            var kind: ast.Merge.Kind = .matched;
+            if (!p.eatKeyword("matched")) {
+                try p.expectKeyword("not");
+                try p.expectKeyword("matched");
+                kind = .not_matched;
+                if (p.eatKeyword("by")) {
+                    if (p.eatKeyword("source")) {
+                        kind = .not_matched_by_source;
+                    } else if (!p.eatKeyword("target")) return p.unexpected();
+                }
+            }
+            const condition = if (p.eatKeyword("and")) try p.expr(0) else null;
+            try p.expectKeyword("then");
+            const word = p.peek();
+            var action: ast.Merge.Action = undefined;
+            if (p.eatKeyword("update")) {
+                try p.expectKeyword("set");
+                action = .{ .update = try p.assignments() };
+            } else if (p.eatKeyword("delete")) {
+                action = .delete;
+            } else if (p.eatKeyword("insert")) {
+                if (p.atKeyword("default") and p.isKeyword(p.peekAt(1), "values")) {
+                    p.i += 2;
+                    action = .{ .insert = .{ .columns = &.{}, .values = null, .span = .{ .start = word.start, .end = p.previousEnd() } } };
+                } else {
+                    var columns: []const ast.Name = &.{};
+                    if (p.peek().kind == .lparen) columns = try p.nameList();
+                    if (!p.atKeyword("values")) return p.unexpected();
+                    const v = try p.insertValues();
+                    if (v.rows.len != 1) return p.fail(v.span.start, "INSERT in MERGE takes one row of VALUES", .{});
+                    action = .{ .insert = .{ .columns = columns, .values = v.rows[0], .span = .{ .start = word.start, .end = p.previousEnd() } } };
+                }
+            } else if (p.atKeyword("do") and p.isKeyword(p.peekAt(1), "nothing")) {
+                p.i += 2;
+                action = .nothing;
+            } else return p.unexpected();
+            const fits = switch (action) {
+                .insert => kind == .not_matched,
+                .update, .delete => kind != .not_matched,
+                .nothing => true,
+            };
+            if (!fits) {
+                const clause = switch (kind) {
+                    .matched => "WHEN MATCHED",
+                    .not_matched => "WHEN NOT MATCHED",
+                    .not_matched_by_source => "WHEN NOT MATCHED BY SOURCE",
+                };
+                const allowed = if (kind == .not_matched) "INSERT or DO NOTHING" else "UPDATE, DELETE or DO NOTHING";
+                return p.fail(word.start, "{s} takes {s}, not {s}", .{ clause, allowed, try upper(p.arena, word.text(p.source)) });
+            }
+            try clauses.append(p.arena, .{ .kind = kind, .condition = condition, .action = action, .span = .{ .start = start, .end = p.previousEnd() } });
+        }
+        if (clauses.items.len == 0) {
+            if (p.peek().kind != .eof) return p.unexpected();
+            return p.fail(p.peek().start, "MERGE needs at least one WHEN clause", .{});
+        }
+        if (p.peek().kind != .eof) return p.unexpected();
+        m.clauses = clauses.items;
+        m.span = .{ .start = first.start, .end = p.previousEnd() };
+        return m;
     }
 
     /// `item, ...` of a `FROM` list.
@@ -4135,4 +4223,54 @@ test "ON CONFLICT, INSERT OR IGNORE/REPLACE and an INSERT alias (design D1 of up
     try expectSyntaxError("INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET t.a = 1", "a SET column is a column name of the table, without a table name");
     // The words stay names.
     _ = (try parseStatement(arena, "SELECT 1 AS conflict, 2 AS excluded, 3 AS nothing, 4 AS ignore FROM excluded")).query;
+}
+
+test "MERGE (design D1 of merge)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const m = (try parseStatement(arena,
+        \\merge into s.t as x using src y on x.id = y.id
+        \\when matched and y.v is null then delete
+        \\when matched then update set v = y.v, n = DEFAULT
+        \\when not matched by target and y.id > 1 then insert (id, v) values (y.id, DEFAULT)
+        \\when not matched then insert default values
+        \\when not matched by source then do nothing
+    )).merge;
+    try testing.expectEqualStrings("s", m.table.schema.?.value);
+    try testing.expectEqualStrings("x", m.alias.?.value);
+    try testing.expectEqualStrings("y", m.source.alias.?.value);
+    try testing.expectEqualStrings("src", m.source.kind.table.name.value);
+    try testing.expectEqual(5, m.clauses.len);
+    try testing.expect(m.clauses[0].kind == .matched and m.clauses[0].condition != null and m.clauses[0].action == .delete);
+    const set = m.clauses[1].action.update;
+    try testing.expectEqual(2, set.len);
+    try testing.expect(set[0].value != null and set[1].value == null);
+    try testing.expect(m.clauses[1].condition == null);
+    const ins = m.clauses[2].action.insert;
+    try testing.expect(m.clauses[2].kind == .not_matched and m.clauses[2].condition != null);
+    try testing.expectEqual(2, ins.columns.len);
+    try testing.expect(ins.values.?[0] != null and ins.values.?[1] == null);
+    const dv = m.clauses[3].action.insert;
+    try testing.expect(dv.values == null and dv.columns.len == 0);
+    try testing.expect(m.clauses[4].kind == .not_matched_by_source and m.clauses[4].action == .nothing);
+
+    // Sources: VALUES with a column list, a subquery, a path; no alias.
+    const v = (try parseStatement(arena, "MERGE INTO t USING (VALUES (1)) AS s(id) ON t.id = s.id WHEN MATCHED THEN DELETE")).merge;
+    try testing.expect(v.alias == null);
+    try testing.expectEqual(1, v.source.columns.len);
+    _ = (try parseStatement(arena, "MERGE INTO t USING (SELECT 1 AS id) ON true WHEN MATCHED THEN DELETE")).merge;
+    _ = (try parseStatement(arena, "MERGE INTO t USING 'f.parquet' ON true WHEN NOT MATCHED THEN DO NOTHING")).merge;
+
+    try expectSyntaxError("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN INSERT VALUES (1)", "WHEN MATCHED takes UPDATE, DELETE or DO NOTHING, not INSERT");
+    try expectSyntaxError("MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN DELETE", "WHEN NOT MATCHED takes INSERT or DO NOTHING, not DELETE");
+    try expectSyntaxError("MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED BY SOURCE THEN INSERT DEFAULT VALUES", "WHEN NOT MATCHED BY SOURCE takes UPDATE, DELETE or DO NOTHING, not INSERT");
+    try expectSyntaxError("MERGE INTO t USING s ON t.id = s.id", "MERGE needs at least one WHEN clause");
+    try expectSyntaxError("MERGE INTO t USING s JOIN u ON s.a = u.a ON true WHEN MATCHED THEN DELETE", "the source of MERGE is one table, view or subquery, not a join");
+    try expectSyntaxError("MERGE INTO t USING s, u ON true WHEN MATCHED THEN DELETE", "the source of MERGE is one table, view or subquery, not a join");
+    try expectSyntaxError("MERGE INTO t USING s ON true WHEN NOT MATCHED THEN INSERT VALUES (1), (2)", "INSERT in MERGE takes one row of VALUES");
+    try expectSyntaxError("MERGE INTO t USING s ON true WHEN NOT MATCHED BY t THEN DO NOTHING", "syntax error at or near \"t\"");
+    try expectSyntaxError("MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE x", "syntax error at or near \"x\"");
+    // The words stay names.
+    _ = (try parseStatement(arena, "SELECT merge, matched, source, target FROM merge AS matched")).query;
 }

@@ -278,7 +278,7 @@ src/parquet/          # Parquet reader and writer: Thrift compact protocol (read
 src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, table metadata, commits that create the next metadata file atomically (imports: types, parquet)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE` and `ON CONFLICT DO UPDATE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes and rows, replay at startup, checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator, transactions, extension loader, settings (SET/SHOW/RESET), the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
@@ -1414,6 +1414,25 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    (`checkNewKeys`). `session.upsertRows` inserts the new rows through the
    insert sink when nothing was updated, else `table.rebase`s them onto
    the rewrite and `publishRewrite` rebuilds every key.
+19. `MERGE` (`table-storage`, change `merge`): `MERGE` is a statement's
+   first word only (`merge`, `matched`, `source`, `target` stay names);
+   `ast.Merge` holds the target, its alias, the source (one
+   `ast.TableRef`; a join or comma after it is a `syntax` error) and its
+   `ast.Merge.Clause`s (kind, condition, action), each action checked
+   against its kind by the parser. `Binder.merge` builds the AST join
+   `target <kind> JOIN source ON condition` (inner, right for `NOT
+   MATCHED`, left for `BY SOURCE`, full for both), the target first so
+   it takes `positions_target`; with `BY SOURCE` clauses the source is
+   wrapped as `(SELECT *, TRUE AS "" FROM source) AS <its name>`, whose
+   last column (marked `virtual`) is NULL for a target row without a
+   source row. Projections: the position, the action (`CASE` over the
+   clauses' guards, codes `binder.merge_update`/`merge_delete`/
+   `merge_insert`, 0 for none, which the filter drops), then per column a
+   `CASE` over the same guards (the `SET` or inserted value, else
+   `t.c`). `Binder.markRead` sets the Parquet `read` flags of every DML
+   plan. `Dml` kind `merge` reads the action (`drops`: deleted positions
+   left out of the rewrite) and fails on a repeated position;
+   `session.upsertRows` runs it as an upsert without `checkNewKeys`.
 
 Pitfalls:
 

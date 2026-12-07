@@ -219,3 +219,20 @@ query II
 SELECT 1 AS delete, 2 AS update
 ----
 1 2
+
+# A Parquet file in USING (only the columns used are read).
+statement ok
+CREATE TABLE d (id INTEGER)
+
+statement ok
+INSERT INTO d VALUES (1), (2), (5)
+
+query I
+DELETE FROM d USING 'testdata/people.parquet' AS p WHERE d.id = p.id
+----
+2
+
+query I
+SELECT id FROM d
+----
+5

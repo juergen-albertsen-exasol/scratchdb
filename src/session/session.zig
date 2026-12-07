@@ -523,11 +523,19 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
             try tx.writable(part, d);
             const schema = part.work.schema(ip.table.schema) orelse return d.fail(.internal, "schema \"{s}\" vanished", .{ip.table.schema});
             const e = schema.findTable(ip.table.name) orelse return d.fail(.internal, "table \"{s}\" vanished", .{ip.table.name});
-            if (ip.upsert) |*up| return countResult(result, try upsertRows(tx, part, schema.id, e, exec_env, up, d));
+            if (ip.upsert) |*up| return countResult(result, try upsertRows(tx, part, schema.id, e, exec_env, &up.plan, .upsert, up.key, d));
             return countResult(result, try insertRows(tx, part, schema.id, e, exec_env, &ip.plan, ip.skip, d));
         },
         .delete => |del| return changeStatement(tx, try plan.binder.bindDelete(a, env, text, del, d), .delete, exec_env, d, result),
         .update => |up| return changeStatement(tx, try plan.binder.bindUpdate(a, env, text, up, d), .update, exec_env, d, result),
+        .merge => |m| {
+            const mp = try plan.binder.bindMerge(a, env, text, m, d);
+            const part = tx.partNamed(mp.table.catalog) orelse return d.fail(.internal, "catalog \"{s}\" vanished", .{mp.table.catalog});
+            try tx.writable(part, d);
+            const schema = part.work.schema(mp.table.schema) orelse return d.fail(.internal, "schema \"{s}\" vanished", .{mp.table.schema});
+            const e = schema.findTable(mp.table.name) orelse return d.fail(.internal, "table \"{s}\" vanished", .{mp.table.name});
+            return countResult(result, try upsertRows(tx, part, schema.id, e, exec_env, &mp.plan, .merge, 0, d));
+        },
         .copy => |c| return countResult(result, try copyTo(a, gpa, env, exec_env, text, c, d)),
         else => {},
     }
@@ -707,17 +715,19 @@ fn changeRows(tx: *Transaction, part: *Part, schema_id: u64, e: catalog.TableEnt
     return changed.rows;
 }
 
-/// `ON CONFLICT DO UPDATE` (design D6 of upserts): runs the upsert plan
-/// into the DML sink. Without updated rows, the new rows are inserted as
-/// by `INSERT`; otherwise the next version is the rewrite followed by
-/// them, with every key rebuilt. Returns the rows inserted and updated.
-fn upsertRows(tx: *Transaction, part: *Part, schema_id: u64, e: catalog.TableEntry, env: exec.pipeline.Env, up: *const plan.binder.InsertPlan.Upsert, d: *types.Diagnostic) error{ Sql, OutOfMemory }!u64 {
+/// `ON CONFLICT DO UPDATE` (design D6 of upserts) and `MERGE` (design D4
+/// of merge, `kind` `merge`): runs the plan into the DML sink. Without
+/// updated or deleted rows, the new rows are inserted as by `INSERT`;
+/// otherwise the next version is the rewrite followed by them, with every
+/// key rebuilt. Returns the rows inserted, updated and deleted. `key` is
+/// the upsert's arbiter key.
+fn upsertRows(tx: *Transaction, part: *Part, schema_id: u64, e: catalog.TableEntry, env: exec.pipeline.Env, p: *const plan.bound.Plan, kind: exec.dml.Kind, key: usize, d: *types.Diagnostic) error{ Sql, OutOfMemory }!u64 {
     const gpa = tx.gpa;
     const t = e.table;
-    var m = try exec.dml.Dml.begin(gpa, t, e.version, .upsert);
+    var m = try exec.dml.Dml.begin(gpa, t, e.version, kind);
     defer m.deinit();
-    m.key = up.key;
-    try m.run(env, &up.plan, d);
+    m.key = key;
+    try m.run(env, p, d);
     const changed = try m.finish();
     const rewritten = changed.version orelse {
         if (m.new_count == 0) return 0;

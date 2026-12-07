@@ -236,3 +236,21 @@ UPDATE w SET a = 1
 
 statement error Error \[type\]: WHERE condition must be BOOLEAN
 UPDATE t SET a = 1 WHERE b
+
+# A Parquet file in FROM (only the columns used are read).
+statement ok
+CREATE TABLE pf (id INTEGER, name VARCHAR)
+
+statement ok
+INSERT INTO pf VALUES (1, NULL), (9, NULL)
+
+query I
+UPDATE pf SET name = p.name FROM 'testdata/people.parquet' AS p WHERE pf.id = p.id
+----
+1
+
+query IT
+SELECT id, name FROM pf
+----
+1 alice
+9 NULL
