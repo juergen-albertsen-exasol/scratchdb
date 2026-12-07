@@ -76,6 +76,8 @@ flowchart TD
     sqlm[sql<br/>tokenizer, splitter,<br/>AST, parser]
     parquet[parquet<br/>Thrift, metadata,<br/>codecs, decoders, writer]
     fs[fs<br/>byte-range reads, globs,<br/>atomic writes]
+    iceberg[iceberg<br/>Avro, table metadata,<br/>manifests, commits]
+    icetool[scratchdb-iceberg<br/>spike tool, tests/iceberg]
     types[types<br/>SQL types, decimals, casts,<br/>time zones, value text, diagnostics,<br/>case table, LIKE, regex, string functions]
     extension[extension<br/>C ABI + Zig wrapper,<br/>package for extension authors]
     ext_lib([an extension .sdbx])
@@ -99,6 +101,10 @@ flowchart TD
     plan --> extension
     exec --> extension
     ext_lib --> extension
+    iceberg --> parquet
+    iceberg --> types
+    icetool -->|scratchdb module| session
+    icetool --> iceberg
 ```
 
 | Module | Owns | Knows nothing of |
@@ -107,6 +113,7 @@ flowchart TD
 | `sql` | Tokens with byte spans, splitting scripts at `;`, the AST, the recursive-descent parser (Pratt for expressions) | types, files, execution (imports `std` only) |
 | `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (own LZ4 block and Brotli decoders among them; Brotli's static dictionary embedded compressed, unpacked once per `Database`), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values); writing Parquet (`writer.zig`: `PLAIN` pages, definition levels, statistics, footer through a Thrift compact writer, our own Snappy encoder) | vectors, plans, SQL |
 | `fs` | Opening files, reading byte ranges, expanding glob patterns, writing a file atomically (`output.zig`: checks, a temporary file, moved into place) | Parquet, SQL; the seam for object storage (step 24) and the byte cache (step 14) |
+| `iceberg` | Iceberg tables in a directory (step 10.1, table format spike; nothing reaches it from SQL yet): Avro object container files (`avro.zig`: schemas, a decoder bounded by its input, a writer), the table schema with field ids and bounds in Iceberg's binary form (`schema.zig`), manifests and manifest lists of format version 2 (`manifest.zig`), and opening and committing a table (`table.zig`: the newest `v<N>.metadata.json`, copy-on-write removal of data files, the next metadata file created only if absent, retried on the newest version when it still applies, else a `conflict`). Driven by the test tool `tests/iceberg/tool.zig` in `zig build conformance -- iceberg` | SQL, plans, vectors (data files are written by the caller with the Parquet writer) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
 | `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, rows appended to the Parquet writer) | SQL text, sessions |
 | `session` | `Database` (allocator, I/O, extensions, zones, default settings, the catalog's current snapshot, the lock) and `Session` (its settings, its open transaction, `execute`); transactions (`transaction.zig`); `SET`/`SHOW`/`RESET` (`settings.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
@@ -461,7 +468,9 @@ reads. At the end the writer adds the footer, and the output is flushed,
 synced and moved into place by a hard link (no `OVERWRITE`, so a file that
 appeared meanwhile is never replaced) or a rename; any failure deletes the
 temporary file. Readers see the old file or the new one, never a part.
-The file is outside the transaction: `ROLLBACK` does not remove it.
+The file is outside the transaction: `ROLLBACK` does not remove it. The same writer writes the data files of the Iceberg spike
+(`iceberg`): with each column's Iceberg `field_id` in the schema, and its
+per-file summary (values, NULLs, bytes, bounds) feeding the manifest.
 
 ## Tables
 
@@ -622,7 +631,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 10.1–10.3 | Persistent tables, DML | data directory with Iceberg metadata, write-ahead log, persisted settings, config file; `fs` writes; table segments become a cache of Parquet data, the insert sink writes through the log |
+| 10.2–10.3 | Persistent tables, DML | data directory with Iceberg tables (`iceberg`, from the step 10.1 spike), write-ahead log, persisted settings, config file; `fs` writes; table segments become a cache of Parquet data, the insert sink writes through the log |
 | 12 | Settings and introspection | more settings in `session/settings.zig` (`SET GLOBAL`, `SHOW ALL`), system table functions, through `session` |
 | 13–14 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
 | 15 | Parallel execution | threads run whole pipelines over chunks (morsels) of a source (a table's segments are natural morsels); the operators that collect their input keep per-thread state and merge it; the catalog, registries and the accounting allocator are shared by threads |

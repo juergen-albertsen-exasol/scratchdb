@@ -1,12 +1,12 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["duckdb==2.0.1", "pyarrow==21.0.0"]
+# dependencies = ["duckdb==2.0.1", "pyarrow==21.0.0", "pyiceberg[sql-sqlite]==0.12.0"]
 # ///
 """External conformance suites (zig build conformance; not part of check).
 
 Usage (through `zig build conformance -- [options] [suite ...]`):
 
-    scripts/conformance.py --scratchdb <binary> --slt <binary> [--sf 1] [--query 7]
+    scripts/conformance.py --scratchdb <binary> --slt <binary> --iceberg <binary> [--sf 1] [--query 7]
         [--file <substring>] [--timeout 600] [suite ...]
 
 Without suite names every suite runs. A suite is a function in SUITES that
@@ -37,6 +37,15 @@ Suites:
         pyarrow (Parquet, its table queried through DuckDB); each reading
         must give what scratchdb returns for the source query. A case is a
         file and a reader.
+  iceberg
+        The table format spike (step 10.1): Iceberg tables in
+        zig-out/conformance/iceberg/ written by scratchdb-iceberg (create,
+        append, copy-on-write delete, replace, commits from an older version)
+        and read back by scratchdb, pyiceberg and DuckDB's iceberg extension;
+        a concurrent removal of the same file must fail with a conflict;
+        pyiceberg must prune data files by our statistics; and a table that
+        pyiceberg wrote (appends and a delete) must read the same in
+        scratchdb. A case is a step and a reader.
 """
 
 import argparse
@@ -419,11 +428,231 @@ def export_text(v):
         return v.lower().replace("infinity", "inf")
     return v
 
+# --- suite: iceberg ----------------------------------------------------------
+
+# name, SQL type, two values (a row of kind 0 or 1).
+ICEBERG_COLUMNS = [
+    ("bo", "BOOLEAN", "true", "false"),
+    ("ti", "TINYINT", "1", "-5"),
+    ("i", "INTEGER", "3", "NULL"),
+    ("bi", "BIGINT", "-4", "9223372036854775807"),
+    ("r", "REAL", "1.5", "NULL"),
+    ("db", "DOUBLE", "-2.5", "0.125"),
+    ("d5", "DECIMAL(5,2)", "1.25", "-999.99"),
+    ("d15", "DECIMAL(15,2)", "-123456789.25", "NULL"),
+    ("d30", "DECIMAL(30,2)", "12345678901234567890.25", "-1"),
+    ("v", "VARCHAR", "'x é'", "NULL"),
+    ("bt", "BYTEA", "X'00ff41'", "NULL"),
+    ("da", "DATE", "DATE '2024-01-02'", "DATE '1900-03-04'"),
+    ("tm", "TIME", "TIME '10:11:12.5'", "NULL"),
+    ("ts", "TIMESTAMP", "TIMESTAMP '1969-12-31 23:59:59.000001'", "NULL"),
+    ("tz", "TIMESTAMPTZ", "TIMESTAMPTZ '2024-01-02 10:11:12+00'", "NULL"),
+    ("u", "UUID", "'6ba7b810-9dad-11d1-80b4-00c04fd430c8'", "NULL"),
+]
+ICEBERG_CHECK = (
+    f"SELECT CAST(id AS VARCHAR) AS id, {text_columns([c[0] for c in ICEBERG_COLUMNS], skip={'bt'})}, "
+    "octet_length(bt) AS bt_len FROM {src} ORDER BY id"
+)
+
+
+def iceberg_row(i, kind):
+    values = ", ".join(f"CAST({c[2 + kind]} AS {c[1]}) AS {c[0]}" for c in ICEBERG_COLUMNS)
+    return f"SELECT CAST({i} AS BIGINT) AS id, {values}"
+
+
+def iceberg_rows(ids):
+    return " UNION ALL ".join(iceberg_row(i, i % 2 == 0) for i in ids)
+
+
+def suite_iceberg(args):
+    import shutil
+
+    from pyiceberg.table import StaticTable
+
+    if not args.iceberg:
+        raise SystemExit("the iceberg suite needs --iceberg <scratchdb-iceberg binary>")
+    directory = WORK / "iceberg"
+    shutil.rmtree(directory, ignore_errors=True)
+    directory.mkdir(parents=True)
+    con = duckdb.connect()
+    con.execute("SET TimeZone = 'UTC'")
+    con.execute("INSTALL iceberg")
+    con.execute("LOAD iceberg")
+
+    def tool(*command):
+        proc = subprocess.run([args.iceberg, *command], capture_output=True, text=True, timeout=args.timeout, cwd=ROOT)
+        return proc.returncode, (proc.stdout + proc.stderr).strip()
+
+    def newest(table):
+        return table / "metadata" / f"v{(table / 'metadata' / 'version-hint.text').read_text().strip()}.metadata.json"
+
+    def fetch(cursor):
+        return [d[0] for d in cursor.description], [list(r) for r in cursor.fetchall()]
+
+    def readers(case, table, want_sql, check=ICEBERG_CHECK, which=("scratchdb", "pyiceberg", "duckdb")):
+        """One outcome per reader: does it read `table` as scratchdb reads `want_sql`?"""
+        start = time.monotonic()
+        try:
+            want_columns, want_rows = run_scratchdb(
+                args.scratchdb, "SET TimeZone = 'UTC'; " + check.format(src=f"({want_sql}) AS src"), args.timeout)
+        except RuntimeError as e:
+            yield Outcome(f"{case}/expected", False, str(e), time.monotonic() - start)
+            return
+        for reader in which:
+            start = time.monotonic()
+            try:
+                if reader == "scratchdb":
+                    code, sql = tool("sql", str(table))
+                    if code != 0:
+                        raise RuntimeError(sql)
+                    got_columns, got_rows = run_scratchdb(
+                        args.scratchdb, "SET TimeZone = 'UTC'; " + check.format(src=f"({sql}) AS src"), args.timeout)
+                elif reader == "pyiceberg":
+                    arrow = StaticTable.from_metadata(str(newest(table))).scan().to_arrow()
+                    con.register("arrow_table", arrow)
+                    got_columns, got_rows = fetch(con.execute(check.format(src="arrow_table")))
+                else:
+                    got_columns, got_rows = fetch(con.execute(check.format(src=f"iceberg_scan('{table}')")))
+            except Exception as e:  # noqa: BLE001 - a reader's failure is the case's outcome
+                yield Outcome(f"{case}/{reader}", False, f"{type(e).__name__}: {e}", time.monotonic() - start)
+                continue
+            got_rows = [[export_text(v) for v in r] for r in got_rows]
+            rows = [[export_text(v) for v in r] for r in want_rows]
+            difference = compare(got_columns, got_rows, want_columns, rows)
+            yield Outcome(f"{case}/{reader}", difference is None, difference or "", time.monotonic() - start)
+
+    def step(case, *command, expect_ok=True):
+        code, output = tool(*command)
+        if (code == 0) != expect_ok:
+            return Outcome(case, False, output or f"exit code {code}")
+        return None
+
+    t = directory / "t"
+    ids = [1, 2]
+    steps = [
+        ("create", ("create", str(t), iceberg_rows([1, 2])), None),
+        ("append", ("append", str(t), iceberg_rows([3, 4])), [3, 4]),
+        ("delete", ("delete", str(t), "id = 2 OR bi IS NULL"), None),
+    ]
+    for case, command, added in steps:
+        failure = step(case, *command)
+        if failure:
+            yield failure
+            return
+        if added:
+            ids += added
+        if case == "delete":
+            ids = [i for i in ids if i != 2]
+        yield from readers(case, t, iceberg_rows(ids))
+
+    # Two writers append from the same version: the second is rebased.
+    version = int((t / "metadata" / "version-hint.text").read_text())
+    failure = step("concurrent_append", "append", str(t), iceberg_rows([5])) or step(
+        "concurrent_append", "--base", str(version), "append", str(t), iceberg_rows([6]))
+    if failure:
+        yield failure
+        return
+    ids += [5, 6]
+    yield from readers("concurrent_append", t, iceberg_rows(ids))
+
+    # Two writers delete the same rows from the same version: the second
+    # one conflicts and changes nothing.
+    version = int((t / "metadata" / "version-hint.text").read_text())
+    failure = step("concurrent_delete", "delete", str(t), "id = 1")
+    if failure:
+        yield failure
+        return
+    code, output = tool("--base", str(version), "delete", str(t), "id = 1")
+    yield Outcome("concurrent_delete/conflict", code == 1 and "Error [conflict]" in output, output)
+    ids.remove(1)
+    yield from readers("concurrent_delete", t, iceberg_rows(ids))
+
+    # Replace: new content and schema; `v` keeps its field id.
+    replacement = "SELECT * FROM (VALUES (10, 'ten', 1.5), (11, NULL, NULL)) AS r(id, v, x)"
+    failure = step("replace", "replace", str(t), replacement)
+    if failure:
+        yield failure
+        return
+    yield from readers("replace", t, replacement,
+                       "SELECT CAST(id AS VARCHAR) AS id, v, CAST(x AS VARCHAR) AS x FROM {src} ORDER BY id")
+
+    # An empty table: no snapshot yet.
+    empty = directory / "empty"
+    failure = step("empty", "create", str(empty), iceberg_row(1, 0) + " WHERE false")
+    if failure:
+        yield failure
+        return
+    yield from readers("empty", empty, iceberg_row(1, 0) + " WHERE false")
+
+    # Pruning: three files of 1000 rows each; a filter on the last range
+    # plans one file in pyiceberg.
+    p = directory / "pruning"
+    ranges = "SELECT CAST({lo} + a.n + 10 * b.n + 100 * c.n AS BIGINT) AS n FROM {d} AS a(n), {d} AS b(n), {d} AS c(n)"
+    failure = (step("pruning", "create", str(p), ranges.format(lo=1, d=DIGITS))
+               or step("pruning", "append", str(p), ranges.format(lo=1001, d=DIGITS))
+               or step("pruning", "append", str(p), ranges.format(lo=2001, d=DIGITS)))
+    if failure:
+        yield failure
+        return
+    start = time.monotonic()
+    try:
+        static = StaticTable.from_metadata(str(newest(p)))
+        planned = len(list(static.scan(row_filter="n >= 2500").plan_files()))
+        everything = len(list(static.scan().plan_files()))
+        yield Outcome("pruning/plan_files", (planned, everything) == (1, 3),
+                      f"planned {planned} of {everything} files", time.monotonic() - start)
+    except Exception as e:  # noqa: BLE001
+        yield Outcome("pruning/plan_files", False, f"{type(e).__name__}: {e}", time.monotonic() - start)
+    yield from readers("pruning", p, " UNION ALL ".join(ranges.format(lo=lo, d=DIGITS) for lo in (1, 1001, 2001)),
+                       "SELECT CAST(n AS VARCHAR) AS n FROM {src} WHERE n % 1000 = 7 OR n > 2990 ORDER BY n")
+
+    # A table pyiceberg wrote: two appends and a delete, read by scratchdb.
+    yield from iceberg_foreign(args, con, directory, tool, fetch)
+
+
+def iceberg_foreign(args, con, directory, tool, fetch):
+    import pyarrow as pa
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    start = time.monotonic()
+    try:
+        catalog = SqlCatalog("conformance", uri=f"sqlite:///{directory}/catalog.db", warehouse=f"file://{directory}/warehouse")
+        catalog.create_namespace("ns")
+        rows = pa.table({
+            "n": pa.array([1, 2, 3], pa.int64()),
+            "s": pa.array(["a", None, "c é"], pa.string()),
+            "x": pa.array([1.5, None, -2.0], pa.float64()),
+            "d": pa.array([datetime.date(2024, 1, 2), None, datetime.date(1999, 12, 31)], pa.date32()),
+            "ts": pa.array([datetime.datetime(2024, 1, 2, 3, 4, 5, 6), None, None], pa.timestamp("us")),
+            "m": pa.array([decimal.Decimal("1.25"), None, decimal.Decimal("-3.50")], pa.decimal128(10, 2)),
+        })
+        table = catalog.create_table("ns.foreign", schema=rows.schema)
+        table.append(rows)
+        table.append(rows.set_column(0, "n", pa.array([4, 5, 6], pa.int64())))
+        table.delete("n = 2 or n = 6")
+        table = catalog.load_table("ns.foreign")
+        metadata = table.metadata_location.removeprefix("file://")
+        con.register("arrow_table", table.scan().to_arrow())
+        check = ("SELECT CAST(n AS VARCHAR) AS n, s, CAST(x AS VARCHAR) AS x, CAST(d AS VARCHAR) AS d, "
+                 "CAST(ts AS VARCHAR) AS ts, CAST(m AS VARCHAR) AS m FROM {src} ORDER BY n")
+        want_columns, want_rows = fetch(con.execute(check.format(src="arrow_table")))
+        code, sql = tool("sql", metadata)
+        if code != 0:
+            raise RuntimeError(sql)
+        got_columns, got_rows = run_scratchdb(args.scratchdb, check.format(src=f"({sql}) AS src"), args.timeout)
+    except Exception as e:  # noqa: BLE001
+        yield Outcome("pyiceberg_table/scratchdb", False, f"{type(e).__name__}: {e}", time.monotonic() - start)
+        return
+    difference = compare(got_columns, got_rows, want_columns, want_rows) or (
+        None if len(want_rows) == 4 else f"pyiceberg read {len(want_rows)} rows, want 4")
+    yield Outcome("pyiceberg_table/scratchdb", difference is None, difference or "", time.monotonic() - start)
+
 
 SUITES = {
     "tpch": suite_tpch,
     "sqlite": suite_sqlite,
     "export": suite_export,
+    "iceberg": suite_iceberg,
 }
 
 
@@ -454,6 +683,7 @@ def main():
     parser.add_argument("--sf", default="1", help="TPC-H scale factor (default 1)")
     parser.add_argument("--query", type=int, action="append", help="run only this query number (repeatable)")
     parser.add_argument("--slt", help="the scratchdb-slt binary (sqlite suite)")
+    parser.add_argument("--iceberg", help="the scratchdb-iceberg binary (iceberg suite)")
     parser.add_argument("--file", action="append", help="sqlite: run only files whose path contains this (repeatable)")
     parser.add_argument("--timeout", type=float, default=600, help="seconds per case (default 600)")
     args = parser.parse_args()
@@ -464,6 +694,8 @@ def main():
     args.scratchdb = str(pathlib.Path(args.scratchdb).resolve())
     if args.slt:
         args.slt = str(pathlib.Path(args.slt).resolve())
+    if args.iceberg:
+        args.iceberg = str(pathlib.Path(args.iceberg).resolve())
 
     failed = False
     for suite in args.suites or list(SUITES):

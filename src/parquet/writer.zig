@@ -64,6 +64,29 @@ pub const WriteType = union(enum) {
 pub const ColumnSpec = struct {
     name: []const u8,
     type: WriteType,
+    /// The schema element's `field_id`, which Iceberg maps columns by.
+    field_id: ?i32 = null,
+};
+
+/// What the whole file holds of one column, for table formats that keep
+/// statistics per file (Iceberg's manifests). Bounds are typed as the
+/// statistics are; `bytes_min`/`bytes_max` live as long as the writer.
+pub const Summary = struct {
+    /// Values including NULLs, NULLs, and the column's bytes in the file
+    /// (compressed, page headers included).
+    values: i64,
+    nulls: i64,
+    size: i64,
+    /// Whether the bounds below are known: false when the column has no
+    /// non-NULL value (no NaN-free one for floats), for UUIDs and
+    /// intervals, and for strings longer than `max_bound_bytes`.
+    has_bounds: bool,
+    int_min: i128,
+    int_max: i128,
+    float_min: f64,
+    float_max: f64,
+    bytes_min: []const u8,
+    bytes_max: []const u8,
 };
 
 /// Statistics of a column chunk, kept typed until written.
@@ -78,6 +101,27 @@ const Stats = struct {
     bytes_min: std.ArrayList(u8) = .empty,
     bytes_max: std.ArrayList(u8) = .empty,
     bytes_ok: bool = true,
+
+    /// Adds a row group's statistics to the file's.
+    fn merge(s: *Stats, gpa: std.mem.Allocator, chunk: *const Stats, t: WriteType) error{OutOfMemory}!void {
+        s.null_count += chunk.null_count;
+        if (!chunk.bytes_ok) s.bytes_ok = false;
+        if (!chunk.has) return;
+        switch (t.physical()) {
+            .float, .double => {
+                s.float(chunk.float_min);
+                s.float(chunk.float_max);
+            },
+            .byte_array => if (s.bytes_ok) {
+                try s.bytes(gpa, chunk.bytes_min.items);
+                try s.bytes(gpa, chunk.bytes_max.items);
+            },
+            else => {
+                s.int(chunk.int_min);
+                s.int(chunk.int_max);
+            },
+        }
+    }
 
     fn reset(s: *Stats) void {
         s.null_count = 0;
@@ -148,12 +192,17 @@ const Column = struct {
     compressed: i64 = 0,
     num_values: i64 = 0,
     stats: Stats = .{},
+    /// The whole file's values, compressed bytes and statistics.
+    file_values: i64 = 0,
+    file_size: i64 = 0,
+    file_stats: Stats = .{},
 
     fn deinit(c: *Column, gpa: std.mem.Allocator) void {
         c.levels.deinit(gpa);
         c.values.deinit(gpa);
         c.pages.deinit(gpa);
         c.stats.deinit(gpa);
+        c.file_stats.deinit(gpa);
     }
 };
 
@@ -196,6 +245,29 @@ pub const Writer = struct {
     fn write(w: *Writer, bytes: []const u8) Error!void {
         try w.out.writeAll(bytes);
         w.pos += bytes.len;
+    }
+
+    /// The whole file's statistics of column `col`; complete after
+    /// `finish`.
+    pub fn summary(w: *const Writer, col: usize) Summary {
+        const c = &w.columns[col];
+        const s = &c.file_stats;
+        const bounded = s.has and s.bytes_ok and switch (c.spec.type) {
+            .uuid, .interval => false,
+            else => true,
+        };
+        return .{
+            .values = c.file_values,
+            .nulls = s.null_count,
+            .size = c.file_size,
+            .has_bounds = bounded,
+            .int_min = s.int_min,
+            .int_max = s.int_max,
+            .float_min = s.float_min,
+            .float_max = s.float_max,
+            .bytes_min = s.bytes_min.items,
+            .bytes_max = s.bytes_max.items,
+        };
     }
 
     /// Rows that still fit the current row group.
@@ -404,6 +476,9 @@ pub const Writer = struct {
             try t.endStruct();
             try t.endStruct();
             try t.endStruct();
+            c.file_values += c.num_values;
+            c.file_size += c.compressed;
+            try c.file_stats.merge(gpa, &c.stats, c.spec.type);
             c.pages.clearRetainingCapacity();
             c.uncompressed = 0;
             c.compressed = 0;
@@ -506,6 +581,7 @@ fn schemaElement(t: *thrift.Writer, spec: ColumnSpec) Error!void {
         try t.fieldI32(7, ty.decimal.scale);
         try t.fieldI32(8, ty.decimal.precision);
     }
+    if (spec.field_id) |id| try t.fieldI32(9, id);
     switch (ty) {
         .boolean, .float, .double, .binary, .interval => {},
         .int8, .int16, .int32, .int64 => {
@@ -801,6 +877,59 @@ test "row groups, pages, long strings and statistics" {
         try testing.expectEqual(@as(usize, if (i % 3 == 0) 100 else 10), v.slice().len);
         try testing.expectEqual(@as(u8, @intCast('a' + i % 26)), v.slice()[0]);
     }
+}
+
+test "field ids and the file's summary over several row groups" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const specs = [_]ColumnSpec{
+        .{ .name = "n", .type = .int64, .field_id = 7 },
+        .{ .name = "s", .type = .string, .field_id = 8 },
+    };
+    var w: Writer = try .init(testing.allocator, &out.writer, &specs, "scratchdb test");
+    defer w.deinit();
+    try fillMany(&w);
+    try w.finish();
+    // Strings of 100 bytes in every row group: no bounds for the file.
+    const n = w.summary(0);
+    try testing.expectEqual(300_000, n.values);
+    try testing.expectEqual(0, n.nulls);
+    try testing.expect(n.has_bounds);
+    try testing.expectEqual(0, n.int_min);
+    try testing.expectEqual(299_999, n.int_max);
+    const s = w.summary(1);
+    try testing.expectEqual(300_000, s.values);
+    try testing.expectEqual(42_858, s.nulls);
+    try testing.expect(!s.has_bounds);
+    try testing.expect(n.size > 0 and s.size > n.size);
+
+    const bytes = out.written();
+    const footer_len = std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var r: thrift.Reader = .init(bytes[bytes.len - 8 - footer_len .. bytes.len - 8]);
+    const meta = try metadata.decodeFileMetaData(arena_state.allocator(), &r);
+    try testing.expectEqual(null, meta.schema[0].field_id);
+    try testing.expectEqual(7, meta.schema[1].field_id);
+    try testing.expectEqual(8, meta.schema[2].field_id);
+}
+
+test "a string bound summary spans row groups" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var w: Writer = try .init(testing.allocator, &out.writer, &.{.{ .name = "s", .type = .string }}, "scratchdb test");
+    defer w.deinit();
+    const words = [_][]const u8{ "m", "b", "z", "k" };
+    var row: usize = 0;
+    while (row < 2 * row_group_rows) : (row += 1) {
+        try w.appendBytes(0, words[(row / row_group_rows) * 2 + row % 2]);
+        try w.endRows(1);
+    }
+    try w.finish();
+    const s = w.summary(0);
+    try testing.expect(s.has_bounds);
+    try testing.expectEqualStrings("b", s.bytes_min);
+    try testing.expectEqualStrings("z", s.bytes_max);
 }
 
 fn fillNothing(_: *Writer) Error!void {}

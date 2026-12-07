@@ -162,6 +162,8 @@ pub const SchemaElement = struct {
     converted: ?ConvertedType = null,
     scale: ?i32 = null,
     precision: ?i32 = null,
+    /// Iceberg's field id of the column.
+    field_id: ?i32 = null,
     logical: ?LogicalType = null,
 };
 
@@ -316,6 +318,10 @@ fn decodeSchemaElement(r: *Reader) thrift.Error!SchemaElement {
         8 => {
             try r.expect(f, .i32);
             e.precision = try r.readI32();
+        },
+        9 => {
+            try r.expect(f, .i32);
+            e.field_id = try r.readI32();
         },
         10 => {
             try r.expect(f, .@"struct");

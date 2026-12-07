@@ -53,7 +53,7 @@ pub fn run(gpa: std.mem.Allocator, env: pipeline.Env, cp: *const CopyPlan, out: 
 
 /// The Parquet column type of a SQL type (design D5 of copy-to). Lists
 /// were refused by the binder.
-fn writeType(t: SqlType) parquet.writer.WriteType {
+pub fn writeType(t: SqlType) parquet.writer.WriteType {
     return switch (t.base()) {
         .boolean => .boolean,
         .tinyint => .int8,
@@ -181,7 +181,7 @@ fn jsonValue(a: std.mem.Allocator, w: *std.Io.Writer, v: Value, t: SqlType, zone
 
 /// Appends one value of column `ci` (of SQL type `t`) to the Parquet
 /// writer.
-fn appendParquet(p: *parquet.Writer, ci: usize, t: SqlType, v: Value, d: *Diagnostic) (parquet.writer.Error || error{Sql})!void {
+pub fn appendParquet(p: *parquet.Writer, ci: usize, t: SqlType, v: Value, d: *Diagnostic) (parquet.writer.Error || error{Sql})!void {
     if (v == .null) return p.appendNull(ci);
     switch (t.base()) {
         .boolean => try p.appendBool(ci, v.boolean),

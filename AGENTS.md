@@ -275,6 +275,7 @@ src/extension/        # the scratchdb-extension package: C boundary to extension
 src/types/            # SQL types (interned list types), decimal arithmetic, dates and times, UUIDs, time zones (TZif reader, POSIX rules, zone cache), Unicode case table (generated), LIKE matcher, regular expressions (Pike VM), string functions, value text, CSV fields and JSON strings, scalar casts (imports: std)
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
 src/parquet/          # Parquet reader and writer: Thrift compact protocol (read and write), metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW, the deprecated LZ4, Brotli with its embedded dictionary), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels), the writer of `COPY TO` (`PLAIN` pages, Snappy encoder, statistics) (imports: types)
+src/iceberg/          # Iceberg tables (step 10.1 spike, not reachable from SQL yet): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, table metadata, commits that create the next metadata file atomically (imports: types, parquet)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
 src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink, and the sink of `COPY TO` (CSV, JSON, Parquet) (imports: types, parquet, fs, plan, extension)
@@ -283,6 +284,7 @@ src/cli/              # argument parsing, output formats, cli.run, interactive s
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
 tests/extensions/     # test extensions (built as .sdbx by zig build test-extensions, not shipped) and the extension scope test
+tests/iceberg/        # scratchdb-iceberg, the step 10.1 spike's tool (create, append, delete, replace, sql over Iceberg tables), run by zig build conformance -- iceberg
 tests/compat/         # client compatibility programs (ADBC, Flight SQL JDBC), run by zig build compat
 tests/conformance/    # known failures per conformance suite (zig build conformance)
 testdata/             # small, checked-in fixtures (see testdata/README.md)
@@ -302,7 +304,8 @@ Directories under `src/` are introduced by an OpenSpec change whose
 Each directory `src/<name>/` has a root file `src/<name>.zig` (the Zig
 standard library's convention) with the `//!` doc comment and the exports.
 Imports point one way: `types` ← `sql`, `parquet`, `fs` ← `plan` ← `exec`
-← `session` ← `cli`/`slt`; `extension` is a leaf like `types` (it imports
+← `session` ← `cli`/`slt`; `iceberg` imports `types` and `parquet` and
+nothing imports it yet; `extension` is a leaf like `types` (it imports
 only `std`), used by `plan`, `exec` and `session`, and is also the
 `scratchdb-extension` module that extensions import.
 
@@ -312,8 +315,8 @@ Prerequisites: Zig 0.17.1 exactly (`brew install zig`; `minimum_zig_version`
 in `build.zig.zon`) and the `openspec` CLI (`npm install -g
 @fission-ai/openspec`). For `zig build fixtures`, `zig build compat`, `zig build conformance` and `zig build unicode` only: [`uv`](https://docs.astral.sh/uv/)
 (`brew install uv`; `zig build unicode` also needs network access to
-unicode.org, `zig build conformance` to fetch DuckDB and its `tpch`
-extension and SQLite's sqllogictest corpus), and for `zig build fixtures` also `zic` (macOS and
+unicode.org, `zig build conformance` to fetch DuckDB, pyiceberg, DuckDB's `tpch` and
+`iceberg` extensions and SQLite's sqllogictest corpus), and for `zig build fixtures` also `zic` (macOS and
 Linux distributions ship it; it compiles the test zone in
 `testdata/zoneinfo-src/`); for `zig build compat` also a
 JDK (`brew install openjdk`), plus network access to fetch ADBC, pyarrow and
@@ -389,7 +392,7 @@ glibc 2.28). The x86_64 build is checked on CI, not under emulation.
 | SQL logic tests | `tests/slt/<capability>/*.slt` | **Anything SQL-visible.** Default choice for spec scenarios |
 | Fuzz tests | `std.testing.fuzz` next to the code | Parsers and decoders that read untrusted input (SQL, Parquet, wire messages) |
 | Differential tests | against DuckDB | Query results where the SLT suite is thin |
-| Conformance suites | ported into `tests/slt/`, or fetched/generated by `zig build conformance` (suites in `scripts/conformance.py`, known failures in `tests/conformance/<suite>/known-failures.txt`; today: `tpch`, `sqlite`, `export`) | External standards (PostgreSQL regression tests, SQLite sqllogictest, TPC-H/TPC-DS answers, `parquet-testing`, Arrow/ADBC suites); which suite enters at which step is in `ROADMAP.md`, and each step's `design.md` names the suites it must pass |
+| Conformance suites | ported into `tests/slt/`, or fetched/generated by `zig build conformance` (suites in `scripts/conformance.py`, known failures in `tests/conformance/<suite>/known-failures.txt`; today: `tpch`, `sqlite`, `export`, `iceberg`) | External standards (PostgreSQL regression tests, SQLite sqllogictest, TPC-H/TPC-DS answers, `parquet-testing`, Arrow/ADBC suites); which suite enters at which step is in `ROADMAP.md`, and each step's `design.md` names the suites it must pass |
 | Compatibility tests | `tests/compat/`, run by `zig build compat` | Real clients (ADBC, Flight SQL JDBC) against `scratchdb serve` |
 | Benchmarks | next to the code, run explicitly | Only when a spec states a performance contract |
 
@@ -478,7 +481,18 @@ and reads each back with DuckDB and, for Parquet, with pyarrow (its
 table registered in DuckDB, so one check query serves both); a case is a
 file and a reader, and passes when the reading equals scratchdb's result
 for the source query (compared as text). DuckDB's `read_csv` needs
-`allow_quoted_nulls=false` to read `""` as an empty string. A new suite is a function in `SUITES` plus its
+`allow_quoted_nulls=false` to read `""` as an empty string. `iceberg`
+(the step 10.1 spike) builds `scratchdb-iceberg` (`tests/iceberg/tool.zig`,
+passed as `--iceberg`; `zig build unit` compiles it too) and writes
+Iceberg tables into `zig-out/conformance/iceberg/` with it: create,
+append, copy-on-write delete, replace, an append and a delete started
+from an older version (`--base N`); after each step scratchdb, pyiceberg
+(`StaticTable.from_metadata`) and DuckDB's `iceberg` extension
+(`iceberg_scan('<dir>')`) must read the same rows, the second delete must
+fail with `conflict`, and pyiceberg must plan one of three files for a
+filter; then pyiceberg writes a table through a SQLite catalog (appends,
+a delete) and scratchdb must read it as pyiceberg does. A case is a step
+and a reader. A new suite is a function in `SUITES` plus its
 known-failures file, named in the step's `design.md`.
 
 **Pending scenarios.** The `.slt` files were written ahead of the engine, so some

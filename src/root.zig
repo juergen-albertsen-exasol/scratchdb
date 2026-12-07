@@ -7,6 +7,7 @@ pub const types = @import("types.zig");
 pub const sql = @import("sql.zig");
 pub const parquet = @import("parquet.zig");
 pub const fs = @import("fs.zig");
+pub const iceberg = @import("iceberg.zig");
 pub const plan = @import("plan.zig");
 pub const exec = @import("exec.zig");
 pub const session = @import("session.zig");
@@ -32,6 +33,7 @@ test {
     _ = sql;
     _ = parquet;
     _ = fs;
+    _ = iceberg;
     _ = plan;
     _ = exec;
     _ = session;

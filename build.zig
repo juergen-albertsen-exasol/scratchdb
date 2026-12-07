@@ -150,7 +150,7 @@ const unit_fixtures = [_][]const u8{
 };
 
 /// Files `zig fmt` formats and checks.
-const fmt_paths = [_][]const u8{ "build.zig", "build.zig.zon", "src", "tests/extensions", "scripts/clean.zig" };
+const fmt_paths = [_][]const u8{ "build.zig", "build.zig.zon", "src", "tests/extensions", "tests/iceberg", "scripts/clean.zig" };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -203,6 +203,18 @@ pub fn build(b: *std.Build) void {
     unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native.ext, .use_llvm = true })).step);
     unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.root_module, .use_llvm = true })).step);
     unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = slt_exe.root_module, .use_llvm = true })).step);
+    // The Iceberg tool of the table format spike (tests/iceberg/) is run
+    // by zig build conformance; compiling it here keeps it current.
+    unit_step.dependOn(&b.addExecutable(.{
+        .name = "scratchdb-iceberg",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/iceberg/tool.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = optimize != .debug,
+            .imports = &.{.{ .name = "scratchdb", .module = native.lib }},
+        }),
+    }).step);
 
     // Checks that run the real binary: exit codes and stdin (cli-shell spec).
     const version_check = b.addRunArtifact(exe);
@@ -347,14 +359,27 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "scratchdb", .module = conformance_build.lib }},
         }),
     });
+    // The Iceberg tool of the table format spike (step 10.1, tests/iceberg/).
+    const conformance_iceberg = b.addExecutable(.{
+        .name = "scratchdb-iceberg",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/iceberg/tool.zig"),
+            .target = target,
+            .optimize = .safe,
+            .strip = true, // see scratchdb-slt
+            .imports = &.{.{ .name = "scratchdb", .module = conformance_build.lib }},
+        }),
+    });
     const conformance = b.addSystemCommand(&.{ "uv", "run", "--quiet", "--script", "scripts/conformance.py", "--scratchdb" });
     conformance.addArtifactArg(conformance_build.exe);
     conformance.addArg("--slt");
     conformance.addArtifactArg(conformance_slt);
+    conformance.addArg("--iceberg");
+    conformance.addArtifactArg(conformance_iceberg);
     conformance.addPassthruArgs();
     conformance.setCwd(b.path("."));
     conformance.has_side_effects = true;
-    b.step("conformance", "External conformance suites: tpch, sqlite (needs uv, network; -- [suite ...] [--sf N] [--query N] [--file S])").dependOn(&conformance.step);
+    b.step("conformance", "External conformance suites: tpch, sqlite, export, iceberg (needs uv, network; -- [suite ...] [--sf N] [--query N] [--file S])").dependOn(&conformance.step);
 
     // zig build fixtures: regenerate the Parquet fixtures in testdata/ (needs
     // uv; not in check, the generated files are committed).
