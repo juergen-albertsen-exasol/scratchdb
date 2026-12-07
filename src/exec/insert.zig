@@ -7,6 +7,11 @@
 //! takes the keys added since `begin` back out, so a failed statement
 //! leaves the keys as they were.
 //!
+//! `ON CONFLICT DO NOTHING` (design D4 of upserts): with `skipConflicts`,
+//! rows whose key of a skipping key is taken (committed, in the target
+//! index, or by an earlier row of the statement) are dropped before the
+//! checks.
+//!
 //! Keys (design D4 of transactions): a table that a transaction created is
 //! private to it, and its keys go straight into the table's indexes. For a
 //! committed table, a key must be absent from the committed index (the
@@ -21,6 +26,7 @@ const table_mod = @import("table.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const hash = @import("hash.zig");
+const eval = @import("eval.zig");
 const Table = table_mod.Table;
 const Version = table_mod.Version;
 const Diagnostic = types.Diagnostic;
@@ -58,6 +64,13 @@ pub const Insert = struct {
     d: *Diagnostic = undefined,
     /// Values in messages are shown in this zone.
     zone: types.Zone = .utc,
+    /// Per key: whether a row conflicting on it is skipped (empty: none).
+    skip: []const bool = &.{},
+    /// Per key: the keys of the batch's rows kept so far (for skipping
+    /// keys; emptied per batch).
+    seen: []hash.GroupTable = &.{},
+    /// Rows skipped so far.
+    skipped: u64 = 0,
 
     /// An insert into `t` after the rows of `onto`. `private` holds the
     /// transaction's indexes of `t`'s keys for a committed table, null for
@@ -82,6 +95,8 @@ pub const Insert = struct {
 
     /// Frees the insert and any rows not taken by `finish`.
     pub fn deinit(ins: *Insert) void {
+        for (ins.seen) |*t| t.deinit();
+        ins.gpa.free(ins.seen);
         ins.built.deinit(ins.gpa);
         ins.gpa.free(ins.targets);
         ins.gpa.free(ins.marks);
@@ -105,6 +120,15 @@ pub const Insert = struct {
         _ = try push(ins, batch);
     }
 
+    /// Skips rows that conflict on a key `skip` marks, instead of failing
+    /// (`ON CONFLICT DO NOTHING`, design D4 of upserts).
+    pub fn skipConflicts(ins: *Insert, skip: []const bool) error{OutOfMemory}!void {
+        const seen = try ins.gpa.alloc(hash.GroupTable, ins.table.keys.len);
+        for (seen, ins.table.keys) |*t, *k| t.* = .init(ins.gpa, k.index.column_types);
+        ins.seen = seen;
+        ins.skip = skip;
+    }
+
     /// Rows inserted so far.
     pub fn rows(ins: *const Insert) u64 {
         return ins.built.rows;
@@ -120,13 +144,62 @@ pub const Insert = struct {
         for (ins.targets, ins.marks) |target, m| target.truncate(m);
     }
 
-    fn push(ctx: *anyopaque, batch: *const Batch) Error!pipeline.Flow {
+    fn push(ctx: *anyopaque, pushed: *const Batch) Error!pipeline.Flow {
         const ins: *Insert = @ptrCast(@alignCast(ctx));
-        if (batch.len == 0) return .more;
+        if (pushed.len == 0) return .more;
+        var arena_state = std.heap.ArenaAllocator.init(ins.gpa);
+        defer arena_state.deinit();
+        var kept: Batch = undefined;
+        const batch = if (ins.skip.len == 0) pushed else blk: {
+            const a = arena_state.allocator();
+            const sel = try ins.keptRows(a, pushed);
+            ins.skipped += pushed.len - sel.len;
+            if (sel.len == 0) return .more;
+            if (sel.len == pushed.len) break :blk pushed;
+            const columns = try a.alloc(Vector, pushed.columns.len);
+            for (columns, pushed.columns) |*o, *c| o.* = try eval.gather(a, c, .{ .count = @intCast(sel.len), .sel = sel });
+            kept = .{ .len = @intCast(sel.len), .columns = columns };
+            break :blk &kept;
+        };
         try ins.checkNotNull(batch);
         try ins.checkKeys(batch);
         try ins.copy(batch);
         return .more;
+    }
+
+    /// The rows of `batch` that conflict on no skipping key: with a row of
+    /// the table, of an earlier batch or an earlier row of this one.
+    fn keptRows(ins: *Insert, a: std.mem.Allocator, batch: *const Batch) Error![]const u16 {
+        const t = ins.table;
+        // Per key: its columns of the batch.
+        const key_columns = try a.alloc([]Vector, t.keys.len);
+        for (key_columns, t.keys) |*o, *k| {
+            o.* = try a.alloc(Vector, k.columns.len);
+            for (o.*, k.columns) |*v, c| v.* = batch.columns[c];
+        }
+        const counts = try a.alloc(u32, t.keys.len);
+        var sel: std.ArrayList(u16) = .empty;
+        defer for (ins.seen) |*s| s.truncate(0);
+        rows: for (0..batch.len) |rr| {
+            const r: u32 = @intCast(rr);
+            for (ins.seen, counts) |*s, *c| c.* = s.count();
+            for (t.keys, ins.targets, ins.seen, key_columns, ins.skip) |*k, target, *seen, columns, skip| {
+                if (!skip) continue;
+                const has_null = for (columns) |*v| {
+                    if (!v.isValid(r)) break true;
+                } else false;
+                if (has_null) continue;
+                const taken = (ins.check_committed and k.index.find(columns, r) != null) or
+                    target.find(columns, r) != null or
+                    !(try seen.findOrInsert(columns, r)).new;
+                if (taken) {
+                    for (ins.seen, counts) |*s, c| s.truncate(c);
+                    continue :rows;
+                }
+            }
+            try sel.append(a, @intCast(r));
+        }
+        return sel.items;
     }
 
     fn checkNotNull(ins: *Insert, batch: *const Batch) Error!void {
@@ -193,4 +266,83 @@ pub fn duplicate(d: *Diagnostic, t: *const Table, k: *const table_mod.Key, colum
         if (k.primary) "PRIMARY KEY" else "UNIQUE",
         t.name,
     });
+}
+
+const testing = std.testing;
+
+/// A table `t (id INTEGER PRIMARY KEY, code INTEGER UNIQUE)`, committed.
+fn keyedTable(gpa: std.mem.Allocator) !*Table {
+    const t = try Table.create(gpa, .{
+        .name = "t",
+        .columns = &.{ .{ .name = "id", .type = .integer, .not_null = true }, .{ .name = "code", .type = .integer, .not_null = false } },
+        .defaults = &.{ null, null },
+        .keys = &.{ .{ .primary = true, .columns = &.{0} }, .{ .primary = false, .columns = &.{1} } },
+    });
+    return t;
+}
+
+/// A batch of `(id, code)` rows; a code of -1 is NULL.
+fn pairs(a: std.mem.Allocator, rows: []const [2]i32) !Batch {
+    const n: u32 = @intCast(rows.len);
+    var ids = try Vector.init(a, .integer, n);
+    var codes = try Vector.init(a, .integer, n);
+    for (rows, 0..) |r, i| {
+        try ids.set(a, @intCast(i), .{ .int = r[0] });
+        try codes.set(a, @intCast(i), if (r[1] < 0) .null else .{ .int = r[1] });
+    }
+    const columns = try a.alloc(Vector, 2);
+    columns[0] = ids;
+    columns[1] = codes;
+    return .{ .len = n, .columns = columns };
+}
+
+fn idsOf(v: *const Version, out: *std.ArrayList(i64), a: std.mem.Allocator) !void {
+    for (v.segments) |seg| for (0..seg.len) |r| try out.append(a, seg.columns[0].get(@intCast(r)).int);
+}
+
+test "skip mode: first of repeated keys kept, committed keys skipped, other keys still fail" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    const t = try keyedTable(gpa);
+    defer t.release(gpa);
+    const empty = try Version.create(gpa, &.{});
+    defer empty.release(gpa);
+    // Committed: (1, 10).
+    var first = try Insert.begin(gpa, t, empty, null);
+    defer first.deinit();
+    try first.add(&(try pairs(a, &.{.{ 1, 10 }})), &d);
+    const v1 = try first.finish();
+    defer v1.release(gpa);
+
+    // Skipping on both keys: (1, 99) and (2, 10) conflict with the
+    // committed row; (3, 30) is kept, then (3, 31) repeats its id and
+    // (4, 30) its code; (5, NULL) and (6, NULL) never conflict on code. A
+    // row dropped on its second key leaves no first key behind: (7, 10)
+    // is dropped, so (7, 70) in the next batch is kept.
+    var ins = try Insert.begin(gpa, t, v1, null);
+    defer ins.deinit();
+    try ins.skipConflicts(&.{ true, true });
+    try ins.add(&(try pairs(a, &.{ .{ 1, 99 }, .{ 2, 10 }, .{ 3, 30 }, .{ 3, 31 }, .{ 4, 30 }, .{ 5, -1 }, .{ 6, -1 }, .{ 7, 10 } })), &d);
+    try ins.add(&(try pairs(a, &.{ .{ 7, 70 }, .{ 3, 33 } })), &d);
+    try testing.expectEqual(4, ins.rows());
+    try testing.expectEqual(6, ins.skipped);
+    const v2 = try ins.finish();
+    defer v2.release(gpa);
+    var got: std.ArrayList(i64) = .empty;
+    try idsOf(v2, &got, a);
+    try testing.expectEqualSlices(i64, &.{ 1, 3, 5, 6, 7 }, got.items);
+    // The skipped rows' keys are in no index: 2 and 4 are free.
+    try testing.expect(t.keys[0].index.find((try pairs(a, &.{.{ 2, 0 }})).columns[0..1], 0) == null);
+    try testing.expectEqual(5, t.keys[0].index.count());
+
+    // Skipping on the id only: a code conflict still fails.
+    var only = try Insert.begin(gpa, t, v2, null);
+    defer only.deinit();
+    try only.skipConflicts(&.{ true, false });
+    try testing.expectError(error.Sql, only.add(&(try pairs(a, &.{ .{ 1, 0 }, .{ 8, 30 } })), &d));
+    try testing.expectEqual(types.Category.constraint, d.category);
+    only.undoKeys();
 }

@@ -134,6 +134,8 @@ pub const TableInfo = struct {
     defaults: []const ?[]const u8,
     /// The rows as of the statement's start: an `exec.table.Version`.
     version: *anyopaque,
+    /// `PRIMARY KEY` and `UNIQUE` keys, in the table's order.
+    keys: []const TableDef.Key = &.{},
 };
 
 /// `CREATE TABLE`, checked (design D4 of in-memory-tables).
@@ -154,6 +156,22 @@ pub const TableDef = struct {
 pub const InsertPlan = struct {
     table: TableInfo,
     plan: bound.Plan,
+    /// `ON CONFLICT DO NOTHING` (design D4 of upserts): per key of the
+    /// table, whether a row conflicting on it is skipped. Empty: none is.
+    skip: []const bool = &.{},
+    /// `ON CONFLICT DO UPDATE` (design D5 of upserts): then `plan` is not
+    /// run.
+    upsert: ?Upsert = null,
+
+    /// The plan of `excluded LEFT JOIN target ON key`, its projections the
+    /// target row's position (NULL for a new row), then every column's
+    /// value: the new row's for a new row, else the updated one. Rows
+    /// that `WHERE` leaves unchanged are filtered out.
+    pub const Upsert = struct {
+        plan: bound.Plan,
+        /// The arbiter key: an index into the table's keys.
+        key: usize,
+    };
 };
 
 /// Binds `CREATE TABLE`: types, column names, keys, defaults (design D4,
@@ -1058,6 +1076,10 @@ const Binder = struct {
     /// looked up pushes its rows' positions (design D2 of
     /// delete-and-update).
     positions_target: bool = false,
+    /// `ON CONFLICT DO UPDATE` (design D5 of upserts): the insert's rows,
+    /// which the next unqualified table name `excluded` in `FROM` stands
+    /// for (once).
+    excluded: ?*bound.Query = null,
     /// Set while a `DEFAULT` expression is bound: subqueries are refused
     /// with this clause's name (design D5 of in-memory-tables).
     no_subqueries: ?[]const u8 = null,
@@ -1312,7 +1334,198 @@ const Binder = struct {
                 q.projections = projections;
             },
         }
-        return .{ .table = info, .plan = try b.plan(q) };
+        const conflict = try b.conflictClause(ins, info);
+        switch (conflict.action) {
+            .none => return .{ .table = info, .plan = try b.plan(q) },
+            .nothing => {
+                const skip = try b.arena.alloc(bool, info.keys.len);
+                for (skip, 0..) |*flag, k| flag.* = if (conflict.key) |only| k == only else true;
+                return .{ .table = info, .plan = try b.plan(q), .skip = skip };
+            },
+            .update => |u| {
+                const excluded = try b.arena.create(bound.Query);
+                excluded.* = q;
+                const key = conflict.key orelse return b.d.fail(.internal, "ON CONFLICT DO UPDATE without a key", .{});
+                const upsert = try b.upsertPlan(ins, info, excluded, info.keys[key].columns, u.set, u.where);
+                return .{ .table = info, .plan = upsert, .upsert = .{ .plan = upsert, .key = key } };
+            },
+        }
+    }
+
+    const Conflict = struct {
+        action: union(enum) {
+            none,
+            nothing,
+            update: struct { set: []const ast.Update.Assignment, where: ?*const ast.Expr },
+        },
+        /// The arbiter key; null: every key (`DO NOTHING` without a target).
+        key: ?usize,
+    };
+
+    /// `ON CONFLICT`, `INSERT OR IGNORE` and `INSERT OR REPLACE` resolved
+    /// against the table's keys (design D2, D7 of upserts).
+    fn conflictClause(b: *Binder, ins: ast.Insert, info: TableInfo) Error!Conflict {
+        if (ins.or_action) |action| switch (action) {
+            .ignore => return .{ .action = .nothing, .key = null },
+            .replace => {
+                if (info.keys.len != 1) return b.d.failHint(.binding, "INSERT OR REPLACE needs a table with one PRIMARY KEY or UNIQUE key; table \"{s}\" has {d}", .{ info.name, info.keys.len }, "name the key with INSERT ... ON CONFLICT (columns) DO UPDATE SET ...", .{});
+                const key = info.keys[0];
+                var set: std.ArrayList(ast.Update.Assignment) = .empty;
+                for (info.columns, 0..) |c, i| {
+                    if (std.mem.indexOfScalar(u16, key.columns, @intCast(i)) != null) continue;
+                    const name: ast.Name = .{ .value = c.name, .quoted = true, .span = ins.span };
+                    const value = try b.arena.create(ast.Expr);
+                    value.* = .{ .span = ins.span, .kind = .{ .column = .{ .qualifier = .{ .value = "excluded", .quoted = true, .span = ins.span }, .name = name } } };
+                    try set.append(b.arena, .{ .column = name, .value = value });
+                }
+                // Key columns only: nothing to change (design D7).
+                if (set.items.len == 0) return .{ .action = .nothing, .key = 0 };
+                return .{ .action = .{ .update = .{ .set = set.items, .where = null } }, .key = 0 };
+            },
+        };
+        const oc = ins.on_conflict orelse return .{ .action = .none, .key = null };
+        var key: ?usize = null;
+        if (oc.target.len > 0) {
+            const wanted = try b.arena.alloc(u16, oc.target.len);
+            var names: std.ArrayList(u8) = .empty;
+            for (oc.target, wanted, 0..) |n, *w, k| {
+                w.* = for (info.columns, 0..) |c, ci| {
+                    if (std.ascii.eqlIgnoreCase(c.name, n.value)) break @intCast(ci);
+                } else return b.d.fail(.binding, "column \"{s}\" of table \"{s}\" does not exist", .{ n.value, info.name });
+                try names.print(b.arena, "{s}{s}", .{ if (k == 0) "" else ", ", n.value });
+            }
+            key = for (info.keys, 0..) |k, ki| {
+                if (k.columns.len != wanted.len) continue;
+                const all = for (wanted) |w| {
+                    if (std.mem.indexOfScalar(u16, k.columns, w) == null) break false;
+                } else true;
+                if (all) break ki;
+            } else return b.d.fail(.binding, "ON CONFLICT ({s}) matches no PRIMARY KEY or UNIQUE key of table \"{s}\"", .{ names.items, info.name });
+        }
+        switch (oc.action) {
+            .nothing => return .{ .action = .nothing, .key = key },
+            .update => |u| {
+                if (key == null) {
+                    if (info.keys.len == 0) return b.d.fail(.binding, "ON CONFLICT DO UPDATE needs a PRIMARY KEY or UNIQUE key; table \"{s}\" has none", .{info.name});
+                    if (info.keys.len > 1) return b.d.failHint(.binding, "ON CONFLICT DO UPDATE needs a conflict target: table \"{s}\" has {d} keys", .{ info.name, info.keys.len }, "name the key's columns: ON CONFLICT (columns) DO UPDATE ...", .{});
+                    key = 0;
+                }
+                return .{ .action = .{ .update = .{ .set = u.set, .where = u.where } }, .key = key };
+            },
+        }
+    }
+
+    /// Per table column: its assignment in `set`, if any (the checks of
+    /// `UPDATE`'s `SET`).
+    fn assignmentsOf(b: *Binder, info: TableInfo, set: []const ast.Update.Assignment) Error![]?ast.Update.Assignment {
+        const assignment = try b.arena.alloc(?ast.Update.Assignment, info.columns.len);
+        @memset(assignment, null);
+        for (set) |a| {
+            const i = for (info.columns, 0..) |c, ci| {
+                if (std.ascii.eqlIgnoreCase(c.name, a.column.value)) break ci;
+            } else return b.d.fail(.binding, "column \"{s}\" of table \"{s}\" does not exist", .{ a.column.value, info.name });
+            if (assignment[i] != null) return b.d.fail(.binding, "column \"{s}\" is assigned more than once", .{a.column.value});
+            assignment[i] = a;
+        }
+        return assignment;
+    }
+
+    /// `ON CONFLICT DO UPDATE` (design D5 of upserts): `excluded LEFT JOIN
+    /// target ON excluded.k = target.k ...`, the target with positions.
+    fn upsertPlan(b: *Binder, ins: ast.Insert, info: TableInfo, excluded: *bound.Query, key: []const u16, set: []const ast.Update.Assignment, where: ?*const ast.Expr) Error!bound.Plan {
+        const width = info.columns.len;
+        const assignment = try b.assignmentsOf(info, set);
+        const span = if (ins.on_conflict) |oc| oc.span else ins.span;
+        const excluded_name: ast.Name = .{ .value = "excluded", .quoted = true, .span = span };
+        const target_name = ins.alias orelse ins.table.name;
+        var condition: ?*ast.Expr = null;
+        for (key) |k| {
+            const column: ast.Name = .{ .value = info.columns[k].name, .quoted = true, .span = span };
+            const left = try b.arena.create(ast.Expr);
+            left.* = .{ .span = span, .kind = .{ .column = .{ .qualifier = excluded_name, .name = column } } };
+            const right = try b.arena.create(ast.Expr);
+            right.* = .{ .span = span, .kind = .{ .column = .{ .qualifier = target_name, .name = column } } };
+            const eq = try b.arena.create(ast.Expr);
+            eq.* = .{ .span = span, .kind = .{ .binary = .{ .op = .eq, .left = left, .right = right } } };
+            if (condition) |c| {
+                const both = try b.arena.create(ast.Expr);
+                both.* = .{ .span = span, .kind = .{ .binary = .{ .op = .@"and", .left = c, .right = eq } } };
+                condition = both;
+            } else condition = eq;
+        }
+        const tree = try b.arena.create(ast.Join);
+        tree.* = .{
+            .kind = .left,
+            .left = .{ .table = .{ .kind = .{ .table = .{ .name = excluded_name, .span = span } }, .alias = null, .columns = &.{}, .span = span } },
+            .right = .{ .table = .{ .kind = .{ .table = ins.table }, .alias = ins.alias, .columns = &.{}, .span = ins.table.span } },
+            .condition = .{ .on = condition orelse return b.d.fail(.internal, "a key without columns", .{}) },
+            .span = span,
+        };
+        b.excluded = excluded;
+        b.positions_target = true;
+        const derived = try b.fromList(&.{.{ .join = tree }});
+        if (b.positions_target or b.excluded != null) return b.d.fail(.internal, "the target of ON CONFLICT was not bound", .{});
+        // `excluded`'s columns (the join's left side, first in its row)
+        // only qualified, so a bare name means the target's column.
+        const columns = try b.arena.dupe(ScopeColumn, derived.columns);
+        for (columns) |*c| {
+            if (c.index < width) c.merged_away = true;
+        }
+        const scope: Scope = .{ .columns = columns, .has_from = true };
+        const position: u32 = for (columns) |c| {
+            if (c.virtual and c.name.len == 0) break c.index;
+        } else return b.d.fail(.internal, "the target of ON CONFLICT has no positions", .{});
+        if (position != 2 * width) return b.d.fail(.internal, "the columns of the target of ON CONFLICT are misplaced", .{});
+        const zero: ast.Span = .{ .start = 0, .end = 0 };
+        const pos = try b.newExpr(.{ .type = .bigint, .span = zero, .kind = .{ .column = position } });
+        const is_new = try b.newExpr(.{ .type = .boolean, .span = zero, .kind = .{ .is_null = .{ .operand = pos, .negated = false } } });
+
+        const source = derived.source;
+        var filter: ?*const bound.Expr = null;
+        if (where) |w| {
+            b.agg = .{ .forbidden = "WHERE" };
+            b.win = .{ .forbidden = "WHERE" };
+            const c = try b.booleanOperand(try b.expr(w, scope));
+            if (c.type != .boolean) return b.d.fail(.type, "WHERE condition must be BOOLEAN, not {f}", .{c.type});
+            filter = try b.newExpr(.{ .type = .boolean, .span = zero, .kind = .{ .logic = .{ .is_and = false, .left = is_new, .right = c } } });
+        }
+        if (source == .join) {
+            var list: std.ArrayList(*const bound.Expr) = .empty;
+            if (filter) |f| try joins.conjuncts(b.arena, f, &list);
+            filter = null;
+            for (list.items) |c| {
+                if (try joins.pushWhere(b.arena, source.join, c)) |stays| filter = try joins.andOf(b.arena, filter, stays);
+            }
+            try joins.finish(b.arena, source.join);
+        }
+
+        var projections: std.ArrayList(*const bound.Expr) = .empty;
+        var out: std.ArrayList(bound.Column) = .empty;
+        try projections.append(b.arena, pos);
+        try out.append(b.arena, .{ .name = "position", .type = .bigint });
+        b.agg = .{ .forbidden = "UPDATE" };
+        b.win = .{ .forbidden = "UPDATE" };
+        var defaults: ?[]*const bound.Expr = null;
+        for (info.columns, assignment, 0..) |c, a, i| {
+            const changed = if (a) |as| if (as.value) |e|
+                try b.assignConversion(try b.expr(e, scope), c.type, c.name)
+            else blk: {
+                if (defaults == null) defaults = try b.insertDefaults(info);
+                break :blk defaults.?[i];
+            } else try b.newExpr(.{ .type = c.type, .span = zero, .kind = .{ .column = @intCast(width + i) } });
+            const new = try b.newExpr(.{ .type = c.type, .span = zero, .kind = .{ .column = @intCast(i) } });
+            const whens = try b.arena.alloc(bound.When, 1);
+            whens[0] = .{ .condition = is_new, .result = new };
+            try projections.append(b.arena, try b.newExpr(.{ .type = c.type, .span = zero, .kind = .{ .case = .{ .whens = whens, .else_result = changed } } }));
+            try out.append(b.arena, .{ .name = c.name, .type = c.type });
+        }
+        return b.plan(.{
+            .source = source,
+            .source_types = derived.types,
+            .filter = filter,
+            .projections = projections.items,
+            .columns = out.items,
+        });
     }
 
     /// `DELETE` (`set` null) or `UPDATE` (design D2 of delete-and-update):
@@ -1327,15 +1540,7 @@ const Binder = struct {
         };
         const width = info.columns.len;
         // Per table column: its assignment, if any.
-        const assignment = try b.arena.alloc(?ast.Update.Assignment, width);
-        @memset(assignment, null);
-        if (set) |list| for (list) |a| {
-            const i = for (info.columns, 0..) |c, ci| {
-                if (std.ascii.eqlIgnoreCase(c.name, a.column.value)) break ci;
-            } else return b.d.fail(.binding, "column \"{s}\" of table \"{s}\" does not exist", .{ a.column.value, info.name });
-            if (assignment[i] != null) return b.d.fail(.binding, "column \"{s}\" is assigned more than once", .{a.column.value});
-            assignment[i] = a;
-        };
+        const assignment = try b.assignmentsOf(info, set orelse &.{});
 
         const all = try b.arena.alloc(ast.FromItem, items.len + 1);
         all[0] = .{ .table = .{ .kind = .{ .table = target }, .alias = alias, .columns = &.{}, .span = span } };
@@ -2724,6 +2929,16 @@ const Binder = struct {
             },
             .table => |qn| {
                 const n = qn.name;
+                if (b.excluded) |ex| if (qn.schema == null and std.ascii.eqlIgnoreCase(n.value, "excluded")) {
+                    b.excluded = null;
+                    source = .{ .query = ex };
+                    for (ex.columns) |c| {
+                        try names.append(b.arena, c.name);
+                        try column_types.append(b.arena, c.type);
+                    }
+                    default_alias = n.value;
+                    break :table_ref;
+                };
                 // Only an unqualified name can be a CTE (design D3 of
                 // schemas-and-views).
                 const cte = if (qn.schema == null) b.findCte(n.value) else null;

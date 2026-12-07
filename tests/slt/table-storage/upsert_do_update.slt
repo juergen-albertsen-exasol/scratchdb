@@ -1,0 +1,192 @@
+# spec: openspec/specs/table-storage/spec.md — Insert or update on conflict
+
+# Scenario: Update the row whose key exists
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, v VARCHAR, n INTEGER DEFAULT 0)
+
+statement ok
+INSERT INTO t VALUES (1, 'a', 1), (2, 'b', 1)
+
+query I
+INSERT INTO t (id, v) VALUES (2, 'x'), (3, 'c') ON CONFLICT (id) DO UPDATE SET v = excluded.v, n = t.n + 1
+----
+2
+
+query ITI
+SELECT id, v, n FROM t ORDER BY id
+----
+1 a 1
+2 x 2
+3 c 0
+
+statement ok
+DROP TABLE t
+
+# Scenario: The only key without a target, an alias, a condition
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, v VARCHAR)
+
+statement ok
+INSERT INTO t VALUES (1, 'a'), (2, 'b')
+
+query I
+INSERT INTO t AS old VALUES (1, 'x'), (2, 'y') ON CONFLICT DO UPDATE SET v = old.v || excluded.v WHERE old.id = 2
+----
+1
+
+query IT
+SELECT id, v FROM t ORDER BY id
+----
+1 a
+2 by
+
+# Only new rows: an insert.
+query I
+INSERT INTO t VALUES (4, 'd') ON CONFLICT DO UPDATE SET v = 'never'
+----
+1
+
+statement ok
+DROP TABLE t
+
+# Scenario: A row changed a second time
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, v VARCHAR)
+
+statement ok
+INSERT INTO t VALUES (1, 'a')
+
+statement error Error \[execution\]: .*second time
+INSERT INTO t VALUES (1, 'x'), (1, 'y') ON CONFLICT (id) DO UPDATE SET v = excluded.v
+
+statement error Error \[execution\]: .*second time
+INSERT INTO t VALUES (5, 'x'), (5, 'y') ON CONFLICT (id) DO UPDATE SET v = excluded.v
+
+query IT
+SELECT id, v FROM t
+----
+1 a
+
+statement ok
+DROP TABLE t
+
+# Scenario: Several keys need a target
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, code VARCHAR UNIQUE)
+
+statement error Error \[binding\]: .*ON CONFLICT
+INSERT INTO t VALUES (1, 'a') ON CONFLICT DO UPDATE SET code = excluded.code
+
+statement ok
+CREATE TABLE u (a INTEGER)
+
+statement error Error \[binding\]: .*ON CONFLICT
+INSERT INTO u VALUES (1) ON CONFLICT DO UPDATE SET a = 2
+
+statement ok
+DROP TABLE t
+
+# Scenario: Keys checked on the result
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, code VARCHAR UNIQUE)
+
+statement ok
+INSERT INTO t VALUES (1, 'a'), (2, 'b')
+
+statement error Error \[constraint\]: .*code
+INSERT INTO t VALUES (1, 'z') ON CONFLICT (id) DO UPDATE SET code = 'b'
+
+query I
+INSERT INTO t VALUES (1, 'z') ON CONFLICT (id) DO UPDATE SET id = 3
+----
+1
+
+query I
+INSERT INTO t VALUES (3, 'q') ON CONFLICT (id) DO UPDATE SET code = excluded.code
+----
+1
+
+query IT
+SELECT id, code FROM t ORDER BY id
+----
+2 b
+3 q
+
+# A new row conflicting on the other key, while another row is updated.
+statement error Error \[constraint\]: .*code
+INSERT INTO t VALUES (2, 'x'), (9, 'q') ON CONFLICT (id) DO UPDATE SET code = excluded.code
+
+query IT
+SELECT id, code FROM t ORDER BY id
+----
+2 b
+3 q
+
+statement ok
+DROP TABLE t
+
+# Scenario: DEFAULT and NOT NULL in SET
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, v VARCHAR NOT NULL DEFAULT 'd')
+
+statement ok
+INSERT INTO t VALUES (1, 'a')
+
+query I
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET v = DEFAULT
+----
+1
+
+statement error Error \[constraint\]: .*NOT NULL
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET v = NULL
+
+query T
+SELECT v FROM t
+----
+d
+
+statement ok
+DROP TABLE t
+
+# Scenario: Upserts over many rows
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)
+
+statement ok
+INSERT INTO t SELECT i, 0 FROM (WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 5000) SELECT i FROM r)
+
+query I
+INSERT INTO t SELECT i * 2, 1 FROM (WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 5000) SELECT i FROM r) ON CONFLICT (id) DO UPDATE SET n = t.n + excluded.n + 10
+----
+5000
+
+query III
+SELECT count(*), sum(n), max(id) FROM t
+----
+7500 30000 10000
+
+# The key index after the upsert: old, updated and new keys.
+statement error Error \[constraint\]: .*duplicate key
+INSERT INTO t VALUES (9998, 0)
+
+statement ok
+INSERT INTO t VALUES (10001, 0)
+
+statement ok
+DROP TABLE t
+
+# Scenario: Wrong SET lists
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, v VARCHAR)
+
+statement error Error \[binding\]: .*nope
+INSERT INTO t VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET nope = 1
+
+statement error Error \[binding\]: .*nope
+INSERT INTO t VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = excluded.nope
+
+statement error Error \[binding\]:
+INSERT INTO t VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = count(*)
+
+statement error Error \[binding\]: .*more than once
+INSERT INTO t VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = 'x', v = 'y'

@@ -257,6 +257,44 @@ scratchdb> UPDATE items SET id = 3 WHERE id = 1;
 Error [constraint]: duplicate key (id) = (3) violates the PRIMARY KEY constraint of table "items"
 ```
 
+`INSERT ... ON CONFLICT [(key columns)] DO NOTHING` skips the rows whose
+`PRIMARY KEY` or `UNIQUE` key is taken, and `ON CONFLICT [(key columns)]
+DO UPDATE SET column = value, ... [WHERE condition]` updates the existing
+row instead (an upsert): `excluded.column` is the value the row would have
+been inserted with, the table's name (or `INSERT INTO t AS alias`) the
+existing row. Without the key columns, `DO NOTHING` looks at every key
+and `DO UPDATE` at the table's only one. `INSERT OR IGNORE` and `INSERT OR
+REPLACE` are short for `ON CONFLICT DO NOTHING` and for `DO UPDATE`
+setting every other column from `excluded`. A row that one statement would
+update twice is an error; `count` is the rows inserted plus those updated.
+
+```
+scratchdb> CREATE TABLE stock (sku VARCHAR PRIMARY KEY, qty INTEGER NOT NULL);
+scratchdb> INSERT INTO stock VALUES ('pen', 10), ('ink', 5);
+scratchdb> INSERT INTO stock VALUES ('pen', 3), ('cap', 7) ON CONFLICT (sku) DO UPDATE SET qty = stock.qty + excluded.qty;
++-------+
+| count |
++-------+
+|     2 |
++-------+
+
+scratchdb> INSERT INTO stock VALUES ('ink', 1), ('pad', 2) ON CONFLICT DO NOTHING;
+scratchdb> INSERT OR REPLACE INTO stock VALUES ('ink', 0);
+scratchdb> SELECT * FROM stock ORDER BY sku;
++-----+-----+
+| sku | qty |
++-----+-----+
+| cap |   7 |
+| ink |   0 |
+| pad |   2 |
+| pen |  13 |
++-----+-----+
+
+scratchdb> INSERT INTO stock VALUES ('pen', 1), ('pen', 2) ON CONFLICT (sku) DO UPDATE SET qty = excluded.qty;
+Error [execution]: ON CONFLICT DO UPDATE cannot change a row of "stock" a second time
+Hint: make the inserted rows unique per key of the conflict target
+```
+
 Tables and views live in schemas of the one catalog `scratchdb`; all
 sessions of a process share them. Unqualified names mean the default
 schema `public`, which cannot be dropped; names may be qualified

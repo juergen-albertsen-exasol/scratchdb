@@ -278,7 +278,7 @@ src/parquet/          # Parquet reader and writer: Thrift compact protocol (read
 src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, table metadata, commits that create the next metadata file atomically (imports: types, parquet)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink, the sink of `DELETE` and `UPDATE` (row positions, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE` and `ON CONFLICT DO UPDATE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes and rows, replay at startup, checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator, transactions, extension loader, settings (SET/SHOW/RESET), the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
@@ -1390,6 +1390,30 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    gives `tables.unchangedRows`, and `tables.write` keeps the data files
    that end before it and writes the rest as one file in an `overwrite`
    (or `delete`) snapshot.
+18. Upserts (`table-storage`, change `upserts`): `ast.Insert` carries
+   `alias` (`AS` only), `or_action` (`INSERT OR IGNORE`/`OR REPLACE`) and
+   `on_conflict` (target names, `nothing` or `update` with the
+   assignments `Parser.assignments` shares with `UPDATE`). The session
+   passes each table's keys in `TableInfo.keys`; `Binder.conflictClause`
+   resolves the arbiter key (a target must equal a key's column set; no
+   target: every key for `DO NOTHING`, the only key for `DO UPDATE`) and
+   expands `OR REPLACE` into `SET c = excluded.c` for the non-key columns
+   (none left: `DO NOTHING`). `DO NOTHING` sets `InsertPlan.skip`, and
+   `Insert.skipConflicts` makes the sink drop, per row in order, a row
+   whose skipping key is in the committed index, the target index or the
+   per-batch `seen` tables (truncated back when a later key drops the
+   row), then gather the kept rows. `DO UPDATE` (`Binder.upsertPlan`)
+   binds the insert's bound query as `excluded` (`Binder.excluded`, taken
+   by the next unqualified `FROM` name `excluded`) LEFT JOIN the target
+   with positions, ON the key's equalities built as AST; `excluded`'s
+   scope columns are `merged_away` (only qualified); the filter is
+   `pos IS NULL OR condition`, each projection `CASE WHEN pos IS NULL THEN
+   excluded.c ELSE <SET value or t.c> END`. `Dml` kind `upsert` splits
+   rows by a NULL position into `new_rows`; `finish` fails ("a second
+   time") on a repeated position or a repeated new key
+   (`checkNewKeys`). `session.upsertRows` inserts the new rows through the
+   insert sink when nothing was updated, else `table.rebase`s them onto
+   the rewrite and `publishRewrite` rebuilds every key.
 
 Pitfalls:
 

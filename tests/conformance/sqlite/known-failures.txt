@@ -10,8 +10,9 @@
 #   division by zero is NULL in SQLite; an execution error in scratchdb
 #   CREATE INDEX         scratchdb has no secondary indexes, by design
 #                        (change no-secondary-indexes); these stay listed
-#   views, INSERT OR REPLACE, triggers
-#                        statements scratchdb does not have (yet)
+#   views, REPLACE INTO, triggers
+#                        statements scratchdb does not have (yet; MySQL's and
+#                        SQLite's REPLACE INTO is a non-goal of change upserts)
 #   a column assigned twice
 #                        `UPDATE t SET x = 3, x = 4` takes the last value in
 #                        SQLite; a binding error in scratchdb, as in PostgreSQL
@@ -35,7 +36,7 @@ evidence/slt_lang_droptable.test 1            # CREATE INDEX
 evidence/slt_lang_droptrigger.test 4          # triggers, CREATE INDEX
 evidence/slt_lang_dropview.test 1             # CREATE INDEX
 evidence/slt_lang_reindex.test 2              # CREATE INDEX
-evidence/slt_lang_replace.test 8              # INSERT OR REPLACE, results after unsupported statements
+evidence/slt_lang_replace.test 4              # REPLACE INTO, results after unsupported statements
 evidence/slt_lang_update.test 4               # CREATE INDEX, results after unsupported statements, a column assigned twice
 index/between/1/slt_good_0.test 12            # CREATE INDEX
 index/between/10/slt_good_0.test 14           # CREATE INDEX

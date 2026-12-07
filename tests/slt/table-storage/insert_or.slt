@@ -1,0 +1,56 @@
+# spec: openspec/specs/table-storage/spec.md — INSERT OR IGNORE and INSERT OR REPLACE
+
+# Scenario: Insert or ignore, insert or replace
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, v VARCHAR, n INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1, 'a', 1)
+
+query I
+INSERT OR IGNORE INTO t VALUES (1, 'x', 2), (2, 'b', 2)
+----
+1
+
+query I
+INSERT OR REPLACE INTO t VALUES (1, 'y', 3), (3, 'c', 3)
+----
+2
+
+query ITI
+SELECT id, v, n FROM t ORDER BY id
+----
+1 y 3
+2 b 2
+3 c 3
+
+statement ok
+DROP TABLE t
+
+# Scenario: Replace needs one key
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, code VARCHAR UNIQUE)
+
+statement error Error \[binding\]: .*OR REPLACE
+INSERT OR REPLACE INTO t VALUES (1, 'a')
+
+statement error Error \[syntax\]:
+INSERT OR IGNORE INTO t VALUES (1, 'a') ON CONFLICT DO NOTHING
+
+# A table of key columns only: OR REPLACE keeps the row.
+statement ok
+CREATE TABLE k (a INTEGER PRIMARY KEY)
+
+statement ok
+INSERT INTO k VALUES (1)
+
+query I
+INSERT OR REPLACE INTO k VALUES (1), (2)
+----
+1
+
+query I
+SELECT a FROM k ORDER BY a
+----
+1
+2

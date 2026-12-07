@@ -1,0 +1,203 @@
+# spec: openspec/specs/transactions/spec.md — Upserts under concurrency
+
+# Scenario: Two transactions upsert one table
+session a
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, v VARCHAR)
+
+session a
+statement ok
+INSERT INTO t VALUES (1, 'a')
+
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+BEGIN
+
+session a
+query I
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET v = excluded.v
+----
+1
+
+session b
+query I
+INSERT INTO t VALUES (1, 'y') ON CONFLICT (id) DO UPDATE SET v = excluded.v
+----
+1
+
+session a
+statement ok
+COMMIT
+
+session b
+statement error Error \[conflict\]:
+COMMIT
+
+session a
+query T
+SELECT v FROM t
+----
+x
+
+session a
+statement ok
+DROP TABLE t
+
+# Scenario: An upsert that only inserts combines with others
+session a
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, v VARCHAR)
+
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+BEGIN
+
+session a
+query I
+INSERT INTO t VALUES (1, 'a') ON CONFLICT DO NOTHING
+----
+1
+
+session b
+query I
+INSERT INTO t VALUES (2, 'b') ON CONFLICT (id) DO UPDATE SET v = excluded.v
+----
+1
+
+session a
+statement ok
+COMMIT
+
+session b
+statement ok
+COMMIT
+
+session a
+query I
+SELECT id FROM t ORDER BY id
+----
+1
+2
+
+session a
+statement ok
+DROP TABLE t
+
+# Scenario: The same new key in two transactions
+session a
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY)
+
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+BEGIN
+
+session a
+query I
+INSERT INTO t VALUES (7) ON CONFLICT DO NOTHING
+----
+1
+
+session b
+query I
+INSERT INTO t VALUES (7) ON CONFLICT DO NOTHING
+----
+1
+
+session a
+statement ok
+COMMIT
+
+session b
+statement error Error \[constraint\]:
+COMMIT
+
+session a
+statement ok
+DROP TABLE t
+
+# Scenario: Skipping a key committed meanwhile
+session a
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY)
+
+session a
+statement ok
+BEGIN
+
+session a
+query I
+SELECT count(*) FROM t
+----
+0
+
+session b
+statement ok
+INSERT INTO t VALUES (7)
+
+session a
+query I
+INSERT INTO t VALUES (7), (8) ON CONFLICT DO NOTHING
+----
+1
+
+session a
+statement ok
+COMMIT
+
+session a
+query I
+SELECT id FROM t ORDER BY id
+----
+7
+8
+
+session a
+statement ok
+DROP TABLE t
+
+# A rewriting upsert (full private keys) and a key others committed meanwhile
+session a
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, v VARCHAR)
+
+session a
+statement ok
+INSERT INTO t VALUES (1, 'a')
+
+session a
+statement ok
+BEGIN
+
+session a
+query I
+INSERT INTO t VALUES (1, 'x'), (5, 'e') ON CONFLICT (id) DO UPDATE SET v = excluded.v
+----
+2
+
+session b
+statement ok
+INSERT INTO t VALUES (5, 'other')
+
+session a
+statement error Error \[constraint\]:
+COMMIT
+
+session a
+query IT
+SELECT id, v FROM t ORDER BY id
+----
+1 a
+5 other

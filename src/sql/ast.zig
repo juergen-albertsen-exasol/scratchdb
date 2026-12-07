@@ -560,10 +560,31 @@ pub const CreateTable = struct {
 /// `INSERT INTO name [(columns)] {VALUES ... | query | DEFAULT VALUES}`.
 pub const Insert = struct {
     table: QualifiedName,
+    /// `AS alias` after the name (change upserts).
+    alias: ?Name = null,
     /// Empty: every column of the table, in order.
     columns: []const Name,
     source: Source,
+    /// `INSERT OR IGNORE` / `INSERT OR REPLACE` (design D1, D7 of upserts).
+    or_action: ?OrAction = null,
+    on_conflict: ?OnConflict = null,
     span: Span,
+
+    pub const OrAction = enum { ignore, replace };
+
+    /// `ON CONFLICT [(columns)] DO NOTHING | DO UPDATE SET ... [WHERE ...]`
+    /// (design D1 of upserts).
+    pub const OnConflict = struct {
+        /// Empty: no conflict target.
+        target: []const Name,
+        action: Action,
+        span: Span,
+
+        pub const Action = union(enum) {
+            nothing,
+            update: struct { set: []const Update.Assignment, where: ?*const Expr },
+        };
+    };
 
     pub const Source = union(enum) {
         /// Rows of items; `null` is `DEFAULT`. All rows have one length.

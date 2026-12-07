@@ -523,7 +523,8 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
             try tx.writable(part, d);
             const schema = part.work.schema(ip.table.schema) orelse return d.fail(.internal, "schema \"{s}\" vanished", .{ip.table.schema});
             const e = schema.findTable(ip.table.name) orelse return d.fail(.internal, "table \"{s}\" vanished", .{ip.table.name});
-            return countResult(result, try insertRows(tx, part, schema.id, e, exec_env, &ip.plan, d));
+            if (ip.upsert) |*up| return countResult(result, try upsertRows(tx, part, schema.id, e, exec_env, up, d));
+            return countResult(result, try insertRows(tx, part, schema.id, e, exec_env, &ip.plan, ip.skip, d));
         },
         .delete => |del| return changeStatement(tx, try plan.binder.bindDelete(a, env, text, del, d), .delete, exec_env, d, result),
         .update => |up| return changeStatement(tx, try plan.binder.bindUpdate(a, env, text, up, d), .update, exec_env, d, result),
@@ -590,7 +591,9 @@ const Held = struct {
                 try h.tables.append(h.arena, e);
                 t.retain();
                 e.version.retain();
-                return .{ .table = .{ .catalog = catalog_name, .schema = try h.arena.dupe(u8, schema.name), .name = t.name, .columns = columns, .defaults = t.defaults, .version = e.version } };
+                const keys = try h.arena.alloc(plan.binder.TableDef.Key, t.keys.len);
+                for (keys, t.keys) |*o, k| o.* = .{ .primary = k.primary, .columns = k.columns };
+                return .{ .table = .{ .catalog = catalog_name, .schema = try h.arena.dupe(u8, schema.name), .name = t.name, .columns = columns, .defaults = t.defaults, .version = e.version, .keys = keys } };
             },
             .view => |v| {
                 const columns = try h.arena.alloc([]const u8, v.columns.len);
@@ -660,11 +663,12 @@ fn noCatalog(d: *types.Diagnostic, name: []const u8) error{ Sql, OutOfMemory } {
 /// `schema_id` in `tx`'s snapshot (design D7 of in-memory-tables, D2 and D4
 /// of transactions), and puts the new version into a new working
 /// snapshot; on failure nothing changes. Returns the row count.
-fn insertRows(tx: *Transaction, part: *Part, schema_id: u64, e: catalog.TableEntry, env: exec.pipeline.Env, p: *const plan.bound.Plan, d: *types.Diagnostic) error{ Sql, OutOfMemory }!u64 {
+fn insertRows(tx: *Transaction, part: *Part, schema_id: u64, e: catalog.TableEntry, env: exec.pipeline.Env, p: *const plan.bound.Plan, skip: []const bool, d: *types.Diagnostic) error{ Sql, OutOfMemory }!u64 {
     const gpa = tx.gpa;
     var ins = try exec.insert.Insert.begin(gpa, e.table, e.version, try tx.privateKeys(e.table));
     defer ins.deinit();
     errdefer ins.undoKeys();
+    if (skip.len > 0) try ins.skipConflicts(skip);
     try ins.run(env, p, d);
     const rows = ins.rows();
     const v = try ins.finish();
@@ -699,6 +703,55 @@ fn changeRows(tx: *Transaction, part: *Part, schema_id: u64, e: catalog.TableEnt
     const v = changed.version orelse return 0;
     defer v.release(gpa);
     const rebuild = t.keys.len > 0 and (kind == .delete or assignsKey(t, dp.assigned));
+    try publishRewrite(tx, part, schema_id, t, v, rebuild, env, d);
+    return changed.rows;
+}
+
+/// `ON CONFLICT DO UPDATE` (design D6 of upserts): runs the upsert plan
+/// into the DML sink. Without updated rows, the new rows are inserted as
+/// by `INSERT`; otherwise the next version is the rewrite followed by
+/// them, with every key rebuilt. Returns the rows inserted and updated.
+fn upsertRows(tx: *Transaction, part: *Part, schema_id: u64, e: catalog.TableEntry, env: exec.pipeline.Env, up: *const plan.binder.InsertPlan.Upsert, d: *types.Diagnostic) error{ Sql, OutOfMemory }!u64 {
+    const gpa = tx.gpa;
+    const t = e.table;
+    var m = try exec.dml.Dml.begin(gpa, t, e.version, .upsert);
+    defer m.deinit();
+    m.key = up.key;
+    try m.run(env, &up.plan, d);
+    const changed = try m.finish();
+    const rewritten = changed.version orelse {
+        if (m.new_count == 0) return 0;
+        var ins = try exec.insert.Insert.begin(gpa, t, e.version, try tx.privateKeys(t));
+        defer ins.deinit();
+        errdefer ins.undoKeys();
+        ins.zone = env.time_zone;
+        for (m.new_rows.items) |seg| try ins.add(&.{ .len = seg.len, .columns = seg.columns }, d);
+        const v = try ins.finish();
+        defer v.release(gpa);
+        tx.setWork(part, try part.work.withEntry(gpa, schema_id, t.name, .{ .table = .{ .table = t, .version = v } }));
+        return m.new_count;
+    };
+    defer rewritten.release(gpa);
+    // The new rows after the rewrite, its last segment refilled.
+    for (m.new_rows.items) |seg| seg.retain();
+    const added = exec.table.Version.create(gpa, m.new_rows.items) catch |err| {
+        for (m.new_rows.items) |seg| seg.release(gpa);
+        return err;
+    };
+    defer added.release(gpa);
+    const column_types = try t.columnTypes(gpa);
+    defer gpa.free(column_types);
+    const v = try exec.table.rebase(gpa, rewritten, added, 0, column_types);
+    defer v.release(gpa);
+    try publishRewrite(tx, part, schema_id, t, v, t.keys.len > 0, env, d);
+    return changed.rows + m.new_count;
+}
+
+/// Puts the rewritten version `v` of `t` into a new working snapshot of
+/// `part`, after rebuilding `t`'s key indexes over it when `rebuild` (a
+/// duplicate is the `constraint` failure of `INSERT`).
+fn publishRewrite(tx: *Transaction, part: *Part, schema_id: u64, t: *exec.table.Table, v: *exec.table.Version, rebuild: bool, env: exec.pipeline.Env, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    const gpa = tx.gpa;
     var indexes: []exec.hash.GroupTable = &.{};
     defer gpa.free(indexes);
     var own_indexes = false;
@@ -721,7 +774,6 @@ fn changeRows(tx: *Transaction, part: *Part, schema_id: u64, e: catalog.TableEnt
         own_indexes = false;
     }
     tx.setWork(part, next);
-    return changed.rows;
 }
 
 /// Whether an `UPDATE` assigns a column of one of `t`'s keys.
@@ -803,7 +855,7 @@ fn createTable(db: *Database, tx: *Transaction, a: std.mem.Allocator, env: plan.
     // leaves statements and snapshots holding the old one reading it.
     const entry: catalog.TableEntry = .{ .table = t, .version = empty };
     if (def.plan) |*p| {
-        try countResult(result, try insertRows(tx, part, schema_id, entry, exec_env, p, d));
+        try countResult(result, try insertRows(tx, part, schema_id, entry, exec_env, p, &.{}, d));
     } else {
         tx.setWork(part, try part.work.withEntry(gpa, schema_id, t.name, .{ .table = entry }));
     }

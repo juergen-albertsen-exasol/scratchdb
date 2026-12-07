@@ -671,10 +671,21 @@ const Parser = struct {
 
     /// `INSERT INTO name [(columns)] {VALUES ... | query | DEFAULT VALUES}`;
     /// `DEFAULT` is an item of a `VALUES` row.
+    /// `INSERT [OR IGNORE | OR REPLACE] INTO name [AS alias] [(columns)]
+    /// source [ON CONFLICT ...]` (design D1 of upserts).
     fn insert(p: *Parser) Error!ast.Insert {
         const first = p.advance();
+        var or_action: ?ast.Insert.OrAction = null;
+        if (p.eatKeyword("or")) {
+            if (p.eatKeyword("ignore")) {
+                or_action = .ignore;
+            } else if (p.eatKeyword("replace")) {
+                or_action = .replace;
+            } else return p.unexpected();
+        }
         try p.expectKeyword("into");
-        var ins: ast.Insert = .{ .table = try p.tableName(), .columns = &.{}, .source = undefined, .span = undefined };
+        var ins: ast.Insert = .{ .table = try p.tableName(), .columns = &.{}, .source = undefined, .or_action = or_action, .span = undefined };
+        if (p.eatKeyword("as")) ins.alias = try p.name();
         if (p.peek().kind == .lparen and !p.queryAhead(1) and p.peekAt(1).kind != .lparen) ins.columns = try p.nameList();
         if (p.atKeyword("default") and p.isKeyword(p.peekAt(1), "values")) {
             if (ins.columns.len > 0) return p.fail(p.peek().start, "DEFAULT VALUES takes no column list", .{});
@@ -687,6 +698,23 @@ const Parser = struct {
             q.* = try p.query();
             ins.source = .{ .query = q };
         } else return p.unexpected();
+        if (p.atKeyword("on") and p.isKeyword(p.peekAt(1), "conflict")) {
+            const on = p.advance();
+            if (or_action != null) return p.fail(on.start, "INSERT OR {s} takes no ON CONFLICT clause", .{if (or_action.? == .ignore) "IGNORE" else "REPLACE"});
+            _ = p.advance();
+            var target: []const ast.Name = &.{};
+            if (p.peek().kind == .lparen) target = try p.nameList();
+            try p.expectKeyword("do");
+            var action: ast.Insert.OnConflict.Action = .nothing;
+            if (!p.eatKeyword("nothing")) {
+                try p.expectKeyword("update");
+                try p.expectKeyword("set");
+                const list = try p.assignments();
+                const where = if (p.eatKeyword("where")) try p.expr(0) else null;
+                action = .{ .update = .{ .set = list, .where = where } };
+            }
+            ins.on_conflict = .{ .target = target, .action = action, .span = .{ .start = on.start, .end = p.previousEnd() } };
+        }
         if (p.peek().kind != .eof) return p.unexpected();
         ins.span = .{ .start = first.start, .end = p.previousEnd() };
         return ins;
@@ -713,6 +741,17 @@ const Parser = struct {
         var up: ast.Update = .{ .table = try p.tableName(), .alias = null, .set = &.{}, .from = &.{}, .where = null, .span = undefined };
         if (!p.atKeyword("set")) up.alias = try p.optionalAlias();
         try p.expectKeyword("set");
+        up.set = try p.assignments();
+        if (p.eatKeyword("from")) up.from = try p.fromItems();
+        if (p.eatKeyword("where")) up.where = try p.expr(0);
+        if (p.peek().kind != .eof) return p.unexpected();
+        up.span = .{ .start = first.start, .end = p.previousEnd() };
+        return up;
+    }
+
+    /// `column = {expr | DEFAULT}, ...` of `UPDATE` and `ON CONFLICT DO
+    /// UPDATE`: `DEFAULT` before `,`, the end, `FROM` or `WHERE`.
+    fn assignments(p: *Parser) Error![]const ast.Update.Assignment {
         var list: std.ArrayList(ast.Update.Assignment) = .empty;
         while (true) {
             const column = try p.name();
@@ -726,12 +765,7 @@ const Parser = struct {
             try list.append(p.arena, .{ .column = column, .value = value });
             if (!p.eat(.comma)) break;
         }
-        up.set = list.items;
-        if (p.eatKeyword("from")) up.from = try p.fromItems();
-        if (p.eatKeyword("where")) up.where = try p.expr(0);
-        if (p.peek().kind != .eof) return p.unexpected();
-        up.span = .{ .start = first.start, .end = p.previousEnd() };
-        return up;
+        return list.items;
     }
 
     /// `item, ...` of a `FROM` list.
@@ -4067,4 +4101,38 @@ test "DELETE and UPDATE (design D1 of delete-and-update)" {
     try expectSyntaxError("DELETE t", "syntax error at or near \"t\"");
     // `delete` and `update` stay names.
     _ = (try parseStatement(arena, "SELECT 1 AS update, 2 AS delete FROM update")).query;
+}
+
+test "ON CONFLICT, INSERT OR IGNORE/REPLACE and an INSERT alias (design D1 of upserts)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const n = (try parseStatement(arena, "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING")).insert;
+    try testing.expect(n.alias == null and n.or_action == null);
+    try testing.expectEqual(0, n.on_conflict.?.target.len);
+    try testing.expect(n.on_conflict.?.action == .nothing);
+
+    const u = (try parseStatement(arena, "insert into s.t as x (a, b) select a, b from u on conflict (a, b) do update set b = excluded.b, c = DEFAULT where x.b <> excluded.b")).insert;
+    try testing.expectEqualStrings("x", u.alias.?.value);
+    try testing.expectEqual(2, u.columns.len);
+    try testing.expect(u.source == .query);
+    const oc = u.on_conflict.?;
+    try testing.expectEqual(2, oc.target.len);
+    try testing.expectEqualStrings("b", oc.target[1].value);
+    const up = oc.action.update;
+    try testing.expectEqual(2, up.set.len);
+    try testing.expect(up.set[0].value != null and up.set[1].value == null);
+    try testing.expect(up.where != null);
+
+    const ig = (try parseStatement(arena, "INSERT OR IGNORE INTO t DEFAULT VALUES")).insert;
+    try testing.expect(ig.or_action.? == .ignore and ig.on_conflict == null);
+    try testing.expect((try parseStatement(arena, "insert or replace into t values (1)")).insert.or_action.? == .replace);
+
+    try expectSyntaxError("INSERT OR REPLACE INTO t VALUES (1) ON CONFLICT DO NOTHING", "INSERT OR REPLACE takes no ON CONFLICT clause");
+    try expectSyntaxError("INSERT INTO t x VALUES (1)", "syntax error at or near \"x\"");
+    try expectSyntaxError("INSERT OR t INTO t VALUES (1)", "syntax error at or near \"t\"");
+    try expectSyntaxError("INSERT INTO t VALUES (1) ON CONFLICT DO", "syntax error at end of input");
+    try expectSyntaxError("INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET t.a = 1", "a SET column is a column name of the table, without a table name");
+    // The words stay names.
+    _ = (try parseStatement(arena, "SELECT 1 AS conflict, 2 AS excluded, 3 AS nothing, 4 AS ignore FROM excluded")).query;
 }
