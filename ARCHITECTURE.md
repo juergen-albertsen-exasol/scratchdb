@@ -618,6 +618,13 @@ flowchart LR
   tables with columns, SQL types, defaults, keys, location, version and
   row count) replaces the old one atomically, and the log is truncated
   to its header. A failed checkpoint removes the versions it wrote.
+- **Cleanup.** A checkpoint's commit keeps two snapshots (the new one
+  and its parent); afterwards `tables.sweep` deletes every file in a
+  written table's `metadata/` and `data/` that its two newest versions
+  do not reference, and the directories of tables the new catalog file
+  no longer lists are deleted. A failed checkpoint sweeps the tables it
+  rolled back; opening sweeps every table and deletes whatever under
+  `tables/` the catalog file does not list.
 - **Opening after a checkpoint.** `checkpoint.restore` builds the
   catalog from `scratchdb.catalog`, loads each table from its version
   (data files in sequence order, columns by `field_id`), first removing

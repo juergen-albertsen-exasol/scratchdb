@@ -59,6 +59,10 @@ pub const Change = struct {
     /// the newest version (true), or fail with category `conflict`
     /// without retrying (false).
     retry: bool = true,
+    /// Keep only this many snapshots (the newest, the new one included)
+    /// in the new metadata, and `keep_snapshots - 1` metadata-log
+    /// entries; null keeps all.
+    keep_snapshots: ?usize = null,
 };
 
 /// A table property or a snapshot summary field.
@@ -255,6 +259,15 @@ pub const Table = struct {
         t.entries = entries;
         t.files = files.items;
         return t;
+    }
+
+    /// The manifest list of the current snapshot, as its location.
+    pub fn manifestList(t: *const Table) ?[]const u8 {
+        const cs = t.currentSnapshot() orelse return null;
+        return switch (cs.get("manifest-list") orelse return null) {
+            .string => |x| x,
+            else => null,
+        };
     }
 
     fn currentSnapshot(t: *const Table) ?std.json.ObjectMap {
@@ -524,6 +537,7 @@ pub const Table = struct {
         try metadata_entry.put(a, "timestamp-ms", .{ .integer = schema_mod.integerField(t.meta, "last-updated-ms") orelse now });
         try metadata_entry.put(a, "metadata-file", .{ .string = t.metadata_path });
         try meta.put(a, "metadata-log", .{ .array = try appended(a, t.meta, "metadata-log", .{ .object = metadata_entry }) });
+        if (change.keep_snapshots) |keep| try expire(a, &meta, @max(keep, 1));
         try meta.put(a, "last-sequence-number", .{ .integer = seq });
         try meta.put(a, "last-updated-ms", .{ .integer = now });
         try meta.put(a, "current-snapshot-id", .{ .integer = snapshot_id });
@@ -550,6 +564,39 @@ pub const Table = struct {
         return .{ .path = path, .length = @intCast(bytes.items.len) };
     }
 };
+
+/// Trims the metadata's snapshots to the newest `keep` (they are kept in
+/// commit order), the snapshot log to their entries and the metadata log
+/// to the newest `keep - 1` entries.
+fn expire(a: std.mem.Allocator, meta: *std.json.ObjectMap, keep: usize) error{OutOfMemory}!void {
+    const snapshots = arrayField(meta.*, "snapshots") orelse return;
+    const kept = snapshots[snapshots.len -| keep..];
+    var list: std.json.Array = .init(a);
+    try list.appendSlice(kept);
+    try meta.put(a, "snapshots", .{ .array = list });
+    var log: std.json.Array = .init(a);
+    for (arrayField(meta.*, "snapshot-log") orelse &.{}) |e| {
+        const id = switch (e) {
+            .object => |o| schema_mod.integerField(o, "snapshot-id"),
+            else => null,
+        } orelse continue;
+        for (kept) |k| {
+            const kid = switch (k) {
+                .object => |o| schema_mod.integerField(o, "snapshot-id"),
+                else => null,
+            };
+            if (kid == id) {
+                try log.append(e);
+                break;
+            }
+        }
+    }
+    try meta.put(a, "snapshot-log", .{ .array = log });
+    const metadata_log = arrayField(meta.*, "metadata-log") orelse &.{};
+    var mlog: std.json.Array = .init(a);
+    try mlog.appendSlice(metadata_log[metadata_log.len -| (keep - 1)..]);
+    try meta.put(a, "metadata-log", .{ .array = mlog });
+}
 
 /// `[{"<id_key>": 0, "fields": []}]`: the one partition spec (or sort
 /// order) of an unpartitioned (unsorted) table.
@@ -908,4 +955,32 @@ test "a hint behind the newest version, and a missing table" {
     defer r.deinit();
     try testing.expectEqual(2, r.version);
     try testing.expectError(error.Sql, Table.open(testing.allocator, testing.io, "/no/such/table", &tt.d));
+}
+
+test "a commit that keeps two snapshots" {
+    var tt: TestTable = undefined;
+    try tt.init();
+    defer tt.deinit();
+    var t = try Table.create(testing.allocator, testing.io, tt.dir, &test_columns, &tt.d);
+    defer t.deinit();
+    for (0..3) |i| {
+        const f = try tt.file(@intCast(i + 1));
+        try t.commit(.{ .operation = .append, .add = &.{f}, .keep_snapshots = 2 }, &tt.d);
+    }
+    try testing.expectEqual(4, t.version);
+    try testing.expectEqual(6, rowCount(&t));
+    try testing.expectEqual(3, t.files.len);
+    const snapshots = arrayField(t.meta, "snapshots").?;
+    try testing.expectEqual(2, snapshots.len);
+    try testing.expectEqual(3, schema_mod.integerField(snapshots[1].object, "sequence-number"));
+    const log = arrayField(t.meta, "snapshot-log").?;
+    try testing.expectEqual(2, log.len);
+    try testing.expectEqual(schema_mod.integerField(snapshots[0].object, "snapshot-id"), schema_mod.integerField(log[0].object, "snapshot-id"));
+    const metadata_log = arrayField(t.meta, "metadata-log").?;
+    try testing.expectEqual(1, metadata_log.len);
+    const previous = switch (metadata_log[0].object.get("metadata-file").?) {
+        .string => |x| x,
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expectStringEndsWith(previous, "v3.metadata.json");
 }

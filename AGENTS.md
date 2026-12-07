@@ -1310,6 +1310,19 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    loaded (`tables.load`: data files by sequence number, columns by
    `field_id`, through `exec.scan.push` into `Insert`), and replay
    (`Start.after`) skips records up to the catalog's commit.
+   Cleanup (`table-file-cleanup`): checkpoint commits pass
+   `Change.keep_snapshots = tables.kept_versions` (2), which trims
+   `snapshots`, `snapshot-log` and `metadata-log`; `tables.sweep` opens
+   the newest two versions, collects the file names they reference
+   (metadata files, manifest lists, manifests, live data files, plus
+   `version-hint.text`) and deletes the rest of `metadata/` and `data/`,
+   never failing (a kept version it cannot read stops it). It runs for
+   every written table after the catalog file is written, for every
+   table a rollback settled, and for every table at opening; then
+   `checkpoint.write` deletes the directories of table ids no longer
+   stored (`removeTable`) and `restore` everything under `tables/` the
+   catalog file does not list (`removeUnlisted`, also without a catalog
+   file).
 
 Pitfalls:
 

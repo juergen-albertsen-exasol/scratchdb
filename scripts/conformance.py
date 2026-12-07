@@ -617,13 +617,17 @@ def suite_iceberg(args):
 
 
 def iceberg_checkpoint(args, directory, readers):
-    """A table of a data directory after two checkpoints (one at close, one
-    by CHECKPOINT) reads the same in pyiceberg and DuckDB as in scratchdb."""
+    """A table of a data directory after four checkpoints (each process
+    checkpoints at close; the last CHECKPOINT finds nothing to write) reads
+    the same in pyiceberg and DuckDB as in scratchdb, with the older
+    versions expired (two metadata files left)."""
     data = directory / "datadir"
     start = time.monotonic()
     statements = [
         f"CREATE TABLE t AS {iceberg_rows([1, 2])}",
         f"INSERT INTO t {iceberg_rows([3])}",
+        f"INSERT INTO t {iceberg_rows([4])}",
+        f"INSERT INTO t {iceberg_rows([5])}",
         "CHECKPOINT",
     ]
     for sql in statements:
@@ -636,7 +640,11 @@ def iceberg_checkpoint(args, directory, readers):
     if len(tables) != 1:
         yield Outcome("checkpoint", False, f"expected one table directory, found {tables}", time.monotonic() - start)
         return
-    yield from readers("checkpoint", tables[0], iceberg_rows([1, 2, 3]), which=("pyiceberg", "duckdb"))
+    versions = sorted(p.name for p in (tables[0] / "metadata").glob("v*.metadata.json"))
+    if versions != ["v4.metadata.json", "v5.metadata.json"]:
+        yield Outcome("checkpoint", False, f"expected versions 4 and 5 only, found {versions}", time.monotonic() - start)
+        return
+    yield from readers("checkpoint", tables[0], iceberg_rows([1, 2, 3, 4, 5]), which=("pyiceberg", "duckdb"))
 
 
 def iceberg_foreign(args, con, directory, tool, fetch):

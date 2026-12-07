@@ -150,6 +150,15 @@ non-empty directory that is not one.
   times, so pyiceberg and DuckDB read a table whose old snapshots have
   expired.
 
+### D7. What implementation revealed
+
+- Without a catalog file (no checkpoint finished yet), opening also
+  deletes everything under `tables/`: a first checkpoint cut off before
+  its catalog file leaves directories that nothing lists.
+- `tables.sweep` stops without deleting anything when the newest
+  version cannot be read, or when the older one exists but cannot be
+  read, so a damaged table is never emptied.
+
 ## Risks / Trade-offs
 
 - **A reader in flight across two checkpoints**: another tool reading

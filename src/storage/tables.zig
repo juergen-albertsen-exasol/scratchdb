@@ -113,7 +113,7 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []c
     if (version.rows <= from) return ice.version;
     const file = try writeDataFile(gpa, io, a, &ice, t, version, from, d);
     const summary = [_]iceberg.table.Property{.{ .key = commit_field, .value = try std.fmt.allocPrint(a, "{d}", .{commit}) }};
-    ice.commit(.{ .operation = .append, .add = &.{file}, .summary = &summary, .retry = false }, d) catch |err| {
+    ice.commit(.{ .operation = .append, .add = &.{file}, .summary = &summary, .retry = false, .keep_snapshots = kept_versions }, d) catch |err| {
         // The data file is no snapshot's.
         std.Io.Dir.cwd().deleteFile(io, file.path) catch {};
         if (err == error.Sql and d.category == .conflict) return changedByOthers(d, name, ice.version + 1);
@@ -355,6 +355,58 @@ pub fn settle(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []
         std.Io.Dir.cwd().deleteFile(io, path) catch |err| return fail(d, path, err);
     }
     try iceberg.table.writeHint(io, a, dir, version, d);
+}
+
+/// How many versions of a table a checkpoint keeps (design D1 of
+/// table-file-cleanup): the new one and its parent.
+pub const kept_versions = 2;
+
+/// Deletes the files of the Iceberg table at `location` that its version
+/// `version` and the one before do not reference (design D3 of
+/// table-file-cleanup): older metadata files, manifest lists, manifests
+/// and data files of failed or interrupted commits. Never fails: when a
+/// kept version cannot be read, nothing is deleted; a file that cannot be
+/// deleted stays.
+pub fn sweep(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []const u8, version: u32) void {
+    sweepFiles(gpa, io, root, location, version) catch {};
+}
+
+fn sweepFiles(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []const u8, version: u32) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    const cwd = std.Io.Dir.cwd();
+    const dir = try std.fs.path.join(a, &.{ root, location });
+    var keep: std.StringHashMapUnmanaged(void) = .empty;
+    try keep.put(a, "version-hint.text", {});
+    var v = version;
+    while (v > 0 and version - v < kept_versions) : (v -= 1) {
+        var ice = iceberg.Table.openVersion(gpa, io, dir, v, &d) catch |err| {
+            // A missing older version is fine; anything else keeps all.
+            if (v < version) {
+                cwd.access(io, try iceberg.table.versionPath(a, dir, v), .{}) catch continue;
+            }
+            return err;
+        };
+        defer ice.deinit();
+        try keep.put(a, try a.dupe(u8, std.fs.path.basename(ice.metadata_path)), {});
+        if (ice.manifestList()) |list| try keep.put(a, try a.dupe(u8, std.fs.path.basename(list)), {});
+        for (ice.manifests) |m| try keep.put(a, try a.dupe(u8, std.fs.path.basename(m.path)), {});
+        for (ice.files) |f| try keep.put(a, try a.dupe(u8, std.fs.path.basename(f.path)), {});
+    }
+    for ([_][]const u8{ "metadata", "data" }) |sub| {
+        const path = try std.fs.path.join(a, &.{ dir, sub });
+        var sd = cwd.openDir(io, path, .{ .iterate = true }) catch continue;
+        defer sd.close(io);
+        var doomed: std.ArrayList([]const u8) = .empty;
+        var it = sd.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind == .directory or keep.contains(entry.name)) continue;
+            try doomed.append(a, try a.dupe(u8, entry.name));
+        }
+        for (doomed.items) |name| sd.deleteFile(io, name) catch {};
+    }
 }
 
 fn fail(d: *Diagnostic, path: []const u8, err: anyerror) Error {

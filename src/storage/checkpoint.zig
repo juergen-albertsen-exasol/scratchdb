@@ -26,8 +26,10 @@ pub fn freeStored(gpa: std.mem.Allocator, stored: *Stored) void {
     stored.deinit(gpa);
 }
 
-/// Where a test stops a checkpoint, as a crash would.
-pub const Stop = enum { none, after_tables, after_catalog };
+/// Where a test stops a checkpoint: as a crash would (`after_tables`,
+/// `after_catalog`), or as a failure would (`fail_after_tables`, which
+/// rolls back).
+pub const Stop = enum { none, after_tables, after_catalog, fail_after_tables };
 
 pub const Restored = struct {
     /// Owned by the caller.
@@ -46,7 +48,12 @@ pub fn restore(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []cons
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const text = dir.readFileAlloc(io, catalog_file.file_name, a, .limited(1 << 30)) catch |err| switch (err) {
-        error.FileNotFound => return .{ .snapshot = try Snapshot.initial(gpa), .max_id = catalog.public_id, .next_id = catalog.public_id + 1, .commit = 0 },
+        error.FileNotFound => {
+            // Without a catalog file no table directory is listed: any
+            // there are left by a first checkpoint that never finished.
+            removeUnlisted(a, io, root, &.empty);
+            return .{ .snapshot = try Snapshot.initial(gpa), .max_id = catalog.public_id, .next_id = catalog.public_id + 1, .commit = 0 };
+        },
         error.OutOfMemory => return error.OutOfMemory,
         else => return d.fail(.io, "cannot read {s} in \"{s}\": {s}", .{ catalog_file.file_name, where, @errorName(err) }),
     };
@@ -91,6 +98,7 @@ pub fn restore(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []cons
                 t.committed = true;
                 const s: tables.Stored = .{ .location = ct.location, .version = ct.version, .rows = ct.rows };
                 try tables.settle(gpa, io, root, ct.location, ct.version, c.commit, name, d);
+                tables.sweep(gpa, io, root, ct.location, ct.version);
                 const v = try tables.load(gpa, io, root, s, t, name, d);
                 t.retain();
                 entries.append(a, .{ .table = .{ .table = t, .version = v } }) catch |err| {
@@ -108,6 +116,12 @@ pub fn restore(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []cons
         out.* = try catalog.Schema.create(gpa, cs.id, cs.name, entries.items);
         built += 1;
     }
+    var listed: std.StringHashMapUnmanaged(void) = .empty;
+    for (c.schemas) |cs| for (cs.entries) |ce| switch (ce) {
+        .table => |ct| try listed.put(a, ct.location, {}),
+        .view => {},
+    };
+    removeUnlisted(a, io, root, &listed);
     return .{
         .snapshot = try Snapshot.create(gpa, schemas),
         .max_id = max_id,
@@ -120,12 +134,14 @@ fn damagedCatalog(d: *Diagnostic, where: []const u8) Error {
     return d.failHint(.io, "{s} in \"{s}\" is damaged", .{ catalog_file.file_name, where }, "restore the data directory from a backup", .{});
 }
 
-/// A table a checkpoint wrote to, for the rollback.
+/// A table a checkpoint wrote to, for the rollback and the sweep.
 const Touched = struct {
     location: []const u8,
     name: []const u8,
     /// Null for a table the checkpoint created.
     prev: ?u32,
+    /// The version written.
+    version: u32 = 0,
 };
 
 /// Writes `snapshot` as the checkpoint of commit `commit` (D6): the
@@ -140,7 +156,7 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
     var ok = false;
     defer if (!ok) freeStored(gpa, &next);
     var touched: std.ArrayList(Touched) = .empty;
-    errdefer if (stop == .none) rollBack(gpa, io, root, touched.items, after);
+    errdefer if (stop == .none or stop == .fail_after_tables) rollBack(gpa, io, root, touched.items, after);
 
     const schemas = try a.alloc(catalog_file.Schema, snapshot.schemas.len);
     for (snapshot.schemas, schemas) |s, *cs| {
@@ -157,6 +173,7 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
                     if (prev) |p| try tables.settle(gpa, io, root, location, p.version, after, name, d);
                     try touched.append(a, .{ .location = location, .name = name, .prev = if (prev) |p| p.version else null });
                     now.version = try tables.write(gpa, io, root, location, prev, t, te.version, commit, name, d);
+                    touched.items[touched.items.len - 1].version = now.version;
                 }
                 const owned = try gpa.dupe(u8, location);
                 next.put(gpa, t.id, .{ .location = owned, .version = now.version, .rows = now.rows }) catch |err| {
@@ -172,14 +189,64 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
         };
         cs.* = .{ .id = s.id, .name = s.name, .entries = entries };
     }
-    if (stop == .after_tables) return d.fail(.io, "checkpoint stopped after the tables (test)", .{});
+    if (stop == .after_tables or stop == .fail_after_tables) return d.fail(.io, "checkpoint stopped after the tables (test)", .{});
 
     const text = try catalog_file.write(a, .{ .commit = commit, .next_id = next_id, .schemas = schemas });
     writeCatalog(io, dir, text) catch |err| return d.fail(.io, "cannot write {s} in \"{s}\": {s}", .{ catalog_file.file_name, root, @errorName(err) });
 
     ok = true;
+    // The catalog file is written: what it no longer needs can go
+    // (design D4, D5 of table-file-cleanup).
+    for (touched.items) |t| tables.sweep(gpa, io, root, t.location, t.version);
+    var it = stored.iterator();
+    while (it.next()) |e| {
+        if (next.contains(e.key_ptr.*)) continue;
+        removeTable(a, io, root, e.value_ptr.location);
+    }
     freeStored(gpa, stored);
     stored.* = next;
+}
+
+/// Deletes a table's directory, and its schema's directory if that is
+/// left empty. Errors are ignored: the next opening tries again.
+fn removeTable(a: std.mem.Allocator, io: std.Io, root: []const u8, location: []const u8) void {
+    const path = std.fs.path.join(a, &.{ root, location }) catch return;
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, path) catch return;
+    const schema_dir = std.fs.path.dirname(path) orelse return;
+    cwd.deleteDir(io, schema_dir) catch {};
+}
+
+/// Deletes every entry under `tables/` that is no table the catalog file
+/// lists (`listed`, locations relative to the data directory), and
+/// schema directories left empty (design D5 of table-file-cleanup).
+fn removeUnlisted(a: std.mem.Allocator, io: std.Io, root: []const u8, listed: *const std.StringHashMapUnmanaged(void)) void {
+    const cwd = std.Io.Dir.cwd();
+    const tables_path = std.fs.path.join(a, &.{ root, "tables" }) catch return;
+    var td = cwd.openDir(io, tables_path, .{ .iterate = true }) catch return;
+    defer td.close(io);
+    var schemas: std.ArrayList([]const u8) = .empty;
+    var it = td.iterate();
+    while (it.next(io) catch return) |entry| {
+        const name = a.dupe(u8, entry.name) catch return;
+        if (entry.kind == .directory) {
+            schemas.append(a, name) catch return;
+        } else {
+            td.deleteFile(io, name) catch {};
+        }
+    }
+    for (schemas.items) |schema| {
+        var sd = td.openDir(io, schema, .{ .iterate = true }) catch continue;
+        defer sd.close(io);
+        var doomed: std.ArrayList([]const u8) = .empty;
+        var sit = sd.iterate();
+        while (sit.next(io) catch break) |entry| {
+            const location = std.fmt.allocPrint(a, "tables/{s}/{s}", .{ schema, entry.name }) catch return;
+            if (!listed.contains(location)) doomed.append(a, a.dupe(u8, entry.name) catch return) catch return;
+        }
+        for (doomed.items) |name| sd.deleteTree(io, name) catch {};
+        td.deleteDir(io, schema) catch {};
+    }
 }
 
 fn writeCatalog(io: std.Io, dir: std.Io.Dir, text: []const u8) !void {
@@ -203,7 +270,8 @@ fn rollBack(gpa: std.mem.Allocator, io: std.Io, root: []const u8, touched: []con
     var d: Diagnostic = .{ .arena = arena_state.allocator() };
     for (touched) |t| {
         if (t.prev) |version| {
-            tables.settle(gpa, io, root, t.location, version, after, t.name, &d) catch {};
+            tables.settle(gpa, io, root, t.location, version, after, t.name, &d) catch continue;
+            tables.sweep(gpa, io, root, t.location, version);
         } else {
             const path = std.fs.path.join(arena_state.allocator(), &.{ root, t.location }) catch continue;
             std.Io.Dir.cwd().deleteTree(io, path) catch {};

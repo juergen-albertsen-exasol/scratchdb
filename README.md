@@ -156,8 +156,11 @@ snapshots and replays the log after them. Other tools can read the
 tables as of the last checkpoint, for example DuckDB with
 `iceberg_scan('<data-dir>/tables/public/t-2')` or pyiceberg, but must not
 write them: a version written by another tool fails the next checkpoint
-or start with an error naming the table. Old snapshots and their files
-are kept for now.
+or start with an error naming the table. Each table keeps its two newest
+versions (the second for readers in flight); older metadata, the files of
+failed or interrupted checkpoints and the directories of dropped tables
+are deleted by the next checkpoint or start. Everything under `tables/`
+belongs to scratchdb.
 
 ```sql
 CHECKPOINT;

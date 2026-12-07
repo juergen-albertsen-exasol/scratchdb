@@ -1825,3 +1825,149 @@ test "Names that are no safe file names" {
     try expectOk(&p.s, "CHECKPOINT");
     try testing.expectEqualStrings("x%3Ay-2", try listing(a, &t, "db/tables/a%2Fb"));
 }
+
+/// How many names in `sub` of `t`'s temporary directory contain `part`.
+fn countFiles(a: std.mem.Allocator, t: *DataDir, sub: []const u8, part: []const u8) !usize {
+    var n: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, try listing(a, t, sub), ' ');
+    while (it.next()) |name| {
+        if (std.mem.indexOf(u8, name, part) != null) n += 1;
+    }
+    return n;
+}
+
+/// The files of the table at `sub`: its metadata and data listings.
+fn tableFiles(a: std.mem.Allocator, t: *DataDir, sub: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "{s} | {s}", .{
+        try listing(a, t, try std.fmt.allocPrint(a, "{s}/metadata", .{sub})),
+        try listing(a, t, try std.fmt.allocPrint(a, "{s}/data", .{sub})),
+    });
+}
+
+test "Old versions are removed (table-file-cleanup)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(true);
+        try expectOk(&p.s, "CREATE TABLE t (a INTEGER)");
+        for ([_][]const u8{ "1", "2", "3" }) |v| {
+            try expectOk(&p.s, try std.fmt.allocPrint(a, "INSERT INTO t VALUES ({s})", .{v}));
+            try expectOk(&p.s, "CHECKPOINT");
+        }
+    }
+    const sub = try tableSub(a, &t, "t");
+    const metadata = try std.fmt.allocPrint(a, "{s}/metadata", .{sub});
+    // Version 1 (created) and 2 to 4 (one per checkpoint): 3 and 4 stay.
+    try testing.expectEqual(2, try countFiles(a, &t, metadata, ".metadata.json"));
+    try testing.expect(try hasVersion(a, &t, sub, 3));
+    try testing.expect(try hasVersion(a, &t, sub, 4));
+    try testing.expectEqual(2, try countFiles(a, &t, metadata, "snap-"));
+    try testing.expectEqual(3, try countFiles(a, &t, metadata, "-m0.avro"));
+    try testing.expectEqual(3, try countFiles(a, &t, try std.fmt.allocPrint(a, "{s}/data", .{sub}), ".parquet"));
+    const text = try t.tmp.dir.readFileAlloc(testing.io, try std.fmt.allocPrint(a, "{s}/v4.metadata.json", .{metadata}), a, .limited(1 << 20));
+    const meta = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
+    try testing.expectEqual(2, meta.object.get("snapshots").?.array.items.len);
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    try expectText(&p.s, "SELECT string_agg(a::VARCHAR, ',' ORDER BY a) FROM t", "1,2,3");
+}
+
+test "The directories of dropped and replaced tables (table-file-cleanup)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    try expectOk(&p.s, "CREATE SCHEMA s");
+    try expectOk(&p.s, "CREATE TABLE s.a (x INTEGER)");
+    try expectOk(&p.s, "CHECKPOINT");
+    try expectOk(&p.s, "DROP TABLE s.a");
+    // Still needed until a checkpoint's catalog file no longer lists it.
+    try testing.expect(std.mem.startsWith(u8, try listing(a, &t, "db/tables/s"), "a-"));
+    try expectOk(&p.s, "CHECKPOINT");
+    try testing.expectEqualStrings("", try listing(a, &t, "db/tables"));
+
+    try expectOk(&p.s, "CREATE TABLE a (x INTEGER)");
+    try expectOk(&p.s, "CHECKPOINT");
+    const old = try listing(a, &t, "db/tables/public");
+    try expectOk(&p.s, "CREATE OR REPLACE TABLE a (y VARCHAR)");
+    try expectOk(&p.s, "CHECKPOINT");
+    const now = try listing(a, &t, "db/tables/public");
+    try testing.expect(std.mem.indexOfScalar(u8, now, ' ') == null);
+    try testing.expect(std.mem.startsWith(u8, now, "a-"));
+    try testing.expect(!std.mem.eql(u8, old, now));
+}
+
+test "Files of interrupted and failed checkpoints (table-file-cleanup)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var before: []const u8 = undefined;
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(true);
+        try expectOk(&p.s, "CREATE TABLE t (a INTEGER)");
+        try expectOk(&p.s, "INSERT INTO t VALUES (1)");
+        try expectOk(&p.s, "CHECKPOINT");
+        before = try tableFiles(a, &t, try tableSub(a, &t, "t"));
+        try expectOk(&p.s, "INSERT INTO t VALUES (2)");
+        // Scenario: Files of a failed checkpoint.
+        p.db.directory.?.stop = .fail_after_tables;
+        try expectFailure(&p.s, "CHECKPOINT", .io, "stopped");
+        try testing.expectEqualStrings(before, try tableFiles(a, &t, try tableSub(a, &t, "t")));
+        // Scenario: Files of an interrupted checkpoint.
+        p.db.directory.?.stop = .after_tables;
+        try expectFailure(&p.s, "CHECKPOINT", .io, "stopped");
+        try testing.expect(!std.mem.eql(u8, before, try tableFiles(a, &t, try tableSub(a, &t, "t"))));
+    }
+    const sub = try tableSub(a, &t, "t");
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    try testing.expectEqualStrings(before, try tableFiles(a, &t, sub));
+    try testing.expectEqual(1, try countFiles(a, &t, try std.fmt.allocPrint(a, "{s}/data", .{sub}), ".parquet"));
+    try expectText(&p.s, "SELECT string_agg(a::VARCHAR, ',' ORDER BY a) FROM t", "1,2");
+}
+
+test "Leftovers at opening (table-file-cleanup)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(true);
+        try expectOk(&p.s, "CREATE TABLE t (a INTEGER)");
+        try expectOk(&p.s, "INSERT INTO t VALUES (1), (2)");
+        try expectOk(&p.s, "CHECKPOINT");
+    }
+    const sub = try tableSub(a, &t, "t");
+    const before = try tableFiles(a, &t, sub);
+    const io = testing.io;
+    try t.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/data/stray.parquet", .{sub}), .data = "x" });
+    try t.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/metadata/stray.avro", .{sub}), .data = "x" });
+    try t.tmp.dir.createDirPath(io, "db/tables/public/z-99/data");
+    try t.tmp.dir.createDirPath(io, "db/tables/gone");
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "db/tables/stray", .data = "x" });
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    try testing.expectEqualStrings(before, try tableFiles(a, &t, sub));
+    try testing.expectEqualStrings("public", try listing(a, &t, "db/tables"));
+    try testing.expectEqualStrings(sub["db/tables/public/".len..], try listing(a, &t, "db/tables/public"));
+    try expectText(&p.s, "SELECT count(*) FROM t", "2");
+}
