@@ -1,0 +1,236 @@
+//! Replay of the write-ahead log at startup (design D8 of data-directory):
+//! every complete record, in order, is applied to a snapshot that starts
+//! as the empty catalog. Schemas and views go through the snapshot
+//! builders the DDL uses; tables are created with their logged identity
+//! and marked committed; rows go through the insert sink, which refills a
+//! partly filled last segment and adds the keys to the table's indexes.
+//!
+//! Whatever does not fit is damage: an unknown tag, a length beyond the
+//! payload, an identity or name that names nothing (or is taken), a
+//! duplicate key, a commit number out of order. A torn tail ends the
+//! replay; the caller cuts the file back to `Replayed.end`.
+const std = @import("std");
+const types = @import("../types.zig");
+const exec = @import("../exec.zig");
+const encoding = @import("encoding.zig");
+const changes = @import("changes.zig");
+const log_mod = @import("log.zig");
+const catalog = exec.catalog;
+const Snapshot = catalog.Snapshot;
+const Table = exec.table.Table;
+const Diagnostic = types.Diagnostic;
+const Decoder = encoding.Decoder;
+const batch_size = exec.vector.batch_size;
+
+pub const Replayed = struct {
+    /// Owned by the caller.
+    snapshot: *Snapshot,
+    /// One more than the largest schema or table identity.
+    next_id: u64,
+    next_commit: u64,
+    /// The end of the last complete record.
+    end: u64,
+    /// Whether a torn record follows `end`.
+    torn: bool,
+};
+
+/// Replays the log `file` of `size` bytes. `where` names the data
+/// directory in messages. Fails with `io` when the log is damaged.
+pub fn replay(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, size: u64, lists: *types.ListTypes, where: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!Replayed {
+    const buffer = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(buffer);
+    var records: log_mod.Records = .{ .io = io, .file = file, .size = size, .buffer = buffer };
+    if (records.checkHeader() catch |err| return failRead(d, where, err)) |problem| {
+        return damaged(d, where, 0, problem);
+    }
+    var st: State = .{ .gpa = gpa, .lists = lists, .snap = try Snapshot.initial(gpa), .scratch = .init(gpa) };
+    defer st.scratch.deinit();
+    errdefer st.snap.release(gpa);
+    var commit: u64 = 1;
+    while (true) {
+        const start = records.pos;
+        switch (records.next() catch |err| return failRead(d, where, err)) {
+            .end => break,
+            .torn => return .{ .snapshot = st.snap, .next_id = st.max_id + 1, .next_commit = commit, .end = start, .torn = true },
+            .damaged => |why| return damaged(d, where, start, why),
+            .record => |rec| {
+                var reader = file.reader(io, buffer);
+                reader.seekTo(rec.at) catch |err| return failRead(d, where, err);
+                var dec: Decoder = .{ .r = &reader.interface, .remaining = rec.len };
+                st.record(&dec, commit) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.ReadFailed => failRead(d, where, reader.err orelse error.InputOutput),
+                    error.Damaged => damaged(d, where, start, st.why),
+                };
+                commit += 1;
+            },
+        }
+    }
+    return .{ .snapshot = st.snap, .next_id = st.max_id + 1, .next_commit = commit, .end = records.pos, .torn = false };
+}
+
+fn damaged(d: *Diagnostic, where: []const u8, at: u64, why: []const u8) error{ Sql, OutOfMemory } {
+    return d.failHint(.io, "{s} in \"{s}\" is damaged: the record at byte {d} {s}", .{ log_mod.file_name, where, at, why }, "restore the data directory from a backup", .{});
+}
+
+fn failRead(d: *Diagnostic, where: []const u8, err: anyerror) error{ Sql, OutOfMemory } {
+    return d.fail(.io, "cannot read {s} in \"{s}\": {s}", .{ log_mod.file_name, where, @errorName(err) });
+}
+
+const State = struct {
+    gpa: std.mem.Allocator,
+    lists: *types.ListTypes,
+    snap: *Snapshot,
+    max_id: u64 = catalog.public_id,
+    /// Decoded rows of one chunk.
+    scratch: std.heap.ArenaAllocator,
+    /// What made the last record damaged.
+    why: []const u8 = "cannot be decoded",
+
+    const Error = Decoder.Error;
+
+    fn bad(st: *State, why: []const u8) Error {
+        st.why = why;
+        return error.Damaged;
+    }
+
+    fn record(st: *State, dec: *Decoder, expected: u64) Error!void {
+        st.why = "cannot be decoded";
+        if (try dec.int(u64) != expected) return st.bad("is out of order");
+        // A change takes at least its tag and an identity.
+        const n = try dec.count(u32, 9);
+        for (0..n) |_| try st.change(dec);
+        if (dec.remaining != 0) return st.bad("has bytes after its last change");
+    }
+
+    /// `snap` replaced by `next` (owned).
+    fn set(st: *State, next: *Snapshot) void {
+        st.snap.release(st.gpa);
+        st.snap = next;
+    }
+
+    fn seen(st: *State, id: u64) void {
+        st.max_id = @max(st.max_id, id);
+    }
+
+    fn schema(st: *State, id: u64) Error!*catalog.Schema {
+        return st.snap.schemaById(id) orelse st.bad("names a schema that does not exist");
+    }
+
+    fn change(st: *State, dec: *Decoder) Error!void {
+        const gpa = st.gpa;
+        const a = st.scratch.allocator();
+        defer _ = st.scratch.reset(.retain_capacity);
+        const tag = std.enums.fromInt(changes.Tag, try dec.int(u8)) orelse return st.bad("holds an unknown change");
+        switch (tag) {
+            .create_schema => {
+                const id = try dec.int(u64);
+                const name = try dec.string(a);
+                if (st.snap.schemaById(id) != null or st.snap.schema(name) != null) return st.bad("creates a schema that exists");
+                const s = try catalog.Schema.create(gpa, id, name, &.{});
+                defer s.release(gpa);
+                st.set(try st.snap.with(gpa, id, s));
+                st.seen(id);
+            },
+            .drop_schema => {
+                const id = try dec.int(u64);
+                if (id == catalog.public_id) return st.bad("drops the schema public");
+                _ = try st.schema(id);
+                st.set(try st.snap.with(gpa, id, null));
+            },
+            .create_table => try st.createTable(dec, a),
+            .create_view => {
+                const s = try st.schema(try dec.int(u64));
+                const name = try dec.string(a);
+                const text = try dec.string(a);
+                const names = try a.alloc([]const u8, try dec.count(u32, 4));
+                for (names) |*c| c.* = try dec.string(a);
+                if (s.find(name) != null) return st.bad("creates a view whose name is taken");
+                const v = try catalog.View.create(gpa, name, text, names);
+                defer v.release(gpa);
+                st.set(try st.snap.withEntry(gpa, s.id, v.name, .{ .view = v }));
+            },
+            .drop_entry => {
+                const s = try st.schema(try dec.int(u64));
+                const name = try dec.string(a);
+                const e = s.find(name) orelse return st.bad("drops a table or view that does not exist");
+                st.set(try st.snap.withEntry(gpa, s.id, e.name(), null));
+            },
+            .insert => try st.insert(dec, a),
+        }
+    }
+
+    fn createTable(st: *State, dec: *Decoder, a: std.mem.Allocator) Error!void {
+        const gpa = st.gpa;
+        const s = try st.schema(try dec.int(u64));
+        const id = try dec.int(u64);
+        const name = try dec.string(a);
+        // A column takes at least a name length, a type, two flags.
+        const columns = try a.alloc(exec.table.Column, try dec.count(u32, 7));
+        const defaults = try a.alloc(?[]const u8, columns.len);
+        for (columns, defaults) |*c, *default| {
+            c.name = try dec.string(a);
+            c.type = try dec.sqlType(st.lists);
+            c.not_null = try dec.boolean();
+            default.* = if (try dec.boolean()) try dec.string(a) else null;
+        }
+        const keys = try a.alloc(exec.table.Definition.KeyDefinition, try dec.count(u32, 5));
+        for (keys) |*k| {
+            k.primary = try dec.boolean();
+            const cols = try a.alloc(u16, try dec.count(u32, 2));
+            if (cols.len == 0) return st.bad("holds a key without columns");
+            for (cols) |*c| {
+                c.* = try dec.int(u16);
+                if (c.* >= columns.len) return st.bad("holds a key column that does not exist");
+            }
+            k.columns = cols;
+        }
+        if (s.find(name) != null) return st.bad("creates a table whose name is taken");
+        if (st.findTable(id) != null) return st.bad("creates a table whose identity is taken");
+        const t = try Table.create(gpa, .{ .id = id, .name = name, .columns = columns, .defaults = defaults, .keys = keys });
+        defer t.release(gpa);
+        t.committed = true;
+        const empty = try exec.table.Version.create(gpa, &.{});
+        defer empty.release(gpa);
+        st.set(try st.snap.withEntry(gpa, s.id, t.name, .{ .table = .{ .table = t, .version = empty } }));
+        st.seen(id);
+    }
+
+    const Found = struct { schema: u64, entry: catalog.TableEntry };
+
+    fn findTable(st: *State, id: u64) ?Found {
+        for (st.snap.schemas) |s| {
+            for (s.entries) |e| if (e == .table and e.table.table.id == id) return .{ .schema = s.id, .entry = e.table };
+        }
+        return null;
+    }
+
+    fn insert(st: *State, dec: *Decoder, a: std.mem.Allocator) Error!void {
+        const gpa = st.gpa;
+        const found = st.findTable(try dec.int(u64)) orelse return st.bad("inserts into a table that does not exist");
+        const t = found.entry.table;
+        var rows = try dec.int(u64);
+        if (rows == 0) return st.bad("inserts no rows");
+        const column_types = try t.columnTypes(a);
+        var ins = try exec.insert.Insert.begin(gpa, t, found.entry.version, null);
+        defer ins.deinit();
+        errdefer ins.undoKeys();
+        var chunk_arena = std.heap.ArenaAllocator.init(gpa);
+        defer chunk_arena.deinit();
+        var d: Diagnostic = .{ .arena = a };
+        while (rows > 0) {
+            defer _ = chunk_arena.reset(.retain_capacity);
+            const batch = try dec.chunk(chunk_arena.allocator(), column_types, @intCast(@min(rows, batch_size)));
+            if (batch.len == 0) return st.bad("holds an empty chunk");
+            ins.add(&batch, &d) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                // A duplicate key or a NULL in a NOT NULL column.
+                error.Sql => st.bad("breaks a constraint of its table"),
+            };
+            rows -= batch.len;
+        }
+        const v = try ins.finish();
+        defer v.release(gpa);
+        st.set(try st.snap.withEntry(gpa, found.schema, t.name, .{ .table = .{ .table = t, .version = v } }));
+    }
+};

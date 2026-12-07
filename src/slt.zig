@@ -10,6 +10,8 @@
 //! record's SQL stands for `<dir>`, the directory of the built test
 //! extensions. `--dialect sqlite` runs SQLite's sqllogictest corpus (its
 //! `.test` files) as SQLite's runner does (design D11 of in-memory-tables).
+//! `load <dir>` and `restart` records open a file's database with a data
+//! directory and open it again (design D12 of data-directory).
 const std = @import("std");
 const scratchdb = @import("scratchdb");
 
@@ -100,7 +102,8 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
 }
 
 /// The engine: a fresh `Database` per file (in UTC, with the system's
-/// zoneinfo), and its sessions: the default one and those named by
+/// zoneinfo; in memory, or with the data directory of `load`), and its
+/// sessions: the default one and those named by
 /// `session <name>` lines (design D9 of transactions), each created on
 /// first use and kept for the rest of the file, so `SET` and open
 /// transactions hold until the file ends.
@@ -132,12 +135,27 @@ const SessionEngine = struct {
         }
     }
 
-    fn reset(ctx: *anyopaque) anyerror!void {
+    /// Ends every session, closes the database, and opens a new one (with
+    /// the data directory `data_dir`, if given). A directory that cannot
+    /// be opened leaves no database and returns the rendered failure.
+    fn reset(ctx: *anyopaque, arena: std.mem.Allocator, data_dir: ?[]const u8) anyerror!?[]const u8 {
         const e: *SessionEngine = @ptrCast(@alignCast(ctx));
         e.deinit();
         const db = try e.gpa.create(scratchdb.Database);
         db.* = .init(e.gpa, e.io, .{});
+        if (data_dir) |path| {
+            var d: scratchdb.types.Diagnostic = .{ .arena = arena };
+            db.openDirectory(path, &d) catch |err| {
+                db.deinit();
+                e.gpa.destroy(db);
+                return switch (err) {
+                    error.Sql => try std.fmt.allocPrint(arena, "Error [{s}]: {s}", .{ @tagName(d.category), d.message }),
+                    error.OutOfMemory => error.OutOfMemory,
+                };
+            };
+        }
         e.db = db;
+        return null;
     }
 
     /// The session `name`, created on first use.
@@ -145,9 +163,10 @@ const SessionEngine = struct {
         for (e.sessions.items) |*n| {
             if (std.mem.eql(u8, n.name, name)) return &n.session;
         }
+        const db = e.db orelse return error.NoDatabase;
         const owned = try e.gpa.dupe(u8, name);
         errdefer e.gpa.free(owned);
-        try e.sessions.append(e.gpa, .{ .name = owned, .session = e.db.?.session() });
+        try e.sessions.append(e.gpa, .{ .name = owned, .session = db.session() });
         return &e.sessions.items[e.sessions.items.len - 1].session;
     }
 

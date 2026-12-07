@@ -16,6 +16,7 @@ const plan = @import("../plan.zig");
 const exec = @import("../exec.zig");
 const parquet_mod = @import("../parquet.zig");
 const fs = @import("../fs.zig");
+const storage = @import("../storage.zig");
 const AccountingAllocator = @import("accounting.zig").AccountingAllocator;
 const Extensions = @import("extensions.zig").Extensions;
 pub const settings = @import("settings.zig");
@@ -52,13 +53,17 @@ pub const Database = struct {
     /// schemas with their tables and views, through the accounting
     /// allocator; shared by all sessions. Made on first use.
     current: ?*catalog.Snapshot = null,
-    /// The next schema identity.
+    /// The next identity of a schema or table (design D5 of
+    /// data-directory).
     next_id: u64 = catalog.public_id + 1,
     /// Held for the whole of every statement (design D6 of transactions):
     /// statements of one database run one at a time.
     lock: std.Io.Mutex = .init,
     /// Sessions not yet ended; `deinit` requires none.
     sessions: std.atomic.Value(usize) = .init(0),
+    /// The data directory, if the database has one (design D4 of
+    /// data-directory): its lock and its write-ahead log.
+    directory: ?*storage.Directory = null,
 
     /// How a database is opened (design D4 of time-zones).
     pub const Options = struct {
@@ -95,11 +100,32 @@ pub const Database = struct {
         return db;
     }
 
-    /// Frees the catalog, registries and zones and closes the loaded
-    /// extensions' libraries. Every session must have ended.
+    /// Opens the data directory `path` (design D4 of data-directory):
+    /// creates or sets it up, takes its lock, and replays its log into the
+    /// catalog. Call it on the database at its final address, before any
+    /// session exists. On failure the database stays in memory and empty.
+    pub fn openDirectory(db: *Database, path: []const u8, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+        std.debug.assert(db.directory == null and db.sessions.load(.monotonic) == 0);
+        const gpa = db.allocator();
+        const opened = try storage.Directory.open(gpa, db.io, path, &db.lists, d);
+        if (db.current) |c| c.release(gpa);
+        db.current = opened.snapshot;
+        db.next_id = @max(db.next_id, opened.next_id);
+        db.directory = opened.directory;
+    }
+
+    /// The absolute path of the data directory; null in memory.
+    pub fn dataDir(db: *const Database) ?[]const u8 {
+        return if (db.directory) |dir| dir.path else null;
+    }
+
+    /// Frees the catalog, registries and zones, closes the loaded
+    /// extensions' libraries and releases the data directory. Every
+    /// session must have ended.
     pub fn deinit(db: *Database) void {
         std.debug.assert(db.sessions.load(.monotonic) == 0);
         if (db.current) |c| c.release(db.allocator());
+        if (db.directory) |dir| dir.close();
         db.extensions.deinit(db.allocator());
         db.types.deinit(db.allocator());
         db.zones.deinit();
@@ -129,11 +155,21 @@ pub const Database = struct {
         return db.current.?;
     }
 
-    /// Commits `tx` (design D5 of transactions): its snapshot becomes the
-    /// current one. Under the lock; the caller frees `tx` afterwards.
+    /// Commits `tx` (design D5 of transactions, D7 of data-directory):
+    /// with a data directory, its changes are written to the log first;
+    /// then its snapshot becomes the current one. Under the lock; the
+    /// caller frees `tx` afterwards.
     fn commit(db: *Database, tx: *Transaction, zone: Zone, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
-        const next = try tx.commit(try db.snapshot(), zone, d) orelse return;
-        db.current.?.release(db.allocator());
+        const current = try db.snapshot();
+        var c = try tx.commit(current, zone, d) orelse return;
+        if (db.directory) |dir| {
+            dir.commit(db.allocator(), current, c.next, d) catch |err| {
+                c.undo();
+                return err;
+            };
+        }
+        const next = c.finish();
+        current.release(db.allocator());
         db.current = next;
     }
 };
@@ -379,7 +415,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
     };
     const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.settings.time_zone, .zones = &db.zones, .brotli = &db.brotli };
     switch (statement) {
-        .create_table => |ct| return createTable(tx, a, env, exec_env, text, ct, d, result),
+        .create_table => |ct| return createTable(db, tx, a, env, exec_env, text, ct, d, result),
         .create_view => |cv| return createView(tx, a, env, text, cv, d),
         .insert => |ins| {
             const ip = try plan.binder.bindInsert(a, env, text, ins, d);
@@ -519,7 +555,7 @@ fn alreadyExists(a: std.mem.Allocator, schema: *const catalog.Schema, entry: cat
 
 /// `CREATE TABLE` (design D4, D7, D9 of in-memory-tables; D6 of
 /// schemas-and-views), into `tx`'s snapshot.
-fn createTable(tx: *Transaction, a: std.mem.Allocator, env: plan.binder.Env, exec_env: exec.pipeline.Env, text: []const u8, ct: sql.ast.CreateTable, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+fn createTable(db: *Database, tx: *Transaction, a: std.mem.Allocator, env: plan.binder.Env, exec_env: exec.pipeline.Env, text: []const u8, ct: sql.ast.CreateTable, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
     const gpa = tx.gpa;
     const schema = try schemaOf(tx.work, ct.name.catalog, ct.name.schema, d);
     if (schema.find(ct.name.name.value)) |existing| {
@@ -534,8 +570,9 @@ fn createTable(tx: *Transaction, a: std.mem.Allocator, env: plan.binder.Env, exe
     for (columns, def.columns) |*o, c| o.* = .{ .name = c.name, .type = c.type, .not_null = c.not_null };
     const keys = try a.alloc(exec.table.Definition.KeyDefinition, def.keys.len);
     for (keys, def.keys) |*o, k| o.* = .{ .primary = k.primary, .columns = k.columns };
-    const t = try exec.table.Table.create(gpa, .{ .name = def.name, .columns = columns, .defaults = def.defaults, .keys = keys });
+    const t = try exec.table.Table.create(gpa, .{ .id = db.next_id, .name = def.name, .columns = columns, .defaults = def.defaults, .keys = keys });
     defer t.release(gpa);
+    db.next_id += 1;
     const empty = try exec.table.Version.create(gpa, &.{});
     defer empty.release(gpa);
     // The table is private to the transaction until it commits; replacing
@@ -634,12 +671,13 @@ fn countResult(result: *Result, rows: u64) error{OutOfMemory}!void {
 
 /// `current_setting(name)` for the binder: the value as text, or a
 /// `binding` failure for an unknown name.
-fn settingValue(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, d: *types.Diagnostic) error{ Sql, OutOfMemory }![]const u8 {
+fn settingValue(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, d: *types.Diagnostic) error{ Sql, OutOfMemory }!?[]const u8 {
     const s: *Session = @ptrCast(@alignCast(ctx));
-    return settings.value(a, &s.settings, try settings.findOrFail(name, d));
+    return settings.value(a, &s.settings, s.db.dataDir(), try settings.findOrFail(name, d));
 }
 
-/// `SHOW name`: one row of the `VARCHAR` columns `name` and `value`.
+/// `SHOW name`: one row of the `VARCHAR` columns `name` and `value` (NULL
+/// for `data_dir` in memory).
 fn showSetting(s: *Session, name: []const u8, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
     const setting = try settings.findOrFail(name, d);
     const ra = result.arena.allocator();
@@ -650,7 +688,8 @@ fn showSetting(s: *Session, name: []const u8, d: *types.Diagnostic, result: *Res
     vectors[0] = try Vector.init(ra, .varchar, 1);
     try vectors[0].set(ra, 0, .{ .varchar = setting.name() });
     vectors[1] = try Vector.init(ra, .varchar, 1);
-    try vectors[1].set(ra, 0, .{ .varchar = try settings.value(ra, &s.settings, setting) });
+    const value = try settings.value(ra, &s.settings, s.db.dataDir(), setting);
+    try vectors[1].set(ra, 0, if (value) |v| .{ .varchar = v } else .null);
     const batches = try ra.alloc(Batch, 1);
     batches[0] = .{ .len = 1, .columns = vectors };
     result.columns = columns;
@@ -1387,4 +1426,76 @@ test "COPY to Parquet: row groups, statistics, NaN left out of bounds (data-expo
     try testing.expectEqual(1.5, b.min.?.double);
     try testing.expectEqual(1.5, b.max.?.double);
     try testing.expectEqual(1, b.null_count.?);
+}
+
+/// A database on a data directory in a fresh temporary directory.
+const DataDir = struct {
+    tmp: testing.TmpDir,
+    path_buf: [64]u8 = undefined,
+
+    fn path(t: *DataDir) []const u8 {
+        return std.fmt.bufPrint(&t.path_buf, ".zig-cache/tmp/{s}/db", .{t.tmp.sub_path}) catch "";
+    }
+
+    fn open(t: *DataDir, db: *Database) !void {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var d: types.Diagnostic = .{ .arena = arena_state.allocator() };
+        db.openDirectory(t.path(), &d) catch |err| {
+            std.debug.print("{s}\n", .{d.message});
+            return err;
+        };
+    }
+};
+
+test "A failed log write rolls back (persistence spec, Failed log writes)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{}) };
+    defer t.tmp.cleanup();
+    {
+        var db = Database.init(testing.allocator, testing.io, .{});
+        defer db.deinit();
+        try t.open(&db);
+        var s = db.session();
+        defer s.deinit();
+        try expectOk(&s, "CREATE TABLE t (a INTEGER PRIMARY KEY)");
+        try expectOk(&s, "BEGIN");
+        try expectOk(&s, "INSERT INTO t VALUES (1)");
+        db.directory.?.log.fail_next = .write;
+        try expectFailure(&s, "COMMIT", .io, "scratchdb.wal");
+        try expectText(&s, "SELECT count(*) FROM t", "0");
+        try expectFailure(&s, "COMMIT", .execution, "no transaction");
+        // The undone commit left the key index as it was: the same key
+        // goes in now, and only once.
+        try expectOk(&s, "INSERT INTO t VALUES (1)");
+        try expectFailure(&s, "INSERT INTO t VALUES (1)", .constraint, "duplicate key");
+        // An autocommitted statement fails the same way.
+        db.directory.?.log.fail_next = .write;
+        try expectFailure(&s, "INSERT INTO t VALUES (2)", .io, "scratchdb.wal");
+    }
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    try t.open(&db);
+    var s = db.session();
+    defer s.deinit();
+    try expectText(&s, "SELECT string_agg(a::VARCHAR, ',' ORDER BY a) FROM t", "1");
+}
+
+test "A commit that cannot be undone leaves the log broken; reading still works" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{}) };
+    defer t.tmp.cleanup();
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    try t.open(&db);
+    var s = db.session();
+    defer s.deinit();
+    try expectOk(&s, "CREATE TABLE t (a INTEGER)");
+    try expectOk(&s, "INSERT INTO t VALUES (1)");
+    db.directory.?.log.fail_next = .write_and_cut_back;
+    try expectFailure(&s, "INSERT INTO t VALUES (2)", .io, "scratchdb.wal");
+    try expectFailure(&s, "INSERT INTO t VALUES (3)", .io, "earlier write failed");
+    try expectFailure(&s, "CREATE TABLE u (a INTEGER)", .io, "earlier write failed");
+    try expectText(&s, "SELECT count(*) FROM t", "1");
+    try expectOk(&s, "BEGIN");
+    try expectText(&s, "SELECT a FROM t", "1");
+    try expectOk(&s, "COMMIT");
 }

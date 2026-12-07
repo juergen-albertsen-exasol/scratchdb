@@ -1,0 +1,41 @@
+# spec: openspec/specs/persistence/spec.md — Durable commits
+
+# Scenario: Settings and extensions are not restored
+load $__TEST_DIR__/db
+
+statement ok
+SET TimeZone = 'Asia/Tokyo'
+
+statement ok
+LOAD '__EXTENSION_DIR__/hello.sdbx'
+
+query T
+SELECT hello('x')
+----
+Hello, x!
+
+# A view that calls the extension's function is stored as its text.
+statement ok
+CREATE VIEW greeting AS SELECT hello('v') AS g
+
+restart
+
+# The runner opens its databases with UTC.
+query TT
+SHOW TimeZone
+----
+TimeZone UTC
+
+query error Error \[binding\]: .*hello
+SELECT hello('x')
+
+query error Error \[binding\]: .*hello
+SELECT g FROM greeting
+
+statement ok
+LOAD '__EXTENSION_DIR__/hello.sdbx'
+
+query T
+SELECT g FROM greeting
+----
+Hello, v!

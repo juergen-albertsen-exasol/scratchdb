@@ -88,6 +88,13 @@ pub const Insert = struct {
         try pipeline.run(ins.gpa, env, plan, d, .{ .ctx = ins, .push = push });
     }
 
+    /// Adds `batch` (the table's columns in order) as a query would push
+    /// it: replay of the write-ahead log (design D8 of data-directory).
+    pub fn add(ins: *Insert, batch: *const Batch, d: *Diagnostic) Error!void {
+        ins.d = d;
+        _ = try push(ins, batch);
+    }
+
     /// Rows inserted so far.
     pub fn rows(ins: *const Insert) u64 {
         return ins.built.rows;

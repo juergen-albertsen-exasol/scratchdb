@@ -1,0 +1,59 @@
+# spec: openspec/specs/persistence/spec.md — Durable commits
+
+# Scenario: Every type survives a restart
+load $__TEST_DIR__/types
+
+statement ok
+CREATE TABLE v AS SELECT true AS b, 1::TINYINT AS ti, 2::SMALLINT AS si, 3 AS i, 4::BIGINT AS bi, 1.5::REAL AS r, 2.25::DOUBLE AS d, 12345678901234567890.123::DECIMAL(38,3) AS dc, 'héllo' AS s, '\x00ff'::BYTEA AS bt, DATE '2024-02-29' AS dt, TIME '12:34:56.789' AS tm, TIMESTAMP '2024-02-29 12:00:00.5' AS ts, TIMESTAMPTZ '2024-02-29 12:00:00+00' AS tz, INTERVAL '1 month 2 days 3 seconds' AS iv, '0190a6f2-7e4b-7c3d-9a1e-123456789abc'::UUID AS u UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+
+restart
+
+query ?IIIIRRRTT??????
+SELECT * FROM v ORDER BY i NULLS LAST
+----
+true 1 2 3 4 1.5 2.25 12345678901234567890.123 héllo \x00ff 2024-02-29 12:34:56.789 2024-02-29 12:00:00.5 2024-02-29 12:00:00+00 1 month 2 days 00:00:03 0190a6f2-7e4b-7c3d-9a1e-123456789abc
+NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
+
+query TTTTTTTTTTTTTTTT
+SELECT typeof(b), typeof(ti), typeof(si), typeof(i), typeof(bi), typeof(r), typeof(d), typeof(dc), typeof(s), typeof(bt), typeof(dt), typeof(tm), typeof(ts), typeof(tz), typeof(iv), typeof(u) FROM v LIMIT 1
+----
+BOOLEAN TINYINT SMALLINT BIGINT BIGINT REAL DOUBLE DECIMAL(38,3) VARCHAR BYTEA DATE TIME TIMESTAMP TIMESTAMP WITH TIME ZONE INTERVAL UUID
+
+# Scenario: List columns survive a restart
+load $__TEST_DIR__/lists
+
+statement ok
+CREATE TABLE l AS SELECT n, i, nn FROM 'testdata/lists.parquet'
+
+restart
+
+query I??
+SELECT n, i, nn FROM l ORDER BY n
+----
+1 [1, 2, 3] [[1], [2, 3]]
+2 [] []
+3 NULL NULL
+4 [NULL, -5] [NULL, [], [NULL]]
+
+query TT
+SELECT typeof(i), typeof(nn) FROM l LIMIT 1
+----
+INTEGER[] BIGINT[][]
+
+# A list column inserted into after the restart, then restarted again.
+statement ok
+INSERT INTO l SELECT n + 10, i, nn FROM 'testdata/lists.parquet'
+
+restart
+
+query I??
+SELECT n, i, nn FROM l ORDER BY n
+----
+1 [1, 2, 3] [[1], [2, 3]]
+2 [] []
+3 NULL NULL
+4 [NULL, -5] [NULL, [], [NULL]]
+11 [1, 2, 3] [[1], [2, 3]]
+12 [] []
+13 NULL NULL
+14 [NULL, -5] [NULL, [], [NULL]]

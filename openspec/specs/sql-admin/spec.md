@@ -56,8 +56,9 @@ A value that names no zone SHALL fail with category `binding` and a
 message containing the value and `time zone`, and leave the setting
 unchanged. A value that is not a string literal (`SET TimeZone = 2`)
 SHALL fail with category `binding` and a message containing `TimeZone`.
-`SET`, `RESET`, `SHOW` or `current_setting` of any other name SHALL fail
-with category `binding` and a message containing the name. `SET GLOBAL
+`SET`, `RESET`, `SHOW` or `current_setting` of a name other than
+`TimeZone` and `data_dir` (see "Data directory setting") SHALL fail with
+category `binding` and a message containing the name. `SET GLOBAL
 TimeZone = ...` SHALL fail with category `binding` and a message containing
 `TimeZone` and `not a global setting`. Other statements beginning with
 `SET`, `SHOW` or `RESET` (`SET GLOBAL memory_limit = ...`, `SHOW ALL`,
@@ -87,4 +88,33 @@ TimeZone = ...` SHALL fail with category `binding` and a message containing
 #### Scenario: Setting errors
 - **WHEN** `SET TimeZone = 'Mars/Olympus'`, `SET TimeZone = 2`, `SET nope = 1`, `SHOW nope`, `RESET nope`, `SELECT current_setting('nope')`, `SET GLOBAL TimeZone = 'UTC'`, `SELECT current_setting(x) FROM (VALUES ('TimeZone')) AS t(x)` and `SHOW ALL` are executed in a session whose time zone is `UTC`, followed by `SHOW TimeZone`
 - **THEN** the first fails with category `binding` and a message containing `Mars/Olympus` and `time zone`; the second with category `binding` and a message containing `TimeZone`; the next four with category `binding` and messages containing `nope`; the seventh with category `binding` and a message containing `TimeZone` and `not a global setting`; the eighth with category `binding` and a message containing `current_setting` and `constant`; the ninth with category `syntax` and a message containing `not supported yet`; and `SHOW TimeZone` returns `('TimeZone', 'UTC')`
+
+### Requirement: Data directory setting
+The read-only setting `data_dir` SHALL hold the absolute path of the
+database's data directory, or SQL `NULL` for a database in memory (see the
+`persistence` spec). It is process bootstrap (the `--data-dir` option),
+readable through SQL as the reference `sql-admin` spec makes bootstrap
+settings readable. PostgreSQL shows `data_directory` (from documentation)
+and MySQL `@@datadir` (from documentation); DuckDB lists database paths in
+`duckdb_databases()` (from documentation). The name follows the option, as
+the config file key `data_dir` does (`ROADMAP.md`, "Config file for
+bootstrap settings"). The name SHALL match case-insensitively.
+- `SHOW data_dir` SHALL return one row with the `VARCHAR` columns `name`
+  and `value`: `('data_dir', <path>)`;
+- `current_setting('data_dir')` SHALL return the path as `VARCHAR`;
+- `SET data_dir = ...`, `SET GLOBAL data_dir = ...` and `RESET data_dir`
+  SHALL fail with category `binding` and a message containing `data_dir`,
+  `read-only` and `--data-dir`, and SHALL leave the value unchanged.
+
+#### Scenario: In memory
+- **WHEN** `SHOW data_dir` and `SELECT current_setting('DATA_DIR') IS NULL AS mem, typeof(current_setting('data_dir')) AS t` are executed in a database without a data directory
+- **THEN** the results are `('data_dir', NULL)` and `(true, 'VARCHAR')`
+
+#### Scenario: With a data directory
+- **WHEN** a database is opened with the relative data directory `<rel>/db` and `SELECT current_setting('data_dir')` is executed
+- **THEN** the result is the absolute path of `<rel>/db`: it starts with `/` and ends with `/db`
+
+#### Scenario: Read-only
+- **WHEN** `SET data_dir = '/tmp/x'`, `SET GLOBAL data_dir = '/tmp/x'` and `RESET data_dir` are executed in a database without a data directory, followed by `SHOW data_dir`
+- **THEN** the three fail with category `binding` and messages containing `data_dir`, `read-only` and `--data-dir`, and `SHOW data_dir` returns `('data_dir', NULL)`
 

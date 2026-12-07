@@ -1,0 +1,37 @@
+# spec: openspec/specs/sql-admin/spec.md — Data directory setting
+
+# Scenario: In memory
+query TT
+SHOW data_dir
+----
+data_dir NULL
+
+query ?T
+SELECT current_setting('DATA_DIR') IS NULL AS mem, typeof(current_setting('data_dir')) AS t
+----
+true VARCHAR
+
+# Scenario: Read-only
+statement error Error \[binding\]: .*data_dir.*read-only.*--data-dir
+SET data_dir = '/tmp/x'
+
+statement error Error \[binding\]: .*data_dir.*read-only.*--data-dir
+SET GLOBAL data_dir = '/tmp/x'
+
+statement error Error \[binding\]: .*data_dir.*read-only.*--data-dir
+RESET data_dir
+
+query TT
+SHOW data_dir
+----
+data_dir NULL
+
+# Scenario: With a data directory (an absolute path, though the runner's
+# directory is relative)
+load $__TEST_DIR__/db
+
+query ??
+SELECT current_setting('data_dir') LIKE '/%' AS absolute, current_setting('data_dir') LIKE '%/db' AS named
+----
+true true
+

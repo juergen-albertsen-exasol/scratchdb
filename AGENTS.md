@@ -259,7 +259,7 @@ missing from the layout or from the module table in `ARCHITECTURE.md`,
 - **Capability names** are user-facing areas: `query-execution`,
   `parquet-reader`, `sql-admin`, `sql-types`, `cli-shell`, `catalog`, `table-storage`,
   `data-export`, `memory-management`, `mcp-server`, `server`, `flight-sql`,
-  `extensions`, `transactions`, …
+  `extensions`, `transactions`, `persistence`, …
 - Useful commands: `openspec list`, `openspec list --specs`, `openspec show <item>`,
   `openspec view`, `openspec validate --all --strict`.
 
@@ -279,7 +279,8 @@ src/iceberg/          # Iceberg tables (step 10.1 spike, not reachable from SQL 
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
 src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink, and the sink of `COPY TO` (CSV, JSON, Parquet) (imports: types, parquet, fs, plan, extension)
-src/session/          # Database (with the catalog's current snapshot and the lock), Session, Result, diagnostics, accounting allocator, transactions, extension loader, settings (SET/SHOW/RESET), the operating system's time zone (imports: all above)
+src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes and rows, replay at startup (imports: types, exec)
+src/session/          # Database (with the catalog's current snapshot, the lock and the data directory), Session, Result, diagnostics, accounting allocator, transactions, extension loader, settings (SET/SHOW/RESET), the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
@@ -304,7 +305,7 @@ Directories under `src/` are introduced by an OpenSpec change whose
 Each directory `src/<name>/` has a root file `src/<name>.zig` (the Zig
 standard library's convention) with the `//!` doc comment and the exports.
 Imports point one way: `types` ← `sql`, `parquet`, `fs` ← `plan` ← `exec`
-← `session` ← `cli`/`slt`; `iceberg` imports `types` and `parquet` and
+← `storage` ← `session` ← `cli`/`slt`; `iceberg` imports `types` and `parquet` and
 nothing imports it yet; `extension` is a leaf like `types` (it imports
 only `std`), used by `plan`, `exec` and `session`, and is also the
 `scratchdb-extension` module that extensions import.
@@ -431,7 +432,15 @@ with `--extension-dir`; a record using it fails without one), as in `LOAD
 (in any order with its `onlyif`/`skipif` conditions) runs it in the
 session `<name>` of the file's database, created on first use; records
 without one run in the default session, and all end with the file. Tests
-of several sessions (transactions, snapshot reads) use it. Errors are rendered as `Error [<category>]:
+of several sessions (transactions, snapshot reads) use it. A `load
+<path>` line (the rest of the line is the path; `$__TEST_DIR__` stands
+for a fresh directory of the run, under `.zig-cache/tmp/`) ends every
+session, closes the database and opens a new one on the data directory
+`<path>`; `restart` does the same with the last path (in memory, without
+one), so a file tests what survives. A failed open fails the record and
+leaves a fresh database in memory. Neither takes a `session` line (only
+`onlyif`/`skipif`), and both exist only in the `scratchdb` dialect.
+Errors are rendered as `Error [<category>]:
 <message>`, so every error expectation also pins the category. Type letters:
 `I` integer, `R` float/decimal, `T` text, `?` anything else; NULL prints as
 `NULL`, an empty string as `(empty)`.
@@ -1236,9 +1245,53 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    (no `OVERWRITE`) or renames (`OVERWRITE`) the file into place; the
    deferred `abort` deletes the temporary file on any failure. It
    returns `count` like `INSERT`.
+14. Data directory (`persistence`, `src/storage/`): `Database.init` is
+   in memory; `Database.openDirectory(path)` (before any session: the
+   CLI's `--data-dir`/`SCRATCHDB_DATA_DIR` through `cli/run.zig`'s
+   `openDatabase`, the SLT runner's `load`) runs `storage.Directory.open`:
+   create the path, resolve it (`data_dir` shows the absolute path),
+   refuse a directory that is neither empty nor has the marker
+   `scratchdb.format`, take `flock` on `scratchdb.lock` (writing the
+   process id; a second open fails with it), set up a new directory in a
+   safe order (`scratchdb.wal` with its header and `fsync`, then the
+   marker written atomically, then the directory synced), check the
+   format, and replay the log into a snapshot that becomes
+   `Database.current`; `next_id` continues after the largest table id.
+   Tables have ids (`Table.id`, from `Database.next_id`), which the log
+   addresses rows by. A commit (`Database.commit`) takes the
+   `transaction.Commit` from `Transaction.commit` (next snapshot and key
+   marks, tables not yet marked committed), lets
+   `Directory.commit` compute the difference between the current and
+   the next snapshot (`storage/changes.zig`: schemas, entries created,
+   dropped or replaced, rows appended per table) and append it as one
+   record (`storage/log.zig`: length, CRC-32, payload of commit number
+   and changes; streamed at the end, header written last, then `fsync`);
+   then `Commit.finish` publishes, or on failure `Commit.undo` truncates
+   the key indexes and the transaction ends with `io`. A failed write is
+   cut back; when even that fails the log is broken and every later
+   commit fails until the database is opened again. Nothing changed:
+   nothing written. Replay (`storage/replay.zig`) reads the records in
+   order (`log.Records`): a torn tail (a header cut off, a record past
+   the end, a bad checksum in the last record) is cut off, damage
+   anywhere else fails the open with `io` and leaves the file as it
+   was; rows go through `exec/insert.zig`'s `Insert` with the tables'
+   own key indexes, so segments are refilled and keys checked as in a
+   live insert. Rows are encoded column by column per segment
+   (`storage/encoding.zig`; types by tag, lists recursively); a type
+   added at runtime cannot be logged (`internal`).
 
 Pitfalls:
 
+- **Positional file writers:** `std.Io.File.writer` is positional;
+  set `fw.pos` before streaming and flush before writing elsewhere in
+  the file. The log streams a record's payload after the space of its
+  header, then writes the header with `writePositionalAll`, so a crash
+  in between leaves a zero or short header, which replay treats as a
+  torn tail.
+- **Storage tests and the import direction:** `storage` cannot import
+  `session`, so its tests build snapshots by hand
+  (`src/storage/tests.zig`); scenarios that need SQL are session tests
+  or `.slt` files with `load`/`restart`.
 - **`std.Io.File.Atomic`:** `createFileAtomic(.{ .replace = true })` is
   required before `Atomic.replace` (it asserts otherwise); on Linux
   without `replace` the file is an unnamed `O_TMPFILE` that `link`

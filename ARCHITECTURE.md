@@ -32,7 +32,8 @@ flowchart LR
     end
 
     files[(Parquet files<br/>local disk)]
-    datadir[(Data directory<br/>Iceberg tables, WAL,<br/>catalog, settings<br/>step 10.2.2)]:::planned
+    datadir[(Data directory<br/>write-ahead log, lock<br/>src/storage)]
+    checkpoints[(Iceberg tables,<br/>checkpoints<br/>step 10.2.2.2)]:::planned
     s3[(Object storage<br/>step 24)]:::planned
 
     user --> cli
@@ -46,7 +47,8 @@ flowchart LR
     engine <--> tables
     engine --> files
     engine <--> ext
-    engine -.-> datadir
+    session --> datadir
+    datadir -.-> checkpoints
     engine -.-> s3
 
     classDef planned stroke-dasharray: 5 5,color:#888
@@ -71,6 +73,7 @@ flowchart TD
     slt[slt<br/>SQL logic test runner,<br/>own executable]
     cli[cli<br/>arguments, output formats,<br/>shell, line editor, terminal]
     session[session<br/>Database, Session, Result,<br/>accounting allocator, LOAD,<br/>settings, OS time zone]
+    storage[storage<br/>data directory, lock,<br/>write-ahead log, replay]
     exec[exec<br/>vectors, eval, pipelines,<br/>operators, Parquet scan,<br/>tables, insert and COPY sinks]
     plan[plan<br/>binder, bound plans, joins,<br/>partitions, function registry]
     sqlm[sql<br/>tokenizer, splitter,<br/>AST, parser]
@@ -86,6 +89,9 @@ flowchart TD
     slt -->|scratchdb module| session
     cli --> session
     session --> exec
+    session --> storage
+    storage --> exec
+    storage --> types
     session --> plan
     session --> sqlm
     exec --> plan
@@ -116,7 +122,8 @@ flowchart TD
 | `iceberg` | Iceberg tables in a directory (step 10.1, table format spike; nothing reaches it from SQL yet): Avro object container files (`avro.zig`: schemas, a decoder bounded by its input, a writer), the table schema with field ids and bounds in Iceberg's binary form (`schema.zig`), manifests and manifest lists of format version 2 (`manifest.zig`), and opening and committing a table (`table.zig`: the newest `v<N>.metadata.json`, copy-on-write removal of data files, the next metadata file created only if absent, retried on the newest version when it still applies, else a `conflict`). Driven by the test tool `tests/iceberg/tool.zig` in `zig build conformance -- iceberg` | SQL, plans, vectors (data files are written by the caller with the Parquet writer) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
 | `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, rows appended to the Parquet writer) | SQL text, sessions |
-| `session` | `Database` (allocator, I/O, extensions, zones, default settings, the catalog's current snapshot, the lock) and `Session` (its settings, its open transaction, `execute`); transactions (`transaction.zig`); `SET`/`SHOW`/`RESET` (`settings.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
+| `storage` | The data directory (`directory.zig`: setting it up in a safe order, the `flock` on `scratchdb.lock`, the format marker), the write-ahead log (`log.zig`: framing, appending with `fsync`, cutting back a failed write, reading records and telling a torn tail from damage), the difference between two snapshots (`changes.zig`), the encoding of types, definitions and row chunks (`encoding.zig`), and replay into a snapshot at startup (`replay.zig`) | SQL, sessions, plans (snapshots and tables come from `exec`) |
+| `session` | `Database` (allocator, I/O, extensions, zones, default settings, the catalog's current snapshot, the lock, the data directory if one was opened) and `Session` (its settings, its open transaction, `execute`); transactions (`transaction.zig`); `SET`/`SHOW`/`RESET` (`settings.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode (the only platform code there) | engine internals |
 | `extension` | The C boundary to extensions (`abi`: function table, Arrow C Data Interface) and the Zig wrapper extension authors use | the engine (a leaf like `types`) |
 | `slt` | The `.slt` parser, a small regex matcher for error expectations, the runner | engine internals (uses the public `scratchdb` module) |
@@ -474,7 +481,9 @@ per-file summary (values, NULLs, bytes, bounds) feeding the manifest.
 
 ## Tables
 
-Tables live in memory until step 10.2.2 stores them. The catalog
+Tables live in memory; with a data directory every commit is also
+written to its write-ahead log and replayed when the database is opened
+again (see "Data directory" below). The catalog
 (`exec/catalog.zig`), shared by all sessions of the database, is the one
 catalog `scratchdb`: a list of schemas, starting with `public` (which
 cannot be dropped). A schema holds tables and views in one namespace
@@ -559,6 +568,46 @@ flowchart LR
   statement by statement, reference counts are plain integers, and the
   committed key indexes sit on the tables, outside versions.
 
+## Data directory
+
+A database opened on a data directory (`--data-dir`,
+`SCRATCHDB_DATA_DIR`, `Database.openDirectory`) keeps the catalog in
+memory as before and logs every commit (`src/storage/`):
+
+```mermaid
+flowchart LR
+    tx[Transaction.commit<br/>merge, keys checked] --> c[Commit<br/>next snapshot, key marks]
+    c --> diff[changes.compute<br/>current vs next]
+    diff --> log[(scratchdb.wal<br/>record: length, CRC,<br/>commit number, changes)]
+    log -->|fsync done| finish[Commit.finish<br/>Database.current = next]
+    log -->|write failed| undo[Commit.undo<br/>keys truncated, io error]
+    open[openDirectory] --> lock[(scratchdb.lock<br/>flock, process id)]
+    open --> marker[(scratchdb.format)]
+    open --> replay[replay<br/>records in order,<br/>torn tail cut off]
+    log --> replay
+    replay --> current[Database.current]
+```
+
+- **One record per commit.** The record holds what changed between the
+  current snapshot and the next: schemas created or dropped, tables and
+  views created, dropped or replaced (with their definitions and rows),
+  rows appended to existing tables (only the new ones, column by column
+  per segment). A commit that changes nothing writes nothing.
+- **Publish after the log.** The next snapshot becomes current only
+  after its record is synced; a failed write is cut back and the
+  transaction ends with `io`. If cutting back fails too, the log is
+  broken: reads go on, commits fail until the database is opened again.
+- **Replay.** Opening reads the records in order and applies them to an
+  empty catalog, rows through the insert sink with the tables' own key
+  indexes. A record cut off at the end (a crash while writing) is
+  removed; damage elsewhere refuses the open and leaves the files as
+  they were.
+- **Identities.** Tables carry an id (`Table.id`) that the log addresses
+  rows by; ids continue after the largest replayed one.
+- **One process.** The `flock` on `scratchdb.lock` keeps a second process
+  (or a second database in the same process) out; the lock file names
+  the holder's process id for the error message.
+
 ## Memory and lifetimes
 
 | Memory | Allocator | Lives until |
@@ -631,7 +680,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 10.2–10.3 | Persistent tables, DML | data directory with Iceberg tables (`iceberg`, from the step 10.1 spike), write-ahead log, persisted settings, config file; `fs` writes; table segments become a cache of Parquet data, the insert sink writes through the log |
+| 10.2.2.2–10.3 | Checkpoints, DML | checkpoints write the catalog's tables as Iceberg tables (`iceberg`, from the step 10.1 spike) into the data directory, through `storage`, and replay starts from the newest checkpoint; the log is truncated after it; persisted settings, config file; table segments become a cache of Parquet data |
 | 12 | Settings and introspection | more settings in `session/settings.zig` (`SET GLOBAL`, `SHOW ALL`), system table functions, through `session` |
 | 13–14 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
 | 15 | Parallel execution | threads run whole pipelines over chunks (morsels) of a source (a table's segments are natural morsels); the operators that collect their input keep per-thread state and merge it; the catalog, registries and the accounting allocator are shared by threads |

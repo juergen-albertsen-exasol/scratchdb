@@ -362,6 +362,50 @@ SQL logic tests cannot put files into a directory.
   foreign directory (exit 1), a missing value (exit 2). Each check works
   in its own directory under `.zig-cache`, removed first.
 
+## Implementation notes
+
+What implementation decided or changed (2026-12-07):
+
+- **Replay inserts through the insert sink.** Step 3 of D8 does not
+  build segments and keys by hand: each decoded chunk goes through
+  `exec/insert.zig`'s `Insert` (new `Insert.add`) with the table's own
+  key indexes (`private = null`), which refills the partly filled last
+  segment and finds duplicate keys as a live insert does.
+- **Paths in messages and in `data_dir`.** Errors name the path as given
+  (`cannot open data directory "<path>": ...`, `scratchdb.wal in
+  "<path>" is damaged: the record at byte <n> ...`); `data_dir` shows the
+  absolute path (`realPath`).
+- **`SET GLOBAL data_dir`.** The parser admitted `SET GLOBAL` only for
+  `TimeZone`, so `SET GLOBAL data_dir = ...` was a syntax error; it now
+  admits `data_dir` too, which fails as read-only, as the spec says.
+- **`--data-dir=` with nothing after `=`** is a usage error like a
+  missing value (exit 2); only the variable treats empty as unset.
+- **`openDatabase`.** `cli/run.zig` creates and opens the database for
+  `-c`, stdin and the shell; `shell.run` now takes the opened
+  `*Database` instead of its options.
+- **Where the tests live.** `storage` cannot import `session`, so the
+  recovery and failed-write scenarios of D13 are Zig tests in
+  `src/storage/tests.zig` over snapshots built there (a commit cut off,
+  a cut inside a header, a checksum mismatch at the end versus in the
+  first record, a commit-number gap, a failed write, a failed
+  cut-back), plus `src/storage/log.zig` for the framing alone and
+  `src/storage/directory.zig` for opening. Session tests in
+  `src/session/session.zig` cover "A failed log write rolls back" (with
+  the key index left as before: the same key inserts afterwards) and the
+  broken log (reads and empty commits still work). The fuzz test of
+  replay is in `src/storage/tests.zig`.
+- **The CLI check "The option wins over the variable"** in `build.zig`
+  sets the variable to a file (`build.zig`), which would fail the run if
+  it were used; that `<tmp>/other` is not created is a unit test in
+  `src/cli/run.zig`, which can look at the file system. The checks'
+  directory `.zig-cache/cli-data-dir` is removed first by the program
+  of `zig build clean` (Zig's build system has no step for it).
+- **A known limit of torn-tail detection.** A length field damaged so
+  that a record in the middle seems to extend past the end of the file
+  looks like a torn tail, and the records after it are cut off. Telling
+  the two apart needs a marker per record, which a checkpointed log of
+  step 10.2.2.2 can bring if needed.
+
 ## Risks / Trade-offs
 
 - [The log only grows until 10.2.2.2] → Startup replays everything ever

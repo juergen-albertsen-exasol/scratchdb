@@ -2,7 +2,9 @@
 //!
 //! The engine is behind a small interface, so the runner is tested with a
 //! fake and the real session layer plugs in through `main`. Each file starts
-//! with a fresh database. Records with an `onlyif <label>` for a label the
+//! with a fresh database in memory; `load <path>` opens one with a data
+//! directory and `restart` opens the last one again (design D12 of
+//! data-directory). Records with an `onlyif <label>` for a label the
 //! engine does not support yet are counted as waiting on that label.
 const std = @import("std");
 const parser = @import("parser.zig");
@@ -41,8 +43,12 @@ pub const Engine = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        /// Starts a fresh database (ending the sessions of the last one).
-        reset: *const fn (ctx: *anyopaque) anyerror!void,
+        /// Ends the sessions of the last database, closes it, and opens a
+        /// new one: in memory for null, else with the data directory
+        /// `data_dir`. Returns null, or the rendered failure (allocated in
+        /// `arena`) when the directory cannot be opened; the engine then
+        /// holds no database until the next call.
+        reset: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, data_dir: ?[]const u8) anyerror!?[]const u8,
         /// Executes one record's SQL in the session `session` (empty: the
         /// default one) of the database, created on first use;
         /// allocations come from `arena`.
@@ -97,15 +103,30 @@ pub const Runner = struct {
             },
             else => |e| return e,
         };
-        try r.engine.vtable.reset(r.engine.ctx);
+        _ = try r.engine.vtable.reset(r.engine.ctx, arena, null);
 
         var substitute = false;
+        // The data directory of the file's database (`load`), null in memory.
+        var data_dir: ?[]const u8 = null;
         for (records) |record| {
             if (!try r.conditionsHold(name, record)) continue;
             switch (record.kind) {
                 .halt => break,
                 .control_substitution => |on| {
                     substitute = on;
+                    continue;
+                },
+                .load, .restart => {
+                    if (record.kind == .load) {
+                        data_dir = try std.mem.replaceOwned(u8, arena, record.kind.load, "$__TEST_DIR__", test_dir);
+                    }
+                    if (try r.engine.vtable.reset(r.engine.ctx, arena, data_dir)) |problem| {
+                        r.stats.failed += 1;
+                        try r.out.print("{s}:{d}: cannot open the data directory {s}: {s}\n", .{ name, record.line, data_dir.?, problem });
+                        // The rest of the file runs in memory.
+                        data_dir = null;
+                        _ = try r.engine.vtable.reset(r.engine.ctx, arena, null);
+                    } else r.stats.passed += 1;
                     continue;
                 },
                 else => {},
@@ -185,7 +206,7 @@ pub const Runner = struct {
                     .sqlite => checkSqlite(arena, q.types, q.sort, q.expected, result.columns, result.rows),
                 },
             },
-            .control_substitution, .halt => return null,
+            .control_substitution, .halt, .load, .restart => return null,
         }
     }
 };
@@ -399,6 +420,12 @@ const Fake = struct {
     answers: []const struct { sql: []const u8, outcome: Outcome },
     labels: []const []const u8 = &.{},
     resets: usize = 0,
+    /// A `reset` with this data directory fails.
+    failing_dir: []const u8 = "",
+    /// If set, every reset (`reset <dir>`, `reset memory`) and every
+    /// executed SQL text, in order, the texts allocated in `log_arena`.
+    log: ?*std.ArrayList([]const u8) = null,
+    log_arena: std.mem.Allocator = testing.allocator,
     executed: std.ArrayList([]const u8) = .empty,
     /// The session of each executed record, in order.
     sessions: std.ArrayList([]const u8) = .empty,
@@ -406,14 +433,20 @@ const Fake = struct {
     fn engine(f: *Fake) Engine {
         return .{ .ctx = f, .vtable = &.{ .reset = reset, .execute = execute, .supports = supports } };
     }
-    fn reset(ctx: *anyopaque) anyerror!void {
+    /// Records each reset as SQL text: `reset <dir>` or `reset memory`.
+    fn reset(ctx: *anyopaque, arena: std.mem.Allocator, data_dir: ?[]const u8) anyerror!?[]const u8 {
+        _ = arena;
         const f: *Fake = @ptrCast(@alignCast(ctx));
         f.resets += 1;
+        if (f.log) |log| try log.append(testing.allocator, try std.fmt.allocPrint(f.log_arena, "reset {s}", .{data_dir orelse "memory"}));
+        if (data_dir) |d| if (std.mem.eql(u8, d, f.failing_dir)) return "Error [io]: refused";
+        return null;
     }
     fn execute(ctx: *anyopaque, arena: std.mem.Allocator, session: []const u8, sql: []const u8) anyerror!Outcome {
         const f: *Fake = @ptrCast(@alignCast(ctx));
         try f.executed.append(testing.allocator, sql);
         try f.sessions.append(testing.allocator, session);
+        if (f.log) |log| try log.append(testing.allocator, try f.log_arena.dupe(u8, sql));
         _ = arena;
         for (f.answers) |a| {
             if (std.mem.eql(u8, a.sql, sql)) return a.outcome;
@@ -665,6 +698,57 @@ test "the extension directory placeholder" {
     try testing.expectEqual(1, runner.stats.failed);
     try testing.expectEqual(1, fake.executed.items.len);
     try testing.expect(std.mem.indexOf(u8, report.written(), "t.slt:1: the record uses __EXTENSION_DIR__, but the runner was given no --extension-dir") != null);
+}
+
+test "load and restart open databases, substituting the test directory" {
+    const ok: Outcome = .{ .rows = .{ .columns = &.{}, .rows = &.{} } };
+    var log: std.ArrayList([]const u8) = .empty;
+    defer log.deinit(testing.allocator);
+    var fake: Fake = .{ .answers = &.{
+        .{ .sql = "CREATE TABLE t (a INTEGER)", .outcome = ok },
+        .{ .sql = "SELECT 1", .outcome = ok },
+    }, .failing_dir = "/tmp/slt-x/bad", .log = &log };
+    var report: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer report.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    fake.log_arena = arena_state.allocator();
+    defer fake.executed.deinit(testing.allocator);
+    defer fake.sessions.deinit(testing.allocator);
+    var runner: Runner = .{ .gpa = testing.allocator, .io = testing.io, .engine = fake.engine(), .out = &report.writer };
+    // Substitution is off: `load` substitutes anyway, SQL does not.
+    try runner.runSource("t.slt",
+        \\restart
+        \\
+        \\load $__TEST_DIR__/db
+        \\
+        \\statement ok
+        \\CREATE TABLE t (a INTEGER)
+        \\
+        \\restart
+        \\
+        \\restart
+        \\
+        \\load $__TEST_DIR__/bad
+        \\
+        \\restart
+        \\
+        \\statement ok
+        \\SELECT 1
+        \\
+    , "/tmp/slt-x");
+    const want = [_][]const u8{
+        "reset memory",               "reset memory",        "reset /tmp/slt-x/db",
+        "CREATE TABLE t (a INTEGER)", "reset /tmp/slt-x/db", "reset /tmp/slt-x/db",
+        "reset /tmp/slt-x/bad",       "reset memory",        "reset memory",
+        "SELECT 1",
+    };
+    try testing.expectEqual(want.len, log.items.len);
+    for (want, log.items) |w, got| try testing.expectEqualStrings(w, got);
+    // The failed load is a failed record; the others pass.
+    try testing.expectEqual(1, runner.stats.failed);
+    try testing.expectEqual(7, runner.stats.passed);
+    try testing.expect(std.mem.indexOf(u8, report.written(), "t.slt:12: cannot open the data directory /tmp/slt-x/bad: Error [io]: refused") != null);
 }
 
 fn runSqlite(fake: *Fake, source: []const u8, report: *std.Io.Writer.Allocating) !Stats {

@@ -5,6 +5,7 @@
 //! `terminal.zig` puts the terminal into raw mode around each line.
 const std = @import("std");
 const shell = @import("shell.zig");
+const session = @import("../session.zig");
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 const Line = shell.Line;
@@ -369,7 +370,9 @@ fn shellOutput(keys: []const u8) ![]u8 {
     var err: Writer.Allocating = .init(testing.allocator);
     defer err.deinit();
     var src: Source = .{ .editor = &e, .in = &in, .out = &out.writer };
-    _ = try shell.run(testing.allocator, testing.io, .{}, src.source(), .csv, &out.writer, &err.writer);
+    var db = session.Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    _ = try shell.run(testing.allocator, &db, src.source(), .csv, &out.writer, &err.writer);
     return out.toOwnedSlice();
 }
 

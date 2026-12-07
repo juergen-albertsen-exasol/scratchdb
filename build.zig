@@ -410,6 +410,64 @@ pub fn build(b: *std.Build) void {
     clean.has_side_effects = true;
     b.step("clean", "Delete zig-out and .zig-cache (start from scratch)").dependOn(&clean.step);
 
+    // cli-shell spec, "Data directory option": runs of the binary on
+    // .zig-cache/cli-data-dir, removed first (by the clean program); each
+    // run waits for the one before and always runs.
+    {
+        const dir = ".zig-cache/cli-data-dir";
+        const remove = b.addRunArtifact(clean_exe);
+        remove.addArg(dir);
+        remove.setCwd(b.path("."));
+        remove.has_side_effects = true;
+        var last: *std.Build.Step = &remove.step;
+        const Check = struct {
+            args: []const []const u8,
+            env: ?[]const u8 = null,
+            stdout: ?[]const u8 = null,
+            stderr: []const []const u8 = &.{},
+            code: u8 = 0,
+            foreign_arg: bool = false,
+        };
+        // A directory that is no data directory: only notes.txt in it.
+        const foreign = b.addWriteFiles();
+        _ = foreign.add("notes.txt", "not a database\n");
+        const checks = [_]Check{
+            // Tables persist between runs.
+            .{ .args = &.{ "--data-dir", dir ++ "/db", "-c", "CREATE TABLE t AS SELECT 42 AS a" }, .stdout = "count\n1\n" },
+            .{ .args = &.{ "--data-dir=" ++ dir ++ "/db", "-c", "SELECT a FROM t" }, .stdout = "a\n42\n" },
+            // The environment variable.
+            .{ .args = &.{ "-c", "SELECT a FROM t" }, .env = dir ++ "/db", .stdout = "a\n42\n" },
+            // The option wins over the variable: the variable names a file,
+            // which cannot be opened (that <tmp>/other is not created is a
+            // unit test in src/cli/run.zig).
+            .{ .args = &.{ "--data-dir", dir ++ "/db", "-c", "SELECT a FROM t" }, .env = "build.zig", .stdout = "a\n42\n" },
+            // In memory without either: an empty variable is unset.
+            .{ .args = &.{ "-c", "SELECT current_setting('data_dir') IS NULL AS mem" }, .env = "", .stdout = "mem\ntrue\n" },
+            // A directory that cannot be opened.
+            .{ .args = &.{ "-c", "SELECT 1" }, .foreign_arg = true, .stdout = "", .stderr = &.{ "Error [io]:", "not a scratchdb data directory" }, .code = 1 },
+            // Missing value.
+            .{ .args = &.{"--data-dir"}, .stderr = &.{ "--data-dir", "usage:" }, .code = 2 },
+        };
+        for (checks) |c| {
+            const run = b.addRunArtifact(exe);
+            run.setCwd(b.path("."));
+            run.has_side_effects = true;
+            if (c.foreign_arg) {
+                run.addArg("--data-dir");
+                run.addDirectoryArg(foreign.getDirectory());
+            }
+            run.addArgs(c.args);
+            if (c.code != 2) run.addArgs(&.{ "--format", "csv" });
+            if (c.env) |e| run.setEnvironmentVariable("SCRATCHDB_DATA_DIR", e);
+            if (c.stdout) |out| run.expectStdOutEqual(out);
+            for (c.stderr) |m| run.addCheck(.{ .expect_stderr_match = m });
+            run.expectExitCode(c.code);
+            run.step.dependOn(last);
+            last = &run.step;
+        }
+        unit_step.dependOn(last);
+    }
+
     // zig build check: the full gate.
     const check = b.step("check", "Full gate: docs, fmt, tests, openspec validate");
     const docs = b.addSystemCommand(&.{ "bash", "scripts/check-docs.sh" });

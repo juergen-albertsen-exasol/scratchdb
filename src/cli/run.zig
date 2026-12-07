@@ -1,15 +1,17 @@
 //! `scratchdb` command-line handling (cli-shell spec): `--version`,
 //! `--help`, `-c <sql>`, SQL from stdin or the interactive shell,
-//! `--format table|csv|json`. Exit codes: 0 success, 1 a statement failed,
+//! `--format table|csv|json`, `--data-dir <dir>` (or
+//! `SCRATCHDB_DATA_DIR`; `openDatabase`). Exit codes: 0 success, 1 a statement failed,
 //! 2 a usage error.
 const std = @import("std");
 const session = @import("../session.zig");
 const output = @import("output.zig");
 const shell = @import("shell.zig");
+const types = @import("../types.zig");
 const root = @import("../root.zig");
 
 pub const usage =
-    \\usage: scratchdb [-c <sql>] [--format table|csv|json]
+    \\usage: scratchdb [-c <sql>] [--format table|csv|json] [--data-dir <dir>]
     \\
     \\Runs SQL given with -c, or read from stdin, and prints each result.
     \\Without -c and with stdin a terminal, an interactive shell starts.
@@ -17,6 +19,8 @@ pub const usage =
     \\options:
     \\  -c <sql>          SQL to run; several statements are separated by ;
     \\  --format <f>      output format: table (default), csv or json
+    \\  --data-dir <dir>  keep the database in <dir> (created if missing);
+    \\                    default: $SCRATCHDB_DATA_DIR, else in memory only
     \\  --version         print the version
     \\  --help            print this help
     \\
@@ -34,6 +38,8 @@ pub const Io = struct {
     /// How the database is opened: the binary passes the operating
     /// system's zone and zoneinfo directory (`session.local_zone`).
     database: session.Database.Options = .{},
+    /// `SCRATCHDB_DATA_DIR`, set by the binary; empty counts as unset.
+    data_dir: ?[]const u8 = null,
 };
 
 /// Runs the command line `args` (without the program name) and returns the
@@ -41,6 +47,7 @@ pub const Io = struct {
 pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
     var command: ?[]const u8 = null;
     var format: output.Format = .table;
+    var data_dir: ?[]const u8 = if (io.data_dir) |dir| (if (dir.len == 0) null else dir) else null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -62,13 +69,24 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
             };
             format = std.meta.stringToEnum(output.Format, value) orelse
                 return usageError(io, "unknown format '{s}' (use table, csv or json)", .{value});
+        } else if (std.mem.eql(u8, arg, "--data-dir") or std.mem.startsWith(u8, arg, "--data-dir=")) {
+            data_dir = if (std.mem.startsWith(u8, arg, "--data-dir=")) arg["--data-dir=".len..] else blk: {
+                i += 1;
+                if (i == args.len) return usageError(io, "option --data-dir needs a value", .{});
+                break :blk args[i];
+            };
+            if (data_dir.?.len == 0) return usageError(io, "option --data-dir needs a value", .{});
         } else {
             return usageError(io, "unknown option '{s}'", .{arg});
         }
     }
 
+    var db = session.Database.init(gpa, io.system, io.database);
+    defer db.deinit();
+    if (!try openDatabase(gpa, &db, data_dir, io.stderr)) return 1;
+
     if (command == null) {
-        if (io.lines) |lines| return shell.run(gpa, io.system, io.database, lines, format, io.stdout, io.stderr);
+        if (io.lines) |lines| return shell.run(gpa, &db, lines, format, io.stdout, io.stderr);
     }
 
     var script_owned: ?[]u8 = null;
@@ -83,7 +101,26 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
         };
         break :blk script_owned.?;
     };
-    return runScript(gpa, script, format, io);
+    return runScript(gpa, &db, script, format, io);
+}
+
+/// Opens `db`'s data directory when `data_dir` names one (cli-shell spec,
+/// "Data directory option"). On failure, writes the error to `stderr` as a
+/// failed statement's and returns false.
+pub fn openDatabase(gpa: std.mem.Allocator, db: *session.Database, data_dir: ?[]const u8, stderr: *std.Io.Writer) !bool {
+    const path = data_dir orelse return true;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var d: types.Diagnostic = .{ .arena = arena.allocator() };
+    db.openDirectory(path, &d) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Sql => {
+            const f: session.Failure = .{ .arena = arena, .category = d.category, .message = d.message, .hint = d.hint };
+            try stderr.print("{f}\n", .{&f});
+            return false;
+        },
+    };
+    return true;
 }
 
 fn usageError(io: Io, comptime fmt: []const u8, args: anytype) !u8 {
@@ -93,9 +130,7 @@ fn usageError(io: Io, comptime fmt: []const u8, args: anytype) !u8 {
 }
 
 /// Runs the statements of `script` in order; stops at the first failure.
-pub fn runScript(gpa: std.mem.Allocator, script: []const u8, format: output.Format, io: Io) !u8 {
-    var db = session.Database.init(gpa, io.system, io.database);
-    defer db.deinit();
+pub fn runScript(gpa: std.mem.Allocator, db: *session.Database, script: []const u8, format: output.Format, io: Io) !u8 {
     var s = db.session();
     defer s.deinit();
     const statements = try session.splitScript(gpa, script);
@@ -137,10 +172,15 @@ const Captured = struct {
 };
 
 fn runCaptured(args: []const []const u8, stdin: []const u8) !Captured {
+    return runWithDataDir(args, stdin, null);
+}
+
+/// `run` with `SCRATCHDB_DATA_DIR` set to `data_dir`.
+fn runWithDataDir(args: []const []const u8, stdin: []const u8, data_dir: ?[]const u8) !Captured {
     var c: Captured = .{ .code = 0, .stdout = .init(testing.allocator), .stderr = .init(testing.allocator) };
     errdefer c.deinit();
     var in: std.Io.Reader = .fixed(stdin);
-    c.code = try run(testing.allocator, args, .{ .system = testing.io, .stdin = &in, .stdout = &c.stdout.writer, .stderr = &c.stderr.writer });
+    c.code = try run(testing.allocator, args, .{ .system = testing.io, .stdin = &in, .stdout = &c.stdout.writer, .stderr = &c.stderr.writer, .data_dir = data_dir });
     return c;
 }
 
@@ -161,7 +201,7 @@ test "version and help" {
     var c = try runCaptured(&.{"--help"}, "");
     defer c.deinit();
     try testing.expectEqual(0, c.code);
-    for ([_][]const u8{ "-c", "--format", "table", "csv", "json", "interactive" }) |word| try testing.expect(contains(c.stdout.written(), word));
+    for ([_][]const u8{ "-c", "--format", "table", "csv", "json", "--data-dir", "SCRATCHDB_DATA_DIR", "interactive" }) |word| try testing.expect(contains(c.stdout.written(), word));
 }
 
 test "usage errors exit with 2" {
@@ -180,6 +220,12 @@ test "usage errors exit with 2" {
     var m = try runCaptured(&.{"-c"}, "");
     defer m.deinit();
     try testing.expectEqual(2, m.code);
+
+    var dd = try runCaptured(&.{"--data-dir"}, "");
+    defer dd.deinit();
+    try testing.expectEqual(2, dd.code);
+    try testing.expect(contains(dd.stderr.written(), "--data-dir"));
+    try testing.expect(contains(dd.stderr.written(), "usage:"));
 }
 
 test "statements from -c and stdin" {
@@ -334,4 +380,35 @@ test "-c with a terminal on stdin runs no shell" {
     out.clearRetainingCapacity();
     try testing.expectEqual(0, try run(testing.allocator, &.{ "--format", "csv" }, io));
     try testing.expect(std.mem.endsWith(u8, out.written(), "scratchdb> b\n2\n\nscratchdb> "));
+}
+
+test "the data directory option wins over the variable (cli-shell spec, Data directory option)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [2][128]u8 = undefined;
+    const db = try std.fmt.bufPrint(&buf[0], ".zig-cache/tmp/{s}/db", .{tmp.sub_path});
+    const other = try std.fmt.bufPrint(&buf[1], ".zig-cache/tmp/{s}/other", .{tmp.sub_path});
+    {
+        var c = try runWithDataDir(&.{ "-c", "CREATE TABLE t AS SELECT 42 AS a", "--data-dir", db }, "", null);
+        defer c.deinit();
+        try testing.expectEqual(0, c.code);
+    }
+    {
+        var c = try runWithDataDir(&.{ "--data-dir", db, "--format", "csv" }, "SELECT a FROM t;", other);
+        defer c.deinit();
+        try testing.expectEqual(0, c.code);
+        try testing.expectEqualStrings("a\n42\n", c.stdout.written());
+    }
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "other", .{}));
+    // The variable alone; an empty one is unset.
+    {
+        var c = try runWithDataDir(&.{ "-c", "SELECT a FROM t", "--format", "csv" }, "", db);
+        defer c.deinit();
+        try testing.expectEqualStrings("a\n42\n", c.stdout.written());
+    }
+    {
+        var c = try runWithDataDir(&.{ "-c", "SELECT current_setting('data_dir') IS NULL AS mem", "--format", "csv" }, "", "");
+        defer c.deinit();
+        try testing.expectEqualStrings("mem\ntrue\n", c.stdout.written());
+    }
 }

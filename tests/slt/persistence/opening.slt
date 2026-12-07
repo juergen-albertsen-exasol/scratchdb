@@ -1,0 +1,20 @@
+# spec: openspec/specs/persistence/spec.md — Opening a data directory
+
+# Scenario: A new directory
+load $__TEST_DIR__/a/b/db
+
+query ?
+SELECT current_setting('data_dir') LIKE '%/a/b/db' AS ok
+----
+true
+
+# Scenario: An empty directory (set up by the first load, then used again)
+statement ok
+CREATE TABLE t (a INTEGER)
+
+restart
+
+query I
+SELECT count(*) FROM t
+----
+0

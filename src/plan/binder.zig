@@ -55,7 +55,8 @@ pub const Env = struct {
 
     pub const Settings = struct {
         ctx: *anyopaque,
-        value: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, d: *Diagnostic) Error![]const u8,
+        /// The value of the setting `name`; null is SQL NULL.
+        value: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, d: *Diagnostic) Error!?[]const u8,
     };
 
     /// The zone context of conversions.
@@ -4714,7 +4715,7 @@ const Binder = struct {
             return b.d.fail(.binding, "function current_setting needs a constant setting name, not {s}", .{b.spanText(name_in.span)});
         const access = b.env.settings orelse return b.d.fail(.binding, "setting \"{s}\" does not exist", .{name});
         const value = try access.value(access.ctx, b.arena, name, b.d);
-        return b.constant(.varchar, .{ .varchar = value }, span);
+        return b.constant(.varchar, if (value) |v| .{ .varchar = v } else .null, span);
     }
 
     /// `date_part(field, x)` (and `EXTRACT(field FROM x)`) and

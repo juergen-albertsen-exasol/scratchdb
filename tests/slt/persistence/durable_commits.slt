@@ -1,0 +1,319 @@
+# spec: openspec/specs/persistence/spec.md — Durable commits
+
+# Scenario: Tables survive a restart
+load $__TEST_DIR__/tables
+
+statement ok
+CREATE TABLE items (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL, price DECIMAL(10,2) DEFAULT 0)
+
+statement ok
+INSERT INTO items (id, name) VALUES (1, 'pen'), (2, 'ink')
+
+restart
+
+query ITR
+SELECT id, name, price FROM items ORDER BY id
+----
+1 pen 0.00
+2 ink 0.00
+
+statement ok
+INSERT INTO items (id, name) VALUES (3, 'cap')
+
+query R
+SELECT price FROM items WHERE id = 3
+----
+0.00
+
+statement error Error \[constraint\]: .*duplicate key
+INSERT INTO items VALUES (1, 'dup', 1)
+
+statement error Error \[constraint\]: .*NOT NULL
+INSERT INTO items (id) VALUES (4)
+
+# Two restarts in a row keep everything, the insert after the first
+# restart included.
+restart
+
+restart
+
+query ITR
+SELECT id, name, price FROM items ORDER BY id
+----
+1 pen 0.00
+2 ink 0.00
+3 cap 0.00
+
+statement error Error \[constraint\]: .*duplicate key
+INSERT INTO items VALUES (3, 'again', 1)
+
+# Scenario: Schemas and views survive a restart
+load $__TEST_DIR__/schemas
+
+statement ok
+CREATE SCHEMA sales
+
+statement ok
+CREATE TABLE sales.orders (id INTEGER, amount INTEGER)
+
+statement ok
+INSERT INTO sales.orders VALUES (1, 10), (2, 20)
+
+statement ok
+CREATE VIEW sales.big (order_id) AS SELECT id FROM sales.orders WHERE amount > 15
+
+restart
+
+query I
+SELECT order_id FROM sales.big
+----
+2
+
+# Scenario: Drops and replacements survive a restart
+load $__TEST_DIR__/drops
+
+statement ok
+CREATE TABLE a (x INTEGER)
+
+statement ok
+CREATE TABLE b (x INTEGER)
+
+statement ok
+INSERT INTO b VALUES (1)
+
+statement ok
+CREATE OR REPLACE TABLE b (y VARCHAR)
+
+statement ok
+DROP TABLE a
+
+statement ok
+CREATE SCHEMA s
+
+statement ok
+CREATE VIEW s.v AS SELECT 1 AS one
+
+statement ok
+DROP SCHEMA s CASCADE
+
+restart
+
+query T
+SELECT * FROM b
+----
+
+query T
+SELECT y FROM b
+----
+
+statement error Error \[binding\]: .*a
+SELECT * FROM a
+
+statement error Error \[binding\]: .*s
+SELECT * FROM s.v
+
+# Scenario: Only committed changes survive
+load $__TEST_DIR__/committed
+
+statement ok
+CREATE TABLE t (a INTEGER PRIMARY KEY)
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (2)
+
+statement ok
+ROLLBACK
+
+statement error Error \[constraint\]:
+INSERT INTO t VALUES (3), (1)
+
+session b
+statement ok
+BEGIN
+
+session b
+statement ok
+INSERT INTO t VALUES (4)
+
+restart
+
+query I
+SELECT a FROM t ORDER BY a
+----
+1
+
+# Session b's transaction ended with the restart.
+session b
+statement error Error \[execution\]: .*no transaction
+COMMIT
+
+# Scenario: A transaction survives as a whole
+load $__TEST_DIR__/whole
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement ok
+CREATE VIEW v AS SELECT a + 1 AS b FROM t
+
+statement ok
+COMMIT
+
+restart
+
+query I
+SELECT b FROM v
+----
+2
+
+# Scenario: Concurrent transactions survive merged
+load $__TEST_DIR__/merged
+
+statement ok
+CREATE TABLE t (a INTEGER)
+
+session a
+statement ok
+BEGIN
+
+session b
+statement ok
+BEGIN
+
+session a
+statement ok
+INSERT INTO t VALUES (1)
+
+session b
+statement ok
+INSERT INTO t VALUES (2)
+
+session a
+statement ok
+COMMIT
+
+session b
+statement ok
+COMMIT
+
+restart
+
+query I
+SELECT a FROM t ORDER BY a
+----
+1
+2
+
+# Scenario: Large inserts survive a restart
+load $__TEST_DIR__/large
+
+statement ok
+CREATE TABLE big AS WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 5000) SELECT i, 'row ' || i AS s FROM r
+
+statement ok
+INSERT INTO big SELECT i + 5000, 'row ' || (i + 5000) FROM big
+
+restart
+
+query IRT
+SELECT count(*), sum(i), max(s) FROM big
+----
+10000 50005000 row 9999
+
+# An insert after a restart into a table whose last segment is partly
+# filled (10,000 rows: four full segments of 2,048 and one of 1,808),
+# then another restart: the order and the count hold.
+statement ok
+INSERT INTO big VALUES (10001, 'one more'), (10002, 'and another')
+
+restart
+
+query IRT
+SELECT count(*), sum(i), max(s) FROM big
+----
+10002 50025003 row 9999
+
+query IT
+SELECT i, s FROM big ORDER BY i DESC LIMIT 3
+----
+10002 and another
+10001 one more
+10000 row 10000
+
+query I
+SELECT count(*) FROM (SELECT i, row_number() OVER () AS n FROM big) AS x WHERE i <> n
+----
+0
+
+# Statements that change nothing write nothing: the next restart shows
+# the same contents.
+load $__TEST_DIR__/nothing
+
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement ok
+CREATE TABLE IF NOT EXISTS t (b VARCHAR)
+
+statement ok
+BEGIN
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement ok
+SELECT count(*) FROM t
+
+statement ok
+COMMIT
+
+restart
+
+query I
+SELECT a FROM t
+----
+1
+
+# A table created and dropped in one transaction is gone after a restart.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE gone (a INTEGER)
+
+statement ok
+INSERT INTO gone VALUES (1)
+
+statement ok
+DROP TABLE gone
+
+statement ok
+COMMIT
+
+restart
+
+statement error Error \[binding\]: .*gone
+SELECT * FROM gone
+
+query I
+SELECT a FROM t
+----
+1

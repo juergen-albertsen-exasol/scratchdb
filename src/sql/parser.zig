@@ -238,8 +238,8 @@ const Parser = struct {
     }
 
     /// `SET [GLOBAL] name {= | TO} {expr | DEFAULT}`, `SET TIME ZONE {expr |
-    /// LOCAL | DEFAULT}`. `SET GLOBAL` of a name other than `TimeZone`
-    /// comes with step 12.
+    /// LOCAL | DEFAULT}`. `SET GLOBAL` of a name other than `TimeZone` and
+    /// `data_dir` (both refused when bound) comes with step 12.
     fn set(p: *Parser) Error!ast.Set {
         const first = p.advance();
         if (p.atKeyword("time") and p.isKeyword(p.peekAt(1), "zone")) {
@@ -259,7 +259,7 @@ const Parser = struct {
         const global = p.eatKeyword("global");
         const name_start = p.peek().start;
         const setting = try p.settingName();
-        if (global and !std.ascii.eqlIgnoreCase(setting, "timezone")) {
+        if (global and !std.ascii.eqlIgnoreCase(setting, "timezone") and !std.ascii.eqlIgnoreCase(setting, "data_dir")) {
             return p.fail(name_start, "SET GLOBAL statements are not supported yet", .{});
         }
         if (!p.eat(.eq) and !p.eatKeyword("to")) return p.unexpected();
@@ -2597,6 +2597,7 @@ test "SET, SHOW and RESET" {
     try testing.expect((try parse(arena, "SET TIME ZONE LOCAL", &failure)).set.value == .local);
     try testing.expect((try parse(arena, "SET TIME ZONE DEFAULT", &failure)).set.value == .default);
     try testing.expect((try parse(arena, "SET GLOBAL TimeZone = 'UTC'", &failure)).set.global);
+    try testing.expect((try parse(arena, "SET GLOBAL data_dir = '/x'", &failure)).set.global);
     try testing.expectEqualStrings("a.b.c", (try parse(arena, "SET a.b.c = 1", &failure)).set.name);
     try testing.expectEqualStrings("TimeZone", (try parse(arena, "SHOW TimeZone", &failure)).show.name);
     try testing.expectEqualStrings("timezone", (try parse(arena, "RESET timezone", &failure)).reset.name);

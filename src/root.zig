@@ -10,6 +10,7 @@ pub const fs = @import("fs.zig");
 pub const iceberg = @import("iceberg.zig");
 pub const plan = @import("plan.zig");
 pub const exec = @import("exec.zig");
+pub const storage = @import("storage.zig");
 pub const session = @import("session.zig");
 pub const cli = @import("cli.zig");
 
@@ -36,6 +37,7 @@ test {
     _ = iceberg;
     _ = plan;
     _ = exec;
+    _ = storage;
     _ = session;
     _ = cli;
 }

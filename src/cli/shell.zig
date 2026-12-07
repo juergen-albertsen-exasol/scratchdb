@@ -80,9 +80,8 @@ pub const PlainReader = struct {
 
 /// Runs the shell until `.quit` or end of input and returns the exit code
 /// (always 0: failed statements do not end an interactive session).
-pub fn run(gpa: std.mem.Allocator, system: std.Io, options: session.Database.Options, lines: LineSource, format: output.Format, out: *Writer, err: *Writer) !u8 {
-    var db = session.Database.init(gpa, system, options);
-    defer db.deinit();
+/// `db` is opened by the caller (`openDatabase` in `run.zig`).
+pub fn run(gpa: std.mem.Allocator, db: *session.Database, lines: LineSource, format: output.Format, out: *Writer, err: *Writer) !u8 {
     var s = db.session();
     defer s.deinit();
 
@@ -201,11 +200,18 @@ const Session = struct {
     }
 };
 
+/// `run` over a database in memory.
+fn runInMemory(lines: LineSource, format: output.Format, out: *Writer, err: *Writer) !u8 {
+    var db = session.Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    return run(testing.allocator, &db, lines, format, out, err);
+}
+
 fn runScript(reads: []const Line, format: output.Format) !Session {
     var r: Session = .{ .code = 0, .out = .init(testing.allocator), .err = .init(testing.allocator) };
     errdefer r.deinit();
     var sc: Script = .{ .reads = reads, .out = &r.out.writer };
-    r.code = try run(testing.allocator, testing.io, .{}, sc.source(), format, &r.out.writer, &r.err.writer);
+    r.code = try runInMemory(sc.source(), format, &r.out.writer, &r.err.writer);
     return r;
 }
 
@@ -312,7 +318,7 @@ test "plain reader" {
     defer err.deinit();
     var p: PlainReader = .{ .gpa = testing.allocator, .in = &in, .out = &out.writer };
     defer p.deinit();
-    try testing.expectEqual(0, try run(testing.allocator, testing.io, .{}, p.source(), .csv, &out.writer, &err.writer));
+    try testing.expectEqual(0, try runInMemory(p.source(), .csv, &out.writer, &err.writer));
     try testing.expect(std.mem.endsWith(u8, out.written(), "scratchdb> a\n1\n\nscratchdb> "));
 
     // A last line without a line break is still read; then end of input.
@@ -320,6 +326,6 @@ test "plain reader" {
     var p2: PlainReader = .{ .gpa = testing.allocator, .in = &in2, .out = &out.writer };
     defer p2.deinit();
     out.clearRetainingCapacity();
-    try testing.expectEqual(0, try run(testing.allocator, testing.io, .{}, p2.source(), .csv, &out.writer, &err.writer));
+    try testing.expectEqual(0, try runInMemory(p2.source(), .csv, &out.writer, &err.writer));
     try testing.expect(std.mem.endsWith(u8, out.written(), "scratchdb> b\n2\n\nscratchdb> "));
 }

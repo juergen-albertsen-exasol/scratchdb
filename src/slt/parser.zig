@@ -9,7 +9,12 @@
 //! its conditions. A `session <name>` line before a record (in any order
 //! with its conditions, at most one) runs it in the session `<name>` of the
 //! file's database (design D9 of transactions); records without one run in
-//! the default session. Anything else is an error naming the line.
+//! the default session. `load <path>` (the rest of the line) closes the
+//! file's database and opens a new one with the data directory `<path>`,
+//! and `restart` closes it and opens it again (design D12 of
+//! data-directory; both named as in DuckDB's runner, `scratchdb` dialect
+//! only, conditions allowed, no `session` line). Anything else is an error
+//! naming the line.
 //!
 //! In the `sqlite` dialect (SQLite's corpus, design D11 of
 //! in-memory-tables) a query may carry a label after its sort mode
@@ -41,6 +46,11 @@ pub const Kind = union(enum) {
     },
     control_substitution: bool,
     halt,
+    /// `load <path>`: the path as written (`$__TEST_DIR__` not yet
+    /// substituted).
+    load: []const u8,
+    /// `restart`
+    restart,
 };
 
 pub const Record = struct {
@@ -172,6 +182,15 @@ pub fn parseDialect(arena: std.mem.Allocator, source: []const u8, failure: *Fail
         } else if (eql(first, "halt")) {
             if (record.session.len > 0) return fail(failure, record_session_line, "session before a control record");
             record.kind = .halt;
+        } else if (dialect == .scratchdb and eql(first, "load")) {
+            if (record.session.len > 0) return fail(failure, record_session_line, "session before a control record");
+            const path = restAfter(trimmed, "load");
+            if (path.len == 0) return fail(failure, line_no, "load without a path");
+            record.kind = .{ .load = path };
+        } else if (dialect == .scratchdb and eql(first, "restart")) {
+            if (record.session.len > 0) return fail(failure, record_session_line, "session before a control record");
+            if (words.next() != null) return fail(failure, line_no, "unexpected text after restart");
+            record.kind = .restart;
         } else if (eql(first, "hash-threshold")) {
             if (record.conditions.len > 0) return fail(failure, line_no, "condition on hash-threshold");
             if (record.session.len > 0) return fail(failure, record_session_line, "session before a control record");
@@ -346,6 +365,28 @@ test "session lines name a record's session" {
     try testing.expectEqualStrings("", records[2].session);
 }
 
+test "load and restart records" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const records = try parseTest(&arena,
+        \\load $__TEST_DIR__/my db
+        \\
+        \\statement ok
+        \\CREATE TABLE t (a INTEGER)
+        \\
+        \\onlyif tables
+        \\restart
+        \\
+    );
+    try testing.expectEqual(3, records.len);
+    try testing.expectEqualStrings("$__TEST_DIR__/my db", records[0].kind.load);
+    try testing.expect(records[2].kind == .restart);
+    try testing.expectEqual(1, records[2].conditions.len);
+    // Not in the sqlite dialect.
+    var failure: Failure = .{};
+    try testing.expectError(error.InvalidFile, parseDialect(arena.allocator(), "restart\n", &failure, .sqlite));
+}
+
 test "errors name the line" {
     const cases = [_]struct { source: []const u8, line: usize }{
         .{ .source = "statement ok\nSELECT 1\n\nfrobnicate\n", .line = 4 },
@@ -361,6 +402,11 @@ test "errors name the line" {
         .{ .source = "session\nstatement ok\nSELECT 1\n", .line = 1 },
         .{ .source = "session a\n\nstatement ok\nSELECT 1\n", .line = 2 },
         .{ .source = "statement ok\nSELECT 1\n\nsession a\n", .line = 5 },
+        .{ .source = "statement ok\nSELECT 1\n\nload\n", .line = 4 },
+        .{ .source = "load  \n", .line = 1 },
+        .{ .source = "session a\nload x\n", .line = 1 },
+        .{ .source = "session a\nrestart\n", .line = 1 },
+        .{ .source = "restart now\n", .line = 1 },
     };
     for (cases) |case| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);

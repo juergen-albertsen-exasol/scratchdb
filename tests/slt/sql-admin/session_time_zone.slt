@@ -125,6 +125,12 @@ SET nope = 1
 statement error Error \[binding\]: .*nope
 SHOW nope
 
+# data_dir is a setting too (sql-admin spec, "Data directory setting").
+query TT
+SHOW data_dir
+----
+data_dir NULL
+
 statement error Error \[binding\]: .*nope
 RESET nope
 

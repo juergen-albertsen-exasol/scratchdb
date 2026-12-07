@@ -28,6 +28,40 @@ const PrivateKeys = struct {
     targets: []*GroupTable,
 };
 
+/// A prepared commit (design D7 of data-directory): the snapshot to
+/// publish, with the transaction's keys already in the committed indexes.
+/// Exactly one of `finish` and `undo` ends it.
+pub const Commit = struct {
+    gpa: std.mem.Allocator,
+    /// Retained.
+    next: *Snapshot,
+    /// Each committed index the commit added keys to, with its size before.
+    marks: []Mark,
+
+    pub const Mark = struct { index: *GroupTable, count: u32 };
+
+    /// Marks the tables of `next` committed (from here on inserts check
+    /// their keys against the committed indexes) and returns `next` for
+    /// the caller to publish. Cannot fail.
+    pub fn finish(c: *Commit) *Snapshot {
+        for (c.next.schemas) |s| {
+            for (s.entries) |e| if (e == .table) {
+                e.table.table.committed = true;
+            };
+        }
+        c.gpa.free(c.marks);
+        return c.next;
+    }
+
+    /// Takes the keys back out of the committed indexes and releases
+    /// `next`: the database is as before the commit.
+    pub fn undo(c: *Commit) void {
+        for (c.marks) |m| m.index.truncate(m.count);
+        c.gpa.free(c.marks);
+        c.next.release(c.gpa);
+    }
+};
+
 pub const Transaction = struct {
     gpa: std.mem.Allocator,
     /// The database's current snapshot when the transaction began.
@@ -105,13 +139,16 @@ pub const Transaction = struct {
         return targets;
     }
 
-    /// Commits into `db_current` (the database's current snapshot) and
-    /// returns the snapshot to publish, retained, or null when nothing
-    /// changed. A conflict or a duplicate key fails with `d` (key values
-    /// shown in `zone`). Either way
-    /// the transaction is over afterwards and the caller frees it with
-    /// `rollback`, which then discards nothing that matters.
-    pub fn commit(tx: *Transaction, db_current: *Snapshot, zone: types.Zone, d: *types.Diagnostic) error{ Sql, OutOfMemory }!?*Snapshot {
+    /// Prepares the commit into `db_current` (the database's current
+    /// snapshot): merges, checks the private keys against the committed
+    /// indexes and adds them (design D5 of transactions). Returns null when
+    /// nothing changed; otherwise a `Commit` the caller must `finish` or
+    /// `undo` (design D7 of data-directory: the log write comes between).
+    /// A conflict or a duplicate key fails with `d` (key values shown in
+    /// `zone`). Either way the transaction is over afterwards and the
+    /// caller frees it with `rollback`, which then discards nothing that
+    /// matters.
+    pub fn commit(tx: *Transaction, db_current: *Snapshot, zone: types.Zone, d: *types.Diagnostic) error{ Sql, OutOfMemory }!?Commit {
         const gpa = tx.gpa;
         if (tx.work == tx.base) return null;
         // Fast path: nothing was committed meanwhile.
@@ -127,21 +164,15 @@ pub const Transaction = struct {
             },
         }
         errdefer next.release(gpa);
-        try tx.mergeKeys(zone, d);
-        // Tables this transaction created are now committed: from here on
-        // inserts check their keys against the committed indexes.
-        for (next.schemas) |s| {
-            for (s.entries) |e| if (e == .table) {
-                e.table.table.committed = true;
-            };
-        }
-        return next;
+        const marks = try tx.mergeKeys(zone, d);
+        return .{ .gpa = gpa, .next = next, .marks = marks };
     }
 
     /// Checks every private key against the committed index of its key,
     /// which may have grown since the insert, then adds them all (design
     /// D4). Keys of tables the transaction dropped again are ignored.
-    fn mergeKeys(tx: *Transaction, zone: types.Zone, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    /// Returns what undoes the additions.
+    fn mergeKeys(tx: *Transaction, zone: types.Zone, d: *types.Diagnostic) error{ Sql, OutOfMemory }![]Commit.Mark {
         const live = tx.keys.items;
         for (live) |*k| {
             if (!tx.lists(k.table)) continue;
@@ -152,25 +183,19 @@ pub const Transaction = struct {
                 }
             }
         }
-        // Remember each committed index's size to undo a partial merge.
-        var marks: std.ArrayList(u32) = .empty;
-        defer marks.deinit(tx.gpa);
+        // Remember each committed index's size to undo the merge.
+        var marks: std.ArrayList(Commit.Mark) = .empty;
+        errdefer marks.deinit(tx.gpa);
         for (live) |*k| {
-            for (k.table.keys) |*key| try marks.append(tx.gpa, key.index.count());
+            if (!tx.lists(k.table)) continue;
+            for (k.table.keys) |*key| try marks.append(tx.gpa, .{ .index = &key.index, .count = key.index.count() });
         }
-        errdefer {
-            var i: usize = 0;
-            for (live) |*k| {
-                for (k.table.keys) |*key| {
-                    key.index.truncate(marks.items[i]);
-                    i += 1;
-                }
-            }
-        }
+        errdefer for (marks.items) |m| m.index.truncate(m.count);
         for (live) |*k| {
             if (!tx.lists(k.table)) continue;
             for (k.indexes, k.table.keys) |*private, *key| try key.index.addAll(private);
         }
+        return marks.toOwnedSlice(tx.gpa);
     }
 
     /// Whether `work` still lists `t`.

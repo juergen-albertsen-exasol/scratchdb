@@ -130,6 +130,8 @@ pub const Key = struct {
 
 /// What `CREATE TABLE` defines (the binder's checked result).
 pub const Definition = struct {
+    /// The table's identity (design D5 of data-directory).
+    id: u64 = 0,
     name: []const u8,
     columns: []const Column,
     /// Per column: the default's SQL text (design D5), or none.
@@ -142,6 +144,10 @@ pub const Definition = struct {
 pub const Table = struct {
     /// Owns the names, columns, defaults and key definitions.
     arena: std.heap.ArenaAllocator,
+    /// The table's identity, unique in its database for as long as the
+    /// database exists (design D5 of data-directory): the write-ahead log
+    /// addresses rows to it.
+    id: u64,
     name: []const u8,
     columns: []Column,
     defaults: []?[]const u8,
@@ -158,7 +164,7 @@ pub const Table = struct {
     pub fn create(gpa: std.mem.Allocator, def: Definition) error{OutOfMemory}!*Table {
         const t = try gpa.create(Table);
         errdefer gpa.destroy(t);
-        t.* = .{ .arena = .init(gpa), .name = undefined, .columns = undefined, .defaults = undefined, .keys = &.{} };
+        t.* = .{ .arena = .init(gpa), .id = def.id, .name = undefined, .columns = undefined, .defaults = undefined, .keys = &.{} };
         errdefer t.arena.deinit();
         const a = t.arena.allocator();
         t.name = try a.dupe(u8, def.name);

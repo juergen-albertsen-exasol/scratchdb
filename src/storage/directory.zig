@@ -1,0 +1,346 @@
+//! A data directory (design D2, D3 of data-directory):
+//!
+//! ```
+//! <data-dir>/
+//!   scratchdb.format   "scratchdb data directory\nformat 1\n"
+//!   scratchdb.lock     the holder's process id, locked while open
+//!   scratchdb.wal      the write-ahead log
+//! ```
+//!
+//! `Directory.open` creates a missing directory (with its parents), sets up
+//! an empty one, refuses one that is not empty and has no marker (before
+//! writing anything), takes the lock (`flock`, held by the open file and
+//! released by `close` or by the process ending in any way), checks the
+//! format version, and replays the log. The marker is written last during
+//! setup, so a directory with a marker is set up completely; a setup cut
+//! off before it leaves only `scratchdb.lock` and `scratchdb.wal`, which
+//! the next open sets up again.
+const std = @import("std");
+const builtin = @import("builtin");
+const types = @import("../types.zig");
+const exec = @import("../exec.zig");
+const log_mod = @import("log.zig");
+const replay_mod = @import("replay.zig");
+const changes = @import("changes.zig");
+const Diagnostic = types.Diagnostic;
+const Snapshot = exec.catalog.Snapshot;
+
+pub const format_file = "scratchdb.format";
+pub const lock_file = "scratchdb.lock";
+/// The directory format this binary writes and reads.
+pub const format_version: u32 = 1;
+const marker_prefix = "scratchdb data directory\nformat ";
+
+pub const Directory = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    /// The path as given, for messages.
+    where: []const u8,
+    /// The absolute path (the setting `data_dir`).
+    path: []const u8,
+    dir: std.Io.Dir,
+    /// Open and locked while the directory is open.
+    lock: std.Io.File,
+    log: log_mod.Log,
+
+    pub const Opened = struct {
+        directory: *Directory,
+        /// The replayed catalog, owned by the caller.
+        snapshot: *Snapshot,
+        next_id: u64,
+    };
+
+    /// Opens (or sets up) the data directory `path` and replays its log.
+    /// Memory comes from `gpa`; list types are interned in `lists`.
+    pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8, lists: *types.ListTypes, d: *Diagnostic) error{ Sql, OutOfMemory }!Opened {
+        const cwd = std.Io.Dir.cwd();
+        // 1. The directory, created with its parents.
+        cwd.createDirPath(io, path) catch |err| return failOpen(d, path, err);
+        var dir = cwd.openDir(io, path, .{ .iterate = true }) catch |err| return failOpen(d, path, err);
+        errdefer dir.close(io);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const abs_len = dir.realPath(io, &path_buf) catch |err| return failOpen(d, path, err);
+
+        // 2. Not ours: refused before anything is written.
+        if (!try exists(dir, io, format_file, path, d)) try checkEmpty(dir, io, path, d);
+
+        // 3. The lock.
+        const lock = dir.createFile(io, lock_file, .{ .read = true, .truncate = false }) catch |err| return failOpen(d, path, err);
+        errdefer lock.close(io);
+        const locked = lock.tryLock(io, .exclusive) catch |err| return failOpen(d, path, err);
+        if (!locked) return inUse(io, lock, path, d);
+        writePid(io, lock) catch |err| return failOpen(d, path, err);
+
+        // 4. Under the lock: set up, if nobody has meanwhile.
+        if (!try exists(dir, io, format_file, path, d)) setUp(dir, io) catch |err| return failOpen(d, path, err);
+
+        // 5. The format.
+        try checkFormat(dir, io, path, d);
+
+        // The log.
+        const wal = dir.openFile(io, log_mod.file_name, .{ .mode = .read_write }) catch |err| return failOpen(d, path, err);
+        errdefer wal.close(io);
+        const size = wal.length(io) catch |err| return failOpen(d, path, err);
+        const replayed = try replay_mod.replay(gpa, io, wal, size, lists, path, d);
+        errdefer replayed.snapshot.release(gpa);
+        if (replayed.torn) {
+            // The commit was never acknowledged: cut it off.
+            wal.setLength(io, replayed.end) catch |err| return failOpen(d, path, err);
+            wal.sync(io) catch |err| return failOpen(d, path, err);
+        }
+
+        const self = try gpa.create(Directory);
+        errdefer gpa.destroy(self);
+        const where = try gpa.dupe(u8, path);
+        errdefer gpa.free(where);
+        const abs = try gpa.dupe(u8, path_buf[0..abs_len]);
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .where = where,
+            .path = abs,
+            .dir = dir,
+            .lock = lock,
+            .log = .{ .io = io, .file = wal, .where = where, .end = replayed.end, .next_commit = replayed.next_commit },
+        };
+        return .{ .directory = self, .snapshot = replayed.snapshot, .next_id = replayed.next_id };
+    }
+
+    /// Closes the log and releases the lock.
+    pub fn close(self: *Directory) void {
+        const gpa = self.gpa;
+        const io = self.io;
+        self.log.file.close(io);
+        self.lock.close(io);
+        self.dir.close(io);
+        gpa.free(self.path);
+        gpa.free(self.where);
+        gpa.destroy(self);
+    }
+
+    /// Writes the changes from `old` to `next` to the log as one commit
+    /// (design D7); nothing when nothing changed.
+    pub fn commit(self: *Directory, gpa: std.mem.Allocator, old: *const Snapshot, next: *const Snapshot, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+        const list = try changes.compute(gpa, old, next);
+        defer gpa.free(list);
+        if (list.len == 0) return;
+        try self.log.append(gpa, list, d);
+    }
+};
+
+fn exists(dir: std.Io.Dir, io: std.Io, name: []const u8, path: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!bool {
+    dir.access(io, name, .{}) catch |err| return switch (err) {
+        error.FileNotFound => false,
+        else => failOpen(d, path, err),
+    };
+    return true;
+}
+
+/// Without a marker, the directory may hold only what a setup cut off
+/// before the marker leaves.
+fn checkEmpty(dir: std.Io.Dir, io: std.Io, path: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+    var it = dir.iterate();
+    while (it.next(io) catch |err| return failOpen(d, path, err)) |entry| {
+        if (std.mem.eql(u8, entry.name, lock_file) or std.mem.eql(u8, entry.name, log_mod.file_name)) continue;
+        return d.failHint(.io, "\"{s}\" is not a scratchdb data directory: it is not empty and has no {s}", .{ path, format_file }, "use an empty or new directory", .{});
+    }
+}
+
+/// The holder's process id, read back from the lock file.
+fn inUse(io: std.Io, lock: std.Io.File, path: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory } {
+    var buf: [32]u8 = undefined;
+    const n = lock.readPositionalAll(io, &buf, 0) catch 0;
+    const text = std.mem.trim(u8, buf[0..n], " \n");
+    // Empty when the holder has only just locked it.
+    if (std.fmt.parseInt(u64, text, 10)) |pid| {
+        return d.failHint(.io, "data directory \"{s}\" is in use by process {d}", .{ path, pid }, "only one process (and one database) may open a data directory", .{});
+    } else |_| {}
+    return d.failHint(.io, "data directory \"{s}\" is in use by another process", .{path}, "only one process (and one database) may open a data directory", .{});
+}
+
+fn writePid(io: std.Io, lock: std.Io.File) !void {
+    try lock.setLength(io, 0);
+    var buf: [24]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, "{d}\n", .{processId()});
+    try lock.writePositionalAll(io, text, 0);
+}
+
+fn processId() i64 {
+    // Every release target links libc.
+    if (builtin.link_libc and builtin.os.tag != .windows) return std.c.getpid();
+    return 0;
+}
+
+/// Writes an empty log and then the marker, and syncs the directory.
+fn setUp(dir: std.Io.Dir, io: std.Io) !void {
+    {
+        const wal = try dir.createFile(io, log_mod.file_name, .{ .truncate = true });
+        defer wal.close(io);
+        const header = log_mod.fileHeader();
+        try wal.writePositionalAll(io, &header, 0);
+        try wal.sync(io);
+    }
+    {
+        var atomic = try dir.createFileAtomic(io, format_file, .{});
+        defer atomic.deinit(io);
+        var buf: [64]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, marker_prefix ++ "{d}\n", .{format_version});
+        try atomic.file.writePositionalAll(io, text, 0);
+        try atomic.file.sync(io);
+        try atomic.link(io);
+    }
+    // New names are durable once their directory is synced.
+    const self = try dir.openFile(io, ".", .{});
+    defer self.close(io);
+    try self.sync(io);
+}
+
+fn checkFormat(dir: std.Io.Dir, io: std.Io, path: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+    var buf: [256]u8 = undefined;
+    const file = dir.openFile(io, format_file, .{}) catch |err| return failOpen(d, path, err);
+    defer file.close(io);
+    const n = file.readPositionalAll(io, &buf, 0) catch |err| return failOpen(d, path, err);
+    const text = buf[0..n];
+    const version: ?u32 = if (std.mem.startsWith(u8, text, marker_prefix))
+        std.fmt.parseInt(u32, std.mem.trimEnd(u8, text[marker_prefix.len..], "\n"), 10) catch null
+    else
+        null;
+    const v = version orelse return d.fail(.io, "{s} in \"{s}\" is damaged", .{ format_file, path });
+    if (v > format_version) return d.failHint(.io, "data directory \"{s}\" has format {d}, newer than this scratchdb's format {d}", .{ path, v, format_version }, "use a newer scratchdb", .{});
+    if (v < format_version) return d.fail(.io, "data directory \"{s}\" has format {d}, older than this scratchdb's format {d}", .{ path, v, format_version });
+}
+
+fn failOpen(d: *Diagnostic, path: []const u8, err: anyerror) error{ Sql, OutOfMemory } {
+    const reason = switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotDir, error.PathAlreadyExists => "it is not a directory",
+        error.AccessDenied, error.PermissionDenied => "permission denied",
+        error.ReadOnlyFileSystem => "read-only file system",
+        error.NoSpaceLeft => "no space left on the device",
+        error.FileLocksUnsupported => "the file system does not support locks",
+        else => @errorName(err),
+    };
+    return d.fail(.io, "cannot open data directory \"{s}\": {s}", .{ path, reason });
+}
+
+// Tests ------------------------------------------------------------------
+
+const testing = std.testing;
+
+/// A temporary directory and a database-like holder of one opened
+/// directory.
+const Fixture = struct {
+    tmp: testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+    lists: types.ListTypes,
+    d: Diagnostic,
+
+    fn init(f: *Fixture) void {
+        f.tmp = testing.tmpDir(.{ .iterate = true });
+        f.arena_state = .init(testing.allocator);
+        f.lists = .init(testing.allocator, testing.io);
+        f.d = .{ .arena = f.arena_state.allocator() };
+    }
+
+    fn deinit(f: *Fixture) void {
+        f.lists.deinit();
+        f.arena_state.deinit();
+        f.tmp.cleanup();
+    }
+
+    fn path(f: *Fixture, name: []const u8) []const u8 {
+        return std.fmt.allocPrint(f.arena_state.allocator(), ".zig-cache/tmp/{s}/{s}", .{ f.tmp.sub_path, name }) catch @panic("OOM"); // test helper
+    }
+
+    fn open(f: *Fixture, name: []const u8) !Directory.Opened {
+        return Directory.open(testing.allocator, testing.io, f.path(name), &f.lists, &f.d);
+    }
+
+    fn expectFailure(f: *Fixture, name: []const u8, fragments: []const []const u8) !void {
+        if (f.open(name)) |opened| {
+            opened.snapshot.release(testing.allocator);
+            opened.directory.close();
+            return error.TestUnexpectedResult;
+        } else |err| try testing.expectEqual(error.Sql, err);
+        try testing.expectEqual(types.Category.io, f.d.category);
+        for (fragments) |fragment| {
+            if (std.mem.indexOf(u8, f.d.message, fragment) == null) {
+                std.debug.print("{s}: no \"{s}\"\n", .{ f.d.message, fragment });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+
+    /// The names in `name`, sorted and joined by spaces.
+    fn listing(f: *Fixture, name: []const u8) ![]const u8 {
+        const a = f.arena_state.allocator();
+        var dir = try f.tmp.dir.openDir(testing.io, name, .{ .iterate = true });
+        defer dir.close(testing.io);
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = dir.iterate();
+        while (try it.next(testing.io)) |e| try names.append(a, try a.dupe(u8, e.name));
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.order(u8, x, y) == .lt;
+            }
+        }.lt);
+        return std.mem.join(a, " ", names.items);
+    }
+};
+
+fn closeOpened(opened: Directory.Opened) void {
+    opened.snapshot.release(testing.allocator);
+    opened.directory.close();
+}
+
+test "A new directory, set up; an interrupted setup; open again after closing" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    const opened = try f.open("a/b/db");
+    try testing.expect(std.fs.path.isAbsolute(opened.directory.path));
+    try testing.expect(std.mem.endsWith(u8, opened.directory.path, "/a/b/db"));
+    closeOpened(opened);
+    try testing.expectEqualStrings("scratchdb.format scratchdb.lock scratchdb.wal", try f.listing("a/b/db"));
+    closeOpened(try f.open("a/b/db"));
+
+    // A setup cut off before the marker.
+    try f.tmp.dir.createDirPath(testing.io, "half");
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "half/scratchdb.lock", .data = "" });
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "half/scratchdb.wal", .data = "SDB" });
+    closeOpened(try f.open("half"));
+    try testing.expectEqualStrings("scratchdb.format scratchdb.lock scratchdb.wal", try f.listing("half"));
+}
+
+test "A directory that is not scratchdb's, a newer format, a file instead of a directory" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    try f.tmp.dir.createDirPath(testing.io, "f");
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "f/notes.txt", .data = "mine" });
+    try f.expectFailure("f", &.{ f.path("f"), "not a scratchdb data directory" });
+    try testing.expectEqualStrings("notes.txt", try f.listing("f"));
+
+    closeOpened(try f.open("new"));
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "new/scratchdb.format", .data = "scratchdb data directory\nformat 999\n" });
+    try f.expectFailure("new", &.{ f.path("new"), "newer" });
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "new/scratchdb.format", .data = "what" });
+    try f.expectFailure("new", &.{ "scratchdb.format", "damaged" });
+
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "plain", .data = "x" });
+    try f.expectFailure("plain", &.{f.path("plain")});
+    try f.expectFailure("plain/below", &.{f.path("plain/below")});
+}
+
+test "A second open fails, naming the process" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    const first = try f.open("d");
+    defer closeOpened(first);
+    const before = try f.tmp.dir.readFileAlloc(testing.io, "d/scratchdb.lock", f.arena_state.allocator(), .unlimited);
+    var pid_buf: [24]u8 = undefined;
+    const pid = try std.fmt.bufPrint(&pid_buf, "process {d}", .{processId()});
+    try f.expectFailure("d", &.{ f.path("d"), "in use", pid });
+    try testing.expectEqualStrings(before, try f.tmp.dir.readFileAlloc(testing.io, "d/scratchdb.lock", f.arena_state.allocator(), .unlimited));
+}

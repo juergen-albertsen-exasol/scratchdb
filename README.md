@@ -124,8 +124,30 @@ text is the SQL literal form, `[1, NULL]`, `['a', 'it''s']`; JSON output
 writes arrays); comparing, ordering and grouping them comes in a later
 step.
 
-Tables are held in memory for the life of the process (storing them
-comes in a later step). `CREATE TABLE` declares columns with `NOT NULL`,
+Tables are held in memory. Without a data directory they last as long as
+the process; with one they survive restarts:
+
+```sh
+scratchdb --data-dir ~/sales-db -c "CREATE TABLE t AS SELECT * FROM 'testdata/sales/*.parquet'"
+scratchdb --data-dir ~/sales-db -c "SELECT count(*) FROM t"
+SCRATCHDB_DATA_DIR=~/sales-db scratchdb    # the same, for the shell
+```
+
+`--data-dir <dir>` (or the environment variable `SCRATCHDB_DATA_DIR`;
+the option wins, an empty variable is unset) creates the directory if it
+is missing and refuses a non-empty one that is not a data directory.
+Every commit (schemas, tables, views, rows) is appended to the
+directory's write-ahead log and synced before it returns, and the next
+start reads the log back into memory; settings (`SET`) and loaded
+extensions are not kept. `SELECT current_setting('data_dir')` shows the
+directory's absolute path (NULL in memory). One process at a time may
+use a directory; a second one fails with an error naming the first
+one's process id. On macOS the sync (`fsync`) protects commits against
+a crash of scratchdb or the operating system, but not necessarily
+against a power cut, since it does not flush the drive's cache. Nothing
+is written as Parquet yet, so the log only grows.
+
+`CREATE TABLE` declares columns with `NOT NULL`,
 `DEFAULT <expr>` (evaluated by each `INSERT`, so `DEFAULT now()` gives the
 inserting statement's time), `PRIMARY KEY` and `UNIQUE` (also over several
 columns); `CREATE OR REPLACE TABLE` and `IF NOT EXISTS` are accepted, and
