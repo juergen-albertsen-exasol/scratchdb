@@ -201,13 +201,6 @@ pub const Schema = struct {
     }
 };
 
-/// The schema a qualified name points to, or what is wrong with it.
-pub const Resolved = union(enum) {
-    schema: *Schema,
-    no_catalog,
-    no_schema,
-};
-
 /// The whole catalog at one point; immutable once built.
 pub const Snapshot = struct {
     refs: u32 = 1,
@@ -255,13 +248,6 @@ pub const Snapshot = struct {
             if (s.id == id) return s;
         }
         return null;
-    }
-
-    /// The schema of a name qualified by `catalog` and `schema_name`
-    /// (`public` without one).
-    pub fn resolve(snap: *const Snapshot, catalog: ?[]const u8, schema_name: ?[]const u8) Resolved {
-        if (catalog) |n| if (!std.ascii.eqlIgnoreCase(n, catalog_name)) return .no_catalog;
-        return .{ .schema = snap.schema(schema_name orelse default_schema) orelse return .no_schema };
     }
 
     /// A copy with the schema of identity `id` replaced by `new` (added if
@@ -525,7 +511,7 @@ test "snapshots share unchanged schemas; a held version outlives DROP TABLE" {
     held.release(gpa);
 }
 
-test "schemas, tables and views: lookups by kind and case, resolution" {
+test "schemas, tables and views: lookups by kind and case" {
     const gpa = testing.allocator;
     var snap = try Snapshot.initial(gpa);
     defer snap.release(gpa);
@@ -545,10 +531,6 @@ test "schemas, tables and views: lookups by kind and case, resolution" {
     try testing.expect(sales.findTable("big") == null);
     try testing.expect(snap.schema("public").?.find("orders") == null);
     try testing.expect(snap.schema("nowhere") == null);
-    try testing.expect(snap.resolve(null, null).schema == snap.schema("public").?);
-    try testing.expect(snap.resolve("SCRATCHDB", "sales").schema == sales);
-    try testing.expect(snap.resolve("other", "sales") == .no_catalog);
-    try testing.expect(snap.resolve(null, "nowhere") == .no_schema);
     // Replacing a view keeps one entry; dropping the schema frees all.
     const one = try View.create(gpa, "big", "SELECT 1", &.{});
     snap = try put(gpa, snap, 7, "big", .{ .view = one });

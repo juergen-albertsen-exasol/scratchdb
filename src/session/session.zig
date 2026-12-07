@@ -20,7 +20,11 @@ const storage = @import("../storage.zig");
 const AccountingAllocator = @import("accounting.zig").AccountingAllocator;
 const Extensions = @import("extensions.zig").Extensions;
 pub const settings = @import("settings.zig");
-const Transaction = @import("transaction.zig").Transaction;
+const transaction_mod = @import("transaction.zig");
+const Transaction = transaction_mod.Transaction;
+const Part = transaction_mod.Part;
+const catalogs = @import("catalogs.zig");
+const Catalog = catalogs.Catalog;
 const catalog = exec.catalog;
 
 const Vector = exec.vector.Vector;
@@ -49,21 +53,19 @@ pub const Database = struct {
     brotli: parquet_mod.brotli.Dictionary,
     /// The settings new sessions start with.
     defaults: settings.Settings,
-    /// The catalog's last committed snapshot (design D1 of transactions):
-    /// schemas with their tables and views, through the accounting
-    /// allocator; shared by all sessions. Made on first use.
-    current: ?*catalog.Snapshot = null,
-    /// The next identity of a schema or table (design D5 of
-    /// data-directory).
-    next_id: u64 = catalog.public_id + 1,
+    /// The main catalog `scratchdb` (design D5 of attach): its last
+    /// committed snapshot (design D1 of transactions; schemas with their
+    /// tables and views, through the accounting allocator; shared by all
+    /// sessions; made on first use), its identities and its data
+    /// directory, if the database has one (design D4 of data-directory).
+    main: Catalog = .{ .name = catalog.catalog_name },
+    /// The catalogs `ATTACH` added, in that order (design D2 of attach).
+    attached: std.ArrayList(*Catalog) = .empty,
     /// Held for the whole of every statement (design D6 of transactions):
     /// statements of one database run one at a time.
     lock: std.Io.Mutex = .init,
     /// Sessions not yet ended; `deinit` requires none.
     sessions: std.atomic.Value(usize) = .init(0),
-    /// The data directory, if the database has one (design D4 of
-    /// data-directory): its lock and its write-ahead log.
-    directory: ?*storage.Directory = null,
     /// A commit that leaves the log at least this long is followed by a
     /// checkpoint (design D6 of checkpoints). DuckDB's default; the
     /// setting `checkpoint_threshold` comes with step 12. Tests lower it.
@@ -112,18 +114,18 @@ pub const Database = struct {
     /// catalog. Call it on the database at its final address, before any
     /// session exists. On failure the database stays in memory and empty.
     pub fn openDirectory(db: *Database, path: []const u8, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
-        std.debug.assert(db.directory == null and db.sessions.load(.monotonic) == 0);
+        std.debug.assert(db.main.directory == null and db.sessions.load(.monotonic) == 0);
         const gpa = db.allocator();
         const opened = try storage.Directory.open(gpa, db.io, path, &db.lists, d);
-        if (db.current) |c| c.release(gpa);
-        db.current = opened.snapshot;
-        db.next_id = @max(db.next_id, opened.next_id);
-        db.directory = opened.directory;
+        if (db.main.current) |c| c.release(gpa);
+        db.main.current = opened.snapshot;
+        db.main.next_id = @max(db.main.next_id, opened.next_id);
+        db.main.directory = opened.directory;
     }
 
     /// The absolute path of the data directory; null in memory.
     pub fn dataDir(db: *const Database) ?[]const u8 {
-        return if (db.directory) |dir| dir.path else null;
+        return if (db.main.directory) |dir| dir.path else null;
     }
 
     /// Frees the catalog, registries and zones, closes the loaded
@@ -133,9 +135,14 @@ pub const Database = struct {
         std.debug.assert(db.sessions.load(.monotonic) == 0);
         // A clean close writes a checkpoint; a failure loses nothing, as
         // the log keeps the commits.
-        if (db.checkpoint_at_close) db.checkpointQuietly();
-        if (db.current) |c| c.release(db.allocator());
-        if (db.directory) |dir| dir.close();
+        const gpa = db.allocator();
+        if (db.checkpoint_at_close) db.main.checkpointQuietly(gpa);
+        for (db.attached.items) |c| {
+            c.detach(gpa, db.checkpoint_at_close);
+            c.release(gpa);
+        }
+        db.attached.deinit(gpa);
+        db.main.deinitMain(gpa);
         db.extensions.deinit(db.allocator());
         db.types.deinit(db.allocator());
         db.zones.deinit();
@@ -159,48 +166,108 @@ pub const Database = struct {
         return .{ .db = db, .settings = db.defaults };
     }
 
-    /// Writes a checkpoint of the committed catalog (design D6 of
-    /// checkpoints); nothing in memory. Under the lock.
-    fn checkpoint(db: *Database, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
-        const dir = db.directory orelse return;
-        try dir.checkpoint(try db.snapshot(), db.next_id, d);
+    /// `CHECKPOINT [name]` (design D6 of checkpoints, D8 of attach):
+    /// every catalog with a data directory, or the one named; nothing in
+    /// memory. Under the lock.
+    fn checkpoint(db: *Database, c: sql.ast.Checkpoint, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+        const gpa = db.allocator();
+        if (c.name) |n| {
+            const cat = db.findCatalog(n.value) orelse return noCatalog(d, n.value);
+            return cat.checkpoint(gpa, d);
+        }
+        try db.main.checkpoint(gpa, d);
+        for (db.attached.items) |cat| try cat.checkpoint(gpa, d);
     }
 
-    /// A checkpoint whose failure is ignored: after a commit, which is
-    /// durable already, and at close.
-    fn checkpointQuietly(db: *Database) void {
-        const dir = db.directory orelse return;
-        const current = db.current orelse return;
-        if (!dir.pending()) return;
-        var arena_state = std.heap.ArenaAllocator.init(db.allocator());
-        defer arena_state.deinit();
-        var d: types.Diagnostic = .{ .arena = arena_state.allocator() };
-        dir.checkpoint(current, db.next_id, &d) catch {};
-    }
-
-    /// The current snapshot, made on first use. Under the lock.
+    /// The main catalog's current snapshot, made on first use. Under the
+    /// lock.
     fn snapshot(db: *Database) error{OutOfMemory}!*catalog.Snapshot {
-        if (db.current == null) db.current = try catalog.Snapshot.initial(db.allocator());
-        return db.current.?;
+        return db.main.snapshot(db.allocator());
     }
 
-    /// Commits `tx` (design D5 of transactions, D7 of data-directory):
-    /// with a data directory, its changes are written to the log first;
-    /// then its snapshot becomes the current one. Under the lock; the
-    /// caller frees `tx` afterwards.
+    /// The catalog `name` (case-insensitive): `scratchdb` or an attached
+    /// one.
+    fn findCatalog(db: *Database, name: []const u8) ?*Catalog {
+        if (std.ascii.eqlIgnoreCase(name, db.main.name)) return &db.main;
+        for (db.attached.items) |c| if (std.ascii.eqlIgnoreCase(c.name, name)) return c;
+        return null;
+    }
+
+    /// `ATTACH` (design D1, D3 of attach): the name checked, the directory
+    /// compared with those open already, then opened as a catalog.
+    fn attach(db: *Database, at: sql.ast.Attach, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+        const gpa = db.allocator();
+        const name = if (at.name) |n| n.value else catalogs.defaultName(at.path);
+        if (name.len == 0) return d.failHint(.binding, "\"{s}\" gives no catalog name", .{at.path}, "name it: ATTACH '{s}' AS name", .{at.path});
+        if (db.findCatalog(name)) |existing| {
+            if (at.if_not_exists) return;
+            return d.fail(.binding, "catalog \"{s}\" already exists", .{existing.name});
+        }
+        // An existing directory open already: a clearer message than the
+        // lock's (which would name our own process).
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.Io.Dir.cwd().realPathFile(db.io, at.path, &buf)) |len| {
+            const real = buf[0..len];
+            if (db.main.directory) |dir| if (std.mem.eql(u8, dir.path, real)) {
+                return d.failHint(.io, "\"{s}\" is the database's data directory", .{real}, "its tables are in the catalog scratchdb", .{});
+            };
+            for (db.attached.items) |c| if (c.directory) |dir| if (std.mem.eql(u8, dir.path, real)) {
+                return d.fail(.io, "\"{s}\" is already attached as \"{s}\"", .{ real, c.name });
+            };
+        } else |_| {}
+        const opened = try storage.Directory.open(gpa, db.io, at.path, &db.lists, d);
+        const c = Catalog.attach(gpa, name, opened) catch |err| {
+            opened.directory.close();
+            opened.snapshot.release(gpa);
+            return err;
+        };
+        db.attached.append(gpa, c) catch |err| {
+            c.detach(gpa, false);
+            c.release(gpa);
+            return err;
+        };
+    }
+
+    /// `DETACH` (design D7 of attach): a checkpoint, the directory closed,
+    /// the name removed. Transactions holding the catalog keep reading it.
+    fn detach(db: *Database, dt: sql.ast.Detach, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+        const gpa = db.allocator();
+        if (std.ascii.eqlIgnoreCase(dt.name.value, db.main.name)) {
+            return d.fail(.binding, "the main catalog scratchdb cannot be detached", .{});
+        }
+        for (db.attached.items, 0..) |c, i| {
+            if (!std.ascii.eqlIgnoreCase(c.name, dt.name.value)) continue;
+            _ = db.attached.orderedRemove(i);
+            c.detach(gpa, true);
+            c.release(gpa);
+            return;
+        }
+        if (dt.if_exists) return;
+        return noCatalog(d, dt.name.value);
+    }
+
+    /// Commits `tx` (design D5 of transactions, D7 of data-directory, D6
+    /// of attach) into the one catalog it changed: with a data directory,
+    /// its changes are written to the log first; then its snapshot becomes
+    /// the catalog's current one. Under the lock; the caller frees `tx`
+    /// afterwards.
     fn commit(db: *Database, tx: *Transaction, zone: Zone, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
-        const current = try db.snapshot();
-        var c = try tx.commit(current, zone, d) orelse return;
-        if (db.directory) |dir| {
-            dir.commit(db.allocator(), current, c.next, d) catch |err| {
+        const gpa = db.allocator();
+        const p = tx.changedPart() orelse return;
+        const cat = p.catalog;
+        if (cat.detached) return d.failHint(.conflict, "catalog \"{s}\" was detached", .{cat.name}, "ATTACH it again and retry the transaction", .{});
+        const current = try cat.snapshot(gpa);
+        var c = try tx.commit(p, current, zone, d) orelse return;
+        if (cat.directory) |dir| {
+            dir.commit(gpa, current, c.next, d) catch |err| {
                 c.undo();
                 return err;
             };
         }
         const next = c.finish();
-        current.release(db.allocator());
-        db.current = next;
-        if (db.directory) |dir| if (dir.log.end >= db.checkpoint_threshold) db.checkpointQuietly();
+        current.release(gpa);
+        cat.current = next;
+        if (cat.directory) |dir| if (dir.log.end >= db.checkpoint_threshold) cat.checkpointQuietly(gpa);
     }
 };
 
@@ -357,7 +424,9 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
         // Not part of transactions (design D8 of transactions); a result
         // without columns and rows.
         .load => |l| return db.extensions.load(gpa, io, l.path, d),
-        .checkpoint => return db.checkpoint(d),
+        .checkpoint => |c| return db.checkpoint(c, d),
+        .attach => |at| return db.attach(at, d),
+        .detach => |dt| return db.detach(dt, d),
         .set => |set| return settings.set(&db.zones, &s.settings, &db.defaults, set, d),
         .reset => |r| return settings.reset(&s.settings, &db.defaults, r.name, d),
         .show => |show| return showSetting(s, show.name, d, result),
@@ -366,15 +435,15 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
     // Outside a transaction, the statement is one of its own (autocommit,
     // design D2 of transactions).
     const own = s.transaction == null;
-    const tx = s.transaction orelse try Transaction.begin(gpa, try db.snapshot(), clock(io));
+    const tx = s.transaction orelse try Transaction.begin(gpa, &db.main, clock(io));
     defer if (own) tx.rollback();
     // A failed statement undoes only itself.
-    const mark = tx.mark();
+    const mark = try tx.mark();
     runInTransaction(s, tx, a, text, statement, d, result) catch |err| {
         tx.restore(mark);
         return err;
     };
-    mark.release(gpa);
+    tx.forget(mark);
     if (own) try db.commit(tx, s.settings.time_zone, d);
 }
 
@@ -391,7 +460,7 @@ fn transactionStatement(s: *Session, t: sql.ast.Transaction, d: *types.Diagnosti
         .begin => {
             if (s.transaction != null) return d.failHint(.execution, "a transaction is already open", .{}, "COMMIT or ROLLBACK it first", .{});
             // The snapshot and the clock are taken at BEGIN (design D3, D7).
-            s.transaction = try Transaction.begin(db.allocator(), try db.snapshot(), clock(db.io));
+            s.transaction = try Transaction.begin(db.allocator(), &db.main, clock(db.io));
         },
         .commit, .rollback => {
             const tx = s.transaction orelse return d.failHint(.execution, "no transaction is open", .{}, "BEGIN starts one", .{});
@@ -420,15 +489,15 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
     switch (statement) {
         // Run against the catalog without binding (design D6 of
         // schemas-and-views).
-        .drop_table => |dt| return dropObject(tx, dt.name, dt.if_exists, .table, d),
-        .drop_view => |dv| return dropObject(tx, dv.name, dv.if_exists, .view, d),
+        .drop_table => |dt| return dropObject(db, tx, dt.name, dt.if_exists, .table, d),
+        .drop_view => |dv| return dropObject(db, tx, dv.name, dv.if_exists, .view, d),
         .create_schema => |cs| return createSchema(db, tx, cs, d),
-        .drop_schema => |ds| return dropSchema(tx, ds, d),
+        .drop_schema => |ds| return dropSchema(db, tx, ds, d),
         else => {},
     }
     // The tables the statement reads, held until it ends (design D2 of
     // in-memory-tables), also after a failure.
-    var held: Held = .{ .gpa = gpa, .snapshot = tx.work, .arena = a };
+    var held: Held = .{ .gpa = gpa, .db = db, .tx = tx, .arena = a };
     defer held.release();
     // The transaction's start and the session's zone (design D5 of
     // time-zones, D7 of transactions): one instant and one zone for every
@@ -447,12 +516,14 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
     const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.settings.time_zone, .zones = &db.zones, .brotli = &db.brotli };
     switch (statement) {
         .create_table => |ct| return createTable(db, tx, a, env, exec_env, text, ct, d, result),
-        .create_view => |cv| return createView(tx, a, env, text, cv, d),
+        .create_view => |cv| return createView(db, tx, a, env, text, cv, d),
         .insert => |ins| {
             const ip = try plan.binder.bindInsert(a, env, text, ins, d);
-            const schema = tx.work.schema(ip.table.schema) orelse return d.fail(.internal, "schema \"{s}\" vanished", .{ip.table.schema});
+            const part = tx.partNamed(ip.table.catalog) orelse return d.fail(.internal, "catalog \"{s}\" vanished", .{ip.table.catalog});
+            try tx.writable(part, d);
+            const schema = part.work.schema(ip.table.schema) orelse return d.fail(.internal, "schema \"{s}\" vanished", .{ip.table.schema});
             const e = schema.findTable(ip.table.name) orelse return d.fail(.internal, "table \"{s}\" vanished", .{ip.table.name});
-            return countResult(result, try insertRows(tx, schema.id, e, exec_env, &ip.plan, d));
+            return countResult(result, try insertRows(tx, part, schema.id, e, exec_env, &ip.plan, d));
         },
         .copy => |c| return countResult(result, try copyTo(a, gpa, env, exec_env, text, c, d)),
         else => {},
@@ -488,22 +559,27 @@ fn copyTo(a: std.mem.Allocator, gpa: std.mem.Allocator, env: plan.binder.Env, ex
 /// snapshot it was bound in lives.
 const Held = struct {
     gpa: std.mem.Allocator,
-    /// The transaction's working snapshot when the statement started.
-    snapshot: *const catalog.Snapshot,
+    db: *Database,
+    /// The statement's transaction: names resolve in its parts' working
+    /// snapshots (design D6 of attach).
+    tx: *Transaction,
     /// The statement's arena.
     arena: std.mem.Allocator,
     tables: std.ArrayList(catalog.TableEntry) = .empty,
 
-    /// Resolves a name in the snapshot (design D3 of schemas-and-views): a
+    /// Resolves a name (design D3 of schemas-and-views, D4 of attach): a
     /// table, whose version is retained, or a view, whose text and column
     /// names are copied into the statement's arena.
     fn find(ctx: *anyopaque, name: plan.binder.ObjectName) error{OutOfMemory}!plan.binder.Lookup {
         const h: *Held = @ptrCast(@alignCast(ctx));
-        const schema = switch (h.snapshot.resolve(name.catalog, name.schema)) {
-            .schema => |sc| sc,
+        const target = switch (try resolveName(h.db, h.tx, name)) {
+            .found => |f| f,
             .no_catalog => return .no_catalog,
             .no_schema => return .no_schema,
+            .ambiguous => return .ambiguous,
         };
+        const schema = target.schema;
+        const catalog_name = try h.arena.dupe(u8, target.part.catalog.name);
         switch (schema.find(name.name) orelse return .missing) {
             .table => |e| {
                 const t = e.table;
@@ -512,12 +588,13 @@ const Held = struct {
                 try h.tables.append(h.arena, e);
                 t.retain();
                 e.version.retain();
-                return .{ .table = .{ .schema = try h.arena.dupe(u8, schema.name), .name = t.name, .columns = columns, .defaults = t.defaults, .version = e.version } };
+                return .{ .table = .{ .catalog = catalog_name, .schema = try h.arena.dupe(u8, schema.name), .name = t.name, .columns = columns, .defaults = t.defaults, .version = e.version } };
             },
             .view => |v| {
                 const columns = try h.arena.alloc([]const u8, v.columns.len);
                 for (columns, v.columns) |*o, c| o.* = try h.arena.dupe(u8, c);
                 return .{ .view = .{
+                    .catalog = catalog_name,
                     .schema = try h.arena.dupe(u8, schema.name),
                     .name = try h.arena.dupe(u8, v.name),
                     .text = try h.arena.dupe(u8, v.text),
@@ -535,11 +612,53 @@ const Held = struct {
     }
 };
 
+/// A schema of a catalog that a transaction uses.
+const Target = struct { part: *Part, schema: *catalog.Schema };
+
+const Resolution = union(enum) {
+    found: Target,
+    no_catalog,
+    no_schema,
+    ambiguous,
+};
+
+/// The transaction's part of the catalog `name`: one it uses already
+/// (also when detached since), else an attached or the main catalog.
+fn catalogPart(db: *Database, tx: *Transaction, name: []const u8) error{OutOfMemory}!?*Part {
+    if (tx.partNamed(name)) |p| return p;
+    const c = db.findCatalog(name) orelse return null;
+    return try tx.part(c);
+}
+
+/// Where a table's or view's name points (design D4 of attach): `c.s.n`
+/// to catalog `c`; `x.n` to schema `x` of the default catalog, or else to
+/// catalog `x`'s `public` (both: ambiguous); `n` to the default catalog's
+/// `public`.
+fn resolveName(db: *Database, tx: *Transaction, name: plan.binder.ObjectName) error{OutOfMemory}!Resolution {
+    if (name.catalog) |c| {
+        const p = try catalogPart(db, tx, c) orelse return .no_catalog;
+        return .{ .found = .{ .part = p, .schema = p.work.schema(name.schema orelse catalog.default_schema) orelse return .no_schema } };
+    }
+    const default = try catalogPart(db, tx, name.default_catalog orelse catalog.catalog_name) orelse return .no_catalog;
+    const x = name.schema orelse return .{ .found = .{ .part = default, .schema = default.work.schema(catalog.default_schema) orelse return .no_schema } };
+    const in_default = default.work.schema(x);
+    const is_catalog = tx.partNamed(x) != null or db.findCatalog(x) != null;
+    if (in_default != null and is_catalog) return .ambiguous;
+    if (in_default) |sc| return .{ .found = .{ .part = default, .schema = sc } };
+    if (!is_catalog) return .no_schema;
+    const p = (try catalogPart(db, tx, x)).?;
+    return .{ .found = .{ .part = p, .schema = p.work.schema(catalog.default_schema) orelse return .no_schema } };
+}
+
+fn noCatalog(d: *types.Diagnostic, name: []const u8) error{ Sql, OutOfMemory } {
+    return d.failHint(.binding, "catalog \"{s}\" does not exist", .{name}, "ATTACH adds catalogs", .{});
+}
+
 /// Runs an insert's plan into the table entry `e` of the schema
 /// `schema_id` in `tx`'s snapshot (design D7 of in-memory-tables, D2 and D4
 /// of transactions), and puts the new version into a new working
 /// snapshot; on failure nothing changes. Returns the row count.
-fn insertRows(tx: *Transaction, schema_id: u64, e: catalog.TableEntry, env: exec.pipeline.Env, p: *const plan.bound.Plan, d: *types.Diagnostic) error{ Sql, OutOfMemory }!u64 {
+fn insertRows(tx: *Transaction, part: *Part, schema_id: u64, e: catalog.TableEntry, env: exec.pipeline.Env, p: *const plan.bound.Plan, d: *types.Diagnostic) error{ Sql, OutOfMemory }!u64 {
     const gpa = tx.gpa;
     var ins = try exec.insert.Insert.begin(gpa, e.table, e.version, try tx.privateKeys(e.table));
     defer ins.deinit();
@@ -548,17 +667,27 @@ fn insertRows(tx: *Transaction, schema_id: u64, e: catalog.TableEntry, env: exec
     const rows = ins.rows();
     const v = try ins.finish();
     defer v.release(gpa);
-    tx.setWork(try tx.work.withEntry(gpa, schema_id, e.table.name, .{ .table = .{ .table = e.table, .version = v } }));
+    tx.setWork(part, try part.work.withEntry(gpa, schema_id, e.table.name, .{ .table = .{ .table = e.table, .version = v } }));
     return rows;
 }
 
-/// The schema a qualified name points to; an unknown catalog or schema is
-/// a `binding` failure (design D6 of schemas-and-views).
-fn schemaOf(snap: *const catalog.Snapshot, catalog_name: ?sql.ast.Name, schema: ?sql.ast.Name, d: *types.Diagnostic) error{ Sql, OutOfMemory }!*catalog.Schema {
-    return switch (snap.resolve(if (catalog_name) |c| c.value else null, if (schema) |sc| sc.value else null)) {
-        .schema => |sc| sc,
-        .no_catalog => d.failHint(.binding, "catalog \"{s}\" does not exist", .{catalog_name.?.value}, "the only catalog is scratchdb", .{}),
-        .no_schema => d.fail(.binding, "schema \"{s}\" does not exist", .{schema.?.value}),
+/// The schema a table's or view's qualified name points to, for a
+/// statement that writes it (design D4, D6 of attach); an unknown catalog
+/// or schema, or an ambiguous one, is a `binding` failure.
+fn targetOf(db: *Database, tx: *Transaction, qn: sql.ast.QualifiedName, d: *types.Diagnostic) error{ Sql, OutOfMemory }!Target {
+    const name: plan.binder.ObjectName = .{
+        .catalog = if (qn.catalog) |c| c.value else null,
+        .schema = if (qn.schema) |sc| sc.value else null,
+        .name = qn.name.value,
+    };
+    return switch (try resolveName(db, tx, name)) {
+        .found => |f| f,
+        .no_catalog => noCatalog(d, if (qn.catalog) |c| c.value else catalog.catalog_name),
+        .no_schema => d.fail(.binding, "schema \"{s}\" does not exist", .{if (qn.schema) |sc| sc.value else catalog.default_schema}),
+        .ambiguous => {
+            const x = if (qn.schema) |sc| sc.value else qn.name.value;
+            return d.failHint(.binding, "\"{s}\" is ambiguous: a schema and a catalog", .{x}, "write scratchdb.{s}.{s} for the schema or {s}.public.{s} for the catalog", .{ x, qn.name.value, x, qn.name.value });
+        },
     };
 }
 
@@ -588,101 +717,111 @@ fn alreadyExists(a: std.mem.Allocator, schema: *const catalog.Schema, entry: cat
 /// schemas-and-views), into `tx`'s snapshot.
 fn createTable(db: *Database, tx: *Transaction, a: std.mem.Allocator, env: plan.binder.Env, exec_env: exec.pipeline.Env, text: []const u8, ct: sql.ast.CreateTable, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
     const gpa = tx.gpa;
-    const schema = try schemaOf(tx.work, ct.name.catalog, ct.name.schema, d);
+    const target = try targetOf(db, tx, ct.name, d);
+    const part = target.part;
+    const schema = target.schema;
     if (schema.find(ct.name.name.value)) |existing| {
         // IF NOT EXISTS: nothing runs.
         if (ct.if_not_exists) return if (ct.query != null) countResult(result, 0);
         if (!ct.or_replace) return alreadyExists(a, schema, existing, d);
         if (existing == .view) return wrongKind(a, schema, existing, "CREATE OR REPLACE TABLE", d);
     }
+    try tx.writable(part, d);
     const schema_id = schema.id;
     const def = try plan.binder.bindCreateTable(a, env, text, ct, d);
     const columns = try a.alloc(exec.table.Column, def.columns.len);
     for (columns, def.columns) |*o, c| o.* = .{ .name = c.name, .type = c.type, .not_null = c.not_null };
     const keys = try a.alloc(exec.table.Definition.KeyDefinition, def.keys.len);
     for (keys, def.keys) |*o, k| o.* = .{ .primary = k.primary, .columns = k.columns };
-    const t = try exec.table.Table.create(gpa, .{ .id = db.next_id, .name = def.name, .columns = columns, .defaults = def.defaults, .keys = keys });
+    const t = try exec.table.Table.create(gpa, .{ .id = part.catalog.next_id, .name = def.name, .columns = columns, .defaults = def.defaults, .keys = keys });
     defer t.release(gpa);
-    db.next_id += 1;
+    part.catalog.next_id += 1;
     const empty = try exec.table.Version.create(gpa, &.{});
     defer empty.release(gpa);
     // The table is private to the transaction until it commits; replacing
     // leaves statements and snapshots holding the old one reading it.
     const entry: catalog.TableEntry = .{ .table = t, .version = empty };
     if (def.plan) |*p| {
-        try countResult(result, try insertRows(tx, schema_id, entry, exec_env, p, d));
+        try countResult(result, try insertRows(tx, part, schema_id, entry, exec_env, p, d));
     } else {
-        tx.setWork(try tx.work.withEntry(gpa, schema_id, t.name, .{ .table = entry }));
+        tx.setWork(part, try part.work.withEntry(gpa, schema_id, t.name, .{ .table = entry }));
     }
 }
 
 /// `CREATE VIEW` (design D5 of schemas-and-views): the existence checks,
 /// then the query bound once for its errors and column names, then the
 /// text stored.
-fn createView(tx: *Transaction, a: std.mem.Allocator, env: plan.binder.Env, text: []const u8, cv: sql.ast.CreateView, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+fn createView(db: *Database, tx: *Transaction, a: std.mem.Allocator, env: plan.binder.Env, text: []const u8, cv: sql.ast.CreateView, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
     const gpa = tx.gpa;
-    const schema = try schemaOf(tx.work, cv.name.catalog, cv.name.schema, d);
+    const target = try targetOf(db, tx, cv.name, d);
+    const part = target.part;
+    const schema = target.schema;
     if (schema.find(cv.name.name.value)) |existing| {
         if (cv.if_not_exists) return;
         if (!cv.or_replace) return alreadyExists(a, schema, existing, d);
         if (existing == .table) return wrongKind(a, schema, existing, "CREATE OR REPLACE VIEW", d);
     }
-    const def = try plan.binder.bindCreateView(a, env, text, cv, schema.name, d);
+    try tx.writable(part, d);
+    const def = try plan.binder.bindCreateView(a, env, text, cv, part.catalog.name, schema.name, d);
     const v = try catalog.View.create(gpa, cv.name.name.value, cv.query_span.text(text), def.columns);
     defer v.release(gpa);
-    tx.setWork(try tx.work.withEntry(gpa, schema.id, v.name, .{ .view = v }));
+    tx.setWork(part, try part.work.withEntry(gpa, schema.id, v.name, .{ .view = v }));
 }
 
 /// `DROP TABLE` and `DROP VIEW` (design D6 of schemas-and-views): `IF
 /// EXISTS` skips only names (and schemas) that do not exist, never the
 /// other kind.
-fn dropObject(tx: *Transaction, name: sql.ast.QualifiedName, if_exists: bool, kind: std.meta.Tag(catalog.Entry), d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+fn dropObject(db: *Database, tx: *Transaction, name: sql.ast.QualifiedName, if_exists: bool, kind: std.meta.Tag(catalog.Entry), d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
     const word = if (kind == .table) "table" else "view";
-    const schema = schemaOf(tx.work, name.catalog, name.schema, d) catch |err| {
+    const target = targetOf(db, tx, name, d) catch |err| {
         if (err == error.Sql and if_exists and d.category == .binding) return;
         return err;
     };
+    const schema = target.schema;
     const entry = schema.find(name.name.value) orelse {
         if (if_exists) return;
         return d.fail(.binding, "{s} \"{s}\" does not exist", .{ word, try displayName(d.arena, schema, name.name.value) });
     };
     if (entry != kind) return wrongKind(d.arena, schema, entry, if (kind == .table) "DROP TABLE" else "DROP VIEW", d);
-    tx.setWork(try tx.work.withEntry(tx.gpa, schema.id, entry.name(), null));
+    try tx.writable(target.part, d);
+    tx.setWork(target.part, try target.part.work.withEntry(tx.gpa, schema.id, entry.name(), null));
 }
 
 /// `CREATE SCHEMA` (design D6 of schemas-and-views).
 fn createSchema(db: *Database, tx: *Transaction, cs: sql.ast.CreateSchema, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
-    if (cs.catalog) |c| if (!std.ascii.eqlIgnoreCase(c.value, catalog.catalog_name)) {
-        return d.failHint(.binding, "catalog \"{s}\" does not exist", .{c.value}, "the only catalog is scratchdb", .{});
-    };
-    if (tx.work.schema(cs.name.value)) |existing| {
+    const catalog_name = if (cs.catalog) |c| c.value else catalog.catalog_name;
+    const part = try catalogPart(db, tx, catalog_name) orelse return noCatalog(d, catalog_name);
+    if (part.work.schema(cs.name.value)) |existing| {
         if (cs.if_not_exists) return;
         return d.fail(.binding, "schema \"{s}\" already exists", .{existing.name});
     }
-    const schema = try catalog.Schema.create(tx.gpa, db.next_id, cs.name.value, &.{});
+    try tx.writable(part, d);
+    const schema = try catalog.Schema.create(tx.gpa, part.catalog.next_id, cs.name.value, &.{});
     defer schema.release(tx.gpa);
-    tx.setWork(try tx.work.with(tx.gpa, schema.id, schema));
-    db.next_id += 1;
+    tx.setWork(part, try part.work.with(tx.gpa, schema.id, schema));
+    part.catalog.next_id += 1;
 }
 
 /// `DROP SCHEMA` (design D6 of schemas-and-views): never `public`; a
 /// schema with tables or views only with `CASCADE`.
-fn dropSchema(tx: *Transaction, ds: sql.ast.DropSchema, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
-    if (ds.catalog) |c| if (!std.ascii.eqlIgnoreCase(c.value, catalog.catalog_name)) {
+fn dropSchema(db: *Database, tx: *Transaction, ds: sql.ast.DropSchema, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    const catalog_name = if (ds.catalog) |c| c.value else catalog.catalog_name;
+    const part = try catalogPart(db, tx, catalog_name) orelse {
         if (ds.if_exists) return;
-        return d.failHint(.binding, "catalog \"{s}\" does not exist", .{c.value}, "the only catalog is scratchdb", .{});
+        return noCatalog(d, catalog_name);
     };
     if (std.ascii.eqlIgnoreCase(ds.name.value, catalog.default_schema)) {
         return d.fail(.binding, "schema \"public\" is the default schema and cannot be dropped", .{});
     }
-    const schema = tx.work.schema(ds.name.value) orelse {
+    const schema = part.work.schema(ds.name.value) orelse {
         if (ds.if_exists) return;
         return d.fail(.binding, "schema \"{s}\" does not exist", .{ds.name.value});
     };
     if (!ds.cascade and !schema.empty()) {
         return d.failHint(.binding, "schema \"{s}\" is not empty", .{schema.name}, "DROP SCHEMA {s} CASCADE drops its tables and views too", .{schema.name});
     }
-    tx.setWork(try tx.work.with(tx.gpa, schema.id, null));
+    try tx.writable(part, d);
+    tx.setWork(part, try part.work.with(tx.gpa, schema.id, null));
 }
 
 /// One row of the `BIGINT` column `count`.
@@ -1084,7 +1223,7 @@ test "tables: names keep their spelling, scans leave segments unchanged, nothing
     try expectColumns(&s, "SELECT * FROM l", "i INTEGER[]");
 
     // Filters, projections, sorts, joins and aggregates over the table.
-    const segment = db.current.?.schema("public").?.findTable("items").?.version.segments[0];
+    const segment = db.main.current.?.schema("public").?.findTable("items").?.version.segments[0];
     try expectOk(&s, "SELECT Id * 10, upper(Name), coalesce(Tags, 0) FROM items WHERE Id > 1 OR Name LIKE 'a%'");
     try expectOk(&s, "SELECT a.Id, b.Name FROM items a JOIN items b ON a.Id = b.Id ORDER BY b.Name DESC");
     try expectOk(&s, "SELECT Name, count(*) FROM items GROUP BY Name HAVING count(*) > 0");
@@ -1145,8 +1284,8 @@ test "views and schemas: memory is freed, names keep their spelling" {
     try expectOk(&s, "CREATE VIEW SALES.Big (Ident) AS SELECT Id FROM sales.orders WHERE Id > 10");
     try expectColumns(&s, "SELECT * FROM sales.big", "Ident INTEGER");
     try expectColumns(&s, "SELECT Id * 2 FROM sales.orders", "Id * 2 BIGINT");
-    try testing.expectEqualStrings("Sales", db.current.?.schema("SALES").?.name);
-    const v = db.current.?.schema("sales").?.find("BIG").?.view;
+    try testing.expectEqualStrings("Sales", db.main.current.?.schema("SALES").?.name);
+    const v = db.main.current.?.schema("sales").?.find("BIG").?.view;
     try testing.expectEqualStrings("Big", v.name);
     try testing.expectEqualStrings("SELECT Id FROM sales.orders WHERE Id > 10", v.text);
     try testing.expectEqualStrings("Ident", v.columns[0]);
@@ -1491,7 +1630,7 @@ test "A failed log write rolls back (persistence spec, Failed log writes)" {
         try expectOk(&s, "CREATE TABLE t (a INTEGER PRIMARY KEY)");
         try expectOk(&s, "BEGIN");
         try expectOk(&s, "INSERT INTO t VALUES (1)");
-        db.directory.?.log.fail_next = .write;
+        db.main.directory.?.log.fail_next = .write;
         try expectFailure(&s, "COMMIT", .io, "scratchdb.wal");
         try expectText(&s, "SELECT count(*) FROM t", "0");
         try expectFailure(&s, "COMMIT", .execution, "no transaction");
@@ -1500,7 +1639,7 @@ test "A failed log write rolls back (persistence spec, Failed log writes)" {
         try expectOk(&s, "INSERT INTO t VALUES (1)");
         try expectFailure(&s, "INSERT INTO t VALUES (1)", .constraint, "duplicate key");
         // An autocommitted statement fails the same way.
-        db.directory.?.log.fail_next = .write;
+        db.main.directory.?.log.fail_next = .write;
         try expectFailure(&s, "INSERT INTO t VALUES (2)", .io, "scratchdb.wal");
     }
     var db = Database.init(testing.allocator, testing.io, .{});
@@ -1521,7 +1660,7 @@ test "A commit that cannot be undone leaves the log broken; reading still works"
     defer s.deinit();
     try expectOk(&s, "CREATE TABLE t (a INTEGER)");
     try expectOk(&s, "INSERT INTO t VALUES (1)");
-    db.directory.?.log.fail_next = .write_and_cut_back;
+    db.main.directory.?.log.fail_next = .write_and_cut_back;
     try expectFailure(&s, "INSERT INTO t VALUES (2)", .io, "scratchdb.wal");
     try expectFailure(&s, "INSERT INTO t VALUES (3)", .io, "earlier write failed");
     try expectFailure(&s, "CREATE TABLE u (a INTEGER)", .io, "earlier write failed");
@@ -1725,7 +1864,7 @@ test "A checkpoint cut off after writing a table, or before truncating the log" 
         try expectOk(&p.s, "INSERT INTO t VALUES (1)");
         try expectOk(&p.s, "CHECKPOINT");
         try expectOk(&p.s, "INSERT INTO t VALUES (2)");
-        p.db.directory.?.stop = .after_tables;
+        p.db.main.directory.?.stop = .after_tables;
         try expectFailure(&p.s, "CHECKPOINT", .io, "stopped");
     }
     const sub = try tableSub(a, &t, "t");
@@ -1740,7 +1879,7 @@ test "A checkpoint cut off after writing a table, or before truncating the log" 
         try testing.expect(!try hasVersion(a, &t, sub, 3));
         // A checkpoint cut off before truncating the log.
         try expectOk(&p.s, "INSERT INTO t VALUES (3)");
-        p.db.directory.?.stop = .after_catalog;
+        p.db.main.directory.?.stop = .after_catalog;
         try expectFailure(&p.s, "CHECKPOINT", .io, "stopped");
         try testing.expect(try fileSize(&t, "db/scratchdb.wal") > 8);
     }
@@ -1924,11 +2063,11 @@ test "Files of interrupted and failed checkpoints (table-file-cleanup)" {
         before = try tableFiles(a, &t, try tableSub(a, &t, "t"));
         try expectOk(&p.s, "INSERT INTO t VALUES (2)");
         // Scenario: Files of a failed checkpoint.
-        p.db.directory.?.stop = .fail_after_tables;
+        p.db.main.directory.?.stop = .fail_after_tables;
         try expectFailure(&p.s, "CHECKPOINT", .io, "stopped");
         try testing.expectEqualStrings(before, try tableFiles(a, &t, try tableSub(a, &t, "t")));
         // Scenario: Files of an interrupted checkpoint.
-        p.db.directory.?.stop = .after_tables;
+        p.db.main.directory.?.stop = .after_tables;
         try expectFailure(&p.s, "CHECKPOINT", .io, "stopped");
         try testing.expect(!std.mem.eql(u8, before, try tableFiles(a, &t, try tableSub(a, &t, "t"))));
     }
@@ -1970,4 +2109,60 @@ test "Leftovers at opening (table-file-cleanup)" {
     try testing.expectEqualStrings("public", try listing(a, &t, "db/tables"));
     try testing.expectEqualStrings(sub["db/tables/public/".len..], try listing(a, &t, "db/tables/public"));
     try expectText(&p.s, "SELECT count(*) FROM t", "2");
+}
+
+test "Attached catalogs: shared by sessions, detached under a transaction, checkpointed at close (attach)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/o", .{t.tmp.sub_path});
+    const attach_sql = try std.fmt.allocPrint(a, "ATTACH '{s}' AS o", .{dir});
+    {
+        var db = Database.init(testing.allocator, testing.io, .{});
+        defer db.deinit();
+        var s1 = db.session();
+        defer s1.deinit();
+        var s2 = db.session();
+        defer s2.deinit();
+        try expectOk(&s1, attach_sql);
+        // Another session sees the catalog.
+        try expectOk(&s2, "CREATE TABLE o.t (a INTEGER)");
+        try expectOk(&s1, "INSERT INTO o.t VALUES (1)");
+        try expectText(&s2, "SELECT count(*) FROM o.t", "1");
+
+        // Scenario: A catalog detached under a transaction.
+        try expectOk(&s1, "BEGIN");
+        try expectOk(&s1, "INSERT INTO o.t VALUES (2)");
+        try expectOk(&s2, "DETACH o");
+        // The transaction still reads its snapshot of the catalog.
+        try expectText(&s1, "SELECT count(*) FROM o.t", "2");
+        try expectFailure(&s1, "COMMIT", .conflict, "catalog \"o\" was detached");
+
+        // DETACH released the lock: another database opens the directory.
+        {
+            var other = Database.init(testing.allocator, testing.io, .{});
+            defer other.deinit();
+            var od: types.Diagnostic = .{ .arena = a };
+            try other.openDirectory(dir, &od);
+            var s = other.session();
+            defer s.deinit();
+            try expectText(&s, "SELECT count(*) FROM t", "1");
+            try expectOk(&s, "INSERT INTO t VALUES (3)");
+        }
+        try expectOk(&s1, attach_sql);
+        try expectText(&s1, "SELECT string_agg(a::VARCHAR, ',' ORDER BY a) FROM o.t", "1,3");
+        try expectOk(&s1, "INSERT INTO o.t VALUES (4)");
+        // Only in the log until the database closes.
+        try testing.expect(try fileSize(&t, "o/scratchdb.wal") > 8);
+    }
+    // Closing the database checkpointed the attached directory.
+    try testing.expectEqual(8, try fileSize(&t, "o/scratchdb.wal"));
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    try expectOk(&s, attach_sql);
+    try expectText(&s, "SELECT string_agg(a::VARCHAR, ',' ORDER BY a) FROM o.t", "1,3,4");
 }

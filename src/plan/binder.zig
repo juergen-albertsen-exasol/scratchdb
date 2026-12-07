@@ -80,15 +80,23 @@ pub const ObjectName = struct {
     catalog: ?[]const u8 = null,
     schema: ?[]const u8 = null,
     name: []const u8,
+    /// The catalog of unqualified and two-part names: null for the main
+    /// catalog, else the catalog of the view whose query is being bound
+    /// (design D4 of attach).
+    default_catalog: ?[]const u8 = null,
 
-    fn of(qn: ast.QualifiedName) ObjectName {
+    fn of(qn: ast.QualifiedName, default_catalog: ?[]const u8) ObjectName {
         return .{
             .catalog = if (qn.catalog) |c| c.value else null,
             .schema = if (qn.schema) |sc| sc.value else null,
             .name = qn.name.value,
+            .default_catalog = default_catalog,
         };
     }
 };
+
+/// The main catalog's name.
+pub const main_catalog = "scratchdb";
 
 /// What a name stands for in the catalog.
 pub const Lookup = union(enum) {
@@ -98,12 +106,16 @@ pub const Lookup = union(enum) {
     missing,
     no_schema,
     no_catalog,
+    /// A two-part name whose first part is a schema of the default
+    /// catalog and an attached catalog (design D4 of attach).
+    ambiguous,
 };
 
 /// A view as the binder sees it: its text is bound at every use (design D4
 /// of schemas-and-views). Valid for the statement.
 pub const ViewInfo = struct {
-    /// The schema's and the view's names as created.
+    /// The catalog's, schema's and view's names as created.
+    catalog: []const u8 = main_catalog,
     schema: []const u8,
     name: []const u8,
     text: []const u8,
@@ -113,7 +125,8 @@ pub const ViewInfo = struct {
 
 /// A table as the binder sees it.
 pub const TableInfo = struct {
-    /// The schema's name as created.
+    /// The catalog's and schema's names as created.
+    catalog: []const u8 = main_catalog,
     schema: []const u8 = "public",
     name: []const u8,
     columns: []const StoredColumn,
@@ -158,10 +171,12 @@ pub const ViewDef = struct {
 
 /// Binds the query of `CREATE VIEW` once, on its own, for its errors and
 /// column names (design D5 of schemas-and-views). `schema` is the name of
-/// the view's schema as created.
-pub fn bindCreateView(arena: std.mem.Allocator, env: Env, text: []const u8, cv: ast.CreateView, schema: []const u8, d: *Diagnostic) Error!ViewDef {
+/// the view's schema as created, `catalog` its catalog's (whose names the
+/// query reads, design D4 of attach).
+pub fn bindCreateView(arena: std.mem.Allocator, env: Env, text: []const u8, cv: ast.CreateView, catalog: []const u8, schema: []const u8, d: *Diagnostic) Error!ViewDef {
     var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
-    return b.createView(cv, schema);
+    if (!std.ascii.eqlIgnoreCase(catalog, main_catalog)) b.default_catalog = catalog;
+    return b.createView(cv, catalog, schema);
 }
 
 /// Binds `INSERT` (design D4 of in-memory-tables).
@@ -312,7 +327,7 @@ pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast
             // schemas-and-views).
             break :blk .{ .query = top, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = b.text };
         },
-        .load, .checkpoint, .set, .show, .reset, .create_table, .insert, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction, .copy => d.fail(.internal, "not a query", .{}),
+        .load, .checkpoint, .attach, .detach, .set, .show, .reset, .create_table, .insert, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction, .copy => d.fail(.internal, "not a query", .{}),
     };
 }
 
@@ -321,8 +336,9 @@ const ScopeColumn = struct {
     qualifier: ?[]const u8,
     /// For a table or view referenced without an alias: its schema's name,
     /// which a column reference may name too (`public.t.a`, design D3 of
-    /// schemas-and-views).
+    /// schemas-and-views), and its catalog's (design D4 of attach).
     schema: ?[]const u8 = null,
+    catalog: ?[]const u8 = null,
     type: SqlType,
     /// The column of the source's row it stands for (the scope's order is
     /// the order of `*`, which differs from the row's for joins).
@@ -919,14 +935,15 @@ fn readsWorking(q: *const bound.Query, open: []const OpenRecursion) ?[]const u8 
     };
 }
 
-/// A view by schema and name (both as created), compared
+/// A view by catalog, schema and name (as created), compared
 /// case-insensitively.
 const ViewKey = struct {
+    catalog: []const u8 = main_catalog,
     schema: []const u8,
     name: []const u8,
 
-    fn matches(k: ViewKey, schema: []const u8, name: []const u8) bool {
-        return std.ascii.eqlIgnoreCase(k.schema, schema) and std.ascii.eqlIgnoreCase(k.name, name);
+    fn matches(k: ViewKey, catalog: []const u8, schema: []const u8, name: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(k.catalog, catalog) and std.ascii.eqlIgnoreCase(k.schema, schema) and std.ascii.eqlIgnoreCase(k.name, name);
     }
 };
 
@@ -1021,6 +1038,9 @@ const Binder = struct {
     /// creates): a reference to one of them is a cycle (design D4 of
     /// schemas-and-views).
     expanding: std.ArrayList(ViewKey) = .empty,
+    /// The catalog of unqualified names; null for the main one (design
+    /// D4 of attach).
+    default_catalog: ?[]const u8 = null,
 
     fn newExpr(b: *Binder, e: bound.Expr) Error!*const bound.Expr {
         const p = try b.arena.create(bound.Expr);
@@ -1038,17 +1058,25 @@ const Binder = struct {
     /// schemas-and-views).
     fn lookup(b: *Binder, qn: ast.QualifiedName) Error!Lookup {
         const tables = b.env.tables orelse return if (qn.catalog != null or qn.schema != null) .no_schema else .missing;
-        return tables.find(tables.ctx, ObjectName.of(qn));
+        return tables.find(tables.ctx, ObjectName.of(qn, b.default_catalog));
     }
 
     /// The error for a name that is no table or view: an unknown catalog,
     /// schema or name.
     fn lookupError(b: *Binder, qn: ast.QualifiedName, result: Lookup) Error {
         return switch (result) {
-            .no_catalog => b.d.failHint(.binding, "catalog \"{s}\" does not exist", .{qn.catalog.?.value}, "the only catalog is scratchdb", .{}),
+            .no_catalog => b.d.failHint(.binding, "catalog \"{s}\" does not exist", .{if (qn.catalog) |c| c.value else b.default_catalog orelse main_catalog}, "ATTACH adds catalogs", .{}),
+            .ambiguous => b.ambiguous(qn),
             .no_schema => b.d.fail(.binding, "schema \"{s}\" does not exist", .{if (qn.schema) |sc| sc.value else "public"}),
             else => b.d.fail(.binding, "table \"{s}\" does not exist", .{try qualifiedText(b.arena, qn)}),
         };
+    }
+
+    /// The error for `x.name` where `x` is a schema and a catalog
+    /// (design D4 of attach).
+    fn ambiguous(b: *Binder, qn: ast.QualifiedName) Error {
+        const x = if (qn.schema) |sc| sc.value else qn.name.value;
+        return b.d.failHint(.binding, "\"{s}\" is ambiguous: a schema and a catalog", .{x}, "write {s}.{s}.{s} for the schema or {s}.public.{s} for the catalog", .{ b.default_catalog orelse main_catalog, x, qn.name.value, x, qn.name.value });
     }
 
     fn typeOf(b: *Binder, tn: ast.TypeName) Error!SqlType {
@@ -2551,6 +2579,7 @@ const Binder = struct {
         var default_alias: ?[]const u8 = null;
         // The schema of a table or view (design D3 of schemas-and-views).
         var schema_name: ?[]const u8 = null;
+        var catalog_name: ?[]const u8 = null;
         var virtual: ?usize = null;
         table_ref: switch (ref.kind) {
             .values => |v| {
@@ -2588,11 +2617,15 @@ const Binder = struct {
                 const entry = cte orelse {
                     // A table or view, if no CTE has the name (design D4 of
                     // in-memory-tables, D3 of schemas-and-views).
-                    const in_scratchdb = if (qn.catalog) |c| std.ascii.eqlIgnoreCase(c.value, "scratchdb") else true;
-                    if (in_scratchdb) {
+                    {
+                        // A view of this name being bound (the name read as
+                        // a schema and as a catalog, before any lookup).
+                        const default = b.default_catalog orelse main_catalog;
+                        const catalog_ref = if (qn.catalog) |c| c.value else default;
                         const schema_ref = if (qn.schema) |sc| sc.value else "public";
                         for (b.expanding.items) |k| {
-                            if (k.matches(schema_ref, n.value)) return b.d.fail(.binding, "view \"{s}\" refers to itself", .{try viewDisplay(b.arena, k.schema, k.name)});
+                            const as_catalog = qn.catalog == null and qn.schema != null and k.matches(schema_ref, "public", n.value);
+                            if (k.matches(catalog_ref, schema_ref, n.value) or as_catalog) return b.d.fail(.binding, "view \"{s}\" refers to itself", .{try viewDisplay(b.arena, k.schema, k.name)});
                         }
                     }
                     const found = try b.lookup(qn);
@@ -2605,6 +2638,7 @@ const Binder = struct {
                             }
                             default_alias = n.value;
                             schema_name = info.schema;
+                            catalog_name = info.catalog;
                             break :table_ref;
                         },
                         .view => |info| {
@@ -2616,6 +2650,7 @@ const Binder = struct {
                             }
                             default_alias = n.value;
                             schema_name = info.schema;
+                            catalog_name = info.catalog;
                             break :table_ref;
                         },
                         .missing => if (qn.schema == null) for (b.later_ctes) |later| {
@@ -2694,7 +2729,8 @@ const Binder = struct {
         for (ref.columns, 0..) |c, i| names.items[i] = c.value;
         const columns = try b.arena.alloc(ScopeColumn, names.items.len);
         const schema: ?[]const u8 = if (ref.alias == null) schema_name else null;
-        for (columns, names.items, column_types.items[hidden..], 0..) |*c, n, t, i| c.* = .{ .name = n, .qualifier = alias, .schema = schema, .type = t, .index = @intCast(hidden + i) };
+        const catalog: ?[]const u8 = if (ref.alias == null) catalog_name else null;
+        for (columns, names.items, column_types.items[hidden..], 0..) |*c, n, t, i| c.* = .{ .name = n, .qualifier = alias, .schema = schema, .catalog = catalog, .type = t, .index = @intCast(hidden + i) };
         for (unsupported.items) |u| columns[u.index].unsupported = u.type;
         if (virtual) |i| columns[i].virtual = true;
         return .{ .source = source, .columns = columns, .types = column_types.items, .lateral = lateral };
@@ -2731,8 +2767,13 @@ const Binder = struct {
             error.SyntaxError => return b.d.fail(.internal, "the query of view \"{s}\" does not parse: {s}", .{ display, failure.message }),
         };
         b.text = combined;
-        try b.expanding.append(b.arena, .{ .schema = info.schema, .name = info.name });
+        try b.expanding.append(b.arena, .{ .catalog = info.catalog, .schema = info.schema, .name = info.name });
         defer _ = b.expanding.pop();
+        // The view's names resolve in its own catalog (design D4 of
+        // attach).
+        const saved_catalog = b.default_catalog;
+        defer b.default_catalog = saved_catalog;
+        b.default_catalog = if (std.ascii.eqlIgnoreCase(info.catalog, main_catalog)) null else info.catalog;
         const inner = b.isolatedQuery(q) catch |err| {
             if (err == error.Sql and (b.d.category == .binding or b.d.category == .type)) try b.d.prefix("view \"{s}\": ", .{display});
             return err;
@@ -2800,10 +2841,10 @@ const Binder = struct {
     /// `CREATE VIEW` (design D5): the query bound on its own, with the
     /// view's own name on `expanding`, its column list applied and its
     /// column names checked.
-    fn createView(b: *Binder, cv: ast.CreateView, schema: []const u8) Error!ViewDef {
+    fn createView(b: *Binder, cv: ast.CreateView, catalog: []const u8, schema: []const u8) Error!ViewDef {
         const name = cv.name.name.value;
         const display = try viewDisplay(b.arena, schema, name);
-        try b.expanding.append(b.arena, .{ .schema = schema, .name = name });
+        try b.expanding.append(b.arena, .{ .catalog = catalog, .schema = schema, .name = name });
         const names = try b.arena.alloc([]const u8, cv.columns.len);
         for (names, cv.columns) |*o, c| o.* = c.value;
         const q = try b.renameColumns(try b.isolatedQuery(cv.query), names, display);
@@ -3077,7 +3118,7 @@ const Binder = struct {
             const cs = c.schema orelse return false;
             if (!std.ascii.eqlIgnoreCase(cs, sc.value)) return false;
         }
-        if (ref.catalog) |cat| if (!std.ascii.eqlIgnoreCase(cat.value, "scratchdb")) return false;
+        if (ref.catalog) |cat| if (!std.ascii.eqlIgnoreCase(cat.value, c.catalog orelse return false)) return false;
         return true;
     }
 

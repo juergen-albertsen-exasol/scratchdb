@@ -127,7 +127,7 @@ flowchart TD
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
 | `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, rows appended to the Parquet writer) | SQL text, sessions |
 | `storage` | The data directory (`directory.zig`: setting it up in a safe order, the `flock` on `scratchdb.lock`, the format marker), the write-ahead log (`log.zig`: framing, appending with `fsync`, cutting back a failed write, reading records and telling a torn tail from damage), the difference between two snapshots (`changes.zig`), the encoding of types, definitions and row chunks (`encoding.zig`), replay into a snapshot at startup (`replay.zig`), checkpoints (`checkpoint.zig`: writing and restoring the catalog), the catalog file (`catalog_file.zig`) and tables as Iceberg tables (`tables.zig`: writing new rows as a data file and a version, loading them back, settling interrupted checkpoints) | SQL, sessions, plans (snapshots and tables come from `exec`, Iceberg tables from `iceberg`) |
-| `session` | `Database` (allocator, I/O, extensions, zones, default settings, the catalog's current snapshot, the lock, the data directory if one was opened) and `Session` (its settings, its open transaction, `execute`); transactions (`transaction.zig`); `SET`/`SHOW`/`RESET` (`settings.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
+| `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` (`settings.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode (the only platform code there) | engine internals |
 | `extension` | The C boundary to extensions (`abi`: function table, Arrow C Data Interface) and the Zig wrapper extension authors use | the engine (a leaf like `types`) |
 | `slt` | The `.slt` parser, a small regex matcher for error expectations, the runner | engine internals (uses the public `scratchdb` module) |
@@ -488,9 +488,10 @@ per-file summary (values, NULLs, bytes, bounds) feeding the manifest.
 Tables live in memory; with a data directory every commit is also
 written to its write-ahead log and replayed when the database is opened
 again (see "Data directory" below). The catalog
-(`exec/catalog.zig`), shared by all sessions of the database, is the one
-catalog `scratchdb`: a list of schemas, starting with `public` (which
-cannot be dropped). A schema holds tables and views in one namespace
+(`exec/catalog.zig`), shared by all sessions of the database, is the
+main catalog `scratchdb` or one that `ATTACH` added (see "Catalogs"
+below): a list of schemas, starting with `public` (which cannot be
+dropped). A schema holds tables and views in one namespace
 (names case-insensitive, spelling kept). A `Table` (`exec/table.zig`) has
 columns, defaults kept as SQL text, and `PRIMARY KEY`/`UNIQUE` keys with
 a hash index each; a `View` has its query's text and its column list.
@@ -498,13 +499,14 @@ a hash index each; a `View` has its query's text and its column list.
 The catalog is a `Snapshot`: an immutable, reference-counted value of all
 schemas, and per schema its entries, each a table with the `Version` of
 its rows, or a view. A change builds a new snapshot that shares every
-schema it leaves alone (copy-on-write); `Database.current` is the last
-committed one. A transaction (`session/transaction.zig`) keeps the
-snapshot it began on (`base`) and its own working snapshot (`work`).
+schema it leaves alone (copy-on-write); each catalog's `current` is its
+last committed one. A transaction (`session/transaction.zig`) keeps, per
+catalog it uses, the snapshot it began on (`base`) and its own working
+snapshot (`work`).
 
 ```mermaid
 flowchart LR
-    current[Database.current<br/>Snapshot] --> public[Schema<br/>public]
+    current[Catalog.current<br/>Snapshot] --> public[Schema<br/>public]
     current --> other[Schema<br/>sales, ...]
     work[a transaction's work<br/>Snapshot] --> public2[Schema<br/>public, copied]
     work --> other
@@ -551,9 +553,11 @@ flowchart LR
   The private keys are then checked against the committed indexes (a
   duplicate is a `constraint` failure) and added to them.
 - **Names.** The session resolves a name through `Env.tables`: an
-  unknown catalog or schema, a table (its version retained) or a view
-  (its text copied into the statement). Unqualified names mean `public`,
-  after the CTEs in scope; qualified ones never mean a CTE.
+  unknown catalog or schema, an ambiguous one, a table (its version
+  retained) or a view (its text copied into the statement). Unqualified
+  names mean `public` of the default catalog (`scratchdb`, or a view's
+  own catalog inside its query), after the CTEs in scope; qualified ones
+  never mean a CTE.
 - **Views are bound at each use.** A view reference parses the view's
   text after the statement's text (padded with spaces, so spans stay
   offsets into the plan's text, which grows by it), binds it as a query of
@@ -646,6 +650,35 @@ flowchart LR
   (or a second database in the same process) out; the lock file names
   the holder's process id for the error message.
 
+## Catalogs
+
+A database has the main catalog `scratchdb` (in memory, or over the data
+directory it was opened with) and the data directories `ATTACH` added
+(`session/catalogs.zig`):
+
+```mermaid
+flowchart LR
+    db[Database] --> main[Catalog scratchdb<br/>current, next_id,<br/>directory?]
+    db --> att[attached: Catalog o, ...<br/>current, next_id, directory]
+    tx[Transaction] --> p0[Part scratchdb<br/>base, work]
+    tx --> p1[Part o<br/>base, work]
+    p0 --> main
+    p1 --> att
+```
+
+- **Each catalog is a data directory of its own**: its own snapshot,
+  identities, write-ahead log, checkpoints and lock. Commits and
+  checkpoints work per catalog; `CHECKPOINT` covers all of them.
+- **Parts.** A transaction takes a catalog's snapshot at its first use
+  of the catalog (the main one at `BEGIN`), and may change only one
+  catalog, so a commit is one log record in one directory.
+- **Names.** `c.s.t` names a catalog, `x.t` a schema of the default
+  catalog or else catalog `x`'s `public`, `t` the default catalog's
+  `public`; a view's query reads its own catalog.
+- **`ATTACH` and `DETACH`** act at once, outside transactions. A detached
+  catalog stays alive while transactions hold it; one that changed it
+  fails at `COMMIT`.
+
 ## Memory and lifetimes
 
 | Memory | Allocator | Lives until |
@@ -718,7 +751,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 10.2.2.3–10.3 | Cleanup, `ATTACH`, DML | `storage` removes files no kept snapshot needs and expires snapshots; `ATTACH` opens further data directories as catalogs beside `scratchdb`; `UPDATE`/`DELETE` rewrite data files; table segments become a cache of Parquet data |
+| 10.3 | DML | `UPDATE`/`DELETE` rewrite data files; table segments become a cache of Parquet data |
 | 12 | Settings and introspection | more settings in `session/settings.zig` (`SET GLOBAL`, `SHOW ALL`), system table functions, through `session` |
 | 13–14 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
 | 15 | Parallel execution | threads run whole pipelines over chunks (morsels) of a source (a table's segments are natural morsels); the operators that collect their input keep per-thread state and merge it; the catalog, registries and the accounting allocator are shared by threads |

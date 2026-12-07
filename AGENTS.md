@@ -280,7 +280,7 @@ src/fs/               # file access: positional reads of byte ranges, glob match
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
 src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink, and the sink of `COPY TO` (CSV, JSON, Parquet) (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes and rows, replay at startup, checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
-src/session/          # Database (with the catalog's current snapshot, the lock and the data directory), Session, Result, diagnostics, accounting allocator, transactions, extension loader, settings (SET/SHOW/RESET), the operating system's time zone (imports: all above)
+src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator, transactions, extension loader, settings (SET/SHOW/RESET), the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
@@ -1185,7 +1185,8 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    only in their statements (`Parser.create`, `Parser.drop`). A table or
    view referenced without an alias gives its `ScopeColumn`s its schema's
    name (`ScopeColumn.schema`), which `qualifierMatches` checks for a
-   schema-qualified reference (and the catalog against `scratchdb`);
+   schema-qualified reference (and `ScopeColumn.catalog` for a
+   catalog-qualified one);
    `FROM t, s.t` is allowed, as tables of different schemas
    (`collectAliases`). `CREATE SCHEMA`, `DROP SCHEMA`, `DROP VIEW` and
    `DROP TABLE` are not bound (`session.zig`: `createSchema`, `dropSchema`,
@@ -1206,8 +1207,8 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    values are immutable and reference counted (`Snapshot` → `Schema`, with
    an `id` that copies keep → `Entry`); every change builds a new
    snapshot that shares what it does not change (`Snapshot.with`,
-   `withEntry`, `Schema.with`). `Database.current` is the last committed
-   snapshot (made on first use). `Session.execute` holds `Database.lock`
+   `withEntry`, `Schema.with`). Each catalog's `Catalog.current` is its
+   last committed snapshot (made on first use; item 16). `Session.execute` holds `Database.lock`
    (`std.Io.Mutex`) for the whole statement, so statements of one
    database run one at a time and plain reference counts suffice; results
    are freed outside it (the accounting allocator counts atomically).
@@ -1215,12 +1216,16 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    nor are `SET`/`RESET`/`SHOW`/`LOAD`, which stay outside transactions.
    Every other statement runs in `Session.transaction` or, without one,
    in a `Transaction` of its own that commits at its end (autocommit). A
-   `Transaction` holds `base` (the current snapshot at `BEGIN`), `work`
-   (base plus its changes, which every statement reads and replaces),
+   `Transaction` holds per catalog it uses a `Part` (allocated, so its
+   address is stable): `base` (the catalog's current snapshot at the
+   part's first use; the main catalog's at `BEGIN`) and `work` (base plus
+   its changes, which every statement reads and replaces); and it holds
    its private key indexes, and `now`, the clock at its start, which the
-   binder's `Env.now` takes. A failed statement puts back the `work` it
-   started with (`mark`/`restore`) and `Insert.undoKeys` takes its keys
-   out. `commit`: nothing changed, nothing to do; `base` still current,
+   binder's `Env.now` takes. A failed statement puts back every part's
+   `work` it started with (`mark`/`restore`; parts it began go back to
+   their base) and `Insert.undoKeys` takes its keys out. Only one part
+   may change (`writable`, checked before each write: `execution`).
+   `commit` works on that part (`changedPart`): nothing changed, nothing to do; `base` still current,
    `work` becomes current as it is; otherwise `catalog.merge` compares
    `base` with `work` (schemas by `id`, entries by name: created,
    dropped, replaced, or the same table with a new version: rows
@@ -1323,6 +1328,29 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    stored (`removeTable`) and `restore` everything under `tables/` the
    catalog file does not list (`removeUnlisted`, also without a catalog
    file).
+16. Attached catalogs (`catalog`, `session/catalogs.zig`, change
+   `attach`): `Database.main` is the main catalog `scratchdb` (a
+   `Catalog` inside the `Database`), `Database.attached` the ones `ATTACH`
+   opened (allocated, reference counted: the database and every
+   transaction part hold one). A `Catalog` has `current`, `next_id`, a
+   `directory` and `detached`; commit, checkpoints (`CHECKPOINT [name]`:
+   all, or one) and close work per catalog. `ATTACH`/`DETACH` are not
+   bound and run outside transactions (`Database.attach`, `detach`):
+   `ATTACH` checks the name (`catalogs.defaultName` without `AS`) and
+   compares the real path with the open directories before
+   `storage.Directory.open`; `DETACH` checkpoints, closes the directory
+   (releasing the lock) and sets `detached`, so a transaction that
+   changed it fails at `COMMIT` with `conflict`. Names resolve in
+   `session.zig`'s `resolveName` (used by `Held.find` and `targetOf`
+   for DDL): `c.s.n` in catalog `c`; `x.n` in schema `x` of the default
+   catalog, else catalog `x`'s `public`, both: `ambiguous`; `n` in the
+   default catalog's `public`. The default catalog is
+   `ObjectName.default_catalog`: null (main), or the view's catalog
+   while `Binder.viewQuery` (and `bindCreateView`) binds its text
+   (`Binder.default_catalog`). `catalogPart` looks a name up among the
+   transaction's parts first, so a transaction keeps reading a catalog
+   detached under it. `TableInfo`/`ViewInfo` carry the catalog's name;
+   `ViewKey` compares catalog, schema and name.
 
 Pitfalls:
 

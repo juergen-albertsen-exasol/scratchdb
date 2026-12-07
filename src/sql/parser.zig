@@ -71,7 +71,7 @@ const reserved = [_][]const u8{
 /// Statements and clauses later roadmap steps add; reported as "not
 /// supported yet" rather than as a bare syntax error.
 const later_statements = [_][]const u8{
-    "create", "insert", "update", "delete", "drop", "alter", "describe", "explain", "attach",
+    "create", "insert", "update", "delete", "drop", "alter", "describe", "explain",
 };
 /// Words that open a transaction option after `BEGIN`/`START TRANSACTION`.
 const transaction_options = [_][]const u8{ "isolation", "read", "deferrable", "not" };
@@ -186,9 +186,12 @@ const Parser = struct {
         if (p.isKeyword(first, "load")) return .{ .load = try p.load() };
         if (p.isKeyword(first, "checkpoint")) {
             _ = p.advance();
+            const n = if (p.peek().kind == .eof) null else try p.name();
             if (p.peek().kind != .eof) return p.unexpected();
-            return .{ .checkpoint = .{ .start = first.start, .end = first.end } };
+            return .{ .checkpoint = .{ .name = n, .span = .{ .start = first.start, .end = p.previousEnd() } } };
         }
+        if (p.isKeyword(first, "attach")) return .{ .attach = try p.attach() };
+        if (p.isKeyword(first, "detach")) return .{ .detach = try p.detach() };
         if (p.isKeyword(first, "set")) return .{ .set = try p.set() };
         if (p.isKeyword(first, "show")) return .{ .show = try p.settingStatement() };
         if (p.isKeyword(first, "reset")) return .{ .reset = try p.settingStatement() };
@@ -312,6 +315,38 @@ const Parser = struct {
         _ = p.advance();
         if (p.peek().kind != .eof) return p.unexpected();
         return .{ .path = try tokenizer.unquote(p.arena, token.text(p.source)), .span = .{ .start = first.start, .end = token.end } };
+    }
+
+    /// `ATTACH [DATABASE] [IF NOT EXISTS] 'path' [AS name]` (design D1 of
+    /// attach).
+    fn attach(p: *Parser) Error!ast.Attach {
+        const first = p.advance();
+        _ = p.eatKeyword("database");
+        const if_not_exists = p.ifExists(true);
+        const token = p.peek();
+        if (token.kind != .string) {
+            return p.fail(token.start, "ATTACH takes the data directory's path in single quotes, e.g. ATTACH 'sales' AS sales", .{});
+        }
+        _ = p.advance();
+        const n = if (p.eatKeyword("as")) try p.name() else null;
+        if (p.peek().kind != .eof) return p.unexpected();
+        return .{
+            .path = try tokenizer.unquote(p.arena, token.text(p.source)),
+            .name = n,
+            .if_not_exists = if_not_exists,
+            .span = .{ .start = first.start, .end = p.previousEnd() },
+        };
+    }
+
+    /// `DETACH [DATABASE] [IF EXISTS] name`.
+    fn detach(p: *Parser) Error!ast.Detach {
+        const first = p.advance();
+        // `DETACH database` detaches a catalog named `database`.
+        if (p.atKeyword("database") and p.peekAt(1).kind != .eof) _ = p.advance();
+        const if_exists = p.ifExists(false);
+        const n = try p.name();
+        if (p.peek().kind != .eof) return p.unexpected();
+        return .{ .name = n, .if_exists = if_exists, .span = .{ .start = first.start, .end = p.previousEnd() } };
     }
 
     /// `COPY { name | (query) } TO 'path' [[WITH] (option [value], ...)]`
@@ -3146,7 +3181,12 @@ test "CHECKPOINT statements" {
     for ([_][]const u8{ "CHECKPOINT", "checkpoint", " Checkpoint " }) |source| {
         try testing.expectEqual(std.meta.Tag(ast.Statement).checkpoint, std.meta.activeTag(try parse(arena, source, &failure)));
     }
-    try expectSyntaxError("CHECKPOINT now", "syntax error at or near \"now\"");
+    try expectSyntaxError("CHECKPOINT now later", "syntax error at or near \"later\"");
+    {
+        const st = try parse(arena, "CHECKPOINT sales", &failure);
+        try testing.expectEqualStrings("sales", st.checkpoint.name.?.value);
+        try testing.expectError(error.SyntaxError, parse(arena, "CHECKPOINT a b", &failure));
+    }
     // `checkpoint` is not reserved: it stays a column name.
     const s = try parseSelect(arena, "SELECT checkpoint FROM (VALUES (1)) AS t(checkpoint)");
     try testing.expectEqualStrings("checkpoint", s.items[0].expr.expr.kind.column.name.value);
@@ -3902,4 +3942,39 @@ test "ORDER BY inside calls and WITHIN GROUP (design D5 of ordered-aggregates)" 
     try expectSyntaxError("SELECT f(ORDER BY x) FROM t", "syntax error at or near \"ORDER\"");
     try expectSyntaxError("SELECT f(x) WITHIN GROUP (x) FROM t", "syntax error at or near \"x\"");
     try expectSyntaxError("SELECT f(x ORDER BY) FROM t", "syntax error at or near \")\"");
+}
+
+test "ATTACH and DETACH statements" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var failure: Failure = .{};
+    {
+        const st = try parse(arena, "ATTACH DATABASE IF NOT EXISTS 'it''s/dir' AS \"Sales\"", &failure);
+        try testing.expectEqualStrings("it's/dir", st.attach.path);
+        try testing.expectEqualStrings("Sales", st.attach.name.?.value);
+        try testing.expect(st.attach.if_not_exists);
+    }
+    {
+        const st = try parse(arena, "attach 'x'", &failure);
+        try testing.expect(st.attach.name == null);
+        try testing.expect(!st.attach.if_not_exists);
+    }
+    try testing.expectError(error.SyntaxError, parse(arena, "ATTACH x", &failure));
+    try testing.expectStringStartsWith(failure.message, "ATTACH takes");
+    try testing.expectError(error.SyntaxError, parse(arena, "ATTACH 'x' AS y z", &failure));
+    {
+        const st = try parse(arena, "DETACH DATABASE IF EXISTS o", &failure);
+        try testing.expectEqualStrings("o", st.detach.name.value);
+        try testing.expect(st.detach.if_exists);
+    }
+    {
+        // A catalog named `database`.
+        const st = try parse(arena, "DETACH database", &failure);
+        try testing.expectEqualStrings("database", st.detach.name.value);
+    }
+    try testing.expectError(error.SyntaxError, parse(arena, "DETACH", &failure));
+    // Neither word is reserved.
+    const s = try parseSelect(arena, "SELECT attach, detach FROM (VALUES (1, 2)) AS t(attach, detach)");
+    try testing.expectEqualStrings("detach", s.items[1].expr.expr.kind.column.name.value);
 }

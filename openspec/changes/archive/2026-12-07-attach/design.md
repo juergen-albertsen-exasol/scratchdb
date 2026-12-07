@@ -207,6 +207,21 @@ A table's name in conflict and key messages stays without its catalog.
   released at `DETACH`.
 - Parser tests for the statements.
 
+### D12. What implementation revealed
+
+- Transaction parts are allocated one by one (`ArrayList(*Part)`). A
+  statement's lookups add parts while earlier ones are in use (`CREATE
+  TABLE o.t AS SELECT ... FROM t` binds its query after resolving `o`),
+  so pointers into a growing list would dangle.
+- `Snapshot.resolve` (catalog and schema) is gone. The session resolves
+  the catalog (`resolveName`) and asks that catalog's snapshot for the
+  schema.
+- `CHECKPOINT now` used to be a syntax error and is now `CHECKPOINT` of
+  a catalog named `now` (`binding`: does not exist). The
+  `checkpoints.slt` record moved to `CHECKPOINT now later`.
+- SQL logic tests need `control substitution on` for `$__TEST_DIR__`
+  in SQL (only `load` lines substitute without it).
+
 ## Risks / Trade-offs
 
 - **Reads per catalog as of first use**: a transaction that reads `o`

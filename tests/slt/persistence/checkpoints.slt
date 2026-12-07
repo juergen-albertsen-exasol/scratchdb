@@ -7,7 +7,11 @@ CHECKPOINT
 statement ok
 checkpoint
 
-statement error Error \[syntax\]: syntax error at or near "now"
+statement error Error \[syntax\]: syntax error at or near "later"
+CHECKPOINT now later
+
+# A name is a catalog's (design D8 of attach).
+statement error Error \[binding\]: catalog "now" does not exist
 CHECKPOINT now
 
 # `checkpoint` is no reserved word.

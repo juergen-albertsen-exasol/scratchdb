@@ -473,6 +473,29 @@ pub const Query = struct {
 };
 
 /// `LOAD '<path>'`: loads an extension file (extensions spec).
+/// `CHECKPOINT [name]`: without a name every catalog.
+pub const Checkpoint = struct {
+    name: ?Name,
+    span: Span,
+};
+
+/// `ATTACH [DATABASE] [IF NOT EXISTS] 'path' [AS name]` (design D1 of
+/// attach).
+pub const Attach = struct {
+    /// The path as written (quotes removed).
+    path: []const u8,
+    name: ?Name,
+    if_not_exists: bool,
+    span: Span,
+};
+
+/// `DETACH [DATABASE] [IF EXISTS] name`.
+pub const Detach = struct {
+    name: Name,
+    if_exists: bool,
+    span: Span,
+};
+
 pub const Load = struct {
     /// The path as written (quotes removed).
     path: []const u8,
@@ -599,8 +622,10 @@ pub const DropView = struct {
 pub const Statement = union(enum) {
     query: Query,
     load: Load,
-    /// `CHECKPOINT` (design D11 of checkpoints).
-    checkpoint: Span,
+    /// `CHECKPOINT [name]` (design D11 of checkpoints, D8 of attach).
+    checkpoint: Checkpoint,
+    attach: Attach,
+    detach: Detach,
     set: Set,
     show: SettingName,
     reset: SettingName,

@@ -166,6 +166,23 @@ belongs to scratchdb.
 CHECKPOINT;
 ```
 
+Further data directories can be attached as catalogs beside the main one,
+`scratchdb`, also to a database in memory. Each keeps its own log,
+checkpoints and lock; attachments last until `DETACH` or the end of the
+process.
+
+```sql
+ATTACH 'archive-db' AS archive;              -- created if missing
+CREATE TABLE archive.orders AS SELECT * FROM orders WHERE year < 2020;
+SELECT count(*) FROM archive.public.orders;  -- catalog.schema.table
+CHECKPOINT archive;                          -- CHECKPOINT alone: every catalog
+DETACH archive;
+```
+
+`x.t` means schema `x` of `scratchdb` if there is one, else table `t` in
+schema `public` of catalog `x`. A view's query reads its own catalog. A
+transaction reads every catalog but writes to only one.
+
 `CREATE TABLE` declares columns with `NOT NULL`,
 `DEFAULT <expr>` (evaluated by each `INSERT`, so `DEFAULT now()` gives the
 inserting statement's time), `PRIMARY KEY` and `UNIQUE` (also over several

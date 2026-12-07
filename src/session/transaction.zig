@@ -1,5 +1,6 @@
-//! A transaction (design D2 of transactions): the snapshot it began on
-//! (`base`), its own snapshot with its changes (`work`), the private
+//! A transaction (design D2 of transactions): per catalog it uses (design
+//! D6 of attach) the snapshot it began on (`base`) and its own snapshot
+//! with its changes (`work`), the private
 //! indexes of the keys it inserted into committed tables, and the clock at
 //! its start. Every statement reads and writes `work`; outside an explicit
 //! transaction a statement runs in a transaction of its own (autocommit).
@@ -17,6 +18,7 @@ const catalog = exec.catalog;
 const Snapshot = catalog.Snapshot;
 const Table = exec.table.Table;
 const GroupTable = exec.hash.GroupTable;
+const Catalog = @import("catalogs.zig").Catalog;
 
 /// One index per key of a committed table: the keys this transaction
 /// inserted into it (design D4 of transactions).
@@ -62,23 +64,84 @@ pub const Commit = struct {
     }
 };
 
-pub const Transaction = struct {
-    gpa: std.mem.Allocator,
-    /// The database's current snapshot when the transaction began.
+/// What a transaction holds of one catalog (design D6 of attach).
+pub const Part = struct {
+    /// Retained.
+    catalog: *Catalog,
+    /// The catalog's committed snapshot at the part's first use.
     base: *Snapshot,
     /// `base` and this transaction's changes.
     work: *Snapshot,
+
+    pub fn changed(p: *const Part) bool {
+        return p.work != p.base;
+    }
+};
+
+/// What a statement goes back to when it fails: every part's working
+/// snapshot when it started (retained).
+pub const StatementMark = struct {
+    works: []*Snapshot,
+};
+
+pub const Transaction = struct {
+    gpa: std.mem.Allocator,
+    /// The main catalog's part first, then the attached catalogs' in the
+    /// order of first use (design D6 of attach). Each allocated, so a
+    /// part's address stays valid while later ones are added.
+    parts: std.ArrayList(*Part) = .empty,
     keys: std.ArrayList(PrivateKeys) = .empty,
     /// The clock when the transaction began, in microseconds (design D7).
     now: i64,
 
-    /// A transaction on `current` (retained), begun at `now`.
-    pub fn begin(gpa: std.mem.Allocator, current: *Snapshot, now: i64) error{OutOfMemory}!*Transaction {
+    /// A transaction on the main catalog `main`, begun at `now`.
+    pub fn begin(gpa: std.mem.Allocator, main_catalog: *Catalog, now: i64) error{OutOfMemory}!*Transaction {
         const tx = try gpa.create(Transaction);
-        current.retain();
-        current.retain();
-        tx.* = .{ .gpa = gpa, .base = current, .work = current, .now = now };
+        tx.* = .{ .gpa = gpa, .now = now };
+        errdefer tx.rollback();
+        _ = try tx.part(main_catalog);
         return tx;
+    }
+
+    /// The part of `c`, made on its first use from its committed snapshot.
+    pub fn part(tx: *Transaction, c: *Catalog) error{OutOfMemory}!*Part {
+        for (tx.parts.items) |p| if (p.catalog == c) return p;
+        const current = try c.snapshot(tx.gpa);
+        try tx.parts.ensureUnusedCapacity(tx.gpa, 1);
+        const p = try tx.gpa.create(Part);
+        p.* = .{ .catalog = c, .base = current, .work = current };
+        tx.parts.appendAssumeCapacity(p);
+        current.retain();
+        current.retain();
+        c.retain();
+        return p;
+    }
+
+    /// The part of the catalog named `name` that this transaction uses
+    /// already, also when it was detached since.
+    pub fn partNamed(tx: *Transaction, name: []const u8) ?*Part {
+        for (tx.parts.items) |p| if (std.ascii.eqlIgnoreCase(p.catalog.name, name)) return p;
+        return null;
+    }
+
+    /// The main catalog's part.
+    pub fn main(tx: *Transaction) *Part {
+        return tx.parts.items[0];
+    }
+
+    /// Fails unless `p` may be written: a transaction writes to one
+    /// catalog only (design D6 of attach).
+    pub fn writable(tx: *Transaction, p: *const Part, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+        for (tx.parts.items) |other| {
+            if (other.catalog == p.catalog or !other.changed()) continue;
+            return d.failHint(.execution, "a transaction can write to one catalog only: it has written to \"{s}\" already", .{other.catalog.name}, "COMMIT first, then write to \"{s}\" in a new transaction", .{p.catalog.name});
+        }
+    }
+
+    /// The part with changes, if any (at most one).
+    pub fn changedPart(tx: *Transaction) ?*Part {
+        for (tx.parts.items) |p| if (p.changed()) return p;
+        return null;
     }
 
     /// Discards every change and frees the transaction.
@@ -86,8 +149,13 @@ pub const Transaction = struct {
         const gpa = tx.gpa;
         for (tx.keys.items) |*k| freeKeys(gpa, k);
         tx.keys.deinit(gpa);
-        tx.work.release(gpa);
-        tx.base.release(gpa);
+        for (tx.parts.items) |p| {
+            p.work.release(gpa);
+            p.base.release(gpa);
+            p.catalog.release(gpa);
+            gpa.destroy(p);
+        }
+        tx.parts.deinit(gpa);
         gpa.destroy(tx);
     }
 
@@ -98,23 +166,42 @@ pub const Transaction = struct {
         k.table.release(gpa);
     }
 
-    /// Makes `next` (owned by the caller until now) the working snapshot.
-    pub fn setWork(tx: *Transaction, next: *Snapshot) void {
-        tx.work.release(tx.gpa);
-        tx.work = next;
+    /// Makes `next` (owned by the caller until now) `p`'s working snapshot.
+    pub fn setWork(tx: *Transaction, p: *Part, next: *Snapshot) void {
+        p.work.release(tx.gpa);
+        p.work = next;
     }
 
-    /// What a failed statement goes back to: the working snapshot when it
-    /// started (retained).
-    pub fn mark(tx: *Transaction) *Snapshot {
-        tx.work.retain();
-        return tx.work;
+    /// What a failed statement goes back to (`restore`, or `forget` when
+    /// it succeeded).
+    pub fn mark(tx: *Transaction) error{OutOfMemory}!StatementMark {
+        const works = try tx.gpa.alloc(*Snapshot, tx.parts.items.len);
+        for (works, tx.parts.items) |*w, p| {
+            p.work.retain();
+            w.* = p.work;
+        }
+        return .{ .works = works };
     }
 
     /// Undoes the statement that started at `m` (design D2: "Failed
-    /// statement"); consumes `m`.
-    pub fn restore(tx: *Transaction, m: *Snapshot) void {
-        tx.setWork(m);
+    /// statement"): parts it began to use go back to their base; consumes
+    /// `m`.
+    pub fn restore(tx: *Transaction, m: StatementMark) void {
+        for (tx.parts.items, 0..) |p, i| {
+            if (i < m.works.len) {
+                tx.setWork(p, m.works[i]);
+            } else {
+                p.base.retain();
+                tx.setWork(p, p.base);
+            }
+        }
+        tx.gpa.free(m.works);
+    }
+
+    /// Releases a mark when its statement succeeded.
+    pub fn forget(tx: *Transaction, m: StatementMark) void {
+        for (m.works) |w| w.release(tx.gpa);
+        tx.gpa.free(m.works);
     }
 
     /// The private indexes for inserts into the committed table `t`, made
@@ -148,15 +235,15 @@ pub const Transaction = struct {
     /// `zone`). Either way the transaction is over afterwards and the
     /// caller frees it with `rollback`, which then discards nothing that
     /// matters.
-    pub fn commit(tx: *Transaction, db_current: *Snapshot, zone: types.Zone, d: *types.Diagnostic) error{ Sql, OutOfMemory }!?Commit {
+    pub fn commit(tx: *Transaction, p: *Part, db_current: *Snapshot, zone: types.Zone, d: *types.Diagnostic) error{ Sql, OutOfMemory }!?Commit {
         const gpa = tx.gpa;
-        if (tx.work == tx.base) return null;
+        if (!p.changed()) return null;
         // Fast path: nothing was committed meanwhile.
         var next: *Snapshot = undefined;
-        if (tx.base == db_current) {
-            next = tx.work;
+        if (p.base == db_current) {
+            next = p.work;
             next.retain();
-        } else switch (try catalog.merge(gpa, tx.base, tx.work, db_current)) {
+        } else switch (try catalog.merge(gpa, p.base, p.work, db_current)) {
             .merged => |m| next = m,
             .conflict => |c| {
                 const name = if (c.schema) |s| (if (std.ascii.eqlIgnoreCase(s, catalog.default_schema)) c.name else try std.fmt.allocPrint(d.arena, "{s}.{s}", .{ s, c.name })) else c.name;
@@ -164,7 +251,7 @@ pub const Transaction = struct {
             },
         }
         errdefer next.release(gpa);
-        const marks = try tx.mergeKeys(zone, d);
+        const marks = try tx.mergeKeys(p, zone, d);
         return .{ .gpa = gpa, .next = next, .marks = marks };
     }
 
@@ -172,10 +259,10 @@ pub const Transaction = struct {
     /// which may have grown since the insert, then adds them all (design
     /// D4). Keys of tables the transaction dropped again are ignored.
     /// Returns what undoes the additions.
-    fn mergeKeys(tx: *Transaction, zone: types.Zone, d: *types.Diagnostic) error{ Sql, OutOfMemory }![]Commit.Mark {
+    fn mergeKeys(tx: *Transaction, p: *const Part, zone: types.Zone, d: *types.Diagnostic) error{ Sql, OutOfMemory }![]Commit.Mark {
         const live = tx.keys.items;
         for (live) |*k| {
-            if (!tx.lists(k.table)) continue;
+            if (!lists(p, k.table)) continue;
             for (k.indexes, k.table.keys) |*private, *key| {
                 if (private.firstIn(&key.index)) |id| {
                     const r = private.row(id);
@@ -187,20 +274,20 @@ pub const Transaction = struct {
         var marks: std.ArrayList(Commit.Mark) = .empty;
         errdefer marks.deinit(tx.gpa);
         for (live) |*k| {
-            if (!tx.lists(k.table)) continue;
+            if (!lists(p, k.table)) continue;
             for (k.table.keys) |*key| try marks.append(tx.gpa, .{ .index = &key.index, .count = key.index.count() });
         }
         errdefer for (marks.items) |m| m.index.truncate(m.count);
         for (live) |*k| {
-            if (!tx.lists(k.table)) continue;
+            if (!lists(p, k.table)) continue;
             for (k.indexes, k.table.keys) |*private, *key| try key.index.addAll(private);
         }
         return marks.toOwnedSlice(tx.gpa);
     }
 
-    /// Whether `work` still lists `t`.
-    fn lists(tx: *const Transaction, t: *const Table) bool {
-        for (tx.work.schemas) |s| {
+    /// Whether `p`'s `work` still lists `t`.
+    fn lists(p: *const Part, t: *const Table) bool {
+        for (p.work.schemas) |s| {
             for (s.entries) |e| if (e == .table and e.table.table == t) return true;
         }
         return false;

@@ -1,0 +1,320 @@
+# spec: openspec/specs/catalog/spec.md — Attaching data directories
+
+control substitution on
+
+# Scenario: Attach and use a data directory
+statement ok
+ATTACH '$__TEST_DIR__/sales' AS sales
+
+statement ok
+CREATE TABLE sales.public.orders (id INTEGER)
+
+statement ok
+INSERT INTO sales.public.orders VALUES (1), (2)
+
+query I
+SELECT count(*) FROM sales.public.orders
+----
+2
+
+# The main catalog has no such table.
+statement error Error \[binding\]: table "orders" does not exist
+SELECT * FROM orders
+
+# Scenario: The name defaults to the directory's name
+statement ok
+ATTACH DATABASE '$__TEST_DIR__/archive/'
+
+statement ok
+CREATE TABLE archive.t (a INTEGER)
+
+# Scenario: Joining catalogs and copying between them
+statement ok
+CREATE TABLE t (id INTEGER, n VARCHAR)
+
+statement ok
+INSERT INTO t VALUES (1, 'a'), (2, 'b')
+
+statement ok
+ATTACH '$__TEST_DIR__/o' AS o
+
+statement ok
+CREATE TABLE o.t AS SELECT * FROM t WHERE id = 2
+
+query TI
+SELECT t.n, x.id FROM t JOIN o.t AS x ON t.id = x.id
+----
+b 2
+
+# Column references may name the catalog.
+query II
+SELECT o.public.t.id, scratchdb.public.t.id FROM o.t, t WHERE o.public.t.id = scratchdb.public.t.id
+----
+2 2
+
+statement error Error \[binding\]: .*o\.public\.t
+SELECT o.public.t.id FROM t
+
+# Scenario: Name taken
+statement ok
+ATTACH '$__TEST_DIR__/a' AS x
+
+statement error Error \[binding\]: catalog "x" already exists
+ATTACH '$__TEST_DIR__/b' AS X
+
+statement ok
+ATTACH IF NOT EXISTS '$__TEST_DIR__/b' AS x
+
+statement error Error \[binding\]: catalog "scratchdb" already exists
+ATTACH '$__TEST_DIR__/c' AS scratchdb
+
+# Scenario: The same directory twice
+statement error Error \[io\]: .*is already attached as "x"
+ATTACH '$__TEST_DIR__/a' AS y
+
+# Scenario: Not a data directory
+statement error Error \[io\]: .*not a scratchdb data directory
+ATTACH 'testdata' AS td
+
+# Scenario: CHECKPOINT with a name
+statement ok
+CHECKPOINT o
+
+statement ok
+CHECKPOINT
+
+statement error Error \[binding\]: catalog "nowhere" does not exist
+CHECKPOINT nowhere
+
+# spec: openspec/specs/catalog/spec.md — Default catalog and schema
+
+# Scenario: Two-part names reach attached catalogs
+query I
+SELECT id FROM o.t
+----
+2
+
+query I
+SELECT id FROM O.Public.T
+----
+2
+
+# `scratchdb.t` is the main catalog's table.
+query T
+SELECT n FROM scratchdb.t
+----
+a
+b
+
+# Scenario: An ambiguous two-part name
+statement ok
+CREATE SCHEMA o
+
+statement error Error \[binding\]: "o" is ambiguous
+SELECT * FROM o.t
+
+statement ok
+DROP SCHEMA o
+
+statement error Error \[binding\]: schema "nowhere" does not exist
+SELECT * FROM nowhere.t
+
+statement error Error \[binding\]: catalog "nowhere" does not exist
+SELECT * FROM nowhere.public.t
+
+# Schemas of attached catalogs.
+statement ok
+CREATE SCHEMA o.s
+
+statement ok
+CREATE TABLE o.s.u AS SELECT 5 AS a
+
+query I
+SELECT a FROM o.s.u
+----
+5
+
+statement error Error \[binding\]: schema "s" does not exist
+SELECT a FROM s.u
+
+statement error Error \[binding\]: schema "s" is not empty
+DROP SCHEMA o.s
+
+statement ok
+DROP SCHEMA o.s CASCADE
+
+statement error Error \[binding\]: catalog "nowhere" does not exist
+CREATE SCHEMA nowhere.s
+
+# Scenario: Names inside a view of an attached catalog
+statement ok
+CREATE TABLE w AS SELECT 'main' AS w
+
+statement ok
+CREATE TABLE o.w AS SELECT 'o' AS w
+
+statement ok
+CREATE VIEW o.v AS SELECT w FROM w
+
+query T
+SELECT w FROM o.v
+----
+o
+
+statement ok
+CREATE VIEW mv AS SELECT w FROM o.v
+
+query T
+SELECT w FROM mv
+----
+o
+
+statement error Error \[binding\]: view "v" refers to itself
+CREATE OR REPLACE VIEW o.v AS SELECT * FROM v
+
+statement ok
+DROP VIEW o.v
+
+statement ok
+DROP TABLE o.w
+
+statement error Error \[binding\]: table "w" does not exist
+DROP TABLE o.w
+
+# spec: openspec/specs/catalog/spec.md — Transactions across catalogs
+
+# Scenario: Writing two catalogs in one transaction
+statement ok
+CREATE TABLE c (a INTEGER)
+
+statement ok
+CREATE TABLE o.c (a INTEGER)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO c VALUES (1)
+
+statement error Error \[execution\]: a transaction can write to one catalog only: it has written to "scratchdb" already
+INSERT INTO o.c VALUES (1)
+
+statement error Error \[execution\]: .*one catalog
+CREATE TABLE o.d (a INTEGER)
+
+# Reading the other catalog is fine.
+query I
+SELECT count(*) FROM o.c
+----
+0
+
+statement ok
+COMMIT
+
+query II
+SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM o.c)
+----
+1 0
+
+# Scenario: Reading two catalogs in one statement
+statement ok
+INSERT INTO o.c SELECT a + 4 FROM c
+
+statement ok
+INSERT INTO c SELECT a FROM o.c
+
+query I
+SELECT a FROM c ORDER BY a
+----
+1
+5
+
+# spec: openspec/specs/catalog/spec.md — Detaching data directories
+
+# Scenario: Detach and attach again
+statement ok
+INSERT INTO o.t VALUES (7, 'z')
+
+statement ok
+DETACH o
+
+statement error Error \[binding\]: catalog "o" does not exist
+SELECT * FROM o.public.t
+
+statement error Error \[binding\]: schema "o" does not exist
+SELECT * FROM o.t
+
+statement ok
+ATTACH '$__TEST_DIR__/o' AS o
+
+query IT
+SELECT id, n FROM o.t ORDER BY id
+----
+2 b
+7 z
+
+# Attached under another name.
+statement ok
+DETACH DATABASE o
+
+statement ok
+ATTACH '$__TEST_DIR__/o' AS other
+
+query I
+SELECT count(*) FROM other.t
+----
+2
+
+# Scenario: Detach errors
+statement error Error \[binding\]: catalog "nowhere" does not exist
+DETACH nowhere
+
+statement ok
+DETACH IF EXISTS nowhere
+
+statement error Error \[binding\]: the main catalog scratchdb cannot be detached
+DETACH scratchdb
+
+# ATTACH and DETACH inside a transaction act at once.
+statement ok
+BEGIN
+
+statement ok
+DETACH other
+
+statement ok
+ROLLBACK
+
+statement error Error \[binding\]: catalog "other" does not exist
+SELECT * FROM other.public.t
+
+# spec: openspec/specs/catalog/spec.md — Attaching data directories
+
+# Scenario: Attached tables survive detaching and restarting
+load $__TEST_DIR__/main
+
+statement ok
+ATTACH '$__TEST_DIR__/kept' AS k
+
+statement ok
+CREATE TABLE k.t (a INTEGER)
+
+statement ok
+INSERT INTO k.t VALUES (1)
+
+restart
+
+statement error Error \[binding\]: schema "k" does not exist
+SELECT * FROM k.t
+
+statement ok
+ATTACH '$__TEST_DIR__/kept' AS k
+
+query I
+SELECT a FROM k.t
+----
+1
+
+# The database's own data directory cannot be attached.
+statement error Error \[io\]: .*is the database's data directory
+ATTACH '$__TEST_DIR__/main' AS m
