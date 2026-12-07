@@ -8,7 +8,7 @@ or `DEFAULT VALUES`, with assignment conversions to the column types and
 defaults evaluated per insert; constraints checked on every insert;
 statements that take effect completely or not at all and read every table
 as of their start; `CREATE TABLE ... AS`; `DROP TABLE`. Tables last as long
-as the process (storing them comes with step 10.2). Schemas and views are
+as the process (storing them comes with step 10.2.1). Schemas and views are
 in `catalog`, transactions in `transactions`; the `DESCRIBE` scenario of
 "Create a table" is still in `openspec/reference/table-storage` (step
 12).

@@ -10,7 +10,7 @@ category `conflict`; failed statements that undo only themselves;
 wrong-state errors; rollback when a session ends; rejected transaction
 options and savepoints; `SET` and `LOAD` outside transactions; sessions of
 one database on several threads, one statement at a time. Commits live in
-memory until step 10.2 makes them durable; `UPDATE`/`DELETE` and their
+memory until step 10.2.1 makes them durable; `UPDATE`/`DELETE` and their
 conflicts come with step 10.3, Flight SQL transactions with step 16.
 ## Requirements
 ### Requirement: Transaction statements

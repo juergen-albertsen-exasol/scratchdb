@@ -32,7 +32,7 @@ flowchart LR
     end
 
     files[(Parquet files<br/>local disk)]
-    datadir[(Data directory<br/>Iceberg tables, WAL,<br/>catalog, settings<br/>step 10.2)]:::planned
+    datadir[(Data directory<br/>Iceberg tables, WAL,<br/>catalog, settings<br/>step 10.2.1)]:::planned
     s3[(Object storage<br/>step 24)]:::planned
 
     user --> cli
@@ -57,7 +57,7 @@ Interfaces are thin: they turn their input into SQL text, call
 `Session.execute`, and present the `Result` or `Failure`. Everything a user
 can do goes through SQL (principle 7 in `AGENTS.md`); interfaces only add
 presentation. The single exception is process bootstrap (data directory,
-ports, config file), decided for steps 10.2 and 16.
+ports, config file), decided for steps 10.2.1 and 16.
 
 ## Modules
 
@@ -474,7 +474,7 @@ per-file summary (values, NULLs, bytes, bounds) feeding the manifest.
 
 ## Tables
 
-Tables live in memory until step 10.2 stores them. The catalog
+Tables live in memory until step 10.2.1 stores them. The catalog
 (`exec/catalog.zig`), shared by all sessions of the database, is the one
 catalog `scratchdb`: a list of schemas, starting with `public` (which
 cannot be dropped). A schema holds tables and views in one namespace
