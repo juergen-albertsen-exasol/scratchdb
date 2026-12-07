@@ -213,9 +213,180 @@ pub const Reader = struct {
     }
 };
 
+/// A writer of the compact protocol (design D6 of copy-to), for the
+/// metadata the Parquet writer produces. Field ids within a struct must
+/// increase; values append to `out`.
+pub const Writer = struct {
+    gpa: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    depth: u8 = 0,
+    /// Last field id per open struct.
+    last_id: [max_depth]i16 = @splat(0),
+
+    pub const WriteError = error{OutOfMemory};
+
+    pub fn init(gpa: std.mem.Allocator, out: *std.ArrayList(u8)) Writer {
+        return .{ .gpa = gpa, .out = out };
+    }
+
+    fn byte(w: *Writer, b: u8) WriteError!void {
+        try w.out.append(w.gpa, b);
+    }
+
+    pub fn varint(w: *Writer, value: u64) WriteError!void {
+        var v = value;
+        while (v >= 0x80) : (v >>= 7) try w.byte(@as(u8, @truncate(v)) | 0x80);
+        try w.byte(@truncate(v));
+    }
+
+    fn zigzag(w: *Writer, v: i64) WriteError!void {
+        try w.varint(@bitCast((v << 1) ^ (v >> 63)));
+    }
+
+    /// Enters a struct (the top level, or after `fieldStruct` or as a list
+    /// element); end it with `endStruct`.
+    pub fn beginStruct(w: *Writer) void {
+        std.debug.assert(w.depth < max_depth);
+        w.last_id[w.depth] = 0;
+        w.depth += 1;
+    }
+
+    pub fn endStruct(w: *Writer) WriteError!void {
+        w.depth -= 1;
+        try w.byte(0);
+    }
+
+    fn fieldHeader(w: *Writer, id: i16, t: Type) WriteError!void {
+        const slot = &w.last_id[w.depth - 1];
+        std.debug.assert(id > slot.*);
+        const delta = id - slot.*;
+        if (delta <= 15) {
+            try w.byte(@as(u8, @intCast(delta)) << 4 | @backingInt(t));
+        } else {
+            try w.byte(@backingInt(t));
+            try w.zigzag(id);
+        }
+        slot.* = id;
+    }
+
+    pub fn fieldI32(w: *Writer, id: i16, v: i32) WriteError!void {
+        try w.fieldHeader(id, .i32);
+        try w.zigzag(v);
+    }
+
+    pub fn fieldI64(w: *Writer, id: i16, v: i64) WriteError!void {
+        try w.fieldHeader(id, .i64);
+        try w.zigzag(v);
+    }
+
+    pub fn fieldI8(w: *Writer, id: i16, v: i8) WriteError!void {
+        try w.fieldHeader(id, .i8);
+        try w.byte(@bitCast(v));
+    }
+
+    pub fn fieldBool(w: *Writer, id: i16, v: bool) WriteError!void {
+        try w.fieldHeader(id, if (v) .bool_true else .bool_false);
+    }
+
+    pub fn fieldBinary(w: *Writer, id: i16, bytes: []const u8) WriteError!void {
+        try w.fieldHeader(id, .binary);
+        try w.binary(bytes);
+    }
+
+    /// A binary value (a list element).
+    pub fn binary(w: *Writer, bytes: []const u8) WriteError!void {
+        try w.varint(bytes.len);
+        try w.out.appendSlice(w.gpa, bytes);
+    }
+
+    /// A field whose value is a struct: writes the header and enters it.
+    pub fn fieldStruct(w: *Writer, id: i16) WriteError!void {
+        try w.fieldHeader(id, .@"struct");
+        w.beginStruct();
+    }
+
+    /// A list field's header; the caller writes `len` elements of type
+    /// `elem` (structs with `beginStruct`/`endStruct`, i32 with `listI32`).
+    pub fn fieldList(w: *Writer, id: i16, elem: Type, len: usize) WriteError!void {
+        try w.fieldHeader(id, .list);
+        if (len < 15) {
+            try w.byte(@as(u8, @intCast(len)) << 4 | @backingInt(elem));
+        } else {
+            try w.byte(0xf0 | @as(u8, @backingInt(elem)));
+            try w.varint(len);
+        }
+    }
+
+    /// An i32 list element.
+    pub fn listI32(w: *Writer, v: i32) WriteError!void {
+        try w.zigzag(v);
+    }
+};
+
 // Tests
 
 const testing = std.testing;
+
+test "the writer's output reads back" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var w: Writer = .init(testing.allocator, &out);
+    w.beginStruct();
+    try w.fieldI32(1, -5);
+    try w.fieldBinary(3, "ab");
+    try w.fieldBool(4, true);
+    try w.fieldBool(5, false);
+    try w.fieldI64(300, std.math.minInt(i64));
+    try w.fieldList(301, .i32, 20);
+    for (0..20) |i| try w.listI32(@intCast(i));
+    try w.fieldList(302, .@"struct", 2);
+    for (0..2) |i| {
+        w.beginStruct();
+        try w.fieldI32(1, @intCast(i));
+        try w.endStruct();
+    }
+    try w.fieldStruct(303);
+    try w.fieldList(1, .binary, 1);
+    try w.binary("x");
+    try w.endStruct();
+    try w.endStruct();
+
+    var r: Reader = .init(out.items);
+    try r.beginStruct();
+    var f = (try r.nextField()).?;
+    try testing.expectEqual(1, f.id);
+    try testing.expectEqual(-5, try r.readI32());
+    f = (try r.nextField()).?;
+    try testing.expectEqual(3, f.id);
+    try testing.expectEqualStrings("ab", try r.readBinary());
+    f = (try r.nextField()).?;
+    try testing.expect(try f.boolean());
+    f = (try r.nextField()).?;
+    try testing.expect(!try f.boolean());
+    f = (try r.nextField()).?;
+    try testing.expectEqual(300, f.id);
+    try testing.expectEqual(std.math.minInt(i64), try r.readI64());
+    f = (try r.nextField()).?;
+    try testing.expectEqual(301, f.id);
+    const l = try r.readList();
+    try testing.expectEqual(20, l.len);
+    for (0..20) |i| try testing.expectEqual(@as(i32, @intCast(i)), try r.readI32());
+    f = (try r.nextField()).?;
+    try testing.expectEqual(302, f.id);
+    const sl = try r.readList();
+    try testing.expectEqual(2, sl.len);
+    for (0..2) |i| {
+        try r.beginStruct();
+        _ = (try r.nextField()).?;
+        try testing.expectEqual(@as(i32, @intCast(i)), try r.readI32());
+        try testing.expectEqual(null, try r.nextField());
+    }
+    f = (try r.nextField()).?;
+    try testing.expectEqual(303, f.id);
+    try r.skip(f.type, false);
+    try testing.expectEqual(null, try r.nextField());
+    try testing.expectEqual(out.items.len, r.pos);
+}
 
 test "varints, zigzag and limits" {
     var r: Reader = .init(&.{ 0x96, 0x01, 0x03, 0x04 });

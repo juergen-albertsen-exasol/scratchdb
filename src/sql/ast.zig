@@ -590,6 +590,31 @@ pub const Statement = union(enum) {
     create_view: CreateView,
     drop_view: DropView,
     transaction: Transaction,
+    copy: Copy,
+};
+
+/// `COPY { name | (query) } TO 'path' [[WITH] (option, ...)]` (design D1
+/// of copy-to). `COPY name` is parsed as the query `SELECT * FROM name`.
+pub const Copy = struct {
+    query: *const Query,
+    /// The target as written (quotes removed).
+    path: []const u8,
+    path_span: Span,
+    options: []const CopyOption,
+    span: Span,
+};
+
+/// One option of `COPY`: a name and, unless left out, a value.
+pub const CopyOption = struct {
+    name: Name,
+    value: ?OptionValue,
+};
+
+pub const OptionValue = struct {
+    /// A word or number as written, or a string's text without quotes.
+    text: []const u8,
+    kind: enum { word, string, number },
+    span: Span,
 };
 
 /// `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT` (each

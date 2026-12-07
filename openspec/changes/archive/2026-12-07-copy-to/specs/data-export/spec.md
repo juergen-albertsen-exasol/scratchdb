@@ -147,7 +147,7 @@ and a message naming the column, before any file is created (lists are
 written with step 11).
 
 #### Scenario: Every type round-trips
-- **WHEN** `COPY (SELECT true AS bo, CAST(1 AS TINYINT) AS ti, CAST(2 AS SMALLINT) AS si, 3 AS i, CAST(4 AS BIGINT) AS bi, CAST(1.5 AS REAL) AS r, CAST(2.5 AS DOUBLE) AS db, CAST(1.25 AS DECIMAL(5,2)) AS d5, CAST(1.25 AS DECIMAL(15,2)) AS d15, CAST(1.25 AS DECIMAL(30,2)) AS d30, 'x' AS v, X'00ff' AS by, DATE '2024-01-02' AS da, TIME '10:11:12.5' AS tm, TIMESTAMP '2024-01-02 10:11:12' AS ts, TIMESTAMPTZ '2024-01-02 10:11:12+00' AS tz, UUID '6ba7b810-9dad-11d1-80b4-00c04fd430c8' AS u, INTERVAL '1 month 2 days 3 seconds' AS iv, NULL AS n) TO 'D/all.parquet'` is executed
+- **WHEN** `COPY (SELECT true AS bo, CAST(1 AS TINYINT) AS ti, CAST(2 AS SMALLINT) AS si, 3 AS i, CAST(4 AS BIGINT) AS bi, CAST(1.5 AS REAL) AS r, CAST(2.5 AS DOUBLE) AS db, CAST(1.25 AS DECIMAL(5,2)) AS d5, CAST(1.25 AS DECIMAL(15,2)) AS d15, CAST(1.25 AS DECIMAL(30,2)) AS d30, 'x' AS v, X'00ff' AS bt, DATE '2024-01-02' AS da, TIME '10:11:12.5' AS tm, TIMESTAMP '2024-01-02 10:11:12' AS ts, TIMESTAMPTZ '2024-01-02 10:11:12+00' AS tz, CAST('6ba7b810-9dad-11d1-80b4-00c04fd430c8' AS UUID) AS u, INTERVAL '1 month 2 days 3 seconds' AS iv, NULL AS n) TO 'D/all.parquet'` is executed
 - **THEN** `SELECT * FROM 'D/all.parquet'` returns the same row with the same column types, the column `n` of type `VARCHAR` holding NULL
 
 #### Scenario: Several row groups and pruning

@@ -184,6 +184,123 @@ fn assignable(from: SqlType, to: SqlType) bool {
     };
 }
 
+/// `COPY ... TO`, bound (design D2 of copy-to): the query and where and how
+/// its rows are written.
+pub const CopyPlan = struct {
+    plan: bound.Plan,
+    path: []const u8,
+    format: CopyFormat,
+    overwrite: bool,
+    header: bool,
+    delimiter: u8,
+};
+
+pub const CopyFormat = enum { parquet, csv, json };
+
+/// Binds `COPY ... TO`: options, target path and format, then the query
+/// (design D2 of copy-to). Nothing touches the file system.
+pub fn bindCopy(arena: std.mem.Allocator, env: Env, text: []const u8, c: ast.Copy, d: *Diagnostic) Error!CopyPlan {
+    const Option = enum { format, overwrite, header, delimiter };
+    var seen: [4]?ast.CopyOption = @splat(null);
+    for (c.options) |o| {
+        const which = std.meta.stringToEnum(Option, try std.ascii.allocLowerString(arena, o.name.value)) orelse
+            return d.fail(.binding, "unknown COPY option \"{s}\"; the options are FORMAT, OVERWRITE, HEADER, DELIMITER", .{o.name.value});
+        const slot = &seen[@backingInt(which)];
+        if (slot.* != null) return d.fail(.binding, "COPY option {s} is given more than once", .{optionName(which)});
+        slot.* = o;
+    }
+    const overwrite = try boolOption(seen[@backingInt(Option.overwrite)], "OVERWRITE", d);
+    const header = try boolOption(seen[@backingInt(Option.header)], "HEADER", d);
+    var delimiter: u8 = ',';
+    if (seen[@backingInt(Option.delimiter)]) |o| {
+        const v = o.value orelse return d.fail(.binding, "COPY option DELIMITER needs a value, e.g. DELIMITER ';'", .{});
+        if (v.kind != .string or v.text.len != 1 or !std.ascii.isAscii(v.text[0])) {
+            return d.fail(.binding, "COPY option DELIMITER takes one ASCII character in single quotes, not {s}", .{quotedValue(arena, v) catch v.text});
+        }
+        delimiter = v.text[0];
+    }
+    if (c.path.len == 0) return d.fail(.binding, "COPY needs a target file", .{});
+    if (c.path[c.path.len - 1] == '/') {
+        return d.fail(.binding, "COPY writes one file; \"{s}\" names a directory", .{c.path});
+    }
+    const by_extension = formatOfPath(c.path);
+    const format: CopyFormat = if (seen[@backingInt(Option.format)]) |o| blk: {
+        const v = o.value orelse return d.fail(.binding, "COPY option FORMAT needs a value: parquet, csv or json", .{});
+        const named = std.meta.stringToEnum(CopyFormat, try std.ascii.allocLowerString(arena, v.text)) orelse
+            return d.failHint(.binding, "unknown COPY format \"{s}\"", .{v.text}, "FORMAT takes parquet, csv or json", .{});
+        if (by_extension) |e| if (e.format != named) {
+            return d.fail(.binding, "FORMAT {s} contradicts the extension \"{s}\" of \"{s}\"", .{ formatName(named), e.extension, c.path });
+        };
+        break :blk named;
+    } else if (by_extension) |e| e.format else {
+        return d.failHint(.binding, "cannot tell the format of \"{s}\" from its extension: add (FORMAT parquet), (FORMAT csv) or (FORMAT json)", .{c.path}, "the extensions .parquet, .csv, .json, .jsonl and .ndjson choose a format", .{});
+    };
+    if (format != .csv) {
+        if (seen[@backingInt(Option.header)] != null) return d.fail(.binding, "COPY option HEADER applies to CSV only, not to {s}", .{formatName(format)});
+        if (seen[@backingInt(Option.delimiter)] != null) return d.fail(.binding, "COPY option DELIMITER applies to CSV only, not to {s}", .{formatName(format)});
+    }
+    var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
+    const top = try b.query(c.query.*);
+    if (format == .parquet) for (top.columns) |col| {
+        if (col.type == .list) return d.failHint(.type, "list column \"{s}\" cannot be written to Parquet yet", .{col.name}, "write it to JSON, or CAST it to VARCHAR", .{});
+    };
+    return .{
+        .plan = .{ .query = top, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = b.text },
+        .path = c.path,
+        .format = format,
+        .overwrite = overwrite orelse false,
+        .header = header orelse true,
+        .delimiter = delimiter,
+    };
+}
+
+fn optionName(o: anytype) []const u8 {
+    return switch (o) {
+        .format => "FORMAT",
+        .overwrite => "OVERWRITE",
+        .header => "HEADER",
+        .delimiter => "DELIMITER",
+    };
+}
+
+fn formatName(f: CopyFormat) []const u8 {
+    return switch (f) {
+        .parquet => "Parquet",
+        .csv => "CSV",
+        .json => "JSON",
+    };
+}
+
+fn quotedValue(a: std.mem.Allocator, v: ast.OptionValue) error{OutOfMemory}![]const u8 {
+    return if (v.kind == .string) std.fmt.allocPrint(a, "'{s}'", .{v.text}) else v.text;
+}
+
+/// A boolean option: null when not given, true without a value.
+fn boolOption(o: ?ast.CopyOption, name: []const u8, d: *Diagnostic) Error!?bool {
+    const opt = o orelse return null;
+    const v = opt.value orelse return true;
+    if (v.kind != .number) {
+        if (std.ascii.eqlIgnoreCase(v.text, "true")) return true;
+        if (std.ascii.eqlIgnoreCase(v.text, "false")) return false;
+    }
+    return d.fail(.binding, "COPY option {s} takes true or false, not \"{s}\"", .{ name, v.text });
+}
+
+/// The format a target's extension names, matched ASCII
+/// case-insensitively.
+fn formatOfPath(path: []const u8) ?struct { format: CopyFormat, extension: []const u8 } {
+    const base = path[if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| i + 1 else 0..];
+    const dot = std.mem.lastIndexOfScalar(u8, base, '.') orelse return null;
+    const ext = base[dot..];
+    const table = [_]struct { []const u8, CopyFormat }{
+        .{ ".parquet", .parquet }, .{ ".csv", .csv }, .{ ".json", .json }, .{ ".jsonl", .json }, .{ ".ndjson", .json },
+    };
+    for (table) |entry| {
+        if (std.ascii.eqlIgnoreCase(ext, entry[0])) return .{ .format = entry[1], .extension = ext };
+    }
+    return null;
+}
+
 /// Binds a query. Other statements are run by the session without binding.
 pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast.Statement, d: *Diagnostic) Error!bound.Plan {
     var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
@@ -194,7 +311,7 @@ pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast
             // schemas-and-views).
             break :blk .{ .query = top, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = b.text };
         },
-        .load, .set, .show, .reset, .create_table, .insert, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction => d.fail(.internal, "not a query", .{}),
+        .load, .set, .show, .reset, .create_table, .insert, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction, .copy => d.fail(.internal, "not a query", .{}),
     };
 }
 

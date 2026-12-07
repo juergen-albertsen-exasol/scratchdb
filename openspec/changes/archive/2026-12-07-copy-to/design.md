@@ -263,3 +263,18 @@ binary). Each file is a case.
   expect for an `INTERVAL` column.
 - `null` for NULL in JSON (DuckDB): the reference decided to leave the
   key out.
+
+## Implementation notes
+
+- `BY` is reserved, so the spec's all-types scenario names the binary
+  column `bt`; scratchdb has no `UUID '...'` literal, so it casts.
+- The message of an unknown option and of a missing format carries the
+  required fragments (`FORMAT, OVERWRITE, HEADER, DELIMITER`; `FORMAT`)
+  itself, not in the hint, because SQL logic tests match the message.
+- The reader's test helpers in `parquet/file.zig` (`TestFile`,
+  `openFixture`, `columnIndex`) became public so the writer's tests read
+  its files back with them.
+- DuckDB 2.0.1's `read_csv` reads a quoted empty field (`""`) as NULL
+  unless `allow_quoted_nulls=false`; the `export` suite sets it.
+- `COPY` writes `TIMESTAMP WITH TIME ZONE` text (CSV, JSON) in the
+  session's zone, so the suite sets `TimeZone = 'UTC'` before writing.

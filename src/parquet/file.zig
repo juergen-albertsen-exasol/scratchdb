@@ -1210,24 +1210,25 @@ test "big-endian decimals" {
     try testing.expectEqual(std.math.maxInt(i128), bigEndian(&sixteen));
 }
 
-/// One column read completely, for tests.
-const ReadColumn = struct {
+/// One column read completely, for tests (also the writer's).
+pub const ReadColumn = struct {
     valid: []bool,
     out: Output,
 };
 
-const TestFile = struct {
+/// A file read completely, for tests (also the writer's).
+pub const TestFile = struct {
     arena_state: std.heap.ArenaAllocator,
     d: Diagnostic,
     file: File,
     bytes: []const u8,
 
-    fn deinit(t: *TestFile) void {
+    pub fn deinit(t: *TestFile) void {
         t.arena_state.deinit();
     }
 
     /// Reads every row of column `c` in steps of `step` rows.
-    fn readAll(t: *TestFile, c: usize, step: u32) Error!ReadColumn {
+    pub fn readAll(t: *TestFile, c: usize, step: u32) Error!ReadColumn {
         const a = t.arena_state.allocator();
         var rows: usize = 0;
         for (t.file.row_groups) |rg| rows += @intCast(rg.num_rows);
@@ -1276,14 +1277,14 @@ const TestFile = struct {
     }
 };
 
-fn openFixture(t: *TestFile, path: []const u8, bytes: []const u8) Error!void {
+pub fn openFixture(t: *TestFile, path: []const u8, bytes: []const u8) Error!void {
     t.arena_state = .init(testing.allocator);
     t.d = .{ .arena = t.arena_state.allocator() };
     t.bytes = bytes;
     t.file = try File.openWhole(t.arena_state.allocator(), path, bytes, &t.d);
 }
 
-fn columnIndex(f: *const File, name: []const u8) usize {
+pub fn columnIndex(f: *const File, name: []const u8) usize {
     for (f.columns, 0..) |c, i| {
         if (std.mem.eql(u8, c.name, name)) return i;
     }

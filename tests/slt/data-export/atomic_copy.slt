@@ -1,29 +1,24 @@
 # spec: openspec/specs/data-export/spec.md — Atomic copy
-# That no file or temporary file remains is checked in a Zig test (added with the step that implements it).
+# That no file or temporary file remains is checked by the Zig tests in src/session/session.zig.
 
 control substitution on
 
 # Failing query creates no file
-onlyif copy
 statement error Error \[execution\]:
 COPY (SELECT 1 / x FROM (VALUES (1), (0)) AS t(x)) TO '$__TEST_DIR__/r.parquet'
 
-onlyif copy
 statement error Error \[io\]:
 SELECT * FROM '$__TEST_DIR__/r.parquet'
 
 # Failing overwrite keeps the old file
-onlyif copy
 query I
 COPY (SELECT 1 AS a) TO '$__TEST_DIR__/s.parquet'
 ----
 1
 
-onlyif copy
 statement error Error \[execution\]:
 COPY (SELECT 1 / x AS a FROM (VALUES (0)) AS t(x)) TO '$__TEST_DIR__/s.parquet' (OVERWRITE)
 
-onlyif copy
 query I
 SELECT a FROM '$__TEST_DIR__/s.parquet'
 ----

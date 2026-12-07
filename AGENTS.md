@@ -272,12 +272,12 @@ build.zig.zon         # package manifest: Zig version, dependencies
 src/root.zig          # scratchdb library: public API (Database, Session, Result)
 src/main.zig          # the single scratchdb binary: calls cli.run
 src/extension/        # the scratchdb-extension package: C boundary to extensions (host function table, Arrow C Data Interface) and the Zig wrapper extension authors use (imports: std)
-src/types/            # SQL types (interned list types), decimal arithmetic, dates and times, UUIDs, time zones (TZif reader, POSIX rules, zone cache), Unicode case table (generated), LIKE matcher, regular expressions (Pike VM), string functions, value text, scalar casts (imports: std)
+src/types/            # SQL types (interned list types), decimal arithmetic, dates and times, UUIDs, time zones (TZif reader, POSIX rules, zone cache), Unicode case table (generated), LIKE matcher, regular expressions (Pike VM), string functions, value text, CSV fields and JSON strings, scalar casts (imports: std)
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
-src/parquet/          # Parquet reader: Thrift compact protocol, metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW, the deprecated LZ4, Brotli with its embedded dictionary), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels) (imports: types)
-src/fs/               # file access: positional reads of byte ranges, glob matching and expansion (imports: types)
+src/parquet/          # Parquet reader and writer: Thrift compact protocol (read and write), metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW, the deprecated LZ4, Brotli with its embedded dictionary), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels), the writer of `COPY TO` (`PLAIN` pages, Snappy encoder, statistics) (imports: types)
+src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), and the insert sink (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink, and the sink of `COPY TO` (CSV, JSON, Parquet) (imports: types, parquet, fs, plan, extension)
 src/session/          # Database (with the catalog's current snapshot and the lock), Session, Result, diagnostics, accounting allocator, transactions, extension loader, settings (SET/SHOW/RESET), the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
@@ -291,7 +291,7 @@ scripts/fixtures.py   # writes the Parquet fixtures in testdata/ (zig build fixt
 scripts/writers.py    # writes testdata/writers/ with DuckDB, Polars, DataFusion, arrow-rs, Spark (run by hand; needs uv and a JDK)
 scripts/unicode.py    # writes src/types/unicode_case.zig from the Unicode Character Database (zig build unicode)
 scripts/compat.sh     # client compatibility tests over Flight SQL (zig build compat)
-scripts/conformance.py # external conformance suites: TPC-H, SQLite's sqllogictest corpus (zig build conformance)
+scripts/conformance.py # external conformance suites: TPC-H, SQLite's sqllogictest corpus, files written by COPY read by DuckDB and pyarrow (zig build conformance)
 scripts/clean.zig     # deletes zig-out and .zig-cache (zig build clean; Zig's build system has no step that removes a directory)
 openspec/             # specs, reference specs and changes (see above)
 .github/workflows/    # CI: zig build check on Linux on every push; macOS and fuzzing nightly (see "Building and testing")
@@ -389,7 +389,7 @@ glibc 2.28). The x86_64 build is checked on CI, not under emulation.
 | SQL logic tests | `tests/slt/<capability>/*.slt` | **Anything SQL-visible.** Default choice for spec scenarios |
 | Fuzz tests | `std.testing.fuzz` next to the code | Parsers and decoders that read untrusted input (SQL, Parquet, wire messages) |
 | Differential tests | against DuckDB | Query results where the SLT suite is thin |
-| Conformance suites | ported into `tests/slt/`, or fetched/generated by `zig build conformance` (suites in `scripts/conformance.py`, known failures in `tests/conformance/<suite>/known-failures.txt`; today: `tpch`, `sqlite`) | External standards (PostgreSQL regression tests, SQLite sqllogictest, TPC-H/TPC-DS answers, `parquet-testing`, Arrow/ADBC suites); which suite enters at which step is in `ROADMAP.md`, and each step's `design.md` names the suites it must pass |
+| Conformance suites | ported into `tests/slt/`, or fetched/generated by `zig build conformance` (suites in `scripts/conformance.py`, known failures in `tests/conformance/<suite>/known-failures.txt`; today: `tpch`, `sqlite`, `export`) | External standards (PostgreSQL regression tests, SQLite sqllogictest, TPC-H/TPC-DS answers, `parquet-testing`, Arrow/ADBC suites); which suite enters at which step is in `ROADMAP.md`, and each step's `design.md` names the suites it must pass |
 | Compatibility tests | `tests/compat/`, run by `zig build compat` | Real clients (ADBC, Flight SQL JDBC) against `scratchdb serve` |
 | Benchmarks | next to the code, run explicitly | Only when a spec states a performance contract |
 
@@ -471,7 +471,14 @@ join reordering yet); the other files take about 100 s. The `sqlite`
 dialect of the runner differs from ours: conditions name engines (ours is
 `scratchdb`), results compare one value per line formatted by type letter
 (`I` truncates, `R` is `%.3f`), and `N values hashing to <md5>` lines are
-compared by MD5. A new suite is a function in `SUITES` plus its
+compared by MD5. `export` writes files with `COPY ... TO` into
+`zig-out/conformance/export/` (every type with NULLs, 300,000 rows in
+three row groups, NaN, CSV quoting with `,` and `;`, JSON value kinds)
+and reads each back with DuckDB and, for Parquet, with pyarrow (its
+table registered in DuckDB, so one check query serves both); a case is a
+file and a reader, and passes when the reading equals scratchdb's result
+for the source query (compared as text). DuckDB's `read_csv` needs
+`allow_quoted_nulls=false` to read `""` as an empty string. A new suite is a function in `SUITES` plus its
 known-failures file, named in the step's `design.md`.
 
 **Pending scenarios.** The `.slt` files were written ahead of the engine, so some
@@ -1193,9 +1200,30 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    (`addAll`), and tables the transaction created are marked
    `committed`. `ROLLBACK`, a failed `COMMIT` and `Session.deinit`
    release everything.
+13. `COPY ... TO` (`data-export`): the parser reads `COPY name TO` as the
+   query `SELECT * FROM name` (`ast.Copy.query`), the path as a string
+   literal and the options as names with an optional word, string or
+   number (`ast.CopyOption`); nothing may follow. `plan.binder.bindCopy`
+   checks options, the path and the format (`CopyPlan`), then binds the
+   query; for Parquet a list column is a `type` error. The session runs
+   it inside the transaction (`copyTo`): `fs.Output.create` checks the
+   target and creates a temporary file through `std.Io.Dir.createFileAtomic`,
+   `exec/copy.zig` runs the plan into its sink (CSV and JSON rows
+   written through `types.text_formats`; Parquet rows appended per column
+   to `parquet.Writer`, which splits row groups at 122,880 rows and pages
+   at 1 MiB of values), and `Output.commit` flushes, syncs and links
+   (no `OVERWRITE`) or renames (`OVERWRITE`) the file into place; the
+   deferred `abort` deletes the temporary file on any failure. It
+   returns `count` like `INSERT`.
 
 Pitfalls:
 
+- **`std.Io.File.Atomic`:** `createFileAtomic(.{ .replace = true })` is
+  required before `Atomic.replace` (it asserts otherwise); on Linux
+  without `replace` the file is an unnamed `O_TMPFILE` that `link`
+  materializes (failing with `PathAlreadyExists`), on macOS a file named
+  by 16 hex digits in the target's directory, deleted by `deinit`. Call
+  `deinit` after a successful `link`/`replace` too.
 - **Zig 0.17 build API:** optimize modes are lower-case (`.debug`, `.safe`,
   `.fast`, `.small`; `-Doptimize=small`), and `main` takes a
   `std.process.Init` that provides the allocator, arguments and `io`.

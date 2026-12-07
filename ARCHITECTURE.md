@@ -71,11 +71,11 @@ flowchart TD
     slt[slt<br/>SQL logic test runner,<br/>own executable]
     cli[cli<br/>arguments, output formats,<br/>shell, line editor, terminal]
     session[session<br/>Database, Session, Result,<br/>accounting allocator, LOAD,<br/>settings, OS time zone]
-    exec[exec<br/>vectors, eval, pipelines,<br/>operators, Parquet scan,<br/>tables, insert sink]
+    exec[exec<br/>vectors, eval, pipelines,<br/>operators, Parquet scan,<br/>tables, insert and COPY sinks]
     plan[plan<br/>binder, bound plans, joins,<br/>partitions, function registry]
     sqlm[sql<br/>tokenizer, splitter,<br/>AST, parser]
-    parquet[parquet<br/>Thrift, metadata,<br/>codecs, decoders]
-    fs[fs<br/>byte-range reads, globs]
+    parquet[parquet<br/>Thrift, metadata,<br/>codecs, decoders, writer]
+    fs[fs<br/>byte-range reads, globs,<br/>atomic writes]
     types[types<br/>SQL types, decimals, casts,<br/>time zones, value text, diagnostics,<br/>case table, LIKE, regex, string functions]
     extension[extension<br/>C ABI + Zig wrapper,<br/>package for extension authors]
     ext_lib([an extension .sdbx])
@@ -103,12 +103,12 @@ flowchart TD
 
 | Module | Owns | Knows nothing of |
 |---|---|---|
-| `types` | SQL types and their physical layout, the type registry (names, aliases, types added at runtime; owned by the `Database`), interned list types (`ListTypes`, owned by the `Database`), decimal arithmetic, calendar math and date/time text (`datetime.zig`), intervals (`interval.zig`), time zones (`timezone.zig`: the TZif reader, POSIX footer rules, local ↔ UTC conversion, the zone cache a `Database` owns), Unicode simple case mapping (`case.zig` over the generated `unicode_case.zig`), tolerant UTF-8 stepping (`utf8.zig`), the `LIKE` matcher (`like.zig`), regular expressions (`regex.zig`: parser, compiler, Pike VM, `SIMILAR TO` translation) and the string functions (`strings.zig`), casts, value text, `Diagnostic` and error categories | everything else (imports `std` only; it reads zone files through `std.Io`) |
+| `types` | SQL types and their physical layout, the type registry (names, aliases, types added at runtime; owned by the `Database`), interned list types (`ListTypes`, owned by the `Database`), decimal arithmetic, calendar math and date/time text (`datetime.zig`), intervals (`interval.zig`), time zones (`timezone.zig`: the TZif reader, POSIX footer rules, local ↔ UTC conversion, the zone cache a `Database` owns), Unicode simple case mapping (`case.zig` over the generated `unicode_case.zig`), tolerant UTF-8 stepping (`utf8.zig`), the `LIKE` matcher (`like.zig`), regular expressions (`regex.zig`: parser, compiler, Pike VM, `SIMILAR TO` translation) and the string functions (`strings.zig`), casts, value text, CSV fields and JSON strings (`text_formats.zig`), `Diagnostic` and error categories | everything else (imports `std` only; it reads zone files through `std.Io`) |
 | `sql` | Tokens with byte spans, splitting scripts at `;`, the AST, the recursive-descent parser (Pratt for expressions) | types, files, execution (imports `std` only) |
-| `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (own LZ4 block and Brotli decoders among them; Brotli's static dictionary embedded compressed, unpacked once per `Database`), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values) | vectors, plans, SQL |
-| `fs` | Opening files, reading byte ranges, expanding glob patterns | Parquet, SQL; the seam for object storage (step 24) and the byte cache (step 14) |
+| `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (own LZ4 block and Brotli decoders among them; Brotli's static dictionary embedded compressed, unpacked once per `Database`), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values); writing Parquet (`writer.zig`: `PLAIN` pages, definition levels, statistics, footer through a Thrift compact writer, our own Snappy encoder) | vectors, plans, SQL |
+| `fs` | Opening files, reading byte ranges, expanding glob patterns, writing a file atomically (`output.zig`: checks, a temporary file, moved into place) | Parquet, SQL; the seam for object storage (step 24) and the byte cache (step 14) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
-| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), and the insert sink (`insert.zig`) | SQL text, sessions |
+| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, rows appended to the Parquet writer) | SQL text, sessions |
 | `session` | `Database` (allocator, I/O, extensions, zones, default settings, the catalog's current snapshot, the lock) and `Session` (its settings, its open transaction, `execute`); transactions (`transaction.zig`); `SET`/`SHOW`/`RESET` (`settings.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode (the only platform code there) | engine internals |
 | `extension` | The C boundary to extensions (`abi`: function table, Arrow C Data Interface) and the Zig wrapper extension authors use | the engine (a leaf like `types`) |
@@ -151,6 +151,11 @@ sequenceDiagram
         else CREATE VIEW
             S->>B: bind the query once (errors, column names)
             S->>S: store the query's text in a new working snapshot
+        else COPY ... TO
+            S->>B: bind options, format and the query
+            S->>F: check the target, create a temporary file
+            S->>X: pipeline.run into the COPY sink (CSV, JSON or Parquet writer)
+            S->>F: flush, sync, move into place (on failure: delete)
         else CREATE TABLE / INSERT
             S->>B: bind the definition, the rows' query
             B-->>S: table definition, insert plan
@@ -176,7 +181,7 @@ sequenceDiagram
   byte span of its text, so column names and error messages quote the SQL
   as written. The statement kinds are queries, `CREATE TABLE`, `INSERT`,
   `DROP TABLE`, `CREATE VIEW`, `DROP VIEW`, `CREATE SCHEMA`, `DROP
-  SCHEMA`, `LOAD`, `SET`, `SHOW` and `RESET` of a setting, and the
+  SCHEMA`, `COPY ... TO`, `LOAD`, `SET`, `SHOW` and `RESET` of a setting, and the
   transaction statements (`BEGIN`, `COMMIT`, `ROLLBACK` and their
   synonyms). Table and
   view names take up to three parts (`catalog.schema.name`), column
@@ -441,6 +446,23 @@ does not handle keeps the data. Every byte from a file is untrusted input:
 decoders are bounds-checked, fail with an `io` error instead of crashing,
 and are fuzz-tested.
 
+## Writing files
+
+`COPY ... TO` writes one file. The binder checks options and format before
+anything touches the disk; then `fs.Output` checks the target (no
+directory; an existing file only with `OVERWRITE`; an existing parent) and
+creates a temporary file in the target's directory (on Linux without
+`OVERWRITE` an unnamed one). The query runs into `exec/copy.zig`'s sink:
+CSV and JSON rows go straight into a 64 KiB buffered writer; Parquet rows
+are appended column by column to `parquet.Writer`, which buffers one row
+group (at most 122,880 rows, its pages Snappy-compressed) and writes it
+when full, with min/max and null-count statistics that our own pruning
+reads. At the end the writer adds the footer, and the output is flushed,
+synced and moved into place by a hard link (no `OVERWRITE`, so a file that
+appeared meanwhile is never replaced) or a rename; any failure deletes the
+temporary file. Readers see the old file or the new one, never a part.
+The file is outside the transaction: `ROLLBACK` does not remove it.
+
 ## Tables
 
 Tables live in memory until step 10.2 stores them. The catalog
@@ -600,7 +622,6 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 9 | `COPY TO` | writers next to the readers (Parquet, CSV, JSON) |
 | 10.1–10.3 | Persistent tables, DML | data directory with Iceberg metadata, write-ahead log, persisted settings, config file; `fs` writes; table segments become a cache of Parquet data, the insert sink writes through the log |
 | 12 | Settings and introspection | more settings in `session/settings.zig` (`SET GLOBAL`, `SHOW ALL`), system table functions, through `session` |
 | 13–14 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
@@ -624,7 +645,7 @@ the same commit as the change that makes it wrong:
 - a change to vector layout, batch size or ownership rules → "Columnar
   data" and "Memory and lifetimes";
 - a new file format reader or a change to the scan → "Reading Parquet" (or
-  a section for the new format);
+  a section for the new format); a new writer or target → "Writing files";
 - a new extension point or a change at the C boundary → "Extensions";
 - a roadmap step done → move its row out of "Where the planned parts
   attach" and draw its parts solid.

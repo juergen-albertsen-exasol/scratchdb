@@ -71,7 +71,7 @@ const reserved = [_][]const u8{
 /// Statements and clauses later roadmap steps add; reported as "not
 /// supported yet" rather than as a bare syntax error.
 const later_statements = [_][]const u8{
-    "create", "insert", "update", "delete", "drop", "alter", "copy", "describe", "explain", "attach", "checkpoint",
+    "create", "insert", "update", "delete", "drop", "alter", "describe", "explain", "attach", "checkpoint",
 };
 /// Words that open a transaction option after `BEGIN`/`START TRANSACTION`.
 const transaction_options = [_][]const u8{ "isolation", "read", "deferrable", "not" };
@@ -176,6 +176,7 @@ const Parser = struct {
         if (p.isKeyword(first, "create")) return p.create();
         if (p.isKeyword(first, "insert")) return .{ .insert = try p.insert() };
         if (p.isKeyword(first, "drop")) return p.drop();
+        if (p.isKeyword(first, "copy")) return .{ .copy = try p.copyStatement() };
         if (first.kind == .identifier and isOneOf(first.text(p.source), &transaction_words)) {
             return .{ .transaction = try p.transaction() };
         }
@@ -306,6 +307,71 @@ const Parser = struct {
         _ = p.advance();
         if (p.peek().kind != .eof) return p.unexpected();
         return .{ .path = try tokenizer.unquote(p.arena, token.text(p.source)), .span = .{ .start = first.start, .end = token.end } };
+    }
+
+    /// `COPY { name | (query) } TO 'path' [[WITH] (option [value], ...)]`
+    /// (design D1 of copy-to). None of its words is reserved.
+    fn copyStatement(p: *Parser) Error!ast.Copy {
+        const first = p.advance();
+        const q = try p.arena.create(ast.Query);
+        if (p.peek().kind == .lparen) {
+            _ = p.advance();
+            q.* = try p.query();
+            _ = try p.expect(.rparen);
+        } else {
+            const table = try p.tableName();
+            const from = try p.arena.alloc(ast.FromItem, 1);
+            from[0] = .{ .table = .{ .kind = .{ .table = table }, .alias = null, .columns = &.{}, .span = table.span } };
+            const items = try p.arena.alloc(ast.SelectItem, 1);
+            items[0] = .{ .star = .{ .span = table.span } };
+            q.* = .{ .body = .{ .select = .{ .items = items, .from = from, .where = null, .span = table.span } } };
+        }
+        if (p.atKeyword("from")) {
+            p.failure.* = .{
+                .position = p.peek().start,
+                .message = "COPY ... FROM is not supported: COPY writes files",
+                .hint = "to read a file, query it: SELECT * FROM 'data.parquet'",
+            };
+            return error.SyntaxError;
+        }
+        try p.expectKeyword("to");
+        const target = p.peek();
+        if (target.kind != .string) {
+            return p.fail(target.start, "COPY ... TO takes the target file's path in single quotes, e.g. TO 'out.parquet'", .{});
+        }
+        _ = p.advance();
+        var options: std.ArrayList(ast.CopyOption) = .empty;
+        const with = p.atKeyword("with") and p.peekAt(1).kind == .lparen;
+        if (with) _ = p.advance();
+        if (p.eat(.lparen)) {
+            while (true) {
+                const option = try p.name();
+                var value: ?ast.OptionValue = null;
+                const v = p.peek();
+                switch (v.kind) {
+                    .identifier, .integer, .decimal, .float => {
+                        _ = p.advance();
+                        value = .{ .text = v.text(p.source), .kind = if (v.kind == .identifier) .word else .number, .span = .{ .start = v.start, .end = v.end } };
+                    },
+                    .string => {
+                        _ = p.advance();
+                        value = .{ .text = try tokenizer.unquote(p.arena, v.text(p.source)), .kind = .string, .span = .{ .start = v.start, .end = v.end } };
+                    },
+                    else => {},
+                }
+                try options.append(p.arena, .{ .name = option, .value = value });
+                if (!p.eat(.comma)) break;
+            }
+            _ = try p.expect(.rparen);
+        } else if (with) return p.unexpected();
+        if (p.peek().kind != .eof) return p.unexpected();
+        return .{
+            .query = q,
+            .path = try tokenizer.unquote(p.arena, target.text(p.source)),
+            .path_span = .{ .start = target.start, .end = target.end },
+            .options = options.items,
+            .span = .{ .start = first.start, .end = p.previousEnd() },
+        };
     }
 
     /// "CREATE VIEW statements are not supported yet" and the like, at
@@ -2372,6 +2438,44 @@ fn expectSyntaxError(source: []const u8, message: []const u8) !void {
     try testing.expectEqualStrings(message, failure.message);
 }
 
+test "COPY: tables, queries, targets and options (design D1 of copy-to)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const t = (try parseStatement(arena, "COPY s.t TO 'o''ut.parquet'")).copy;
+    try testing.expectEqualStrings("o'ut.parquet", t.path);
+    try testing.expectEqual(0, t.options.len);
+    const from = t.query.body.select.from[0].table.kind.table;
+    try testing.expectEqualStrings("s", from.schema.?.value);
+    try testing.expectEqualStrings("t", from.name.value);
+    try testing.expect(t.query.body.select.items[0] == .star);
+
+    const q = (try parseStatement(arena, "copy (SELECT 1 AS a UNION ALL SELECT 2) to 'x' with (Format 'JSON', OVERWRITE, header FALSE, delimiter ';', n 1.5)")).copy;
+    try testing.expect(q.query.body == .set_operation);
+    try testing.expectEqual(5, q.options.len);
+    try testing.expectEqualStrings("Format", q.options[0].name.value);
+    try testing.expectEqualStrings("JSON", q.options[0].value.?.text);
+    try testing.expect(q.options[0].value.?.kind == .string);
+    try testing.expectEqual(null, q.options[1].value);
+    try testing.expect(q.options[2].value.?.kind == .word);
+    try testing.expectEqualStrings(";", q.options[3].value.?.text);
+    try testing.expect(q.options[4].value.?.kind == .number);
+    const w = (try parseStatement(arena, "COPY t TO 'x' (FORMAT parquet)")).copy;
+    try testing.expectEqual(1, w.options.len);
+    // `copy` and `to` stay names elsewhere.
+    _ = (try parseStatement(arena, "SELECT copy, to FROM copy")).query;
+
+    try expectSyntaxError("COPY t FROM 'x.csv'", "COPY ... FROM is not supported: COPY writes files");
+    try expectSyntaxError("COPY t TO x", "COPY ... TO takes the target file's path in single quotes, e.g. TO 'out.parquet'");
+    try expectSyntaxError("COPY t TO", "COPY ... TO takes the target file's path in single quotes, e.g. TO 'out.parquet'");
+    try expectSyntaxError("COPY (SELECT 1) TO 'l.csv' STORED AS CSV", "syntax error at or near \"STORED\"");
+    try expectSyntaxError("COPY (SELECT 1) TO 'l.csv' PARTITIONED BY (a)", "syntax error at or near \"PARTITIONED\"");
+    try expectSyntaxError("COPY (SELECT 1) TO 'l.csv' OPTIONS ('a' 'b')", "syntax error at or near \"OPTIONS\"");
+    try expectSyntaxError("COPY (SELECT 1) TO 'l.csv' (FORMAT csv", "syntax error at end of input");
+    try expectSyntaxError("COPY (SELECT 1) TO 'l.csv' WITH", "syntax error at or near \"WITH\"");
+    try expectSyntaxError("COPY (SELECT 1) TO 'l.csv' ()", "syntax error at or near \")\"");
+}
+
 test "precedence" {
     try expectExpr("1 + 2 * 3", "(1 + (2 * 3))");
     try expectExpr("-2 * 3", "((neg 2) * 3)");
@@ -3672,6 +3776,8 @@ test "fuzz: splitting and parsing never panic or leak" {
         "SELECT X'AB01', x'', X'ABC', X'GG', x 'a', X'0a' || X'0B'; SELECT X'AB",
         "LOAD 'x'",
         "LOAD x",
+        "COPY s.t TO 'a.csv' WITH (FORMAT csv, HEADER false, DELIMITER ';', OVERWRITE); COPY (SELECT 1) TO 'b' (format 'JSON', x 1.5)",
+        "COPY t FROM 'a'; COPY (SELECT 1) TO x; COPY t TO 'a' STORED AS CSV; COPY t TO 'a' WITH; COPY t TO 'a' (FORMAT csv",
         "BEGIN; END WORK; ROLLBACK TO SAVEPOINT s; START TRANSACTION READ ONLY; START; COMMIT x",
         "SELECT DISTINCT x, y FROM (VALUES (1, 'a') ORDER BY 1 DESC NULLS FIRST LIMIT 2) AS t ORDER BY y ASC NULLS LAST, 1 LIMIT ALL OFFSET 1",
         "VALUES (1) OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY",

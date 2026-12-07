@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["duckdb==2.0.1"]
+# dependencies = ["duckdb==2.0.1", "pyarrow==21.0.0"]
 # ///
 """External conformance suites (zig build conformance; not part of check).
 
@@ -31,6 +31,12 @@ Suites:
         run file by file with `scratchdb-slt --dialect sqlite`; a case is a
         file, its failures the records that failed. --file restricts the run
         to files whose path contains the substring (repeatable).
+  export
+        Files written by scratchdb's COPY ... TO (Parquet, CSV, JSON) into
+        zig-out/conformance/export/, read back by DuckDB (every format) and
+        pyarrow (Parquet, its table queried through DuckDB); each reading
+        must give what scratchdb returns for the source query. A case is a
+        file and a reader.
 """
 
 import argparse
@@ -289,9 +295,135 @@ def suite_sqlite(args):
         yield Outcome(case, failures == 0, first, seconds, failures)
 
 
+# --- suite: export -----------------------------------------------------------
+
+ALL_TYPES = (
+    "SELECT true AS bo, CAST(1 AS TINYINT) AS ti, CAST(-2 AS SMALLINT) AS si, CAST(3 AS INTEGER) AS i, "
+    "CAST(-4 AS BIGINT) AS bi, CAST(1.5 AS REAL) AS r, CAST(-2.5 AS DOUBLE) AS db, "
+    "CAST(1.25 AS DECIMAL(5,2)) AS d5, CAST(-123456789.25 AS DECIMAL(15,2)) AS d15, "
+    "CAST(12345678901234567890.25 AS DECIMAL(30,2)) AS d30, 'x é' AS v, X'00ff41' AS bt, "
+    "DATE '2024-01-02' AS da, TIME '10:11:12.5' AS tm, TIMESTAMP '1969-12-31 23:59:59.000001' AS ts, "
+    "TIMESTAMPTZ '2024-01-02 10:11:12+00' AS tz, CAST('6ba7b810-9dad-11d1-80b4-00c04fd430c8' AS UUID) AS u, "
+    "INTERVAL '1 month 2 days 3 seconds' AS iv, NULL AS n "
+    "UNION ALL SELECT false, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL"
+)
+ALL_TYPES_TEXT = [
+    "bo", "ti", "si", "i", "bi", "r", "db", "d5", "d15", "d30", "v", "bt", "da", "tm", "ts", "tz", "u", "iv", "n",
+]
+DIGITS = "(VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9))"
+BIG = (
+    f"WITH d(n) AS {DIGITS} SELECT x, CASE WHEN x % 7 = 0 THEN NULL ELSE CAST(x AS VARCHAR) || ' é€' END AS s "
+    "FROM (SELECT 1 + a.n + 10 * b.n + 100 * c.n + 1000 * e.n + 10000 * f.n + 100000 * g.n AS x "
+    "FROM d a, d b, d c, d e, d f, (VALUES (0), (1), (2)) AS g(n)) AS t"
+)
+CSV_ROWS = (
+    "SELECT * FROM (VALUES (1, 'a,\"b', 'x'), (2, NULL, ''), (3, 'line\nbreak', ' lead'), "
+    "(4, 'é ü 😀', 'trail '), (5, 'semi;colon', '\"')) AS t(n, s, w)"
+)
+JSON_ROWS = (
+    "SELECT 1 AS i, 1.50 AS m, true AS b, DATE '2024-01-02' AS d, 'a\"b\\c' AS s, NULL AS z, X'0a' AS bt "
+    "UNION ALL SELECT 2, NULL, false, NULL, 'é\ttab', NULL, NULL"
+)
+
+
+def text_columns(names, *, skip=()):
+    return ", ".join(f"CAST({c} AS VARCHAR) AS {c}" for c in names if c not in skip)
+
+
+# name, file, COPY options (OVERWRITE is added), source query, check query ({src} is the source:
+# the query for scratchdb, a reader for DuckDB and pyarrow), readers.
+EXPORT_CASES = [
+    ("all_types", "all_types.parquet", "", ALL_TYPES,
+     f"SELECT {text_columns(ALL_TYPES_TEXT, skip={'bt'})}, octet_length(bt) AS bt_len FROM {{src}} ORDER BY bo DESC", ("duckdb",)),
+    ("all_types", "all_types.parquet", "", ALL_TYPES,
+     f"SELECT {text_columns(ALL_TYPES_TEXT, skip={'bt', 'iv'})}, octet_length(bt) AS bt_len FROM {{src}} ORDER BY bo DESC", ("pyarrow",)),
+    ("big", "big.parquet", "", BIG,
+     "SELECT count(*) AS c, sum(x) AS sx, min(x) AS lo, max(x) AS hi, count(s) AS cs, min(s) AS ls, max(s) AS hs, "
+     "sum(length(s)) AS len FROM {src}", ("duckdb", "pyarrow")),
+    ("big_filtered", "big.parquet", "", BIG,
+     "SELECT count(*) AS c, sum(x) AS sx FROM {src} WHERE x > 250000", ("duckdb", "pyarrow")),
+    ("nan", "nan.parquet", "", "SELECT id, d FROM 'testdata/nan.parquet'",
+     "SELECT id, CAST(d AS VARCHAR) AS d FROM {src} ORDER BY id", ("duckdb", "pyarrow")),
+    ("empty", "empty.parquet", "", "SELECT 1 AS a, 'x' AS b WHERE false",
+     "SELECT count(*) AS c FROM {src}", ("duckdb", "pyarrow")),
+    ("csv", "rows.csv", "", CSV_ROWS,
+     "SELECT CAST(n AS VARCHAR) AS n, s, w FROM {src} ORDER BY n", ("duckdb",)),
+    ("csv_semicolon", "rows.txt", "FORMAT csv, HEADER false, DELIMITER ';'", CSV_ROWS,
+     "SELECT CAST(n AS VARCHAR) AS n, s, w FROM {src} ORDER BY n", ("duckdb",)),
+    ("csv_types", "types.csv", "", ALL_TYPES,
+     f"SELECT {text_columns(ALL_TYPES_TEXT, skip={'bt'})} FROM {{src}} ORDER BY bo DESC", ("duckdb",)),
+    ("json", "rows.json", "", JSON_ROWS,
+     "SELECT CAST(i AS VARCHAR) AS i, CAST(m AS VARCHAR) AS m, CAST(b AS VARCHAR) AS b, CAST(d AS VARCHAR) AS d, "
+     "s, CAST(z AS VARCHAR) AS z, CAST(bt AS VARCHAR) AS bt FROM {src} ORDER BY i", ("duckdb",)),
+]
+
+
+def duckdb_reader(path, options, file):
+    if file.endswith(".parquet"):
+        return f"read_parquet('{path}')"
+    if file.endswith(".json"):
+        return (f"read_json('{path}', format='newline_delimited', columns={{i: 'BIGINT', m: 'DECIMAL(3,2)', "
+                "b: 'BOOLEAN', d: 'DATE', s: 'VARCHAR', z: 'VARCHAR', bt: 'VARCHAR'})")
+    header = "false" if "HEADER false" in options else "true"
+    delim = ";" if "DELIMITER ';'" in options else ","
+    names = ", names=['n', 's', 'w']" if header == "false" else ""
+    return (f"read_csv('{path}', header={header}, delim='{delim}', quote='\"', escape='\"', "
+            f"all_varchar=true, allow_quoted_nulls=false{names})")
+
+
+def suite_export(args):
+    import pyarrow.parquet as pq
+
+    directory = WORK / "export"
+    directory.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect()
+    con.execute("SET TimeZone = 'UTC'")
+    written = set()
+    for name, file, options, source, check, readers in EXPORT_CASES:
+        path = directory / file
+        rel = path.relative_to(ROOT)
+        start = time.monotonic()
+        try:
+            if file not in written:
+                all_options = ", ".join(o for o in (options, "OVERWRITE") if o)
+                run_scratchdb(args.scratchdb, f"SET TimeZone = 'UTC'; COPY ({source}) TO '{rel}' ({all_options})", args.timeout)
+                written.add(file)
+            want_columns, want_rows = run_scratchdb(
+                args.scratchdb, "SET TimeZone = 'UTC'; " + check.format(src=f"({source}) AS src"), args.timeout)
+        except RuntimeError as e:
+            yield Outcome(name, False, str(e), time.monotonic() - start)
+            continue
+        for reader in readers:
+            case = f"{name}/{reader}"
+            try:
+                if reader == "duckdb":
+                    cursor = con.execute(check.format(src=duckdb_reader(rel, options, file)))
+                else:
+                    table = pq.read_table(path)
+                    con.register("arrow_table", table)
+                    cursor = con.execute(check.format(src="arrow_table"))
+                got_columns = [d[0] for d in cursor.description]
+                got_rows = [list(r) for r in cursor.fetchall()]
+            except Exception as e:  # noqa: BLE001 - a reader's failure is the case's outcome
+                yield Outcome(case, False, f"{type(e).__name__}: {e}", time.monotonic() - start)
+                continue
+            got_rows = [[export_text(v) for v in r] for r in got_rows]
+            rows = [[export_text(v) for v in r] for r in want_rows]
+            difference = compare(got_columns, got_rows, want_columns, rows)
+            yield Outcome(case, difference is None, difference or "", time.monotonic() - start)
+
+
+def export_text(v):
+    """Spellings that differ between the engines but mean the same."""
+    if isinstance(v, str) and v.lower() in ("nan", "infinity", "-infinity", "inf", "-inf"):
+        return v.lower().replace("infinity", "inf")
+    return v
+
+
 SUITES = {
     "tpch": suite_tpch,
     "sqlite": suite_sqlite,
+    "export": suite_export,
 }
 
 

@@ -15,6 +15,7 @@ const sql = @import("../sql.zig");
 const plan = @import("../plan.zig");
 const exec = @import("../exec.zig");
 const parquet_mod = @import("../parquet.zig");
+const fs = @import("../fs.zig");
 const AccountingAllocator = @import("accounting.zig").AccountingAllocator;
 const Extensions = @import("extensions.zig").Extensions;
 pub const settings = @import("settings.zig");
@@ -386,6 +387,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
             const e = schema.findTable(ip.table.name) orelse return d.fail(.internal, "table \"{s}\" vanished", .{ip.table.name});
             return countResult(result, try insertRows(tx, schema.id, e, exec_env, &ip.plan, d));
         },
+        .copy => |c| return countResult(result, try copyTo(a, gpa, env, exec_env, text, c, d)),
         else => {},
     }
     const p = try plan.binder.bind(a, env, text, statement, d);
@@ -397,6 +399,20 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
     var sink: ResultSink = .{ .result = result };
     try exec.pipeline.run(gpa, exec_env, &p, d, sink.asSink());
     result.batches = sink.batches.items;
+}
+
+/// `COPY ... TO` (design D3, D4 of copy-to): bound first, then the target
+/// is checked and a temporary file created, the query's rows are written,
+/// and the file is moved into place. Any failure deletes the temporary
+/// file. The file is not part of the transaction. Returns the row count.
+fn copyTo(a: std.mem.Allocator, gpa: std.mem.Allocator, env: plan.binder.Env, exec_env: exec.pipeline.Env, text: []const u8, c: sql.ast.Copy, d: *types.Diagnostic) error{ Sql, OutOfMemory }!u64 {
+    const cp = try plan.binder.bindCopy(a, env, text, c, d);
+    const out = try a.create(fs.Output);
+    try out.create(exec_env.io, cp.path, cp.overwrite, d);
+    defer out.abort();
+    const rows = try exec.copy.run(gpa, exec_env, &cp, out, d);
+    try out.commit(d);
+    return rows;
 }
 
 /// The tables a statement has bound (design D2 of in-memory-tables): each
@@ -1181,4 +1197,194 @@ test "transaction statements return no columns and no rows" {
         try testing.expectEqual(0, outcome.result.columns.len);
         try testing.expectEqual(0, outcome.result.row_count);
     }
+}
+
+/// A temporary directory for `COPY` tests, its path as SQL sees it.
+const CopyDir = struct {
+    tmp: testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+
+    fn init(c: *CopyDir) void {
+        c.tmp = testing.tmpDir(.{ .iterate = true });
+        c.arena_state = .init(testing.allocator);
+    }
+
+    fn deinit(c: *CopyDir) void {
+        c.arena_state.deinit();
+        c.tmp.cleanup();
+    }
+
+    /// `text` with every `D` followed by `/` or `'` replaced by the
+    /// directory's path.
+    fn sql(c: *CopyDir, text: []const u8) ![]const u8 {
+        const a = c.arena_state.allocator();
+        const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{c.tmp.sub_path});
+        var out: std.ArrayList(u8) = .empty;
+        var i: usize = 0;
+        while (i < text.len) : (i += 1) {
+            if (text[i] == 'D' and i > 0 and text[i - 1] == '\'' and i + 1 < text.len and (text[i + 1] == '/' or text[i + 1] == '\'')) {
+                try out.appendSlice(a, dir);
+            } else try out.append(a, text[i]);
+        }
+        return out.items;
+    }
+
+    fn read(c: *CopyDir, name: []const u8) ![]const u8 {
+        return c.tmp.dir.readFileAlloc(testing.io, name, c.arena_state.allocator(), .unlimited);
+    }
+
+    /// The directory's names, sorted, joined by spaces.
+    fn listing(c: *CopyDir) ![]const u8 {
+        const a = c.arena_state.allocator();
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = c.tmp.dir.iterate();
+        while (try it.next(testing.io)) |e| try names.append(a, try a.dupe(u8, e.name));
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.order(u8, x, y) == .lt;
+            }
+        }.lt);
+        return std.mem.join(a, " ", names.items);
+    }
+};
+
+fn expectFailure(s: *Session, text: []const u8, category: Category, fragment: []const u8) !void {
+    var outcome = try s.execute(text);
+    defer outcome.deinit();
+    switch (outcome) {
+        .result => {
+            std.debug.print("{s}: succeeded\n", .{text});
+            return error.TestUnexpectedResult;
+        },
+        .failure => |f| {
+            if (f.category != category or std.mem.indexOf(u8, f.message, fragment) == null) {
+                std.debug.print("{s}: {f}\n", .{ text, &f });
+                return error.TestUnexpectedResult;
+            }
+        },
+    }
+}
+
+test "COPY writes exactly these CSV and JSON files (data-export spec)" {
+    var c: CopyDir = undefined;
+    c.init();
+    defer c.deinit();
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    try expectOk(&s, "CREATE TABLE people (id INTEGER NOT NULL, name VARCHAR, age INTEGER)");
+    try expectOk(&s, "INSERT INTO people VALUES (1, 'alice', 34), (2, 'bob', NULL), (3, 'carol', 27)");
+    const cases = [_]struct { sql: []const u8, file: []const u8, contents: []const u8 }{
+        // CSV by extension
+        .{ .sql = "COPY (SELECT id, name FROM people ORDER BY id) TO 'D/p.csv'", .file = "p.csv", .contents = "id,name\n1,alice\n2,bob\n3,carol\n" },
+        // CSV quoting and NULL
+        .{ .sql = "COPY (SELECT * FROM (VALUES (1, 'a,\"b'), (2, NULL)) AS t(n, s)) TO 'D/q.csv'", .file = "q.csv", .contents = "n,s\n1,\"a,\"\"b\"\n2,\n" },
+        // CSV empty string and white space
+        .{ .sql = "COPY (SELECT '' AS e, CAST(NULL AS VARCHAR) AS n, ' x' AS w) TO 'D/ws.csv'", .file = "ws.csv", .contents = "e,n,w\n\"\",,\" x\"\n" },
+        // JSON by extension, NULL leaves the key out
+        .{ .sql = "COPY (SELECT id, age FROM people ORDER BY id) TO 'D/p.json'", .file = "p.json", .contents = "{\"id\":1,\"age\":34}\n{\"id\":2}\n{\"id\":3,\"age\":27}\n" },
+        // JSON lines extensions
+        .{ .sql = "COPY (SELECT 1 AS a) TO 'D/a.jsonl'", .file = "a.jsonl", .contents = "{\"a\":1}\n" },
+        .{ .sql = "COPY (SELECT 1 AS a) TO 'D/a.ndjson'", .file = "a.ndjson", .contents = "{\"a\":1}\n" },
+        // FORMAT with an unrecognized extension
+        .{ .sql = "COPY (SELECT 1 AS a) TO 'D/a.txt' (FORMAT csv)", .file = "a.txt", .contents = "a\n1\n" },
+        // FORMAT as a quoted string, with WITH
+        .{ .sql = "COPY (SELECT 1 AS a) TO 'D/b.out' WITH (FORMAT 'JSON')", .file = "b.out", .contents = "{\"a\":1}\n" },
+        // JSON value kinds
+        .{ .sql = "COPY (SELECT 1.50 AS m, true AS b, DATE '2024-01-02' AS d, 'a\"b' AS s, X'01' AS x) TO 'D/kinds.json'", .file = "kinds.json", .contents = "{\"m\":1.50,\"b\":true,\"d\":\"2024-01-02\",\"s\":\"a\\\"b\",\"x\":\"\\\\x01\"}\n" },
+        // NaN in JSON
+        .{ .sql = "COPY (SELECT id, d FROM 'testdata/nan.parquet' ORDER BY id) TO 'D/nan.json'", .file = "nan.json", .contents = "{\"id\":1,\"d\":1.5}\n{\"id\":2,\"d\":\"NaN\"}\n{\"id\":3}\n" },
+        // No header, semicolon delimiter
+        .{ .sql = "COPY (SELECT id, name FROM people WHERE id = 1) TO 'D/e.csv' (HEADER false, DELIMITER ';')", .file = "e.csv", .contents = "1;alice\n" },
+        // HEADER without a value
+        .{ .sql = "COPY (SELECT 1 AS a) TO 'D/f.csv' (HEADER)", .file = "f.csv", .contents = "a\n1\n" },
+        // a semicolon delimiter quotes fields containing it, not commas
+        .{ .sql = "COPY (SELECT 'a;b' AS \"x;y\", 'c,d' AS z) TO 'D/g.csv' (DELIMITER ';')", .file = "g.csv", .contents = "\"x;y\";z\n\"a;b\";c,d\n" },
+        // lists in JSON (List column in Parquet) and as CSV value text
+        .{ .sql = "COPY (SELECT i FROM 'testdata/lists.parquet' ORDER BY n) TO 'D/l.json'", .file = "l.json", .contents = "{\"i\":[1,2,3]}\n{\"i\":[]}\n{}\n{\"i\":[null,-5]}\n" },
+        .{ .sql = "COPY (SELECT i FROM 'testdata/lists.parquet' ORDER BY n) TO 'D/l.csv'", .file = "l.csv", .contents = "i\n\"[1, 2, 3]\"\n[]\n\n\"[NULL, -5]\"\n" },
+        // instants in the session's zone; an empty result writes the header only
+        .{ .sql = "COPY (SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AS t) TO 'D/tz.json'", .file = "tz.json", .contents = "{\"t\":\"2024-07-01 21:00:00+09\"}\n" },
+        .{ .sql = "COPY (SELECT 1 AS a WHERE false) TO 'D/empty.csv'", .file = "empty.csv", .contents = "a\n" },
+        .{ .sql = "COPY (SELECT 1 AS a WHERE false) TO 'D/empty.json'", .file = "empty.json", .contents = "" },
+    };
+    try expectOk(&s, "SET TimeZone = 'Asia/Tokyo'");
+    for (cases) |case| {
+        try expectOk(&s, try c.sql(case.sql));
+        try testing.expectEqualStrings(case.contents, try c.read(case.file));
+    }
+}
+
+test "COPY leaves the directory as it was when it fails (data-export spec)" {
+    var c: CopyDir = undefined;
+    c.init();
+    defer c.deinit();
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    // Failing query creates no file
+    try expectFailure(&s, try c.sql("COPY (SELECT 1 / x FROM (VALUES (1), (0)) AS t(x)) TO 'D/r.parquet'"), .execution, "division by zero");
+    try expectFailure(&s, try c.sql("COPY (SELECT 1 / x FROM (VALUES (1), (0)) AS t(x)) TO 'D/r.csv' (OVERWRITE)"), .execution, "division by zero");
+    try testing.expectEqualStrings("", try c.listing());
+    // Failing overwrite keeps the old file
+    try expectOk(&s, try c.sql("COPY (SELECT 1 AS a) TO 'D/s.csv'"));
+    try expectFailure(&s, try c.sql("COPY (SELECT 1 / x AS a FROM (VALUES (0)) AS t(x)) TO 'D/s.csv' (OVERWRITE)"), .execution, "division by zero");
+    try testing.expectEqualStrings("a\n1\n", try c.read("s.csv"));
+    try testing.expectEqualStrings("s.csv", try c.listing());
+    // Unknown source table, intervals and lists Parquet cannot hold
+    try expectFailure(&s, try c.sql("COPY nosuch TO 'D/x.parquet'"), .binding, "nosuch");
+    try expectFailure(&s, try c.sql("COPY (SELECT INTERVAL '-1 day' AS i) TO 'D/neg.parquet'"), .execution, "INTERVAL");
+    try expectFailure(&s, try c.sql("COPY (SELECT i FROM 'testdata/lists.parquet') TO 'D/l.parquet'"), .type, "\"i\"");
+    // Target is a directory
+    try c.tmp.dir.createDir(testing.io, "sub", .default_dir);
+    try expectFailure(&s, try c.sql("COPY (SELECT 1 AS a) TO 'D/sub' (FORMAT parquet, OVERWRITE)"), .io, "directory");
+    try expectFailure(&s, try c.sql("COPY (SELECT 1 AS a) TO 'D/sub' (FORMAT parquet)"), .io, "directory");
+    try expectFailure(&s, try c.sql("COPY (SELECT 1 AS a) TO 'D' (FORMAT parquet, OVERWRITE)"), .io, "directory");
+    // Directory target
+    try expectFailure(&s, try c.sql("COPY (SELECT 1 AS a) TO 'D/out/' (FORMAT parquet)"), .binding, "file");
+    // Missing parent directory
+    try expectFailure(&s, try c.sql("COPY (SELECT 1 AS a) TO 'D/nope/deep/q.csv'"), .io, "does not exist");
+    try expectFailure(&s, try c.sql("COPY (SELECT 1 AS a) TO 'D/s.csv/q.csv'"), .io, "does not exist");
+    try testing.expectEqualStrings("s.csv sub", try c.listing());
+    var sub = try c.tmp.dir.openDir(testing.io, "sub", .{ .iterate = true });
+    defer sub.close(testing.io);
+    var it = sub.iterate();
+    try testing.expectEqual(null, try it.next(testing.io));
+}
+
+test "COPY to Parquet: row groups, statistics, NaN left out of bounds (data-export spec)" {
+    var c: CopyDir = undefined;
+    c.init();
+    defer c.deinit();
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    try expectOk(&s, try c.sql("COPY (WITH d(n) AS (VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)) SELECT 1 + a.n + 10 * b.n + 100 * c.n + 1000 * e.n + 10000 * f.n + 100000 * g.n AS x FROM d a, d b, d c, d e, d f, (VALUES (0), (1), (2)) AS g(n) ORDER BY x) TO 'D/big.parquet'"));
+    try expectOk(&s, try c.sql("COPY (SELECT id, d FROM 'testdata/nan.parquet') TO 'D/nan.parquet'"));
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: types.Diagnostic = .{ .arena = a };
+
+    const big = try c.read("big.parquet");
+    const f = try parquet_mod.File.openWhole(a, "big.parquet", big, &d);
+    try testing.expectEqual(3, f.row_groups.len);
+    const expected = [_][3]i64{ .{ 122_880, 1, 122_880 }, .{ 122_880, 122_881, 245_760 }, .{ 54_240, 245_761, 300_000 } };
+    for (f.row_groups, expected) |rg, e| {
+        try testing.expectEqual(e[0], rg.num_rows);
+        const b = parquet_mod.metadata.bounds(rg.columns[0].statistics, f.columns[0].kind.supported);
+        try testing.expectEqual(e[1], b.min.?.int);
+        try testing.expectEqual(e[2], b.max.?.int);
+        try testing.expectEqual(0, b.null_count.?);
+    }
+
+    const nan = try c.read("nan.parquet");
+    const g = try parquet_mod.File.openWhole(a, "nan.parquet", nan, &d);
+    const b = parquet_mod.metadata.bounds(g.row_groups[0].columns[1].statistics, g.columns[1].kind.supported);
+    try testing.expectEqual(1.5, b.min.?.double);
+    try testing.expectEqual(1.5, b.max.?.double);
+    try testing.expectEqual(1, b.null_count.?);
 }

@@ -2,22 +2,18 @@
 
 control substitution on
 
-onlyif copy
 statement ok
 CREATE TABLE people (id INTEGER NOT NULL, name VARCHAR, age INTEGER)
 
-onlyif copy
 statement ok
 INSERT INTO people VALUES (1, 'alice', 34), (2, 'bob', NULL), (3, 'carol', 27)
 
 # Copy a query result to Parquet
-onlyif copy
 query I
 COPY (SELECT id, name FROM people WHERE age IS NOT NULL) TO '$__TEST_DIR__/out.parquet'
 ----
 2
 
-onlyif copy
 query IT
 SELECT id, name FROM '$__TEST_DIR__/out.parquet' ORDER BY id
 ----
@@ -25,13 +21,11 @@ SELECT id, name FROM '$__TEST_DIR__/out.parquet' ORDER BY id
 3 carol
 
 # Copy a table
-onlyif copy
 query I
 COPY people TO '$__TEST_DIR__/people.parquet'
 ----
 3
 
-onlyif copy
 query ITI
 SELECT id, name, age FROM '$__TEST_DIR__/people.parquet' ORDER BY id
 ----
@@ -40,86 +34,129 @@ SELECT id, name, age FROM '$__TEST_DIR__/people.parquet' ORDER BY id
 3 carol 27
 
 # Copy a schema-qualified table and a view
-onlyif copy
 statement ok
 CREATE SCHEMA s
 
-onlyif copy
 statement ok
 CREATE TABLE s.t AS SELECT 1 AS x
 
-onlyif copy
 statement ok
 CREATE VIEW v AS SELECT name FROM people WHERE id = 2
 
-onlyif copy
 query I
 COPY s.t TO '$__TEST_DIR__/t.parquet'
 ----
 1
 
-onlyif copy
 query I
 COPY v TO '$__TEST_DIR__/v.parquet'
 ----
 1
 
-onlyif copy
 query I
 SELECT x FROM '$__TEST_DIR__/t.parquet'
 ----
 1
 
-onlyif copy
 query T
 SELECT name FROM '$__TEST_DIR__/v.parquet'
 ----
 bob
 
 # Column names follow result naming
-onlyif copy
 query I
 COPY (SELECT id + 1, upper(name) FROM people WHERE id = 1) TO '$__TEST_DIR__/named.parquet'
 ----
 1
 
-onlyif copy
-onlyif introspection
-query TTT
-DESCRIBE '$__TEST_DIR__/named.parquet'
+query IT
+SELECT "id + 1", "upper(name)" FROM '$__TEST_DIR__/named.parquet'
 ----
-id + 1 BIGINT YES
-upper(name) VARCHAR YES
+2 ALICE
+
+onlyif introspection
+query TT
+SELECT column_name, column_type FROM (DESCRIBE '$__TEST_DIR__/named.parquet')
+----
+id + 1 BIGINT
+upper(name) VARCHAR
 
 # Column types are preserved in Parquet
-onlyif copy
 query I
 COPY (SELECT CAST(1 AS BIGINT) AS b, CAST('2024-01-02' AS DATE) AS d, CAST(1.50 AS DECIMAL(10,2)) AS m) TO '$__TEST_DIR__/types.parquet'
 ----
 1
 
-onlyif copy
-onlyif introspection
 query TTT
-DESCRIBE '$__TEST_DIR__/types.parquet'
+SELECT typeof(b), typeof(d), typeof(m) FROM '$__TEST_DIR__/types.parquet'
 ----
-b BIGINT NO
-d DATE NO
-m DECIMAL(10,2) NO
+BIGINT DATE DECIMAL(10,2)
+
+onlyif introspection
+query TT
+SELECT column_name, column_type FROM (DESCRIBE '$__TEST_DIR__/types.parquet')
+----
+b BIGINT
+d DATE
+m DECIMAL(10,2)
 
 # Empty result
-onlyif copy
 query I
 COPY (SELECT id, name FROM people WHERE false) TO '$__TEST_DIR__/empty.parquet'
 ----
 0
 
-onlyif copy
 query IT
 SELECT id, name FROM '$__TEST_DIR__/empty.parquet'
 ----
 
-# Unknown source table (that no file is created: a Zig test (added with the step that implements it))
-onlyif copy
+# COPY in a transaction: the transaction's snapshot; ROLLBACK keeps the file
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO people VALUES (4, 'dave', 40)
+
+query I
+COPY people TO '$__TEST_DIR__/tx.parquet'
+----
+4
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM '$__TEST_DIR__/tx.parquet'
+----
+4
+
+query I
+SELECT count(*) FROM people
+----
+3
+
+# A table with more rows than a batch, and long strings
+statement ok
+CREATE TABLE many AS WITH d(n) AS (VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)) SELECT a.n + 10 * b.n + 100 * c.n + 1000 * e.n AS id, CASE WHEN a.n = 3 THEN NULL ELSE repeat('long text ', a.n) || CAST(b.n AS VARCHAR) END AS s FROM d a, d b, d c, d e
+
+query I
+COPY many TO '$__TEST_DIR__/many.parquet'
+----
+10000
+
+query IIRR
+SELECT count(*), count(s), sum(id), sum(length(s)) FROM '$__TEST_DIR__/many.parquet'
+----
+10000 9000 49995000 429000
+
+query IT
+SELECT id, s FROM '$__TEST_DIR__/many.parquet' WHERE id IN (0, 3, 9, 9999) ORDER BY id
+----
+0 0
+3 NULL
+9 long text long text long text long text long text long text long text long text long text 0
+9999 long text long text long text long text long text long text long text long text long text 9
+
+# Unknown source table (that no file is created: see the Zig tests in src/session/session.zig)
 statement error Error \[binding\]: .*nosuch
 COPY nosuch TO '$__TEST_DIR__/x.parquet'

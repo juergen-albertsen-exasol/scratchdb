@@ -113,7 +113,7 @@ const SessionEngine = struct {
     const Named = struct { name: []const u8, session: scratchdb.Session };
 
     /// Labels of features the engine supports (see `runner.known_labels`).
-    const supported = [_][]const u8{ "parquet", "parquet_files", "order_by", "limit", "aggregates", "joins", "cte", "window", "tables", "schemas", "views", "transactions" };
+    const supported = [_][]const u8{ "parquet", "parquet_files", "order_by", "limit", "aggregates", "joins", "cte", "window", "tables", "schemas", "views", "transactions", "copy" };
 
     fn engine(e: *SessionEngine) runner.Engine {
         return .{ .ctx = e, .vtable = &.{ .reset = reset, .execute = execute, .supports = supports } };

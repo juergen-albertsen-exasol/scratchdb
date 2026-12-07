@@ -90,16 +90,7 @@ fn line(w: *Writer, r: *const Result, widths: []const usize, texts: []const []co
 }
 
 fn writeCsvField(w: *Writer, text: []const u8) Writer.Error!void {
-    const needs_quotes = text.len == 0 or
-        std.mem.indexOfAny(u8, text, ",\"\n\r") != null or
-        std.ascii.isWhitespace(text[0]) or std.ascii.isWhitespace(text[text.len - 1]);
-    if (!needs_quotes) return w.writeAll(text);
-    try w.writeByte('"');
-    for (text) |c| {
-        if (c == '"') try w.writeByte('"');
-        try w.writeByte(c);
-    }
-    try w.writeByte('"');
+    return types.text_formats.writeCsvField(w, text, ',');
 }
 
 fn writeCsv(a: std.mem.Allocator, w: *Writer, r: *const Result) Error!void {
@@ -119,19 +110,7 @@ fn writeCsv(a: std.mem.Allocator, w: *Writer, r: *const Result) Error!void {
     }
 }
 
-fn writeJsonString(w: *Writer, s: []const u8) Writer.Error!void {
-    try w.writeByte('"');
-    for (s) |c| switch (c) {
-        '"' => try w.writeAll("\\\""),
-        '\\' => try w.writeAll("\\\\"),
-        '\n' => try w.writeAll("\\n"),
-        '\r' => try w.writeAll("\\r"),
-        '\t' => try w.writeAll("\\t"),
-        0...0x08, 0x0b, 0x0c, 0x0e...0x1f => try w.print("\\u{x:0>4}", .{c}),
-        else => try w.writeByte(c),
-    };
-    try w.writeByte('"');
-}
+const writeJsonString = types.text_formats.writeJsonString;
 
 fn writeJson(a: std.mem.Allocator, w: *Writer, r: *const Result) Error!void {
     try w.writeByte('[');

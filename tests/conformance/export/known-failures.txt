@@ -1,0 +1,3 @@
+# Files written by COPY ... TO that a reader is known to read differently
+# (zig build conformance -- export). One case per line, e.g.
+# `json/duckdb  # reason`; the list only shrinks.

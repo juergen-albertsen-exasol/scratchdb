@@ -1,0 +1,121 @@
+# spec: openspec/specs/data-export/spec.md — Parquet files written
+# Row groups and statistics of the files are checked by the Zig tests in src/session/session.zig.
+
+control substitution on
+
+# Every type round-trips
+query I
+COPY (SELECT true AS bo, CAST(1 AS TINYINT) AS ti, CAST(2 AS SMALLINT) AS si, 3 AS i, CAST(4 AS BIGINT) AS bi, CAST(1.5 AS REAL) AS r, CAST(2.5 AS DOUBLE) AS db, CAST(1.25 AS DECIMAL(5,2)) AS d5, CAST(1.25 AS DECIMAL(15,2)) AS d15, CAST(1.25 AS DECIMAL(30,2)) AS d30, 'x' AS v, X'00ff' AS bt, DATE '2024-01-02' AS da, TIME '10:11:12.5' AS tm, TIMESTAMP '2024-01-02 10:11:12' AS ts, TIMESTAMPTZ '2024-01-02 10:11:12+00' AS tz, CAST('6ba7b810-9dad-11d1-80b4-00c04fd430c8' AS UUID) AS u, INTERVAL '1 month 2 days 3 seconds' AS iv, NULL AS n) TO '$__TEST_DIR__/all.parquet'
+----
+1
+
+statement ok
+SET TimeZone = 'UTC'
+
+query ?IIIIRRRRRTT??????T
+SELECT * FROM '$__TEST_DIR__/all.parquet'
+----
+true 1 2 3 4 1.5 2.5 1.25 1.25 1.25 x \x00ff 2024-01-02 10:11:12.5 2024-01-02 10:11:12 2024-01-02 10:11:12+00 6ba7b810-9dad-11d1-80b4-00c04fd430c8 1 month 2 days 00:00:03 NULL
+
+query TTTTTTTTTTTTTTTTTTT
+SELECT typeof(bo), typeof(ti), typeof(si), typeof(i), typeof(bi), typeof(r), typeof(db), typeof(d5), typeof(d15), typeof(d30), typeof(v), typeof(bt), typeof(da), typeof(tm), typeof(ts), typeof(tz), typeof(u), typeof(iv), typeof(n) FROM '$__TEST_DIR__/all.parquet'
+----
+BOOLEAN TINYINT SMALLINT BIGINT BIGINT REAL DOUBLE DECIMAL(5,2) DECIMAL(15,2) DECIMAL(30,2) VARCHAR BYTEA DATE TIME TIMESTAMP TIMESTAMP WITH TIME ZONE UUID INTERVAL VARCHAR
+
+# NULLs of every type
+query I
+COPY (SELECT * FROM '$__TEST_DIR__/all.parquet' UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL) TO '$__TEST_DIR__/all_nulls.parquet'
+----
+2
+
+query IIIIIIIIIIIIIIIIIII
+SELECT count(bo), count(ti), count(si), count(i), count(bi), count(r), count(db), count(d5), count(d15), count(d30), count(v), count(bt), count(da), count(tm), count(ts), count(tz), count(u), count(iv), count(n) FROM '$__TEST_DIR__/all_nulls.parquet'
+----
+1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 0
+
+# Several row groups and pruning
+query I
+COPY (WITH d(n) AS (VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)) SELECT 1 + a.n + 10 * b.n + 100 * c.n + 1000 * e.n + 10000 * f.n + 100000 * g.n AS x FROM d a, d b, d c, d e, d f, (VALUES (0), (1), (2)) AS g(n) ORDER BY x) TO '$__TEST_DIR__/big.parquet'
+----
+300000
+
+query IR
+SELECT count(*), sum(x) FROM '$__TEST_DIR__/big.parquet'
+----
+300000 45000150000
+
+query I
+SELECT count(*) FROM '$__TEST_DIR__/big.parquet' WHERE x > 250000
+----
+50000
+
+query II
+SELECT min(x), max(x) FROM '$__TEST_DIR__/big.parquet' WHERE x BETWEEN 122880 AND 122881
+----
+122880 122881
+
+# NULLs and NaN in Parquet
+query I
+COPY (SELECT id, d FROM 'testdata/nan.parquet') TO '$__TEST_DIR__/nan.parquet'
+----
+3
+
+query IR
+SELECT id, d FROM '$__TEST_DIR__/nan.parquet' ORDER BY id
+----
+1 1.5
+2 NaN
+3 NULL
+
+query I
+SELECT count(*) FROM '$__TEST_DIR__/nan.parquet' WHERE d > 1
+----
+2
+
+# Interval that Parquet cannot hold
+statement error Error \[execution\]: .*INTERVAL
+COPY (SELECT INTERVAL '-1 day' AS i) TO '$__TEST_DIR__/neg.parquet'
+
+statement error Error \[io\]:
+SELECT * FROM '$__TEST_DIR__/neg.parquet'
+
+statement error Error \[execution\]: .*INTERVAL
+COPY (SELECT INTERVAL '1 microsecond' AS i) TO '$__TEST_DIR__/us.parquet'
+
+statement error Error \[io\]:
+SELECT * FROM '$__TEST_DIR__/us.parquet'
+
+# Intervals Parquet can hold, and a whole number of milliseconds
+query I
+COPY (SELECT INTERVAL '14 months 40 days 1.5 seconds' AS i UNION ALL SELECT INTERVAL '0 seconds') TO '$__TEST_DIR__/iv.parquet'
+----
+2
+
+query T rowsort
+SELECT CAST(i AS VARCHAR) FROM '$__TEST_DIR__/iv.parquet'
+----
+00:00:00
+1 year 2 months 40 days 00:00:01.5
+
+# List column in Parquet
+statement error Error \[type\]: .*"i"
+COPY (SELECT i FROM 'testdata/lists.parquet') TO '$__TEST_DIR__/l.parquet'
+
+statement error Error \[io\]:
+SELECT * FROM '$__TEST_DIR__/l.parquet'
+
+query I
+COPY (SELECT i FROM 'testdata/lists.parquet') TO '$__TEST_DIR__/l.json'
+----
+4
+
+# Statistics of strings and decimals prune correctly
+query I
+COPY (SELECT CAST(x AS VARCHAR) AS s, CAST(x AS DECIMAL(20,1)) / 10 AS m FROM '$__TEST_DIR__/big.parquet') TO '$__TEST_DIR__/strings.parquet'
+----
+300000
+
+query II
+SELECT count(*), count(DISTINCT s) FROM '$__TEST_DIR__/strings.parquet' WHERE s = '299999' OR s = '1' OR m = 12288.0
+----
+3 3

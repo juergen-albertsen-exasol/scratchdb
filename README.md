@@ -242,6 +242,46 @@ Error [execution]: no transaction is open
 Hint: BEGIN starts one
 ```
 
+`COPY` writes a table, a view or a query's result to one file:
+`COPY accounts TO 'accounts.parquet'` or `COPY (SELECT ...) TO 'out.csv'`.
+The format comes from the extension (`.parquet`, `.csv`, `.json`,
+`.jsonl`, `.ndjson`) or from `(FORMAT parquet|csv|json)`. CSV files get a
+header line (`HEADER false` leaves it out) and `,` between fields
+(`DELIMITER ';'`); JSON files hold one object per line, without the keys
+of NULL values. An existing file is replaced only with `(OVERWRITE)`, and
+a `COPY` that fails leaves no file behind, nor a partly written one.
+Parquet files carry the columns' types and statistics, so scratchdb,
+DuckDB and pyarrow read them back as they were; list columns cannot be
+written to Parquet yet.
+
+```
+scratchdb> COPY accounts TO 'accounts.parquet';
++-------+
+| count |
++-------+
+|     2 |
++-------+
+
+scratchdb> COPY (SELECT id, balance FROM accounts WHERE balance > 60) TO 'rich.csv' (DELIMITER ';');
++-------+
+| count |
++-------+
+|     1 |
++-------+
+
+scratchdb> SELECT * FROM 'accounts.parquet';
++----+---------+
+| id | balance |
++----+---------+
+|  1 |  100.00 |
+|  2 |   50.00 |
++----+---------+
+
+scratchdb> COPY accounts TO 'accounts.parquet';
+Error [io]: "accounts.parquet" already exists
+Hint: add (OVERWRITE) to replace it
+```
+
 Binary strings are `BYTEA` (also `BLOB`, `VARBINARY`, `BINARY`), written
 `X'AB01'` or cast from text (`'\xab01'::BYTEA` reads hex, other text its
 UTF-8 bytes) and shown as PostgreSQL does, `\xab01`; they compare byte by
