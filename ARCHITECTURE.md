@@ -57,7 +57,7 @@ Interfaces are thin: they turn their input into SQL text, call
 `Session.execute`, and present the `Result` or `Failure`. Everything a user
 can do goes through SQL (principle 7 in `AGENTS.md`); interfaces only add
 presentation. The single exception is process bootstrap (data directory,
-ports, config file), decided for steps 10.2.2 and 16.
+ports, config file), decided for steps 10.2.2.1, 12 and 16.
 
 ## Modules
 
