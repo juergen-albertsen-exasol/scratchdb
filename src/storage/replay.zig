@@ -34,39 +34,66 @@ pub const Replayed = struct {
     torn: bool,
 };
 
-/// Replays the log `file` of `size` bytes. `where` names the data
-/// directory in messages. Fails with `io` when the log is damaged.
-pub fn replay(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, size: u64, lists: *types.ListTypes, where: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!Replayed {
+/// Where replay starts: the catalog of the last checkpoint (design D10 of
+/// checkpoints), or the empty catalog.
+pub const Start = struct {
+    /// Owned by replay from the call on (released on failure).
+    snapshot: *Snapshot,
+    /// The largest schema or table identity in `snapshot`.
+    max_id: u64 = catalog.public_id,
+    /// The last commit `snapshot` holds; the log's records up to it are
+    /// skipped.
+    after: u64 = 0,
+};
+
+/// Replays the log `file` of `size` bytes onto `start`. `where` names the
+/// data directory in messages. Fails with `io` when the log is damaged.
+pub fn replay(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, size: u64, lists: *types.ListTypes, where: []const u8, start_at: Start, d: *Diagnostic) error{ Sql, OutOfMemory }!Replayed {
+    var st: State = .{ .gpa = gpa, .lists = lists, .snap = start_at.snapshot, .max_id = start_at.max_id, .scratch = .init(gpa) };
+    defer st.scratch.deinit();
+    errdefer st.snap.release(gpa);
     const buffer = try gpa.alloc(u8, 64 * 1024);
     defer gpa.free(buffer);
     var records: log_mod.Records = .{ .io = io, .file = file, .size = size, .buffer = buffer };
     if (records.checkHeader() catch |err| return failRead(d, where, err)) |problem| {
         return damaged(d, where, 0, problem);
     }
-    var st: State = .{ .gpa = gpa, .lists = lists, .snap = try Snapshot.initial(gpa), .scratch = .init(gpa) };
-    defer st.scratch.deinit();
-    errdefer st.snap.release(gpa);
-    var commit: u64 = 1;
+    const after = start_at.after;
+    // The number the next record must have; unknown at the first record
+    // after a checkpoint (the log may still hold the commits it took).
+    var expected: ?u64 = if (after == 0) 1 else null;
+    var next_commit: u64 = after + 1;
     while (true) {
         const start = records.pos;
         switch (records.next() catch |err| return failRead(d, where, err)) {
             .end => break,
-            .torn => return .{ .snapshot = st.snap, .next_id = st.max_id + 1, .next_commit = commit, .end = start, .torn = true },
+            .torn => return .{ .snapshot = st.snap, .next_id = st.max_id + 1, .next_commit = next_commit, .end = start, .torn = true },
             .damaged => |why| return damaged(d, where, start, why),
             .record => |rec| {
                 var reader = file.reader(io, buffer);
                 reader.seekTo(rec.at) catch |err| return failRead(d, where, err);
                 var dec: Decoder = .{ .r = &reader.interface, .remaining = rec.len };
-                st.record(&dec, commit) catch |err| return switch (err) {
+                const n = dec.int(u64) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.ReadFailed => failRead(d, where, reader.err orelse error.InputOutput),
+                    error.Damaged => damaged(d, where, start, "cannot be decoded"),
+                };
+                if (expected) |e| {
+                    if (n != e) return damaged(d, where, start, "is out of order");
+                } else if (n == 0 or n > after + 1) return damaged(d, where, start, "is out of order");
+                expected = n + 1;
+                // Held by the checkpoint already.
+                if (n <= after) continue;
+                st.record(&dec) catch |err| return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     error.ReadFailed => failRead(d, where, reader.err orelse error.InputOutput),
                     error.Damaged => damaged(d, where, start, st.why),
                 };
-                commit += 1;
+                next_commit = n + 1;
             },
         }
     }
-    return .{ .snapshot = st.snap, .next_id = st.max_id + 1, .next_commit = commit, .end = records.pos, .torn = false };
+    return .{ .snapshot = st.snap, .next_id = st.max_id + 1, .next_commit = next_commit, .end = records.pos, .torn = false };
 }
 
 fn damaged(d: *Diagnostic, where: []const u8, at: u64, why: []const u8) error{ Sql, OutOfMemory } {
@@ -94,9 +121,9 @@ const State = struct {
         return error.Damaged;
     }
 
-    fn record(st: *State, dec: *Decoder, expected: u64) Error!void {
+    /// The rest of a record after its commit number.
+    fn record(st: *State, dec: *Decoder) Error!void {
         st.why = "cannot be decoded";
-        if (try dec.int(u64) != expected) return st.bad("is out of order");
         // A change takes at least its tag and an identity.
         const n = try dec.count(u32, 9);
         for (0..n) |_| try st.change(dec);

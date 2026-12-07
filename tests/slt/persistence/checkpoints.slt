@@ -1,0 +1,258 @@
+# spec: openspec/specs/persistence/spec.md — Checkpoints
+
+# Scenario: CHECKPOINT in memory
+statement ok
+CHECKPOINT
+
+statement ok
+checkpoint
+
+statement error Error \[syntax\]: syntax error at or near "now"
+CHECKPOINT now
+
+# `checkpoint` is no reserved word.
+query I
+SELECT checkpoint FROM (VALUES (7)) AS t(checkpoint)
+----
+7
+
+# Scenario: Tables survive checkpoints and later commits (restarting
+# here also writes a checkpoint at close; a stop without one is a
+# session test)
+load $__TEST_DIR__/survive
+
+statement ok
+CREATE TABLE t (a INTEGER PRIMARY KEY, b VARCHAR DEFAULT 'x')
+
+statement ok
+INSERT INTO t (a) VALUES (1), (2)
+
+statement ok
+CHECKPOINT
+
+statement ok
+INSERT INTO t VALUES (3, 'y')
+
+statement ok
+CHECKPOINT
+
+# Nothing committed since: nothing to write.
+statement ok
+CHECKPOINT
+
+statement ok
+INSERT INTO t (a) VALUES (4)
+
+restart
+
+query IT
+SELECT a, b FROM t ORDER BY a
+----
+1 x
+2 x
+3 y
+4 x
+
+statement error Error \[constraint\]: duplicate key
+INSERT INTO t VALUES (2, 'z')
+
+# The row order survives several checkpoints.
+query I
+SELECT count(*) FROM (SELECT a, row_number() OVER () AS n FROM t) AS x WHERE a <> n
+----
+0
+
+# Scenario: CHECKPOINT inside a transaction
+load $__TEST_DIR__/in_transaction
+
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement ok
+CHECKPOINT
+
+statement ok
+ROLLBACK
+
+restart
+
+query I
+SELECT count(*) FROM t
+----
+0
+
+# Scenario: Dropped and replaced tables after a checkpoint
+load $__TEST_DIR__/dropped
+
+statement ok
+CREATE TABLE a (x INTEGER)
+
+statement ok
+INSERT INTO a VALUES (1)
+
+statement ok
+CREATE VIEW v AS SELECT x FROM a
+
+statement ok
+CHECKPOINT
+
+statement ok
+CREATE OR REPLACE TABLE a (y VARCHAR)
+
+statement ok
+INSERT INTO a VALUES ('n')
+
+statement ok
+CHECKPOINT
+
+statement ok
+DROP VIEW v
+
+statement ok
+CHECKPOINT
+
+restart
+
+query T
+SELECT * FROM a
+----
+n
+
+statement error Error \[binding\]: .*v
+SELECT * FROM v
+
+# Schemas and views come back from the catalog file.
+statement ok
+CREATE SCHEMA sales
+
+statement ok
+CREATE TABLE sales.orders (id INTEGER NOT NULL, amount DECIMAL(10,2))
+
+statement ok
+INSERT INTO sales.orders VALUES (1, 9.5), (2, 20)
+
+statement ok
+CREATE VIEW sales.big (order_id) AS SELECT id FROM sales.orders WHERE amount > 15
+
+statement ok
+CHECKPOINT
+
+restart
+
+query I
+SELECT order_id FROM sales.big
+----
+2
+
+statement error Error \[constraint\]
+INSERT INTO sales.orders VALUES (NULL, 1)
+
+# An empty table survives a checkpoint.
+statement ok
+CREATE TABLE empty (a INTEGER)
+
+statement ok
+CHECKPOINT
+
+restart
+
+query I
+SELECT count(*) FROM empty
+----
+0
+
+# spec: openspec/specs/persistence/spec.md — Tables as Iceberg tables
+
+# Scenario: Declared types after a checkpoint
+load $__TEST_DIR__/types
+
+statement ok
+CREATE TABLE v AS SELECT true AS b, 1::TINYINT AS ti, 2::SMALLINT AS si, 3 AS i, 4::BIGINT AS bi, 1.5::REAL AS r, 2.25::DOUBLE AS d, 12345678901234567890.123::DECIMAL(38,3) AS dc, 'héllo' AS s, '\x00ff'::BYTEA AS bt, DATE '2024-02-29' AS dt, TIME '12:34:56.789' AS tm, TIMESTAMP '2024-02-29 12:00:00.5' AS ts, TIMESTAMPTZ '2024-02-29 12:00:00+00' AS tz, INTERVAL '-1 month 2 days -3.5 seconds' AS iv, '0190a6f2-7e4b-7c3d-9a1e-123456789abc'::UUID AS u UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+
+statement ok
+CHECKPOINT
+
+restart
+
+query TTT
+SELECT typeof(ti), typeof(si), typeof(iv) FROM v LIMIT 1
+----
+TINYINT SMALLINT INTERVAL
+
+query ?IIIIRRRTT??????
+SELECT * FROM v ORDER BY i NULLS LAST
+----
+true 1 2 3 4 1.5 2.25 12345678901234567890.123 héllo \x00ff 2024-02-29 12:34:56.789 2024-02-29 12:00:00.5 2024-02-29 12:00:00+00 -1 month 2 days -00:00:03.5 0190a6f2-7e4b-7c3d-9a1e-123456789abc
+NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
+
+# Extreme values of the narrowed and converted types.
+statement ok
+CREATE TABLE edges AS SELECT (-128)::TINYINT AS ti, 32767::SMALLINT AS si, INTERVAL '178000000 years' AS iv, '' AS s
+
+statement ok
+CHECKPOINT
+
+restart
+
+query IIT
+SELECT ti, si, s FROM edges
+----
+-128 32767 (empty)
+
+query ?
+SELECT iv = INTERVAL '178000000 years' FROM edges
+----
+true
+
+# Scenario: List columns after a checkpoint
+load $__TEST_DIR__/lists
+
+statement ok
+CREATE TABLE l AS SELECT n, i, nn FROM 'testdata/lists.parquet'
+
+statement ok
+CHECKPOINT
+
+restart
+
+query I??
+SELECT n, i, nn FROM l ORDER BY n
+----
+1 [1, 2, 3] [[1], [2, 3]]
+2 [] []
+3 NULL NULL
+4 [NULL, -5] [NULL, [], [NULL]]
+
+query TT
+SELECT typeof(i), typeof(nn) FROM l LIMIT 1
+----
+INTEGER[] BIGINT[][]
+
+# Scenario: Names that are no safe file names (the directory's name is
+# checked by a session test)
+load $__TEST_DIR__/names
+
+statement ok
+CREATE SCHEMA "a/b"
+
+statement ok
+CREATE TABLE "a/b"."x:y" (n INTEGER)
+
+statement ok
+INSERT INTO "a/b"."x:y" VALUES (1)
+
+statement ok
+CHECKPOINT
+
+restart
+
+query I
+SELECT n FROM "a/b"."x:y"
+----
+1

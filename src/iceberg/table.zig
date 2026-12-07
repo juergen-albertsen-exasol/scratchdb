@@ -30,6 +30,8 @@ pub const DataFile = struct {
     path: []const u8,
     record_count: i64,
     size: i64,
+    /// The data sequence number of the snapshot that added the file.
+    sequence_number: i64 = 0,
 };
 
 /// A data file a commit adds, written by the caller.
@@ -51,7 +53,16 @@ pub const Change = struct {
     remove_all: bool = false,
     /// A new schema (a replace); its columns' ids from `assignIds`.
     schema: ?[]const Column = null,
+    /// More fields of the snapshot's summary.
+    summary: []const Property = &.{},
+    /// When another writer created the next version first: try again on
+    /// the newest version (true), or fail with category `conflict`
+    /// without retrying (false).
+    retry: bool = true,
 };
+
+/// A table property or a snapshot summary field.
+pub const Property = struct { key: []const u8, value: []const u8 };
 
 /// The most attempts a commit makes when others commit meanwhile.
 const max_attempts = 16;
@@ -74,6 +85,20 @@ pub const Table = struct {
     manifests: []const manifest.ManifestFile,
     entries: []const []const manifest.Entry,
     schemas: manifest.Schemas,
+    /// The metadata's `location`, when the table was opened from a
+    /// directory somewhere else (moved or copied): locations under it are
+    /// read under `dir` instead.
+    moved_from: ?[]const u8 = null,
+
+    /// The local path of a location of the table's metadata.
+    fn resolve(t: *Table, location: []const u8) error{OutOfMemory}![]const u8 {
+        const path = localPath(location);
+        const old = t.moved_from orelse return path;
+        if (path.len > old.len and std.mem.startsWith(u8, path, old) and path[old.len] == '/') {
+            return std.fmt.allocPrint(t.arena(), "{s}{s}", .{ t.dir.?, path[old.len..] });
+        }
+        return path;
+    }
 
     pub fn deinit(t: *Table) void {
         t.arena_state.deinit();
@@ -86,6 +111,11 @@ pub const Table = struct {
     /// Creates an empty table in `dir` (created if missing, absolute or
     /// relative to the working directory) with `columns`, ids 1, 2, ...
     pub fn create(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, columns: []const Column, d: *Diagnostic) Error!Table {
+        return createWith(gpa, io, dir, columns, &.{}, d);
+    }
+
+    /// `create` with table properties.
+    pub fn createWith(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, columns: []const Column, properties: []const Property, d: *Diagnostic) Error!Table {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
@@ -113,7 +143,9 @@ pub const Table = struct {
         try m.put(a, "last-partition-id", .{ .integer = 999 });
         try m.put(a, "default-sort-order-id", .{ .integer = 0 });
         try m.put(a, "sort-orders", try unpartitioned(a, "order-id"));
-        try m.put(a, "properties", .{ .object = .empty });
+        var props: std.json.ObjectMap = .empty;
+        for (properties) |p| try props.put(a, p.key, .{ .string = p.value });
+        try m.put(a, "properties", .{ .object = props });
         try m.put(a, "current-snapshot-id", .{ .integer = -1 });
         try m.put(a, "refs", .{ .object = .empty });
         try m.put(a, "snapshots", .{ .array = .init(a) });
@@ -174,6 +206,10 @@ pub const Table = struct {
         };
         const format_version = schema_mod.integerField(t.meta, "format-version") orelse return invalid(d, path, "no format-version");
         if (format_version != 1 and format_version != 2) return d.fail(.io, "\"{s}\": Iceberg format version {d} is not supported", .{ path, format_version });
+        if (t.dir) |own| if (schema_mod.stringField(t.meta, "location")) |location| {
+            const old = std.mem.trimEnd(u8, localPath(location), "/");
+            if (!std.mem.eql(u8, old, own)) t.moved_from = old;
+        };
         // The current schema.
         const current_schema = schema_mod.integerField(t.meta, "current-schema-id") orelse 0;
         const schemas = arrayField(t.meta, "schemas") orelse return invalid(d, path, "no schemas");
@@ -203,17 +239,17 @@ pub const Table = struct {
         // The current snapshot's files.
         const snapshot = t.currentSnapshot() orelse return t;
         const list_location = schema_mod.stringField(snapshot, "manifest-list") orelse return invalid(d, path, "a snapshot without a manifest list");
-        const list_path = localPath(list_location);
+        const list_path = try t.resolve(list_location);
         t.manifests = manifest.readList(a, try readAll(io, a, list_path, d)) catch |err| return corruptAvro(d, list_path, err);
         const entries = try a.alloc([]const manifest.Entry, t.manifests.len);
         var files: std.ArrayList(DataFile) = .empty;
         for (t.manifests, entries) |m, *es| {
-            const mpath = localPath(m.path);
+            const mpath = try t.resolve(m.path);
             es.* = manifest.readManifest(a, try readAll(io, a, mpath, d), m) catch |err| return corruptAvro(d, mpath, err);
             for (es.*) |e| {
                 if (e.status == .deleted) continue;
                 if (m.content != 0) return d.fail(.io, "\"{s}\": tables with delete files are not supported", .{path});
-                try files.append(a, .{ .location = e.path, .path = localPath(e.path), .record_count = e.record_count, .size = e.file_size });
+                try files.append(a, .{ .location = e.path, .path = try t.resolve(e.path), .record_count = e.record_count, .size = e.file_size, .sequence_number = e.sequence_number });
             }
         }
         t.entries = entries;
@@ -293,6 +329,7 @@ pub const Table = struct {
             // Another writer created that version first: clean up and
             // try again on the newest version.
             for (written.items) |p| std.Io.Dir.cwd().deleteFile(t.io, p) catch {};
+            if (!change.retry) return d.fail(.conflict, "version {d} of \"{s}\" was created by another writer", .{ next, dir });
             if (attempt + 1 == max_attempts) return d.fail(.conflict, "could not commit to \"{s}\": {d} other commits came first", .{ dir, max_attempts });
             const newest = try open(t.gpa, t.io, dir, d);
             t.deinit();
@@ -468,6 +505,7 @@ pub const Table = struct {
         try summary.put(a, "total-delete-files", .{ .string = "0" });
         try summary.put(a, "total-position-deletes", .{ .string = "0" });
         try summary.put(a, "total-equality-deletes", .{ .string = "0" });
+        for (change.summary) |p| try summary.put(a, p.key, .{ .string = p.value });
         var snapshot: std.json.ObjectMap = .empty;
         try snapshot.put(a, "snapshot-id", .{ .integer = snapshot_id });
         if (parent) |p| try snapshot.put(a, "parent-snapshot-id", .{ .integer = p });
@@ -561,19 +599,23 @@ pub fn localPath(location: []const u8) []const u8 {
     return location;
 }
 
-fn versionPath(a: std.mem.Allocator, dir: []const u8, version: u32) error{OutOfMemory}![]const u8 {
+pub fn versionPath(a: std.mem.Allocator, dir: []const u8, version: u32) error{OutOfMemory}![]const u8 {
     return std.fmt.allocPrint(a, "{s}/metadata/v{d}.metadata.json", .{ dir, version });
 }
 
 /// The newest version in `dir`: the hint's, or a later one that a writer
 /// created before updating the hint; without a hint, the highest
 /// `v<N>.metadata.json`.
-fn newestVersion(io: std.Io, a: std.mem.Allocator, dir: []const u8, d: *Diagnostic) Error!u32 {
+pub fn newestVersion(io: std.Io, a: std.mem.Allocator, dir: []const u8, d: *Diagnostic) Error!u32 {
     const cwd = std.Io.Dir.cwd();
     const hint_path = try std.fmt.allocPrint(a, "{s}/metadata/version-hint.text", .{dir});
     var version: u32 = 0;
     if (cwd.readFileAlloc(io, hint_path, a, .limited(64))) |text| {
         version = std.fmt.parseInt(u32, std.mem.trim(u8, text, " \r\n"), 10) catch 0;
+        // A hint naming a version that is gone is no hint.
+        if (version > 0) cwd.access(io, try versionPath(a, dir, version), .{}) catch {
+            version = 0;
+        };
     } else |_| {}
     if (version == 0) {
         const meta_dir = try std.fmt.allocPrint(a, "{s}/metadata", .{dir});
@@ -599,12 +641,37 @@ fn newestVersion(io: std.Io, a: std.mem.Allocator, dir: []const u8, d: *Diagnost
     return version;
 }
 
-fn writeHint(io: std.Io, a: std.mem.Allocator, dir: []const u8, version: u32, d: *Diagnostic) Error!void {
+pub fn writeHint(io: std.Io, a: std.mem.Allocator, dir: []const u8, version: u32, d: *Diagnostic) Error!void {
     const path = try std.fmt.allocPrint(a, "{s}/metadata/version-hint.text", .{dir});
     var file = std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true }) catch |err| return ioFail(d, path, err);
     defer file.deinit(io);
     file.file.writeStreamingAll(io, try std.fmt.allocPrint(a, "{d}", .{version})) catch |err| return ioFail(d, path, err);
     file.replace(io) catch |err| return ioFail(d, path, err);
+}
+
+/// The summary field `key` of the current snapshot of version `version`
+/// of the table in `dir`; null when the version has no current snapshot
+/// or the summary lacks the field. Fails when the file cannot be read or
+/// is no metadata.
+pub fn summaryField(io: std.Io, a: std.mem.Allocator, dir: []const u8, version: u32, key: []const u8, d: *Diagnostic) Error!?[]const u8 {
+    const path = try versionPath(a, dir, version);
+    const text = try readAll(io, a, path, d);
+    const meta = switch (parseJson(a, text) catch return invalid(d, path, "not JSON")) {
+        .object => |o| o,
+        else => return invalid(d, path, "not a JSON object"),
+    };
+    const id = schema_mod.integerField(meta, "current-snapshot-id") orelse return null;
+    for (arrayField(meta, "snapshots") orelse return null) |sv| switch (sv) {
+        .object => |o| if (schema_mod.integerField(o, "snapshot-id") == id) {
+            const summary = switch (o.get("summary") orelse return null) {
+                .object => |x| x,
+                else => return null,
+            };
+            return schema_mod.stringField(summary, key);
+        },
+        else => {},
+    };
+    return null;
 }
 
 /// Creates `path` with `bytes` atomically, unless it exists: then false.

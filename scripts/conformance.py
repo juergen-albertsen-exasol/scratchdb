@@ -43,9 +43,11 @@ Suites:
         append, copy-on-write delete, replace, commits from an older version)
         and read back by scratchdb, pyiceberg and DuckDB's iceberg extension;
         a concurrent removal of the same file must fail with a conflict;
-        pyiceberg must prune data files by our statistics; and a table that
-        pyiceberg wrote (appends and a delete) must read the same in
-        scratchdb. A case is a step and a reader.
+        pyiceberg must prune data files by our statistics; a table of a
+        data directory checkpointed by scratchdb (step 10.2.2.2) must read
+        the same in pyiceberg and DuckDB; and a table that pyiceberg wrote
+        (appends and a delete) must read the same in scratchdb. A case is a
+        step and a reader.
 """
 
 import argparse
@@ -606,8 +608,35 @@ def suite_iceberg(args):
     yield from readers("pruning", p, " UNION ALL ".join(ranges.format(lo=lo, d=DIGITS) for lo in (1, 1001, 2001)),
                        "SELECT CAST(n AS VARCHAR) AS n FROM {src} WHERE n % 1000 = 7 OR n > 2990 ORDER BY n")
 
+    # A data directory checkpointed by scratchdb (step 10.2.2.2): its table
+    # read by pyiceberg and DuckDB.
+    yield from iceberg_checkpoint(args, directory, readers)
+
     # A table pyiceberg wrote: two appends and a delete, read by scratchdb.
     yield from iceberg_foreign(args, con, directory, tool, fetch)
+
+
+def iceberg_checkpoint(args, directory, readers):
+    """A table of a data directory after two checkpoints (one at close, one
+    by CHECKPOINT) reads the same in pyiceberg and DuckDB as in scratchdb."""
+    data = directory / "datadir"
+    start = time.monotonic()
+    statements = [
+        f"CREATE TABLE t AS {iceberg_rows([1, 2])}",
+        f"INSERT INTO t {iceberg_rows([3])}",
+        "CHECKPOINT",
+    ]
+    for sql in statements:
+        proc = subprocess.run([args.scratchdb, "--data-dir", str(data), "-c", sql],
+                              capture_output=True, text=True, timeout=args.timeout, cwd=ROOT)
+        if proc.returncode != 0:
+            yield Outcome("checkpoint", False, (proc.stderr or proc.stdout).strip(), time.monotonic() - start)
+            return
+    tables = sorted((data / "tables" / "public").glob("t-*"))
+    if len(tables) != 1:
+        yield Outcome("checkpoint", False, f"expected one table directory, found {tables}", time.monotonic() - start)
+        return
+    yield from readers("checkpoint", tables[0], iceberg_rows([1, 2, 3]), which=("pyiceberg", "duckdb"))
 
 
 def iceberg_foreign(args, con, directory, tool, fetch):

@@ -112,6 +112,21 @@ pub const Log = struct {
         return e.len;
     }
 
+    /// Empties the log after a checkpoint (design D6 of checkpoints):
+    /// cut back to its header and synced. Commit numbers continue. If
+    /// that fails the log is broken, as after a failed cut-back.
+    pub fn truncate(log: *Log, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+        log.file.setLength(log.io, header_len) catch |err| {
+            log.broken = true;
+            return failWrite(d, log.where, err);
+        };
+        log.file.sync(log.io) catch |err| {
+            log.broken = true;
+            return failWrite(d, log.where, err);
+        };
+        log.end = header_len;
+    }
+
     /// Cuts the file back to `length`; marks the log broken if that fails
     /// (or `fail` says it does).
     fn cutBack(log: *Log, length: u64, fail: bool) void {

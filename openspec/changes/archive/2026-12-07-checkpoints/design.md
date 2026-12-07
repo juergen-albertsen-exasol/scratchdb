@@ -288,6 +288,33 @@ measurements decide LZ4 or zstd for table storage.
   every type through the CLI and reads its table with pyiceberg and
   DuckDB's `iceberg_scan`.
 
+### D15. What implementation revealed
+
+- **Row order across checkpoints.** A new Iceberg version lists its new
+  manifest first, so the data files of a table come back newest first.
+  Loading sorts them by their sequence number (`DataFile.sequence_number`),
+  which keeps the order rows were inserted in (a later `row_number() OVER
+  ()` sees the same rows in the same positions).
+- **Moved data directories.** Iceberg metadata holds absolute paths.
+  `iceberg.Table` remembers where its metadata says it lives
+  (`moved_from`) and maps every path under that prefix to where it was
+  opened, so a data directory that was moved or copied still loads.
+- **A stale version hint.** `version-hint.text` may name a version a
+  rollback removed (a crash between deleting it and rewriting the hint);
+  `newestVersion` then falls back to listing the metadata directory.
+- **Files.** Writing and loading tables share `storage/tables.zig` (no
+  separate `load.zig`); the catalog file (`storage/catalog_file.zig`) is
+  the source of every column's SQL type, the table properties only a
+  copy for other tools.
+- **Outside versions.** The error (`io`) names the table and the
+  version: `table "public.t" was changed by another tool: its Iceberg
+  version N was not written by scratchdb`, with the hint that other
+  tools may read scratchdb's tables but not write them.
+- **Damaged locations.** The catalog file's table locations must be
+  relative paths under `tables/` without `.` or `..` components (else
+  the file is damaged), so a rollback never deletes outside the data
+  directory. A fuzz test mutates catalog files.
+
 ## Risks / Trade-offs
 
 - [Loading everything at startup] → Startup time grows with the data;

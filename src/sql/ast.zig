@@ -599,6 +599,8 @@ pub const DropView = struct {
 pub const Statement = union(enum) {
     query: Query,
     load: Load,
+    /// `CHECKPOINT` (design D11 of checkpoints).
+    checkpoint: Span,
     set: Set,
     show: SettingName,
     reset: SettingName,

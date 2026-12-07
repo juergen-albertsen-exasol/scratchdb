@@ -71,7 +71,7 @@ const reserved = [_][]const u8{
 /// Statements and clauses later roadmap steps add; reported as "not
 /// supported yet" rather than as a bare syntax error.
 const later_statements = [_][]const u8{
-    "create", "insert", "update", "delete", "drop", "alter", "describe", "explain", "attach", "checkpoint",
+    "create", "insert", "update", "delete", "drop", "alter", "describe", "explain", "attach",
 };
 /// Words that open a transaction option after `BEGIN`/`START TRANSACTION`.
 const transaction_options = [_][]const u8{ "isolation", "read", "deferrable", "not" };
@@ -184,6 +184,11 @@ const Parser = struct {
             return p.fail(first.start, "{s} statements are not supported yet", .{try upper(p.arena, first.text(p.source))});
         }
         if (p.isKeyword(first, "load")) return .{ .load = try p.load() };
+        if (p.isKeyword(first, "checkpoint")) {
+            _ = p.advance();
+            if (p.peek().kind != .eof) return p.unexpected();
+            return .{ .checkpoint = .{ .start = first.start, .end = first.end } };
+        }
         if (p.isKeyword(first, "set")) return .{ .set = try p.set() };
         if (p.isKeyword(first, "show")) return .{ .show = try p.settingStatement() };
         if (p.isKeyword(first, "reset")) return .{ .reset = try p.settingStatement() };
@@ -3131,6 +3136,20 @@ test "GROUP BY, HAVING and DISTINCT or ALL in calls" {
     try expectSyntaxError("SELECT x FROM t GROUP x", "syntax error at or near \"GROUP\"");
     try expectSyntaxError("SELECT x FROM t GROUP BY", "syntax error at end of input");
     try expectSyntaxError("SELECT x FROM t HAVING", "syntax error at end of input");
+}
+
+test "CHECKPOINT statements" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var failure: Failure = .{};
+    for ([_][]const u8{ "CHECKPOINT", "checkpoint", " Checkpoint " }) |source| {
+        try testing.expectEqual(std.meta.Tag(ast.Statement).checkpoint, std.meta.activeTag(try parse(arena, source, &failure)));
+    }
+    try expectSyntaxError("CHECKPOINT now", "syntax error at or near \"now\"");
+    // `checkpoint` is not reserved: it stays a column name.
+    const s = try parseSelect(arena, "SELECT checkpoint FROM (VALUES (1)) AS t(checkpoint)");
+    try testing.expectEqualStrings("checkpoint", s.items[0].expr.expr.kind.column.name.value);
 }
 
 test "LOAD statements" {

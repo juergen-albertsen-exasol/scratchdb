@@ -144,8 +144,24 @@ directory's absolute path (NULL in memory). One process at a time may
 use a directory; a second one fails with an error naming the first
 one's process id. On macOS the sync (`fsync`) protects commits against
 a crash of scratchdb or the operating system, but not necessarily
-against a power cut, since it does not flush the drive's cache. Nothing
-is written as Parquet yet, so the log only grows.
+against a power cut, since it does not flush the drive's cache.
+
+A checkpoint writes every table that changed since the last one as
+Parquet files and an Iceberg snapshot under `tables/<schema>/<table>-<id>/`
+in the data directory, writes the catalog (schemas, views, table
+locations) into `scratchdb.catalog`, and empties the log. It runs on
+`CHECKPOINT`, after a commit once the log has reached 16 MiB, and when
+the database closes; the next start loads the tables from their
+snapshots and replays the log after them. Other tools can read the
+tables as of the last checkpoint, for example DuckDB with
+`iceberg_scan('<data-dir>/tables/public/t-2')` or pyiceberg, but must not
+write them: a version written by another tool fails the next checkpoint
+or start with an error naming the table. Old snapshots and their files
+are kept for now.
+
+```sql
+CHECKPOINT;
+```
 
 `CREATE TABLE` declares columns with `NOT NULL`,
 `DEFAULT <expr>` (evaluated by each `INSERT`, so `DEFAULT now()` gives the

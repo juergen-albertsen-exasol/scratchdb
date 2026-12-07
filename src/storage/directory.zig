@@ -2,16 +2,21 @@
 //!
 //! ```
 //! <data-dir>/
-//!   scratchdb.format   "scratchdb data directory\nformat 1\n"
+//!   scratchdb.format   "scratchdb data directory\nformat 2\n"
 //!   scratchdb.lock     the holder's process id, locked while open
-//!   scratchdb.wal      the write-ahead log
+//!   scratchdb.wal      the write-ahead log: commits after the last checkpoint
+//!   scratchdb.catalog  the last checkpoint (design D3 of checkpoints)
+//!   tables/<schema>/<table>-<id>/   Iceberg tables
 //! ```
 //!
 //! `Directory.open` creates a missing directory (with its parents), sets up
 //! an empty one, refuses one that is not empty and has no marker (before
 //! writing anything), takes the lock (`flock`, held by the open file and
 //! released by `close` or by the process ending in any way), checks the
-//! format version, and replays the log. The marker is written last during
+//! format version (upgrading format 1, design D2 of checkpoints), restores
+//! the last checkpoint and replays the log after it. `checkpoint` writes
+//! the committed catalog into the tables and the catalog file and
+//! truncates the log. The marker is written last during
 //! setup, so a directory with a marker is set up completely; a setup cut
 //! off before it leaves only `scratchdb.lock` and `scratchdb.wal`, which
 //! the next open sets up again.
@@ -22,13 +27,14 @@ const exec = @import("../exec.zig");
 const log_mod = @import("log.zig");
 const replay_mod = @import("replay.zig");
 const changes = @import("changes.zig");
+const checkpoint_mod = @import("checkpoint.zig");
 const Diagnostic = types.Diagnostic;
 const Snapshot = exec.catalog.Snapshot;
 
 pub const format_file = "scratchdb.format";
 pub const lock_file = "scratchdb.lock";
 /// The directory format this binary writes and reads.
-pub const format_version: u32 = 1;
+pub const format_version: u32 = 2;
 const marker_prefix = "scratchdb data directory\nformat ";
 
 pub const Directory = struct {
@@ -42,6 +48,12 @@ pub const Directory = struct {
     /// Open and locked while the directory is open.
     lock: std.Io.File,
     log: log_mod.Log,
+    /// What the last checkpoint wrote, per table id.
+    stored: checkpoint_mod.Stored = .empty,
+    /// The last commit the last checkpoint holds (0: none yet).
+    checkpointed: u64 = 0,
+    /// For tests only: stop the next checkpoint as a crash would.
+    stop: checkpoint_mod.Stop = .none,
 
     pub const Opened = struct {
         directory: *Directory,
@@ -58,8 +70,6 @@ pub const Directory = struct {
         cwd.createDirPath(io, path) catch |err| return failOpen(d, path, err);
         var dir = cwd.openDir(io, path, .{ .iterate = true }) catch |err| return failOpen(d, path, err);
         errdefer dir.close(io);
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const abs_len = dir.realPath(io, &path_buf) catch |err| return failOpen(d, path, err);
 
         // 2. Not ours: refused before anything is written.
         if (!try exists(dir, io, format_file, path, d)) try checkEmpty(dir, io, path, d);
@@ -75,13 +85,25 @@ pub const Directory = struct {
         if (!try exists(dir, io, format_file, path, d)) setUp(dir, io) catch |err| return failOpen(d, path, err);
 
         // 5. The format.
-        try checkFormat(dir, io, path, d);
+        if (try checkFormat(dir, io, path, d) == 1) upgrade(dir, io) catch |err| return failOpen(d, path, err);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const abs_len = dir.realPath(io, &path_buf) catch |err| return failOpen(d, path, err);
+        const root = path_buf[0..abs_len];
 
-        // The log.
-        const wal = dir.openFile(io, log_mod.file_name, .{ .mode = .read_write }) catch |err| return failOpen(d, path, err);
+        // The last checkpoint, then the log after it.
+        var stored: checkpoint_mod.Stored = .empty;
+        errdefer checkpoint_mod.freeStored(gpa, &stored);
+        const restored = try checkpoint_mod.restore(gpa, io, dir, root, path, lists, &stored, d);
+        const wal = dir.openFile(io, log_mod.file_name, .{ .mode = .read_write }) catch |err| {
+            restored.snapshot.release(gpa);
+            return failOpen(d, path, err);
+        };
         errdefer wal.close(io);
-        const size = wal.length(io) catch |err| return failOpen(d, path, err);
-        const replayed = try replay_mod.replay(gpa, io, wal, size, lists, path, d);
+        const size = wal.length(io) catch |err| {
+            restored.snapshot.release(gpa);
+            return failOpen(d, path, err);
+        };
+        const replayed = try replay_mod.replay(gpa, io, wal, size, lists, path, .{ .snapshot = restored.snapshot, .max_id = restored.max_id, .after = restored.commit }, d);
         errdefer replayed.snapshot.release(gpa);
         if (replayed.torn) {
             // The commit was never acknowledged: cut it off.
@@ -93,7 +115,7 @@ pub const Directory = struct {
         errdefer gpa.destroy(self);
         const where = try gpa.dupe(u8, path);
         errdefer gpa.free(where);
-        const abs = try gpa.dupe(u8, path_buf[0..abs_len]);
+        const abs = try gpa.dupe(u8, root);
         self.* = .{
             .gpa = gpa,
             .io = io,
@@ -102,8 +124,30 @@ pub const Directory = struct {
             .dir = dir,
             .lock = lock,
             .log = .{ .io = io, .file = wal, .where = where, .end = replayed.end, .next_commit = replayed.next_commit },
+            .stored = stored,
+            .checkpointed = restored.commit,
         };
-        return .{ .directory = self, .snapshot = replayed.snapshot, .next_id = replayed.next_id };
+        return .{ .directory = self, .snapshot = replayed.snapshot, .next_id = @max(replayed.next_id, restored.next_id) };
+    }
+
+    /// Whether the log holds commits the last checkpoint does not.
+    pub fn pending(self: *const Directory) bool {
+        return self.log.end > log_mod.header_len;
+    }
+
+    /// Writes a checkpoint of `snapshot`, the committed catalog (design
+    /// D6 of checkpoints), and truncates the log. Nothing when the log
+    /// holds no commit. `next_id` is the database's next identity.
+    pub fn checkpoint(self: *Directory, snapshot: *const Snapshot, next_id: u64, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+        if (!self.pending()) return;
+        if (self.log.broken) return d.failHint(.io, "cannot write a checkpoint in \"{s}\": an earlier write of {s} failed and could not be undone", .{ self.where, log_mod.file_name }, "open the database again", .{});
+        const last = self.log.next_commit - 1;
+        const stop = self.stop;
+        self.stop = .none;
+        try checkpoint_mod.write(self.gpa, self.io, self.dir, self.path, snapshot, &self.stored, last, self.checkpointed, next_id, stop, d);
+        self.checkpointed = last;
+        if (stop == .after_catalog) return d.fail(.io, "checkpoint stopped before truncating the log (test)", .{});
+        try self.log.truncate(d);
     }
 
     /// Closes the log and releases the lock.
@@ -111,6 +155,7 @@ pub const Directory = struct {
         const gpa = self.gpa;
         const io = self.io;
         self.log.file.close(io);
+        checkpoint_mod.freeStored(gpa, &self.stored);
         self.lock.close(io);
         self.dir.close(io);
         gpa.free(self.path);
@@ -195,7 +240,25 @@ fn setUp(dir: std.Io.Dir, io: std.Io) !void {
     try self.sync(io);
 }
 
-fn checkFormat(dir: std.Io.Dir, io: std.Io, path: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+/// Rewrites the marker of a format-1 directory as format 2 (design D2 of
+/// checkpoints): format 1 is format 2 without a checkpoint.
+fn upgrade(dir: std.Io.Dir, io: std.Io) !void {
+    {
+        var atomic = try dir.createFileAtomic(io, format_file, .{ .replace = true });
+        defer atomic.deinit(io);
+        var buf: [64]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, marker_prefix ++ "{d}\n", .{format_version});
+        try atomic.file.writePositionalAll(io, text, 0);
+        try atomic.file.sync(io);
+        try atomic.replace(io);
+    }
+    const self = try dir.openFile(io, ".", .{});
+    defer self.close(io);
+    try self.sync(io);
+}
+
+/// The directory's format version, which this binary reads.
+fn checkFormat(dir: std.Io.Dir, io: std.Io, path: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!u32 {
     var buf: [256]u8 = undefined;
     const file = dir.openFile(io, format_file, .{}) catch |err| return failOpen(d, path, err);
     defer file.close(io);
@@ -207,7 +270,8 @@ fn checkFormat(dir: std.Io.Dir, io: std.Io, path: []const u8, d: *Diagnostic) er
         null;
     const v = version orelse return d.fail(.io, "{s} in \"{s}\" is damaged", .{ format_file, path });
     if (v > format_version) return d.failHint(.io, "data directory \"{s}\" has format {d}, newer than this scratchdb's format {d}", .{ path, v, format_version }, "use a newer scratchdb", .{});
-    if (v < format_version) return d.fail(.io, "data directory \"{s}\" has format {d}, older than this scratchdb's format {d}", .{ path, v, format_version });
+    if (v < 1) return d.fail(.io, "data directory \"{s}\" has format {d}, older than this scratchdb's format {d}", .{ path, v, format_version });
+    return v;
 }
 
 fn failOpen(d: *Diagnostic, path: []const u8, err: anyerror) error{ Sql, OutOfMemory } {

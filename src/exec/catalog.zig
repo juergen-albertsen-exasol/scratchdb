@@ -98,7 +98,7 @@ pub const Entry = union(enum) {
         }
     }
 
-    fn release(e: Entry, gpa: std.mem.Allocator) void {
+    pub fn release(e: Entry, gpa: std.mem.Allocator) void {
         switch (e) {
             .table => |t| {
                 t.version.release(gpa);

@@ -392,7 +392,7 @@ fn fuzzReplay(ctx: *const FuzzContext, smith: *testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     var d: Diagnostic = .{ .arena = arena_state.allocator() };
-    const replayed = replay_mod.replay(gpa, io, file, len, ctx.lists, "fuzz", &d) catch |err| switch (err) {
+    const replayed = replay_mod.replay(gpa, io, file, len, ctx.lists, "fuzz", .{ .snapshot = try exec.catalog.Snapshot.initial(gpa) }, &d) catch |err| switch (err) {
         error.Sql => {
             try testing.expectEqual(types.Category.io, d.category);
             return;

@@ -64,6 +64,13 @@ pub const Database = struct {
     /// The data directory, if the database has one (design D4 of
     /// data-directory): its lock and its write-ahead log.
     directory: ?*storage.Directory = null,
+    /// A commit that leaves the log at least this long is followed by a
+    /// checkpoint (design D6 of checkpoints). DuckDB's default; the
+    /// setting `checkpoint_threshold` comes with step 12. Tests lower it.
+    checkpoint_threshold: u64 = 16 << 20,
+    /// Whether `deinit` writes a checkpoint; tests turn it off to stand
+    /// for a process that stops.
+    checkpoint_at_close: bool = true,
 
     /// How a database is opened (design D4 of time-zones).
     pub const Options = struct {
@@ -124,6 +131,9 @@ pub const Database = struct {
     /// session must have ended.
     pub fn deinit(db: *Database) void {
         std.debug.assert(db.sessions.load(.monotonic) == 0);
+        // A clean close writes a checkpoint; a failure loses nothing, as
+        // the log keeps the commits.
+        if (db.checkpoint_at_close) db.checkpointQuietly();
         if (db.current) |c| c.release(db.allocator());
         if (db.directory) |dir| dir.close();
         db.extensions.deinit(db.allocator());
@@ -149,6 +159,25 @@ pub const Database = struct {
         return .{ .db = db, .settings = db.defaults };
     }
 
+    /// Writes a checkpoint of the committed catalog (design D6 of
+    /// checkpoints); nothing in memory. Under the lock.
+    fn checkpoint(db: *Database, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+        const dir = db.directory orelse return;
+        try dir.checkpoint(try db.snapshot(), db.next_id, d);
+    }
+
+    /// A checkpoint whose failure is ignored: after a commit, which is
+    /// durable already, and at close.
+    fn checkpointQuietly(db: *Database) void {
+        const dir = db.directory orelse return;
+        const current = db.current orelse return;
+        if (!dir.pending()) return;
+        var arena_state = std.heap.ArenaAllocator.init(db.allocator());
+        defer arena_state.deinit();
+        var d: types.Diagnostic = .{ .arena = arena_state.allocator() };
+        dir.checkpoint(current, db.next_id, &d) catch {};
+    }
+
     /// The current snapshot, made on first use. Under the lock.
     fn snapshot(db: *Database) error{OutOfMemory}!*catalog.Snapshot {
         if (db.current == null) db.current = try catalog.Snapshot.initial(db.allocator());
@@ -171,6 +200,7 @@ pub const Database = struct {
         const next = c.finish();
         current.release(db.allocator());
         db.current = next;
+        if (db.directory) |dir| if (dir.log.end >= db.checkpoint_threshold) db.checkpointQuietly();
     }
 };
 
@@ -327,6 +357,7 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
         // Not part of transactions (design D8 of transactions); a result
         // without columns and rows.
         .load => |l| return db.extensions.load(gpa, io, l.path, d),
+        .checkpoint => return db.checkpoint(d),
         .set => |set| return settings.set(&db.zones, &s.settings, &db.defaults, set, d),
         .reset => |r| return settings.reset(&s.settings, &db.defaults, r.name, d),
         .show => |show| return showSetting(s, show.name, d, result),
@@ -1498,4 +1529,299 @@ test "A commit that cannot be undone leaves the log broken; reading still works"
     try expectOk(&s, "BEGIN");
     try expectText(&s, "SELECT a FROM t", "1");
     try expectOk(&s, "COMMIT");
+}
+
+// Checkpoints (persistence spec, "Checkpoints", "Tables as Iceberg
+// tables", "Interrupted and failed checkpoints", "Changes by other
+// tools").
+
+const iceberg_mod = @import("../iceberg.zig");
+
+/// A database on `t`'s data directory, for one phase of a test.
+const Phase = struct {
+    db: Database,
+    s: Session,
+
+    /// Opens `t`'s directory. `close` ends the phase.
+    fn open(p: *Phase, t: *DataDir) !void {
+        p.db = Database.init(testing.allocator, testing.io, .{});
+        errdefer p.db.deinit();
+        try t.open(&p.db);
+        p.s = p.db.session();
+    }
+
+    /// Closes the database; without a checkpoint when `stop` (as a
+    /// process that stops).
+    fn close(p: *Phase, stop: bool) void {
+        p.s.deinit();
+        if (stop) p.db.checkpoint_at_close = false;
+        p.db.deinit();
+    }
+};
+
+/// The names in `sub` of `t`'s temporary directory, sorted, joined by
+/// spaces.
+fn listing(a: std.mem.Allocator, t: *DataDir, sub: []const u8) ![]const u8 {
+    var dir = try t.tmp.dir.openDir(testing.io, sub, .{ .iterate = true });
+    defer dir.close(testing.io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(testing.io)) |e| try names.append(a, try a.dupe(u8, e.name));
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+    return std.mem.join(a, " ", names.items);
+}
+
+fn fileSize(t: *DataDir, sub: []const u8) !u64 {
+    const stat = try t.tmp.dir.statFile(testing.io, sub, .{});
+    return stat.size;
+}
+
+/// Opening `t`'s directory fails with `io` and a message containing
+/// every fragment.
+fn expectOpenFailure(t: *DataDir, fragments: []const []const u8) !void {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var d: types.Diagnostic = .{ .arena = arena_state.allocator() };
+    try testing.expectError(error.Sql, db.openDirectory(t.path(), &d));
+    try testing.expectEqual(Category.io, d.category);
+    for (fragments) |f| {
+        if (std.mem.indexOf(u8, d.message, f) == null) {
+            std.debug.print("\"{s}\" lacks \"{s}\"\n", .{ d.message, f });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+/// The directory of `t`'s table `<name>-<id>` in schema `public`,
+/// relative to `t`'s temporary directory.
+fn tableSub(a: std.mem.Allocator, t: *DataDir, name: []const u8) ![]const u8 {
+    var it = std.mem.splitScalar(u8, try listing(a, t, "db/tables/public"), ' ');
+    while (it.next()) |n| {
+        if (std.mem.startsWith(u8, n, name) and n.len > name.len and n[name.len] == '-') {
+            return std.fmt.allocPrint(a, "db/tables/public/{s}", .{n});
+        }
+    }
+    return error.TestUnexpectedResult;
+}
+
+/// Another tool commits a version (an empty append) to the table at
+/// `sub` of `t`'s temporary directory.
+fn commitAsOtherTool(t: *DataDir, sub: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: types.Diagnostic = .{ .arena = a };
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/{s}", .{ t.tmp.sub_path, sub });
+    var ice = try iceberg_mod.Table.open(testing.allocator, testing.io, dir, &d);
+    defer ice.deinit();
+    try ice.commit(.{ .operation = .append }, &d);
+}
+
+/// Whether the table at `sub` has the metadata version `v`.
+fn hasVersion(a: std.mem.Allocator, t: *DataDir, sub: []const u8, v: u32) !bool {
+    const names = try listing(a, t, try std.fmt.allocPrint(a, "{s}/metadata", .{sub}));
+    return std.mem.indexOf(u8, names, try std.fmt.allocPrint(a, "v{d}.metadata.json", .{v})) != null;
+}
+
+test "Tables survive checkpoints and later commits; a checkpoint empties the log" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(true);
+        try expectOk(&p.s, "CREATE TABLE t (a INTEGER PRIMARY KEY, b VARCHAR DEFAULT 'x')");
+        try expectOk(&p.s, "INSERT INTO t (a) VALUES (1), (2)");
+        try testing.expect(try fileSize(&t, "db/scratchdb.wal") > 8);
+        try expectOk(&p.s, "CHECKPOINT");
+        // Scenario: A checkpoint empties the log.
+        try testing.expectEqual(8, try fileSize(&t, "db/scratchdb.wal"));
+        try testing.expectEqualStrings("scratchdb.catalog scratchdb.format scratchdb.lock scratchdb.wal tables", try listing(a, &t, "db"));
+        const names = try listing(a, &t, "db/tables/public");
+        try testing.expect(std.mem.startsWith(u8, names, "t-"));
+        try expectOk(&p.s, "INSERT INTO t VALUES (3, 'y')");
+        try expectOk(&p.s, "CHECKPOINT");
+        try expectOk(&p.s, "INSERT INTO t (a) VALUES (4)");
+        // The last insert is only in the log; the process stops.
+        try testing.expect(try fileSize(&t, "db/scratchdb.wal") > 8);
+    }
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    try expectText(&p.s, "SELECT string_agg(a || b, ',' ORDER BY a) FROM t", "1x,2x,3y,4x");
+    try expectFailure(&p.s, "INSERT INTO t VALUES (2, 'z')", .constraint, "duplicate key");
+    // Identities continue after those of the checkpoint and the log.
+    try expectOk(&p.s, "CREATE TABLE u (a INTEGER)");
+    try expectOk(&p.s, "CHECKPOINT");
+    const names = try listing(a, &t, "db/tables/public");
+    try testing.expect(std.mem.indexOf(u8, names, "u-2") != null);
+}
+
+test "Automatic checkpoints" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(true);
+    p.db.checkpoint_threshold = 1024;
+    try expectOk(&p.s, "CREATE TABLE t (a VARCHAR)");
+    try expectOk(&p.s, "INSERT INTO t SELECT 'x' FROM (VALUES (1), (2), (3)) AS v(x)");
+    // Small commits stay in the log.
+    try testing.expect(try fileSize(&t, "db/scratchdb.wal") > 8);
+    try testing.expectError(error.FileNotFound, t.tmp.dir.statFile(testing.io, "db/scratchdb.catalog", .{}));
+    try expectOk(&p.s, "INSERT INTO t WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 1000) SELECT lpad(i::VARCHAR, 10, '0') FROM r");
+    try testing.expectEqual(8, try fileSize(&t, "db/scratchdb.wal"));
+    const data = try listing(a, &t, try std.fmt.allocPrint(a, "{s}/data", .{try tableSub(a, &t, "t")}));
+    try testing.expect(std.mem.endsWith(u8, data, ".parquet"));
+    try expectText(&p.s, "SELECT count(*) FROM t", "1003");
+}
+
+test "A format-1 directory is upgraded" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(true);
+        try expectOk(&p.s, "CREATE TABLE t (a INTEGER)");
+        try expectOk(&p.s, "INSERT INTO t VALUES (1)");
+    }
+    // As step 10.2.2.1 left it: a log, the marker of format 1.
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "db/scratchdb.format", .data = "scratchdb data directory\nformat 1\n" });
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(false);
+        try expectText(&p.s, "SELECT a FROM t", "1");
+    }
+    var buf: [64]u8 = undefined;
+    const marker = try t.tmp.dir.readFile(testing.io, "db/scratchdb.format", &buf);
+    try testing.expectEqualStrings("scratchdb data directory\nformat 2\n", marker);
+}
+
+test "A checkpoint cut off after writing a table, or before truncating the log" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(true);
+        try expectOk(&p.s, "CREATE TABLE t (a INTEGER)");
+        try expectOk(&p.s, "INSERT INTO t VALUES (1)");
+        try expectOk(&p.s, "CHECKPOINT");
+        try expectOk(&p.s, "INSERT INTO t VALUES (2)");
+        p.db.directory.?.stop = .after_tables;
+        try expectFailure(&p.s, "CHECKPOINT", .io, "stopped");
+    }
+    const sub = try tableSub(a, &t, "t");
+    // The unfinished checkpoint wrote version 3.
+    try testing.expect(try hasVersion(a, &t, sub, 3));
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(true);
+        try expectText(&p.s, "SELECT string_agg(a::VARCHAR, ',' ORDER BY a) FROM t", "1,2");
+        // Removed at opening: the newest version is the first checkpoint's.
+        try testing.expect(!try hasVersion(a, &t, sub, 3));
+        // A checkpoint cut off before truncating the log.
+        try expectOk(&p.s, "INSERT INTO t VALUES (3)");
+        p.db.directory.?.stop = .after_catalog;
+        try expectFailure(&p.s, "CHECKPOINT", .io, "stopped");
+        try testing.expect(try fileSize(&t, "db/scratchdb.wal") > 8);
+    }
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    // No commit applied twice.
+    try expectText(&p.s, "SELECT string_agg(a::VARCHAR, ',' ORDER BY a) FROM t", "1,2,3");
+    try expectOk(&p.s, "INSERT INTO t VALUES (4)");
+    try expectOk(&p.s, "CHECKPOINT");
+    try expectText(&p.s, "SELECT count(*) FROM t", "4");
+}
+
+test "A damaged catalog file" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(false);
+        try expectOk(&p.s, "CREATE TABLE t (a INTEGER)");
+        try expectOk(&p.s, "CHECKPOINT");
+    }
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "db/scratchdb.catalog", .data = "{" });
+    try expectOpenFailure(&t, &.{ "scratchdb.catalog", "damaged" });
+}
+
+test "A version written by another tool, found at opening and at a checkpoint" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(true);
+        try expectOk(&p.s, "CREATE TABLE t (a INTEGER)");
+        try expectOk(&p.s, "INSERT INTO t VALUES (1)");
+        try expectOk(&p.s, "CREATE TABLE u (a INTEGER)");
+        try expectOk(&p.s, "INSERT INTO u VALUES (1)");
+        try expectOk(&p.s, "CHECKPOINT");
+    }
+    const t_sub = try tableSub(a, &t, "t");
+    const u_sub = try tableSub(a, &t, "u");
+    try commitAsOtherTool(&t, t_sub);
+    try expectOpenFailure(&t, &.{ "public.t", "another tool" });
+    // Nothing removed.
+    try testing.expect(try hasVersion(a, &t, t_sub, 3));
+    try t.tmp.dir.deleteFile(testing.io, try std.fmt.allocPrint(a, "{s}/metadata/v3.metadata.json", .{t_sub}));
+
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    // t is written before u, whose next version another tool made.
+    try commitAsOtherTool(&t, u_sub);
+    try expectOk(&p.s, "INSERT INTO t VALUES (2)");
+    try expectOk(&p.s, "INSERT INTO u VALUES (2)");
+    try expectFailure(&p.s, "CHECKPOINT", .io, "public.u");
+    try expectFailure(&p.s, "CHECKPOINT", .io, "another tool");
+    try expectText(&p.s, "SELECT count(*) FROM u", "2");
+    // The failed checkpoint removed the version it wrote of t.
+    try testing.expect(!try hasVersion(a, &t, t_sub, 3));
+    // Once that version is gone, checkpoints work again.
+    try t.tmp.dir.deleteFile(testing.io, try std.fmt.allocPrint(a, "{s}/metadata/v3.metadata.json", .{u_sub}));
+    try expectOk(&p.s, "CHECKPOINT");
+    try testing.expectEqual(8, try fileSize(&t, "db/scratchdb.wal"));
+    try testing.expect(try hasVersion(a, &t, t_sub, 3));
+}
+
+test "Names that are no safe file names" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    try expectOk(&p.s, "CREATE SCHEMA \"a/b\"");
+    try expectOk(&p.s, "CREATE TABLE \"a/b\".\"x:y\" (n INTEGER)");
+    try expectOk(&p.s, "CHECKPOINT");
+    try testing.expectEqualStrings("x%3Ay-2", try listing(a, &t, "db/tables/a%2Fb"));
 }

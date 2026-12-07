@@ -275,11 +275,11 @@ src/extension/        # the scratchdb-extension package: C boundary to extension
 src/types/            # SQL types (interned list types), decimal arithmetic, dates and times, UUIDs, time zones (TZif reader, POSIX rules, zone cache), Unicode case table (generated), LIKE matcher, regular expressions (Pike VM), string functions, value text, CSV fields and JSON strings, scalar casts (imports: std)
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
 src/parquet/          # Parquet reader and writer: Thrift compact protocol (read and write), metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW, the deprecated LZ4, Brotli with its embedded dictionary), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels), the writer of `COPY TO` (`PLAIN` pages, Snappy encoder, statistics) (imports: types)
-src/iceberg/          # Iceberg tables (step 10.1 spike, not reachable from SQL yet): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, table metadata, commits that create the next metadata file atomically (imports: types, parquet)
+src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, table metadata, commits that create the next metadata file atomically (imports: types, parquet)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
 src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink, and the sink of `COPY TO` (CSV, JSON, Parquet) (imports: types, parquet, fs, plan, extension)
-src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes and rows, replay at startup (imports: types, exec)
+src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes and rows, replay at startup, checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the catalog's current snapshot, the lock and the data directory), Session, Result, diagnostics, accounting allocator, transactions, extension loader, settings (SET/SHOW/RESET), the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
@@ -305,8 +305,8 @@ Directories under `src/` are introduced by an OpenSpec change whose
 Each directory `src/<name>/` has a root file `src/<name>.zig` (the Zig
 standard library's convention) with the `//!` doc comment and the exports.
 Imports point one way: `types` ← `sql`, `parquet`, `fs` ← `plan` ← `exec`
-← `storage` ← `session` ← `cli`/`slt`; `iceberg` imports `types` and `parquet` and
-nothing imports it yet; `extension` is a leaf like `types` (it imports
+← `storage` ← `session` ← `cli`/`slt`; `iceberg` imports `types` and `parquet`,
+and `storage` imports it; `extension` is a leaf like `types` (it imports
 only `std`), used by `plan`, `exec` and `session`, and is also the
 `scratchdb-extension` module that extensions import.
 
@@ -500,8 +500,10 @@ from an older version (`--base N`); after each step scratchdb, pyiceberg
 (`iceberg_scan('<dir>')`) must read the same rows, the second delete must
 fail with `conflict`, and pyiceberg must plan one of three files for a
 filter; then pyiceberg writes a table through a SQLite catalog (appends,
-a delete) and scratchdb must read it as pyiceberg does. A case is a step
-and a reader. A new suite is a function in `SUITES` plus its
+a delete) and scratchdb must read it as pyiceberg does; finally the CLI
+checkpoints a data directory (`CREATE TABLE ... AS`, `INSERT`,
+`CHECKPOINT`) and pyiceberg and DuckDB must read its table as scratchdb
+does. A case is a step and a reader. A new suite is a function in `SUITES` plus its
 known-failures file, named in the step's `design.md`.
 
 **Pending scenarios.** The `.slt` files were written ahead of the engine, so some
@@ -1279,6 +1281,35 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    live insert. Rows are encoded column by column per segment
    (`storage/encoding.zig`; types by tag, lists recursively); a type
    added at runtime cannot be logged (`internal`).
+15. Checkpoints (`persistence`, `storage/checkpoint.zig`): `CHECKPOINT`
+   (`ast.Statement.checkpoint`, a statement's first word only; not
+   bound, outside transactions, nothing to do in memory), a commit after
+   which the log is at least `Database.checkpoint_threshold` long, and
+   `Database.deinit` (unless `checkpoint_at_close` is off, as tests that
+   simulate a crash set it) call `Directory.checkpoint`. It writes the
+   current snapshot: for each table that is new or whose version has
+   more rows than `Directory.stored` (per table id: location, Iceberg
+   version, rows) records, `storage/tables.zig`'s `write` appends the
+   rows after the stored count as one Parquet data file (field ids
+   1..n; `TINYINT`/`SMALLINT` as `int`, `INTERVAL` as text, lists as
+   `binary` holding a one-row chunk of the log encoding) and commits an
+   Iceberg version (`retry = false`, summary `scratchdb.commit` = the
+   commit number; a new table's directory comes from
+   `catalog_file.tableLocation`, escaped names, and gets the properties
+   `scratchdb.sql-types` and `scratchdb.table-id`). Then
+   `catalog_file.write` writes `scratchdb.catalog` (JSON, `format` 2)
+   atomically, and the log is truncated to its header (`Log.truncate`;
+   failing that, the log is broken). On failure the versions written
+   are removed (`tables.settle`) and new table directories deleted.
+   `Directory.open` (format 1 is upgraded to 2) runs
+   `checkpoint.restore` before replay: the catalog file is parsed
+   (types by name through `catalog_file.parseType`; locations must stay
+   under `tables/`), each table is settled (versions above the stored
+   one carrying a `scratchdb.commit` above the catalog's are removed;
+   one without it fails with `io`, "changed by another tool") and
+   loaded (`tables.load`: data files by sequence number, columns by
+   `field_id`, through `exec.scan.push` into `Insert`), and replay
+   (`Start.after`) skips records up to the catalog's commit.
 
 Pitfalls:
 
@@ -1288,6 +1319,12 @@ Pitfalls:
   header, then writes the header with `writePositionalAll`, so a crash
   in between leaves a zero or short header, which replay treats as a
   torn tail.
+- **Iceberg data files come back newest first:** a new version lists
+  its new manifest first, so `tables.load` sorts data files by
+  sequence number, or row order changes after a second checkpoint.
+- **Iceberg paths are absolute:** a data directory that was moved holds
+  metadata naming the old place; `iceberg.Table` relocates paths under
+  the location its metadata names (`moved_from`).
 - **Storage tests and the import direction:** `storage` cannot import
   `session`, so its tests build snapshots by hand
   (`src/storage/tests.zig`); scenarios that need SQL are session tests

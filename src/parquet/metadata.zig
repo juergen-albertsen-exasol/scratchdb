@@ -765,6 +765,8 @@ fn decodeDataPageHeaderV2(r: *Reader) thrift.Error!DataPageHeaderV2 {
 /// A top-level column of the file.
 pub const Column = struct {
     name: []const u8,
+    /// The schema element's `field_id` (Iceberg maps columns by it).
+    field_id: ?i32 = null,
     kind: union(enum) {
         supported: Supported,
         /// The Parquet type, for messages (`TIMESTAMP(MICROS)`, `LIST`, ...).
@@ -910,6 +912,7 @@ pub fn mapSchema(a: std.mem.Allocator, r: *Reader, schema: []const SchemaElement
             if (e.num_children == 0) leaves = std.math.add(u32, leaves, 1) catch return r.fail("too many columns");
         }
         c.name = schema[i].name;
+        c.field_id = schema[i].field_id;
         c.kind = try mapField(a, r, schema, i, first_leaf, lists);
         i = end;
     }
