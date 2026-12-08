@@ -278,7 +278,7 @@ src/parquet/          # Parquet reader and writer: Thrift compact protocol (read
 src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, table metadata, commits that create the next metadata file atomically (imports: types, parquet)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes and rows, replay at startup, checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator, transactions, extension loader, settings (SET/SHOW/RESET), the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
@@ -516,7 +516,7 @@ implements each, are in `known_labels` (`src/slt/runner.zig`); an unknown
 label fails the run. A change that implements a feature adds its label to
 `SessionEngine.supported` (`src/slt.zig`). Remove the `onlyif` lines once a
 label is supported. Labels: `order_by`, `limit` (step 4.1);
-`aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5.1); `types` (series, step 11.2: the records left use `generate_series`); `settings`,
+`aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5.1); `types` (lists and series, steps 11.1 and 11.2: supported; no record carries it any more); `settings`,
 `introspection` (step 12); `tables` (step 8.1); `schemas`, `views` (step 8.2); `copy` (step 9);
 `memory_limit` (step 13); `server` (step 16).
 
@@ -906,7 +906,26 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    the first partition keys of every call, so each domain row has its own
    partitions. A LATERAL
    input becomes the right side of a join with `lateral` set, whose first
-   `null_safe` left keys are its parameters.
+   `null_safe` left keys are its parameters. A LATERAL derived table with
+   no `FROM` item before it gets a derived frame instead (`tableRef`:
+   `before`), so its outer references go to the frames further out.
+   Table functions in `FROM` (`unnest`, `generate_series`, `range`;
+   `tableFunction`) bind as a level over a `.generate` source
+   (`Binder.generateLevel`, `bound.Generate`), their arguments bound under
+   a lateral frame when items come before them (implicitly LATERAL),
+   series arguments typed by `seriesType` (`BIGINT`, `TIMESTAMP`,
+   `TIMESTAMPTZ`; one argument means `(0, stop)`); with parameters the
+   level is decorrelated like a LATERAL subquery, and
+   `decorrelate.generateSource` sets `Generate.domain`. The parser reads
+   `WITH ORDINALITY` after a function (`with` only before `ordinality`)
+   and skips `LATERAL` before `name(`. A select-list `unnest(l)` is a call
+   of `Function.unnest` numbered by `option`, allowed only where
+   `Binder.srf` collects (the select list's items; not inside aggregate or
+   window arguments, nor another `unnest`); after the grouped and window
+   rewrites `assembleUnnest` builds `bound.Unnest` (the lists, then the
+   level columns the projections use) and rewrites the projections onto
+   the expanded row (`Map.unnest`). `typeof(unnest(...))` keeps the call
+   (`coalesce` of the name and a cast) so the row still repeats.
 4. `exec/pipeline.zig` runs the bound plan as a push pipeline: a source
    (`VALUES`, one empty row, or the Parquet scan in `exec/scan.zig`) pushes
    batches of at most 2,048 rows through each query level's operators,
@@ -925,7 +944,14 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    run only; the first `null_safe` key pairs match NULL with NULL. A
    LATERAL join (`runLateral`) runs its right input again for every left
    batch, into a fresh build side, with the batch's distinct parameter
-   tuples as the domain. A `.set_operation` source
+   tuples as the domain. Build chains append (`tails`), so a key's build
+   rows come out in input order (a lateral `unnest` keeps element order).
+   A `.generate` source (`exec/generate.zig`, `push`) evaluates its
+   arguments once (or over its domain batch) and builds output batches
+   in an arena reset after each push. A level with `unnest` projects
+   `Unnest.inputs` in its last stage, then `generate.Expand` repeats each
+   row for its longest list, then a final stage evaluates the
+   projections. A `.set_operation` source
    (`runSetOperation`): `UNION` runs the left operand into the level,
    then the right one unless a `stop` came back (`StopWatch`);
    `INTERSECT` and `EXCEPT` run the right operand into the build side of

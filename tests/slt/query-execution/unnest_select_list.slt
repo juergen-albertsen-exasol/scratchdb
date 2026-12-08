@@ -1,0 +1,112 @@
+# spec: openspec/specs/query-execution/spec.md — unnest in the select list
+
+# Scenario: Several lists side by side
+query ITI
+SELECT unnest([1, 2]) AS a, unnest(['x', 'y', 'z']) AS b, 7 AS c
+----
+1 x 7
+2 y 7
+NULL z 7
+
+# Scenario: Rows repeated, empty lists dropped
+query II
+SELECT x, unnest(l) + 1 AS e FROM (VALUES (1, [1, 2]), (2, []), (3, NULL)) AS t(x, l)
+----
+1 2
+1 3
+
+query T
+SELECT typeof(unnest(['a']))
+----
+VARCHAR
+
+query I
+SELECT count(*) FROM (SELECT unnest(NULL)) AS t
+----
+0
+
+# The column is named after the call's text
+query I
+SELECT "unnest([5])" FROM (SELECT unnest([5])) AS t
+----
+5
+
+# Scenario: After grouping, with ORDER BY and DISTINCT
+query II
+SELECT g, unnest(array_agg(x ORDER BY x)) AS e FROM (VALUES (1, 2), (1, 1), (2, 5)) AS t(g, x) GROUP BY g ORDER BY g, e
+----
+1 1
+1 2
+2 5
+
+query I
+SELECT DISTINCT unnest([3, 1, 3]) AS u ORDER BY u
+----
+1
+3
+
+query I
+SELECT unnest([3, 1, 2]) AS u ORDER BY 1 LIMIT 2
+----
+1
+2
+
+query I
+SELECT unnest([3, 1, 2]) AS u ORDER BY u + 0 DESC
+----
+3
+2
+1
+
+# Scenario: With window functions and in a correlated subquery
+query III
+SELECT n, unnest(i) AS e, row_number() OVER (ORDER BY n) AS r FROM 'testdata/lists.parquet' ORDER BY n, e
+----
+1 1 1
+1 2 1
+1 3 1
+4 -5 4
+4 NULL 4
+
+query II
+SELECT x, (SELECT max(u) FROM (SELECT unnest(t.l) AS u) AS s) AS m FROM (VALUES (1, [1, 7]), (2, [5])) AS t(x, l) ORDER BY x
+----
+1 7
+2 5
+
+query II
+SELECT x, (SELECT count(*) FROM (SELECT unnest(t.l) AS u, unnest([1, 2, 3]) AS v) AS s) AS c FROM (VALUES (1, [1]), (2, [])) AS t(x, l) ORDER BY x
+----
+1 3
+2 3
+
+# Scenario: unnest where it is not allowed
+query error Error \[binding\]: .*unnest
+SELECT 1 WHERE unnest([1]) = 1
+
+query error Error \[binding\]: .*unnest
+SELECT count(unnest([1, 2]))
+
+query error Error \[binding\]: .*unnest
+SELECT unnest(unnest([[1], [2]]))
+
+query error Error \[binding\]: .*unnest
+SELECT unnest([1]) AS u GROUP BY u
+
+query error Error \[binding\]: .*unnest
+SELECT 1 ORDER BY unnest([1])
+
+query error Error \[binding\]: .*unnest
+SELECT unnest([1]) AS u HAVING u > 0
+
+query error Error \[binding\]: .*unnest
+SELECT 1 FROM (VALUES (1)) AS a(x) JOIN (VALUES (1)) AS b(y) ON unnest([x]) = y
+
+query error Error \[binding\]: .*unnest
+VALUES (unnest([1]))
+
+query error Error \[binding\]: .*unnest
+SELECT row_number() OVER (ORDER BY unnest([1]))
+
+query error Error \[type\]:
+SELECT unnest(1)

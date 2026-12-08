@@ -133,6 +133,17 @@ take lists, and `array_agg(x [ORDER BY ...])` (or `list(x)`) collects a
 group's values into a list. `read_parquet(['a.parquet', 'b/*.parquet'])`
 reads several paths or globs as one table.
 
+`unnest(l)` turns lists into rows, in `FROM` (several lists side by side,
+`WITH ORDINALITY` for positions, arguments from the tables before it: `FROM
+t, unnest(t.tags) AS u(tag)`) and in the select list (each row repeated per
+element). `generate_series(start, stop [, step])` and `range(...)` (stop
+excluded) make series of integers or timestamps (`INTERVAL` steps):
+
+```sql
+SELECT d::DATE AS day FROM generate_series(DATE '2024-01-01', DATE '2024-01-03', INTERVAL 1 DAY) AS g(d);
+SELECT n, tag, pos FROM (VALUES (1, ['a', 'b'])) AS t(n, tags), unnest(tags) WITH ORDINALITY AS u(tag, pos);
+```
+
 ```sql
 SELECT [3, 1, 2][2] AS second, [1, 2, 3][2:] AS tail, len(['a', NULL]) AS n,
        [1, 2] < [1, NULL] AS lt, array_agg(x ORDER BY x DESC) AS xs

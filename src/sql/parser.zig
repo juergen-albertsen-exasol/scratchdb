@@ -1545,6 +1545,8 @@ const Parser = struct {
         var ref: ast.TableRef = .{ .kind = undefined, .alias = null, .columns = &.{}, .span = undefined };
         // `LATERAL` is a keyword only here, before `(` or a quoted path
         // (design D1 of zig-correlated-subqueries); elsewhere it is a name.
+        // `LATERAL f(...)`: table functions are LATERAL anyway.
+        if (p.atKeyword("lateral") and p.peekAt(1).kind == .identifier and p.peekAt(2).kind == .lparen) _ = p.advance();
         if (p.atKeyword("lateral") and (p.peekAt(1).kind == .lparen or p.peekAt(1).kind == .string)) {
             const word = p.advance();
             if (p.peek().kind != .lparen or !p.queryAhead(1)) {
@@ -1583,7 +1585,13 @@ const Parser = struct {
                     }
                     _ = try p.expect(.rparen);
                 }
-                ref.kind = .{ .function = .{ .name = n, .args = args.items } };
+                // `WITH ORDINALITY`: `with` only before `ordinality`.
+                const ordinality = p.atKeyword("with") and p.isKeyword(p.peekAt(1), "ordinality");
+                if (ordinality) {
+                    _ = p.advance();
+                    _ = p.advance();
+                }
+                ref.kind = .{ .function = .{ .name = n, .args = args.items, .ordinality = ordinality } };
             } else {
                 ref.kind = .{ .table = try p.qualifiedAfter(n) };
             }
@@ -3521,6 +3529,32 @@ test "join syntax errors" {
     try expectSyntaxError("SELECT * FROM a,", "syntax error at end of input");
     try expectSyntaxError("SELECT * FROM (a JOIN b ON true", "syntax error at end of input");
     try expectSyntaxError("SELECT * FROM a JOIN", "syntax error at end of input");
+}
+
+test "table functions: WITH ORDINALITY and LATERAL before a call (design D1 of unnest-and-series)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    {
+        const s = try parseSelect(a, "SELECT * FROM unnest(l, m) WITH ORDINALITY AS u(x, y, i)");
+        const f = s.from[0].table;
+        try testing.expectEqualStrings("unnest", f.kind.function.name.value);
+        try testing.expectEqual(@as(usize, 2), f.kind.function.args.len);
+        try testing.expect(f.kind.function.ordinality);
+        try testing.expectEqualStrings("u", f.alias.?.value);
+        try testing.expectEqual(@as(usize, 3), f.columns.len);
+    }
+    {
+        const s = try parseSelect(a, "SELECT * FROM t, LATERAL generate_series(1, t.x) g");
+        const f = s.from[1].table;
+        try testing.expectEqualStrings("generate_series", f.kind.function.name.value);
+        try testing.expect(!f.kind.function.ordinality);
+        try testing.expectEqualStrings("g", f.alias.?.value);
+    }
+    // `ordinality` and `with` are names elsewhere.
+    try expectFrom("SELECT * FROM ordinality", "ordinality");
+    try expectFrom("SELECT * FROM f(1) ordinality", "ordinality");
+    try expectSyntaxError("SELECT * FROM unnest(l) WITH", "syntax error at or near \"WITH\"");
 }
 
 test "LATERAL: before a derived table only; otherwise a name" {

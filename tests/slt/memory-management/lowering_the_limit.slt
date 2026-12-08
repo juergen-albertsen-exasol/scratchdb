@@ -5,9 +5,8 @@ statement ok
 SET GLOBAL memory_limit = '1GiB'
 
 onlyif memory_limit
-onlyif types
 statement ok
-CREATE TABLE t AS SELECT value FROM generate_series(1, 1000000)
+CREATE TABLE t AS SELECT generate_series FROM generate_series(1, 1000000)
 
 # Scenario: Limit below table data
 onlyif memory_limit

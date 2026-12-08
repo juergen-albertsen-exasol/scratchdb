@@ -29,10 +29,12 @@ pub const aggregate_names = [_][]const u8{ "count", "sum", "avg", "min", "max", 
 /// Names of functions later steps add, reported as not supported yet and
 /// reserved now.
 pub const later_names = [_][]const u8{};
+/// Built-in table functions (`FROM`; `unnest` also in a select list).
+pub const table_names = [_][]const u8{ "unnest", "generate_series", "range" };
 /// Built-in window functions (only with `OVER`).
 pub const window_names = [_][]const u8{ "row_number", "rank", "dense_rank", "lag", "lead", "first_value", "last_value", "nth_value", "ntile", "percent_rank", "cume_dist" };
 /// Every name of a built-in function, compared case-insensitively.
-pub const builtin_names = scalar_names ++ aggregate_names ++ later_names ++ window_names;
+pub const builtin_names = scalar_names ++ aggregate_names ++ later_names ++ table_names ++ window_names;
 
 pub fn isBuiltin(name: []const u8) bool {
     for (builtin_names) |n| {

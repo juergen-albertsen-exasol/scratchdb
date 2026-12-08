@@ -71,6 +71,7 @@ const setop_mod = @import("setop.zig");
 const subquery = @import("subquery.zig");
 const hash = @import("hash.zig");
 const table_mod = @import("table.zig");
+const generate = @import("generate.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Diagnostic = types.Diagnostic;
@@ -188,7 +189,24 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     // window (design D5 of zig-window-functions): filter or HAVING and the
     // window's inputs, the window, then the projections.
     // QUALIFY filters the window's rows before the projections.
-    var post: Stage = .{ .arena = .init(gpa), .filter = q.qualify, .projections = q.projections, .x = x, .downstream = head };
+    // Select-list unnest (design D3 of unnest-and-series): the level
+    // projects the expansion's inputs, the expansion repeats the rows, and
+    // the projections run over its row.
+    var final: Stage = .{ .arena = .init(gpa), .filter = null, .projections = q.projections, .x = x, .downstream = head };
+    defer final.arena.deinit();
+    var expand: ?generate.Expand = null;
+    defer if (expand) |*ex| ex.deinit();
+    var level_projections = q.projections;
+    var projected_head = head;
+    const expanded = try gpa.alloc(types.SqlType, if (q.unnest) |u| u.inputs.len else 0);
+    defer gpa.free(expanded);
+    if (q.unnest) |u| {
+        for (expanded, u.inputs, 0..) |*t, e, i| t.* = if (i < u.lists and e.type == .list) e.type.list.* else e.type;
+        expand = .init(gpa, expanded, u.lists, final.asSink());
+        level_projections = u.inputs;
+        projected_head = expand.?.sink();
+    }
+    var post: Stage = .{ .arena = .init(gpa), .filter = q.qualify, .projections = level_projections, .x = x, .downstream = projected_head };
     defer post.arena.deinit();
     var window: ?window_mod.Window = null;
     defer if (window) |*wi| wi.deinit();
@@ -196,9 +214,9 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     var stage: Stage = .{
         .arena = .init(gpa),
         .filter = if (q.aggregation != null) q.having else q.filter,
-        .projections = if (q.window) |w| w.inputs else q.projections,
+        .projections = if (q.window) |w| w.inputs else level_projections,
         .x = x,
-        .downstream = if (window) |*wi| wi.sink() else head,
+        .downstream = if (window) |*wi| wi.sink() else projected_head,
     };
     defer stage.arena.deinit();
     var aggregate: ?aggregate_mod.Aggregate = null;
@@ -238,6 +256,11 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
         .recursive => |r| try runRecursive(x, r, sink),
         .working => |slot| for (try x.runner.workingRows(slot)) |*batch| {
             if (try sink.send(batch) == .stop) break;
+        },
+        .generate => |g| {
+            const ctx = x.context(gpa);
+            const domain = if (g.domain) |slot| try x.runner.domain(slot) else null;
+            try generate.push(gpa, &ctx, g, domain, q.source_types, sink);
         },
     }
     if (aggregate) |*ag| try ag.finish(stage.asSink());

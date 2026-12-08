@@ -59,6 +59,9 @@ pub const Build = struct {
     table: hash.GroupTable,
     /// Per key id: its first build row (`none` for none).
     heads: std.ArrayList(u32) = .empty,
+    /// Per key id: its last build row, so chains keep the build order
+    /// (a LATERAL `unnest` returns its elements in order).
+    tails: std.ArrayList(u32) = .empty,
     /// Per build row: the next build row with the same key.
     next: std.ArrayList(u32) = .empty,
     /// The right input has been run into it completely.
@@ -76,6 +79,7 @@ pub const Build = struct {
         b.refs.deinit(b.gpa);
         b.table.deinit();
         b.heads.deinit(b.gpa);
+        b.tails.deinit(b.gpa);
         b.next.deinit(b.gpa);
         b.gpa.free(b.key_types);
     }
@@ -88,6 +92,7 @@ pub const Build = struct {
         b.table.deinit();
         b.table = .init(b.gpa, b.key_types);
         b.heads.clearRetainingCapacity();
+        b.tails.clearRetainingCapacity();
         b.next.clearRetainingCapacity();
         b.filled = false;
     }
@@ -226,9 +231,14 @@ pub const Join = struct {
                         new[new_count] = @intCast(i);
                         new_count += 1;
                         try b.heads.append(b.gpa, none);
+                        try b.tails.append(b.gpa, none);
                     }
-                    b.next.appendAssumeCapacity(b.heads.items[found.id]);
-                    b.heads.items[found.id] = first + n;
+                    const row = first + n;
+                    b.next.appendAssumeCapacity(none);
+                    if (b.heads.items[found.id] == none) {
+                        b.heads.items[found.id] = row;
+                    } else b.next.items[b.tails.items[found.id]] = row;
+                    b.tails.items[found.id] = row;
                 }
                 stored[n] = @intCast(i);
                 n += 1;

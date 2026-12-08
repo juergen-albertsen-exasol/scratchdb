@@ -196,6 +196,22 @@ pub const Context = struct {
             row_domain = 0;
         }
         out.qualify = if (q.qualify) |e| try mapExpr(a, e, &row_map) else null;
+        if (q.unnest) |u| {
+            // The domain columns pass through the expansion right after
+            // the lists (design D3 of unnest-and-series).
+            const k = u.lists;
+            const inputs = try a.alloc(*const Expr, u.inputs.len + p);
+            for (inputs[0..k], u.inputs[0..k]) |*in, old| in.* = try mapExpr(a, old, &row_map);
+            for (inputs[k .. k + p], c.params, 0..) |*in, t, i| in.* = try c.column(t, row_domain + @as(u32, @intCast(i)));
+            for (inputs[k + p ..], u.inputs[k..]) |*in, old| in.* = try mapExpr(a, old, &row_map);
+            const nu = try a.create(bound.Unnest);
+            nu.* = .{ .inputs = inputs, .lists = k };
+            out.unnest = nu;
+            const columns = try a.alloc(u32, u.inputs.len);
+            for (columns, 0..) |*col, j| col.* = if (j < k) @intCast(j) else @intCast(j + p);
+            row_map = .{ .columns = columns, .domain = k };
+            row_domain = k;
+        }
         // DISTINCT ON per domain row: the domain columns are its first keys
         // (design D6 of row-selection-conveniences).
         if (q.distinct_on.len > 0) {
@@ -319,6 +335,7 @@ pub const Context = struct {
             .values => |rows| try c.fromLevel(try c.valuesLevel(rows, q.source_types)),
             .join => |j| try c.joinSource(j),
             .set_operation => |so| try c.setOperationSource(so, q.source_types),
+            .generate => |g| try c.generateSource(g, q.source_types),
             // Never correlated; a correlated recursive CTE fails binding
             // (design D6 of recursive-ctes).
             .one_row, .parquet, .table, .domain, .working, .recursive => unreachable,
@@ -339,6 +356,15 @@ pub const Context = struct {
         const out = try c.arena.create(bound.SetOperation);
         out.* = .{ .op = so.op, .all = so.all, .left = left, .right = right };
         return .{ .source = .{ .set_operation = out }, .types = try c.concatTypes(c.params, source_types), .map = try c.offsetMap(source_types.len, c.width()), .domain = 0 };
+    }
+
+    /// A correlated table function (design D1 of unnest-and-series): it
+    /// runs once per domain row, its rows starting with that row.
+    fn generateSource(c: *Context, g: *const bound.Generate, source_types: []const SqlType) Error!Source {
+        const m: Map = .{ .columns = &.{}, .domain = 0 };
+        const out = try c.arena.create(bound.Generate);
+        out.* = .{ .kind = g.kind, .args = try mapAll(c.arena, g.args, &m), .ordinality = g.ordinality, .domain = c.domain };
+        return .{ .source = .{ .generate = out }, .types = try c.concatTypes(c.params, source_types), .map = try c.offsetMap(source_types.len, c.width()), .domain = 0 };
     }
 
     fn fromLevel(c: *Context, d: *Query) Error!Source {
@@ -566,6 +592,9 @@ pub fn correlated(q: *const Query) bool {
     if (q.window) |w| {
         if (anyParam(w.inputs)) return true;
     }
+    if (q.unnest) |u| {
+        if (anyParam(u.inputs)) return true;
+    }
     return sourceCorrelated(q.source);
 }
 
@@ -581,6 +610,7 @@ fn sourceCorrelated(s: bound.Source) bool {
             anyParam(j.right_keys) or optParam(j.residual) or anyParam(j.merged),
         .set_operation => |so| correlated(so.left) or correlated(so.right),
         .recursive => |r| correlated(r.anchor) or correlated(r.step),
+        .generate => |g| anyParam(g.args),
     };
 }
 
@@ -599,6 +629,10 @@ pub const Map = struct {
     /// Window placeholder `j` becomes column `window_base + j` (the
     /// binder's window rewrite); without, placeholders stay.
     window_base: ?u32 = null,
+    /// A select-list `unnest` call becomes the column its `option`
+    /// names, its argument dropped (the binder's unnest rewrite, design
+    /// D3 of unnest-and-series).
+    unnest: bool = false,
 };
 
 /// A copy of `e` with columns moved and parameters replaced by domain
@@ -630,7 +664,11 @@ pub fn mapExpr(a: std.mem.Allocator, e: *const Expr, m: *const Map) Error!*const
             for (whens, x.whens) |*w, old| w.* = .{ .condition = try mapExpr(a, old.condition, m), .result = try mapExpr(a, old.result, m) };
             out.kind = .{ .case = .{ .whens = whens, .else_result = if (x.else_result) |r| try mapExpr(a, r, m) else null } };
         },
-        .call => |x| out.kind = .{ .call = .{ .function = x.function, .args = try mapAll(a, x.args, m), .option = x.option } },
+        .call => |x| {
+            if (m.unnest and x.function == .unnest) {
+                out.kind = .{ .column = x.option };
+            } else out.kind = .{ .call = .{ .function = x.function, .args = try mapAll(a, x.args, m), .option = x.option, .zone = x.zone } };
+        },
         .external_call => |x| out.kind = .{ .external_call = .{ .function = x.function, .args = try mapAll(a, x.args, m) } },
         .in_list => |x| out.kind = .{ .in_list = .{ .operand = try mapExpr(a, x.operand, m), .items = try mapAll(a, x.items, m), .negated = x.negated } },
         .subquery => |x| out.kind = .{ .subquery = .{
@@ -678,6 +716,7 @@ pub fn usedParams(q: *const Query, used: []bool) void {
         }
     }
     if (q.window) |w| markAll(used, w.inputs);
+    if (q.unnest) |u| markAll(used, u.inputs);
     switch (q.source) {
         .one_row, .parquet, .table, .domain, .working => {},
         .values => |rows| for (rows) |row| markAll(used, row),
@@ -699,6 +738,7 @@ pub fn usedParams(q: *const Query, used: []bool) void {
             usedParams(r.anchor, used);
             usedParams(r.step, used);
         },
+        .generate => |g| markAll(used, g.args),
     }
 }
 
@@ -729,6 +769,11 @@ pub fn remap(a: std.mem.Allocator, q: *const Query, map: []const u32) Error!*Que
         const nw = try a.create(bound.Window);
         nw.* = .{ .inputs = try mapAll(a, w.inputs, &m), .calls = w.calls };
         out.window = nw;
+    }
+    if (q.unnest) |u| {
+        const nu = try a.create(bound.Unnest);
+        nu.* = .{ .inputs = try mapAll(a, u.inputs, &m), .lists = u.lists };
+        out.unnest = nu;
     }
     out.source = switch (q.source) {
         // A recursive CTE is never correlated (design D6 of
@@ -763,6 +808,12 @@ pub fn remap(a: std.mem.Allocator, q: *const Query, map: []const u32) Error!*Que
             if (correlated(so.left)) copy.left = try remap(a, so.left, map);
             if (correlated(so.right)) copy.right = try remap(a, so.right, map);
             break :blk .{ .set_operation = copy };
+        },
+        .generate => |g| blk: {
+            const copy = try a.create(bound.Generate);
+            copy.* = g.*;
+            copy.args = try mapAll(a, g.args, &m);
+            break :blk .{ .generate = copy };
         },
     };
     const result = try a.create(Query);

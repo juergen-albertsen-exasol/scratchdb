@@ -44,6 +44,10 @@ pub const Function = enum {
     /// `len`, `cardinality`, `array_length`: a list, and for
     /// `array_length` optionally a `BIGINT` dimension (design D6).
     list_length,
+    /// `unnest(l)` in a select list: only until the binder replaces it
+    /// by a column of the expanded row (`option` is its index); never
+    /// evaluated (design D3 of unnest-and-series).
+    unnest,
     upper,
     lower,
     length,
@@ -589,6 +593,48 @@ pub const Source = union(enum) {
     /// The rows the previous run of a recursive CTE added (its CTE slot):
     /// a reference to the CTE inside its recursive part.
     working: u32,
+    /// A table function generating rows: `unnest`, `generate_series`,
+    /// `range` (design D1 of unnest-and-series).
+    generate: *const Generate,
+};
+
+/// A table function in `FROM` (design D1 of unnest-and-series). Its row
+/// is the domain row (when `domain` is set), then the generated columns
+/// (one per `unnest` argument, one for a series), then the ordinality.
+pub const Generate = struct {
+    kind: Kind,
+    /// Over the domain row with `domain`, else over no columns
+    /// (constants, uncorrelated subqueries). For a series: start, stop,
+    /// step, all of the series' type, the step an `INTERVAL` for
+    /// timestamps.
+    args: []const *const Expr,
+    /// `WITH ORDINALITY`: a `BIGINT` column counting the rows from 1, per
+    /// domain row.
+    ordinality: bool = false,
+    /// A decorrelated table function (it referenced the items before
+    /// it): runs once per row of this domain slot.
+    domain: ?u32 = null,
+
+    pub const Kind = enum {
+        unnest,
+        generate_series,
+        range,
+
+        pub fn name(k: Kind) []const u8 {
+            return @tagName(k);
+        }
+    };
+};
+
+/// The select-list `unnest` calls of a query level (design D3 of
+/// unnest-and-series): the level projects `inputs` over its row, each
+/// row is repeated as often as its longest list among the first `lists`
+/// inputs (whose columns then hold the elements, NULL past a list's end;
+/// no row for NULL or empty lists only), and the projections are
+/// evaluated over that row.
+pub const Unnest = struct {
+    inputs: []const *const Expr,
+    lists: u32,
 };
 
 /// `starting part UNION [ALL] recursive part` of a recursive CTE (design
@@ -726,6 +772,11 @@ pub const Query = struct {
     /// Set for a level with window functions. Then `projections` are over
     /// the window's row: its `inputs`, then one column per call.
     window: ?*const Window = null,
+    /// Set for a level with `unnest` in its select list (design D3 of
+    /// unnest-and-series). Then `projections` are over the expanded row:
+    /// `unnest.inputs` with the first `unnest.lists` replaced by their
+    /// elements.
+    unnest: ?*const Unnest = null,
     /// One expression per output column, over the source's columns (or the
     /// grouped row, or the window's row), followed by `hidden` sort keys that are not output
     /// columns.

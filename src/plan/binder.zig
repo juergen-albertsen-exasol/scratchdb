@@ -568,6 +568,56 @@ const GroupKey = struct {
 };
 
 /// Whether `e` contains a window function call.
+/// Whether `e` contains a select-list `unnest` call (design D3 of
+/// unnest-and-series).
+fn hasUnnest(e: *const bound.Expr) bool {
+    var found = false;
+    visitUnnest(&found, e);
+    return found;
+}
+
+fn visitUnnest(found: *bool, e: *const bound.Expr) void {
+    if (e.kind == .call and e.kind.call.function == .unnest) {
+        found.* = true;
+        return;
+    }
+    joins.eachChild(e, found, visitUnnest);
+}
+
+/// Collects the arguments of the select-list `unnest` calls by their
+/// index, and the level columns used outside them.
+const UnnestParts = struct {
+    lists: []?*const bound.Expr,
+    columns: *std.AutoArrayHashMapUnmanaged(u32, SqlType),
+    arena: std.mem.Allocator,
+    failed: bool = false,
+
+    fn visit(u: *UnnestParts, e: *const bound.Expr) void {
+        switch (e.kind) {
+            .call => |c| if (c.function == .unnest) {
+                u.lists[c.option] = c.args[0];
+                return;
+            },
+            .column => |i| {
+                u.columns.put(u.arena, i, e.type) catch {
+                    u.failed = true;
+                };
+                return;
+            },
+            else => {},
+        }
+        joins.eachChild(e, u, visit);
+    }
+};
+
+/// The table function a name stands for.
+fn tableFunction(name: []const u8) ?bound.Generate.Kind {
+    for ([_]bound.Generate.Kind{ .unnest, .generate_series, .range }) |k| {
+        if (std.ascii.eqlIgnoreCase(name, k.name())) return k;
+    }
+    return null;
+}
+
 fn hasWindow(e: *const bound.Expr) bool {
     var found = false;
     visitWindow(&found, e);
@@ -994,7 +1044,7 @@ fn readsWorking(q: *const bound.Query, open: []const OpenRecursion) ?[]const u8 
         .join => |j| readsWorking(j.left, open) orelse readsWorking(j.right, open),
         .set_operation => |so| readsWorking(so.left, open) orelse readsWorking(so.right, open),
         .recursive => |r| readsWorking(r.anchor, open) orelse readsWorking(r.step, open),
-        .one_row, .values, .parquet, .table, .domain => null,
+        .one_row, .values, .parquet, .table, .domain, .generate => null,
     };
 }
 
@@ -1039,6 +1089,9 @@ const Binder = struct {
     table_columns: std.ArrayList(TableColumn) = .empty,
     agg: AggScope = .{ .forbidden = "this clause" },
     win: WinScope = .{ .forbidden = "this clause" },
+    /// Where a select-list `unnest` may appear (design D3 of
+    /// unnest-and-series): counted while a select list is bound.
+    srf: union(enum) { forbidden, nested, collect: *u32 } = .forbidden,
     /// While a select list or `ORDER BY` is bound: its aliases so far,
     /// which a bare name in `OVER` may use (design D3 of
     /// zig-window-functions).
@@ -2481,12 +2534,16 @@ const Binder = struct {
         const saved_win = b.win;
         const saved_win_aliases = b.win_aliases;
         const saved_windows = b.windows;
+        const saved_srf = b.srf;
         defer {
             b.agg = saved_agg;
             b.win = saved_win;
             b.win_aliases = saved_win_aliases;
             b.windows = saved_windows;
+            b.srf = saved_srf;
         }
+        b.srf = .forbidden;
+        var unnests: u32 = 0;
         // Only this select list keeps untyped literals (design D4 of
         // set-operations), and only without grouping.
         const keep_untyped = b.keep_untyped and s.group_by == .none and s.having == null;
@@ -2532,6 +2589,7 @@ const Binder = struct {
         var columns: std.ArrayList(bound.Column) = .empty;
         var aliases: std.ArrayList(Alias) = .empty;
         b.win_aliases = &aliases;
+        b.srf = .{ .collect = &unnests };
         for (s.items) |item| switch (item) {
             .star => |star| {
                 if (!scope.has_from) return b.d.fail(.binding, "SELECT * needs a FROM clause", .{});
@@ -2567,6 +2625,7 @@ const Binder = struct {
                 if (e.alias) |alias| try aliases.append(b.arena, .{ .name = alias.value, .expr = bound_expr, .index = @intCast(projections.items.len - 1) });
             },
         };
+        b.srf = .forbidden;
         const visible = columns.items.len;
         if (visible == 0) return b.d.fail(.binding, "SELECT list is empty after EXCLUDE", .{});
         var alias_scope = scope;
@@ -2670,6 +2729,15 @@ const Binder = struct {
             window = try b.assembleWindow(windows.items, projections.items, extras, level_types);
             if (qualify != null) qualify = extra[0];
         }
+        var unnest: ?*const bound.Unnest = null;
+        if (unnests > 0) {
+            // Through an alias, a list could reach other clauses.
+            if (having) |h| if (hasUnnest(h)) return b.unnestHere("HAVING");
+            if (qualify) |q| if (hasUnnest(q)) return b.unnestHere("QUALIFY");
+            if (aggregation) |g| for (g.keys) |k| if (hasUnnest(k)) return b.unnestHere("GROUP BY");
+            if (window) |w| for (w.inputs) |e| if (hasUnnest(e)) return b.unnestHere("a window function");
+            unnest = try b.assembleUnnest(projections.items, unnests);
+        }
         if (source == .parquet or source == .join) {
             // Only the columns the query uses are read.
             const read = try b.arena.alloc(bool, source_types.len);
@@ -2683,6 +2751,8 @@ const Binder = struct {
                 }
             } else if (window) |w| {
                 for (w.inputs) |e| joins.markColumns(e, read);
+            } else if (unnest) |u| {
+                for (u.inputs) |e| joins.markColumns(e, read);
             } else {
                 for (projections.items) |p| joins.markColumns(p, read);
             }
@@ -2696,6 +2766,7 @@ const Binder = struct {
             .having = having,
             .qualify = qualify,
             .window = window,
+            .unnest = unnest,
             .projections = projections.items,
             .columns = columns.items,
             .distinct = s.distinct,
@@ -2725,7 +2796,7 @@ const Binder = struct {
             .all => {
                 var keys: std.ArrayList(*const bound.Expr) = .empty;
                 for (projections) |p| {
-                    if (!hasColumnRef(p) or hasAggregate(p) or hasWindow(p)) continue;
+                    if (!hasColumnRef(p) or hasAggregate(p) or hasWindow(p) or hasUnnest(p)) continue;
                     for (keys.items) |k| {
                         if (bound.sameExpr(k, p)) break;
                     } else {
@@ -3078,9 +3149,12 @@ const Binder = struct {
     };
 
     fn tableRef(b: *Binder, ref: ast.TableRef, from: FromContext) Error!Derived {
-        // A derived table sees the items before it only with LATERAL.
+        // A derived table sees the items before it only with LATERAL. With
+        // no items before it, LATERAL changes nothing: its references are
+        // to queries further out, which a derived frame passes through.
+        const before = from.scope.columns.len > 0 or from.scope.fallback.len > 0;
         const frame: Frame = .{
-            .kind = if (ref.lateral) .lateral else .derived,
+            .kind = if (ref.lateral and before) .lateral else .derived,
             .scope = from.scope,
             .agg = .{ .forbidden = "FROM" },
             .join_condition = from.join_condition,
@@ -3215,6 +3289,36 @@ const Binder = struct {
                 default_alias = n.value;
             },
             .function => |f| {
+                if (tableFunction(f.name.value)) |kind| {
+                    // Implicitly LATERAL when items come before it.
+                    var fr = frame;
+                    if (before) {
+                        fr.kind = .lateral;
+                        fr.forbidden = from.forbidden;
+                    }
+                    const sub = try b.generateLevel(kind, f, fr);
+                    var inner = sub.query;
+                    if (sub.params.len > 0) {
+                        const d = try b.decorrelated(inner, sub.params);
+                        inner = d.query;
+                        lateral = .{ .domain = d.domain, .params = sub.params };
+                        hidden = sub.params.len;
+                        for (d.types) |t| try column_types.append(b.arena, t);
+                    }
+                    source = .{ .query = inner };
+                    for (inner.columns[hidden..]) |c| {
+                        try names.append(b.arena, c.name);
+                        try column_types.append(b.arena, c.type);
+                    }
+                    // A single column takes the alias as its name (PostgreSQL,
+                    // DuckDB).
+                    if (ref.alias) |a| if (ref.columns.len == 0 and names.items.len - @intFromBool(f.ordinality) == 1) {
+                        names.items[0] = a.value;
+                    };
+                    default_alias = kind.name();
+                    break :table_ref;
+                }
+                if (f.ordinality) return b.d.fail(.binding, "WITH ORDINALITY is only allowed with unnest, generate_series and range", .{});
                 if (!std.ascii.eqlIgnoreCase(f.name.value, "read_parquet")) {
                     return b.d.fail(.binding, "table function \"{s}\" does not exist", .{f.name.value});
                 }
@@ -4814,6 +4918,10 @@ const Binder = struct {
             if (std.ascii.eqlIgnoreCase(fname, a)) return b.d.fail(.binding, "aggregate function {s} is not supported yet", .{fname});
         }
         if (c.over) |over| return b.windowCall(c, over, scope, span);
+        if (std.ascii.eqlIgnoreCase(fname, "unnest")) return b.unnestCall(c, scope, span);
+        if (tableFunction(fname)) |kind| {
+            return b.d.failHint(.binding, "{s} is a table function: {s}", .{ kind.name(), b.spanText(span) }, "use it in FROM, e.g. SELECT * FROM {s}(1, 3)", .{kind.name()});
+        }
         if (windowFunction(fname)) |f| {
             return b.d.failHint(.binding, "window function {s} needs an OVER clause", .{@tagName(f)}, "write {s}(...) OVER (...)", .{fname});
         }
@@ -4981,7 +5089,14 @@ const Binder = struct {
             }
             // typeof: the argument's type name, known at bind time.
             const t: SqlType = if (args[0].untyped) .varchar else args[0].type;
-            return b.constant(.varchar, .{ .varchar = try std.fmt.allocPrint(b.arena, "{f}", .{t}) }, span);
+            const name_constant = try b.constant(.varchar, .{ .varchar = try std.fmt.allocPrint(b.arena, "{f}", .{t}) }, span);
+            if (!hasUnnest(args[0])) return name_constant;
+            // A select-list unnest still repeats the row: keep it in the
+            // tree, never evaluated past the constant.
+            const two = try b.arena.alloc(*const bound.Expr, 2);
+            two[0] = name_constant;
+            two[1] = try b.newExpr(.{ .type = .varchar, .span = span, .kind = .{ .cast = args[0] } });
+            return b.newExpr(.{ .type = .varchar, .span = span, .kind = .{ .call = .{ .function = .coalesce, .args = two } } });
         };
         switch (f) {
             .list_value, .list_extract, .list_slice, .list_length => return b.listCall(f, k.name, args, span),
@@ -5074,6 +5189,178 @@ const Binder = struct {
 
     /// List literals, element access, slices and lengths (design D1, D5
     /// and D6 of list-values).
+    /// `unnest(l)` in a select list (design D3 of unnest-and-series): a
+    /// placeholder of the element type, numbered in the level's order,
+    /// replaced by `assembleUnnest`.
+    fn unnestCall(b: *Binder, c: AstCall, scope: Scope, span: ast.Span) Error!*const bound.Expr {
+        const counter = switch (b.srf) {
+            .collect => |n| n,
+            .nested => return b.d.fail(.binding, "unnest cannot be nested in unnest: {s}", .{b.spanText(span)}),
+            .forbidden => return b.unnestAt(span),
+        };
+        if (b.agg == .nested or b.win == .nested or b.win == .in_aggregate) {
+            return b.d.fail(.binding, "unnest is not allowed in the arguments of an aggregate or window function: {s}", .{b.spanText(span)});
+        }
+        try b.noQuantifier(c, "unnest");
+        if (c.nulls != .default) return b.nullsError(c);
+        if (c.star or c.args.len != 1) return b.d.fail(.binding, "function unnest takes 1 argument in a select list; in FROM it takes several: {s}", .{b.spanText(span)});
+        if (c.filter != null or c.order_by.len > 0 or c.within_group.len > 0) {
+            return b.d.fail(.binding, "unnest is not an aggregate function: {s}", .{b.spanText(span)});
+        }
+        if (counter.* > std.math.maxInt(u8)) return b.d.fail(.binding, "a select list has more than {d} unnest calls", .{std.math.maxInt(u8) + 1});
+        b.srf = .nested;
+        defer b.srf = .{ .collect = counter };
+        const args = try b.arena.alloc(*const bound.Expr, 1);
+        args[0] = try b.listArgument(try b.expr(c.args[0], scope), "unnest");
+        const index: u8 = @intCast(counter.*);
+        counter.* += 1;
+        return b.newExpr(.{ .type = args[0].type.list.*, .span = span, .kind = .{ .call = .{ .function = .unnest, .args = args, .option = index } } });
+    }
+
+    fn unnestAt(b: *Binder, span: ast.Span) Error {
+        return b.d.failHint(.binding, "unnest is only allowed in a select list and in FROM: {s}", .{b.spanText(span)}, "unnest in FROM, e.g. FROM unnest(l) AS u(x), joins each element to its row", .{});
+    }
+
+    fn unnestHere(b: *Binder, clause: []const u8) Error {
+        return b.d.fail(.binding, "unnest is not allowed in {s}", .{clause});
+    }
+
+    /// The expansion of a level with `count` select-list `unnest` calls:
+    /// their lists, then the level columns the projections use, which the
+    /// projections are rewritten onto (design D3 of unnest-and-series).
+    fn assembleUnnest(b: *Binder, projections: []*const bound.Expr, count: u32) Error!*const bound.Unnest {
+        const lists = try b.arena.alloc(?*const bound.Expr, count);
+        @memset(lists, null);
+        var used: std.AutoArrayHashMapUnmanaged(u32, SqlType) = .empty;
+        var parts: UnnestParts = .{ .lists = lists, .columns = &used, .arena = b.arena };
+        for (projections) |p| parts.visit(p);
+        if (parts.failed) return error.OutOfMemory;
+        const inputs = try b.arena.alloc(*const bound.Expr, count + used.count());
+        for (inputs[0..count], lists) |*in, l| in.* = l orelse return b.d.fail(.internal, "an unnest call of the select list was lost", .{});
+        var width: u32 = 0;
+        for (used.keys()) |c| width = @max(width, c + 1);
+        const map = try b.arena.alloc(u32, width);
+        @memset(map, 0);
+        for (used.keys(), used.values(), 0..) |c, t, i| {
+            inputs[count + i] = try b.newExpr(.{ .type = t, .span = .{ .start = 0, .end = 0 }, .kind = .{ .column = c } });
+            map[c] = count + @as(u32, @intCast(i));
+        }
+        const m: decorrelate.Map = .{ .columns = map, .domain = 0, .keep_params = true, .unnest = true };
+        for (projections) |*p| p.* = try decorrelate.mapExpr(b.arena, p.*, &m);
+        const out = try b.arena.create(bound.Unnest);
+        out.* = .{ .inputs = inputs, .lists = count };
+        return out;
+    }
+
+    /// A table function in `FROM` (design D1 of unnest-and-series): a level
+    /// over a `.generate` source. Its arguments may reference the items
+    /// before it (implicitly LATERAL, as in PostgreSQL and DuckDB) and
+    /// queries further out.
+    fn generateLevel(b: *Binder, kind: bound.Generate.Kind, f: @FieldType(@FieldType(ast.TableRef, "kind"), "function"), frame: Frame) Error!BoundSubquery {
+        const depth = b.frames.items.len;
+        try b.frames.append(b.arena, frame);
+        defer b.frames.shrinkRetainingCapacity(depth);
+        const saved = .{ b.agg, b.win, b.srf };
+        defer {
+            b.agg = saved[0];
+            b.win = saved[1];
+            b.srf = saved[2];
+        }
+        b.agg = .{ .forbidden = "FROM" };
+        b.win = .{ .forbidden = "FROM" };
+        b.srf = .forbidden;
+        const empty: Scope = .{ .columns = &.{}, .has_from = false };
+        const name = kind.name();
+        const args = try b.arena.alloc(*const bound.Expr, f.args.len);
+        for (f.args, args) |a, *o| o.* = try b.expr(a, empty);
+        var column_types: std.ArrayList(SqlType) = .empty;
+        var names: std.ArrayList([]const u8) = .empty;
+        var series_args = args;
+        switch (kind) {
+            .unnest => {
+                if (args.len == 0) return b.d.fail(.binding, "function unnest takes at least 1 argument", .{});
+                for (args) |*a| {
+                    a.* = try b.listArgument(a.*, name);
+                    try column_types.append(b.arena, a.*.type.list.*);
+                    try names.append(b.arena, name);
+                }
+            },
+            .generate_series, .range => {
+                if (args.len == 0 or args.len > 3) return b.d.fail(.binding, "function {s} takes 1 to 3 arguments: {s}(stop), {s}(start, stop) or {s}(start, stop, step)", .{ name, name, name, name });
+                const t = try b.seriesType(name, args);
+                // (stop) is (0, stop); integers step by 1 by default.
+                series_args = try b.arena.alloc(*const bound.Expr, 3);
+                const zero = try b.constant(.bigint, .{ .int = 0 }, f.name.span);
+                const one = try b.constant(.bigint, .{ .int = 1 }, f.name.span);
+                switch (args.len) {
+                    1 => series_args[0..3].* = .{ zero, args[0], one },
+                    2 => series_args[0..3].* = .{ args[0], args[1], one },
+                    else => series_args[0..3].* = .{ args[0], args[1], args[2] },
+                }
+                if (t == .bigint) {
+                    for (series_args) |*a| a.* = try b.seriesInteger(a.*, name);
+                } else {
+                    for (series_args[0..2]) |*a| a.* = try b.coerce(a.*, t);
+                    series_args[2] = try b.coerce(series_args[2], .interval);
+                }
+                try column_types.append(b.arena, t);
+                try names.append(b.arena, name);
+            },
+        }
+        if (f.ordinality) {
+            try column_types.append(b.arena, .bigint);
+            try names.append(b.arena, "ordinality");
+        }
+        const g = try b.arena.create(bound.Generate);
+        g.* = .{ .kind = kind, .args = series_args, .ordinality = f.ordinality };
+        const projections = try b.arena.alloc(*const bound.Expr, column_types.items.len);
+        const columns = try b.arena.alloc(bound.Column, column_types.items.len);
+        for (projections, columns, column_types.items, names.items, 0..) |*p, *c, t, n, i| {
+            p.* = try b.newExpr(.{ .type = t, .span = .{ .start = 0, .end = 0 }, .kind = .{ .column = @intCast(i) } });
+            c.* = .{ .name = n, .type = t };
+        }
+        const q = try b.arena.create(bound.Query);
+        q.* = .{ .source = .{ .generate = g }, .source_types = column_types.items, .filter = null, .projections = projections, .columns = columns };
+        return .{ .query = q, .params = b.frames.items[depth].params.items };
+    }
+
+    /// The type of a series: `BIGINT` for integers, else `TIMESTAMP` or
+    /// `TIMESTAMP WITH TIME ZONE` (a `DATE` as `TIMESTAMP`), which need
+    /// an `INTERVAL` step.
+    fn seriesType(b: *Binder, name: []const u8, args: []const *const bound.Expr) Error!SqlType {
+        const bounds = args[0..@min(args.len, 2)];
+        var temporal: ?SqlType = null;
+        for (bounds) |a| {
+            if (a.untyped or a.type == .null) continue;
+            const t: SqlType = switch (a.type.base()) {
+                .tinyint, .smallint, .integer, .bigint => .bigint,
+                .date, .timestamp => .timestamp,
+                .timestamptz => .timestamptz,
+                else => return b.d.fail(.type, "function {s} needs integers or timestamps, not {f}: {s}", .{ name, a.type, b.spanText(a.span) }),
+            };
+            if (temporal) |prev| {
+                if (!prev.eql(t)) return b.d.fail(.type, "function {s} needs start and stop of one kind, not {f} and {f}", .{ name, prev, t });
+            } else temporal = t;
+        }
+        const t = temporal orelse .bigint;
+        if (t != .bigint) {
+            if (args.len != 3) return b.d.fail(.binding, "function {s} over timestamps needs a step, e.g. INTERVAL 1 DAY", .{name});
+            const step = args[2];
+            if (!step.untyped and step.type != .null and step.type != .interval) return b.d.fail(.type, "function {s} over timestamps needs an INTERVAL step, not {f}", .{ name, step.type });
+        } else if (args.len == 3 and !args[2].untyped and args[2].type == .interval) {
+            return b.d.fail(.type, "function {s} over integers needs an integer step, not INTERVAL", .{name});
+        }
+        return t;
+    }
+
+    fn seriesInteger(b: *Binder, a_in: *const bound.Expr, name: []const u8) Error!*const bound.Expr {
+        var a = a_in;
+        if (a.untyped) a = try b.adaptTo(a, .bigint);
+        if (a.type == .null) return b.coerce(a, .bigint);
+        if (!a.type.isInteger()) return b.d.fail(.type, "function {s} needs integers or timestamps, not {f}: {s}", .{ name, a.type, b.spanText(a.span) });
+        return b.coerce(a, .bigint);
+    }
+
     fn listCall(b: *Binder, f: bound.Function, name: []const u8, args: []*const bound.Expr, span: ast.Span) Error!*const bound.Expr {
         switch (f) {
             .list_value => {
@@ -7682,6 +7969,43 @@ test "lists: values, keys and operands (design D7 of list-values)" {
     try expectError("SELECT n[1] " ++ t, .type, &.{"list"});
 }
 
+test "table functions and select-list unnest: plan shapes (design D1, D3 of unnest-and-series)" {
+    {
+        // Uncorrelated: a level over a generate source.
+        const r = try bindSql("SELECT * FROM generate_series(1, 3) WITH ORDINALITY");
+        defer freeBound(r);
+        const inner = r.plan.?.query.source.query;
+        const g = inner.source.generate;
+        try testing.expectEqual(bound.Generate.Kind.generate_series, g.kind);
+        try testing.expect(g.ordinality and g.domain == null);
+        try testing.expectEqual(@as(usize, 3), g.args.len);
+    }
+    {
+        // Correlated: a lateral join whose right side runs over a domain.
+        const r = try bindSql("SELECT * FROM (VALUES ([1])) AS t(l), unnest(l) AS u(e)");
+        defer freeBound(r);
+        const j = r.plan.?.query.source.join;
+        try testing.expect(j.lateral != null);
+    }
+    {
+        // Select-list unnest: the lists first in the inputs, the
+        // projections over the expanded row.
+        const r = try bindSql("SELECT x, unnest(l) + 1 AS e FROM (VALUES (1, [2])) AS t(x, l)");
+        defer freeBound(r);
+        const q = r.plan.?.query;
+        const u = q.unnest.?;
+        try testing.expectEqual(@as(u32, 1), u.lists);
+        try testing.expectEqual(@as(usize, 2), u.inputs.len);
+        try testing.expect(q.projections[0].kind == .column and q.projections[0].kind.column == 1);
+        try testing.expect(q.projections[1].kind == .arith and q.projections[1].kind.arith.left.kind.column == 0);
+    }
+    try expectColumns("SELECT unnest([1, 2]) AS a, unnest(['x']) AS b", "a | b", "BIGINT | VARCHAR");
+    try expectColumns("SELECT * FROM unnest([1], ['a']) WITH ORDINALITY", "unnest | unnest | ordinality", "BIGINT | VARCHAR | BIGINT");
+    try expectColumns("SELECT * FROM range(DATE '2024-01-01', DATE '2024-02-01', INTERVAL 1 DAY) AS r", "r", "TIMESTAMP");
+    try expectError("SELECT * FROM generate_series(1, sum(1))", .binding, &.{"FROM"});
+    try expectError("SELECT unnest([1]) FROM (VALUES (1)) AS t(x) WHERE unnest([x]) > 0", .binding, &.{"unnest"});
+}
+
 test "BYTEA: literals, concatenation, length and refused mixes" {
     try expectColumns("SELECT X'01' AS a, X'01' || '\\x02' AS b, 'id: ' || X'AB' AS c, length(X'01') AS d, CAST('x' AS BLOB) AS e", "a | b | c | d | e", "BYTEA | BYTEA | BYTEA | BIGINT | BYTEA");
     try expectColumns("SELECT s || X'AB' AS c FROM (VALUES ('a')) AS t(s)", "c", "VARCHAR");
@@ -7718,7 +8042,7 @@ fn expectTyped(plan: bound.Plan, q: *const bound.Query) !void {
             try expectTyped(plan, r.anchor);
             try expectTyped(plan, r.step);
         },
-        .one_row, .values, .parquet, .table, .domain, .working => {},
+        .one_row, .values, .parquet, .table, .domain, .working, .generate => {},
     }
 }
 

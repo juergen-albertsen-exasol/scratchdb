@@ -249,8 +249,9 @@ pub const TableRef = struct {
         /// A name: a common table expression (only unqualified), a table
         /// or a view.
         table: QualifiedName,
-        /// `name(args)` in FROM.
-        function: struct { name: Name, args: []const *const Expr },
+        /// `name(args)` in FROM; `WITH ORDINALITY` after it adds a row
+        /// number (design D1 of unnest-and-series).
+        function: struct { name: Name, args: []const *const Expr, ordinality: bool = false },
         /// A quoted path in FROM: `'data.parquet'`.
         path: []const u8,
     },

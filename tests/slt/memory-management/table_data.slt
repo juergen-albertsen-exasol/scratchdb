@@ -13,9 +13,8 @@ SELECT used_by_tables FROM scratchdb_memory()
 
 # Scenario: Dropping a table releases its memory
 onlyif memory_limit
-onlyif types
 statement ok
-CREATE TABLE d AS SELECT value FROM generate_series(1, 100000)
+CREATE TABLE d AS SELECT generate_series FROM generate_series(1, 100000)
 
 onlyif memory_limit
 query ?
@@ -39,9 +38,8 @@ statement ok
 CREATE SCHEMA s
 
 onlyif memory_limit
-onlyif types
 statement ok
-CREATE TABLE s.d AS SELECT value FROM generate_series(1, 100000)
+CREATE TABLE s.d AS SELECT generate_series FROM generate_series(1, 100000)
 
 onlyif memory_limit
 statement ok
@@ -54,9 +52,8 @@ SELECT used_by_tables FROM scratchdb_memory()
 0
 
 onlyif memory_limit
-onlyif types
 statement ok
-CREATE TABLE r AS SELECT value FROM generate_series(1, 100000)
+CREATE TABLE r AS SELECT generate_series FROM generate_series(1, 100000)
 
 onlyif memory_limit
 statement ok
@@ -82,16 +79,14 @@ statement ok
 CREATE TABLE t (x BIGINT)
 
 onlyif memory_limit
-onlyif types
 query I
-INSERT INTO t SELECT value FROM generate_series(1, 100000)
+INSERT INTO t SELECT generate_series FROM generate_series(1, 100000)
 ----
 100000
 
 onlyif memory_limit
-onlyif types
 statement error Error \[resources\]: .*memory limit
-INSERT INTO t SELECT value FROM generate_series(1, 2000000)
+INSERT INTO t SELECT generate_series FROM generate_series(1, 2000000)
 
 onlyif memory_limit
 query I
@@ -101,9 +96,8 @@ SELECT count(*) FROM t
 
 # Scenario: Create table as beyond the limit
 onlyif memory_limit
-onlyif types
 statement error Error \[resources\]: .*memory limit
-CREATE TABLE big AS SELECT value FROM generate_series(1, 2000000)
+CREATE TABLE big AS SELECT generate_series FROM generate_series(1, 2000000)
 
 onlyif memory_limit
 statement error Error \[binding\]: .*big
