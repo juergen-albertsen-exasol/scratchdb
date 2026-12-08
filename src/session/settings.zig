@@ -1,6 +1,7 @@
 //! Settings (sql-admin spec, "Setting scopes", "Session time zone",
-//! "Checkpoint threshold setting", "Config file"; design D1, D2 of
-//! settings, D4 of config-file): the table of named settings with their
+//! "Checkpoint threshold setting", "Config file"; memory-management spec,
+//! "Memory limit", "Memory sizes"; design D1, D2 of settings, D4 of
+//! config-file, D6 of memory-limit): the table of named settings with their
 //! scopes, the values a session sets for itself over the database-wide
 //! values `SET GLOBAL` sets over the config file's over the defaults, and
 //! the statements that read and change them (`SET`, `RESET`, `SHOW`,
@@ -29,10 +30,11 @@ pub const Setting = enum {
     checkpoint_threshold,
     config_file,
     data_dir,
+    memory_limit,
     time_zone,
 
     /// Every setting, ordered by name ignoring case (`SHOW ALL`).
-    pub const all = [_]Setting{ .checkpoint_threshold, .config_file, .data_dir, .time_zone };
+    pub const all = [_]Setting{ .checkpoint_threshold, .config_file, .data_dir, .memory_limit, .time_zone };
 
     /// The name `SHOW` and messages use.
     pub fn name(s: Setting) []const u8 {
@@ -41,14 +43,20 @@ pub const Setting = enum {
             .data_dir => "data_dir",
             .config_file => "config_file",
             .checkpoint_threshold => "checkpoint_threshold",
+            .memory_limit => "memory_limit",
         };
+    }
+
+    /// Whether its value is a size (`parseSize`).
+    pub fn isSize(s: Setting) bool {
+        return s == .checkpoint_threshold or s == .memory_limit;
     }
 
     pub fn scope(s: Setting) Scope {
         return switch (s) {
             .time_zone => .session,
             .data_dir, .config_file => .bootstrap,
-            .checkpoint_threshold => .global,
+            .checkpoint_threshold, .memory_limit => .global,
         };
     }
 
@@ -58,6 +66,7 @@ pub const Setting = enum {
             .data_dir => "The data directory of the database, or NULL for a database held in memory (--data-dir)",
             .config_file => "The config file read when the database was opened, or NULL (--config)",
             .checkpoint_threshold => "The size of the write-ahead log at which a commit is followed by a checkpoint",
+            .memory_limit => "The most memory the database holds for tables, statements and results",
         };
     }
 
@@ -100,12 +109,14 @@ pub const Settings = struct {
 pub const Globals = struct {
     time_zone: ?Zone = null,
     checkpoint_threshold: ?u64 = null,
+    memory_limit: ?u64 = null,
 
     /// Sets (or, for null, drops) the value of a session or global setting.
     pub fn put(g: *Globals, s: Setting, v: ?Value) void {
         switch (s) {
             .time_zone => g.time_zone = if (v) |x| x.zone else null,
             .checkpoint_threshold => g.checkpoint_threshold = if (v) |x| x.size else null,
+            .memory_limit => g.memory_limit = if (v) |x| x.size else null,
             .data_dir, .config_file => {},
         }
     }
@@ -114,6 +125,7 @@ pub const Globals = struct {
         return switch (s) {
             .time_zone => g.time_zone != null,
             .checkpoint_threshold => g.checkpoint_threshold != null,
+            .memory_limit => g.memory_limit != null,
             .data_dir, .config_file => false,
         };
     }
@@ -123,6 +135,22 @@ pub const Globals = struct {
 pub const Defaults = struct {
     time_zone: Zone,
     checkpoint_threshold: u64 = 16 << 20,
+    /// 80% of `total_memory` (design D5 of memory-limit); null: no limit.
+    memory_limit: ?u64 = null,
+    /// The memory available to the process, if known: what a percentage
+    /// of `memory_limit` is of.
+    total_memory: ?u64 = null,
+};
+
+/// The largest value `memory_limit` shows: no limit.
+pub const no_memory_limit: u64 = std.math.maxInt(i64);
+
+/// What reading a setting's text needs besides the text.
+pub const Parsing = struct {
+    zones: *Zones,
+    /// The memory available to the process (percentages of
+    /// `memory_limit`); null: unknown.
+    total_memory: ?u64 = null,
 };
 
 /// Where a value comes from (design D3).
@@ -169,6 +197,11 @@ pub const View = struct {
         return v.globals.checkpoint_threshold orelse v.file.checkpoint_threshold orelse v.defaults.checkpoint_threshold;
     }
 
+    /// The memory limit in bytes; `no_memory_limit` without one.
+    pub fn memoryLimit(v: View) u64 {
+        return v.globals.memory_limit orelse v.file.memory_limit orelse v.defaults.memory_limit orelse no_memory_limit;
+    }
+
     /// A setting's value as text, allocated in `a`; null is SQL NULL.
     pub fn value(v: View, a: std.mem.Allocator, s: Setting) error{OutOfMemory}!?[]const u8 {
         return switch (s) {
@@ -176,6 +209,7 @@ pub const View = struct {
             .data_dir => if (v.data_dir) |path| try a.dupe(u8, path) else null,
             .config_file => if (v.config_file) |path| try a.dupe(u8, path) else null,
             .checkpoint_threshold => try formatSize(a, v.checkpointThreshold()),
+            .memory_limit => try formatSize(a, v.memoryLimit()),
         };
     }
 
@@ -190,7 +224,7 @@ pub const View = struct {
             .data_dir => if (v.data_dir == null) .default else v.data_dir_source,
             .config_file => if (v.config_file == null) .default else v.config_source,
             .time_zone => if (v.own.time_zone != null) .set else v.globalSource(s),
-            .checkpoint_threshold => v.globalSource(s),
+            .checkpoint_threshold, .memory_limit => v.globalSource(s),
         };
     }
 
@@ -222,7 +256,7 @@ fn readOnly(s: Setting, d: *Diagnostic) error{ Sql, OutOfMemory } {
 /// Runs `SET`: a session setting changes at once; a global one, and any
 /// `SET GLOBAL`, is returned for the session to save and apply. On any
 /// failure nothing changes.
-pub fn set(a: std.mem.Allocator, zones: *Zones, own: *Settings, statement: ast.Set, d: *Diagnostic) error{ Sql, OutOfMemory }!?GlobalChange {
+pub fn set(a: std.mem.Allocator, p: Parsing, own: *Settings, statement: ast.Set, d: *Diagnostic) error{ Sql, OutOfMemory }!?GlobalChange {
     const s = try findOrFail(statement.name, d);
     switch (s.scope()) {
         .bootstrap => return readOnly(s, d),
@@ -231,12 +265,12 @@ pub fn set(a: std.mem.Allocator, zones: *Zones, own: *Settings, statement: ast.S
     }
     const v: ?Value = switch (statement.value) {
         .default, .local => null,
-        .expr => |e| try parseExpr(a, zones, s, e, d),
+        .expr => |e| try parseExpr(a, p, s, e, d),
     };
     if (statement.global) return .{ .setting = s, .value = v, .text = if (v) |x| try canonical(a, x) else null };
     switch (s) {
         .time_zone => own.time_zone = if (v) |x| x.zone else null,
-        .data_dir, .config_file, .checkpoint_threshold => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
+        .data_dir, .config_file, .checkpoint_threshold, .memory_limit => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
 }
@@ -252,21 +286,21 @@ pub fn reset(own: *Settings, statement: ast.SettingName, d: *Diagnostic) error{ 
     if (statement.global) return .{ .setting = s, .value = null, .text = null };
     switch (s) {
         .time_zone => own.time_zone = null,
-        .data_dir, .config_file, .checkpoint_threshold => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
+        .data_dir, .config_file, .checkpoint_threshold, .memory_limit => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
 }
 
 /// The value an expression of `SET` gives: a string literal, or for sizes
 /// an integer literal (bytes); `-n` is read as text, and fails.
-fn parseExpr(a: std.mem.Allocator, zones: *Zones, s: Setting, e: *const ast.Expr, d: *Diagnostic) error{ Sql, OutOfMemory }!Value {
+fn parseExpr(a: std.mem.Allocator, p: Parsing, s: Setting, e: *const ast.Expr, d: *Diagnostic) error{ Sql, OutOfMemory }!Value {
     const text: []const u8 = switch (e.kind) {
         .string => |t| t,
-        .integer => |t| if (s == .checkpoint_threshold) t else return notString(s, d),
-        .unary => |u| if (s == .checkpoint_threshold and u.op == .neg and u.operand.kind == .integer) try std.fmt.allocPrint(a, "-{s}", .{u.operand.kind.integer}) else return notString(s, d),
+        .integer => |t| if (s.isSize()) t else return notString(s, d),
+        .unary => |u| if (s.isSize() and u.op == .neg and u.operand.kind == .integer) try std.fmt.allocPrint(a, "-{s}", .{u.operand.kind.integer}) else return notString(s, d),
         else => return notString(s, d),
     };
-    return parseText(zones, s, text, d);
+    return parseText(p, s, text, d);
 }
 
 fn notString(s: Setting, d: *Diagnostic) error{ Sql, OutOfMemory } {
@@ -277,12 +311,37 @@ fn notString(s: Setting, d: *Diagnostic) error{ Sql, OutOfMemory } {
 }
 
 /// A setting's value from its text (a `SET` literal or a saved value).
-pub fn parseText(zones: *Zones, s: Setting, text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!Value {
+pub fn parseText(p: Parsing, s: Setting, text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!Value {
     return switch (s) {
-        .time_zone => .{ .zone = zones.lookup(text) catch |err| return zones.fail(d, .binding, err, text) },
-        .checkpoint_threshold => .{ .size = parseSize(text) orelse return d.failHint(.type, "invalid value for {s}: \"{s}\"", .{ s.name(), text }, "a size such as '64MiB', '1GB' or a number of bytes", .{}) },
+        .time_zone => .{ .zone = p.zones.lookup(text) catch |err| return p.zones.fail(d, .binding, err, text) },
+        .checkpoint_threshold => .{ .size = parseSize(text) orelse return invalidSize(s, text, d) },
+        .memory_limit => .{ .size = try parseMemoryLimit(p.total_memory, text, d) },
         .data_dir, .config_file => readOnly(s, d),
     };
+}
+
+fn invalidSize(s: Setting, text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory } {
+    return d.failHint(.type, "invalid value for {s}: \"{s}\"", .{ s.name(), text }, "a size such as '64MiB', '1GB' or a number of bytes", .{});
+}
+
+/// The smallest memory limit.
+pub const min_memory_limit: u64 = 1 << 20;
+
+/// A memory limit (design D6 of memory-limit): a size, or a percentage
+/// of `total` greater than 0 and at most 100; at least 1 MiB.
+fn parseMemoryLimit(total: ?u64, text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!u64 {
+    const s: Setting = .memory_limit;
+    const t = std.mem.trim(u8, text, " ");
+    const bytes = if (std.mem.endsWith(u8, t, "%")) blk: {
+        const number = std.mem.trim(u8, t[0 .. t.len - 1], " ");
+        if (number.len == 0 or !std.ascii.isDigit(number[0])) return invalidSize(s, text, d);
+        const percent = std.fmt.parseFloat(f64, number) catch return invalidSize(s, text, d);
+        if (!(percent > 0 and percent <= 100)) return d.failHint(.type, "invalid value for {s}: \"{s}\"", .{ s.name(), text }, "a percentage greater than 0 and at most 100", .{});
+        const all = total orelse return d.fail(.type, "invalid value for {s}: \"{s}\": the total memory is unknown", .{ s.name(), text });
+        break :blk @as(u64, @intFromFloat(@floor(@as(f64, @floatFromInt(all)) * percent / 100)));
+    } else parseSize(t) orelse return invalidSize(s, text, d);
+    if (bytes < min_memory_limit) return d.failHint(.type, "invalid value for {s}: \"{s}\"", .{ s.name(), text }, "the memory limit is at least 1 MiB", .{});
+    return bytes;
 }
 
 /// The text `parseText` reads back as `v`.
@@ -338,8 +397,11 @@ pub fn formatSize(a: std.mem.Allocator, bytes: u64) error{OutOfMemory}![]const u
         div *= 1024;
         unit += 1;
     }
-    // Tenths, truncated, in integers: exact for every u64.
-    const tenths = @as(u128, bytes) * 10 / div;
+    // Tenths, truncated, in integers: exact for every u64. A value less
+    // than a byte below the next tenth (what reading `953.6 MiB` gives,
+    // rounded down to whole bytes) shows as that tenth, so the text reads
+    // back to the same text (design D6 of memory-limit).
+    const tenths = (@as(u128, bytes) * 10 + 9) / div;
     return std.fmt.allocPrint(a, "{d}.{d} {s}", .{ tenths / 10, tenths % 10, names[unit] });
 }
 
@@ -358,6 +420,29 @@ test "the setting list is ordered by name ignoring case" {
     for (Setting.all[1..], 0..) |s, i| {
         try testing.expect(std.ascii.lessThanIgnoreCase(Setting.all[i].name(), s.name()));
     }
+}
+
+test "memory limits" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var d: Diagnostic = .{ .arena = arena.allocator() };
+    try testing.expectEqual(4 << 30, try parseMemoryLimit(null, "4GiB", &d));
+    try testing.expectEqual(1_000_000_000, try parseMemoryLimit(null, "1gb", &d));
+    try testing.expectEqual(1 << 20, try parseMemoryLimit(null, "1MiB", &d));
+    try testing.expectEqual(500 << 20, try parseMemoryLimit(1000 << 20, "50%", &d));
+    try testing.expectEqual(125 << 20, try parseMemoryLimit(1000 << 20, " 12.5 % ", &d));
+    try testing.expectEqual(1000 << 20, try parseMemoryLimit(1000 << 20, "100%", &d));
+    for ([_][]const u8{ "0", "512KiB", "lots", "-1GB", "4XB", "0%", "101%", "-5%", "%", "x%", "1048575" }) |bad| {
+        try testing.expectError(error.Sql, parseMemoryLimit(1000 << 20, bad, &d));
+        try testing.expectEqual(types.Category.type, d.category);
+        try testing.expect(std.mem.indexOf(u8, d.message, bad) != null);
+    }
+    try testing.expectError(error.Sql, parseMemoryLimit(null, "50%", &d));
+    try testing.expect(std.mem.indexOf(u8, d.message, "unknown") != null);
+    // What SHOW prints reads back to a value that prints the same.
+    const shown = try formatSize(arena.allocator(), 1_000_000_000);
+    try testing.expectEqualStrings("953.6 MiB", shown);
+    try testing.expectEqualStrings(shown, try formatSize(arena.allocator(), try parseMemoryLimit(null, shown, &d)));
 }
 
 test "sizes" {

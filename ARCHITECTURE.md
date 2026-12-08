@@ -72,7 +72,7 @@ flowchart TD
     main[main.zig<br/>the binary]
     slt[slt<br/>SQL logic test runner,<br/>own executable]
     cli[cli<br/>arguments, output formats,<br/>shell, line editor, terminal]
-    session[session<br/>Database, Session, Result,<br/>accounting allocator, LOAD,<br/>settings, config file, OS time zone]
+    session[session<br/>Database, Session, Result,<br/>accounting allocator with the memory limit, LOAD,<br/>settings, config file, OS time zone]
     storage[storage<br/>data directory, lock,<br/>write-ahead log, replay,<br/>checkpoints, catalog file]
     exec[exec<br/>vectors, eval, pipelines,<br/>operators, Parquet scan,<br/>tables, insert and COPY sinks]
     plan[plan<br/>binder, bound plans, joins,<br/>partitions, function registry]
@@ -127,7 +127,7 @@ flowchart TD
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
 | `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`, table functions and the select-list `unnest` expansion), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (`dml.zig`: row positions, new rows, the next version), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, rows appended to the Parquet writer) | SQL text, sessions |
 | `storage` | The data directory (`directory.zig`: setting it up in a safe order, the `flock` on `scratchdb.lock`, the format marker), the write-ahead log (`log.zig`: framing, appending with `fsync`, cutting back a failed write, reading records and telling a torn tail from damage), the difference between two snapshots (`changes.zig`), the encoding of types, definitions and row chunks (`encoding.zig`), replay into a snapshot at startup (`replay.zig`), checkpoints (`checkpoint.zig`: writing and restoring the catalog), the catalog file (`catalog_file.zig`) and tables as Iceberg tables (`tables.zig`: writing new rows as a data file and a version, loading them back, settling interrupted checkpoints) | SQL, sessions, plans (snapshots and tables come from `exec`, Iceberg tables from `iceberg`) |
-| `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` and the setting values a session uses (`settings.zig`); the config file (`config.zig`); the tables of `information_schema`, built per statement (`introspection.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
+| `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` and the setting values a session uses (`settings.zig`); the accounting allocator and its limit (`accounting.zig`) with the total memory it defaults from (`system_memory.zig`); the config file (`config.zig`); the tables of `information_schema`, built per statement (`introspection.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode (the only platform code there) | engine internals |
 | `extension` | The C boundary to extensions (`abi`: function table, Arrow C Data Interface) and the Zig wrapper extension authors use | the engine (a leaf like `types`) |
 | `slt` | The `.slt` parser, a small regex matcher for error expectations, the runner | engine internals (uses the public `scratchdb` module) |
@@ -809,10 +809,31 @@ flowchart LR
 | Catalog snapshots, schemas, tables, views; table segments (rows, strings, list elements), versions, key indexes, table definitions | the database's accounting allocator (a segment's arena over it) | nothing references them any more: snapshots hold schemas, schemas hold tables, views and versions, versions hold segments; the current snapshot, open transactions (`base`, `work`) and running statements hold snapshots or versions |
 | A transaction and its private key indexes | accounting allocator | `COMMIT`, `ROLLBACK`, or the end of the session (or of the statement, for autocommit) |
 
-The accounting allocator counts every byte that will count against
-`memory_limit`; step 13 adds the limit and spilling, step 14 turns memory
-into a cache of Parquet bytes. Out of memory is reported with static
-strings, since anything else would allocate.
+The accounting allocator counts every byte that counts against
+`memory_limit` and refuses an allocation that would go beyond it
+(`session/accounting.zig`): a statement then fails with the static
+`resources` failure `memory limit exceeded`, unwinds what it allocated
+and leaves the catalog as it was (its transaction's `work` is put back).
+Table data is not tracked separately: `used_by_tables` (in
+`scratchdb_memory()`, and the floor below which `SET GLOBAL
+memory_limit` refuses to go) is the sum over the current snapshots'
+segments and key indexes. The limit is lifted while a data directory
+is opened and while `SET GLOBAL`/`RESET GLOBAL` run. What is not
+counted is the rows marked "backing allocator" above, stacks and code.
+
+```mermaid
+flowchart LR
+    ops[statement arenas, breakers,<br/>results, transactions] --> acc
+    tables[table segments,<br/>key indexes, catalog] --> acc
+    acc[AccountingAllocator<br/>used ≤ limit?] -->|yes| backing[backing allocator]
+    acc -->|no: exceeded| fail[resources:<br/>memory limit exceeded]
+    settings[memory_limit:<br/>SET GLOBAL, config file,<br/>80% of total memory] --> acc
+```
+
+Spilling sorts, aggregations and joins to temporary files instead of
+failing are steps 13.2–13.4; step 14 turns table memory into a cache of
+Parquet bytes. Out of memory is reported with static strings, since
+anything else would allocate.
 
 ## Errors
 
@@ -866,7 +887,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 13–14 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
+| 13.2–14 | Spilling, larger-than-memory tables | sort, aggregation and join build sides write partitions or runs to temporary files when the accounting allocator refuses; a byte cache in `fs` sized by `memory_limit` |
 | 15 | Parallel execution | threads run whole pipelines over chunks (morsels) of a source (a table's segments are natural morsels); the operators that collect their input keep per-thread state and merge it; the catalog, registries and the accounting allocator are shared by threads |
 | 16 | Flight SQL | a second interface over `session`; batches leave in Arrow layout; streaming results |
 | 20 | Users and permissions | permissions checked in `session`/`plan` |

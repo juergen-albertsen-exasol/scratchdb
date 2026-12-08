@@ -280,7 +280,7 @@ src/fs/               # file access: positional reads of byte ranges, glob match
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
 src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes and rows, replay at startup, checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
-src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone (imports: all above)
+src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
@@ -517,7 +517,7 @@ label fails the run. A change that implements a feature adds its label to
 `SessionEngine.supported` (`src/slt.zig`). Remove the `onlyif` lines once a
 label is supported. Labels: `order_by`, `limit` (step 4.1);
 `aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5.1); `types` (lists and series, steps 11.1 and 11.2: supported; no record carries it any more); `settings` (step 12.2: supported; no record carries it any more); `introspection` (step 12.1: supported; no record carries it any more); `tables` (step 8.1); `schemas`, `views` (step 8.2); `copy` (step 9);
-`memory_limit` (step 13); `server` (step 16).
+`memory_limit` (step 13.1: supported; no record carries it any more); `server` (step 16).
 
 **Fixtures:** keep files in `testdata/` small (KBs, not MBs). Parquet
 fixtures are written by `scripts/fixtures.py` (`zig build fixtures`); add a
@@ -1581,6 +1581,26 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    from `bound.TableScan.not_null` or the Parquet files' repetition
    (`session.notNull`). `version()` folds `Env.version`.
 
+21. Memory limit (`memory-management`, change `memory-limit`): the
+   global setting `memory_limit` (`settings.zig`: sizes as
+   `checkpoint_threshold`, plus `<n>%` of `Defaults.total_memory`, at
+   least 1 MiB) is enforced by `AccountingAllocator` (`limit`, checked
+   in `reserve` on every allocation and growth; frees never refused;
+   `exceeded` set on a refusal). `Database.applyMemoryLimit` sets it
+   from `globals`, the config file or the default (80% of
+   `system_memory.total`: `hw.memsize` on macOS, `sysinfo` lowered to the
+   cgroup's `memory.max` on Linux) after `init`, `loadConfig`,
+   `openDirectory` (which loads with the limit suspended) and every `SET
+   GLOBAL`/`RESET GLOBAL` (run suspended, so raising always works;
+   `changeGlobal` refuses a `memory_limit` below `tableBytes`).
+   `Session.execute` clears `exceeded` first and turns an
+   `error.OutOfMemory` with it set into the static failure `memory limit
+   exceeded` (`limitFailure`). `tableBytes` walks every catalog's current
+   snapshot (`Table.bytesHeld`: segments' arena capacity and key indexes'
+   `GroupTable.bytesAllocated`). `scratchdb_memory()` binds in
+   `Binder.tableRef` to a one-row `.values` source of constants read
+   through `Env.memory`.
+
 Pitfalls:
 
 - **Positional file writers:** `std.Io.File.writer` is positional;
@@ -1616,7 +1636,12 @@ Pitfalls:
   `readerStreaming`, or processes sharing one output file overwrite each
   other's output.
 - **Out of memory is reported without allocating:** the failure uses static
-  strings; anything else would fail too.
+  strings; anything else would fail too. The memory limit's failure
+  (`limitFailure`) does the same.
+- **The limit counts results:** a `Result` is allocated through the
+  accounting allocator, so a test that sets a small `memory_limit` and
+  then reads many rows fails at the limit; `RESET GLOBAL memory_limit`
+  at the end of a test file's limited part keeps later records apart.
 - **Parquet strings point into page bytes:** string views from the scan
   reference the file buffer, a column reader's decompressed page or its
   copies of long `DELTA_BYTE_ARRAY` strings, which are freed after the batch

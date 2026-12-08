@@ -179,6 +179,15 @@ pub const GroupTable = struct {
         t.storage.deinit();
     }
 
+    /// The bytes the table holds (design D4 of memory-limit).
+    pub fn bytesAllocated(t: *const GroupTable) usize {
+        return t.storage.queryCapacity() +
+            t.chunks.capacity * @sizeOf([]Vector) +
+            t.refs.capacity * @sizeOf(Ref) +
+            t.hashes.capacity * @sizeOf(u64) +
+            t.table.len * @sizeOf(u32);
+    }
+
     /// Number of rows (ids).
     pub fn count(t: *const GroupTable) u32 {
         return @intCast(t.refs.items.len);

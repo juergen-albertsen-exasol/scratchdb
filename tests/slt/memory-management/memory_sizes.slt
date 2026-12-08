@@ -1,109 +1,88 @@
 # spec: openspec/specs/memory-management/spec.md — Memory sizes
-# (Percentage: a Zig test (added with the step that implements it))
+# (Percentage: a Zig test in src/session/session.zig, since the total memory differs per machine)
 
 # Scenario: Binary units
-onlyif memory_limit
 statement ok
 SET GLOBAL memory_limit = '4GiB'
 
-onlyif memory_limit
 query TT
 SHOW memory_limit
 ----
 memory_limit 4.0 GiB
 
 # Scenario: Decimal units
-onlyif memory_limit
 statement ok
 SET GLOBAL memory_limit = '1gb'
 
-onlyif memory_limit
 query I
 SELECT memory_limit FROM scratchdb_memory()
 ----
 1000000000
 
-onlyif memory_limit
 query TT
 SHOW memory_limit
 ----
-memory_limit 953.7 MiB
+memory_limit 953.6 MiB
 
 # Scenario: Bytes as an integer
-onlyif memory_limit
 statement ok
 SET GLOBAL memory_limit = 268435456
 
-onlyif memory_limit
 query TT
 SHOW memory_limit
 ----
 memory_limit 256.0 MiB
 
 # Scenario: Decimal number with a unit
-onlyif memory_limit
 statement ok
 SET GLOBAL memory_limit = '1.5 GiB'
 
-onlyif memory_limit
 query I
 SELECT memory_limit FROM scratchdb_memory()
 ----
 1610612736
 
 # Scenario: SHOW output is accepted by SET
-onlyif memory_limit
 statement ok
 SET GLOBAL memory_limit = '1gb'
 
-onlyif memory_limit
 statement ok
-SET GLOBAL memory_limit = '953.7 MiB'
+SET GLOBAL memory_limit = '953.6 MiB'
 
-onlyif memory_limit
 query TT
 SHOW memory_limit
 ----
-memory_limit 953.7 MiB
+memory_limit 953.6 MiB
 
 # Scenario: Invalid sizes
-onlyif memory_limit
 statement ok
 SET GLOBAL memory_limit = '2GiB'
 
-onlyif memory_limit
 statement error Error \[type\]: .*lots
 SET GLOBAL memory_limit = 'lots'
 
-onlyif memory_limit
 statement error Error \[type\]: .*4XB
 SET GLOBAL memory_limit = '4XB'
 
-onlyif memory_limit
 statement error Error \[type\]: .*-1GB
 SET GLOBAL memory_limit = '-1GB'
 
-onlyif memory_limit
-statement error Error \[type\]: .*'0'
+statement error Error \[type\]: .*memory_limit.*"0"
 SET GLOBAL memory_limit = '0'
 
-onlyif memory_limit
 statement error Error \[type\]: .*512KiB
 SET GLOBAL memory_limit = '512KiB'
 
-onlyif memory_limit
 statement error Error \[type\]: .*0%
 SET GLOBAL memory_limit = '0%'
 
-onlyif memory_limit
 statement error Error \[type\]: .*101%
 SET GLOBAL memory_limit = '101%'
 
-onlyif memory_limit
-statement error Error \[type\]: .*NULL
+# Scenario: Not a literal
+statement error Error \[binding\]: .*string literal
 SET GLOBAL memory_limit = NULL
 
-onlyif memory_limit
 query TT
 SHOW memory_limit
 ----

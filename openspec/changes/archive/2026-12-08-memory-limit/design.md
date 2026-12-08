@@ -149,10 +149,16 @@ the reference wanted `type` for `NULL`: one rule for every size setting.
   so a database opens even when its tables no longer fit (a smaller
   machine, a lower value in the config file). Statements that need memory
   then fail until the limit is raised.
-- **`SET GLOBAL` / `RESET GLOBAL memory_limit`**: run with the limit
-  lifted, so raising it always works, also when nothing is left. Then
+- **`SET` and `RESET`** (any setting): run with the limit lifted, so
+  raising it always works, also when nothing is left (their memory is a
+  value's text and, with a data directory, one log record). Then
   the new value is checked against `used_by_tables` (D8), saved, and
   applied.
+- **Parsing**: every statement is parsed with the limit lifted, since
+  the session learns that a statement is a `SET` only from its parse
+  (found in implementation: with the limit used up, parsing `SET GLOBAL
+  memory_limit = '64MiB'` failed first). A parse's memory is bounded by
+  the statement's text; binding and execution run under the limit.
 
 `ATTACH` loads under the limit, like any other statement that adds table
 data.

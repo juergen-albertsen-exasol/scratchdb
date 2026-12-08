@@ -1,5 +1,6 @@
 //! Session layer: `Database`, `Session`, `Result`, error categories and
-//! diagnostics, the accounting allocator, the extension loader, session
+//! diagnostics, the accounting allocator and the memory limit with the
+//! total memory it defaults from, the extension loader, session
 //! settings (`SET`, `SHOW`, `RESET`) and the config file, catalogs (the main one and the
 //! attached data directories), transactions (snapshot isolation over the
 //! catalogs' snapshots, one statement at a time per database),
@@ -7,6 +8,7 @@
 //! Imports: `types`, `sql`, `plan`, `exec`.
 
 pub const accounting = @import("session/accounting.zig");
+pub const system_memory = @import("session/system_memory.zig");
 pub const extensions = @import("session/extensions.zig");
 pub const settings = @import("session/settings.zig");
 pub const config = @import("session/config.zig");
@@ -27,6 +29,7 @@ pub const completeScript = session_impl.completeScript;
 
 test {
     _ = accounting;
+    _ = system_memory;
     _ = extensions;
     _ = settings;
     _ = config;

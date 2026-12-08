@@ -26,6 +26,7 @@ const Transaction = transaction_mod.Transaction;
 const Part = transaction_mod.Part;
 const catalogs = @import("catalogs.zig");
 const introspection = @import("introspection.zig");
+const system_memory = @import("system_memory.zig");
 const build_options = @import("build_options");
 const Catalog = catalogs.Catalog;
 const catalog = exec.catalog;
@@ -120,7 +121,59 @@ pub const Database = struct {
         // Through `backing` too: list types live as long as the database.
         db.lists = .init(backing, io);
         db.defaults.time_zone = db.zones.lookup(options.time_zone) catch .utc;
+        // The default limit (design D5 of memory-limit).
+        db.defaults.total_memory = system_memory.total(io);
+        db.defaults.memory_limit = if (db.defaults.total_memory) |t| system_memory.defaultLimit(t) else null;
+        db.applyMemoryLimit();
         return db;
+    }
+
+    /// What reading a setting's text needs.
+    fn parsing(db: *Database) settings.Parsing {
+        return .{ .zones = &db.zones, .total_memory = db.defaults.total_memory };
+    }
+
+    /// The memory limit as the settings give it, without the value of
+    /// `SET GLOBAL` when `globals` is null.
+    fn memoryLimit(db: *const Database) u64 {
+        return db.globals.memory_limit orelse db.file.memory_limit orelse db.defaults.memory_limit orelse settings.no_memory_limit;
+    }
+
+    /// Makes the accounting allocator enforce the memory limit the
+    /// settings give (design D2 of memory-limit).
+    fn applyMemoryLimit(db: *Database) void {
+        const limit = db.memoryLimit();
+        db.accounting.setLimit(if (limit >= settings.no_memory_limit) AccountingAllocator.no_limit else @intCast(limit));
+    }
+
+    /// The bytes committed table data holds in every catalog (design D4
+    /// of memory-limit). Under the lock.
+    fn tableBytes(db: *const Database) u64 {
+        var n: u64 = 0;
+        if (db.main.current) |c| n += snapshotBytes(c);
+        for (db.attached.items) |cat| if (cat.current) |c| {
+            n += snapshotBytes(c);
+        };
+        return n;
+    }
+
+    fn snapshotBytes(snap: *const catalog.Snapshot) u64 {
+        var n: u64 = 0;
+        for (snap.schemas) |schema| for (schema.entries) |e| switch (e) {
+            .table => |t| n += t.table.bytesHeld(t.version),
+            .view => {},
+        };
+        return n;
+    }
+
+    /// What `scratchdb_memory()` returns. Under the lock.
+    pub fn memoryUsage(db: *const Database) plan.binder.Env.MemoryUsage {
+        return .{ .limit = db.memoryLimit(), .used = db.bytesUsed(), .used_by_tables = db.tableBytes() };
+    }
+
+    fn readMemory(ctx: *anyopaque) plan.binder.Env.MemoryUsage {
+        const db: *const Database = @ptrCast(@alignCast(ctx));
+        return db.memoryUsage();
     }
 
     /// Opens the data directory `path` (design D4 of data-directory):
@@ -130,6 +183,9 @@ pub const Database = struct {
     pub fn openDirectory(db: *Database, path: []const u8, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
         std.debug.assert(db.main.directory == null and db.sessions.load(.monotonic) == 0);
         const gpa = db.allocator();
+        // Tables are loaded beyond the limit (design D7 of memory-limit).
+        _ = db.accounting.suspendLimit();
+        defer db.applyMemoryLimit();
         const opened = try storage.Directory.open(gpa, db.io, path, &db.lists, d);
         if (db.main.current) |c| c.release(gpa);
         db.main.current = opened.snapshot;
@@ -144,7 +200,7 @@ pub const Database = struct {
         while (it.next()) |e| {
             const s = settings.find(e.key_ptr.*) orelse continue;
             if (s.scope() == .bootstrap) continue;
-            const v = settings.parseText(&db.zones, s, e.value_ptr.*, &ignored) catch continue;
+            const v = settings.parseText(db.parsing(), s, e.value_ptr.*, &ignored) catch continue;
             db.globals.put(s, v);
         }
     }
@@ -158,13 +214,14 @@ pub const Database = struct {
         const gpa = db.allocator();
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
-        const loaded = try config.read(arena.allocator(), db.io, &db.zones, path, origin, d) orelse return;
+        const loaded = try config.read(arena.allocator(), db.io, db.parsing(), path, origin, d) orelse return;
         const owned_path = try gpa.dupe(u8, loaded.path);
         errdefer gpa.free(owned_path);
         db.config_data_dir = if (loaded.data_dir) |dir| try gpa.dupe(u8, dir) else null;
         db.config_path = owned_path;
         db.config_source = origin.source();
         db.file = loaded.values;
+        db.applyMemoryLimit();
     }
 
     /// The settings as a session sees them.
@@ -175,6 +232,17 @@ pub const Database = struct {
     /// `SET GLOBAL` or `RESET GLOBAL`: saved first with a data directory
     /// (design D4 of settings), then applied. Under the lock.
     fn changeGlobal(db: *Database, change: settings.GlobalChange, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+        // Lowering the limit below the table data fails (design D8 of
+        // memory-limit); the caller lifts the limit meanwhile (D7).
+        if (change.setting == .memory_limit) {
+            var next = db.globals;
+            next.put(.memory_limit, change.value);
+            const limit = next.memory_limit orelse db.file.memory_limit orelse db.defaults.memory_limit orelse settings.no_memory_limit;
+            const tables = db.tableBytes();
+            if (limit < tables) {
+                return d.failHint(.resources, "memory limit {s} is below the {s} that table data holds", .{ try settings.formatSize(d.arena, limit), try settings.formatSize(d.arena, tables) }, "drop tables or choose a larger value", .{});
+            }
+        }
         if (db.main.directory) |dir| try dir.saveSetting(db.allocator(), change.setting.name(), change.text, d);
         db.globals.put(change.setting, change.value);
     }
@@ -454,15 +522,33 @@ pub const Session = struct {
         var ok = false;
         defer if (!ok) result.deinit();
 
+        db.accounting.exceeded.store(false, .monotonic);
         runStatement(s, a, text, &d, &result) catch |err| switch (err) {
-            error.Sql => return fail(gpa, d.category, d.message, d.hint),
+            error.Sql => return fail(gpa, d.category, d.message, d.hint) catch |e| {
+                if (db.accounting.exceeded.load(.monotonic)) return limitFailure(gpa);
+                return e;
+            },
             // Reporting must not allocate: memory has just run out.
-            error.OutOfMemory => return .{ .failure = .{ .arena = .init(gpa), .category = .resources, .message = "out of memory", .hint = null } },
+            error.OutOfMemory => {
+                if (db.accounting.exceeded.load(.monotonic)) return limitFailure(gpa);
+                return .{ .failure = .{ .arena = .init(gpa), .category = .resources, .message = "out of memory", .hint = null } };
+            },
         };
         ok = true;
         return .{ .result = result };
     }
 };
+
+/// The memory limit refused an allocation (design D2 of memory-limit):
+/// static texts, since nothing may be allocated.
+fn limitFailure(gpa: std.mem.Allocator) Outcome {
+    return .{ .failure = .{
+        .arena = .init(gpa),
+        .category = .resources,
+        .message = "memory limit exceeded",
+        .hint = "SET GLOBAL memory_limit raises it; SELECT * FROM scratchdb_memory() shows what uses memory",
+    } };
+}
 
 fn fail(gpa: std.mem.Allocator, category: Category, message: []const u8, hint: ?[]const u8) error{OutOfMemory}!Outcome {
     var f: Failure = .{ .arena = .init(gpa), .category = category, .message = undefined, .hint = null };
@@ -478,7 +564,13 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
     const gpa = db.allocator();
     const io = db.io;
     var failure: sql.parser.Failure = .{};
-    const statement = sql.parser.parse(a, text, &failure) catch |err| switch (err) {
+    // Parsed beyond the memory limit (its memory is bounded by the text),
+    // so that `SET GLOBAL memory_limit` can raise a limit that is used up
+    // (design D7 of memory-limit).
+    const limit = db.accounting.suspendLimit();
+    const parsed = sql.parser.parse(a, text, &failure);
+    db.accounting.resumeLimit(limit);
+    const statement = parsed catch |err| switch (err) {
         error.SyntaxError => return if (failure.hint) |h|
             d.failHint(.syntax, "{s}", .{failure.message}, "{s}", .{h})
         else
@@ -493,8 +585,18 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
         .checkpoint => |c| return db.checkpoint(c, d),
         .attach => |at| return db.attach(at, d),
         .detach => |dt| return db.detach(dt, d),
-        .set => |set| if (try settings.set(a, &db.zones, &s.settings, set, d)) |change| return db.changeGlobal(change, d) else return,
-        .reset => |r| if (try settings.reset(&s.settings, r, d)) |change| return db.changeGlobal(change, d) else return,
+        // With the limit lifted, so that raising it works with no memory
+        // left (design D7 of memory-limit).
+        .set => |set| {
+            _ = db.accounting.suspendLimit();
+            defer db.applyMemoryLimit();
+            if (try settings.set(a, db.parsing(), &s.settings, set, d)) |change| return db.changeGlobal(change, d) else return;
+        },
+        .reset => |r| {
+            _ = db.accounting.suspendLimit();
+            defer db.applyMemoryLimit();
+            if (try settings.reset(&s.settings, r, d)) |change| return db.changeGlobal(change, d) else return;
+        },
         .show => |show| return showSetting(s, show.name, d, result),
         else => {},
     }
@@ -580,6 +682,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         .settings = .{ .ctx = s, .value = settingValue },
         .tables = .{ .ctx = &held, .find = Held.find },
         .version = build_options.version,
+        .memory = .{ .ctx = db, .read = Database.readMemory },
     };
     held.env = &env;
     const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.timeZone(), .zones = &db.zones, .brotli = &db.brotli };
@@ -2571,7 +2674,7 @@ test "Unknown keys, invalid values and syntax in the config file" {
     try c.expectFailure("# one\n\ncheckpoint_treshold = \"1MiB\"\n", .binding, &.{ "v.toml:3:", "unknown setting", "checkpoint_treshold" }, near);
     try c.expectFailure("[checkpoint]\nthreshold = 2048\n", .binding, &.{ "v.toml:2:", "unknown setting", "checkpoint.threshold" }, near);
     try c.expectFailure("checkpoint . threshold = \"2KiB\"\n", .binding, &.{ "v.toml:1:", "unknown setting", "checkpoint.threshold" }, near);
-    try c.expectFailure("memory_limit = \"1GiB\"\n", .binding, &.{ "v.toml:1:", "memory_limit" }, "SHOW ALL lists the settings");
+    try c.expectFailure("work_mem = \"1GiB\"\n", .binding, &.{ "v.toml:1:", "work_mem" }, "SHOW ALL lists the settings");
     try c.expectFailure("TimeZone = \"Mars/Olympus\"", .binding, &.{ "v.toml:1:", "time zone" }, null);
     try c.expectFailure("TimeZone = 3", .binding, &.{ "v.toml:1:", "TimeZone" }, null);
     try c.expectFailure("checkpoint_threshold = \"lots\"", .type, &.{ "v.toml:1:", "checkpoint_threshold" }, null);
@@ -2930,4 +3033,139 @@ test "Attached catalogs: shared by sessions, detached under a transaction, check
     defer s.deinit();
     try expectOk(&s, attach_sql);
     try expectText(&s, "SELECT string_agg(a::VARCHAR, ',' ORDER BY a) FROM o.t", "1,3,4");
+}
+
+// memory-management spec -------------------------------------------------
+
+test "Default limit and Percentage (memory-management spec)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    const total = system_memory.total(testing.io) orelse return error.SkipZigTest;
+    var buf: [32]u8 = undefined;
+    try expectText(&s, "SELECT memory_limit FROM scratchdb_memory()", try std.fmt.bufPrint(&buf, "{d}", .{total * 4 / 5}));
+    try testing.expectEqual(@as(usize, @intCast(total * 4 / 5)), db.accounting.limit.load(.monotonic));
+    try expectOk(&s, "SET GLOBAL memory_limit = '50%'");
+    try expectText(&s, "SELECT memory_limit FROM scratchdb_memory()", try std.fmt.bufPrint(&buf, "{d}", .{total / 2}));
+    try expectText(&s, "SELECT source FROM information_schema.settings WHERE name = 'memory_limit'", "SET GLOBAL");
+    try expectOk(&s, "RESET GLOBAL memory_limit");
+    try expectText(&s, "SELECT memory_limit FROM scratchdb_memory()", try std.fmt.bufPrint(&buf, "{d}", .{total * 4 / 5}));
+}
+
+test "Limit applies to all sessions; SHOW ALL lists the limit (memory-management spec)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var a = db.session();
+    defer a.deinit();
+    var b = db.session();
+    defer b.deinit();
+    try expectOk(&a, "SET GLOBAL memory_limit = '2GiB'");
+    try expectText(&b, "SELECT current_setting('memory_limit')", "2.0 GiB");
+    try testing.expectEqual(@as(usize, 2 << 30), db.accounting.limit.load(.monotonic));
+    try expectOk(&b, "SET GLOBAL memory_limit = '3GiB'");
+    var outcome = try a.execute("SHOW ALL");
+    defer outcome.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const r = &outcome.result;
+    var it = r.rows();
+    var found = false;
+    while (it.next()) {
+        const name = try types.value.toText(arena.allocator(), it.value(0), .varchar, r.time_zone);
+        if (!std.mem.eql(u8, name, "memory_limit")) continue;
+        try testing.expectEqualStrings("3.0 GiB", try types.value.toText(arena.allocator(), it.value(1), .varchar, r.time_zone));
+        try testing.expectEqualStrings("SET GLOBAL", try types.value.toText(arena.allocator(), it.value(2), .varchar, r.time_zone));
+        found = true;
+    }
+    try testing.expect(found);
+}
+
+test "Saved and from the config file (memory-management spec)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var c = ConfigDir.init();
+    defer c.deinit();
+    const file = try c.write("a.toml", "memory_limit = \"3GiB\"\n");
+    {
+        var db = Database.init(testing.allocator, testing.io, .{});
+        defer db.deinit();
+        try loadConfigOk(&db, file, .command_line);
+        try t.open(&db);
+        try testing.expectEqual(@as(usize, 3 << 30), db.accounting.limit.load(.monotonic));
+        var s = db.session();
+        defer s.deinit();
+        try expectText(&s, "SELECT current_setting('memory_limit')", "3.0 GiB");
+        try expectOk(&s, "SET GLOBAL memory_limit = '1GiB'");
+    }
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    try loadConfigOk(&db, file, .command_line);
+    try t.open(&db);
+    try testing.expectEqual(@as(usize, 1 << 30), db.accounting.limit.load(.monotonic));
+    var s = db.session();
+    defer s.deinit();
+    try expectText(&s, "SELECT value || ' ' || source FROM information_schema.settings WHERE name = 'memory_limit'", "1.0 GiB SET GLOBAL");
+    // An integer in the file is a number of bytes; a value below 1 MiB fails.
+    try c.expectFailure("memory_limit = 1\n", .type, &.{ "v.toml:1:", "memory_limit", "\"1\"" }, null);
+    try c.expectFailure("memory_limit = \"512KiB\"\n", .type, &.{ "v.toml:1:", "memory_limit", "512KiB" }, null);
+}
+
+test "Opening beyond the limit (memory-management spec)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var c = ConfigDir.init();
+    defer c.deinit();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(false);
+        try expectOk(&p.s, "CREATE TABLE t AS SELECT generate_series FROM generate_series(1, 1000000)");
+    }
+    const file = try c.write("small.toml", "memory_limit = \"2MiB\"\n");
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    try loadConfigOk(&db, file, .command_line);
+    try t.open(&db);
+    var s = db.session();
+    defer s.deinit();
+    // The tables are loaded; statements that need memory fail until the
+    // limit is raised.
+    try expectFailure(&s, "SELECT count(*) FROM t", .resources, "memory limit");
+    try expectFailure(&s, "SET GLOBAL memory_limit = '4MiB'", .resources, "memory limit");
+    try expectOk(&s, "SET GLOBAL memory_limit = '64MiB'");
+    try expectText(&s, "SELECT count(*) FROM t", "1000000");
+}
+
+test "A statement failing at the memory limit changes nothing and leaks nothing (design D11 of memory-limit)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    try expectOk(&s, "CREATE TABLE t (x BIGINT PRIMARY KEY, y VARCHAR)");
+    try expectOk(&s, "INSERT INTO t SELECT generate_series, 'row ' || generate_series FROM generate_series(1, 5000)");
+    var limit: u64 = 1 << 20;
+    var failures: usize = 0;
+    while (true) : (limit += 96 << 10) {
+        var buf: [64]u8 = undefined;
+        try expectOk(&s, try std.fmt.bufPrint(&buf, "SET GLOBAL memory_limit = {d}", .{limit}));
+        var outcome = try s.execute("INSERT INTO t SELECT generate_series, 'row ' || generate_series FROM generate_series(5001, 60000)");
+        defer outcome.deinit();
+        switch (outcome) {
+            .failure => |f| {
+                if (f.category != .resources or !std.mem.eql(u8, f.message, "memory limit exceeded")) {
+                    std.debug.print("{f}\n", .{&f});
+                    return error.TestUnexpectedResult;
+                }
+                failures += 1;
+            },
+            .result => break,
+        }
+        try expectOk(&s, "RESET GLOBAL memory_limit");
+        try expectText(&s, "SELECT count(*) || ' ' || sum(x) || ' ' || count(DISTINCT y) FROM t", "5000 12502500 5000");
+    }
+    try testing.expect(failures > 3);
+    try expectOk(&s, "RESET GLOBAL memory_limit");
+    try expectText(&s, "SELECT count(*) || ' ' || count(DISTINCT y) FROM t", "60000 60000");
+    try expectFailure(&s, "INSERT INTO t VALUES (1, 'again')", .constraint, "x");
 }

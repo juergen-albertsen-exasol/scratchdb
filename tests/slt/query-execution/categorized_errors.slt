@@ -35,14 +35,15 @@ CREATE TABLE t (id INTEGER NOT NULL)
 statement error Error \[constraint\]: .*id
 INSERT INTO t VALUES (NULL)
 
-# Scenario: Memory limit exceeded (reference scenario, for step 13)
-onlyif memory_limit
+# Scenario: Memory limit exceeded
 statement ok
 SET GLOBAL memory_limit = '8MiB'
 
-onlyif memory_limit
 query error Error \[resources\]: .*memory limit
-SELECT array_length(array_agg(value)) FROM generate_series(1, 5000000)
+SELECT array_length(array_agg(generate_series)) FROM generate_series(1, 5000000)
+
+statement ok
+RESET GLOBAL memory_limit
 
 # Scenario: Conflict
 session a

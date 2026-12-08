@@ -72,29 +72,23 @@ SHOW TimeZone
 TimeZone UTC
 
 # Scenario: Global setting without GLOBAL (memory_limit, step 13)
-onlyif memory_limit
 statement ok
 SET GLOBAL memory_limit = '2GiB'
 
-onlyif memory_limit
 statement error Error \[binding\]: .*SET GLOBAL
 SET memory_limit = '1GiB'
 
-onlyif memory_limit
 statement error Error \[binding\]: .*SET GLOBAL
 SET memory_limit TO '1GiB'
 
-onlyif memory_limit
 query TT
 SHOW memory_limit
 ----
 memory_limit 2.0 GiB
 
-onlyif memory_limit
 statement ok
 SET GLOBAL MEMORY_LIMIT TO '3GiB'
 
-onlyif memory_limit
 query TT
 SHOW memory_limit
 ----

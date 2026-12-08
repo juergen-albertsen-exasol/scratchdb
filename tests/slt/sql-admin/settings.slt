@@ -77,7 +77,16 @@ checkpoint_threshold 3.0 MiB
 statement ok
 RESET GLOBAL checkpoint_threshold
 
+# Scenario: The memory limit's row
+query TT
+SELECT scope, source FROM information_schema.settings WHERE name = 'memory_limit'
+----
+global default
+
 # Scenario: SHOW ALL
+statement ok
+SET GLOBAL memory_limit = '1GiB'
+
 statement ok
 SET TimeZone = 'Asia/Tokyo'
 
@@ -87,17 +96,21 @@ SHOW ALL
 checkpoint_threshold 16.0 MiB default
 config_file NULL default
 data_dir NULL default
+memory_limit 1.0 GiB SET GLOBAL
 TimeZone Asia/Tokyo SET
 
 statement ok
 RESET TimeZone
+
+statement ok
+RESET GLOBAL memory_limit
 
 # Scenario: Sources and scopes
 statement ok
 SET GLOBAL checkpoint_threshold = 1024
 
 query TTTT
-SELECT name, value, scope, source FROM information_schema.settings ORDER BY lower(name)
+SELECT name, value, scope, source FROM information_schema.settings WHERE name <> 'memory_limit' ORDER BY lower(name)
 ----
 checkpoint_threshold 1.0 KiB global SET GLOBAL
 config_file NULL bootstrap default

@@ -11,9 +11,10 @@ and functions; the listing statements `SHOW TABLES`, `SHOW SCHEMAS` and
 `RESET` and `RESET GLOBAL`, listed by `SHOW ALL` and
 `information_schema.settings` with each value's source (step 12.2).
 A TOML config file sets bootstrap values and defaults (step 12.3).
-Today the settings are `TimeZone`, `checkpoint_threshold`, `data_dir`
-and `config_file`; later steps add `memory_limit` and the other settings
-of the reference capability `openspec/reference/sql-admin/`.
+Today the settings are `TimeZone`, `checkpoint_threshold`,
+`memory_limit` (capability `memory-management`), `data_dir` and
+`config_file`; later steps add the other settings of the reference
+capability `openspec/reference/sql-admin/`.
 ## Requirements
 ### Requirement: Session time zone
 Every session SHALL have a time zone, the setting `TimeZone`, which decides
@@ -353,12 +354,16 @@ reflect the session that reads them.
 per setting, ordered by name ignoring case.
 
 #### Scenario: SHOW ALL
-- **WHEN** `SET TimeZone = 'Asia/Tokyo'` and `SHOW ALL` are executed in a database held in memory whose default zone is `UTC`
-- **THEN** the columns are `name`, `value`, `source` and the rows `('checkpoint_threshold', '16.0 MiB', 'default')`, `('config_file', NULL, 'default')`, `('data_dir', NULL, 'default')`, `('TimeZone', 'Asia/Tokyo', 'SET')`
+- **WHEN** `SET GLOBAL memory_limit = '1GiB'`, `SET TimeZone = 'Asia/Tokyo'` and `SHOW ALL` are executed in a database held in memory whose default zone is `UTC`
+- **THEN** the columns are `name`, `value`, `source` and the rows `('checkpoint_threshold', '16.0 MiB', 'default')`, `('config_file', NULL, 'default')`, `('data_dir', NULL, 'default')`, `('memory_limit', '1.0 GiB', 'SET GLOBAL')`, `('TimeZone', 'Asia/Tokyo', 'SET')`
 
 #### Scenario: Sources and scopes
-- **WHEN** `SET GLOBAL checkpoint_threshold = 1024` and `SELECT name, value, scope, source FROM information_schema.settings ORDER BY lower(name)` are executed in a database held in memory whose default zone is `UTC`
+- **WHEN** `SET GLOBAL checkpoint_threshold = 1024` and `SELECT name, value, scope, source FROM information_schema.settings WHERE name <> 'memory_limit' ORDER BY lower(name)` are executed in a database held in memory whose default zone is `UTC`
 - **THEN** the rows are `('checkpoint_threshold', '1.0 KiB', 'global', 'SET GLOBAL')`, `('config_file', NULL, 'bootstrap', 'default')`, `('data_dir', NULL, 'bootstrap', 'default')`, `('TimeZone', 'UTC', 'session', 'default')`
+
+#### Scenario: The memory limit's row
+- **WHEN** `SELECT scope, source FROM information_schema.settings WHERE name = 'memory_limit'` is executed in a new database held in memory
+- **THEN** the row is `('global', 'default')`
 
 #### Scenario: Described
 - **WHEN** `SELECT count(*) FROM information_schema.settings WHERE description IS NULL OR description = ''` is executed

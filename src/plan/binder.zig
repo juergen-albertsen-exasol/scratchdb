@@ -47,6 +47,17 @@ pub const Env = struct {
     /// The package version, which `version()` returns after `scratchdb `
     /// (design D7 of introspection).
     version: []const u8 = "",
+    /// The database's memory, which `scratchdb_memory()` returns (design
+    /// D9 of memory-limit); without it the function is unknown.
+    memory: ?Memory = null,
+
+    pub const Memory = struct {
+        ctx: *anyopaque,
+        read: *const fn (ctx: *anyopaque) MemoryUsage,
+    };
+
+    /// Bytes; `limit` is `maxInt(i64)` without a limit.
+    pub const MemoryUsage = struct { limit: u64, used: u64, used_by_tables: u64 };
 
     /// Looks a table or view up by its (qualified) name, case-insensitively
     /// (design D3 of schemas-and-views). A table found is held for the
@@ -3388,6 +3399,29 @@ const Binder = struct {
                     break :table_ref;
                 }
                 if (f.ordinality) return b.d.fail(.binding, "WITH ORDINALITY is only allowed with unnest, generate_series and range", .{});
+                if (b.env.memory) |m| if (std.ascii.eqlIgnoreCase(f.name.value, "scratchdb_memory")) {
+                    if (f.args.len != 0) return b.d.fail(.binding, "scratchdb_memory takes no arguments, not {d}", .{f.args.len});
+                    const u = m.read(m.ctx);
+                    const limit: i64 = @intCast(@min(u.limit, std.math.maxInt(i64)));
+                    const used: i64 = @intCast(@min(u.used, std.math.maxInt(i64)));
+                    const usage = [_]struct { []const u8, i64 }{
+                        .{ "memory_limit", limit },
+                        .{ "used", used },
+                        .{ "used_by_tables", @intCast(@min(u.used_by_tables, std.math.maxInt(i64))) },
+                        .{ "available", @max(0, limit - used) },
+                    };
+                    const row = try b.arena.alloc(*const bound.Expr, usage.len);
+                    for (usage, row) |v, *cell| {
+                        cell.* = try b.constant(.bigint, .{ .int = v[1] }, f.name.span);
+                        try names.append(b.arena, v[0]);
+                        try column_types.append(b.arena, .bigint);
+                    }
+                    const rows = try b.arena.alloc([]const *const bound.Expr, 1);
+                    rows[0] = row;
+                    source = .{ .values = rows };
+                    default_alias = "scratchdb_memory";
+                    break :table_ref;
+                };
                 if (!std.ascii.eqlIgnoreCase(f.name.value, "read_parquet")) {
                     return b.d.fail(.binding, "table function \"{s}\" does not exist", .{f.name.value});
                 }

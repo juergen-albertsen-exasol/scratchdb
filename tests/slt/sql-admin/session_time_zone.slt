@@ -140,8 +140,8 @@ SELECT current_setting('nope')
 query error Error \[binding\]: .*current_setting.*constant
 SELECT current_setting(x) FROM (VALUES ('TimeZone')) AS t(x)
 
-statement error Error \[binding\]: .*memory_limit
-SET GLOBAL memory_limit = '1GiB'
+statement error Error \[binding\]: .*work_mem
+SET GLOBAL work_mem = '1GiB'
 
 query TT
 SHOW TimeZone

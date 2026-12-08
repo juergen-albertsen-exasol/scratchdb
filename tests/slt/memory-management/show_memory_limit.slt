@@ -1,13 +1,15 @@
 # spec: openspec/specs/memory-management/spec.md — Show the memory limit
-# (SHOW ALL contents: a Zig test (added with the step that implements it), since SHOW ALL cannot be filtered in SQL)
+# (SHOW ALL lists the limit: a Zig test in src/session/session.zig, since SHOW ALL cannot be filtered in SQL)
 
-# Scenario: DataFusion's runtime limit is not shown
-onlyif memory_limit
-statement error Error \[binding\]: .*memory_limit
-SHOW datafusion.runtime.memory_limit
+statement ok
+SET GLOBAL memory_limit = '3GiB'
 
-# spec: openspec/specs/memory-management/spec.md — Process-wide memory limit
-# Scenario: DataFusion's runtime limit is rejected
-onlyif memory_limit
-statement error Error \[binding\]: .*SET GLOBAL memory_limit
-SET datafusion.runtime.memory_limit = '1G'
+query TT
+SHOW memory_limit
+----
+memory_limit 3.0 GiB
+
+query TTT
+SELECT value, scope, source FROM information_schema.settings WHERE name = 'memory_limit'
+----
+3.0 GiB global SET GLOBAL

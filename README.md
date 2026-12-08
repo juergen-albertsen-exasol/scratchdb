@@ -517,8 +517,43 @@ scratchdb> SHOW ALL;
 | checkpoint_threshold | 64.0 MiB         | SET GLOBAL   |
 | config_file          | NULL             | default      |
 | data_dir             | /var/lib/sdb     | command line |
+| memory_limit         | 38.4 GiB         | default      |
 | TimeZone             | Asia/Tokyo       | SET          |
 +----------------------+------------------+--------------+
+```
+
+`memory_limit` bounds the memory the database holds: table data, running
+statements and their results. It defaults to 80% of the machine's
+memory (or of the container's limit, if lower) and takes sizes such as
+`'4GiB'`, `'1gb'`, a number of bytes, or a percentage of the memory
+(`'50%'`). A statement that would go beyond it fails with `Error
+[resources]: memory limit exceeded` and changes nothing; an insert into
+a table counts like any other memory. The limit cannot be set below what
+the tables hold. `scratchdb_memory()` shows the limit and its use, in
+bytes. Sorts, aggregations and joins do not yet spill to disk: at the
+limit they fail too.
+
+```
+scratchdb> SET GLOBAL memory_limit = '64MiB';
+scratchdb> CREATE TABLE t AS SELECT generate_series AS x FROM generate_series(1, 1000000);
++---------+
+|   count |
++---------+
+| 1000000 |
++---------+
+scratchdb> SELECT * FROM scratchdb_memory();
++--------------+----------+----------------+-----------+
+| memory_limit |     used | used_by_tables | available |
++--------------+----------+----------------+-----------+
+|     67108864 | 12859262 |       12832480 |  54249602 |
++--------------+----------+----------------+-----------+
+scratchdb> SET GLOBAL memory_limit = '4MiB';
+Error [resources]: memory limit 4.0 MiB is below the 12.2 MiB that table data holds
+Hint: drop tables or choose a larger value
+scratchdb> SET GLOBAL memory_limit = '16MiB';
+scratchdb> INSERT INTO t SELECT generate_series FROM generate_series(1, 10000000);
+Error [resources]: memory limit exceeded
+Hint: SET GLOBAL memory_limit raises it; SELECT * FROM scratchdb_memory() shows what uses memory
 ```
 
 A config file sets defaults for these settings, and the data directory,
@@ -537,6 +572,7 @@ once, at start.
 data_dir = "sales-db"
 TimeZone = "Europe/Berlin"
 checkpoint_threshold = "64MiB"
+memory_limit = "8GiB"
 ```
 
 ```
@@ -547,11 +583,12 @@ $ scratchdb --config /srv/scratchdb.toml -c "SHOW ALL"
 | checkpoint_threshold | 64.0 MiB            | config file  |
 | config_file          | /srv/scratchdb.toml | command line |
 | data_dir             | /srv/sales-db       | config file  |
+| memory_limit         | 8.0 GiB             | config file  |
 | TimeZone             | Europe/Berlin       | config file  |
 +----------------------+---------------------+--------------+
 $ echo 'checkpoint_treshold = "1GB"' >> /srv/scratchdb.toml
 $ scratchdb --config /srv/scratchdb.toml -c "SELECT 1"
-Error [binding]: /srv/scratchdb.toml:5: unknown setting "checkpoint_treshold"
+Error [binding]: /srv/scratchdb.toml:6: unknown setting "checkpoint_treshold"
 Hint: did you mean "checkpoint_threshold"?
 ```
 

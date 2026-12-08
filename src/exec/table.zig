@@ -212,6 +212,15 @@ pub const Table = struct {
         if (t.refs == 0) t.destroy(gpa);
     }
 
+    /// The bytes the rows of `v` and the table's key indexes hold
+    /// (design D4 of memory-limit): what counts as table data.
+    pub fn bytesHeld(t: *const Table, v: *const Version) usize {
+        var n: usize = v.segments.len * @sizeOf(*Segment);
+        for (v.segments) |seg| n += seg.arena.queryCapacity() + @sizeOf(Segment);
+        for (t.keys) |*k| n += k.index.bytesAllocated();
+        return n;
+    }
+
     pub fn columnTypes(t: *const Table, a: std.mem.Allocator) error{OutOfMemory}![]SqlType {
         const out = try a.alloc(SqlType, t.columns.len);
         for (out, t.columns) |*o, c| o.* = c.type;

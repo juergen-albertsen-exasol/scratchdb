@@ -1,0 +1,27 @@
+# spec: openspec/specs/memory-management/spec.md — Queries at the limit
+
+statement ok
+SET GLOBAL memory_limit = '16MiB'
+
+# Scenario: Query that needs too much memory fails
+query error Error \[resources\]: memory limit exceeded
+SELECT array_length(array_agg(generate_series)) FROM generate_series(1, 5000000)
+
+# Scenario: Recovery after a failed query
+statement ok
+CREATE TABLE r AS SELECT generate_series FROM generate_series(1, 100000)
+
+query ?
+SELECT used - used_by_tables < 1048576 FROM scratchdb_memory()
+----
+true
+
+# A sort over more than the limit fails too (it spills from step 13.2 on)
+query error Error \[resources\]: memory limit exceeded
+SELECT generate_series FROM generate_series(1, 5000000) ORDER BY generate_series DESC LIMIT 1 OFFSET 4999999
+
+# The table is unchanged and the session keeps working
+query I
+SELECT count(*) FROM r
+----
+100000

@@ -591,8 +591,8 @@ Every failed statement SHALL produce an error with exactly one category from
 `resources`, `internal`, and a message, and MAY carry a hint that says how to avoid the
 error. Messages that concern a named object (table, column, function, type)
 SHALL contain that name. A failed statement SHALL NOT
-return a partial result. Running out of memory SHALL fail with category
-`resources`; a defect in scratchdb itself SHALL be reported with category
+return a partial result. Running out of memory, and reaching the memory limit (capability
+`memory-management`), SHALL fail with category `resources`; a defect in scratchdb itself SHALL be reported with category
 `internal` rather than ending the process where it can be caught. A
 transaction that cannot commit because of a concurrent transaction's change
 SHALL fail with category `conflict` (capability `transactions`), which means
@@ -625,6 +625,10 @@ that retrying the transaction may succeed.
 #### Scenario: Conflict
 - **WHEN** session A executes `BEGIN` and `CREATE TABLE c (a INTEGER)`, session B executes `CREATE TABLE c (b INTEGER)`, and session A executes `COMMIT`
 - **THEN** the commit fails with category `conflict` and a message containing `c`
+
+#### Scenario: Memory limit exceeded
+- **WHEN** `SET GLOBAL memory_limit = '8MiB'` and `SELECT array_length(array_agg(generate_series)) FROM generate_series(1, 5000000)` are executed
+- **THEN** the query fails with category `resources` and a message containing `memory limit`
 
 ### Requirement: Shared session layer
 All interfaces SHALL execute SQL through one session layer, so that the same

@@ -45,7 +45,7 @@ pub const Loaded = struct {
 
 /// Reads and checks the file at `path`; null when `origin` is `data_dir`
 /// and there is no such file.
-pub fn read(a: std.mem.Allocator, io: std.Io, zones: *types.Zones, path: []const u8, origin: Origin, d: *Diagnostic) error{ Sql, OutOfMemory }!?Loaded {
+pub fn read(a: std.mem.Allocator, io: std.Io, parsing: settings.Parsing, path: []const u8, origin: Origin, d: *Diagnostic) error{ Sql, OutOfMemory }!?Loaded {
     const cwd = std.Io.Dir.cwd();
     const text = cwd.readFileAlloc(io, path, a, .limited(max_size + 1)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -60,13 +60,13 @@ pub fn read(a: std.mem.Allocator, io: std.Io, zones: *types.Zones, path: []const
         else => return d.fail(.io, "cannot read config file \"{s}\": {s}", .{ path, @errorName(err) }),
     };
     var loaded: Loaded = .{ .path = absolute };
-    try apply(a, zones, path, text, origin, &loaded, d);
+    try apply(a, parsing, path, text, origin, &loaded, d);
     return loaded;
 }
 
 /// Checks the entries of `text` and puts their values into `loaded`;
 /// `shown` is the path as messages give it.
-pub fn apply(a: std.mem.Allocator, zones: *types.Zones, shown: []const u8, text: []const u8, origin: Origin, loaded: *Loaded, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+pub fn apply(a: std.mem.Allocator, parsing: settings.Parsing, shown: []const u8, text: []const u8, origin: Origin, loaded: *Loaded, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
     var failure: toml.Failure = .{};
     const entries = toml.parse(a, text, &failure) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -91,13 +91,13 @@ pub fn apply(a: std.mem.Allocator, zones: *types.Zones, shown: []const u8, text:
                 const base = std.fs.path.dirname(loaded.path) orelse ".";
                 loaded.data_dir = try std.fs.path.resolve(a, &.{ base, e.value.string });
             },
-            .time_zone, .checkpoint_threshold => {
+            .time_zone, .checkpoint_threshold, .memory_limit => {
                 const value_text: []const u8 = switch (e.value) {
                     .string => |t| t,
-                    .integer => |n| if (s == .checkpoint_threshold) try std.fmt.allocPrint(a, "{d}", .{n}) else return notString(s, shown, e.line, d),
+                    .integer => |n| if (s.isSize()) try std.fmt.allocPrint(a, "{d}", .{n}) else return notString(s, shown, e.line, d),
                     else => return notString(s, shown, e.line, d),
                 };
-                const v = settings.parseText(zones, s, value_text, d) catch |err| {
+                const v = settings.parseText(parsing, s, value_text, d) catch |err| {
                     if (err == error.Sql) try d.prefix("{s}:{d}: ", .{ shown, e.line });
                     return err;
                 };
@@ -156,6 +156,7 @@ test "near misses" {
     try testing.expectEqual(Setting.checkpoint_threshold, nearest("Checkpoint.Threshold").?);
     try testing.expectEqual(Setting.time_zone, nearest("time_zone").?);
     try testing.expectEqual(Setting.data_dir, nearest("datadir").?);
-    try testing.expect(nearest("memory_limit") == null);
+    try testing.expectEqual(Setting.memory_limit, nearest("memory_limt").?);
+    try testing.expect(nearest("work_mem") == null);
     try testing.expectEqual(0, distance("TimeZone", "timezone").?);
 }
