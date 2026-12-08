@@ -1,0 +1,134 @@
+# spec: openspec/specs/sql-types/spec.md — Map values
+
+# Scenario: Maps through queries
+query I?
+SELECT n, m FROM 'testdata/maps.parquet' WHERE m IS NOT NULL ORDER BY n DESC
+----
+4 {'c'=3}
+3 {}
+1 {'a'=1, 'b'=NULL}
+
+query I?
+WITH t AS MATERIALIZED (SELECT n, i FROM 'testdata/maps.parquet') SELECT a.n, b.i FROM t AS a JOIN t AS b ON a.n = b.n + 1 ORDER BY a.n
+----
+2 {1='x'}
+3 {}
+4 {2='y', -1='it''s'}
+
+query I?
+SELECT n, (SELECT m FROM 'testdata/maps.parquet' AS x WHERE x.n = t.n) FROM (VALUES (1), (5)) AS t(n) ORDER BY n
+----
+1 {'a'=1, 'b'=NULL}
+5 NULL
+
+# Scenario: NULL maps and empty maps
+query III
+SELECT count(m) AS c, count(*) FILTER (WHERE cardinality(m) = 0) AS e, count(*) FILTER (WHERE m IS NULL) AS z FROM 'testdata/maps.parquet'
+----
+3 1 1
+
+# Scenario: Maps in windows, lists and aggregates
+query I?
+SELECT n, lag(i) OVER (ORDER BY n) AS l FROM 'testdata/maps.parquet' WHERE n < 3 ORDER BY n
+----
+1 NULL
+2 {1='x'}
+
+query ?
+SELECT array_agg(i ORDER BY n) AS a FROM 'testdata/maps.parquet' WHERE n < 3
+----
+[{1='x'}, {}]
+
+query II
+SELECT [MAP {'a': 1}, NULL][1]['a'] AS b, {'m': MAP {1: 2}}.m[1] AS c
+----
+1 2
+
+query ??
+SELECT min(m), max(m) FROM 'testdata/maps.parquet'
+----
+{} {'c'=3}
+
+# Scenario: Refused map operations
+statement error Error \[type\]: .*MAP\(VARCHAR, INTEGER\)
+SELECT m + 1 FROM 'testdata/maps.parquet'
+
+statement error Error \[type\]: .*MAP\(VARCHAR, INTEGER\)
+SELECT m || 'x' FROM 'testdata/maps.parquet'
+
+statement error Error \[type\]: .*MAP\(VARCHAR, INTEGER\)
+SELECT upper(m) FROM 'testdata/maps.parquet'
+
+statement error Error \[type\]: .*MAP\(VARCHAR, INTEGER\)
+SELECT len(m) FROM 'testdata/maps.parquet'
+
+statement error Error \[type\]: .*MAP\(VARCHAR, INTEGER\)
+SELECT m.a FROM 'testdata/maps.parquet'
+
+statement error Error \[type\]: .*MAP\(VARCHAR, INTEGER\)
+SELECT unnest(m) FROM 'testdata/maps.parquet'
+
+# Scenario: Map type names
+query TTTT
+SELECT typeof(m) AS a, typeof(i) AS b, typeof(MAP {'a': [1]}) AS c, typeof(map()) AS d FROM 'testdata/maps.parquet' LIMIT 1
+----
+MAP(VARCHAR, INTEGER) MAP(BIGINT, VARCHAR) MAP(VARCHAR, BIGINT[]) MAP(NULL, NULL)
+
+# Scenario: Maps in tables
+statement ok
+CREATE TABLE t (id INTEGER, m MAP(VARCHAR, INTEGER[]))
+
+statement ok
+INSERT INTO t VALUES (1, MAP {'a': [1]}), (2, NULL), (3, MAP {})
+
+query I??
+SELECT id, m, m['a'] AS a FROM t ORDER BY id
+----
+1 {'a'=[1]} [1]
+2 NULL NULL
+3 {} NULL
+
+statement ok
+UPDATE t SET m = MAP {'b': [2, 3]} WHERE id = 2
+
+query I?
+SELECT id, m FROM t WHERE cardinality(m) > 0 ORDER BY id
+----
+1 {'a'=[1]}
+2 {'b'=[2, 3]}
+
+statement error Error \[type\]: .*Parquet
+COPY t TO '$__TEST_DIR__/t.parquet' (FORMAT parquet)
+
+statement error Error \[execution\]: .*unique
+INSERT INTO t VALUES (4, CAST('{a=[1], a=[2]}' AS MAP(VARCHAR, INTEGER[])))
+
+# Scenario: Maps survive a restart
+load $__TEST_DIR__/maps
+
+statement ok
+CREATE TABLE r (k INTEGER, m MAP(VARCHAR, STRUCT(c INTEGER)))
+
+statement ok
+INSERT INTO r VALUES (1, MAP {'x': {'c': 1}, 'y': NULL}), (2, NULL), (3, MAP {})
+
+restart
+
+query I?
+SELECT k, m FROM r ORDER BY k
+----
+1 {'x'={'c': 1}, 'y'=NULL}
+2 NULL
+3 {}
+
+statement ok
+CHECKPOINT
+
+restart
+
+query I?T
+SELECT k, m, typeof(m) FROM r ORDER BY k
+----
+1 {'x'={'c': 1}, 'y'=NULL} MAP(VARCHAR, STRUCT(c INTEGER))
+2 NULL MAP(VARCHAR, STRUCT(c INTEGER))
+3 {} MAP(VARCHAR, STRUCT(c INTEGER))

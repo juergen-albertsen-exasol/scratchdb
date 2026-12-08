@@ -286,10 +286,38 @@ fn parseTypeAt(lists: *types.ListTypes, name: []const u8, depth: usize) error{Ou
         if (depth >= 32) return null;
         return parseStruct(lists, name["STRUCT(".len .. name.len - 1], depth + 1);
     }
+    if (std.mem.startsWith(u8, name, "MAP(") and std.mem.endsWith(u8, name, ")")) {
+        if (depth >= 32) return null;
+        return parseMap(lists, name["MAP(".len .. name.len - 1], depth + 1);
+    }
     for (simple_types) |t| {
         var buf: [32]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, "{f}", .{t}) catch continue;
         if (std.mem.eql(u8, text, name)) return t;
+    }
+    return null;
+}
+
+/// The key and value types of a map type name as `SqlType.format`
+/// writes them: `K, V`, split at the first `, ` outside parentheses and
+/// quotes (design D1 of maps).
+fn parseMap(lists: *types.ListTypes, body: []const u8, depth: usize) error{OutOfMemory}!?SqlType {
+    var parens: usize = 0;
+    var quoted = false;
+    for (body, 0..) |c, i| {
+        if (c == '"') quoted = !quoted;
+        if (quoted) continue;
+        if (c == '(') parens += 1;
+        if (c == ')') {
+            if (parens == 0) return null;
+            parens -= 1;
+        }
+        if (c == ',' and parens == 0) {
+            if (i + 1 >= body.len or body[i + 1] != ' ') return null;
+            const key = try parseTypeAt(lists, body[0..i], depth) orelse return null;
+            const value = try parseTypeAt(lists, body[i + 2 ..], depth) orelse return null;
+            return try lists.mapOf(key, value);
+        }
     }
     return null;
 }
@@ -413,6 +441,8 @@ test "type names round-trip" {
     const inner = try lists.structOf(&.{ .{ .name = "c", .type = .varchar }, .{ .name = "d, \"e\")", .type = try lists.of(.integer) } });
     try all.append(a, try lists.structOf(&.{ .{ .name = "a", .type = .integer }, .{ .name = "inner", .type = inner } }));
     try all.append(a, try lists.of(inner));
+    try all.append(a, try lists.mapOf(.varchar, try lists.mapOf(.integer, inner)));
+    try all.append(a, try lists.of(try lists.mapOf(.{ .decimal = .{ .precision = 5, .scale = 2 } }, .boolean)));
     for (all.items) |t| {
         const name = try typeName(a, t);
         const back = (try parseType(&lists, name)) orelse return error.TestUnexpectedResult;
@@ -422,7 +452,7 @@ test "type names round-trip" {
     try testing.expectEqual(null, try parseType(&lists, "NULL"));
     try testing.expectEqual(null, try parseType(&lists, "DECIMAL(39,0)"));
     try testing.expectEqual(null, try parseType(&lists, "WIDGET"));
-    for ([_][]const u8{ "STRUCT()", "STRUCT(a)", "STRUCT(a INTEGER, a BIGINT)", "STRUCT(a WIDGET)", "STRUCT(\"a INTEGER)", "STRUCT(a INTEGER,b INTEGER)" }) |bad| {
+    for ([_][]const u8{ "STRUCT()", "STRUCT(a)", "STRUCT(a INTEGER, a BIGINT)", "STRUCT(a WIDGET)", "STRUCT(\"a INTEGER)", "STRUCT(a INTEGER,b INTEGER)", "MAP(INTEGER)", "MAP(INTEGER,BIGINT)", "MAP(INTEGER, WIDGET)" }) |bad| {
         try testing.expectEqual(null, try parseType(&lists, bad));
     }
 }

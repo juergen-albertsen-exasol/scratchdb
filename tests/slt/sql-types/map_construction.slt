@@ -1,0 +1,55 @@
+# spec: openspec/specs/sql-types/spec.md — Map construction
+
+# Scenario: Construction forms
+query ???????
+SELECT MAP {'a': 1, 'b': 2} AS a, map(['x', 'y'], [1.5, NULL]) AS b, MAP {} AS c, map() AS d, map_from_entries([{'k': 1, 'v': 'x'}, {'k': 2, 'v': NULL}]) AS e, MAP {1: 'a', 2.5: 'b'} AS f, typeof(MAP {1: 'a', 2.5: 'b'}) AS g
+----
+{'a'=1, 'b'=2} {'x'=1.5, 'y'=NULL} {} {} {1='x', 2=NULL} {1.0='a', 2.5='b'} MAP(DECIMAL(20,1), VARCHAR)
+
+# Scenario: Maps from columns
+query I?
+SELECT n, map(['n'], [n]) AS m FROM 'testdata/maps.parquet' WHERE n < 3 ORDER BY n
+----
+1 {'n'=1}
+2 {'n'=2}
+
+# Scenario: NULL arguments
+query ???
+SELECT map(NULL, [1]) IS NULL AS a, map(['a'], NULL) IS NULL AS b, map_from_entries(NULL) IS NULL AS c
+----
+true true true
+
+# Scenario: Broken key rules
+statement error Error \[execution\]: .*NULL
+SELECT MAP {NULL: 1}
+
+statement error Error \[execution\]: .*NULL
+SELECT map(['a', NULL], [1, 2])
+
+statement error Error \[execution\]: .*unique
+SELECT MAP {'a': 1, 'a': 2}
+
+statement error Error \[execution\]:
+SELECT map(['a'], [1, 2])
+
+statement error Error \[execution\]: .*NULL
+SELECT map_from_entries([{'k': NULL, 'v': 1}])
+
+statement error Error \[execution\]: .*unique
+SELECT map(['a', 'b'], [1, 2]) FROM (VALUES (1)) AS t(x) UNION ALL SELECT map([n, n], [1, 2]) FROM (VALUES ('c')) AS u(n)
+
+# Scenario: Wrong arguments
+statement error Error \[type\]:
+SELECT map([1], 'x')
+
+statement error Error \[type\]:
+SELECT map_from_entries([1])
+
+statement error Error \[binding\]:
+SELECT map(['a'])
+
+# Scenario: map as a name
+query I
+SELECT map FROM (VALUES (7)) AS t(map)
+----
+7

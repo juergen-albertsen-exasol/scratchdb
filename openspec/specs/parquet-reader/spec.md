@@ -116,6 +116,7 @@ physical type and its logical (or legacy converted) type annotation decide:
 | `FIXED_LEN_BYTE_ARRAY(16)` annotated as `UUID` | `UUID` |
 | `FIXED_LEN_BYTE_ARRAY(12)` annotated with the converted type `INTERVAL` (months, days and milliseconds, each an unsigned 32-bit little-endian integer) | `INTERVAL` |
 | a `LIST` of elements of type T (see "Parquet list columns") | `T[]` |
+| a `MAP` of keys of type K and values of type V (see "Parquet map columns") | `MAP(K, V)` |
 
 Unsigned integers become the next wider signed type, so every value stays
 exact; scratchdb has no unsigned types (see the `sql-types` spec, "SQL type
@@ -151,8 +152,9 @@ them (tested). A month or day count above 2,147,483,647, which an
 Binary columns are `BYTEA` as in DuckDB 2.0.1 (tested), where they are
 `BLOB`; their values are not checked for UTF-8. A column of any other type
 (for example `FLOAT16`, `JSON`, `ENUM`, an integer, `UUID` or `INTERVAL`
-annotation on the wrong physical type or length, maps, lists of structs or maps,
-structs holding lists or maps, see "Parquet struct columns") SHALL
+annotation on the wrong physical type or length, maps with nested keys or
+values, lists of structs or maps, structs holding lists or maps, see
+"Parquet struct columns" and "Parquet map columns") SHALL
 NOT
 make the file unreadable: a query that uses such a column, including through
 `*`, SHALL fail with category `binding` and a message containing the column
@@ -1328,9 +1330,10 @@ is a primitive field (the elements, `REQUIRED`), and a repeated primitive
 field without a `LIST` annotation (a `REQUIRED` list of `REQUIRED`
 elements). A `REQUIRED` list or element is never NULL. A list whose
 elements are structs or maps, also through a repeated group with several
-fields or one named `array` or `<name>_tuple`, and a `MAP` column SHALL
-stay unsupported columns (see "Parquet type mapping"), with messages
-naming `LIST<STRUCT>`, `LIST<MAP>` or `MAP`.
+fields or one named `array` or `<name>_tuple`, SHALL stay an unsupported
+column (see "Parquet type mapping"), with a message naming `LIST<STRUCT>`
+or `LIST<MAP>`; a `MAP` column is read as a map (see "Parquet map
+columns").
 
 Fixtures for this requirement (in `testdata/`): `lists.parquet` (see the
 `sql-types` spec, "List values"); `lists_legacy.parquet`, columns `n INT64
@@ -1349,9 +1352,9 @@ of `STRING` to `INT32`, and `l` a list of `INT32`; row `(1, [{a: 1}], {'k':
 - **WHEN** the query `SELECT n, two, bare, typeof(two), typeof(bare) FROM 'testdata/lists_legacy.parquet'` is executed
 - **THEN** the result rows are `(1, '[1, 2]', '[1, 2]', 'INTEGER[]', 'INTEGER[]')`, `(2, '[]', '[]', 'INTEGER[]', 'INTEGER[]')`, `(3, NULL, '[3]', 'INTEGER[]', 'INTEGER[]')` in that order
 
-#### Scenario: Lists of structs and maps stay unsupported
+#### Scenario: Lists of structs stay unsupported
 - **WHEN** the queries `SELECT ls FROM 'testdata/lists_unsupported.parquet'`, `SELECT m FROM 'testdata/lists_unsupported.parquet'` and `SELECT n, l FROM 'testdata/lists_unsupported.parquet'` are executed
-- **THEN** the first fails with category `binding` and a message containing `ls` and `LIST<STRUCT>`, the second with category `binding` and a message containing `m` and `MAP`, and the third returns `(1, '[1]')`
+- **THEN** the first fails with category `binding` and a message containing `ls` and `LIST<STRUCT>`, the second returns `('{''k''=1}')`, and the third returns `(1, '[1]')`
 
 #### Scenario: Counting NULL lists
 - **WHEN** the query `SELECT count(*) FROM 'testdata/lists_long.parquet' WHERE l IS NULL` is executed
@@ -1412,4 +1415,47 @@ y: "it's"}, {a: 40, inner: {d: 2024-02-29}}, {l: []})`.
 #### Scenario: Structs holding lists stay unsupported
 - **WHEN** the queries `SELECT sl FROM 'testdata/structs.parquet'` and `SELECT count(*) FROM 'testdata/structs.parquet'` are executed
 - **THEN** the first fails with category `binding` and a message containing `sl` and `STRUCT<LIST>`, and the second returns `(4)`
+
+### Requirement: Parquet map columns
+The system SHALL read a Parquet `MAP` column (a group annotated `MAP`, or
+with the legacy converted type `MAP_KEY_VALUE`, holding one repeated
+group of a `REQUIRED` key and an optional value) whose key and value are
+of a type of "Parquet type mapping" as `MAP(K, V)` (see the `sql-types`
+spec, "Map values"): a NULL map where the map is NULL, an empty map where
+it has no entries, the entries in file order, and NULL values where a
+value is NULL. A `REQUIRED` map is never NULL. A map whose key or value
+is a list, a struct or a map SHALL stay an unsupported column, with a
+message naming `MAP<LIST>`, `MAP<STRUCT>` or `MAP<MAP>`; so SHALL lists of
+maps (`LIST<MAP>`) and structs holding maps (`STRUCT<MAP>`). Row-group
+pruning SHALL NOT use map columns. The keys of a file are not checked
+for uniqueness beyond what the format guarantees (a `REQUIRED` key is
+never NULL).
+
+Fixtures for this requirement and the `sql-types` map requirements (in
+`testdata/`, Snappy): `maps.parquet`, columns `n INT64 REQUIRED`, `m` a
+map of `STRING` to `INT32`, `i` a map of `INT64` to `STRING`, and `mn` a
+map of `STRING` to a list of `INT32`, all `OPTIONAL`; rows (`n`, `m`,
+`i`, `mn`): `(1, {a: 1, b: NULL}, {1: 'x'}, {k: [1]})`, `(2, NULL, {},
+NULL)`, `(3, {}, {2: 'y', -1: "it's"}, {})`, `(4, {c: 3}, NULL, NULL)`.
+`maps_long.parquet` (data pages v1) and `maps_long_v2.parquet` (v2):
+column `n INT64 REQUIRED` and `m` a map of `STRING` to `INT64` over 5,000
+rows in several pages and row groups: row `n` is NULL when `n` is a
+multiple of 11, else has the keys `k0` ... `k(n mod 4 - 1)`, key `kj`
+holding `n + j`, or NULL when `n + j` is a multiple of 7.
+
+#### Scenario: Map columns
+- **WHEN** the query `SELECT n, m, i FROM 'testdata/maps.parquet' ORDER BY n` is executed
+- **THEN** the rows are `(1, '{''a''=1, ''b''=NULL}', '{1=''x''}')`, `(2, NULL, '{}')`, `(3, '{}', '{2=''y'', -1=''it''''s''}')`, `(4, '{''c''=3}', NULL)` in that order
+
+#### Scenario: Lookups in filters
+- **WHEN** the queries `SELECT n FROM 'testdata/maps.parquet' WHERE m['a'] = 1` and `SELECT n FROM 'testdata/maps.parquet' WHERE cardinality(i) = 0` are executed
+- **THEN** the first returns `(1)` and the second `(2)`
+
+#### Scenario: Maps with nested values stay unsupported
+- **WHEN** the queries `SELECT mn FROM 'testdata/maps.parquet'` and `SELECT count(*) FROM 'testdata/maps.parquet'` are executed
+- **THEN** the first fails with category `binding` and a message containing `mn` and `MAP<LIST>`, and the second returns `(4)`
+
+#### Scenario: Maps over many pages
+- **WHEN** the query `SELECT count(m) AS c, sum(cardinality(m)) AS e, count(m['k1']) AS k, sum(m['k2']) AS s FROM 'testdata/maps_long.parquet'` is executed, and the same query over `maps_long_v2.parquet`
+- **THEN** both return `(4545, 6817, 1948, 2439026)`, as DuckDB 2.0.1 does (tested)
 

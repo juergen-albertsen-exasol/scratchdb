@@ -120,7 +120,7 @@ pub const Vector = struct {
             .interval => .{ .interval = try a.alloc(types.Interval, slots) },
             .list => blk: {
                 const child = try a.create(Child);
-                child.* = .{ .vector = try Vector.init(a, t.list.*, 0) };
+                child.* = .{ .vector = try Vector.init(a, t.elementType(), 0) };
                 break :blk .{ .list = .{ .offsets = try a.alloc(u32, slots), .sizes = try a.alloc(u32, slots), .child = child } };
             },
             .@"struct" => blk: {

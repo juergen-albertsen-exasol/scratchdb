@@ -1,0 +1,38 @@
+# spec: openspec/specs/sql-types/spec.md — Map comparison and ordering
+
+# Scenario: Comparing maps
+query ???????T
+SELECT MAP {'a': 1} = MAP {'a': 1.0} AS a, MAP {'a': 1, 'b': 2} = MAP {'b': 2, 'a': 1} AS b, MAP {'a': 1} < MAP {'b': 1} AS c, MAP {'a': 1} < MAP {'a': 1, 'b': 0} AS d, MAP {} < MAP {'a': 1} AS e, CAST(NULL AS MAP(VARCHAR, INTEGER)) = MAP {'a': 1} AS f, MAP {'a': 1} IN (MAP {'a': 2}, MAP {'a': 1}) AS g, typeof(coalesce(MAP {'a': 1}, MAP {'b': 2.5})) AS h
+----
+true false true true true NULL true MAP(VARCHAR, DECIMAL(20,1))
+
+query ?
+SELECT MAP {'a': 1} = '{a=1}'
+----
+true
+
+# Scenario: Ordering and grouping maps
+query ?I
+SELECT m, count(*) AS c FROM (VALUES (MAP {'b': 1}), (MAP {'a': 2}), (NULL), (MAP {'a': 1, 'b': 0}), (MAP {'a': 2})) AS t(m) GROUP BY m ORDER BY m
+----
+{'a'=1, 'b'=0} 1
+{'a'=2} 2
+{'b'=1} 1
+NULL 1
+
+query ?
+SELECT DISTINCT m FROM (VALUES (MAP {'a': 1}), (MAP {'a': 1})) AS t(m)
+----
+{'a'=1}
+
+query I
+SELECT count(*) FROM (VALUES (MAP {'a': 1}), (MAP {'a': 2})) AS l(m) JOIN (VALUES (MAP {'a': 2})) AS r(m) ON l.m = r.m
+----
+1
+
+# Scenario: Maps that do not combine
+statement error Error \[type\]:
+SELECT MAP {'a': 1} = MAP {1: 1}
+
+statement error Error \[type\]:
+SELECT MAP {'a': 1} = ['a']

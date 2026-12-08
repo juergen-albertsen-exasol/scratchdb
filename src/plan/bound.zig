@@ -69,6 +69,18 @@ pub const Function = enum {
     /// A struct's field: `args` are the struct and the field's index as a
     /// `BIGINT` constant.
     struct_extract,
+    /// `map(keys, values)`, `MAP {...}`, `map()` (no arguments): a map of
+    /// the lists' elements (design D3 of maps).
+    map_value,
+    /// `map_from_entries(list of two-field structs)`.
+    map_from_entries,
+    /// `m[k]`, `map_extract_value(m, k)`: `k` typed as the keys compare
+    /// with it, which may be wider than the key type (design D4 of maps).
+    map_extract_value,
+    map_contains,
+    map_keys,
+    map_values,
+    map_entries,
     /// `unnest(l)` in a select list: only until the binder replaces it
     /// by a column of the expanded row (`option` is its index); never
     /// evaluated (design D3 of unnest-and-series).

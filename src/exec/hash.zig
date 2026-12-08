@@ -69,7 +69,7 @@ fn hashOf(t: SqlType, v: types.Value, seed: u64) u64 {
         },
         .list => |l| blk: {
             var h = mix(seed, std.mem.asBytes(&l.len));
-            for (0..l.len) |k| h = hashOf(t.list.*, l.element(@intCast(k)), h);
+            for (0..l.len) |k| h = hashOf(t.elementType(), l.element(@intCast(k)), h);
             break :blk h;
         },
         .@"struct" => |st| blk: {

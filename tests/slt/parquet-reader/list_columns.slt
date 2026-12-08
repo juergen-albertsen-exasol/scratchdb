@@ -17,12 +17,14 @@ SELECT n, two, bare, typeof(two), typeof(bare) FROM 'testdata/lists_legacy.parqu
 2 [] [] INTEGER[] INTEGER[]
 3 NULL [3] INTEGER[] INTEGER[]
 
-# Scenario: Lists of structs and maps stay unsupported
+# Scenario: Lists of structs stay unsupported
 statement error Error \[binding\]: .*ls.*LIST<STRUCT>
 SELECT ls FROM 'testdata/lists_unsupported.parquet'
 
-statement error Error \[binding\]: .*m.*MAP
+query ?
 SELECT m FROM 'testdata/lists_unsupported.parquet'
+----
+{'k'=1}
 
 query I?
 SELECT n, l FROM 'testdata/lists_unsupported.parquet'

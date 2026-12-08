@@ -90,6 +90,8 @@ pub const ListTypes = struct {
     /// Struct types, interned the same way (design D1 of structs): their
     /// field lists and names belong to the interner.
     structs: std.ArrayList(*sql_type.StructType) = .empty,
+    /// Map types, interned the same way (design D1 of maps).
+    maps: std.ArrayList(*sql_type.MapType) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io) ListTypes {
         return .{ .gpa = gpa, .io = io };
@@ -100,6 +102,8 @@ pub const ListTypes = struct {
         l.elements.deinit(l.gpa);
         for (l.structs.items) |st| freeStruct(l.gpa, st);
         l.structs.deinit(l.gpa);
+        for (l.maps.items) |m| l.gpa.destroy(m);
+        l.maps.deinit(l.gpa);
         l.* = undefined;
     }
 
@@ -127,7 +131,34 @@ pub const ListTypes = struct {
         try l.structs.append(l.gpa, st);
         return .{ .@"struct" = st };
     }
+
+    /// The type `MAP(key, value)`, with its entry type `STRUCT(key K,
+    /// value V)` interned too (design D1 of maps).
+    pub fn mapOf(l: *ListTypes, key: SqlType, value: SqlType) error{OutOfMemory}!SqlType {
+        const entry = try l.structOf(&entryFields(key, value));
+        l.mutex.lockUncancelable(l.io);
+        defer l.mutex.unlock(l.io);
+        for (l.maps.items) |m| if (m.key.eql(key) and m.value.eql(value)) return .{ .map = m };
+        const m = try l.gpa.create(sql_type.MapType);
+        errdefer l.gpa.destroy(m);
+        m.* = .{ .key = key, .value = value, .entry = entry };
+        try l.maps.append(l.gpa, m);
+        return .{ .map = m };
+    }
 };
+
+fn entryFields(key: SqlType, value: SqlType) [2]sql_type.StructType.Field {
+    return .{ .{ .name = "key", .type = key }, .{ .name = "value", .type = value } };
+}
+
+/// `MAP(key, value)` through `lists`, or without an interner in `arena`
+/// (tests).
+pub fn mapOf(lists: ?*ListTypes, arena: std.mem.Allocator, key: SqlType, value: SqlType) error{OutOfMemory}!SqlType {
+    if (lists) |l| return l.mapOf(key, value);
+    const m = try arena.create(sql_type.MapType);
+    m.* = .{ .key = key, .value = value, .entry = try structOf(null, arena, &entryFields(key, value)) };
+    return .{ .map = m };
+}
 
 fn copyStruct(a: std.mem.Allocator, fields: []const sql_type.StructType.Field) error{OutOfMemory}!*sql_type.StructType {
     const copy = try a.alloc(sql_type.StructType.Field, fields.len);
@@ -186,6 +217,12 @@ pub fn commonType(lists: ?*ListTypes, arena: std.mem.Allocator, a: SqlType, b: S
             f.* = .{ .name = x.name, .type = (try commonType(lists, arena, x.type, y.type)) orelse return null };
         }
         return try structOf(lists, arena, fields);
+    }
+    if (a == .map and b == .map) {
+        if (sql_type.commonType(a, b)) |c| return c;
+        const k = (try commonType(lists, arena, a.map.key, b.map.key)) orelse return null;
+        const v = (try commonType(lists, arena, a.map.value, b.map.value)) orelse return null;
+        return try mapOf(lists, arena, k, v);
     }
     return sql_type.commonType(a, b);
 }
@@ -455,4 +492,30 @@ test "struct types: interning, names and common types" {
     const other = try lists.structOf(&.{.{ .name = "b", .type = .integer }});
     try std.testing.expect((try commonType(&lists, a, s1, other)) == null);
     try std.testing.expect((try commonType(&lists, a, .null, s1)).?.eql(s1));
+}
+
+test "map types: interning, names and common types" {
+    // sql-types spec, "Map values" and "Map comparison and ordering"
+    // (design D1 of maps).
+    var lists: ListTypes = .init(std.testing.allocator, std.testing.io);
+    defer lists.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m1 = try lists.mapOf(.varchar, .integer);
+    const m2 = try lists.mapOf(.varchar, .integer);
+    try std.testing.expect(m1.map == m2.map);
+    try std.testing.expect(!m1.eql(try lists.mapOf(.varchar, .bigint)));
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("MAP(VARCHAR, INTEGER)", try std.fmt.bufPrint(&buf, "{f}", .{m1}));
+    try std.testing.expectEqualStrings("STRUCT(key VARCHAR, value INTEGER)", try std.fmt.bufPrint(&buf, "{f}", .{m1.map.entry}));
+    try std.testing.expect(m1.elementType().eql(m1.map.entry));
+    try std.testing.expectEqual(sql_type.Physical.list, m1.physical());
+    const wide = try lists.mapOf(.varchar, .bigint);
+    try std.testing.expect((try commonType(&lists, a, m1, wide)).?.eql(wide));
+    const keys = try commonType(&lists, a, try lists.mapOf(.integer, .varchar), try lists.mapOf(sql_type.decimal(5, 1), .varchar));
+    try std.testing.expect(keys.?.eql(try lists.mapOf(sql_type.decimal(11, 1), .varchar)));
+    try std.testing.expect((try commonType(&lists, a, m1, try lists.mapOf(.integer, .integer))) == null);
+    try std.testing.expect((try commonType(&lists, a, m1, try lists.of(m1.map.entry))) == null);
+    try std.testing.expect((try commonType(&lists, a, .null, m1)).?.eql(m1));
 }

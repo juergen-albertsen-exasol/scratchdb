@@ -123,9 +123,13 @@ pub fn push(
                 const columns = try a.alloc(Vector, column_types.len);
                 for (columns, column_types, readers, structs, f.columns) |*col, t, *r, *st, fill| {
                     if (st.*) |*sl| {
-                        var k: usize = 0;
-                        col.* = try Vector.init(a, t, n);
-                        _ = try structVector(a, col, sl.shape, sl.readers, &k, n);
+                        if (t == .map) {
+                            col.* = try mapVector(a, t, sl.readers, n, d, f.path);
+                        } else {
+                            var k: usize = 0;
+                            col.* = try Vector.init(a, t, n);
+                            _ = try structVector(a, col, sl.shape, sl.readers, &k, n);
+                        }
                     } else if (r.*) |*cr| {
                         if (t == .list) {
                             col.* = try listVector(a, t, try cr.readLists(a, n), 0);
@@ -210,6 +214,32 @@ fn listVector(a: std.mem.Allocator, t: types.SqlType, lists: parquet.Lists, k: u
     const child = try a.create(vector.Child);
     child.* = .{ .vector = child_vector, .used = child_vector.len };
     return .{ .type = t, .len = level.len, .constant = false, .validity = level.validity, .data = .{ .list = .{ .offsets = level.offsets, .sizes = level.sizes, .child = child } } };
+}
+
+/// A map column's `n` rows from its key and value readers (design D6 of
+/// maps): the key leaf's list level gives the rows, both leaves' values
+/// the entry struct's fields, without copying.
+fn mapVector(a: std.mem.Allocator, t: types.SqlType, readers: []parquet.ColumnReader, n: u32, d: *Diagnostic, path: []const u8) Error!Vector {
+    const m = t.map;
+    const keys = try readers[0].readLists(a, n);
+    const values = try readers[1].readLists(a, n);
+    if (keys.leaf_len != values.leaf_len) return d.fail(.io, "\"{s}\" is corrupt: a map's keys and values differ in number", .{path});
+    const fields = try a.alloc(Vector, 2);
+    fields[0] = leafVector(m.key, keys);
+    fields[1] = leafVector(m.value, values);
+    const words = (keys.leaf_len + 63) / 64;
+    const validity = try a.alloc(u64, words);
+    @memset(validity, std.math.maxInt(u64));
+    const child = try a.create(vector.Child);
+    child.* = .{ .vector = .{ .type = m.entry, .len = keys.leaf_len, .constant = false, .validity = validity, .data = .{ .@"struct" = fields } }, .used = keys.leaf_len };
+    const level = keys.levels[0];
+    return .{ .type = t, .len = level.len, .constant = false, .validity = level.validity, .data = .{ .list = .{ .offsets = level.offsets, .sizes = level.sizes, .child = child } } };
+}
+
+fn leafVector(t: types.SqlType, lists: parquet.Lists) Vector {
+    return .{ .type = t, .len = lists.leaf_len, .constant = false, .validity = lists.leaf.validity, .data = switch (lists.leaf.data) {
+        inline else => |x, tag| @unionInit(vector.Data, @tagName(tag), x),
+    } };
 }
 
 /// The leaves of a struct column in a row group: a reader and its chunk

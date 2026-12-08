@@ -460,7 +460,14 @@ are calls of `struct_pack` (`{...}`, `ROW(...)`), field access
 (`s.a`, `s['a']`) a call of `struct_extract` with the field's index as a
 constant; a Parquet struct column is read by one column reader per leaf
 (`scan.StructLeaves`), its validity taken from the first leaf's
-definition levels.
+definition levels. Map types (`SqlType.map`, `ListTypes.mapOf`) are
+lists of interned entry structs `STRUCT(key K, value V)`:
+`SqlType.elementType()` gives the entry type, so the list layout,
+`order`, hashing and the log serve maps unchanged; a map compares as its
+list of entries, in insertion order. `eval.buildMap` builds every map and
+refuses NULL and repeated keys; a Parquet map column is read as two list
+leaves (key and value) whose leaf values become the entry struct's
+fields (`scan.mapVector`).
 
 A constant vector stores one value standing for every row. Filters do not
 copy: they produce a selection of row indexes, and expressions are
@@ -836,7 +843,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 11.5–11.6 | Maps, fixed-size vectors | new `SqlType` variants and vector layouts (map as a list of key/value structs, fixed-size lists) next to `vector.List` and the struct fields |
+| 11.6 | Fixed-size vectors | a new `SqlType` variant and vector layout (fixed-size lists) next to `vector.List` |
 | 12 | Settings and introspection | more settings in `session/settings.zig` (`SET GLOBAL`, `SHOW ALL`), system table functions, through `session` |
 | 13–14 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
 | 15 | Parallel execution | threads run whole pipelines over chunks (morsels) of a source (a table's segments are natural morsels); the operators that collect their input keep per-thread state and merge it; the catalog, registries and the accounting allocator are shared by threads |

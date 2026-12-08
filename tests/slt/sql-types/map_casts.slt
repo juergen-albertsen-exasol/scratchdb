@@ -1,0 +1,46 @@
+# spec: openspec/specs/sql-types/spec.md — Map type names and casts
+
+# Scenario: Casts between map types
+query ?T?
+SELECT CAST(MAP {'a': 1} AS MAP(VARCHAR, DOUBLE)) AS a, typeof(CAST(NULL AS MAP(INTEGER, VARCHAR[]))) AS b, CAST(MAP {1: 'x'} AS MAP(VARCHAR, VARCHAR)) AS c
+----
+{'a'=1.0} MAP(INTEGER, VARCHAR[]) {'1'='x'}
+
+query T
+SELECT typeof(CAST([] AS MAP(VARCHAR, INTEGER)[]))
+----
+MAP(VARCHAR, INTEGER)[]
+
+# Scenario: Text to maps
+query ???
+SELECT CAST('{a=1, ''b c''=NULL}' AS MAP(VARCHAR, INTEGER)) AS a, CAST('{}' AS MAP(INTEGER, INTEGER)) AS b, CAST('{1=[1, 2]}' AS MAP(INTEGER, INTEGER[])) AS c
+----
+{'a'=1, 'b c'=NULL} {} {1=[1, 2]}
+
+# Scenario: Conversions that fail
+statement error Error \[execution\]: .*unique
+SELECT CAST(MAP {1.4: 'a', 1.2: 'b'} AS MAP(INTEGER, VARCHAR))
+
+statement error Error \[execution\]: .*unique
+SELECT CAST('{a=1, a=2}' AS MAP(VARCHAR, INTEGER))
+
+statement error Error \[execution\]: .*NULL
+SELECT CAST('{NULL=1}' AS MAP(VARCHAR, INTEGER))
+
+statement error Error \[type\]:
+SELECT CAST('{a=x}' AS MAP(VARCHAR, INTEGER))
+
+statement error Error \[type\]:
+SELECT CAST('{a=1' AS MAP(VARCHAR, INTEGER))
+
+statement error Error \[type\]:
+SELECT CAST(MAP {'a': 1} AS INTEGER)
+
+statement error Error \[type\]:
+SELECT CAST([1] AS MAP(INTEGER, INTEGER))
+
+# Scenario: Round trip through text
+query ?
+SELECT CAST(CAST(i AS VARCHAR) AS MAP(BIGINT, VARCHAR)) = i AS same FROM 'testdata/maps.parquet' WHERE n = 3
+----
+true

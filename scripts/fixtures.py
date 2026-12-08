@@ -404,6 +404,33 @@ def structs_long() -> pa.Table:
     return pa.table({"n": n, "p": p}, schema=schema)
 
 
+def maps() -> pa.Table:
+    schema = pa.schema(
+        [
+            pa.field("n", pa.int64(), nullable=False),
+            pa.field("m", pa.map_(pa.string(), pa.int32())),
+            pa.field("i", pa.map_(pa.int64(), pa.string())),
+            pa.field("mn", pa.map_(pa.string(), list_of(pa.int32()))),
+        ]
+    )
+    return pa.table(
+        {
+            "n": [1, 2, 3, 4],
+            "m": [[("a", 1), ("b", None)], None, [], [("c", 3)]],
+            "i": [[(1, "x")], [], [(2, "y"), (-1, "it's")], None],
+            "mn": [[("k", [1])], None, [], None],
+        },
+        schema=schema,
+    )
+
+
+def maps_long() -> pa.Table:
+    n = list(range(5000))
+    m = [None if i % 11 == 0 else [(f"k{j}", None if (i + j) % 7 == 0 else i + j) for j in range(i % 4)] for i in n]
+    schema = pa.schema([pa.field("n", pa.int64(), nullable=False), pa.field("m", pa.map_(pa.string(), pa.int64()))])
+    return pa.table({"n": n, "m": m}, schema=schema)
+
+
 def lists_long() -> pa.Table:
     n = list(range(5000))
     l = [None if i % 11 == 0 else [i + k for k in range(i % 7)] for i in n]
@@ -961,6 +988,9 @@ def main() -> None:
     write(out, "structs.parquet", structs())
     write(out, "structs_long.parquet", structs_long(), **long_options)
     write(out, "structs_long_v2.parquet", structs_long(), **long_options, data_page_version="2.0", compression="zstd")
+    write(out, "maps.parquet", maps())
+    write(out, "maps_long.parquet", maps_long(), **long_options)
+    write(out, "maps_long_v2.parquet", maps_long(), **long_options, data_page_version="2.0", compression="zstd")
     write(out, "list_widen/1.parquet", one_column("l", [[1, None]], list_of(pa.int32())))
     write(out, "list_widen/2.parquet", one_column("l", [[2**63 - 1]], list_of(pa.int64())))
     write(out, "list_clash/1.parquet", one_column("l", [[1]], list_of(pa.int32())))

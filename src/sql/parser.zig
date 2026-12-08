@@ -1942,6 +1942,12 @@ const Parser = struct {
                 if (std.ascii.eqlIgnoreCase(word, "interval") and p.intervalAhead()) return p.intervalLiteral();
                 if (std.ascii.eqlIgnoreCase(word, "extract") and p.peekAt(1).kind == .lparen and
                     p.peekAt(2).kind == .identifier and p.isKeyword(p.peekAt(3), "from")) return p.extract();
+                // `MAP {...}`; elsewhere `map` is a name (design D3 of
+                // maps).
+                if (std.ascii.eqlIgnoreCase(word, "map") and p.peekAt(1).kind == .lbrace) {
+                    _ = p.advance();
+                    return p.mapLiteral(token);
+                }
                 // `left(` and `right(` are calls; elsewhere join keywords.
                 if (isOneOf(word, &.{ "left", "right" }) and p.peekAt(1).kind == .lparen) {
                     _ = p.advance();
@@ -1993,6 +1999,31 @@ const Parser = struct {
         const close = try p.expect(.rbrace);
         const call_name: ast.Name = .{ .value = "struct_pack", .quoted = false, .span = .{ .start = open.start, .end = open.end } };
         return p.newExpr(.{ .start = open.start, .end = close.end }, .{ .call = .{ .name = call_name, .args = items.items, .star = false, .arg_names = names.items } });
+    }
+
+    /// `MAP {key: value, ...}` after `MAP` (`word`): a call of `map` with a
+    /// list of the keys and a list of the values, `map()` for `MAP {}`
+    /// (design D3 of maps).
+    fn mapLiteral(p: *Parser, word: Token) Error!*const ast.Expr {
+        const open = try p.expect(.lbrace);
+        const brace: ast.Span = .{ .start = open.start, .end = open.end };
+        var keys: std.ArrayList(*const ast.Expr) = .empty;
+        var vals: std.ArrayList(*const ast.Expr) = .empty;
+        if (p.peek().kind != .rbrace) while (true) {
+            try keys.append(p.arena, try p.expr(0));
+            _ = try p.expect(.colon);
+            try vals.append(p.arena, try p.expr(0));
+            if (!p.eat(.comma)) break;
+        };
+        const close = try p.expect(.rbrace);
+        const span: ast.Span = .{ .start = word.start, .end = close.end };
+        const map_name: ast.Name = .{ .value = "map", .quoted = false, .span = .{ .start = word.start, .end = word.end } };
+        if (keys.items.len == 0) return p.newExpr(span, .{ .call = .{ .name = map_name, .args = &.{}, .star = false } });
+        const list_name: ast.Name = .{ .value = "list_value", .quoted = false, .span = brace };
+        const args = try p.arena.alloc(*const ast.Expr, 2);
+        args[0] = try p.newExpr(span, .{ .call = .{ .name = list_name, .args = keys.items, .star = false } });
+        args[1] = try p.newExpr(span, .{ .call = .{ .name = list_name, .args = vals.items, .star = false } });
+        return p.newExpr(span, .{ .call = .{ .name = map_name, .args = args, .star = false } });
     }
 
     /// `[i]` or `[a:b]` after `operand` (`[` consumed): a call of
@@ -2507,7 +2538,17 @@ const Parser = struct {
         for (words.items) |*c| c.* = std.ascii.toUpper(c.*);
         var params: std.ArrayList(u32) = .empty;
         var fields: std.ArrayList(ast.TypeField) = .empty;
-        if (std.mem.eql(u8, words.items, "STRUCT") and p.peek().kind == .lparen) {
+        var map_types: ?*const [2]ast.TypeName = null;
+        if (std.mem.eql(u8, words.items, "MAP") and p.peek().kind == .lparen) {
+            // `MAP(key type, value type)` (design D1 of maps).
+            _ = p.advance();
+            const kv = try p.arena.create([2]ast.TypeName);
+            kv[0] = try p.typeName();
+            _ = try p.expect(.comma);
+            kv[1] = try p.typeName();
+            _ = try p.expect(.rparen);
+            map_types = kv;
+        } else if (std.mem.eql(u8, words.items, "STRUCT") and p.peek().kind == .lparen) {
             // `STRUCT(name type, ...)` (design D4 of structs).
             _ = p.advance();
             while (true) {
@@ -2542,7 +2583,7 @@ const Parser = struct {
             p.i += 2;
             depth += 1;
         }
-        return .{ .name = words.items, .params = params.items, .span = .{ .start = first.start, .end = p.previousEnd() }, .list_depth = depth, .fields = fields.items };
+        return .{ .name = words.items, .params = params.items, .span = .{ .start = first.start, .end = p.previousEnd() }, .list_depth = depth, .fields = fields.items, .map_types = map_types };
     }
 };
 

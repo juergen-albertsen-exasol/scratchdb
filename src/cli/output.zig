@@ -137,7 +137,18 @@ fn writeJson(a: std.mem.Allocator, w: *Writer, r: *const Result) Error!void {
 fn writeJsonValue(a: std.mem.Allocator, w: *Writer, v: Value, t: types.SqlType, zone: types.Zone) Error!void {
     switch (v) {
         .null => try w.writeAll("null"),
-        .list => |l| {
+        // A map as an object named by its keys' text (design D7 of maps).
+        .list => |l| if (t == .map) {
+            try w.writeByte('{');
+            for (0..l.len) |i| {
+                if (i > 0) try w.writeByte(',');
+                const entry = l.element(@intCast(i)).@"struct";
+                try writeJsonString(w, (try cellText(a, entry.field(0), t.map.key, zone)) orelse "NULL");
+                try w.writeByte(':');
+                try writeJsonValue(a, w, entry.field(1), t.map.value, zone);
+            }
+            try w.writeByte('}');
+        } else {
             try w.writeByte('[');
             for (0..l.len) |i| {
                 if (i > 0) try w.writeByte(',');

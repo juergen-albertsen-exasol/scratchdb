@@ -112,12 +112,14 @@ Impala's `INT96` timestamps, binary data (`BYTE_ARRAY` without a string
 annotation, as `BYTEA`), `UUID`, `INTERVAL` and lists of any of these, also nested (`LIST`
 columns in the standard and the legacy forms, as `INTEGER[]`,
 `VARCHAR[][]`, ...), and structs (groups) of any of these and of
-structs, as `STRUCT(x INTEGER, y VARCHAR)`, are read, in data pages of version 1 or 2,
+structs, as `STRUCT(x INTEGER, y VARCHAR)`, and maps of them, as
+`MAP(VARCHAR, INTEGER)`, are read, in data pages of version 1 or 2,
 with every current Parquet encoding (`PLAIN`, dictionary, `RLE` booleans,
 `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`,
 `BYTE_STREAM_SPLIT`), uncompressed or compressed with Snappy, gzip, zstd,
 Brotli, `LZ4_RAW` or the deprecated `LZ4` (Hadoop-framed or raw). Other
-column types (maps, lists of structs, structs holding lists) are an
+column types (lists of structs or maps, structs holding lists or maps,
+maps with nested keys or values) are an
 error only when a query uses them; LZO and the `ALP` encoding are not read.
 
 Lists are ordinary values: written as `[1, 2, 3]` or `ARRAY[1, 2, 3]`
@@ -164,6 +166,21 @@ literal form, `{'a': 1, 'b': 'x'}`; JSON output writes objects:
 ```sql
 SELECT p.x, q.inner.d, {'n': n, 'xs': [n]} AS s FROM 'testdata/structs.parquet' WHERE p IS NOT NULL;
 SELECT CAST('{a: 2}' AS STRUCT(a INTEGER, b VARCHAR)) AS s, ROW(1, 'x') < ROW(2, 'a') AS lt;
+```
+
+Maps hold keys (non-NULL, unique) and values in insertion order, as in
+DuckDB: written as `MAP {'a': 1, 'b': 2}`, `map(keys, values)` or
+`map_from_entries([{'k': 1, 'v': 'x'}])`, declared as `MAP(VARCHAR,
+INTEGER)`, looked up with `m['a']` or `map_extract_value` (NULL for a
+missing key), and taken apart with `map_keys`, `map_values`,
+`map_entries`, `map_contains` and `cardinality`. Their text is `{'a'=1,
+'b'=2}`, which casts back to a map; JSON output writes objects. Maps
+compare, sort and group as lists of entries, so `MAP {'a': 1, 'b': 2}`
+and `MAP {'b': 2, 'a': 1}` differ:
+
+```sql
+SELECT n, m['a'] AS a, map_keys(m) AS k, i FROM 'testdata/maps.parquet' WHERE m IS NOT NULL ORDER BY n;
+SELECT MAP {'x': 1, 'y': 2}['y'] AS y, map(['a'], [[1, 2]]) AS m, CAST('{1=a}' AS MAP(INTEGER, VARCHAR)) AS c, map_entries(MAP {'k': 1}) AS e;
 ```
 
 List functions work on whole lists, under PostgreSQL's and DuckDB's

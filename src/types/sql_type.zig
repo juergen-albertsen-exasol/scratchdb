@@ -69,6 +69,20 @@ pub const StructType = struct {
     }
 };
 
+/// A map type (design D1 of maps): its key and value types and the
+/// entry type `STRUCT(key K, value V)`, whose list a map value is.
+/// Interned with list types (`registry.ListTypes.mapOf`).
+pub const MapType = struct {
+    key: SqlType,
+    value: SqlType,
+    /// `STRUCT(key K, value V)`, interned.
+    entry: SqlType,
+
+    pub fn eql(a: *const MapType, b: *const MapType) bool {
+        return a == b or (a.key.eql(b.key) and a.value.eql(b.value));
+    }
+};
+
 /// Writes a field name as a type name shows it: plain lower-case names
 /// as they are, others in double quotes with `"` doubled.
 pub fn writeFieldName(w: *std.Io.Writer, name: []const u8) std.Io.Writer.Error!void {
@@ -126,11 +140,14 @@ pub const SqlType = union(enum) {
     list: *const SqlType,
     /// A struct of named fields (design D1 of structs).
     @"struct": *const StructType,
+    /// A map: a list of key/value entries with unique, non-NULL keys
+    /// (design D1 of maps).
+    map: *const MapType,
 
     /// `datetime` holds `DATE`, `TIMESTAMP` and `TIMESTAMP WITH TIME
     /// ZONE`, which combine; `TIME` and `INTERVAL` combine only with
     /// themselves.
-    pub const Family = enum { null, boolean, numeric, text, binary, datetime, time, interval, uuid, list, @"struct" };
+    pub const Family = enum { null, boolean, numeric, text, binary, datetime, time, interval, uuid, list, @"struct", map };
 
     pub fn family(t: SqlType) Family {
         return switch (t) {
@@ -146,12 +163,23 @@ pub const SqlType = union(enum) {
             .added => |a| a.storage.family(),
             .list => .list,
             .@"struct" => .@"struct",
+            .map => .map,
         };
     }
 
-    /// Whether the type is a list or a struct.
+    /// Whether the type is a list, a struct or a map.
     pub fn isNested(t: SqlType) bool {
-        return t == .list or t == .@"struct";
+        return t == .list or t == .@"struct" or t == .map;
+    }
+
+    /// The type of the child vector of a list layout: a list's elements,
+    /// a map's entries (design D1 of maps).
+    pub fn elementType(t: SqlType) SqlType {
+        return switch (t) {
+            .list => |e| e.*,
+            .map => |m| m.entry,
+            else => .null,
+        };
     }
 
     /// The type itself, or for an added type its storage type.
@@ -190,6 +218,7 @@ pub const SqlType = union(enum) {
             .added => |x| b == .added and x == b.added,
             .list => |e| b == .list and e.eql(b.list.*),
             .@"struct" => |st| b == .@"struct" and st.eql(b.@"struct"),
+            .map => |m| b == .map and m.eql(b.map),
             else => std.meta.activeTag(a) == std.meta.activeTag(b),
         };
     }
@@ -239,6 +268,7 @@ pub const SqlType = union(enum) {
                 }
                 try w.writeByte(')');
             },
+            .map => |m| try w.print("MAP({f}, {f})", .{ m.key, m.value }),
         }
     }
 
@@ -260,7 +290,7 @@ pub const SqlType = union(enum) {
             .interval => .interval,
             .uuid => .i128,
             .added => |a| a.storage.physical(),
-            .list => .list,
+            .list, .map => .list,
             .@"struct" => .@"struct",
         };
     }
@@ -321,6 +351,14 @@ pub fn decimal(precision: u8, scale: u8) SqlType {
 pub fn commonType(a: SqlType, b: SqlType) ?SqlType {
     if (a == .null) return b;
     if (b == .null) return a;
+    if (a == .map and b == .map) {
+        // Keys and values combine (design D1 of maps).
+        const k = commonType(a.map.key, b.map.key) orelse return null;
+        const v = commonType(a.map.value, b.map.value) orelse return null;
+        if (k.eql(a.map.key) and v.eql(a.map.value)) return a;
+        if (k.eql(b.map.key) and v.eql(b.map.value)) return b;
+        return null;
+    }
     if (a == .@"struct" and b == .@"struct") {
         if (!a.@"struct".sameNames(b.@"struct")) return null;
         var a_wins = true;

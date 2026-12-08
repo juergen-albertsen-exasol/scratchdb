@@ -716,6 +716,24 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    NULL where the first leaf's definition level is below `struct_def`.
    The log, checkpoints (as a `binary` chunk, like lists) and the catalog
    file (`catalog_file.parseStruct`) keep struct columns.
+   A map type (`SqlType.map`, a pointer to a `MapType`: key, value and
+   the interned entry type `STRUCT(key K, value V)`) is interned by
+   `ListTypes.mapOf`; its layout is a list of entry structs
+   (`SqlType.elementType()` gives a list's element or a map's entry, so
+   list vectors, `order`, hashing and the log encoding serve maps). The
+   parser reads `MAP {k: v, ...}` (the name `map` right before `{`) as a
+   call of `map` with a `list_value` of the keys and one of the values,
+   and `MAP(K, V)` as `TypeName.map_types`. `Binder.mapCall` binds the
+   map functions (table entries after the struct ones); `m[k]` (a
+   `list_extract` on a map) and `map_contains` go through `mapLookup`,
+   which combines the key with the map's key type and casts the map when
+   its keys must widen. `eval.buildMap` builds every map (construction,
+   casts through `convertToMap`) and fails on NULL or repeated keys
+   (`execution`); lookups are linear. A Parquet `MAP` group of a primitive
+   key and value maps through `metadata.mapColumn` (`fields`: the key and
+   the value leaf, each with a list shape) and is read by
+   `scan.mapVector`, both leaves through `readLists`. The catalog file
+   parses `MAP(K, V)` (`catalog_file.parseMap`); the log tags maps 19.
    `DATE`, `TIME` and `TIMESTAMP` reuse the `i32`/`i64` layouts (days,
    microseconds), so they compare, sort, hash and join as integers; an
    `INTERVAL` (`types/interval.zig`: months, days, microseconds) has its

@@ -186,7 +186,7 @@ pub fn splitList(arena: std.mem.Allocator, s: []const u8) error{ InvalidText, Ou
     } else while (true) {
         skipBlanks(s, &i);
         if (i >= s.len) return error.InvalidText;
-        try out.append(arena, try elementText(arena, s, &i, ']'));
+        try out.append(arena, try elementText(arena, s, &i, ']', ']'));
         skipBlanks(s, &i);
         if (i >= s.len) return error.InvalidText;
         if (s[i] == ']') {
@@ -201,10 +201,11 @@ pub fn splitList(arena: std.mem.Allocator, s: []const u8) error{ InvalidText, Ou
     return out.items;
 }
 
-/// One element at `s[i.*]` (blanks skipped), ending before `,` or `end`:
-/// a quoted string without its quotes, a nested list or struct with its
-/// brackets, or unquoted text trimmed (`NULL` in any case is NULL).
-fn elementText(arena: std.mem.Allocator, s: []const u8, i: *usize, end: u8) error{ InvalidText, OutOfMemory }!ListElement {
+/// One element at `s[i.*]` (blanks skipped), ending before `,`, `end` or
+/// `also`: a quoted string without its quotes, a nested list, struct or
+/// map with its brackets, or unquoted text trimmed (`NULL` in any case is
+/// NULL).
+fn elementText(arena: std.mem.Allocator, s: []const u8, i: *usize, end: u8, also: u8) error{ InvalidText, OutOfMemory }!ListElement {
     switch (s[i.*]) {
         '\'' => return .{ .text = try quotedText(arena, s, i) },
         '[', '{' => {
@@ -215,7 +216,7 @@ fn elementText(arena: std.mem.Allocator, s: []const u8, i: *usize, end: u8) erro
         ',', ']', '}' => return error.InvalidText,
         else => {
             const start = i.*;
-            while (i.* < s.len and s[i.*] != ',' and s[i.*] != end) : (i.* += 1) {
+            while (i.* < s.len and s[i.*] != ',' and s[i.*] != end and s[i.*] != also) : (i.* += 1) {
                 if (s[i.*] == '[' or s[i.*] == '{' or s[i.*] == '\'') return error.InvalidText;
             }
             const t = std.mem.trim(u8, s[start..i.*], " \t\r\n");
@@ -279,7 +280,51 @@ pub fn splitStruct(arena: std.mem.Allocator, s: []const u8) error{ InvalidText, 
         i += 1;
         skipBlanks(s, &i);
         if (i >= s.len) return error.InvalidText;
-        try out.append(arena, .{ .key = key, .value = try elementText(arena, s, &i, '}') });
+        try out.append(arena, .{ .key = key, .value = try elementText(arena, s, &i, '}', '}') });
+        skipBlanks(s, &i);
+        if (i >= s.len) return error.InvalidText;
+        if (s[i] == '}') {
+            i += 1;
+            break;
+        }
+        if (s[i] != ',') return error.InvalidText;
+        i += 1;
+    }
+    skipBlanks(s, &i);
+    if (i != s.len) return error.InvalidText;
+    return out.items;
+}
+
+/// One entry of map text: its key and value as list elements.
+pub const MapEntry = struct {
+    key: ListElement,
+    value: ListElement,
+};
+
+/// Splits map text (`{'a'=1, b=NULL}`, the form "Map text" writes) into
+/// its entries (design D5 of maps): a key as a list element ending before
+/// `=`, a value as a list element. `{}` has no entries. Fails with
+/// `InvalidText` when the text is no map.
+pub fn splitMap(arena: std.mem.Allocator, s: []const u8) error{ InvalidText, OutOfMemory }![]MapEntry {
+    var i: usize = 0;
+    skipBlanks(s, &i);
+    if (i >= s.len or s[i] != '{') return error.InvalidText;
+    i += 1;
+    var out: std.ArrayList(MapEntry) = .empty;
+    skipBlanks(s, &i);
+    if (i < s.len and s[i] == '}') {
+        i += 1;
+    } else while (true) {
+        skipBlanks(s, &i);
+        if (i >= s.len) return error.InvalidText;
+        const key = try elementText(arena, s, &i, '}', '=');
+        if (key == .text and key.text.len == 0) return error.InvalidText;
+        skipBlanks(s, &i);
+        if (i >= s.len or s[i] != '=') return error.InvalidText;
+        i += 1;
+        skipBlanks(s, &i);
+        if (i >= s.len) return error.InvalidText;
+        try out.append(arena, .{ .key = key, .value = try elementText(arena, s, &i, '}', '}') });
         skipBlanks(s, &i);
         if (i >= s.len) return error.InvalidText;
         if (s[i] == '}') {
@@ -485,5 +530,27 @@ test "struct text" {
     try testing.expectEqual(0, (try splitStruct(a, "{ }")).len);
     for ([_][]const u8{ "", "{a}", "{a: 1", "{a: 1,}", "{a: 1} x", "{: 1}", "[a: 1]" }) |bad| {
         try testing.expectError(error.InvalidText, splitStruct(a, bad));
+    }
+}
+
+test "map text" {
+    // sql-types spec, "Map text" (design D5 of maps).
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const e = try splitMap(a, " { 'a=b' = 1, c = NULL, NULL = [1, 2], 'd' = {'x'=1}, 2='it''s' } ");
+    try testing.expectEqual(5, e.len);
+    try testing.expectEqualStrings("a=b", e[0].key.text);
+    try testing.expectEqualStrings("1", e[0].value.text);
+    try testing.expectEqualStrings("c", e[1].key.text);
+    try testing.expect(e[1].value == .null);
+    try testing.expect(e[2].key == .null);
+    try testing.expectEqualStrings("[1, 2]", e[2].value.text);
+    try testing.expectEqualStrings("{'x'=1}", e[3].value.text);
+    try testing.expectEqualStrings("2", e[4].key.text);
+    try testing.expectEqualStrings("it's", e[4].value.text);
+    try testing.expectEqual(0, (try splitMap(a, "{ }")).len);
+    for ([_][]const u8{ "", "{a}", "{a = 1", "{a = 1,}", "{a = 1} x", "{= 1}", "[a = 1]", "{a: 1}" }) |bad| {
+        try testing.expectError(error.InvalidText, splitMap(a, bad));
     }
 }

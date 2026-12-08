@@ -619,7 +619,7 @@ fn boundValue(bytes: []const u8, s: Column.Supported) ?types.Value {
             return .{ .decimal = v };
         },
         // List statistics describe the elements, not the lists.
-        .null, .added, .date, .time, .timestamp, .timestamptz, .interval, .uuid, .list, .@"struct" => return null,
+        .null, .added, .date, .time, .timestamp, .timestamptz, .interval, .uuid, .list, .@"struct", .map => return null,
     }
 }
 
@@ -955,7 +955,7 @@ fn mapField(a: std.mem.Allocator, r: *Reader, schema: []const SchemaElement, i: 
         if (rep == .repeated) return .{ .unsupported = "LIST<STRUCT>" };
         if (rep != .required and rep != .optional) return r.fail("invalid repetition");
         if (!isList(e)) {
-            if (isMap(e)) return .{ .unsupported = groupName(e) };
+            if (isMap(e)) return mapColumn(a, r, schema, i, rep == .optional, leaf, lists);
             // A struct (design D6 of structs).
             var next_leaf = leaf;
             return switch (try structField(a, r, schema, i, 0, &next_leaf, lists)) {
@@ -982,6 +982,61 @@ fn mapField(a: std.mem.Allocator, r: *Reader, schema: []const SchemaElement, i: 
 }
 
 const Mapped2 = union(enum) { supported: Column.Supported, unsupported: []const u8 };
+
+/// The `MAP` group at `i` (design D6 of maps): a repeated group of a
+/// `REQUIRED` primitive key and a primitive value, each read as the leaf
+/// of a list; `fields` holds the key and the value leaf, `list` the key's
+/// shape. Nested keys or values stay unsupported (`MAP<LIST>`, ...).
+fn mapColumn(a: std.mem.Allocator, r: *Reader, schema: []const SchemaElement, i: usize, optional: bool, leaf: u32, lists: ?*types.ListTypes) Error!@FieldType(Column, "kind") {
+    const g = schema[i];
+    if (g.num_children != 1 or i + 1 >= schema.len) return .{ .unsupported = "MAP" };
+    const kv = schema[i + 1];
+    if (kv.repetition != .repeated or kv.num_children != 2 or i + 2 >= schema.len) return .{ .unsupported = "MAP" };
+    const key_i = i + 2;
+    const key = schema[key_i];
+    if (key.num_children != 0) return .{ .unsupported = try std.fmt.allocPrint(a, "MAP<{s}>", .{groupName(key)}) };
+    if ((key.repetition orelse .required) != .required) return .{ .unsupported = "MAP" };
+    const value_i = key_i + 1;
+    if (value_i >= schema.len) return r.fail("the schema has fewer elements than it declares");
+    const value = schema[value_i];
+    const value_rep = value.repetition orelse .required;
+    if (value.num_children != 0) return .{ .unsupported = try std.fmt.allocPrint(a, "MAP<{s}>", .{groupName(value)}) };
+    if (value_rep == .repeated) return .{ .unsupported = "MAP<LIST>" };
+    if (value_rep != .required and value_rep != .optional) return r.fail("invalid repetition");
+    const key_physical = try leafType(r, key);
+    const value_physical = try leafType(r, value);
+    const kt = switch (try mapType(a, key, key_physical)) {
+        .sql => |t| t,
+        .unsupported => |name| return .{ .unsupported = try std.fmt.allocPrint(a, "MAP<{s}>", .{name}) },
+    };
+    const vt = switch (try mapType(a, value, value_physical)) {
+        .sql => |t| t,
+        .unsupported => |name| return .{ .unsupported = try std.fmt.allocPrint(a, "MAP<{s}>", .{name}) },
+    };
+    const def_present: u8 = @intFromBool(optional);
+    const present = try a.alloc(u8, 1);
+    present[0] = def_present;
+    const key_shape = try a.create(ListShape);
+    key_shape.* = .{ .present = present, .max_def = def_present + 1, .element_optional = false };
+    const value_optional = value_rep == .optional;
+    const value_shape = try a.create(ListShape);
+    value_shape.* = .{ .present = present, .max_def = def_present + 1 + @intFromBool(value_optional), .element_optional = value_optional };
+    const fields = try a.alloc(Column.Supported, 2);
+    fields[0] = supportedLeaf(key, key_physical, kt, false, leaf);
+    fields[0].list = key_shape;
+    fields[1] = supportedLeaf(value, value_physical, vt, value_optional, leaf + 1);
+    fields[1].list = value_shape;
+    return .{ .supported = .{
+        .type = try types.registry.mapOf(lists, a, kt, vt),
+        .physical = key_physical,
+        .type_length = 0,
+        .optional = optional,
+        .leaf = leaf,
+        .list = key_shape,
+        .max_def = def_present,
+        .fields = fields,
+    } };
+}
 
 /// The struct field (or column) at `i`, below a parent present at
 /// definition level `parent_def`; `leaf` is its first leaf index and
@@ -1669,7 +1724,14 @@ test "list columns: every form of the backward-compatibility rules" {
     try expectList(&.{ groupElement("l", .optional, 1, .list), groupElement("list", .repeated, 2, null), element("x", .int32, .required), element("y", .int32, .required) }, "LIST<STRUCT>", &.{}, 0, false);
     try expectList(&.{ groupElement("l", .optional, 1, .list), groupElement("list", .repeated, 1, null), groupElement("element", .optional, 1, .map), groupElement("key_value", .repeated, 1, null), element("key", .int32, .required) }, "LIST<MAP>", &.{}, 0, false);
     try expectList(&.{ groupElement("l", .repeated, 1, null), element("x", .int32, .required) }, "LIST<STRUCT>", &.{}, 0, false);
-    // A MAP column; malformed LIST groups; an unsupported leaf type.
+    // MAP columns (design D6 of maps): the key's list shape; nested keys
+    // or values, a missing value and optional keys stay unsupported.
+    try expectList(&.{ groupElement("m", .optional, 1, .map), groupElement("key_value", .repeated, 2, null), element("key", .int32, .required), element("value", .int64, .optional) }, "MAP(INTEGER, BIGINT)", &.{1}, 2, false);
+    try expectList(&.{ groupElement("m", .required, 1, .map), groupElement("map", .repeated, 2, null), element("key", .int64, .required), element("value", .double, .required) }, "MAP(BIGINT, DOUBLE)", &.{0}, 1, false);
+    try expectList(&.{ groupElement("m", .optional, 1, .map), groupElement("key_value", .repeated, 2, null), element("key", .int32, .required), groupElement("value", .optional, 1, .list), groupElement("list", .repeated, 1, null), element("element", .int32, .optional) }, "MAP<LIST>", &.{}, 0, false);
+    try expectList(&.{ groupElement("m", .optional, 1, .map), groupElement("key_value", .repeated, 2, null), groupElement("key", .required, 1, null), element("x", .int32, .required), element("value", .int32, .optional) }, "MAP<STRUCT>", &.{}, 0, false);
+    try expectList(&.{ groupElement("m", .optional, 1, .map), groupElement("key_value", .repeated, 2, null), element("key", .int32, .optional), element("value", .int32, .optional) }, "MAP", &.{}, 0, false);
+    // Malformed LIST groups; an unsupported leaf type.
     try expectList(&.{ groupElement("m", .optional, 1, .map), groupElement("key_value", .repeated, 1, null), element("key", .int32, .required) }, "MAP", &.{}, 0, false);
     try expectList(&.{ groupElement("l", .optional, 1, .list), groupElement("list", .optional, 1, null), element("element", .int32, .optional) }, "LIST", &.{}, 0, false);
     try expectList(&.{ groupElement("l", .optional, 1, .list), groupElement("list", .repeated, 1, null), element("element", .int32, .repeated) }, "LIST", &.{}, 0, false);

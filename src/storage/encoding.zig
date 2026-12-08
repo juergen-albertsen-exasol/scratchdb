@@ -75,6 +75,10 @@ pub const Encoder = struct {
                 try e.int(u8, dec.scale);
             },
             .list => |elem| try e.sqlType(elem.*),
+            .map => |m| {
+                try e.sqlType(m.key);
+                try e.sqlType(m.value);
+            },
             .@"struct" => |st| {
                 try e.int(u32, @intCast(st.fields.len));
                 for (st.fields) |f| {
@@ -173,6 +177,7 @@ pub const TypeTag = enum(u8) {
     uuid = 16,
     list = 17,
     @"struct" = 18,
+    map = 19,
 };
 
 fn tagOf(t: SqlType) ?TypeTag {
@@ -269,6 +274,12 @@ pub const Decoder = struct {
                 }
                 break :blk try lists.structOf(fields);
             },
+            .map => blk: {
+                if (depth >= max_list_depth) return error.Damaged;
+                const key = try d.sqlTypeAt(lists, depth + 1);
+                const value = try d.sqlTypeAt(lists, depth + 1);
+                break :blk try lists.mapOf(key, value);
+            },
             inline else => |t| @unionInit(SqlType, @tagName(t), {}),
         };
     }
@@ -323,7 +334,7 @@ pub const Decoder = struct {
                     offset.* = @intCast(total);
                     total += size;
                 }
-                const child = try d.column(a, t.list.*, @intCast(total));
+                const child = try d.column(a, t.elementType(), @intCast(total));
                 l.child.* = .{ .vector = child, .used = @intCast(total) };
             },
             .@"struct" => |fields| for (fields, t.@"struct".fields) |*f, field| {

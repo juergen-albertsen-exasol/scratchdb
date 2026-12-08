@@ -779,6 +779,7 @@ fn call(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []co
                 try out.set(ctx.arena, i, vector.structValue(vs, i));
             }
         },
+        .map_value, .map_from_entries, .map_extract_value, .map_contains, .map_keys, .map_values, .map_entries => try mapCall(ctx, e, f, args, input, rows, &out),
         .struct_extract => {
             const v = try eval(ctx, args[0], input, rows);
             const index: u32 = @intCast(args[1].kind.constant.int);
@@ -1282,6 +1283,7 @@ fn zoneCast(from: SqlType, to: SqlType) bool {
 fn convertValue(ctx: *const Context, x: Value, from: SqlType, to: SqlType) Error!Value {
     if (to == .list and !from.eql(to)) return convertToList(ctx, x, from, to);
     if (to == .@"struct" and !from.eql(to)) return convertToStruct(ctx, x, from, to);
+    if (to == .map and !from.eql(to)) return convertToMap(ctx, x, from, to);
     return types.value.convert(ctx.arena, x, from, to, ctx.tz) catch |err| castError(ctx, err, x, from, to);
 }
 
@@ -1348,6 +1350,148 @@ fn convertToStruct(ctx: *const Context, x: Value, from: SqlType, to: SqlType) Er
         try v.set(ctx.arena, 0, try convertValue(ctx, fv, source.fields[k].type, f.type));
     }
     return vector.structValue(fields, 0);
+}
+
+/// A map of type `t` from its keys and values (equally many), in their
+/// order: a NULL or repeated key is an `execution` error (design D3 of
+/// maps).
+fn buildMap(ctx: *const Context, t: SqlType, keys: []const Value, values: []const Value) Error!Value {
+    const m = t.map;
+    const n: u32 = @intCast(keys.len);
+    for (keys) |k| if (k == .null) return ctx.d.fail(.execution, "map keys cannot be NULL", .{});
+    if (n > 1) {
+        const idx = try ctx.arena.alloc(u32, n);
+        for (idx, 0..) |*x, k| x.* = @intCast(k);
+        const Sort = struct {
+            t: SqlType,
+            v: []const Value,
+            fn less(c: @This(), x: u32, y: u32) bool {
+                return types.value.order(c.t, c.v[x], c.v[y]) == .lt;
+            }
+        };
+        std.mem.sort(u32, idx, Sort{ .t = m.key, .v = keys }, Sort.less);
+        for (idx[1..], idx[0 .. n - 1]) |x, y| {
+            if (types.value.order(m.key, keys[x], keys[y]) == .eq) {
+                const shown = try types.value.toText(ctx.arena, keys[x], m.key, ctx.tz.zone);
+                return ctx.d.fail(.execution, "map keys must be unique: {s} appears twice", .{shown});
+            }
+        }
+    }
+    const child = try ctx.arena.create(Vector);
+    child.* = try Vector.init(ctx.arena, m.entry, n);
+    const fields = child.data.@"struct";
+    for (keys, values, 0..) |k, v, j| {
+        const at: u32 = @intCast(j);
+        child.setValid(at, true);
+        try fields[0].set(ctx.arena, at, k);
+        try fields[1].set(ctx.arena, at, v);
+    }
+    return vector.listValue(child, 0, n);
+}
+
+/// The entry of `key` (non-NULL, of the map's key type) in the map `l`.
+fn mapFind(t: *const types.sql_type.MapType, l: types.value.ListRef, key: Value) ?types.value.StructRef {
+    for (0..l.len) |k| {
+        const entry = l.element(@intCast(k)).@"struct";
+        if (types.value.order(t.key, entry.field(0), key) == .eq) return entry;
+    }
+    return null;
+}
+
+/// The map functions (design D3 and D5 of maps), row by row.
+fn mapCall(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []const *const bound.Expr, input: *const Batch, rows: Rows, out: *Vector) Error!void {
+    const a = ctx.arena;
+    const n = rows.count;
+    const vs = try a.alloc(Vector, args.len);
+    for (vs, args) |*v, arg| v.* = try eval(ctx, arg, input, rows);
+    for (0..n) |ii| {
+        const i: u32 = @intCast(ii);
+        switch (f) {
+            .map_value => {
+                if (vs.len == 0) {
+                    try out.set(a, i, try buildMap(ctx, e.type, &.{}, &.{}));
+                    continue;
+                }
+                const k = vs[0].get(i);
+                const v = vs[1].get(i);
+                if (k == .null or v == .null) continue;
+                if (k.list.len != v.list.len) {
+                    return ctx.d.fail(.execution, "function map needs as many keys as values, not {d} keys and {d} values", .{ k.list.len, v.list.len });
+                }
+                try out.set(a, i, try buildMap(ctx, e.type, try elementsOf(a, k.list), try elementsOf(a, v.list)));
+            },
+            .map_from_entries => {
+                const l = vs[0].get(i);
+                if (l == .null) continue;
+                const keys = try a.alloc(Value, l.list.len);
+                const values = try a.alloc(Value, l.list.len);
+                for (keys, values, 0..) |*k, *v, j| {
+                    const entry = l.list.element(@intCast(j));
+                    if (entry == .null) return ctx.d.fail(.execution, "map entries cannot be NULL", .{});
+                    k.* = entry.@"struct".field(0);
+                    v.* = entry.@"struct".field(1);
+                }
+                try out.set(a, i, try buildMap(ctx, e.type, keys, values));
+            },
+            .map_extract_value, .map_contains => {
+                const l = vs[0].get(i);
+                const key = vs[1].get(i);
+                if (l == .null or key == .null) continue;
+                const found = mapFind(args[0].type.map, l.list, key);
+                if (f == .map_contains) {
+                    try out.set(a, i, .{ .boolean = found != null });
+                } else if (found) |entry| try out.set(a, i, entry.field(1));
+            },
+            .map_keys, .map_values => {
+                const l = vs[0].get(i);
+                if (l == .null) continue;
+                const field: u32 = if (f == .map_keys) 0 else 1;
+                const values = try a.alloc(Value, l.list.len);
+                for (values, 0..) |*v, j| v.* = l.list.element(@intCast(j)).@"struct".field(field);
+                try vector.setListValues(out, a, i, values);
+            },
+            .map_entries => try out.set(a, i, vs[0].get(i)),
+            else => return ctx.d.fail(.internal, "{s} is no map function", .{@tagName(f)}),
+        }
+    }
+}
+
+/// A map (of another map type) or map text as a map of type `to`: keys
+/// and values converted, the map built again (design D5 of maps).
+fn convertToMap(ctx: *const Context, x: Value, from: SqlType, to: SqlType) Error!Value {
+    const m = to.map;
+    if (from == .varchar) {
+        const entries = types.value.mapTexts(ctx.arena, x.varchar, m, ctx.tz) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => castError(ctx, error.InvalidText, x, from, to),
+        };
+        const keys = try ctx.arena.alloc(Value, entries.len);
+        const values = try ctx.arena.alloc(Value, entries.len);
+        for (entries, keys, values) |entry, *k, *v| {
+            k.* = switch (entry.key) {
+                .null => .null,
+                .text => |t| try convertValue(ctx, .{ .varchar = t }, .varchar, m.key),
+            };
+            v.* = switch (entry.value) {
+                .null => .null,
+                .text => |t| try convertValue(ctx, .{ .varchar = t }, .varchar, m.value),
+            };
+        }
+        return buildMap(ctx, to, keys, values);
+    }
+    if (from != .map) return castError(ctx, error.InvalidText, x, from, to);
+    const source = from.map;
+    const l = x.list;
+    const keys = try ctx.arena.alloc(Value, l.len);
+    const values = try ctx.arena.alloc(Value, l.len);
+    for (keys, values, 0..) |*k, *v, j| {
+        const entry = l.element(@intCast(j)).@"struct";
+        const kx = entry.field(0);
+        const vx = entry.field(1);
+        k.* = if (kx == .null) .null else try convertValue(ctx, kx, source.key, m.key);
+        v.* = if (vx == .null) .null else try convertValue(ctx, vx, source.value, m.value);
+    }
+    return buildMap(ctx, to, keys, values);
 }
 
 /// A 1-based position, negative from the end, as an index into a list of

@@ -116,6 +116,8 @@ pub const TypeName = struct {
     list_depth: u8 = 0,
     /// `STRUCT(name type, ...)`: the fields (design D4 of structs).
     fields: []const TypeField = &.{},
+    /// `MAP(K, V)`: the key and value types (design D1 of maps).
+    map_types: ?*const [2]TypeName = null,
 };
 
 pub const TypeField = struct {

@@ -1,0 +1,33 @@
+# spec: openspec/specs/sql-types/spec.md — Map lookup and functions
+
+# Scenario: Lookups and functions
+query IITI??I?
+SELECT n, m['a'] AS a, map_extract_value(i, 2) AS b, m['zz'] AS c, map_keys(m) AS k, map_values(m) AS v, cardinality(m) AS e, map_contains(i, -1) AS d FROM 'testdata/maps.parquet' ORDER BY n
+----
+1 1 NULL NULL ['a', 'b'] [1, NULL] 2 false
+2 NULL NULL NULL NULL NULL NULL false
+3 NULL y NULL [] [] 0 true
+4 NULL NULL NULL ['c'] [3] 1 NULL
+
+# Scenario: Entries and NULL keys
+query ?TI?
+SELECT map_entries(MAP {'a': 1}) AS e, typeof(map_entries(MAP {'a': 1})) AS t, (MAP {'a': 1})[NULL] AS u, map_contains(MAP {'a': 1}, NULL) AS w
+----
+[{'key': 'a', 'value': 1}] STRUCT(key VARCHAR, value BIGINT)[] NULL NULL
+
+query ?
+SELECT map_from_entries(map_entries(i)) = i FROM 'testdata/maps.parquet' WHERE n = 3
+----
+true
+
+# Scenario: Key types
+query TT
+SELECT (MAP {1: 'x'})['1'] AS a, (MAP {1: 'x'})[1.0] AS b
+----
+x x
+
+statement error Error \[type\]:
+SELECT (MAP {'a': 1})[1]
+
+statement error Error \[type\]:
+SELECT map_keys([1])

@@ -86,9 +86,23 @@ pub fn writeText(w: *std.Io.Writer, v: Value, t: SqlType, zone: Zone) std.Io.Wri
         .double => |d| if (t.base() == .real) try text.writeFloat(f32, w, @floatCast(d)) else try text.writeDouble(w, d),
         .decimal => |d| if (t.base() == .uuid) try uuid.write(d, w) else try text.writeDecimal(w, d, t.base().decimal.scale),
         .varchar => |s| if (t.base() == .bytea) try text.writeBytea(w, s) else try w.writeAll(s),
-        .list => |l| try writeList(w, l, t.list.*, zone),
+        .list => |l| if (t == .map) try writeMap(w, l, t.map, zone) else try writeList(w, l, t.list.*, zone),
         .@"struct" => |st| try writeStruct(w, st, t.@"struct", zone),
     }
+}
+
+/// A map as `{key=value, ...}` (sql-types spec, "Map text"), keys and
+/// values as list elements (design D5 of maps).
+fn writeMap(w: *std.Io.Writer, l: ListRef, m: *const sql_type.MapType, zone: Zone) std.Io.Writer.Error!void {
+    try w.writeByte('{');
+    for (0..l.len) |i| {
+        if (i > 0) try w.writeAll(", ");
+        const entry = l.element(@intCast(i)).@"struct";
+        try writeElement(w, entry.field(0), m.key, zone);
+        try w.writeByte('=');
+        try writeElement(w, entry.field(1), m.value, zone);
+    }
+    try w.writeByte('}');
 }
 
 /// A struct as its literal (sql-types spec, "Struct text"): `{'name':
@@ -118,7 +132,7 @@ fn writeQuoted(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
 /// lists and structs as their text; anything else quoted.
 fn writeElement(w: *std.Io.Writer, e: Value, t: SqlType, zone: Zone) std.Io.Writer.Error!void {
     const quoted = switch (t.family()) {
-        .numeric, .boolean, .list, .@"struct", .null => false,
+        .numeric, .boolean, .list, .@"struct", .map, .null => false,
         else => true,
     };
     if (e == .null) {
@@ -179,7 +193,8 @@ pub fn order(t: SqlType, x: Value, y: Value) std.math.Order {
         .double => |d| orderDouble(d, y.double),
         .varchar => |v| std.mem.order(u8, v, y.varchar),
         .interval => |i| interval.compare(i, y.interval),
-        .list => |l| orderLists(t.list.*, l, y.list),
+        // A map as the list of its entries (design D2 of maps).
+        .list => |l| orderLists(t.elementType(), l, y.list),
         .@"struct" => |st| orderStructs(t.@"struct", st, y.@"struct"),
     };
 }
@@ -236,6 +251,7 @@ fn checkElementText(arena: std.mem.Allocator, s: []const u8, t: SqlType, tz: tim
     switch (t) {
         .list => try checkListText(arena, s, t, tz),
         .@"struct" => _ = try structFields(arena, s, t.@"struct", tz),
+        .map => _ = try mapTexts(arena, s, t.map, tz),
         else => _ = try convert(arena, .{ .varchar = s }, .varchar, t, tz),
     }
 }
@@ -269,6 +285,22 @@ pub fn structFields(arena: std.mem.Allocator, s: []const u8, t: *const sql_type.
     return out;
 }
 
+/// Map text split into its entries (sql-types spec, "Map type names and
+/// casts"), every key's and value's text checked as `checkListText`
+/// checks elements. NULL and repeated keys are not checked here: they are
+/// `execution` errors when the map is built (design D3 of maps).
+pub fn mapTexts(arena: std.mem.Allocator, s: []const u8, m: *const sql_type.MapType, tz: timezone.Context) Error![]text.MapEntry {
+    const entries = text.splitMap(arena, s) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidText => error.InvalidText,
+    };
+    for (entries) |e| {
+        if (e.key == .text) try checkElementText(arena, e.key.text, m.key, tz);
+        if (e.value == .text) try checkElementText(arena, e.value.text, m.value, tz);
+    }
+    return entries;
+}
+
 /// Whether `CAST` from `from` to `to` exists: between all core types but
 /// the date and time types, which convert only to and from `VARCHAR`,
 /// `DATE` ↔ `TIMESTAMP`, `TIMESTAMP` → `TIME`, `DATE`/`TIMESTAMP` ↔
@@ -282,6 +314,12 @@ pub fn castable(from: SqlType, to: SqlType) bool {
     if (from == .list or to == .list) {
         if (to == .varchar or from == .varchar) return true;
         return from == .list and to == .list and castable(from.list.*, to.list.*);
+    }
+    // Maps likewise; between map types whose keys and values convert
+    // (design D5 of maps).
+    if (from == .map or to == .map) {
+        if (to == .varchar or from == .varchar) return true;
+        return from == .map and to == .map and castable(from.map.key, to.map.key) and castable(from.map.value, to.map.value);
     }
     // Structs likewise; between struct types with the same field names,
     // matched by name (design D5 of structs).
@@ -367,7 +405,7 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType, t
     switch (to) {
         .null => return .null,
         .added => return error.OutOfRange,
-        .list, .@"struct" => return error.InvalidText,
+        .list, .@"struct", .map => return error.InvalidText,
         .varchar => return .{ .varchar = try toText(arena, v, from, tz.zone) },
         .bytea => return .{ .varchar = text.parseBytea(arena, v.varchar) catch |err| return switch (err) {
             error.InvalidText => error.InvalidText,

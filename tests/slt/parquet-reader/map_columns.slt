@@ -1,0 +1,41 @@
+# spec: openspec/specs/parquet-reader/spec.md — Parquet map columns
+
+# Scenario: Map columns
+query I??
+SELECT n, m, i FROM 'testdata/maps.parquet' ORDER BY n
+----
+1 {'a'=1, 'b'=NULL} {1='x'}
+2 NULL {}
+3 {} {2='y', -1='it''s'}
+4 {'c'=3} NULL
+
+# Scenario: Lookups in filters
+query I
+SELECT n FROM 'testdata/maps.parquet' WHERE m['a'] = 1
+----
+1
+
+query I
+SELECT n FROM 'testdata/maps.parquet' WHERE cardinality(i) = 0
+----
+2
+
+# Scenario: Maps with nested values stay unsupported
+statement error Error \[binding\]: .*mn.*MAP<LIST>
+SELECT mn FROM 'testdata/maps.parquet'
+
+query I
+SELECT count(*) FROM 'testdata/maps.parquet'
+----
+4
+
+# Scenario: Maps over many pages
+query IRIR
+SELECT count(m) AS c, sum(cardinality(m)) AS e, count(m['k1']) AS k, sum(m['k2']) AS s FROM 'testdata/maps_long.parquet'
+----
+4545 6817 1948 2439026
+
+query IRIR
+SELECT count(m) AS c, sum(cardinality(m)) AS e, count(m['k1']) AS k, sum(m['k2']) AS s FROM 'testdata/maps_long_v2.parquet'
+----
+4545 6817 1948 2439026

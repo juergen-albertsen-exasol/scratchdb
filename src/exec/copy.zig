@@ -63,7 +63,7 @@ pub fn writeType(t: SqlType) parquet.writer.WriteType {
         .real => .float,
         .double => .double,
         .decimal => |dec| .{ .decimal = .{ .precision = dec.precision, .scale = dec.scale } },
-        .null, .varchar, .list, .@"struct", .added => .string,
+        .null, .varchar, .list, .@"struct", .map, .added => .string,
         .bytea => .binary,
         .date => .date,
         .time => .time_us,
@@ -155,7 +155,19 @@ const Sink = struct {
 fn jsonValue(a: std.mem.Allocator, w: *std.Io.Writer, v: Value, t: SqlType, zone: types.Zone) (std.Io.Writer.Error || error{OutOfMemory})!void {
     switch (v) {
         .null => try w.writeAll("null"),
-        .list => |l| {
+        // A map as an object named by its keys' text (design D7 of maps).
+        .list => |l| if (t.base() == .map) {
+            const m = t.base().map;
+            try w.writeByte('{');
+            for (0..l.len) |i| {
+                if (i > 0) try w.writeByte(',');
+                const entry = l.element(@intCast(i)).@"struct";
+                try types.text_formats.writeJsonString(w, try types.value.toText(a, entry.field(0), m.key, zone));
+                try w.writeByte(':');
+                try jsonValue(a, w, entry.field(1), m.value, zone);
+            }
+            try w.writeByte('}');
+        } else {
             try w.writeByte('[');
             for (0..l.len) |i| {
                 if (i > 0) try w.writeByte(',');
@@ -212,7 +224,7 @@ pub fn appendParquet(p: *parquet.Writer, ci: usize, t: SqlType, v: Value, d: *Di
                 try p.appendI64(ci, @intCast(raw));
             } else try p.appendI128(ci, raw);
         },
-        .null, .varchar, .bytea, .list, .@"struct", .added => try p.appendBytes(ci, v.varchar),
+        .null, .varchar, .bytea, .list, .@"struct", .map, .added => try p.appendBytes(ci, v.varchar),
         .uuid => try p.appendFixed(ci, &types.uuid.toBytes(v.decimal)),
         .interval => {
             const iv = v.interval;

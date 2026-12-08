@@ -1,0 +1,7 @@
+# spec: openspec/specs/sql-types/spec.md — Map text
+
+# Scenario: Maps as text
+query TTT
+SELECT CAST(MAP {'a': [1, NULL], 'it''s': NULL} AS VARCHAR) AS t, CAST(MAP {DATE '2024-01-15': {'x': 'y'}} AS VARCHAR) AS u, CAST(map() AS VARCHAR) AS v
+----
+{'a'=[1, NULL], 'it''s'=NULL} {'2024-01-15'={'x': 'y'}} {}

@@ -252,6 +252,8 @@ fn assignable(from: SqlType, to: SqlType) bool {
     // A list to a list whose elements it assigns to (design D4 of
     // list-values), and to `VARCHAR`.
     if (from == .list and to == .list) return assignable(from.list.*, to.list.*);
+    // Maps likewise, keys and values (design D5 of maps).
+    if (from == .map and to == .map) return assignable(from.map.key, to.map.key) and assignable(from.map.value, to.map.value);
     // Structs likewise, field by field by name (design D5 of structs).
     if (from == .@"struct" and to == .@"struct") {
         if (!types.value.castable(from, to)) return false;
@@ -332,6 +334,7 @@ pub fn bindCopy(arena: std.mem.Allocator, env: Env, text: []const u8, c: ast.Cop
     if (format == .parquet) for (top.columns) |col| {
         if (col.type == .list) return d.failHint(.type, "list column \"{s}\" cannot be written to Parquet yet", .{col.name}, "write it to JSON, or CAST it to VARCHAR", .{});
         if (col.type == .@"struct") return d.failHint(.type, "struct column \"{s}\" cannot be written to Parquet yet", .{col.name}, "write it to JSON, or CAST it to VARCHAR", .{});
+        if (col.type == .map) return d.failHint(.type, "map column \"{s}\" cannot be written to Parquet yet", .{col.name}, "write it to JSON, or CAST it to VARCHAR", .{});
     };
     return .{
         .plan = .{ .query = top, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = b.text },
@@ -1217,7 +1220,12 @@ const Binder = struct {
 
     fn typeOf(b: *Binder, tn: ast.TypeName) Error!SqlType {
         const registry = b.env.types orelse &no_added_types;
-        var t = if (tn.fields.len > 0) try b.structType(tn) else try registry.lookup(tn.name, tn.params, b.spanText(tn.span), b.d);
+        var t = if (tn.fields.len > 0)
+            try b.structType(tn)
+        else if (tn.map_types) |kv|
+            try types.registry.mapOf(b.env.lists, b.arena, try b.typeOf(kv[0]), try b.typeOf(kv[1]))
+        else
+            try registry.lookup(tn.name, tn.params, b.spanText(tn.span), b.d);
         // `T[]`, `T[][]`, ... (design D3 of list-values).
         for (0..tn.list_depth) |_| t = try b.listOf(t);
         return t;
@@ -4581,6 +4589,13 @@ const Binder = struct {
             const text_value = try b.constant(.varchar, .{ .varchar = s }, e.span);
             return b.newExpr(.{ .type = target, .span = e.span, .kind = .{ .cast = text_value } });
         }
+        if (target == .map and e.kind == .constant and e.kind.constant == .varchar) {
+            // Map text likewise (design D5 of maps).
+            const s = e.kind.constant.varchar;
+            _ = types.value.mapTexts(b.arena, s, target.map, b.env.tz()) catch |err| return b.literalError(s, target, err);
+            const text_value = try b.constant(.varchar, .{ .varchar = s }, e.span);
+            return b.newExpr(.{ .type = target, .span = e.span, .kind = .{ .cast = text_value } });
+        }
         if (target == .@"struct" and e.kind == .constant and e.kind.constant == .varchar) {
             // Struct text likewise (design D5 of structs).
             const s = e.kind.constant.varchar;
@@ -4854,6 +4869,7 @@ const Binder = struct {
     /// `concat` and `concat_ws` with a list argument fail with `type`.
     fn refuseList(b: *Binder, t: SqlType, what: []const u8, span: ast.Span) Error!void {
         if (t == .@"struct") return b.d.failHint(.type, "{s} {f} values is not supported: {s}", .{ what, t, b.spanText(span) }, "cast the struct to VARCHAR", .{});
+        if (t == .map) return b.d.failHint(.type, "{s} {f} values is not supported: {s}", .{ what, t, b.spanText(span) }, "cast the map to VARCHAR", .{});
         if (t != .list) return;
         return b.d.failHint(.type, "{s} {f} values is not supported: {s}", .{ what, t, b.spanText(span) }, "use list_concat to join lists, or cast the list to VARCHAR", .{});
     }
@@ -4939,7 +4955,7 @@ const Binder = struct {
                 };
                 const prefix_span = parts[0].span.join(parts[k - 1].span);
                 if (b.columnRef(prefix, scope, prefix_span)) |e| {
-                    if (e.type == .@"struct") {
+                    if (e.type == .@"struct" or e.type == .map) {
                         var cur = e;
                         for (parts[k..n]) |part| cur = try b.fieldOf(cur, part.value, parts[0].span.join(part.span));
                         return cur;
@@ -4972,9 +4988,9 @@ const Binder = struct {
     }
 
     fn concat(b: *Binder, left_in: *const bound.Expr, right_in: *const bound.Expr, span: ast.Span) Error!*const bound.Expr {
-        if (left_in.type == .@"struct" or right_in.type == .@"struct") {
-            const st = if (left_in.type == .@"struct") left_in else right_in;
-            return b.d.failHint(.type, "operator || cannot concatenate {f} values: {s}", .{ st.type, b.spanText(span) }, "cast the struct to VARCHAR", .{});
+        if (left_in.type == .@"struct" or right_in.type == .@"struct" or left_in.type == .map or right_in.type == .map) {
+            const st = if (left_in.type == .@"struct" or left_in.type == .map) left_in else right_in;
+            return b.d.failHint(.type, "operator || cannot concatenate {f} values: {s}", .{ st.type, b.spanText(span) }, "cast the value to VARCHAR", .{});
         }
         // Two lists (a NULL next to one counts as one): `list_concat`,
         // NULL when either is (design D2 of list-functions).
@@ -5248,6 +5264,13 @@ const Binder = struct {
             .{ .name = "struct_pack", .f = .struct_pack, .min = 1, .max = 255 },
             .{ .name = "row", .f = .struct_pack, .min = 1, .max = 255 },
             .{ .name = "struct_extract", .f = .struct_extract, .min = 2, .max = 2 },
+            .{ .name = "map", .f = .map_value, .min = 0, .max = 2 },
+            .{ .name = "map_from_entries", .f = .map_from_entries, .min = 1, .max = 1 },
+            .{ .name = "map_extract_value", .f = .map_extract_value, .min = 2, .max = 2 },
+            .{ .name = "map_contains", .f = .map_contains, .min = 2, .max = 2 },
+            .{ .name = "map_keys", .f = .map_keys, .min = 1, .max = 1 },
+            .{ .name = "map_values", .f = .map_values, .min = 1, .max = 1 },
+            .{ .name = "map_entries", .f = .map_entries, .min = 1, .max = 1 },
         };
         comptime {
             // One list of built-in names: extensions may not take them.
@@ -5303,6 +5326,7 @@ const Binder = struct {
         };
         switch (f) {
             .list_value, .list_extract, .list_slice, .list_length, .list_concat, .list_append, .list_prepend, .list_contains, .list_position, .list_has_any, .list_has_all, .list_distinct, .list_unique, .list_sort, .list_reverse, .flatten, .array_to_string, .string_to_array, .list_aggregate => return b.listCall(f, k.name, args, span),
+            .map_value, .map_from_entries, .map_extract_value, .map_contains, .map_keys, .map_values, .map_entries => return b.mapCall(f, k.name, args, span),
             .upper, .lower, .length, .octet_length => {
                 // `length` and `octet_length` also count the bytes of a `BYTEA`.
                 const bytes = (f == .length or f == .octet_length) and args[0].type == .bytea;
@@ -5564,6 +5588,76 @@ const Binder = struct {
         return b.coerce(a, .bigint);
     }
 
+    /// A map argument of `name`: NULL as `MAP(NULL, NULL)`, anything
+    /// else that is no map a `type` error.
+    fn mapArgument(b: *Binder, a: *const bound.Expr, name: []const u8) Error!*const bound.Expr {
+        if (a.type == .null and !a.untyped) return b.coerce(a, try types.registry.mapOf(b.env.lists, b.arena, .null, .null));
+        if (a.type != .map or a.untyped) {
+            return b.d.fail(.type, "function {s} needs a map argument, not {f}: {s}", .{ name, if (a.untyped) SqlType.varchar else a.type, b.spanText(a.span) });
+        }
+        return a;
+    }
+
+    /// `m[k]`, `map_extract_value` and `map_contains` (design D5 of
+    /// maps): the key and the map's keys combine to one type, the map
+    /// converted when its keys need it.
+    fn mapLookup(b: *Binder, f: bound.Function, name: []const u8, args: []*const bound.Expr, span: ast.Span) Error!*const bound.Expr {
+        args[0] = try b.mapArgument(args[0], name);
+        const m = args[0].type.map;
+        var x = args[1];
+        if (x.untyped and m.key != .null) x = try b.adaptTo(x, m.key);
+        if (x.untyped) x = try b.coerce(x, .varchar);
+        const common = (try b.commonType(m.key, x.type)) orelse
+            return b.d.failHint(.type, "function {s} cannot look up a {f} key in a {f}", .{ name, x.type, args[0].type }, "convert the key with CAST", .{});
+        if (!common.eql(m.key)) args[0] = try b.coerce(args[0], try types.registry.mapOf(b.env.lists, b.arena, common, m.value));
+        args[1] = try b.coerce(x, common);
+        const t: SqlType = if (f == .map_contains) .boolean else m.value;
+        return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+    }
+
+    /// The map functions (design D3 and D5 of maps).
+    fn mapCall(b: *Binder, f: bound.Function, name: []const u8, args: []*const bound.Expr, span: ast.Span) Error!*const bound.Expr {
+        switch (f) {
+            .map_value => {
+                if (args.len == 1) return b.d.fail(.binding, "function map takes 0 or 2 arguments", .{});
+                if (args.len == 0) {
+                    const t = try types.registry.mapOf(b.env.lists, b.arena, .null, .null);
+                    return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+                }
+                for (args) |*a| a.* = try b.listArgument(a.*, name);
+                const t = try types.registry.mapOf(b.env.lists, b.arena, args[0].type.list.*, args[1].type.list.*);
+                return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+            },
+            .map_from_entries => {
+                const a = try b.listArgument(args[0], name);
+                const element = a.type.list.*;
+                if (element == .null) {
+                    const t = try types.registry.mapOf(b.env.lists, b.arena, .null, .null);
+                    return b.constant(t, .null, span);
+                }
+                if (element != .@"struct" or element.@"struct".fields.len != 2) {
+                    return b.d.fail(.type, "function {s} needs a list of structs with two fields, not {f}: {s}", .{ name, a.type, b.spanText(a.span) });
+                }
+                const fields = element.@"struct".fields;
+                const t = try types.registry.mapOf(b.env.lists, b.arena, fields[0].type, fields[1].type);
+                args[0] = a;
+                return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+            },
+            .map_extract_value, .map_contains => return b.mapLookup(f, name, args, span),
+            .map_keys, .map_values, .map_entries => {
+                args[0] = try b.mapArgument(args[0], name);
+                const m = args[0].type.map;
+                const t = try b.listOf(switch (f) {
+                    .map_keys => m.key,
+                    .map_values => m.value,
+                    else => m.entry,
+                });
+                return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+            },
+            else => return b.d.fail(.internal, "function {s} is no map function", .{name}),
+        }
+    }
+
     fn listCall(b: *Binder, f: bound.Function, name: []const u8, args: []*const bound.Expr, span: ast.Span) Error!*const bound.Expr {
         switch (f) {
             .list_value => {
@@ -5574,6 +5668,7 @@ const Binder = struct {
             .list_extract => {
                 // `s['name']`: a struct's field (design D4 of structs).
                 if (args[0].type == .@"struct") return b.fieldByText(args[0], args[1], name, span);
+                if (args[0].type == .map) return b.mapLookup(.map_extract_value, name, args, span);
                 args[0] = try b.listArgument(args[0], name);
                 args[1] = try b.bigintArgument(args[1], name, "position");
                 return b.newExpr(.{ .type = args[0].type.list.*, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
@@ -5585,6 +5680,8 @@ const Binder = struct {
                 return b.newExpr(.{ .type = args[0].type, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
             },
             .list_length => {
+                // `cardinality(m)`: a map's entries (design D5 of maps).
+                if (args[0].type == .map and std.mem.eql(u8, name, "cardinality")) return b.newExpr(.{ .type = .bigint, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
                 args[0] = try b.listArgument(args[0], name);
                 if (args.len > 1) args[1] = try b.bigintArgument(args[1], name, "dimension");
                 return b.newExpr(.{ .type = .bigint, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
