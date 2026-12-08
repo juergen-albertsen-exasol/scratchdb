@@ -10,8 +10,7 @@ through SQL as the reference `sql-admin` spec makes bootstrap settings
 readable. PostgreSQL shows `data_directory` (from documentation)
 and MySQL `@@datadir` (from documentation); DuckDB lists database paths in
 `duckdb_databases()` (from documentation). The name follows the option, as
-the config file key `data_dir` does (`ROADMAP.md`, "Config file for
-bootstrap settings"). The name SHALL match case-insensitively.
+the config file key `data_dir` does (see "Config file"). The name SHALL match case-insensitively.
 - `SHOW data_dir` SHALL return one row with the `VARCHAR` columns `name`
   and `value`: `('data_dir', <path>)`;
 - `current_setting('data_dir')` SHALL return the path as `VARCHAR`;

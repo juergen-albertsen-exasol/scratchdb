@@ -1,6 +1,6 @@
 //! Session layer: `Database`, `Session`, `Result`, error categories and
 //! diagnostics, the accounting allocator, the extension loader, session
-//! settings (`SET`, `SHOW`, `RESET`), catalogs (the main one and the
+//! settings (`SET`, `SHOW`, `RESET`) and the config file, catalogs (the main one and the
 //! attached data directories), transactions (snapshot isolation over the
 //! catalogs' snapshots, one statement at a time per database),
 //! the operating system's time zone. Every interface goes through it.
@@ -9,6 +9,7 @@
 pub const accounting = @import("session/accounting.zig");
 pub const extensions = @import("session/extensions.zig");
 pub const settings = @import("session/settings.zig");
+pub const config = @import("session/config.zig");
 pub const local_zone = @import("session/local_zone.zig");
 pub const transaction = @import("session/transaction.zig");
 pub const catalogs = @import("session/catalogs.zig");
@@ -28,6 +29,7 @@ test {
     _ = accounting;
     _ = extensions;
     _ = settings;
+    _ = config;
     _ = local_zone;
     _ = transaction;
     _ = catalogs;

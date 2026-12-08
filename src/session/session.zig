@@ -20,6 +20,7 @@ const storage = @import("../storage.zig");
 const AccountingAllocator = @import("accounting.zig").AccountingAllocator;
 const Extensions = @import("extensions.zig").Extensions;
 pub const settings = @import("settings.zig");
+pub const config = @import("config.zig");
 const transaction_mod = @import("transaction.zig");
 const Transaction = transaction_mod.Transaction;
 const Part = transaction_mod.Part;
@@ -60,8 +61,16 @@ pub const Database = struct {
     /// restored from the data directory at opening.
     globals: settings.Globals = .{},
     /// Where `data_dir` came from (the CLI says when from the
-    /// environment).
+    /// environment or the config file).
     data_dir_source: settings.Source = .command_line,
+    /// The config file's values (design D4 of config-file), set by
+    /// `loadConfig`.
+    file: settings.Globals = .{},
+    /// The absolute path of the config file read, owned.
+    config_path: ?[]u8 = null,
+    config_source: settings.Source = .default,
+    /// The data directory the config file names (absolute), owned.
+    config_data_dir: ?[]u8 = null,
     /// The main catalog `scratchdb` (design D5 of attach): its last
     /// committed snapshot (design D1 of transactions; schemas with their
     /// tables and views, through the accounting allocator; shared by all
@@ -140,9 +149,27 @@ pub const Database = struct {
         }
     }
 
+    /// Reads the config file `path` (design D3 and D6 of config-file):
+    /// before `openDirectory` and any session. Its values become the
+    /// defaults' overrides, its `data_dir` `config_data_dir`; a missing
+    /// file of `origin` `data_dir` is none.
+    pub fn loadConfig(db: *Database, path: []const u8, origin: config.Origin, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+        std.debug.assert(db.config_path == null and db.main.directory == null and db.sessions.load(.monotonic) == 0);
+        const gpa = db.allocator();
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const loaded = try config.read(arena.allocator(), db.io, &db.zones, path, origin, d) orelse return;
+        const owned_path = try gpa.dupe(u8, loaded.path);
+        errdefer gpa.free(owned_path);
+        db.config_data_dir = if (loaded.data_dir) |dir| try gpa.dupe(u8, dir) else null;
+        db.config_path = owned_path;
+        db.config_source = origin.source();
+        db.file = loaded.values;
+    }
+
     /// The settings as a session sees them.
     fn view(db: *const Database, own: *const settings.Settings) settings.View {
-        return .{ .own = own, .globals = &db.globals, .defaults = &db.defaults, .data_dir = db.dataDir(), .data_dir_source = db.data_dir_source };
+        return .{ .own = own, .globals = &db.globals, .file = &db.file, .defaults = &db.defaults, .data_dir = db.dataDir(), .data_dir_source = db.data_dir_source, .config_file = db.config_path, .config_source = db.config_source };
     }
 
     /// `SET GLOBAL` or `RESET GLOBAL`: saved first with a data directory
@@ -177,6 +204,8 @@ pub const Database = struct {
         db.zones.deinit();
         db.lists.deinit();
         db.brotli.deinit();
+        if (db.config_path) |p| gpa.free(p);
+        if (db.config_data_dir) |p| gpa.free(p);
         db.* = undefined;
     }
 
@@ -2385,6 +2414,182 @@ test "Global values are per database" {
     try expectText(&b, "SELECT current_setting('checkpoint_threshold')", "16.0 MiB");
     try expectText(&b, "SELECT current_setting('TimeZone')", "UTC");
     try expectText(&a, "SELECT current_setting('TimeZone')", "Asia/Tokyo");
+}
+
+// The config file (sql-admin spec, "Config file", "Config file setting";
+// design D2 to D5 of config-file).
+
+/// A temporary directory for config files.
+const ConfigDir = struct {
+    tmp: testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+
+    fn init() ConfigDir {
+        return .{ .tmp = testing.tmpDir(.{}), .arena_state = .init(testing.allocator) };
+    }
+
+    fn deinit(c: *ConfigDir) void {
+        c.arena_state.deinit();
+        c.tmp.cleanup();
+    }
+
+    /// Writes `text` to `name` and returns its path.
+    fn write(c: *ConfigDir, name: []const u8, text: []const u8) ![]const u8 {
+        try c.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = text });
+        return c.path(name);
+    }
+
+    fn path(c: *ConfigDir, name: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(c.arena_state.allocator(), ".zig-cache/tmp/{s}/{s}", .{ c.tmp.sub_path, name });
+    }
+
+    /// Loading `text` fails with `category`, a message containing every
+    /// fragment and, if given, the hint.
+    fn expectFailure(c: *ConfigDir, text: []const u8, category: Category, fragments: []const []const u8, hint: ?[]const u8) !void {
+        const file = try c.write("v.toml", text);
+        var db = Database.init(testing.allocator, testing.io, .{});
+        defer db.deinit();
+        var d: types.Diagnostic = .{ .arena = c.arena_state.allocator() };
+        try testing.expectError(error.Sql, db.loadConfig(file, .command_line, &d));
+        var ok = d.category == category;
+        for (fragments) |f| ok = ok and std.mem.indexOf(u8, d.message, f) != null;
+        if (hint) |h| ok = ok and d.hint != null and std.mem.eql(u8, d.hint.?, h);
+        if (!ok) {
+            std.debug.print("{s}\n=> [{s}] {s} (hint: {?s})\n", .{ text, @tagName(d.category), d.message, d.hint });
+            return error.TestUnexpectedResult;
+        }
+        try testing.expect(db.config_path == null);
+    }
+};
+
+fn loadConfigOk(db: *Database, file: []const u8, origin: config.Origin) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var d: types.Diagnostic = .{ .arena = arena_state.allocator() };
+    db.loadConfig(file, origin, &d) catch |err| {
+        std.debug.print("{s}\n", .{d.message});
+        return err;
+    };
+}
+
+test "Defaults from the file; SET GLOBAL overrides it, RESET GLOBAL returns to it" {
+    var c = ConfigDir.init();
+    defer c.deinit();
+    const file = try c.write("a.toml", "# defaults\ncheckpoint_threshold = \"64MiB\"\nTimeZone = 'Asia/Tokyo'\n");
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    try loadConfigOk(&db, file, .command_line);
+    try testing.expect(std.fs.path.isAbsolute(db.config_path.?));
+    try testing.expect(std.mem.endsWith(u8, db.config_path.?, "/a.toml"));
+    var s = db.session();
+    defer s.deinit();
+    try expectText(&s, "SELECT string_agg(name || ' ' || value || ' ' || source, ', ' ORDER BY lower(name)) FROM information_schema.settings WHERE name IN ('checkpoint_threshold', 'TimeZone')", "checkpoint_threshold 64.0 MiB config file, TimeZone Asia/Tokyo config file");
+    try expectText(&s, "SELECT count(*) FROM information_schema.settings WHERE source_file = current_setting('config_file')", "2");
+    try expectText(&s, "SELECT source FROM information_schema.settings WHERE name = 'config_file'", "command line");
+    try expectText(&s, "SELECT source_file IS NULL FROM information_schema.settings WHERE name = 'config_file'", "true");
+    try expectOk(&s, "SET GLOBAL checkpoint_threshold = '1MiB'");
+    try expectText(&s, "SELECT current_setting('checkpoint_threshold')", "1.0 MiB");
+    try expectOk(&s, "RESET GLOBAL checkpoint_threshold");
+    try expectText(&s, "SELECT current_setting('checkpoint_threshold')", "64.0 MiB");
+    // A session's own zone over the file's.
+    try expectOk(&s, "SET TimeZone = 'UTC'");
+    try expectText(&s, "SELECT source FROM information_schema.settings WHERE name = 'TimeZone'", "SET");
+    try expectOk(&s, "RESET TimeZone");
+    try expectText(&s, "SELECT current_setting('TimeZone')", "Asia/Tokyo");
+    try expectFailure(&s, "SET GLOBAL config_file = 'x.toml'", .binding, "--config");
+}
+
+test "A saved value overrides the file after a restart" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var c = ConfigDir.init();
+    defer c.deinit();
+    const file = try c.write("a.toml", "checkpoint_threshold = \"64MiB\"\n");
+    {
+        var db = Database.init(testing.allocator, testing.io, .{});
+        defer db.deinit();
+        try loadConfigOk(&db, file, .environment);
+        try t.open(&db);
+        var s = db.session();
+        defer s.deinit();
+        try expectOk(&s, "SET GLOBAL checkpoint_threshold = '1MiB'");
+    }
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    try loadConfigOk(&db, file, .environment);
+    try t.open(&db);
+    var s = db.session();
+    defer s.deinit();
+    try expectText(&s, "SELECT value || ' ' || source FROM information_schema.settings WHERE name = 'checkpoint_threshold'", "1.0 MiB SET GLOBAL");
+    try expectText(&s, "SELECT source FROM information_schema.settings WHERE name = 'config_file'", "environment");
+}
+
+test "The data directory's file; data_dir relative to a named file" {
+    var c = ConfigDir.init();
+    defer c.deinit();
+    {
+        const file = try c.write("c.toml", "data_dir = \"sub/db\"\n");
+        var db = Database.init(testing.allocator, testing.io, .{});
+        defer db.deinit();
+        try loadConfigOk(&db, file, .command_line);
+        const dir = db.config_data_dir.?;
+        try testing.expect(std.fs.path.isAbsolute(dir));
+        try testing.expect(std.mem.endsWith(u8, dir, try std.fmt.allocPrint(c.arena_state.allocator(), "/{s}/sub/db", .{c.tmp.sub_path})));
+    }
+    {
+        // A missing file of the data directory is none.
+        var db = Database.init(testing.allocator, testing.io, .{});
+        defer db.deinit();
+        try loadConfigOk(&db, try c.path("none.toml"), .data_dir);
+        try testing.expect(db.config_path == null);
+    }
+    {
+        const file = try c.write("scratchdb.toml", "TimeZone = \"Asia/Tokyo\"\n");
+        var db = Database.init(testing.allocator, testing.io, .{});
+        defer db.deinit();
+        try loadConfigOk(&db, file, .data_dir);
+        var s = db.session();
+        defer s.deinit();
+        try expectText(&s, "SELECT current_setting('TimeZone')", "Asia/Tokyo");
+        try expectText(&s, "SELECT source FROM information_schema.settings WHERE name = 'config_file'", "default");
+    }
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var d: types.Diagnostic = .{ .arena = c.arena_state.allocator() };
+    try testing.expectError(error.Sql, db.loadConfig(try c.write("scratchdb.toml", "data_dir = \"/x\"\n"), .data_dir, &d));
+    try testing.expectEqual(Category.binding, d.category);
+    try testing.expect(std.mem.indexOf(u8, d.hint.?, "--data-dir") != null);
+    try testing.expectError(error.Sql, db.loadConfig(try c.path("none.toml"), .command_line, &d));
+    try testing.expectEqual(Category.io, d.category);
+    try testing.expect(std.mem.indexOf(u8, d.message, "none.toml") != null);
+}
+
+test "Unknown keys, invalid values and syntax in the config file" {
+    var c = ConfigDir.init();
+    defer c.deinit();
+    const near = "did you mean \"checkpoint_threshold\"?";
+    try c.expectFailure("# one\n\ncheckpoint_treshold = \"1MiB\"\n", .binding, &.{ "v.toml:3:", "unknown setting", "checkpoint_treshold" }, near);
+    try c.expectFailure("[checkpoint]\nthreshold = 2048\n", .binding, &.{ "v.toml:2:", "unknown setting", "checkpoint.threshold" }, near);
+    try c.expectFailure("checkpoint . threshold = \"2KiB\"\n", .binding, &.{ "v.toml:1:", "unknown setting", "checkpoint.threshold" }, near);
+    try c.expectFailure("memory_limit = \"1GiB\"\n", .binding, &.{ "v.toml:1:", "memory_limit" }, "SHOW ALL lists the settings");
+    try c.expectFailure("TimeZone = \"Mars/Olympus\"", .binding, &.{ "v.toml:1:", "time zone" }, null);
+    try c.expectFailure("TimeZone = 3", .binding, &.{ "v.toml:1:", "TimeZone" }, null);
+    try c.expectFailure("checkpoint_threshold = \"lots\"", .type, &.{ "v.toml:1:", "checkpoint_threshold" }, null);
+    try c.expectFailure("checkpoint_threshold = -1", .type, &.{ "v.toml:1:", "checkpoint_threshold" }, null);
+    try c.expectFailure("checkpoint_threshold = true", .binding, &.{ "v.toml:1:", "checkpoint_threshold" }, null);
+    try c.expectFailure("checkpoint_threshold = 1.5", .binding, &.{ "v.toml:1:", "checkpoint_threshold" }, null);
+    try c.expectFailure("checkpoint_threshold = [1]", .syntax, &.{ "v.toml:1:", "not supported in a config file" }, null);
+    try c.expectFailure("TimeZone = \"\"\"UTC\"\"\"", .syntax, &.{ "v.toml:1:", "not supported in a config file" }, null);
+    try c.expectFailure("x = 1 2", .syntax, &.{"v.toml:1:"}, null);
+    try c.expectFailure("TimeZone = \"UTC\"\ntimezone = \"UTC\"", .binding, &.{ "v.toml:2:", "TimeZone", "lines 1 and 2" }, null);
+    try c.expectFailure("config_file = \"x.toml\"", .binding, &.{ "v.toml:1:", "config_file" }, null);
+    try c.expectFailure("data_dir = 1", .binding, &.{ "v.toml:1:", "data_dir" }, null);
+    // Integers are bytes; the file is read as SET reads it.
+    const file = try c.write("ok.toml", "checkpoint_threshold = 2048\n");
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    try loadConfigOk(&db, file, .command_line);
+    try testing.expectEqual(2048, db.file.checkpoint_threshold.?);
 }
 
 test "A format-1 directory is upgraded" {

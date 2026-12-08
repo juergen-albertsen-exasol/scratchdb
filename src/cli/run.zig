@@ -1,8 +1,9 @@
 //! `scratchdb` command-line handling (cli-shell spec): `--version`,
 //! `--help`, `-c <sql>`, SQL from stdin or the interactive shell,
 //! `--format table|csv|json`, `--data-dir <dir>` (or
-//! `SCRATCHDB_DATA_DIR`; `openDatabase`). Exit codes: 0 success, 1 a statement failed,
-//! 2 a usage error.
+//! `SCRATCHDB_DATA_DIR`), `--config <file>` (or `SCRATCHDB_CONFIG`, else
+//! `<data-dir>/scratchdb.toml`; `openDatabase`). Exit codes: 0 success, 1 a
+//! statement failed or the database could not be opened, 2 a usage error.
 const std = @import("std");
 const session = @import("../session.zig");
 const output = @import("output.zig");
@@ -12,6 +13,7 @@ const root = @import("../root.zig");
 
 pub const usage =
     \\usage: scratchdb [-c <sql>] [--format table|csv|json] [--data-dir <dir>]
+    \\                 [--config <file>]
     \\
     \\Runs SQL given with -c, or read from stdin, and prints each result.
     \\Without -c and with stdin a terminal, an interactive shell starts.
@@ -21,6 +23,9 @@ pub const usage =
     \\  --format <f>      output format: table (default), csv or json
     \\  --data-dir <dir>  keep the database in <dir> (created if missing);
     \\                    default: $SCRATCHDB_DATA_DIR, else in memory only
+    \\  --config <file>   read settings from the TOML file <file>;
+    \\                    default: $SCRATCHDB_CONFIG, else
+    \\                    <data-dir>/scratchdb.toml if it exists
     \\  --version         print the version
     \\  --help            print this help
     \\
@@ -40,6 +45,17 @@ pub const Io = struct {
     database: session.Database.Options = .{},
     /// `SCRATCHDB_DATA_DIR`, set by the binary; empty counts as unset.
     data_dir: ?[]const u8 = null,
+    /// `SCRATCHDB_CONFIG`, set by the binary; empty counts as unset.
+    config: ?[]const u8 = null,
+};
+
+/// How the database is opened: the data directory and the config file,
+/// each with where it was named.
+pub const Start = struct {
+    data_dir: ?[]const u8 = null,
+    data_dir_source: session.settings.Source = .command_line,
+    config: ?[]const u8 = null,
+    config_origin: session.config.Origin = .command_line,
 };
 
 /// Runs the command line `args` (without the program name) and returns the
@@ -47,9 +63,15 @@ pub const Io = struct {
 pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
     var command: ?[]const u8 = null;
     var format: output.Format = .table;
-    var data_dir: ?[]const u8 = if (io.data_dir) |dir| (if (dir.len == 0) null else dir) else null;
-    // Where the directory came from, for `information_schema.settings`.
-    var from_environment = data_dir != null;
+    var start: Start = .{};
+    if (io.data_dir) |dir| if (dir.len > 0) {
+        start.data_dir = dir;
+        start.data_dir_source = .environment;
+    };
+    if (io.config) |file| if (file.len > 0) {
+        start.config = file;
+        start.config_origin = .environment;
+    };
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -72,13 +94,23 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
             format = std.meta.stringToEnum(output.Format, value) orelse
                 return usageError(io, "unknown format '{s}' (use table, csv or json)", .{value});
         } else if (std.mem.eql(u8, arg, "--data-dir") or std.mem.startsWith(u8, arg, "--data-dir=")) {
-            from_environment = false;
-            data_dir = if (std.mem.startsWith(u8, arg, "--data-dir=")) arg["--data-dir=".len..] else blk: {
+            const value = if (std.mem.startsWith(u8, arg, "--data-dir=")) arg["--data-dir=".len..] else blk: {
                 i += 1;
                 if (i == args.len) return usageError(io, "option --data-dir needs a value", .{});
                 break :blk args[i];
             };
-            if (data_dir.?.len == 0) return usageError(io, "option --data-dir needs a value", .{});
+            if (value.len == 0) return usageError(io, "option --data-dir needs a value", .{});
+            start.data_dir = value;
+            start.data_dir_source = .command_line;
+        } else if (std.mem.eql(u8, arg, "--config") or std.mem.startsWith(u8, arg, "--config=")) {
+            const value = if (std.mem.startsWith(u8, arg, "--config=")) arg["--config=".len..] else blk: {
+                i += 1;
+                if (i == args.len) return usageError(io, "option --config needs a value", .{});
+                break :blk args[i];
+            };
+            if (value.len == 0) return usageError(io, "option --config needs a value", .{});
+            start.config = value;
+            start.config_origin = .command_line;
         } else {
             return usageError(io, "unknown option '{s}'", .{arg});
         }
@@ -86,8 +118,7 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
 
     var db = session.Database.init(gpa, io.system, io.database);
     defer db.deinit();
-    if (from_environment) db.data_dir_source = .environment;
-    if (!try openDatabase(gpa, &db, data_dir, io.stderr)) return 1;
+    if (!try openDatabase(gpa, &db, start, io.stderr)) return 1;
 
     if (command == null) {
         if (io.lines) |lines| return shell.run(gpa, &db, lines, format, io.stdout, io.stderr);
@@ -108,15 +139,17 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
     return runScript(gpa, &db, script, format, io);
 }
 
-/// Opens `db`'s data directory when `data_dir` names one (cli-shell spec,
-/// "Data directory option"). On failure, writes the error to `stderr` as a
-/// failed statement's and returns false.
-pub fn openDatabase(gpa: std.mem.Allocator, db: *session.Database, data_dir: ?[]const u8, stderr: *std.Io.Writer) !bool {
-    const path = data_dir orelse return true;
+/// Reads the config file and opens `db`'s data directory (cli-shell spec,
+/// "Data directory option", "Config file option"; design D3 of
+/// config-file): a named file first, whose `data_dir` applies when
+/// neither the option nor the variable gave one; else, with a data
+/// directory, its `scratchdb.toml` if it exists. On failure, writes the
+/// error to `stderr` as a failed statement's and returns false.
+pub fn openDatabase(gpa: std.mem.Allocator, db: *session.Database, start: Start, stderr: *std.Io.Writer) !bool {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var d: types.Diagnostic = .{ .arena = arena.allocator() };
-    db.openDirectory(path, &d) catch |err| switch (err) {
+    open(arena.allocator(), db, start, &d) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Sql => {
             const f: session.Failure = .{ .arena = arena, .category = d.category, .message = d.message, .hint = d.hint };
@@ -125,6 +158,21 @@ pub fn openDatabase(gpa: std.mem.Allocator, db: *session.Database, data_dir: ?[]
         },
     };
     return true;
+}
+
+fn open(a: std.mem.Allocator, db: *session.Database, start: Start, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    var data_dir = start.data_dir;
+    db.data_dir_source = start.data_dir_source;
+    if (start.config) |file| {
+        try db.loadConfig(file, start.config_origin, d);
+        if (data_dir == null) if (db.config_data_dir) |dir| {
+            data_dir = dir;
+            db.data_dir_source = .config_file;
+        };
+    } else if (data_dir) |dir| {
+        try db.loadConfig(try std.fs.path.join(a, &.{ dir, session.config.data_dir_file }), .data_dir, d);
+    }
+    if (data_dir) |dir| try db.openDirectory(dir, d);
 }
 
 fn usageError(io: Io, comptime fmt: []const u8, args: anytype) !u8 {
@@ -181,10 +229,15 @@ fn runCaptured(args: []const []const u8, stdin: []const u8) !Captured {
 
 /// `run` with `SCRATCHDB_DATA_DIR` set to `data_dir`.
 fn runWithDataDir(args: []const []const u8, stdin: []const u8, data_dir: ?[]const u8) !Captured {
+    return runWithEnvironment(args, stdin, data_dir, null);
+}
+
+/// `run` with `SCRATCHDB_DATA_DIR` and `SCRATCHDB_CONFIG` set.
+fn runWithEnvironment(args: []const []const u8, stdin: []const u8, data_dir: ?[]const u8, config: ?[]const u8) !Captured {
     var c: Captured = .{ .code = 0, .stdout = .init(testing.allocator), .stderr = .init(testing.allocator) };
     errdefer c.deinit();
     var in: std.Io.Reader = .fixed(stdin);
-    c.code = try run(testing.allocator, args, .{ .system = testing.io, .stdin = &in, .stdout = &c.stdout.writer, .stderr = &c.stderr.writer, .data_dir = data_dir });
+    c.code = try run(testing.allocator, args, .{ .system = testing.io, .stdin = &in, .stdout = &c.stdout.writer, .stderr = &c.stderr.writer, .data_dir = data_dir, .config = config });
     return c;
 }
 
@@ -414,5 +467,149 @@ test "the data directory option wins over the variable (cli-shell spec, Data dir
         var c = try runWithDataDir(&.{ "-c", "SELECT current_setting('data_dir') IS NULL AS mem", "--format", "csv" }, "", "");
         defer c.deinit();
         try testing.expectEqualStrings("mem\ntrue\n", c.stdout.written());
+    }
+}
+
+// The config file option (cli-shell spec, "Config file option").
+
+/// A temporary directory and paths in it.
+const Tmp = struct {
+    tmp: testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+
+    fn init() Tmp {
+        return .{ .tmp = testing.tmpDir(.{}), .arena_state = .init(testing.allocator) };
+    }
+
+    fn deinit(t: *Tmp) void {
+        t.arena_state.deinit();
+        t.tmp.cleanup();
+    }
+
+    fn path(t: *Tmp, name: []const u8) []const u8 {
+        return std.fmt.allocPrint(t.arena_state.allocator(), ".zig-cache/tmp/{s}/{s}", .{ t.tmp.sub_path, name }) catch "";
+    }
+
+    fn write(t: *Tmp, name: []const u8, text: []const u8) ![]const u8 {
+        if (std.fs.path.dirname(name)) |dir| try t.tmp.dir.createDirPath(testing.io, dir);
+        try t.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = text });
+        return t.path(name);
+    }
+
+    fn exists(t: *Tmp, name: []const u8) bool {
+        t.tmp.dir.access(testing.io, name, .{}) catch return false;
+        return true;
+    }
+};
+
+fn expectOutput(c: *Captured, code: u8, stdout: []const u8) !void {
+    if (c.code != code) std.debug.print("stderr: {s}\n", .{c.stderr.written()});
+    try testing.expectEqual(code, c.code);
+    try testing.expectEqualStrings(stdout, c.stdout.written());
+}
+
+test "a named config file, the variable, and the option wins" {
+    var t = Tmp.init();
+    defer t.deinit();
+    const a = try t.write("a.toml", "checkpoint_threshold = \"64MiB\"\n");
+    const b = try t.write("b.toml", "checkpoint_threshold = \"2MiB\"\n");
+    const query = "SELECT current_setting('checkpoint_threshold') AS t";
+    {
+        var c = try runWithEnvironment(&.{ "--config", a, "-c", query, "--format", "csv" }, "", null, null);
+        defer c.deinit();
+        try expectOutput(&c, 0, "t\n64.0 MiB\n");
+    }
+    {
+        var c = try runWithEnvironment(&.{ "-c", query, "--format", "csv" }, "", null, a);
+        defer c.deinit();
+        try expectOutput(&c, 0, "t\n64.0 MiB\n");
+    }
+    {
+        const option = try std.fmt.allocPrint(t.arena_state.allocator(), "--config={s}", .{b});
+        var c = try runWithEnvironment(&.{ option, "-c", query, "--format", "csv" }, "", null, a);
+        defer c.deinit();
+        try expectOutput(&c, 0, "t\n2.0 MiB\n");
+    }
+    {
+        // An empty variable is unset.
+        var c = try runWithEnvironment(&.{ "-c", query, "--format", "csv" }, "", null, "");
+        defer c.deinit();
+        try expectOutput(&c, 0, "t\n16.0 MiB\n");
+    }
+}
+
+test "the data directory from a named config file" {
+    var t = Tmp.init();
+    defer t.deinit();
+    const file = try t.write("c.toml", "data_dir = \"db\"\n");
+    {
+        var c = try runWithEnvironment(&.{ "--config", file, "-c", "CREATE TABLE t AS SELECT 1 AS a" }, "", null, null);
+        defer c.deinit();
+        try testing.expectEqual(0, c.code);
+    }
+    try testing.expect(t.exists("db/scratchdb.format"));
+    {
+        var c = try runWithEnvironment(&.{ "--data-dir", t.path("db"), "-c", "SELECT a FROM t", "--format", "csv" }, "", null, null);
+        defer c.deinit();
+        try expectOutput(&c, 0, "a\n1\n");
+    }
+    {
+        // The option and the variable win over the file's data_dir.
+        var c = try runWithEnvironment(&.{ "--config", file, "-c", "SELECT current_setting('data_dir') LIKE '%/other' AS o", "--format", "csv" }, "", t.path("other"), null);
+        defer c.deinit();
+        try expectOutput(&c, 0, "o\ntrue\n");
+    }
+    {
+        var c = try runWithEnvironment(&.{ "--config", file, "-c", "SELECT source FROM information_schema.settings WHERE name = 'data_dir'", "--format", "csv" }, "", null, null);
+        defer c.deinit();
+        try expectOutput(&c, 0, "source\nconfig file\n");
+    }
+}
+
+test "the data directory's own config file" {
+    var t = Tmp.init();
+    defer t.deinit();
+    _ = try t.write("d/scratchdb.toml", "TimeZone = \"Asia/Tokyo\"\n");
+    {
+        var c = try runWithEnvironment(&.{ "--data-dir", t.path("d"), "-c", "SELECT current_setting('TimeZone') AS z, current_setting('config_file') LIKE '%/d/scratchdb.toml' AS f", "--format", "csv" }, "", null, null);
+        defer c.deinit();
+        try expectOutput(&c, 0, "z,f\nAsia/Tokyo,true\n");
+    }
+    try testing.expect(t.exists("d/scratchdb.format"));
+    try testing.expect(t.exists("d/scratchdb.toml"));
+    // data_dir there is an error.
+    _ = try t.write("e/scratchdb.toml", "data_dir = \"/elsewhere\"\n");
+    var c = try runWithEnvironment(&.{ "--data-dir", t.path("e"), "-c", "SELECT 1" }, "", null, null);
+    defer c.deinit();
+    try expectOutput(&c, 1, "");
+    for ([_][]const u8{ "Error [binding]:", "data_dir", "--data-dir" }) |want| try testing.expect(contains(c.stderr.written(), want));
+    try testing.expect(!t.exists("e/scratchdb.format"));
+}
+
+test "a missing or invalid config file stops startup" {
+    var t = Tmp.init();
+    defer t.deinit();
+    {
+        var c = try runWithEnvironment(&.{ "--config", t.path("none.toml"), "--data-dir", t.path("f"), "-c", "SELECT 1" }, "", null, null);
+        defer c.deinit();
+        try expectOutput(&c, 1, "");
+        try testing.expect(contains(c.stderr.written(), "Error [io]:"));
+        try testing.expect(contains(c.stderr.written(), "none.toml"));
+        try testing.expect(!t.exists("f"));
+    }
+    {
+        const file = try t.write("b.toml", "# x\n\ncheckpoint_treshold = \"1MiB\"\n");
+        var c = try runWithEnvironment(&.{ "--config", file, "--data-dir", t.path("g"), "-c", "SELECT 1" }, "", null, null);
+        defer c.deinit();
+        try expectOutput(&c, 1, "");
+        for ([_][]const u8{ "Error [binding]:", "b.toml:3:", "unknown setting", "did you mean \"checkpoint_threshold\"?" }) |want| try testing.expect(contains(c.stderr.written(), want));
+        try testing.expect(!t.exists("g"));
+    }
+    for ([_][]const u8{ "--config", "--config=" }) |arg| {
+        var c = try runWithEnvironment(&.{arg}, "", null, null);
+        defer c.deinit();
+        try testing.expectEqual(2, c.code);
+        try testing.expect(contains(c.stderr.written(), "--config"));
+        try testing.expect(contains(c.stderr.written(), "usage:"));
     }
 }

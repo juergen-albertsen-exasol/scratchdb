@@ -3,8 +3,8 @@
 //! rounding, overflow), calendar math and date/time text, intervals, UUIDs, time zones (TZif files,
 //! POSIX rules, the zone cache), Unicode case mapping, `LIKE` patterns, regular
 //! expressions and string functions, value
-//! text, CSV fields and JSON strings, scalar values and casts, and the error diagnostic every layer
-//! fills.
+//! text, CSV fields and JSON strings, the TOML of config files, scalar values and casts, and the
+//! error diagnostic every layer fills.
 //! Imports: std only.
 
 pub const sql_type = @import("types/sql_type.zig");
@@ -25,6 +25,7 @@ pub const like = @import("types/like.zig");
 pub const regex = @import("types/regex.zig");
 pub const strings = @import("types/strings.zig");
 pub const text_formats = @import("types/text_formats.zig");
+pub const toml = @import("types/toml.zig");
 
 pub const SqlType = sql_type.SqlType;
 pub const Decimal = sql_type.Decimal;
@@ -41,6 +42,7 @@ pub const StringView = string_view.StringView;
 
 test {
     _ = sql_type;
+    _ = toml;
     _ = registry;
     _ = decimal;
     _ = text;

@@ -37,6 +37,8 @@ pub const lock_file = "scratchdb.lock";
 /// The directory format this binary writes and reads.
 pub const format_version: u32 = 2;
 const marker_prefix = "scratchdb data directory\nformat ";
+/// The data directory's config file (`session/config.zig` reads it).
+const config_file = "scratchdb.toml";
 
 pub const Directory = struct {
     gpa: std.mem.Allocator,
@@ -208,6 +210,9 @@ fn checkEmpty(dir: std.Io.Dir, io: std.Io, path: []const u8, d: *Diagnostic) err
     var it = dir.iterate();
     while (it.next(io) catch |err| return failOpen(d, path, err)) |entry| {
         if (std.mem.eql(u8, entry.name, lock_file) or std.mem.eql(u8, entry.name, log_mod.file_name)) continue;
+        // The config file a user writes before the first start (design D3
+        // of config-file).
+        if (std.mem.eql(u8, entry.name, config_file)) continue;
         return d.failHint(.io, "\"{s}\" is not a scratchdb data directory: it is not empty and has no {s}", .{ path, format_file }, "use an empty or new directory", .{});
     }
 }
@@ -395,6 +400,16 @@ test "A new directory, set up; an interrupted setup; open again after closing" {
     try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "half/scratchdb.wal", .data = "SDB" });
     closeOpened(try f.open("half"));
     try testing.expectEqualStrings("scratchdb.format scratchdb.lock scratchdb.wal", try f.listing("half"));
+}
+
+test "A directory with only its config file is new" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    try f.tmp.dir.createDirPath(testing.io, "c");
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "c/" ++ config_file, .data = "TimeZone = \"UTC\"\n" });
+    closeOpened(try f.open("c"));
+    try testing.expectEqualStrings("scratchdb.format scratchdb.lock scratchdb.toml scratchdb.wal", try f.listing("c"));
 }
 
 test "A directory that is not scratchdb's, a newer format, a file instead of a directory" {

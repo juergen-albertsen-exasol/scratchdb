@@ -1,4 +1,4 @@
-# spec: openspec/specs/sql-admin/spec.md — Setting scopes, Listing settings, Checkpoint threshold setting
+# spec: openspec/specs/sql-admin/spec.md — Setting scopes, Listing settings, Checkpoint threshold setting, Config file setting
 
 # Scenario: A global setting without GLOBAL
 statement error Error \[binding\]: .*SET GLOBAL
@@ -85,6 +85,7 @@ query TTT
 SHOW ALL
 ----
 checkpoint_threshold 16.0 MiB default
+config_file NULL default
 data_dir NULL default
 TimeZone Asia/Tokyo SET
 
@@ -99,6 +100,7 @@ query TTTT
 SELECT name, value, scope, source FROM information_schema.settings ORDER BY lower(name)
 ----
 checkpoint_threshold 1.0 KiB global SET GLOBAL
+config_file NULL bootstrap default
 data_dir NULL bootstrap default
 TimeZone UTC session default
 
@@ -185,3 +187,21 @@ query TT
 SHOW checkpoint_threshold
 ----
 checkpoint_threshold 16.0 MiB
+
+# Scenario: Without a file (Config file setting)
+query TT
+SHOW config_file
+----
+config_file NULL
+
+statement error Error \[binding\]: .*config_file.*read-only.*--config
+SET GLOBAL config_file = 'x.toml'
+
+statement error Error \[binding\]: .*config_file.*read-only.*--config
+SET config_file = 'x.toml'
+
+statement error Error \[binding\]: .*config_file.*read-only.*--config
+RESET config_file
+
+statement error Error \[binding\]: .*config_file.*read-only.*--config
+RESET GLOBAL config_file

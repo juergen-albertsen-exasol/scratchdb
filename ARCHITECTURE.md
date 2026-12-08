@@ -72,7 +72,7 @@ flowchart TD
     main[main.zig<br/>the binary]
     slt[slt<br/>SQL logic test runner,<br/>own executable]
     cli[cli<br/>arguments, output formats,<br/>shell, line editor, terminal]
-    session[session<br/>Database, Session, Result,<br/>accounting allocator, LOAD,<br/>settings, OS time zone]
+    session[session<br/>Database, Session, Result,<br/>accounting allocator, LOAD,<br/>settings, config file, OS time zone]
     storage[storage<br/>data directory, lock,<br/>write-ahead log, replay,<br/>checkpoints, catalog file]
     exec[exec<br/>vectors, eval, pipelines,<br/>operators, Parquet scan,<br/>tables, insert and COPY sinks]
     plan[plan<br/>binder, bound plans, joins,<br/>partitions, function registry]
@@ -81,7 +81,7 @@ flowchart TD
     fs[fs<br/>byte-range reads, globs,<br/>atomic writes]
     iceberg[iceberg<br/>Avro, table metadata,<br/>manifests, commits]
     icetool[scratchdb-iceberg<br/>spike tool, tests/iceberg]
-    types[types<br/>SQL types, decimals, casts,<br/>time zones, value text, diagnostics,<br/>case table, LIKE, regex, string functions]
+    types[types<br/>SQL types, decimals, casts,<br/>time zones, value text, diagnostics,<br/>case table, LIKE, regex, string functions, TOML]
     extension[extension<br/>C ABI + Zig wrapper,<br/>package for extension authors]
     ext_lib([an extension .sdbx])
 
@@ -119,7 +119,7 @@ flowchart TD
 
 | Module | Owns | Knows nothing of |
 |---|---|---|
-| `types` | SQL types and their physical layout, the type registry (names, aliases, types added at runtime; owned by the `Database`), interned list types (`ListTypes`, owned by the `Database`), decimal arithmetic, calendar math and date/time text (`datetime.zig`), intervals (`interval.zig`), time zones (`timezone.zig`: the TZif reader, POSIX footer rules, local ↔ UTC conversion, the zone cache a `Database` owns), Unicode simple case mapping (`case.zig` over the generated `unicode_case.zig`), tolerant UTF-8 stepping (`utf8.zig`), the `LIKE` matcher (`like.zig`), regular expressions (`regex.zig`: parser, compiler, Pike VM, `SIMILAR TO` translation) and the string functions (`strings.zig`), casts, value text, CSV fields and JSON strings (`text_formats.zig`), `Diagnostic` and error categories | everything else (imports `std` only; it reads zone files through `std.Io`) |
+| `types` | SQL types and their physical layout, the type registry (names, aliases, types added at runtime; owned by the `Database`), interned list types (`ListTypes`, owned by the `Database`), decimal arithmetic, calendar math and date/time text (`datetime.zig`), intervals (`interval.zig`), time zones (`timezone.zig`: the TZif reader, POSIX footer rules, local ↔ UTC conversion, the zone cache a `Database` owns), Unicode simple case mapping (`case.zig` over the generated `unicode_case.zig`), tolerant UTF-8 stepping (`utf8.zig`), the `LIKE` matcher (`like.zig`), regular expressions (`regex.zig`: parser, compiler, Pike VM, `SIMILAR TO` translation) and the string functions (`strings.zig`), casts, value text, CSV fields and JSON strings (`text_formats.zig`), the TOML of config files (`toml.zig`), `Diagnostic` and error categories | everything else (imports `std` only; it reads zone files through `std.Io`) |
 | `sql` | Tokens with byte spans, splitting scripts at `;`, the AST, the recursive-descent parser (Pratt for expressions) | types, files, execution (imports `std` only) |
 | `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (own LZ4 block and Brotli decoders among them; Brotli's static dictionary embedded compressed, unpacked once per `Database`), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values); writing Parquet (`writer.zig`: `PLAIN` pages, definition levels, statistics, footer through a Thrift compact writer, our own Snappy encoder) | vectors, plans, SQL |
 | `fs` | Opening files, reading byte ranges, expanding glob patterns, writing a file atomically (`output.zig`: checks, a temporary file, moved into place) | Parquet, SQL; the seam for object storage (step 24) and the byte cache (step 14) |
@@ -127,7 +127,7 @@ flowchart TD
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
 | `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`, table functions and the select-list `unnest` expansion), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (`dml.zig`: row positions, new rows, the next version), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, rows appended to the Parquet writer) | SQL text, sessions |
 | `storage` | The data directory (`directory.zig`: setting it up in a safe order, the `flock` on `scratchdb.lock`, the format marker), the write-ahead log (`log.zig`: framing, appending with `fsync`, cutting back a failed write, reading records and telling a torn tail from damage), the difference between two snapshots (`changes.zig`), the encoding of types, definitions and row chunks (`encoding.zig`), replay into a snapshot at startup (`replay.zig`), checkpoints (`checkpoint.zig`: writing and restoring the catalog), the catalog file (`catalog_file.zig`) and tables as Iceberg tables (`tables.zig`: writing new rows as a data file and a version, loading them back, settling interrupted checkpoints) | SQL, sessions, plans (snapshots and tables come from `exec`, Iceberg tables from `iceberg`) |
-| `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` (`settings.zig`); the tables of `information_schema`, built per statement (`introspection.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
+| `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` and the setting values a session uses (`settings.zig`); the config file (`config.zig`); the tables of `information_schema`, built per statement (`introspection.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode (the only platform code there) | engine internals |
 | `extension` | The C boundary to extensions (`abi`: function table, Arrow C Data Interface) and the Zig wrapper extension authors use | the engine (a leaf like `types`) |
 | `slt` | The `.slt` parser, a small regex matcher for error expectations, the runner | engine internals (uses the public `scratchdb` module) |
@@ -225,7 +225,10 @@ sequenceDiagram
   default. `SET`, `SHOW` and `RESET` (also `GLOBAL`) are run by the
   session without binding, outside transactions; with a data directory,
   `SET GLOBAL` is first saved through the write-ahead log (and later the
-  catalog file) of the main catalog. A query takes
+  catalog file) of the main catalog. A config file (`--config`,
+  `SCRATCHDB_CONFIG` or `<data-dir>/scratchdb.toml`, read by
+  `Database.loadConfig` before the data directory is opened) adds a level
+  between `SET GLOBAL` and the defaults, and may name the data directory. A query takes
   its transaction's clock (read at `BEGIN`, or when an autocommit
   statement starts) and the session's zone; both travel with it (binder `Env`, pipeline
   `Env`, `eval.Context`, the `Result`), so every part of a statement sees
@@ -863,7 +866,6 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 12.3 | Config file | a TOML reader for the config file, whose values become a source between the saved values and the defaults of `session/settings.zig`, through `session` and `cli` |
 | 13–14 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
 | 15 | Parallel execution | threads run whole pipelines over chunks (morsels) of a source (a table's segments are natural morsels); the operators that collect their input keep per-thread state and merge it; the catalog, registries and the accounting allocator are shared by threads |
 | 16 | Flight SQL | a second interface over `session`; batches leave in Arrow layout; streaming results |

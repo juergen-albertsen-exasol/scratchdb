@@ -228,8 +228,8 @@ the option wins, an empty variable is unset) creates the directory if it
 is missing and refuses a non-empty one that is not a data directory.
 Every commit (schemas, tables, views, rows) is appended to the
 directory's write-ahead log and synced before it returns, and the next
-start reads the log back into memory; settings (`SET`) and loaded
-extensions are not kept. `SELECT current_setting('data_dir')` shows the
+start reads the log back into memory; values set with `SET GLOBAL` are
+kept too, while `SET` and loaded extensions are not. `SELECT current_setting('data_dir')` shows the
 directory's absolute path (NULL in memory). One process at a time may
 use a directory; a second one fails with an error naming the first
 one's process id. On macOS the sync (`fsync`) protects commits against
@@ -240,7 +240,8 @@ A checkpoint writes every table that changed since the last one as
 Parquet files and an Iceberg snapshot under `tables/<schema>/<table>-<id>/`
 in the data directory, writes the catalog (schemas, views, table
 locations) into `scratchdb.catalog`, and empties the log. It runs on
-`CHECKPOINT`, after a commit once the log has reached 16 MiB, and when
+`CHECKPOINT`, after a commit once the log has reached
+`checkpoint_threshold` (16 MiB unless set otherwise), and when
 the database closes; the next start loads the tables from their
 snapshots and replays the log after them. Other tools can read the
 tables as of the last checkpoint, for example DuckDB with
@@ -499,7 +500,7 @@ the value of the whole database, which every session uses unless it set
 its own, and `RESET GLOBAL` returns to the default. Some settings exist
 only for the whole database (`checkpoint_threshold`, the size of the
 write-ahead log after which a commit writes a checkpoint, default 16
-MiB) and some are fixed at start (`data_dir`). With a data directory,
+MiB) and some are fixed at start (`data_dir`, `config_file`). With a data directory,
 `SET GLOBAL` values are saved there and survive restarts. `SHOW ALL`
 lists every setting with its value and where it comes from, and
 `information_schema.settings` adds each setting's scope and a
@@ -514,9 +515,44 @@ scratchdb> SHOW ALL;
 | name                 | value            | source       |
 +----------------------+------------------+--------------+
 | checkpoint_threshold | 64.0 MiB         | SET GLOBAL   |
+| config_file          | NULL             | default      |
 | data_dir             | /var/lib/sdb     | command line |
 | TimeZone             | Asia/Tokyo       | SET          |
 +----------------------+------------------+--------------+
+```
+
+A config file sets defaults for these settings, and the data directory,
+so that a setup lives in one file. It is TOML, each key a setting's
+name. `--config <file>` (or `SCRATCHDB_CONFIG`) names it; without one,
+`scratchdb.toml` in the data directory is read if it exists. `SET
+GLOBAL` overrides the file's values, and `RESET GLOBAL` returns to them;
+`--data-dir` and `SCRATCHDB_DATA_DIR` win over the file's `data_dir`,
+whose relative path is taken from the file's directory. A key that names
+no setting, a value a setting does not accept or broken TOML stops
+startup with an error naming the file and the line. The file is read
+once, at start.
+
+```toml
+# /srv/scratchdb.toml
+data_dir = "sales-db"
+TimeZone = "Europe/Berlin"
+checkpoint_threshold = "64MiB"
+```
+
+```
+$ scratchdb --config /srv/scratchdb.toml -c "SHOW ALL"
++----------------------+---------------------+--------------+
+| name                 | value               | source       |
++----------------------+---------------------+--------------+
+| checkpoint_threshold | 64.0 MiB            | config file  |
+| config_file          | /srv/scratchdb.toml | command line |
+| data_dir             | /srv/sales-db       | config file  |
+| TimeZone             | Europe/Berlin       | config file  |
++----------------------+---------------------+--------------+
+$ echo 'checkpoint_treshold = "1GB"' >> /srv/scratchdb.toml
+$ scratchdb --config /srv/scratchdb.toml -c "SELECT 1"
+Error [binding]: /srv/scratchdb.toml:5: unknown setting "checkpoint_treshold"
+Hint: did you mean "checkpoint_threshold"?
 ```
 
 Transactions group statements: `BEGIN` (or `START TRANSACTION`) opens

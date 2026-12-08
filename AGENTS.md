@@ -272,7 +272,7 @@ build.zig.zon         # package manifest: Zig version, dependencies
 src/root.zig          # scratchdb library: public API (Database, Session, Result)
 src/main.zig          # the single scratchdb binary: calls cli.run
 src/extension/        # the scratchdb-extension package: C boundary to extensions (host function table, Arrow C Data Interface) and the Zig wrapper extension authors use (imports: std)
-src/types/            # SQL types (interned list types), decimal arithmetic, dates and times, UUIDs, time zones (TZif reader, POSIX rules, zone cache), Unicode case table (generated), LIKE matcher, regular expressions (Pike VM), string functions, value text, CSV fields and JSON strings, scalar casts (imports: std)
+src/types/            # SQL types (interned list types), decimal arithmetic, dates and times, UUIDs, time zones (TZif reader, POSIX rules, zone cache), Unicode case table (generated), LIKE matcher, regular expressions (Pike VM), string functions, value text, CSV fields and JSON strings, the TOML parser of config files, scalar casts (imports: std)
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
 src/parquet/          # Parquet reader and writer: Thrift compact protocol (read and write), metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW, the deprecated LZ4, Brotli with its embedded dictionary), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels), the writer of `COPY TO` (`PLAIN` pages, Snappy encoder, statistics) (imports: types)
 src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, table metadata, commits that create the next metadata file atomically (imports: types, parquet)
@@ -280,7 +280,7 @@ src/fs/               # file access: positional reads of byte ranges, glob match
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
 src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes and rows, replay at startup, checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
-src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator, transactions, extension loader, settings (SET/SHOW/RESET), the tables of `information_schema`, the operating system's time zone (imports: all above)
+src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
@@ -1203,7 +1203,20 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    is skipped). Sizes (`parseSize`, `formatSize`) are shown as DuckDB
    does (`16.0 MiB`). `SHOW` returns one row of `name`, `value`; `SHOW
    ALL` queries `information_schema.settings`, whose rows `Held.own` (the
-   session's settings) gives `introspection.build`. Before binding a query, `runStatement` reads the real
+   session's settings) gives `introspection.build`. The config file
+   (`session/config.zig`, change `config-file`) is read by
+   `Database.loadConfig` before `openDirectory`: `types/toml.zig` parses
+   it line by line into entries (dotted key parts, value, line), each
+   key's joined path is looked up with `settings.find`, and values go
+   through `settings.parseText` as `SET`'s do, into `Database.file` (a
+   `Globals`, the level between `globals` and `defaults` in
+   `settings.View`); every error is prefixed `<path>:<line>:`. The CLI
+   (`cli/run.zig`, `open`) reads a named file first and takes its
+   `data_dir` (`config_data_dir`, relative to the file) when neither
+   `--data-dir` nor `SCRATCHDB_DATA_DIR` gave one, else
+   `<data-dir>/scratchdb.toml` if it exists (origin `data_dir`, which
+   refuses `data_dir`); `storage.Directory`'s check for a new directory
+   ignores `scratchdb.toml`. Before binding a query, `runStatement` reads the real
    clock once (`std.Io.Clock.real`, microseconds) and takes the session's
    zone; `binder.Env` gets `time_zone`, `zones` (the `Database`'s
    `types.Zones`), `now` and a `settings` callback (`current_setting`),

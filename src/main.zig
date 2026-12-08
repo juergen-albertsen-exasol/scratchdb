@@ -40,6 +40,7 @@ pub fn main(init: std.process.Init) !u8 {
         .lines = if (interactive) |*i| i.source() else null,
         .database = database,
         .data_dir = init.environ_map.get("SCRATCHDB_DATA_DIR"),
+        .config = init.environ_map.get("SCRATCHDB_CONFIG"),
     });
     stdout.interface.flush() catch {};
     stderr.interface.flush() catch {};

@@ -1,10 +1,12 @@
 //! Settings (sql-admin spec, "Setting scopes", "Session time zone",
-//! "Checkpoint threshold setting"; design D1, D2 of settings): the table
-//! of named settings with their scopes, the values a session sets for
-//! itself over the database-wide values `SET GLOBAL` sets over the
-//! defaults, and the statements that read and change them (`SET`,
-//! `RESET`, `SHOW`, `current_setting`). Saving database-wide values in a
-//! data directory is the session's (design D4).
+//! "Checkpoint threshold setting", "Config file"; design D1, D2 of
+//! settings, D4 of config-file): the table of named settings with their
+//! scopes, the values a session sets for itself over the database-wide
+//! values `SET GLOBAL` sets over the config file's over the defaults, and
+//! the statements that read and change them (`SET`, `RESET`, `SHOW`,
+//! `current_setting`). Saving database-wide values in a data directory is
+//! the session's (design D4 of settings), reading the config file
+//! `config.zig`'s.
 const std = @import("std");
 const types = @import("../types.zig");
 const sql = @import("../sql.zig");
@@ -25,17 +27,19 @@ pub const Scope = enum {
 
 pub const Setting = enum {
     checkpoint_threshold,
+    config_file,
     data_dir,
     time_zone,
 
     /// Every setting, ordered by name ignoring case (`SHOW ALL`).
-    pub const all = [_]Setting{ .checkpoint_threshold, .data_dir, .time_zone };
+    pub const all = [_]Setting{ .checkpoint_threshold, .config_file, .data_dir, .time_zone };
 
     /// The name `SHOW` and messages use.
     pub fn name(s: Setting) []const u8 {
         return switch (s) {
             .time_zone => "TimeZone",
             .data_dir => "data_dir",
+            .config_file => "config_file",
             .checkpoint_threshold => "checkpoint_threshold",
         };
     }
@@ -43,7 +47,7 @@ pub const Setting = enum {
     pub fn scope(s: Setting) Scope {
         return switch (s) {
             .time_zone => .session,
-            .data_dir => .bootstrap,
+            .data_dir, .config_file => .bootstrap,
             .checkpoint_threshold => .global,
         };
     }
@@ -52,6 +56,7 @@ pub const Setting = enum {
         return switch (s) {
             .time_zone => "The time zone TIMESTAMP WITH TIME ZONE values are read, shown, cast and taken apart in",
             .data_dir => "The data directory of the database, or NULL for a database held in memory (--data-dir)",
+            .config_file => "The config file read when the database was opened, or NULL (--config)",
             .checkpoint_threshold => "The size of the write-ahead log at which a commit is followed by a checkpoint",
         };
     }
@@ -60,6 +65,7 @@ pub const Setting = enum {
     fn bootstrapOption(s: Setting) []const u8 {
         return switch (s) {
             .data_dir => "--data-dir",
+            .config_file => "--config",
             else => "",
         };
     }
@@ -89,7 +95,8 @@ pub const Settings = struct {
     time_zone: ?Zone = null,
 };
 
-/// The database-wide values (`SET GLOBAL`); null: none.
+/// The database-wide values (`SET GLOBAL`), also those of the config file;
+/// null: none.
 pub const Globals = struct {
     time_zone: ?Zone = null,
     checkpoint_threshold: ?u64 = null,
@@ -99,7 +106,7 @@ pub const Globals = struct {
         switch (s) {
             .time_zone => g.time_zone = if (v) |x| x.zone else null,
             .checkpoint_threshold => g.checkpoint_threshold = if (v) |x| x.size else null,
-            .data_dir => {},
+            .data_dir, .config_file => {},
         }
     }
 
@@ -107,7 +114,7 @@ pub const Globals = struct {
         return switch (s) {
             .time_zone => g.time_zone != null,
             .checkpoint_threshold => g.checkpoint_threshold != null,
-            .data_dir => false,
+            .data_dir, .config_file => false,
         };
     }
 };
@@ -143,17 +150,23 @@ pub const Source = enum {
 pub const View = struct {
     own: *const Settings,
     globals: *const Globals,
+    /// The config file's values (design D4 of config-file).
+    file: *const Globals,
     defaults: *const Defaults,
     data_dir: ?[]const u8,
     data_dir_source: Source,
+    /// The absolute path of the config file read, if any.
+    config_file: ?[]const u8,
+    config_source: Source,
 
-    /// The zone the session uses: its own, else the database's.
+    /// The zone the session uses: its own, else the database's, else the
+    /// config file's.
     pub fn timeZone(v: View) Zone {
-        return v.own.time_zone orelse v.globals.time_zone orelse v.defaults.time_zone;
+        return v.own.time_zone orelse v.globals.time_zone orelse v.file.time_zone orelse v.defaults.time_zone;
     }
 
     pub fn checkpointThreshold(v: View) u64 {
-        return v.globals.checkpoint_threshold orelse v.defaults.checkpoint_threshold;
+        return v.globals.checkpoint_threshold orelse v.file.checkpoint_threshold orelse v.defaults.checkpoint_threshold;
     }
 
     /// A setting's value as text, allocated in `a`; null is SQL NULL.
@@ -161,24 +174,28 @@ pub const View = struct {
         return switch (s) {
             .time_zone => try zoneText(a, v.timeZone()),
             .data_dir => if (v.data_dir) |path| try a.dupe(u8, path) else null,
+            .config_file => if (v.config_file) |path| try a.dupe(u8, path) else null,
             .checkpoint_threshold => try formatSize(a, v.checkpointThreshold()),
         };
     }
 
-    /// The file a value came from (`source_file`): until the config file
-    /// (step 12.3), none.
+    /// The file a value came from (`source_file`): the config file's path
+    /// when it gave the value.
     pub fn sourceFile(v: View, s: Setting) ?[]const u8 {
-        _ = v;
-        _ = s;
-        return null;
+        return if (v.source(s) == .config_file) v.config_file else null;
     }
 
     pub fn source(v: View, s: Setting) Source {
-        return switch (s.scope()) {
-            .bootstrap => if (v.data_dir == null) .default else v.data_dir_source,
-            .session => if (s == .time_zone and v.own.time_zone != null) .set else if (v.globals.has(s)) .set_global else .default,
-            .global => if (v.globals.has(s)) .set_global else .default,
+        return switch (s) {
+            .data_dir => if (v.data_dir == null) .default else v.data_dir_source,
+            .config_file => if (v.config_file == null) .default else v.config_source,
+            .time_zone => if (v.own.time_zone != null) .set else v.globalSource(s),
+            .checkpoint_threshold => v.globalSource(s),
         };
+    }
+
+    fn globalSource(v: View, s: Setting) Source {
+        return if (v.globals.has(s)) .set_global else if (v.file.has(s)) .config_file else .default;
     }
 };
 
@@ -219,7 +236,7 @@ pub fn set(a: std.mem.Allocator, zones: *Zones, own: *Settings, statement: ast.S
     if (statement.global) return .{ .setting = s, .value = v, .text = if (v) |x| try canonical(a, x) else null };
     switch (s) {
         .time_zone => own.time_zone = if (v) |x| x.zone else null,
-        .data_dir, .checkpoint_threshold => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
+        .data_dir, .config_file, .checkpoint_threshold => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
 }
@@ -235,7 +252,7 @@ pub fn reset(own: *Settings, statement: ast.SettingName, d: *Diagnostic) error{ 
     if (statement.global) return .{ .setting = s, .value = null, .text = null };
     switch (s) {
         .time_zone => own.time_zone = null,
-        .data_dir, .checkpoint_threshold => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
+        .data_dir, .config_file, .checkpoint_threshold => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
 }
@@ -264,7 +281,7 @@ pub fn parseText(zones: *Zones, s: Setting, text: []const u8, d: *Diagnostic) er
     return switch (s) {
         .time_zone => .{ .zone = zones.lookup(text) catch |err| return zones.fail(d, .binding, err, text) },
         .checkpoint_threshold => .{ .size = parseSize(text) orelse return d.failHint(.type, "invalid value for {s}: \"{s}\"", .{ s.name(), text }, "a size such as '64MiB', '1GB' or a number of bytes", .{}) },
-        .data_dir => readOnly(s, d),
+        .data_dir, .config_file => readOnly(s, d),
     };
 }
 
