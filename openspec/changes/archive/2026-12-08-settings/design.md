@@ -115,11 +115,11 @@ change in `Database.globals`. If writing fails, the statement fails with
 form, which parses back to the same value: a zone's name, or a size's
 number of bytes.
 
-`Directory.settings` (name, text pairs, owned by the directory) holds
+`Directory.saved` (`storage/saved.zig`: name, text pairs, owned by the directory) holds
 the saved values. Replay applies `setting` changes in log order, and
 checkpoints write the pairs into the catalog file's new key `settings`
-(an object of name to text; a file without the key has none, so format 2
-stays). `Database.openDirectory` turns the pairs into `globals`. A saved
+(an object of name to text, left out when there are none; a file
+without the key has none, so the file's format version stays 1). `Database.openDirectory` turns the pairs into `globals`. A saved
 value that no longer parses (a zone that this system lacks) is skipped:
 the setting keeps its default, and the pair stays saved. A name that is
 not a known setting is kept too (written by a later version). Attached
@@ -130,6 +130,18 @@ Rejected: settings as part of the catalog snapshot, committed with
 transactions. That would make `SET GLOBAL` transactional and run through
 the merge of concurrent commits, which settings do not need (`SET` stays
 outside transactions, as decided in step 8.3).
+
+That `SET GLOBAL` saves without a statement of its own was decided on
+2026-12-02 (the ROADMAP row "Persisted settings", captured here):
+PostgreSQL's `SET` is per session and `ALTER SYSTEM SET` writes
+`postgresql.auto.conf`; MySQL 8's `SET GLOBAL` lasts until restart and
+`SET PERSIST` also writes `mysqld-auto.cnf`; Snowflake's `ALTER ACCOUNT
+SET` always persists; DuckDB persists no settings; ClickHouse keeps
+server settings in config files (all from documentation). Rejected: a
+separate statement for persisting (`SET PERSIST`, `ALTER SYSTEM`), which
+makes users choose between two lifetimes; not persisting settings.
+Bootstrap settings are not saved; users, roles, grants and secrets will
+be catalog objects, not settings.
 
 ### D5. checkpoint_threshold
 

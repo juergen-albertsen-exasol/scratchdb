@@ -28,6 +28,7 @@ const log_mod = @import("log.zig");
 const replay_mod = @import("replay.zig");
 const changes = @import("changes.zig");
 const checkpoint_mod = @import("checkpoint.zig");
+const Saved = @import("saved.zig").Saved;
 const Diagnostic = types.Diagnostic;
 const Snapshot = exec.catalog.Snapshot;
 
@@ -54,6 +55,8 @@ pub const Directory = struct {
     checkpointed: u64 = 0,
     /// For tests only: stop the next checkpoint as a crash would.
     stop: checkpoint_mod.Stop = .none,
+    /// The saved database-wide settings (design D4 of settings).
+    saved: Saved = .{},
 
     pub const Opened = struct {
         directory: *Directory,
@@ -93,7 +96,9 @@ pub const Directory = struct {
         // The last checkpoint, then the log after it.
         var stored: checkpoint_mod.Stored = .empty;
         errdefer checkpoint_mod.freeStored(gpa, &stored);
-        const restored = try checkpoint_mod.restore(gpa, io, dir, root, path, lists, &stored, d);
+        var saved: Saved = .{};
+        errdefer saved.deinit(gpa);
+        const restored = try checkpoint_mod.restore(gpa, io, dir, root, path, lists, &stored, &saved, d);
         const wal = dir.openFile(io, log_mod.file_name, .{ .mode = .read_write }) catch |err| {
             restored.snapshot.release(gpa);
             return failOpen(d, path, err);
@@ -103,7 +108,7 @@ pub const Directory = struct {
             restored.snapshot.release(gpa);
             return failOpen(d, path, err);
         };
-        const replayed = try replay_mod.replay(gpa, io, wal, size, lists, path, .{ .snapshot = restored.snapshot, .max_id = restored.max_id, .after = restored.commit }, d);
+        const replayed = try replay_mod.replay(gpa, io, wal, size, lists, path, .{ .snapshot = restored.snapshot, .max_id = restored.max_id, .after = restored.commit, .saved = &saved }, d);
         errdefer replayed.snapshot.release(gpa);
         if (replayed.torn) {
             // The commit was never acknowledged: cut it off.
@@ -126,6 +131,7 @@ pub const Directory = struct {
             .log = .{ .io = io, .file = wal, .where = where, .end = replayed.end, .next_commit = replayed.next_commit },
             .stored = stored,
             .checkpointed = restored.commit,
+            .saved = saved,
         };
         return .{ .directory = self, .snapshot = replayed.snapshot, .next_id = @max(replayed.next_id, restored.next_id) };
     }
@@ -144,7 +150,7 @@ pub const Directory = struct {
         const last = self.log.next_commit - 1;
         const stop = self.stop;
         self.stop = .none;
-        try checkpoint_mod.write(self.gpa, self.io, self.dir, self.path, snapshot, &self.stored, last, self.checkpointed, next_id, stop, d);
+        try checkpoint_mod.write(self.gpa, self.io, self.dir, self.path, snapshot, &self.stored, &self.saved, last, self.checkpointed, next_id, stop, d);
         self.checkpointed = last;
         if (stop == .after_catalog) return d.fail(.io, "checkpoint stopped before truncating the log (test)", .{});
         try self.log.truncate(d);
@@ -156,11 +162,26 @@ pub const Directory = struct {
         const io = self.io;
         self.log.file.close(io);
         checkpoint_mod.freeStored(gpa, &self.stored);
+        self.saved.deinit(gpa);
         self.lock.close(io);
         self.dir.close(io);
         gpa.free(self.path);
         gpa.free(self.where);
         gpa.destroy(self);
+    }
+
+    /// Saves a database-wide setting (`value`), or drops it (null): one
+    /// log record, durable when this returns (design D4 of settings). On
+    /// failure nothing is saved.
+    pub fn saveSetting(self: *Directory, gpa: std.mem.Allocator, name: []const u8, value: ?[]const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+        // Everything allocated first: once the record is durable, the
+        // change must not fail.
+        const prepared = try self.saved.prepare(gpa, name, value);
+        self.log.append(gpa, &.{.{ .setting = .{ .name = name, .value = value } }}, d) catch |err| {
+            prepared.discard(gpa);
+            return err;
+        };
+        self.saved.apply(gpa, prepared);
     }
 
     /// Writes the changes from `old` to `next` to the log as one commit

@@ -21,6 +21,7 @@ catalogs VIEW
 columns VIEW
 routines VIEW
 schemata VIEW
+settings VIEW
 tables VIEW
 views VIEW
 

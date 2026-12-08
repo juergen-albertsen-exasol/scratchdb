@@ -509,3 +509,38 @@ test "fuzz: replay of mutated logs opens or fails with io, and leaks nothing" {
         "\x00\x14\x00\x00",
     } });
 }
+
+test "saved settings round-trip through the log and the catalog file" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    {
+        var db = try f.open();
+        defer db.close();
+        try db.dir.saveSetting(gpa, "TimeZone", "Asia/Tokyo", &f.d);
+        try db.dir.saveSetting(gpa, "checkpoint_threshold", "1024", &f.d);
+        try db.dir.saveSetting(gpa, "unknown_later", "x", &f.d);
+        try db.dir.saveSetting(gpa, "unknown_later", null, &f.d);
+        // A failed write changes nothing.
+        db.dir.log.fail_next = .write;
+        try testing.expectError(error.Sql, db.dir.saveSetting(gpa, "TimeZone", "UTC", &f.d));
+        try testing.expectEqual(types.Category.io, f.d.category);
+        try testing.expectEqualStrings("Asia/Tokyo", db.dir.saved.map.get("TimeZone").?);
+    }
+    {
+        // From the log.
+        var db = try f.open();
+        defer db.close();
+        try testing.expectEqual(2, db.dir.saved.map.count());
+        try testing.expectEqualStrings("Asia/Tokyo", db.dir.saved.map.get("TimeZone").?);
+        try testing.expectEqualStrings("1024", db.dir.saved.map.get("checkpoint_threshold").?);
+        try db.dir.checkpoint(db.current, db.next_id, &f.d);
+        try testing.expectEqual(log_mod.header_len, (try f.wal()).len);
+        try db.dir.saveSetting(gpa, "checkpoint_threshold", null, &f.d);
+    }
+    // From the catalog file, then the log's removal.
+    var db = try f.open();
+    defer db.close();
+    try testing.expectEqual(1, db.dir.saved.map.count());
+    try testing.expectEqualStrings("Asia/Tokyo", db.dir.saved.map.get("TimeZone").?);
+}

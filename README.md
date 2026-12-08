@@ -459,8 +459,8 @@ and `SHOW DATABASES` list tables and views, schemas and catalogs (of every
 catalog, attached ones included). `DESCRIBE` lists the columns of a table,
 a view, a Parquet file, `read_parquet(...)` or a query, with their types
 and whether they may be NULL. The read-only schema `information_schema`
-has the tables `catalogs`, `schemata`, `tables`, `columns`, `views` and
-`routines` (every function name) for queries of their own. `version()`
+has the tables `catalogs`, `schemata`, `tables`, `columns`, `views`,
+`routines` (every function name) and `settings` for queries of their own. `version()`
 returns `scratchdb` and the version.
 
 ```
@@ -489,6 +489,34 @@ scratchdb> SELECT table_name, column_name, data_type FROM information_schema.col
 | orders     | id          | INTEGER       |
 | orders     | amount      | DECIMAL(10,2) |
 +------------+-------------+---------------+
+```
+
+
+Settings are changed with `SET`, read with `SHOW` or
+`current_setting(...)` and returned to their defaults with `RESET`.
+`SET TimeZone = ...` changes the session's own value; `SET GLOBAL` sets
+the value of the whole database, which every session uses unless it set
+its own, and `RESET GLOBAL` returns to the default. Some settings exist
+only for the whole database (`checkpoint_threshold`, the size of the
+write-ahead log after which a commit writes a checkpoint, default 16
+MiB) and some are fixed at start (`data_dir`). With a data directory,
+`SET GLOBAL` values are saved there and survive restarts. `SHOW ALL`
+lists every setting with its value and where it comes from, and
+`information_schema.settings` adds each setting's scope and a
+description.
+
+```
+scratchdb> SET GLOBAL TimeZone = 'Europe/Berlin';
+scratchdb> SET GLOBAL checkpoint_threshold = '64MiB';
+scratchdb> SET TimeZone = 'Asia/Tokyo';
+scratchdb> SHOW ALL;
++----------------------+------------------+--------------+
+| name                 | value            | source       |
++----------------------+------------------+--------------+
+| checkpoint_threshold | 64.0 MiB         | SET GLOBAL   |
+| data_dir             | /var/lib/sdb     | command line |
+| TimeZone             | Asia/Tokyo       | SET          |
++----------------------+------------------+--------------+
 ```
 
 Transactions group statements: `BEGIN` (or `START TRANSACTION`) opens

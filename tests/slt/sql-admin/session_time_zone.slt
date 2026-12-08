@@ -137,16 +137,10 @@ RESET nope
 query error Error \[binding\]: .*nope
 SELECT current_setting('nope')
 
-statement error Error \[binding\]: .*TimeZone.*not a global setting
-SET GLOBAL TimeZone = 'UTC'
-
 query error Error \[binding\]: .*current_setting.*constant
 SELECT current_setting(x) FROM (VALUES ('TimeZone')) AS t(x)
 
-statement error Error \[syntax\]: .*not supported yet
-SHOW ALL
-
-statement error Error \[syntax\]: .*not supported yet
+statement error Error \[binding\]: .*memory_limit
 SET GLOBAL memory_limit = '1GiB'
 
 query TT

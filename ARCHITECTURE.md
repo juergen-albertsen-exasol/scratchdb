@@ -218,9 +218,14 @@ sequenceDiagram
   synonyms). Table and
   view names take up to three parts (`catalog.schema.name`), column
   references up to four.
-- **Settings** (`src/session/settings.zig`): a `Session` keeps its settings
-  (today the time zone) between statements; `SET`, `SHOW` and `RESET` are
-  run by the session without binding, outside transactions. A query takes
+- **Settings** (`src/session/settings.zig`): one table describes every
+  setting (scope, parsing, display). A `Session` keeps its own values
+  between statements, the `Database` the values `SET GLOBAL` set and the
+  defaults; a session's value is its own, else the database's, else the
+  default. `SET`, `SHOW` and `RESET` (also `GLOBAL`) are run by the
+  session without binding, outside transactions; with a data directory,
+  `SET GLOBAL` is first saved through the write-ahead log (and later the
+  catalog file) of the main catalog. A query takes
   its transaction's clock (read at `BEGIN`, or when an autocommit
   statement starts) and the session's zone; both travel with it (binder `Env`, pipeline
   `Env`, `eval.Context`, the `Result`), so every part of a statement sees
@@ -858,7 +863,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 12.2–12.3 | Settings, config file | more settings in `session/settings.zig` (`SET GLOBAL`, `SHOW ALL`, a settings table in `information_schema`), a TOML reader for the config file, through `session` and `cli` |
+| 12.3 | Config file | a TOML reader for the config file, whose values become a source between the saved values and the defaults of `session/settings.zig`, through `session` and `cli` |
 | 13–14 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
 | 15 | Parallel execution | threads run whole pipelines over chunks (morsels) of a source (a table's segments are natural morsels); the operators that collect their input keep per-thread state and merge it; the catalog, registries and the accounting allocator are shared by threads |
 | 16 | Flight SQL | a second interface over `session`; batches leave in Arrow layout; streaming results |

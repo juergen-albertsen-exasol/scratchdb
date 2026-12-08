@@ -1,29 +1,77 @@
-# spec: openspec/specs/sql-admin/spec.md — Global settings
-# (shared across sessions and per database: a Zig test (added with the step that implements it))
+# spec: openspec/specs/sql-admin/spec.md — Setting scopes
+# (Global values are per database: a session test, since the runner gives
+# each file one database)
 
-# Scenario: Session setting with SET GLOBAL
-onlyif settings
+# Scenario: A global setting
+session a
+statement ok
+SET GLOBAL checkpoint_threshold = '64MiB'
+
+session b
 query TT
-SHOW datafusion.execution.batch_size
+SHOW checkpoint_threshold
 ----
-datafusion.execution.batch_size 8192
+checkpoint_threshold 64.0 MiB
 
-onlyif settings
-statement error Error \[binding\]: .*datafusion\.execution\.batch_size.*not a global setting
-SET GLOBAL datafusion.execution.batch_size = 1024
+session b
+statement ok
+RESET GLOBAL checkpoint_threshold
 
-onlyif settings
+# spec: openspec/specs/sql-admin/spec.md — Session time zone
+# Scenario: A database-wide zone
+session a
+statement ok
+SET TimeZone = 'Asia/Tokyo'
+
+session b
+statement ok
+SET GLOBAL TimeZone = 'Europe/Berlin'
+
+session a
 query TT
-SHOW datafusion.execution.batch_size
+SHOW TimeZone
 ----
-datafusion.execution.batch_size 8192
+TimeZone Asia/Tokyo
 
-# Scenario: Unknown global setting
-onlyif settings
-statement error Error \[binding\]: .*nope\.missing
-SET GLOBAL nope.missing = 1
+session b
+query TT
+SHOW TimeZone
+----
+TimeZone Europe/Berlin
 
-# Scenario: Global setting without GLOBAL
+session c
+query TT
+SHOW TimeZone
+----
+TimeZone Europe/Berlin
+
+session a
+statement ok
+RESET TimeZone
+
+session a
+query TT
+SHOW TimeZone
+----
+TimeZone Europe/Berlin
+
+session b
+statement ok
+RESET GLOBAL TimeZone
+
+session b
+query TT
+SHOW TimeZone
+----
+TimeZone UTC
+
+session a
+query TT
+SHOW TimeZone
+----
+TimeZone UTC
+
+# Scenario: Global setting without GLOBAL (memory_limit, step 13)
 onlyif memory_limit
 statement ok
 SET GLOBAL memory_limit = '2GiB'
@@ -42,7 +90,6 @@ SHOW memory_limit
 ----
 memory_limit 2.0 GiB
 
-# SET GLOBAL ... TO and case-insensitive names
 onlyif memory_limit
 statement ok
 SET GLOBAL MEMORY_LIMIT TO '3GiB'

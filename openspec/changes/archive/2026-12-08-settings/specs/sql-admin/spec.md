@@ -82,6 +82,87 @@ message containing the name.
 - **WHEN** in a database whose default zone is `UTC`, session A executes `SET TimeZone = 'Asia/Tokyo'`, session B executes `SET GLOBAL TimeZone = 'Europe/Berlin'`, then sessions A, B and a new session C execute `SHOW TimeZone`, then A executes `RESET TimeZone` and `SHOW TimeZone`, and B executes `RESET GLOBAL TimeZone` and `SHOW TimeZone`
 - **THEN** A shows `Asia/Tokyo`, B and C show `Europe/Berlin`; after `RESET`, A shows `Europe/Berlin`; after `RESET GLOBAL`, B shows `UTC`
 
+### Requirement: information_schema
+Every catalog SHALL have the read-only schema `information_schema` with
+these tables, whose columns are `VARCHAR` except `ordinal_position`
+(`INTEGER`):
+
+- `catalogs`: `catalog_name`, `data_dir` (the catalog's data directory,
+  NULL for one held in memory), one row per catalog, the main catalog
+  `scratchdb` first, then the attached ones in the order they were
+  attached;
+- `schemata`: `catalog_name`, `schema_name`, one row per schema,
+  `information_schema` included;
+- `tables`: `table_catalog`, `table_schema`, `table_name`, `table_type`
+  (`'BASE TABLE'` for a table, `'VIEW'` for a view and for
+  `information_schema`'s own tables);
+- `columns`: `table_catalog`, `table_schema`, `table_name`,
+  `column_name`, `ordinal_position` (from 1), `column_default` (the
+  default's SQL text, else NULL), `is_nullable` (`'YES'` or `'NO'`),
+  `data_type` (the SQL type name of the `sql-types` capability), one row
+  per column of every table and view; a view whose query no longer
+  binds has no rows;
+- `views`: `table_catalog`, `table_schema`, `table_name`,
+  `view_definition` (the view's query text);
+- `routines`: `routine_name`, `routine_type` (`'FUNCTION'`),
+  `function_type` (`'scalar'`, `'aggregate'`, `'window'` or `'table'`),
+  `extension` (the path a loaded extension's function came from, NULL
+  for a built-in function), one row per function name and kind,
+  aliases included;
+- `settings`: one row per setting, as "Listing settings" describes.
+
+The listings SHALL cover every catalog, whichever catalog's
+`information_schema` is named, and SHALL show the catalog as the
+statement sees it: its own transaction's changes included. The schema
+name is matched case-insensitively. `information_schema.<name>` refers
+to the default catalog's schema and `<catalog>.information_schema.<name>`
+to that catalog's. An unknown table name in it SHALL fail with category
+`binding` and a message containing the name.
+
+The schema SHALL be read-only and its name reserved. `INSERT`, `UPDATE`,
+`DELETE`, `MERGE`, `CREATE TABLE`, `CREATE VIEW`, `DROP TABLE` and `DROP
+VIEW` on it SHALL fail with category `binding` and a message containing
+`information_schema is read-only`. `CREATE SCHEMA information_schema`,
+`DROP SCHEMA information_schema` and `ATTACH ... AS information_schema`
+SHALL fail with category `binding` and a message containing
+`information_schema is reserved`.
+
+#### Scenario: information_schema lists its own tables
+- **WHEN** `SELECT table_name FROM information_schema.tables WHERE table_schema = 'information_schema' AND table_name IN ('tables', 'columns') ORDER BY table_name` is executed
+- **THEN** the rows are `('columns')`, `('tables')`
+
+#### Scenario: Functions are discoverable
+- **WHEN** `SELECT DISTINCT routine_name, function_type FROM information_schema.routines WHERE routine_name IN ('upper', 'sum', 'row_number', 'unnest') ORDER BY routine_name` is executed
+- **THEN** the rows are `('row_number', 'window')`, `('sum', 'aggregate')`, `('unnest', 'table')`, `('upper', 'scalar')`
+
+#### Scenario: Schemata and catalogs
+- **WHEN** `CREATE SCHEMA sales` and `SELECT catalog_name, schema_name FROM information_schema.schemata ORDER BY schema_name` are executed in a database held in memory, then `SELECT catalog_name, data_dir FROM information_schema.catalogs`
+- **THEN** the first result is `('scratchdb', 'information_schema')`, `('scratchdb', 'public')`, `('scratchdb', 'sales')`, and the second `('scratchdb', NULL)`
+
+#### Scenario: Attached catalogs are listed
+- **WHEN** a directory is attached with `ATTACH '<dir>' AS att`, `CREATE TABLE att.t (a INTEGER)` is executed, then `SELECT table_catalog, table_name FROM att.information_schema.tables WHERE table_schema = 'public'` and `SELECT catalog_name FROM information_schema.catalogs`
+- **THEN** the first result is `('att', 't')`, and the second `('scratchdb')`, `('att')` in that order
+
+#### Scenario: Uncommitted changes of the own transaction
+- **WHEN** session A executes `BEGIN` and `CREATE TABLE t (a INTEGER)`, then sessions A and B both execute `SELECT count(*) FROM information_schema.tables WHERE table_name = 't'`
+- **THEN** session A counts 1 and session B counts 0
+
+#### Scenario: Views and their definitions
+- **WHEN** `CREATE VIEW v AS SELECT 1 AS one` and `SELECT table_name, view_definition FROM information_schema.views` are executed
+- **THEN** the result is `('v', 'SELECT 1 AS one')`
+
+#### Scenario: Read-only and reserved
+- **WHEN** `INSERT INTO information_schema.tables VALUES ('a', 'b', 'c', 'd')`, `DELETE FROM information_schema.tables`, `CREATE TABLE information_schema.x (a INTEGER)` and `CREATE SCHEMA information_schema` are executed
+- **THEN** the first three fail with category `binding` and a message containing `information_schema is read-only`, and the last with category `binding` and a message containing `information_schema is reserved`
+
+#### Scenario: Unknown information_schema table
+- **WHEN** `SELECT * FROM information_schema.nope` is executed
+- **THEN** it fails with category `binding` and a message containing `nope`
+
+#### Scenario: Queries over information_schema
+- **WHEN** `CREATE TABLE a (x INTEGER, y INTEGER)`, `CREATE TABLE b (x INTEGER)` and `SELECT t.table_name, count(*) FROM information_schema.tables AS t JOIN information_schema.columns AS c ON c.table_name = t.table_name AND c.table_schema = t.table_schema WHERE t.table_schema = 'public' GROUP BY t.table_name ORDER BY 1` are executed
+- **THEN** the rows are `('a', 2)`, `('b', 1)`
+
 ## ADDED Requirements
 
 ### Requirement: Setting scopes
@@ -153,7 +234,7 @@ per setting, ordered by name ignoring case.
 - **THEN** the columns are `name`, `value`, `source` and the rows `('checkpoint_threshold', '16.0 MiB', 'default')`, `('data_dir', NULL, 'default')`, `('TimeZone', 'Asia/Tokyo', 'SET')`
 
 #### Scenario: Sources and scopes
-- **WHEN** `SET GLOBAL checkpoint_threshold = 1024` and `SELECT name, value, scope, source FROM information_schema.settings ORDER BY name` are executed in a database held in memory whose default zone is `UTC`
+- **WHEN** `SET GLOBAL checkpoint_threshold = 1024` and `SELECT name, value, scope, source FROM information_schema.settings ORDER BY lower(name)` are executed in a database held in memory whose default zone is `UTC`
 - **THEN** the rows are `('checkpoint_threshold', '1.0 KiB', 'global', 'SET GLOBAL')`, `('data_dir', NULL, 'bootstrap', 'default')`, `('TimeZone', 'UTC', 'session', 'default')`
 
 #### Scenario: Described

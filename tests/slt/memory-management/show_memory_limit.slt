@@ -11,8 +11,3 @@ SHOW datafusion.runtime.memory_limit
 onlyif memory_limit
 statement error Error \[binding\]: .*SET GLOBAL memory_limit
 SET datafusion.runtime.memory_limit = '1G'
-
-# Other runtime settings still work
-onlyif settings
-statement ok
-SET datafusion.runtime.max_temp_directory_size = '10G'

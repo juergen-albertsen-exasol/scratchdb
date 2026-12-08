@@ -28,6 +28,8 @@ pub const Tag = enum(u8) {
     drop_entry = 5,
     insert = 6,
     rewrite = 7,
+    /// A database-wide setting saved or dropped (design D4 of settings).
+    setting = 8,
 };
 
 /// One run of a rewrite (design D8 of delete-and-update): rows of the old
@@ -47,6 +49,9 @@ pub const Change = union(Tag) {
     insert: struct { table: *const Table, version: *const Version, from: u64 },
     /// The table's new version, built from the old one by `runs` in order.
     rewrite: struct { table: *const Table, runs: []const Run },
+    /// `SET GLOBAL` (a value) or `RESET GLOBAL` (null); never computed
+    /// from snapshots.
+    setting: struct { name: []const u8, value: ?[]const u8 },
 };
 
 /// Frees a list `compute` returned.
@@ -213,6 +218,11 @@ pub fn write(e: *encoding.Encoder, scratch: std.mem.Allocator, c: Change) encodi
             try e.int(u64, de.schema);
             try e.string(de.name);
         },
+        .setting => |st| {
+            try e.string(st.name);
+            try e.int(u8, @intFromBool(st.value != null));
+            if (st.value) |v| try e.string(v);
+        },
         .rewrite => |rw| {
             try e.int(u64, rw.table.id);
             // Adjacent pieces of new rows are one run of several chunks.
@@ -327,6 +337,7 @@ fn describe(a: std.mem.Allocator, old: *const Snapshot, next: *const Snapshot) !
             .create_view => |cv| try out.print(a, "create_view {d} {s}", .{ cv.schema, cv.view.name }),
             .drop_entry => |de| try out.print(a, "drop_entry {d} {s}", .{ de.schema, de.name }),
             .insert => |ins| try out.print(a, "insert {d} {d}", .{ ins.table.id, ins.version.rows - ins.from }),
+            .setting => |st| try out.print(a, "setting {s}", .{st.name}),
             .rewrite => |rw| {
                 try out.print(a, "rewrite {d}", .{rw.table.id});
                 for (rw.runs) |r| switch (r) {

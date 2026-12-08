@@ -53,8 +53,15 @@ pub const Database = struct {
     /// RFC 7932's dictionary for Brotli pages, unpacked on first use
     /// (design D2 of parquet-writers).
     brotli: parquet_mod.brotli.Dictionary,
-    /// The settings new sessions start with.
-    defaults: settings.Settings,
+    /// The built-in defaults of the settings (the zone is given at
+    /// `init`; tests lower `checkpoint_threshold`).
+    defaults: settings.Defaults,
+    /// The database-wide values `SET GLOBAL` set (design D1 of settings),
+    /// restored from the data directory at opening.
+    globals: settings.Globals = .{},
+    /// Where `data_dir` came from (the CLI says when from the
+    /// environment).
+    data_dir_source: settings.Source = .command_line,
     /// The main catalog `scratchdb` (design D5 of attach): its last
     /// committed snapshot (design D1 of transactions; schemas with their
     /// tables and views, through the accounting allocator; shared by all
@@ -68,10 +75,6 @@ pub const Database = struct {
     lock: std.Io.Mutex = .init,
     /// Sessions not yet ended; `deinit` requires none.
     sessions: std.atomic.Value(usize) = .init(0),
-    /// A commit that leaves the log at least this long is followed by a
-    /// checkpoint (design D6 of checkpoints). DuckDB's default; the
-    /// setting `checkpoint_threshold` comes with step 12. Tests lower it.
-    checkpoint_threshold: u64 = 16 << 20,
     /// Whether `deinit` writes a checkpoint; tests turn it off to stand
     /// for a process that stops.
     checkpoint_at_close: bool = true,
@@ -123,6 +126,30 @@ pub const Database = struct {
         db.main.current = opened.snapshot;
         db.main.next_id = @max(db.main.next_id, opened.next_id);
         db.main.directory = opened.directory;
+        // Saved settings that no longer parse keep their defaults (design
+        // D4 of settings).
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var ignored: types.Diagnostic = .{ .arena = arena.allocator() };
+        var it = opened.directory.saved.map.iterator();
+        while (it.next()) |e| {
+            const s = settings.find(e.key_ptr.*) orelse continue;
+            if (s.scope() == .bootstrap) continue;
+            const v = settings.parseText(&db.zones, s, e.value_ptr.*, &ignored) catch continue;
+            db.globals.put(s, v);
+        }
+    }
+
+    /// The settings as a session sees them.
+    fn view(db: *const Database, own: *const settings.Settings) settings.View {
+        return .{ .own = own, .globals = &db.globals, .defaults = &db.defaults, .data_dir = db.dataDir(), .data_dir_source = db.data_dir_source };
+    }
+
+    /// `SET GLOBAL` or `RESET GLOBAL`: saved first with a data directory
+    /// (design D4 of settings), then applied. Under the lock.
+    fn changeGlobal(db: *Database, change: settings.GlobalChange, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+        if (db.main.directory) |dir| try dir.saveSetting(db.allocator(), change.setting.name(), change.text, d);
+        db.globals.put(change.setting, change.value);
     }
 
     /// The absolute path of the data directory; null in memory.
@@ -165,7 +192,7 @@ pub const Database = struct {
     /// A new session; end it with `Session.deinit`.
     pub fn session(db: *Database) Session {
         _ = db.sessions.fetchAdd(1, .monotonic);
-        return .{ .db = db, .settings = db.defaults };
+        return .{ .db = db, .settings = .{} };
     }
 
     /// `CHECKPOINT [name]` (design D6 of checkpoints, D8 of attach):
@@ -270,7 +297,8 @@ pub const Database = struct {
         const next = c.finish();
         current.release(gpa);
         cat.current = next;
-        if (cat.directory) |dir| if (dir.log.end >= db.checkpoint_threshold) cat.checkpointQuietly(gpa);
+        const threshold = db.globals.checkpoint_threshold orelse db.defaults.checkpoint_threshold;
+        if (cat.directory) |dir| if (dir.log.end >= threshold) cat.checkpointQuietly(gpa);
     }
 };
 
@@ -359,10 +387,16 @@ pub fn completeScript(text: []const u8) usize {
 
 pub const Session = struct {
     db: *Database,
-    /// `SET` changes them for the session's later statements.
+    /// The session's own values; `SET` changes them for the session's
+    /// later statements.
     settings: settings.Settings,
     /// The open transaction (`BEGIN`), if any.
     transaction: ?*Transaction = null,
+
+    /// The zone the session uses: its own, else the database's.
+    pub fn timeZone(s: *const Session) Zone {
+        return s.db.view(&s.settings).timeZone();
+    }
 
     /// Ends the session; an open transaction is rolled back.
     pub fn deinit(s: *Session) void {
@@ -387,7 +421,7 @@ pub const Session = struct {
         const a = statement_arena.allocator();
         var d: types.Diagnostic = .{ .arena = a };
 
-        var result: Result = .{ .arena = .init(gpa), .columns = &.{}, .batches = &.{}, .row_count = 0, .time_zone = s.settings.time_zone };
+        var result: Result = .{ .arena = .init(gpa), .columns = &.{}, .batches = &.{}, .row_count = 0, .time_zone = s.timeZone() };
         var ok = false;
         defer if (!ok) result.deinit();
 
@@ -430,8 +464,8 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
         .checkpoint => |c| return db.checkpoint(c, d),
         .attach => |at| return db.attach(at, d),
         .detach => |dt| return db.detach(dt, d),
-        .set => |set| return settings.set(&db.zones, &s.settings, &db.defaults, set, d),
-        .reset => |r| return settings.reset(&s.settings, &db.defaults, r.name, d),
+        .set => |set| if (try settings.set(a, &db.zones, &s.settings, set, d)) |change| return db.changeGlobal(change, d) else return,
+        .reset => |r| if (try settings.reset(&s.settings, r, d)) |change| return db.changeGlobal(change, d) else return,
         .show => |show| return showSetting(s, show.name, d, result),
         else => {},
     }
@@ -447,7 +481,7 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
         return err;
     };
     tx.forget(mark);
-    if (own) try db.commit(tx, s.settings.time_zone, d);
+    if (own) try db.commit(tx, s.timeZone(), d);
 }
 
 /// The real clock in microseconds.
@@ -473,7 +507,7 @@ fn transactionStatement(s: *Session, t: sql.ast.Transaction, d: *types.Diagnosti
                 tx.rollback();
                 s.transaction = null;
             }
-            if (t.kind == .commit) try db.commit(tx, s.settings.time_zone, d);
+            if (t.kind == .commit) try db.commit(tx, s.timeZone(), d);
         },
         .unsupported => {
             if (std.mem.eql(u8, t.what, "transaction options")) {
@@ -501,7 +535,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
     }
     // The tables the statement reads, held until it ends (design D2 of
     // in-memory-tables), also after a failure.
-    var held: Held = .{ .gpa = gpa, .db = db, .tx = tx, .arena = a };
+    var held: Held = .{ .gpa = gpa, .db = db, .tx = tx, .arena = a, .own = &s.settings };
     defer held.release();
     // The transaction's start and the session's zone (design D5 of
     // time-zones, D7 of transactions): one instant and one zone for every
@@ -510,7 +544,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         .io = io,
         .functions = &db.extensions.registry,
         .types = &db.types,
-        .time_zone = s.settings.time_zone,
+        .time_zone = s.timeZone(),
         .zones = &db.zones,
         .lists = &db.lists,
         .now = tx.now,
@@ -519,7 +553,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         .version = build_options.version,
     };
     held.env = &env;
-    const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.settings.time_zone, .zones = &db.zones, .brotli = &db.brotli };
+    const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.timeZone(), .zones = &db.zones, .brotli = &db.brotli };
     switch (statement) {
         .create_table => |ct| return createTable(db, tx, a, env, exec_env, text, ct, d, result),
         .create_view => |cv| return createView(db, tx, a, env, text, cv, d),
@@ -565,6 +599,7 @@ fn showList(s: *Session, tx: *Transaction, a: std.mem.Allocator, kind: sql.ast.S
         .tables => "SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema <> 'information_schema' ORDER BY 1, 2, 3",
         .schemas => "SELECT catalog_name, schema_name FROM information_schema.schemata WHERE schema_name <> 'information_schema' ORDER BY 1, 2",
         .databases => "SELECT catalog_name AS database_name, data_dir FROM information_schema.catalogs",
+        .all => "SELECT name, value, source FROM information_schema.settings ORDER BY lower(name)",
     };
     var failure: sql.parser.Failure = .{};
     const statement = sql.parser.parse(a, query_text, &failure) catch |err| switch (err) {
@@ -667,6 +702,8 @@ const Held = struct {
     tx: *Transaction,
     /// The statement's arena.
     arena: std.mem.Allocator,
+    /// The session's own settings, for `information_schema.settings`.
+    own: *const settings.Settings,
     tables: std.ArrayList(catalog.TableEntry) = .empty,
     /// The statement's binder environment, for binding views while
     /// `information_schema.columns` is built (design D3 of introspection).
@@ -725,7 +762,7 @@ const Held = struct {
             const p = try catalogPart(h.db, h.tx, c.name) orelse continue;
             try list.append(h.arena, .{ .name = c.name, .data_dir = if (c.directory) |dir| dir.path else null, .snapshot = p.work });
         }
-        return .{ .catalogs = list.items, .functions = &h.db.extensions.registry, .ctx = h, .view_columns = viewColumns };
+        return .{ .catalogs = list.items, .functions = &h.db.extensions.registry, .settings = h.db.view(h.own), .ctx = h, .view_columns = viewColumns };
     }
 
     /// A view's columns, by binding `SELECT * FROM` it; null when it does
@@ -1169,7 +1206,7 @@ fn countResult(result: *Result, rows: u64) error{OutOfMemory}!void {
 /// `binding` failure for an unknown name.
 fn settingValue(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, d: *types.Diagnostic) error{ Sql, OutOfMemory }!?[]const u8 {
     const s: *Session = @ptrCast(@alignCast(ctx));
-    return settings.value(a, &s.settings, s.db.dataDir(), try settings.findOrFail(name, d));
+    return s.db.view(&s.settings).value(a, try settings.findOrFail(name, d));
 }
 
 /// `SHOW name`: one row of the `VARCHAR` columns `name` and `value` (NULL
@@ -1184,7 +1221,7 @@ fn showSetting(s: *Session, name: []const u8, d: *types.Diagnostic, result: *Res
     vectors[0] = try Vector.init(ra, .varchar, 1);
     try vectors[0].set(ra, 0, .{ .varchar = setting.name() });
     vectors[1] = try Vector.init(ra, .varchar, 1);
-    const value = try settings.value(ra, &s.settings, s.db.dataDir(), setting);
+    const value = try s.db.view(&s.settings).value(ra, setting);
     try vectors[1].set(ra, 0, if (value) |v| .{ .varchar = v } else .null);
     const batches = try ra.alloc(Batch, 1);
     batches[0] = .{ .len = 1, .columns = vectors };
@@ -2255,7 +2292,8 @@ test "Automatic checkpoints" {
     var p: Phase = undefined;
     try p.open(&t);
     defer p.close(true);
-    p.db.checkpoint_threshold = 1024;
+    // persistence spec, "Saved settings": "The threshold starts checkpoints".
+    try expectOk(&p.s, "SET GLOBAL checkpoint_threshold = '1KiB'");
     try expectOk(&p.s, "CREATE TABLE t (a VARCHAR)");
     try expectOk(&p.s, "INSERT INTO t SELECT 'x' FROM (VALUES (1), (2), (3)) AS v(x)");
     // Small commits stay in the log.
@@ -2266,6 +2304,87 @@ test "Automatic checkpoints" {
     const data = try listing(a, &t, try std.fmt.allocPrint(a, "{s}/data", .{try tableSub(a, &t, "t")}));
     try testing.expect(std.mem.endsWith(u8, data, ".parquet"));
     try expectText(&p.s, "SELECT count(*) FROM t", "1003");
+}
+
+// Saved settings (persistence spec, "Saved settings"; design D4 of
+// settings).
+
+test "A saved setting survives a restart" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(true);
+        try expectOk(&p.s, "SET GLOBAL TimeZone = 'Asia/Tokyo'");
+        try expectOk(&p.s, "SET GLOBAL checkpoint_threshold = '1MiB'");
+    }
+    // Stopped without a checkpoint: the values come from the log.
+    try testing.expectError(error.FileNotFound, t.tmp.dir.statFile(testing.io, "db/scratchdb.catalog", .{}));
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(true);
+    try expectText(&p.s, "SELECT current_setting('TimeZone')", "Asia/Tokyo");
+    try expectText(&p.s, "SELECT current_setting('checkpoint_threshold')", "1.0 MiB");
+    try expectText(&p.s, "SELECT source FROM information_schema.settings WHERE name = 'checkpoint_threshold'", "SET GLOBAL");
+    try expectText(&p.s, "SELECT source FROM information_schema.settings WHERE name = 'data_dir'", "command line");
+}
+
+test "Checkpoints keep saved settings, RESET GLOBAL drops them" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(true);
+        try expectOk(&p.s, "SET GLOBAL checkpoint_threshold = '1MiB'");
+        try expectOk(&p.s, "SET GLOBAL TimeZone = 'Asia/Tokyo'");
+        try expectOk(&p.s, "CHECKPOINT");
+        // The log is empty now: the catalog file holds both.
+        try testing.expectEqual(8, try fileSize(&t, "db/scratchdb.wal"));
+        try expectOk(&p.s, "RESET GLOBAL TimeZone");
+    }
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(false);
+        try expectText(&p.s, "SELECT current_setting('checkpoint_threshold')", "1.0 MiB");
+        try expectText(&p.s, "SELECT current_setting('TimeZone')", "UTC");
+        try expectText(&p.s, "SELECT source FROM information_schema.settings WHERE name = 'TimeZone'", "default");
+        try expectOk(&p.s, "SET GLOBAL TimeZone = 'Asia/Tokyo'");
+        try expectOk(&p.s, "CHECKPOINT");
+    }
+    // A saved value this system cannot read is skipped; the setting keeps
+    // its default.
+    var buf: [4096]u8 = undefined;
+    const text = try t.tmp.dir.readFile(testing.io, "db/scratchdb.catalog", &buf);
+    const at = std.mem.indexOf(u8, text, "Asia/Tokyo") orelse return error.TestUnexpectedResult;
+    var changed: [4096]u8 = undefined;
+    @memcpy(changed[0..text.len], text);
+    @memcpy(changed[at..][0.."Mars/Olymp".len], "Mars/Olymp");
+    // Same length: "Asia/Tokyo" and "Mars/Olymp" are both 10 bytes.
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "db/scratchdb.catalog", .data = changed[0..text.len] });
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    try expectText(&p.s, "SELECT current_setting('TimeZone')", "UTC");
+    try expectText(&p.s, "SELECT current_setting('checkpoint_threshold')", "1.0 MiB");
+}
+
+test "Global values are per database" {
+    var one = Database.init(testing.allocator, testing.io, .{});
+    defer one.deinit();
+    var two = Database.init(testing.allocator, testing.io, .{});
+    defer two.deinit();
+    var a = one.session();
+    defer a.deinit();
+    var b = two.session();
+    defer b.deinit();
+    try expectOk(&a, "SET GLOBAL checkpoint_threshold = '1MiB'");
+    try expectOk(&a, "SET GLOBAL TimeZone = 'Asia/Tokyo'");
+    try expectText(&b, "SELECT current_setting('checkpoint_threshold')", "16.0 MiB");
+    try expectText(&b, "SELECT current_setting('TimeZone')", "UTC");
+    try expectText(&a, "SELECT current_setting('TimeZone')", "Asia/Tokyo");
 }
 
 test "A format-1 directory is upgraded" {

@@ -13,6 +13,7 @@ const catalog_file = @import("catalog_file.zig");
 const tables = @import("tables.zig");
 const catalog = exec.catalog;
 const Snapshot = catalog.Snapshot;
+const Saved = @import("saved.zig").Saved;
 const Diagnostic = types.Diagnostic;
 
 pub const Error = error{ Sql, OutOfMemory };
@@ -46,7 +47,7 @@ pub const Restored = struct {
 /// The catalog of the last checkpoint in the data directory `root`
 /// (absolute; `dir` open on it), with every table loaded; the empty
 /// catalog without a catalog file. Fills `stored`.
-pub fn restore(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const u8, where: []const u8, lists: *types.ListTypes, stored: *Stored, d: *Diagnostic) Error!Restored {
+pub fn restore(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const u8, where: []const u8, lists: *types.ListTypes, stored: *Stored, saved: *Saved, d: *Diagnostic) Error!Restored {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -130,6 +131,7 @@ pub fn restore(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []cons
         .view => {},
     };
     removeUnlisted(a, io, root, &listed);
+    for (c.settings) |st| try saved.put(gpa, st.name, st.value);
     return .{
         .snapshot = try Snapshot.create(gpa, schemas),
         .max_id = max_id,
@@ -156,7 +158,7 @@ const Touched = struct {
 /// tables, then the catalog file. `after` is the commit of the last
 /// checkpoint; `stored` is replaced by what this one wrote, only on
 /// success. On failure, what it wrote is removed (D7).
-pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const u8, snapshot: *const Snapshot, stored: *Stored, commit: u64, after: u64, next_id: u64, stop: Stop, d: *Diagnostic) Error!void {
+pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const u8, snapshot: *const Snapshot, stored: *Stored, saved: *const Saved, commit: u64, after: u64, next_id: u64, stop: Stop, d: *Diagnostic) Error!void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -207,7 +209,9 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
     }
     if (stop == .after_tables or stop == .fail_after_tables) return d.fail(.io, "checkpoint stopped after the tables (test)", .{});
 
-    const text = try catalog_file.write(a, .{ .commit = commit, .next_id = next_id, .schemas = schemas });
+    const settings = try a.alloc(catalog_file.Setting, saved.map.count());
+    for (settings, saved.map.keys(), saved.map.values()) |*o, k, v| o.* = .{ .name = k, .value = v };
+    const text = try catalog_file.write(a, .{ .commit = commit, .next_id = next_id, .schemas = schemas, .settings = settings });
     writeCatalog(io, dir, text) catch |err| return d.fail(.io, "cannot write {s} in \"{s}\": {s}", .{ catalog_file.file_name, root, @errorName(err) });
 
     ok = true;

@@ -12,6 +12,7 @@ const Version = exec.table.Version;
 const SqlType = types.SqlType;
 const Value = types.Value;
 const functions = plan.functions;
+const settings = @import("settings.zig");
 
 /// The schema's name, matched ASCII case-insensitively.
 pub const schema_name = "information_schema";
@@ -27,6 +28,7 @@ pub const Table = enum {
     columns,
     views,
     routines,
+    settings,
 
     /// The table `name` names, case-insensitively.
     pub fn find(name: []const u8) ?Table {
@@ -37,7 +39,7 @@ pub const Table = enum {
     }
 
     /// In the order `information_schema.tables` lists them (by name).
-    pub const all = [_]Table{ .catalogs, .columns, .routines, .schemata, .tables, .views };
+    pub const all = [_]Table{ .catalogs, .columns, .routines, .schemata, .settings, .tables, .views };
 
     pub fn columnList(t: Table) []const Column {
         return switch (t) {
@@ -47,6 +49,7 @@ pub const Table = enum {
             .columns => &columns_columns,
             .views => &views_columns,
             .routines => &routines_columns,
+            .settings => &settings_columns,
         };
     }
 };
@@ -63,6 +66,7 @@ const tables_columns = [_]Column{ vc("table_catalog"), vc("table_schema"), vc("t
 const columns_columns = [_]Column{ vc("table_catalog"), vc("table_schema"), vc("table_name"), vc("column_name"), .{ .name = "ordinal_position", .type = .integer }, vc("column_default"), vc("is_nullable"), vc("data_type") };
 const views_columns = [_]Column{ vc("table_catalog"), vc("table_schema"), vc("table_name"), vc("view_definition") };
 const routines_columns = [_]Column{ vc("routine_name"), vc("routine_type"), vc("function_type"), vc("extension") };
+const settings_columns = [_]Column{ vc("name"), vc("value"), vc("scope"), vc("source"), vc("source_file"), vc("description") };
 
 /// A catalog as the statement sees it.
 pub const CatalogView = struct {
@@ -76,6 +80,9 @@ pub const Source = struct {
     /// In `SHOW DATABASES` order: the main catalog first.
     catalogs: []const CatalogView,
     functions: *const functions.Registry,
+    /// The settings as the statement's session sees them (design D3 of
+    /// settings).
+    settings: settings.View,
     ctx: *anyopaque,
     /// A view's columns, bound now; null when its query no longer binds
     /// (design D3).
@@ -173,6 +180,10 @@ pub fn build(gpa: std.mem.Allocator, a: std.mem.Allocator, src: Source, t: Table
         },
         .routines => for (try routineList(a, src.functions)) |r| {
             try rows.add(&.{ text(r.name), text("FUNCTION"), text(r.kind), optionalText(r.extension) });
+        },
+        .settings => for (settings.Setting.all) |it| {
+            const source = src.settings.source(it);
+            try rows.add(&.{ text(it.name()), optionalText(try src.settings.value(a, it)), text(@tagName(it.scope())), text(source.text()), optionalText(src.settings.sourceFile(it)), text(it.description()) });
         },
     };
     return rows.finish();

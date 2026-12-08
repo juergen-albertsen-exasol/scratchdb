@@ -76,7 +76,7 @@ const later_statements = [_][]const u8{
 /// Words that open a transaction option after `BEGIN`/`START TRANSACTION`.
 const transaction_options = [_][]const u8{ "isolation", "read", "deferrable", "not" };
 /// Words after `SHOW` that a later step gives a meaning (step 12).
-const later_show = [_][]const u8{ "all", "columns", "functions", "views", "create" };
+const later_show = [_][]const u8{ "columns", "functions", "views", "create" };
 const set_operators = [_][]const u8{ "union", "intersect", "except" };
 
 fn isOneOf(word: []const u8, list: []const []const u8) bool {
@@ -258,8 +258,7 @@ const Parser = struct {
     }
 
     /// `SET [GLOBAL] name {= | TO} {expr | DEFAULT}`, `SET TIME ZONE {expr |
-    /// LOCAL | DEFAULT}`. `SET GLOBAL` of a name other than `TimeZone` and
-    /// `data_dir` (both refused when bound) comes with step 12.
+    /// LOCAL | DEFAULT}`.
     fn set(p: *Parser) Error!ast.Set {
         const first = p.advance();
         if (p.atKeyword("time") and p.isKeyword(p.peekAt(1), "zone")) {
@@ -277,11 +276,7 @@ const Parser = struct {
             return .{ .name = "TimeZone", .value = value, .global = false, .span = .{ .start = first.start, .end = p.previousEnd() } };
         }
         const global = p.eatKeyword("global");
-        const name_start = p.peek().start;
         const setting = try p.settingName();
-        if (global and !std.ascii.eqlIgnoreCase(setting, "timezone") and !std.ascii.eqlIgnoreCase(setting, "data_dir")) {
-            return p.fail(name_start, "SET GLOBAL statements are not supported yet", .{});
-        }
         if (!p.eat(.eq) and !p.eatKeyword("to")) return p.unexpected();
         const value: ast.Set.Value = if (p.eatKeyword("default")) .default else .{ .expr = try p.expr(0) };
         if (p.peek().kind != .eof) return p.unexpected();
@@ -297,6 +292,7 @@ const Parser = struct {
         if (std.ascii.eqlIgnoreCase(word, "tables")) return .tables;
         if (std.ascii.eqlIgnoreCase(word, "schemas")) return .schemas;
         if (std.ascii.eqlIgnoreCase(word, "databases")) return .databases;
+        if (std.ascii.eqlIgnoreCase(word, "all")) return .all;
         return null;
     }
 
@@ -320,16 +316,19 @@ const Parser = struct {
         return .{ .query = q, .span = .{ .start = first.start, .end = p.previousEnd() } };
     }
 
-    /// `SHOW name` or `RESET name`.
+    /// `SHOW name` or `RESET [GLOBAL] name`.
     fn settingStatement(p: *Parser) Error!ast.SettingName {
         const first = p.advance();
         const next = p.peek();
         if (p.isKeyword(first, "show") and next.kind == .identifier and isOneOf(next.text(p.source), &later_show)) {
             return p.fail(next.start, "SHOW {s} is not supported yet", .{try upper(p.arena, next.text(p.source))});
         }
+        // `RESET GLOBAL name`; `RESET global` names a setting `global`.
+        const global = p.isKeyword(first, "reset") and p.atKeyword("global") and p.peekAt(1).kind != .eof;
+        if (global) _ = p.advance();
         const setting = try p.settingName();
         if (p.peek().kind != .eof) return p.unexpected();
-        return .{ .name = setting, .span = .{ .start = first.start, .end = p.previousEnd() } };
+        return .{ .name = setting, .span = .{ .start = first.start, .end = p.previousEnd() }, .global = global };
     }
 
     /// A setting's name: names (reserved words too) or quoted names,
@@ -3041,9 +3040,12 @@ test "SET, SHOW and RESET" {
     try testing.expectEqualStrings("a.b.c", (try parse(arena, "SET a.b.c = 1", &failure)).set.name);
     try testing.expectEqualStrings("TimeZone", (try parse(arena, "SHOW TimeZone", &failure)).show.name);
     try testing.expectEqualStrings("timezone", (try parse(arena, "RESET timezone", &failure)).reset.name);
-    try expectSyntaxError("SHOW ALL", "SHOW ALL is not supported yet");
+    try testing.expectEqual(ast.ShowList.Kind.all, (try parse(arena, "SHOW ALL", &failure)).show_list.kind);
+    try testing.expect((try parse(arena, "RESET GLOBAL timezone", &failure)).reset.global);
+    try testing.expectEqualStrings("global", (try parse(arena, "RESET global", &failure)).reset.name);
+    try testing.expect(!(try parse(arena, "RESET timezone", &failure)).reset.global);
+    try testing.expect((try parse(arena, "SET GLOBAL checkpoint_threshold TO '1MiB'", &failure)).set.global);
     try expectSyntaxError("SHOW COLUMNS", "SHOW COLUMNS is not supported yet");
-    try expectSyntaxError("SET GLOBAL memory_limit = '1GiB'", "SET GLOBAL statements are not supported yet");
     try expectSyntaxError("SET TimeZone 'UTC'", "syntax error at or near \"'UTC'\"");
     try expectSyntaxError("SET TimeZone = 'UTC' x", "syntax error at or near \"x\"");
     try expectSyntaxError("SHOW", "syntax error at end of input");

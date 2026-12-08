@@ -48,6 +48,8 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
     var command: ?[]const u8 = null;
     var format: output.Format = .table;
     var data_dir: ?[]const u8 = if (io.data_dir) |dir| (if (dir.len == 0) null else dir) else null;
+    // Where the directory came from, for `information_schema.settings`.
+    var from_environment = data_dir != null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -70,6 +72,7 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
             format = std.meta.stringToEnum(output.Format, value) orelse
                 return usageError(io, "unknown format '{s}' (use table, csv or json)", .{value});
         } else if (std.mem.eql(u8, arg, "--data-dir") or std.mem.startsWith(u8, arg, "--data-dir=")) {
+            from_environment = false;
             data_dir = if (std.mem.startsWith(u8, arg, "--data-dir=")) arg["--data-dir=".len..] else blk: {
                 i += 1;
                 if (i == args.len) return usageError(io, "option --data-dir needs a value", .{});
@@ -83,6 +86,7 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
 
     var db = session.Database.init(gpa, io.system, io.database);
     defer db.deinit();
+    if (from_environment) db.data_dir_source = .environment;
     if (!try openDatabase(gpa, &db, data_dir, io.stderr)) return 1;
 
     if (command == null) {

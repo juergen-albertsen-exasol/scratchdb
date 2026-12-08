@@ -1,18 +1,187 @@
-# spec: openspec/specs/sql-admin/spec.md — Session settings through SQL
-# (SHOW ALL and per-session isolation: a Zig test (added with the step that implements it))
+# spec: openspec/specs/sql-admin/spec.md — Setting scopes, Listing settings, Checkpoint threshold setting
 
-# Scenario: Set and show a setting
-onlyif settings
-statement ok
-SET datafusion.execution.batch_size = 1024
+# Scenario: A global setting without GLOBAL
+statement error Error \[binding\]: .*SET GLOBAL
+SET checkpoint_threshold = '1MiB'
 
-onlyif settings
+statement error Error \[binding\]: .*RESET GLOBAL
+RESET checkpoint_threshold
+
 query TT
-SHOW datafusion.execution.batch_size
+SHOW checkpoint_threshold
 ----
-datafusion.execution.batch_size 1024
+checkpoint_threshold 16.0 MiB
 
-# Scenario: Unknown setting
-onlyif settings
+# Scenario: Back to the default
+statement ok
+SET GLOBAL checkpoint_threshold = '1GB'
+
+query TT
+SHOW checkpoint_threshold
+----
+checkpoint_threshold 953.6 MiB
+
+statement ok
+RESET GLOBAL checkpoint_threshold
+
+query TT
+SHOW checkpoint_threshold
+----
+checkpoint_threshold 16.0 MiB
+
+# SET GLOBAL ... TO, = DEFAULT and case-insensitive names
+statement ok
+SET GLOBAL CHECKPOINT_THRESHOLD TO '2MiB'
+
+query T
+SELECT current_setting('Checkpoint_Threshold')
+----
+2.0 MiB
+
+statement ok
+SET GLOBAL checkpoint_threshold = DEFAULT
+
+query T
+SELECT current_setting('checkpoint_threshold')
+----
+16.0 MiB
+
+# Scenario: Unknown and read-only settings
 statement error Error \[binding\]: .*nope\.missing
-SET nope.missing = 1
+SET GLOBAL nope.missing = 1
+
+statement error Error \[binding\]: .*nope
+RESET GLOBAL nope
+
+statement error Error \[binding\]: .*data_dir.*read-only
+SET GLOBAL data_dir = '/x'
+
+statement error Error \[binding\]: .*data_dir.*read-only
+RESET GLOBAL data_dir
+
+# Not part of transactions
+statement ok
+BEGIN
+
+statement ok
+SET GLOBAL checkpoint_threshold = '3MiB'
+
+statement ok
+ROLLBACK
+
+query TT
+SHOW checkpoint_threshold
+----
+checkpoint_threshold 3.0 MiB
+
+statement ok
+RESET GLOBAL checkpoint_threshold
+
+# Scenario: SHOW ALL
+statement ok
+SET TimeZone = 'Asia/Tokyo'
+
+query TTT
+SHOW ALL
+----
+checkpoint_threshold 16.0 MiB default
+data_dir NULL default
+TimeZone Asia/Tokyo SET
+
+statement ok
+RESET TimeZone
+
+# Scenario: Sources and scopes
+statement ok
+SET GLOBAL checkpoint_threshold = 1024
+
+query TTTT
+SELECT name, value, scope, source FROM information_schema.settings ORDER BY lower(name)
+----
+checkpoint_threshold 1.0 KiB global SET GLOBAL
+data_dir NULL bootstrap default
+TimeZone UTC session default
+
+query T
+SELECT source_file FROM information_schema.settings GROUP BY source_file
+----
+NULL
+
+# Scenario: Described
+query I
+SELECT count(*) FROM information_schema.settings WHERE description IS NULL OR description = ''
+----
+0
+
+# Scenario: Sizes
+statement ok
+SET GLOBAL checkpoint_threshold = '64MiB'
+
+query T
+SELECT current_setting('checkpoint_threshold')
+----
+64.0 MiB
+
+statement ok
+SET GLOBAL checkpoint_threshold = '1.5 gib'
+
+query T
+SELECT current_setting('checkpoint_threshold')
+----
+1.5 GiB
+
+statement ok
+SET GLOBAL checkpoint_threshold = '10KB'
+
+query T
+SELECT current_setting('checkpoint_threshold')
+----
+9.7 KiB
+
+statement ok
+SET GLOBAL checkpoint_threshold = '512'
+
+query T
+SELECT current_setting('checkpoint_threshold')
+----
+512 bytes
+
+statement ok
+SET GLOBAL checkpoint_threshold = 0
+
+query T
+SELECT current_setting('checkpoint_threshold')
+----
+0 bytes
+
+statement ok
+SET GLOBAL checkpoint_threshold = 2048
+
+query T
+SELECT current_setting('checkpoint_threshold')
+----
+2.0 KiB
+
+# Scenario: Invalid sizes
+statement ok
+RESET GLOBAL checkpoint_threshold
+
+statement error Error \[type\]: .*checkpoint_threshold
+SET GLOBAL checkpoint_threshold = '-1MiB'
+
+statement error Error \[type\]: .*checkpoint_threshold
+SET GLOBAL checkpoint_threshold = -1
+
+statement error Error \[type\]: .*checkpoint_threshold
+SET GLOBAL checkpoint_threshold = '1 parsec'
+
+statement error Error \[type\]: .*checkpoint_threshold
+SET GLOBAL checkpoint_threshold = 'lots'
+
+statement error Error \[type\]: .*checkpoint_threshold
+SET GLOBAL checkpoint_threshold = '99999999 TiB'
+
+query TT
+SHOW checkpoint_threshold
+----
+checkpoint_threshold 16.0 MiB

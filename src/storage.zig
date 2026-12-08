@@ -14,6 +14,7 @@ pub const directory = @import("storage/directory.zig");
 pub const catalog_file = @import("storage/catalog_file.zig");
 pub const tables = @import("storage/tables.zig");
 pub const checkpoint = @import("storage/checkpoint.zig");
+pub const saved = @import("storage/saved.zig");
 
 pub const Directory = directory.Directory;
 pub const Log = log.Log;
@@ -27,5 +28,6 @@ test {
     _ = catalog_file;
     _ = tables;
     _ = checkpoint;
+    _ = saved;
     _ = @import("storage/tests.zig");
 }

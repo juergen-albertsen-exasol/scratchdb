@@ -22,6 +22,7 @@ const Snapshot = catalog.Snapshot;
 const Table = exec.table.Table;
 const Diagnostic = types.Diagnostic;
 const Decoder = encoding.Decoder;
+const Saved = @import("saved.zig").Saved;
 const batch_size = exec.vector.batch_size;
 
 pub const Replayed = struct {
@@ -46,12 +47,15 @@ pub const Start = struct {
     /// The last commit `snapshot` holds; the log's records up to it are
     /// skipped.
     after: u64 = 0,
+    /// The saved settings, which `setting` changes update (design D4 of
+    /// settings).
+    saved: ?*Saved = null,
 };
 
 /// Replays the log `file` of `size` bytes onto `start`. `where` names the
 /// data directory in messages. Fails with `io` when the log is damaged.
 pub fn replay(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, size: u64, lists: *types.ListTypes, where: []const u8, start_at: Start, d: *Diagnostic) error{ Sql, OutOfMemory }!Replayed {
-    var st: State = .{ .gpa = gpa, .lists = lists, .snap = start_at.snapshot, .max_id = start_at.max_id, .scratch = .init(gpa) };
+    var st: State = .{ .gpa = gpa, .lists = lists, .snap = start_at.snapshot, .max_id = start_at.max_id, .scratch = .init(gpa), .saved = start_at.saved };
     defer st.scratch.deinit();
     errdefer st.snap.release(gpa);
     const buffer = try gpa.alloc(u8, 64 * 1024);
@@ -115,6 +119,7 @@ const State = struct {
     scratch: std.heap.ArenaAllocator,
     /// What made the last record damaged.
     why: []const u8 = "cannot be decoded",
+    saved: ?*Saved = null,
 
     const Error = Decoder.Error;
 
@@ -187,6 +192,11 @@ const State = struct {
             },
             .insert => try st.insert(dec, a),
             .rewrite => try st.rewrite(dec, a),
+            .setting => {
+                const name = try dec.string(a);
+                const value = if (try dec.boolean()) try dec.string(a) else null;
+                if (st.saved) |saved| try saved.put(gpa, name, value);
+            },
         }
     }
 

@@ -539,19 +539,22 @@ pub const Set = struct {
     };
 };
 
-/// `SHOW name` and `RESET name`.
+/// `SHOW name` and `RESET [GLOBAL] name`.
 pub const SettingName = struct {
     name: []const u8,
     span: Span,
+    /// `RESET GLOBAL` (design D1 of settings).
+    global: bool = false,
 };
 
 /// `SHOW TABLES`, `SHOW SCHEMAS`, `SHOW DATABASES` (design D5 of
-/// introspection): run as queries over `information_schema`.
+/// introspection) and `SHOW ALL` (design D3 of settings): run as queries
+/// over `information_schema`.
 pub const ShowList = struct {
     kind: Kind,
     span: Span,
 
-    pub const Kind = enum { tables, schemas, databases };
+    pub const Kind = enum { tables, schemas, databases, all };
 };
 
 /// `DESCRIBE <from item | query>` (design D6 of introspection): a `FROM`

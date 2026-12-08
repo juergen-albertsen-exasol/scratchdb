@@ -516,7 +516,7 @@ implements each, are in `known_labels` (`src/slt/runner.zig`); an unknown
 label fails the run. A change that implements a feature adds its label to
 `SessionEngine.supported` (`src/slt.zig`). Remove the `onlyif` lines once a
 label is supported. Labels: `order_by`, `limit` (step 4.1);
-`aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5.1); `types` (lists and series, steps 11.1 and 11.2: supported; no record carries it any more); `settings` (step 12.2); `introspection` (step 12.1: supported; no record carries it any more); `tables` (step 8.1); `schemas`, `views` (step 8.2); `copy` (step 9);
+`aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5.1); `types` (lists and series, steps 11.1 and 11.2: supported; no record carries it any more); `settings` (step 12.2: supported; no record carries it any more); `introspection` (step 12.1: supported; no record carries it any more); `tables` (step 8.1); `schemas`, `views` (step 8.2); `copy` (step 9);
 `memory_limit` (step 13); `server` (step 16).
 
 **Fixtures:** keep files in `testdata/` small (KBs, not MBs). Parquet
@@ -1186,10 +1186,24 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
 7. The session's result sink copies batches into the `Result`'s arena; the
    statement's arena is freed.
 8. `SET`, `SHOW` and `RESET` are not bound (nor is `LOAD`, below): `session/settings.zig`
-   runs them against `Session.settings` (today only `TimeZone`, a
-   `types.Zone`; names case-insensitive; `SET` takes a string literal, or
-   `DEFAULT`, `LOCAL` for `SET TIME ZONE`). `SHOW` returns one row of
-   `name`, `value`. Before binding a query, `runStatement` reads the real
+   runs them. It describes every setting once (`Setting`: name, scope
+   `session`/`global`/`bootstrap`, description, `parseText`, shown by
+   `View.value`; names case-insensitive; `SET` takes a string literal,
+   an integer for sizes, or `DEFAULT`, `LOCAL` for `SET TIME ZONE`).
+   A session's value is `Session.settings` (its own, optionals), else
+   `Database.globals` (`SET GLOBAL`), else `Database.defaults`
+   (`settings.View` combines them; `Session.timeZone()`). `settings.set`
+   and `reset` change the session's own value at once and return a
+   `GlobalChange` for `SET GLOBAL`/`RESET GLOBAL`, which
+   `Database.changeGlobal` first saves through the main data directory
+   (`Directory.saveSetting`: a log record of the change `setting`, tag 8,
+   then `Directory.saved`, `storage/saved.zig`; checkpoints write the
+   pairs into the catalog file's `settings`) and then puts into
+   `globals`; `openDirectory` parses the saved pairs back (an invalid one
+   is skipped). Sizes (`parseSize`, `formatSize`) are shown as DuckDB
+   does (`16.0 MiB`). `SHOW` returns one row of `name`, `value`; `SHOW
+   ALL` queries `information_schema.settings`, whose rows `Held.own` (the
+   session's settings) gives `introspection.build`. Before binding a query, `runStatement` reads the real
    clock once (`std.Io.Clock.real`, microseconds) and takes the session's
    zone; `binder.Env` gets `time_zone`, `zones` (the `Database`'s
    `types.Zones`), `now` and a `settings` callback (`current_setting`),
