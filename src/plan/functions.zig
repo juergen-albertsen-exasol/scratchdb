@@ -28,7 +28,7 @@ pub const scalar_names = [_][]const u8{
     "list_has_any",     "array_has_any",   "list_has_all",   "array_has_all",     "list_distinct",      "array_distinct",   "list_unique",
     "array_unique",     "list_sort",       "array_sort",     "list_reverse_sort", "array_reverse_sort", "list_reverse",     "array_reverse",
     "flatten",          "array_to_string", "list_to_string", "string_to_array",   "string_split",       "str_split",        "list_sum",
-    "list_min",         "list_max",        "list_avg",       "list_count",
+    "list_min",         "list_max",        "list_avg",       "list_count",        "struct_pack",        "row",              "struct_extract",
 };
 /// Built-in aggregate functions.
 pub const aggregate_names = [_][]const u8{ "count", "sum", "avg", "min", "max", "grouping", "stddev_samp", "stddev", "stddev_pop", "var_samp", "variance", "var_pop", "bool_and", "bool_or", "string_agg", "percentile_cont", "percentile_disc", "median", "array_agg", "list" };

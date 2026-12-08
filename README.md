@@ -111,13 +111,14 @@ adjusted to UTC, and the legacy `TIMESTAMP_MILLIS`/`TIMESTAMP_MICROS`, are
 Impala's `INT96` timestamps, binary data (`BYTE_ARRAY` without a string
 annotation, as `BYTEA`), `UUID`, `INTERVAL` and lists of any of these, also nested (`LIST`
 columns in the standard and the legacy forms, as `INTEGER[]`,
-`VARCHAR[][]`, ...) are read, in data pages of version 1 or 2,
+`VARCHAR[][]`, ...), and structs (groups) of any of these and of
+structs, as `STRUCT(x INTEGER, y VARCHAR)`, are read, in data pages of version 1 or 2,
 with every current Parquet encoding (`PLAIN`, dictionary, `RLE` booleans,
 `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`,
 `BYTE_STREAM_SPLIT`), uncompressed or compressed with Snappy, gzip, zstd,
 Brotli, `LZ4_RAW` or the deprecated `LZ4` (Hadoop-framed or raw). Other
-column types (structs, maps, lists of them) are an error only when a
-query uses them; LZO and the `ALP` encoding are not read.
+column types (maps, lists of structs, structs holding lists) are an
+error only when a query uses them; LZO and the `ALP` encoding are not read.
 
 Lists are ordinary values: written as `[1, 2, 3]` or `ARRAY[1, 2, 3]`
 (also `list_value(...)`, `make_array(...)`), declared as `INTEGER[]`,
@@ -148,6 +149,21 @@ SELECT n, tag, pos FROM (VALUES (1, ['a', 'b'])) AS t(n, tags), unnest(tags) WIT
 SELECT [3, 1, 2][2] AS second, [1, 2, 3][2:] AS tail, len(['a', NULL]) AS n,
        [1, 2] < [1, NULL] AS lt, array_agg(x ORDER BY x DESC) AS xs
 FROM (VALUES (1), (2)) AS t(x);
+```
+
+Structs are values too: written as `{'a': 1, 'b': 'x'}`,
+`struct_pack(a := 1, b := 'x')` or `ROW(1, 'x')` (fields `f1`, `f2`),
+declared as `STRUCT(a INTEGER, b VARCHAR)` (also as table columns, and
+`STRUCT(...)[]`), read field by field as `s.a`, `s['a']` or
+`struct_extract(s, 'a')` (a column of that name wins: `t.s.a` is a field
+only when no table `t` has a column `s.a`), cast between struct types with
+the same field names (matched by name) and from their text (`'{a: 1}'`),
+and compared, sorted and grouped field by field. Their text is the
+literal form, `{'a': 1, 'b': 'x'}`; JSON output writes objects:
+
+```sql
+SELECT p.x, q.inner.d, {'n': n, 'xs': [n]} AS s FROM 'testdata/structs.parquet' WHERE p IS NOT NULL;
+SELECT CAST('{a: 2}' AS STRUCT(a INTEGER, b VARCHAR)) AS s, ROW(1, 'x') < ROW(2, 'a') AS lt;
 ```
 
 List functions work on whole lists, under PostgreSQL's and DuckDB's

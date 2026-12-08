@@ -32,6 +32,9 @@ pub const Data = union(enum) {
     string: []StringView,
     interval: []types.Interval,
     list: List,
+    /// One vector per field, each with the struct vector's slots (design
+    /// D2 of structs). A NULL struct's fields are NULL.
+    @"struct": []Vector,
 };
 
 /// A list vector's rows: row `i` (if valid) is the elements
@@ -64,6 +67,19 @@ pub const Child = struct {
 fn childElement(ctx: *const anyopaque, index: u32) Value {
     const v: *const Vector = @ptrCast(@alignCast(ctx));
     return v.get(index);
+}
+
+/// Row `row` of the field vectors `fields` as a struct value, valid as
+/// long as they are (design D2 of structs).
+pub fn structValue(fields: []const Vector, row: u32) Value {
+    return .{ .@"struct" = .{ .ctx = fields.ptr, .get = structField, .row = row } };
+}
+
+/// Field `field` at slot `row` of a struct vector's fields (`ctx` points
+/// at the first field vector).
+fn structField(ctx: *const anyopaque, field: u32, row: u32) Value {
+    const fields: [*]const Vector = @ptrCast(@alignCast(ctx));
+    return fields[field].get(row);
 }
 
 pub const Vector = struct {
@@ -107,6 +123,12 @@ pub const Vector = struct {
                 child.* = .{ .vector = try Vector.init(a, t.list.*, 0) };
                 break :blk .{ .list = .{ .offsets = try a.alloc(u32, slots), .sizes = try a.alloc(u32, slots), .child = child } };
             },
+            .@"struct" => blk: {
+                const st = t.@"struct";
+                const fields = try a.alloc(Vector, st.fields.len);
+                for (fields, st.fields) |*f, field| f.* = try initSlots(a, field.type, slots, slots, false);
+                break :blk .{ .@"struct" = fields };
+            },
         };
         return .{ .type = t, .len = len, .constant = constant, .validity = validity, .data = data };
     }
@@ -127,6 +149,11 @@ pub const Vector = struct {
                 @memcpy(offsets[0..keep], l.offsets[0..keep]);
                 @memcpy(sizes[0..keep], l.sizes[0..keep]);
                 break :blk .{ .list = .{ .offsets = offsets, .sizes = sizes, .child = l.child } };
+            },
+            .@"struct" => |fields| blk: {
+                const copy = try a.alloc(Vector, fields.len);
+                for (copy, fields) |*c, *f| c.* = try f.resized(a, capacity, keep);
+                break :blk .{ .@"struct" = copy };
             },
             inline else => |d, tag| blk: {
                 const copy = try a.alloc(std.meta.Elem(@TypeOf(d)), capacity);
@@ -169,6 +196,7 @@ pub const Vector = struct {
             .string => |d| .{ .varchar = d[s].slice() },
             .interval => |d| .{ .interval = d[s] },
             .list => |l| .{ .list = .{ .ctx = &l.child.vector, .get = childElement, .offset = l.offsets[s], .len = l.sizes[s] } },
+            .@"struct" => |fields| .{ .@"struct" = .{ .ctx = fields.ptr, .get = structField, .row = s } },
         };
     }
 
@@ -182,6 +210,8 @@ pub const Vector = struct {
         const s = v.slot(row);
         if (value == .null) {
             v.setValid(row, false);
+            // A NULL struct's fields are NULL (design D2 of structs).
+            if (v.data == .@"struct") for (v.data.@"struct") |*f| try f.set(a, s, .null);
             return;
         }
         v.setValid(row, true);
@@ -213,6 +243,10 @@ pub const Vector = struct {
                 }
                 l.offsets[s] = start;
                 l.sizes[s] = ref.len;
+            },
+            .@"struct" => |fields| {
+                const ref = value.@"struct";
+                for (fields, 0..) |*f, i| try f.set(a, s, ref.field(@intCast(i)));
             },
         }
     }
@@ -261,7 +295,7 @@ pub fn setListValues(v: *Vector, a: std.mem.Allocator, row: u32, values: []const
 pub fn ownValue(a: std.mem.Allocator, t: SqlType, v: Value) error{OutOfMemory}!Value {
     switch (v) {
         .varchar => |s| return .{ .varchar = try a.dupe(u8, s) },
-        .list => {
+        .list, .@"struct" => {
             var one = try Vector.init(a, t, 1);
             try one.set(a, 0, v);
             return one.get(0);

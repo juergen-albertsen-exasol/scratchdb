@@ -186,44 +186,103 @@ pub fn splitList(arena: std.mem.Allocator, s: []const u8) error{ InvalidText, Ou
     } else while (true) {
         skipBlanks(s, &i);
         if (i >= s.len) return error.InvalidText;
-        switch (s[i]) {
-            '\'' => {
-                i += 1;
-                var bytes: std.ArrayList(u8) = .empty;
-                while (true) {
-                    if (i >= s.len) return error.InvalidText;
-                    if (s[i] == '\'') {
-                        if (i + 1 < s.len and s[i + 1] == '\'') {
-                            try bytes.append(arena, '\'');
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    try bytes.append(arena, s[i]);
-                    i += 1;
-                }
-                try out.append(arena, .{ .text = bytes.items });
-            },
-            '[' => {
-                const start = i;
-                try skipNested(s, &i);
-                try out.append(arena, .{ .text = s[start..i] });
-            },
-            ',', ']' => return error.InvalidText,
-            else => {
-                const start = i;
-                while (i < s.len and s[i] != ',' and s[i] != ']') : (i += 1) {
-                    if (s[i] == '[' or s[i] == '\'') return error.InvalidText;
-                }
-                const t = std.mem.trim(u8, s[start..i], " \t\r\n");
-                try out.append(arena, if (std.ascii.eqlIgnoreCase(t, "null")) .null else .{ .text = t });
-            },
-        }
+        try out.append(arena, try elementText(arena, s, &i, ']'));
         skipBlanks(s, &i);
         if (i >= s.len) return error.InvalidText;
         if (s[i] == ']') {
+            i += 1;
+            break;
+        }
+        if (s[i] != ',') return error.InvalidText;
+        i += 1;
+    }
+    skipBlanks(s, &i);
+    if (i != s.len) return error.InvalidText;
+    return out.items;
+}
+
+/// One element at `s[i.*]` (blanks skipped), ending before `,` or `end`:
+/// a quoted string without its quotes, a nested list or struct with its
+/// brackets, or unquoted text trimmed (`NULL` in any case is NULL).
+fn elementText(arena: std.mem.Allocator, s: []const u8, i: *usize, end: u8) error{ InvalidText, OutOfMemory }!ListElement {
+    switch (s[i.*]) {
+        '\'' => return .{ .text = try quotedText(arena, s, i) },
+        '[', '{' => {
+            const start = i.*;
+            try skipNested(s, i);
+            return .{ .text = s[start..i.*] };
+        },
+        ',', ']', '}' => return error.InvalidText,
+        else => {
+            const start = i.*;
+            while (i.* < s.len and s[i.*] != ',' and s[i.*] != end) : (i.* += 1) {
+                if (s[i.*] == '[' or s[i.*] == '{' or s[i.*] == '\'') return error.InvalidText;
+            }
+            const t = std.mem.trim(u8, s[start..i.*], " \t\r\n");
+            return if (std.ascii.eqlIgnoreCase(t, "null")) .null else .{ .text = t };
+        },
+    }
+}
+
+/// A quoted string at `s[i.*] == '\''`, `''` made `'`.
+fn quotedText(arena: std.mem.Allocator, s: []const u8, i: *usize) error{ InvalidText, OutOfMemory }![]const u8 {
+    i.* += 1;
+    var bytes: std.ArrayList(u8) = .empty;
+    while (true) {
+        if (i.* >= s.len) return error.InvalidText;
+        if (s[i.*] == '\'') {
+            if (i.* + 1 < s.len and s[i.* + 1] == '\'') {
+                try bytes.append(arena, '\'');
+                i.* += 2;
+                continue;
+            }
+            i.* += 1;
+            return bytes.items;
+        }
+        try bytes.append(arena, s[i.*]);
+        i.* += 1;
+    }
+}
+
+/// One field of struct text: its key and its value as a list element.
+pub const StructEntry = struct {
+    key: []const u8,
+    value: ListElement,
+};
+
+/// Splits struct text (`{'a': 1, b: 'x'}`, the form "Struct text"
+/// writes) into its fields (design D3 of structs): a key is a quoted
+/// string or unquoted text up to `:`, trimmed; a value as a list element.
+/// `{}` has no fields. Fails with `InvalidText` when the text is no struct.
+pub fn splitStruct(arena: std.mem.Allocator, s: []const u8) error{ InvalidText, OutOfMemory }![]StructEntry {
+    var i: usize = 0;
+    skipBlanks(s, &i);
+    if (i >= s.len or s[i] != '{') return error.InvalidText;
+    i += 1;
+    var out: std.ArrayList(StructEntry) = .empty;
+    skipBlanks(s, &i);
+    if (i < s.len and s[i] == '}') {
+        i += 1;
+    } else while (true) {
+        skipBlanks(s, &i);
+        if (i >= s.len) return error.InvalidText;
+        const key = if (s[i] == '\'') try quotedText(arena, s, &i) else blk: {
+            const start = i;
+            while (i < s.len and s[i] != ':') : (i += 1) {
+                if (s[i] == ',' or s[i] == '}' or s[i] == '{' or s[i] == '[') return error.InvalidText;
+            }
+            break :blk std.mem.trim(u8, s[start..i], " \t\r\n");
+        };
+        if (key.len == 0) return error.InvalidText;
+        skipBlanks(s, &i);
+        if (i >= s.len or s[i] != ':') return error.InvalidText;
+        i += 1;
+        skipBlanks(s, &i);
+        if (i >= s.len) return error.InvalidText;
+        try out.append(arena, .{ .key = key, .value = try elementText(arena, s, &i, '}') });
+        skipBlanks(s, &i);
+        if (i >= s.len) return error.InvalidText;
+        if (s[i] == '}') {
             i += 1;
             break;
         }
@@ -239,15 +298,16 @@ fn skipBlanks(s: []const u8, i: *usize) void {
     while (i.* < s.len and std.ascii.isWhitespace(s[i.*])) i.* += 1;
 }
 
-/// Moves past a nested list at `s[i.*] == '['`, quotes respected.
+/// Moves past a nested list or struct at `s[i.*]` (`[` or `{`), quotes
+/// respected; brackets of both kinds count.
 fn skipNested(s: []const u8, i: *usize) error{InvalidText}!void {
     var depth: usize = 0;
     while (i.* < s.len) {
         const c = s[i.*];
         i.* += 1;
         switch (c) {
-            '[' => depth += 1,
-            ']' => {
+            '[', '{' => depth += 1,
+            ']', '}' => {
                 depth -= 1;
                 if (depth == 0) return;
             },
@@ -405,5 +465,25 @@ test "list text: malformed" {
     const a = arena.allocator();
     for ([_][]const u8{ "", "1, 2", "[1, 2", "[1] 2", "[1,,2]", "[,]", "[1,]", "['a' b]", "['a", "[[1]", "[a[b]]", "[a'b]" }) |bad| {
         try testing.expectError(error.InvalidText, splitList(a, bad));
+    }
+}
+
+test "struct text" {
+    // sql-types spec, "Struct type names and casts" (design D5 of structs).
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const e = try splitStruct(a, " { 'a b': 1, c : NULL, d: {e: [1, 2]}, 'f': 'it''s' } ");
+    try testing.expectEqual(4, e.len);
+    try testing.expectEqualStrings("a b", e[0].key);
+    try testing.expectEqualStrings("1", e[0].value.text);
+    try testing.expectEqualStrings("c", e[1].key);
+    try testing.expect(e[1].value == .null);
+    try testing.expectEqualStrings("{e: [1, 2]}", e[2].value.text);
+    try testing.expectEqualStrings("it's", e[3].value.text);
+    // `{}` is a struct with every field missing (NULL).
+    try testing.expectEqual(0, (try splitStruct(a, "{ }")).len);
+    for ([_][]const u8{ "", "{a}", "{a: 1", "{a: 1,}", "{a: 1} x", "{: 1}", "[a: 1]" }) |bad| {
+        try testing.expectError(error.InvalidText, splitStruct(a, bad));
     }
 }

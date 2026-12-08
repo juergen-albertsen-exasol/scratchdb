@@ -29,6 +29,7 @@ pub const Value = union(enum) {
     varchar: []const u8,
     interval: Interval,
     list: ListRef,
+    @"struct": StructRef,
 
     pub fn isNull(v: Value) bool {
         return v == .null;
@@ -46,6 +47,19 @@ pub const ListRef = struct {
 
     pub fn element(l: ListRef, i: u32) Value {
         return l.get(l.ctx, l.offset + i);
+    }
+};
+
+/// A struct value (design D2 of structs): row `row` of a struct vector,
+/// its fields read through `get` (the vector lives in `exec`). Valid as
+/// long as the vector it points into.
+pub const StructRef = struct {
+    ctx: *const anyopaque,
+    get: *const fn (ctx: *const anyopaque, field: u32, row: u32) Value,
+    row: u32,
+
+    pub fn field(s: StructRef, i: u32) Value {
+        return s.get(s.ctx, i, s.row);
     }
 };
 
@@ -73,6 +87,51 @@ pub fn writeText(w: *std.Io.Writer, v: Value, t: SqlType, zone: Zone) std.Io.Wri
         .decimal => |d| if (t.base() == .uuid) try uuid.write(d, w) else try text.writeDecimal(w, d, t.base().decimal.scale),
         .varchar => |s| if (t.base() == .bytea) try text.writeBytea(w, s) else try w.writeAll(s),
         .list => |l| try writeList(w, l, t.list.*, zone),
+        .@"struct" => |st| try writeStruct(w, st, t.@"struct", zone),
+    }
+}
+
+/// A struct as its literal (sql-types spec, "Struct text"): `{'name':
+/// value, ...}`, values as list elements.
+fn writeStruct(w: *std.Io.Writer, st: StructRef, t: *const sql_type.StructType, zone: Zone) std.Io.Writer.Error!void {
+    try w.writeByte('{');
+    for (t.fields, 0..) |f, i| {
+        if (i > 0) try w.writeAll(", ");
+        try writeQuoted(w, f.name);
+        try w.writeAll(": ");
+        try writeElement(w, st.field(@intCast(i)), f.type, zone);
+    }
+    try w.writeByte('}');
+}
+
+/// `s` as a quoted SQL string, `'` doubled.
+fn writeQuoted(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
+    try w.writeByte('\'');
+    for (s) |c| {
+        if (c == '\'') try w.writeByte('\'');
+        try w.writeByte(c);
+    }
+    try w.writeByte('\'');
+}
+
+/// A list element or struct field: NULL as `NULL`; numbers, booleans,
+/// lists and structs as their text; anything else quoted.
+fn writeElement(w: *std.Io.Writer, e: Value, t: SqlType, zone: Zone) std.Io.Writer.Error!void {
+    const quoted = switch (t.family()) {
+        .numeric, .boolean, .list, .@"struct", .null => false,
+        else => true,
+    };
+    if (e == .null) {
+        try w.writeAll("NULL");
+    } else if (!quoted) {
+        try writeText(w, e, t, zone);
+    } else if (e == .varchar and t.base() != .bytea) {
+        // Only text can hold a quote; other value text never does.
+        try writeQuoted(w, e.varchar);
+    } else {
+        try w.writeByte('\'');
+        try writeText(w, e, t, zone);
+        try w.writeByte('\'');
     }
 }
 
@@ -80,29 +139,10 @@ pub fn writeText(w: *std.Io.Writer, v: Value, t: SqlType, zone: Zone) std.Io.Wri
 /// booleans and lists as their text, every other element as a quoted SQL
 /// string with `'` doubled, NULL as `NULL`.
 fn writeList(w: *std.Io.Writer, l: ListRef, element: SqlType, zone: Zone) std.Io.Writer.Error!void {
-    const quoted = switch (element.family()) {
-        .numeric, .boolean, .list, .null => false,
-        else => true,
-    };
     try w.writeByte('[');
     for (0..l.len) |i| {
         if (i > 0) try w.writeAll(", ");
-        const e = l.element(@intCast(i));
-        if (e == .null) {
-            try w.writeAll("NULL");
-        } else if (!quoted) {
-            try writeText(w, e, element, zone);
-        } else {
-            try w.writeByte('\'');
-            // Only text can hold a quote; other value text never does.
-            if (e == .varchar and element.base() != .bytea) {
-                for (e.varchar) |c| {
-                    if (c == '\'') try w.writeByte('\'');
-                    try w.writeByte(c);
-                }
-            } else try writeText(w, e, element, zone);
-            try w.writeByte('\'');
-        }
+        try writeElement(w, l.element(@intCast(i)), element, zone);
     }
     try w.writeByte(']');
 }
@@ -140,7 +180,25 @@ pub fn order(t: SqlType, x: Value, y: Value) std.math.Order {
         .varchar => |v| std.mem.order(u8, v, y.varchar),
         .interval => |i| interval.compare(i, y.interval),
         .list => |l| orderLists(t.list.*, l, y.list),
+        .@"struct" => |st| orderStructs(t.@"struct", st, y.@"struct"),
     };
+}
+
+/// Field by field in declared order, NULL fields equal to each other and
+/// after every value (design D3 of structs).
+fn orderStructs(t: *const sql_type.StructType, x: StructRef, y: StructRef) std.math.Order {
+    for (t.fields, 0..) |f, k| {
+        const i: u32 = @intCast(k);
+        const a = x.field(i);
+        const b = y.field(i);
+        if (a == .null or b == .null) {
+            if (a == .null and b == .null) continue;
+            return if (a == .null) .gt else .lt;
+        }
+        const ord = order(f.type, a, b);
+        if (ord != .eq) return ord;
+    }
+    return .eq;
 }
 
 fn orderLists(element: SqlType, x: ListRef, y: ListRef) std.math.Order {
@@ -170,12 +228,45 @@ pub fn checkListText(arena: std.mem.Allocator, s: []const u8, t: SqlType, tz: ti
     const element = t.list.*;
     for (elements) |e| switch (e) {
         .null => {},
-        .text => |et| if (element == .list)
-            try checkListText(arena, et, element, tz)
-        else {
-            _ = try convert(arena, .{ .varchar = et }, .varchar, element, tz);
-        },
+        .text => |et| try checkElementText(arena, et, element, tz),
     };
+}
+
+fn checkElementText(arena: std.mem.Allocator, s: []const u8, t: SqlType, tz: timezone.Context) Error!void {
+    switch (t) {
+        .list => try checkListText(arena, s, t, tz),
+        .@"struct" => _ = try structFields(arena, s, t.@"struct", tz),
+        else => _ = try convert(arena, .{ .varchar = s }, .varchar, t, tz),
+    }
+}
+
+/// Struct text split and matched to the fields of `t` (sql-types spec,
+/// "Struct type names and casts"): per field its text, or null where the
+/// text lacks the field or has `NULL`. Every field's text is checked as
+/// `checkListText` checks elements. An unknown or repeated key is
+/// `InvalidText`.
+pub fn structFields(arena: std.mem.Allocator, s: []const u8, t: *const sql_type.StructType, tz: timezone.Context) Error![]?[]const u8 {
+    const entries = text.splitStruct(arena, s) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidText => error.InvalidText,
+    };
+    const out = try arena.alloc(?[]const u8, t.fields.len);
+    const seen = try arena.alloc(bool, t.fields.len);
+    @memset(out, null);
+    @memset(seen, false);
+    for (entries) |e| {
+        const i = t.find(e.key) orelse return error.InvalidText;
+        if (seen[i]) return error.InvalidText;
+        seen[i] = true;
+        switch (e.value) {
+            .null => {},
+            .text => |v| {
+                try checkElementText(arena, v, t.fields[i].type, tz);
+                out[i] = v;
+            },
+        }
+    }
+    return out;
 }
 
 /// Whether `CAST` from `from` to `to` exists: between all core types but
@@ -191,6 +282,20 @@ pub fn castable(from: SqlType, to: SqlType) bool {
     if (from == .list or to == .list) {
         if (to == .varchar or from == .varchar) return true;
         return from == .list and to == .list and castable(from.list.*, to.list.*);
+    }
+    // Structs likewise; between struct types with the same field names,
+    // matched by name (design D5 of structs).
+    if (from == .@"struct" or to == .@"struct") {
+        if (to == .varchar or from == .varchar) return true;
+        if (from != .@"struct" or to != .@"struct") return false;
+        const a = from.@"struct";
+        const b = to.@"struct";
+        if (a.fields.len != b.fields.len) return false;
+        for (b.fields) |f| {
+            const i = a.find(f.name) orelse return false;
+            if (!castable(a.fields[i].type, f.type)) return false;
+        }
+        return true;
     }
     // `BYTEA` only to and from `VARCHAR`.
     if (from == .bytea or to == .bytea) return from == .varchar or to == .varchar;
@@ -262,7 +367,7 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType, t
     switch (to) {
         .null => return .null,
         .added => return error.OutOfRange,
-        .list => return error.InvalidText,
+        .list, .@"struct" => return error.InvalidText,
         .varchar => return .{ .varchar = try toText(arena, v, from, tz.zone) },
         .bytea => return .{ .varchar = text.parseBytea(arena, v.varchar) catch |err| return switch (err) {
             error.InvalidText => error.InvalidText,
@@ -323,7 +428,7 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType, t
             .double => |d| d != 0,
             .boolean => |b| b,
             .null => return .null,
-            .interval, .list => return error.InvalidText,
+            .interval, .list, .@"struct" => return error.InvalidText,
         } },
         .tinyint, .smallint, .integer, .bigint => {
             const i: i64 = switch (v) {
@@ -333,7 +438,7 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType, t
                 .double => |d| try cast.doubleToInt(i64, d),
                 .boolean => |b| @intFromBool(b),
                 .null => return .null,
-                .interval, .list => return error.InvalidText,
+                .interval, .list, .@"struct" => return error.InvalidText,
             };
             if (!cast.intFits(to, i)) return error.OutOfRange;
             return .{ .int = i };
@@ -345,7 +450,7 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType, t
             .double => |d| try cast.doubleToReal(d),
             .boolean => |b| @floatFromInt(@intFromBool(b)),
             .null => return .null,
-            .interval, .list => return error.InvalidText,
+            .interval, .list, .@"struct" => return error.InvalidText,
         } },
         .double => return .{ .double = switch (v) {
             .varchar => |s| try cast.parseDouble(s),
@@ -354,7 +459,7 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType, t
             .double => |d| d,
             .boolean => |b| @floatFromInt(@intFromBool(b)),
             .null => return .null,
-            .interval, .list => return error.InvalidText,
+            .interval, .list, .@"struct" => return error.InvalidText,
         } },
         .decimal => |target| return .{ .decimal = switch (v) {
             .varchar => |s| try cast.parseDecimalAs(s, target),
@@ -363,7 +468,7 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType, t
             .double => |d| try cast.doubleToDecimal(d, target),
             .boolean => |b| try cast.intToDecimal(@intFromBool(b), target),
             .null => return .null,
-            .interval, .list => return error.InvalidText,
+            .interval, .list, .@"struct" => return error.InvalidText,
         } },
     }
 }
@@ -580,4 +685,55 @@ test "casts of lists" {
     try checkListText(arena.allocator(), "[1, NULL]", .{ .list = &int }, tz);
     try testing.expectError(error.InvalidText, checkListText(arena.allocator(), "[1, x]", .{ .list = &int }, tz));
     try testing.expectError(error.InvalidText, checkListText(arena.allocator(), "[1", .{ .list = &int }, tz));
+}
+
+const TestStruct = struct {
+    values: []const Value,
+
+    fn get(ctx: *const anyopaque, field: u32, row: u32) Value {
+        _ = row;
+        const self: *const TestStruct = @ptrCast(@alignCast(ctx));
+        return self.values[field];
+    }
+
+    fn ref(self: *const TestStruct) Value {
+        return .{ .@"struct" = .{ .ctx = self, .get = get, .row = 0 } };
+    }
+};
+
+test "structs: order, text and casts" {
+    // sql-types spec, "Struct comparison and ordering", "Struct text",
+    // "Struct type names and casts" (design D3, D5 of structs).
+    const text_t: SqlType = .varchar;
+    const int_t: SqlType = .integer;
+    const ints: SqlType = .{ .list = &int_t };
+    const st: sql_type.StructType = .{ .fields = &.{ .{ .name = "a", .type = .integer }, .{ .name = "b", .type = text_t }, .{ .name = "c", .type = ints } } };
+    const t: SqlType = .{ .@"struct" = &st };
+    const l: TestList = .{ .values = &.{ .{ .int = 1 }, .null } };
+    const x: TestStruct = .{ .values = &.{ .{ .int = 1 }, .{ .varchar = "it's" }, l.ref() } };
+    const y: TestStruct = .{ .values = &.{ .{ .int = 1 }, .null, .null } };
+    const z: TestStruct = .{ .values = &.{ .{ .int = 0 }, .null, .null } };
+    try testing.expectEqual(std.math.Order.lt, order(t, x.ref(), y.ref()));
+    try testing.expectEqual(std.math.Order.gt, order(t, x.ref(), z.ref()));
+    try testing.expectEqual(std.math.Order.eq, order(t, y.ref(), y.ref()));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    try testing.expectEqualStrings("{'a': 1, 'b': 'it''s', 'c': [1, NULL]}", try toText(ar, x.ref(), t, .utc));
+    try testing.expectEqualStrings("{'a': 1, 'b': NULL, 'c': NULL}", try toText(ar, y.ref(), t, .utc));
+    const tz: timezone.Context = .{ .zone = .utc };
+    const fields = try structFields(ar, "{c: [2], 'a': 5}", &st, tz);
+    try testing.expectEqualStrings("5", fields[0].?);
+    try testing.expectEqual(@as(?[]const u8, null), fields[1]);
+    try testing.expectEqualStrings("[2]", fields[2].?);
+    for ([_][]const u8{ "{d: 1}", "{a: 1, a: 2}", "{a: x}", "{a: 1", "a: 1" }) |bad| {
+        try testing.expectError(error.InvalidText, structFields(ar, bad, &st, tz));
+    }
+    const renamed: sql_type.StructType = .{ .fields = &.{ .{ .name = "C", .type = .varchar }, .{ .name = "b", .type = .varchar }, .{ .name = "a", .type = .bigint } } };
+    const other: sql_type.StructType = .{ .fields = &.{.{ .name = "a", .type = .integer }} };
+    try testing.expect(castable(t, .{ .@"struct" = &renamed }));
+    try testing.expect(!castable(t, .{ .@"struct" = &other }));
+    try testing.expect(castable(t, .varchar));
+    try testing.expect(castable(.varchar, t));
+    try testing.expect(!castable(t, .integer));
 }

@@ -691,6 +691,31 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    strict `list_concat`. `eval.listFunction` runs them row by row
    (`types.value.order` never takes NULL: compare through
    `orderNullsLast`), `eval.listAggregate` through `aggregate.States`.
+   A struct type (`SqlType.struct`, a pointer to a `StructType`: field
+   names and types) is interned by `ListTypes.structOf`, which copies
+   the names; `registry.structOf` falls back to the arena without a
+   `ListTypes` (unit tests). Its vector holds one vector per field with
+   the struct's slots (`Data.struct`); a `Value.struct` (`StructRef`) is
+   a slot of them, so `set(get)` copies field by field. The tokenizer has
+   `{`, `}` and `:=`; `{key: value}` parses as a call of `struct_pack`
+   with `call.arg_names`, as `struct_pack(k := v)` does (named arguments
+   anywhere else are a `binding` error), and `ROW(...)` names its fields
+   `f1`, `f2`, .... `.name` after an operand (`Parser.fieldName` takes
+   reserved words, `q.inner`) is an `ast.Expr.field`; a column reference
+   takes four parts, more are fields. `Binder.columnOrField` tries the
+   whole reference as a column, then shorter prefixes with the rest as
+   fields (the first error stands when nothing resolves); `fieldOf` binds
+   `struct_extract(s, <index constant>)`, as do `s['a']` (a `list_extract`
+   on a struct) and `struct_extract(s, 'a')`. `STRUCT(name type, ...)`
+   type names come through `TypeName.fields` (`Binder.structType`); casts
+   go through `eval.convertToStruct` (by field name; text by
+   `value.structFields`). A Parquet group without annotation maps through
+   `metadata.structField` to a `Column.Supported` with `fields` (one per
+   field, recursively; leaves carry `max_def`), read by
+   `scan.StructLeaves` (one `ColumnReader` per leaf, `File.leafRange`),
+   NULL where the first leaf's definition level is below `struct_def`.
+   The log, checkpoints (as a `binary` chunk, like lists) and the catalog
+   file (`catalog_file.parseStruct`) keep struct columns.
    `DATE`, `TIME` and `TIMESTAMP` reuse the `i32`/`i64` layouts (days,
    microseconds), so they compare, sort, hash and join as integers; an
    `INTERVAL` (`types/interval.zig`: months, days, microseconds) has its

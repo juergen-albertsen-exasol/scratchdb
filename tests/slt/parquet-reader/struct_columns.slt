@@ -1,0 +1,41 @@
+# spec: openspec/specs/parquet-reader/spec.md — Parquet struct columns
+
+# Scenario: Struct columns
+query I??
+SELECT n, p, q FROM 'testdata/structs.parquet' ORDER BY n
+----
+1 {'x': 1, 'y': 'a'} {'a': 10, 'inner': {'d': '2024-01-15'}}
+2 NULL {'a': 20, 'inner': NULL}
+3 {'x': NULL, 'y': NULL} {'a': 30, 'inner': {'d': NULL}}
+4 {'x': -4, 'y': 'it''s'} {'a': 40, 'inner': {'d': '2024-02-29'}}
+
+# Many pages, v1 and v2 (values as DuckDB 2.0.1 returns them)
+query IIRI?
+SELECT count(p), count(p.x), sum(p.x), count(*) FILTER (WHERE p.y = 'v3'), max(p) FROM 'testdata/structs_long.parquet'
+----
+4545 3895 9734740 350 {'x': NULL, 'y': 'v9'}
+
+query IIRI?
+SELECT count(p), count(p.x), sum(p.x), count(*) FILTER (WHERE p.y = 'v3'), max(p) FROM 'testdata/structs_long_v2.parquet'
+----
+4545 3895 9734740 350 {'x': NULL, 'y': 'v9'}
+
+# Scenario: Filters on fields
+query I
+SELECT n FROM 'testdata/structs.parquet' WHERE p.x > 0
+----
+1
+
+query I
+SELECT n FROM 'testdata/structs.parquet' WHERE q.inner IS NULL
+----
+2
+
+# Scenario: Structs holding lists stay unsupported
+statement error Error \[binding\]: .*sl.*STRUCT<LIST>
+SELECT sl FROM 'testdata/structs.parquet'
+
+query I
+SELECT count(*) FROM 'testdata/structs.parquet'
+----
+4

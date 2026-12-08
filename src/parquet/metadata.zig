@@ -619,7 +619,7 @@ fn boundValue(bytes: []const u8, s: Column.Supported) ?types.Value {
             return .{ .decimal = v };
         },
         // List statistics describe the elements, not the lists.
-        .null, .added, .date, .time, .timestamp, .timestamptz, .interval, .uuid, .list => return null,
+        .null, .added, .date, .time, .timestamp, .timestamptz, .interval, .uuid, .list, .@"struct" => return null,
     }
 }
 
@@ -790,6 +790,16 @@ pub const Column = struct {
         /// For a list column (`type` a list type; the other fields
         /// describe its leaf): its levels.
         list: ?*const ListShape = null,
+        /// The definition level of a present value (design D6 of
+        /// structs): 1 for an optional flat column, 0 for a required one,
+        /// more for a field of an optional struct.
+        max_def: u8 = 0,
+        /// For a struct column or field (`type` a struct type): its
+        /// fields, each a leaf or a struct; `leaf` is its first leaf.
+        fields: ?[]const Supported = null,
+        /// For a struct: the definition level at which it is present (not
+        /// NULL).
+        struct_def: u8 = 0,
     };
 };
 
@@ -943,8 +953,16 @@ fn mapField(a: std.mem.Allocator, r: *Reader, schema: []const SchemaElement, i: 
     if (e.num_children > 0) {
         const rep = e.repetition orelse .required;
         if (rep == .repeated) return .{ .unsupported = "LIST<STRUCT>" };
-        if (!isList(e)) return .{ .unsupported = groupName(e) };
         if (rep != .required and rep != .optional) return r.fail("invalid repetition");
+        if (!isList(e)) {
+            if (isMap(e)) return .{ .unsupported = groupName(e) };
+            // A struct (design D6 of structs).
+            var next_leaf = leaf;
+            return switch (try structField(a, r, schema, i, 0, &next_leaf, lists)) {
+                .supported => |s| .{ .supported = s },
+                .unsupported => |name| .{ .unsupported = name },
+            };
+        }
         const found = try listBody(a, schema, i, @intFromBool(rep == .optional), &present);
         return listColumn(a, r, schema, found, present.items, leaf, lists);
     }
@@ -961,6 +979,65 @@ fn mapField(a: std.mem.Allocator, r: *Reader, schema: []const SchemaElement, i: 
         .sql => |t| .{ .supported = supportedLeaf(e, physical, t, rep == .optional, leaf) },
         .unsupported => |name| .{ .unsupported = name },
     };
+}
+
+const Mapped2 = union(enum) { supported: Column.Supported, unsupported: []const u8 };
+
+/// The struct field (or column) at `i`, below a parent present at
+/// definition level `parent_def`; `leaf` is its first leaf index and
+/// moves past its leaves. A leaf maps as a flat column with its full
+/// definition level; a group without annotation as a struct; anything
+/// else (lists, maps, repeated fields, unsupported leaves) makes the
+/// whole column unsupported, named `STRUCT<...>`.
+fn structField(a: std.mem.Allocator, r: *Reader, schema: []const SchemaElement, i: usize, parent_def: u8, leaf: *u32, lists: ?*types.ListTypes) Error!Mapped2 {
+    const e = schema[i];
+    const rep = e.repetition orelse .required;
+    if (rep != .required and rep != .optional and rep != .repeated) return r.fail("invalid repetition");
+    if (parent_def >= max_list_depth) return .{ .unsupported = "STRUCT" };
+    const def: u8 = parent_def + @intFromBool(rep == .optional);
+    if (e.num_children == 0) {
+        if (rep == .repeated) return .{ .unsupported = "LIST" };
+        const physical = try leafType(r, e);
+        const t = switch (try mapType(a, e, physical)) {
+            .sql => |t| t,
+            .unsupported => |name| return .{ .unsupported = name },
+        };
+        var s = supportedLeaf(e, physical, t, rep == .optional, leaf.*);
+        s.max_def = def;
+        leaf.* += 1;
+        return .{ .supported = s };
+    }
+    if (rep == .repeated or isList(e)) return .{ .unsupported = "LIST" };
+    if (isMap(e)) return .{ .unsupported = "MAP" };
+    const first = leaf.*;
+    const n: usize = @intCast(e.num_children);
+    const fields = try a.alloc(Column.Supported, n);
+    const type_fields = try a.alloc(types.sql_type.StructType.Field, n);
+    var c = i + 1;
+    for (fields, type_fields) |*f, *tf| {
+        if (c >= schema.len) return r.fail("the schema has fewer elements than it declares");
+        switch (try structField(a, r, schema, c, def, leaf, lists)) {
+            .supported => |s| f.* = s,
+            .unsupported => |name| return .{ .unsupported = try std.fmt.allocPrint(a, "STRUCT<{s}>", .{name}) },
+        }
+        tf.* = .{ .name = schema[c].name, .type = f.type };
+        c = try subtreeEnd(r, schema, c);
+    }
+    for (type_fields, 0..) |x, k| {
+        for (type_fields[0..k]) |y| {
+            if (std.ascii.eqlIgnoreCase(x.name, y.name)) return .{ .unsupported = "STRUCT with repeated field names" };
+        }
+    }
+    return .{ .supported = .{
+        .type = try types.registry.structOf(lists, a, type_fields),
+        .physical = fields[0].physical,
+        .type_length = 0,
+        .optional = rep == .optional,
+        .leaf = first,
+        .max_def = def,
+        .fields = fields,
+        .struct_def = def,
+    } };
 }
 
 fn leafType(r: *Reader, e: SchemaElement) Error!PhysicalType {
@@ -980,6 +1057,7 @@ fn supportedLeaf(e: SchemaElement, physical: PhysicalType, t: SqlType, optional:
         .type_length = if (e.type_length) |l| std.math.cast(u32, l) orelse 0 else 0,
         .optional = optional,
         .leaf = leaf,
+        .max_def = @intFromBool(optional),
     };
 }
 
@@ -1507,7 +1585,12 @@ test "schema mapping: groups, repeated fields and leaves" {
     try testing.expect(!columns[0].kind.supported.optional);
     try expectTypeName("INTEGER[]", columns[1].kind.supported.type);
     try testing.expectEqual(1, columns[1].kind.supported.leaf);
-    try testing.expectEqualStrings("STRUCT", columns[2].kind.unsupported);
+    // A group without annotation is a struct (design D6 of structs).
+    try expectTypeName("STRUCT(x DOUBLE, y DOUBLE)", columns[2].kind.supported.type);
+    try testing.expectEqual(2, columns[2].kind.supported.leaf);
+    try testing.expectEqual(2, columns[2].kind.supported.fields.?.len);
+    try testing.expectEqual(3, columns[2].kind.supported.fields.?[1].leaf);
+    try testing.expectEqual(1, columns[2].kind.supported.struct_def);
     try testing.expectEqual(4, columns[3].kind.supported.leaf);
     try testing.expect(columns[3].kind.supported.optional);
 

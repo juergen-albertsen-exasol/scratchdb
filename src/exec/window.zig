@@ -699,7 +699,7 @@ pub const Window = struct {
         // frame's rows in order, which only the per-row path keeps (design
         // D2 of ordered-aggregates, D8 of list-values).
         const ordered = agg.function == .string_agg or agg.function == .array_agg or
-            ((agg.function == .min or agg.function == .max) and agg.args.len > 0 and agg.args[0].type == .list);
+            ((agg.function == .min or agg.function == .max) and agg.args.len > 0 and agg.args[0].type.isNested());
         if (agg.distinct or ordered or (builtin.is_test and test_force_recompute)) return w.sliding(call, out, spec, frames, null);
         var tree = try Tree.build(w, call, spec);
         defer tree.deinit();
@@ -1239,7 +1239,7 @@ fn copySlot(a: std.mem.Allocator, dst: *Vector, i: u32, src: *const Vector, j: u
     const s = if (src.constant) 0 else j;
     switch (src.data) {
         .none => {},
-        .list => try dst.set(a, i, src.get(j)),
+        .list, .@"struct" => try dst.set(a, i, src.get(j)),
         inline else => |d, tag| @field(dst.data, @tagName(tag))[i] = d[s],
     }
 }

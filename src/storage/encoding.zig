@@ -8,7 +8,9 @@
 //! their bytes (a `memcpy` on little-endian hosts, which every release
 //! target is), strings as `n` lengths and then the bytes back to back,
 //! intervals field by field, lists as `n` sizes (0 for NULL) and then the
-//! child column over all elements. NULL rows carry a value of no meaning.
+//! child column over all elements, structs as one column per field over
+//! the same rows (design D7 of structs). NULL rows carry a value of no
+//! meaning.
 //!
 //! `Encoder` writes through a `std.Io.Writer` and keeps the CRC-32 and
 //! length of what it wrote. `Decoder` reads through a `std.Io.Reader`
@@ -73,6 +75,13 @@ pub const Encoder = struct {
                 try e.int(u8, dec.scale);
             },
             .list => |elem| try e.sqlType(elem.*),
+            .@"struct" => |st| {
+                try e.int(u32, @intCast(st.fields.len));
+                for (st.fields) |f| {
+                    try e.string(f.name);
+                    try e.sqlType(f.type);
+                }
+            },
             else => {},
         }
     }
@@ -112,6 +121,7 @@ pub const Encoder = struct {
                 try e.int(i32, iv.days);
                 try e.int(i64, iv.micros);
             },
+            .@"struct" => |fields| for (fields) |*f| try e.column(scratch, f, rows),
             .list => |l| {
                 var total: usize = 0;
                 for (rows) |r| {
@@ -162,6 +172,7 @@ pub const TypeTag = enum(u8) {
     interval = 15,
     uuid = 16,
     list = 17,
+    @"struct" = 18,
 };
 
 fn tagOf(t: SqlType) ?TypeTag {
@@ -238,6 +249,26 @@ pub const Decoder = struct {
                 if (depth >= max_list_depth) return error.Damaged;
                 break :blk try lists.of(try d.sqlTypeAt(lists, depth + 1));
             },
+            .@"struct" => blk: {
+                if (depth >= max_list_depth) return error.Damaged;
+                // A name's length and a type's tag at least.
+                const n = try d.count(u32, 5);
+                if (n == 0) return error.Damaged;
+                const gpa = lists.gpa;
+                const fields = try gpa.alloc(types.sql_type.StructType.Field, n);
+                var done: usize = 0;
+                defer {
+                    for (fields[0..done]) |f| gpa.free(f.name);
+                    gpa.free(fields);
+                }
+                for (fields) |*f| {
+                    const name = try d.string(gpa);
+                    f.* = .{ .name = name, .type = .null };
+                    done += 1;
+                    f.type = try d.sqlTypeAt(lists, depth + 1);
+                }
+                break :blk try lists.structOf(fields);
+            },
             inline else => |t| @unionInit(SqlType, @tagName(t), {}),
         };
     }
@@ -294,6 +325,9 @@ pub const Decoder = struct {
                 }
                 const child = try d.column(a, t.list.*, @intCast(total));
                 l.child.* = .{ .vector = child, .used = @intCast(total) };
+            },
+            .@"struct" => |fields| for (fields, t.@"struct".fields) |*f, field| {
+                f.* = try d.column(a, field.type, n);
             },
             inline else => |data| {
                 const elem_bytes = @sizeOf(std.meta.Elem(@TypeOf(data)));

@@ -63,6 +63,12 @@ pub const Function = enum {
     array_to_string,
     string_to_array,
     list_aggregate,
+    /// `{'a': x, ...}`, `struct_pack`, `ROW(...)`: a struct of the
+    /// arguments (design D4 of structs).
+    struct_pack,
+    /// A struct's field: `args` are the struct and the field's index as a
+    /// `BIGINT` constant.
+    struct_extract,
     /// `unnest(l)` in a select list: only until the binder replaces it
     /// by a column of the expanded row (`option` is its index); never
     /// evaluated (design D3 of unnest-and-series).
@@ -906,7 +912,7 @@ pub fn sameValue(x: Value, y: Value) bool {
         .double => |v| @as(u64, @bitCast(v)) == @as(u64, @bitCast(y.double)),
         .varchar => |v| std.mem.eql(u8, v, y.varchar),
         .interval => |v| v.eqlParts(y.interval),
-        // Lists are never constants (no list literals before step 11).
-        .list => false,
+        // Lists and structs are never compared as constants.
+        .list, .@"struct" => false,
     };
 }

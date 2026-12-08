@@ -1420,6 +1420,15 @@ const Parser = struct {
         return null;
     }
 
+    /// A name after `.` or a struct field's name in a type: reserved
+    /// words are names here (`q.inner.d`; design D4 of structs).
+    fn fieldName(p: *Parser) Error!ast.Name {
+        const token = p.peek();
+        if (token.kind != .identifier) return p.name();
+        _ = p.advance();
+        return .{ .value = token.text(p.source), .quoted = false, .span = .{ .start = token.start, .end = token.end } };
+    }
+
     fn name(p: *Parser) Error!ast.Name {
         const token = p.peek();
         switch (token.kind) {
@@ -1640,6 +1649,8 @@ const Parser = struct {
         return switch (token.kind) {
             .double_colon => .{ .bp = bp_cast, .op = null },
             .lbracket => .{ .bp = bp_subscript, .op = null },
+            // `.name` after an operand: a struct field (design D4 of structs).
+            .dot => if (p.peekAt(1).kind == .identifier or p.peekAt(1).kind == .quoted_identifier) .{ .bp = bp_subscript, .op = null } else null,
             .star => .{ .bp = 9, .op = .mul },
             .slash => .{ .bp = 9, .op = .div },
             .slash_slash => .{ .bp = 9, .op = .int_div },
@@ -1693,7 +1704,10 @@ const Parser = struct {
         while (p.infix()) |op| {
             if (op.bp < min_bp) break;
             const token = p.advance();
-            if (op.bp == bp_subscript) {
+            if (op.bp == bp_subscript and token.kind == .dot) {
+                const field = try p.fieldName();
+                left = try p.newExpr(.{ .start = left.span.start, .end = field.span.end }, .{ .field = .{ .operand = left, .name = field } });
+            } else if (op.bp == bp_subscript) {
                 left = try p.subscript(left, token);
             } else if (op.bp == bp_between) {
                 left = try p.betweenOrIn(left, token);
@@ -1889,6 +1903,7 @@ const Parser = struct {
             },
             .quoted_identifier => return p.columnOrCall(),
             .lbracket => return p.listLiteral(token),
+            .lbrace => return p.structLiteral(token),
             .identifier => {
                 const word = token.text(p.source);
                 // `ARRAY[...]`; elsewhere `array` is a name (design D1 of
@@ -1950,6 +1965,34 @@ const Parser = struct {
         const close = try p.expect(.rbracket);
         const call_name: ast.Name = .{ .value = "list_value", .quoted = false, .span = .{ .start = open.start, .end = open.end } };
         return p.newExpr(.{ .start = open.start, .end = close.end }, .{ .call = .{ .name = call_name, .args = items.items, .star = false } });
+    }
+
+    /// `{key: value, ...}` at `{` (`open`): a call of `struct_pack` with
+    /// the keys as argument names (design D4 of structs); a key is a
+    /// string, a name or a quoted name.
+    fn structLiteral(p: *Parser, open: Token) Error!*const ast.Expr {
+        _ = try p.expect(.lbrace);
+        if (p.peek().kind == .rbrace) return p.fail(p.peek().start, "a struct needs at least one field", .{});
+        var items: std.ArrayList(*const ast.Expr) = .empty;
+        var names: std.ArrayList(ast.Name) = .empty;
+        while (true) {
+            const key = p.peek();
+            const key_name: ast.Name = switch (key.kind) {
+                .string => blk: {
+                    _ = p.advance();
+                    break :blk .{ .value = try tokenizer.unquote(p.arena, key.text(p.source)), .quoted = true, .span = .{ .start = key.start, .end = key.end } };
+                },
+                .identifier, .quoted_identifier => try p.name(),
+                else => return p.unexpected(),
+            };
+            _ = try p.expect(.colon);
+            try names.append(p.arena, key_name);
+            try items.append(p.arena, try p.expr(0));
+            if (!p.eat(.comma)) break;
+        }
+        const close = try p.expect(.rbrace);
+        const call_name: ast.Name = .{ .value = "struct_pack", .quoted = false, .span = .{ .start = open.start, .end = open.end } };
+        return p.newExpr(.{ .start = open.start, .end = close.end }, .{ .call = .{ .name = call_name, .args = items.items, .star = false, .arg_names = names.items } });
     }
 
     /// `[i]` or `[a:b]` after `operand` (`[` consumed): a call of
@@ -2160,6 +2203,7 @@ const Parser = struct {
         {
             _ = p.advance();
             var args: std.ArrayList(*const ast.Expr) = .empty;
+            var arg_names: std.ArrayList(ast.Name) = .empty;
             var star = false;
             var distinct = false;
             var all = false;
@@ -2207,6 +2251,13 @@ const Parser = struct {
                 star = true;
             } else if (first_arg != null or p.peek().kind != .rparen) {
                 while (true) {
+                    // `name := value` (design D4 of structs): every
+                    // argument named, or none.
+                    if (first_arg == null and (p.peek().kind == .identifier or p.peek().kind == .quoted_identifier) and p.peekAt(1).kind == .colon_equals) {
+                        if (args.items.len != arg_names.items.len) return p.fail(p.peek().start, "either every argument of {s} is named or none", .{first.value});
+                        try arg_names.append(p.arena, try p.name());
+                        _ = p.advance();
+                    } else if (arg_names.items.len > 0) return p.fail(p.peek().start, "either every argument of {s} is named or none", .{first.value});
                     const arg = if (first_arg) |a| a else try p.expr(0);
                     first_arg = null;
                     try args.append(p.arena, arg);
@@ -2252,7 +2303,7 @@ const Parser = struct {
                 end = w.span.end;
                 window = w;
             }
-            return p.newExpr(.{ .start = first.span.start, .end = end }, .{ .call = .{ .name = first, .args = args.items, .star = star, .distinct = distinct, .all = all, .over = window, .nulls = nulls, .filter = filter, .order_by = order_by, .within_group = within_group } });
+            return p.newExpr(.{ .start = first.span.start, .end = end }, .{ .call = .{ .name = first, .args = args.items, .star = star, .distinct = distinct, .all = all, .over = window, .nulls = nulls, .filter = filter, .order_by = order_by, .within_group = within_group, .arg_names = arg_names.items } });
         }
     }
 
@@ -2262,10 +2313,11 @@ const Parser = struct {
         var parts: [4]ast.Name = undefined;
         parts[0] = first;
         var n: usize = 1;
-        while (p.peek().kind == .dot) {
-            if (n == 4) return p.fail(p.peek().start, "a column reference has at most four parts: catalog.schema.table.column", .{});
+        // Parts after the fourth are struct fields, read by `expr` as
+        // `.name` after the reference (design D4 of structs).
+        while (n < 4 and p.peek().kind == .dot and p.peekAt(1).kind != .star) {
             _ = p.advance();
-            parts[n] = try p.name();
+            parts[n] = try p.fieldName();
             n += 1;
         }
         const span = first.span.join(parts[n - 1].span);
@@ -2454,7 +2506,17 @@ const Parser = struct {
         }
         for (words.items) |*c| c.* = std.ascii.toUpper(c.*);
         var params: std.ArrayList(u32) = .empty;
-        if (p.eat(.lparen)) {
+        var fields: std.ArrayList(ast.TypeField) = .empty;
+        if (std.mem.eql(u8, words.items, "STRUCT") and p.peek().kind == .lparen) {
+            // `STRUCT(name type, ...)` (design D4 of structs).
+            _ = p.advance();
+            while (true) {
+                const field_name = try p.fieldName();
+                try fields.append(p.arena, .{ .name = field_name, .type = try p.typeName() });
+                if (!p.eat(.comma)) break;
+            }
+            _ = try p.expect(.rparen);
+        } else if (p.eat(.lparen)) {
             while (true) {
                 const number = try p.expect(.integer);
                 const value = std.fmt.parseInt(u32, number.text(p.source), 10) catch
@@ -2480,7 +2542,7 @@ const Parser = struct {
             p.i += 2;
             depth += 1;
         }
-        return .{ .name = words.items, .params = params.items, .span = .{ .start = first.start, .end = p.previousEnd() }, .list_depth = depth };
+        return .{ .name = words.items, .params = params.items, .span = .{ .start = first.start, .end = p.previousEnd() }, .list_depth = depth, .fields = fields.items };
     }
 };
 
@@ -2559,6 +2621,10 @@ fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) std.Io.Writ
             } else try w.writeAll(" AT LOCAL");
             try w.writeByte(')');
         },
+        .field => |f| {
+            try render(w, source, f.operand);
+            try w.print(".{s}", .{f.name.value});
+        },
         .call => |c| {
             try w.print("{s}(", .{c.name.value});
             if (c.distinct) try w.writeAll("DISTINCT ");
@@ -2566,6 +2632,7 @@ fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) std.Io.Writ
             if (c.star) try w.writeByte('*');
             for (c.args, 0..) |arg, i| {
                 if (i > 0) try w.writeAll(", ");
+                if (c.arg_names.len > 0) try w.print("{s} := ", .{c.arg_names[i].value});
                 try render(w, source, arg);
             }
             try w.writeByte(')');
@@ -3216,7 +3283,11 @@ test "qualified names: tables, columns and stars (design D2 of schemas-and-views
     try testing.expectEqualStrings("s", dt.name.schema.?.value);
 
     try expectSyntaxError("SELECT * FROM a.b.c.d", "a table name has at most three parts: catalog.schema.name");
-    try expectSyntaxError("SELECT a.b.c.d.e", "a column reference has at most four parts: catalog.schema.table.column");
+    // A fifth part is a struct field of the four-part reference (design
+    // D4 of structs).
+    const five = (try parseStatement(arena, "SELECT a.b.c.d.e")).query.body.select.items[0].expr.expr;
+    try testing.expectEqualStrings("e", five.kind.field.name.value);
+    try testing.expectEqualStrings("a", five.kind.field.operand.kind.column.catalog.?.value);
     try expectSyntaxError("DROP TABLE a.b.c.d", "a table name has at most three parts: catalog.schema.name");
     try expectSyntaxError("SELECT * FROM s.read_parquet('x')", "syntax error at or near \"(\"");
 }

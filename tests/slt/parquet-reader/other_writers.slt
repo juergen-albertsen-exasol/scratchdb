@@ -270,8 +270,11 @@ SELECT nation_key, region_key FROM 'testdata/parquet-testing/nation.dict-malform
 24 1
 
 # Scenario: Struct column from another writer
-query error Error \[binding\]: .*b_struct
-SELECT * FROM 'testdata/parquet-testing/nulls.snappy.parquet'
+query ?T
+SELECT b_struct, typeof(b_struct) AS t FROM 'testdata/parquet-testing/nulls.snappy.parquet' LIMIT 2
+----
+{'b_c_int': NULL} STRUCT(b_c_int INTEGER)
+{'b_c_int': NULL} STRUCT(b_c_int INTEGER)
 
 # Scenario: Corrupt file metadata from another writer
 query error Error \[io\]: .*PARQUET-1481\.parquet

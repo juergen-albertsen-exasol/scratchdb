@@ -359,7 +359,7 @@ fn orderValue(x: *const Vector, i: u32, v: Value) std.math.Order {
         .f64 => |d| orderDouble(d[k], v.double),
         .string => |d| std.mem.order(u8, d[k].slice(), v.varchar),
         .interval => |d| types.interval.compare(d[k], v.interval),
-        .list => types.value.order(x.type, x.get(i), v),
+        .list, .@"struct" => types.value.order(x.type, x.get(i), v),
     };
 }
 
@@ -516,11 +516,16 @@ pub fn gather(a: std.mem.Allocator, src: *const Vector, rows: Rows) Error!Vector
                 out.data.list.offsets[to] = l.offsets[from];
                 out.data.list.sizes[to] = l.sizes[from];
             },
+            // Each field is gathered on its own, below.
+            .@"struct" => {},
             // Views may point into the source's storage, which outlives the batch.
             inline else => |d, tag| @field(out.data, @tagName(tag))[to] = d[from],
         }
     }
     if (src.data == .list) out.data.list.child = src.data.list.child;
+    if (src.data == .@"struct") {
+        for (out.data.@"struct", src.data.@"struct") |*o, *f| o.* = try gather(a, f, rows);
+    }
     return out;
 }
 
@@ -647,7 +652,7 @@ fn compare(ctx: *const Context, op: bound.CompareOp, l: *const Vector, r: *const
             .f64 => |d| orderDouble(d[slot(l, i)], r.data.f64[slot(r, i)]),
             .string => |d| d[slot(l, i)].order(&r.data.string[slot(r, i)]),
             .interval => |d| types.interval.compare(d[slot(l, i)], r.data.interval[slot(r, i)]),
-            .list => types.value.order(l.type, l.get(i), r.get(i)),
+            .list, .@"struct" => types.value.order(l.type, l.get(i), r.get(i)),
         };
         const result = orderHolds(op, ord);
         out.setValid(i, true);
@@ -766,6 +771,24 @@ fn call(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []co
         .list_value, .list_extract, .list_slice, .list_length => try listCall(ctx, f, args, input, rows, &out),
         .list_concat, .list_append, .list_prepend, .list_contains, .list_position, .list_has_any, .list_has_all, .list_distinct, .list_unique, .list_sort, .list_reverse, .flatten, .array_to_string, .string_to_array => try listFunction(ctx, e, f, args, input, rows, &out),
         .list_aggregate => try listAggregate(ctx, e, args, input, rows, &out),
+        .struct_pack => {
+            const vs = try ctx.arena.alloc(Vector, args.len);
+            for (vs, args) |*v, a| v.* = try eval(ctx, a, input, rows);
+            for (0..n) |ii| {
+                const i: u32 = @intCast(ii);
+                try out.set(ctx.arena, i, vector.structValue(vs, i));
+            }
+        },
+        .struct_extract => {
+            const v = try eval(ctx, args[0], input, rows);
+            const index: u32 = @intCast(args[1].kind.constant.int);
+            for (0..n) |ii| {
+                const i: u32 = @intCast(ii);
+                const x = v.get(i);
+                if (x == .null) continue;
+                try out.set(ctx.arena, i, x.@"struct".field(index));
+            }
+        },
         .sqrt, .cbrt, .power, .exp, .ln, .log, .log10, .log2, .degrees, .radians, .sin, .cos, .tan, .cot, .asin, .acos, .atan, .atan2 => try doubleCall(ctx, e, f, args, input, rows, &out),
         else => try stringCall(ctx, f, args, input, rows, &out),
     }
@@ -1258,6 +1281,7 @@ fn zoneCast(from: SqlType, to: SqlType) bool {
 /// (design D4 of list-values).
 fn convertValue(ctx: *const Context, x: Value, from: SqlType, to: SqlType) Error!Value {
     if (to == .list and !from.eql(to)) return convertToList(ctx, x, from, to);
+    if (to == .@"struct" and !from.eql(to)) return convertToStruct(ctx, x, from, to);
     return types.value.convert(ctx.arena, x, from, to, ctx.tz) catch |err| castError(ctx, err, x, from, to);
 }
 
@@ -1296,6 +1320,34 @@ fn convertToList(ctx: *const Context, x: Value, from: SqlType, to: SqlType) Erro
         try child.set(ctx.arena, @intCast(k), try convertValue(ctx, ev, from.list.*, element));
     }
     return vector.listValue(child, 0, l.len);
+}
+
+/// A struct (of another struct type with the same field names, matched
+/// by name) or struct text as a struct of type `to` (design D5 of
+/// structs).
+fn convertToStruct(ctx: *const Context, x: Value, from: SqlType, to: SqlType) Error!Value {
+    const st = to.@"struct";
+    const fields = try ctx.arena.alloc(Vector, st.fields.len);
+    for (fields, st.fields) |*v, f| v.* = try Vector.init(ctx.arena, f.type, 1);
+    if (from == .varchar) {
+        const texts = types.value.structFields(ctx.arena, x.varchar, st, ctx.tz) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => castError(ctx, error.InvalidText, x, from, to),
+        };
+        for (fields, st.fields, texts) |*v, f, t| {
+            if (t) |s| try v.set(ctx.arena, 0, try convertValue(ctx, .{ .varchar = s }, .varchar, f.type));
+        }
+        return vector.structValue(fields, 0);
+    }
+    if (from != .@"struct") return castError(ctx, error.InvalidText, x, from, to);
+    const source = from.@"struct";
+    for (fields, st.fields) |*v, f| {
+        const k = source.find(f.name) orelse return castError(ctx, error.InvalidText, x, from, to);
+        const fv = x.@"struct".field(@intCast(k));
+        if (fv == .null) continue;
+        try v.set(ctx.arena, 0, try convertValue(ctx, fv, source.fields[k].type, f.type));
+    }
+    return vector.structValue(fields, 0);
 }
 
 /// A 1-based position, negative from the end, as an index into a list of
@@ -1615,7 +1667,7 @@ fn listAggregate(ctx: *const Context, e: *const bound.Expr, args: []const *const
     const call_args = try a.alloc(*const bound.Expr, 1);
     call_args[0] = column;
     // Lists of lists order through the kept rows, as `min(l)` does.
-    const order: []const bound.AggregateOrder = if (elem == .list and (function == .min or function == .max))
+    const order: []const bound.AggregateOrder = if (elem.isNested() and (function == .min or function == .max))
         try a.dupe(bound.AggregateOrder, &.{.{ .arg = 0, .descending = function == .max, .nulls_first = false }})
     else
         &.{};

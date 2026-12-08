@@ -118,3 +118,22 @@ argument fail with `type` through the same checks that refuse lists
   zero-copy version later.
 - Column references with more than four parts change the parser's
   `ColumnRef`; qualified stars keep their limits.
+
+## Implementation notes
+
+- A column reference of five or more parts used to be a `syntax` error
+  ("at most four parts"); now parts after the fourth are struct fields,
+  so `SELECT a.b.c.d.e FROM t` fails with `binding` (column `a.b.c.d`
+  does not exist). `tests/slt/catalog/names_and_schemas.slt` changed
+  accordingly; the catalog spec only covers table names.
+- Reserved words are names after `.` and as field names in `STRUCT(...)`
+  (`q.inner.d`, `STRUCT(inner DATE)`), since the spec's fixture has a
+  field `inner`.
+- The struct text `{}` is a struct with every field NULL (as fields the
+  text lacks are NULL); the literal `{}` stays a `syntax` error.
+- `struct_extract` carries the field index as a second, constant
+  `BIGINT` argument instead of `call.option` (a `u8`), so structs of more
+  than 255 fields work.
+- The catalog file names struct types as `SqlType.format` writes them;
+  `catalog_file.parseStruct` reads them back (quoted names, nested
+  parentheses), so a checkpointed struct column survives reopening.

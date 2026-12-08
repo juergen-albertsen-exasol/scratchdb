@@ -751,7 +751,7 @@ const State = struct {
                 .none => .min_max_null,
                 // Sorted by the binder's order, the first taken (design D8
                 // of list-values).
-                .list => .{ .ordered = .{} },
+                .list, .@"struct" => .{ .ordered = .{} },
                 .f32, .f64 => .{ .min_max_double = .{} },
                 .string => .{ .min_max_string = .{} },
                 .interval => .{ .min_max_interval = .{} },

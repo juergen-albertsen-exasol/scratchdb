@@ -417,6 +417,7 @@ flowchart LR
     views --> bytes[(bytes: vector arena,<br/>Parquet page, or<br/>dictionary page)]
     vn --> lists[list view: offset + size<br/>per row]
     lists --> child[child vector of the<br/>element type, shared<br/>by gathers; itself a<br/>list for nested lists]
+    vn --> fields[struct: one vector<br/>per field, same slots<br/>as the struct]
 ```
 
 The physical layouts are Arrow's: `boolean` (one byte per value),
@@ -430,7 +431,9 @@ in their type: `BYTEA` is a family of its own and compares bytes
 unsigned), `list` (Arrow's `ListView`: an offset and a size per row into a
 child vector, which grows as rows are set; a `Value.list` is a view of
 elements in a child, valid as long as that vector, like a string slice),
-and `interval` (16 bytes: months `i32`,
+`struct` (one vector per field, with the struct vector's slots and its
+validity; a NULL struct's fields are NULL; a `Value.struct` is a slot of
+those field vectors, valid as long as they are), and `interval` (16 bytes: months `i32`,
 days `i32`, microseconds `i64`, as Arrow's `month_day_nano` but in
 microseconds; Flight SQL will convert). Sort, hash, comparison and
 `min`/`max` order intervals by their length, a month counting 30 days. A type added at runtime (`SqlType.added`, a name over a core
@@ -449,7 +452,15 @@ library runs row by row in `eval.listFunction` (results built with
 every element into `aggregate.States` with its row as the group
 (`eval.listAggregate`), so they share the aggregates' types and rules. List types (`SqlType.list`, a pointer to the element type) are
 interned in the `Database`'s `ListTypes`, because Parquet footers are
-decoded in the statement's arena while a `Result` keeps its column types.
+decoded in the statement's arena while a `Result` keeps its column types;
+so are struct types (`SqlType.struct`, a pointer to a `StructType` with
+the field names and types, `ListTypes.structOf`). Structs compare, sort
+and hash through the same `types.value.order` field by field. Literals
+are calls of `struct_pack` (`{...}`, `ROW(...)`), field access
+(`s.a`, `s['a']`) a call of `struct_extract` with the field's index as a
+constant; a Parquet struct column is read by one column reader per leaf
+(`scan.StructLeaves`), its validity taken from the first leaf's
+definition levels.
 
 A constant vector stores one value standing for every row. Filters do not
 copy: they produce a selection of row indexes, and expressions are
@@ -825,7 +836,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 11.3–11.6 | List functions, structs, maps, fixed-size vectors | more calls in `eval`; new `SqlType` variants and vector layouts (struct children, map as list of structs, fixed-size lists) next to `vector.List` |
+| 11.5–11.6 | Maps, fixed-size vectors | new `SqlType` variants and vector layouts (map as a list of key/value structs, fixed-size lists) next to `vector.List` and the struct fields |
 | 12 | Settings and introspection | more settings in `session/settings.zig` (`SET GLOBAL`, `SHOW ALL`), system table functions, through `session` |
 | 13–14 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
 | 15 | Parallel execution | threads run whole pipelines over chunks (morsels) of a source (a table's segments are natural morsels); the operators that collect their input keep per-thread state and merge it; the catalog, registries and the accounting allocator are shared by threads |

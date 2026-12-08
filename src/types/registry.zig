@@ -87,6 +87,9 @@ pub const ListTypes = struct {
     io: std.Io,
     mutex: std.Io.Mutex = .init,
     elements: std.ArrayList(*SqlType) = .empty,
+    /// Struct types, interned the same way (design D1 of structs): their
+    /// field lists and names belong to the interner.
+    structs: std.ArrayList(*sql_type.StructType) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io) ListTypes {
         return .{ .gpa = gpa, .io = io };
@@ -95,6 +98,8 @@ pub const ListTypes = struct {
     pub fn deinit(l: *ListTypes) void {
         for (l.elements.items) |e| l.gpa.destroy(e);
         l.elements.deinit(l.gpa);
+        for (l.structs.items) |st| freeStruct(l.gpa, st);
+        l.structs.deinit(l.gpa);
         l.* = undefined;
     }
 
@@ -109,7 +114,49 @@ pub const ListTypes = struct {
         try l.elements.append(l.gpa, e);
         return .{ .list = e };
     }
+
+    /// The struct type of `fields` (whose types must outlive the
+    /// interner: built-in or interned themselves).
+    pub fn structOf(l: *ListTypes, fields: []const sql_type.StructType.Field) error{OutOfMemory}!SqlType {
+        l.mutex.lockUncancelable(l.io);
+        defer l.mutex.unlock(l.io);
+        const probe: sql_type.StructType = .{ .fields = fields };
+        for (l.structs.items) |st| if (st.eql(&probe)) return .{ .@"struct" = st };
+        const st = try copyStruct(l.gpa, fields);
+        errdefer freeStruct(l.gpa, st);
+        try l.structs.append(l.gpa, st);
+        return .{ .@"struct" = st };
+    }
 };
+
+fn copyStruct(a: std.mem.Allocator, fields: []const sql_type.StructType.Field) error{OutOfMemory}!*sql_type.StructType {
+    const copy = try a.alloc(sql_type.StructType.Field, fields.len);
+    var done: usize = 0;
+    errdefer {
+        for (copy[0..done]) |f| a.free(f.name);
+        a.free(copy);
+    }
+    for (fields, copy) |f, *c| {
+        c.* = .{ .name = try a.dupe(u8, f.name), .type = f.type };
+        done += 1;
+    }
+    const st = try a.create(sql_type.StructType);
+    st.* = .{ .fields = copy };
+    return st;
+}
+
+fn freeStruct(a: std.mem.Allocator, st: *sql_type.StructType) void {
+    for (st.fields) |f| a.free(f.name);
+    a.free(st.fields);
+    a.destroy(st);
+}
+
+/// The struct type of `fields` through `lists`, or without an interner in
+/// `arena` (tests).
+pub fn structOf(lists: ?*ListTypes, arena: std.mem.Allocator, fields: []const sql_type.StructType.Field) error{OutOfMemory}!SqlType {
+    if (lists) |l| return l.structOf(fields);
+    return .{ .@"struct" = try copyStruct(arena, fields) };
+}
 
 /// `element[]` through `lists`, or without an interner with the element
 /// in `arena` (tests, where the arena outlives every use of the type).
@@ -129,6 +176,16 @@ pub fn commonType(lists: ?*ListTypes, arena: std.mem.Allocator, a: SqlType, b: S
         if (e.eql(a.list.*)) return a;
         if (e.eql(b.list.*)) return b;
         return try listOf(lists, arena, e);
+    }
+    if (a == .@"struct" and b == .@"struct") {
+        if (!a.@"struct".sameNames(b.@"struct")) return null;
+        if (sql_type.commonType(a, b)) |c| return c;
+        // Field types that need a new type: built field by field.
+        const fields = try arena.alloc(sql_type.StructType.Field, a.@"struct".fields.len);
+        for (fields, a.@"struct".fields, b.@"struct".fields) |*f, x, y| {
+            f.* = .{ .name = x.name, .type = (try commonType(lists, arena, x.type, y.type)) orelse return null };
+        }
+        return try structOf(lists, arena, fields);
     }
     return sql_type.commonType(a, b);
 }
@@ -368,4 +425,34 @@ test "common types of list types" {
     try std.testing.expect((try commonType(&lists, a, ints, .integer)) == null);
     try std.testing.expect((try commonType(&lists, a, ints, try lists.of(.date))) == null);
     try std.testing.expect((try commonType(&lists, a, .null, ints)).?.eql(ints));
+}
+
+test "struct types: interning, names and common types" {
+    // sql-types spec, "Struct values" and "Struct comparison and ordering"
+    // (design D1 of structs).
+    var lists: ListTypes = .init(std.testing.allocator, std.testing.io);
+    defer lists.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var name_buf = "a".*;
+    const s1 = try lists.structOf(&.{ .{ .name = &name_buf, .type = .integer }, .{ .name = "x y", .type = .varchar } });
+    // The interned type keeps its own copy of the names.
+    name_buf[0] = 'z';
+    try std.testing.expectEqualStrings("a", s1.@"struct".fields[0].name);
+    const s2 = try lists.structOf(&.{ .{ .name = "A", .type = .integer }, .{ .name = "X Y", .type = .varchar } });
+    try std.testing.expect(s1.eql(s2));
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("STRUCT(a INTEGER, \"x y\" VARCHAR)", try std.fmt.bufPrint(&buf, "{f}", .{s1}));
+    try std.testing.expectEqual(@as(?u32, 1), s1.@"struct".find("X y"));
+    try std.testing.expectEqual(@as(?u32, null), s1.@"struct".find("b"));
+    const wide = try lists.structOf(&.{ .{ .name = "a", .type = .bigint }, .{ .name = "x y", .type = .varchar } });
+    try std.testing.expect((try commonType(&lists, a, s1, wide)).?.eql(wide));
+    const dec1 = try lists.structOf(&.{.{ .name = "a", .type = sql_type.decimal(5, 2) }});
+    const dec2 = try lists.structOf(&.{.{ .name = "a", .type = sql_type.decimal(7, 1) }});
+    const dec = try lists.structOf(&.{.{ .name = "a", .type = sql_type.decimal(8, 2) }});
+    try std.testing.expect((try commonType(&lists, a, dec1, dec2)).?.eql(dec));
+    const other = try lists.structOf(&.{.{ .name = "b", .type = .integer }});
+    try std.testing.expect((try commonType(&lists, a, s1, other)) == null);
+    try std.testing.expect((try commonType(&lists, a, .null, s1)).?.eql(s1));
 }

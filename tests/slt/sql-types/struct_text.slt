@@ -1,0 +1,12 @@
+# spec: openspec/specs/sql-types/spec.md — Struct text
+
+# Scenario: Structs as text
+query T
+SELECT CAST({'a': 1, 'b': 'it''s', 'c': [DATE '2024-01-15'], 'd': {'e': NULL}, 'x y': true} AS VARCHAR) AS t
+----
+{'a': 1, 'b': 'it''s', 'c': ['2024-01-15'], 'd': {'e': NULL}, 'x y': true}
+
+query T
+SELECT CAST([{'a': ''}] AS VARCHAR)
+----
+[{'a': ''}]

@@ -226,7 +226,7 @@ fn order(x: Value, y: Value) ?std.math.Order {
         .varchar => |s| if (y == .varchar) std.mem.order(u8, s, y.varchar) else null,
         .boolean => |b| if (y == .boolean) std.math.order(@intFromBool(b), @intFromBool(y.boolean)) else null,
         .interval => |i| if (y == .interval) types.interval.compare(i, y.interval) else null,
-        .null, .list => null,
+        .null, .list, .@"struct" => null,
     };
 }
 

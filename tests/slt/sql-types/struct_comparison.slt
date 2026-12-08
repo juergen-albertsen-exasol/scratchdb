@@ -1,0 +1,39 @@
+# spec: openspec/specs/sql-types/spec.md — Struct comparison and ordering
+
+# Scenario: Comparing structs
+query ???????T
+SELECT {'a': 1} = {'a': 1} AS a, {'a': 1, 'b': NULL} < {'a': 1, 'b': 2} AS b, {'a': 2} > {'a': 1} AS c, {'a': 1} = {'A': 1.0} AS d, {'a': 1} IN ({'a': 2}, {'a': 1}) AS e, CAST(NULL AS STRUCT(a INTEGER)) = {'a': 1} AS f, {'a': 1} = '{a: 1}' AS g, typeof(coalesce({'a': 1}, {'a': 2.5})) AS h
+----
+true false true true true NULL true STRUCT(a DECIMAL(20,1))
+
+# Scenario: Ordering and grouping structs
+query ?I
+SELECT s, count(*) AS c FROM (VALUES ({'a': 2}), ({'a': NULL}), ({'a': 1}), (NULL), ({'a': 1})) AS t(s) GROUP BY s ORDER BY s
+----
+{'a': 1} 2
+{'a': 2} 1
+{'a': NULL} 1
+NULL 1
+
+query ?
+SELECT DISTINCT s FROM (VALUES ({'a': 1}), ({'a': 1}), ({'a': 2})) AS t(s) ORDER BY s DESC
+----
+{'a': 2}
+{'a': 1}
+
+query I
+SELECT count(*) FROM (VALUES ({'a': 1}), ({'a': 2})) AS l(s) JOIN (VALUES ({'a': 2})) AS r(s) ON l.s = r.s
+----
+1
+
+query ?
+SELECT s FROM (VALUES ({'a': 1}), ({'a': 2})) AS t(s) EXCEPT SELECT {'a': 1}
+----
+{'a': 2}
+
+# Scenario: Structs that do not combine
+statement error Error \[type\]:
+SELECT {'a': 1} = {'b': 1}
+
+statement error Error \[type\]:
+SELECT coalesce({'a': 1}, {'a': 'x', 'b': 2})

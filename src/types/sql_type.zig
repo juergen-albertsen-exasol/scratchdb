@@ -32,6 +32,58 @@ pub const AddedType = struct {
     storage: SqlType,
 };
 
+/// A struct type's fields (design D1 of structs): at least one, names
+/// unique ASCII case-insensitively, spelling kept. Interned with list
+/// types (`registry.ListTypes`).
+pub const StructType = struct {
+    fields: []const Field,
+
+    pub const Field = struct {
+        name: []const u8,
+        type: SqlType,
+    };
+
+    /// The index of the field `name`: the exact spelling first, then
+    /// ASCII case-insensitively.
+    pub fn find(st: *const StructType, name: []const u8) ?u32 {
+        for (st.fields, 0..) |f, i| if (std.mem.eql(u8, f.name, name)) return @intCast(i);
+        for (st.fields, 0..) |f, i| if (std.ascii.eqlIgnoreCase(f.name, name)) return @intCast(i);
+        return null;
+    }
+
+    /// Same names (case-insensitively) in the same order and `eql` types.
+    pub fn eql(a: *const StructType, b: *const StructType) bool {
+        if (a == b) return true;
+        if (a.fields.len != b.fields.len) return false;
+        for (a.fields, b.fields) |x, y| {
+            if (!std.ascii.eqlIgnoreCase(x.name, y.name) or !x.type.eql(y.type)) return false;
+        }
+        return true;
+    }
+
+    /// Same names (case-insensitively) in the same order.
+    pub fn sameNames(a: *const StructType, b: *const StructType) bool {
+        if (a.fields.len != b.fields.len) return false;
+        for (a.fields, b.fields) |x, y| if (!std.ascii.eqlIgnoreCase(x.name, y.name)) return false;
+        return true;
+    }
+};
+
+/// Writes a field name as a type name shows it: plain lower-case names
+/// as they are, others in double quotes with `"` doubled.
+pub fn writeFieldName(w: *std.Io.Writer, name: []const u8) std.Io.Writer.Error!void {
+    const plain = name.len > 0 and !std.ascii.isDigit(name[0]) and for (name) |c| {
+        if (!(std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '_')) break false;
+    } else true;
+    if (plain) return w.writeAll(name);
+    try w.writeByte('"');
+    for (name) |c| {
+        if (c == '"') try w.writeByte('"');
+        try w.writeByte(c);
+    }
+    try w.writeByte('"');
+}
+
 pub const SqlType = union(enum) {
     /// The type of the `NULL` literal.
     null,
@@ -72,11 +124,13 @@ pub const SqlType = union(enum) {
     /// A list of elements of the type pointed to (`INTEGER[]`). Element
     /// types are interned (`registry.ListTypes`) so they outlive statements.
     list: *const SqlType,
+    /// A struct of named fields (design D1 of structs).
+    @"struct": *const StructType,
 
     /// `datetime` holds `DATE`, `TIMESTAMP` and `TIMESTAMP WITH TIME
     /// ZONE`, which combine; `TIME` and `INTERVAL` combine only with
     /// themselves.
-    pub const Family = enum { null, boolean, numeric, text, binary, datetime, time, interval, uuid, list };
+    pub const Family = enum { null, boolean, numeric, text, binary, datetime, time, interval, uuid, list, @"struct" };
 
     pub fn family(t: SqlType) Family {
         return switch (t) {
@@ -91,7 +145,13 @@ pub const SqlType = union(enum) {
             .uuid => .uuid,
             .added => |a| a.storage.family(),
             .list => .list,
+            .@"struct" => .@"struct",
         };
+    }
+
+    /// Whether the type is a list or a struct.
+    pub fn isNested(t: SqlType) bool {
+        return t == .list or t == .@"struct";
     }
 
     /// The type itself, or for an added type its storage type.
@@ -129,6 +189,7 @@ pub const SqlType = union(enum) {
             .decimal => |d| b == .decimal and d.eql(b.decimal),
             .added => |x| b == .added and x == b.added,
             .list => |e| b == .list and e.eql(b.list.*),
+            .@"struct" => |st| b == .@"struct" and st.eql(b.@"struct"),
             else => std.meta.activeTag(a) == std.meta.activeTag(b),
         };
     }
@@ -169,6 +230,15 @@ pub const SqlType = union(enum) {
             .uuid => try w.writeAll("UUID"),
             .added => |a| try w.writeAll(a.name),
             .list => |e| try w.print("{f}[]", .{e.*}),
+            .@"struct" => |st| {
+                try w.writeAll("STRUCT(");
+                for (st.fields, 0..) |f, i| {
+                    if (i > 0) try w.writeAll(", ");
+                    try writeFieldName(w, f.name);
+                    try w.print(" {f}", .{f.type});
+                }
+                try w.writeByte(')');
+            },
         }
     }
 
@@ -191,6 +261,7 @@ pub const SqlType = union(enum) {
             .uuid => .i128,
             .added => |a| a.storage.physical(),
             .list => .list,
+            .@"struct" => .@"struct",
         };
     }
 
@@ -222,6 +293,9 @@ pub const Physical = enum {
     /// Offsets and sizes into a child vector of the element type (Arrow's
     /// `ListView` layout).
     list,
+    /// A vector per field, with the struct's row slots (Arrow's struct
+    /// layout; design D2 of structs).
+    @"struct",
 };
 
 pub fn decimal(precision: u8, scale: u8) SqlType {
@@ -242,17 +316,31 @@ pub fn decimal(precision: u8, scale: u8) SqlType {
 /// (`INTEGER[]` and `BIGINT[]`, `NULL[]` and any list); a list type that
 /// would need a new element type needs `registry.commonType`, which
 /// interns it (design D2 of list-values). A list and a non-list never
-/// combine.
+/// combine. Two struct types with the same field names combine likewise
+/// when one of them is the common type (design D1 of structs).
 pub fn commonType(a: SqlType, b: SqlType) ?SqlType {
     if (a == .null) return b;
     if (b == .null) return a;
+    if (a == .@"struct" and b == .@"struct") {
+        if (!a.@"struct".sameNames(b.@"struct")) return null;
+        var a_wins = true;
+        var b_wins = true;
+        for (a.@"struct".fields, b.@"struct".fields) |x, y| {
+            const c = commonType(x.type, y.type) orelse return null;
+            if (!c.eql(x.type)) a_wins = false;
+            if (!c.eql(y.type)) b_wins = false;
+        }
+        if (a_wins) return a;
+        if (b_wins) return b;
+        return null;
+    }
     if (a == .list and b == .list) {
         const e = commonType(a.list.*, b.list.*) orelse return null;
         if (e.eql(a.list.*)) return a;
         if (e.eql(b.list.*)) return b;
         return null;
     }
-    if (a == .added or b == .added or a == .list or b == .list) return if (a.eql(b)) a else null;
+    if (a == .added or b == .added or a.isNested() or b.isNested()) return if (a.eql(b)) a else null;
     if (a.family() != b.family()) return null;
     if (a.family() == .datetime) {
         if (a == .date and b == .date) return .date;

@@ -132,8 +132,8 @@ fn writeJson(a: std.mem.Allocator, w: *Writer, r: *const Result) Error!void {
 }
 
 /// A value as JSON: `null`; numbers and booleans as their value text;
-/// lists as arrays of their elements, as DuckDB 2.0.1 writes them; every
-/// other value as a string of its value text.
+/// lists as arrays of their elements and structs as objects of their
+/// fields, as DuckDB 2.0.1 writes them; every other value as a string of its value text.
 fn writeJsonValue(a: std.mem.Allocator, w: *Writer, v: Value, t: types.SqlType, zone: types.Zone) Error!void {
     switch (v) {
         .null => try w.writeAll("null"),
@@ -144,6 +144,16 @@ fn writeJsonValue(a: std.mem.Allocator, w: *Writer, v: Value, t: types.SqlType, 
                 try writeJsonValue(a, w, l.element(@intCast(i)), t.list.*, zone);
             }
             try w.writeByte(']');
+        },
+        .@"struct" => |s| {
+            try w.writeByte('{');
+            for (t.@"struct".fields, 0..) |f, i| {
+                if (i > 0) try w.writeByte(',');
+                try writeJsonString(w, f.name);
+                try w.writeByte(':');
+                try writeJsonValue(a, w, s.field(@intCast(i)), f.type, zone);
+            }
+            try w.writeByte('}');
         },
         else => {
             const text = (try cellText(a, v, t, zone)).?;

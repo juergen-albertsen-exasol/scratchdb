@@ -151,7 +151,8 @@ them (tested). A month or day count above 2,147,483,647, which an
 Binary columns are `BYTEA` as in DuckDB 2.0.1 (tested), where they are
 `BLOB`; their values are not checked for UTF-8. A column of any other type
 (for example `FLOAT16`, `JSON`, `ENUM`, an integer, `UUID` or `INTERVAL`
-annotation on the wrong physical type or length, structs, maps, lists of structs or maps) SHALL
+annotation on the wrong physical type or length, maps, lists of structs or maps,
+structs holding lists or maps, see "Parquet struct columns") SHALL
 NOT
 make the file unreadable: a query that uses such a column, including through
 `*`, SHALL fail with category `binding` and a message containing the column
@@ -707,8 +708,8 @@ the first `i % 3 + 1` of `i`, NULL, `i + 1`). The files:
 - **THEN** the result rows are `(0, 0)`, `(24, 1)` in that order
 
 #### Scenario: Struct column from another writer
-- **WHEN** the query `SELECT * FROM 'testdata/parquet-testing/nulls.snappy.parquet'` is executed
-- **THEN** an error with category `binding` is returned and its message contains `b_struct`
+- **WHEN** the query `SELECT b_struct, typeof(b_struct) AS t FROM 'testdata/parquet-testing/nulls.snappy.parquet' LIMIT 2` is executed
+- **THEN** the result rows are `('{''b_c_int'': NULL}', 'STRUCT(b_c_int INTEGER)')` twice
 
 #### Scenario: Corrupt file metadata from another writer
 - **WHEN** the query `SELECT * FROM 'testdata/parquet-testing/bad_data/PARQUET-1481.parquet'` is executed
@@ -1373,4 +1374,42 @@ that is not valid UTF-8 (tested); ClickHouse passes such bytes through in
 #### Scenario: A partition directory that is not UTF-8
 - **WHEN** on Linux the directories `<tmp>/t/region=M\xFCnchen/` and `<tmp>/t/k\xFF=1/` (where `\xFC` and `\xFF` are single bytes) each hold a copy of `testdata/glob/a.parquet` (column `f`, row `('a')`), and the queries `SELECT f, region, filename FROM '<tmp>/t/region=*/*.parquet'` and `SELECT * FROM '<tmp>/t/k*/*.parquet'` are executed
 - **THEN** the first returns `('a', 'M�nchen', '<tmp>/t/region=M�nchen/a.parquet')` and the second has the columns `f` and `k�` and the row `('a', 1)`
+
+### Requirement: Parquet struct columns
+The system SHALL read a Parquet group column without a `LIST` or `MAP`
+annotation (a struct; `REQUIRED` or `OPTIONAL`, not repeated) whose
+fields are of a type of "Parquet type mapping" or are themselves such
+structs, as `STRUCT(...)` with the fields' names (spelling kept) and
+types in schema order (see the `sql-types` spec, "Struct values"): a NULL
+struct where the group is NULL (its definition level below the group's),
+and NULL fields where a field is NULL. A `REQUIRED` struct or field is
+never NULL. A struct holding a list or a map, a struct with a field of
+an unsupported type, and a list of structs SHALL stay unsupported
+columns, with messages naming `STRUCT<LIST>`, `STRUCT<MAP>`,
+`STRUCT<...>` around the field's type, or `LIST<STRUCT>`. Files of a file
+set SHALL combine struct columns only when their types are the same;
+row-group pruning SHALL NOT use struct columns, nor a filter on their
+fields.
+
+Fixture for this requirement and the `sql-types` struct requirements (in
+`testdata/`, Snappy): `structs.parquet`, columns `n INT64 REQUIRED`, `p`
+an `OPTIONAL` struct `{x INT32 OPTIONAL, y STRING OPTIONAL}`, `q` a
+`REQUIRED` struct `{a INT64 REQUIRED, inner OPTIONAL struct {d DATE
+OPTIONAL}}`, and `sl` an `OPTIONAL` struct `{l list of INT32}`; rows
+(`n`, `p`, `q`, `sl`): `(1, {x: 1, y: 'a'}, {a: 10, inner: {d:
+2024-01-15}}, {l: [1]})`, `(2, NULL, {a: 20, inner: NULL}, NULL)`, `(3,
+{x: NULL, y: NULL}, {a: 30, inner: {d: NULL}}, {l: NULL})`, `(4, {x: -4,
+y: "it's"}, {a: 40, inner: {d: 2024-02-29}}, {l: []})`.
+
+#### Scenario: Struct columns
+- **WHEN** the query `SELECT n, p, q FROM 'testdata/structs.parquet' ORDER BY n` is executed
+- **THEN** the rows are `(1, '{''x'': 1, ''y'': ''a''}', '{''a'': 10, ''inner'': {''d'': ''2024-01-15''}}')`, `(2, NULL, '{''a'': 20, ''inner'': NULL}')`, `(3, '{''x'': NULL, ''y'': NULL}', '{''a'': 30, ''inner'': {''d'': NULL}}')`, `(4, '{''x'': -4, ''y'': ''it''''s''}', '{''a'': 40, ''inner'': {''d'': ''2024-02-29''}}')` in that order
+
+#### Scenario: Filters on fields
+- **WHEN** the queries `SELECT n FROM 'testdata/structs.parquet' WHERE p.x > 0` and `SELECT n FROM 'testdata/structs.parquet' WHERE q.inner IS NULL` are executed
+- **THEN** the first returns `(1)` and the second `(2)`
+
+#### Scenario: Structs holding lists stay unsupported
+- **WHEN** the queries `SELECT sl FROM 'testdata/structs.parquet'` and `SELECT count(*) FROM 'testdata/structs.parquet'` are executed
+- **THEN** the first fails with category `binding` and a message containing `sl` and `STRUCT<LIST>`, and the second returns `(4)`
 

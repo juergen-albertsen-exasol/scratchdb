@@ -63,7 +63,7 @@ pub fn writeType(t: SqlType) parquet.writer.WriteType {
         .real => .float,
         .double => .double,
         .decimal => |dec| .{ .decimal = .{ .precision = dec.precision, .scale = dec.scale } },
-        .null, .varchar, .list, .added => .string,
+        .null, .varchar, .list, .@"struct", .added => .string,
         .bytea => .binary,
         .date => .date,
         .time => .time_us,
@@ -163,6 +163,17 @@ fn jsonValue(a: std.mem.Allocator, w: *std.Io.Writer, v: Value, t: SqlType, zone
             }
             try w.writeByte(']');
         },
+        // An object of the fields (design D7 of structs).
+        .@"struct" => |st| {
+            try w.writeByte('{');
+            for (t.base().@"struct".fields, 0..) |f, i| {
+                if (i > 0) try w.writeByte(',');
+                try types.text_formats.writeJsonString(w, f.name);
+                try w.writeByte(':');
+                try jsonValue(a, w, st.field(@intCast(i)), f.type, zone);
+            }
+            try w.writeByte('}');
+        },
         .double => |f| if (std.math.isNan(f))
             try w.writeAll("\"NaN\"")
         else if (std.math.isInf(f))
@@ -201,7 +212,7 @@ pub fn appendParquet(p: *parquet.Writer, ci: usize, t: SqlType, v: Value, d: *Di
                 try p.appendI64(ci, @intCast(raw));
             } else try p.appendI128(ci, raw);
         },
-        .null, .varchar, .bytea, .list, .added => try p.appendBytes(ci, v.varchar),
+        .null, .varchar, .bytea, .list, .@"struct", .added => try p.appendBytes(ci, v.varchar),
         .uuid => try p.appendFixed(ci, &types.uuid.toBytes(v.decimal)),
         .interval => {
             const iv = v.interval;

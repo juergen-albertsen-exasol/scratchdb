@@ -1,0 +1,39 @@
+# spec: openspec/specs/sql-types/spec.md — Struct literals
+
+# Scenario: Literal forms
+query ????TT
+SELECT {'a': 1, 'b': 'x'} AS s, {a: 1.5, "B": NULL} AS t, struct_pack(k := [1], m := {'n': true}) AS u, ROW(1, 'x') AS r, typeof(ROW(1, 'x')) AS tr, typeof({'a': NULL}) AS tn
+----
+{'a': 1, 'b': 'x'} {'a': 1.5, 'B': NULL} {'k': [1], 'm': {'n': true}} {'f1': 1, 'f2': 'x'} STRUCT(f1 BIGINT, f2 VARCHAR) STRUCT(a NULL)
+
+# Scenario: Fields from columns
+query ?
+SELECT {'n': n, 'xs': [p.x, n]} AS s FROM 'testdata/structs.parquet' WHERE n < 3 ORDER BY n
+----
+{'n': 1, 'xs': [1, 1]}
+{'n': 2, 'xs': [NULL, 2]}
+
+# Scenario: Malformed literals
+statement error Error \[syntax\]:
+SELECT {}
+
+statement error Error \[binding\]: .*"A"
+SELECT {'a': 1, 'A': 2}
+
+statement error Error \[binding\]: .*"a"
+SELECT struct_pack(a := 1, a := 2)
+
+statement error Error \[(syntax|binding)\]:
+SELECT ROW()
+
+statement error Error \[binding\]: .*name
+SELECT struct_pack(1)
+
+statement error Error \[binding\]: .*named arguments
+SELECT upper(s := 'x')
+
+# Scenario: row as a name
+query I
+SELECT row FROM (VALUES (7)) AS t(row)
+----
+7

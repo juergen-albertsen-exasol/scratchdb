@@ -1,0 +1,144 @@
+# spec: openspec/specs/sql-types/spec.md — Struct values
+
+# Scenario: Structs through queries
+query I?
+SELECT n, p FROM 'testdata/structs.parquet' WHERE n > 1 ORDER BY n DESC
+----
+4 {'x': -4, 'y': 'it''s'}
+3 {'x': NULL, 'y': NULL}
+2 NULL
+
+query I?
+WITH t AS MATERIALIZED (SELECT n, q FROM 'testdata/structs.parquet') SELECT a.n, b.q FROM t AS a JOIN t AS b ON a.n = b.n + 1 ORDER BY a.n
+----
+2 {'a': 10, 'inner': {'d': '2024-01-15'}}
+3 {'a': 20, 'inner': NULL}
+4 {'a': 30, 'inner': {'d': NULL}}
+
+query I?I
+SELECT * FROM (SELECT n, p FROM 'testdata/structs.parquet') AS t, LATERAL (SELECT t.p.x AS x) AS l WHERE n = 1
+----
+1 {'x': 1, 'y': 'a'} 1
+
+query ?
+SELECT (SELECT p FROM 'testdata/structs.parquet' WHERE n = 4)
+----
+{'x': -4, 'y': 'it''s'}
+
+query ?
+SELECT CASE WHEN n = 1 THEN p END FROM 'testdata/structs.parquet' ORDER BY n LIMIT 2
+----
+{'x': 1, 'y': 'a'}
+NULL
+
+# Scenario: NULL structs and NULL fields
+query III
+SELECT count(p) AS c, count(*) FILTER (WHERE p IS NULL) AS z, count(*) FILTER (WHERE p.x IS NULL) AS fx FROM 'testdata/structs.parquet'
+----
+3 1 2
+
+query ??
+SELECT {'a': NULL} IS NULL AS a, CAST(NULL AS STRUCT(a INTEGER)) IS NULL AS b
+----
+false true
+
+# Scenario: Structs in windows, lists and aggregates
+query I?
+SELECT n, lag(p) OVER (ORDER BY n) AS l FROM 'testdata/structs.parquet' WHERE n < 3 ORDER BY n
+----
+1 NULL
+2 {'x': 1, 'y': 'a'}
+
+query ?
+SELECT array_agg(p ORDER BY n) AS a FROM 'testdata/structs.parquet' WHERE n < 3
+----
+[{'x': 1, 'y': 'a'}, NULL]
+
+query I
+SELECT [{'a': 1}, NULL, {'a': 2}][3].a AS b
+----
+2
+
+query ??
+SELECT min(s), max(s) FROM (VALUES ({'a': 2}), ({'a': 1}), (NULL)) AS t(s)
+----
+{'a': 1} {'a': 2}
+
+query ?
+SELECT max(s) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1, {'a': 2}), (2, {'a': 1}), (3, {'a': 0})) AS t(k, s) ORDER BY k
+----
+{'a': 2}
+{'a': 2}
+{'a': 1}
+
+# Scenario: Refused struct operations
+statement error Error \[type\]: .*STRUCT\(x INTEGER, y VARCHAR\)
+SELECT p + 1 FROM 'testdata/structs.parquet'
+
+statement error Error \[type\]: .*STRUCT\(x INTEGER, y VARCHAR\)
+SELECT p || 'x' FROM 'testdata/structs.parquet'
+
+statement error Error \[type\]: .*STRUCT\(x INTEGER, y VARCHAR\)
+SELECT upper(p) FROM 'testdata/structs.parquet'
+
+# Scenario: Struct type names
+query TTT
+SELECT typeof(p) AS a, typeof(q) AS b, typeof({'x y': 1, 'A': [1]}) AS c FROM 'testdata/structs.parquet' LIMIT 1
+----
+STRUCT(x INTEGER, y VARCHAR) STRUCT(a BIGINT, inner STRUCT(d DATE)) STRUCT("x y" BIGINT, "A" BIGINT[])
+
+# Scenario: Structs in tables
+statement ok
+CREATE TABLE t (id INTEGER, s STRUCT(a INTEGER, b VARCHAR[]))
+
+statement ok
+INSERT INTO t VALUES (1, {'a': 1, 'b': ['x']}), (2, NULL), (3, {'b': NULL, 'a': 3})
+
+query I?T
+SELECT id, s, s.b[1] AS b FROM t ORDER BY id
+----
+1 {'a': 1, 'b': ['x']} x
+2 NULL NULL
+3 {'a': 3, 'b': NULL} NULL
+
+statement ok
+UPDATE t SET s = {'a': 9, 'b': []} WHERE id = 2
+
+query I?
+SELECT id, s FROM t WHERE s.a > 2 ORDER BY id
+----
+2 {'a': 9, 'b': []}
+3 {'a': 3, 'b': NULL}
+
+statement error Error \[type\]: .*Parquet
+COPY t TO '$__TEST_DIR__/t.parquet' (FORMAT parquet)
+
+# Scenario: Structs survive a restart
+load $__TEST_DIR__/structs
+
+statement ok
+CREATE TABLE r (k INTEGER, s STRUCT(a INTEGER, b STRUCT(c VARCHAR)))
+
+statement ok
+INSERT INTO r VALUES (1, {'a': 1, 'b': {'c': 'x'}}), (2, NULL), (3, {'a': NULL, 'b': NULL})
+
+restart
+
+query I?
+SELECT k, s FROM r ORDER BY k
+----
+1 {'a': 1, 'b': {'c': 'x'}}
+2 NULL
+3 {'a': NULL, 'b': NULL}
+
+statement ok
+CHECKPOINT
+
+restart
+
+query I?T
+SELECT k, s, typeof(s) FROM r ORDER BY k
+----
+1 {'a': 1, 'b': {'c': 'x'}} STRUCT(a INTEGER, b STRUCT(c VARCHAR))
+2 NULL STRUCT(a INTEGER, b STRUCT(c VARCHAR))
+3 {'a': NULL, 'b': NULL} STRUCT(a INTEGER, b STRUCT(c VARCHAR))

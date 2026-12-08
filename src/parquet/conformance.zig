@@ -65,7 +65,7 @@ const Opened = struct {
                 .f32 => .{ .f32 = try a.alloc(f32, rows) },
                 .f64 => .{ .f64 = try a.alloc(f64, rows) },
                 .string => .{ .string = try a.alloc(StringView, rows) },
-                .none, .interval, .list => return error.TestUnexpectedResult,
+                .none, .interval, .list, .@"struct" => return error.TestUnexpectedResult,
             },
         };
         @memset(out.validity, 0);
@@ -439,7 +439,7 @@ fn readEverything(name: []const u8, bytes: []const u8, step: u32) !void {
                 .string => .{ .string = try a.alloc(StringView, 2048) },
                 .none, .interval => continue,
                 // Read by readLists into the arena.
-                .list => .{ .boolean = &.{} },
+                .list, .@"struct" => .{ .boolean = &.{} },
             },
         };
         groups: for (0..f.row_groups.len) |g| {
@@ -556,7 +556,7 @@ test "list files: values as DuckDB 2.0.1 reads them" {
     o.deinit();
     try o.open("repeated_no_annotation.parquet", fixture("repeated_no_annotation.parquet"));
     defer o.deinit();
-    try testing.expectEqualStrings("STRUCT", o.file.columns[o.column("phoneNumbers")].kind.unsupported);
+    try testing.expectEqualStrings("STRUCT<LIST>", o.file.columns[o.column("phoneNumbers")].kind.unsupported);
 }
 
 test "LZ4_RAW files and the deprecated LZ4 codec in Hadoop's framing" {

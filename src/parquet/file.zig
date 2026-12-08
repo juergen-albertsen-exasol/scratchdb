@@ -106,7 +106,13 @@ pub const File = struct {
     /// chunk without values (never read). Checked against the file size
     /// by `open`.
     pub fn chunkRange(f: *const File, row_group: usize, column: usize) Range {
-        const chunk = f.row_groups[row_group].columns[f.columns[column].kind.supported.leaf];
+        return f.leafRange(row_group, f.columns[column].kind.supported.leaf);
+    }
+
+    /// The bytes of leaf `leaf`'s chunk in `row_group` (the fields of a
+    /// struct column are leaves of their own).
+    pub fn leafRange(f: *const File, row_group: usize, leaf: u32) Range {
+        const chunk = f.row_groups[row_group].columns[leaf];
         if (chunk.num_values <= 0) return .{ .offset = 0, .len = 0 };
         return .{ .offset = chunkStart(chunk), .len = @intCast(chunk.total_compressed_size) };
     }
@@ -431,6 +437,10 @@ pub const ColumnReader = struct {
     /// Whether a row has been read from the chunk (the first repetition
     /// level must be 0).
     started_rows: bool = false,
+    /// While `readLevels` runs: where each value's definition level goes
+    /// (struct fields, design D6 of structs).
+    levels_out: ?[]u8 = null,
+    levels_pos: usize = 0,
 
     const Level = struct { rep: u32, def: u32 };
 
@@ -440,8 +450,14 @@ pub const ColumnReader = struct {
     /// with at least as many integer digits and as large a scale).
     pub fn init(file: *const File, column: usize, row_group: usize, chunk: []const u8, output: types.SqlType, gpa: Allocator, d: *Diagnostic) Error!ColumnReader {
         const col = file.columns[column];
+        return initLeaf(file, col.name, col.kind.supported, row_group, chunk, output, gpa, d);
+    }
+
+    /// A reader of one leaf `s` (a column, or a field of a struct column
+    /// named `name`) in `row_group` over `chunk` (`File.leafRange`).
+    pub fn initLeaf(file: *const File, name: []const u8, leaf_column: metadata.Column.Supported, row_group: usize, chunk: []const u8, output: types.SqlType, gpa: Allocator, d: *Diagnostic) Error!ColumnReader {
         // A list column is read as its leaf, into its leaf type.
-        var s = col.kind.supported;
+        var s = leaf_column;
         s.type = s.type.leaf();
         const rg = file.row_groups[row_group];
         const meta = rg.columns[s.leaf];
@@ -450,10 +466,10 @@ pub const ColumnReader = struct {
             return corrupt(d, file.path, "a column chunk's number of values differs from its row group's");
         }
         const kind = kindOf(s, output.leaf()) orelse
-            return d.fail(.internal, "column \"{s}\" of \"{s}\" cannot be read as {f}", .{ col.name, file.path, output });
+            return d.fail(.internal, "column \"{s}\" of \"{s}\" cannot be read as {f}", .{ name, file.path, output });
         var r: ColumnReader = .{
             .file = file,
-            .name = col.name,
+            .name = name,
             .column = s,
             .kind = kind,
             .codec = meta.codec,
@@ -523,6 +539,15 @@ pub const ColumnReader = struct {
 
     fn failCorrupt(r: *ColumnReader, detail: []const u8) Error {
         return r.d.fail(.io, "\"{s}\" is not a valid Parquet file: column \"{s}\": {s}", .{ r.file.path, r.name, detail });
+    }
+
+    /// Reads the next `n` values into `out` at slots `at..at + n`, and
+    /// each one's definition level into `levels[0..n]`.
+    pub fn readLevels(r: *ColumnReader, n: u32, out: Output, at: u32, lv: []u8) Error!void {
+        r.levels_out = lv;
+        r.levels_pos = 0;
+        defer r.levels_out = null;
+        try r.read(n, out, at);
     }
 
     /// Reads the next `n` values into `out` at slots `at..at + n`.
@@ -767,8 +792,8 @@ pub const ColumnReader = struct {
             try r.startValues(dp.encoding, data, @intCast(dp.num_values), null);
             return true;
         }
-        r.has_levels = r.column.optional;
-        if (r.column.optional) {
+        r.has_levels = r.column.max_def > 0;
+        if (r.has_levels) {
             // Repetition levels never occur (flat columns), so their
             // encoding is ignored; old writers name BIT_PACKED there.
             if (dp.definition_level_encoding != .rle) {
@@ -777,7 +802,7 @@ pub const ColumnReader = struct {
             if (data.len < 4) return r.failCorrupt("a page is too short for its definition levels");
             const len = std.mem.readInt(u32, data[0..4], .little);
             if (len > data.len - 4) return r.failCorrupt("definition levels extend beyond their page");
-            r.def_levels = levels.Decoder.init(data[4..][0..len], 1) catch return r.failCorrupt("invalid definition levels");
+            r.def_levels = levels.Decoder.init(data[4..][0..len], levelWidth(r.column.max_def)) catch return r.failCorrupt("invalid definition levels");
             data = data[4 + len ..];
         }
         try r.startValues(dp.encoding, data, @intCast(dp.num_values), null);
@@ -825,9 +850,9 @@ pub const ColumnReader = struct {
             r.rep_levels = levels.Decoder.init(body[0..rep_len], levelWidth(@intCast(shape.present.len))) catch return r.failCorrupt("invalid repetition levels");
             r.def_levels = levels.Decoder.init(body[rep_len..levels_len], levelWidth(shape.max_def)) catch return r.failCorrupt("invalid definition levels");
         } else {
-            r.has_levels = r.column.optional;
-            if (r.column.optional) {
-                r.def_levels = levels.Decoder.init(body[rep_len..levels_len], 1) catch return r.failCorrupt("invalid definition levels");
+            r.has_levels = r.column.max_def > 0;
+            if (r.has_levels) {
+                r.def_levels = levels.Decoder.init(body[rep_len..levels_len], levelWidth(r.column.max_def)) catch return r.failCorrupt("invalid definition levels");
             }
         }
         try r.startValues(v.encoding, data, @intCast(v.num_values), @intCast(v.num_nulls));
@@ -925,9 +950,20 @@ pub const ColumnReader = struct {
             r.list_pos += 1;
             return buf[r.list_pos - 1];
         }
-        if (!r.has_levels) return true;
+        if (!r.has_levels) {
+            if (r.levels_out) |out| {
+                out[r.levels_pos] = 0;
+                r.levels_pos += 1;
+            }
+            return true;
+        }
         const level = r.def_levels.next() catch return r.failCorrupt("invalid definition levels");
-        return level == 1;
+        if (level > r.column.max_def) return r.failCorrupt("a definition level exceeds the column's maximum");
+        if (r.levels_out) |out| {
+            out[r.levels_pos] = @intCast(level);
+            r.levels_pos += 1;
+        }
+        return level == r.column.max_def;
     }
 
     fn bytesOf(r: *ColumnReader, len: usize) Error![]const u8 {
@@ -1246,7 +1282,7 @@ pub const TestFile = struct {
                 .f64 => .{ .f64 = try a.alloc(f64, rows) },
                 .string => .{ .string = try a.alloc(StringView, rows) },
                 .interval => .{ .interval = try a.alloc(types.Interval, rows) },
-                .none, .list => unreachable,
+                .none, .list, .@"struct" => unreachable,
             },
         };
         @memset(out.validity, 0);

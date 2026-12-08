@@ -46,8 +46,14 @@ pub const Kind = enum {
     dot,
     semicolon,
     double_colon,
-    /// `:` alone: slices `l[a:b]` (design D5 of list-values).
+    /// `:` alone: slices `l[a:b]` (design D5 of list-values), and the
+    /// keys of struct literals.
     colon,
+    /// `{` and `}`: struct literals (design D4 of structs).
+    lbrace,
+    rbrace,
+    /// `:=`: named arguments (`struct_pack(a := 1)`).
+    colon_equals,
     eof,
 };
 
@@ -146,7 +152,9 @@ pub const Tokenizer = struct {
             ']' => .rbracket,
             ',' => .comma,
             ';' => .semicolon,
-            ':' => if (t.eat(':')) .double_colon else .colon,
+            ':' => if (t.eat(':')) .double_colon else if (t.eat('=')) .colon_equals else .colon,
+            '{' => .lbrace,
+            '}' => .rbrace,
             else => return fail(failure, start, "unexpected character"),
         };
         return .{ .kind = kind, .start = start, .end = t.pos };

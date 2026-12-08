@@ -252,7 +252,16 @@ fn assignable(from: SqlType, to: SqlType) bool {
     // A list to a list whose elements it assigns to (design D4 of
     // list-values), and to `VARCHAR`.
     if (from == .list and to == .list) return assignable(from.list.*, to.list.*);
-    if (from == .added or to == .added or from == .list or to == .list) return to == .varchar and from != .added;
+    // Structs likewise, field by field by name (design D5 of structs).
+    if (from == .@"struct" and to == .@"struct") {
+        if (!types.value.castable(from, to)) return false;
+        for (to.@"struct".fields) |f| {
+            const i = from.@"struct".find(f.name) orelse return false;
+            if (!assignable(from.@"struct".fields[i].type, f.type)) return false;
+        }
+        return true;
+    }
+    if (from == .added or to == .added or from.isNested() or to.isNested()) return to == .varchar and from != .added;
     if (from.family() == .numeric and to.family() == .numeric) return true;
     if (to == .varchar) return true;
     return switch (from) {
@@ -322,6 +331,7 @@ pub fn bindCopy(arena: std.mem.Allocator, env: Env, text: []const u8, c: ast.Cop
     const top = try b.query(c.query.*);
     if (format == .parquet) for (top.columns) |col| {
         if (col.type == .list) return d.failHint(.type, "list column \"{s}\" cannot be written to Parquet yet", .{col.name}, "write it to JSON, or CAST it to VARCHAR", .{});
+        if (col.type == .@"struct") return d.failHint(.type, "struct column \"{s}\" cannot be written to Parquet yet", .{col.name}, "write it to JSON, or CAST it to VARCHAR", .{});
     };
     return .{
         .plan = .{ .query = top, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = b.text },
@@ -694,6 +704,7 @@ fn firstColumn(e: *const ast.Expr) ?*const ast.Expr {
         .cast => |x| firstColumn(x.operand),
         .at_time_zone => |x| firstColumn(x.operand) orelse if (x.zone) |z| firstColumn(z) else null,
         .interval => |x| firstColumn(x.operand),
+        .field => |x| firstColumn(x.operand),
         .case => |x| blk: {
             if (x.operand) |o| if (firstColumn(o)) |c| break :blk c;
             for (x.whens) |w| {
@@ -728,6 +739,7 @@ fn collectColumns(a: std.mem.Allocator, e: *const ast.Expr, out: *std.ArrayList(
         .cast => |x| return collectColumns(a, x.operand, out),
         .at_time_zone => |x| return try collectColumns(a, x.operand, out) and (if (x.zone) |z| try collectColumns(a, z, out) else true),
         .interval => |x| return collectColumns(a, x.operand, out),
+        .field => |x| return collectColumns(a, x.operand, out),
         .case => |x| {
             if (x.operand) |o| if (!try collectColumns(a, o, out)) return false;
             for (x.whens) |w| {
@@ -1205,10 +1217,23 @@ const Binder = struct {
 
     fn typeOf(b: *Binder, tn: ast.TypeName) Error!SqlType {
         const registry = b.env.types orelse &no_added_types;
-        var t = try registry.lookup(tn.name, tn.params, b.spanText(tn.span), b.d);
+        var t = if (tn.fields.len > 0) try b.structType(tn) else try registry.lookup(tn.name, tn.params, b.spanText(tn.span), b.d);
         // `T[]`, `T[][]`, ... (design D3 of list-values).
         for (0..tn.list_depth) |_| t = try b.listOf(t);
         return t;
+    }
+
+    /// `STRUCT(name type, ...)` (design D4 of structs): field names
+    /// unique, compared case-insensitively.
+    fn structType(b: *Binder, tn: ast.TypeName) Error!SqlType {
+        const fields = try b.arena.alloc(types.sql_type.StructType.Field, tn.fields.len);
+        for (fields, tn.fields, 0..) |*f, tf, i| {
+            for (tn.fields[0..i]) |prev| {
+                if (std.ascii.eqlIgnoreCase(prev.name.value, tf.name.value)) return b.d.fail(.binding, "struct field \"{s}\" is given twice: {s}", .{ tf.name.value, b.spanText(tn.span) });
+            }
+            f.* = .{ .name = tf.name.value, .type = try b.typeOf(tf.type) };
+        }
+        return types.registry.structOf(b.env.lists, b.arena, fields);
     }
 
     /// `e` converted to a column's type by an assignment conversion (design
@@ -4213,8 +4238,9 @@ const Binder = struct {
                         return b.d.failHint(.binding, "column \"{s}\" does not exist", .{c.name.value}, "\"{s}\" is a select-list alias; aliases can be used only as a whole GROUP BY key, not inside an expression", .{c.name.value});
                     }
                 }
-                return b.columnRef(c, scope, span);
+                return b.columnOrField(c, scope, span);
             },
+            .field => |f| return b.fieldOf(try b.expr(f.operand, scope), f.name.value, span),
             .unary => |u| {
                 const operand = try b.expr(u.operand, scope);
                 switch (u.op) {
@@ -4555,6 +4581,13 @@ const Binder = struct {
             const text_value = try b.constant(.varchar, .{ .varchar = s }, e.span);
             return b.newExpr(.{ .type = target, .span = e.span, .kind = .{ .cast = text_value } });
         }
+        if (target == .@"struct" and e.kind == .constant and e.kind.constant == .varchar) {
+            // Struct text likewise (design D5 of structs).
+            const s = e.kind.constant.varchar;
+            _ = types.value.structFields(b.arena, s, target.@"struct", b.env.tz()) catch |err| return b.literalError(s, target, err);
+            const text_value = try b.constant(.varchar, .{ .varchar = s }, e.span);
+            return b.newExpr(.{ .type = target, .span = e.span, .kind = .{ .cast = text_value } });
+        }
         if (e.untyped or e.kind == .constant) {
             const v = types.value.convert(b.arena, e.kind.constant, e.type, target, b.env.tz()) catch |err| {
                 const shown = if (e.kind.constant == .varchar) e.kind.constant.varchar else b.spanText(e.span);
@@ -4820,8 +4853,102 @@ const Binder = struct {
 
     /// `concat` and `concat_ws` with a list argument fail with `type`.
     fn refuseList(b: *Binder, t: SqlType, what: []const u8, span: ast.Span) Error!void {
+        if (t == .@"struct") return b.d.failHint(.type, "{s} {f} values is not supported: {s}", .{ what, t, b.spanText(span) }, "cast the struct to VARCHAR", .{});
         if (t != .list) return;
         return b.d.failHint(.type, "{s} {f} values is not supported: {s}", .{ what, t, b.spanText(span) }, "use list_concat to join lists, or cast the list to VARCHAR", .{});
+    }
+
+    /// `struct_pack(a := x, ...)`, `{'a': x, ...}` and `ROW(x, ...)`
+    /// (fields `f1`, `f2`, ...): a struct of the values (design D4 of
+    /// structs). A quoted literal is `VARCHAR`.
+    fn structPack(b: *Binder, c: AstCall, scope: Scope, span: ast.Span) Error!*const bound.Expr {
+        const is_row = std.ascii.eqlIgnoreCase(c.name.value, "row");
+        if (c.star or c.distinct or c.all or c.filter != null or c.order_by.len > 0 or c.nulls != .default) return b.d.fail(.binding, "{s} takes values only: {s}", .{ c.name.value, b.spanText(span) });
+        if (c.args.len == 0) return b.d.fail(.binding, "a struct needs at least one field: {s}", .{b.spanText(span)});
+        if (is_row and c.arg_names.len > 0) return b.d.fail(.binding, "ROW takes no named arguments: {s}", .{b.spanText(span)});
+        if (!is_row and c.arg_names.len != c.args.len) return b.d.failHint(.binding, "struct_pack needs a name for every value: {s}", .{b.spanText(span)}, "write struct_pack(name := value, ...)", .{});
+        const args = try b.arena.alloc(*const bound.Expr, c.args.len);
+        const fields = try b.arena.alloc(types.sql_type.StructType.Field, c.args.len);
+        for (args, fields, c.args, 0..) |*a, *f, arg, i| {
+            var e = try b.expr(arg, scope);
+            if (e.untyped) e = try b.coerce(e, .varchar);
+            a.* = e;
+            const field_name = if (is_row) try std.fmt.allocPrint(b.arena, "f{d}", .{i + 1}) else c.arg_names[i].value;
+            for (fields[0..i]) |prev| {
+                if (std.ascii.eqlIgnoreCase(prev.name, field_name)) return b.d.fail(.binding, "struct field \"{s}\" is given twice: {s}", .{ field_name, b.spanText(span) });
+            }
+            f.* = .{ .name = field_name, .type = e.type };
+        }
+        const t = try types.registry.structOf(b.env.lists, b.arena, fields);
+        return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = .struct_pack, .args = args } } });
+    }
+
+    /// The field of the struct `operand` named by `key`, a string
+    /// constant (`s['a']`, `struct_extract(s, 'a')`).
+    fn fieldByText(b: *Binder, operand: *const bound.Expr, key: *const bound.Expr, name: []const u8, span: ast.Span) Error!*const bound.Expr {
+        if (key.kind != .constant or key.kind.constant != .varchar) {
+            return b.d.failHint(.binding, "function {s} needs a field name as a string literal: {s}", .{ name, b.spanText(key.span) }, "write s['field'] or s.field", .{});
+        }
+        return b.fieldOf(operand, key.kind.constant.varchar, span);
+    }
+
+    /// `operand.name`: the struct's field, as a call of `struct_extract`
+    /// (design D4 of structs).
+    fn fieldOf(b: *Binder, operand: *const bound.Expr, name: []const u8, span: ast.Span) Error!*const bound.Expr {
+        if (operand.type != .@"struct") {
+            return b.d.fail(.type, "{f} has no fields: {s}", .{ operand.type, b.spanText(span) });
+        }
+        const st = operand.type.@"struct";
+        const index = st.find(name) orelse {
+            var names: std.ArrayList(u8) = .empty;
+            for (st.fields, 0..) |f, i| {
+                if (i > 0) try names.appendSlice(b.arena, ", ");
+                try names.appendSlice(b.arena, f.name);
+            }
+            return b.d.failHint(.binding, "struct {f} has no field \"{s}\"", .{ operand.type, name }, "its fields are {s}", .{names.items});
+        };
+        const args = try b.arena.alloc(*const bound.Expr, 2);
+        args[0] = operand;
+        args[1] = try b.constant(.bigint, .{ .int = index }, span);
+        return b.newExpr(.{ .type = st.fields[index].type, .span = span, .kind = .{ .call = .{ .function = .struct_extract, .args = args } } });
+    }
+
+    /// A column reference, or a shorter column reference followed by
+    /// struct fields (design D4 of structs): `a.b.c` is a column if one
+    /// is so named, else the longest prefix that names a column and the
+    /// rest as fields. When nothing resolves, the error of the whole
+    /// reference stands.
+    fn columnOrField(b: *Binder, c: ast.ColumnRef, scope: Scope, span: ast.Span) Error!*const bound.Expr {
+        return b.columnRef(c, scope, span) catch |err| {
+            if (err != error.Sql or c.qualifier == null) return err;
+            const saved = b.d.*;
+            var parts: [4]ast.Name = undefined;
+            var n: usize = 0;
+            for ([_]?ast.Name{ c.catalog, c.schema, c.qualifier }) |part| if (part) |x| {
+                parts[n] = x;
+                n += 1;
+            };
+            parts[n] = c.name;
+            n += 1;
+            var k = n - 1;
+            while (k >= 1) : (k -= 1) {
+                const prefix: ast.ColumnRef = switch (k) {
+                    1 => .{ .qualifier = null, .name = parts[0] },
+                    2 => .{ .qualifier = parts[0], .name = parts[1] },
+                    else => .{ .schema = parts[0], .qualifier = parts[1], .name = parts[2] },
+                };
+                const prefix_span = parts[0].span.join(parts[k - 1].span);
+                if (b.columnRef(prefix, scope, prefix_span)) |e| {
+                    if (e.type == .@"struct") {
+                        var cur = e;
+                        for (parts[k..n]) |part| cur = try b.fieldOf(cur, part.value, parts[0].span.join(part.span));
+                        return cur;
+                    }
+                } else |e2| if (e2 != error.Sql) return e2;
+            }
+            b.d.* = saved;
+            return error.Sql;
+        };
     }
 
     fn compare(b: *Binder, op: bound.CompareOp, left_in: *const bound.Expr, right_in: *const bound.Expr, span: ast.Span) Error!*const bound.Expr {
@@ -4845,6 +4972,10 @@ const Binder = struct {
     }
 
     fn concat(b: *Binder, left_in: *const bound.Expr, right_in: *const bound.Expr, span: ast.Span) Error!*const bound.Expr {
+        if (left_in.type == .@"struct" or right_in.type == .@"struct") {
+            const st = if (left_in.type == .@"struct") left_in else right_in;
+            return b.d.failHint(.type, "operator || cannot concatenate {f} values: {s}", .{ st.type, b.spanText(span) }, "cast the struct to VARCHAR", .{});
+        }
         // Two lists (a NULL next to one counts as one): `list_concat`,
         // NULL when either is (design D2 of list-functions).
         if (left_in.type == .list or right_in.type == .list) {
@@ -4936,6 +5067,14 @@ const Binder = struct {
             if (std.ascii.eqlIgnoreCase(fname, a)) return b.d.fail(.binding, "aggregate function {s} is not supported yet", .{fname});
         }
         if (c.over) |over| return b.windowCall(c, over, scope, span);
+        if (std.ascii.eqlIgnoreCase(fname, "struct_pack") or std.ascii.eqlIgnoreCase(fname, "row")) return b.structPack(c, scope, span);
+        if (c.arg_names.len > 0) return b.d.fail(.binding, "function {s} takes no named arguments: {s}", .{ fname, b.spanText(span) });
+        if (std.ascii.eqlIgnoreCase(fname, "struct_extract")) {
+            if (c.args.len != 2 or star) return b.d.fail(.binding, "function struct_extract takes 2 arguments", .{});
+            const operand = try b.expr(c.args[0], scope);
+            if (operand.type != .@"struct") return b.d.fail(.type, "function struct_extract needs a struct, not {f}: {s}", .{ operand.type, b.spanText(c.args[0].span) });
+            return b.fieldByText(operand, try b.expr(c.args[1], scope), "struct_extract", span);
+        }
         if (std.ascii.eqlIgnoreCase(fname, "unnest")) return b.unnestCall(c, scope, span);
         if (tableFunction(fname)) |kind| {
             return b.d.failHint(.binding, "{s} is a table function: {s}", .{ kind.name(), b.spanText(span) }, "use it in FROM, e.g. SELECT * FROM {s}(1, 3)", .{kind.name()});
@@ -5105,6 +5244,10 @@ const Binder = struct {
             .{ .name = "list_max", .f = .list_aggregate, .min = 1, .max = 1 },
             .{ .name = "list_avg", .f = .list_aggregate, .min = 1, .max = 1 },
             .{ .name = "list_count", .f = .list_aggregate, .min = 1, .max = 1 },
+            // Bound before this table is read (`structPack`, field access).
+            .{ .name = "struct_pack", .f = .struct_pack, .min = 1, .max = 255 },
+            .{ .name = "row", .f = .struct_pack, .min = 1, .max = 255 },
+            .{ .name = "struct_extract", .f = .struct_extract, .min = 2, .max = 2 },
         };
         comptime {
             // One list of built-in names: extensions may not take them.
@@ -5429,6 +5572,8 @@ const Binder = struct {
                 return b.newExpr(.{ .type = try b.listOf(element), .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
             },
             .list_extract => {
+                // `s['name']`: a struct's field (design D4 of structs).
+                if (args[0].type == .@"struct") return b.fieldByText(args[0], args[1], name, span);
                 args[0] = try b.listArgument(args[0], name);
                 args[1] = try b.bigintArgument(args[1], name, "position");
                 return b.newExpr(.{ .type = args[0].type.list.*, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
@@ -5985,7 +6130,7 @@ const Binder = struct {
             .min, .max => {
                 if (args[0].untyped) args[0] = try b.coerce(args[0], .varchar);
                 result = args[0].type;
-                if (result == .list) {
+                if (result.isNested()) {
                     // Every list kept and sorted, the first taken (design
                     // D8 of list-values): the maximum sorts descending.
                     const order = try b.arena.dupe(bound.AggregateOrder, &.{.{ .arg = 0, .descending = f == .max, .nulls_first = false }});

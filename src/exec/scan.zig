@@ -57,6 +57,9 @@ pub fn push(
     defer gpa.free(chunks);
     const stats = try gpa.alloc(?prune.ColumnStats, column_types.len);
     defer gpa.free(stats);
+    // Struct columns: a reader and a chunk per leaf (design D6 of structs).
+    const structs = try gpa.alloc(?StructLeaves, column_types.len);
+    defer gpa.free(structs);
 
     for (source.files, 0..) |f, fi| {
         if (filter) |flt| {
@@ -82,16 +85,23 @@ pub fn push(
             }
             @memset(readers, null);
             @memset(chunks, null);
-            defer for (readers, chunks) |*r, c| {
+            @memset(structs, null);
+            defer for (readers, chunks, structs) |*r, c, *st| {
                 if (r.*) |*cr| cr.deinit();
                 if (c) |buf| gpa.free(buf);
+                if (st.*) |*sl| sl.deinit(gpa);
             };
-            for (source.read, readers, chunks, f.columns, 0..) |wanted, *r, *chunk, fill, c| {
+            for (source.read, readers, chunks, structs, f.columns, 0..) |wanted, *r, *chunk, *st, fill, c| {
                 if (!wanted) continue;
                 const file_column = switch (fill) {
                     .file => |i| i,
                     .constant => continue,
                 };
+                const supported = f.file.columns[file_column].kind.supported;
+                if (supported.fields != null) {
+                    st.* = try StructLeaves.open(gpa, f, file, reader, fi, g, f.file.columns[file_column].name, supported, brotli, d);
+                    continue;
+                }
                 const range = f.file.chunkRange(g, file_column);
                 const bytes: []const u8 = switch (reader) {
                     .io => blk: {
@@ -111,8 +121,12 @@ pub fn push(
                 const a = arena_state.allocator();
                 const n: u32 = @intCast(@min(left, vector.batch_size));
                 const columns = try a.alloc(Vector, column_types.len);
-                for (columns, column_types, readers, f.columns) |*col, t, *r, fill| {
-                    if (r.*) |*cr| {
+                for (columns, column_types, readers, structs, f.columns) |*col, t, *r, *st, fill| {
+                    if (st.*) |*sl| {
+                        var k: usize = 0;
+                        col.* = try Vector.init(a, t, n);
+                        _ = try structVector(a, col, sl.shape, sl.readers, &k, n);
+                    } else if (r.*) |*cr| {
                         if (t == .list) {
                             col.* = try listVector(a, t, try cr.readLists(a, n), 0);
                         } else {
@@ -132,6 +146,7 @@ pub fn push(
                 // A stop ends the scan before the next row group or file.
                 if (try sink.send(&batch) == .stop) return;
                 for (readers) |*r| if (r.*) |*cr| cr.releaseRetired();
+                for (structs) |*st| if (st.*) |*sl| for (sl.readers) |*cr| cr.releaseRetired();
                 left -= n;
             }
         }
@@ -169,7 +184,7 @@ fn rowGroupStats(a: std.mem.Allocator, f: bound.ParquetFile, g: usize, source: b
         };
         // Statistics of a list column describe its elements (and count
         // NULL elements as NULLs): never used.
-        if (s.list != null) continue;
+        if (s.list != null or s.fields != null) continue;
         const b = parquet.metadata.bounds(rg.columns[s.leaf].statistics, s);
         st.* = .{
             // File types widen to table types; no zone is involved.
@@ -197,6 +212,77 @@ fn listVector(a: std.mem.Allocator, t: types.SqlType, lists: parquet.Lists, k: u
     return .{ .type = t, .len = level.len, .constant = false, .validity = level.validity, .data = .{ .list = .{ .offsets = level.offsets, .sizes = level.sizes, .child = child } } };
 }
 
+/// The leaves of a struct column in a row group: a reader and its chunk
+/// per leaf, in schema order.
+const StructLeaves = struct {
+    shape: parquet.metadata.Column.Supported,
+    readers: []parquet.ColumnReader,
+    chunks: []?[]u8,
+
+    fn open(gpa: std.mem.Allocator, f: bound.ParquetFile, file: ?fs.File, reader: Reader, fi: usize, g: usize, name: []const u8, shape: parquet.metadata.Column.Supported, brotli: ?*parquet.brotli.Dictionary, d: *Diagnostic) Error!StructLeaves {
+        var leaves: std.ArrayList(parquet.metadata.Column.Supported) = .empty;
+        defer leaves.deinit(gpa);
+        try collectLeaves(gpa, shape, &leaves);
+        var sl: StructLeaves = .{ .shape = shape, .readers = try gpa.alloc(parquet.ColumnReader, leaves.items.len), .chunks = try gpa.alloc(?[]u8, leaves.items.len) };
+        @memset(sl.chunks, null);
+        var opened: usize = 0;
+        errdefer {
+            for (sl.readers[0..opened]) |*cr| cr.deinit();
+            for (sl.chunks) |c| if (c) |buf| gpa.free(buf);
+            gpa.free(sl.readers);
+            gpa.free(sl.chunks);
+        }
+        for (leaves.items, sl.readers, sl.chunks) |leaf, *cr, *chunk| {
+            const range = f.file.leafRange(g, leaf.leaf);
+            const bytes: []const u8 = switch (reader) {
+                .io => blk: {
+                    const buf = try gpa.alloc(u8, range.len);
+                    chunk.* = buf;
+                    try file.?.readAtOrFail(buf, range.offset, d);
+                    break :blk buf;
+                },
+                .memory => |m| m[fi][@intCast(range.offset)..][0..range.len],
+            };
+            cr.* = try parquet.ColumnReader.initLeaf(f.file, name, leaf, g, bytes, leaf.type, gpa, d);
+            cr.brotli = brotli;
+            opened += 1;
+        }
+        return sl;
+    }
+
+    fn deinit(sl: *StructLeaves, gpa: std.mem.Allocator) void {
+        for (sl.readers) |*cr| cr.deinit();
+        for (sl.chunks) |c| if (c) |buf| gpa.free(buf);
+        gpa.free(sl.readers);
+        gpa.free(sl.chunks);
+    }
+};
+
+fn collectLeaves(gpa: std.mem.Allocator, s: parquet.metadata.Column.Supported, out: *std.ArrayList(parquet.metadata.Column.Supported)) error{OutOfMemory}!void {
+    const fields = s.fields orelse return out.append(gpa, s);
+    for (fields) |f| try collectLeaves(gpa, f, out);
+}
+
+/// Reads `n` rows of the struct `s` into `v` (a struct vector of `n`
+/// rows), its leaves from `readers[k.*..]`; returns the definition levels
+/// of its first leaf, from which `v`'s validity comes: a struct is
+/// present where that level reaches its own (design D6 of structs).
+fn structVector(a: std.mem.Allocator, v: *Vector, s: parquet.metadata.Column.Supported, readers: []parquet.ColumnReader, k: *usize, n: u32) Error![]const u8 {
+    var first: ?[]const u8 = null;
+    for (v.data.@"struct", s.fields.?) |*field, fs_| {
+        const lv = if (fs_.fields != null) try structVector(a, field, fs_, readers, k, n) else blk: {
+            const levels = try a.alloc(u8, n);
+            try readers[k.*].readLevels(n, output(field), 0, levels);
+            k.* += 1;
+            break :blk levels;
+        };
+        if (first == null) first = lv;
+    }
+    const levels = first.?;
+    for (levels, 0..) |l, row| v.setValid(@intCast(row), l >= s.struct_def);
+    return levels;
+}
+
 fn output(v: *Vector) parquet.Output {
     return .{
         .validity = v.validity,
@@ -213,7 +299,7 @@ fn output(v: *Vector) parquet.Output {
             .interval => |x| .{ .interval = x },
             // Columns of the NULL type are unsupported and never read;
             // lists are read by `readLists`.
-            .none, .list => .{ .boolean = &.{} },
+            .none, .list, .@"struct" => .{ .boolean = &.{} },
         },
     };
 }

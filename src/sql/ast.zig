@@ -114,6 +114,13 @@ pub const TypeName = struct {
     /// The number of `[]` after the name: a list type of that depth
     /// (design D3 of list-values).
     list_depth: u8 = 0,
+    /// `STRUCT(name type, ...)`: the fields (design D4 of structs).
+    fields: []const TypeField = &.{},
+};
+
+pub const TypeField = struct {
+    name: Name,
+    type: TypeName,
 };
 
 pub const When = struct {
@@ -181,7 +188,13 @@ pub const Expr = struct {
         /// `order_by`: `ORDER BY` after the last argument, inside the
         /// parentheses; `within_group`: `WITHIN GROUP (ORDER BY ...)` after
         /// them (design D5 of ordered-aggregates).
-        call: struct { name: Name, args: []const *const Expr, star: bool, distinct: bool = false, all: bool = false, over: ?*const Over = null, nulls: Nulls = .default, filter: ?*const Expr = null, order_by: []const OrderItem = &.{}, within_group: []const OrderItem = &.{} },
+        /// `arg_names`: the names of `name := value` arguments, one per
+        /// argument, or empty when none is named (design D4 of structs).
+        call: struct { name: Name, args: []const *const Expr, star: bool, distinct: bool = false, all: bool = false, over: ?*const Over = null, nulls: Nulls = .default, filter: ?*const Expr = null, order_by: []const OrderItem = &.{}, within_group: []const OrderItem = &.{}, arg_names: []const Name = &.{} },
+        /// `operand.name`: a struct's field, after an operand that is not
+        /// a column reference, or after a column reference's fourth part
+        /// (design D4 of structs).
+        field: struct { operand: *const Expr, name: Name },
         /// `operand [NOT] BETWEEN low AND high`.
         between: struct { operand: *const Expr, low: *const Expr, high: *const Expr, negated: bool },
         /// `operand [NOT] LIKE|ILIKE pattern [ESCAPE escape]`.

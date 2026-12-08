@@ -1,0 +1,43 @@
+# spec: openspec/specs/sql-types/spec.md — Struct type names and casts
+
+# Scenario: Casts between struct types
+query ?T?
+SELECT CAST({'a': 1, 'b': 2} AS STRUCT(b DOUBLE, a VARCHAR)) AS s, typeof({'a': 1}::STRUCT(a INTEGER)) AS t, CAST(NULL AS STRUCT(a DATE)) IS NULL AS u
+----
+{'b': 2.0, 'a': '1'} STRUCT(a INTEGER) true
+
+query T
+SELECT typeof(CAST([] AS STRUCT("x y" INTEGER, inner DATE)[]))
+----
+STRUCT("x y" INTEGER, inner DATE)[]
+
+statement error Error \[binding\]: .*twice
+SELECT CAST(NULL AS STRUCT(a INTEGER, A INTEGER))
+
+# Scenario: Text to structs
+query ???
+SELECT CAST('{''a'': 1, ''b'': ''it''''s''}' AS STRUCT(a INTEGER, b VARCHAR)) AS s, CAST('{a: 2}' AS STRUCT(a INTEGER, b VARCHAR)) AS t, CAST('{x: {y: [1, 2]}}' AS STRUCT(x STRUCT(y INTEGER[]))) AS u
+----
+{'a': 1, 'b': 'it''s'} {'a': 2, 'b': NULL} {'x': {'y': [1, 2]}}
+
+# Scenario: Conversions that fail
+statement error Error \[type\]:
+SELECT CAST({'a': 1} AS STRUCT(b INTEGER))
+
+statement error Error \[type\]:
+SELECT CAST({'a': 'x'} AS STRUCT(a INTEGER))
+
+statement error Error \[type\]:
+SELECT CAST('{c: 1}' AS STRUCT(a INTEGER))
+
+statement error Error \[type\]:
+SELECT CAST('{a: 1' AS STRUCT(a INTEGER))
+
+statement error Error \[type\]:
+SELECT CAST({'a': 1} AS INTEGER)
+
+# Scenario: Round trip through text
+query ?
+SELECT CAST(CAST(q AS VARCHAR) AS STRUCT(a BIGINT, inner STRUCT(d DATE))) = q AS same FROM 'testdata/structs.parquet' WHERE n = 1
+----
+true

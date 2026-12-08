@@ -406,7 +406,7 @@ pub const Join = struct {
             switch (src.data) {
                 .none => {},
                 // Build chunks have children of their own: elements copied.
-                .list => try out.set(a, @intCast(to), src.get(from)),
+                .list, .@"struct" => try out.set(a, @intCast(to), src.get(from)),
                 inline else => |d, tag| @field(out.data, @tagName(tag))[to] = d[from],
             }
         }

@@ -282,12 +282,91 @@ fn parseTypeAt(lists: *types.ListTypes, name: []const u8, depth: usize) error{Ou
         if (parts.next() != null or p < 1 or p > types.sql_type.max_decimal_precision or s > p) return null;
         return .{ .decimal = .{ .precision = p, .scale = s } };
     }
+    if (std.mem.startsWith(u8, name, "STRUCT(") and std.mem.endsWith(u8, name, ")")) {
+        if (depth >= 32) return null;
+        return parseStruct(lists, name["STRUCT(".len .. name.len - 1], depth + 1);
+    }
     for (simple_types) |t| {
         var buf: [32]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, "{f}", .{t}) catch continue;
         if (std.mem.eql(u8, text, name)) return t;
     }
     return null;
+}
+
+/// The fields of a struct type name as `SqlType.format` writes them:
+/// `name TYPE` separated by `, `, a name in double quotes (with `"`
+/// doubled) unless it is plain (design D4 of structs).
+fn parseStruct(lists: *types.ListTypes, body: []const u8, depth: usize) error{OutOfMemory}!?SqlType {
+    const gpa = lists.gpa;
+    var fields: std.ArrayList(types.sql_type.StructType.Field) = .empty;
+    defer fields.deinit(gpa);
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| gpa.free(n);
+        names.deinit(gpa);
+    }
+    var i: usize = 0;
+    while (true) {
+        // The name.
+        var field_name: std.ArrayList(u8) = .empty;
+        errdefer field_name.deinit(gpa);
+        if (i < body.len and body[i] == '"') {
+            i += 1;
+            while (true) {
+                if (i >= body.len) {
+                    field_name.deinit(gpa);
+                    return null;
+                }
+                if (body[i] == '"') {
+                    if (i + 1 < body.len and body[i + 1] == '"') {
+                        try field_name.append(gpa, '"');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                try field_name.append(gpa, body[i]);
+                i += 1;
+            }
+        } else {
+            const start = i;
+            while (i < body.len and body[i] != ' ') i += 1;
+            try field_name.appendSlice(gpa, body[start..i]);
+        }
+        const owned = try field_name.toOwnedSlice(gpa);
+        names.append(gpa, owned) catch |err| {
+            gpa.free(owned);
+            return err;
+        };
+        if (owned.len == 0 or i >= body.len or body[i] != ' ') return null;
+        i += 1;
+        // The type, up to a `, ` outside parentheses and quotes.
+        const start = i;
+        var parens: usize = 0;
+        var quoted = false;
+        while (i < body.len) : (i += 1) {
+            const c = body[i];
+            if (c == '"') quoted = !quoted;
+            if (quoted) continue;
+            if (c == '(') parens += 1;
+            if (c == ')') {
+                if (parens == 0) return null;
+                parens -= 1;
+            }
+            if (c == ',' and parens == 0) break;
+        }
+        const t = try parseTypeAt(lists, body[start..i], depth) orelse return null;
+        try fields.append(gpa, .{ .name = owned, .type = t });
+        if (i >= body.len) break;
+        if (i + 1 >= body.len or body[i + 1] != ' ') return null;
+        i += 2;
+    }
+    for (fields.items, 0..) |f, k| {
+        for (fields.items[0..k]) |prev| if (std.ascii.eqlIgnoreCase(prev.name, f.name)) return null;
+    }
+    return try lists.structOf(fields.items);
 }
 
 /// Longest name part of a table directory, in bytes.
@@ -331,6 +410,9 @@ test "type names round-trip" {
     try all.append(a, .{ .decimal = .{ .precision = 38, .scale = 3 } });
     try all.append(a, try lists.of(.integer));
     try all.append(a, try lists.of(try lists.of(.{ .decimal = .{ .precision = 5, .scale = 0 } })));
+    const inner = try lists.structOf(&.{ .{ .name = "c", .type = .varchar }, .{ .name = "d, \"e\")", .type = try lists.of(.integer) } });
+    try all.append(a, try lists.structOf(&.{ .{ .name = "a", .type = .integer }, .{ .name = "inner", .type = inner } }));
+    try all.append(a, try lists.of(inner));
     for (all.items) |t| {
         const name = try typeName(a, t);
         const back = (try parseType(&lists, name)) orelse return error.TestUnexpectedResult;
@@ -340,6 +422,9 @@ test "type names round-trip" {
     try testing.expectEqual(null, try parseType(&lists, "NULL"));
     try testing.expectEqual(null, try parseType(&lists, "DECIMAL(39,0)"));
     try testing.expectEqual(null, try parseType(&lists, "WIDGET"));
+    for ([_][]const u8{ "STRUCT()", "STRUCT(a)", "STRUCT(a INTEGER, a BIGINT)", "STRUCT(a WIDGET)", "STRUCT(\"a INTEGER)", "STRUCT(a INTEGER,b INTEGER)" }) |bad| {
+        try testing.expectEqual(null, try parseType(&lists, bad));
+    }
 }
 
 test "names as file names" {

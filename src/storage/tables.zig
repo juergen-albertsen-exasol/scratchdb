@@ -6,7 +6,7 @@
 //! those of other tools).
 //!
 //! Each column is stored as the nearest Iceberg type (`icebergType`);
-//! `INTERVAL` values as their text, list values as a one-row chunk of the
+//! `INTERVAL` values as their text, list and struct values as a one-row chunk of the
 //! log's row encoding in a `binary` column. Loading reads each column as
 //! the SQL type of its Iceberg type (`readType`) and converts back to the
 //! declared type.
@@ -49,7 +49,7 @@ pub fn icebergType(t: SqlType) IceType {
         .timestamp => .timestamp,
         .timestamptz => .timestamptz,
         .uuid => .uuid,
-        .bytea, .list => .binary,
+        .bytea, .list, .@"struct" => .binary,
         // Tables have no NULL columns and no added types (step 23).
         .varchar, .interval, .null, .added => .string,
     };
@@ -235,7 +235,7 @@ fn appendValue(w: *parquet.Writer, scratch: std.mem.Allocator, ci: usize, t: Sql
     if (v == .null) return w.appendNull(ci);
     switch (t) {
         .interval => try w.appendBytes(ci, try types.value.toText(scratch, v, .interval, .utc)),
-        .list => {
+        .list, .@"struct" => {
             var aw: std.Io.Writer.Allocating = .init(scratch);
             var e: encoding.Encoder = .{ .w = &aw.writer };
             try e.chunk(scratch, vec[0..1], row, 1);
@@ -374,7 +374,7 @@ const LoadSink = struct {
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.Bad,
             },
-            .list => {
+            .list, .@"struct" => {
                 const bytes = v.varchar;
                 var r: std.Io.Reader = .fixed(bytes);
                 var dec: encoding.Decoder = .{ .r = &r, .remaining = bytes.len };

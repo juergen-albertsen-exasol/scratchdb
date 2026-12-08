@@ -104,7 +104,8 @@ SELECT * FROM public.nope
 statement error Error \[syntax\]: a table name has at most three parts
 SELECT * FROM a.b.c.d
 
-statement error Error \[syntax\]: a column reference has at most four parts
+# A fifth part of a column reference is a struct field (structs, design D4)
+statement error Error \[binding\]: column "a.b.c.d" does not exist
 SELECT a.b.c.d.e FROM t
 
 # Scenario: A qualified name skips common table expressions

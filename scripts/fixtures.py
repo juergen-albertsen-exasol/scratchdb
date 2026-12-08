@@ -367,6 +367,43 @@ def lists() -> pa.Table:
     )
 
 
+def structs() -> pa.Table:
+    p = pa.struct([pa.field("x", pa.int32()), pa.field("y", pa.string())])
+    inner = pa.struct([pa.field("d", pa.date32())])
+    q = pa.struct([pa.field("a", pa.int64(), nullable=False), pa.field("inner", inner)])
+    sl = pa.struct([pa.field("l", list_of(pa.int32()))])
+    schema = pa.schema(
+        [
+            pa.field("n", pa.int64(), nullable=False),
+            pa.field("p", p),
+            pa.field("q", q, nullable=False),
+            pa.field("sl", sl),
+        ]
+    )
+    return pa.table(
+        {
+            "n": [1, 2, 3, 4],
+            "p": [{"x": 1, "y": "a"}, None, {"x": None, "y": None}, {"x": -4, "y": "it's"}],
+            "q": [
+                {"a": 10, "inner": {"d": days(2024, 1, 15)}},
+                {"a": 20, "inner": None},
+                {"a": 30, "inner": {"d": None}},
+                {"a": 40, "inner": {"d": days(2024, 2, 29)}},
+            ],
+            "sl": [{"l": [1]}, None, {"l": None}, {"l": []}],
+        },
+        schema=schema,
+    )
+
+
+def structs_long() -> pa.Table:
+    n = list(range(5000))
+    p = [None if i % 11 == 0 else {"x": None if i % 7 == 0 else i, "y": f"v{i % 13}"} for i in n]
+    t = pa.struct([pa.field("x", pa.int64()), pa.field("y", pa.string())])
+    schema = pa.schema([pa.field("n", pa.int64(), nullable=False), pa.field("p", t)])
+    return pa.table({"n": n, "p": p}, schema=schema)
+
+
 def lists_long() -> pa.Table:
     n = list(range(5000))
     l = [None if i % 11 == 0 else [i + k for k in range(i % 7)] for i in n]
@@ -921,6 +958,9 @@ def main() -> None:
     write(out, "lists_legacy.parquet", lists_legacy())
     lists_legacy_footer(out / "lists_legacy.parquet")
     write(out, "lists_unsupported.parquet", lists_unsupported())
+    write(out, "structs.parquet", structs())
+    write(out, "structs_long.parquet", structs_long(), **long_options)
+    write(out, "structs_long_v2.parquet", structs_long(), **long_options, data_page_version="2.0", compression="zstd")
     write(out, "list_widen/1.parquet", one_column("l", [[1, None]], list_of(pa.int32())))
     write(out, "list_widen/2.parquet", one_column("l", [[2**63 - 1]], list_of(pa.int64())))
     write(out, "list_clash/1.parquet", one_column("l", [[1]], list_of(pa.int32())))
