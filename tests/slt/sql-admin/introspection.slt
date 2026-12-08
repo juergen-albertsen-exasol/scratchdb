@@ -1,27 +1,223 @@
-# spec: openspec/specs/sql-admin/spec.md — Catalog introspection, Describe a Parquet source, Describe a table by name, Version
+# spec: openspec/specs/sql-admin/spec.md — information_schema, Listing statements, Describe, Version through SQL
 
-# Scenario: information_schema lists its own views
-onlyif introspection
+control substitution on
+
+# Scenario: SHOW TABLES of an empty database
+query TTTT
+SHOW TABLES
+----
+
+# Scenario: information_schema lists its own tables
 query T
 SELECT table_name FROM information_schema.tables WHERE table_schema = 'information_schema' AND table_name IN ('tables', 'columns') ORDER BY table_name
 ----
 columns
 tables
 
-# Scenario: SHOW TABLES columns (column names checked in a Zig test (added with the step that implements it))
-onlyif introspection
-statement ok
-SHOW TABLES
+query TT
+SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'information_schema' ORDER BY table_name
+----
+catalogs VIEW
+columns VIEW
+routines VIEW
+schemata VIEW
+tables VIEW
+views VIEW
+
+# Names are case-insensitive, and a catalog may be named.
+query ?
+SELECT count(*) > 0 FROM INFORMATION_SCHEMA.Tables
+----
+true
+
+query ?
+SELECT count(*) > 0 FROM scratchdb.information_schema.tables
+----
+true
 
 # Scenario: Functions are discoverable
-onlyif introspection
-query T
-SELECT DISTINCT routine_name FROM information_schema.routines WHERE routine_name = 'upper'
+query TT
+SELECT DISTINCT routine_name, function_type FROM information_schema.routines WHERE routine_name IN ('upper', 'sum', 'row_number', 'unnest') ORDER BY routine_name
 ----
-upper
+row_number window
+sum aggregate
+unnest table
+upper scalar
+
+query TTT
+SELECT routine_name, routine_type, extension FROM information_schema.routines WHERE routine_name = 'version'
+----
+version FUNCTION NULL
+
+# Scenario: Schemata and catalogs
+statement ok
+CREATE SCHEMA sales
+
+query TT
+SELECT catalog_name, schema_name FROM information_schema.schemata ORDER BY schema_name
+----
+scratchdb information_schema
+scratchdb public
+scratchdb sales
+
+query TT
+SELECT catalog_name, data_dir FROM information_schema.catalogs
+----
+scratchdb NULL
+
+# Scenario: SHOW SCHEMAS and SHOW DATABASES
+query TT
+SHOW SCHEMAS
+----
+scratchdb public
+scratchdb sales
+
+query TT
+SHOW DATABASES
+----
+scratchdb NULL
+
+statement ok
+DROP SCHEMA sales
+
+# Scenario: SHOW TABLES
+statement ok
+CREATE SCHEMA s
+
+statement ok
+CREATE TABLE s.b (x INTEGER)
+
+statement ok
+CREATE TABLE a (x INTEGER)
+
+statement ok
+CREATE VIEW v AS SELECT 1 AS one
+
+query TTTT
+SHOW TABLES
+----
+scratchdb public a BASE TABLE
+scratchdb public v VIEW
+scratchdb s b BASE TABLE
+
+# Scenario: Views and their definitions
+query TT
+SELECT table_name, view_definition FROM information_schema.views
+----
+v SELECT 1 AS one
+
+# Scenario: Queries over information_schema
+statement ok
+CREATE TABLE b (x INTEGER, y INTEGER, z INTEGER)
+
+query TI
+SELECT t.table_name, count(*) FROM information_schema.tables AS t JOIN information_schema.columns AS c ON c.table_name = t.table_name AND c.table_schema = t.table_schema WHERE t.table_schema = 'public' GROUP BY t.table_name ORDER BY 1
+----
+a 1
+b 3
+v 1
+
+# Scenario: Trailing words
+statement error Error \[syntax\]:
+SHOW TABLES x
+
+statement error Error \[syntax\]:
+SHOW DATABASES s
+
+# Scenario: Read-only and reserved
+statement error Error \[binding\]: .*information_schema is read-only
+INSERT INTO information_schema.tables VALUES ('a', 'b', 'c', 'd')
+
+statement error Error \[binding\]: .*information_schema is read-only
+DELETE FROM information_schema.tables
+
+statement error Error \[binding\]: .*information_schema is read-only
+UPDATE information_schema.tables SET table_name = 'x'
+
+statement error Error \[binding\]: .*information_schema is read-only
+CREATE TABLE information_schema.x (a INTEGER)
+
+statement error Error \[binding\]: .*information_schema is read-only
+CREATE VIEW information_schema.x AS SELECT 1
+
+statement error Error \[binding\]: .*information_schema is read-only
+DROP TABLE information_schema.tables
+
+statement error Error \[binding\]: .*information_schema is reserved
+CREATE SCHEMA information_schema
+
+statement error Error \[binding\]: .*information_schema is reserved
+DROP SCHEMA information_schema
+
+statement error Error \[binding\]: .*information_schema is reserved
+ATTACH '$__TEST_DIR__/is' AS information_schema
+
+# Scenario: Unknown information_schema table
+statement error Error \[binding\]: .*nope
+SELECT * FROM information_schema.nope
+
+# Scenario: Uncommitted changes of the own transaction
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+CREATE TABLE t_new (a INTEGER)
+
+session a
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_name = 't_new'
+----
+1
+
+session b
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_name = 't_new'
+----
+0
+
+session a
+statement ok
+ROLLBACK
+
+# Scenario: Attached catalogs are listed
+statement ok
+ATTACH '$__TEST_DIR__/att' AS att
+
+statement ok
+CREATE TABLE att.t (a INTEGER)
+
+# (every catalog is listed: the main catalog's tables are filtered out here)
+query TT
+SELECT table_catalog, table_name FROM att.information_schema.tables WHERE table_schema = 'public' AND table_catalog = 'att'
+----
+att t
+
+query T
+SELECT catalog_name FROM information_schema.catalogs
+----
+scratchdb
+att
+
+query I
+SELECT count(*) FROM information_schema.catalogs WHERE catalog_name = 'att' AND data_dir LIKE '%/att'
+----
+1
+
+query TTTT
+SHOW TABLES
+----
+att public t BASE TABLE
+scratchdb public a BASE TABLE
+scratchdb public b BASE TABLE
+scratchdb public v VIEW
+scratchdb s b BASE TABLE
+
+statement ok
+DETACH att
 
 # Scenario: Describe a file
-onlyif introspection
 query TTT
 DESCRIBE 'testdata/people.parquet'
 ----
@@ -30,7 +226,6 @@ name VARCHAR YES
 age INTEGER YES
 
 # Scenario: Describe a glob
-onlyif introspection
 query TTT
 DESCRIBE read_parquet('testdata/sales/*.parquet')
 ----
@@ -38,28 +233,82 @@ region VARCHAR YES
 amount INTEGER YES
 
 # Scenario: Describe a missing file
-onlyif introspection
 query error Error \[io\]: .*does_not_exist\.parquet
 DESCRIBE 'testdata/does_not_exist.parquet'
 
-# Scenario: Describe an information_schema view
-onlyif introspection
-query TTT rowsort
+# Scenario: Describe a table
+statement ok
+CREATE TABLE items (id INTEGER NOT NULL, name VARCHAR, price DECIMAL(10,2) DEFAULT 0)
+
+query TTT
+DESCRIBE items
+----
+id INTEGER NO
+name VARCHAR YES
+price DECIMAL(10,2) YES
+
+query TTT
+DESCRIBE public.items
+----
+id INTEGER NO
+name VARCHAR YES
+price DECIMAL(10,2) YES
+
+# Scenario: Describe a table made from a query
+statement ok
+CREATE TABLE people AS SELECT * FROM 'testdata/people.parquet'
+
+query TT
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'people' ORDER BY ordinal_position
+----
+id INTEGER
+name VARCHAR
+age INTEGER
+
+# Scenario: Describe an information_schema table
+query TTT
 DESCRIBE information_schema.tables
 ----
-table_catalog VARCHAR <slt:ignore>
-table_name VARCHAR <slt:ignore>
-table_schema VARCHAR <slt:ignore>
-table_type VARCHAR <slt:ignore>
+table_catalog VARCHAR YES
+table_schema VARCHAR YES
+table_name VARCHAR YES
+table_type VARCHAR YES
+
+# Scenario: Describe a query
+query TTT
+DESCRIBE SELECT 1 AS x, 'a' || 'b' AS y
+----
+x BIGINT YES
+y VARCHAR YES
+
+query TTT
+DESCRIBE VALUES (1, 'a')
+----
+column1 BIGINT YES
+column2 VARCHAR YES
+
+query TTT
+DESCRIBE generate_series(1, 3)
+----
+generate_series BIGINT YES
 
 # Scenario: Describe an unknown table
-onlyif introspection
 query error Error \[binding\]: .*no_such_table
 DESCRIBE no_such_table
 
-# Scenario: Version function (exact version match in a Zig test (added with the step that implements it))
-onlyif introspection
-query T
-SELECT version() LIKE 'scratchdb %DataFusion%' AS ok
+# Scenario: Version function (the exact text: a session test)
+query ?
+SELECT version() LIKE 'scratchdb %' AS ok
 ----
 true
+
+query T
+SELECT typeof(version())
+----
+VARCHAR
+
+# describe is a name elsewhere
+query I
+SELECT 1 AS describe
+----
+1

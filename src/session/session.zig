@@ -24,6 +24,8 @@ const transaction_mod = @import("transaction.zig");
 const Transaction = transaction_mod.Transaction;
 const Part = transaction_mod.Part;
 const catalogs = @import("catalogs.zig");
+const introspection = @import("introspection.zig");
+const build_options = @import("build_options");
 const Catalog = catalogs.Catalog;
 const catalog = exec.catalog;
 
@@ -199,6 +201,7 @@ pub const Database = struct {
         const gpa = db.allocator();
         const name = if (at.name) |n| n.value else catalogs.defaultName(at.path);
         if (name.len == 0) return d.failHint(.binding, "\"{s}\" gives no catalog name", .{at.path}, "name it: ATTACH '{s}' AS name", .{at.path});
+        if (introspection.isSchema(name)) return reserved(d);
         if (db.findCatalog(name)) |existing| {
             if (at.if_not_exists) return;
             return d.fail(.binding, "catalog \"{s}\" already exists", .{existing.name});
@@ -493,6 +496,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         .drop_view => |dv| return dropObject(db, tx, dv.name, dv.if_exists, .view, d),
         .create_schema => |cs| return createSchema(db, tx, cs, d),
         .drop_schema => |ds| return dropSchema(db, tx, ds, d),
+        .show_list => |sl| return showList(s, tx, a, sl.kind, d, result),
         else => {},
     }
     // The tables the statement reads, held until it ends (design D2 of
@@ -512,7 +516,9 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         .now = tx.now,
         .settings = .{ .ctx = s, .value = settingValue },
         .tables = .{ .ctx = &held, .find = Held.find },
+        .version = build_options.version,
     };
+    held.env = &env;
     const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.settings.time_zone, .zones = &db.zones, .brotli = &db.brotli };
     switch (statement) {
         .create_table => |ct| return createTable(db, tx, a, env, exec_env, text, ct, d, result),
@@ -537,6 +543,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
             return countResult(result, try upsertRows(tx, part, schema.id, e, exec_env, &mp.plan, .merge, 0, d));
         },
         .copy => |c| return countResult(result, try copyTo(a, gpa, env, exec_env, text, c, d)),
+        .describe => |ds| return describe(a, env, text, ds, d, result),
         else => {},
     }
     const p = try plan.binder.bind(a, env, text, statement, d);
@@ -548,6 +555,90 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
     var sink: ResultSink = .{ .result = result };
     try exec.pipeline.run(gpa, exec_env, &p, d, sink.asSink());
     result.batches = sink.batches.items;
+}
+
+/// `SHOW TABLES`, `SHOW SCHEMAS`, `SHOW DATABASES` (design D5 of
+/// introspection): their queries over `information_schema`, run in their
+/// place.
+fn showList(s: *Session, tx: *Transaction, a: std.mem.Allocator, kind: sql.ast.ShowList.Kind, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+    const query_text = switch (kind) {
+        .tables => "SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema <> 'information_schema' ORDER BY 1, 2, 3",
+        .schemas => "SELECT catalog_name, schema_name FROM information_schema.schemata WHERE schema_name <> 'information_schema' ORDER BY 1, 2",
+        .databases => "SELECT catalog_name AS database_name, data_dir FROM information_schema.catalogs",
+    };
+    var failure: sql.parser.Failure = .{};
+    const statement = sql.parser.parse(a, query_text, &failure) catch |err| switch (err) {
+        error.SyntaxError => return d.fail(.internal, "SHOW {s}: {s}", .{ @tagName(kind), failure.message }),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return runInTransaction(s, tx, a, query_text, statement, d, result);
+}
+
+/// `DESCRIBE` (design D6 of introspection): the query bound, one row per
+/// output column: name, type name, and whether it may be NULL.
+fn describe(a: std.mem.Allocator, env: plan.binder.Env, text: []const u8, ds: sql.ast.Describe, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+    const p = try plan.binder.bind(a, env, text, .{ .query = ds.query.* }, d);
+    const ra = result.arena.allocator();
+    const columns = try ra.alloc(Column, 3);
+    columns[0] = .{ .name = "column_name", .type = .varchar };
+    columns[1] = .{ .name = "data_type", .type = .varchar };
+    columns[2] = .{ .name = "is_nullable", .type = .varchar };
+    const out = p.query.columns;
+    var batches: std.ArrayList(Batch) = .empty;
+    var first: usize = 0;
+    while (first < out.len) {
+        const n: u32 = @intCast(@min(out.len - first, exec.vector.batch_size));
+        const vectors = try ra.alloc(Vector, 3);
+        for (vectors) |*v| v.* = try Vector.init(ra, .varchar, n);
+        for (0..n) |k| {
+            const i: u32 = @intCast(k);
+            const c = out[first + k];
+            try vectors[0].set(ra, i, .{ .varchar = c.name });
+            try vectors[1].set(ra, i, .{ .varchar = try introspection.typeName(a, c.type) });
+            try vectors[2].set(ra, i, .{ .varchar = if (notNull(&p.query, first + k)) "NO" else "YES" });
+        }
+        try batches.append(ra, .{ .len = n, .columns = vectors });
+        first += n;
+    }
+    result.columns = columns;
+    result.batches = batches.items;
+    result.row_count = out.len;
+}
+
+/// Whether output column `i` of `q` is certain to be non-NULL: a plain
+/// column of a table scan that is `NOT NULL`, or of a Parquet set that
+/// every file stores as required (design D6 of introspection).
+fn notNull(q: *const plan.bound.Query, i: usize) bool {
+    if (q.aggregation != null or q.window != null or q.unnest != null) return false;
+    const c = switch (q.projections[i].kind) {
+        .column => |c| c,
+        else => return false,
+    };
+    switch (q.source) {
+        .table => |ts| return c < ts.not_null.len and ts.not_null[c],
+        .parquet => |pq| {
+            if (pq.files.len == 0) return false;
+            for (pq.files) |f| {
+                switch (f.columns[c]) {
+                    .constant => return false,
+                    .file => |j| switch (f.file.columns[j].kind) {
+                        .unsupported => return false,
+                        .supported => |sup| {
+                            const optional = if (sup.list) |shape|
+                                shape.present.len > 0 and shape.present[0] > 0
+                            else if (sup.fields != null)
+                                sup.struct_def > 0
+                            else
+                                sup.optional;
+                            if (optional) return false;
+                        },
+                    },
+                }
+            }
+            return true;
+        },
+        else => return false,
+    }
 }
 
 /// `COPY ... TO` (design D3, D4 of copy-to): bound first, then the target
@@ -577,6 +668,84 @@ const Held = struct {
     /// The statement's arena.
     arena: std.mem.Allocator,
     tables: std.ArrayList(catalog.TableEntry) = .empty,
+    /// The statement's binder environment, for binding views while
+    /// `information_schema.columns` is built (design D3 of introspection).
+    env: ?*const plan.binder.Env = null,
+    /// The `information_schema` tables built for the statement, each once
+    /// (design D1 of introspection).
+    system: [introspection.Table.all.len]?*exec.table.Version = @splat(null),
+    /// Set while `columns` is built: a view that reads `columns` then
+    /// sees an empty one.
+    building_columns: bool = false,
+    /// Empty `columns` tables built while `columns` was being built.
+    extra: std.ArrayList(*exec.table.Version) = .empty,
+
+    /// An `information_schema` table of the catalog of `part`, built on
+    /// first use; `missing` for an unknown name.
+    fn systemTable(h: *Held, part: *Part, name: []const u8) error{OutOfMemory}!plan.binder.Lookup {
+        const t = introspection.Table.find(name) orelse return .missing;
+        const slot = &h.system[@backingInt(t)];
+        const version = slot.* orelse blk: {
+            const nested = t == .columns and h.building_columns;
+            if (t == .columns) h.building_columns = true;
+            defer if (t == .columns and !nested) {
+                h.building_columns = false;
+            };
+            const v = try introspection.build(h.gpa, h.arena, try h.source(), t, nested);
+            // A nested, empty one is not kept.
+            if (nested) {
+                try h.extra.append(h.arena, v);
+                break :blk v;
+            }
+            slot.* = v;
+            break :blk v;
+        };
+        const cols = t.columnList();
+        const columns = try h.arena.alloc(plan.binder.StoredColumn, cols.len);
+        for (columns, cols) |*o, c| o.* = .{ .name = c.name, .type = c.type, .not_null = false };
+        const defaults = try h.arena.alloc(?[]const u8, cols.len);
+        @memset(defaults, null);
+        return .{ .table = .{
+            .catalog = try h.arena.dupe(u8, part.catalog.name),
+            .schema = introspection.schema_name,
+            .name = @tagName(t),
+            .columns = columns,
+            .defaults = defaults,
+            .version = version,
+            .system = true,
+        } };
+    }
+
+    /// The catalogs as the statement sees them, the main one first.
+    fn source(h: *Held) error{OutOfMemory}!introspection.Source {
+        var list: std.ArrayList(introspection.CatalogView) = .empty;
+        const main = (try catalogPart(h.db, h.tx, catalog.catalog_name)).?;
+        try list.append(h.arena, .{ .name = main.catalog.name, .data_dir = h.db.dataDir(), .snapshot = main.work });
+        for (h.db.attached.items) |c| {
+            const p = try catalogPart(h.db, h.tx, c.name) orelse continue;
+            try list.append(h.arena, .{ .name = c.name, .data_dir = if (c.directory) |dir| dir.path else null, .snapshot = p.work });
+        }
+        return .{ .catalogs = list.items, .functions = &h.db.extensions.registry, .ctx = h, .view_columns = viewColumns };
+    }
+
+    /// A view's columns, by binding `SELECT * FROM` it; null when it does
+    /// not bind (design D3 of introspection).
+    fn viewColumns(ctx: *anyopaque, catalog_name: []const u8, schema: []const u8, view: []const u8) error{OutOfMemory}!?[]const plan.bound.Column {
+        const h: *Held = @ptrCast(@alignCast(ctx));
+        const env = h.env orelse return null;
+        const query_text = try std.fmt.allocPrint(h.arena, "SELECT * FROM {f}.{f}.{f}", .{ quoted(catalog_name), quoted(schema), quoted(view) });
+        var failure: sql.parser.Failure = .{};
+        const statement = sql.parser.parse(h.arena, query_text, &failure) catch |err| switch (err) {
+            error.SyntaxError => return null,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        var d: types.Diagnostic = .{ .arena = h.arena };
+        const p = plan.binder.bind(h.arena, env.*, query_text, statement, &d) catch |err| switch (err) {
+            error.Sql => return null,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        return p.query.columns;
+    }
 
     /// Resolves a name (design D3 of schemas-and-views, D4 of attach): a
     /// table, whose version is retained, or a view, whose text and column
@@ -585,6 +754,7 @@ const Held = struct {
         const h: *Held = @ptrCast(@alignCast(ctx));
         const target = switch (try resolveName(h.db, h.tx, name)) {
             .found => |f| f,
+            .system => |p| return h.systemTable(p, name.name),
             .no_catalog => return .no_catalog,
             .no_schema => return .no_schema,
             .ambiguous => return .ambiguous,
@@ -622,6 +792,8 @@ const Held = struct {
             e.version.release(h.gpa);
             e.table.release(h.gpa);
         }
+        for (h.system) |v| if (v) |version| version.release(h.gpa);
+        for (h.extra.items) |v| v.release(h.gpa);
     }
 };
 
@@ -630,6 +802,8 @@ const Target = struct { part: *Part, schema: *catalog.Schema };
 
 const Resolution = union(enum) {
     found: Target,
+    /// The catalog's `information_schema` (design D4 of introspection).
+    system: *Part,
     no_catalog,
     no_schema,
     ambiguous,
@@ -643,6 +817,24 @@ fn catalogPart(db: *Database, tx: *Transaction, name: []const u8) error{OutOfMem
     return try tx.part(c);
 }
 
+/// A name in double quotes, inner quotes doubled.
+fn quoted(name: []const u8) Quoted {
+    return .{ .name = name };
+}
+
+const Quoted = struct {
+    name: []const u8,
+
+    pub fn format(q: Quoted, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeByte('"');
+        for (q.name) |c| {
+            if (c == '"') try w.writeByte('"');
+            try w.writeByte(c);
+        }
+        try w.writeByte('"');
+    }
+};
+
 /// Where a table's or view's name points (design D4 of attach): `c.s.n`
 /// to catalog `c`; `x.n` to schema `x` of the default catalog, or else to
 /// catalog `x`'s `public` (both: ambiguous); `n` to the default catalog's
@@ -650,10 +842,12 @@ fn catalogPart(db: *Database, tx: *Transaction, name: []const u8) error{OutOfMem
 fn resolveName(db: *Database, tx: *Transaction, name: plan.binder.ObjectName) error{OutOfMemory}!Resolution {
     if (name.catalog) |c| {
         const p = try catalogPart(db, tx, c) orelse return .no_catalog;
+        if (name.schema) |sc| if (introspection.isSchema(sc)) return .{ .system = p };
         return .{ .found = .{ .part = p, .schema = p.work.schema(name.schema orelse catalog.default_schema) orelse return .no_schema } };
     }
     const default = try catalogPart(db, tx, name.default_catalog orelse catalog.catalog_name) orelse return .no_catalog;
     const x = name.schema orelse return .{ .found = .{ .part = default, .schema = default.work.schema(catalog.default_schema) orelse return .no_schema } };
+    if (introspection.isSchema(x)) return .{ .system = default };
     const in_default = default.work.schema(x);
     const is_catalog = tx.partNamed(x) != null or db.findCatalog(x) != null;
     if (in_default != null and is_catalog) return .ambiguous;
@@ -661,6 +855,12 @@ fn resolveName(db: *Database, tx: *Transaction, name: plan.binder.ObjectName) er
     if (!is_catalog) return .no_schema;
     const p = (try catalogPart(db, tx, x)).?;
     return .{ .found = .{ .part = p, .schema = p.work.schema(catalog.default_schema) orelse return .no_schema } };
+}
+
+/// The failure of naming a schema or catalog `information_schema` (design
+/// D4 of introspection).
+fn reserved(d: *types.Diagnostic) error{ Sql, OutOfMemory } {
+    return d.fail(.binding, "information_schema is reserved", .{});
 }
 
 fn noCatalog(d: *types.Diagnostic, name: []const u8) error{ Sql, OutOfMemory } {
@@ -805,6 +1005,7 @@ fn targetOf(db: *Database, tx: *Transaction, qn: sql.ast.QualifiedName, d: *type
     };
     return switch (try resolveName(db, tx, name)) {
         .found => |f| f,
+        .system => d.fail(.binding, "information_schema is read-only", .{}),
         .no_catalog => noCatalog(d, if (qn.catalog) |c| c.value else catalog.catalog_name),
         .no_schema => d.fail(.binding, "schema \"{s}\" does not exist", .{if (qn.schema) |sc| sc.value else catalog.default_schema}),
         .ambiguous => {
@@ -913,6 +1114,7 @@ fn dropObject(db: *Database, tx: *Transaction, name: sql.ast.QualifiedName, if_e
 /// `CREATE SCHEMA` (design D6 of schemas-and-views).
 fn createSchema(db: *Database, tx: *Transaction, cs: sql.ast.CreateSchema, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
     const catalog_name = if (cs.catalog) |c| c.value else catalog.catalog_name;
+    if (introspection.isSchema(cs.name.value)) return reserved(d);
     const part = try catalogPart(db, tx, catalog_name) orelse return noCatalog(d, catalog_name);
     if (part.work.schema(cs.name.value)) |existing| {
         if (cs.if_not_exists) return;
@@ -929,6 +1131,7 @@ fn createSchema(db: *Database, tx: *Transaction, cs: sql.ast.CreateSchema, d: *t
 /// schema with tables or views only with `CASCADE`.
 fn dropSchema(db: *Database, tx: *Transaction, ds: sql.ast.DropSchema, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
     const catalog_name = if (ds.catalog) |c| c.value else catalog.catalog_name;
+    if (introspection.isSchema(ds.name.value)) return reserved(d);
     const part = try catalogPart(db, tx, catalog_name) orelse {
         if (ds.if_exists) return;
         return noCatalog(d, catalog_name);
@@ -1100,6 +1303,34 @@ test "column names and types through the session API" {
     // GROUP BY: grouping and ordering by expressions; no rows keep their columns
     try expectColumns(&s, "SELECT x % 2, count(*) FROM (VALUES (1), (2), (3)) AS t(x) GROUP BY x % 2 ORDER BY x % 2", "x % 2 BIGINT | count(*) BIGINT");
     try expectColumns(&s, "SELECT x, count(*) FROM (VALUES (1)) AS t(x) WHERE x > 5 GROUP BY x", "x BIGINT | count(*) BIGINT");
+}
+
+test "introspection: version() and the columns of the listing statements (sql-admin spec)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    {
+        var outcome = try s.execute("SELECT version() AS v");
+        defer outcome.deinit();
+        var it = outcome.result.rows();
+        try testing.expect(it.next());
+        try testing.expectEqualStrings("scratchdb " ++ build_options.version, it.value(0).varchar);
+    }
+    try expectColumns(&s, "SHOW TABLES", "table_catalog VARCHAR | table_schema VARCHAR | table_name VARCHAR | table_type VARCHAR");
+    try expectColumns(&s, "SHOW SCHEMAS", "catalog_name VARCHAR | schema_name VARCHAR");
+    try expectColumns(&s, "SHOW DATABASES", "database_name VARCHAR | data_dir VARCHAR");
+    try expectColumns(&s, "DESCRIBE SELECT 1 AS x", "column_name VARCHAR | data_type VARCHAR | is_nullable VARCHAR");
+    try expectColumns(&s, "SELECT * FROM information_schema.columns", "table_catalog VARCHAR | table_schema VARCHAR | table_name VARCHAR | column_name VARCHAR | ordinal_position INTEGER | column_default VARCHAR | is_nullable VARCHAR | data_type VARCHAR");
+    // A view over `columns` is listed in `columns` itself (design D3).
+    var outcome = try s.execute("CREATE VIEW cv AS SELECT column_name FROM information_schema.columns");
+    outcome.deinit();
+    outcome = try s.execute("SELECT data_type FROM information_schema.columns WHERE table_name = 'cv'");
+    defer outcome.deinit();
+    var it = outcome.result.rows();
+    try testing.expect(it.next());
+    try testing.expectEqualStrings("VARCHAR", it.value(0).varchar);
+    try testing.expect(!it.next());
 }
 
 test "failures carry category, message and hint" {

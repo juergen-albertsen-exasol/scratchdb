@@ -144,7 +144,7 @@ category `io` and a message containing the path.
 
 #### Scenario: Describe a query
 - **WHEN** `DESCRIBE SELECT 1 AS x, 'a' || 'b' AS y` is executed
-- **THEN** the rows are `('x', 'INTEGER', 'YES')`, `('y', 'VARCHAR', 'YES')`
+- **THEN** the rows are `('x', 'BIGINT', 'YES')`, `('y', 'VARCHAR', 'YES')` (integer literals are `BIGINT`)
 
 #### Scenario: Describe an unknown table
 - **WHEN** `DESCRIBE no_such_table` is executed

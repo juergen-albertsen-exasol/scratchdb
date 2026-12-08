@@ -454,6 +454,43 @@ Hint: DROP SCHEMA sales CASCADE drops its tables and views too
 scratchdb> DROP SCHEMA sales CASCADE;
 ```
 
+What a database holds can be asked in SQL. `SHOW TABLES`, `SHOW SCHEMAS`
+and `SHOW DATABASES` list tables and views, schemas and catalogs (of every
+catalog, attached ones included). `DESCRIBE` lists the columns of a table,
+a view, a Parquet file, `read_parquet(...)` or a query, with their types
+and whether they may be NULL. The read-only schema `information_schema`
+has the tables `catalogs`, `schemata`, `tables`, `columns`, `views` and
+`routines` (every function name) for queries of their own. `version()`
+returns `scratchdb` and the version.
+
+```
+scratchdb> SHOW TABLES;
++---------------+--------------+------------+------------+
+| table_catalog | table_schema | table_name | table_type |
++---------------+--------------+------------+------------+
+| scratchdb     | sales        | big_orders | VIEW       |
+| scratchdb     | sales        | orders     | BASE TABLE |
++---------------+--------------+------------+------------+
+
+scratchdb> DESCRIBE sales.orders;
++-------------+---------------+-------------+
+| column_name | data_type     | is_nullable |
++-------------+---------------+-------------+
+| id          | INTEGER       | NO          |
+| amount      | DECIMAL(10,2) | YES         |
++-------------+---------------+-------------+
+
+scratchdb> SELECT table_name, column_name, data_type FROM information_schema.columns
+     -> WHERE table_schema = 'sales' ORDER BY table_name, ordinal_position;
++------------+-------------+---------------+
+| table_name | column_name | data_type     |
++------------+-------------+---------------+
+| big_orders | id          | INTEGER       |
+| orders     | id          | INTEGER       |
+| orders     | amount      | DECIMAL(10,2) |
++------------+-------------+---------------+
+```
+
 Transactions group statements: `BEGIN` (or `START TRANSACTION`) opens
 one, `COMMIT` (or `END`) makes all its changes visible to other sessions
 at once, and `ROLLBACK` (or `ABORT`) discards them; outside a transaction

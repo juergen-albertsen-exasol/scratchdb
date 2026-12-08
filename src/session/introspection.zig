@@ -1,0 +1,244 @@
+//! The tables of `information_schema` (sql-admin spec, "information_schema";
+//! design D1 to D3 of introspection): built for a statement from the
+//! snapshots it sees, as an `exec.table.Version` of fresh segments that the
+//! statement scans like any table's rows.
+const std = @import("std");
+const types = @import("../types.zig");
+const plan = @import("../plan.zig");
+const exec = @import("../exec.zig");
+const catalog = exec.catalog;
+const Segment = exec.table.Segment;
+const Version = exec.table.Version;
+const SqlType = types.SqlType;
+const Value = types.Value;
+const functions = plan.functions;
+
+/// The schema's name, matched ASCII case-insensitively.
+pub const schema_name = "information_schema";
+
+pub fn isSchema(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, schema_name);
+}
+
+pub const Table = enum {
+    catalogs,
+    schemata,
+    tables,
+    columns,
+    views,
+    routines,
+
+    /// The table `name` names, case-insensitively.
+    pub fn find(name: []const u8) ?Table {
+        inline for (all) |t| {
+            if (std.ascii.eqlIgnoreCase(name, @tagName(t))) return t;
+        }
+        return null;
+    }
+
+    /// In the order `information_schema.tables` lists them (by name).
+    pub const all = [_]Table{ .catalogs, .columns, .routines, .schemata, .tables, .views };
+
+    pub fn columnList(t: Table) []const Column {
+        return switch (t) {
+            .catalogs => &catalogs_columns,
+            .schemata => &schemata_columns,
+            .tables => &tables_columns,
+            .columns => &columns_columns,
+            .views => &views_columns,
+            .routines => &routines_columns,
+        };
+    }
+};
+
+pub const Column = struct { name: []const u8, type: SqlType };
+
+fn vc(name: []const u8) Column {
+    return .{ .name = name, .type = .varchar };
+}
+
+const catalogs_columns = [_]Column{ vc("catalog_name"), vc("data_dir") };
+const schemata_columns = [_]Column{ vc("catalog_name"), vc("schema_name") };
+const tables_columns = [_]Column{ vc("table_catalog"), vc("table_schema"), vc("table_name"), vc("table_type") };
+const columns_columns = [_]Column{ vc("table_catalog"), vc("table_schema"), vc("table_name"), vc("column_name"), .{ .name = "ordinal_position", .type = .integer }, vc("column_default"), vc("is_nullable"), vc("data_type") };
+const views_columns = [_]Column{ vc("table_catalog"), vc("table_schema"), vc("table_name"), vc("view_definition") };
+const routines_columns = [_]Column{ vc("routine_name"), vc("routine_type"), vc("function_type"), vc("extension") };
+
+/// A catalog as the statement sees it.
+pub const CatalogView = struct {
+    name: []const u8,
+    data_dir: ?[]const u8,
+    snapshot: *const catalog.Snapshot,
+};
+
+/// What the tables are built from.
+pub const Source = struct {
+    /// In `SHOW DATABASES` order: the main catalog first.
+    catalogs: []const CatalogView,
+    functions: *const functions.Registry,
+    ctx: *anyopaque,
+    /// A view's columns, bound now; null when its query no longer binds
+    /// (design D3).
+    view_columns: *const fn (ctx: *anyopaque, catalog_name: []const u8, schema: []const u8, view: []const u8) error{OutOfMemory}!?[]const plan.bound.Column,
+};
+
+/// Rows appended into segments of `batch_size` rows.
+const Rows = struct {
+    gpa: std.mem.Allocator,
+    column_types: []const SqlType,
+    segments: std.ArrayList(*Segment) = .empty,
+
+    fn add(r: *Rows, values: []const Value) error{OutOfMemory}!void {
+        if (r.segments.items.len == 0 or r.segments.items[r.segments.items.len - 1].full()) {
+            try r.segments.ensureUnusedCapacity(r.gpa, 1);
+            r.segments.appendAssumeCapacity(try Segment.create(r.gpa, r.column_types));
+        }
+        const s = r.segments.items[r.segments.items.len - 1];
+        const a = s.arena.allocator();
+        for (s.columns, values) |*c, v| try c.set(a, s.len, v);
+        s.len += 1;
+        for (s.columns) |*c| c.len = s.len;
+    }
+
+    /// Hands the segments to a new version.
+    fn finish(r: *Rows) error{OutOfMemory}!*Version {
+        const v = try Version.create(r.gpa, r.segments.items);
+        r.segments.deinit(r.gpa);
+        r.segments = .empty;
+        return v;
+    }
+
+    fn deinit(r: *Rows) void {
+        for (r.segments.items) |s| s.release(r.gpa);
+        r.segments.deinit(r.gpa);
+    }
+};
+
+fn text(s: []const u8) Value {
+    return .{ .varchar = s };
+}
+
+fn optionalText(s: ?[]const u8) Value {
+    return if (s) |t| .{ .varchar = t } else .null;
+}
+
+/// The rows of `t`; `empty` builds none (a `columns` table asked for while
+/// one is being built, design D3). `a` holds temporary text.
+pub fn build(gpa: std.mem.Allocator, a: std.mem.Allocator, src: Source, t: Table, empty: bool) error{OutOfMemory}!*Version {
+    const cols = t.columnList();
+    const column_types = try a.alloc(SqlType, cols.len);
+    for (column_types, cols) |*o, c| o.* = c.type;
+    var rows: Rows = .{ .gpa = gpa, .column_types = column_types };
+    defer rows.deinit();
+    if (!empty) switch (t) {
+        .catalogs => for (src.catalogs) |c| try rows.add(&.{ text(c.name), optionalText(c.data_dir) }),
+        .schemata => for (src.catalogs) |c| {
+            for (c.snapshot.schemas) |s| try rows.add(&.{ text(c.name), text(s.name) });
+            try rows.add(&.{ text(c.name), text(schema_name) });
+        },
+        .tables => for (src.catalogs) |c| {
+            for (c.snapshot.schemas) |s| {
+                for (try sortedEntries(a, s)) |e| {
+                    try rows.add(&.{ text(c.name), text(s.name), text(e.name()), text(if (e == .table) "BASE TABLE" else "VIEW") });
+                }
+            }
+            for (Table.all) |it| try rows.add(&.{ text(c.name), text(schema_name), text(@tagName(it)), text("VIEW") });
+        },
+        .views => for (src.catalogs) |c| {
+            for (c.snapshot.schemas) |s| {
+                for (try sortedEntries(a, s)) |e| {
+                    if (e == .view) try rows.add(&.{ text(c.name), text(s.name), text(e.name()), text(e.view.text) });
+                }
+            }
+        },
+        .columns => for (src.catalogs) |c| {
+            for (c.snapshot.schemas) |s| {
+                for (try sortedEntries(a, s)) |e| switch (e) {
+                    .table => |te| for (te.table.columns, te.table.defaults, 0..) |col, default, i| {
+                        try rows.add(&.{ text(c.name), text(s.name), text(e.name()), text(col.name), .{ .int = @intCast(i + 1) }, optionalText(default), text(if (col.not_null) "NO" else "YES"), text(try typeName(a, col.type)) });
+                    },
+                    .view => |v| {
+                        const view_cols = try src.view_columns(src.ctx, c.name, s.name, v.name) orelse continue;
+                        for (view_cols, 0..) |col, i| {
+                            try rows.add(&.{ text(c.name), text(s.name), text(v.name), text(col.name), .{ .int = @intCast(i + 1) }, .null, text("YES"), text(try typeName(a, col.type)) });
+                        }
+                    },
+                };
+            }
+            for (Table.all) |it| {
+                for (it.columnList(), 0..) |col, i| {
+                    try rows.add(&.{ text(c.name), text(schema_name), text(@tagName(it)), text(col.name), .{ .int = @intCast(i + 1) }, .null, text("YES"), text(try typeName(a, col.type)) });
+                }
+            }
+        },
+        .routines => for (try routineList(a, src.functions)) |r| {
+            try rows.add(&.{ text(r.name), text("FUNCTION"), text(r.kind), optionalText(r.extension) });
+        },
+    };
+    return rows.finish();
+}
+
+/// A type's SQL name (`DECIMAL(10,2)`).
+pub fn typeName(a: std.mem.Allocator, t: SqlType) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(a, "{f}", .{t});
+}
+
+fn sortedEntries(a: std.mem.Allocator, s: *const catalog.Schema) error{OutOfMemory}![]catalog.Entry {
+    const entries = try a.dupe(catalog.Entry, s.entries);
+    std.mem.sort(catalog.Entry, entries, {}, struct {
+        fn less(_: void, x: catalog.Entry, y: catalog.Entry) bool {
+            return std.mem.order(u8, x.name(), y.name()) == .lt;
+        }
+    }.less);
+    return entries;
+}
+
+const Routine = struct { name: []const u8, kind: []const u8, extension: ?[]const u8 };
+
+/// Every function name with its kind, by name then kind.
+fn routineList(a: std.mem.Allocator, registry: *const functions.Registry) error{OutOfMemory}![]Routine {
+    var list: std.ArrayList(Routine) = .empty;
+    const groups = .{
+        .{ "scalar", &functions.scalar_names },
+        .{ "aggregate", &functions.aggregate_names },
+        .{ "table", &functions.table_names },
+        .{ "window", &functions.window_names },
+    };
+    inline for (groups) |g| {
+        for (g[1]) |n| try list.append(a, .{ .name = n, .kind = g[0], .extension = null });
+    }
+    for (registry.functions.items) |f| {
+        try list.append(a, .{ .name = f.name, .kind = if (f.kind == .aggregate) "aggregate" else "scalar", .extension = f.path });
+    }
+    std.mem.sort(Routine, list.items, {}, struct {
+        fn less(_: void, x: Routine, y: Routine) bool {
+            return switch (std.mem.order(u8, x.name, y.name)) {
+                .lt => true,
+                .gt => false,
+                .eq => std.mem.order(u8, x.kind, y.kind) == .lt,
+            };
+        }
+    }.less);
+    return list.items;
+}
+
+const testing = std.testing;
+
+test "table names" {
+    try testing.expectEqual(Table.columns, Table.find("COLUMNS").?);
+    try testing.expect(Table.find("nope") == null);
+    try testing.expect(isSchema("Information_Schema"));
+}
+
+test "routines list built-in functions by name, once per kind" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const registry: functions.Registry = .{};
+    const list = try routineList(arena.allocator(), &registry);
+    var unnest_kinds: usize = 0;
+    for (list, 0..) |r, i| {
+        if (i > 0) try testing.expect(std.mem.order(u8, list[i - 1].name, r.name) != .gt);
+        if (std.mem.eql(u8, r.name, "unnest")) unnest_kinds += 1;
+    }
+    try testing.expectEqual(1, unnest_kinds);
+}

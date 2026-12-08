@@ -280,7 +280,7 @@ src/fs/               # file access: positional reads of byte ranges, glob match
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
 src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes and rows, replay at startup, checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
-src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator, transactions, extension loader, settings (SET/SHOW/RESET), the operating system's time zone (imports: all above)
+src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator, transactions, extension loader, settings (SET/SHOW/RESET), the tables of `information_schema`, the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
@@ -516,8 +516,7 @@ implements each, are in `known_labels` (`src/slt/runner.zig`); an unknown
 label fails the run. A change that implements a feature adds its label to
 `SessionEngine.supported` (`src/slt.zig`). Remove the `onlyif` lines once a
 label is supported. Labels: `order_by`, `limit` (step 4.1);
-`aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5.1); `types` (lists and series, steps 11.1 and 11.2: supported; no record carries it any more); `settings`,
-`introspection` (step 12); `tables` (step 8.1); `schemas`, `views` (step 8.2); `copy` (step 9);
+`aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5.1); `types` (lists and series, steps 11.1 and 11.2: supported; no record carries it any more); `settings` (step 12.2); `introspection` (step 12.1: supported; no record carries it any more); `tables` (step 8.1); `schemas`, `views` (step 8.2); `copy` (step 9);
 `memory_limit` (step 13); `server` (step 16).
 
 **Fixtures:** keep files in `testdata/` small (KBs, not MBs). Parquet
@@ -1537,6 +1536,23 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    plan. `Dml` kind `merge` reads the action (`drops`: deleted positions
    left out of the rewrite) and fails on a repeated position;
    `session.upsertRows` runs it as an upsert without `checkNewKeys`.
+20. Introspection (`sql-admin`, change `introspection`): `resolveName`
+   turns the schema name `information_schema` (in any catalog; checked
+   before user schemas) into `Resolution.system`, and `Held.systemTable`
+   builds the named table once per statement (`session/introspection.zig`:
+   rows from every catalog's working snapshot, appended into fresh
+   segments of a `Version` that `Held.release` frees) and returns it as a
+   `TableInfo` with `system` set, which `Binder.readOnly` refuses as a
+   write target; `targetOf` refuses DDL there, `createSchema`,
+   `dropSchema` and `attach` the name. `columns` binds `SELECT * FROM`
+   each view through `Held.env`; a `columns` reference while `columns` is
+   being built gets an empty one (`building_columns`), so a view over
+   `columns` does not recurse. `SHOW TABLES`/`SCHEMAS`/`DATABASES`
+   (`ast.ShowList`) run fixed query texts through `runInTransaction`;
+   `DESCRIBE` (`ast.Describe`: a query, a `FROM` item parsed as `SELECT *
+   FROM` it) binds the query and lists `p.query.columns`, `is_nullable`
+   from `bound.TableScan.not_null` or the Parquet files' repetition
+   (`session.notNull`). `version()` folds `Env.version`.
 
 Pitfalls:
 

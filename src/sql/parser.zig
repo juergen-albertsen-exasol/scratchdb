@@ -71,12 +71,12 @@ const reserved = [_][]const u8{
 /// Statements and clauses later roadmap steps add; reported as "not
 /// supported yet" rather than as a bare syntax error.
 const later_statements = [_][]const u8{
-    "create", "insert", "drop", "alter", "describe", "explain",
+    "create", "insert", "drop", "alter", "explain",
 };
 /// Words that open a transaction option after `BEGIN`/`START TRANSACTION`.
 const transaction_options = [_][]const u8{ "isolation", "read", "deferrable", "not" };
 /// Words after `SHOW` that a later step gives a meaning (step 12).
-const later_show = [_][]const u8{ "all", "tables", "databases", "schemas", "columns", "functions", "views", "create" };
+const later_show = [_][]const u8{ "all", "columns", "functions", "views", "create" };
 const set_operators = [_][]const u8{ "union", "intersect", "except" };
 
 fn isOneOf(word: []const u8, list: []const []const u8) bool {
@@ -196,7 +196,16 @@ const Parser = struct {
         if (p.isKeyword(first, "attach")) return .{ .attach = try p.attach() };
         if (p.isKeyword(first, "detach")) return .{ .detach = try p.detach() };
         if (p.isKeyword(first, "set")) return .{ .set = try p.set() };
-        if (p.isKeyword(first, "show")) return .{ .show = try p.settingStatement() };
+        if (p.isKeyword(first, "show")) {
+            if (p.showList()) |kind| {
+                _ = p.advance();
+                _ = p.advance();
+                if (p.peek().kind != .eof) return p.unexpected();
+                return .{ .show_list = .{ .kind = kind, .span = .{ .start = first.start, .end = p.previousEnd() } } };
+            }
+            return .{ .show = try p.settingStatement() };
+        }
+        if (p.isKeyword(first, "describe")) return .{ .describe = try p.describe() };
         if (p.isKeyword(first, "reset")) return .{ .reset = try p.settingStatement() };
         const q = try p.query();
         if (p.peek().kind != .eof) return p.unexpected();
@@ -277,6 +286,38 @@ const Parser = struct {
         const value: ast.Set.Value = if (p.eatKeyword("default")) .default else .{ .expr = try p.expr(0) };
         if (p.peek().kind != .eof) return p.unexpected();
         return .{ .name = setting, .value = value, .global = global, .span = .{ .start = first.start, .end = p.previousEnd() } };
+    }
+
+    /// The listing `SHOW` names, if the word after it is `TABLES`,
+    /// `SCHEMAS` or `DATABASES` (design D5 of introspection).
+    fn showList(p: *const Parser) ?ast.ShowList.Kind {
+        const next = p.peekAt(1);
+        if (next.kind != .identifier) return null;
+        const word = next.text(p.source);
+        if (std.ascii.eqlIgnoreCase(word, "tables")) return .tables;
+        if (std.ascii.eqlIgnoreCase(word, "schemas")) return .schemas;
+        if (std.ascii.eqlIgnoreCase(word, "databases")) return .databases;
+        return null;
+    }
+
+    /// `DESCRIBE query` or `DESCRIBE from_item`, the latter as `SELECT *
+    /// FROM from_item` (design D6 of introspection).
+    fn describe(p: *Parser) Error!ast.Describe {
+        const first = p.advance();
+        const q = try p.arena.create(ast.Query);
+        if (p.queryAhead(0) or p.peek().kind == .lparen) {
+            q.* = try p.query();
+        } else {
+            if (p.peek().kind == .eof) return p.unexpected();
+            const ref = try p.tableRef();
+            const from = try p.arena.alloc(ast.FromItem, 1);
+            from[0] = .{ .table = ref };
+            const items = try p.arena.alloc(ast.SelectItem, 1);
+            items[0] = .{ .star = .{ .span = ref.span } };
+            q.* = .{ .body = .{ .select = .{ .items = items, .from = from, .where = null, .span = ref.span } } };
+        }
+        if (p.peek().kind != .eof) return p.unexpected();
+        return .{ .query = q, .span = .{ .start = first.start, .end = p.previousEnd() } };
     }
 
     /// `SHOW name` or `RESET name`.
@@ -3001,7 +3042,7 @@ test "SET, SHOW and RESET" {
     try testing.expectEqualStrings("TimeZone", (try parse(arena, "SHOW TimeZone", &failure)).show.name);
     try testing.expectEqualStrings("timezone", (try parse(arena, "RESET timezone", &failure)).reset.name);
     try expectSyntaxError("SHOW ALL", "SHOW ALL is not supported yet");
-    try expectSyntaxError("SHOW TABLES", "SHOW TABLES is not supported yet");
+    try expectSyntaxError("SHOW COLUMNS", "SHOW COLUMNS is not supported yet");
     try expectSyntaxError("SET GLOBAL memory_limit = '1GiB'", "SET GLOBAL statements are not supported yet");
     try expectSyntaxError("SET TimeZone 'UTC'", "syntax error at or near \"'UTC'\"");
     try expectSyntaxError("SET TimeZone = 'UTC' x", "syntax error at or near \"x\"");
@@ -3533,6 +3574,35 @@ test "GROUP BY, HAVING and DISTINCT or ALL in calls" {
     try expectSyntaxError("SELECT x FROM t GROUP x", "syntax error at or near \"GROUP\"");
     try expectSyntaxError("SELECT x FROM t GROUP BY", "syntax error at end of input");
     try expectSyntaxError("SELECT x FROM t HAVING", "syntax error at end of input");
+}
+
+test "SHOW TABLES, SCHEMAS, DATABASES and DESCRIBE" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var failure: Failure = .{};
+    try testing.expectEqual(ast.ShowList.Kind.tables, (try parse(arena, "SHOW TABLES", &failure)).show_list.kind);
+    try testing.expectEqual(ast.ShowList.Kind.schemas, (try parse(arena, "show schemas", &failure)).show_list.kind);
+    try testing.expectEqual(ast.ShowList.Kind.databases, (try parse(arena, "Show Databases", &failure)).show_list.kind);
+    try expectSyntaxError("SHOW TABLES x", "syntax error at or near \"x\"");
+    // A quoted name is a setting.
+    try testing.expectEqualStrings("tables", (try parse(arena, "SHOW \"tables\"", &failure)).show.name);
+    {
+        const q = (try parse(arena, "DESCRIBE s.t", &failure)).describe.query;
+        const from = q.body.select.from[0].table;
+        try testing.expectEqualStrings("t", from.kind.table.name.value);
+        try testing.expect(q.body.select.items[0] == .star);
+    }
+    try testing.expectEqualStrings("x.parquet", (try parse(arena, "DESCRIBE 'x.parquet'", &failure)).describe.query.body.select.from[0].table.kind.path);
+    try testing.expect((try parse(arena, "describe read_parquet('a')", &failure)).describe.query.body.select.from[0].table.kind == .function);
+    try testing.expect((try parse(arena, "DESCRIBE SELECT 1", &failure)).describe.query.body == .select);
+    try testing.expect((try parse(arena, "DESCRIBE VALUES (1)", &failure)).describe.query.body == .values);
+    try testing.expect((try parse(arena, "DESCRIBE (SELECT 1)", &failure)).describe.query.body == .select);
+    try expectSyntaxError("DESCRIBE", "syntax error at end of input");
+    try expectSyntaxError("DESCRIBE t u v", "syntax error at or near \"v\"");
+    // `describe` is not reserved.
+    const s = try parseSelect(arena, "SELECT describe FROM (VALUES (1)) AS t(describe)");
+    try testing.expectEqualStrings("describe", s.items[0].expr.expr.kind.column.name.value);
 }
 
 test "CHECKPOINT statements" {

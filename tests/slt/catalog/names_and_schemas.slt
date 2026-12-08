@@ -13,7 +13,6 @@ SELECT a FROM scratchdb.public.t
 1
 
 # Scenario: Listed in information_schema.tables
-onlyif introspection
 query TTTT
 SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables WHERE table_name = 't'
 ----

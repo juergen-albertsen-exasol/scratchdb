@@ -545,6 +545,22 @@ pub const SettingName = struct {
     span: Span,
 };
 
+/// `SHOW TABLES`, `SHOW SCHEMAS`, `SHOW DATABASES` (design D5 of
+/// introspection): run as queries over `information_schema`.
+pub const ShowList = struct {
+    kind: Kind,
+    span: Span,
+
+    pub const Kind = enum { tables, schemas, databases };
+};
+
+/// `DESCRIBE <from item | query>` (design D6 of introspection): a `FROM`
+/// item is parsed as the query `SELECT * FROM <item>`.
+pub const Describe = struct {
+    query: *const Query,
+    span: Span,
+};
+
 /// One column of `CREATE TABLE name (...)` (design D1 of in-memory-tables).
 pub const ColumnDef = struct {
     name: Name,
@@ -735,6 +751,8 @@ pub const Statement = union(enum) {
     detach: Detach,
     set: Set,
     show: SettingName,
+    show_list: ShowList,
+    describe: Describe,
     reset: SettingName,
     create_table: CreateTable,
     insert: Insert,

@@ -31,7 +31,7 @@ pub const scalar_names = [_][]const u8{
     "list_min",              "list_max",         "list_avg",            "list_count",        "struct_pack",                  "row",                        "struct_extract",
     "map",                   "map_from_entries", "map_extract_value",   "map_contains",      "map_keys",                     "map_values",                 "map_entries",
     "array_value",           "array_distance",   "array_inner_product", "array_dot_product", "array_negative_inner_product", "array_negative_dot_product", "array_cosine_similarity",
-    "array_cosine_distance",
+    "array_cosine_distance", "version",
 };
 /// Built-in aggregate functions.
 pub const aggregate_names = [_][]const u8{ "count", "sum", "avg", "min", "max", "grouping", "stddev_samp", "stddev", "stddev_pop", "var_samp", "variance", "var_pop", "bool_and", "bool_or", "string_agg", "percentile_cont", "percentile_disc", "median", "array_agg", "list" };

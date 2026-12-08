@@ -127,7 +127,7 @@ flowchart TD
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
 | `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`, table functions and the select-list `unnest` expansion), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (`dml.zig`: row positions, new rows, the next version), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, rows appended to the Parquet writer) | SQL text, sessions |
 | `storage` | The data directory (`directory.zig`: setting it up in a safe order, the `flock` on `scratchdb.lock`, the format marker), the write-ahead log (`log.zig`: framing, appending with `fsync`, cutting back a failed write, reading records and telling a torn tail from damage), the difference between two snapshots (`changes.zig`), the encoding of types, definitions and row chunks (`encoding.zig`), replay into a snapshot at startup (`replay.zig`), checkpoints (`checkpoint.zig`: writing and restoring the catalog), the catalog file (`catalog_file.zig`) and tables as Iceberg tables (`tables.zig`: writing new rows as a data file and a version, loading them back, settling interrupted checkpoints) | SQL, sessions, plans (snapshots and tables come from `exec`, Iceberg tables from `iceberg`) |
-| `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` (`settings.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
+| `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` (`settings.zig`); the tables of `information_schema`, built per statement (`introspection.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode (the only platform code there) | engine internals |
 | `extension` | The C boundary to extensions (`abi`: function table, Arrow C Data Interface) and the Zig wrapper extension authors use | the engine (a leaf like `types`) |
 | `slt` | The `.slt` parser, a small regex matcher for error expectations, the runner | engine internals (uses the public `scratchdb` module) |
@@ -212,7 +212,8 @@ sequenceDiagram
   byte span of its text, so column names and error messages quote the SQL
   as written. The statement kinds are queries, `CREATE TABLE`, `INSERT`,
   `DELETE`, `UPDATE`, `DROP TABLE`, `CREATE VIEW`, `DROP VIEW`, `CREATE SCHEMA`, `DROP
-  SCHEMA`, `COPY ... TO`, `LOAD`, `SET`, `SHOW` and `RESET` of a setting, and the
+  SCHEMA`, `COPY ... TO`, `LOAD`, `SET`, `SHOW` and `RESET` of a setting,
+  `SHOW TABLES`/`SCHEMAS`/`DATABASES`, `DESCRIBE`, and the
   transaction statements (`BEGIN`, `COMMIT`, `ROLLBACK` and their
   synonyms). Table and
   view names take up to three parts (`catalog.schema.name`), column
@@ -224,6 +225,15 @@ sequenceDiagram
   statement starts) and the session's zone; both travel with it (binder `Env`, pipeline
   `Env`, `eval.Context`, the `Result`), so every part of a statement sees
   one instant and one zone, and clock functions are folded at bind time.
+- **Introspection** (`src/session/introspection.zig`): a name in the
+  schema `information_schema` resolves to a table built for the
+  statement from the snapshots it sees (every catalog's schemas, tables,
+  views, columns, and the function names), as a `Version` of fresh
+  segments that the binder gets like any table's (`TableInfo.system`
+  refuses writes). The columns of views come from binding `SELECT * FROM`
+  each view. `SHOW TABLES`, `SHOW SCHEMAS` and `SHOW DATABASES` run fixed
+  queries over these tables; `DESCRIBE x` binds `SELECT * FROM x` (or the
+  query) and lists the plan's output columns.
 - **Bind** (`src/plan/`): resolves names, types every expression, inserts
   explicit `cast` nodes, names the output columns, expands Parquet paths
   and globs into file sets (reading only footers), binds joins, set
@@ -848,7 +858,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 12 | Settings and introspection | more settings in `session/settings.zig` (`SET GLOBAL`, `SHOW ALL`), system table functions, through `session` |
+| 12.2–12.3 | Settings, config file | more settings in `session/settings.zig` (`SET GLOBAL`, `SHOW ALL`, a settings table in `information_schema`), a TOML reader for the config file, through `session` and `cli` |
 | 13–14 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
 | 15 | Parallel execution | threads run whole pipelines over chunks (morsels) of a source (a table's segments are natural morsels); the operators that collect their input keep per-thread state and merge it; the catalog, registries and the accounting allocator are shared by threads |
 | 16 | Flight SQL | a second interface over `session`; batches leave in Arrow layout; streaming results |

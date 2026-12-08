@@ -44,6 +44,9 @@ pub const Env = struct {
     settings: ?Settings = null,
     /// The database's catalog; without it every table name is unknown.
     tables: ?Tables = null,
+    /// The package version, which `version()` returns after `scratchdb `
+    /// (design D7 of introspection).
+    version: []const u8 = "",
 
     /// Looks a table or view up by its (qualified) name, case-insensitively
     /// (design D3 of schemas-and-views). A table found is held for the
@@ -136,6 +139,9 @@ pub const TableInfo = struct {
     version: *anyopaque,
     /// `PRIMARY KEY` and `UNIQUE` keys, in the table's order.
     keys: []const TableDef.Key = &.{},
+    /// A table of `information_schema`, built for the statement: never
+    /// written (design D4 of introspection).
+    system: bool = false,
 };
 
 /// `CREATE TABLE`, checked (design D4 of in-memory-tables).
@@ -409,7 +415,7 @@ pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast
             // schemas-and-views).
             break :blk .{ .query = top, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = b.text };
         },
-        .load, .checkpoint, .attach, .detach, .set, .show, .reset, .create_table, .insert, .delete, .update, .merge, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction, .copy => d.fail(.internal, "not a query", .{}),
+        .load, .checkpoint, .attach, .detach, .set, .show, .show_list, .describe, .reset, .create_table, .insert, .delete, .update, .merge, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction, .copy => d.fail(.internal, "not a query", .{}),
     };
 }
 
@@ -1381,6 +1387,12 @@ const Binder = struct {
         }) };
     }
 
+    /// The failure of a write into `information_schema` (design D4 of
+    /// introspection).
+    fn readOnly(b: *Binder) Error {
+        return b.d.fail(.binding, "information_schema is read-only", .{});
+    }
+
     fn plan(b: *Binder, q: bound.Query) Error!bound.Plan {
         return .{ .query = q, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = b.text };
     }
@@ -1391,6 +1403,7 @@ const Binder = struct {
             .view => return b.d.failHint(.binding, "\"{s}\" is a view", .{try qualifiedText(b.arena, ins.table)}, "INSERT writes into tables only", .{}),
             else => |r| return b.lookupError(ins.table, r),
         };
+        if (info.system) return b.readOnly();
         const width = info.columns.len;
         const position = try b.columnPositions(info, ins.columns);
         const given = if (ins.columns.len == 0) width else ins.columns.len;
@@ -1675,6 +1688,7 @@ const Binder = struct {
             .view => return b.d.failHint(.binding, "\"{s}\" is a view", .{try qualifiedText(b.arena, m.table)}, "MERGE changes tables only", .{}),
             else => |r| return b.lookupError(m.table, r),
         };
+        if (info.system) return b.readOnly();
         const width = info.columns.len;
         var not_matched = false;
         var by_source = false;
@@ -1835,6 +1849,7 @@ const Binder = struct {
             .view => return b.d.failHint(.binding, "\"{s}\" is a view", .{try qualifiedText(b.arena, target)}, "{s} changes tables only", .{statement}),
             else => |r| return b.lookupError(target, r),
         };
+        if (info.system) return b.readOnly();
         const width = info.columns.len;
         // Per table column: its assignment, if any.
         const assignment = try b.assignmentsOf(info, set orelse &.{});
@@ -3283,7 +3298,9 @@ const Binder = struct {
                     const found = try b.lookup(qn);
                     switch (found) {
                         .table => |info| {
-                            source = .{ .table = .{ .version = info.version, .positions = b.positions_target } };
+                            const not_null = try b.arena.alloc(bool, info.columns.len);
+                            for (not_null, info.columns) |*o, c| o.* = c.not_null;
+                            source = .{ .table = .{ .version = info.version, .positions = b.positions_target, .not_null = not_null } };
                             for (info.columns) |c| {
                                 try names.append(b.arena, c.name);
                                 try column_types.append(b.arena, c.type);
@@ -5298,6 +5315,7 @@ const Binder = struct {
             .{ .name = "array_negative_dot_product", .f = .vector_distance, .min = 2, .max = 2 },
             .{ .name = "array_cosine_similarity", .f = .vector_distance, .min = 2, .max = 2 },
             .{ .name = "array_cosine_distance", .f = .vector_distance, .min = 2, .max = 2 },
+            .{ .name = "version", .f = null, .min = 0, .max = 0 },
         };
         comptime {
             // One list of built-in names: extensions may not take them.
@@ -5332,6 +5350,7 @@ const Binder = struct {
             if (std.mem.eql(u8, k.name, "now")) return b.constant(.timestamptz, .{ .int = b.env.now }, span);
             if (std.mem.eql(u8, k.name, "current_setting")) return b.currentSetting(args[0], span);
             if (std.mem.eql(u8, k.name, "pi")) return b.constant(.double, .{ .double = std.math.pi }, span);
+            if (std.mem.eql(u8, k.name, "version")) return b.constant(.varchar, .{ .varchar = try std.fmt.allocPrint(b.arena, "scratchdb {s}", .{b.env.version}) }, span);
             if (std.mem.eql(u8, k.name, "mod")) return b.arith(.mod, args[0], args[1], span);
             if (std.mem.eql(u8, k.name, "date_add")) return b.arith(.add, args[0], args[1], span);
             if (std.mem.eql(u8, k.name, "epoch")) {

@@ -11,7 +11,6 @@ SELECT typeof(id), typeof(name), typeof(age), count(*) OVER () FROM people LIMIT
 ----
 INTEGER VARCHAR INTEGER 3
 
-onlyif introspection
 query TT
 SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'people' ORDER BY ordinal_position
 ----

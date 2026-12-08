@@ -74,12 +74,11 @@ SELECT "id + 1", "upper(name)" FROM '$__TEST_DIR__/named.parquet'
 ----
 2 ALICE
 
-onlyif introspection
-query TT
-SELECT column_name, column_type FROM (DESCRIBE '$__TEST_DIR__/named.parquet')
+query TTT
+DESCRIBE '$__TEST_DIR__/named.parquet'
 ----
-id + 1 BIGINT
-upper(name) VARCHAR
+id + 1 BIGINT YES
+upper(name) VARCHAR YES
 
 # Column types are preserved in Parquet
 query I
@@ -92,13 +91,12 @@ SELECT typeof(b), typeof(d), typeof(m) FROM '$__TEST_DIR__/types.parquet'
 ----
 BIGINT DATE DECIMAL(10,2)
 
-onlyif introspection
-query TT
-SELECT column_name, column_type FROM (DESCRIBE '$__TEST_DIR__/types.parquet')
+query TTT
+DESCRIBE '$__TEST_DIR__/types.parquet'
 ----
-b BIGINT
-d DATE
-m DECIMAL(10,2)
+b BIGINT YES
+d DATE YES
+m DECIMAL(10,2) YES
 
 # Empty result
 query I

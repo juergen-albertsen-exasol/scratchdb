@@ -1,0 +1,76 @@
+# spec: openspec/specs/catalog/spec.md — Tables, views and columns in information_schema
+
+# Scenario: Listed in information_schema.tables
+statement ok
+CREATE TABLE t (a INTEGER)
+
+query TTTT
+SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables WHERE table_name = 't'
+----
+scratchdb public t BASE TABLE
+
+# Scenario: View metadata
+statement ok
+CREATE VIEW v AS SELECT a, a * 2 FROM t
+
+query TTT
+DESCRIBE v
+----
+a INTEGER YES
+a * 2 BIGINT YES
+
+query T
+SELECT table_type FROM information_schema.tables WHERE table_name = 'v'
+----
+VIEW
+
+# Scenario: Columns of a table
+statement ok
+CREATE TABLE items (id INTEGER NOT NULL, name VARCHAR, price DECIMAL(10,2))
+
+query TTT
+SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_name = 'items' ORDER BY ordinal_position
+----
+id INTEGER NO
+name VARCHAR YES
+price DECIMAL(10,2) YES
+
+# Scenario: Columns of a view and defaults
+statement ok
+CREATE TABLE d (a INTEGER DEFAULT 1 + 1, b VARCHAR)
+
+statement ok
+CREATE VIEW w AS SELECT b, a FROM d
+
+query TTITT
+SELECT table_name, column_name, ordinal_position, column_default, data_type FROM information_schema.columns WHERE table_name IN ('d', 'w') ORDER BY table_name, ordinal_position
+----
+d a 1 1 + 1 INTEGER
+d b 2 NULL VARCHAR
+w b 1 NULL VARCHAR
+w a 2 NULL INTEGER
+
+query TT
+SELECT typeof(ordinal_position), typeof(column_default) FROM information_schema.columns LIMIT 1
+----
+INTEGER VARCHAR
+
+# Scenario: A broken view has no columns
+statement ok
+DROP VIEW v
+
+statement ok
+CREATE VIEW v AS SELECT a FROM t
+
+statement ok
+DROP TABLE t
+
+query I
+SELECT count(*) FROM information_schema.columns WHERE table_name = 'v'
+----
+0
+
+query T
+SELECT table_name FROM information_schema.tables WHERE table_name = 'v'
+----
+v

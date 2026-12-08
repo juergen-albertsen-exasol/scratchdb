@@ -19,14 +19,12 @@ SELECT a FROM big
 statement ok
 CREATE VIEW v AS SELECT a, a * 2 FROM t
 
-onlyif introspection
 query TTT
 DESCRIBE v
 ----
 a INTEGER YES
 a * 2 BIGINT YES
 
-onlyif introspection
 query T
 SELECT table_type FROM information_schema.tables WHERE table_name = 'v'
 ----

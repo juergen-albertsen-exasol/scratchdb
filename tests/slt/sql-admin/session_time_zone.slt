@@ -147,9 +147,6 @@ statement error Error \[syntax\]: .*not supported yet
 SHOW ALL
 
 statement error Error \[syntax\]: .*not supported yet
-SHOW TABLES
-
-statement error Error \[syntax\]: .*not supported yet
 SET GLOBAL memory_limit = '1GiB'
 
 query TT
