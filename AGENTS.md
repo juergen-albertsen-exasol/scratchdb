@@ -516,7 +516,7 @@ implements each, are in `known_labels` (`src/slt/runner.zig`); an unknown
 label fails the run. A change that implements a feature adds its label to
 `SessionEngine.supported` (`src/slt.zig`). Remove the `onlyif` lines once a
 label is supported. Labels: `order_by`, `limit` (step 4.1);
-`aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5.1); `types` (lists and series, steps 5.4 and 6: the records left use `make_array`, `array_agg` and `generate_series`); `settings`,
+`aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5.1); `types` (series, step 11.2: the records left use `generate_series`); `settings`,
 `introspection` (step 12); `tables` (step 8.1); `schemas`, `views` (step 8.2); `copy` (step 9);
 `memory_limit` (step 13); `server` (step 16).
 
@@ -666,11 +666,23 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    element type) is interned in the `Database`'s `types.ListTypes`
    (through `Env.lists` into `parquet.File.open`), since a footer is
    decoded in the statement's arena and the `Result` keeps its column
-   types. Lists are values only until step 11: `Binder.refuseList` fails
-   them with `type` as comparison operands (also `IN`, `BETWEEN`,
-   `nullif`, join conditions), `ORDER BY`, `GROUP BY`, `DISTINCT` and
-   window keys, aggregates other than `count(l)`, `||` and outer
-   references (parameters are domain keys); casts only to `VARCHAR`.
+   types. The parser reads `[` in prefix position (and `ARRAY` right
+   before `[`) as a call of `list_value`, and `[` after an operand
+   (power 13, above `::`) as `list_extract(l, i)` or `list_slice(l, a,
+   b)` (a lone `:` is the `colon` token; a missing bound is `1` or `-1`);
+   `[]` after a type name counts `TypeName.list_depth`. List types combine
+   through `registry.commonType` (`Binder.commonType`), which interns a
+   new list type when the common element type is neither side's; `[]` is
+   `NULL[]`. A quoted literal next to a list is checked with
+   `value.checkListText` and stays a `cast` of a `VARCHAR` constant
+   (the binder cannot build vectors); `eval.convertToList` converts text
+   (`text.splitList`) and lists element by element. Lists compare, sort,
+   hash and group through `types.value.order` (NULL elements equal and
+   last, a prefix first); `Binder.refuseList` is left only for `||`,
+   `concat` and `concat_ws`. `min`/`max` of lists and `array_agg` keep
+   every row in `aggregate.Ordered` (`min`/`max` as an `ORDER BY` of the
+   argument), and the window runs them on the per-row path for sliding
+   frames.
    `DATE`, `TIME` and `TIMESTAMP` reuse the `i32`/`i64` layouts (days,
    microseconds), so they compare, sort, hash and join as integers; an
    `INTERVAL` (`types/interval.zig`: months, days, microseconds) has its

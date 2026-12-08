@@ -107,9 +107,6 @@ CREATE TABLE u (a INTEGER, FOREIGN KEY (a) REFERENCES t (b))
 statement error Error \[syntax\]: REFERENCES constraints are not supported
 CREATE TABLE u (a INTEGER REFERENCES t (b))
 
-statement error Error \[syntax\]: list columns cannot be declared yet .* Hint: CREATE TABLE \.\.\. AS
-CREATE TABLE u (tags VARCHAR[])
-
 # None of these left a table behind.
 statement error Error \[binding\]: table "u" does not exist
 SELECT * FROM u
@@ -198,3 +195,23 @@ SELECT id, name FROM s.items, items
 
 statement error Error \[binding\]: table "s.items" already exists
 CREATE TABLE S.Items (x INTEGER)
+
+# Scenario: List columns
+statement ok
+CREATE TABLE l (id INTEGER, tags VARCHAR[], m BIGINT[][] DEFAULT [[1]])
+
+statement ok
+INSERT INTO l (id, tags) VALUES (1, ['a', NULL]), (2, '[b, c]'), (3, NULL)
+
+query I??T
+SELECT id, tags, m, typeof(tags) FROM l ORDER BY id
+----
+1 ['a', NULL] [[1]] VARCHAR[]
+2 ['b', 'c'] [[1]] VARCHAR[]
+3 NULL [[1]] VARCHAR[]
+
+statement error Error \[type\]:
+INSERT INTO l (id, tags) VALUES ([1], NULL)
+
+statement error Error \[type\]:
+INSERT INTO l (id, tags) VALUES (4, 'x'::VARCHAR)

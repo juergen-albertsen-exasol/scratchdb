@@ -133,6 +133,11 @@ SELECT sum(n) FROM (SELECT DISTINCT ON (n % 1000) n FROM 'testdata/many_rows.par
 ----
 499500
 
-# A list key is refused
-statement error Error \[type\]: .*DISTINCT ON.*INTEGER\[\]
-SELECT DISTINCT ON (i) n FROM 'testdata/lists.parquet'
+# A list key: lists order element by element, NULL last (list-values)
+query I
+SELECT DISTINCT ON (i) n FROM 'testdata/lists.parquet' ORDER BY i, n
+----
+2
+1
+4
+3

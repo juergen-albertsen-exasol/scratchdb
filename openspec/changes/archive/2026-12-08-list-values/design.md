@@ -73,21 +73,28 @@ error).
 - **List to list** (`eval.castList`): per row, each element is converted
   with the element cast (recursively for nested lists) into a new child
   vector; a failing element fails the statement with the element cast's
-  message (`execution`).
+  message (`type`, as every failed cast).
 - **Text to list** (`types.text.splitList`): the inverse of "List text":
   `[`, elements separated by `,`, `]`, blanks around elements ignored; an
   element is `NULL` (any case, unquoted), a quoted SQL string (`'it''s'`),
   a nested `[...]`, or unquoted text up to the next `,` or `]` (trimmed).
   Each element's text is then cast from `VARCHAR` to the element type
   (`'[1, 2]'::INTEGER[]`). Malformed text (`'[1, 2'`) fails with
-  `execution` ("is not a valid INTEGER[]"). DuckDB accepts the same forms
+  `type` ("is not a valid INTEGER[]"). DuckDB accepts the same forms
   (tested) but reads `'it''s'` inside list text as `its`; PostgreSQL's
-  array text is `{1,2}` (from documentation), not accepted.
+  array text is `{1,2}` (from documentation), not accepted. Failures are
+  `type` errors, as for every cast of this engine.
 - **A quoted literal next to a list** (`l = '[1, 2]'`, `INSERT` into a
-  list column) adapts as for other types, but cannot be folded at bind
-  time (the binder cannot build vectors: `types` and `plan` do not import
-  `exec`), so it stays a `cast` of the `VARCHAR` constant, evaluated per
-  batch; malformed text then fails with `execution`, not `type`.
+  list column, `CAST('[1]' AS INTEGER[])`) adapts as for other types and
+  is checked at bind time (`value.checkListText`: split and every element
+  converted), so malformed text is a `type` error as for other literals.
+  It cannot be folded into a constant (the binder cannot build vectors:
+  `types` and `plan` do not import `exec`), so it stays a `cast` of the
+  `VARCHAR` constant, converted per batch.
+- **Assignment** (`INSERT`, `UPDATE`): a list assigns to a list column
+  when its elements assign to the element type (`assignable`,
+  recursively), and to a `VARCHAR` column; `VARCHAR` data does not assign
+  to a list column without `CAST`, as it does not to `INTEGER`.
 
 ### D5. Element access and slices
 
@@ -140,7 +147,8 @@ recursively, NULL elements as the NULL hash, so equal lists hash alike).
 That lifts `refuseList` from comparisons, `IN`, `BETWEEN`, `nullif`,
 `ORDER BY`, `GROUP BY`, `DISTINCT`, `DISTINCT ON`, set operations, join
 keys, window keys and outer references (parameters are domain keys).
-`refuseList` stays for `||` (step 11.3) and `COPY TO` Parquet.
+`refuseList` stays for `||`, `concat` and `concat_ws` (step 11.3) and
+`COPY TO` Parquet; `string_agg` over a list casts it to its list text.
 
 Per-row value comparison is slower than the typed loops; lists are not the
 hot path of the kernels, and typed list loops can follow when a benchmark
@@ -174,7 +182,22 @@ reads the literal from the AST, so only literals are accepted.
 
 - [Value-level comparison of lists is slower than typed loops] → lists
   are rare as keys; measured later if needed.
-- [Text-to-list casts of literals fail at run time with `execution`] →
-  recorded in the spec; the binder cannot build vectors.
+- [Text-to-list casts of literals are converted per batch] → they are
+  checked at bind time, so errors still come before execution; the binder
+  cannot build vectors.
 - [`min`/`max` of lists keep every row] → memory O(rows) per aggregate;
   acceptable for a rare aggregate, revisited with spilling (step 13).
+
+## Found during implementation
+
+- The parser renders subscripts as calls, so a subscript of a non-list
+  names the function: "function list_extract needs a list argument, not
+  BIGINT".
+- `greatest`/`least` skip NULL arguments, lists included:
+  `greatest(NULL::INTEGER[], [1, 2])` is `[1, 2]`.
+- Window aggregates over sliding frames: `array_agg` and list `min`/`max`
+  take the per-row path in `window.zig` (`ordered`), as `string_agg`
+  does; the segment tree would combine rows out of order.
+- Main-spec requirements of `query-execution` that described list
+  refusals ("Literals and their types", "Casts", "Set operation columns
+  and types", "DISTINCT ON") are modified in this change's delta.

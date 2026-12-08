@@ -1,0 +1,101 @@
+# spec: openspec/specs/sql-types/spec.md — List type names and casts
+
+# Scenario: Casts between list types
+query ?T???
+SELECT CAST([1, 2] AS DOUBLE[]) AS a, typeof([1, 2]::INTEGER[]) AS b, CAST([['1'], NULL] AS INTEGER[][]) AS c, CAST(NULL AS VARCHAR[]) IS NULL AS d, CAST(i AS BIGINT[]) AS e FROM 'testdata/lists.parquet' WHERE n = 4
+----
+[1.0, 2.0] INTEGER[] [[1], NULL] true [NULL, -5]
+
+query T?
+SELECT typeof(x), x FROM (SELECT CAST(d AS VARCHAR[]) AS x FROM 'testdata/lists.parquet' WHERE n = 1) AS t
+----
+VARCHAR[] ['2024-01-15', '2024-02-29']
+
+query ?
+SELECT CAST(nn AS VARCHAR[][]) FROM 'testdata/lists.parquet' WHERE n = 4
+----
+[NULL, [], [NULL]]
+
+# Scenario: Element conversion fails
+statement error Error \[type\]: .*x
+SELECT CAST(['1', 'x'] AS INTEGER[])
+
+statement error Error \[type\]:
+SELECT CAST([300] AS TINYINT[])
+
+# Scenario: Text to lists
+query ?????
+SELECT CAST('[1, NULL, -3]' AS INTEGER[]) AS a, CAST('[''it''''s'', null, b c , '''']' AS VARCHAR[]) AS b, CAST('[[1], [], NULL]' AS BIGINT[][]) AS c, CAST(' [ ] ' AS DATE[]) AS d, CAST('[2024-01-15]' AS DATE[]) AS e
+----
+[1, NULL, -3] ['it''s', NULL, 'b c', ''] [[1], [], NULL] [] ['2024-01-15']
+
+query ?
+SELECT CAST(x AS INTEGER[]) FROM (VALUES ('[1]'), (NULL), ('[2,3]')) AS t(x)
+----
+[1]
+NULL
+[2, 3]
+
+query ?
+SELECT '[[''a,b'', ''c]'']]'::VARCHAR[][]
+----
+[['a,b', 'c]']]
+
+# Scenario: Malformed list text
+statement error Error \[type\]: .*INTEGER\[\]
+SELECT CAST('[1, 2' AS INTEGER[])
+
+statement error Error \[type\]: .*INTEGER\[\]
+SELECT CAST('1, 2' AS INTEGER[])
+
+statement error Error \[type\]: .*x
+SELECT CAST('[1, x]' AS INTEGER[])
+
+statement error Error \[type\]: .*INTEGER\[\]
+SELECT CAST('[1] 2' AS INTEGER[])
+
+statement error Error \[type\]: .*VARCHAR\[\]
+SELECT CAST('[''a'' b]' AS VARCHAR[])
+
+statement error Error \[type\]: .*INTEGER\[\]
+SELECT CAST('[1,,2]' AS INTEGER[])
+
+statement error Error \[type\]: .*INTEGER\[\]\[\]
+SELECT CAST('[1]' AS INTEGER[][])
+
+# Scenario: Malformed list text from data
+statement error Error \[type\]: .*INTEGER\[\]
+SELECT CAST(x AS INTEGER[]) FROM (VALUES ('[1]'), ('[1, 2')) AS t(x)
+
+# Scenario: Round trip through text
+query ?
+SELECT CAST(CAST(s AS VARCHAR) AS VARCHAR[]) = s AS same FROM 'testdata/lists.parquet' WHERE n = 4
+----
+true
+
+query I
+SELECT count(*) FROM 'testdata/lists.parquet' WHERE CAST(CAST(nn AS VARCHAR) AS BIGINT[][]) = nn
+----
+3
+
+# A quoted literal where a list is expected
+query I
+SELECT n FROM 'testdata/lists.parquet' WHERE r = '[2, 3]'
+----
+3
+
+statement error Error \[type\]: .*INTEGER\[\]
+SELECT n FROM 'testdata/lists.parquet' WHERE r = '[2, 3'
+
+# Scenario: Conversions that do not exist
+statement error Error \[type\]: .*\[\]
+SELECT CAST([1] AS INTEGER)
+
+statement error Error \[type\]: .*\[\]
+SELECT CAST(1 AS INTEGER[])
+
+statement error Error \[type\]: .*\[\]
+SELECT CAST([DATE '2024-01-01'] AS INTEGER[])
+
+statement error Error \[binding\]: .*FOOBAR
+SELECT CAST([1] AS FOOBAR[])

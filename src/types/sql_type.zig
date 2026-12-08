@@ -237,11 +237,21 @@ pub fn decimal(precision: u8, scale: u8) SqlType {
 /// `TIMESTAMP` combine to `TIMESTAMP`, and either with `TIMESTAMP WITH TIME
 /// ZONE` to `TIMESTAMP WITH TIME ZONE` (the conversion depends on the
 /// session's zone; the binder makes it an explicit cast). An added type
-/// combines only with itself (and `NULL`), a list type only with the same
-/// list type.
+/// combines only with itself (and `NULL`). Two list types combine to the
+/// list of their elements' common type when that is one of the two
+/// (`INTEGER[]` and `BIGINT[]`, `NULL[]` and any list); a list type that
+/// would need a new element type needs `registry.commonType`, which
+/// interns it (design D2 of list-values). A list and a non-list never
+/// combine.
 pub fn commonType(a: SqlType, b: SqlType) ?SqlType {
     if (a == .null) return b;
     if (b == .null) return a;
+    if (a == .list and b == .list) {
+        const e = commonType(a.list.*, b.list.*) orelse return null;
+        if (e.eql(a.list.*)) return a;
+        if (e.eql(b.list.*)) return b;
+        return null;
+    }
     if (a == .added or b == .added or a == .list or b == .list) return if (a.eql(b)) a else null;
     if (a.family() != b.family()) return null;
     if (a.family() == .datetime) {
@@ -342,7 +352,8 @@ test "list types" {
     try testing.expect(ints.eql(ints2) and !ints.eql(bigs) and !ints.eql(.integer) and !nested.eql(bigs));
     try testing.expect(commonType(ints, ints2).?.eql(ints));
     try testing.expect(commonType(.null, nested).?.eql(nested));
-    try testing.expect(commonType(ints, bigs) == null);
+    try testing.expect(commonType(ints, bigs).?.eql(bigs));
+    try testing.expect(commonType(ints, nested) == null);
     try testing.expect(commonType(ints, .integer) == null);
     try testing.expect(commonType(.varchar, ints) == null);
     try testing.expect(nested.leaf().eql(.bigint));

@@ -1,0 +1,31 @@
+# spec: openspec/specs/query-execution/spec.md — List length functions
+
+# Scenario: Lengths
+query IIIIIIT
+SELECT len([1, NULL, 3]) AS a, cardinality([]) AS b, array_length([[1], [2]]) AS c, array_length([1, 2], 1) AS d, array_length([1, 2], 2) AS e, len(CAST(NULL AS INTEGER[])) AS f, typeof(len([1])) AS t
+----
+3 0 2 2 NULL NULL BIGINT
+
+# Scenario: Lengths of columns
+query III
+SELECT n, len(i) AS a, len(nn[-1]) AS b FROM 'testdata/lists.parquet' ORDER BY n
+----
+1 3 2
+2 0 NULL
+3 NULL NULL
+4 2 1
+
+query R
+SELECT sum(len(l)) FROM 'testdata/lists_long.parquet'
+----
+13630
+
+# Scenario: Length of a value that is no list
+statement error Error \[type\]: .*len
+SELECT len(5)
+
+statement error Error \[type\]: .*cardinality
+SELECT cardinality('abc')
+
+statement error Error \[binding\]: .*array_length
+SELECT array_length([1], 1, 2)

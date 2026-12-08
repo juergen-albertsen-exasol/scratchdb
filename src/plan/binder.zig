@@ -249,6 +249,9 @@ pub fn bindMerge(arena: std.mem.Allocator, env: Env, text: []const u8, m: ast.Me
 /// (design D6 of in-memory-tables: assignment conversions).
 fn assignable(from: SqlType, to: SqlType) bool {
     if (from == .null or from.eql(to)) return true;
+    // A list to a list whose elements it assigns to (design D4 of
+    // list-values), and to `VARCHAR`.
+    if (from == .list and to == .list) return assignable(from.list.*, to.list.*);
     if (from == .added or to == .added or from == .list or to == .list) return to == .varchar and from != .added;
     if (from.family() == .numeric and to.family() == .numeric) return true;
     if (to == .varchar) return true;
@@ -1149,7 +1152,10 @@ const Binder = struct {
 
     fn typeOf(b: *Binder, tn: ast.TypeName) Error!SqlType {
         const registry = b.env.types orelse &no_added_types;
-        return registry.lookup(tn.name, tn.params, b.spanText(tn.span), b.d);
+        var t = try registry.lookup(tn.name, tn.params, b.spanText(tn.span), b.d);
+        // `T[]`, `T[][]`, ... (design D3 of list-values).
+        for (0..tn.list_depth) |_| t = try b.listOf(t);
+        return t;
     }
 
     /// `e` converted to a column's type by an assignment conversion (design
@@ -1940,7 +1946,6 @@ const Binder = struct {
             left_columns[i].type = t;
             right_columns[i].type = t;
             // Only UNION ALL leaves rows uncompared.
-            if (!(so.op == .@"union" and so.all)) try b.refuseList(t, keyword, so.span);
         }
         left.projections = left_projections;
         right.projections = right_projections;
@@ -2199,7 +2204,6 @@ const Binder = struct {
         for (columns, step_projections[0..n], step_columns) |col, *e, *sc| {
             e.* = try b.recursiveValue(c.name.value, col, e.*);
             sc.type = col.type;
-            if (!so.all) try b.refuseList(col.type, "UNION", so.span);
         }
         step.projections = step_projections;
         step.columns = step_columns;
@@ -2398,7 +2402,6 @@ const Binder = struct {
             const keys = try b.arena.alloc(bound.SortKey, visible);
             for (keys, 0..) |*key, i| {
                 key.* = .{ .column = @intCast(i), .descending = all.descending, .nulls_first = all.nulls_first orelse false };
-                try b.refuseList(projections.items[i].type, "ordering by", all.span);
             }
             return keys;
         }
@@ -2408,7 +2411,6 @@ const Binder = struct {
         for (items, keys) |item, *key| {
             key.* = .{ .column = try b.keyColumn("ORDER BY", item.expr, scope, projections, columns, distinct, item_keys), .descending = item.descending, .nulls_first = item.nulls_first orelse false };
         }
-        for (keys, items) |k, item| try b.refuseList(projections.items[k.column].type, "ordering by", item.expr.span);
         return keys;
     }
 
@@ -2607,7 +2609,6 @@ const Binder = struct {
         const distinct_on = try b.arena.alloc(u32, s.distinct_on.len);
         for (distinct_on, s.distinct_on) |*k, e| {
             k.* = try b.keyColumn("DISTINCT ON", e, alias_scope, &projections, columns.items, false, group_keys.item_keys);
-            try b.refuseList(projections.items[k.*].type, "DISTINCT ON over", e.span);
         }
 
         // Every WINDOW definition is bound, also an unused one, for its
@@ -2687,7 +2688,6 @@ const Binder = struct {
             }
             try joins.markRead(b.arena, &source, read);
         }
-        if (s.distinct) for (projections.items[0..visible]) |p| try b.refuseList(p.type, "SELECT DISTINCT over", p.span);
         return .{
             .source = source,
             .source_types = source_types,
@@ -2722,14 +2722,13 @@ const Binder = struct {
         b.win = .{ .forbidden = "GROUP BY" };
         switch (group_by) {
             .none => return .{},
-            .all => |span| {
+            .all => {
                 var keys: std.ArrayList(*const bound.Expr) = .empty;
                 for (projections) |p| {
                     if (!hasColumnRef(p) or hasAggregate(p) or hasWindow(p)) continue;
                     for (keys.items) |k| {
                         if (bound.sameExpr(k, p)) break;
                     } else {
-                        try b.refuseList(p.type, "grouping by", span);
                         try keys.append(b.arena, p);
                     }
                 }
@@ -2861,7 +2860,6 @@ const Binder = struct {
         var set: []const u32 = &.{};
         for (exprs) |e| {
             const k = try b.groupKey(e, ctx.scope, ctx.projections, ctx.aliases);
-            try b.refuseList(k.expr.type, "grouping by", e.span);
             const index: u32 = for (ctx.keys.items, 0..) |existing, i| {
                 const same = if (existing.item != null or k.item != null)
                     existing.item == k.item
@@ -3221,21 +3219,30 @@ const Binder = struct {
                     return b.d.fail(.binding, "table function \"{s}\" does not exist", .{f.name.value});
                 }
                 if (f.args.len != 1) {
-                    return b.d.fail(.binding, "read_parquet takes one argument, a file path or a glob pattern, not {d}", .{f.args.len});
+                    return b.d.fail(.binding, "read_parquet takes one argument, a file path, a glob pattern or a list of them, not {d}", .{f.args.len});
                 }
-                const path = switch (f.args[0].kind) {
+                // One path, or a list literal of paths (design D9 of
+                // list-values).
+                const arg = f.args[0];
+                const items: []const *const ast.Expr = switch (arg.kind) {
+                    .call => |c| if (std.ascii.eqlIgnoreCase(c.name.value, "list_value") or std.ascii.eqlIgnoreCase(c.name.value, "make_array")) c.args else &.{arg},
+                    else => &.{arg},
+                };
+                if (items.len == 0) return b.d.fail(.binding, "read_parquet needs at least one path: {s}", .{b.spanText(arg.span)});
+                const patterns = try b.arena.alloc([]const u8, items.len);
+                for (items, patterns) |item, *pattern| pattern.* = switch (item.kind) {
                     .string => |v| v,
-                    else => return b.d.fail(.binding, "read_parquet needs a string literal path, not {s}", .{b.spanText(f.args[0].span)}),
+                    else => return b.d.fail(.binding, "read_parquet needs a string literal path, not {s}", .{b.spanText(item.span)}),
                 };
                 default_alias = defaultAlias(ref);
-                source = .{ .parquet = try b.parquetFiles(path) };
+                source = .{ .parquet = try b.parquetFiles(patterns) };
             },
             .path => |p| {
                 if (!std.ascii.endsWithIgnoreCase(p, ".parquet")) {
                     return b.d.failHint(.binding, "cannot read \"{s}\": only .parquet files can be queried by path", .{p}, "read_parquet('{s}') reads a Parquet file of any name", .{p});
                 }
                 default_alias = defaultAlias(ref);
-                source = .{ .parquet = try b.parquetFiles(p) };
+                source = .{ .parquet = try b.parquetFiles(&.{p}) };
             },
         }
         if (source == .parquet) {
@@ -3396,11 +3403,14 @@ const Binder = struct {
     /// The files a path or glob pattern names, their footers and the table
     /// they form (design D2, D5, D6 of zig-parquet-file-sets); the table's
     /// columns are left in `table_columns`.
-    fn parquetFiles(b: *Binder, path: []const u8) Error!bound.Parquet {
-        const paths: []const []const u8 = if (fs.glob.isPattern(path))
-            try fs.glob.expand(b.arena, b.env.io, path, b.d)
-        else
-            &.{path};
+    fn parquetFiles(b: *Binder, patterns: []const []const u8) Error!bound.Parquet {
+        var all: std.ArrayList([]const u8) = .empty;
+        for (patterns) |path| {
+            if (fs.glob.isPattern(path)) {
+                try all.appendSlice(b.arena, try fs.glob.expand(b.arena, b.env.io, path, b.d));
+            } else try all.append(b.arena, path);
+        }
+        const paths = all.items;
         const files = try b.arena.alloc(bound.ParquetFile, paths.len);
         const keys = try b.partitionKeys(paths);
         var schema: Schema = .{ .b = b, .hidden = keys.names };
@@ -3597,7 +3607,6 @@ const Binder = struct {
             };
             try b.checkSupported(c);
             // A parameter is a key of the subquery's domain.
-            try b.refuseList(c.type, "referencing outer", span);
             return try b.chain(k, try b.newExpr(.{ .type = c.type, .span = span, .kind = .{ .column = c.index } }));
         }
         return null;
@@ -4155,9 +4164,7 @@ const Binder = struct {
             },
             .case => |c| return b.caseExpr(c.operand, c.whens, c.else_result, scope, span),
             .cast => |c| {
-                const tn = c.type_name;
-                const registry = b.env.types orelse &no_added_types;
-                const target = try registry.lookup(tn.name, tn.params, b.spanText(tn.span), b.d);
+                const target = try b.typeOf(c.type_name);
                 return b.explicitCast(try b.expr(c.operand, scope), target, span);
             },
             .call => |c| return b.call(c, scope, span),
@@ -4436,6 +4443,14 @@ const Binder = struct {
     /// cast node for numeric widening. Callers ensure the families fit.
     fn coerce(b: *Binder, e: *const bound.Expr, target: SqlType) Error!*const bound.Expr {
         if (e.type.eql(target) and !e.untyped) return e;
+        if (target == .list and e.kind == .constant and e.kind.constant == .varchar) {
+            // List text, checked now and converted per batch (design D4
+            // of list-values).
+            const s = e.kind.constant.varchar;
+            types.value.checkListText(b.arena, s, target, b.env.tz()) catch |err| return b.literalError(s, target, err);
+            const text_value = try b.constant(.varchar, .{ .varchar = s }, e.span);
+            return b.newExpr(.{ .type = target, .span = e.span, .kind = .{ .cast = text_value } });
+        }
         if (e.untyped or e.kind == .constant) {
             const v = types.value.convert(b.arena, e.kind.constant, e.type, target, b.env.tz()) catch |err| {
                 const shown = if (e.kind.constant == .varchar) e.kind.constant.varchar else b.spanText(e.span);
@@ -4456,7 +4471,7 @@ const Binder = struct {
                 any_untyped = true;
                 continue;
             }
-            common = types.sql_type.commonType(common, e.type) orelse
+            common = (try b.commonType(common, e.type)) orelse
                 return b.d.failHint(.type, "{s} has values of types {f} and {f}", .{ what, common, e.type }, "convert them to one type with CAST", .{});
         }
         if (any_untyped) {
@@ -4464,7 +4479,7 @@ const Binder = struct {
             for (exprs) |*e| {
                 if (!e.*.untyped) continue;
                 e.* = try b.adaptTo(e.*, common);
-                common = types.sql_type.commonType(common, e.*.type).?;
+                common = (try b.commonType(common, e.*.type)).?;
             }
         }
         return common;
@@ -4699,19 +4714,16 @@ const Binder = struct {
         return b.newExpr(.{ .type = .interval, .span = span, .kind = .{ .temporal = .{ .op = .interval_mul, .left = one, .right = factor } } });
     }
 
-    /// Lists are values only until step 11 (design D7 of
-    /// binary-lists-lz4): as an operand or key they fail with `type`.
+    /// `||` with a list operand (step 11.3) fails with `type`.
     fn refuseList(b: *Binder, t: SqlType, what: []const u8, span: ast.Span) Error!void {
         if (t != .list) return;
-        return b.d.failHint(.type, "{s} {f} values is not supported yet: {s}", .{ what, t, b.spanText(span) }, "lists can be selected, carried through queries and cast to VARCHAR; comparing, ordering and grouping them comes in a later step", .{});
+        return b.d.failHint(.type, "{s} {f} values is not supported yet: {s}", .{ what, t, b.spanText(span) }, "concatenating lists comes with the list functions", .{});
     }
 
     fn compare(b: *Binder, op: bound.CompareOp, left_in: *const bound.Expr, right_in: *const bound.Expr, span: ast.Span) Error!*const bound.Expr {
-        try b.refuseList(left_in.type, "comparing", span);
-        try b.refuseList(right_in.type, "comparing", span);
         var left = try b.adaptTo(left_in, if (right_in.untyped) .varchar else right_in.type);
         var right = try b.adaptTo(right_in, left.type);
-        const common = types.sql_type.commonType(left.type, right.type) orelse
+        const common = (try b.commonType(left.type, right.type)) orelse
             return b.d.failHint(.type, "cannot compare {f} and {f}", .{ left.type, right.type }, "convert one side with CAST, e.g. CAST({s} AS {f})", .{ b.spanText(right.span), left.type });
         const t: SqlType = if (common == .null) .boolean else common;
         left = try b.coerce(left, t);
@@ -4919,6 +4931,13 @@ const Binder = struct {
             .{ .name = "regexp_count", .f = .regexp_count, .min = 2, .max = 4, .args = &.{ .text, .text, .int, .text }, .result = .bigint },
             .{ .name = "regexp_substr", .f = .regexp_substr, .min = 2, .max = 6, .args = &.{ .text, .text, .int, .int, .text, .int } },
             .{ .name = "regexp_extract", .f = .regexp_extract, .min = 2, .max = 4, .args = &.{ .text, .text, .int, .text } },
+            .{ .name = "list_value", .f = .list_value, .min = 0, .max = many },
+            .{ .name = "make_array", .f = .list_value, .min = 0, .max = many },
+            .{ .name = "list_extract", .f = .list_extract, .min = 2, .max = 2 },
+            .{ .name = "list_slice", .f = .list_slice, .min = 3, .max = 3 },
+            .{ .name = "len", .f = .list_length, .min = 1, .max = 1 },
+            .{ .name = "cardinality", .f = .list_length, .min = 1, .max = 1 },
+            .{ .name = "array_length", .f = .list_length, .min = 1, .max = 2 },
         };
         comptime {
             // One list of built-in names: extensions may not take them.
@@ -4965,6 +4984,7 @@ const Binder = struct {
             return b.constant(.varchar, .{ .varchar = try std.fmt.allocPrint(b.arena, "{f}", .{t}) }, span);
         };
         switch (f) {
+            .list_value, .list_extract, .list_slice, .list_length => return b.listCall(f, k.name, args, span),
             .upper, .lower, .length, .octet_length => {
                 // `length` and `octet_length` also count the bytes of a `BYTEA`.
                 const bytes = (f == .length or f == .octet_length) and args[0].type == .bytea;
@@ -4976,14 +4996,12 @@ const Binder = struct {
                 return b.newExpr(.{ .type = result, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
             },
             .coalesce, .nullif => {
-                if (f == .nullif) for (args) |a| try b.refuseList(a.type, "comparing", span);
                 const t = try b.unify(args, k.name);
                 for (args) |*a| a.* = try b.coerce(a.*, t);
                 return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
             },
             .date_part, .date_trunc => return b.dateFieldCall(f, k.name, args, span),
             .greatest, .least => {
-                for (args) |a| try b.refuseList(a.type, "comparing", span);
                 const t = try b.unify(args, k.name);
                 for (args) |*a| a.* = try b.coerce(a.*, t);
                 return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
@@ -5021,6 +5039,65 @@ const Binder = struct {
                 };
                 return b.newExpr(.{ .type = result, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
             },
+        }
+    }
+
+    /// The list type `element[]`, interned (design D5 of binary-lists-lz4).
+    fn listOf(b: *Binder, element: SqlType) Error!SqlType {
+        return types.registry.listOf(b.env.lists, b.arena, element);
+    }
+
+    /// The common type of two types, list types with a new element type
+    /// interned (design D2 of list-values).
+    fn commonType(b: *Binder, x: SqlType, y: SqlType) Error!?SqlType {
+        return types.registry.commonType(b.env.lists, b.arena, x, y);
+    }
+
+    /// A list argument of `name`: NULL as `NULL[]`, anything else that is
+    /// no list a `type` error.
+    fn listArgument(b: *Binder, a: *const bound.Expr, name: []const u8) Error!*const bound.Expr {
+        if (a.type == .null and !a.untyped) return b.coerce(a, try b.listOf(.null));
+        if (a.type != .list or a.untyped) {
+            return b.d.fail(.type, "function {s} needs a list argument, not {f}: {s}", .{ name, if (a.untyped) SqlType.varchar else a.type, b.spanText(a.span) });
+        }
+        return a;
+    }
+
+    /// An integer argument of `name` as `BIGINT`.
+    fn bigintArgument(b: *Binder, a_in: *const bound.Expr, name: []const u8, what: []const u8) Error!*const bound.Expr {
+        var a = a_in;
+        if (a.untyped) a = try b.adaptTo(a, .bigint);
+        if (a.type == .null) return b.coerce(a, .bigint);
+        if (!a.type.isInteger()) return b.d.fail(.type, "function {s} needs an integer {s}, not {f}: {s}", .{ name, what, a.type, b.spanText(a.span) });
+        return b.coerce(a, .bigint);
+    }
+
+    /// List literals, element access, slices and lengths (design D1, D5
+    /// and D6 of list-values).
+    fn listCall(b: *Binder, f: bound.Function, name: []const u8, args: []*const bound.Expr, span: ast.Span) Error!*const bound.Expr {
+        switch (f) {
+            .list_value => {
+                const element: SqlType = if (args.len == 0) .null else try b.unify(args, "list");
+                for (args) |*a| a.* = try b.coerce(a.*, element);
+                return b.newExpr(.{ .type = try b.listOf(element), .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+            },
+            .list_extract => {
+                args[0] = try b.listArgument(args[0], name);
+                args[1] = try b.bigintArgument(args[1], name, "position");
+                return b.newExpr(.{ .type = args[0].type.list.*, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+            },
+            .list_slice => {
+                args[0] = try b.listArgument(args[0], name);
+                args[1] = try b.bigintArgument(args[1], name, "bound");
+                args[2] = try b.bigintArgument(args[2], name, "bound");
+                return b.newExpr(.{ .type = args[0].type, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+            },
+            .list_length => {
+                args[0] = try b.listArgument(args[0], name);
+                if (args.len > 1) args[1] = try b.bigintArgument(args[1], name, "dimension");
+                return b.newExpr(.{ .type = .bigint, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+            },
+            else => return b.d.fail(.internal, "function {s} is no list function", .{name}),
         }
     }
 
@@ -5340,7 +5417,7 @@ const Binder = struct {
 
     fn builtinAggregate(name: []const u8) ?bound.AggregateFunction {
         // In the order of `functions.aggregate_names`.
-        const all = [_]bound.AggregateFunction{ .count, .sum, .avg, .min, .max, .grouping, .stddev_samp, .stddev_samp, .stddev_pop, .var_samp, .var_samp, .var_pop, .bool_and, .bool_or, .string_agg, .percentile_cont, .percentile_disc, .median };
+        const all = [_]bound.AggregateFunction{ .count, .sum, .avg, .min, .max, .grouping, .stddev_samp, .stddev_samp, .stddev_pop, .var_samp, .var_samp, .var_pop, .bool_and, .bool_or, .string_agg, .percentile_cont, .percentile_disc, .median, .array_agg, .array_agg };
         comptime std.debug.assert(all.len == functions.aggregate_names.len);
         for (all, functions.aggregate_names) |f, n| {
             if (std.ascii.eqlIgnoreCase(name, n)) return f;
@@ -5407,10 +5484,6 @@ const Binder = struct {
         const args = try b.arena.alloc(*const bound.Expr, c.args.len);
         for (c.args, args) |a, *o| o.* = try b.expr(a, scope);
         const filter = try b.filterCondition(c, scope);
-        // Only count(l) takes a list (design D7 of binary-lists-lz4).
-        if (f != .count or c.distinct) for (args) |a| {
-            try b.refuseList(a.type, if (c.distinct) "aggregating DISTINCT" else "aggregating", a.span);
-        };
 
         var result: SqlType = undefined;
         switch (f) {
@@ -5447,6 +5520,17 @@ const Binder = struct {
             .min, .max => {
                 if (args[0].untyped) args[0] = try b.coerce(args[0], .varchar);
                 result = args[0].type;
+                if (result == .list) {
+                    // Every list kept and sorted, the first taken (design
+                    // D8 of list-values): the maximum sorts descending.
+                    const order = try b.arena.dupe(bound.AggregateOrder, &.{.{ .arg = 0, .descending = f == .max, .nulls_first = false }});
+                    return .{ .function = f, .args = args, .distinct = c.distinct, .filter = filter, .type = result, .span = span, .order_by = order };
+                }
+            },
+            .array_agg => {
+                // Every value, NULLs included (design D8 of list-values).
+                if (args[0].untyped) args[0] = try b.coerce(args[0], .varchar);
+                return b.withOrder(.{ .function = f, .args = args, .distinct = c.distinct, .filter = filter, .type = try b.listOf(args[0].type), .span = span, .required = 0 }, c, scope);
             },
             .stddev_samp, .stddev_pop, .var_samp, .var_pop => {
                 // Computed in DOUBLE (design D1 of statistical-aggregates).
@@ -5511,7 +5595,6 @@ const Binder = struct {
         for (c.order_by) |item| {
             var key = try b.expr(item.expr, scope);
             if (key.untyped) key = try b.coerce(key, .varchar);
-            try b.refuseList(key.type, "ordering", item.span);
             const arg: u32 = for (args.items, 0..) |a, i| {
                 if (bound.sameExpr(a, key)) break @intCast(i);
             } else blk: {
@@ -5523,7 +5606,7 @@ const Binder = struct {
             };
             try order.append(b.arena, .{ .arg = arg, .descending = item.descending, .nulls_first = item.nulls_first orelse false });
         }
-        if (agg.function != .string_agg) return agg;
+        if (agg.function != .string_agg and agg.function != .array_agg) return agg;
         agg.args = args.items;
         agg.order_by = order.items;
         return agg;
@@ -5562,7 +5645,6 @@ const Binder = struct {
         const key = c.within_group[0];
         var x = try b.expr(key.expr, scope);
         const filter = try b.filterCondition(c, scope);
-        try b.refuseList(x.type, "ordering", key.span);
         if (f == .percentile_cont) {
             x = try b.coerce(try b.numericAggregateArgument(x, fname), .double);
         } else if (x.untyped) x = try b.coerce(x, .varchar);
@@ -5956,7 +6038,6 @@ const Binder = struct {
         }
         var k = try b.windowPart(e, plain);
         if (k.untyped) k = try b.coerce(k, .varchar);
-        try b.refuseList(k.type, "partitioning or ordering a window by", e.span);
         return k;
     }
 
@@ -6295,7 +6376,6 @@ test "name resolution errors" {
     try expectError("SELECT upper('a', 'b')", .binding, &.{"upper"});
     try expectError("SELECT typeof(1, 2)", .binding, &.{"typeof"});
     try expectError("SELECT CAST(1 AS WHATEVER)", .binding, &.{"WHATEVER"});
-    try expectError("SELECT array_agg(x) FROM (VALUES (1)) AS t(x)", .binding, &.{ "array_agg", "not supported yet" });
 }
 
 test "exact spelling wins" {
@@ -7584,27 +7664,22 @@ test "LATERAL: parameters, joins, errors" {
     try expectError("SELECT * FROM (VALUES (1)) AS o(x), LATERAL (SELECT sum(o.x) AS s) AS l", .binding, &.{ "aggregate", "FROM" });
 }
 
-test "lists: carried as values, refused as keys and operands" {
-    // sql-types spec, "List values" (design D7 of binary-lists-lz4).
+test "lists: values, keys and operands (design D7 of list-values)" {
+    // sql-types spec, "List values" and "List comparison and ordering".
     const t = "FROM 'testdata/lists.parquet'";
     try expectColumns("SELECT i, nn, s, CAST(i AS VARCHAR) AS c, coalesce(i, r) AS k " ++ t, "i | nn | s | c | k", "INTEGER[] | BIGINT[][] | VARCHAR[] | VARCHAR | INTEGER[]");
     try expectColumns("SELECT count(i), count(*) " ++ t, "count(i) | count(*)", "BIGINT | BIGINT");
-    try expectError("SELECT i = r " ++ t, .type, &.{ "INTEGER[]", "not supported yet" });
-    try expectError("SELECT i IN (r) " ++ t, .type, &.{ "INTEGER[]", "not supported yet" });
-    try expectError("SELECT i BETWEEN r AND r " ++ t, .type, &.{"INTEGER[]"});
-    try expectError("SELECT nullif(i, r) " ++ t, .type, &.{"INTEGER[]"});
-    try expectError("SELECT n " ++ t ++ " ORDER BY i", .type, &.{ "ordering", "INTEGER[]" });
-    try expectError("SELECT count(*) " ++ t ++ " GROUP BY i", .type, &.{ "grouping", "INTEGER[]" });
-    try expectError("SELECT DISTINCT s " ++ t, .type, &.{ "DISTINCT", "VARCHAR[]" });
-    try expectError("SELECT row_number() OVER (PARTITION BY s) " ++ t, .type, &.{"VARCHAR[]"});
-    try expectError("SELECT row_number() OVER (ORDER BY r) " ++ t, .type, &.{"INTEGER[]"});
-    try expectError("SELECT * FROM 'testdata/lists.parquet' AS a JOIN 'testdata/lists.parquet' AS b USING (i)", .type, &.{"INTEGER[]"});
-    try expectError("SELECT min(i) " ++ t, .type, &.{"INTEGER[]"});
-    try expectError("SELECT count(DISTINCT i) " ++ t, .type, &.{ "DISTINCT", "INTEGER[]" });
+    try expectColumns("SELECT i = r AS a, i IN (r) AS b, nullif(i, r) AS c, min(nn) AS d " ++ t ++ " GROUP BY i, r", "a | b | c | d", "BOOLEAN | BOOLEAN | INTEGER[] | BIGINT[][]");
+    try expectColumns("SELECT [1, 2] AS a, [] AS b, [[1], []] AS c, ['a', NULL] AS d, i[1] AS e, i[2:] AS f, len(i) AS g " ++ t, "a | b | c | d | e | f | g", "BIGINT[] | NULL[] | BIGINT[][] | VARCHAR[] | INTEGER | INTEGER[] | BIGINT");
+    try expectColumns("SELECT coalesce(i, []) AS a, [1, 2.5] AS b " ++ t, "a | b", "INTEGER[] | DECIMAL(20,1)[]");
+    try expectColumns("SELECT array_agg(n) AS c, max(i) AS d " ++ t, "c | d", "BIGINT[] | INTEGER[]");
+    try expectColumns("SELECT CAST('[1, 2]' AS INTEGER[]) AS a, i::BIGINT[] AS b " ++ t, "a | b", "INTEGER[] | BIGINT[]");
     try expectError("SELECT i || 'x' " ++ t, .type, &.{"INTEGER[]"});
     try expectError("SELECT CAST(i AS INTEGER) " ++ t, .type, &.{ "INTEGER[]", "INTEGER" });
     try expectError("SELECT coalesce(i, nn) " ++ t, .type, &.{ "INTEGER[]", "BIGINT[][]" });
-    try expectError("SELECT (SELECT o.i) FROM 'testdata/lists.parquet' AS o", .type, &.{ "outer", "INTEGER[]" });
+    try expectError("SELECT [1, DATE '2024-01-01']", .type, &.{ "BIGINT", "DATE" });
+    try expectError("SELECT CAST('[1, 2' AS INTEGER[])", .type, &.{"INTEGER[]"});
+    try expectError("SELECT n[1] " ++ t, .type, &.{"list"});
 }
 
 test "BYTEA: literals, concatenation, length and refused mixes" {

@@ -695,9 +695,12 @@ pub const Window = struct {
             }
             if (f.start.kind == .unbounded_preceding) return w.growing(call, out, spec, frames);
         }
-        // `string_agg` needs each frame's rows in order, which only the
-        // per-row path keeps (design D2 of ordered-aggregates).
-        if (agg.distinct or agg.function == .string_agg or (builtin.is_test and test_force_recompute)) return w.sliding(call, out, spec, frames, null);
+        // `string_agg`, `array_agg` and `min`/`max` of lists need each
+        // frame's rows in order, which only the per-row path keeps (design
+        // D2 of ordered-aggregates, D8 of list-values).
+        const ordered = agg.function == .string_agg or agg.function == .array_agg or
+            ((agg.function == .min or agg.function == .max) and agg.args.len > 0 and agg.args[0].type == .list);
+        if (agg.distinct or ordered or (builtin.is_test and test_force_recompute)) return w.sliding(call, out, spec, frames, null);
         var tree = try Tree.build(w, call, spec);
         defer tree.deinit();
         return w.sliding(call, out, spec, frames, &tree);

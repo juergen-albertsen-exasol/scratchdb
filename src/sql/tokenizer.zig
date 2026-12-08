@@ -46,6 +46,8 @@ pub const Kind = enum {
     dot,
     semicolon,
     double_colon,
+    /// `:` alone: slices `l[a:b]` (design D5 of list-values).
+    colon,
     eof,
 };
 
@@ -144,7 +146,7 @@ pub const Tokenizer = struct {
             ']' => .rbracket,
             ',' => .comma,
             ';' => .semicolon,
-            ':' => if (t.eat(':')) .double_colon else return fail(failure, start, "unexpected character \":\""),
+            ':' => if (t.eat(':')) .double_colon else .colon,
             else => return fail(failure, start, "unexpected character"),
         };
         return .{ .kind = kind, .start = start, .end = t.pos };

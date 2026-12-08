@@ -637,14 +637,6 @@ const Parser = struct {
     fn columnDef(p: *Parser) Error!ast.ColumnDef {
         const n = try p.name();
         var c: ast.ColumnDef = .{ .name = n, .type_name = try p.typeName(), .span = undefined };
-        if (p.peek().kind == .lbracket) {
-            p.failure.* = .{
-                .position = p.peek().start,
-                .message = try std.fmt.allocPrint(p.arena, "list columns cannot be declared yet (column \"{s}\")", .{n.value}),
-                .hint = "CREATE TABLE ... AS SELECT copies list columns from a query",
-            };
-            return error.SyntaxError;
-        }
         var nullable = false;
         while (true) {
             const token = p.peek();
@@ -1622,6 +1614,8 @@ const Parser = struct {
 
     /// Binding powers. `BETWEEN` bounds are parsed above `between`, so the
     /// `AND` after the lower bound belongs to `BETWEEN`.
+    /// `l[i]` and `l[a:b]`: tighter than `::` (design D5 of list-values).
+    const bp_subscript = 13;
     const bp_cast = 12;
     const bp_unary = 11;
     /// `AT TIME ZONE` and `AT LOCAL`: below `::` and unary minus, above
@@ -1637,6 +1631,7 @@ const Parser = struct {
         const token = p.peek();
         return switch (token.kind) {
             .double_colon => .{ .bp = bp_cast, .op = null },
+            .lbracket => .{ .bp = bp_subscript, .op = null },
             .star => .{ .bp = 9, .op = .mul },
             .slash => .{ .bp = 9, .op = .div },
             .slash_slash => .{ .bp = 9, .op = .int_div },
@@ -1690,7 +1685,9 @@ const Parser = struct {
         while (p.infix()) |op| {
             if (op.bp < min_bp) break;
             const token = p.advance();
-            if (op.bp == bp_between) {
+            if (op.bp == bp_subscript) {
+                left = try p.subscript(left, token);
+            } else if (op.bp == bp_between) {
                 left = try p.betweenOrIn(left, token);
             } else if (op.bp == bp_at) {
                 if (p.eatKeyword("local")) {
@@ -1883,8 +1880,18 @@ const Parser = struct {
                 return e;
             },
             .quoted_identifier => return p.columnOrCall(),
+            .lbracket => return p.listLiteral(token),
             .identifier => {
                 const word = token.text(p.source);
+                // `ARRAY[...]`; elsewhere `array` is a name (design D1 of
+                // list-values).
+                if (std.ascii.eqlIgnoreCase(word, "array") and p.peekAt(1).kind == .lbracket) {
+                    _ = p.advance();
+                    const list = try p.listLiteral(p.peek());
+                    const e = try p.arena.create(ast.Expr);
+                    e.* = .{ .span = .{ .start = token.start, .end = list.span.end }, .kind = list.kind };
+                    return e;
+                }
                 if (std.ascii.eqlIgnoreCase(word, "null")) {
                     _ = p.advance();
                     return p.newExpr(span, .null);
@@ -1921,6 +1928,50 @@ const Parser = struct {
             },
             else => return p.unexpected(),
         }
+    }
+
+    /// `[e, ...]` at `[` (`open`): a call of `list_value` named by the
+    /// bracket (design D1 of list-values).
+    fn listLiteral(p: *Parser, open: Token) Error!*const ast.Expr {
+        _ = try p.expect(.lbracket);
+        var items: std.ArrayList(*const ast.Expr) = .empty;
+        if (p.peek().kind != .rbracket) while (true) {
+            try items.append(p.arena, try p.expr(0));
+            if (!p.eat(.comma)) break;
+        };
+        const close = try p.expect(.rbracket);
+        const call_name: ast.Name = .{ .value = "list_value", .quoted = false, .span = .{ .start = open.start, .end = open.end } };
+        return p.newExpr(.{ .start = open.start, .end = close.end }, .{ .call = .{ .name = call_name, .args = items.items, .star = false } });
+    }
+
+    /// `[i]` or `[a:b]` after `operand` (`[` consumed): a call of
+    /// `list_extract(operand, i)` or `list_slice(operand, a, b)`, a missing
+    /// bound written as `1` or `-1` (the first and last element; design D5
+    /// of list-values).
+    fn subscript(p: *Parser, operand: *const ast.Expr, open: Token) Error!*const ast.Expr {
+        const bracket: ast.Span = .{ .start = open.start, .end = open.end };
+        var first: ?*const ast.Expr = null;
+        if (p.peek().kind != .colon) first = try p.expr(0);
+        if (p.eat(.colon)) {
+            const start = first orelse try p.newExpr(bracket, .{ .integer = "1" });
+            const end = if (p.peek().kind == .rbracket)
+                try p.newExpr(bracket, .{ .unary = .{ .op = .neg, .operand = try p.newExpr(bracket, .{ .integer = "1" }) } })
+            else
+                try p.expr(0);
+            const close = try p.expect(.rbracket);
+            const args = try p.arena.alloc(*const ast.Expr, 3);
+            args[0] = operand;
+            args[1] = start;
+            args[2] = end;
+            const call_name: ast.Name = .{ .value = "list_slice", .quoted = false, .span = bracket };
+            return p.newExpr(.{ .start = operand.span.start, .end = close.end }, .{ .call = .{ .name = call_name, .args = args, .star = false } });
+        }
+        const close = try p.expect(.rbracket);
+        const args = try p.arena.alloc(*const ast.Expr, 2);
+        args[0] = operand;
+        args[1] = first.?;
+        const call_name: ast.Name = .{ .value = "list_extract", .quoted = false, .span = bracket };
+        return p.newExpr(.{ .start = operand.span.start, .end = close.end }, .{ .call = .{ .name = call_name, .args = args, .star = false } });
     }
 
     /// `DATE '...'`, `TIME '...'`, `TIMESTAMP '...'`, `TIMESTAMPTZ '...'`
@@ -2414,7 +2465,14 @@ const Parser = struct {
                 try words.appendSlice(p.arena, if (p.isKeyword(with, "with")) " WITH TIME ZONE" else " WITHOUT TIME ZONE");
             }
         }
-        return .{ .name = words.items, .params = params.items, .span = .{ .start = first.start, .end = p.previousEnd() } };
+        // `[]` after the name: a list type (design D3 of list-values).
+        var depth: u8 = 0;
+        while (p.peek().kind == .lbracket and p.peekAt(1).kind == .rbracket) {
+            if (depth == std.math.maxInt(u8)) return p.fail(p.peek().start, "list types may be nested at most {d} levels deep", .{std.math.maxInt(u8)});
+            p.i += 2;
+            depth += 1;
+        }
+        return .{ .name = words.items, .params = params.items, .span = .{ .start = first.start, .end = p.previousEnd() }, .list_depth = depth };
     }
 };
 
@@ -2481,6 +2539,7 @@ fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) std.Io.Writ
             try w.print(" AS {s}", .{c.type_name.name});
             for (c.type_name.params, 0..) |param, i| try w.print("{s}{d}", .{ if (i == 0) "(" else ",", param });
             if (c.type_name.params.len > 0) try w.writeByte(')');
+            for (0..c.type_name.list_depth) |_| try w.writeAll("[]");
             try w.writeByte(')');
         },
         .at_time_zone => |a| {
@@ -3028,7 +3087,6 @@ test "CREATE TABLE errors" {
     try expectSyntaxError("CREATE TABLE t (a INTEGER, FOREIGN KEY (a) REFERENCES u (a))", "FOREIGN KEY constraints are not supported");
     try expectSyntaxError("CREATE TABLE t (a INTEGER, CONSTRAINT k UNIQUE (a))", "CONSTRAINT constraints are not supported");
     try expectSyntaxError("CREATE TABLE t (a VARCHAR COLLATE \"C\")", "COLLATE constraints are not supported");
-    try expectSyntaxError("CREATE TABLE t (tags VARCHAR[])", "list columns cannot be declared yet (column \"tags\")");
     try expectSyntaxError("CREATE TABLE t (a INTEGER NULL NOT NULL)", "column \"a\" is declared both NULL and NOT NULL");
     try expectSyntaxError("CREATE TABLE t (a INTEGER DEFAULT 1 DEFAULT 2)", "column \"a\" has more than one DEFAULT");
     try expectSyntaxError("CREATE TABLE t (a INTEGER DEFAULT 1 IS NULL)", "syntax error at or near \"IS\"");
@@ -3890,6 +3948,29 @@ test "regular expression operators and SIMILAR TO" {
     try expectExpr("x similar to 'a' AND y", "((x SIMILAR TO 'a') AND y)");
     try expectSyntaxError("SELECT x ~", "syntax error at end of input");
     try expectSyntaxError("SELECT x SIMILAR 'a'", "syntax error at or near \"'a'\"");
+}
+
+test "lists: literals, ARRAY[, subscripts, slices and T[] type names (design D1, D3, D5 of list-values)" {
+    try expectExpr("[1, 2, x]", "list_value(1, 2, x)");
+    try expectExpr("[]", "list_value()");
+    try expectExpr("[[1], []]", "list_value(list_value(1), list_value())");
+    try expectExpr("ARRAY[1, 2]", "list_value(1, 2)");
+    try expectExpr("array", "array");
+    try expectExpr("array + 1", "(array + 1)");
+    try expectExpr("l[1]", "list_extract(l, 1)");
+    try expectExpr("l[i + 1][2]", "list_extract(list_extract(l, (i + 1)), 2)");
+    try expectExpr("l[2:3]", "list_slice(l, 2, 3)");
+    try expectExpr("l[2:]", "list_slice(l, 2, (neg 1))");
+    try expectExpr("l[:-2]", "list_slice(l, 1, (neg 2))");
+    try expectExpr("f(x)[1]", "list_extract(f(x), 1)");
+    try expectExpr("[1, 2][1]", "list_extract(list_value(1, 2), 1)");
+    // A subscript binds tighter than `::` and arithmetic.
+    try expectExpr("l[1]::INTEGER", "CAST(list_extract(l, 1) AS INTEGER)");
+    try expectExpr("-l[1] * 2", "((neg list_extract(l, 1)) * 2)");
+    try expectExpr("CAST(x AS INTEGER[])", "CAST(x AS INTEGER[])");
+    try expectExpr("x::DECIMAL(4,2)[][]", "CAST(x AS DECIMAL(4,2)[][])");
+    try expectSyntaxError("SELECT l[1", "syntax error at end of input");
+    try expectSyntaxError("SELECT [1, 2", "syntax error at end of input");
 }
 
 test "special call forms become ordinary calls" {

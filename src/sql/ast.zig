@@ -111,6 +111,9 @@ pub const TypeName = struct {
     name: []const u8,
     params: []const u32,
     span: Span,
+    /// The number of `[]` after the name: a list type of that depth
+    /// (design D3 of list-values).
+    list_depth: u8 = 0,
 };
 
 pub const When = struct {

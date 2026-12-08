@@ -21,13 +21,14 @@ pub const scalar_names = [_][]const u8{
     "sin",             "cos",            "tan",          "cot",              "asin",           "acos",             "atan",
     "atan2",           "mod",            "greatest",     "least",            "date_diff",      "datediff",         "age",
     "date_add",        "last_day",       "dayname",      "monthname",        "epoch",          "to_timestamp",     "make_interval",
-    "regexp_like",     "regexp_replace", "regexp_count", "regexp_substr",    "regexp_extract",
+    "regexp_like",     "regexp_replace", "regexp_count", "regexp_substr",    "regexp_extract", "list_value",       "make_array",
+    "list_extract",    "list_slice",     "len",          "cardinality",      "array_length",
 };
 /// Built-in aggregate functions.
-pub const aggregate_names = [_][]const u8{ "count", "sum", "avg", "min", "max", "grouping", "stddev_samp", "stddev", "stddev_pop", "var_samp", "variance", "var_pop", "bool_and", "bool_or", "string_agg", "percentile_cont", "percentile_disc", "median" };
+pub const aggregate_names = [_][]const u8{ "count", "sum", "avg", "min", "max", "grouping", "stddev_samp", "stddev", "stddev_pop", "var_samp", "variance", "var_pop", "bool_and", "bool_or", "string_agg", "percentile_cont", "percentile_disc", "median", "array_agg", "list" };
 /// Names of functions later steps add, reported as not supported yet and
 /// reserved now.
-pub const later_names = [_][]const u8{"array_agg"};
+pub const later_names = [_][]const u8{};
 /// Built-in window functions (only with `OVER`).
 pub const window_names = [_][]const u8{ "row_number", "rank", "dense_rank", "lag", "lead", "first_value", "last_value", "nth_value", "ntile", "percent_rank", "cume_dist" };
 /// Every name of a built-in function, compared case-insensitively.

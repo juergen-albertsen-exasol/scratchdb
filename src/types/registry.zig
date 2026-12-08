@@ -120,6 +120,19 @@ pub fn listOf(lists: ?*ListTypes, arena: std.mem.Allocator, element: SqlType) er
     return .{ .list = e };
 }
 
+/// The common type of `a` and `b` (`sql_type.commonType`), a list type
+/// whose element type is new interned through `lists` (design D2 of
+/// list-values); null when they do not combine.
+pub fn commonType(lists: ?*ListTypes, arena: std.mem.Allocator, a: SqlType, b: SqlType) error{OutOfMemory}!?SqlType {
+    if (a == .list and b == .list) {
+        const e = (try commonType(lists, arena, a.list.*, b.list.*)) orelse return null;
+        if (e.eql(a.list.*)) return a;
+        if (e.eql(b.list.*)) return b;
+        return try listOf(lists, arena, e);
+    }
+    return sql_type.commonType(a, b);
+}
+
 pub const AddError = error{
     /// A built-in or added type has the name.
     NameTaken,
@@ -335,4 +348,24 @@ test "added types" {
     try testing.expect(other != label);
     // Earlier entries stay where they are.
     try testing.expectEqualStrings("LABEL", label.name);
+}
+
+test "common types of list types" {
+    // sql-types spec, "List literals" (design D2 of list-values).
+    var lists: ListTypes = .init(std.testing.allocator, std.testing.io);
+    defer lists.deinit();
+    const a = std.testing.allocator;
+    const ints = try lists.of(.integer);
+    const bigs = try lists.of(.bigint);
+    const nulls = try lists.of(.null);
+    try std.testing.expect((try commonType(&lists, a, ints, bigs)).?.eql(bigs));
+    try std.testing.expect((try commonType(&lists, a, nulls, ints)).?.eql(ints));
+    try std.testing.expect((try commonType(&lists, a, try lists.of(nulls), try lists.of(bigs))).?.eql(try lists.of(bigs)));
+    const d1 = try lists.of(sql_type.decimal(5, 2));
+    const d2 = try lists.of(sql_type.decimal(7, 1));
+    try std.testing.expect(sql_type.commonType(d1, d2) == null);
+    try std.testing.expect((try commonType(&lists, a, d1, d2)).?.eql(try lists.of(sql_type.decimal(8, 2))));
+    try std.testing.expect((try commonType(&lists, a, ints, .integer)) == null);
+    try std.testing.expect((try commonType(&lists, a, ints, try lists.of(.date))) == null);
+    try std.testing.expect((try commonType(&lists, a, .null, ints)).?.eql(ints));
 }

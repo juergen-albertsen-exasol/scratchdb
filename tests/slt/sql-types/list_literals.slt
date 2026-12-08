@@ -1,0 +1,83 @@
+# spec: openspec/specs/sql-types/spec.md — List literals
+
+# Scenario: Literal forms
+query ?????TTT
+SELECT [1, 2, 3] AS a, ARRAY[1, 2] AS b, list_value('x', NULL) AS c, make_array(1.5, 2) AS d, [[1], [], NULL] AS e, typeof([1, 2]) AS t, typeof(['a', 'b']) AS u, typeof([[1.5]]) AS v
+----
+[1, 2, 3] [1, 2] ['x', NULL] [1.5, 2.0] [[1], [], NULL] BIGINT[] VARCHAR[] DECIMAL(2,1)[][]
+
+query ??
+SELECT array[1], ArRaY [ 'a' , 'b' ]
+----
+[1] ['a', 'b']
+
+# Scenario: Empty lists and NULL elements
+query TT?TT
+SELECT typeof([]) AS a, typeof([NULL]) AS b, [] AS c, typeof(coalesce(NULL, [], [1])) AS d, typeof([[], [1]]) AS e
+----
+NULL[] NULL[] [] BIGINT[] BIGINT[][]
+
+query ??T
+SELECT ARRAY[], list_value(), typeof(make_array())
+----
+[] [] NULL[]
+
+query ?
+SELECT CASE WHEN n = 1 THEN [] ELSE [n] END FROM 'testdata/lists.parquet' ORDER BY n
+----
+[]
+[2]
+[3]
+[4]
+
+# Scenario: Elements from columns
+query I??
+SELECT n, [n, n * 10] AS l, [s, ['z']] AS m FROM 'testdata/lists.parquet' WHERE n < 3 ORDER BY n
+----
+1 [1, 10] [['a', 'b c'], ['z']]
+2 [2, 20] [[], ['z']]
+
+query ?
+SELECT [i, r, NULL] FROM 'testdata/lists.parquet' WHERE n = 3
+----
+[NULL, [2, 3], NULL]
+
+# Scenario: Elements of different types
+query ?T
+SELECT [1, 2.5] AS a, typeof([1, 2.5]) AS t
+----
+[1.0, 2.5] DECIMAL(20,1)[]
+
+query ?
+SELECT [1, '2'] AS b
+----
+[1, 2]
+
+query T
+SELECT typeof([CAST(1 AS INTEGER), CAST(2 AS SMALLINT), NULL])
+----
+INTEGER[]
+
+query T
+SELECT typeof([[CAST(1 AS DECIMAL(5,2))], [CAST(1 AS DECIMAL(7,1))]])
+----
+DECIMAL(8,2)[][]
+
+# Scenario: Elements without a common type
+statement error Error \[type\]: .*BIGINT.*DATE
+SELECT [1, DATE '2024-01-01']
+
+statement error Error \[type\]: .*'a'
+SELECT [1, 'a']
+
+statement error Error \[type\]: .*BIGINT\[\].*BIGINT
+SELECT [[1], 2]
+
+# Scenario: array stays a name
+query I
+SELECT array FROM (VALUES (7)) AS t(array)
+----
+7
+
+statement error Error \[syntax\]:
+SELECT [1, 2

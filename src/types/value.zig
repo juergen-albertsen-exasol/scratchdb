@@ -116,6 +116,68 @@ pub fn toText(arena: std.mem.Allocator, v: Value, t: SqlType, zone: Zone) error{
     return out.written();
 }
 
+/// Orders doubles totally, as PostgreSQL and DuckDB do: NaN equals NaN and
+/// sorts above every other value, -0.0 equals +0.0. (`std.math.order`
+/// reaches `unreachable` on NaN, which a Parquet file can hold.)
+pub fn orderDouble(x: f64, y: f64) std.math.Order {
+    const x_nan = std.math.isNan(x);
+    const y_nan = std.math.isNan(y);
+    if (x_nan or y_nan) return std.math.order(@intFromBool(x_nan), @intFromBool(y_nan));
+    return std.math.order(x, y);
+}
+
+/// The order of two non-NULL values of the same type `t`, as `<` orders
+/// them (design D7 of list-values): doubles totally (`orderDouble`),
+/// intervals by length, lists element by element, a prefix first, NULL
+/// elements equal to each other and after every value.
+pub fn order(t: SqlType, x: Value, y: Value) std.math.Order {
+    return switch (x) {
+        .null => .eq,
+        .boolean => |b| std.math.order(@intFromBool(b), @intFromBool(y.boolean)),
+        .int => |i| std.math.order(i, y.int),
+        .decimal => |i| std.math.order(i, y.decimal),
+        .double => |d| orderDouble(d, y.double),
+        .varchar => |v| std.mem.order(u8, v, y.varchar),
+        .interval => |i| interval.compare(i, y.interval),
+        .list => |l| orderLists(t.list.*, l, y.list),
+    };
+}
+
+fn orderLists(element: SqlType, x: ListRef, y: ListRef) std.math.Order {
+    const n = @min(x.len, y.len);
+    for (0..n) |k| {
+        const i: u32 = @intCast(k);
+        const a = x.element(i);
+        const b = y.element(i);
+        if (a == .null or b == .null) {
+            if (a == .null and b == .null) continue;
+            return if (a == .null) .gt else .lt;
+        }
+        const ord = order(element, a, b);
+        if (ord != .eq) return ord;
+    }
+    return std.math.order(x.len, y.len);
+}
+
+/// Checks list text for the list type `t` at bind time (design D4 of
+/// list-values): every element splits and converts. `InvalidText` and
+/// the conversion errors as `convert` gives them.
+pub fn checkListText(arena: std.mem.Allocator, s: []const u8, t: SqlType, tz: timezone.Context) Error!void {
+    const elements = text.splitList(arena, s) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidText => error.InvalidText,
+    };
+    const element = t.list.*;
+    for (elements) |e| switch (e) {
+        .null => {},
+        .text => |et| if (element == .list)
+            try checkListText(arena, et, element, tz)
+        else {
+            _ = try convert(arena, .{ .varchar = et }, .varchar, element, tz);
+        },
+    };
+}
+
 /// Whether `CAST` from `from` to `to` exists: between all core types but
 /// the date and time types, which convert only to and from `VARCHAR`,
 /// `DATE` ↔ `TIMESTAMP`, `TIMESTAMP` → `TIME`, `DATE`/`TIMESTAMP` ↔
@@ -124,11 +186,16 @@ pub fn toText(arena: std.mem.Allocator, v: Value, t: SqlType, zone: Zone) error{
 pub fn castable(from: SqlType, to: SqlType) bool {
     if (from == .null or from.eql(to)) return true;
     if (from == .added or to == .added) return false;
-    // `BYTEA` only to and from `VARCHAR`; a list only to `VARCHAR`.
+    // A list to `VARCHAR`, from `VARCHAR` (list text), and to another list
+    // type whose elements it converts to (design D4 of list-values).
+    if (from == .list or to == .list) {
+        if (to == .varchar or from == .varchar) return true;
+        return from == .list and to == .list and castable(from.list.*, to.list.*);
+    }
+    // `BYTEA` only to and from `VARCHAR`.
     if (from == .bytea or to == .bytea) return from == .varchar or to == .varchar;
     // `UUID` likewise.
     if (from == .uuid or to == .uuid) return from == .varchar or to == .varchar;
-    if (from == .list or to == .list) return to == .varchar;
     const temporal_from = isTemporal(from);
     const temporal_to = isTemporal(to);
     if (!temporal_from and !temporal_to) return true;
@@ -460,4 +527,57 @@ test "casts of timestamps with time zone" {
     try testing.expectError(error.OutOfRange, convert(a, .{ .int = datetime.max_timestamp }, .timestamptz, .timestamp, .{ .zone = .{ .fixed = 3600 } }));
     try testing.expect(castable(.date, .timestamptz) and castable(.timestamptz, .time) and castable(.varchar, .timestamptz));
     try testing.expect(!castable(.time, .timestamptz) and !castable(.timestamptz, .bigint) and !castable(.bigint, .timestamptz) and !castable(.timestamptz, .interval));
+}
+
+const TestList = struct {
+    values: []const Value,
+
+    fn get(ctx: *const anyopaque, i: u32) Value {
+        const self: *const TestList = @ptrCast(@alignCast(ctx));
+        return self.values[i];
+    }
+
+    fn ref(self: *const TestList) Value {
+        return .{ .list = .{ .ctx = self, .get = get, .offset = 0, .len = @intCast(self.values.len) } };
+    }
+};
+
+test "order of values, lists included" {
+    // sql-types spec, "List comparison and ordering" (design D7 of list-values).
+    const big: SqlType = .bigint;
+    const ints: SqlType = .{ .list = &big };
+    const a: TestList = .{ .values = &.{ .{ .int = 1 }, .{ .int = 2 } } };
+    const b: TestList = .{ .values = &.{ .{ .int = 1 }, .{ .int = 3 } } };
+    const c: TestList = .{ .values = &.{ .{ .int = 1 }, .{ .int = 2 }, .{ .int = 0 } } };
+    const n1: TestList = .{ .values = &.{ .{ .int = 1 }, .null } };
+    const n2: TestList = .{ .values = &.{ .{ .int = 1 }, .null } };
+    const empty: TestList = .{ .values = &.{} };
+    try testing.expectEqual(std.math.Order.lt, order(ints, a.ref(), b.ref()));
+    try testing.expectEqual(std.math.Order.lt, order(ints, a.ref(), c.ref()));
+    try testing.expectEqual(std.math.Order.eq, order(ints, n1.ref(), n2.ref()));
+    try testing.expectEqual(std.math.Order.lt, order(ints, a.ref(), n1.ref()));
+    try testing.expectEqual(std.math.Order.lt, order(ints, empty.ref(), a.ref()));
+    try testing.expectEqual(std.math.Order.gt, order(.double, .{ .double = std.math.nan(f64) }, .{ .double = 1 }));
+    try testing.expectEqual(std.math.Order.eq, order(.double, .{ .double = -0.0 }, .{ .double = 0.0 }));
+    try testing.expectEqual(std.math.Order.lt, order(.varchar, .{ .varchar = "a" }, .{ .varchar = "b" }));
+}
+
+test "casts of lists" {
+    const int: SqlType = .integer;
+    const dbl: SqlType = .double;
+    const date: SqlType = .date;
+    const nul: SqlType = .null;
+    try testing.expect(castable(.{ .list = &int }, .{ .list = &dbl }));
+    try testing.expect(castable(.varchar, .{ .list = &int }));
+    try testing.expect(castable(.{ .list = &int }, .varchar));
+    try testing.expect(!castable(.{ .list = &date }, .{ .list = &int }));
+    try testing.expect(!castable(.{ .list = &int }, .integer));
+    try testing.expect(!castable(.integer, .{ .list = &int }));
+    try testing.expect(castable(.{ .list = &nul }, .{ .list = &date }));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const tz: timezone.Context = .{ .zone = .utc };
+    try checkListText(arena.allocator(), "[1, NULL]", .{ .list = &int }, tz);
+    try testing.expectError(error.InvalidText, checkListText(arena.allocator(), "[1, x]", .{ .list = &int }, tz));
+    try testing.expectError(error.InvalidText, checkListText(arena.allocator(), "[1", .{ .list = &int }, tz));
 }

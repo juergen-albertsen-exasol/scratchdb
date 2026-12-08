@@ -218,6 +218,28 @@ pub const Vector = struct {
     }
 };
 
+/// The elements `offset .. offset + len` of `v` as a list value, valid as
+/// long as `v` is.
+pub fn listValue(v: *const Vector, offset: u32, len: u32) Value {
+    return .{ .list = .{ .ctx = v, .get = childElement, .offset = offset, .len = len } };
+}
+
+/// Sets `row` of the list vector `v` to the list of the values at
+/// `src_row` of `sources`, in order (list literals, design D1 of
+/// list-values); `a` as for `set`.
+pub fn setListOf(v: *Vector, a: std.mem.Allocator, row: u32, sources: []const Vector, src_row: u32) error{OutOfMemory}!void {
+    const l = v.data.list;
+    const len: u32 = @intCast(sources.len);
+    try l.child.reserve(a, len);
+    const start = l.child.used;
+    l.child.used = start + len;
+    for (sources, 0..) |*src, k| try l.child.vector.set(a, start + @as(u32, @intCast(k)), src.get(src_row));
+    const s = v.slot(row);
+    l.offsets[s] = start;
+    l.sizes[s] = len;
+    v.setValid(row, true);
+}
+
 /// `v`, a value of type `t`, copied into `a` so that it outlives the vector
 /// it came from: the bytes of a string, the elements of a list (into a
 /// one-row vector of `a`).

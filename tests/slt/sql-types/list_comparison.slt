@@ -1,0 +1,148 @@
+# spec: openspec/specs/sql-types/spec.md — List comparison and ordering
+
+# Scenario: Comparing lists
+query ???????????
+SELECT [1, 2] = [1, 2] AS a, [1, 2] < [1, 3] AS b, [1, 2] < [1, 2, 0] AS c, [1, NULL] = [1, NULL] AS d, [1, 2] < [1, NULL] AS e, [] < [NULL] AS f, [1, 2] = [1.0, 2.0] AS g, [1, 2] IN ([3], [1, 2]) AS h, [2] BETWEEN [1] AND [3] AS i, CAST(NULL AS INTEGER[]) = [1] AS j, greatest([1, 2], [1, 3]) AS k
+----
+true true true true true true true true true NULL [1, 3]
+
+query ??????
+SELECT [[1], [2]] < [[1], [2, 0]], ['b'] > ['a', 'z'], [1] <> [1], [1] >= [1], least([2], [1, 9]), nullif([1], [1])
+----
+true true false true [1, 9] NULL
+
+query I
+SELECT count(*) FROM 'testdata/lists.parquet' WHERE i = [1, 2, 3] OR s = [] OR nn = [NULL, [], [NULL]]
+----
+3
+
+# Scenario: Ordering lists
+query ?
+SELECT l FROM (VALUES ([1, NULL]), ([1, 2]), ([1]), ([]), (NULL), ([0, 5])) AS t(l) ORDER BY l
+----
+[]
+[0, 5]
+[1]
+[1, 2]
+[1, NULL]
+NULL
+
+query ?
+SELECT l FROM (VALUES ([1, NULL]), ([1, 2]), ([1]), ([]), (NULL), ([0, 5])) AS t(l) ORDER BY l DESC NULLS LAST
+----
+[1, NULL]
+[1, 2]
+[1]
+[0, 5]
+[]
+NULL
+
+query ?
+SELECT l FROM (VALUES (['b']), (['a', 'z']), (['a'])) AS t(l) ORDER BY l LIMIT 2
+----
+['a']
+['a', 'z']
+
+query I
+SELECT n FROM 'testdata/lists.parquet' ORDER BY nn NULLS FIRST, n
+----
+3
+2
+1
+4
+
+# Scenario: Grouping and distinct lists
+query ?I
+SELECT l, count(*) AS c FROM (VALUES ([1, NULL]), ([1, NULL]), ([1]), (NULL), (NULL)) AS t(l) GROUP BY l ORDER BY l
+----
+[1] 1
+[1, NULL] 2
+NULL 2
+
+query I
+SELECT count(DISTINCT l) AS d FROM (VALUES ([1]), ([1]), ([2]), (NULL)) AS t(l)
+----
+2
+
+query ?I
+SELECT DISTINCT ON (l) l, x FROM (VALUES ([1], 2), ([1], 1), ([2], 3)) AS t(l, x) ORDER BY l, x
+----
+[1] 1
+[2] 3
+
+query I
+SELECT count(*) FROM (SELECT [1.0] UNION SELECT [1] UNION SELECT [1, NULL] UNION ALL SELECT [1, NULL]) AS t
+----
+3
+
+# Scenario: Lists as keys of joins, set operations and windows
+query II
+SELECT a.n, b.n FROM 'testdata/lists.parquet' AS a JOIN 'testdata/lists.parquet' AS b ON a.d = b.d ORDER BY a.n
+----
+1 1
+2 2
+4 4
+
+query ?
+SELECT r FROM 'testdata/lists.parquet' INTERSECT SELECT [2, 3] ORDER BY 1
+----
+[2, 3]
+
+query ?
+SELECT r FROM 'testdata/lists.parquet' EXCEPT SELECT [2, 3] ORDER BY 1
+----
+[]
+[1]
+[4]
+
+query ?
+SELECT DISTINCT s FROM 'testdata/lists.parquet' ORDER BY s
+----
+[]
+['a', 'b c']
+[NULL, 'it''s', '']
+NULL
+
+query II
+SELECT n, row_number() OVER (PARTITION BY i = [] ORDER BY s DESC) AS r FROM 'testdata/lists.parquet' ORDER BY n
+----
+1 2
+2 1
+3 1
+4 1
+
+query II
+SELECT a.n, b.n FROM 'testdata/lists.parquet' AS a JOIN 'testdata/lists.parquet' AS b USING (r) ORDER BY a.n
+----
+1 1
+2 2
+3 3
+4 4
+
+# Scenario: Minimum and maximum of lists
+query ????
+SELECT min(i) AS a, max(i) AS b, min(nn) AS c, max(s) AS d FROM 'testdata/lists.parquet'
+----
+[] [NULL, -5] [] [NULL, 'it''s', '']
+
+query I??
+SELECT g, min(l), max(l) FROM (VALUES (1, [2]), (1, [1, 5]), (2, NULL)) AS t(g, l) GROUP BY g ORDER BY g
+----
+1 [1, 5] [2]
+2 NULL NULL
+
+query I?
+SELECT x, max(l) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1, [3]), (2, [1]), (3, [2])) AS t(x, l) ORDER BY x
+----
+1 [3]
+2 [3]
+3 [2]
+
+# Scenario: Lists in correlated subqueries
+query II
+SELECT n, (SELECT count(*) FROM 'testdata/lists.parquet' AS b WHERE b.r >= a.r) AS c FROM 'testdata/lists.parquet' AS a ORDER BY n
+----
+1 3
+2 4
+3 2
+4 1

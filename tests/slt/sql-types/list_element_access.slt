@@ -1,0 +1,66 @@
+# spec: openspec/specs/sql-types/spec.md — List element access
+
+# Scenario: Elements by position
+query IIIIIIIIT
+SELECT [10, 20, 30][1] AS a, [10, 20, 30][-1] AS b, [10, 20, 30][0] AS c, [10, 20, 30][4] AS d, [10, 20, 30][-4] AS e, [10, 20, 30][NULL] AS f, CAST(NULL AS INTEGER[])[1] AS g, [[1, 2], [3]][1][2] AS h, typeof([[1, 2]][1]) AS t
+----
+10 30 NULL NULL NULL NULL NULL 2 BIGINT[]
+
+query II
+SELECT [10, 20, 30][1 + 1], [10, 20, 30][CAST(3 AS TINYINT)]
+----
+20 30
+
+query T
+SELECT (['a', 'b']::VARCHAR[])[2]
+----
+b
+
+# Scenario: Elements of columns
+query IIT?
+SELECT n, i[2] AS a, s[2] AS b, nn[-1] AS c FROM 'testdata/lists.parquet' ORDER BY n
+----
+1 2 b c [2, 3]
+2 NULL NULL NULL
+3 NULL NULL NULL
+4 -5 it's [NULL]
+
+query II
+SELECT n, r[n - 2] FROM 'testdata/lists.parquet' ORDER BY n
+----
+1 1
+2 NULL
+3 2
+4 NULL
+
+# Scenario: Slices
+query ????????
+SELECT [1, 2, 3, 4][2:3] AS a, [1, 2, 3, 4][2:] AS b, [1, 2, 3, 4][:2] AS c, [1, 2, 3, 4][-2:] AS d, [1, 2, 3, 4][0:10] AS e, [1, 2, 3, 4][3:2] AS f, [1, 2, 3, 4][NULL:2] AS g, ([1, 2, 3])[2:2] AS h
+----
+[2, 3] [2, 3, 4] [1, 2] [3, 4] [1, 2, 3, 4] [] NULL [2]
+
+query ???
+SELECT [1, 2, 3][:], [1, 2, 3][-10:-2], s[2:] FROM 'testdata/lists.parquet' WHERE n = 1
+----
+[1, 2, 3] [1, 2] ['b c']
+
+query ?
+SELECT nn[1:1][1] FROM 'testdata/lists.parquet' ORDER BY n
+----
+[1]
+NULL
+NULL
+NULL
+
+# Scenario: Subscripts of other values
+statement error Error \[type\]: .*VARCHAR
+SELECT 'abc'[1]
+
+statement error Error \[type\]:
+SELECT [1, 2]['a']
+
+statement error Error \[type\]: .*DATE
+SELECT [1, 2][DATE '2024-01-01']
+
+statement error Error \[syntax\]:
+SELECT [1, 2][1

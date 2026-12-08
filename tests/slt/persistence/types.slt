@@ -57,3 +57,23 @@ SELECT n, i, nn FROM l ORDER BY n
 12 [] []
 13 NULL NULL
 14 [NULL, -5] [NULL, [], [NULL]]
+
+# A declared list column survives a restart and a checkpoint.
+statement ok
+CREATE TABLE dl (id INTEGER, tags VARCHAR[], m BIGINT[][] DEFAULT [[1]])
+
+statement ok
+INSERT INTO dl (id, tags) VALUES (1, ['a', NULL]), (2, NULL)
+
+restart
+
+statement ok
+CHECKPOINT
+
+restart
+
+query I??T
+SELECT id, tags, m, typeof(tags) FROM dl ORDER BY id
+----
+1 ['a', NULL] [[1]] VARCHAR[]
+2 NULL [[1]] VARCHAR[]

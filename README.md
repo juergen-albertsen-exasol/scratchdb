@@ -117,12 +117,27 @@ with every current Parquet encoding (`PLAIN`, dictionary, `RLE` booleans,
 `BYTE_STREAM_SPLIT`), uncompressed or compressed with Snappy, gzip, zstd,
 Brotli, `LZ4_RAW` or the deprecated `LZ4` (Hadoop-framed or raw). Other
 column types (structs, maps, lists of them) are an error only when a
-query uses them; LZO and the `ALP` encoding are not read. Lists can be selected,
-carried through filters, joins, sorts, subqueries and window value
-functions, counted, tested with `IS NULL` and cast to `VARCHAR` (their
-text is the SQL literal form, `[1, NULL]`, `['a', 'it''s']`; JSON output
-writes arrays); comparing, ordering and grouping them comes in a later
-step.
+query uses them; LZO and the `ALP` encoding are not read.
+
+Lists are ordinary values: written as `[1, 2, 3]` or `ARRAY[1, 2, 3]`
+(also `list_value(...)`, `make_array(...)`), declared as `INTEGER[]`,
+`VARCHAR[][]`, ... (also as table columns), cast between list types and
+from their text (`'[1, 2]'::INTEGER[]`; the text is the SQL literal form,
+`[1, NULL]`, `['a', 'it''s']`; JSON output writes arrays), indexed
+1-based with negative positions from the end (`l[1]`, `l[-1]`), sliced
+(`l[2:3]`, `l[2:]`, `l[:-2]`), measured (`len`, `array_length`,
+`cardinality`), compared and ordered element by element (NULL elements
+last, as in PostgreSQL and DuckDB), and used as keys of `ORDER BY`,
+`GROUP BY`, `DISTINCT`, joins, set operations and windows. `min`/`max`
+take lists, and `array_agg(x [ORDER BY ...])` (or `list(x)`) collects a
+group's values into a list. `read_parquet(['a.parquet', 'b/*.parquet'])`
+reads several paths or globs as one table.
+
+```sql
+SELECT [3, 1, 2][2] AS second, [1, 2, 3][2:] AS tail, len(['a', NULL]) AS n,
+       [1, 2] < [1, NULL] AS lt, array_agg(x ORDER BY x DESC) AS xs
+FROM (VALUES (1), (2)) AS t(x);
+```
 
 Tables are held in memory. Without a data directory they last as long as
 the process; with one they survive restarts:

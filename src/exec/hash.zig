@@ -45,8 +45,33 @@ pub fn hashValue(v: *const Vector, row: u32, seed: u64) u64 {
             const x = types.interval.normalized(d[s]);
             break :blk mix(seed, std.mem.asBytes(&x));
         },
-        // Lists are never keys: the binder refuses them (design D7).
-        .list => mix(seed, std.mem.asBytes(&null_hash)),
+        .list => hashOf(v.type, v.get(row), seed),
+    };
+}
+
+/// The hash of a non-NULL value of type `t`, as `hashValue` hashes it in a
+/// vector: lists element by element (design D7 of list-values), NULL
+/// elements as NULLs, so lists that compare equal hash alike.
+fn hashOf(t: SqlType, v: types.Value, seed: u64) u64 {
+    return switch (v) {
+        .null => mix(seed, std.mem.asBytes(&null_hash)),
+        .boolean => |b| mix(seed, &.{@intFromBool(b)}),
+        .int => |i| mix(seed, std.mem.asBytes(&i)),
+        .decimal => |i| mix(seed, std.mem.asBytes(&i)),
+        .double => |d| blk: {
+            const x = canonical(d);
+            break :blk mix(seed, std.mem.asBytes(&x));
+        },
+        .varchar => |s| mix(seed, s),
+        .interval => |i| blk: {
+            const x = types.interval.normalized(i);
+            break :blk mix(seed, std.mem.asBytes(&x));
+        },
+        .list => |l| blk: {
+            var h = mix(seed, std.mem.asBytes(&l.len));
+            for (0..l.len) |k| h = hashOf(t.list.*, l.element(@intCast(k)), h);
+            break :blk h;
+        },
     };
 }
 
@@ -92,8 +117,7 @@ pub fn equalAt(x: *const Vector, i: u32, y: *const Vector, j: u32) bool {
         },
         .string => |d| std.mem.eql(u8, d[a].slice(), y.data.string[b].slice()),
         .interval => |d| types.interval.compare(d[a], y.data.interval[b]) == .eq,
-        // Never keys (design D7).
-        .list => false,
+        .list => types.value.order(x.type, x.get(i), y.get(j)) == .eq,
     };
 }
 

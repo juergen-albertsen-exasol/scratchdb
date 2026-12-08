@@ -34,6 +34,16 @@ pub const ArithOp = enum {
 pub const CompareOp = enum { eq, neq, lt, le, gt, ge };
 
 pub const Function = enum {
+    /// `[a, b]`, `list_value`, `make_array`: the arguments as a list, all of
+    /// the element type (design D1 of list-values).
+    list_value,
+    /// `l[i]`: a list and a `BIGINT` position (design D5 of list-values).
+    list_extract,
+    /// `l[a:b]`: a list and two `BIGINT` bounds.
+    list_slice,
+    /// `len`, `cardinality`, `array_length`: a list, and for
+    /// `array_length` optionally a `BIGINT` dimension (design D6).
+    list_length,
     upper,
     lower,
     length,
@@ -347,6 +357,9 @@ pub const AggregateFunction = union(enum) {
     /// its value per grouping set is a constant bit mask (design D3 of
     /// grouping-extensions).
     grouping,
+    /// `array_agg(x [ORDER BY ...])`, `list(x)`: every value, NULLs
+    /// included (design D8 of list-values).
+    array_agg,
     /// An aggregate of a loaded extension.
     external: *const functions.ExternalFunction,
 

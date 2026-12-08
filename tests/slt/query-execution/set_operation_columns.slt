@@ -93,8 +93,12 @@ SELECT count(*) FROM (SELECT i FROM 'testdata/lists.parquet' UNION ALL SELECT i 
 ----
 8
 
-statement error Error \[type\]:
-SELECT i FROM 'testdata/lists.parquet' UNION SELECT i FROM 'testdata/lists.parquet'
+query I
+SELECT count(*) FROM (SELECT i FROM 'testdata/lists.parquet' UNION SELECT i FROM 'testdata/lists.parquet') AS t
+----
+4
 
-statement error Error \[type\]:
-SELECT i FROM 'testdata/lists.parquet' EXCEPT ALL SELECT i FROM 'testdata/lists.parquet'
+query I
+SELECT count(*) FROM (SELECT i FROM 'testdata/lists.parquet' EXCEPT ALL SELECT i FROM 'testdata/lists.parquet') AS t
+----
+0

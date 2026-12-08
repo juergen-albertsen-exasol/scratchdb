@@ -563,6 +563,22 @@ const Ordered = struct {
     }
 };
 
+/// The first arguments of a group's rows of an `Ordered` state as a list
+/// value (`array_agg`, design D8 of list-values); valid while the state is.
+const OrderedRows = struct {
+    o: *const Ordered,
+    refs: []const Ordered.Ref,
+
+    fn get(ctx: *const anyopaque, i: u32) types.Value {
+        const self: *const OrderedRows = @ptrCast(@alignCast(ctx));
+        return self.o.value(self.refs[i], 0);
+    }
+
+    fn list(self: *const OrderedRows) types.value.ListRef {
+        return .{ .ctx = self, .get = get, .offset = 0, .len = @intCast(self.refs.len) };
+    }
+};
+
 /// Appends `sep` (unless `cur` is empty) and `x` to `cur`, growing its
 /// buffer in `storage` by doubling; false when the result would pass the
 /// longest string.
@@ -730,9 +746,12 @@ const State = struct {
             .stddev_samp, .stddev_pop, .var_samp, .var_pop => .{ .moments = .{} },
             .bool_and, .bool_or => .{ .min_max_int = .{} },
             .string_agg => if (call.order_by.len == 0) .{ .concat = .{} } else .{ .ordered = .{} },
-            .percentile_cont, .percentile_disc, .median => .{ .ordered = .{} },
+            .percentile_cont, .percentile_disc, .median, .array_agg => .{ .ordered = .{} },
             .min, .max => switch (arg_type.physical()) {
                 .none => .min_max_null,
+                // Sorted by the binder's order, the first taken (design D8
+                // of list-values).
+                .list => .{ .ordered = .{} },
                 .f32, .f64 => .{ .min_max_double = .{} },
                 .string => .{ .min_max_string = .{} },
                 .interval => .{ .min_max_interval = .{} },
@@ -827,6 +846,8 @@ const State = struct {
         const n: u32 = @intCast(ids.len);
         const receive_nulls = switch (s.call.function) {
             .external => |f| f.kind.aggregate.flags & abi.aggregate_receive_nulls != 0,
+            // `array_agg` keeps NULLs (design D8 of list-values).
+            .array_agg => true,
             else => false,
         };
         // Rows with a NULL argument are skipped (unless the function asks
@@ -925,7 +946,7 @@ const State = struct {
                 }
             },
             .ordered => |*o| {
-                if (s.call.function != .string_agg) {
+                if (s.call.function == .percentile_cont or s.call.function == .percentile_disc or s.call.function == .median) {
                     // A fraction that was not constant when binding.
                     for (0..rows.count) |ii| {
                         const v = args[1].get(rows.index(@intCast(ii))).double;
@@ -1257,6 +1278,8 @@ const State = struct {
                 for (0..len) |i| {
                     const refs = o.rowsOf(start + @as(u32, @intCast(i)));
                     if (refs.len == 0) continue;
+                    // Lives until the result is set (`array_agg`).
+                    const rows: OrderedRows = .{ .o = o, .refs = refs };
                     const result: types.Value = switch (s.call.function) {
                         .string_agg => blk: {
                             const sep = o.value(refs[0], 1).varchar;
@@ -1266,6 +1289,9 @@ const State = struct {
                             }
                             break :blk .{ .varchar = text.slice() };
                         },
+                        // The first in the binder's order (design D8 of list-values).
+                        .min, .max => o.value(refs[0], 0),
+                        .array_agg => .{ .list = rows.list() },
                         .percentile_disc => blk: {
                             const fraction = o.value(refs[0], 1).double;
                             const n: f64 = @floatFromInt(refs.len);

@@ -177,9 +177,11 @@ WITH RECURSIVE t(n) AS (SELECT 1 UNION SELECT n + 1 FROM t, (VALUES (1), (2), (3
 ----
 4
 
-# UNION over list columns is a type error; UNION ALL keeps them.
-query error Error \[type\]:
+# UNION over list columns removes duplicates; UNION ALL keeps them.
+query I
 WITH RECURSIVE t(l, n) AS (SELECT i, 1 FROM 'testdata/lists.parquet' WHERE n = 1 UNION SELECT l, n + 1 FROM t WHERE n < 3) SELECT count(*) FROM t
+----
+3
 
 query I
 WITH RECURSIVE t(l, n) AS (SELECT i, 1 FROM 'testdata/lists.parquet' WHERE n = 1 UNION ALL SELECT l, n + 1 FROM t WHERE n < 3) SELECT count(l) FROM t

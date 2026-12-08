@@ -29,8 +29,11 @@ SELECT string_agg(x, y) FROM (VALUES ('a', ',')) AS t(x, y)
 query error Error \[binding\]:
 SELECT string_agg(x) FROM (VALUES ('a')) AS t(x)
 
-query error Error \[type\]:
-SELECT string_agg(i, ',') FROM 'testdata/lists.parquet'
+# A list argument is written as list text (list-values)
+query T
+SELECT string_agg(i, ';' ORDER BY n) FROM 'testdata/lists.parquet'
+----
+[1, 2, 3];[];[NULL, -5]
 
 # DISTINCT and FILTER without ORDER BY: one value, so the order does not matter.
 query TT

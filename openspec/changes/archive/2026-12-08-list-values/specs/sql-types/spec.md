@@ -97,7 +97,7 @@ A type name followed by one or more `[]` SHALL name a list type (`INTEGER[]`,
 `VARCHAR[][]`) wherever a type name is accepted (`CAST`, `::`, column
 types of `CREATE TABLE`). `CAST` SHALL convert: a list to another list
 type when its element type converts, element by element (recursively),
-failing as the element conversion fails; `VARCHAR` text to a list type;
+failing as the element conversion fails (category `type`); `VARCHAR` text to a list type;
 a list to `VARCHAR` (see "List text"); NULL to any list type. Other
 conversions to or from list types SHALL fail with category `type`.
 
@@ -106,11 +106,13 @@ by `,`, `]`, blanks around elements ignored; an element is `NULL` in any
 case (unquoted), a quoted SQL string with `''` for a quote, a nested list
 `[...]`, or unquoted text up to the next `,` or `]`, trimmed. Each
 element's text SHALL be converted from `VARCHAR` to the element type.
-Text that is not of this form SHALL fail with category `execution` and a
-message containing the text and the list type. A quoted literal where a
-list is expected (comparison with a list, a list column of `INSERT`)
-SHALL be converted in the same way when the statement runs, so a
-malformed one fails with category `execution`.
+Text that is not of this form, or an element that does not convert,
+SHALL fail with category `type` and a message containing the list type or
+the element, as failed casts of other types do; a quoted literal
+(`CAST('[1, 2' AS INTEGER[])`, or a quoted literal where a list is
+expected, as in a comparison with a list or a list column of `INSERT`) is
+checked when the statement is bound, text from data when it is
+converted.
 
 #### Scenario: Casts between list types
 - **WHEN** `SELECT CAST([1, 2] AS DOUBLE[]) AS a, typeof([1, 2]::INTEGER[]) AS b, CAST([['1'], NULL] AS INTEGER[][]) AS c, CAST(NULL AS VARCHAR[]) IS NULL AS d, CAST(i AS BIGINT[]) AS e FROM 'testdata/lists.parquet' WHERE n = 4` is executed
@@ -118,15 +120,19 @@ malformed one fails with category `execution`.
 
 #### Scenario: Element conversion fails
 - **WHEN** `SELECT CAST(['1', 'x'] AS INTEGER[])` and `SELECT CAST([300] AS TINYINT[])` are executed
-- **THEN** both fail with category `execution`; the first message contains `x`
+- **THEN** both fail with category `type`; the first message contains `x`
 
 #### Scenario: Text to lists
 - **WHEN** `SELECT CAST('[1, NULL, -3]' AS INTEGER[]) AS a, CAST('[''it''''s'', null, b c , '''']' AS VARCHAR[]) AS b, CAST('[[1], [], NULL]' AS BIGINT[][]) AS c, CAST(' [ ] ' AS DATE[]) AS d, CAST('[2024-01-15]' AS DATE[]) AS e` is executed
 - **THEN** the row is `('[1, NULL, -3]', '[''it''''s'', NULL, ''b c'', '''']', '[[1], [], NULL]', '[]', '[''2024-01-15'']')`
 
 #### Scenario: Malformed list text
-- **WHEN** `SELECT CAST('[1, 2' AS INTEGER[])`, `SELECT CAST('1, 2' AS INTEGER[])` and `SELECT CAST('[1, x]' AS INTEGER[])` are executed
-- **THEN** each fails with category `execution` and a message containing `INTEGER[]` or the element `x`
+- **WHEN** `SELECT CAST('[1, 2' AS INTEGER[])`, `SELECT CAST('1, 2' AS INTEGER[])`, `SELECT CAST('[1, x]' AS INTEGER[])` and `SELECT n FROM 'testdata/lists.parquet' WHERE r = '[2, 3'` are executed
+- **THEN** each fails with category `type` and a message containing `INTEGER[]` or the element `x`
+
+#### Scenario: Malformed list text from data
+- **WHEN** `SELECT CAST(x AS INTEGER[]) FROM (VALUES ('[1]'), ('[1, 2')) AS t(x)` is executed
+- **THEN** an error with category `type` is returned and its message contains `INTEGER[]`
 
 #### Scenario: Round trip through text
 - **WHEN** `SELECT CAST(CAST(s AS VARCHAR) AS VARCHAR[]) = s AS same FROM 'testdata/lists.parquet' WHERE n = 4` is executed

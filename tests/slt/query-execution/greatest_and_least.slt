@@ -27,8 +27,14 @@ SELECT greatest(1, DATE '2024-01-01')
 query error Error \[binding\]: .*least
 SELECT least()
 
-query error Error \[type\]:
-SELECT greatest(i, i) FROM 'testdata/lists.parquet'
+# Lists compare too (list-values)
+query I?
+SELECT n, greatest(i, [1, 2]) FROM 'testdata/lists.parquet' ORDER BY n
+----
+1 [1, 2, 3]
+2 [1, 2]
+3 [1, 2]
+4 [NULL, -5]
 
 # One argument, and a quoted literal next to a date.
 query I?

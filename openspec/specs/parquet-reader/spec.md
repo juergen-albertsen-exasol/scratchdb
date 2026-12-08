@@ -732,15 +732,19 @@ the first `i % 3 + 1` of `i`, NULL, `i + 1`). The files:
 
 ### Requirement: read_parquet table function
 The system SHALL provide a table function `read_parquet(path)` in `FROM`,
-where `path` is one string literal: a file path or a glob pattern (see
-"Parquet file sets"). All matched files SHALL be read as one table (see
-"Combining file schemas"), in the order "Parquet file sets" gives. The file
-name need not end in `.parquet`. Without an alias the table SHALL be named
-`read_parquet`; it MAY be followed by `[AS] alias` and a column list as a
-quoted path can. Any other argument (another type, NULL, an expression that
-is not a string literal, none or more than one) SHALL fail with category
-`binding` and a message containing `read_parquet`. Several paths in one call
-(a list) are not supported yet.
+where `path` is one string literal, a file path or a glob pattern (see
+"Parquet file sets"), or a list literal of such string literals
+(`read_parquet(['a.parquet', 'b/*.parquet'])`). All matched files SHALL
+be read as one table (see "Combining file schemas"): for a list, the files
+of each element in the order "Parquet file sets" gives, elements in the
+order written, a file matched by two elements read twice (as DuckDB
+does). The file name need not end in `.parquet`. Without an alias the
+table SHALL be named `read_parquet`; it MAY be followed by `[AS] alias`
+and a column list as a quoted path can. Any other argument (another type,
+NULL, an expression that is not a string literal, an empty list, a list
+with an element that is not a string literal, none or more than one
+argument) SHALL fail with category `binding` and a message containing
+`read_parquet`.
 
 #### Scenario: Single file
 - **WHEN** the query `SELECT id, name FROM read_parquet('testdata/people.parquet') WHERE age IS NOT NULL` is executed
@@ -769,6 +773,14 @@ is not a string literal, none or more than one) SHALL fail with category
 #### Scenario: Any file name
 - **WHEN** the query `SELECT name FROM read_parquet('testdata/upper_ext.PARQUET') WHERE id = 3` is executed
 - **THEN** the result is the single row `('carol')`
+
+#### Scenario: A list of paths
+- **WHEN** the queries `SELECT count(*) AS n FROM read_parquet(['testdata/people.parquet', 'testdata/sales/*.parquet', 'testdata/people.parquet'])` and `SELECT name FROM read_parquet(['testdata/upper_ext.PARQUET', 'testdata/people.parquet']) WHERE id = 1` are executed
+- **THEN** the first returns `(9)` and the second `('alice')`, `('alice')` in that order
+
+#### Scenario: Wrong lists
+- **WHEN** the queries `SELECT * FROM read_parquet([])`, `SELECT * FROM read_parquet(['testdata/people.parquet', NULL])` and `SELECT * FROM read_parquet([1])` are executed
+- **THEN** each returns an error with category `binding` whose message contains `read_parquet`
 
 #### Scenario: Wrong argument type
 - **WHEN** the query `SELECT * FROM read_parquet(42)` is executed

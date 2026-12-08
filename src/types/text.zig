@@ -163,6 +163,114 @@ fn continues(lead: u8, pos: usize, b: u8) bool {
     return b >= 0x80 and b <= 0xbf;
 }
 
+/// One element of list text (design D4 of list-values): NULL, or its
+/// text: a quoted element without its quotes (`''` made `'`), a nested
+/// list with its brackets, an unquoted element trimmed.
+pub const ListElement = union(enum) {
+    null,
+    text: []const u8,
+};
+
+/// Splits list text (`[1, NULL, 'a,b', [2]]`, the form "List text" writes)
+/// into its elements; blanks around elements and the brackets are
+/// ignored. Fails with `InvalidText` when the text is no list.
+pub fn splitList(arena: std.mem.Allocator, s: []const u8) error{ InvalidText, OutOfMemory }![]ListElement {
+    var i: usize = 0;
+    skipBlanks(s, &i);
+    if (i >= s.len or s[i] != '[') return error.InvalidText;
+    i += 1;
+    var out: std.ArrayList(ListElement) = .empty;
+    skipBlanks(s, &i);
+    if (i < s.len and s[i] == ']') {
+        i += 1;
+    } else while (true) {
+        skipBlanks(s, &i);
+        if (i >= s.len) return error.InvalidText;
+        switch (s[i]) {
+            '\'' => {
+                i += 1;
+                var bytes: std.ArrayList(u8) = .empty;
+                while (true) {
+                    if (i >= s.len) return error.InvalidText;
+                    if (s[i] == '\'') {
+                        if (i + 1 < s.len and s[i + 1] == '\'') {
+                            try bytes.append(arena, '\'');
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    try bytes.append(arena, s[i]);
+                    i += 1;
+                }
+                try out.append(arena, .{ .text = bytes.items });
+            },
+            '[' => {
+                const start = i;
+                try skipNested(s, &i);
+                try out.append(arena, .{ .text = s[start..i] });
+            },
+            ',', ']' => return error.InvalidText,
+            else => {
+                const start = i;
+                while (i < s.len and s[i] != ',' and s[i] != ']') : (i += 1) {
+                    if (s[i] == '[' or s[i] == '\'') return error.InvalidText;
+                }
+                const t = std.mem.trim(u8, s[start..i], " \t\r\n");
+                try out.append(arena, if (std.ascii.eqlIgnoreCase(t, "null")) .null else .{ .text = t });
+            },
+        }
+        skipBlanks(s, &i);
+        if (i >= s.len) return error.InvalidText;
+        if (s[i] == ']') {
+            i += 1;
+            break;
+        }
+        if (s[i] != ',') return error.InvalidText;
+        i += 1;
+    }
+    skipBlanks(s, &i);
+    if (i != s.len) return error.InvalidText;
+    return out.items;
+}
+
+fn skipBlanks(s: []const u8, i: *usize) void {
+    while (i.* < s.len and std.ascii.isWhitespace(s[i.*])) i.* += 1;
+}
+
+/// Moves past a nested list at `s[i.*] == '['`, quotes respected.
+fn skipNested(s: []const u8, i: *usize) error{InvalidText}!void {
+    var depth: usize = 0;
+    while (i.* < s.len) {
+        const c = s[i.*];
+        i.* += 1;
+        switch (c) {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if (depth == 0) return;
+            },
+            '\'' => {
+                while (true) {
+                    if (i.* >= s.len) return error.InvalidText;
+                    const q = s[i.*];
+                    i.* += 1;
+                    if (q == '\'') {
+                        if (i.* < s.len and s[i.*] == '\'') {
+                            i.* += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    return error.InvalidText;
+}
+
 const testing = std.testing;
 
 test "invalid UTF-8 replaced by maximal subparts" {
@@ -268,4 +376,34 @@ test "reals: shortest digits of the f32" {
     try expectText("-Infinity", writeReal, .{-std.math.inf(f32)});
     // The same value as a DOUBLE has more digits.
     try expectText("1.100000023841858", writeDouble, .{@as(f64, @as(f32, 1.1))});
+}
+
+fn expectSplit(expected: []const ?[]const u8, s: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const got = try splitList(arena.allocator(), s);
+    try testing.expectEqual(expected.len, got.len);
+    for (expected, got) |e, g| {
+        if (e) |t| try testing.expectEqualStrings(t, g.text) else try testing.expect(g == .null);
+    }
+}
+
+test "list text: elements" {
+    // sql-types spec, "List type names and casts" (design D4 of list-values).
+    try expectSplit(&.{}, "[]");
+    try expectSplit(&.{}, "  [ ]  ");
+    try expectSplit(&.{ "1", null, "-3" }, "[1, NULL, -3]");
+    try expectSplit(&.{ "it's", null, "b c", "" }, "['it''s', null, b c , '']");
+    try expectSplit(&.{ "[1]", "[]", null }, "[[1], [], NULL]");
+    try expectSplit(&.{ "['a,b', 'c]']", "NULL" }, "[['a,b', 'c]'], 'NULL']");
+    try expectSplit(&.{"x"}, "[x]");
+}
+
+test "list text: malformed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "", "1, 2", "[1, 2", "[1] 2", "[1,,2]", "[,]", "[1,]", "['a' b]", "['a", "[[1]", "[a[b]]", "[a'b]" }) |bad| {
+        try testing.expectError(error.InvalidText, splitList(a, bad));
+    }
 }

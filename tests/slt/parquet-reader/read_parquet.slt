@@ -76,3 +76,30 @@ SELECT * FROM read_parquet()
 
 query error Error \[binding\]: .*read_parquet
 SELECT * FROM read_parquet('testdata/people.parquet', 'testdata/empty.parquet')
+
+# Scenario: A list of paths
+query I
+SELECT count(*) AS n FROM read_parquet(['testdata/people.parquet', 'testdata/sales/*.parquet', 'testdata/people.parquet'])
+----
+9
+
+query T
+SELECT name FROM read_parquet(['testdata/upper_ext.PARQUET', 'testdata/people.parquet']) WHERE id = 1
+----
+alice
+alice
+
+query T
+SELECT name FROM read_parquet(ARRAY['testdata/people.parquet']) WHERE id = 3
+----
+carol
+
+# Scenario: Wrong lists
+query error Error \[binding\]: .*read_parquet
+SELECT * FROM read_parquet([])
+
+query error Error \[binding\]: .*read_parquet
+SELECT * FROM read_parquet(['testdata/people.parquet', NULL])
+
+query error Error \[binding\]: .*read_parquet
+SELECT * FROM read_parquet([1])

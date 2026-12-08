@@ -213,16 +213,8 @@ pub fn eval(ctx: *const Context, e: *const bound.Expr, input: *const Batch, rows
             for (0..n) |ii| {
                 const i: u32 = @intCast(ii);
                 const x = v.get(i);
-                const converted = types.value.convert(ctx.arena, x, operand.type, e.type, ctx.tz) catch |err| {
-                    const shown = try types.value.toText(ctx.arena, x, operand.type, ctx.tz.zone);
-                    return switch (err) {
-                        error.OutOfMemory => error.OutOfMemory,
-                        error.OutOfRange => ctx.d.fail(.type, "{s} is out of range for {f}", .{ shown, e.type }),
-                        error.InvalidText => ctx.d.fail(.type, "'{s}' is not a valid {f}", .{ shown, e.type }),
-                        error.TimeZone => ctx.d.failHint(.type, "'{s}' has a time zone, which {f} does not take", .{ shown, e.type }, "for text with a time zone, use TIMESTAMPTZ (TIMESTAMP WITH TIME ZONE)", .{}),
-                    };
-                };
-                try out.set(ctx.arena, i, converted);
+                if (x == .null) continue;
+                try out.set(ctx.arena, i, try convertValue(ctx, x, operand.type, e.type));
             }
             return out;
         },
@@ -367,8 +359,7 @@ fn orderValue(x: *const Vector, i: u32, v: Value) std.math.Order {
         .f64 => |d| orderDouble(d[k], v.double),
         .string => |d| std.mem.order(u8, d[k].slice(), v.varchar),
         .interval => |d| types.interval.compare(d[k], v.interval),
-        // The binder refuses list comparisons (design D7).
-        .list => .eq,
+        .list => types.value.order(x.type, x.get(i), v),
     };
 }
 
@@ -656,7 +647,7 @@ fn compare(ctx: *const Context, op: bound.CompareOp, l: *const Vector, r: *const
             .f64 => |d| orderDouble(d[slot(l, i)], r.data.f64[slot(r, i)]),
             .string => |d| d[slot(l, i)].order(&r.data.string[slot(r, i)]),
             .interval => |d| types.interval.compare(d[slot(l, i)], r.data.interval[slot(r, i)]),
-            .list => return ctx.d.fail(.internal, "lists cannot be compared (the binder refuses them)", .{}),
+            .list => types.value.order(l.type, l.get(i), r.get(i)),
         };
         const result = orderHolds(op, ord);
         out.setValid(i, true);
@@ -665,15 +656,8 @@ fn compare(ctx: *const Context, op: bound.CompareOp, l: *const Vector, r: *const
     return out;
 }
 
-/// Orders doubles totally, as PostgreSQL and DuckDB do: NaN equals NaN and
-/// sorts above every other value, -0.0 equals +0.0. (`std.math.order`
-/// reaches `unreachable` on NaN, which a Parquet file can hold.)
-pub fn orderDouble(x: f64, y: f64) std.math.Order {
-    const x_nan = std.math.isNan(x);
-    const y_nan = std.math.isNan(y);
-    if (x_nan or y_nan) return std.math.order(@intFromBool(x_nan), @intFromBool(y_nan));
-    return std.math.order(x, y);
-}
+/// Orders doubles totally (`types.value.orderDouble`).
+pub const orderDouble = types.value.orderDouble;
 
 /// Evaluates `e` on the rows of `rows` listed in `subset` (positions within
 /// `rows`) and writes the results into `out` at those positions.
@@ -779,6 +763,7 @@ fn call(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []co
             return current;
         },
         .abs, .sign, .round, .trunc, .ceil, .floor => try roundingCall(ctx, e, f, args, input, rows, &out),
+        .list_value, .list_extract, .list_slice, .list_length => try listCall(ctx, f, args, input, rows, &out),
         .sqrt, .cbrt, .power, .exp, .ln, .log, .log10, .log2, .degrees, .radians, .sin, .cos, .tan, .cot, .asin, .acos, .atan, .atan2 => try doubleCall(ctx, e, f, args, input, rows, &out),
         else => try stringCall(ctx, f, args, input, rows, &out),
     }
@@ -1266,6 +1251,107 @@ fn zoneCast(from: SqlType, to: SqlType) bool {
 
 /// Casts between `TIMESTAMP WITH TIME ZONE` and `DATE`, `TIMESTAMP` or
 /// `TIME` in the statement's zone.
+/// `x` (non-NULL, of type `from`) converted to `to` as `CAST` does; a list
+/// type is built element by element into a fresh vector of the arena
+/// (design D4 of list-values).
+fn convertValue(ctx: *const Context, x: Value, from: SqlType, to: SqlType) Error!Value {
+    if (to == .list and !from.eql(to)) return convertToList(ctx, x, from, to);
+    return types.value.convert(ctx.arena, x, from, to, ctx.tz) catch |err| castError(ctx, err, x, from, to);
+}
+
+fn castError(ctx: *const Context, err: types.value.Error, x: Value, from: SqlType, to: SqlType) Error {
+    const shown = try types.value.toText(ctx.arena, x, from, ctx.tz.zone);
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.OutOfRange => ctx.d.fail(.type, "{s} is out of range for {f}", .{ shown, to }),
+        error.InvalidText => ctx.d.fail(.type, "'{s}' is not a valid {f}", .{ shown, to }),
+        error.TimeZone => ctx.d.failHint(.type, "'{s}' has a time zone, which {f} does not take", .{ shown, to }, "for text with a time zone, use TIMESTAMPTZ (TIMESTAMP WITH TIME ZONE)", .{}),
+    };
+}
+
+/// A list (of another list type) or list text as a list of type `to`.
+fn convertToList(ctx: *const Context, x: Value, from: SqlType, to: SqlType) Error!Value {
+    const element = to.list.*;
+    const child = try ctx.arena.create(Vector);
+    if (from == .varchar) {
+        const parts = types.text.splitList(ctx.arena, x.varchar) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidText => castError(ctx, error.InvalidText, x, from, to),
+        };
+        child.* = try Vector.init(ctx.arena, element, @intCast(parts.len));
+        for (parts, 0..) |part, k| switch (part) {
+            .null => {},
+            .text => |t| try child.set(ctx.arena, @intCast(k), try convertValue(ctx, .{ .varchar = t }, .varchar, element)),
+        };
+        return vector.listValue(child, 0, @intCast(parts.len));
+    }
+    if (from != .list) return castError(ctx, error.InvalidText, x, from, to);
+    const l = x.list;
+    child.* = try Vector.init(ctx.arena, element, l.len);
+    for (0..l.len) |k| {
+        const ev = l.element(@intCast(k));
+        if (ev == .null) continue;
+        try child.set(ctx.arena, @intCast(k), try convertValue(ctx, ev, from.list.*, element));
+    }
+    return vector.listValue(child, 0, l.len);
+}
+
+/// A 1-based position, negative from the end, as an index into a list of
+/// `len` elements; null when outside it (design D5 of list-values).
+fn listIndex(position: i64, len: u32) ?u32 {
+    const p: i128 = if (position < 0) @as(i128, len) + position else @as(i128, position) - 1;
+    if (p < 0 or p >= len) return null;
+    return @intCast(p);
+}
+
+/// The list functions (design D1, D5, D6 of list-values).
+fn listCall(ctx: *const Context, f: bound.Function, args: []const *const bound.Expr, input: *const Batch, rows: Rows, out: *Vector) Error!void {
+    const n = rows.count;
+    const vs = try ctx.arena.alloc(Vector, args.len);
+    for (vs, args) |*v, a| v.* = try eval(ctx, a, input, rows);
+    for (0..n) |ii| {
+        const i: u32 = @intCast(ii);
+        if (f == .list_value) {
+            try vector.setListOf(out, ctx.arena, i, vs, i);
+            continue;
+        }
+        const lv = vs[0].get(i);
+        if (lv == .null) continue;
+        const l = lv.list;
+        switch (f) {
+            .list_extract => {
+                const p = vs[1].get(i);
+                if (p == .null) continue;
+                const k = listIndex(p.int, l.len) orelse continue;
+                try out.set(ctx.arena, i, l.element(k));
+            },
+            .list_slice => {
+                const a = vs[1].get(i);
+                const b = vs[2].get(i);
+                if (a == .null or b == .null) continue;
+                // 1-based and inclusive; negative bounds from the end.
+                const len: i128 = l.len;
+                const from: i128 = if (a.int < 0) len + a.int + 1 else a.int;
+                const to: i128 = if (b.int < 0) len + b.int + 1 else b.int;
+                const start = @max(from, 1);
+                const end = @min(to, len);
+                var part = l;
+                part.offset = l.offset + @as(u32, @intCast(@min(start - 1, len)));
+                part.len = if (start > end) 0 else @intCast(end - start + 1);
+                try out.set(ctx.arena, i, .{ .list = part });
+            },
+            .list_length => {
+                if (vs.len > 1) {
+                    const d = vs[1].get(i);
+                    if (d == .null or d.int != 1) continue;
+                }
+                try out.set(ctx.arena, i, .{ .int = l.len });
+            },
+            else => return ctx.d.fail(.internal, "{s} is no list function", .{@tagName(f)}),
+        }
+    }
+}
+
 fn castInZone(ctx: *const Context, e: *const bound.Expr, from: SqlType, v: *const Vector, n: u32) Error!Vector {
     const dt = types.datetime;
     var out = try Vector.init(ctx.arena, e.type, n);

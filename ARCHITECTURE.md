@@ -425,11 +425,14 @@ microseconds; Flight SQL will convert). Sort, hash, comparison and
 `min`/`max` order intervals by their length, a month counting 30 days. A type added at runtime (`SqlType.added`, a name over a core
 type) uses its storage type's layout, so operators never see it. Arithmetic
 has kernels for `BIGINT`, `DOUBLE` and decimals only: the binder casts
-narrower integers to `BIGINT` and `REAL` to `DOUBLE` first. Lists are
-payload only until step 11: the binder refuses them as keys and operands,
-so hash, sort and comparison kernels never see them; operators that copy
-rows (`Vector.set` of a `get`) copy a list's elements into their own
-child. List types (`SqlType.list`, a pointer to the element type) are
+narrower integers to `BIGINT` and `REAL` to `DOUBLE` first. Lists compare,
+sort and hash through one total order on values (`types.value.order`,
+recursive through `ListRef`s), which the compare kernels, `orderValue`,
+`sort.orderAt`, `hash.equalAt` and `hash.hashValue` call at their `.list`
+arm, value by value rather than in typed loops; operators that copy rows
+(`Vector.set` of a `get`) copy a list's elements into their own child.
+List literals, subscripts and slices are calls (`list_value`,
+`list_extract`, `list_slice`) evaluated in `eval.listCall`. List types (`SqlType.list`, a pointer to the element type) are
 interned in the `Database`'s `ListTypes`, because Parquet footers are
 decoded in the statement's arena while a `Result` keeps its column types.
 
@@ -807,6 +810,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
+| 11.2–11.6 | `UNNEST` and series, list functions, structs, maps, fixed-size vectors | a table function and a select-list expansion in `plan`/`exec`; more calls in `eval`; new `SqlType` variants and vector layouts (struct children, map as list of structs, fixed-size lists) next to `vector.List` |
 | 12 | Settings and introspection | more settings in `session/settings.zig` (`SET GLOBAL`, `SHOW ALL`), system table functions, through `session` |
 | 13–14 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
 | 15 | Parallel execution | threads run whole pipelines over chunks (morsels) of a source (a table's segments are natural morsels); the operators that collect their input keep per-thread state and merge it; the catalog, registries and the accounting allocator are shared by threads |

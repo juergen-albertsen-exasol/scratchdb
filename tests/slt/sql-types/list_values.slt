@@ -107,56 +107,20 @@ SELECT * FROM 'testdata/lists.parquet' WHERE n = 2
 
 # Scenario: Refused list operations
 statement error Error \[type\]: .*INTEGER\[\]
-SELECT n FROM 'testdata/lists.parquet' ORDER BY i
-
-statement error Error \[type\]: .*VARCHAR\[\]
-SELECT DISTINCT s FROM 'testdata/lists.parquet'
-
-statement error Error \[type\]: .*INTEGER\[\]
-SELECT i = r FROM 'testdata/lists.parquet'
-
-statement error Error \[type\]: .*INTEGER\[\]
-SELECT count(*) FROM 'testdata/lists.parquet' GROUP BY i
-
-statement error Error \[type\]: .*INTEGER\[\]
-SELECT min(i) FROM 'testdata/lists.parquet'
-
-statement error Error \[type\]: .*VARCHAR\[\]
-SELECT row_number() OVER (PARTITION BY s) FROM 'testdata/lists.parquet'
-
-statement error Error \[type\]: .*INTEGER\[\]
 SELECT i || 'x' FROM 'testdata/lists.parquet'
-
-statement error Error \[type\]: .*INTEGER\[\]
-SELECT CAST(i AS INTEGER) FROM 'testdata/lists.parquet'
-
-statement error Error \[type\]: .*INTEGER\[\].*not supported yet
-SELECT i IN (r) FROM 'testdata/lists.parquet'
-
-statement error Error \[type\]: .*INTEGER\[\].*not supported yet
-SELECT i BETWEEN r AND r FROM 'testdata/lists.parquet'
-
-statement error Error \[type\]: .*INTEGER\[\]
-SELECT nullif(i, r) FROM 'testdata/lists.parquet'
-
-statement error Error \[type\]: .*INTEGER\[\]
-SELECT count(DISTINCT i) FROM 'testdata/lists.parquet'
-
-statement error Error \[type\]: .*INTEGER\[\]
-SELECT row_number() OVER (ORDER BY r) FROM 'testdata/lists.parquet'
-
-statement error Error \[type\]: .*INTEGER\[\]
-SELECT * FROM 'testdata/lists.parquet' AS a JOIN 'testdata/lists.parquet' AS b USING (i)
-
-statement error Error \[type\]: .*INTEGER\[\]
-SELECT * FROM 'testdata/lists.parquet' AS a JOIN 'testdata/lists.parquet' AS b ON a.i = b.i
 
 statement error Error \[type\]: .*INTEGER\[\]
 SELECT i + 1 FROM 'testdata/lists.parquet'
 
 statement error Error \[type\]: .*INTEGER\[\]
+SELECT CAST(i AS INTEGER) FROM 'testdata/lists.parquet'
+
+statement error Error \[type\]: .*INTEGER\[\]
 SELECT length(i) FROM 'testdata/lists.parquet'
 
-# Scenario: List types combine only with the same type
+# Scenario: List types combine only with list types
+statement error Error \[type\]: .*INTEGER\[\].*BIGINT
+SELECT coalesce(i, n) FROM 'testdata/lists.parquet'
+
 statement error Error \[type\]: .*INTEGER\[\].*BIGINT\[\]\[\]
 SELECT coalesce(i, nn) FROM 'testdata/lists.parquet'

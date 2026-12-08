@@ -22,9 +22,8 @@ PRIMARY KEY (<columns>)] [, UNIQUE (<columns>)] ...)`, where a column
 constraint is `NOT NULL`, `NULL` (the column accepts NULL, the default),
 `DEFAULT <expr>` (see "Default values"), `PRIMARY KEY` or `UNIQUE`, in any
 order. A column's type SHALL be any type name `CAST` accepts (capability
-`sql-types`); a list type (`VARCHAR[]`) SHALL fail with category `syntax`
-until list literals exist (step 11). The statement SHALL return no columns
-and no rows.
+`sql-types`), list types (`VARCHAR[]`, `INTEGER[][]`) included. The
+statement SHALL return no columns and no rows.
 
 Tables live in schemas (capability `catalog`), shared by all sessions of
 the database; an unqualified name creates the table in `public`, a
@@ -80,12 +79,16 @@ t ()`) SHALL fail with category `syntax`. `CHECK`, `REFERENCES` and
 - **THEN** an error with category `binding` is returned and its message contains `PRIMARY KEY`
 
 #### Scenario: Unsupported column definitions
-- **WHEN** `CREATE TABLE t ()`, `CREATE TABLE t (a INTEGER CHECK (a > 0))` and `CREATE TABLE t (tags VARCHAR[])` are executed
+- **WHEN** `CREATE TABLE t ()` and `CREATE TABLE t (a INTEGER CHECK (a > 0))` are executed
 - **THEN** each fails with category `syntax`
 
 #### Scenario: Table in a named schema
 - **WHEN** `CREATE SCHEMA s`, `CREATE TABLE s.items (id INTEGER)`, `CREATE TABLE items (name VARCHAR)` and `SELECT * FROM s.items, items` are executed
 - **THEN** the result has columns `id` and `name` and no rows
+
+#### Scenario: List columns
+- **WHEN** `CREATE TABLE l (id INTEGER, tags VARCHAR[], m BIGINT[][] DEFAULT [[1]])`, `INSERT INTO l (id, tags) VALUES (1, ['a', NULL]), (2, '[b, c]'), (3, NULL)` and `SELECT id, tags, m, typeof(tags) FROM l ORDER BY id` are executed
+- **THEN** the rows are `(1, '[''a'', NULL]', '[[1]]', 'VARCHAR[]')`, `(2, '[''b'', ''c'']', '[[1]]', 'VARCHAR[]')`, `(3, NULL, '[[1]]', 'VARCHAR[]')` in that order
 
 ### Requirement: Table names
 Table names SHALL match case-insensitively, quoted or not, and SHALL keep
