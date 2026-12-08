@@ -103,3 +103,15 @@ query T
 SELECT typeof(x) FROM (VALUES (CAST(NULL AS UUID)), ('00000000-0000-0000-0000-000000000001')) AS t(x) LIMIT 1
 ----
 UUID
+
+# Scenario: Concatenation of lists (list-functions)
+query ??
+SELECT [1, 2] || [3] AS a, [1] || NULL AS b
+----
+[1, 2, 3] NULL
+
+statement error Error \[type\]: .*Hint: .*list_append
+SELECT [1] || 2
+
+statement error Error \[type\]: .*Hint: .*list_append
+SELECT 'a' || [1]

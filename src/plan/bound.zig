@@ -44,6 +44,25 @@ pub const Function = enum {
     /// `len`, `cardinality`, `array_length`: a list, and for
     /// `array_length` optionally a `BIGINT` dimension (design D6).
     list_length,
+    /// List functions (design D1 of list-functions). `list_concat`'s
+    /// `option` 1: NULL when any argument is NULL (`||`); `list_sort`'s
+    /// bit 0 descending, bit 1 NULLs first; `list_aggregate`'s the tag of
+    /// its `AggregateFunction`.
+    list_concat,
+    list_append,
+    list_prepend,
+    list_contains,
+    list_position,
+    list_has_any,
+    list_has_all,
+    list_distinct,
+    list_unique,
+    list_sort,
+    list_reverse,
+    flatten,
+    array_to_string,
+    string_to_array,
+    list_aggregate,
     /// `unnest(l)` in a select list: only until the binder replaces it
     /// by a column of the expanded row (`option` is its index); never
     /// evaluated (design D3 of unnest-and-series).

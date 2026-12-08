@@ -240,6 +240,21 @@ pub fn setListOf(v: *Vector, a: std.mem.Allocator, row: u32, sources: []const Ve
     v.setValid(row, true);
 }
 
+/// Sets `row` of the list vector `v` to the list of `values` (each of
+/// the element type), in order; `a` as for `set`.
+pub fn setListValues(v: *Vector, a: std.mem.Allocator, row: u32, values: []const Value) error{OutOfMemory}!void {
+    const l = v.data.list;
+    const len: u32 = @intCast(values.len);
+    try l.child.reserve(a, len);
+    const start = l.child.used;
+    l.child.used = start + len;
+    for (values, 0..) |x, k| try l.child.vector.set(a, start + @as(u32, @intCast(k)), x);
+    const s = v.slot(row);
+    l.offsets[s] = start;
+    l.sizes[s] = len;
+    v.setValid(row, true);
+}
+
 /// `v`, a value of type `t`, copied into `a` so that it outlives the vector
 /// it came from: the bytes of a string, the elements of a list (into a
 /// one-row vector of `a`).

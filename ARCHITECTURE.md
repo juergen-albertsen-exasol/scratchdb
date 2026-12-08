@@ -443,7 +443,11 @@ recursive through `ListRef`s), which the compare kernels, `orderValue`,
 arm, value by value rather than in typed loops; operators that copy rows
 (`Vector.set` of a `get`) copy a list's elements into their own child.
 List literals, subscripts and slices are calls (`list_value`,
-`list_extract`, `list_slice`) evaluated in `eval.listCall`. List types (`SqlType.list`, a pointer to the element type) are
+`list_extract`, `list_slice`) evaluated in `eval.listCall`. The list function
+library runs row by row in `eval.listFunction` (results built with
+`vector.setListValues`); `list_sum` and the other list aggregates feed
+every element into `aggregate.States` with its row as the group
+(`eval.listAggregate`), so they share the aggregates' types and rules. List types (`SqlType.list`, a pointer to the element type) are
 interned in the `Database`'s `ListTypes`, because Parquet footers are
 decoded in the statement's arena while a `Result` keeps its column types.
 

@@ -678,11 +678,19 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    (the binder cannot build vectors); `eval.convertToList` converts text
    (`text.splitList`) and lists element by element. Lists compare, sort,
    hash and group through `types.value.order` (NULL elements equal and
-   last, a prefix first); `Binder.refuseList` is left only for `||`,
+   last, a prefix first); `Binder.refuseList` is left only for
    `concat` and `concat_ws`. `min`/`max` of lists and `array_agg` keep
    every row in `aggregate.Ordered` (`min`/`max` as an `ORDER BY` of the
    argument), and the window runs them on the per-row path for sliding
-   frames.
+   frames. The list functions (`list-functions`) are one
+   `bound.Function` per behaviour, aliases in the name tables; variants
+   travel in `call.option` (`list_concat` 1: the strict `||`; `list_sort`
+   bit 0 descending, bit 1 NULLs first, folded from constant words by
+   `sortWord`; `list_aggregate` the tag of its `AggregateFunction`, typed
+   as that aggregate). `||` of two lists (or a list and `NULL`) binds as
+   strict `list_concat`. `eval.listFunction` runs them row by row
+   (`types.value.order` never takes NULL: compare through
+   `orderNullsLast`), `eval.listAggregate` through `aggregate.States`.
    `DATE`, `TIME` and `TIMESTAMP` reuse the `i32`/`i64` layouts (days,
    microseconds), so they compare, sort, hash and join as integers; an
    `INTERVAL` (`types/interval.zig`: months, days, microseconds) has its

@@ -764,6 +764,8 @@ fn call(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []co
         },
         .abs, .sign, .round, .trunc, .ceil, .floor => try roundingCall(ctx, e, f, args, input, rows, &out),
         .list_value, .list_extract, .list_slice, .list_length => try listCall(ctx, f, args, input, rows, &out),
+        .list_concat, .list_append, .list_prepend, .list_contains, .list_position, .list_has_any, .list_has_all, .list_distinct, .list_unique, .list_sort, .list_reverse, .flatten, .array_to_string, .string_to_array => try listFunction(ctx, e, f, args, input, rows, &out),
+        .list_aggregate => try listAggregate(ctx, e, args, input, rows, &out),
         .sqrt, .cbrt, .power, .exp, .ln, .log, .log10, .log2, .degrees, .radians, .sin, .cos, .tan, .cot, .asin, .acos, .atan, .atan2 => try doubleCall(ctx, e, f, args, input, rows, &out),
         else => try stringCall(ctx, f, args, input, rows, &out),
     }
@@ -1349,6 +1351,285 @@ fn listCall(ctx: *const Context, f: bound.Function, args: []const *const bound.E
             },
             else => return ctx.d.fail(.internal, "{s} is no list function", .{@tagName(f)}),
         }
+    }
+}
+
+/// Elements of a list value.
+fn elementsOf(a: std.mem.Allocator, l: types.value.ListRef) error{OutOfMemory}![]Value {
+    const out = try a.alloc(Value, l.len);
+    for (out, 0..) |*o, k| o.* = l.element(@intCast(k));
+    return out;
+}
+
+/// Whether two element values are not distinct (NULL equals NULL).
+fn sameElement(t: SqlType, x: Value, y: Value) bool {
+    if (x == .null or y == .null) return x == .null and y == .null;
+    return types.value.order(t, x, y) == .eq;
+}
+
+/// `types.value.order` with NULL after every value.
+fn orderNullsLast(t: SqlType, x: Value, y: Value) std.math.Order {
+    if (x == .null or y == .null) {
+        if (x == .null and y == .null) return .eq;
+        return if (x == .null) .gt else .lt;
+    }
+    return types.value.order(t, x, y);
+}
+
+/// For each element, whether it is the first of its value (NULLs are
+/// never marked): sorted positions, then equal runs (design D3 of
+/// list-functions).
+fn firstOccurrences(a: std.mem.Allocator, t: SqlType, values: []const Value) error{OutOfMemory}![]bool {
+    const idx = try a.alloc(u32, values.len);
+    for (idx, 0..) |*x, k| x.* = @intCast(k);
+    const Ctx = struct {
+        t: SqlType,
+        v: []const Value,
+        fn less(c: @This(), x: u32, y: u32) bool {
+            const o = orderNullsLast(c.t, c.v[x], c.v[y]);
+            return o == .lt or (o == .eq and x < y);
+        }
+    };
+    std.mem.sort(u32, idx, Ctx{ .t = t, .v = values }, Ctx.less);
+    const first = try a.alloc(bool, values.len);
+    @memset(first, false);
+    for (idx, 0..) |k, j| {
+        if (values[k] == .null) continue;
+        if (j == 0 or !sameElement(t, values[idx[j - 1]], values[k])) first[k] = true;
+    }
+    return first;
+}
+
+/// The list functions of design D1 to D3 of list-functions, row by row.
+fn listFunction(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []const *const bound.Expr, input: *const Batch, rows: Rows, out: *Vector) Error!void {
+    const a = ctx.arena;
+    const n = rows.count;
+    const vs = try a.alloc(Vector, args.len);
+    for (vs, args) |*v, arg| v.* = try eval(ctx, arg, input, rows);
+    const option = e.kind.call.option;
+    var buf: std.ArrayList(Value) = .empty;
+    for (0..n) |ii| {
+        const i: u32 = @intCast(ii);
+        buf.clearRetainingCapacity();
+        switch (f) {
+            .list_concat => {
+                const strict = option == 1;
+                var any = false;
+                const all = for (vs) |*v| {
+                    const x = v.get(i);
+                    if (x == .null) {
+                        if (strict) break false;
+                        continue;
+                    }
+                    any = true;
+                    for (0..x.list.len) |k| try buf.append(a, x.list.element(@intCast(k)));
+                } else true;
+                if (!all or !any) continue;
+                try vector.setListValues(out, a, i, buf.items);
+            },
+            .list_append, .list_prepend => {
+                // A NULL list is an empty one (PostgreSQL and DuckDB).
+                const li: usize = if (f == .list_prepend) 1 else 0;
+                const l = vs[li].get(i);
+                const x = vs[1 - li].get(i);
+                if (f == .list_prepend) try buf.append(a, x);
+                if (l == .list) for (0..l.list.len) |k| try buf.append(a, l.list.element(@intCast(k)));
+                if (f == .list_append) try buf.append(a, x);
+                try vector.setListValues(out, a, i, buf.items);
+            },
+            .list_contains, .list_position => {
+                const l = vs[0].get(i);
+                const x = vs[1].get(i);
+                if (l == .null) continue;
+                const t = args[0].type.list.*;
+                if (f == .list_contains) {
+                    if (x == .null) continue;
+                    const found = for (0..l.list.len) |k| {
+                        const y = l.list.element(@intCast(k));
+                        if (y != .null and sameElement(t, x, y)) break true;
+                    } else false;
+                    try out.set(a, i, .{ .boolean = found });
+                } else {
+                    // NULL finds a NULL element (DuckDB).
+                    for (0..l.list.len) |k| {
+                        if (sameElement(t, x, l.list.element(@intCast(k)))) {
+                            try out.set(a, i, .{ .int = @intCast(k + 1) });
+                            break;
+                        }
+                    }
+                }
+            },
+            .list_has_any, .list_has_all => {
+                const l = vs[0].get(i);
+                const r = vs[1].get(i);
+                if (l == .null or r == .null) continue;
+                const t = args[0].type.list.*;
+                const any = f == .list_has_any;
+                var result = !any;
+                for (0..r.list.len) |k| {
+                    const y = r.list.element(@intCast(k));
+                    if (y == .null) continue;
+                    const found = for (0..l.list.len) |m| {
+                        const x = l.list.element(@intCast(m));
+                        if (x != .null and sameElement(t, x, y)) break true;
+                    } else false;
+                    if (any and found) {
+                        result = true;
+                        break;
+                    }
+                    if (!any and !found) {
+                        result = false;
+                        break;
+                    }
+                }
+                try out.set(a, i, .{ .boolean = result });
+            },
+            .list_distinct, .list_unique => {
+                const l = vs[0].get(i);
+                if (l == .null) continue;
+                const values = try elementsOf(a, l.list);
+                const first = try firstOccurrences(a, args[0].type.list.*, values);
+                for (values, first) |x, keep| if (keep) try buf.append(a, x);
+                if (f == .list_unique) {
+                    try out.set(a, i, .{ .int = @intCast(buf.items.len) });
+                } else try vector.setListValues(out, a, i, buf.items);
+            },
+            .list_sort => {
+                const l = vs[0].get(i);
+                if (l == .null) continue;
+                const values = try elementsOf(a, l.list);
+                const Ctx = struct {
+                    t: SqlType,
+                    descending: bool,
+                    nulls_first: bool,
+                    fn less(c: @This(), x: Value, y: Value) bool {
+                        if (x == .null or y == .null) {
+                            if (x == .null and y == .null) return false;
+                            return (x == .null) == c.nulls_first;
+                        }
+                        const o = types.value.order(c.t, x, y);
+                        return if (c.descending) o == .gt else o == .lt;
+                    }
+                };
+                std.mem.sort(Value, values, Ctx{ .t = args[0].type.list.*, .descending = option & 1 != 0, .nulls_first = option & 2 != 0 }, Ctx.less);
+                try vector.setListValues(out, a, i, values);
+            },
+            .list_reverse => {
+                const l = vs[0].get(i);
+                if (l == .null) continue;
+                const values = try elementsOf(a, l.list);
+                std.mem.reverse(Value, values);
+                try vector.setListValues(out, a, i, values);
+            },
+            .flatten => {
+                const l = vs[0].get(i);
+                if (l == .null) continue;
+                for (0..l.list.len) |k| {
+                    const inner = l.list.element(@intCast(k));
+                    if (inner != .list) continue;
+                    for (0..inner.list.len) |m| try buf.append(a, inner.list.element(@intCast(m)));
+                }
+                try vector.setListValues(out, a, i, buf.items);
+            },
+            .array_to_string => {
+                const l = vs[0].get(i);
+                const sep = vs[1].get(i);
+                if (l == .null or sep == .null) continue;
+                const null_text: ?[]const u8 = if (vs.len > 2) switch (vs[2].get(i)) {
+                    .varchar => |t| t,
+                    else => null,
+                } else null;
+                var text: std.ArrayList(u8) = .empty;
+                var first = true;
+                const t = args[0].type.list.*;
+                for (0..l.list.len) |k| {
+                    const x = l.list.element(@intCast(k));
+                    const part = if (x == .null) (null_text orelse continue) else try types.value.toText(a, x, t, ctx.tz.zone);
+                    if (!first) try text.appendSlice(a, sep.varchar);
+                    first = false;
+                    try text.appendSlice(a, part);
+                    if (text.items.len > types.utf8.max_len) return ctx.d.fail(.execution, "the result of array_to_string is too long", .{});
+                }
+                try out.set(a, i, .{ .varchar = text.items });
+            },
+            .string_to_array => {
+                const str = vs[0].get(i);
+                const sep = vs[1].get(i);
+                if (str == .null or sep == .null) continue;
+                const s = str.varchar;
+                if (sep.varchar.len == 0) {
+                    // Every character on its own (DuckDB).
+                    var k: usize = 0;
+                    while (k < s.len) {
+                        const c = types.utf8.next(s, k);
+                        try buf.append(a, .{ .varchar = s[k .. k + c.len] });
+                        k += c.len;
+                    }
+                } else {
+                    var it = std.mem.splitSequence(u8, s, sep.varchar);
+                    while (it.next()) |part| try buf.append(a, .{ .varchar = part });
+                }
+                try vector.setListValues(out, a, i, buf.items);
+            },
+            else => return ctx.d.fail(.internal, "{s} is no list function", .{@tagName(f)}),
+        }
+    }
+}
+
+/// `list_sum` and the other list aggregates (design D4 of
+/// list-functions): every element goes to its row's group of an
+/// aggregate state, so the results are the aggregate's.
+fn listAggregate(ctx: *const Context, e: *const bound.Expr, args: []const *const bound.Expr, input: *const Batch, rows: Rows, out: *Vector) Error!void {
+    const aggregate = @import("aggregate.zig");
+    const a = ctx.arena;
+    const n = rows.count;
+    const lists = try eval(ctx, args[0], input, rows);
+    const elem = args[0].type.list.*;
+    var total: usize = 0;
+    for (0..n) |ii| {
+        const v = lists.get(@intCast(ii));
+        if (v == .list) total += v.list.len;
+    }
+    var values = try Vector.init(a, elem, @intCast(total));
+    const ids = try a.alloc(u32, total);
+    var pos: u32 = 0;
+    for (0..n) |ii| {
+        const v = lists.get(@intCast(ii));
+        if (v != .list) continue;
+        for (0..v.list.len) |k| {
+            try values.set(a, pos, v.list.element(@intCast(k)));
+            ids[pos] = @intCast(ii);
+            pos += 1;
+        }
+    }
+    const tag: std.meta.Tag(bound.AggregateFunction) = @fromBackingInt(@intCast(e.kind.call.option));
+    const function: bound.AggregateFunction = switch (tag) {
+        .sum => .sum,
+        .avg => .avg,
+        .min => .min,
+        .max => .max,
+        else => .count,
+    };
+    const column = try a.create(bound.Expr);
+    column.* = .{ .type = elem, .span = e.span, .kind = .{ .column = 0 } };
+    const call_args = try a.alloc(*const bound.Expr, 1);
+    call_args[0] = column;
+    // Lists of lists order through the kept rows, as `min(l)` does.
+    const order: []const bound.AggregateOrder = if (elem == .list and (function == .min or function == .max))
+        try a.dupe(bound.AggregateOrder, &.{.{ .arg = 0, .descending = function == .max, .nulls_first = false }})
+    else
+        &.{};
+    const calls = try a.alloc(bound.AggregateCall, 1);
+    calls[0] = .{ .function = function, .args = call_args, .distinct = false, .type = e.type, .span = e.span, .order_by = order };
+    var states = try aggregate.States.init(a, calls, ctx.text, ctx.d);
+    defer states.deinit();
+    try states.grow(a, n);
+    if (total > 0) try states.update(a, 0, &.{values}, ids);
+    const results = try states.finalize(a, 0, 0, n);
+    for (0..n) |ii| {
+        const i: u32 = @intCast(ii);
+        if (lists.get(i) == .null) continue;
+        try out.set(a, i, results.get(i));
     }
 }
 

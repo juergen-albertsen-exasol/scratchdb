@@ -1,0 +1,145 @@
+# spec: openspec/specs/query-execution/spec.md — List functions
+
+# Scenario: Concatenating lists
+query ???????
+SELECT [1, 2] || [3] AS a, list_concat([1], NULL, [2]) AS b, list_concat(NULL::INT[], NULL) AS c, list_append([1], 2) AS d, list_append(NULL::INT[], 2) AS e, list_prepend(0, [1]) AS f, array_cat([1], [2.5]) AS g
+----
+[1, 2, 3] [1, 2] NULL [1, 2] [2] [0, 1] [1.0, 2.5]
+
+query ?????
+SELECT list_cat([1], [2]), array_concat([1], [2]), array_append([1], NULL), array_push_back(['a'], 'b'), array_push_front(1, [2])
+----
+[1, 2] [1, 2] [1, NULL] ['a', 'b'] [1, 2]
+
+query ?
+SELECT array_prepend('x', NULL::VARCHAR[])
+----
+['x']
+
+# Scenario: Lists that do not combine
+statement error Error \[type\]:
+SELECT list_concat([1], ['a'])
+
+statement error Error \[type\]:
+SELECT list_append([1], 'x')
+
+# Scenario: Searching a list
+query ?????????
+SELECT list_contains([1, NULL, 3], 3) AS a, list_contains([1], NULL) AS b, list_has([1], 2) AS c, list_position([1, NULL], NULL) AS d, list_position([1], 5) AS e, array_position(['a', 'b'], 'b') AS f, list_has_any([1, 2], [2, 9]) AS g, list_has_all([1, 2], [2, 9]) AS h, list_has_all([1], []) AS i
+----
+true NULL false 2 NULL 2 true false true
+
+query ?????
+SELECT array_contains(['a'], 'a'), list_indexof([3, 4], 4), array_has_any([1], NULL), array_has_all([1, 2], [2, NULL]), list_contains(NULL::INT[], 1)
+----
+true 2 NULL true NULL
+
+# Scenario: Distinct elements
+query ?I?
+SELECT list_distinct([3, 1, 3, NULL, 1]) AS a, list_unique([1, 1, NULL, 2]) AS b, list_distinct(['b', 'a', 'b']) AS c
+----
+[3, 1] 2 ['b', 'a']
+
+query ?I?
+SELECT array_distinct([[1], [1], []]), array_unique([]), list_distinct(NULL::INT[])
+----
+[[1], []] 0 NULL
+
+# Scenario: Sorting and reversing
+query ?????
+SELECT list_sort([3, NULL, 1]) AS a, list_sort([3, NULL, 1], 'desc') AS b, list_sort([3, NULL, 1], 'ASC', 'NULLS FIRST') AS c, list_reverse_sort([3, NULL, 1], 'nulls last') AS d, list_reverse([1, 2, 3]) AS e
+----
+[1, 3, NULL] [NULL, 3, 1] [NULL, 1, 3] [3, 1, NULL] [3, 2, 1]
+
+query ????
+SELECT array_sort(['b', 'a']), array_reverse_sort([1, 2]), array_reverse([]), list_sort(NULL::INT[])
+----
+['a', 'b'] [2, 1] [] NULL
+
+# Scenario: Wrong sort order
+statement error Error \[binding\]:
+SELECT list_sort([1], 'up')
+
+statement error Error \[binding\]:
+SELECT list_sort([1], x) FROM (VALUES ('asc')) AS t(x)
+
+statement error Error \[binding\]: .*1 to 3
+SELECT list_sort([1], 'ASC', 'NULLS LAST', 'x')
+
+# Scenario: Flattening
+query ?
+SELECT flatten([[1], [2, 3], NULL, []]) AS a
+----
+[1, 2, 3]
+
+statement error Error \[type\]:
+SELECT flatten([1])
+
+# Scenario: Lists and strings
+query TTT???
+SELECT array_to_string([1, NULL, 3], '-') AS a, array_to_string([1, NULL, 3], '-', 'x') AS b, list_to_string(['a'], NULL) AS c, string_to_array('a,b,,c', ',') AS d, string_split('', ',') AS e, str_split('héj', '') AS f
+----
+1-3 1-x-3 NULL ['a', 'b', '', 'c'] [''] ['h', 'é', 'j']
+
+query TT??
+SELECT array_to_string([], ','), array_to_string([DATE '2024-01-02'], ','), string_to_array(NULL, ','), string_to_array('a::b', '::')
+----
+(empty) 2024-01-02 NULL ['a', 'b']
+
+# Scenario: List aggregates
+query IRRIII
+SELECT id, list_sum(l), list_avg(l), list_min(l), list_max(l), list_count(l) FROM (VALUES (1, [1, 2, 2]), (2, NULL), (3, []), (4, [NULL, 5])) AS t(id, l) ORDER BY id
+----
+1 5 1.6666666666666667 1 2 3
+2 NULL NULL NULL NULL NULL
+3 NULL NULL NULL NULL 0
+4 5 5.0 5 5 1
+
+# Scenario: List aggregates of other types
+query RT?T
+SELECT list_sum([1.5, 2.25]) AS a, list_max(['b', 'a']) AS b, list_min([[2], [1, 3]]) AS c, typeof(list_avg([1])) AS d
+----
+3.75 b [1, 3] DOUBLE
+
+statement error Error \[type\]:
+SELECT list_sum(['a'])
+
+query R
+SELECT list_sum([9223372036854775807, 1])
+----
+9223372036854775808
+
+# Scenario: List functions over rows
+query I?T
+SELECT id, list_distinct(l) AS d, array_to_string(l, ', ') AS s FROM (VALUES (1, [1, 2, 2]), (2, NULL), (3, [])) AS t(id, l) ORDER BY id
+----
+1 [1, 2] 1, 2, 2
+2 NULL NULL
+3 [] (empty)
+
+# Over a Parquet list column, and in WHERE and GROUP BY.
+query I?I
+SELECT n, list_sort(i, 'desc'), list_sum(i) FROM 'testdata/lists.parquet' ORDER BY n
+----
+1 [3, 2, 1] 6
+2 [] NULL
+3 NULL NULL
+4 [NULL, -5] -5
+
+query I
+SELECT n FROM 'testdata/lists.parquet' WHERE list_contains(i, 2)
+----
+1
+
+query ?I rowsort
+SELECT list_sort(l), count(*) FROM (VALUES ([2, 1]), ([1, 2]), ([3])) AS t(l) GROUP BY list_sort(l)
+----
+[1, 2] 2
+[3] 1
+
+# Scenario: Not a list
+statement error Error \[type\]:
+SELECT list_contains(1, 1)
+
+statement error Error \[type\]:
+SELECT list_reverse('abc')

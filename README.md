@@ -150,6 +150,20 @@ SELECT [3, 1, 2][2] AS second, [1, 2, 3][2:] AS tail, len(['a', NULL]) AS n,
 FROM (VALUES (1), (2)) AS t(x);
 ```
 
+List functions work on whole lists, under PostgreSQL's and DuckDB's
+names: `||` and `list_concat`, `list_append`, `list_prepend`,
+`list_contains`, `list_position`, `list_has_any`, `list_has_all`,
+`list_distinct`, `list_unique`, `list_sort` (`'DESC'`, `'NULLS FIRST'`),
+`list_reverse`, `flatten`, `array_to_string`, `string_to_array`, and the
+list aggregates `list_sum`, `list_avg`, `list_min`, `list_max`,
+`list_count`:
+
+```sql
+SELECT list_sort(list_distinct(tags)) AS tags, array_to_string(tags, ', ') AS text,
+       list_contains(tags, 'b') AS has_b, list_sum([1, 2, 3]) AS total
+FROM (VALUES (['b', 'a', 'b'])) AS t(tags);
+```
+
 Tables are held in memory. Without a data directory they last as long as
 the process; with one they survive restarts:
 

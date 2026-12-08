@@ -4818,10 +4818,10 @@ const Binder = struct {
         return b.newExpr(.{ .type = .interval, .span = span, .kind = .{ .temporal = .{ .op = .interval_mul, .left = one, .right = factor } } });
     }
 
-    /// `||` with a list operand (step 11.3) fails with `type`.
+    /// `concat` and `concat_ws` with a list argument fail with `type`.
     fn refuseList(b: *Binder, t: SqlType, what: []const u8, span: ast.Span) Error!void {
         if (t != .list) return;
-        return b.d.failHint(.type, "{s} {f} values is not supported yet: {s}", .{ what, t, b.spanText(span) }, "concatenating lists comes with the list functions", .{});
+        return b.d.failHint(.type, "{s} {f} values is not supported: {s}", .{ what, t, b.spanText(span) }, "use list_concat to join lists, or cast the list to VARCHAR", .{});
     }
 
     fn compare(b: *Binder, op: bound.CompareOp, left_in: *const bound.Expr, right_in: *const bound.Expr, span: ast.Span) Error!*const bound.Expr {
@@ -4845,8 +4845,26 @@ const Binder = struct {
     }
 
     fn concat(b: *Binder, left_in: *const bound.Expr, right_in: *const bound.Expr, span: ast.Span) Error!*const bound.Expr {
-        try b.refuseList(left_in.type, "concatenating", span);
-        try b.refuseList(right_in.type, "concatenating", span);
+        // Two lists (a NULL next to one counts as one): `list_concat`,
+        // NULL when either is (design D2 of list-functions).
+        if (left_in.type == .list or right_in.type == .list) {
+            const nullish = struct {
+                fn f(e: *const bound.Expr) bool {
+                    return e.type == .list or (e.type == .null and e.kind == .constant);
+                }
+            }.f;
+            if (!nullish(left_in) or !nullish(right_in)) {
+                const list = if (left_in.type == .list) left_in else right_in;
+                const other = if (left_in.type == .list) right_in else left_in;
+                return b.d.failHint(.type, "operator || cannot concatenate {f} and {s}: {s}", .{ list.type, if (other.untyped) "a string literal" else try std.fmt.allocPrint(b.arena, "{f}", .{other.type}), b.spanText(span) }, "use list_append(list, value) or list_prepend(value, list) to add an element", .{});
+            }
+            const args = try b.arena.alloc(*const bound.Expr, 2);
+            args[0] = try b.listArgument(left_in, "||");
+            args[1] = try b.listArgument(right_in, "||");
+            const t = try b.unify(args, "||");
+            for (args) |*a| a.* = try b.coerce(a.*, t);
+            return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = .list_concat, .args = args, .option = 1 } } });
+        }
         // Two `BYTEA` operands (a literal or NULL next to one counts as
         // one) concatenate their bytes.
         if ((left_in.type == .bytea and bytesOperand(right_in)) or (right_in.type == .bytea and bytesOperand(left_in))) {
@@ -5046,6 +5064,47 @@ const Binder = struct {
             .{ .name = "len", .f = .list_length, .min = 1, .max = 1 },
             .{ .name = "cardinality", .f = .list_length, .min = 1, .max = 1 },
             .{ .name = "array_length", .f = .list_length, .min = 1, .max = 2 },
+            .{ .name = "list_concat", .f = .list_concat, .min = 1, .max = many },
+            .{ .name = "list_cat", .f = .list_concat, .min = 1, .max = many },
+            .{ .name = "array_cat", .f = .list_concat, .min = 1, .max = many },
+            .{ .name = "array_concat", .f = .list_concat, .min = 1, .max = many },
+            .{ .name = "list_append", .f = .list_append, .min = 2, .max = 2 },
+            .{ .name = "array_append", .f = .list_append, .min = 2, .max = 2 },
+            .{ .name = "array_push_back", .f = .list_append, .min = 2, .max = 2 },
+            .{ .name = "list_prepend", .f = .list_prepend, .min = 2, .max = 2 },
+            .{ .name = "array_prepend", .f = .list_prepend, .min = 2, .max = 2 },
+            .{ .name = "array_push_front", .f = .list_prepend, .min = 2, .max = 2 },
+            .{ .name = "list_contains", .f = .list_contains, .min = 2, .max = 2 },
+            .{ .name = "array_contains", .f = .list_contains, .min = 2, .max = 2 },
+            .{ .name = "list_has", .f = .list_contains, .min = 2, .max = 2 },
+            .{ .name = "list_position", .f = .list_position, .min = 2, .max = 2 },
+            .{ .name = "array_position", .f = .list_position, .min = 2, .max = 2 },
+            .{ .name = "list_indexof", .f = .list_position, .min = 2, .max = 2 },
+            .{ .name = "list_has_any", .f = .list_has_any, .min = 2, .max = 2 },
+            .{ .name = "array_has_any", .f = .list_has_any, .min = 2, .max = 2 },
+            .{ .name = "list_has_all", .f = .list_has_all, .min = 2, .max = 2 },
+            .{ .name = "array_has_all", .f = .list_has_all, .min = 2, .max = 2 },
+            .{ .name = "list_distinct", .f = .list_distinct, .min = 1, .max = 1 },
+            .{ .name = "array_distinct", .f = .list_distinct, .min = 1, .max = 1 },
+            .{ .name = "list_unique", .f = .list_unique, .min = 1, .max = 1 },
+            .{ .name = "array_unique", .f = .list_unique, .min = 1, .max = 1 },
+            .{ .name = "list_sort", .f = .list_sort, .min = 1, .max = 3 },
+            .{ .name = "array_sort", .f = .list_sort, .min = 1, .max = 3 },
+            .{ .name = "list_reverse_sort", .f = .list_sort, .min = 1, .max = 2 },
+            .{ .name = "array_reverse_sort", .f = .list_sort, .min = 1, .max = 2 },
+            .{ .name = "list_reverse", .f = .list_reverse, .min = 1, .max = 1 },
+            .{ .name = "array_reverse", .f = .list_reverse, .min = 1, .max = 1 },
+            .{ .name = "flatten", .f = .flatten, .min = 1, .max = 1 },
+            .{ .name = "array_to_string", .f = .array_to_string, .min = 2, .max = 3 },
+            .{ .name = "list_to_string", .f = .array_to_string, .min = 2, .max = 3 },
+            .{ .name = "string_to_array", .f = .string_to_array, .min = 2, .max = 2 },
+            .{ .name = "string_split", .f = .string_to_array, .min = 2, .max = 2 },
+            .{ .name = "str_split", .f = .string_to_array, .min = 2, .max = 2 },
+            .{ .name = "list_sum", .f = .list_aggregate, .min = 1, .max = 1 },
+            .{ .name = "list_min", .f = .list_aggregate, .min = 1, .max = 1 },
+            .{ .name = "list_max", .f = .list_aggregate, .min = 1, .max = 1 },
+            .{ .name = "list_avg", .f = .list_aggregate, .min = 1, .max = 1 },
+            .{ .name = "list_count", .f = .list_aggregate, .min = 1, .max = 1 },
         };
         comptime {
             // One list of built-in names: extensions may not take them.
@@ -5067,7 +5126,8 @@ const Binder = struct {
         try b.noQuantifier(c, k.name);
         if (star or args_ast.len < k.min or args_ast.len > k.max) {
             if (k.min == k.max) return b.d.fail(.binding, "function {s} takes {d} argument{s}", .{ k.name, k.min, if (k.min == 1) "" else "s" });
-            if (k.max != std.math.maxInt(usize)) return b.d.fail(.binding, "function {s} takes {d} or {d} arguments", .{ k.name, k.min, k.max });
+            if (k.max == k.min + 1) return b.d.fail(.binding, "function {s} takes {d} or {d} arguments", .{ k.name, k.min, k.max });
+            if (k.max != std.math.maxInt(usize)) return b.d.fail(.binding, "function {s} takes {d} to {d} arguments", .{ k.name, k.min, k.max });
             return b.d.fail(.binding, "function {s} takes at least {d} argument", .{ k.name, k.min });
         }
         const args = try b.arena.alloc(*const bound.Expr, args_ast.len);
@@ -5099,7 +5159,7 @@ const Binder = struct {
             return b.newExpr(.{ .type = .varchar, .span = span, .kind = .{ .call = .{ .function = .coalesce, .args = two } } });
         };
         switch (f) {
-            .list_value, .list_extract, .list_slice, .list_length => return b.listCall(f, k.name, args, span),
+            .list_value, .list_extract, .list_slice, .list_length, .list_concat, .list_append, .list_prepend, .list_contains, .list_position, .list_has_any, .list_has_all, .list_distinct, .list_unique, .list_sort, .list_reverse, .flatten, .array_to_string, .string_to_array, .list_aggregate => return b.listCall(f, k.name, args, span),
             .upper, .lower, .length, .octet_length => {
                 // `length` and `octet_length` also count the bytes of a `BYTEA`.
                 const bytes = (f == .length or f == .octet_length) and args[0].type == .bytea;
@@ -5384,8 +5444,126 @@ const Binder = struct {
                 if (args.len > 1) args[1] = try b.bigintArgument(args[1], name, "dimension");
                 return b.newExpr(.{ .type = .bigint, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
             },
+            .list_concat => {
+                for (args) |*a| a.* = try b.listArgument(a.*, name);
+                const t = try b.unify(args, name);
+                for (args) |*a| a.* = try b.coerce(a.*, t);
+                return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+            },
+            .list_append, .list_prepend, .list_contains, .list_position => {
+                // The list and the value combine to one element type.
+                const li: usize = if (f == .list_prepend) 1 else 0;
+                const xi = 1 - li;
+                args[li] = try b.listArgument(args[li], name);
+                const elem = args[li].type.list.*;
+                var x = args[xi];
+                if (x.untyped and elem != .null) x = try b.adaptTo(x, elem);
+                if (x.untyped) x = try b.coerce(x, .varchar);
+                const common = (try b.commonType(elem, x.type)) orelse
+                    return b.d.failHint(.type, "function {s} cannot combine a {f} list with a {f} value", .{ name, args[li].type, x.type }, "convert one of them with CAST", .{});
+                args[li] = try b.coerce(args[li], try b.listOf(common));
+                args[xi] = try b.coerce(x, common);
+                const t: SqlType = switch (f) {
+                    .list_contains => .boolean,
+                    .list_position => .bigint,
+                    else => args[li].type,
+                };
+                return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+            },
+            .list_has_any, .list_has_all => {
+                for (args) |*a| a.* = try b.listArgument(a.*, name);
+                const t = try b.unify(args, name);
+                for (args) |*a| a.* = try b.coerce(a.*, t);
+                return b.newExpr(.{ .type = .boolean, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+            },
+            .list_distinct, .list_reverse, .list_unique => {
+                args[0] = try b.listArgument(args[0], name);
+                const t: SqlType = if (f == .list_unique) .bigint else args[0].type;
+                return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+            },
+            .list_sort => {
+                args[0] = try b.listArgument(args[0], name);
+                // Constant words; NULLs as ORDER BY puts them by default.
+                const reverse = std.ascii.endsWithIgnoreCase(name, "reverse_sort");
+                var descending = reverse;
+                var nulls: ?bool = null;
+                for (args[1..], 1..) |a, i| {
+                    const word = try b.sortWord(a, name);
+                    if (i == 1 and !reverse) {
+                        if (std.ascii.eqlIgnoreCase(word, "asc")) descending = false else if (std.ascii.eqlIgnoreCase(word, "desc")) descending = true else return b.d.fail(.binding, "function {s} takes 'ASC' or 'DESC' as its second argument, not '{s}'", .{ name, word });
+                    } else {
+                        if (std.ascii.eqlIgnoreCase(word, "nulls first")) nulls = true else if (std.ascii.eqlIgnoreCase(word, "nulls last")) nulls = false else return b.d.fail(.binding, "function {s} takes 'NULLS FIRST' or 'NULLS LAST', not '{s}'", .{ name, word });
+                    }
+                }
+                const nulls_first = nulls orelse descending;
+                const option: u8 = @as(u8, @intFromBool(descending)) | (@as(u8, @intFromBool(nulls_first)) << 1);
+                return b.newExpr(.{ .type = args[0].type, .span = span, .kind = .{ .call = .{ .function = f, .args = args[0..1], .option = option } } });
+            },
+            .flatten => {
+                args[0] = try b.listArgument(args[0], name);
+                const elem = args[0].type.list.*;
+                if (elem == .null) return b.newExpr(.{ .type = args[0].type, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+                if (elem != .list) return b.d.fail(.type, "function {s} needs a list of lists, not {f}", .{ name, args[0].type });
+                return b.newExpr(.{ .type = elem, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+            },
+            .array_to_string => {
+                args[0] = try b.listArgument(args[0], name);
+                for (args[1..]) |*a| a.* = try b.varcharArgument(a.*, name);
+                return b.newExpr(.{ .type = .varchar, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+            },
+            .string_to_array => {
+                for (args) |*a| a.* = try b.varcharArgument(a.*, name);
+                return b.newExpr(.{ .type = try b.listOf(.varchar), .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+            },
+            .list_aggregate => return b.listAggregate(name, args, span),
             else => return b.d.fail(.internal, "function {s} is no list function", .{name}),
         }
+    }
+
+    fn varcharArgument(b: *Binder, a: *const bound.Expr, name: []const u8) Error!*const bound.Expr {
+        if (a.type != .varchar and a.type != .null) return b.d.fail(.type, "function {s} needs a VARCHAR argument, not {f}: {s}", .{ name, a.type, b.spanText(a.span) });
+        return b.coerce(a, .varchar);
+    }
+
+    /// A constant word of `list_sort` (`'DESC'`, `'NULLS FIRST'`).
+    fn sortWord(b: *Binder, a: *const bound.Expr, name: []const u8) Error![]const u8 {
+        if (a.kind == .constant and a.kind.constant == .varchar) return std.mem.trim(u8, a.kind.constant.varchar, " ");
+        return b.d.fail(.binding, "function {s} takes its order as a string literal: {s}", .{ name, b.spanText(a.span) });
+    }
+
+    /// `list_sum`, `list_min`, `list_max`, `list_avg`, `list_count`: the
+    /// aggregate over the list's elements, typed as the aggregate is
+    /// (design D4 of list-functions).
+    fn listAggregate(b: *Binder, name: []const u8, args: []*const bound.Expr, span: ast.Span) Error!*const bound.Expr {
+        args[0] = try b.listArgument(args[0], name);
+        var elem = args[0].type.list.*;
+        const which = name["list_".len..];
+        const agg: std.meta.Tag(bound.AggregateFunction) = if (std.mem.eql(u8, which, "sum")) .sum else if (std.mem.eql(u8, which, "avg")) .avg else if (std.mem.eql(u8, which, "min")) .min else if (std.mem.eql(u8, which, "max")) .max else .count;
+        var result: SqlType = undefined;
+        switch (agg) {
+            .count => result = .bigint,
+            .min, .max => result = elem,
+            .sum, .avg => {
+                if (elem == .null) elem = .bigint;
+                if (elem == .interval) {
+                    result = .interval;
+                } else {
+                    if (elem.family() != .numeric or elem == .added) return b.d.fail(.type, "function {s} needs a list of numbers, not {f}", .{ name, args[0].type });
+                    if (elem == .tinyint or elem == .smallint) elem = .integer;
+                    if (elem == .real) elem = .double;
+                    if (elem == .integer and agg == .avg) elem = .bigint;
+                    result = if (agg == .avg) .double else switch (elem) {
+                        .integer => .bigint,
+                        .bigint => types.sql_type.decimal(types.sql_type.max_decimal_precision, 0),
+                        .decimal => |d| types.sql_type.decimal(types.sql_type.max_decimal_precision, d.scale),
+                        else => .double,
+                    };
+                }
+                args[0] = try b.coerce(args[0], try b.listOf(elem));
+            },
+            else => unreachable,
+        }
+        return b.newExpr(.{ .type = result, .span = span, .kind = .{ .call = .{ .function = .list_aggregate, .args = args, .option = @backingInt(agg) } } });
     }
 
     /// A `DATE`, `TIMESTAMP` or `TIMESTAMP WITH TIME ZONE` argument as a
@@ -8004,6 +8182,34 @@ test "table functions and select-list unnest: plan shapes (design D1, D3 of unne
     try expectColumns("SELECT * FROM range(DATE '2024-01-01', DATE '2024-02-01', INTERVAL 1 DAY) AS r", "r", "TIMESTAMP");
     try expectError("SELECT * FROM generate_series(1, sum(1))", .binding, &.{"FROM"});
     try expectError("SELECT unnest([1]) FROM (VALUES (1)) AS t(x) WHERE unnest([x]) > 0", .binding, &.{"unnest"});
+}
+
+test "list functions: types and options (design D1, D2, D4 of list-functions)" {
+    {
+        const r = try bindSql("SELECT [1] || [2.5]");
+        defer freeBound(r);
+        const p = r.plan.?.query.projections[0];
+        try testing.expect(p.kind == .call and p.kind.call.function == .list_concat);
+        // The strict form of ||.
+        try testing.expectEqual(@as(u8, 1), p.kind.call.option);
+    }
+    {
+        const r = try bindSql("SELECT list_sort([1], 'DESC'), list_sort([1], 'asc', 'nulls first'), list_reverse_sort([1], 'NULLS LAST'), list_sort([1])");
+        defer freeBound(r);
+        const ps = r.plan.?.query.projections;
+        // Bit 0 descending, bit 1 NULLs first; ORDER BY's default without a word.
+        try testing.expectEqual(@as(u8, 3), ps[0].kind.call.option);
+        try testing.expectEqual(@as(u8, 2), ps[1].kind.call.option);
+        try testing.expectEqual(@as(u8, 1), ps[2].kind.call.option);
+        try testing.expectEqual(@as(u8, 0), ps[3].kind.call.option);
+    }
+    try expectColumns("SELECT [1] || [2.5] AS a, list_append([1], 2.5) AS b, list_contains([1], 2) AS c, list_position([1], 1) AS d, list_unique([1]) AS e, string_to_array('a', ',') AS f, array_to_string([1], ',') AS g", "a | b | c | d | e | f | g", "DECIMAL(20,1)[] | DECIMAL(20,1)[] | BOOLEAN | BIGINT | BIGINT | VARCHAR[] | VARCHAR");
+    try expectColumns("SELECT list_sum([1::TINYINT]) AS a, list_sum([1.5]) AS b, list_avg([1]) AS c, list_min(['a']) AS d, list_count([[1]]) AS e, flatten([[1]]) AS f", "a | b | c | d | e | f", "BIGINT | DECIMAL(38,1) | DOUBLE | VARCHAR | BIGINT | BIGINT[]");
+    try expectError("SELECT [1] || 2", .type, &.{ "||", "BIGINT[]" });
+    try expectError("SELECT concat([1], [2])", .type, &.{"BIGINT[]"});
+    try expectError("SELECT list_sort([1], 'up')", .binding, &.{"up"});
+    try expectError("SELECT list_sort([1], 'ASC', 'NULLS LAST', 'x')", .binding, &.{"1 to 3"});
+    try expectError("SELECT list_sum(['a'])", .type, &.{"VARCHAR[]"});
 }
 
 test "BYTEA: literals, concatenation, length and refused mixes" {
