@@ -780,6 +780,7 @@ fn call(ctx: *const Context, e: *const bound.Expr, f: bound.Function, args: []co
             }
         },
         .map_value, .map_from_entries, .map_extract_value, .map_contains, .map_keys, .map_values, .map_entries => try mapCall(ctx, e, f, args, input, rows, &out),
+        .vector_distance => try vectorDistance(ctx, e, args, input, rows, &out),
         .struct_extract => {
             const v = try eval(ctx, args[0], input, rows);
             const index: u32 = @intCast(args[1].kind.constant.int);
@@ -1281,7 +1282,7 @@ fn zoneCast(from: SqlType, to: SqlType) bool {
 /// type is built element by element into a fresh vector of the arena
 /// (design D4 of list-values).
 fn convertValue(ctx: *const Context, x: Value, from: SqlType, to: SqlType) Error!Value {
-    if (to == .list and !from.eql(to)) return convertToList(ctx, x, from, to);
+    if (to.isListLike() and !from.eql(to)) return convertToList(ctx, x, from, to);
     if (to == .@"struct" and !from.eql(to)) return convertToStruct(ctx, x, from, to);
     if (to == .map and !from.eql(to)) return convertToMap(ctx, x, from, to);
     return types.value.convert(ctx.arena, x, from, to, ctx.tz) catch |err| castError(ctx, err, x, from, to);
@@ -1297,15 +1298,18 @@ fn castError(ctx: *const Context, err: types.value.Error, x: Value, from: SqlTyp
     };
 }
 
-/// A list (of another list type) or list text as a list of type `to`.
+/// A list or array (of another type) or list text as a list or array of
+/// type `to`; an array takes only values of its size (design D3 of
+/// fixed-size-arrays).
 fn convertToList(ctx: *const Context, x: Value, from: SqlType, to: SqlType) Error!Value {
-    const element = to.list.*;
+    const element = to.elementType();
     const child = try ctx.arena.create(Vector);
     if (from == .varchar) {
         const parts = types.text.splitList(ctx.arena, x.varchar) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.InvalidText => castError(ctx, error.InvalidText, x, from, to),
         };
+        if (to == .array and parts.len != to.array.size) return lengthError(ctx, parts.len, to);
         child.* = try Vector.init(ctx.arena, element, @intCast(parts.len));
         for (parts, 0..) |part, k| switch (part) {
             .null => {},
@@ -1313,15 +1317,20 @@ fn convertToList(ctx: *const Context, x: Value, from: SqlType, to: SqlType) Erro
         };
         return vector.listValue(child, 0, @intCast(parts.len));
     }
-    if (from != .list) return castError(ctx, error.InvalidText, x, from, to);
+    if (!from.isListLike()) return castError(ctx, error.InvalidText, x, from, to);
     const l = x.list;
+    if (to == .array and l.len != to.array.size) return lengthError(ctx, l.len, to);
     child.* = try Vector.init(ctx.arena, element, l.len);
     for (0..l.len) |k| {
         const ev = l.element(@intCast(k));
         if (ev == .null) continue;
-        try child.set(ctx.arena, @intCast(k), try convertValue(ctx, ev, from.list.*, element));
+        try child.set(ctx.arena, @intCast(k), try convertValue(ctx, ev, from.elementType(), element));
     }
     return vector.listValue(child, 0, l.len);
+}
+
+fn lengthError(ctx: *const Context, len: usize, to: SqlType) Error {
+    return ctx.d.failHint(.type, "a list of {d} element{s} cannot be cast to {f}", .{ len, if (len == 1) "" else "s", to }, "{f} holds exactly {d}", .{ to, to.array.size });
 }
 
 /// A struct (of another struct type with the same field names, matched
@@ -1350,6 +1359,114 @@ fn convertToStruct(ctx: *const Context, x: Value, from: SqlType, to: SqlType) Er
         try v.set(ctx.arena, 0, try convertValue(ctx, fv, source.fields[k].type, f.type));
     }
     return vector.structValue(fields, 0);
+}
+
+/// The distance functions (design D6 of fixed-size-arrays), row by row
+/// over arrays of one size whose elements are `REAL` or `DOUBLE`; sums in
+/// `DOUBLE`. A NULL element fails.
+fn vectorDistance(ctx: *const Context, e: *const bound.Expr, args: []const *const bound.Expr, input: *const Batch, rows: Rows, out: *Vector) Error!void {
+    const metric: bound.VectorMetric = @fromBackingInt(@intCast(e.kind.call.option));
+    const a = try eval(ctx, args[0], input, rows);
+    const b = try eval(ctx, args[1], input, rows);
+    const name = switch (metric) {
+        .distance => "array_distance",
+        .inner_product => "array_inner_product",
+        .negative_inner_product => "array_negative_inner_product",
+        .cosine_similarity => "array_cosine_similarity",
+        .cosine_distance => "array_cosine_distance",
+    };
+    for (0..rows.count) |ii| {
+        const i: u32 = @intCast(ii);
+        const x = a.get(i);
+        const y = b.get(i);
+        if (x == .null or y == .null) continue;
+        if (x.list.len != y.list.len) return ctx.d.fail(.execution, "function {s} needs arrays of one size, not {d} and {d} elements", .{ name, x.list.len, y.list.len });
+        const s = try vectorSums(ctx, name, x.list, y.list);
+        const r: f64 = switch (metric) {
+            .distance => @sqrt(s.dd),
+            .inner_product => s.xy,
+            .negative_inner_product => -s.xy,
+            .cosine_similarity => s.xy / @sqrt(s.xx * s.yy),
+            .cosine_distance => 1.0 - s.xy / @sqrt(s.xx * s.yy),
+        };
+        try out.set(ctx.arena, i, .{ .double = r });
+    }
+}
+
+const VectorSums = struct { xy: f64 = 0, xx: f64 = 0, yy: f64 = 0, dd: f64 = 0 };
+
+/// The sums of products and squared differences of two arrays: straight
+/// from the child vectors' `f32`/`f64` storage when the values point
+/// into list vectors, else element by element.
+fn vectorSums(ctx: *const Context, name: []const u8, x: types.value.ListRef, y: types.value.ListRef) Error!VectorSums {
+    const cx = vector.listChild(x);
+    const cy = vector.listChild(y);
+    if (cx != null and cy != null and !cx.?.constant and !cy.?.constant) {
+        try checkNoNulls(ctx, name, cx.?, x.offset, x.len);
+        try checkNoNulls(ctx, name, cy.?, y.offset, y.len);
+        switch (cx.?.data) {
+            .f32 => |dx| switch (cy.?.data) {
+                .f32 => |dy| return sumsOf(f32, dx[x.offset..][0..x.len], dy[y.offset..][0..y.len]),
+                else => {},
+            },
+            .f64 => |dx| switch (cy.?.data) {
+                .f64 => |dy| return sumsOf(f64, dx[x.offset..][0..x.len], dy[y.offset..][0..y.len]),
+                else => {},
+            },
+            else => {},
+        }
+    }
+    var s: VectorSums = .{};
+    for (0..x.len) |k| {
+        const p = x.element(@intCast(k));
+        const q = y.element(@intCast(k));
+        if (p == .null or q == .null) return nullElement(ctx, name);
+        s.xy += p.double * q.double;
+        s.xx += p.double * p.double;
+        s.yy += q.double * q.double;
+        s.dd += (p.double - q.double) * (p.double - q.double);
+    }
+    return s;
+}
+
+fn checkNoNulls(ctx: *const Context, name: []const u8, v: *const Vector, offset: u32, len: u32) Error!void {
+    for (offset..offset + len) |k| if (!v.isValid(@intCast(k))) return nullElement(ctx, name);
+}
+
+fn nullElement(ctx: *const Context, name: []const u8) Error {
+    return ctx.d.fail(.execution, "function {s} cannot take an array with NULL elements", .{name});
+}
+
+/// `VectorSums` over two slices of equal length, eight elements at a
+/// time, in `f64`.
+fn sumsOf(comptime T: type, x: []const T, y: []const T) VectorSums {
+    const lanes = 8;
+    const V = @Vector(lanes, f64);
+    var xy: V = @splat(0);
+    var xx: V = @splat(0);
+    var yy: V = @splat(0);
+    var dd: V = @splat(0);
+    var k: usize = 0;
+    while (k + lanes <= x.len) : (k += lanes) {
+        const xs: @Vector(lanes, T) = x[k..][0..lanes].*;
+        const ys: @Vector(lanes, T) = y[k..][0..lanes].*;
+        const p: V = if (T == f64) xs else @floatCast(xs);
+        const q: V = if (T == f64) ys else @floatCast(ys);
+        xy += p * q;
+        xx += p * p;
+        yy += q * q;
+        dd += (p - q) * (p - q);
+    }
+    var s: VectorSums = .{ .xy = @reduce(.Add, xy), .xx = @reduce(.Add, xx), .yy = @reduce(.Add, yy), .dd = @reduce(.Add, dd) };
+    while (k < x.len) : (k += 1) {
+        const p: f64 = x[k];
+        const q: f64 = y[k];
+        s.xy += p * q;
+        s.xx += p * p;
+        s.yy += q * q;
+        s.dd += (p - q) * (p - q);
+    }
+    return s;
 }
 
 /// A map of type `t` from its keys and values (equally many), in their
@@ -2502,4 +2619,33 @@ test "math functions name themselves as written in their errors (design D4 of ma
     try expectFailure("SELECT pow(0, x) FROM (VALUES (-1)) AS t(x)", .execution, "pow: zero raised");
     try expectFailure("SELECT exp(x) FROM (VALUES (1000)) AS t(x)", .execution, "exp: the result of exp(x) does not fit DOUBLE");
     try expectFailure("SELECT abs(x) FROM (VALUES (-9223372036854775807 - 1)) AS t(x)", .execution, "overflow in abs(x)");
+}
+
+test "vector sums: lanes and the rest agree with a plain loop" {
+    // Design D6 of fixed-size-arrays.
+    var x: [19]f32 = undefined;
+    var y: [19]f32 = undefined;
+    for (&x, &y, 0..) |*p, *q, k| {
+        p.* = @as(f32, @floatFromInt(k)) * 0.5 - 3;
+        q.* = 7 - @as(f32, @floatFromInt(k * k)) * 0.25;
+    }
+    var want: VectorSums = .{};
+    for (x, y) |p32, q32| {
+        const p: f64 = p32;
+        const q: f64 = q32;
+        want.xy += p * q;
+        want.xx += p * p;
+        want.yy += q * q;
+        want.dd += (p - q) * (p - q);
+    }
+    const got = sumsOf(f32, &x, &y);
+    try std.testing.expectApproxEqRel(want.xy, got.xy, 1e-12);
+    try std.testing.expectApproxEqRel(want.xx, got.xx, 1e-12);
+    try std.testing.expectApproxEqRel(want.yy, got.yy, 1e-12);
+    try std.testing.expectApproxEqRel(want.dd, got.dd, 1e-12);
+    const d = [_]f64{ 1, 2, 3 };
+    const e = [_]f64{ 1, 2, 4 };
+    const s = sumsOf(f64, &d, &e);
+    try std.testing.expectEqual(@as(f64, 17), s.xy);
+    try std.testing.expectEqual(@as(f64, 1), s.dd);
 }

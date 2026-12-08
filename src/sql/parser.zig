@@ -2576,14 +2576,22 @@ const Parser = struct {
                 try words.appendSlice(p.arena, if (p.isKeyword(with, "with")) " WITH TIME ZONE" else " WITHOUT TIME ZONE");
             }
         }
-        // `[]` after the name: a list type (design D3 of list-values).
-        var depth: u8 = 0;
-        while (p.peek().kind == .lbracket and p.peekAt(1).kind == .rbracket) {
-            if (depth == std.math.maxInt(u8)) return p.fail(p.peek().start, "list types may be nested at most {d} levels deep", .{std.math.maxInt(u8)});
-            p.i += 2;
-            depth += 1;
+        // `[]` after the name: a list type (design D3 of list-values);
+        // `[n]` an array type (design D2 of fixed-size-arrays).
+        var suffixes: std.ArrayList(?u32) = .empty;
+        while (p.peek().kind == .lbracket) {
+            const size: ?u32 = if (p.peekAt(1).kind == .rbracket)
+                null
+            else if (p.peekAt(1).kind == .integer and p.peekAt(2).kind == .rbracket) blk: {
+                const number = p.peekAt(1);
+                break :blk std.fmt.parseInt(u32, number.text(p.source), 10) catch
+                    return p.fail(number.start, "array size {s} is too large", .{number.text(p.source)});
+            } else break;
+            if (suffixes.items.len == std.math.maxInt(u8)) return p.fail(p.peek().start, "list types may be nested at most {d} levels deep", .{std.math.maxInt(u8)});
+            p.i += if (size == null) 2 else 3;
+            try suffixes.append(p.arena, size);
         }
-        return .{ .name = words.items, .params = params.items, .span = .{ .start = first.start, .end = p.previousEnd() }, .list_depth = depth, .fields = fields.items, .map_types = map_types };
+        return .{ .name = words.items, .params = params.items, .span = .{ .start = first.start, .end = p.previousEnd() }, .suffixes = suffixes.items, .fields = fields.items, .map_types = map_types };
     }
 };
 
@@ -2650,7 +2658,7 @@ fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) std.Io.Writ
             try w.print(" AS {s}", .{c.type_name.name});
             for (c.type_name.params, 0..) |param, i| try w.print("{s}{d}", .{ if (i == 0) "(" else ",", param });
             if (c.type_name.params.len > 0) try w.writeByte(')');
-            for (0..c.type_name.list_depth) |_| try w.writeAll("[]");
+            for (c.type_name.suffixes) |size| if (size) |n| try w.print("[{d}]", .{n}) else try w.writeAll("[]");
             try w.writeByte(')');
         },
         .at_time_zone => |a| {

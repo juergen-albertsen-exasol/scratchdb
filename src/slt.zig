@@ -205,7 +205,7 @@ const SessionEngine = struct {
             .tinyint, .smallint, .integer, .bigint => .integer,
             .decimal, .real, .double => .real,
             .varchar, .bytea => .text,
-            .boolean, .null, .added, .date, .time, .timestamp, .timestamptz, .interval, .uuid, .list, .@"struct", .map => .other,
+            .boolean, .null, .added, .date, .time, .timestamp, .timestamptz, .interval, .uuid, .list, .@"struct", .map, .array => .other,
         };
         const rows = try arena.alloc([]const runner.Cell, r.row_count);
         var it = r.rows();

@@ -33,6 +33,16 @@ pub const ArithOp = enum {
 
 pub const CompareOp = enum { eq, neq, lt, le, gt, ge };
 
+/// The metric of a `vector_distance` call, in its `option` (design D6
+/// of fixed-size-arrays).
+pub const VectorMetric = enum(u8) {
+    distance,
+    inner_product,
+    negative_inner_product,
+    cosine_similarity,
+    cosine_distance,
+};
+
 pub const Function = enum {
     /// `[a, b]`, `list_value`, `make_array`: the arguments as a list, all of
     /// the element type (design D1 of list-values).
@@ -81,6 +91,9 @@ pub const Function = enum {
     map_keys,
     map_values,
     map_entries,
+    /// The distance functions of arrays (design D6 of fixed-size-arrays);
+    /// `option` says which (`VectorMetric`).
+    vector_distance,
     /// `unnest(l)` in a select list: only until the binder replaces it
     /// by a column of the expanded row (`option` is its index); never
     /// evaluated (design D3 of unnest-and-series).

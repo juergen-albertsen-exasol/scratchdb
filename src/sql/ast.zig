@@ -111,9 +111,10 @@ pub const TypeName = struct {
     name: []const u8,
     params: []const u32,
     span: Span,
-    /// The number of `[]` after the name: a list type of that depth
-    /// (design D3 of list-values).
-    list_depth: u8 = 0,
+    /// The `[]` (null) and `[n]` suffixes after the name, innermost
+    /// first: list and array types (design D3 of list-values, D2 of
+    /// fixed-size-arrays).
+    suffixes: []const ?u32 = &.{},
     /// `STRUCT(name type, ...)`: the fields (design D4 of structs).
     fields: []const TypeField = &.{},
     /// `MAP(K, V)`: the key and value types (design D1 of maps).

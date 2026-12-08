@@ -252,6 +252,12 @@ fn assignable(from: SqlType, to: SqlType) bool {
     // A list to a list whose elements it assigns to (design D4 of
     // list-values), and to `VARCHAR`.
     if (from == .list and to == .list) return assignable(from.list.*, to.list.*);
+    // Lists and arrays likewise, a list's length checked per value
+    // (design D3 of fixed-size-arrays).
+    if (from.isListLike() and to.isListLike()) {
+        if (from == .array and to == .array and from.array.size != to.array.size) return false;
+        return assignable(from.elementType(), to.elementType());
+    }
     // Maps likewise, keys and values (design D5 of maps).
     if (from == .map and to == .map) return assignable(from.map.key, to.map.key) and assignable(from.map.value, to.map.value);
     // Structs likewise, field by field by name (design D5 of structs).
@@ -332,7 +338,7 @@ pub fn bindCopy(arena: std.mem.Allocator, env: Env, text: []const u8, c: ast.Cop
     var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
     const top = try b.query(c.query.*);
     if (format == .parquet) for (top.columns) |col| {
-        if (col.type == .list) return d.failHint(.type, "list column \"{s}\" cannot be written to Parquet yet", .{col.name}, "write it to JSON, or CAST it to VARCHAR", .{});
+        if (col.type.isListLike()) return d.failHint(.type, "list column \"{s}\" cannot be written to Parquet yet", .{col.name}, "write it to JSON, or CAST it to VARCHAR", .{});
         if (col.type == .@"struct") return d.failHint(.type, "struct column \"{s}\" cannot be written to Parquet yet", .{col.name}, "write it to JSON, or CAST it to VARCHAR", .{});
         if (col.type == .map) return d.failHint(.type, "map column \"{s}\" cannot be written to Parquet yet", .{col.name}, "write it to JSON, or CAST it to VARCHAR", .{});
     };
@@ -1224,11 +1230,24 @@ const Binder = struct {
             try b.structType(tn)
         else if (tn.map_types) |kv|
             try types.registry.mapOf(b.env.lists, b.arena, try b.typeOf(kv[0]), try b.typeOf(kv[1]))
-        else
-            try registry.lookup(tn.name, tn.params, b.spanText(tn.span), b.d);
-        // `T[]`, `T[][]`, ... (design D3 of list-values).
-        for (0..tn.list_depth) |_| t = try b.listOf(t);
+        else if (std.mem.eql(u8, tn.name, "VECTOR")) blk: {
+            // `VECTOR(n)` is `REAL[n]` (design D2 of fixed-size-arrays).
+            if (tn.params.len != 1) return b.d.fail(.type, "VECTOR takes one parameter, its size: {s}", .{b.spanText(tn.span)});
+            break :blk try b.arrayOf(.real, tn.params[0], tn.span);
+        } else try registry.lookup(tn.name, tn.params, b.spanText(tn.span), b.d);
+        // `T[]`, `T[][]`, `T[n]`, ... (design D3 of list-values, D2 of
+        // fixed-size-arrays).
+        for (tn.suffixes) |size| t = if (size) |n| try b.arrayOf(t, n, tn.span) else try b.listOf(t);
         return t;
+    }
+
+    /// The array type `element[size]`: a size from 1 to 100,000 (design
+    /// D1 of fixed-size-arrays).
+    fn arrayOf(b: *Binder, element: SqlType, size: u32, span: ast.Span) Error!SqlType {
+        if (size < 1 or size > types.sql_type.max_array_size) {
+            return b.d.fail(.type, "an array's size must be from 1 to {d}, not {d}: {s}", .{ types.sql_type.max_array_size, size, b.spanText(span) });
+        }
+        return types.registry.arrayOf(b.env.lists, b.arena, element, size);
     }
 
     /// `STRUCT(name type, ...)` (design D4 of structs): field names
@@ -4581,7 +4600,7 @@ const Binder = struct {
     /// cast node for numeric widening. Callers ensure the families fit.
     fn coerce(b: *Binder, e: *const bound.Expr, target: SqlType) Error!*const bound.Expr {
         if (e.type.eql(target) and !e.untyped) return e;
-        if (target == .list and e.kind == .constant and e.kind.constant == .varchar) {
+        if (target.isListLike() and e.kind == .constant and e.kind.constant == .varchar) {
             // List text, checked now and converted per batch (design D4
             // of list-values).
             const s = e.kind.constant.varchar;
@@ -4870,7 +4889,7 @@ const Binder = struct {
     fn refuseList(b: *Binder, t: SqlType, what: []const u8, span: ast.Span) Error!void {
         if (t == .@"struct") return b.d.failHint(.type, "{s} {f} values is not supported: {s}", .{ what, t, b.spanText(span) }, "cast the struct to VARCHAR", .{});
         if (t == .map) return b.d.failHint(.type, "{s} {f} values is not supported: {s}", .{ what, t, b.spanText(span) }, "cast the map to VARCHAR", .{});
-        if (t != .list) return;
+        if (!t.isListLike()) return;
         return b.d.failHint(.type, "{s} {f} values is not supported: {s}", .{ what, t, b.spanText(span) }, "use list_concat to join lists, or cast the list to VARCHAR", .{});
     }
 
@@ -4994,15 +5013,15 @@ const Binder = struct {
         }
         // Two lists (a NULL next to one counts as one): `list_concat`,
         // NULL when either is (design D2 of list-functions).
-        if (left_in.type == .list or right_in.type == .list) {
+        if (left_in.type.isListLike() or right_in.type.isListLike()) {
             const nullish = struct {
                 fn f(e: *const bound.Expr) bool {
-                    return e.type == .list or (e.type == .null and e.kind == .constant);
+                    return e.type.isListLike() or (e.type == .null and e.kind == .constant);
                 }
             }.f;
             if (!nullish(left_in) or !nullish(right_in)) {
-                const list = if (left_in.type == .list) left_in else right_in;
-                const other = if (left_in.type == .list) right_in else left_in;
+                const list = if (left_in.type.isListLike()) left_in else right_in;
+                const other = if (left_in.type.isListLike()) right_in else left_in;
                 return b.d.failHint(.type, "operator || cannot concatenate {f} and {s}: {s}", .{ list.type, if (other.untyped) "a string literal" else try std.fmt.allocPrint(b.arena, "{f}", .{other.type}), b.spanText(span) }, "use list_append(list, value) or list_prepend(value, list) to add an element", .{});
             }
             const args = try b.arena.alloc(*const bound.Expr, 2);
@@ -5271,6 +5290,14 @@ const Binder = struct {
             .{ .name = "map_keys", .f = .map_keys, .min = 1, .max = 1 },
             .{ .name = "map_values", .f = .map_values, .min = 1, .max = 1 },
             .{ .name = "map_entries", .f = .map_entries, .min = 1, .max = 1 },
+            .{ .name = "array_value", .f = .list_value, .min = 1, .max = many },
+            .{ .name = "array_distance", .f = .vector_distance, .min = 2, .max = 2 },
+            .{ .name = "array_inner_product", .f = .vector_distance, .min = 2, .max = 2 },
+            .{ .name = "array_dot_product", .f = .vector_distance, .min = 2, .max = 2 },
+            .{ .name = "array_negative_inner_product", .f = .vector_distance, .min = 2, .max = 2 },
+            .{ .name = "array_negative_dot_product", .f = .vector_distance, .min = 2, .max = 2 },
+            .{ .name = "array_cosine_similarity", .f = .vector_distance, .min = 2, .max = 2 },
+            .{ .name = "array_cosine_distance", .f = .vector_distance, .min = 2, .max = 2 },
         };
         comptime {
             // One list of built-in names: extensions may not take them.
@@ -5327,6 +5354,7 @@ const Binder = struct {
         switch (f) {
             .list_value, .list_extract, .list_slice, .list_length, .list_concat, .list_append, .list_prepend, .list_contains, .list_position, .list_has_any, .list_has_all, .list_distinct, .list_unique, .list_sort, .list_reverse, .flatten, .array_to_string, .string_to_array, .list_aggregate => return b.listCall(f, k.name, args, span),
             .map_value, .map_from_entries, .map_extract_value, .map_contains, .map_keys, .map_values, .map_entries => return b.mapCall(f, k.name, args, span),
+            .vector_distance => return b.vectorDistance(k.name, args, span),
             .upper, .lower, .length, .octet_length => {
                 // `length` and `octet_length` also count the bytes of a `BYTEA`.
                 const bytes = (f == .length or f == .octet_length) and args[0].type == .bytea;
@@ -5399,6 +5427,8 @@ const Binder = struct {
     /// no list a `type` error.
     fn listArgument(b: *Binder, a: *const bound.Expr, name: []const u8) Error!*const bound.Expr {
         if (a.type == .null and !a.untyped) return b.coerce(a, try b.listOf(.null));
+        // An array as the list it holds (design D5 of fixed-size-arrays).
+        if (a.type == .array) return b.newExpr(.{ .type = try b.listOf(a.type.array.element), .span = a.span, .kind = .{ .cast = a } });
         if (a.type != .list or a.untyped) {
             return b.d.fail(.type, "function {s} needs a list argument, not {f}: {s}", .{ name, if (a.untyped) SqlType.varchar else a.type, b.spanText(a.span) });
         }
@@ -5615,6 +5645,54 @@ const Binder = struct {
         return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
     }
 
+    /// The distance functions (design D6 of fixed-size-arrays): two
+    /// arrays of one size with numeric elements, a list taking the other
+    /// argument's array type; both become `REAL[n]` when both are, else
+    /// `DOUBLE[n]`.
+    fn vectorDistance(b: *Binder, name: []const u8, args: []*const bound.Expr, span: ast.Span) Error!*const bound.Expr {
+        const metric: bound.VectorMetric = if (std.mem.eql(u8, name, "array_distance"))
+            .distance
+        else if (std.mem.endsWith(u8, name, "negative_inner_product") or std.mem.endsWith(u8, name, "negative_dot_product"))
+            .negative_inner_product
+        else if (std.mem.endsWith(u8, name, "inner_product") or std.mem.endsWith(u8, name, "dot_product"))
+            .inner_product
+        else if (std.mem.endsWith(u8, name, "similarity"))
+            .cosine_similarity
+        else
+            .cosine_distance;
+        const array_index: ?usize = if (args[0].type == .array) 0 else if (args[1].type == .array) 1 else null;
+        const ai = array_index orelse {
+            const shown = if (args[0].type.isListLike()) args[0] else args[1];
+            return b.d.failHint(.type, "function {s} needs arrays of numbers, not {f} and {f}: {s}", .{ name, if (args[0].untyped) SqlType.varchar else args[0].type, if (args[1].untyped) SqlType.varchar else args[1].type, b.spanText(span) }, "cast one argument to an array type, e.g. CAST({s} AS REAL[n])", .{b.spanText(shown.span)});
+        };
+        const at = args[ai].type.array;
+        const other = args[1 - ai];
+        // A list (or list text, or NULL) takes the array's type.
+        if (other.type != .array) {
+            if (!(other.type.isListLike() or other.type == .null or other.untyped)) {
+                return b.d.fail(.type, "function {s} needs two arrays, not {f} and {f}", .{ name, args[ai].type, other.type });
+            }
+            if (other.untyped or other.type == .null) {
+                args[1 - ai] = try b.coerce(other, args[ai].type);
+            } else {
+                if (!types.value.castable(other.type, args[ai].type)) return b.d.fail(.type, "function {s} cannot convert {f} to {f}", .{ name, other.type, args[ai].type });
+                args[1 - ai] = try b.newExpr(.{ .type = args[ai].type, .span = other.span, .kind = .{ .cast = other } });
+            }
+        } else if (other.type.array.size != at.size) {
+            return b.d.fail(.type, "function {s} needs arrays of one size, not {f} and {f}", .{ name, args[ai].type, other.type });
+        }
+        for (args) |a| {
+            const e = a.type.array.element;
+            if (e.family() != .numeric or e == .added) return b.d.fail(.type, "function {s} needs arrays of numbers, not {f}", .{ name, a.type });
+        }
+        const element: SqlType = if (args[0].type.array.element == .real and args[1].type.array.element == .real) .real else .double;
+        const target = try b.arrayOf(element, at.size, span);
+        for (args) |*a| {
+            if (!a.*.type.eql(target)) a.* = try b.newExpr(.{ .type = target, .span = a.*.span, .kind = .{ .cast = a.* } });
+        }
+        return b.newExpr(.{ .type = element, .span = span, .kind = .{ .call = .{ .function = .vector_distance, .args = args, .option = @backingInt(metric) } } });
+    }
+
     /// The map functions (design D3 and D5 of maps).
     fn mapCall(b: *Binder, f: bound.Function, name: []const u8, args: []*const bound.Expr, span: ast.Span) Error!*const bound.Expr {
         switch (f) {
@@ -5663,7 +5741,10 @@ const Binder = struct {
             .list_value => {
                 const element: SqlType = if (args.len == 0) .null else try b.unify(args, "list");
                 for (args) |*a| a.* = try b.coerce(a.*, element);
-                return b.newExpr(.{ .type = try b.listOf(element), .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
+                // `array_value(...)`: an array of the arguments (design D5
+                // of fixed-size-arrays).
+                const t = if (std.mem.eql(u8, name, "array_value")) try b.arrayOf(element, @intCast(@min(args.len, std.math.maxInt(u32))), span) else try b.listOf(element);
+                return b.newExpr(.{ .type = t, .span = span, .kind = .{ .call = .{ .function = f, .args = args } } });
             },
             .list_extract => {
                 // `s['name']`: a struct's field (design D4 of structs).

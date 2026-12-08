@@ -619,7 +619,7 @@ fn boundValue(bytes: []const u8, s: Column.Supported) ?types.Value {
             return .{ .decimal = v };
         },
         // List statistics describe the elements, not the lists.
-        .null, .added, .date, .time, .timestamp, .timestamptz, .interval, .uuid, .list, .@"struct", .map => return null,
+        .null, .added, .date, .time, .timestamp, .timestamptz, .interval, .uuid, .list, .@"struct", .map, .array => return null,
     }
 }
 

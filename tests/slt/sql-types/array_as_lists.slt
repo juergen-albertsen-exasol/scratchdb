@@ -1,0 +1,42 @@
+# spec: openspec/specs/sql-types/spec.md — Arrays as lists
+
+# Scenario: List operations on arrays
+query II?TI??
+SELECT len(a) AS n, a[2] AS x, a[2:] AS s, typeof(a[2:]) AS t, list_sum(a) AS m, a || [4] AS c, list_contains(a, 3) AS h FROM (SELECT [1, 2, 3]::INTEGER[3] AS a) AS q
+----
+3 2 [2, 3] INTEGER[] 6 [1, 2, 3, 4] true
+
+query I
+SELECT unnest([5, 6]::INTEGER[2]) AS u
+----
+5
+6
+
+query II
+SELECT x, o FROM unnest([7, 8]::INTEGER[2]) WITH ORDINALITY AS t(x, o)
+----
+7 1
+8 2
+
+query II
+SELECT array_length([1, 2, 3]::INTEGER[3]), cardinality([1, 2]::INTEGER[2])
+----
+3 2
+
+# Scenario: Comparison and common types
+query ??TTT
+SELECT [1, 2]::INTEGER[2] = [1, 2] AS a, [1, 2]::INTEGER[2] < [1, 3]::BIGINT[2] AS b, typeof(coalesce([1, 2]::INTEGER[2], [3, 4]::BIGINT[2])) AS c, typeof(coalesce([1, 2]::INTEGER[2], [3, 4, 5])) AS d, typeof(coalesce([1, 2]::INTEGER[2], [3, 4, 5]::INTEGER[3])) AS f
+----
+true true BIGINT[2] BIGINT[] INTEGER[]
+
+# Scenario: Grouping arrays
+query ?I
+SELECT v, count(*) AS c FROM (VALUES ([1, 2]::INTEGER[2]), ([1, 2]::INTEGER[2]), ([2, 1]::INTEGER[2])) AS t(v) GROUP BY v ORDER BY v
+----
+[1, 2] 2
+[2, 1] 1
+
+query I
+SELECT count(DISTINCT v) FROM (VALUES ([1, 2]::INTEGER[2]), ([1, 2]::INTEGER[2]), ([2, 1]::INTEGER[2])) AS t(v)
+----
+2

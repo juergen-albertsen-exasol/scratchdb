@@ -152,7 +152,7 @@ fn writeJsonValue(a: std.mem.Allocator, w: *Writer, v: Value, t: types.SqlType, 
             try w.writeByte('[');
             for (0..l.len) |i| {
                 if (i > 0) try w.writeByte(',');
-                try writeJsonValue(a, w, l.element(@intCast(i)), t.list.*, zone);
+                try writeJsonValue(a, w, l.element(@intCast(i)), t.elementType(), zone);
             }
             try w.writeByte(']');
         },

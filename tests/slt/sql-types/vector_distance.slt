@@ -1,0 +1,57 @@
+# spec: openspec/specs/sql-types/spec.md — Vector distance functions
+
+statement ok
+CREATE TABLE e (id INTEGER, v REAL[3])
+
+statement ok
+INSERT INTO e VALUES (1, [1, 0, 0]), (2, [0, 1, 0]), (3, [1, 1, 0]), (4, NULL)
+
+# Scenario: Distances
+query RRRRRRT
+SELECT array_distance(a, b) AS d, array_inner_product(a, b) AS i, array_dot_product(a, b) AS j, array_negative_inner_product(a, b) AS n, array_cosine_similarity(a, b) AS s, array_cosine_distance(a, b) AS c, typeof(array_distance(a, b)) AS t FROM (SELECT [1, 2, 3]::DOUBLE[3] AS a, [1, 2, 4]::DOUBLE[3] AS b) AS q
+----
+1.0 17.0 17.0 -17.0 0.9914601339836673 0.00853986601633272 DOUBLE
+
+query R
+SELECT array_negative_dot_product([1, 2]::DOUBLE[2], [3, 4]::DOUBLE[2])
+----
+-11.0
+
+# Scenario: REAL arrays and list arguments
+query RTRR
+SELECT array_cosine_similarity([1, 2, 3]::REAL[3], [1, 2, 4]::REAL[3]) AS s, typeof(array_cosine_similarity([1, 2, 3]::REAL[3], [1, 2, 4]::REAL[3])) AS t, array_distance(v, [0, 0, 0]) AS d, array_distance([0, 0]::INTEGER[2], [3, 4]::INTEGER[2]) AS e FROM e WHERE id = 3
+----
+0.99146014 REAL 1.4142135 5.0
+
+query IR
+SELECT id, array_inner_product([1, 2, 3], v) FROM e ORDER BY id
+----
+1 1.0
+2 2.0
+3 3.0
+4 NULL
+
+# Scenario: NULLs and degenerate vectors
+query ?R
+SELECT array_distance([1, 2]::REAL[2], NULL) IS NULL AS a, array_cosine_similarity([0, 0]::REAL[2], [1, 2]::REAL[2]) AS b
+----
+true NaN
+
+# Scenario: Refused arguments
+statement error Error \[execution\]: .*NULL
+SELECT array_distance([1, NULL]::REAL[2], [1, 2]::REAL[2])
+
+statement error Error \[type\]:
+SELECT array_distance([1, 2]::REAL[2], [1, 2, 3]::REAL[3])
+
+statement error Error \[type\]:
+SELECT array_distance([1, 2], [3, 4])
+
+statement error Error \[type\]:
+SELECT array_distance(['a']::VARCHAR[1], ['b']::VARCHAR[1])
+
+statement error Error \[type\]: .*REAL\[2\]
+SELECT array_distance([1, 2]::REAL[2], [1, 2, 3])
+
+statement error Error \[binding\]:
+SELECT array_distance([1, 2]::REAL[2])

@@ -86,7 +86,7 @@ pub fn writeText(w: *std.Io.Writer, v: Value, t: SqlType, zone: Zone) std.Io.Wri
         .double => |d| if (t.base() == .real) try text.writeFloat(f32, w, @floatCast(d)) else try text.writeDouble(w, d),
         .decimal => |d| if (t.base() == .uuid) try uuid.write(d, w) else try text.writeDecimal(w, d, t.base().decimal.scale),
         .varchar => |s| if (t.base() == .bytea) try text.writeBytea(w, s) else try w.writeAll(s),
-        .list => |l| if (t == .map) try writeMap(w, l, t.map, zone) else try writeList(w, l, t.list.*, zone),
+        .list => |l| if (t == .map) try writeMap(w, l, t.map, zone) else try writeList(w, l, t.elementType(), zone),
         .@"struct" => |st| try writeStruct(w, st, t.@"struct", zone),
     }
 }
@@ -132,7 +132,7 @@ fn writeQuoted(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
 /// lists and structs as their text; anything else quoted.
 fn writeElement(w: *std.Io.Writer, e: Value, t: SqlType, zone: Zone) std.Io.Writer.Error!void {
     const quoted = switch (t.family()) {
-        .numeric, .boolean, .list, .@"struct", .map, .null => false,
+        .numeric, .boolean, .list, .@"struct", .map, .array, .null => false,
         else => true,
     };
     if (e == .null) {
@@ -240,7 +240,10 @@ pub fn checkListText(arena: std.mem.Allocator, s: []const u8, t: SqlType, tz: ti
         error.OutOfMemory => error.OutOfMemory,
         error.InvalidText => error.InvalidText,
     };
-    const element = t.list.*;
+    // An array's text has exactly its size of elements (design D3 of
+    // fixed-size-arrays).
+    if (t == .array and elements.len != t.array.size) return error.InvalidText;
+    const element = t.elementType();
     for (elements) |e| switch (e) {
         .null => {},
         .text => |et| try checkElementText(arena, et, element, tz),
@@ -249,7 +252,7 @@ pub fn checkListText(arena: std.mem.Allocator, s: []const u8, t: SqlType, tz: ti
 
 fn checkElementText(arena: std.mem.Allocator, s: []const u8, t: SqlType, tz: timezone.Context) Error!void {
     switch (t) {
-        .list => try checkListText(arena, s, t, tz),
+        .list, .array => try checkListText(arena, s, t, tz),
         .@"struct" => _ = try structFields(arena, s, t.@"struct", tz),
         .map => _ = try mapTexts(arena, s, t.map, tz),
         else => _ = try convert(arena, .{ .varchar = s }, .varchar, t, tz),
@@ -311,9 +314,13 @@ pub fn castable(from: SqlType, to: SqlType) bool {
     if (from == .added or to == .added) return false;
     // A list to `VARCHAR`, from `VARCHAR` (list text), and to another list
     // type whose elements it converts to (design D4 of list-values).
-    if (from == .list or to == .list) {
+    if (from.isListLike() or to.isListLike()) {
         if (to == .varchar or from == .varchar) return true;
-        return from == .list and to == .list and castable(from.list.*, to.list.*);
+        if (!from.isListLike() or !to.isListLike()) return false;
+        // Arrays of another size never convert (design D3 of
+        // fixed-size-arrays); a list's length is checked per value.
+        if (from == .array and to == .array and from.array.size != to.array.size) return false;
+        return castable(from.elementType(), to.elementType());
     }
     // Maps likewise; between map types whose keys and values convert
     // (design D5 of maps).
@@ -405,7 +412,7 @@ pub fn convert(arena: std.mem.Allocator, v: Value, from: SqlType, to: SqlType, t
     switch (to) {
         .null => return .null,
         .added => return error.OutOfRange,
-        .list, .@"struct", .map => return error.InvalidText,
+        .list, .@"struct", .map, .array => return error.InvalidText,
         .varchar => return .{ .varchar = try toText(arena, v, from, tz.zone) },
         .bytea => return .{ .varchar = text.parseBytea(arena, v.varchar) catch |err| return switch (err) {
             error.InvalidText => error.InvalidText,

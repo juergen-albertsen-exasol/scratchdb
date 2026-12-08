@@ -467,7 +467,12 @@ lists of interned entry structs `STRUCT(key K, value V)`:
 list of entries, in insertion order. `eval.buildMap` builds every map and
 refuses NULL and repeated keys; a Parquet map column is read as two list
 leaves (key and value) whose leaf values become the entry struct's
-fields (`scan.mapVector`).
+fields (`scan.mapVector`). Fixed-size arrays (`SqlType.array`,
+`ListTypes.arrayOf`) are lists too: their element type is the child's,
+and casts and the log keep every value at the array's size; Arrow's
+`FixedSizeList` is left to the wire (Flight SQL). The distance functions
+(`vector_distance`) read the child vector's `f32`/`f64` storage directly
+in `@Vector` lanes, and nearest-neighbour search is the sort's top-N.
 
 A constant vector stores one value standing for every row. Filters do not
 copy: they produce a selection of row indexes, and expressions are
@@ -843,7 +848,6 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 11.6 | Fixed-size vectors | a new `SqlType` variant and vector layout (fixed-size lists) next to `vector.List` |
 | 12 | Settings and introspection | more settings in `session/settings.zig` (`SET GLOBAL`, `SHOW ALL`), system table functions, through `session` |
 | 13–14 | Memory limit, larger-than-memory tables | the accounting allocator enforces the limit; spilling breakers; a byte cache in `fs` |
 | 15 | Parallel execution | threads run whole pipelines over chunks (morsels) of a source (a table's segments are natural morsels); the operators that collect their input keep per-thread state and merge it; the catalog, registries and the accounting allocator are shared by threads |

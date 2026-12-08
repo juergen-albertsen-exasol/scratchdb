@@ -79,6 +79,10 @@ pub const Encoder = struct {
                 try e.sqlType(m.key);
                 try e.sqlType(m.value);
             },
+            .array => |x| {
+                try e.sqlType(x.element);
+                try e.int(u32, x.size);
+            },
             .@"struct" => |st| {
                 try e.int(u32, @intCast(st.fields.len));
                 for (st.fields) |f| {
@@ -178,6 +182,7 @@ pub const TypeTag = enum(u8) {
     list = 17,
     @"struct" = 18,
     map = 19,
+    array = 20,
 };
 
 fn tagOf(t: SqlType) ?TypeTag {
@@ -280,6 +285,13 @@ pub const Decoder = struct {
                 const value = try d.sqlTypeAt(lists, depth + 1);
                 break :blk try lists.mapOf(key, value);
             },
+            .array => blk: {
+                if (depth >= max_list_depth) return error.Damaged;
+                const element = try d.sqlTypeAt(lists, depth + 1);
+                const size = try d.int(u32);
+                if (size < 1 or size > types.sql_type.max_array_size) return error.Damaged;
+                break :blk try lists.arrayOf(element, size);
+            },
             inline else => |t| @unionInit(SqlType, @tagName(t), {}),
         };
     }
@@ -329,6 +341,8 @@ pub const Decoder = struct {
                 var total: u64 = 0;
                 for (l.offsets, l.sizes, 0..) |*offset, size, i| {
                     if (!v.isValid(@intCast(i)) and size != 0) return error.Damaged;
+                    // An array holds exactly its size.
+                    if (t == .array and v.isValid(@intCast(i)) and size != t.array.size) return error.Damaged;
                     // Offsets stay below 2^32.
                     if (total + size > std.math.maxInt(u32)) return error.Damaged;
                     offset.* = @intCast(total);

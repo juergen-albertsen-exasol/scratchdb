@@ -1,0 +1,110 @@
+# spec: openspec/specs/sql-types/spec.md — Array values
+
+# Scenario: Arrays in tables
+statement ok
+CREATE TABLE e (id INTEGER, v REAL[3])
+
+statement ok
+INSERT INTO e VALUES (1, [1, 0, 0]), (2, [0, 1, 0]), (3, [1, 1, 0]), (4, NULL)
+
+query I?T
+SELECT id, v, typeof(v) AS t FROM e ORDER BY id
+----
+1 [1.0, 0.0, 0.0] REAL[3]
+2 [0.0, 1.0, 0.0] REAL[3]
+3 [1.0, 1.0, 0.0] REAL[3]
+4 NULL REAL[3]
+
+# Scenario: Wrong lengths are refused
+statement error Error \[type\]: .*REAL\[3\]
+INSERT INTO e VALUES (5, [1, 2])
+
+query I
+SELECT count(*) FROM e
+----
+4
+
+statement ok
+UPDATE e SET v = [2, 2, 2] WHERE id = 4
+
+query ?
+SELECT v FROM e WHERE id = 4
+----
+[2.0, 2.0, 2.0]
+
+statement error Error \[type\]: .*REAL\[3\]
+UPDATE e SET v = [2, 2] WHERE id = 4
+
+# Arrays through joins, CTEs, subqueries and windows
+query I?
+WITH t AS MATERIALIZED (SELECT id, v FROM e) SELECT a.id, b.v FROM t AS a JOIN t AS b ON a.id = b.id + 1 ORDER BY a.id
+----
+2 [1.0, 0.0, 0.0]
+3 [0.0, 1.0, 0.0]
+4 [1.0, 1.0, 0.0]
+
+query I?
+SELECT id, lag(v) OVER (ORDER BY id) AS l FROM e WHERE id < 3 ORDER BY id
+----
+1 NULL
+2 [1.0, 0.0, 0.0]
+
+query ?
+SELECT (SELECT v FROM e WHERE id = 2)
+----
+[0.0, 1.0, 0.0]
+
+query II
+SELECT count(v), count(*) FILTER (WHERE v IS NULL) FROM (SELECT CASE WHEN id = 1 THEN NULL ELSE v END AS v FROM e) AS q
+----
+3 1
+
+# Scenario: Array constructor
+query ?T?
+SELECT array_value(1, 2.5) AS a, typeof(array_value(1, 2.5)) AS t, array_value('x') AS b
+----
+[1.0, 2.5] DECIMAL(20,1)[2] ['x']
+
+statement error Error \[binding\]:
+SELECT array_value()
+
+# Scenario: Refused array operations
+statement error Error \[type\]: .*REAL\[3\]
+SELECT v + 1 FROM e
+
+statement error Error \[type\]: .*REAL\[3\]
+SELECT upper(v) FROM e
+
+statement error Error \[type\]: .*Parquet
+COPY e TO '$__TEST_DIR__/e.parquet' (FORMAT parquet)
+
+# Scenario: Arrays survive a restart
+load $__TEST_DIR__/arrays
+
+statement ok
+CREATE TABLE t (k INTEGER, v REAL[2])
+
+statement ok
+INSERT INTO t VALUES (1, [1.5, NULL]), (2, NULL)
+
+restart
+
+query ?T
+SELECT v, typeof(v) FROM t ORDER BY k
+----
+[1.5, NULL] REAL[2]
+NULL REAL[2]
+
+statement ok
+CHECKPOINT
+
+restart
+
+query ?T
+SELECT v, typeof(v) FROM t ORDER BY k
+----
+[1.5, NULL] REAL[2]
+NULL REAL[2]
+
+statement error Error \[type\]: .*REAL\[2\]
+INSERT INTO t VALUES (3, [1])

@@ -83,6 +83,22 @@ pub const MapType = struct {
     }
 };
 
+/// A fixed-size array type `T[n]` (design D1 of fixed-size-arrays): every
+/// non-NULL value holds exactly `size` elements. Interned with list types
+/// (`registry.ListTypes.arrayOf`).
+pub const ArrayType = struct {
+    element: SqlType,
+    size: u32,
+
+    pub fn eql(a: *const ArrayType, b: *const ArrayType) bool {
+        return a == b or (a.size == b.size and a.element.eql(b.element));
+    }
+};
+
+/// The sizes an array type may have, as in DuckDB (design D1 of
+/// fixed-size-arrays).
+pub const max_array_size = 100_000;
+
 /// Writes a field name as a type name shows it: plain lower-case names
 /// as they are, others in double quotes with `"` doubled.
 pub fn writeFieldName(w: *std.Io.Writer, name: []const u8) std.Io.Writer.Error!void {
@@ -143,11 +159,14 @@ pub const SqlType = union(enum) {
     /// A map: a list of key/value entries with unique, non-NULL keys
     /// (design D1 of maps).
     map: *const MapType,
+    /// A fixed-size array (design D1 of fixed-size-arrays): a list layout
+    /// whose values all hold `size` elements.
+    array: *const ArrayType,
 
     /// `datetime` holds `DATE`, `TIMESTAMP` and `TIMESTAMP WITH TIME
     /// ZONE`, which combine; `TIME` and `INTERVAL` combine only with
     /// themselves.
-    pub const Family = enum { null, boolean, numeric, text, binary, datetime, time, interval, uuid, list, @"struct", map };
+    pub const Family = enum { null, boolean, numeric, text, binary, datetime, time, interval, uuid, list, @"struct", map, array };
 
     pub fn family(t: SqlType) Family {
         return switch (t) {
@@ -164,12 +183,18 @@ pub const SqlType = union(enum) {
             .list => .list,
             .@"struct" => .@"struct",
             .map => .map,
+            .array => .array,
         };
     }
 
-    /// Whether the type is a list, a struct or a map.
+    /// Whether the type is a list, a struct, a map or an array.
     pub fn isNested(t: SqlType) bool {
-        return t == .list or t == .@"struct" or t == .map;
+        return t == .list or t == .@"struct" or t == .map or t == .array;
+    }
+
+    /// Whether values of the type are lists: a list or an array.
+    pub fn isListLike(t: SqlType) bool {
+        return t == .list or t == .array;
     }
 
     /// The type of the child vector of a list layout: a list's elements,
@@ -178,6 +203,7 @@ pub const SqlType = union(enum) {
         return switch (t) {
             .list => |e| e.*,
             .map => |m| m.entry,
+            .array => |a| a.element,
             else => .null,
         };
     }
@@ -219,6 +245,7 @@ pub const SqlType = union(enum) {
             .list => |e| b == .list and e.eql(b.list.*),
             .@"struct" => |st| b == .@"struct" and st.eql(b.@"struct"),
             .map => |m| b == .map and m.eql(b.map),
+            .array => |x| b == .array and x.eql(b.array),
             else => std.meta.activeTag(a) == std.meta.activeTag(b),
         };
     }
@@ -258,7 +285,8 @@ pub const SqlType = union(enum) {
             .interval => try w.writeAll("INTERVAL"),
             .uuid => try w.writeAll("UUID"),
             .added => |a| try w.writeAll(a.name),
-            .list => |e| try w.print("{f}[]", .{e.*}),
+            .list => |e| try writeSuffixed(w, e.*, 0),
+            .array => |a| try writeSuffixed(w, a.element, a.size),
             .@"struct" => |st| {
                 try w.writeAll("STRUCT(");
                 for (st.fields, 0..) |f, i| {
@@ -270,6 +298,14 @@ pub const SqlType = union(enum) {
             },
             .map => |m| try w.print("MAP({f}, {f})", .{ m.key, m.value }),
         }
+    }
+
+    /// `element` followed by `[]` (size 0) or `[size]`: the suffixes of
+    /// nested lists and arrays come after the innermost element type's
+    /// name, outermost last (`INTEGER[][3]` is an array of 3 lists).
+    fn writeSuffixed(w: *std.Io.Writer, element: SqlType, size: u32) std.Io.Writer.Error!void {
+        try w.print("{f}", .{element});
+        if (size == 0) try w.writeAll("[]") else try w.print("[{d}]", .{size});
     }
 
     /// How values of the type are stored in vectors (design D4).
@@ -290,7 +326,7 @@ pub const SqlType = union(enum) {
             .interval => .interval,
             .uuid => .i128,
             .added => |a| a.storage.physical(),
-            .list, .map => .list,
+            .list, .map, .array => .list,
             .@"struct" => .@"struct",
         };
     }
@@ -376,6 +412,19 @@ pub fn commonType(a: SqlType, b: SqlType) ?SqlType {
         const e = commonType(a.list.*, b.list.*) orelse return null;
         if (e.eql(a.list.*)) return a;
         if (e.eql(b.list.*)) return b;
+        return null;
+    }
+    if (a.isListLike() and b.isListLike()) {
+        // Arrays of one size keep it; otherwise a list (design D4 of
+        // fixed-size-arrays).
+        const e = commonType(a.elementType(), b.elementType()) orelse return null;
+        if (a == .array and b == .array and a.array.size == b.array.size) {
+            if (e.eql(a.array.element)) return a;
+            if (e.eql(b.array.element)) return b;
+            return null;
+        }
+        if (a == .list and e.eql(a.list.*)) return a;
+        if (b == .list and e.eql(b.list.*)) return b;
         return null;
     }
     if (a == .added or b == .added or a.isNested() or b.isNested()) return if (a.eql(b)) a else null;

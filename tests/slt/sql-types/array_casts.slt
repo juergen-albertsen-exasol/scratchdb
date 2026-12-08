@@ -1,0 +1,52 @@
+# spec: openspec/specs/sql-types/spec.md — Array type names and casts
+
+# Scenario: Array type names
+query TTTT
+SELECT typeof([1, 2]::INTEGER[2]) AS a, typeof(CAST(NULL AS VARCHAR[2][])) AS b, typeof(CAST(NULL AS INTEGER[][3])) AS c, typeof(CAST(NULL AS VECTOR(4))) AS d
+----
+INTEGER[2] VARCHAR[2][] INTEGER[][3] REAL[4]
+
+query T
+SELECT typeof(CAST(NULL AS vector(768)[]))
+----
+REAL[768][]
+
+# Scenario: Invalid sizes
+statement error Error \[type\]:
+SELECT CAST(NULL AS INTEGER[0])
+
+statement error Error \[type\]:
+SELECT CAST(NULL AS VECTOR(100001))
+
+statement error Error \[type\]:
+SELECT CAST(NULL AS VECTOR)
+
+# Scenario: Casts to and from arrays
+query ?T??T
+SELECT CAST('[1, 2]' AS INTEGER[2]) AS a, CAST([1, 2]::INTEGER[2] AS VARCHAR) AS b, [1, 2]::INTEGER[2]::BIGINT[] AS c, [1, 2]::INTEGER[2]::DOUBLE[2] AS d, typeof([1, 2]::INTEGER[2]::DOUBLE[2]) AS t
+----
+[1, 2] [1, 2] [1, 2] [1.0, 2.0] DOUBLE[2]
+
+query ?
+SELECT CAST(x AS INTEGER[2]) FROM (VALUES ('[1, 2]'), (NULL)) AS t(x)
+----
+[1, 2]
+NULL
+
+query ?
+SELECT [[1, 2], [3]]::INTEGER[][2]
+----
+[[1, 2], [3]]
+
+# Scenario: Lengths that do not match
+statement error Error \[type\]: .*INTEGER\[
+SELECT [1, 2]::INTEGER[3]
+
+statement error Error \[type\]: .*INTEGER\[
+SELECT CAST('[1, 2, 3]' AS INTEGER[2])
+
+statement error Error \[type\]: .*INTEGER\[
+SELECT CAST(x AS INTEGER[2]) FROM (VALUES ([1, 2]), ([1])) AS t(x)
+
+statement error Error \[type\]:
+SELECT CAST([1, 2]::INTEGER[2] AS INTEGER[3])

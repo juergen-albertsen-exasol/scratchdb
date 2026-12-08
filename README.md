@@ -183,6 +183,23 @@ SELECT n, m['a'] AS a, map_keys(m) AS k, i FROM 'testdata/maps.parquet' WHERE m 
 SELECT MAP {'x': 1, 'y': 2}['y'] AS y, map(['a'], [[1, 2]]) AS m, CAST('{1=a}' AS MAP(INTEGER, VARCHAR)) AS c, map_entries(MAP {'k': 1}) AS e;
 ```
 
+Fixed-size arrays hold embeddings: `REAL[768]` (or `VECTOR(768)`, the
+same type; any element type and sizes up to 100,000 work, as
+`INTEGER[2]`), built by casting a list (`[0.1, 0.2]::REAL[2]`, the length
+must match) or with `array_value(...)`, and usable wherever a list is.
+`array_distance` (Euclidean), `array_inner_product`,
+`array_negative_inner_product`, `array_cosine_similarity` and
+`array_cosine_distance` compare two arrays of one size (a list argument
+takes the other's array type), so exact nearest-neighbour search is an
+`ORDER BY ... LIMIT k`:
+
+```sql
+CREATE TABLE docs (id INTEGER, embedding VECTOR(3));
+INSERT INTO docs VALUES (1, [0.1, 0.9, 0.0]), (2, [0.8, 0.2, 0.1]), (3, [0.7, 0.7, 0.0]);
+SELECT id, array_cosine_distance(embedding, [1, 0, 0]) AS d FROM docs ORDER BY d LIMIT 2;
+SELECT array_distance([1, 2, 3]::DOUBLE[3], [1, 2, 4]) AS e, [1, 2]::INTEGER[2] || [3] AS l, typeof(array_value(1.5, 2)) AS t;
+```
+
 List functions work on whole lists, under PostgreSQL's and DuckDB's
 names: `||` and `list_concat`, `list_append`, `list_prepend`,
 `list_contains`, `list_position`, `list_has_any`, `list_has_all`,

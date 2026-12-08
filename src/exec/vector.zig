@@ -69,6 +69,13 @@ fn childElement(ctx: *const anyopaque, index: u32) Value {
     return v.get(index);
 }
 
+/// The child vector a list value points into, when it is a list
+/// vector's (so its storage can be read directly), else null.
+pub fn listChild(ref: types.value.ListRef) ?*const Vector {
+    if (ref.get != childElement) return null;
+    return @ptrCast(@alignCast(ref.ctx));
+}
+
 /// Row `row` of the field vectors `fields` as a struct value, valid as
 /// long as they are (design D2 of structs).
 pub fn structValue(fields: []const Vector, row: u32) Value {

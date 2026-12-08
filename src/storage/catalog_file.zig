@@ -275,6 +275,15 @@ fn parseTypeAt(lists: *types.ListTypes, name: []const u8, depth: usize) error{Ou
         const element = try parseTypeAt(lists, name[0 .. name.len - 2], depth + 1) orelse return null;
         return try lists.of(element);
     }
+    // `T[n]` (design D8 of fixed-size-arrays).
+    if (std.mem.endsWith(u8, name, "]")) {
+        if (depth >= 32) return null;
+        const open = std.mem.lastIndexOfScalar(u8, name, '[') orelse return null;
+        const size = std.fmt.parseInt(u32, name[open + 1 .. name.len - 1], 10) catch return null;
+        if (size < 1 or size > types.sql_type.max_array_size) return null;
+        const element = try parseTypeAt(lists, name[0..open], depth + 1) orelse return null;
+        return try lists.arrayOf(element, size);
+    }
     if (std.mem.startsWith(u8, name, "DECIMAL(") and std.mem.endsWith(u8, name, ")")) {
         var parts = std.mem.splitScalar(u8, name["DECIMAL(".len .. name.len - 1], ',');
         const p = std.fmt.parseInt(u8, parts.next() orelse return null, 10) catch return null;
@@ -443,6 +452,9 @@ test "type names round-trip" {
     try all.append(a, try lists.of(inner));
     try all.append(a, try lists.mapOf(.varchar, try lists.mapOf(.integer, inner)));
     try all.append(a, try lists.of(try lists.mapOf(.{ .decimal = .{ .precision = 5, .scale = 2 } }, .boolean)));
+    try all.append(a, try lists.arrayOf(.real, 768));
+    try all.append(a, try lists.of(try lists.arrayOf(try lists.of(.integer), 3)));
+    try all.append(a, try lists.arrayOf(inner, 2));
     for (all.items) |t| {
         const name = try typeName(a, t);
         const back = (try parseType(&lists, name)) orelse return error.TestUnexpectedResult;
@@ -452,7 +464,7 @@ test "type names round-trip" {
     try testing.expectEqual(null, try parseType(&lists, "NULL"));
     try testing.expectEqual(null, try parseType(&lists, "DECIMAL(39,0)"));
     try testing.expectEqual(null, try parseType(&lists, "WIDGET"));
-    for ([_][]const u8{ "STRUCT()", "STRUCT(a)", "STRUCT(a INTEGER, a BIGINT)", "STRUCT(a WIDGET)", "STRUCT(\"a INTEGER)", "STRUCT(a INTEGER,b INTEGER)", "MAP(INTEGER)", "MAP(INTEGER,BIGINT)", "MAP(INTEGER, WIDGET)" }) |bad| {
+    for ([_][]const u8{ "STRUCT()", "STRUCT(a)", "STRUCT(a INTEGER, a BIGINT)", "STRUCT(a WIDGET)", "STRUCT(\"a INTEGER)", "STRUCT(a INTEGER,b INTEGER)", "MAP(INTEGER)", "MAP(INTEGER,BIGINT)", "MAP(INTEGER, WIDGET)", "INTEGER[0]", "INTEGER[100001]", "INTEGER[x]", "INTEGER[-1]", "[3]" }) |bad| {
         try testing.expectEqual(null, try parseType(&lists, bad));
     }
 }

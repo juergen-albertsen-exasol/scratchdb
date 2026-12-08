@@ -92,6 +92,7 @@ pub const ListTypes = struct {
     structs: std.ArrayList(*sql_type.StructType) = .empty,
     /// Map types, interned the same way (design D1 of maps).
     maps: std.ArrayList(*sql_type.MapType) = .empty,
+    arrays: std.ArrayList(*sql_type.ArrayType) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io) ListTypes {
         return .{ .gpa = gpa, .io = io };
@@ -104,6 +105,8 @@ pub const ListTypes = struct {
         l.structs.deinit(l.gpa);
         for (l.maps.items) |m| l.gpa.destroy(m);
         l.maps.deinit(l.gpa);
+        for (l.arrays.items) |x| l.gpa.destroy(x);
+        l.arrays.deinit(l.gpa);
         l.* = undefined;
     }
 
@@ -145,7 +148,28 @@ pub const ListTypes = struct {
         try l.maps.append(l.gpa, m);
         return .{ .map = m };
     }
+
+    /// The type `element[size]` (design D1 of fixed-size-arrays).
+    pub fn arrayOf(l: *ListTypes, element: SqlType, size: u32) error{OutOfMemory}!SqlType {
+        l.mutex.lockUncancelable(l.io);
+        defer l.mutex.unlock(l.io);
+        for (l.arrays.items) |x| if (x.size == size and x.element.eql(element)) return .{ .array = x };
+        const x = try l.gpa.create(sql_type.ArrayType);
+        errdefer l.gpa.destroy(x);
+        x.* = .{ .element = element, .size = size };
+        try l.arrays.append(l.gpa, x);
+        return .{ .array = x };
+    }
 };
+
+/// `element[size]` through `lists`, or without an interner in `arena`
+/// (tests).
+pub fn arrayOf(lists: ?*ListTypes, arena: std.mem.Allocator, element: SqlType, size: u32) error{OutOfMemory}!SqlType {
+    if (lists) |l| return l.arrayOf(element, size);
+    const x = try arena.create(sql_type.ArrayType);
+    x.* = .{ .element = element, .size = size };
+    return .{ .array = x };
+}
 
 fn entryFields(key: SqlType, value: SqlType) [2]sql_type.StructType.Field {
     return .{ .{ .name = "key", .type = key }, .{ .name = "value", .type = value } };
@@ -223,6 +247,14 @@ pub fn commonType(lists: ?*ListTypes, arena: std.mem.Allocator, a: SqlType, b: S
         const k = (try commonType(lists, arena, a.map.key, b.map.key)) orelse return null;
         const v = (try commonType(lists, arena, a.map.value, b.map.value)) orelse return null;
         return try mapOf(lists, arena, k, v);
+    }
+    if (a.isListLike() and b.isListLike()) {
+        // Arrays of one size keep it; otherwise a list (design D4 of
+        // fixed-size-arrays).
+        if (sql_type.commonType(a, b)) |c| return c;
+        const e = (try commonType(lists, arena, a.elementType(), b.elementType())) orelse return null;
+        if (a == .array and b == .array and a.array.size == b.array.size) return try arrayOf(lists, arena, e, a.array.size);
+        return try listOf(lists, arena, e);
     }
     return sql_type.commonType(a, b);
 }
@@ -518,4 +550,34 @@ test "map types: interning, names and common types" {
     try std.testing.expect((try commonType(&lists, a, m1, try lists.mapOf(.integer, .integer))) == null);
     try std.testing.expect((try commonType(&lists, a, m1, try lists.of(m1.map.entry))) == null);
     try std.testing.expect((try commonType(&lists, a, .null, m1)).?.eql(m1));
+}
+
+test "array types: interning, names and common types" {
+    // sql-types spec, "Array type names and casts" and "Arrays as lists"
+    // (design D1, D2 and D4 of fixed-size-arrays).
+    var lists: ListTypes = .init(std.testing.allocator, std.testing.io);
+    defer lists.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r3 = try lists.arrayOf(.real, 3);
+    try std.testing.expect(r3.array == (try lists.arrayOf(.real, 3)).array);
+    try std.testing.expect(!r3.eql(try lists.arrayOf(.real, 4)));
+    try std.testing.expect(!r3.eql(try lists.of(.real)));
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("REAL[3]", try std.fmt.bufPrint(&buf, "{f}", .{r3}));
+    try std.testing.expectEqualStrings("INTEGER[2][]", try std.fmt.bufPrint(&buf, "{f}", .{try lists.of(try lists.arrayOf(.integer, 2))}));
+    try std.testing.expectEqualStrings("INTEGER[][3]", try std.fmt.bufPrint(&buf, "{f}", .{try lists.arrayOf(try lists.of(.integer), 3)}));
+    try std.testing.expectEqual(sql_type.Physical.list, r3.physical());
+    try std.testing.expect(r3.elementType() == .real);
+    // Same size: an array; another size or a list: a list.
+    const int2 = try lists.arrayOf(.integer, 2);
+    const big2 = try lists.arrayOf(.bigint, 2);
+    try std.testing.expect((try commonType(&lists, a, int2, big2)).?.eql(big2));
+    try std.testing.expect((try commonType(&lists, a, int2, try lists.arrayOf(.real, 2))).?.eql(try lists.arrayOf(.double, 2)));
+    try std.testing.expect((try commonType(&lists, a, int2, try lists.arrayOf(.integer, 3))).?.eql(try lists.of(.integer)));
+    try std.testing.expect((try commonType(&lists, a, int2, try lists.of(.bigint))).?.eql(try lists.of(.bigint)));
+    try std.testing.expect((try commonType(&lists, a, try lists.of(.null), int2)).?.eql(try lists.of(.integer)));
+    try std.testing.expect((try commonType(&lists, a, int2, try lists.of(.varchar))) == null);
+    try std.testing.expect((try commonType(&lists, a, .null, int2)).?.eql(int2));
 }

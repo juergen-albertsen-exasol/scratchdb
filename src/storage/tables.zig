@@ -49,7 +49,7 @@ pub fn icebergType(t: SqlType) IceType {
         .timestamp => .timestamp,
         .timestamptz => .timestamptz,
         .uuid => .uuid,
-        .bytea, .list, .@"struct", .map => .binary,
+        .bytea, .list, .@"struct", .map, .array => .binary,
         // Tables have no NULL columns and no added types (step 23).
         .varchar, .interval, .null, .added => .string,
     };
@@ -235,7 +235,7 @@ fn appendValue(w: *parquet.Writer, scratch: std.mem.Allocator, ci: usize, t: Sql
     if (v == .null) return w.appendNull(ci);
     switch (t) {
         .interval => try w.appendBytes(ci, try types.value.toText(scratch, v, .interval, .utc)),
-        .list, .@"struct", .map => {
+        .list, .@"struct", .map, .array => {
             var aw: std.Io.Writer.Allocating = .init(scratch);
             var e: encoding.Encoder = .{ .w = &aw.writer };
             try e.chunk(scratch, vec[0..1], row, 1);
@@ -374,7 +374,7 @@ const LoadSink = struct {
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.Bad,
             },
-            .list, .@"struct", .map => {
+            .list, .@"struct", .map, .array => {
                 const bytes = v.varchar;
                 var r: std.Io.Reader = .fixed(bytes);
                 var dec: encoding.Decoder = .{ .r = &r, .remaining = bytes.len };

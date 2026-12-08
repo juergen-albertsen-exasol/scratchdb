@@ -734,6 +734,21 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    the value leaf, each with a list shape) and is read by
    `scan.mapVector`, both leaves through `readLists`. The catalog file
    parses `MAP(K, V)` (`catalog_file.parseMap`); the log tags maps 19.
+   An array type (`SqlType.array`, a pointer to an `ArrayType`: element
+   and size, 1 to 100,000) is interned by `ListTypes.arrayOf` and has the
+   list layout; every non-NULL value holds exactly `size` elements, which
+   `eval.convertToList` (casts and assignment from lists and list text)
+   and `checkListText` enforce, and the log decoder checks. Type names
+   carry their `[]`/`[n]` suffixes in order (`TypeName.suffixes`, null
+   for `[]`); `VECTOR(n)` is `REAL[n]` (`Binder.typeOf`). Arrays combine
+   with arrays of their size to an array, with anything list-like to a
+   list (`SqlType.isListLike`); `Binder.listArgument` casts an array to
+   its list, so every list function, `[i]`, slices and `unnest` take
+   arrays. `array_value` binds as `list_value` with an array type. The
+   distance functions bind as `vector_distance` (`option` a
+   `bound.VectorMetric`), both arguments cast to `REAL[n]` or `DOUBLE[n]`;
+   `eval.vectorSums` reads the child vectors' `f32`/`f64` storage
+   (`vector.listChild`) eight lanes at a time.
    `DATE`, `TIME` and `TIMESTAMP` reuse the `i32`/`i64` layouts (days,
    microseconds), so they compare, sort, hash and join as integers; an
    `INTERVAL` (`types/interval.zig`: months, days, microseconds) has its
