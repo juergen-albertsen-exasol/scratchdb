@@ -63,6 +63,7 @@ const vector = @import("vector.zig");
 const eval_mod = @import("eval.zig");
 const scan = @import("scan.zig");
 const sort_mod = @import("sort.zig");
+const spill_mod = @import("spill.zig");
 const distinct_mod = @import("distinct.zig");
 const aggregate_mod = @import("aggregate.zig");
 const join_mod = @import("join.zig");
@@ -95,6 +96,8 @@ pub const Env = struct {
     /// The most runs of a recursive CTE's recursive part (design D5 of
     /// recursive-ctes); lowered by unit tests, a setting in step 12.
     recursion_limit: u64 = default_recursion_limit,
+    /// Spilling of sorts (design D7 of sort-spills); null: none.
+    spill: ?spill_mod.Spill = null,
 };
 
 pub const default_recursion_limit: u64 = 1_000_000;
@@ -170,6 +173,7 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
         // every projection.
         const keep: ?u64 = if (q.limit_groups > 0 or q.distinct_on.len > 0) null else if (limit) |n| std.math.add(u64, n, offset) catch null else null;
         sort = .init(gpa, projected, q.order, if (q.distinct_on.len > 0) projected.len else q.columns.len, keep);
+        if (x.env.spill) |sp| sort.?.spilling = .{ .io = x.env.io, .spill = sp, .d = x.d };
         head = sort.?.sink();
     } else if (q.distinct_on.len > 0) {
         distinct_on = .initOn(gpa, on_types, q.distinct_on, q.columns.len, tail);

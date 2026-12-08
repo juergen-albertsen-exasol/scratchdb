@@ -125,8 +125,8 @@ flowchart TD
 | `fs` | Opening files, reading byte ranges, expanding glob patterns, writing a file atomically (`output.zig`: checks, a temporary file, moved into place) | Parquet, SQL; the seam for object storage (step 24) and the byte cache (step 14) |
 | `iceberg` | Iceberg tables in a directory (step 10.1, table format spike; since step 10.2.2.2 the tables of checkpoints, through `storage`): Avro object container files (`avro.zig`: schemas, a decoder bounded by its input, a writer), the table schema with field ids and bounds in Iceberg's binary form (`schema.zig`), manifests and manifest lists of format version 2 (`manifest.zig`), and opening and committing a table (`table.zig`: the newest `v<N>.metadata.json`, copy-on-write removal of data files, the next metadata file created only if absent, retried on the newest version when it still applies, else a `conflict`; checkpoints commit without retry, with table properties and extra summary fields; paths under the location the metadata names are relocated to where the table was opened, so a moved directory still reads). Also driven by the test tool `tests/iceberg/tool.zig` in `zig build conformance -- iceberg` | SQL, plans, vectors (data files are written by the caller with the Parquet writer) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
-| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`, table functions and the select-list `unnest` expansion), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (`dml.zig`: row positions, new rows, the next version), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, rows appended to the Parquet writer) | SQL text, sessions |
-| `storage` | The data directory (`directory.zig`: setting it up in a safe order, the `flock` on `scratchdb.lock`, the format marker), the write-ahead log (`log.zig`: framing, appending with `fsync`, cutting back a failed write, reading records and telling a torn tail from damage), the difference between two snapshots (`changes.zig`), the encoding of types, definitions and row chunks (`encoding.zig`), replay into a snapshot at startup (`replay.zig`), checkpoints (`checkpoint.zig`: writing and restoring the catalog), the catalog file (`catalog_file.zig`) and tables as Iceberg tables (`tables.zig`: writing new rows as a data file and a version, loading them back, settling interrupted checkpoints) | SQL, sessions, plans (snapshots and tables come from `exec`, Iceberg tables from `iceberg`) |
+| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort with its spilled runs and their merge, distinct, hash aggregation, window functions, joins, `INTERSECT`/`EXCEPT`, table functions and the select-list `unnest` expansion), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (`dml.zig`: row positions, new rows, the next version), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, rows appended to the Parquet writer); temporary files (`spill.zig`) and the encoding of types and row chunks shared by spilled runs and the write-ahead log (`encoding.zig`) | SQL text, sessions |
+| `storage` | The data directory (`directory.zig`: setting it up in a safe order, the `flock` on `scratchdb.lock`, the format marker), the write-ahead log (`log.zig`: framing, appending with `fsync`, cutting back a failed write, reading records and telling a torn tail from damage), the difference between two snapshots (`changes.zig`) and the encoding of definitions (rows through `exec`'s `encoding.zig`), replay into a snapshot at startup (`replay.zig`), checkpoints (`checkpoint.zig`: writing and restoring the catalog), the catalog file (`catalog_file.zig`) and tables as Iceberg tables (`tables.zig`: writing new rows as a data file and a version, loading them back, settling interrupted checkpoints) | SQL, sessions, plans (snapshots and tables come from `exec`, Iceberg tables from `iceberg`) |
 | `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` and the setting values a session uses (`settings.zig`); the accounting allocator and its limit (`accounting.zig`) with the total memory it defaults from (`system_memory.zig`); the config file (`config.zig`); the tables of `information_schema`, built per statement (`introspection.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode (the only platform code there) | engine internals |
 | `extension` | The C boundary to extensions (`abi`: function table, Arrow C Data Interface) and the Zig wrapper extension authors use | the engine (a leaf like `types`) |
@@ -801,6 +801,7 @@ flowchart LR
 | AST, bound plan, per-statement state | statement arena (`Session.execute`) | the statement ends |
 | Vectors of one batch | batch arena of the operator that made them | the batch has been pushed |
 | Rows held by breakers (sort, distinct, aggregation, join build side, `INTERSECT`/`EXCEPT` build side, subquery results, CTE buffers, a recursive CTE's last two runs) | the database's accounting allocator | the query level or statement ends, also after errors |
+| A spilling sort's runs | temporary files in `temp_directory`, their names deleted at creation | the sort ends (the files are closed), also after errors and crashes |
 | Parquet chunk buffers, decompressed pages | accounting allocator | the row group, or the batch that references them, is done |
 | `Result` columns and batches; `Failure` text | their own arenas | the interface frees the outcome |
 | Extension registry, `dlopen` handles | accounting allocator | the `Database` closes |
@@ -830,10 +831,27 @@ flowchart LR
     settings[memory_limit:<br/>SET GLOBAL, config file,<br/>80% of total memory] --> acc
 ```
 
-Spilling sorts, aggregations and joins to temporary files instead of
-failing are steps 13.2–13.4; step 14 turns table memory into a cache of
-Parquet bytes. Out of memory is reported with static strings, since
-anything else would allocate.
+A sort spills instead of failing (`exec/sort.zig`, change
+`sort-spills`): when the session has a limit and a `temp_directory`
+(`pipeline.Env.spill`), the sort takes a budget of half of what the
+limit leaves at its first push. Beyond it, or when copying a batch was
+refused, it writes its rows sorted as a run into a temporary file and
+frees them; `finish` writes the last rows too and merges the runs
+(merge passes into a second file when they are too many for the
+budget).
+
+```mermaid
+flowchart LR
+    rows[pushed batches] --> held[held rows<br/>arena + refs]
+    held -->|over budget, or refused| run[sorted run<br/>chunks in a temporary file]
+    run --> merge[k-way merge,<br/>one chunk per run]
+    held -->|finish| run
+    merge --> down[downstream batches]
+```
+
+Spilling aggregations and joins are steps 13.3–13.4, windows 13.5; step
+14 turns table memory into a cache of Parquet bytes. Out of memory is
+reported with static strings, since anything else would allocate.
 
 ## Errors
 
@@ -887,7 +905,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 13.2–14 | Spilling, larger-than-memory tables | sort, aggregation and join build sides write partitions or runs to temporary files when the accounting allocator refuses; a byte cache in `fs` sized by `memory_limit` |
+| 13.3–14 | Spilling, larger-than-memory tables | aggregation, join build sides and windows write partitions to temporary files (`exec/spill.zig`, the run encoding of `exec/encoding.zig`, the gauge of `pipeline.Env.spill`, as the sort does); a byte cache in `fs` sized by `memory_limit` |
 | 15 | Parallel execution | threads run whole pipelines over chunks (morsels) of a source (a table's segments are natural morsels); the operators that collect their input keep per-thread state and merge it; the catalog, registries and the accounting allocator are shared by threads |
 | 16 | Flight SQL | a second interface over `session`; batches leave in Arrow layout; streaming results |
 | 20 | Users and permissions | permissions checked in `session`/`plan` |

@@ -518,6 +518,7 @@ scratchdb> SHOW ALL;
 | config_file          | NULL             | default      |
 | data_dir             | /var/lib/sdb     | command line |
 | memory_limit         | 38.4 GiB         | default      |
+| temp_directory       | /var/lib/sdb/tmp | default      |
 | TimeZone             | Asia/Tokyo       | SET          |
 +----------------------+------------------+--------------+
 ```
@@ -530,8 +531,11 @@ memory (or of the container's limit, if lower) and takes sizes such as
 [resources]: memory limit exceeded` and changes nothing; an insert into
 a table counts like any other memory. The limit cannot be set below what
 the tables hold. `scratchdb_memory()` shows the limit and its use, in
-bytes. Sorts, aggregations and joins do not yet spill to disk: at the
-limit they fail too.
+bytes. A sort (`ORDER BY`, also with `LIMIT`/`OFFSET` and before
+`DISTINCT ON`) whose rows do not fit spills: it writes sorted runs to
+temporary files and merges them, with the same result. Aggregations,
+joins and windows do not spill yet, and a query's result must fit: at
+the limit they fail.
 
 ```
 scratchdb> SET GLOBAL memory_limit = '64MiB';
@@ -552,6 +556,29 @@ Error [resources]: memory limit 4.0 MiB is below the 12.2 MiB that table data ho
 Hint: drop tables or choose a larger value
 scratchdb> SET GLOBAL memory_limit = '16MiB';
 scratchdb> INSERT INTO t SELECT generate_series FROM generate_series(1, 10000000);
+Error [resources]: memory limit exceeded
+Hint: SET GLOBAL memory_limit raises it; SELECT * FROM scratchdb_memory() shows what uses memory
+```
+
+Temporary files go to `temp_directory`: by default `tmp` in the data
+directory, or the operating system's temporary directory (`TMPDIR`, else
+`/tmp`) for a database in memory. The directory is created when first
+needed; the files have no names there and are gone when the statement
+ends, also after a crash. `SET GLOBAL temp_directory = ''` turns
+spilling off.
+
+```
+scratchdb> SET GLOBAL memory_limit = '16MiB';
+scratchdb> SELECT x FROM (SELECT generate_series AS x FROM generate_series(1, 5000000)) ORDER BY x DESC LIMIT 3 OFFSET 4999997;
++---+
+| x |
++---+
+| 3 |
+| 2 |
+| 1 |
++---+
+scratchdb> SET GLOBAL temp_directory = '';
+scratchdb> SELECT x FROM (SELECT generate_series AS x FROM generate_series(1, 5000000)) ORDER BY x DESC LIMIT 3 OFFSET 4999997;
 Error [resources]: memory limit exceeded
 Hint: SET GLOBAL memory_limit raises it; SELECT * FROM scratchdb_memory() shows what uses memory
 ```
@@ -584,6 +611,7 @@ $ scratchdb --config /srv/scratchdb.toml -c "SHOW ALL"
 | config_file          | /srv/scratchdb.toml | command line |
 | data_dir             | /srv/sales-db       | config file  |
 | memory_limit         | 8.0 GiB             | config file  |
+| temp_directory       | /srv/sales-db/tmp   | default      |
 | TimeZone             | Europe/Berlin       | config file  |
 +----------------------+---------------------+--------------+
 $ echo 'checkpoint_treshold = "1GB"' >> /srv/scratchdb.toml

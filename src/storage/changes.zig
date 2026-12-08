@@ -11,7 +11,7 @@
 //! outlive it. `write` encodes one change into a log record's payload.
 const std = @import("std");
 const exec = @import("../exec.zig");
-const encoding = @import("encoding.zig");
+const encoding = @import("../exec.zig").encoding;
 const catalog = exec.catalog;
 const Snapshot = catalog.Snapshot;
 const Schema = catalog.Schema;

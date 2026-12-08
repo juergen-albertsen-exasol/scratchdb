@@ -30,7 +30,10 @@ pub fn main(init: std.process.Init) !u8 {
     // The operating system's zone and zoneinfo directory (sql-admin spec,
     // "Session time zone").
     var zone_buf: [256]u8 = undefined;
-    const database = scratchdb.session.local_zone.databaseOptions(init.gpa, io, init.environ_map.get("TZ"), init.environ_map.get("TZDIR"), &zone_buf);
+    var database = scratchdb.session.local_zone.databaseOptions(init.gpa, io, init.environ_map.get("TZ"), init.environ_map.get("TZDIR"), &zone_buf);
+    // The default temporary directory (memory-management spec, "Temporary
+    // directory").
+    database.temp_dir = init.environ_map.get("TMPDIR");
 
     const code = try scratchdb.cli.run(init.gpa, args, .{
         .system = io,

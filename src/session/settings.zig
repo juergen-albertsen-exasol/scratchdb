@@ -1,7 +1,7 @@
 //! Settings (sql-admin spec, "Setting scopes", "Session time zone",
 //! "Checkpoint threshold setting", "Config file"; memory-management spec,
-//! "Memory limit", "Memory sizes"; design D1, D2 of settings, D4 of
-//! config-file, D6 of memory-limit): the table of named settings with their
+//! "Memory limit", "Memory sizes", "Temporary directory"; design D1, D2 of
+//! settings, D4 of config-file, D6 of memory-limit, D2 of sort-spills): the table of named settings with their
 //! scopes, the values a session sets for itself over the database-wide
 //! values `SET GLOBAL` sets over the config file's over the defaults, and
 //! the statements that read and change them (`SET`, `RESET`, `SHOW`,
@@ -31,10 +31,11 @@ pub const Setting = enum {
     config_file,
     data_dir,
     memory_limit,
+    temp_directory,
     time_zone,
 
     /// Every setting, ordered by name ignoring case (`SHOW ALL`).
-    pub const all = [_]Setting{ .checkpoint_threshold, .config_file, .data_dir, .memory_limit, .time_zone };
+    pub const all = [_]Setting{ .checkpoint_threshold, .config_file, .data_dir, .memory_limit, .temp_directory, .time_zone };
 
     /// The name `SHOW` and messages use.
     pub fn name(s: Setting) []const u8 {
@@ -44,6 +45,7 @@ pub const Setting = enum {
             .config_file => "config_file",
             .checkpoint_threshold => "checkpoint_threshold",
             .memory_limit => "memory_limit",
+            .temp_directory => "temp_directory",
         };
     }
 
@@ -56,7 +58,7 @@ pub const Setting = enum {
         return switch (s) {
             .time_zone => .session,
             .data_dir, .config_file => .bootstrap,
-            .checkpoint_threshold, .memory_limit => .global,
+            .checkpoint_threshold, .memory_limit, .temp_directory => .global,
         };
     }
 
@@ -67,6 +69,7 @@ pub const Setting = enum {
             .config_file => "The config file read when the database was opened, or NULL (--config)",
             .checkpoint_threshold => "The size of the write-ahead log at which a commit is followed by a checkpoint",
             .memory_limit => "The most memory the database holds for tables, statements and results",
+            .temp_directory => "The directory of temporary files, written when a sort spills; '' turns spilling off",
         };
     }
 
@@ -97,6 +100,9 @@ pub fn findOrFail(text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!Se
 pub const Value = union(enum) {
     zone: Zone,
     size: u64,
+    /// An absolute path, or `''`; allocated by whoever parsed it (the
+    /// database keeps its own copy).
+    path: []const u8,
 };
 
 /// The values a session set for itself (`SET`); null: none.
@@ -110,13 +116,17 @@ pub const Globals = struct {
     time_zone: ?Zone = null,
     checkpoint_threshold: ?u64 = null,
     memory_limit: ?u64 = null,
+    /// Not owned: the database keeps the copy it points to.
+    temp_directory: ?[]const u8 = null,
 
     /// Sets (or, for null, drops) the value of a session or global setting.
+    /// A path is not copied.
     pub fn put(g: *Globals, s: Setting, v: ?Value) void {
         switch (s) {
             .time_zone => g.time_zone = if (v) |x| x.zone else null,
             .checkpoint_threshold => g.checkpoint_threshold = if (v) |x| x.size else null,
             .memory_limit => g.memory_limit = if (v) |x| x.size else null,
+            .temp_directory => g.temp_directory = if (v) |x| x.path else null,
             .data_dir, .config_file => {},
         }
     }
@@ -126,6 +136,7 @@ pub const Globals = struct {
             .time_zone => g.time_zone != null,
             .checkpoint_threshold => g.checkpoint_threshold != null,
             .memory_limit => g.memory_limit != null,
+            .temp_directory => g.temp_directory != null,
             .data_dir, .config_file => false,
         };
     }
@@ -140,6 +151,9 @@ pub const Defaults = struct {
     /// The memory available to the process, if known: what a percentage
     /// of `memory_limit` is of.
     total_memory: ?u64 = null,
+    /// The operating system's temporary directory (design D2 of
+    /// sort-spills): the default `temp_directory` in memory.
+    temp_directory: []const u8 = "/tmp",
 };
 
 /// The largest value `memory_limit` shows: no limit.
@@ -151,6 +165,12 @@ pub const Parsing = struct {
     /// The memory available to the process (percentages of
     /// `memory_limit`); null: unknown.
     total_memory: ?u64 = null,
+    /// For the process's working directory, which relative paths are
+    /// taken against.
+    io: ?std.Io = null,
+    /// The directory relative paths are taken against instead (the config
+    /// file's).
+    base_dir: ?[]const u8 = null,
 };
 
 /// Where a value comes from (design D3).
@@ -202,6 +222,14 @@ pub const View = struct {
         return v.globals.memory_limit orelse v.file.memory_limit orelse v.defaults.memory_limit orelse no_memory_limit;
     }
 
+    /// The temporary directory, in `a` when it is the data directory's
+    /// `tmp`; `''`: spilling is off.
+    pub fn tempDirectory(v: View, a: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+        if (v.globals.temp_directory orelse v.file.temp_directory) |p| return p;
+        if (v.data_dir) |dir| return std.fs.path.join(a, &.{ dir, "tmp" });
+        return v.defaults.temp_directory;
+    }
+
     /// A setting's value as text, allocated in `a`; null is SQL NULL.
     pub fn value(v: View, a: std.mem.Allocator, s: Setting) error{OutOfMemory}!?[]const u8 {
         return switch (s) {
@@ -210,6 +238,7 @@ pub const View = struct {
             .config_file => if (v.config_file) |path| try a.dupe(u8, path) else null,
             .checkpoint_threshold => try formatSize(a, v.checkpointThreshold()),
             .memory_limit => try formatSize(a, v.memoryLimit()),
+            .temp_directory => try a.dupe(u8, try v.tempDirectory(a)),
         };
     }
 
@@ -224,7 +253,7 @@ pub const View = struct {
             .data_dir => if (v.data_dir == null) .default else v.data_dir_source,
             .config_file => if (v.config_file == null) .default else v.config_source,
             .time_zone => if (v.own.time_zone != null) .set else v.globalSource(s),
-            .checkpoint_threshold, .memory_limit => v.globalSource(s),
+            .checkpoint_threshold, .memory_limit, .temp_directory => v.globalSource(s),
         };
     }
 
@@ -270,7 +299,7 @@ pub fn set(a: std.mem.Allocator, p: Parsing, own: *Settings, statement: ast.Set,
     if (statement.global) return .{ .setting = s, .value = v, .text = if (v) |x| try canonical(a, x) else null };
     switch (s) {
         .time_zone => own.time_zone = if (v) |x| x.zone else null,
-        .data_dir, .config_file, .checkpoint_threshold, .memory_limit => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
+        .data_dir, .config_file, .checkpoint_threshold, .memory_limit, .temp_directory => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
 }
@@ -286,7 +315,7 @@ pub fn reset(own: *Settings, statement: ast.SettingName, d: *Diagnostic) error{ 
     if (statement.global) return .{ .setting = s, .value = null, .text = null };
     switch (s) {
         .time_zone => own.time_zone = null,
-        .data_dir, .config_file, .checkpoint_threshold, .memory_limit => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
+        .data_dir, .config_file, .checkpoint_threshold, .memory_limit, .temp_directory => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
 }
@@ -306,6 +335,7 @@ fn parseExpr(a: std.mem.Allocator, p: Parsing, s: Setting, e: *const ast.Expr, d
 fn notString(s: Setting, d: *Diagnostic) error{ Sql, OutOfMemory } {
     return switch (s) {
         .time_zone => d.failHint(.binding, "SET {s} takes a string literal", .{s.name()}, "e.g. SET {s} = 'Europe/Berlin'", .{s.name()}),
+        .temp_directory => d.failHint(.binding, "SET {s} takes a string literal", .{s.name()}, "e.g. SET GLOBAL {s} = '/var/tmp/scratchdb', or '' to turn spilling off", .{s.name()}),
         else => d.failHint(.binding, "SET {s} takes a string literal", .{s.name()}, "e.g. SET GLOBAL {s} = '64MiB'", .{s.name()}),
     };
 }
@@ -316,8 +346,24 @@ pub fn parseText(p: Parsing, s: Setting, text: []const u8, d: *Diagnostic) error
         .time_zone => .{ .zone = p.zones.lookup(text) catch |err| return p.zones.fail(d, .binding, err, text) },
         .checkpoint_threshold => .{ .size = parseSize(text) orelse return invalidSize(s, text, d) },
         .memory_limit => .{ .size = try parseMemoryLimit(p.total_memory, text, d) },
+        .temp_directory => .{ .path = try parsePath(p, text, d) },
         .data_dir, .config_file => readOnly(s, d),
     };
+}
+
+/// A directory (design D2 of sort-spills): `''`, or the path made
+/// absolute against `p.base_dir` or the working directory, in `d.arena`.
+fn parsePath(p: Parsing, text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }![]const u8 {
+    if (text.len == 0) return "";
+    if (std.fs.path.isAbsolute(text)) return std.fs.path.resolve(d.arena, &.{text});
+    const base = p.base_dir orelse blk: {
+        const io = p.io orelse return d.fail(.internal, "no working directory to resolve \"{s}\" against", .{text});
+        break :blk std.process.currentPathAlloc(io, d.arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return d.fail(.io, "cannot resolve \"{s}\": the working directory is unknown ({s})", .{ text, @errorName(err) }),
+        };
+    };
+    return std.fs.path.resolve(d.arena, &.{ base, text });
 }
 
 fn invalidSize(s: Setting, text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory } {
@@ -349,6 +395,7 @@ fn canonical(a: std.mem.Allocator, v: Value) error{OutOfMemory}![]const u8 {
     return switch (v) {
         .zone => |z| zoneText(a, z),
         .size => |n| std.fmt.allocPrint(a, "{d}", .{n}),
+        .path => |t| a.dupe(u8, t),
     };
 }
 

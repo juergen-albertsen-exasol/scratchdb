@@ -19,7 +19,7 @@
 //! bytes after it).
 const std = @import("std");
 const types = @import("../types.zig");
-const encoding = @import("encoding.zig");
+const encoding = @import("../exec.zig").encoding;
 const changes = @import("changes.zig");
 const Diagnostic = types.Diagnostic;
 

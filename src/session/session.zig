@@ -72,6 +72,10 @@ pub const Database = struct {
     config_source: settings.Source = .default,
     /// The data directory the config file names (absolute), owned.
     config_data_dir: ?[]u8 = null,
+    /// The copies `globals.temp_directory` and `file.temp_directory`
+    /// point to.
+    globals_temp_directory: ?[]u8 = null,
+    file_temp_directory: ?[]u8 = null,
     /// The main catalog `scratchdb` (design D5 of attach): its last
     /// committed snapshot (design D1 of transactions; schemas with their
     /// tables and views, through the accounting allocator; shared by all
@@ -97,6 +101,10 @@ pub const Database = struct {
         /// The time zone new sessions start in; a name that is no zone
         /// falls back to `UTC`.
         time_zone: []const u8 = "UTC",
+        /// The operating system's temporary directory (`TMPDIR`), the
+        /// default `temp_directory` in memory; null or empty: `/tmp`. Must
+        /// outlive the database.
+        temp_dir: ?[]const u8 = null,
     };
 
     /// `backing` provides all memory; the database counts what it uses.
@@ -125,12 +133,39 @@ pub const Database = struct {
         db.defaults.total_memory = system_memory.total(io);
         db.defaults.memory_limit = if (db.defaults.total_memory) |t| system_memory.defaultLimit(t) else null;
         db.applyMemoryLimit();
+        // Without trailing slashes (design D2 of sort-spills).
+        if (options.temp_dir) |dir| if (dir.len > 0) {
+            const trimmed = std.mem.trimEnd(u8, dir, "/");
+            db.defaults.temp_directory = if (trimmed.len == 0) "/" else trimmed;
+        };
         return db;
     }
 
     /// What reading a setting's text needs.
     fn parsing(db: *Database) settings.Parsing {
-        return .{ .zones = &db.zones, .total_memory = db.defaults.total_memory };
+        return .{ .zones = &db.zones, .total_memory = db.defaults.total_memory, .io = db.io };
+    }
+
+    /// Puts `v` into `g`, a path as a copy that `owned` keeps.
+    fn putOwned(db: *Database, g: *settings.Globals, owned: *?[]u8, s: settings.Setting, v: ?settings.Value) error{OutOfMemory}!void {
+        if (s != .temp_directory) return g.put(s, v);
+        const gpa = db.allocator();
+        const copy: ?[]u8 = if (v) |x| try gpa.dupe(u8, x.path) else null;
+        if (owned.*) |old| gpa.free(old);
+        owned.* = copy;
+        g.temp_directory = copy;
+    }
+
+    /// The memory the limit leaves (design D7 of sort-spills).
+    fn available(ctx: *anyopaque) usize {
+        const db: *Database = @ptrCast(@alignCast(ctx));
+        return db.accounting.limit.load(.monotonic) -| db.accounting.bytesUsed();
+    }
+
+    /// Whether the limit refused an allocation; clears it.
+    fn refused(ctx: *anyopaque) bool {
+        const db: *Database = @ptrCast(@alignCast(ctx));
+        return db.accounting.exceeded.swap(false, .monotonic);
     }
 
     /// The memory limit as the settings give it, without the value of
@@ -201,7 +236,7 @@ pub const Database = struct {
             const s = settings.find(e.key_ptr.*) orelse continue;
             if (s.scope() == .bootstrap) continue;
             const v = settings.parseText(db.parsing(), s, e.value_ptr.*, &ignored) catch continue;
-            db.globals.put(s, v);
+            try db.putOwned(&db.globals, &db.globals_temp_directory, s, v);
         }
     }
 
@@ -220,7 +255,10 @@ pub const Database = struct {
         db.config_data_dir = if (loaded.data_dir) |dir| try gpa.dupe(u8, dir) else null;
         db.config_path = owned_path;
         db.config_source = origin.source();
-        db.file = loaded.values;
+        var values = loaded.values;
+        values.temp_directory = null;
+        db.file = values;
+        if (loaded.values.temp_directory) |dir| try db.putOwned(&db.file, &db.file_temp_directory, .temp_directory, .{ .path = dir });
         db.applyMemoryLimit();
     }
 
@@ -244,7 +282,7 @@ pub const Database = struct {
             }
         }
         if (db.main.directory) |dir| try dir.saveSetting(db.allocator(), change.setting.name(), change.text, d);
-        db.globals.put(change.setting, change.value);
+        try db.putOwned(&db.globals, &db.globals_temp_directory, change.setting, change.value);
     }
 
     /// The absolute path of the data directory; null in memory.
@@ -274,6 +312,8 @@ pub const Database = struct {
         db.brotli.deinit();
         if (db.config_path) |p| gpa.free(p);
         if (db.config_data_dir) |p| gpa.free(p);
+        if (db.globals_temp_directory) |p| gpa.free(p);
+        if (db.file_temp_directory) |p| gpa.free(p);
         db.* = undefined;
     }
 
@@ -539,6 +579,15 @@ pub const Session = struct {
     }
 };
 
+/// Spilling (design D7 of sort-spills): with a limit and a temporary
+/// directory that is not `''`.
+fn spillOf(db: *Database, a: std.mem.Allocator, own: *const settings.Settings) error{OutOfMemory}!?exec.spill.Spill {
+    if (db.accounting.limit.load(.monotonic) == AccountingAllocator.no_limit) return null;
+    const dir = try db.view(own).tempDirectory(a);
+    if (dir.len == 0) return null;
+    return .{ .dir = dir, .gauge = .{ .ctx = db, .available = Database.available, .refused = Database.refused } };
+}
+
 /// The memory limit refused an allocation (design D2 of memory-limit):
 /// static texts, since nothing may be allocated.
 fn limitFailure(gpa: std.mem.Allocator) Outcome {
@@ -685,7 +734,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         .memory = .{ .ctx = db, .read = Database.readMemory },
     };
     held.env = &env;
-    const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.timeZone(), .zones = &db.zones, .brotli = &db.brotli };
+    const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.timeZone(), .zones = &db.zones, .brotli = &db.brotli, .spill = try spillOf(db, a, &s.settings) };
     switch (statement) {
         .create_table => |ct| return createTable(db, tx, a, env, exec_env, text, ct, d, result),
         .create_view => |cv| return createView(db, tx, a, env, text, cv, d),
@@ -3168,4 +3217,111 @@ test "A statement failing at the memory limit changes nothing and leaks nothing 
     try expectOk(&s, "RESET GLOBAL memory_limit");
     try expectText(&s, "SELECT count(*) || ' ' || count(DISTINCT y) FROM t", "60000 60000");
     try expectFailure(&s, "INSERT INTO t VALUES (1, 'again')", .constraint, "x");
+}
+
+test "The temporary directory's defaults (memory-management spec)" {
+    {
+        // In memory: TMPDIR without its trailing slash, else /tmp.
+        var db = Database.init(testing.allocator, testing.io, .{ .temp_dir = "/var/tmp/x/" });
+        defer db.deinit();
+        var s = db.session();
+        defer s.deinit();
+        try expectText(&s, "SELECT current_setting('temp_directory')", "/var/tmp/x");
+        try expectText(&s, "SELECT source FROM information_schema.settings WHERE name = 'temp_directory'", "default");
+    }
+    for ([_]?[]const u8{ null, "" }) |tmpdir| {
+        var db = Database.init(testing.allocator, testing.io, .{ .temp_dir = tmpdir });
+        defer db.deinit();
+        var s = db.session();
+        defer s.deinit();
+        try expectText(&s, "SELECT current_setting('temp_directory')", "/tmp");
+    }
+    // With a data directory: its subdirectory tmp.
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{}) };
+    defer t.tmp.cleanup();
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    try expectText(&p.s, "SELECT current_setting('temp_directory') = current_setting('data_dir') || '/tmp'", "true");
+}
+
+test "The temporary directory: created when needed, unusable, nothing left behind (memory-management spec)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    const query = "SELECT generate_series FROM generate_series(1, 2000000) ORDER BY generate_series DESC LIMIT 1 OFFSET 1999999";
+    try expectOk(&s, "SET GLOBAL memory_limit = '8MiB'");
+
+    // Scenario: Created when needed
+    const deep = try exec.spill.testPath(a, &tmp, "a/b");
+    try expectOk(&s, try std.fmt.allocPrint(a, "SET GLOBAL temp_directory = '{s}'", .{deep}));
+    try expectText(&s, query, "1");
+    try testing.expectEqual(0, try exec.spill.testEntries(deep));
+
+    // Scenario: A failure while spilling leaves nothing behind
+    const failing = try exec.spill.testPath(a, &tmp, "f");
+    try expectOk(&s, try std.fmt.allocPrint(a, "SET GLOBAL temp_directory = '{s}'", .{failing}));
+    try expectFailure(&s, "SELECT generate_series, 1 / (generate_series - 1999999) FROM generate_series(1, 2000000) ORDER BY generate_series", .execution, "division by zero");
+    try testing.expectEqual(0, try exec.spill.testEntries(failing));
+
+    // Scenario: Unusable directory
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "x" });
+    const unusable = try exec.spill.testPath(a, &tmp, "file/sub");
+    try expectOk(&s, try std.fmt.allocPrint(a, "SET GLOBAL temp_directory = '{s}'", .{unusable}));
+    try expectFailure(&s, query, .io, try std.fmt.allocPrint(a, "temp_directory \"{s}\"", .{unusable}));
+    // The session goes on; turned off, the sort fails at the limit.
+    try expectOk(&s, "SET GLOBAL temp_directory = ''");
+    try expectFailure(&s, query, .resources, "memory limit exceeded");
+    try expectOk(&s, "RESET GLOBAL memory_limit");
+}
+
+test "The temporary directory: relative paths, saved across a restart, from the config file (memory-management spec)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Relative to the working directory when set.
+    {
+        var db = Database.init(testing.allocator, testing.io, .{});
+        defer db.deinit();
+        var s = db.session();
+        defer s.deinit();
+        try expectOk(&s, "SET GLOBAL temp_directory = 'rel/./spill/'");
+        const cwd = try std.process.currentPathAlloc(testing.io, a);
+        try expectText(&s, "SELECT current_setting('temp_directory')", try std.fs.path.join(a, &.{ cwd, "rel/spill" }));
+    }
+    // Relative to the config file's directory in a config file.
+    var c = ConfigDir.init();
+    defer c.deinit();
+    const file = try c.write("t.toml", "temp_directory = \"spill\"\n");
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    {
+        var db = Database.init(testing.allocator, testing.io, .{});
+        defer db.deinit();
+        try loadConfigOk(&db, file, .command_line);
+        try t.open(&db);
+        var s = db.session();
+        defer s.deinit();
+        const dir = try c.tmp.dir.realPathFileAlloc(testing.io, ".", a);
+        try expectText(&s, "SELECT current_setting('temp_directory')", try std.fs.path.join(a, &.{ dir, "spill" }));
+        try expectText(&s, "SELECT source FROM information_schema.settings WHERE name = 'temp_directory'", "config file");
+        try expectOk(&s, "SET GLOBAL temp_directory = '/var/tmp/saved'");
+        db.checkpoint_at_close = false;
+    }
+    // Saved in the data directory: over the file's value after a restart.
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    try loadConfigOk(&db, file, .command_line);
+    try t.open(&db);
+    var s = db.session();
+    defer s.deinit();
+    try expectText(&s, "SELECT value || ' ' || source FROM information_schema.settings WHERE name = 'temp_directory'", "/var/tmp/saved SET GLOBAL");
+    // A config file's value must be a string.
+    try c.expectFailure("temp_directory = 5\n", .binding, &.{ "v.toml:1:", "temp_directory" }, null);
 }

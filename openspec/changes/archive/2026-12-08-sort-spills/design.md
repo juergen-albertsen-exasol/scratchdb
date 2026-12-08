@@ -94,6 +94,12 @@ Reading and writing go through `std.Io.File` with positional readers
 and writers (the pitfall in `AGENTS.md`: set the position, flush before
 reading).
 
+Implementation: the directory is made by `spill.makeDir`, not
+`std.Io.Dir.createDirPath`, which checks an existing part without
+following symbolic links and so fails for `/tmp` on macOS (a link to
+`/private/tmp`) and everything under it. `/tmp`, macOS's `TMPDIR`
+(under `/var`, also a link) and data directories behind links work.
+
 Rejected: Linux's `O_TMPFILE` (Linux only, and the same effect);
 names kept until the statement ends with a sweep at opening (a crash
 leaves files, and in memory there is no opening to sweep them).
@@ -176,6 +182,19 @@ and chunks of 2,048 two-column rows (32 KiB) one pass merges about
 70 runs of about 4 MiB, roughly 280 MiB of data, so a second pass is
 rare.
 
+Implementation changed two things (found with the "Export of a spilled
+sort" scenario, which failed at the limit): `finish` writes the rows
+still held as the last run too, instead of merging them from memory,
+and every spill frees the refs and the chunk list, not only the arena.
+Kept in memory, the last run (up to the budget, half of what the limit
+left) and the refs' capacity (8 bytes a row, half the size of a
+`BIGINT` row) stayed held during the merge, and the Parquet writer of
+`COPY` (a row group of 122,880 rows, about 1 MiB a column, plus its
+pages) did not fit beside them under 8 MiB. Written out, the merge
+holds only one chunk and a read buffer per run, and whatever follows
+the sort gets the rest. The cost is one more write and read of at most
+the budget.
+
 Complexity: `O(n log n)` comparisons as before (`log k` per merged row);
 every row is written once and read once per pass; memory during the
 merge is bounded by the fan-in.
@@ -230,7 +249,11 @@ test, hidden columns, `stop` during the merge, multi-pass merges
 (fan-in forced to 2), the refusal-and-retry path, an unwritable
 directory (`io`), and the directory empty after a run was written
 (names removed at once). The existing `queries_at_the_limit.slt` record
-that expected the sort to fail now expects its result.
+that expected the sort to fail now expects its result. The test
+sorts use their own limited allocator as the gauge (`Limited` in
+`sort.zig`) and force the budget and fan-in through `Spilling.budget`
+and `Spilling.fan_in`; `sort_spills.slt` needs `control substitution
+on` for `$__TEST_DIR__`, and takes about 16 s in a debug build.
 
 ## Risks / Trade-offs
 

@@ -1,7 +1,9 @@
 //! The bytes of the write-ahead log's records (design D6 of
-//! data-directory): integers little-endian, strings as a `u32` length and
+//! data-directory) and of the sort's spilled runs (design D4 of
+//! sort-spills): integers little-endian, strings as a `u32` length and
 //! the bytes, types as a tag byte and their parameters, and rows as chunks
-//! of at most `batch_size` rows, column by column.
+//! of at most `batch_size` rows, column by column. `storage` imports it
+//! from here; a change to it is a change of the log's format.
 //!
 //! A chunk is a `u32` row count, then per column the validity bitmap
 //! (`ceil(n/64)` `u64` words), then the values: fixed-width values as
@@ -12,8 +14,9 @@
 //! the same rows (design D7 of structs). NULL rows carry a value of no
 //! meaning.
 //!
-//! `Encoder` writes through a `std.Io.Writer` and keeps the CRC-32 and
-//! length of what it wrote. `Decoder` reads through a `std.Io.Reader`
+//! `Encoder` writes through a `std.Io.Writer` and keeps the CRC-32 (unless
+//! `checksum` is off, as for runs, which the process that wrote them reads
+//! back within the statement) and length of what it wrote. `Decoder` reads through a `std.Io.Reader`
 //! within a payload of known length: a length beyond it, an unknown tag or
 //! a value out of range is `error.Damaged`, never a panic, and nothing is
 //! allocated in proportion to a count the bytes declare without that
@@ -21,9 +24,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("../types.zig");
-const exec = @import("../exec.zig");
+const vector = @import("vector.zig");
 const SqlType = types.SqlType;
-const Vector = exec.vector.Vector;
+const Vector = vector.Vector;
 const StringView = types.StringView;
 
 comptime {
@@ -38,6 +41,8 @@ pub const max_list_depth = 32;
 pub const Encoder = struct {
     w: *std.Io.Writer,
     crc: std.hash.Crc32 = .init(),
+    /// Whether `crc` is kept.
+    checksum: bool = true,
     /// Bytes written.
     len: u64 = 0,
 
@@ -52,7 +57,7 @@ pub const Encoder = struct {
 
     pub fn bytes(e: *Encoder, b: []const u8) Error!void {
         try e.w.writeAll(b);
-        e.crc.update(b);
+        if (e.checksum) e.crc.update(b);
         e.len += b.len;
     }
 
@@ -299,7 +304,7 @@ pub const Decoder = struct {
     /// A chunk of rows of `column_types`, into vectors allocated in `a`
     /// (which must outlive them; strings and list elements point into
     /// it). At most `max_rows` rows.
-    pub fn chunk(d: *Decoder, a: std.mem.Allocator, column_types: []const SqlType, max_rows: u32) Error!exec.vector.Batch {
+    pub fn chunk(d: *Decoder, a: std.mem.Allocator, column_types: []const SqlType, max_rows: u32) Error!vector.Batch {
         const n = try d.int(u32);
         if (n > max_rows) return error.Damaged;
         const columns = try a.alloc(Vector, column_types.len);
@@ -367,10 +372,10 @@ pub const Decoder = struct {
 // Tests ------------------------------------------------------------------
 
 const testing = std.testing;
-const batch_size = exec.vector.batch_size;
+const batch_size = vector.batch_size;
 
 /// The rows of `batch` as text, one line per row.
-fn render(a: std.mem.Allocator, batch: exec.vector.Batch) ![]const u8 {
+fn render(a: std.mem.Allocator, batch: vector.Batch) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (0..batch.len) |r| {
         for (batch.columns, 0..) |*c, i| {
@@ -394,7 +399,7 @@ fn listValue(elements: *const []const types.Value) types.Value {
 }
 
 /// Encodes rows `from .. from + n` of `columns` and decodes them again.
-fn roundTrip(a: std.mem.Allocator, lists: *types.ListTypes, columns: []const Vector, from: u32, n: u32) !exec.vector.Batch {
+fn roundTrip(a: std.mem.Allocator, lists: *types.ListTypes, columns: []const Vector, from: u32, n: u32) !vector.Batch {
     var out: std.Io.Writer.Allocating = .init(a);
     var e: Encoder = .{ .w = &out.writer };
     for (columns) |*c| try e.sqlType(c.type);

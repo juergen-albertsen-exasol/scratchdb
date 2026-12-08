@@ -278,8 +278,8 @@ src/parquet/          # Parquet reader and writer: Thrift compact protocol (read
 src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, table metadata, commits that create the next metadata file atomically (imports: types, parquet)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort, distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) (imports: types, parquet, fs, plan, extension)
-src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes and rows, replay at startup, checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort (spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
+src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
@@ -1414,7 +1414,7 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    was; rows go through `exec/insert.zig`'s `Insert` with the tables'
    own key indexes, so segments are refilled and keys checked as in a
    live insert. Rows are encoded column by column per segment
-   (`storage/encoding.zig`; types by tag, lists recursively); a type
+   (`exec/encoding.zig`; types by tag, lists recursively); a type
    added at runtime cannot be logged (`internal`).
 15. Checkpoints (`persistence`, `storage/checkpoint.zig`): `CHECKPOINT`
    (`ast.Statement.checkpoint`, a statement's first word only; not
@@ -1600,8 +1600,43 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `GroupTable.bytesAllocated`). `scratchdb_memory()` binds in
    `Binder.tableRef` to a one-row `.values` source of constants read
    through `Env.memory`.
+22. Sort spills (`memory-management`, change `sort-spills`): the global
+   setting `temp_directory` (`settings.Value.path`; `parsePath` makes a
+   relative path absolute against `Parsing.base_dir`, the config file's
+   directory, or the working directory; `''` is off) lives in
+   `Globals.temp_directory`, pointing to a copy the `Database` owns
+   (`putOwned`: `globals_temp_directory`, `file_temp_directory`); the
+   default (`View.tempDirectory`) is `<data_dir>/tmp`, else
+   `Defaults.temp_directory` from `Options.temp_dir` (`TMPDIR`, given by
+   `main.zig`; `/tmp`). `runStatement` sets `pipeline.Env.spill`
+   (`spillOf`: only with a limit and a directory) with a gauge over the
+   accounting allocator (`available`: limit minus used; `refused`: swaps
+   `exceeded` to false), and `runQuery` gives it to the sort
+   (`Sort.spilling`). At its first push the sort takes `budget` = half of
+   `available`, at least 1 MiB; after a push that leaves more than a
+   batch of rows held (`held`: arena capacity, refs, chunk list) above
+   it, or when `add` failed and `refused` says the limit did it
+   (`spillOr`; then `add` runs once more), `spillRun` sorts the refs
+   (top-N: cut to `keep`, and from then on rows are collected as a full
+   sort does), writes them through a `RunWriter` (`Builder` batches of
+   `batch_size` rows, `encoding.Encoder` with `checksum` off) at the end
+   of `files[current]` and frees the arena, refs and chunk list. `finish`
+   with runs spills the held rows too, merges groups of `fanIn` runs
+   (budget / (2 × largest chunk + 64 KiB), at least 2) into the other
+   file while there are more (`mergePass`, truncating the file read),
+   then merges all through `Cursors` (one `Cursor` per run: a positional
+   reader, a `Decoder`, the decoded chunk in an arena reset per chunk; a
+   binary min-heap by `orderRows`). `exec/spill.zig`'s `TempFile.create`
+   makes the directory (`makeDir`), creates `scratchdb-<hex>.tmp`
+   exclusively and deletes the name at once.
 
 Pitfalls:
+
+- **`createDirPath` and symbolic links:** `std.Io.Dir.createDirPath`
+  checks an existing part of the path without following symbolic links,
+  so it fails with `NotDir` for `/tmp` on macOS (a link to
+  `/private/tmp`) and for anything under it; `spill.makeDir` creates the
+  parts itself and opens an existing one to check it is a directory.
 
 - **Positional file writers:** `std.Io.File.writer` is positional;
   set `fw.pos` before streaming and flush before writing elsewhere in

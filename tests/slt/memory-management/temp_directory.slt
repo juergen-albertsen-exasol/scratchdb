@@ -1,0 +1,52 @@
+# spec: openspec/specs/memory-management/spec.md — Temporary directory
+# (Defaults, a directory created when needed, an unusable one, saving and
+# the config file: Zig tests in src/session/session.zig.)
+
+# Scenario: Set, shown and reset
+statement ok
+SET GLOBAL temp_directory = '/var/tmp/spill'
+
+query TT
+SHOW temp_directory
+----
+temp_directory /var/tmp/spill
+
+statement ok
+RESET GLOBAL temp_directory
+
+query ?
+SELECT current_setting('temp_directory') <> '/var/tmp/spill'
+----
+true
+
+# A path is shown absolute and normalized
+statement ok
+SET GLOBAL temp_directory = '/var/tmp//spill/./x/../'
+
+query T
+SELECT current_setting('temp_directory')
+----
+/var/tmp/spill
+
+# Scenario: Turned off
+statement ok
+SET GLOBAL temp_directory = ''
+
+query TT
+SHOW temp_directory
+----
+temp_directory (empty)
+
+# Scenario: Not a string
+statement error Error \[binding\]: SET temp_directory takes a string literal
+SET GLOBAL temp_directory = 5
+
+statement error Error \[binding\]: SET temp_directory takes a string literal
+SET GLOBAL temp_directory = NULL
+
+# A global setting
+statement error Error \[binding\]: temp_directory is a global setting
+SET temp_directory = '/var/tmp'
+
+statement ok
+RESET GLOBAL temp_directory

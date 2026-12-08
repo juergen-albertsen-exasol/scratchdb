@@ -26,6 +26,8 @@ pub const catalog = @import("exec/catalog.zig");
 pub const insert = @import("exec/insert.zig");
 pub const dml = @import("exec/dml.zig");
 pub const copy = @import("exec/copy.zig");
+pub const encoding = @import("exec/encoding.zig");
+pub const spill = @import("exec/spill.zig");
 
 test {
     _ = vector;
@@ -46,4 +48,6 @@ test {
     _ = insert;
     _ = dml;
     _ = copy;
+    _ = encoding;
+    _ = spill;
 }

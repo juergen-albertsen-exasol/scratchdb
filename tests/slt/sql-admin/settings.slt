@@ -83,9 +83,18 @@ SELECT scope, source FROM information_schema.settings WHERE name = 'memory_limit
 ----
 global default
 
+# Scenario: The temporary directory's row
+query TT
+SELECT scope, source FROM information_schema.settings WHERE name = 'temp_directory'
+----
+global default
+
 # Scenario: SHOW ALL
 statement ok
 SET GLOBAL memory_limit = '1GiB'
+
+statement ok
+SET GLOBAL temp_directory = '/var/tmp/spill'
 
 statement ok
 SET TimeZone = 'Asia/Tokyo'
@@ -97,6 +106,7 @@ checkpoint_threshold 16.0 MiB default
 config_file NULL default
 data_dir NULL default
 memory_limit 1.0 GiB SET GLOBAL
+temp_directory /var/tmp/spill SET GLOBAL
 TimeZone Asia/Tokyo SET
 
 statement ok
@@ -105,12 +115,15 @@ RESET TimeZone
 statement ok
 RESET GLOBAL memory_limit
 
+statement ok
+RESET GLOBAL temp_directory
+
 # Scenario: Sources and scopes
 statement ok
 SET GLOBAL checkpoint_threshold = 1024
 
 query TTTT
-SELECT name, value, scope, source FROM information_schema.settings WHERE name <> 'memory_limit' ORDER BY lower(name)
+SELECT name, value, scope, source FROM information_schema.settings WHERE name NOT IN ('memory_limit', 'temp_directory') ORDER BY lower(name)
 ----
 checkpoint_threshold 1.0 KiB global SET GLOBAL
 config_file NULL bootstrap default

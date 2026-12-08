@@ -91,6 +91,17 @@ pub fn apply(a: std.mem.Allocator, parsing: settings.Parsing, shown: []const u8,
                 const base = std.fs.path.dirname(loaded.path) orelse ".";
                 loaded.data_dir = try std.fs.path.resolve(a, &.{ base, e.value.string });
             },
+            .temp_directory => {
+                if (e.value != .string) return notString(s, shown, e.line, d);
+                // Relative to the file's directory (design D2 of sort-spills).
+                var p = parsing;
+                p.base_dir = std.fs.path.dirname(loaded.path) orelse ".";
+                const v = settings.parseText(p, s, e.value.string, d) catch |err| {
+                    if (err == error.Sql) try d.prefix("{s}:{d}: ", .{ shown, e.line });
+                    return err;
+                };
+                loaded.values.put(s, v);
+            },
             .time_zone, .checkpoint_threshold, .memory_limit => {
                 const value_text: []const u8 = switch (e.value) {
                     .string => |t| t,
@@ -110,6 +121,7 @@ pub fn apply(a: std.mem.Allocator, parsing: settings.Parsing, shown: []const u8,
 fn notString(s: Setting, shown: []const u8, line: u32, d: *Diagnostic) error{ Sql, OutOfMemory } {
     return switch (s) {
         .time_zone => d.failHint(.binding, "{s}:{d}: {s} takes a string", .{ shown, line, s.name() }, "e.g. TimeZone = \"Europe/Berlin\"", .{}),
+        .temp_directory => d.failHint(.binding, "{s}:{d}: {s} takes a string", .{ shown, line, s.name() }, "e.g. temp_directory = \"/var/tmp/scratchdb\"", .{}),
         else => d.failHint(.binding, "{s}:{d}: {s} takes a string or a number of bytes", .{ shown, line, s.name() }, "e.g. {s} = \"64MiB\"", .{s.name()}),
     };
 }
