@@ -1,0 +1,184 @@
+## MODIFIED Requirements
+
+### Requirement: Session time zone
+Every session SHALL have a time zone, the setting `TimeZone`, which decides
+how `TIMESTAMP WITH TIME ZONE` values are read, shown, cast and taken apart
+(see the `sql-types` spec, "Timestamps with time zone"). It is a session
+setting (see "Setting scopes"): `SET GLOBAL TimeZone` sets the
+database-wide zone that sessions use until they set their own. The setting's name SHALL match case-insensitively
+(`TimeZone`, `timezone`, `TIMEZONE`) and is shown as `TimeZone`.
+
+Statements (decided 2026-12-04; PostgreSQL and DuckDB 2.0.1 spell the
+setting `TimeZone`, tested; MySQL has `SET time_zone` and Snowflake `ALTER
+SESSION SET TIMEZONE`, from documentation):
+- `SET TimeZone = '<zone>'` and `SET TimeZone TO '<zone>'`, and the SQL
+  standard's `SET TIME ZONE '<zone>'`, SHALL set the session's zone to a
+  zone named as in the `sql-types` spec, "Time zone names"; the value is a
+  string literal;
+- `SET TimeZone = DEFAULT`, `SET TimeZone TO DEFAULT`, `SET TIME ZONE
+  DEFAULT`, `SET TIME ZONE LOCAL` and `RESET TimeZone` SHALL drop the
+  session's own zone, so that the database-wide zone applies again;
+- `SHOW TimeZone` SHALL return one row with the `VARCHAR` columns `name`
+  and `value`: `('TimeZone', <zone>)`, the zone as "Time zone names" shows
+  it. PostgreSQL and DuckDB 2.0.1 (tested) return one column named
+  `TimeZone`; scratchdb returns the `name`/`value` row every setting will
+  have (the reference spec's form, so step 12's `SHOW ALL` lists the same
+  columns);
+- `current_setting('<name>')` SHALL return the setting's value as
+  `VARCHAR`, as PostgreSQL and DuckDB (tested); the name SHALL be a
+  constant, otherwise the call fails with category `binding` and a
+  message containing `current_setting` and `constant`.
+`SET` and `RESET` SHALL return a result without columns and rows. A new
+value applies from the next statement on; within one statement the zone
+does not change.
+
+The database-wide zone is the one `SET GLOBAL TimeZone` set, else the
+database's default zone, which is given when the database is opened. The binary SHALL
+open it with the operating system's zone (decided 2026-12-04, as DuckDB
+2.0.1, tested; PostgreSQL's `initdb` writes the system's zone into its
+configuration, and ClickHouse uses the server's system zone, from
+documentation): the environment variable `TZ` if it names a zone (a
+leading `:` ignored; an absolute path inside the zoneinfo directory names
+the zone of that path), otherwise the zone that `/etc/localtime` links to
+(the part of the link's target after its last `zoneinfo/`), otherwise the
+name in `/etc/timezone`, otherwise `UTC`. A value that names no zone
+SHALL fall back to the next source without an error. The SQL logic test
+runner opens its databases with `UTC`. A server (step 16) shows its host's
+zone unless a client sets one.
+
+A value that names no zone SHALL fail with category `binding` and a
+message containing the value and `time zone`, and leave the setting
+unchanged. A value that is not a string literal (`SET TimeZone = 2`)
+SHALL fail with category `binding` and a message containing `TimeZone`.
+`SET`, `RESET`, `SHOW` or `current_setting` of a name that is no
+setting (see "Setting scopes") SHALL fail with category `binding` and a
+message containing the name.
+
+#### Scenario: Set and show the time zone
+- **WHEN** `SET TimeZone = 'America/New_York'`, then `SHOW TimeZone`, `SELECT current_setting('timezone') AS z, typeof(current_setting('TimeZone')) AS t` and `SELECT TIMESTAMPTZ '2024-07-01 12:00+00'` are executed in one session
+- **THEN** `SET` returns no columns and no rows, `SHOW` returns the columns `name` and `value` and the single row `('TimeZone', 'America/New_York')`, the first query `('America/New_York', 'VARCHAR')` and the second `('2024-07-01 08:00:00-04')`
+
+#### Scenario: Other spellings
+- **WHEN** `SET TIME ZONE 'Asia/Tokyo'` and `SELECT current_setting('TimeZone')`, then `SET timezone TO '+05:30'` and `SELECT current_setting('TimeZone')`, then `SET TIMEZONE = 'z'` and `SELECT current_setting('TimeZone')` are executed
+- **THEN** the three queries return `('Asia/Tokyo')`, `('+05:30')` and `('UTC')`
+
+#### Scenario: Back to the default
+- **WHEN** a session of a database opened with the default zone `UTC` executes `SET TimeZone = 'Asia/Tokyo'`, `RESET TimeZone`, `SHOW TimeZone`, `SET TIME ZONE 'Asia/Tokyo'`, `SET TIME ZONE LOCAL`, `SHOW TimeZone`, `SET TimeZone = 'Asia/Tokyo'`, `SET TimeZone TO DEFAULT` and `SHOW TimeZone`
+- **THEN** each `SHOW` returns `('TimeZone', 'UTC')`
+
+#### Scenario: Settings are per session
+- **WHEN** one session of a database executes `SET TimeZone = 'Asia/Tokyo'` and a second session of the same database executes `SHOW TimeZone`
+- **THEN** the second session's value is the database's default
+
+#### Scenario: Default from the operating system
+- **WHEN** the binary runs `scratchdb -c "SELECT current_setting('TimeZone')" --format csv` with the environment variable `TZ` set to `Asia/Tokyo`, to `:Asia/Tokyo`, to `/usr/share/zoneinfo/Asia/Tokyo`, and to `Nowhere/City` while `/etc/localtime` does not name a zone
+- **THEN** the first three print the value `Asia/Tokyo`, and the last `UTC`
+
+#### Scenario: Setting errors
+- **WHEN** `SET TimeZone = 'Mars/Olympus'`, `SET TimeZone = 2`, `SET nope = 1`, `SHOW nope`, `RESET nope`, `SELECT current_setting('nope')` and `SELECT current_setting(x) FROM (VALUES ('TimeZone')) AS t(x)` are executed in a session whose time zone is `UTC`, followed by `SHOW TimeZone`
+- **THEN** the first fails with category `binding` and a message containing `Mars/Olympus` and `time zone`; the second with category `binding` and a message containing `TimeZone`; the next four with category `binding` and messages containing `nope`; the last with category `binding` and a message containing `current_setting` and `constant`; and `SHOW TimeZone` returns `('TimeZone', 'UTC')`
+
+#### Scenario: A database-wide zone
+- **WHEN** in a database whose default zone is `UTC`, session A executes `SET TimeZone = 'Asia/Tokyo'`, session B executes `SET GLOBAL TimeZone = 'Europe/Berlin'`, then sessions A, B and a new session C execute `SHOW TimeZone`, then A executes `RESET TimeZone` and `SHOW TimeZone`, and B executes `RESET GLOBAL TimeZone` and `SHOW TimeZone`
+- **THEN** A shows `Asia/Tokyo`, B and C show `Europe/Berlin`; after `RESET`, A shows `Europe/Berlin`; after `RESET GLOBAL`, B shows `UTC`
+
+## ADDED Requirements
+
+### Requirement: Setting scopes
+Every setting SHALL have one of three scopes:
+
+- **session** (`TimeZone`): `SET <name> = <value>` sets the session's own
+  value; `SET GLOBAL <name> = <value>` sets the database-wide value,
+  which every session of the database without its own value uses from
+  its next statement on, sessions already open included. `RESET <name>`
+  (or `SET <name> = DEFAULT`) drops the session's own value; `RESET
+  GLOBAL <name>` (or `SET GLOBAL <name> = DEFAULT`) drops the
+  database-wide value, so that the default applies.
+- **global** (`checkpoint_threshold`): one value for the database, set
+  with `SET GLOBAL` and returned to its default with `RESET GLOBAL` (or
+  `SET GLOBAL <name> = DEFAULT`). `SET` and `RESET` without `GLOBAL`
+  SHALL fail with category `binding` and a message containing `SET
+  GLOBAL` or `RESET GLOBAL`, leaving the value unchanged.
+- **bootstrap** (`data_dir`): set when the process starts and read-only.
+  `SET`, `SET GLOBAL`, `RESET` and `RESET GLOBAL` SHALL fail with
+  category `binding` and a message containing the name and `read-only`.
+
+Names SHALL match ASCII case-insensitively, and `SET GLOBAL ... TO` is
+accepted like `SET ... TO`. A name that is no setting SHALL fail with
+category `binding` and a message containing the name, for `SET`, `SET
+GLOBAL`, `RESET`, `RESET GLOBAL`, `SHOW` and `current_setting`. A failed
+statement SHALL leave every value unchanged. `SHOW <name>` and
+`current_setting(<name>)` SHALL return the value the session uses. The
+global values belong to one database: another database in the same
+process does not see them. `SET`, `SET GLOBAL`, `RESET` and `RESET
+GLOBAL` SHALL return no columns and no rows and are not part of
+transactions (`ROLLBACK` does not undo them).
+
+#### Scenario: A global setting
+- **WHEN** session A executes `SET GLOBAL checkpoint_threshold = '64MiB'`, and a second session B of the same database executes `SHOW checkpoint_threshold`
+- **THEN** B's result is `('checkpoint_threshold', '64.0 MiB')`
+
+#### Scenario: A global setting without GLOBAL
+- **WHEN** `SET checkpoint_threshold = '1MiB'` and `RESET checkpoint_threshold` are executed, then `SHOW checkpoint_threshold`
+- **THEN** the first fails with category `binding` and a message containing `SET GLOBAL`, the second with category `binding` and a message containing `RESET GLOBAL`, and `SHOW` returns `('checkpoint_threshold', '16.0 MiB')`
+
+#### Scenario: Back to the default
+- **WHEN** `SET GLOBAL checkpoint_threshold = '1GB'`, `SHOW checkpoint_threshold`, `RESET GLOBAL checkpoint_threshold` and `SHOW checkpoint_threshold` are executed
+- **THEN** the shows return `('checkpoint_threshold', '953.6 MiB')` and `('checkpoint_threshold', '16.0 MiB')`
+
+#### Scenario: Unknown and read-only settings
+- **WHEN** `SET GLOBAL nope.missing = 1`, `RESET GLOBAL nope`, `SET GLOBAL data_dir = '/x'` and `RESET GLOBAL data_dir` are executed
+- **THEN** the first two fail with category `binding` and messages containing `nope`, the last two with category `binding` and messages containing `data_dir` and `read-only`
+
+#### Scenario: Global values are per database
+- **WHEN** a session of one database executes `SET GLOBAL checkpoint_threshold = '1MiB'` and a session of a second database in the same process executes `SHOW checkpoint_threshold`
+- **THEN** the second value is `16.0 MiB`
+
+### Requirement: Listing settings
+`information_schema` SHALL also have the table `settings`, one row per
+setting with the `VARCHAR` columns `name` (as the setting writes it),
+`value` (as `SHOW` returns it), `scope` (`'session'`, `'global'` or
+`'bootstrap'`), `source`, `source_file` and `description`. `source`
+SHALL be `'default'`; `'SET'` for a session's own value; `'SET GLOBAL'`
+for a database-wide value, also one saved in a data directory; or, for
+a bootstrap setting given when the process starts, `'command line'` or
+`'environment'`. `source_file` SHALL be NULL (the config file, step
+12.3, fills it). The rows SHALL reflect the session that reads them.
+
+`SHOW ALL` SHALL return the columns `name`, `value` and `source`, one row
+per setting, ordered by name ignoring case.
+
+#### Scenario: SHOW ALL
+- **WHEN** `SET TimeZone = 'Asia/Tokyo'` and `SHOW ALL` are executed in a database held in memory whose default zone is `UTC`
+- **THEN** the columns are `name`, `value`, `source` and the rows `('checkpoint_threshold', '16.0 MiB', 'default')`, `('data_dir', NULL, 'default')`, `('TimeZone', 'Asia/Tokyo', 'SET')`
+
+#### Scenario: Sources and scopes
+- **WHEN** `SET GLOBAL checkpoint_threshold = 1024` and `SELECT name, value, scope, source FROM information_schema.settings ORDER BY name` are executed in a database held in memory whose default zone is `UTC`
+- **THEN** the rows are `('checkpoint_threshold', '1.0 KiB', 'global', 'SET GLOBAL')`, `('data_dir', NULL, 'bootstrap', 'default')`, `('TimeZone', 'UTC', 'session', 'default')`
+
+#### Scenario: Described
+- **WHEN** `SELECT count(*) FROM information_schema.settings WHERE description IS NULL OR description = ''` is executed
+- **THEN** the count is 0
+
+### Requirement: Checkpoint threshold setting
+The global setting `checkpoint_threshold` SHALL hold the size of the
+write-ahead log at which a commit is followed by a checkpoint (see the
+`persistence` spec, "Checkpoints"); its default is 16 MiB, and 0 means a
+checkpoint after every commit. A value SHALL be a string literal of a
+number (fractions allowed) with an optional unit, case-insensitive, an
+optional space between: `B`, `KB`, `MB`, `GB`, `TB` (powers of 1000) or
+`KiB`, `MiB`, `GiB`, `TiB` (powers of 1024); or an integer literal, a
+number of bytes. Fractions of a byte are dropped. The value SHALL be
+shown below 1 KiB as `<n> bytes`, else with one decimal in the largest
+binary unit that keeps the number at least 1 (`16.0 MiB`). A negative
+value, an unknown unit, text that is no number or a size beyond the
+`BIGINT` range SHALL fail with category `type` and a message containing
+`checkpoint_threshold`, leaving the value unchanged.
+
+#### Scenario: Sizes
+- **WHEN** `SET GLOBAL checkpoint_threshold = X` and `SHOW checkpoint_threshold` are executed for X = `'64MiB'`, `'1.5 gib'`, `'10KB'`, `'512'`, `0` and `2048`
+- **THEN** the values are `64.0 MiB`, `1.5 GiB`, `9.7 KiB`, `512 bytes`, `0 bytes` and `2.0 KiB`
+
+#### Scenario: Invalid sizes
+- **WHEN** `SET GLOBAL checkpoint_threshold = '-1MiB'`, `SET GLOBAL checkpoint_threshold = '1 parsec'`, `SET GLOBAL checkpoint_threshold = 'lots'` and `SET GLOBAL checkpoint_threshold = '99999999 TiB'` are executed, then `SHOW checkpoint_threshold`
+- **THEN** each fails with category `type` and a message containing `checkpoint_threshold`, and the value is still `16.0 MiB`
