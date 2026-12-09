@@ -278,7 +278,7 @@ src/parquet/          # Parquet reader and writer: Thrift compact protocol (read
 src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, table metadata, commits that create the next metadata file atomically (imports: types, parquet)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort (spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort (spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions, hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
@@ -1668,6 +1668,24 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    leaves beside `Aggregate.counter`, at least an eighth; a frozen pass
    is the prior of the passes below it; a held set of one group never
    freezes.
+24. Join spills (`memory-management`, change `join-spills`): `runJoin`
+   sets `Join.spilling` for joins with keys whose build side is their
+   own (not `keep_build`; LATERAL joins never). The join takes its
+   budget at the first build push and, after each, compares
+   `Build.bytesHeld` (storage capacity, lists, `GroupTable.bytesAllocated`)
+   with it. Beyond it `freeze` hashes every held row's right keys
+   (`hash.hashRow`); if all land in one partition (`spill.partitionOf` at
+   the join's depth) it sets `unsplittable` and stays in memory, else it
+   writes every held row (`spillRows`, the right columns) to
+   `build_parts`, `Build.release`s the build side and is `frozen`: later
+   build rows go to `build_parts`, probe rows (left columns, hashed by
+   the left keys, which have the right keys' types) to `probe_parts`;
+   rows with a NULL key outside `null_safe` only when the join keeps
+   them (outer sides). `finish` then `drain`s: per partition pair a fresh
+   `Join` at `depth + 1` (sharing the `SpillFile`) is built from the build
+   chunks, probed with the probe chunks and finished; pairs that cannot
+   produce rows are skipped. `pipeline.Env.spill_budget` forces every
+   hash operator's budget in tests (`join.test_freezes` counts freezes).
 
 Pitfalls:
 

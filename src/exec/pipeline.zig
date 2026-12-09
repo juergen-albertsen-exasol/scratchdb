@@ -99,6 +99,9 @@ pub const Env = struct {
     /// Spilling of sorts, aggregation, `DISTINCT` and set operations
     /// (design D7 of sort-spills, D2 of aggregation-spills); null: none.
     spill: ?spill_mod.Spill = null,
+    /// Tests: every hash operator's budget instead of half of what the
+    /// gauge says.
+    spill_budget: ?usize = null,
 };
 
 pub const default_recursion_limit: u64 = 1_000_000;
@@ -121,7 +124,7 @@ pub const Exec = struct {
     /// not spill (design D2 of aggregation-spills).
     pub fn spilling(x: *const Exec) ?spill_mod.Spilling {
         const sp = x.env.spill orelse return null;
-        return .{ .io = x.env.io, .spill = sp, .d = x.d };
+        return .{ .io = x.env.io, .spill = sp, .d = x.d, .budget = x.env.spill_budget };
     }
 
     /// The statement's zone and the zones to look names up in.
@@ -424,6 +427,9 @@ fn runJoin(x: *const Exec, j: *const bound.Join, sink: Sink) Error!void {
     var op = try join_mod.Join.init(x.gpa, j, x.text, x.d, x.runner.access(), sink, kept);
     op.tz = x.tz();
     defer op.deinit();
+    // Joins with keys and a build side of their own spill (design D1 of
+    // join-spills).
+    if (kept == null and j.left_keys.len > 0) op.spilling = x.spilling();
     if (!op.buildReady()) {
         try runQuery(x, j.right, op.buildSink());
         if (kept != null) {
@@ -732,6 +738,10 @@ const Run = struct {
 };
 
 fn runSql(r: *Run, sql: []const u8) !void {
+    return runSqlIn(r, sql, .{ .io = testing.io });
+}
+
+fn runSqlIn(r: *Run, sql: []const u8, env: Env) !void {
     r.arena = .init(testing.allocator);
     const a = r.arena.allocator();
     r.d = .{ .arena = a };
@@ -741,7 +751,7 @@ fn runSql(r: *Run, sql: []const u8) !void {
     r.sink = .{ .arena = a, .types = plan.query.columns };
     r.ok = true;
     // The pipeline allocates from the testing allocator, so leaks fail the test.
-    run(testing.allocator, .{ .io = testing.io }, &plan, &r.d, r.sink.asSink()) catch |err| switch (err) {
+    run(testing.allocator, env, &plan, &r.d, r.sink.asSink()) catch |err| switch (err) {
         error.Sql => r.ok = false,
         else => |e| return e,
     };
@@ -1608,4 +1618,96 @@ test "join: errors in the residual and out of memory leave nothing behind" {
         }
     }
     try testing.expect(fail_index > 10);
+}
+
+// Join spills (design D6 of join-spills)
+
+/// A gauge that never limits: the tests force the budget.
+const OpenGauge = struct {
+    fn available(_: *anyopaque) usize {
+        return std.math.maxInt(usize);
+    }
+    fn refused(_: *anyopaque) bool {
+        return false;
+    }
+};
+
+/// The rows of `sql`, sorted; spilling into `dir` with `budget` when set.
+fn sortedRows(a: std.mem.Allocator, sql: []const u8, dir: []const u8, budget: ?usize) ![]const []const u8 {
+    var dummy: u8 = 0;
+    var env: Env = .{ .io = testing.io };
+    if (budget) |b| {
+        env.spill = .{ .dir = dir, .gauge = .{ .ctx = &dummy, .available = OpenGauge.available, .refused = OpenGauge.refused } };
+        env.spill_budget = b;
+    }
+    var r: Run = undefined;
+    try runSqlIn(&r, sql, env);
+    defer r.arena.deinit();
+    if (!r.ok) {
+        std.debug.print("{s} failed: {s}\n", .{ sql, r.d.message });
+        return error.TestUnexpectedResult;
+    }
+    const rows = try a.alloc([]const u8, r.sink.rows.items.len);
+    for (rows, r.sink.rows.items) |*dst, src| dst.* = try a.dupe(u8, src);
+    std.sort.pdq([]const u8, rows, {}, struct {
+        fn less(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.less);
+    return rows;
+}
+
+/// `sql` spilled at budgets of 1 byte and 64 KiB gives the rows it gives
+/// in memory; returns how often joins froze.
+fn expectSpilledJoin(sql: []const u8) !usize {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const dir = try spill_mod.testPath(a, &tmp, "spill");
+    const want = try sortedRows(a, sql, dir, null);
+    const before = join_mod.test_freezes;
+    for ([_]usize{ 1, 64 * 1024 }) |budget| {
+        const got = try sortedRows(a, sql, dir, budget);
+        try testing.expectEqual(want.len, got.len);
+        for (want, got) |x, y| try testing.expectEqualStrings(x, y);
+        // The files have no names (no directory when nothing spilled).
+        try testing.expectEqual(0, spill_mod.testEntries(dir) catch |err| switch (err) {
+            error.FileNotFound => 0,
+            else => return err,
+        });
+    }
+    return join_mod.test_freezes - before;
+}
+
+test "a spilled join equals the one in memory: every kind, NULL keys, a residual, USING, duplicate keys" {
+    const a_side = "(SELECT generate_series AS g, CASE WHEN generate_series % 10 = 0 THEN NULL ELSE generate_series % 1500 END AS k, 'a' || generate_series AS s FROM generate_series(1, 6000))";
+    const b_side = "(SELECT generate_series AS g, CASE WHEN generate_series % 7 = 0 THEN NULL ELSE generate_series % 2000 + 700 END AS k, [generate_series] AS l FROM generate_series(1, 5000))";
+    for ([_][]const u8{ "JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN" }) |kind| {
+        var buf: [1024]u8 = undefined;
+        const on = try std.fmt.bufPrint(&buf, "SELECT a.g, a.k, a.s, b.g, b.k, b.l FROM {s} a {s} {s} b ON a.k = b.k AND a.g % 3 <> b.g % 3", .{ a_side, kind, b_side });
+        try testing.expect(try expectSpilledJoin(on) > 0);
+        var buf2: [1024]u8 = undefined;
+        const using = try std.fmt.bufPrint(&buf2, "SELECT k, a.g, b.g FROM {s} a {s} {s} b USING (k)", .{ a_side, kind, b_side });
+        try testing.expect(try expectSpilledJoin(using) > 0);
+    }
+}
+
+test "a spilled join: null-safe keys of a decorrelated subquery, LIMIT, one key that does not split" {
+    // Correlated subqueries join over NULL-safe domain keys.
+    _ = try expectSpilledJoin("SELECT a.k, (SELECT count(*) FROM (SELECT generate_series % 300 AS k FROM generate_series(1, 6000)) b WHERE b.k = a.k) FROM (SELECT CASE WHEN generate_series % 5 = 0 THEN NULL ELSE generate_series END AS k FROM generate_series(1, 4000)) a");
+    // A stop from LIMIT while pairs run.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const dir = try spill_mod.testPath(a, &tmp, "spill");
+    const before = join_mod.test_freezes;
+    const limited = try sortedRows(a, "SELECT a.g FROM (SELECT generate_series AS g FROM generate_series(1, 9000)) a JOIN (SELECT generate_series AS g FROM generate_series(1, 9000)) b ON a.g = b.g LIMIT 5", dir, 1);
+    try testing.expectEqual(5, limited.len);
+    try testing.expect(join_mod.test_freezes > before);
+    // Every build row of one key: no freeze, the join stays in memory.
+    try testing.expectEqual(0, try expectSpilledJoin("SELECT count(*), sum(b.v) FROM (SELECT 1 AS k) a JOIN (SELECT 1 AS k, generate_series AS v FROM generate_series(1, 9000)) b ON a.k = b.k"));
 }

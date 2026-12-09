@@ -1,0 +1,57 @@
+# spec: openspec/specs/memory-management/spec.md — Hash joins spill to temporary files
+# (Every join kind against the join in memory, null-safe keys, budgets
+# and stops while pairs run: Zig tests in src/exec/join.zig.)
+
+statement ok
+SET GLOBAL memory_limit = '8MiB'
+
+# Scenario: Inner join spills under a small limit
+query IR
+SELECT count(*), sum(b.v) FROM (SELECT generate_series AS k FROM generate_series(1, 1000000)) a JOIN (SELECT generate_series AS k, generate_series * 2 AS v FROM generate_series(1, 1000000)) b ON a.k = b.k
+----
+1000000 1000001000000
+
+# Scenario: Outer joins with unmatched rows and NULL keys
+query IIIII
+SELECT count(*), count(a.k), count(b.k), count(a.g), count(b.g) FROM (SELECT generate_series AS g, CASE WHEN generate_series % 10 = 0 THEN NULL ELSE generate_series END AS k FROM generate_series(1, 600000)) a FULL JOIN (SELECT generate_series AS g, CASE WHEN generate_series % 7 = 0 THEN NULL ELSE generate_series + 300000 END AS k FROM generate_series(1, 600000)) b ON a.k = b.k
+----
+968572 540000 514286 600000 600000
+
+query II
+SELECT count(*), count(b.k) FROM (SELECT generate_series AS g, CASE WHEN generate_series % 10 = 0 THEN NULL ELSE generate_series END AS k FROM generate_series(1, 600000)) a LEFT JOIN (SELECT generate_series AS g, CASE WHEN generate_series % 7 = 0 THEN NULL ELSE generate_series + 300000 END AS k FROM generate_series(1, 600000)) b ON a.k = b.k
+----
+600000 231428
+
+query II
+SELECT count(*), count(a.k) FROM (SELECT generate_series AS g, CASE WHEN generate_series % 10 = 0 THEN NULL ELSE generate_series END AS k FROM generate_series(1, 600000)) a RIGHT JOIN (SELECT generate_series AS g, CASE WHEN generate_series % 7 = 0 THEN NULL ELSE generate_series + 300000 END AS k FROM generate_series(1, 600000)) b ON a.k = b.k
+----
+600000 231428
+
+# Scenario: Duplicate keys and a further condition
+query IR
+SELECT count(*), sum(b.g - a.g) FROM (SELECT generate_series AS g, generate_series % 200000 AS k FROM generate_series(1, 400000)) a JOIN (SELECT generate_series AS g, generate_series % 200000 AS k FROM generate_series(1, 600000)) b ON a.k = b.k AND a.g < b.g
+----
+600000 160000000000
+
+# Scenario: String keys with USING
+query IITI
+SELECT count(*), count(*) FILTER (WHERE length(k) = 10), min(k), max(x + y) FROM (SELECT 'key ' || generate_series AS k, generate_series AS x FROM generate_series(1, 500000)) a JOIN (SELECT 'key ' || (generate_series * 3) AS k, generate_series AS y FROM generate_series(1, 500000)) b USING (k)
+----
+166666 133333 key 100002 666664
+
+# Scenario: One key with too many rows still fails
+query error Error \[resources\]: memory limit exceeded
+SELECT count(*) FROM (SELECT 1 AS k) a JOIN (SELECT 1 AS k, generate_series AS v FROM generate_series(1, 2000000)) b ON a.k = b.k
+
+# Scenario: Spilling turned off
+statement ok
+SET GLOBAL temp_directory = ''
+
+query error Error \[resources\]: memory limit exceeded
+SELECT count(*), sum(b.v) FROM (SELECT generate_series AS k FROM generate_series(1, 1000000)) a JOIN (SELECT generate_series AS k, generate_series * 2 AS v FROM generate_series(1, 1000000)) b ON a.k = b.k
+
+statement ok
+RESET GLOBAL temp_directory
+
+statement ok
+RESET GLOBAL memory_limit

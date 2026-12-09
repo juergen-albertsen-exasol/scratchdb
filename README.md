@@ -537,8 +537,11 @@ temporary files and merges them, with the same result. So do `GROUP BY`
 with more groups than fit, `DISTINCT`, `UNION`, `INTERSECT` and
 `EXCEPT`: they write the rows of the groups they cannot keep to
 temporary files and finish them afterwards (the groups may then come in
-another order, as SQL allows without `ORDER BY`). A single group larger
-than the memory (`array_agg` of every row), joins and windows do not
+another order, as SQL allows without `ORDER BY`). A join on an equality
+whose right side does not fit writes both sides to temporary files,
+partitioned by the join key, and joins them part by part. A single group
+larger than the memory (`array_agg` of every row), the rows of a single
+join key that do not fit, joins without an equality, and windows do not
 spill yet, and a query's result must fit: at the limit they fail.
 
 ```

@@ -52,8 +52,8 @@ joins SHALL fail at the limit as "Queries at the limit" says.
 - **THEN** the result is `(600000, 160000000000)`
 
 #### Scenario: String keys with USING
-- **WHEN** `SET GLOBAL memory_limit = '8MiB'` and `SELECT count(*), count(DISTINCT k), max(length(k)) FROM (SELECT 'key ' || generate_series AS k, generate_series AS x FROM generate_series(1, 500000)) a JOIN (SELECT 'key ' || (generate_series * 3) AS k, generate_series AS y FROM generate_series(1, 500000)) b USING (k)` are executed
-- **THEN** the result is `(166666, 166666, 10)`
+- **WHEN** `SET GLOBAL memory_limit = '8MiB'` and `SELECT count(*), count(*) FILTER (WHERE length(k) = 10), min(k), max(x + y) FROM (SELECT 'key ' || generate_series AS k, generate_series AS x FROM generate_series(1, 500000)) a JOIN (SELECT 'key ' || (generate_series * 3) AS k, generate_series AS y FROM generate_series(1, 500000)) b USING (k)` are executed
+- **THEN** the result is `(166666, 133333, 'key 100002', 666664)`
 
 #### Scenario: One key with too many rows still fails
 - **WHEN** `SET GLOBAL memory_limit = '8MiB'` and `SELECT count(*) FROM (SELECT 1 AS k) a JOIN (SELECT 1 AS k, generate_series AS v FROM generate_series(1, 2000000)) b ON a.k = b.k` are executed
