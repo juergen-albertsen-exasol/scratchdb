@@ -229,7 +229,10 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     defer post.arena.deinit();
     var window: ?window_mod.Window = null;
     defer if (window) |*wi| wi.deinit();
-    if (q.window) |w| window = try window_mod.Window.init(gpa, w, x.text, x.d, x.runner.access(), x.tz());
+    if (q.window) |w| {
+        window = try window_mod.Window.init(gpa, w, x.text, x.d, x.runner.access(), x.tz());
+        window.?.spilling = x.spilling();
+    }
     var stage: Stage = .{
         .arena = .init(gpa),
         .filter = if (q.aggregation != null) q.having else q.filter,
@@ -1660,6 +1663,12 @@ fn sortedRows(a: std.mem.Allocator, sql: []const u8, dir: []const u8, budget: ?u
 /// `sql` spilled at budgets of 1 byte and 64 KiB gives the rows it gives
 /// in memory; returns how often joins froze.
 fn expectSpilledJoin(sql: []const u8) !usize {
+    return expectSpilled(sql, &join_mod.test_freezes);
+}
+
+/// `sql` spilled at budgets of 1 byte and 64 KiB gives the rows it gives
+/// in memory; returns how much `freezes` grew.
+fn expectSpilled(sql: []const u8, freezes: *const usize) !usize {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1667,7 +1676,7 @@ fn expectSpilledJoin(sql: []const u8) !usize {
     const a = arena_state.allocator();
     const dir = try spill_mod.testPath(a, &tmp, "spill");
     const want = try sortedRows(a, sql, dir, null);
-    const before = join_mod.test_freezes;
+    const before = freezes.*;
     for ([_]usize{ 1, 64 * 1024 }) |budget| {
         const got = try sortedRows(a, sql, dir, budget);
         try testing.expectEqual(want.len, got.len);
@@ -1678,7 +1687,7 @@ fn expectSpilledJoin(sql: []const u8) !usize {
             else => return err,
         });
     }
-    return join_mod.test_freezes - before;
+    return freezes.* - before;
 }
 
 test "a spilled join equals the one in memory: every kind, NULL keys, a residual, USING, duplicate keys" {
@@ -1710,4 +1719,37 @@ test "a spilled join: null-safe keys of a decorrelated subquery, LIMIT, one key 
     try testing.expect(join_mod.test_freezes > before);
     // Every build row of one key: no freeze, the join stays in memory.
     try testing.expectEqual(0, try expectSpilledJoin("SELECT count(*), sum(b.v) FROM (SELECT 1 AS k) a JOIN (SELECT 1 AS k, generate_series AS v FROM generate_series(1, 9000)) b ON a.k = b.k"));
+}
+
+// Window spills (design D5 of window-spills)
+
+const window_rows = "(SELECT generate_series AS g, CASE WHEN generate_series % 13 = 0 THEN NULL ELSE generate_series % 400 END AS k, CASE WHEN generate_series % 5 = 0 THEN NULL ELSE generate_series END AS v, 's' || generate_series AS s FROM generate_series(1, 6000))";
+
+test "a spilled window equals the one in memory: ranks, offsets, values, frames, DISTINCT, QUALIFY" {
+    const freezes = &window_mod.test_freezes;
+    try testing.expect(try expectSpilled("SELECT g, row_number() OVER w, rank() OVER (PARTITION BY k ORDER BY g % 7), dense_rank() OVER (PARTITION BY k ORDER BY g % 7), ntile(3) OVER w, percent_rank() OVER w, cume_dist() OVER w, " ++
+        "lag(v, 2) IGNORE NULLS OVER w, lead(v, 1, -1) OVER w, first_value(v) IGNORE NULLS OVER (w ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), last_value(s) OVER (w ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING), nth_value(s, 2) OVER w, " ++
+        "sum(v) OVER (w ROWS BETWEEN 3 PRECEDING AND 1 FOLLOWING), avg(v) OVER (w RANGE BETWEEN 1000 PRECEDING AND CURRENT ROW), count(*) OVER (w GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW), max(v) OVER w, " ++
+        "count(DISTINCT v % 4) OVER (PARTITION BY k), sum(DISTINCT v % 3) OVER (w ROWS BETWEEN 4 PRECEDING AND CURRENT ROW), string_agg(s, ',') OVER (w ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) " ++
+        "FROM " ++ window_rows ++ " WINDOW w AS (PARTITION BY k ORDER BY g)", freezes) > 0);
+    try testing.expect(try expectSpilled("SELECT g, k FROM " ++ window_rows ++ " QUALIFY row_number() OVER (PARTITION BY k ORDER BY g DESC) <= 2", freezes) > 0);
+}
+
+test "a spilled window: stages for other partitions and none, LIMIT, one partition that does not split" {
+    const freezes = &window_mod.test_freezes;
+    // Three stages: by k, then by g % 7, then the whole input.
+    try testing.expect(try expectSpilled("SELECT g, row_number() OVER (PARTITION BY k ORDER BY g), sum(v) OVER (PARTITION BY g % 7), lag(g) OVER (PARTITION BY k, g % 3 ORDER BY g), count(*) OVER (), rank() OVER (PARTITION BY g % 7 ORDER BY v DESC) FROM " ++ window_rows, freezes) > 1);
+    // A stop from LIMIT while partitions run.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const dir = try spill_mod.testPath(a, &tmp, "spill");
+    const before = freezes.*;
+    const limited = try sortedRows(a, "SELECT g, row_number() OVER (PARTITION BY k ORDER BY g), count(*) OVER (PARTITION BY g % 2) FROM " ++ window_rows ++ " LIMIT 5", dir, 1);
+    try testing.expectEqual(5, limited.len);
+    try testing.expect(freezes.* > before);
+    // Every row in one partition: no freeze, the window stays in memory.
+    try testing.expectEqual(0, try expectSpilled("SELECT g, row_number() OVER (PARTITION BY g % 1 ORDER BY g) FROM " ++ window_rows, freezes));
 }

@@ -539,10 +539,13 @@ with more groups than fit, `DISTINCT`, `UNION`, `INTERSECT` and
 temporary files and finish them afterwards (the groups may then come in
 another order, as SQL allows without `ORDER BY`). A join on an equality
 whose right side does not fit writes both sides to temporary files,
-partitioned by the join key, and joins them part by part. A single group
-larger than the memory (`array_agg` of every row), the rows of a single
-join key that do not fit, joins without an equality, and windows do not
-spill yet, and a query's result must fit: at the limit they fail.
+partitioned by the join key, and joins them part by part. Window
+functions with `PARTITION BY` write their rows to temporary files by
+partition and compute a few partitions at a time. A single group larger
+than the memory (`array_agg` of every row), the rows of a single join
+key or window partition that do not fit, joins without an equality and
+windows without `PARTITION BY` do not spill, and a query's result must
+fit: at the limit they fail.
 
 ```
 scratchdb> SET GLOBAL memory_limit = '64MiB';

@@ -37,6 +37,18 @@
 //! `deinit`; frame bounds, trees and per-row lists of one call live until
 //! that call is done; per-batch work lives in arenas reset between
 //! batches.
+//!
+//! Spilling (design D1–D4 of window-spills), when `spilling` is set: once
+//! the rows held (with an estimate of what `finish` needs per row) pass
+//! the budget, the window freezes: it writes every row it holds to one of
+//! `spill.fanout` partitions by the hash of its spill columns (the
+//! `PARTITION BY` columns serving the most calls), frees them, and writes
+//! every later row there too. A partition holds whole window partitions,
+//! so `finish` runs each through a fresh `Window` one level deeper over
+//! the calls those columns serve (which may freeze again); calls they do
+//! not serve run in a second `Window` over the first one's output, and a
+//! last sink puts the result columns back in call order. If every row
+//! held at freezing lands in one partition, the window stays in memory.
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("../types.zig");
@@ -47,6 +59,7 @@ const sort = @import("sort.zig");
 const hash = @import("hash.zig");
 const aggregate = @import("aggregate.zig");
 const eval_mod = @import("eval.zig");
+const spill = @import("spill.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Sink = vector.Sink;
@@ -62,6 +75,15 @@ const Ref = struct { chunk: u32, row: u32 };
 
 /// Row positions are `u32`; one is kept free.
 const max_rows: usize = std.math.maxInt(u32) - 1;
+
+/// What `finish` allocates per row beyond the rows themselves, roughly
+/// (design D1 of window-spills): sorted positions, peer groups and frame
+/// bounds, plus a result value per call.
+const finish_bytes_per_row = 24;
+const finish_bytes_per_call = 16;
+
+/// Tests: how often a window froze.
+pub var test_freezes: usize = 0;
 
 /// Tests only: sliding aggregates without `DISTINCT` recompute every frame
 /// instead of using the segment tree, to compare the two.
@@ -163,6 +185,24 @@ pub const Window = struct {
     batch_arena: std.heap.ArenaAllocator,
     chunks: std.ArrayList([]Vector) = .empty,
     refs: std.ArrayList(Ref) = .empty,
+    /// Null: never spills (design D1 of window-spills).
+    spilling: ?spill.Spilling = null,
+    /// The bytes the window may hold; taken at its first push.
+    budget: ?usize = null,
+    /// The level of partitioning of the spilled rows.
+    depth: u32 = 0,
+    /// Rows written out: every row goes to the partitions.
+    frozen: bool = false,
+    /// No spill columns, or the rows held at a freeze were all of one
+    /// partition: never freezes.
+    unsplittable: bool = false,
+    /// The input columns rows are partitioned by (design D3); null until
+    /// chosen.
+    spill_columns: ?[]const u32 = null,
+    /// Owned by the top-level window, shared with the deeper ones.
+    file: ?*spill.SpillFile = null,
+    owns_file: bool = false,
+    parts: spill.Partitions = .{ .depth = 0 },
 
     pub fn init(gpa: std.mem.Allocator, w: *const bound.Window, text: []const u8, d: *Diagnostic, subqueries: ?eval_mod.Subqueries, tz: types.timezone.Context) Error!Window {
         const input_types = try gpa.alloc(SqlType, w.inputs.len);
@@ -176,6 +216,11 @@ pub const Window = struct {
         w.refs.deinit(w.gpa);
         w.storage.deinit();
         w.batch_arena.deinit();
+        w.parts.deinit(w.gpa);
+        if (w.owns_file) if (w.file) |f| {
+            f.deinit();
+            w.gpa.destroy(f);
+        };
     }
 
     pub fn sink(w: *Window) Sink {
@@ -185,6 +230,14 @@ pub const Window = struct {
     fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
         const w: *Window = @ptrCast(@alignCast(ctx));
         if (batch.len == 0) return .more;
+        if (w.spilling) |*sp| if (w.budget == null) {
+            w.budget = sp.takeBudget();
+        };
+        if (w.frozen) {
+            _ = w.batch_arena.reset(.retain_capacity);
+            try w.spillRows(w.batch_arena.allocator(), batch);
+            return .more;
+        }
         if (w.refs.items.len + batch.len > max_rows) {
             return w.d.fail(.resources, "too many rows for a window function: at most {d}", .{max_rows});
         }
@@ -193,8 +246,187 @@ pub const Window = struct {
         try w.refs.ensureUnusedCapacity(w.gpa, batch.len);
         w.chunks.appendAssumeCapacity(try sort.copyRows(w.storage.allocator(), w.input_types, batch.columns, batch.len, null));
         for (0..batch.len) |i| w.refs.appendAssumeCapacity(.{ .chunk = chunk, .row = @intCast(i) });
+        if (w.budget) |budget| if (!w.unsplittable and w.depth < spill.levels and w.bytesHeld() > budget) try w.freeze();
         // A window needs all of its input.
         return .more;
+    }
+
+    // Spilling -------------------------------------------------------------
+
+    /// The rows held and what `finish` will need for them (design D1 of
+    /// window-spills).
+    fn bytesHeld(w: *const Window) usize {
+        return w.storage.queryCapacity() +
+            w.chunks.capacity * @sizeOf([]Vector) +
+            w.refs.capacity * @sizeOf(Ref) +
+            w.refs.items.len * (finish_bytes_per_row + finish_bytes_per_call * w.window.calls.len);
+    }
+
+    /// The partition columns serving the most calls, fewest columns on a
+    /// tie (design D3); null when no call has `PARTITION BY`.
+    fn chooseColumns(w: *const Window) ?[]const u32 {
+        var best: ?[]const u32 = null;
+        var best_count: usize = 0;
+        for (w.window.calls) |*c| {
+            if (c.partition.len == 0) continue;
+            var count: usize = 0;
+            for (w.window.calls) |*o| {
+                if (covers(c.partition, o.partition)) count += 1;
+            }
+            if (count > best_count or (count == best_count and c.partition.len < best.?.len)) {
+                best = c.partition;
+                best_count = count;
+            }
+        }
+        return best;
+    }
+
+    /// Per row of `batch`, the hash of its spill columns, into `hashes`.
+    fn hashRows(w: *const Window, a: std.mem.Allocator, batch: *const Batch, hashes: []u64) error{OutOfMemory}!void {
+        const cols = w.spill_columns.?;
+        const keys = try a.alloc(Vector, cols.len);
+        for (keys, cols) |*k, c| k.* = batch.columns[c];
+        for (hashes, 0..) |*h, i| h.* = hash.hashRow(keys, @intCast(i));
+    }
+
+    /// Writes every row of `batch` to its partition.
+    fn spillRows(w: *Window, a: std.mem.Allocator, batch: *const Batch) Error!void {
+        const hashes = try a.alloc(u64, batch.len);
+        try w.hashRows(a, batch, hashes);
+        const rows = try a.alloc(u16, batch.len);
+        for (rows, 0..) |*r, i| r.* = @intCast(i);
+        if (w.file == null) {
+            const f = try w.gpa.create(spill.SpillFile);
+            f.* = .init(w.gpa, w.spilling.?);
+            w.file = f;
+            w.owns_file = true;
+        }
+        w.parts.depth = w.depth;
+        try w.parts.add(w.file.?, a, batch.columns, rows, hashes);
+    }
+
+    /// The rows are beyond the budget (design D1): writes them all to the
+    /// partitions and frees them, unless every row is of one partition.
+    fn freeze(w: *Window) Error!void {
+        if (w.spill_columns == null) w.spill_columns = w.chooseColumns() orelse {
+            w.unsplittable = true;
+            return;
+        };
+        var arena = std.heap.ArenaAllocator.init(w.gpa);
+        defer arena.deinit();
+        // Chunks hold rows 0..n-1 in order of `refs`.
+        const lens = try w.gpa.alloc(u32, w.chunks.items.len);
+        defer w.gpa.free(lens);
+        @memset(lens, 0);
+        for (w.refs.items) |r| lens[r.chunk] += 1;
+        var first: ?usize = null;
+        var spread = false;
+        check: for (w.chunks.items, lens) |chunk, len| {
+            _ = arena.reset(.retain_capacity);
+            const batch: Batch = .{ .len = len, .columns = chunk };
+            const hashes = try arena.allocator().alloc(u64, len);
+            try w.hashRows(arena.allocator(), &batch, hashes);
+            for (hashes) |h| {
+                const p = spill.partitionOf(h, w.depth);
+                if (first == null) first = p else if (first.? != p) {
+                    spread = true;
+                    break :check;
+                }
+            }
+        }
+        if (!spread) {
+            w.unsplittable = true;
+            return;
+        }
+        for (w.chunks.items, lens) |chunk, len| {
+            _ = arena.reset(.retain_capacity);
+            const batch: Batch = .{ .len = len, .columns = chunk };
+            try w.spillRows(arena.allocator(), &batch);
+        }
+        w.storage.deinit();
+        w.storage = .init(w.gpa);
+        w.chunks.clearAndFree(w.gpa);
+        w.refs.clearAndFree(w.gpa);
+        w.frozen = true;
+        if (builtin.is_test) test_freezes += 1;
+    }
+
+    /// Computes the spilled rows partition by partition (design D2, D3).
+    fn drain(w: *Window, downstream: Sink) Error!void {
+        const gpa = w.gpa;
+        const calls = w.window.calls;
+        const cols = w.spill_columns.?;
+        const width: u32 = @intCast(w.input_types.len);
+        var plans = std.heap.ArenaAllocator.init(gpa);
+        defer plans.deinit();
+        const pa = plans.allocator();
+        // The calls the spill columns serve, and the others.
+        var served: std.ArrayList(bound.WindowCall) = .empty;
+        var rest: std.ArrayList(bound.WindowCall) = .empty;
+        // Per call: its result column in the last stage's output.
+        const place = try pa.alloc(u32, calls.len);
+        for (calls) |c| {
+            if (covers(cols, c.partition)) try served.append(pa, c) else try rest.append(pa, c);
+        }
+        var si: u32 = 0;
+        var ri: u32 = 0;
+        for (calls, place) |c, *p| {
+            if (covers(cols, c.partition)) {
+                p.* = width + si;
+                si += 1;
+            } else {
+                p.* = width + @as(u32, @intCast(served.items.len)) + ri;
+                ri += 1;
+            }
+        }
+        const first_plan = try pa.create(bound.Window);
+        first_plan.* = .{ .inputs = w.window.inputs, .calls = served.items };
+
+        var watch: Watch = .{ .downstream = downstream };
+        var next: ?Window = null;
+        defer if (next) |*n| n.deinit();
+        var permute: Permute = undefined;
+        var into = watch.sink();
+        if (rest.items.len > 0) {
+            // The second stage: its inputs are the first stage's columns.
+            const inputs = try pa.alloc(*const bound.Expr, width + served.items.len);
+            @memcpy(inputs[0..width], w.window.inputs);
+            for (inputs[width..], served.items, width..) |*e, c, i| {
+                const x = try pa.create(bound.Expr);
+                x.* = .{ .type = c.type, .span = c.span, .kind = .{ .column = @intCast(i) } };
+                e.* = x;
+            }
+            const next_plan = try pa.create(bound.Window);
+            next_plan.* = .{ .inputs = inputs, .calls = rest.items };
+            next = try Window.init(gpa, next_plan, w.text, w.d, w.subqueries, w.tz);
+            next.?.spilling = w.spilling;
+            const map = try pa.alloc(u32, width + calls.len);
+            for (map[0..width], 0..) |*m, i| m.* = @intCast(i);
+            @memcpy(map[width..], place);
+            permute = .{ .downstream = watch.sink(), .map = map, .columns = try pa.alloc(Vector, map.len) };
+            into = next.?.sink();
+        }
+
+        var chunk_arena = std.heap.ArenaAllocator.init(gpa);
+        defer chunk_arena.deinit();
+        for (&w.parts.lists) |*list| {
+            defer list.clearAndFree(gpa);
+            if (watch.stopped or list.items.len == 0) continue;
+            var sub = try Window.init(gpa, first_plan, w.text, w.d, w.subqueries, w.tz);
+            defer sub.deinit();
+            sub.spilling = w.spilling;
+            sub.budget = w.budget;
+            sub.depth = w.depth + 1;
+            sub.file = w.file;
+            sub.spill_columns = cols;
+            for (list.items) |c| {
+                _ = chunk_arena.reset(.retain_capacity);
+                const batch = try w.file.?.read(chunk_arena.allocator(), c, w.input_types);
+                _ = try sub.sink().send(&batch);
+            }
+            try sub.finish(into);
+        }
+        if (next) |*n| if (!watch.stopped) try n.finish(permute.sink());
     }
 
     fn column(w: *const Window, r: Ref, c: u32) *const Vector {
@@ -209,6 +441,7 @@ pub const Window = struct {
 
     /// Computes every call and pushes the rows downstream (design D5).
     pub fn finish(w: *Window, downstream: Sink) Error!void {
+        if (w.frozen) return w.drain(downstream);
         const n: u32 = @intCast(w.refs.items.len);
         if (n == 0) return;
         const calls = w.window.calls;
@@ -881,6 +1114,52 @@ pub const Window = struct {
             if (try downstream.send(&batch) == .stop) return;
             start += slice.len;
         }
+    }
+};
+
+/// Whether every column of `cols` is one of `of`: partitions by `of` lie
+/// within partitions by `cols` (design D3 of window-spills).
+fn covers(cols: []const u32, of: []const u32) bool {
+    if (cols.len == 0) return false;
+    for (cols) |c| {
+        if (std.mem.indexOfScalar(u32, of, c) == null) return false;
+    }
+    return true;
+}
+
+/// Passes batches on and remembers a `stop`.
+const Watch = struct {
+    downstream: Sink,
+    stopped: bool = false,
+
+    fn sink(x: *Watch) Sink {
+        return .{ .ctx = x, .push = push };
+    }
+
+    fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
+        const x: *Watch = @ptrCast(@alignCast(ctx));
+        const flow = try x.downstream.send(batch);
+        if (flow == .stop) x.stopped = true;
+        return flow;
+    }
+};
+
+/// Passes batches on with their columns in the order `map` names
+/// (design D3 of window-spills).
+const Permute = struct {
+    downstream: Sink,
+    map: []const u32,
+    columns: []Vector,
+
+    fn sink(x: *Permute) Sink {
+        return .{ .ctx = x, .push = push };
+    }
+
+    fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
+        const x: *Permute = @ptrCast(@alignCast(ctx));
+        for (x.columns, x.map) |*c, m| c.* = batch.columns[m];
+        const out: Batch = .{ .len = batch.len, .columns = x.columns };
+        return x.downstream.send(&out);
     }
 };
 
