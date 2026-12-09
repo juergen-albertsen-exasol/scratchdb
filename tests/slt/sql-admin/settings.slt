@@ -105,6 +105,7 @@ SHOW ALL
 checkpoint_threshold 16.0 MiB default
 config_file NULL default
 data_dir NULL default
+max_temp_directory_size 90% of available disk space default
 memory_limit 1.0 GiB SET GLOBAL
 temp_directory /var/tmp/spill SET GLOBAL
 TimeZone Asia/Tokyo SET
@@ -128,6 +129,7 @@ SELECT name, value, scope, source FROM information_schema.settings WHERE name NO
 checkpoint_threshold 1.0 KiB global SET GLOBAL
 config_file NULL bootstrap default
 data_dir NULL bootstrap default
+max_temp_directory_size 90% of available disk space global default
 TimeZone UTC session default
 
 query T

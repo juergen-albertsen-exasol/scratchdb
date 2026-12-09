@@ -276,7 +276,7 @@ src/types/            # SQL types (interned list types), decimal arithmetic, dat
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
 src/parquet/          # Parquet reader and writer: Thrift compact protocol (read and write), metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW, the deprecated LZ4, Brotli with its embedded dictionary), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels), the writer of `COPY TO` (`PLAIN` pages, Snappy encoder, statistics) (imports: types)
 src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, table metadata, commits that create the next metadata file atomically (imports: types, parquet)
-src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically (imports: types)
+src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically, free disk space (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
 src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort (spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
@@ -1703,6 +1703,21 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    results, fed by the first stage and spilling by its own choice, and
    `Permute` puts its output columns back in call order; `Watch` ends the
    partitions on a `stop`. Stage plans live in an arena of `drain`.
+26. Temporary file cap (`memory-management`, change `temp-file-cap`):
+   the global setting `max_temp_directory_size` (`settings.TempCap`:
+   bytes, or a percentage; default `90%`, shown as `90% of available
+   disk space`, saved as `<bytes>` or `<n>%`) reaches `exec` through
+   `spillOf` as `spill.Spill.cap`, with `usage` pointing to
+   `Database.temp_bytes` (atomic, all sessions). Temporary files are
+   made with `TempFile.open`, which takes both and resolves a percentage
+   into `limit` once (`fs.disk_space.available` on the open file, plus
+   the counter; unsupported platforms: no limit). `grow(end)` after
+   every write (the sort's runs and merged runs, `Partitions.add`)
+   counts the growth and fails with `resources` beyond `limit`;
+   `truncate` and `close` uncount, so a failing statement frees its
+   share as its operators deinit. `spill.formatBytes` copies
+   `settings.formatSize` for the message (`exec` cannot import
+   `session`).
 
 Pitfalls:
 

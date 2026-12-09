@@ -76,6 +76,9 @@ pub const Database = struct {
     /// point to.
     globals_temp_directory: ?[]u8 = null,
     file_temp_directory: ?[]u8 = null,
+    /// The bytes the temporary files of every statement hold (design D2
+    /// of temp-file-cap).
+    temp_bytes: std.atomic.Value(u64) = .init(0),
     /// The main catalog `scratchdb` (design D5 of attach): its last
     /// committed snapshot (design D1 of transactions; schemas with their
     /// tables and views, through the accounting allocator; shared by all
@@ -585,7 +588,11 @@ fn spillOf(db: *Database, a: std.mem.Allocator, own: *const settings.Settings) e
     if (db.accounting.limit.load(.monotonic) == AccountingAllocator.no_limit) return null;
     const dir = try db.view(own).tempDirectory(a);
     if (dir.len == 0) return null;
-    return .{ .dir = dir, .gauge = .{ .ctx = db, .available = Database.available, .refused = Database.refused } };
+    const cap: exec.spill.Cap = switch (db.view(own).maxTempDirectorySize()) {
+        .bytes => |n| .{ .bytes = n },
+        .percent => |p| .{ .percent = p },
+    };
+    return .{ .dir = dir, .gauge = .{ .ctx = db, .available = Database.available, .refused = Database.refused }, .usage = &db.temp_bytes, .cap = cap };
 }
 
 /// The memory limit refused an allocation (design D2 of memory-limit):

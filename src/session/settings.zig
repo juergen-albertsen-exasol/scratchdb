@@ -30,12 +30,13 @@ pub const Setting = enum {
     checkpoint_threshold,
     config_file,
     data_dir,
+    max_temp_directory_size,
     memory_limit,
     temp_directory,
     time_zone,
 
     /// Every setting, ordered by name ignoring case (`SHOW ALL`).
-    pub const all = [_]Setting{ .checkpoint_threshold, .config_file, .data_dir, .memory_limit, .temp_directory, .time_zone };
+    pub const all = [_]Setting{ .checkpoint_threshold, .config_file, .data_dir, .max_temp_directory_size, .memory_limit, .temp_directory, .time_zone };
 
     /// The name `SHOW` and messages use.
     pub fn name(s: Setting) []const u8 {
@@ -44,6 +45,7 @@ pub const Setting = enum {
             .data_dir => "data_dir",
             .config_file => "config_file",
             .checkpoint_threshold => "checkpoint_threshold",
+            .max_temp_directory_size => "max_temp_directory_size",
             .memory_limit => "memory_limit",
             .temp_directory => "temp_directory",
         };
@@ -51,14 +53,14 @@ pub const Setting = enum {
 
     /// Whether its value is a size (`parseSize`).
     pub fn isSize(s: Setting) bool {
-        return s == .checkpoint_threshold or s == .memory_limit;
+        return s == .checkpoint_threshold or s == .memory_limit or s == .max_temp_directory_size;
     }
 
     pub fn scope(s: Setting) Scope {
         return switch (s) {
             .time_zone => .session,
             .data_dir, .config_file => .bootstrap,
-            .checkpoint_threshold, .memory_limit, .temp_directory => .global,
+            .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => .global,
         };
     }
 
@@ -69,7 +71,8 @@ pub const Setting = enum {
             .config_file => "The config file read when the database was opened, or NULL (--config)",
             .checkpoint_threshold => "The size of the write-ahead log at which a commit is followed by a checkpoint",
             .memory_limit => "The most memory the database holds for tables, statements and results",
-            .temp_directory => "The directory of temporary files, written when a sort spills; '' turns spilling off",
+            .temp_directory => "The directory of temporary files, written when a query spills; '' turns spilling off",
+            .max_temp_directory_size => "The most bytes the temporary files of all statements hold together: a size, or a percentage of the disk space available to them",
         };
     }
 
@@ -100,10 +103,22 @@ pub fn findOrFail(text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!Se
 pub const Value = union(enum) {
     zone: Zone,
     size: u64,
+    /// `max_temp_directory_size` (design D1 of temp-file-cap).
+    cap: TempCap,
     /// An absolute path, or `''`; allocated by whoever parsed it (the
     /// database keeps its own copy).
     path: []const u8,
 };
+
+/// `max_temp_directory_size`: bytes, or a percentage of the disk space
+/// available to temporary files (design D1 of temp-file-cap).
+pub const TempCap = union(enum) {
+    bytes: u64,
+    percent: f64,
+};
+
+/// The default `max_temp_directory_size`, as DuckDB's.
+pub const default_temp_cap: TempCap = .{ .percent = 90 };
 
 /// The values a session set for itself (`SET`); null: none.
 pub const Settings = struct {
@@ -118,6 +133,7 @@ pub const Globals = struct {
     memory_limit: ?u64 = null,
     /// Not owned: the database keeps the copy it points to.
     temp_directory: ?[]const u8 = null,
+    max_temp_directory_size: ?TempCap = null,
 
     /// Sets (or, for null, drops) the value of a session or global setting.
     /// A path is not copied.
@@ -127,6 +143,7 @@ pub const Globals = struct {
             .checkpoint_threshold => g.checkpoint_threshold = if (v) |x| x.size else null,
             .memory_limit => g.memory_limit = if (v) |x| x.size else null,
             .temp_directory => g.temp_directory = if (v) |x| x.path else null,
+            .max_temp_directory_size => g.max_temp_directory_size = if (v) |x| x.cap else null,
             .data_dir, .config_file => {},
         }
     }
@@ -137,6 +154,7 @@ pub const Globals = struct {
             .checkpoint_threshold => g.checkpoint_threshold != null,
             .memory_limit => g.memory_limit != null,
             .temp_directory => g.temp_directory != null,
+            .max_temp_directory_size => g.max_temp_directory_size != null,
             .data_dir, .config_file => false,
         };
     }
@@ -222,6 +240,10 @@ pub const View = struct {
         return v.globals.memory_limit orelse v.file.memory_limit orelse v.defaults.memory_limit orelse no_memory_limit;
     }
 
+    pub fn maxTempDirectorySize(v: View) TempCap {
+        return v.globals.max_temp_directory_size orelse v.file.max_temp_directory_size orelse default_temp_cap;
+    }
+
     /// The temporary directory, in `a` when it is the data directory's
     /// `tmp`; `''`: spilling is off.
     pub fn tempDirectory(v: View, a: std.mem.Allocator) error{OutOfMemory}![]const u8 {
@@ -239,6 +261,10 @@ pub const View = struct {
             .checkpoint_threshold => try formatSize(a, v.checkpointThreshold()),
             .memory_limit => try formatSize(a, v.memoryLimit()),
             .temp_directory => try a.dupe(u8, try v.tempDirectory(a)),
+            .max_temp_directory_size => switch (v.maxTempDirectorySize()) {
+                .bytes => |n| try formatSize(a, n),
+                .percent => |p| try std.fmt.allocPrint(a, "{d}% of available disk space", .{p}),
+            },
         };
     }
 
@@ -253,7 +279,7 @@ pub const View = struct {
             .data_dir => if (v.data_dir == null) .default else v.data_dir_source,
             .config_file => if (v.config_file == null) .default else v.config_source,
             .time_zone => if (v.own.time_zone != null) .set else v.globalSource(s),
-            .checkpoint_threshold, .memory_limit, .temp_directory => v.globalSource(s),
+            .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => v.globalSource(s),
         };
     }
 
@@ -299,7 +325,7 @@ pub fn set(a: std.mem.Allocator, p: Parsing, own: *Settings, statement: ast.Set,
     if (statement.global) return .{ .setting = s, .value = v, .text = if (v) |x| try canonical(a, x) else null };
     switch (s) {
         .time_zone => own.time_zone = if (v) |x| x.zone else null,
-        .data_dir, .config_file, .checkpoint_threshold, .memory_limit, .temp_directory => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
+        .data_dir, .config_file, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
 }
@@ -315,7 +341,7 @@ pub fn reset(own: *Settings, statement: ast.SettingName, d: *Diagnostic) error{ 
     if (statement.global) return .{ .setting = s, .value = null, .text = null };
     switch (s) {
         .time_zone => own.time_zone = null,
-        .data_dir, .config_file, .checkpoint_threshold, .memory_limit, .temp_directory => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
+        .data_dir, .config_file, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
 }
@@ -347,6 +373,7 @@ pub fn parseText(p: Parsing, s: Setting, text: []const u8, d: *Diagnostic) error
         .checkpoint_threshold => .{ .size = parseSize(text) orelse return invalidSize(s, text, d) },
         .memory_limit => .{ .size = try parseMemoryLimit(p.total_memory, text, d) },
         .temp_directory => .{ .path = try parsePath(p, text, d) },
+        .max_temp_directory_size => .{ .cap = try parseTempCap(text, d) },
         .data_dir, .config_file => readOnly(s, d),
     };
 }
@@ -390,11 +417,30 @@ fn parseMemoryLimit(total: ?u64, text: []const u8, d: *Diagnostic) error{ Sql, O
     return bytes;
 }
 
+/// A cap on temporary files (design D1 of temp-file-cap): a size, `0`
+/// included, or a percentage greater than 0 and at most 100.
+fn parseTempCap(text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!TempCap {
+    const s: Setting = .max_temp_directory_size;
+    const t = std.mem.trim(u8, text, " ");
+    if (std.mem.endsWith(u8, t, "%")) {
+        const number = std.mem.trim(u8, t[0 .. t.len - 1], " ");
+        if (number.len == 0 or !std.ascii.isDigit(number[0])) return invalidSize(s, text, d);
+        const percent = std.fmt.parseFloat(f64, number) catch return invalidSize(s, text, d);
+        if (!(percent > 0 and percent <= 100)) return d.failHint(.type, "invalid value for {s}: \"{s}\"", .{ s.name(), text }, "a percentage greater than 0 and at most 100", .{});
+        return .{ .percent = percent };
+    }
+    return .{ .bytes = parseSize(t) orelse return invalidSize(s, text, d) };
+}
+
 /// The text `parseText` reads back as `v`.
 fn canonical(a: std.mem.Allocator, v: Value) error{OutOfMemory}![]const u8 {
     return switch (v) {
         .zone => |z| zoneText(a, z),
         .size => |n| std.fmt.allocPrint(a, "{d}", .{n}),
+        .cap => |c| switch (c) {
+            .bytes => |n| std.fmt.allocPrint(a, "{d}", .{n}),
+            .percent => |p| std.fmt.allocPrint(a, "{d}%", .{p}),
+        },
         .path => |t| a.dupe(u8, t),
     };
 }
@@ -516,4 +562,22 @@ test "sizes" {
     try testing.expectEqualStrings("1023 bytes", try formatSize(a, 1023));
     try testing.expectEqualStrings("1.0 KiB", try formatSize(a, 1024));
     try testing.expectEqualStrings("7.9 EiB", try formatSize(a, std.math.maxInt(i64)));
+}
+
+test "max_temp_directory_size: sizes, zero and percentages; shown as DuckDB does" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    try testing.expectEqual(TempCap{ .bytes = 1 << 20 }, try parseTempCap("1MiB", &d));
+    try testing.expectEqual(TempCap{ .bytes = 0 }, try parseTempCap("0", &d));
+    try testing.expectEqual(TempCap{ .percent = 12.5 }, try parseTempCap(" 12.5 % ", &d));
+    for ([_][]const u8{ "lots", "0%", "101%", "-1", "%", "-5%" }) |bad| {
+        try testing.expectError(error.Sql, parseTempCap(bad, &d));
+        try testing.expectEqual(types.Category.type, d.category);
+        try testing.expect(std.mem.indexOf(u8, d.message, "max_temp_directory_size") != null);
+    }
+    try testing.expectEqualStrings("50%", try canonical(a, .{ .cap = .{ .percent = 50 } }));
+    try testing.expectEqualStrings("12.5%", try canonical(a, .{ .cap = .{ .percent = 12.5 } }));
+    try testing.expectEqualStrings("1048576", try canonical(a, .{ .cap = .{ .bytes = 1 << 20 } }));
 }

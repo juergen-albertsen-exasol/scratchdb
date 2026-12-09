@@ -511,16 +511,17 @@ scratchdb> SET GLOBAL TimeZone = 'Europe/Berlin';
 scratchdb> SET GLOBAL checkpoint_threshold = '64MiB';
 scratchdb> SET TimeZone = 'Asia/Tokyo';
 scratchdb> SHOW ALL;
-+----------------------+------------------+--------------+
-| name                 | value            | source       |
-+----------------------+------------------+--------------+
-| checkpoint_threshold | 64.0 MiB         | SET GLOBAL   |
-| config_file          | NULL             | default      |
-| data_dir             | /var/lib/sdb     | command line |
-| memory_limit         | 38.4 GiB         | default      |
-| temp_directory       | /var/lib/sdb/tmp | default      |
-| TimeZone             | Asia/Tokyo       | SET          |
-+----------------------+------------------+--------------+
++-------------------------+-----------------------------+--------------+
+| name                    | value                       | source       |
++-------------------------+-----------------------------+--------------+
+| checkpoint_threshold    | 64.0 MiB                    | SET GLOBAL   |
+| config_file             | NULL                        | default      |
+| data_dir                | /var/lib/sdb                | command line |
+| max_temp_directory_size | 90% of available disk space | default      |
+| memory_limit            | 38.4 GiB                    | default      |
+| temp_directory          | /var/lib/sdb/tmp            | default      |
+| TimeZone                | Asia/Tokyo                  | SET          |
++-------------------------+-----------------------------+--------------+
 ```
 
 `memory_limit` bounds the memory the database holds: table data, running
@@ -575,7 +576,11 @@ directory, or the operating system's temporary directory (`TMPDIR`, else
 `/tmp`) for a database in memory. The directory is created when first
 needed; the files have no names there and are gone when the statement
 ends, also after a crash. `SET GLOBAL temp_directory = ''` turns
-spilling off.
+spilling off. `max_temp_directory_size` caps what the temporary files of
+all statements hold together: a size (`'10GiB'`, `0` for nothing) or a
+percentage of the disk space available to them, by default `90%`, as in
+DuckDB. A query whose spill would pass it fails with `Error [resources]:
+temporary files exceed max_temp_directory_size`, and its files are gone.
 
 ```
 scratchdb> SET GLOBAL memory_limit = '16MiB';
@@ -614,16 +619,17 @@ memory_limit = "8GiB"
 
 ```
 $ scratchdb --config /srv/scratchdb.toml -c "SHOW ALL"
-+----------------------+---------------------+--------------+
-| name                 | value               | source       |
-+----------------------+---------------------+--------------+
-| checkpoint_threshold | 64.0 MiB            | config file  |
-| config_file          | /srv/scratchdb.toml | command line |
-| data_dir             | /srv/sales-db       | config file  |
-| memory_limit         | 8.0 GiB             | config file  |
-| temp_directory       | /srv/sales-db/tmp   | default      |
-| TimeZone             | Europe/Berlin       | config file  |
-+----------------------+---------------------+--------------+
++-------------------------+-----------------------------+--------------+
+| name                    | value                       | source       |
++-------------------------+-----------------------------+--------------+
+| checkpoint_threshold    | 64.0 MiB                    | config file  |
+| config_file             | /srv/scratchdb.toml         | command line |
+| data_dir                | /srv/sales-db               | config file  |
+| max_temp_directory_size | 90% of available disk space | default      |
+| memory_limit            | 8.0 GiB                     | config file  |
+| temp_directory          | /srv/sales-db/tmp           | default      |
+| TimeZone                | Europe/Berlin               | config file  |
++-------------------------+-----------------------------+--------------+
 $ echo 'checkpoint_treshold = "1GB"' >> /srv/scratchdb.toml
 $ scratchdb --config /srv/scratchdb.toml -c "SELECT 1"
 Error [binding]: /srv/scratchdb.toml:6: unknown setting "checkpoint_treshold"

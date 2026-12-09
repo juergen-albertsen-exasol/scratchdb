@@ -102,7 +102,7 @@ pub fn apply(a: std.mem.Allocator, parsing: settings.Parsing, shown: []const u8,
                 };
                 loaded.values.put(s, v);
             },
-            .time_zone, .checkpoint_threshold, .memory_limit => {
+            .time_zone, .checkpoint_threshold, .memory_limit, .max_temp_directory_size => {
                 const value_text: []const u8 = switch (e.value) {
                     .string => |t| t,
                     .integer => |n| if (s.isSize()) try std.fmt.allocPrint(a, "{d}", .{n}) else return notString(s, shown, e.line, d),

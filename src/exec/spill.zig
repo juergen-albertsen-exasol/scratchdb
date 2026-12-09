@@ -12,8 +12,15 @@
 //! the rows they cannot keep into `fanout` partitions by four bits of the
 //! rows' hash, one `SpillFile` per operator, chunks of every partition
 //! appended to it; `Counter` measures what an operator allocates.
+//!
+//! The cap (design D2–D4 of temp-file-cap): a `TempFile` opened for a
+//! `Spill` counts the bytes it grows by in the database's counter
+//! (`Spill.usage`) and fails with `resources` when the counter passes its
+//! limit (`Spill.cap`, a percentage resolved against the free disk space
+//! when the file is created); `truncate` and `close` give the bytes back.
 const std = @import("std");
 const types = @import("../types.zig");
+const fs = @import("../fs.zig");
 const vector = @import("vector.zig");
 const encoding = @import("encoding.zig");
 const eval = @import("eval.zig");
@@ -32,12 +39,23 @@ pub const Gauge = struct {
     refused: *const fn (ctx: *anyopaque) bool,
 };
 
+/// `max_temp_directory_size` (design D1 of temp-file-cap): bytes, or a
+/// percentage of the disk space available to temporary files.
+pub const Cap = union(enum) {
+    bytes: u64,
+    percent: f64,
+};
+
 /// Spilling, when the session allows it: a limit is set and
 /// `temp_directory` is not `''`.
 pub const Spill = struct {
     /// The temporary directory, absolute.
     dir: []const u8,
     gauge: Gauge,
+    /// The bytes the database's temporary files hold; null: not counted
+    /// (tests).
+    usage: ?*std.atomic.Value(u64) = null,
+    cap: Cap = .{ .percent = 90 },
 };
 
 /// The buffer of a reader or writer of a temporary file.
@@ -138,7 +156,7 @@ pub const Partitions = struct {
             sels[k][filled[k]] = r;
             filled[k] += 1;
         }
-        if (f.file == null) f.file = try TempFile.create(f.sp.io, f.sp.spill.dir, f.sp.d);
+        if (f.file == null) f.file = try TempFile.open(f.sp.io, f.sp.spill, f.sp.d);
         if (f.write_buffer.len == 0) f.write_buffer = try f.gpa.alloc(u8, buffer_size);
         var w = f.file.?.writer(f.write_buffer, f.end);
         var at = f.end;
@@ -154,6 +172,7 @@ pub const Partitions = struct {
         }
         w.interface.flush() catch |err| return writeFailed(f, &w, err);
         f.end = at;
+        try f.file.?.grow(at, f.sp.d);
     }
 };
 
@@ -215,6 +234,48 @@ pub const Counter = struct {
 pub const TempFile = struct {
     file: std.Io.File,
     io: std.Io,
+    /// The database's counter (design D2 of temp-file-cap); null: none.
+    usage: ?*std.atomic.Value(u64) = null,
+    /// The bytes this file has added to `usage`.
+    counted: u64 = 0,
+    /// The most bytes all temporary files may hold together.
+    limit: u64 = std.math.maxInt(u64),
+
+    /// A file in `sp.dir` that counts its bytes against `sp.cap`; a
+    /// percentage is resolved now (design D3 of temp-file-cap).
+    pub fn open(io: std.Io, sp: Spill, d: *Diagnostic) error{ Sql, OutOfMemory }!TempFile {
+        var t = try create(io, sp.dir, d);
+        const usage = sp.usage orelse return t;
+        t.usage = usage;
+        t.limit = switch (sp.cap) {
+            .bytes => |b| b,
+            .percent => |p| blk: {
+                const free = fs.disk_space.available(t.file) catch break :blk std.math.maxInt(u64);
+                const base: f64 = @floatFromInt(free +| usage.load(.monotonic));
+                break :blk @intFromFloat(@min(@floor(base * p / 100), 1.8e19));
+            },
+        };
+        return t;
+    }
+
+    /// The file now ends at `end`: counts what it grew by, and fails when
+    /// all temporary files together pass the limit (design D2, D4).
+    pub fn grow(t: *TempFile, end: u64, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+        const usage = t.usage orelse return;
+        if (end <= t.counted) return;
+        const delta = end - t.counted;
+        t.counted = end;
+        const total = usage.fetchAdd(delta, .monotonic) + delta;
+        if (total <= t.limit) return;
+        var buf: [32]u8 = undefined;
+        return d.failHint(.resources, "temporary files exceed max_temp_directory_size ({s})", .{formatBytes(&buf, t.limit)}, "SET GLOBAL max_temp_directory_size = '<size>' raises it; temporary files are written when a query spills", .{});
+    }
+
+    /// Gives back what the file counted.
+    fn uncount(t: *TempFile) void {
+        if (t.usage) |u| _ = u.fetchSub(t.counted, .monotonic);
+        t.counted = 0;
+    }
 
     /// Creates the directory `dir` if needed and a file in it whose name
     /// is gone when this returns. Failures are `io`, naming `dir`.
@@ -240,6 +301,7 @@ pub const TempFile = struct {
     }
 
     pub fn close(t: *TempFile) void {
+        t.uncount();
         t.file.close(t.io);
         t.* = undefined;
     }
@@ -261,8 +323,24 @@ pub const TempFile = struct {
     /// Empties the file for reuse.
     pub fn truncate(t: *TempFile, dir: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
         t.file.setLength(t.io, 0) catch |err| return fail(d, dir, err);
+        t.uncount();
     }
 };
+
+/// `bytes` as `memory_limit` shows sizes (`16.0 MiB`; the algorithm of
+/// `session.settings.formatSize`), in `buf`.
+pub fn formatBytes(buf: *[32]u8, bytes: u64) []const u8 {
+    if (bytes < 1024) return std.fmt.bufPrint(buf, "{d} bytes", .{bytes}) catch buf[0..0];
+    const names = [_][]const u8{ "KiB", "MiB", "GiB", "TiB", "PiB", "EiB" };
+    var unit: usize = 0;
+    var div: u64 = 1024;
+    while (unit + 1 < names.len and bytes / div >= 1024) {
+        div *= 1024;
+        unit += 1;
+    }
+    const tenths = (@as(u128, bytes) * 10 + 9) / div;
+    return std.fmt.bufPrint(buf, "{d}.{d} {s}", .{ tenths / 10, tenths % 10, names[unit] }) catch buf[0..0];
+}
 
 /// Creates the directory `path` and its missing parents. Unlike
 /// `std.Io.Dir.createDirPath`, an existing part may be a symbolic link to
@@ -446,4 +524,51 @@ test "partitions: rows go to the partition of their hash and are read back" {
         }
         try testing.expectEqual(n - 1, seen);
     }
+}
+
+test "the cap: growth, truncation and closing are counted; beyond the limit fails" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    var dummy: u8 = 0;
+    const Gauge0 = struct {
+        fn available(_: *anyopaque) usize {
+            return 0;
+        }
+        fn refused(_: *anyopaque) bool {
+            return false;
+        }
+    };
+    var usage: std.atomic.Value(u64) = .init(100);
+    var sp: Spill = .{ .dir = try testPath(a, &tmp, "spill"), .gauge = .{ .ctx = &dummy, .available = Gauge0.available, .refused = Gauge0.refused }, .usage = &usage, .cap = .{ .bytes = 1000 } };
+    var f = try TempFile.open(testing.io, sp, &d);
+    try f.grow(400, &d);
+    try f.grow(300, &d);
+    try testing.expectEqual(500, usage.load(.monotonic));
+    var g = try TempFile.open(testing.io, sp, &d);
+    try g.grow(500, &d);
+    try testing.expectEqual(1000, usage.load(.monotonic));
+    try testing.expectError(error.Sql, g.grow(501, &d));
+    try testing.expectEqual(types.Category.resources, d.category);
+    try testing.expect(std.mem.indexOf(u8, d.message, "max_temp_directory_size (1000 bytes)") != null);
+    g.close();
+    try testing.expectEqual(500, usage.load(.monotonic));
+    try f.truncate(sp.dir, &d);
+    try testing.expectEqual(100, usage.load(.monotonic));
+    try f.grow(10, &d);
+    f.close();
+    try testing.expectEqual(100, usage.load(.monotonic));
+    // A percentage: of the free space plus what is counted.
+    sp.cap = .{ .percent = 50 };
+    var h = try TempFile.open(testing.io, sp, &d);
+    defer h.close();
+    if (fs.disk_space.available(h.file)) |free| {
+        try testing.expect(h.limit <= (free + 100) / 2 + 1 and h.limit + (1 << 30) >= (free + 100) / 2);
+    } else |_| try testing.expectEqual(std.math.maxInt(u64), h.limit);
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("16.0 MiB", formatBytes(&buf, 16 << 20));
+    try testing.expectEqualStrings("953.6 MiB", formatBytes(&buf, 1_000_000_000));
 }

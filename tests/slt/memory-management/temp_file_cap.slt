@@ -1,0 +1,104 @@
+# spec: openspec/specs/memory-management/spec.md — Cap on temporary files
+# (Counting per file, truncation and closing: Zig tests in
+# src/exec/spill.zig; parsing: src/session/settings.zig.)
+
+# Scenario: Default
+query TT
+SHOW max_temp_directory_size
+----
+max_temp_directory_size 90% of available disk space
+
+# Scenario: Set, shown and reset
+statement ok
+SET GLOBAL max_temp_directory_size = '1MiB'
+
+query TT
+SHOW max_temp_directory_size
+----
+max_temp_directory_size 1.0 MiB
+
+statement ok
+SET GLOBAL max_temp_directory_size = 2097152
+
+query T
+SELECT current_setting('max_temp_directory_size')
+----
+2.0 MiB
+
+statement ok
+SET GLOBAL max_temp_directory_size = '50%'
+
+query T
+SELECT current_setting('max_temp_directory_size')
+----
+50% of available disk space
+
+statement ok
+RESET GLOBAL max_temp_directory_size
+
+query T
+SELECT current_setting('max_temp_directory_size')
+----
+90% of available disk space
+
+# Scenario: Invalid values
+statement error Error \[type\]: .*max_temp_directory_size
+SET GLOBAL max_temp_directory_size = 'lots'
+
+statement error Error \[type\]: .*max_temp_directory_size
+SET GLOBAL max_temp_directory_size = '0%'
+
+statement error Error \[type\]: .*max_temp_directory_size
+SET GLOBAL max_temp_directory_size = '101%'
+
+statement error Error \[type\]: .*max_temp_directory_size
+SET GLOBAL max_temp_directory_size = -1
+
+# Scenario: A spill beyond the cap fails
+statement ok
+SET GLOBAL memory_limit = '8MiB'
+
+statement ok
+SET GLOBAL max_temp_directory_size = '1MiB'
+
+query error Error \[resources\]: temporary files exceed max_temp_directory_size
+SELECT generate_series FROM generate_series(1, 2000000) ORDER BY generate_series DESC LIMIT 1 OFFSET 1999999
+
+query error Error \[resources\]: temporary files exceed max_temp_directory_size
+SELECT count(*), sum(b.v) FROM (SELECT generate_series AS k FROM generate_series(1, 1000000)) a JOIN (SELECT generate_series AS k, generate_series * 2 AS v FROM generate_series(1, 1000000)) b ON a.k = b.k
+
+# Scenario: The space is free again after a failure
+statement ok
+SET GLOBAL max_temp_directory_size = '1GiB'
+
+query I
+SELECT generate_series FROM generate_series(1, 2000000) ORDER BY generate_series DESC LIMIT 1 OFFSET 1999999
+----
+1
+
+# Scenario: A cap of zero
+statement ok
+SET GLOBAL max_temp_directory_size = 0
+
+query I
+SELECT count(*) FROM generate_series(1, 1000)
+----
+1000
+
+query error Error \[resources\]: temporary files exceed max_temp_directory_size \(0 bytes\)
+SELECT generate_series FROM generate_series(1, 2000000) ORDER BY generate_series DESC LIMIT 1 OFFSET 1999999
+
+# Scenario: A percentage
+statement ok
+SET GLOBAL max_temp_directory_size = '50%'
+
+query I
+SELECT generate_series FROM generate_series(1, 2000000) ORDER BY generate_series DESC LIMIT 1 OFFSET 1999999
+----
+1
+
+statement ok
+RESET GLOBAL max_temp_directory_size
+
+statement ok
+RESET GLOBAL memory_limit

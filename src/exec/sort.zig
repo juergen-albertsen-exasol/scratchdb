@@ -237,7 +237,7 @@ pub const Sort = struct {
     fn file(s: *Sort, i: u1) Error!*TempFile {
         if (s.files[i] == null) {
             const sp = &s.spilling.?;
-            s.files[i] = try TempFile.create(sp.io, sp.spill.dir, sp.d);
+            s.files[i] = try TempFile.open(sp.io, sp.spill, sp.d);
         }
         return &s.files[i].?;
     }
@@ -258,6 +258,7 @@ pub const Sort = struct {
         const run = try w.finish();
         try s.runs.append(s.gpa, run);
         s.end = run.offset + run.bytes;
+        try f.grow(s.end, s.spilling.?.d);
         s.spills += 1;
         // Everything is freed: the refs take a third of a row of one
         // BIGINT, and the merge after the last run needs the memory.
@@ -351,6 +352,7 @@ pub const Sort = struct {
             const run = try w.finish();
             try merged.append(s.gpa, run);
             end = run.offset + run.bytes;
+            try f.grow(end, s.spilling.?.d);
         }
         const sp = &s.spilling.?;
         try s.files[s.current].?.truncate(sp.spill.dir, sp.d);

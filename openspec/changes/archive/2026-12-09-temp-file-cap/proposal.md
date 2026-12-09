@@ -35,6 +35,8 @@ None.
 ### Modified Capabilities
 
 - `memory-management`: new requirement "Cap on temporary files".
+- `sql-admin`: "Listing settings" (the new setting's row in `SHOW ALL`
+  and `information_schema.settings`).
 
 ## Non-goals
 
