@@ -106,6 +106,12 @@ pub const Sort = struct {
     passes: usize = 0,
     /// Runs written while rows came in (tests).
     spills: usize = 0,
+    /// What a spill writes with, allocated with the budget (at the first
+    /// push), so that a spill after a refusal for the limit needs no new
+    /// large allocation: the run writer's buffer and a builder whose arena
+    /// already holds a batch of rows.
+    spill_buffer: []u8 = &.{},
+    spill_out: ?Builder = null,
 
     pub fn init(gpa: std.mem.Allocator, column_types: []const SqlType, keys: []const bound.SortKey, visible: usize, keep: ?u64) Sort {
         return .{ .gpa = gpa, .column_types = column_types, .keys = keys, .visible = visible, .keep = keep, .storage = .init(gpa) };
@@ -117,6 +123,20 @@ pub const Sort = struct {
         s.storage.deinit();
         s.runs.deinit(s.gpa);
         for (&s.files) |*f| if (f.*) |*tf| tf.close();
+        s.gpa.free(s.spill_buffer);
+        if (s.spill_out) |*b| b.deinit();
+    }
+
+    /// Allocates what `spillRun` writes with (see `spill_buffer`).
+    fn reserve(s: *Sort) error{OutOfMemory}!void {
+        s.spill_buffer = try s.gpa.alloc(u8, spill_mod.buffer_size);
+        s.spill_out = Builder.init(s.gpa, s.column_types);
+        const b = &s.spill_out.?;
+        const a = b.arena.allocator();
+        for (s.column_types) |t| _ = try Vector.init(a, t, vector.batch_size);
+        // Room for strings and the encoder's scratch.
+        _ = try a.alloc(u8, spill_mod.buffer_size);
+        b.reset();
     }
 
     pub fn sink(s: *Sort) Sink {
@@ -133,6 +153,7 @@ pub const Sort = struct {
         if (batch.len == 0 or s.keep == 0) return .more;
         if (s.spilling) |sp| if (s.budget == null) {
             s.budget = sp.budget orelse @max(sp.spill.gauge.available(sp.spill.gauge.ctx) / 2, min_budget);
+            try s.reserve();
         };
         s.add(batch) catch |err| {
             // Refused for the limit: spill, then copy the batch again, once.
@@ -246,15 +267,14 @@ pub const Sort = struct {
     fn spillRun(s: *Sort) Error!void {
         const refs = s.sortedRefs();
         const f = try s.file(s.current);
-        var w = try RunWriter.init(s, f, s.end);
-        defer w.deinit();
-        var out: Builder = .init(s.gpa, s.column_types);
-        defer out.deinit();
+        var w = RunWriter.over(s, f, s.end, s.spill_buffer);
+        const out = &s.spill_out.?;
+        defer out.reset();
         for (refs) |r| {
             try out.add(s.chunks.items[r.chunk], r.row);
-            if (out.len == vector.batch_size) try w.chunk(&out);
+            if (out.len == vector.batch_size) try w.chunk(out);
         }
-        if (out.len > 0) try w.chunk(&out);
+        if (out.len > 0) try w.chunk(out);
         const run = try w.finish();
         try s.runs.append(s.gpa, run);
         s.end = run.offset + run.bytes;
@@ -435,13 +455,24 @@ const RunWriter = struct {
     fw: std.Io.File.Writer,
     run: Run,
 
+    /// Whether `deinit` frees `buffer`.
+    owned: bool = true,
+
     fn init(s: *Sort, f: *const TempFile, at: u64) Error!RunWriter {
         const buffer = try s.gpa.alloc(u8, spill_mod.buffer_size);
-        return .{ .s = s, .buffer = buffer, .fw = f.writer(buffer, at), .run = .{ .offset = at, .bytes = 0, .chunks = 0, .largest = 0 } };
+        var w = over(s, f, at, buffer);
+        w.owned = true;
+        return w;
+    }
+
+    /// A writer over `buffer`, which stays the caller's unless `init`
+    /// allocated it.
+    fn over(s: *Sort, f: *const TempFile, at: u64, buffer: []u8) RunWriter {
+        return .{ .s = s, .buffer = buffer, .owned = false, .fw = f.writer(buffer, at), .run = .{ .offset = at, .bytes = 0, .chunks = 0, .largest = 0 } };
     }
 
     fn deinit(w: *RunWriter) void {
-        w.s.gpa.free(w.buffer);
+        if (w.owned) w.s.gpa.free(w.buffer);
     }
 
     /// Writes the builder's rows as a chunk and empties it.
@@ -838,6 +869,13 @@ const Limited = struct {
     used: usize = 0,
     limit: usize = std.math.maxInt(usize),
     refusal: bool = false,
+    /// Set: a refusal lowers the limit to this much above what is used,
+    /// as a refused allocation may leave next to no room under a real
+    /// limit (how much depends on the platform's allocator), until frees
+    /// bring the use below half of it (a spill freed the held rows).
+    slack: ?usize = null,
+    /// The limit before a refusal lowered it.
+    lowered_from: ?usize = null,
 
     fn allocator(l: *Limited) std.mem.Allocator {
         return .{ .ptr = l, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -846,6 +884,10 @@ const Limited = struct {
     fn reserve(l: *Limited, n: usize) bool {
         if (n > l.limit -| l.used) {
             l.refusal = true;
+            if (l.slack) |slack| {
+                if (l.lowered_from == null) l.lowered_from = l.limit;
+                l.limit = l.used + slack;
+            }
             return false;
         }
         l.used += n;
@@ -889,6 +931,10 @@ const Limited = struct {
         const l: *Limited = @ptrCast(@alignCast(ctx));
         testing.allocator.rawFree(memory, alignment, ret_addr);
         l.used -= memory.len;
+        if (l.lowered_from) |limit| if (l.used < l.limit / 2) {
+            l.limit = limit;
+            l.lowered_from = null;
+        };
     }
 
     fn available(ctx: *anyopaque) usize {
@@ -1087,8 +1133,11 @@ test "a refusal for the limit spills and copies the batch again" {
     const rows = 20 * vector.batch_size;
     const want = try inMemory(a, &keys, 3, rows, null);
     {
-        // No budget: only refusals spill.
+        // No budget: only refusals spill, with next to no room left after
+        // the refusal: the spill needs no new large allocation.
         t.limited.limit = 2 << 20;
+        t.limited.slack = 4 << 10;
+        defer t.limited.slack = null;
         var s = t.sort(&keys, test_types.len, null, std.math.maxInt(usize), 2);
         defer s.deinit();
         try feed(a, &s, 3, rows);
