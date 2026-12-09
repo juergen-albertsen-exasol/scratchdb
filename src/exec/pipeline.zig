@@ -96,7 +96,8 @@ pub const Env = struct {
     /// The most runs of a recursive CTE's recursive part (design D5 of
     /// recursive-ctes); lowered by unit tests, a setting in step 12.
     recursion_limit: u64 = default_recursion_limit,
-    /// Spilling of sorts (design D7 of sort-spills); null: none.
+    /// Spilling of sorts, aggregation, `DISTINCT` and set operations
+    /// (design D7 of sort-spills, D2 of aggregation-spills); null: none.
     spill: ?spill_mod.Spill = null,
 };
 
@@ -114,6 +115,13 @@ pub const Exec = struct {
     /// An expression context over `arena`.
     pub fn context(x: *const Exec, arena: std.mem.Allocator) eval_mod.Context {
         return .{ .arena = arena, .d = x.d, .text = x.text, .subqueries = x.runner.access(), .tz = x.tz() };
+    }
+
+    /// What a hash operator needs to spill; null when the session does
+    /// not spill (design D2 of aggregation-spills).
+    pub fn spilling(x: *const Exec) ?spill_mod.Spilling {
+        const sp = x.env.spill orelse return null;
+        return .{ .io = x.env.io, .spill = sp, .d = x.d };
     }
 
     /// The statement's zone and the zones to look names up in.
@@ -176,7 +184,10 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
         if (x.env.spill) |sp| sort.?.spilling = .{ .io = x.env.io, .spill = sp, .d = x.d };
         head = sort.?.sink();
     } else if (q.distinct_on.len > 0) {
+        // Without ORDER BY the order of the groups is free, so it spills
+        // (design D4 of aggregation-spills).
         distinct_on = .initOn(gpa, on_types, q.distinct_on, q.columns.len, tail);
+        distinct_on.?.spilling = x.spilling();
         head = distinct_on.?.sink();
     }
     var distinct: ?distinct_mod.Distinct = null;
@@ -185,6 +196,7 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
         // Only the output columns decide; hidden sort keys travel along
         // (design D6 of set-operations).
         distinct = .init(gpa, projected[0..q.columns.len], head);
+        distinct.?.spilling = x.spilling();
         head = distinct.?.sink();
     }
 
@@ -229,6 +241,7 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     if (q.aggregation) |g| {
         aggregate = try aggregate_mod.Aggregate.init(gpa, g, q.filter, x.text, x.d, x.runner.access());
         aggregate.?.tz = x.tz();
+        aggregate.?.spilling = x.spilling();
         sink = aggregate.?.sink();
     }
     switch (q.source) {
@@ -269,6 +282,9 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     }
     if (aggregate) |*ag| try ag.finish(stage.asSink());
     if (window) |*wi| try wi.finish(post.asSink());
+    // Spilled rows of DISTINCT come after everything above has ended.
+    if (distinct) |*di| try di.finish();
+    if (q.order.len == 0) if (distinct_on) |*di| try di.finish();
     if (sort) |*so| try so.finish(after_sort);
 }
 
@@ -285,8 +301,10 @@ fn runSetOperation(x: *const Exec, so: *const bound.SetOperation, column_types: 
     }
     var op = setop_mod.SetOp.init(x.gpa, column_types, so.op, so.all, sink);
     defer op.deinit();
+    op.spilling = x.spilling();
     try runQuery(x, so.right, op.buildSink());
     if (op.probeNeeded()) try runQuery(x, so.left, op.probeSink());
+    try op.finish();
 }
 
 /// Runs a recursive CTE (design D5 of recursive-ctes): the starting part

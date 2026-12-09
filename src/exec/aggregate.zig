@@ -27,6 +27,7 @@ const eval_mod = @import("eval.zig");
 const hash = @import("hash.zig");
 const external = @import("external.zig");
 const sort = @import("sort.zig");
+const spill = @import("spill.zig");
 const abi = @import("../plan/functions.zig").abi;
 const Vector = vector.Vector;
 const Batch = vector.Batch;
@@ -112,10 +113,24 @@ const SetState = struct {
     /// Rows whose mask column is NULL are left out of this set entirely:
     /// it has keys besides the domain keys (design D7).
     skip_masked: bool,
+    /// The rows of groups that are not in the frozen table (design D3 of
+    /// aggregation-spills).
+    parts: spill.Partitions = .{ .depth = 0 },
 };
 
+/// No group: a row that is no member of the set, or was spilled.
+const no_group = std.math.maxInt(u32);
+
+/// How `Aggregate.addRows` treats rows: groups are added; only rows of
+/// held groups stay (the others are spilled); every row is spilled.
+const Mode = enum { open, frozen, spill_all };
+
 pub const Aggregate = struct {
+    /// Counts what the aggregation holds (`counter`).
     gpa: std.mem.Allocator,
+    /// The allocator given to `init`.
+    backing: std.mem.Allocator,
+    counter: *spill.Counter,
     d: *Diagnostic,
     text: []const u8,
     subqueries: ?eval_mod.Subqueries,
@@ -129,16 +144,41 @@ pub const Aggregate = struct {
     /// The first `sets_ready` are initialized.
     sets: []SetState,
     sets_ready: usize = 0,
+    /// Per set: the types of a spilled row (design D3 of
+    /// aggregation-spills): the set's keys, every argument of every call
+    /// but `grouping()` with its `FILTER`, and with a mask whether the row
+    /// updates aggregates.
+    row_types: [][]SqlType,
     /// Per aggregate call: for `grouping()`, per argument the indexes of
     /// every key equal to it (several when select-list items repeat an
     /// expression, design D4 of grouping-keys-per-item); empty for the
     /// others.
     grouping_keys: [][][]u32,
     batch_arena: std.heap.ArenaAllocator,
+    /// Null: never spills (design D2 of aggregation-spills).
+    spilling: ?spill.Spilling = null,
+    /// The bytes the groups and states may take; taken at the first push.
+    budget: ?usize = null,
+    /// The tables are full: rows of new groups are spilled.
+    frozen: bool = false,
+    /// Some aggregate keeps a value per row (`string_agg`, `array_agg`,
+    /// ordered aggregates) and none is `DISTINCT`: once frozen, every row
+    /// is spilled, and each partition's pass first takes over the groups
+    /// held of that partition (design D3 of aggregation-spills).
+    merge_groups: bool = false,
+    /// The partitions' file, created on the first spill.
+    file: ?spill.SpillFile = null,
+    /// Partition passes run (tests).
+    passes: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, g: *const bound.Aggregation, filter: ?*const bound.Expr, text: []const u8, d: *Diagnostic, subqueries: ?eval_mod.Subqueries) Error!Aggregate {
+        const counter = try gpa.create(spill.Counter);
+        counter.* = .{ .backing = gpa };
+        const ca = counter.allocator();
         var a: Aggregate = .{
-            .gpa = gpa,
+            .gpa = ca,
+            .backing = gpa,
+            .counter = counter,
             .d = d,
             .text = text,
             .subqueries = subqueries,
@@ -146,23 +186,26 @@ pub const Aggregate = struct {
             .filter = filter,
             .key_types = &.{},
             .sets = &.{},
+            .row_types = &.{},
             .grouping_keys = &.{},
-            .batch_arena = .init(gpa),
+            // Counted too: a batch can take megabytes (strings made per
+            // row), and its capacity stays held beside the groups.
+            .batch_arena = .init(ca),
         };
         errdefer a.deinit();
-        a.key_types = try gpa.alloc(SqlType, g.keys.len);
+        a.key_types = try ca.alloc(SqlType, g.keys.len);
         for (a.key_types, g.keys) |*t, k| t.* = k.type;
-        a.grouping_keys = try gpa.alloc([][]u32, g.aggregates.len);
+        a.grouping_keys = try ca.alloc([][]u32, g.aggregates.len);
         @memset(a.grouping_keys, &.{});
         for (a.grouping_keys, g.aggregates) |*o, call| {
             if (call.function != .grouping) continue;
-            o.* = try gpa.alloc([]u32, call.args.len);
+            o.* = try ca.alloc([]u32, call.args.len);
             @memset(o.*, &.{});
             for (o.*, call.args) |*keys, arg| {
                 var n: usize = 0;
                 for (g.keys) |key| n += @intFromBool(bound.sameExpr(key, arg));
                 if (n == 0) return d.fail(.internal, "grouping() argument is no key: {s}", .{arg.span.text(text)});
-                keys.* = try gpa.alloc(u32, n);
+                keys.* = try ca.alloc(u32, n);
                 n = 0;
                 for (g.keys, 0..) |key, i| {
                     if (!bound.sameExpr(key, arg)) continue;
@@ -171,20 +214,55 @@ pub const Aggregate = struct {
                 }
             }
         }
+        var grows = false;
+        var distinct = false;
+        for (g.aggregates) |*call| {
+            distinct = distinct or call.distinct;
+            grows = grows or switch (call.function) {
+                .string_agg, .percentile_cont, .percentile_disc, .median, .array_agg => true,
+                // Of lists and structs: an ordered state (`State.init`).
+                .min, .max => call.args[0].type.physical() == .list or call.args[0].type.physical() == .@"struct",
+                else => false,
+            };
+        }
+        a.merge_groups = grows and !distinct;
         const all_keys = try a.batch_arena.allocator().alloc(u32, g.keys.len);
         for (all_keys, 0..) |*k, i| k.* = @intCast(i);
         const set_keys: []const []const u32 = if (g.sets.len == 0) &.{all_keys} else g.sets;
-        a.sets = try gpa.alloc(SetState, set_keys.len);
+        a.row_types = try ca.alloc([]SqlType, set_keys.len);
+        @memset(a.row_types, &.{});
+        var arg_count: usize = @intFromBool(g.mask != null);
+        for (g.aggregates) |call| {
+            if (call.function != .grouping) arg_count += call.args.len + @intFromBool(call.filter != null);
+        }
+        for (a.row_types, set_keys) |*rt, keys| {
+            rt.* = try ca.alloc(SqlType, keys.len + arg_count);
+            for (rt.*[0..keys.len], keys) |*t, k| t.* = a.key_types[k];
+            var i = keys.len;
+            for (g.aggregates) |call| {
+                if (call.function == .grouping) continue;
+                for (call.args) |arg| {
+                    rt.*[i] = arg.type;
+                    i += 1;
+                }
+                if (call.filter != null) {
+                    rt.*[i] = .boolean;
+                    i += 1;
+                }
+            }
+            if (g.mask != null) rt.*[i] = .boolean;
+        }
+        a.sets = try ca.alloc(SetState, set_keys.len);
         for (a.sets, set_keys) |*set, keys| {
-            const owned = try gpa.dupe(u32, keys);
-            errdefer gpa.free(owned);
-            const set_types = try gpa.alloc(SqlType, keys.len);
-            errdefer gpa.free(set_types);
+            const owned = try ca.dupe(u32, keys);
+            errdefer ca.free(owned);
+            const set_types = try ca.alloc(SqlType, keys.len);
+            errdefer ca.free(set_types);
             for (set_types, keys) |*t, k| t.* = a.key_types[k];
-            const states = try States.init(gpa, g.aggregates, text, d);
+            const states = try States.init(ca, g.aggregates, text, d);
             set.* = .{
                 .keys = owned,
-                .groups = .init(gpa, set_types),
+                .groups = .init(ca, set_types),
                 .states = states,
                 .skip_masked = g.mask != null and keys.len > g.mask_keys,
             };
@@ -201,8 +279,11 @@ pub const Aggregate = struct {
             a.gpa.free(set.groups.column_types);
             set.groups.deinit();
             a.gpa.free(set.keys);
+            set.parts.deinit(a.backing);
         }
         a.gpa.free(a.sets);
+        for (a.row_types) |rt| a.gpa.free(rt);
+        a.gpa.free(a.row_types);
         for (a.grouping_keys) |args| {
             for (args) |keys| a.gpa.free(keys);
             a.gpa.free(args);
@@ -210,6 +291,8 @@ pub const Aggregate = struct {
         a.gpa.free(a.grouping_keys);
         a.gpa.free(a.key_types);
         a.batch_arena.deinit();
+        if (a.file) |*f| f.deinit();
+        a.backing.destroy(a.counter);
     }
 
     pub fn sink(a: *Aggregate) Sink {
@@ -222,6 +305,9 @@ pub const Aggregate = struct {
         const ba = a.batch_arena.allocator();
         const ec: eval_mod.Context = .{ .arena = ba, .d = a.d, .text = a.text, .subqueries = a.subqueries, .tz = a.tz };
         const g = a.aggregation;
+        if (a.spilling) |*sp| if (a.budget == null) {
+            a.budget = sp.takeBudget();
+        };
 
         const rows = (try selectRows(&ec, a.filter, input)) orelse return .more;
         const n = rows.count;
@@ -255,90 +341,344 @@ pub const Aggregate = struct {
             for (out.*[0..call.args.len], call.args) |*v, e| v.* = try eval_mod.eval(&ec, e, input, update_rows);
             if (call.filter) |f| out.*[call.args.len] = try eval_mod.eval(&ec, f, input, update_rows);
         }
-        const ids = try ba.alloc(u32, n);
-        const sel = try ba.alloc(u16, n);
-        const kept_ids = try ba.alloc(u32, update_rows.count);
-        for (a.sets) |*set| {
-            // `ids` per row of `rows` (dense), or per kept row when masked
-            // rows are left out of the set.
-            const positions: ?[]const u16 = if (set.skip_masked) kept else null;
-            const count: u32 = if (positions) |p| @intCast(p.len) else n;
-            if (set.keys.len == 0) {
-                @memset(ids[0..count], 0);
-            } else {
-                const set_keys = try ba.alloc(Vector, set.keys.len);
-                for (set_keys, set.keys) |*v, k| v.* = keys[k];
-                var added: u32 = 0;
-                for (ids[0..count], 0..) |*id, ii| {
-                    const r: u32 = if (positions) |p| p[ii] else @intCast(ii);
-                    const found = try set.groups.findOrInsert(set_keys, r);
-                    id.* = found.id;
-                    if (found.new) {
-                        sel[added] = @intCast(r);
-                        added += 1;
-                    }
-                }
-                try set.groups.commit(set_keys, sel[0..added]);
-                try set.states.grow(ba, set.groups.count());
-            }
-            if (update_rows.count == 0) continue;
-            var update_ids: []const u32 = ids[0..count];
-            if (kept != null and positions == null) {
-                for (kept_ids, kept.?) |*o, r| o.* = ids[r];
-                update_ids = kept_ids;
-            }
-            for (args, 0..) |call_args, i| {
-                if (g.aggregates[i].function == .grouping) continue;
-                try set.states.update(ba, i, call_args, update_ids);
-            }
+        for (a.sets, a.row_types) |*set, rt| {
+            const set_keys = try ba.alloc(Vector, set.keys.len);
+            for (set_keys, set.keys) |*v, k| v.* = keys[k];
+            const members: ?[]const u16 = if (set.skip_masked) kept else null;
+            try a.addRows(set, rt, ba, set_keys, n, members, kept, args, if (!a.frozen) .open else if (a.merge_groups) .spill_all else .frozen);
         }
+        // In merge mode the held groups stay while partitions are drained,
+        // so they get half the budget, each pass the other half.
+        if (!a.frozen) if (a.budget) |budget| if (a.counter.bytes > if (a.merge_groups) budget / 2 else budget) {
+            a.frozen = !a.merge_groups or for (a.sets) |*set| {
+                if (set.groups.count() > 1) break true;
+            } else false;
+        };
         // Hash aggregation needs all of its input.
         return .more;
     }
 
-    /// Pushes one row per group into `downstream` (design D3), set by set
-    /// (design D4 of grouping-extensions): the keys outside a set are
-    /// NULL, `grouping()` a constant per set. Stops early when
-    /// `downstream` answers `stop`.
-    pub fn finish(a: *Aggregate, downstream: Sink) Error!void {
+    /// Adds rows to `set` (design D3 of aggregation-spills): `set_keys`
+    /// are dense over rows `0..n`, `members` the rows that belong to the
+    /// set (null: all), `update` the rows that update aggregates (null:
+    /// all), over which `args` are dense. When `frozen`, a member row of a
+    /// group the table does not hold is written to the set's partitions
+    /// instead; with `spill_all`, every member row is.
+    fn addRows(a: *Aggregate, set: *SetState, row_types: []const SqlType, ba: std.mem.Allocator, set_keys: []const Vector, n: u32, members: ?[]const u16, update: ?[]const u16, args: []const []Vector, mode: Mode) Error!void {
+        const frozen = mode != .open;
         const g = a.aggregation;
-        const k = g.keys.len;
-        for (a.sets) |*set| {
-            const count = set.states.group_count;
-            var start: u32 = 0;
-            while (start < count) {
-                _ = a.batch_arena.reset(.retain_capacity);
-                const ba = a.batch_arena.allocator();
-                const len = @min(vector.batch_size, count - start);
-                const columns = try ba.alloc(Vector, k + g.aggregates.len);
-                for (columns[0..k], a.key_types, 0..) |*col, t, c| {
-                    col.* = try Vector.init(ba, t, len);
-                    const in_set = std.mem.indexOfScalar(u32, set.keys, @intCast(c)) orelse continue;
-                    for (0..len) |i| {
-                        const r = set.groups.row(start + @as(u32, @intCast(i)));
-                        try col.set(ba, @intCast(i), r.columns[in_set].get(r.row));
-                    }
+        const id_of = try ba.alloc(u32, n);
+        @memset(id_of, no_group);
+        const count: u32 = if (members) |m| @intCast(m.len) else n;
+        const spilled = try ba.alloc(u16, if (frozen) count else 0);
+        const hashes = try ba.alloc(u64, spilled.len);
+        var spill_count: usize = 0;
+        if (set.keys.len == 0) {
+            for (0..count) |ii| id_of[if (members) |m| m[ii] else ii] = 0;
+        } else if (frozen) {
+            for (0..count) |ii| {
+                const r: u32 = if (members) |m| m[ii] else @intCast(ii);
+                if (mode == .frozen) if (set.groups.find(set_keys, r)) |id| {
+                    id_of[r] = id;
+                    continue;
+                };
+                spilled[spill_count] = @intCast(r);
+                hashes[spill_count] = hash.hashRow(set_keys, r);
+                spill_count += 1;
+            }
+        } else {
+            const sel = try ba.alloc(u16, count);
+            var added: u32 = 0;
+            for (0..count) |ii| {
+                const r: u32 = if (members) |m| m[ii] else @intCast(ii);
+                const found = try set.groups.findOrInsert(set_keys, r);
+                id_of[r] = found.id;
+                if (found.new) {
+                    sel[added] = @intCast(r);
+                    added += 1;
                 }
-                for (columns[k..], g.aggregates, a.grouping_keys, 0..) |*col, call, gk, i| {
-                    if (call.function != .grouping) {
-                        col.* = try set.states.finalize(ba, i, start, len);
-                        continue;
-                    }
-                    var bits: i64 = 0;
-                    // 1 only when no key equal to the argument is in the set.
-                    for (gk) |keys| {
-                        const in_set = for (keys) |key| {
-                            if (std.mem.indexOfScalar(u32, set.keys, key) != null) break true;
-                        } else false;
-                        bits = (bits << 1) | @intFromBool(!in_set);
-                    }
-                    col.* = try Vector.initConstant(ba, .integer, .{ .int = bits }, len);
+            }
+            try set.groups.commit(set_keys, sel[0..added]);
+            try set.states.grow(ba, set.groups.count());
+        }
+        const update_count: u32 = if (update) |u| @intCast(u.len) else n;
+        if (update_count > 0) {
+            const ids = try ba.alloc(u32, update_count);
+            const keep = try ba.alloc(u16, update_count);
+            var kept: u32 = 0;
+            for (ids, 0..) |*id, j| {
+                id.* = id_of[if (update) |u| u[j] else j];
+                if (id.* == no_group) continue;
+                keep[kept] = @intCast(j);
+                kept += 1;
+            }
+            // Spilled rows update nothing here.
+            var update_ids: []const u32 = ids;
+            if (kept < update_count) {
+                const compact = try ba.alloc(u32, kept);
+                for (compact, keep[0..kept]) |*o, j| o.* = ids[j];
+                update_ids = compact;
+            }
+            if (kept > 0) for (args, 0..) |call_args, i| {
+                if (g.aggregates[i].function == .grouping) continue;
+                if (kept == update_count) {
+                    try set.states.update(ba, i, call_args, update_ids);
+                    continue;
                 }
-                const batch: Batch = .{ .len = len, .columns = columns };
-                if (try downstream.send(&batch) == .stop) return;
-                start += len;
+                const picked = try ba.alloc(Vector, call_args.len);
+                for (picked, call_args) |*p, *v| p.* = try eval_mod.gather(ba, v, .{ .count = kept, .sel = keep[0..kept] });
+                try set.states.update(ba, i, picked, update_ids);
+            };
+        }
+        if (spill_count == 0) return;
+        // The spilled rows' columns, all over rows 0..n.
+        const columns = try ba.alloc(Vector, row_types.len);
+        @memcpy(columns[0..set_keys.len], set_keys);
+        var c = set_keys.len;
+        for (g.aggregates, args) |call, call_args| {
+            if (call.function == .grouping) continue;
+            const width = call.args.len + @intFromBool(call.filter != null);
+            for (0..width) |t| {
+                if (update == null and call_args.len > 0) {
+                    columns[c] = call_args[t];
+                } else {
+                    columns[c] = try Vector.init(ba, row_types[c], n);
+                    if (call_args.len > 0) for (update.?, 0..) |r, j| try columns[c].set(ba, r, call_args[t].get(@intCast(j)));
+                }
+                c += 1;
             }
         }
+        if (g.mask != null) {
+            columns[c] = try Vector.init(ba, .boolean, n);
+            for (0..n) |r| try columns[c].set(ba, @intCast(r), .{ .boolean = update == null });
+            if (update) |u| for (u) |r| try columns[c].set(ba, r, .{ .boolean = true });
+        }
+        if (a.file == null) a.file = .init(a.backing, a.spilling.?);
+        try set.parts.add(&a.file.?, ba, columns, spilled[0..spill_count], hashes[0..spill_count]);
+    }
+
+    /// Pushes one row per group into `downstream` (design D3), set by set
+    /// (design D4 of grouping-extensions): the keys outside a set are
+    /// NULL, `grouping()` a constant per set. After spills, the groups of
+    /// each partition follow (design D3 of aggregation-spills). Stops
+    /// early when `downstream` answers `stop`.
+    pub fn finish(a: *Aggregate, downstream: Sink) Error!void {
+        if (a.frozen and a.merge_groups) {
+            // Each partition's pass takes the groups held of it over.
+            for (a.sets, a.row_types) |*set, rt| {
+                if (set.keys.len == 0) {
+                    if (try a.emit(set, downstream)) return;
+                    continue;
+                }
+                for (&set.parts.lists, 0..) |*list, p| {
+                    if (try a.drain(set, rt, list.items, 1, set, p, downstream)) return;
+                    list.clearAndFree(a.backing);
+                }
+                try a.resetSet(set);
+            }
+            return;
+        }
+        for (a.sets) |*set| {
+            if (try a.emit(set, downstream)) return;
+        }
+        if (!a.frozen) return;
+        // The groups of memory are passed on: free them for the partitions.
+        for (a.sets) |*set| try a.resetSet(set);
+        for (a.sets, a.row_types) |*set, rt| {
+            for (&set.parts.lists) |*list| {
+                if (list.items.len == 0) continue;
+                if (try a.drain(set, rt, list.items, 1, null, 0, downstream)) return;
+                list.clearAndFree(a.backing);
+            }
+        }
+    }
+
+    /// Empties a set's groups and states.
+    fn resetSet(a: *Aggregate, set: *SetState) Error!void {
+        const gpa = set.states.gpa;
+        set.states.deinit();
+        set.states = try States.init(gpa, a.aggregation.aggregates, a.text, a.d);
+        const column_types = set.groups.column_types;
+        set.groups.deinit();
+        set.groups = .init(gpa, column_types);
+    }
+
+    /// Aggregates the spilled rows `chunks` of `template`'s set in a pass
+    /// of their own at level `depth`, after taking over the groups of
+    /// `prior` in partition `part` (merge mode), pushes its groups, then
+    /// the partitions it spilled in turn. True when `downstream` said
+    /// `stop`.
+    fn drain(a: *Aggregate, template: *const SetState, row_types: []const SqlType, chunks: []const spill.Chunk, depth: u32, prior: ?*const SetState, part: usize, downstream: Sink) Error!bool {
+        const g = a.aggregation;
+        a.passes += 1;
+        // The pass's groups and states, counted on their own. In merge
+        // mode the groups held above stay: the pass gets what the budget
+        // leaves beside everything the aggregation holds, at least an
+        // eighth of it.
+        var counter: spill.Counter = .{ .backing = a.gpa };
+        const pa = counter.allocator();
+        const budget = if (a.budget) |b| (if (a.merge_groups) @max(b -| a.counter.bytes, b / 8) else b) else null;
+        var pass: SetState = .{
+            .keys = template.keys,
+            .groups = .init(pa, template.groups.column_types),
+            .states = try States.init(pa, g.aggregates, a.text, a.d),
+            .skip_masked = false,
+            .parts = .{ .depth = depth },
+        };
+        defer {
+            pass.states.deinit();
+            pass.groups.deinit();
+            pass.parts.deinit(a.backing);
+        }
+        if (prior) |from| try a.takeOver(&pass, from, depth - 1, part);
+        var frozen = false;
+        const k = template.keys.len;
+        for (chunks) |chunk| {
+            _ = a.batch_arena.reset(.retain_capacity);
+            const ba = a.batch_arena.allocator();
+            const batch = try a.file.?.read(ba, chunk, row_types);
+            const n = batch.len;
+            // Rows that update aggregates: all, or those flagged.
+            var update: ?[]u16 = null;
+            if (g.mask != null) {
+                const flags = &batch.columns[batch.columns.len - 1];
+                const sel = try ba.alloc(u16, n);
+                var m: u32 = 0;
+                for (0..n) |r| {
+                    const v = flags.get(@intCast(r));
+                    if (v != .boolean or !v.boolean) continue;
+                    sel[m] = @intCast(r);
+                    m += 1;
+                }
+                if (m < n) update = sel[0..m];
+            }
+            const args = try ba.alloc([]Vector, g.aggregates.len);
+            var c = k;
+            for (args, g.aggregates) |*out, call| {
+                if (call.function == .grouping) {
+                    out.* = &.{};
+                    continue;
+                }
+                const width = call.args.len + @intFromBool(call.filter != null);
+                out.* = batch.columns[c .. c + width];
+                c += width;
+                if (update) |u| {
+                    const picked = try ba.alloc(Vector, width);
+                    for (picked, out.*) |*p, *v| p.* = try eval_mod.gather(ba, v, .{ .count = @intCast(u.len), .sel = u });
+                    out.* = picked;
+                }
+            }
+            try a.addRows(&pass, row_types, ba, batch.columns[0..k], n, null, update, args, if (!frozen) .open else if (a.merge_groups) .spill_all else .frozen);
+            // A single group cannot be split by spilling (merge mode).
+            if (!frozen and depth < spill.levels and (!a.merge_groups or pass.groups.count() > 1)) if (budget) |b| if (counter.bytes > b) {
+                frozen = true;
+            };
+        }
+        if (frozen and a.merge_groups) {
+            // Every partition's pass takes this pass's groups of it over.
+            for (&pass.parts.lists, 0..) |*list, q| {
+                if (try a.drain(template, row_types, list.items, depth + 1, &pass, q, downstream)) return true;
+                list.clearAndFree(a.backing);
+            }
+            return false;
+        }
+        if (try a.emit(&pass, downstream)) return true;
+        try a.resetSet(&pass);
+        for (&pass.parts.lists) |*list| {
+            if (list.items.len == 0) continue;
+            if (try a.drain(template, row_types, list.items, depth + 1, null, 0, downstream)) return true;
+            list.clearAndFree(a.backing);
+        }
+        return false;
+    }
+
+    /// Adds the groups of `from` in partition `part` at level `depth` to
+    /// `pass`, with their states (`States.combine`).
+    fn takeOver(a: *Aggregate, pass: *SetState, from: *const SetState, depth: u32, part: usize) Error!void {
+        const g = a.aggregation;
+        const column_types = from.groups.column_types;
+        const total = from.groups.count();
+        var id: u32 = 0;
+        while (id < total) {
+            _ = a.batch_arena.reset(.retain_capacity);
+            const ba = a.batch_arena.allocator();
+            // Up to a batch of the partition's groups, their keys copied.
+            const src = try ba.alloc(u32, vector.batch_size);
+            var m: u32 = 0;
+            while (id < total and m < vector.batch_size) : (id += 1) {
+                if (spill.partitionOf(from.groups.hashes.items[id], depth) != part) continue;
+                src[m] = id;
+                m += 1;
+            }
+            if (m == 0) continue;
+            const keys = try ba.alloc(Vector, column_types.len);
+            for (keys, column_types, 0..) |*col, t, c| {
+                col.* = try Vector.init(ba, t, m);
+                for (src[0..m], 0..) |sid, j| {
+                    const r = from.groups.row(sid);
+                    try col.set(ba, @intCast(j), r.columns[c].get(r.row));
+                }
+            }
+            const dst = try ba.alloc(u32, m);
+            const sel = try ba.alloc(u16, m);
+            var added: u32 = 0;
+            for (dst, 0..) |*d, j| {
+                const found = try pass.groups.findOrInsert(keys, @intCast(j));
+                d.* = found.id;
+                if (found.new) {
+                    sel[added] = @intCast(j);
+                    added += 1;
+                }
+            }
+            try pass.groups.commit(keys, sel[0..added]);
+            try pass.states.grow(ba, pass.groups.count());
+            for (g.aggregates, 0..) |call, i| {
+                if (call.function == .grouping) continue;
+                try pass.states.combine(ba, i, &from.states, src[0..m], dst);
+            }
+        }
+    }
+
+    /// Pushes one row per group of `set`; true when `downstream` said
+    /// `stop`.
+    fn emit(a: *Aggregate, set: *SetState, downstream: Sink) Error!bool {
+        const g = a.aggregation;
+        const k = g.keys.len;
+        const count = set.states.group_count;
+        var start: u32 = 0;
+        while (start < count) {
+            _ = a.batch_arena.reset(.retain_capacity);
+            const ba = a.batch_arena.allocator();
+            const len = @min(vector.batch_size, count - start);
+            const columns = try ba.alloc(Vector, k + g.aggregates.len);
+            for (columns[0..k], a.key_types, 0..) |*col, t, c| {
+                col.* = try Vector.init(ba, t, len);
+                const in_set = std.mem.indexOfScalar(u32, set.keys, @intCast(c)) orelse continue;
+                for (0..len) |i| {
+                    const r = set.groups.row(start + @as(u32, @intCast(i)));
+                    try col.set(ba, @intCast(i), r.columns[in_set].get(r.row));
+                }
+            }
+            for (columns[k..], g.aggregates, a.grouping_keys, 0..) |*col, call, gk, i| {
+                if (call.function != .grouping) {
+                    col.* = try set.states.finalize(ba, i, start, len);
+                    continue;
+                }
+                var bits: i64 = 0;
+                // 1 only when no key equal to the argument is in the set.
+                for (gk) |keys| {
+                    const in_set = for (keys) |key| {
+                        if (std.mem.indexOfScalar(u32, set.keys, key) != null) break true;
+                    } else false;
+                    bits = (bits << 1) | @intFromBool(!in_set);
+                }
+                col.* = try Vector.initConstant(ba, .integer, .{ .int = bits }, len);
+            }
+            const batch: Batch = .{ .len = len, .columns = columns };
+            if (try downstream.send(&batch) == .stop) return true;
+            start += len;
+        }
+        return false;
     }
 };
 
@@ -519,6 +859,34 @@ const Ordered = struct {
         try s.refs.ensureUnusedCapacity(gpa, rows.count);
         for (0..rows.count) |i| {
             s.refs.appendAssumeCapacity(.{ .group = ids[rows.index(@intCast(i))], .chunk = chunk, .row = @intCast(i) });
+        }
+        s.sorted = false;
+    }
+
+    /// Copies the rows of groups `src` of `from` to groups `dst`, in
+    /// their order in `from` (design D3 of aggregation-spills: the groups
+    /// held when an aggregation spilled join their spilled rows).
+    fn combine(s: *Ordered, gpa: std.mem.Allocator, storage: std.mem.Allocator, call: *const bound.AggregateCall, from: *const Ordered, src: []const u32, dst: []const u32) Error!void {
+        if (src.len == 0) return;
+        const target = try gpa.alloc(u32, from.groups);
+        defer gpa.free(target);
+        @memset(target, no_group);
+        for (src, dst) |x, y| target[x] = y;
+        var n: u32 = 0;
+        for (from.refs.items) |r| n += @intFromBool(target[r.group] != no_group);
+        if (n == 0) return;
+        const columns = try storage.alloc(Vector, call.args.len);
+        for (columns, call.args) |*col, e| col.* = try Vector.init(storage, e.type, n);
+        const chunk: u32 = @intCast(s.chunks.items.len);
+        try s.chunks.append(gpa, columns);
+        try s.refs.ensureUnusedCapacity(gpa, n);
+        var i: u32 = 0;
+        for (from.refs.items) |r| {
+            const g = target[r.group];
+            if (g == no_group) continue;
+            for (columns, from.chunks.items[r.chunk]) |*col, *v| try col.set(storage, i, v.get(r.row));
+            s.refs.appendAssumeCapacity(.{ .group = g, .chunk = chunk, .row = i });
+            i += 1;
         }
         s.sorted = false;
     }
@@ -1122,7 +1490,7 @@ const State = struct {
                     acc.seen.items[y] = true;
                 }
             },
-            .ordered => return a.d.fail(.internal, "{s} cannot combine groups", .{s.call.function.name()}),
+            .ordered => |*o| try o.combine(a.gpa, a.storage.allocator(), s.call, &from.kind.ordered, src, dst),
             .moments => |*m| {
                 const f = &from.kind.moments;
                 for (src, dst) |x, y| {
@@ -1662,5 +2030,153 @@ test "ordered state: rows sorted per group by key and arrival; percentiles" {
     try testing.expectEqualStrings("2.5", try resultText(a, &cont, 0, .double));
     try testing.expectEqualStrings("2.0", try resultText(a, &disc, 0, .double));
     try testing.expectEqualStrings("9.0", try resultText(a, &cont, 1, .double));
-    try testing.expectError(error.Sql, st.combine(a, 0, &st, &.{0}, &.{1}));
+    // Merged (design D3 of aggregation-spills): group 1 gets group 0's
+    // rows too, which stay where they were.
+    try st.combine(a, 0, &st, &.{0}, &.{1});
+    const merged = try st.finalize(a, 0, 0, 2);
+    try testing.expectEqualStrings("2.5", try resultText(a, &merged, 0, .double));
+    try testing.expectEqualStrings("3.0", try resultText(a, &merged, 1, .double));
+}
+
+// Tests of spilling (design D9 of aggregation-spills)
+
+/// A gauge that never limits: the tests force the budget.
+const OpenGauge = struct {
+    fn available(_: *anyopaque) usize {
+        return std.math.maxInt(usize);
+    }
+    fn refused(_: *anyopaque) bool {
+        return false;
+    }
+};
+
+/// Collects every row as text, sorted when asked.
+const TextRows = struct {
+    a: std.mem.Allocator,
+    types: []const SqlType,
+    rows: std.ArrayList([]const u8) = .empty,
+
+    fn sink(c: *TextRows) Sink {
+        return .{ .ctx = c, .push = pushRows };
+    }
+
+    fn pushRows(ctx: *anyopaque, batch: *const Batch) Error!Flow {
+        const c: *TextRows = @ptrCast(@alignCast(ctx));
+        for (0..batch.len) |i| {
+            var line: std.ArrayList(u8) = .empty;
+            for (batch.columns, c.types) |*col, t| {
+                const text = resultText(c.a, col, @intCast(i), t) catch return error.OutOfMemory;
+                try line.appendSlice(c.a, text);
+                try line.append(c.a, '|');
+            }
+            try c.rows.append(c.a, line.items);
+        }
+        return .more;
+    }
+
+    fn sorted(c: *TextRows) []const []const u8 {
+        std.mem.sort([]const u8, c.rows.items, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.order(u8, x, y) == .lt;
+            }
+        }.lt);
+        return c.rows.items;
+    }
+};
+
+/// Runs `g` over `batches` batches of generated rows (key, second key,
+/// value, its text, a filter flag, a mask), spilling with `budget` or not
+/// at all; returns the rows sorted.
+fn runSpillTest(a: std.mem.Allocator, g: *const bound.Aggregation, out_types: []const SqlType, batches: usize, budget: ?usize, dir: []const u8, passes: *usize) ![]const []const u8 {
+    var d: Diagnostic = .{ .arena = a };
+    var ag = try Aggregate.init(testing.allocator, g, null, "", &d, null);
+    defer ag.deinit();
+    var dummy: u8 = 0;
+    if (budget) |b| ag.spilling = .{
+        .io = testing.io,
+        .spill = .{ .dir = dir, .gauge = .{ .ctx = &dummy, .available = OpenGauge.available, .refused = OpenGauge.refused } },
+        .d = &d,
+        .budget = b,
+    };
+    const n: u32 = 500;
+    for (0..batches) |b| {
+        var cols: [6]Vector = undefined;
+        cols[0] = try Vector.init(a, .bigint, n);
+        cols[1] = try Vector.init(a, .bigint, n);
+        cols[2] = try Vector.init(a, .bigint, n);
+        cols[3] = try Vector.init(a, .varchar, n);
+        cols[4] = try Vector.init(a, .boolean, n);
+        cols[5] = try Vector.init(a, .bigint, n);
+        for (0..n) |ii| {
+            const i: i64 = @intCast(b * n + ii);
+            const r: u32 = @intCast(ii);
+            try cols[0].set(a, r, if (@mod(i, 13) == 0) .null else .{ .int = @mod(i * 7919, 701) });
+            try cols[1].set(a, r, .{ .int = @mod(i, 3) });
+            try cols[2].set(a, r, .{ .int = i });
+            try cols[3].set(a, r, .{ .varchar = try std.fmt.allocPrint(a, "v{d}", .{i}) });
+            try cols[4].set(a, r, .{ .boolean = @mod(i, 4) != 0 });
+            try cols[5].set(a, r, if (@mod(i, 11) == 0) .null else .{ .int = 1 });
+        }
+        const batch: Batch = .{ .len = n, .columns = &cols };
+        _ = try ag.sink().send(&batch);
+    }
+    var out: TextRows = .{ .a = a, .types = out_types };
+    try ag.finish(out.sink());
+    if (budget != null) try testing.expect(ag.frozen);
+    passes.* = ag.passes;
+    return out.sorted();
+}
+
+test "a spilled aggregation equals the one in memory: grouping sets, a mask, FILTER, DISTINCT, ordered calls" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const dir = try spill.testPath(a, &tmp, "spill");
+
+    const k: bound.Expr = .{ .type = .bigint, .span = zero_span, .kind = .{ .column = 0 } };
+    const k2: bound.Expr = .{ .type = .bigint, .span = zero_span, .kind = .{ .column = 1 } };
+    const v: bound.Expr = .{ .type = .bigint, .span = zero_span, .kind = .{ .column = 2 } };
+    const s: bound.Expr = .{ .type = .varchar, .span = zero_span, .kind = .{ .column = 3 } };
+    const f: bound.Expr = .{ .type = .boolean, .span = zero_span, .kind = .{ .column = 4 } };
+    const sep: bound.Expr = .{ .type = .varchar, .span = zero_span, .kind = .{ .constant = .{ .varchar = "," } } };
+    const keys = [_]*const bound.Expr{ &k, &k2 };
+    const v_args = [_]*const bound.Expr{&v};
+    const k2_args = [_]*const bound.Expr{&k2};
+    const agg_args = [_]*const bound.Expr{ &s, &sep, &v };
+    const order = [_]bound.AggregateOrder{.{ .arg = 2, .descending = true, .nulls_first = false }};
+    const grouping_args = [_]*const bound.Expr{ &k, &k2 };
+    const plain = [_]bound.AggregateCall{
+        .{ .function = .count_star, .args = &.{}, .distinct = false, .type = .bigint, .span = zero_span },
+        .{ .function = .count, .args = &v_args, .distinct = false, .filter = &f, .type = .bigint, .span = zero_span },
+        .{ .function = .min, .args = &v_args, .distinct = false, .type = .bigint, .span = zero_span },
+        .{ .function = .count, .args = &k2_args, .distinct = true, .type = .bigint, .span = zero_span },
+        .{ .function = .grouping, .args = &grouping_args, .distinct = false, .type = .integer, .span = zero_span },
+    };
+    const ordered = [_]bound.AggregateCall{
+        .{ .function = .count_star, .args = &.{}, .distinct = false, .type = .bigint, .span = zero_span },
+        .{ .function = .string_agg, .args = &agg_args, .distinct = false, .type = .varchar, .span = zero_span, .order_by = &order, .required = 2 },
+        .{ .function = .string_agg, .args = &agg_args, .distinct = false, .filter = &f, .type = .varchar, .span = zero_span, .order_by = &order, .required = 2 },
+        .{ .function = .grouping, .args = &grouping_args, .distinct = false, .type = .integer, .span = zero_span },
+    };
+    const sets = [_][]const u32{ &.{ 0, 1 }, &.{0}, &.{} };
+    for ([_][]const bound.AggregateCall{ &plain, &ordered }) |calls| {
+        for ([_]?u32{ null, 5 }) |mask| {
+            const g: bound.Aggregation = .{ .keys = &keys, .aggregates = calls, .sets = &sets, .mask = mask, .mask_keys = 1 };
+            const out_types = try a.alloc(SqlType, keys.len + calls.len);
+            for (out_types[0..keys.len], keys) |*t, e| t.* = e.type;
+            for (out_types[keys.len..], calls) |*t, c| t.* = c.type;
+            var passes: usize = 0;
+            const want = try runSpillTest(a, &g, out_types, 12, null, dir, &passes);
+            for ([_]usize{ 1, 64 * 1024 }) |budget| {
+                const got = try runSpillTest(a, &g, out_types, 12, budget, dir, &passes);
+                try testing.expect(passes > 0);
+                try testing.expectEqual(want.len, got.len);
+                for (want, got) |x, y| try testing.expectEqualStrings(x, y);
+                // The files have no names.
+                try testing.expectEqual(0, try spill.testEntries(dir));
+            }
+        }
+    }
 }

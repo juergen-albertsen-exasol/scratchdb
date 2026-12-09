@@ -1,0 +1,103 @@
+# spec: openspec/specs/memory-management/spec.md — Aggregation, DISTINCT and set operations spill to temporary files
+# (Grouping sets over a mask, FILTER, DISTINCT aggregates and stops while
+# draining: Zig tests in src/exec/aggregate.zig, distinct.zig and setop.zig.)
+
+statement ok
+SET GLOBAL memory_limit = '8MiB'
+
+# Scenario: Grouped aggregation spills under a small limit
+query IR
+SELECT count(*), sum(c) FROM (SELECT generate_series % 500000 AS k, count(*) AS c FROM generate_series(1, 2000000) GROUP BY k)
+----
+500000 2000000
+
+# Scenario: String keys and a NULL group
+query IRII
+SELECT count(*) AS groups, sum(n) AS rows, count(*) FILTER (WHERE k IS NULL) AS nulls, max(n) FILTER (WHERE k IS NULL) AS null_rows FROM (SELECT CASE WHEN generate_series % 7 = 0 THEN NULL ELSE 'key ' || (generate_series % 300000) END AS k, count(*) AS n FROM generate_series(1, 1000000) GROUP BY k)
+----
+300001 1000000 1 142857
+
+# Scenario: Aggregates that keep every row
+query ITT
+SELECT k, s, t FROM (SELECT generate_series % 50000 AS k, string_agg(generate_series::VARCHAR, ',' ORDER BY generate_series DESC) AS s, string_agg(generate_series::VARCHAR, ',') AS t FROM generate_series(1, 300000) GROUP BY k) WHERE k = 4242
+----
+4242 254242,204242,154242,104242,54242,4242 4242,54242,104242,154242,204242,254242
+
+query IRR
+SELECT count(*), sum(len(a)), sum(m) FROM (SELECT generate_series % 50000 AS k, array_agg(generate_series) AS a, median(generate_series) AS m FROM generate_series(1, 300000) GROUP BY k)
+----
+50000 300000 7500025000.0
+
+# Scenario: DISTINCT aggregates
+query IRR
+SELECT count(*), sum(d), sum(s) FROM (SELECT generate_series % 200000 AS k, count(DISTINCT generate_series % 3) AS d, sum(DISTINCT generate_series % 2) AS s FROM generate_series(1, 1000000) GROUP BY k)
+----
+200000 600000 100000
+
+# Scenario: Grouping sets
+query IRI
+SELECT count(*), sum(n), sum(gr) FROM (SELECT a, b, count(*) AS n, grouping(a, b) AS gr FROM (SELECT generate_series % 1000 AS a, generate_series % 997 AS b FROM generate_series(1, 500000)) GROUP BY GROUPING SETS ((a, b), (a), ()))
+----
+501001 1500000 1003
+
+# Scenario: SELECT DISTINCT spills
+query I
+SELECT count(*) FROM (SELECT DISTINCT generate_series % 600000 FROM generate_series(1, 2000000))
+----
+600000
+
+# Scenario: DISTINCT ON without ORDER BY keeps the first row
+query IR
+SELECT count(*), sum(v) FROM (SELECT DISTINCT ON (k) k, v FROM (SELECT generate_series % 500000 AS k, generate_series AS v FROM generate_series(1, 2000000)))
+----
+500000 125000250000
+
+# Scenario: UNION spills
+query I
+SELECT count(*) FROM (SELECT generate_series % 400000 FROM generate_series(1, 1000000) UNION SELECT generate_series FROM generate_series(300000, 700000))
+----
+700001
+
+# Scenario: INTERSECT and EXCEPT spill
+query I
+SELECT count(*) FROM (SELECT generate_series FROM generate_series(1, 1000000) EXCEPT SELECT generate_series * 2 FROM generate_series(1, 600000))
+----
+500000
+
+query I
+SELECT count(*) FROM (SELECT generate_series FROM generate_series(1, 1000000) INTERSECT SELECT generate_series * 2 FROM generate_series(1, 600000))
+----
+500000
+
+query I
+SELECT count(*) FROM (SELECT generate_series % 300000 FROM generate_series(1, 900000) EXCEPT ALL SELECT generate_series % 300000 FROM generate_series(1, 600000))
+----
+300000
+
+query I
+SELECT count(*) FROM (SELECT generate_series % 300000 FROM generate_series(1, 900000) INTERSECT ALL SELECT generate_series % 300000 FROM generate_series(1, 600000))
+----
+600000
+
+# Scenario: A single group larger than the limit still fails
+query error Error \[resources\]: memory limit exceeded
+SELECT array_length(array_agg(generate_series)) FROM generate_series(1, 5000000)
+
+# Scenario: Spilling turned off
+statement ok
+SET GLOBAL temp_directory = ''
+
+query error Error \[resources\]: memory limit exceeded
+SELECT count(*), sum(c) FROM (SELECT generate_series % 500000 AS k, count(*) AS c FROM generate_series(1, 2000000) GROUP BY k)
+
+query error Error \[resources\]: memory limit exceeded
+SELECT count(*) FROM (SELECT DISTINCT generate_series % 600000 FROM generate_series(1, 2000000))
+
+query error Error \[resources\]: memory limit exceeded
+SELECT count(*) FROM (SELECT generate_series FROM generate_series(1, 1000000) EXCEPT SELECT generate_series * 2 FROM generate_series(1, 600000))
+
+statement ok
+RESET GLOBAL temp_directory
+
+statement ok
+RESET GLOBAL memory_limit

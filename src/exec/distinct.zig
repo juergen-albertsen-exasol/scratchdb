@@ -8,11 +8,24 @@
 //! is not distinct (`hash.zig`: NULL equals NULL, NaN equals NaN, -0.0
 //! equals 0.0). Memory O(distinct rows), from the allocator given to
 //! `init`.
+//!
+//! Spilling (design D4 of aggregation-spills), when `spilling` is set:
+//! once the set holds more than its budget, it is frozen. A row found in
+//! it is dropped as before; any other row is written to one of
+//! `spill.fanout` partitions by its keys' hash, since it may repeat a row
+//! that is there too. `finish` frees the set, then runs each partition
+//! through a fresh `Distinct` one level deeper, which passes its new rows
+//! downstream (and may spill again). Every row of a key not in the frozen
+//! set goes to the same partition in input order, so the first row of
+//! each group is still the one kept; only the order of the groups
+//! changes. Not for a `Distinct` whose output order matters (after a
+//! sort, in a recursive CTE).
 const std = @import("std");
 const types = @import("../types.zig");
 const vector = @import("vector.zig");
 const hash = @import("hash.zig");
 const eval = @import("eval.zig");
+const spill = @import("spill.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Sink = vector.Sink;
@@ -30,6 +43,23 @@ pub const Distinct = struct {
     key_columns: []const u32 = &.{},
     /// The leading columns passed downstream; null: all of them.
     width: ?usize = null,
+    /// Null: never spills.
+    spilling: ?spill.Spilling = null,
+    /// The bytes the set may hold; taken at the first push.
+    budget: ?usize = null,
+    /// The level of partitioning of this set's spilled rows.
+    depth: u32 = 0,
+    /// Set full: rows not in it are spilled.
+    frozen: bool = false,
+    /// Downstream said `stop`.
+    stopped: bool = false,
+    /// The file of the partitions, created on the first spill; owned by
+    /// the top-level set and shared with the deeper ones.
+    file: ?*spill.SpillFile = null,
+    owns_file: bool = false,
+    parts: spill.Partitions = .{ .depth = 0 },
+    /// The types of every column of the spilled rows.
+    row_types: []SqlType = &.{},
 
     /// `key_types` are the types of the first columns of each batch, the
     /// ones that decide; further columns travel along with the first row
@@ -50,6 +80,13 @@ pub const Distinct = struct {
     pub fn deinit(s: *Distinct) void {
         s.rows.deinit();
         s.batch_arena.deinit();
+        const gpa = s.rows.gpa;
+        s.parts.deinit(gpa);
+        gpa.free(s.row_types);
+        if (s.owns_file) if (s.file) |f| {
+            f.deinit();
+            gpa.destroy(f);
+        };
     }
 
     pub fn sink(s: *Distinct) Sink {
@@ -66,6 +103,13 @@ pub const Distinct = struct {
             for (picked, s.key_columns) |*dst, c| dst.* = batch.columns[c];
             break :blk picked;
         };
+        if (s.spilling) |*sp| if (s.budget == null) {
+            s.budget = sp.takeBudget();
+        };
+        if (s.frozen) {
+            try s.spillRows(a, batch, keys);
+            return .more;
+        }
         const width = s.width orelse batch.columns.len;
         var n: u32 = 0;
         for (0..batch.len) |ii| {
@@ -78,15 +122,87 @@ pub const Distinct = struct {
         if (n == 0) return .more;
         // Keep the new rows, then pass them on.
         try s.rows.commit(keys, sel[0..n]);
-        if (n == batch.len) {
-            if (width == batch.columns.len) return s.downstream.send(batch);
+        if (s.budget) |budget| if (s.depth < spill.levels and s.rows.bytesAllocated() > budget) {
+            s.frozen = true;
+        };
+        const flow = if (n == batch.len) blk: {
+            if (width == batch.columns.len) break :blk try s.downstream.send(batch);
             const narrow: Batch = .{ .len = batch.len, .columns = batch.columns[0..width] };
-            return s.downstream.send(&narrow);
+            break :blk try s.downstream.send(&narrow);
+        } else blk: {
+            const columns = try a.alloc(Vector, width);
+            for (columns, batch.columns[0..width]) |*dst, *src| dst.* = try eval.gather(a, src, .{ .count = n, .sel = sel[0..n] });
+            const out: Batch = .{ .len = n, .columns = columns };
+            break :blk try s.downstream.send(&out);
+        };
+        if (flow == .stop) s.stopped = true;
+        return flow;
+    }
+
+    /// Frozen: drops the rows the set holds, spills the others.
+    fn spillRows(s: *Distinct, a: std.mem.Allocator, batch: *const Batch, keys: []const Vector) Error!void {
+        const rows = try a.alloc(u16, batch.len);
+        const hashes = try a.alloc(u64, batch.len);
+        var n: usize = 0;
+        for (0..batch.len) |ii| {
+            const i: u32 = @intCast(ii);
+            if (s.rows.find(keys, i) != null) continue;
+            rows[n] = @intCast(i);
+            hashes[n] = hash.hashRow(keys, i);
+            n += 1;
         }
-        const columns = try a.alloc(Vector, width);
-        for (columns, batch.columns[0..width]) |*dst, *src| dst.* = try eval.gather(a, src, .{ .count = n, .sel = sel[0..n] });
-        const out: Batch = .{ .len = n, .columns = columns };
-        return s.downstream.send(&out);
+        if (n == 0) return;
+        const gpa = s.rows.gpa;
+        if (s.row_types.len == 0 and batch.columns.len > 0) {
+            s.row_types = try gpa.alloc(SqlType, batch.columns.len);
+            for (s.row_types, batch.columns) |*t, c| t.* = c.type;
+        }
+        if (s.file == null) {
+            const f = try gpa.create(spill.SpillFile);
+            f.* = .init(gpa, s.spilling.?);
+            s.file = f;
+            s.owns_file = true;
+        }
+        s.parts.depth = s.depth;
+        try s.parts.add(s.file.?, a, batch.columns, rows[0..n], hashes[0..n]);
+    }
+
+    /// Passes on the distinct rows of the spilled ones (design D4 of
+    /// aggregation-spills); nothing without spills or after a `stop`.
+    pub fn finish(s: *Distinct) Error!void {
+        if (s.file == null or s.stopped) return;
+        const gpa = s.rows.gpa;
+        // The frozen set is no longer needed.
+        const key_types = s.rows.column_types;
+        s.rows.deinit();
+        s.rows = .init(gpa, key_types);
+        var chunk_arena = std.heap.ArenaAllocator.init(gpa);
+        defer chunk_arena.deinit();
+        for (&s.parts.lists) |*list| {
+            if (list.items.len == 0) continue;
+            var sub = Distinct.init(gpa, key_types, s.downstream);
+            defer sub.deinit();
+            sub.key_columns = s.key_columns;
+            sub.width = s.width;
+            sub.spilling = s.spilling;
+            sub.budget = s.budget;
+            sub.depth = s.depth + 1;
+            sub.file = s.file;
+            for (list.items) |c| {
+                _ = chunk_arena.reset(.retain_capacity);
+                const batch = try s.file.?.read(chunk_arena.allocator(), c, s.row_types);
+                if (try sub.sink().send(&batch) == .stop) {
+                    s.stopped = true;
+                    return;
+                }
+            }
+            try sub.finish();
+            if (sub.stopped) {
+                s.stopped = true;
+                return;
+            }
+            list.clearAndFree(gpa);
+        }
     }
 };
 
@@ -267,4 +383,108 @@ test "DISTINCT ON: a batch of new rows only is passed on narrowed" {
     try testing.expectEqual(2, out.rows.items.len);
     try testing.expectEqual(1, out.rows.items[0].len);
     try testing.expectEqual(@as(i64, 8), out.rows.items[1][0].int);
+}
+
+// Tests of spilling (design D9 of aggregation-spills)
+
+const OpenGauge = struct {
+    fn available(_: *anyopaque) usize {
+        return std.math.maxInt(usize);
+    }
+    fn refused(_: *anyopaque) bool {
+        return false;
+    }
+};
+
+/// Pushes rows (key, carried) with many repeats through `d`.
+fn feedRepeats(a: std.mem.Allocator, d: *Distinct, batches: usize) !void {
+    const n: u32 = 600;
+    for (0..batches) |b| {
+        var key = try Vector.init(a, .varchar, n);
+        var carried = try Vector.init(a, .bigint, n);
+        for (0..n) |ii| {
+            const i: i64 = @intCast(b * n + ii);
+            const r: u32 = @intCast(ii);
+            try key.set(a, r, if (@mod(i, 17) == 0) .null else .{ .varchar = try std.fmt.allocPrint(a, "key {d}", .{@mod(i * 31, 997)}) });
+            try carried.set(a, r, .{ .int = i });
+        }
+        const columns = [_]Vector{ key, carried };
+        const batch: Batch = .{ .len = n, .columns = @constCast(&columns) };
+        try testing.expectEqual(Flow.more, try d.sink().send(&batch));
+    }
+}
+
+fn rowLessThan(_: void, x: []Value, y: []Value) bool {
+    if (x[0] == .null or y[0] == .null) return x[0] == .null and y[0] != .null;
+    return std.mem.order(u8, x[0].varchar, y[0].varchar) == .lt;
+}
+
+test "a spilled DISTINCT keeps the first row of every group, as in memory" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var diag: types.Diagnostic = .{ .arena = a };
+    const dir = try spill.testPath(a, &tmp, "spill");
+    const key_types = [_]SqlType{.varchar};
+    var dummy: u8 = 0;
+
+    var want: Collect = .{ .a = a };
+    var plain = Distinct.init(testing.allocator, &key_types, want.sink());
+    defer plain.deinit();
+    try feedRepeats(a, &plain, 8);
+    try plain.finish();
+
+    for ([_]usize{ 1, 16 * 1024 }) |budget| {
+        var got: Collect = .{ .a = a };
+        var d = Distinct.init(testing.allocator, &key_types, got.sink());
+        defer d.deinit();
+        d.spilling = .{ .io = testing.io, .spill = .{ .dir = dir, .gauge = .{ .ctx = &dummy, .available = OpenGauge.available, .refused = OpenGauge.refused } }, .d = &diag, .budget = budget };
+        try feedRepeats(a, &d, 8);
+        try testing.expect(d.frozen);
+        try testing.expectEqual(0, try spill.testEntries(dir));
+        try d.finish();
+        try testing.expectEqual(want.rows.items.len, got.rows.items.len);
+        std.mem.sort([]Value, want.rows.items, {}, rowLessThan);
+        std.mem.sort([]Value, got.rows.items, {}, rowLessThan);
+        for (want.rows.items, got.rows.items) |x, y| {
+            try testing.expectEqual(x[1].int, y[1].int);
+            if (x[0] == .null) try testing.expect(y[0] == .null) else try testing.expectEqualStrings(x[0].varchar, y[0].varchar);
+        }
+    }
+}
+
+test "a spilled DISTINCT stops when downstream says so, also while draining" {
+    const Stop = struct {
+        seen: usize = 0,
+        fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.seen += batch.len;
+            return if (s.seen > 1000) .stop else .more;
+        }
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var diag: types.Diagnostic = .{ .arena = a };
+    const dir = try spill.testPath(a, &tmp, "spill");
+    const key_types = [_]SqlType{.bigint};
+    var dummy: u8 = 0;
+    var stop: Stop = .{};
+    var d = Distinct.init(testing.allocator, &key_types, .{ .ctx = &stop, .push = Stop.push });
+    defer d.deinit();
+    d.spilling = .{ .io = testing.io, .spill = .{ .dir = dir, .gauge = .{ .ctx = &dummy, .available = OpenGauge.available, .refused = OpenGauge.refused } }, .d = &diag, .budget = 1 };
+    const n: u32 = 500;
+    for (0..4) |b| {
+        var v = try Vector.init(a, .bigint, n);
+        for (0..n) |i| try v.set(a, @intCast(i), .{ .int = @intCast(b * n + i) });
+        const columns = [_]Vector{v};
+        const batch: Batch = .{ .len = n, .columns = @constCast(&columns) };
+        _ = try d.sink().send(&batch);
+    }
+    try d.finish();
+    try testing.expect(stop.seen > 1000 and stop.seen <= 1500);
 }

@@ -278,7 +278,7 @@ src/parquet/          # Parquet reader and writer: Thrift compact protocol (read
 src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, table metadata, commits that create the next metadata file atomically (imports: types, parquet)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort (spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort (spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions, hash and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
@@ -1629,6 +1629,45 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    binary min-heap by `orderRows`). `exec/spill.zig`'s `TempFile.create`
    makes the directory (`makeDir`), creates `scratchdb-<hex>.tmp`
    exclusively and deletes the name at once.
+23. Aggregation spills (`memory-management`, change
+   `aggregation-spills`): `Exec.spilling()` gives a `spill.Spilling`
+   (io, the session's `Spill`, the diagnostic, a test `budget`) to every
+   `Aggregate`, `SetOp` and `Distinct` the pipeline makes, except the
+   `DISTINCT ON` after a sort and the `Distinct` of a recursive CTE
+   (order-bound); `runQuery` calls `Distinct.finish` after the
+   aggregation and window have finished and before the sort's, and
+   `runSetOperation` calls `SetOp.finish` after the probe. Each takes
+   `takeBudget()` (half of `available`, at least 1 MiB) at its first
+   push and freezes after a push that leaves it above: `Distinct` and
+   `SetOp` measure `GroupTable.bytesAllocated` (plus counts),
+   `Aggregate` everything it allocates, through a `spill.Counter`
+   around the allocator given to `init` (`Aggregate.gpa` is the counted
+   one, `backing` the other; the batch arena is counted too). Frozen,
+   a row whose key the table holds goes on as before, any other is
+   written by `Partitions.add` (one chunk per partition per batch,
+   `spill.flat` flattening constants, `partitionOf(hash, depth)`: four
+   bits from the top) into the operator's `SpillFile` (created on the
+   first spill; deeper levels of `Distinct`/`SetOp` borrow it).
+   `Distinct.finish` and `SetOp.finish` run each partition (pair)
+   through a fresh operator at `depth + 1`. `Aggregate.addRows` is the
+   one path for pushed and spilled rows: keys dense over the rows,
+   `members` (rows of the set; masked rows left out of `skip_masked`
+   sets), `update` (rows that update aggregates, over which `args` are
+   dense) and a `Mode` (`open`, `frozen`, `spill_all`). A spilled row
+   holds the set's keys, every call's arguments and `FILTER` (not
+   `grouping()`'s) and, with a mask, a boolean "updates aggregates"
+   (`row_types` per set). `finish` emits the held sets, resets them
+   (`resetSet`) and `drain`s each partition: a pass (`SetState` with
+   its own `Counter`) fed from the chunks, frozen beyond the budget,
+   emitted, its partitions drained one level deeper. Merge mode
+   (`merge_groups`: a `Concat` or `Ordered` state and no `DISTINCT`
+   call): the aggregation freezes at half the budget, spills every
+   member row (`spill_all`), and each pass first `takeOver`s the prior
+   set's groups of its partition (keys inserted, `States.combine`;
+   `Ordered.combine` copies rows in order), its budget what the budget
+   leaves beside `Aggregate.counter`, at least an eighth; a frozen pass
+   is the prior of the passes below it; a held set of one group never
+   freezes.
 
 Pitfalls:
 
@@ -1804,6 +1843,12 @@ Pitfalls:
   last `zoneinfo/`. `zic -b slim` files end their transitions early: later
   instants need the footer's POSIX rule, whose times may be negative or
   beyond 24 hours.
+- **A per-batch arena that only grows:** `reset(.retain_capacity)`
+  keeps the largest batch's capacity for the operator's life (a cast to
+  `VARCHAR` takes about 400 bytes a row, so ~1 MB a batch); a spilling
+  operator counts it as held. `retain_with_limit` instead frees and
+  allocates every batch, which the debug allocator makes ten times
+  slower.
 - **Allocations per run cost in debug builds:** Zig's debug allocator
   records a stack trace per allocation, which on macOS means DWARF
   unwinding, about 30 µs each. A recursive part that set up its pipelines

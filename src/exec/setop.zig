@@ -16,12 +16,22 @@
 //! Memory: the table and the counts come from the allocator given to
 //! `init` (the session's accounting allocator), O(distinct right rows),
 //! freed by `deinit`, also after errors.
+//!
+//! Spilling (design D5 of aggregation-spills), when `spilling` is set:
+//! once the build side holds more than its budget, it is frozen. A right
+//! row found in it is counted as before; any other is written to one of
+//! `spill.fanout` build partitions by its hash. A left row found in the
+//! table is decided as before; any other is written to the probe
+//! partition of the same number. `finish` frees the table, then runs each
+//! pair of partitions through a fresh `SetOp` one level deeper (which may
+//! spill again). Equal rows always meet in the same pair.
 const std = @import("std");
 const types = @import("../types.zig");
 const bound = @import("../plan/bound.zig");
 const vector = @import("vector.zig");
 const hash = @import("hash.zig");
 const eval = @import("eval.zig");
+const spill = @import("spill.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Sink = vector.Sink;
@@ -41,6 +51,21 @@ pub const SetOp = struct {
     counts: std.ArrayList(u64) = .empty,
     /// Per batch: the selection and the vectors pushed downstream.
     batch_arena: std.heap.ArenaAllocator,
+    /// Null: never spills.
+    spilling: ?spill.Spilling = null,
+    /// The bytes the build side may hold; taken at its first push.
+    budget: ?usize = null,
+    /// The level of partitioning of the spilled rows.
+    depth: u32 = 0,
+    /// Build side full: rows not in it are spilled, left and right.
+    frozen: bool = false,
+    /// Downstream said `stop`.
+    stopped: bool = false,
+    /// Owned by the top-level operator, shared with the deeper ones.
+    file: ?*spill.SpillFile = null,
+    owns_file: bool = false,
+    build_parts: spill.Partitions = .{ .depth = 0 },
+    probe_parts: spill.Partitions = .{ .depth = 0 },
 
     /// `op` is `intersect` or `except`.
     pub fn init(gpa: std.mem.Allocator, column_types: []const SqlType, op: bound.SetOp, all: bool, downstream: Sink) SetOp {
@@ -52,6 +77,12 @@ pub const SetOp = struct {
         s.rows.deinit();
         s.counts.deinit(s.gpa);
         s.batch_arena.deinit();
+        s.build_parts.deinit(s.gpa);
+        s.probe_parts.deinit(s.gpa);
+        if (s.owns_file) if (s.file) |f| {
+            f.deinit();
+            s.gpa.destroy(f);
+        };
     }
 
     pub fn buildSink(s: *SetOp) Sink {
@@ -61,7 +92,7 @@ pub const SetOp = struct {
     /// Whether the left input must run: `INTERSECT` with an empty right
     /// input has no rows.
     pub fn probeNeeded(s: *const SetOp) bool {
-        return s.op == .except or s.rows.count() > 0;
+        return s.op == .except or s.rows.count() > 0 or s.frozen;
     }
 
     pub fn probeSink(s: *SetOp) Sink {
@@ -71,8 +102,27 @@ pub const SetOp = struct {
     fn build(ctx: *anyopaque, batch: *const Batch) Error!Flow {
         const s: *SetOp = @ptrCast(@alignCast(ctx));
         _ = s.batch_arena.reset(.retain_capacity);
-        const sel = try s.batch_arena.allocator().alloc(u16, batch.len);
+        const a = s.batch_arena.allocator();
+        if (s.spilling) |*sp| if (s.budget == null) {
+            s.budget = sp.takeBudget();
+        };
+        const sel = try a.alloc(u16, batch.len);
         var n: u32 = 0;
+        if (s.frozen) {
+            const hashes = try a.alloc(u64, batch.len);
+            for (0..batch.len) |ii| {
+                const i: u32 = @intCast(ii);
+                if (s.rows.find(batch.columns, i)) |id| {
+                    s.counts.items[id] += 1;
+                    continue;
+                }
+                sel[n] = @intCast(i);
+                hashes[n] = hash.hashRow(batch.columns, i);
+                n += 1;
+            }
+            try s.spillRows(&s.build_parts, a, batch, sel[0..n], hashes[0..n]);
+            return .more;
+        }
         for (0..batch.len) |ii| {
             const i: u32 = @intCast(ii);
             const found = try s.rows.findOrInsert(batch.columns, i);
@@ -83,7 +133,65 @@ pub const SetOp = struct {
             } else s.counts.items[found.id] += 1;
         }
         try s.rows.commit(batch.columns, sel[0..n]);
+        if (s.budget) |budget| if (s.depth < spill.levels and s.rows.bytesAllocated() + s.counts.capacity * @sizeOf(u64) > budget) {
+            s.frozen = true;
+        };
         return .more;
+    }
+
+    fn spillRows(s: *SetOp, parts: *spill.Partitions, a: std.mem.Allocator, batch: *const Batch, rows: []const u16, hashes: []const u64) Error!void {
+        if (rows.len == 0) return;
+        if (s.file == null) {
+            const f = try s.gpa.create(spill.SpillFile);
+            f.* = .init(s.gpa, s.spilling.?);
+            s.file = f;
+            s.owns_file = true;
+        }
+        parts.depth = s.depth;
+        try parts.add(s.file.?, a, batch.columns, rows, hashes);
+    }
+
+    /// Runs the spilled partitions (design D5 of aggregation-spills);
+    /// nothing without spills or after a `stop`.
+    pub fn finish(s: *SetOp) Error!void {
+        if (!s.frozen or s.stopped) return;
+        const column_types = s.rows.column_types;
+        s.rows.deinit();
+        s.rows = .init(s.gpa, column_types);
+        s.counts.clearAndFree(s.gpa);
+        var chunk_arena = std.heap.ArenaAllocator.init(s.gpa);
+        defer chunk_arena.deinit();
+        for (&s.build_parts.lists, &s.probe_parts.lists) |*build_list, *probe_list| {
+            if (probe_list.items.len == 0) continue;
+            var sub = SetOp.init(s.gpa, column_types, s.op, s.all, s.downstream);
+            defer sub.deinit();
+            sub.spilling = s.spilling;
+            sub.budget = s.budget;
+            sub.depth = s.depth + 1;
+            sub.file = s.file;
+            for (build_list.items) |c| {
+                _ = chunk_arena.reset(.retain_capacity);
+                const batch = try s.file.?.read(chunk_arena.allocator(), c, column_types);
+                _ = try sub.buildSink().send(&batch);
+            }
+            if (sub.probeNeeded()) {
+                for (probe_list.items) |c| {
+                    _ = chunk_arena.reset(.retain_capacity);
+                    const batch = try s.file.?.read(chunk_arena.allocator(), c, column_types);
+                    if (try sub.probeSink().send(&batch) == .stop) {
+                        s.stopped = true;
+                        return;
+                    }
+                }
+                try sub.finish();
+                if (sub.stopped) {
+                    s.stopped = true;
+                    return;
+                }
+            }
+            build_list.clearAndFree(s.gpa);
+            probe_list.clearAndFree(s.gpa);
+        }
     }
 
     fn probe(ctx: *anyopaque, batch: *const Batch) Error!Flow {
@@ -92,9 +200,19 @@ pub const SetOp = struct {
         const a = s.batch_arena.allocator();
         const sel = try a.alloc(u16, batch.len);
         var n: u32 = 0;
+        // Frozen: rows not in the table go to the probe partitions.
+        const spilled = try a.alloc(u16, if (s.frozen) batch.len else 0);
+        const hashes = try a.alloc(u64, spilled.len);
+        var m: usize = 0;
         for (0..batch.len) |ii| {
             const i: u32 = @intCast(ii);
             const id = s.rows.find(batch.columns, i);
+            if (s.frozen and id == null) {
+                spilled[m] = @intCast(i);
+                hashes[m] = hash.hashRow(batch.columns, i);
+                m += 1;
+                continue;
+            }
             const count: ?*u64 = if (id) |k| &s.counts.items[k] else null;
             const c = if (count) |p| p.* else 0;
             const pass = if (s.op == .intersect) c > 0 else c == 0;
@@ -104,12 +222,16 @@ pub const SetOp = struct {
                 n += 1;
             }
         }
+        try s.spillRows(&s.probe_parts, a, batch, spilled[0..m], hashes[0..m]);
         if (n == 0) return .more;
-        if (n == batch.len) return s.downstream.send(batch);
-        const columns = try a.alloc(Vector, batch.columns.len);
-        for (columns, batch.columns) |*dst, *src| dst.* = try eval.gather(a, src, .{ .count = n, .sel = sel[0..n] });
-        const out: Batch = .{ .len = n, .columns = columns };
-        return s.downstream.send(&out);
+        const flow = if (n == batch.len) try s.downstream.send(batch) else blk: {
+            const columns = try a.alloc(Vector, batch.columns.len);
+            for (columns, batch.columns) |*dst, *src| dst.* = try eval.gather(a, src, .{ .count = n, .sel = sel[0..n] });
+            const out: Batch = .{ .len = n, .columns = columns };
+            break :blk try s.downstream.send(&out);
+        };
+        if (flow == .stop) s.stopped = true;
+        return flow;
     }
 };
 
@@ -254,4 +376,75 @@ test "an empty right input: INTERSECT skips the left input, EXCEPT passes it" {
     try testing.expectEqual(0, (try runSetOp(a, .intersect, false, 0)).len);
     try testing.expectEqual(3 * vector.batch_size, (try runSetOp(a, .except, true, 0)).len);
     try testing.expectEqual(3 * vector.batch_size, (try runSetOp(a, .except, false, 0)).len);
+}
+
+// Tests of spilling (design D9 of aggregation-spills)
+
+const OpenGauge = struct {
+    fn available(_: *anyopaque) usize {
+        return std.math.maxInt(usize);
+    }
+    fn refused(_: *anyopaque) bool {
+        return false;
+    }
+};
+
+/// Runs `op` over right rows `i % right_mod` (i < right_n) and left rows
+/// `i % left_mod` (i < left_n), with NULLs, and returns the sorted values.
+fn runSpilledSetOp(a: std.mem.Allocator, op: bound.SetOp, all: bool, spilling: ?spill.Spilling) ![]const ?i64 {
+    const column_types = [_]SqlType{ .bigint, .varchar };
+    var out: Collect = .{ .a = a };
+    var s = SetOp.init(testing.allocator, &column_types, op, all, out.sink());
+    defer s.deinit();
+    s.spilling = spilling;
+    const sides = [_]struct { n: usize, m: i64 }{ .{ .n = 3000, .m = 700 }, .{ .n = 4000, .m = 900 } };
+    for (sides, 0..) |side, which| {
+        var i: usize = 0;
+        while (i < side.n) {
+            const len: u32 = @intCast(@min(500, side.n - i));
+            var x = try Vector.init(a, .bigint, len);
+            var t = try Vector.init(a, .varchar, len);
+            for (0..len) |j| {
+                const v: i64 = @mod(@as(i64, @intCast(i + j)), side.m);
+                try x.set(a, @intCast(j), if (@mod(v, 50) == 0) .null else .{ .int = v });
+                try t.set(a, @intCast(j), .{ .varchar = if (@mod(v, 2) == 0) "even" else "odd" });
+            }
+            const columns = [_]Vector{ x, t };
+            const batch: Batch = .{ .len = len, .columns = @constCast(&columns) };
+            _ = try (if (which == 0) s.buildSink() else s.probeSink()).send(&batch);
+            i += len;
+        }
+    }
+    try s.finish();
+    if (spilling != null) try testing.expect(s.frozen);
+    const values = try a.alloc(?i64, out.rows.items.len);
+    for (values, out.rows.items) |*v, row| v.* = if (row[0] == .null) null else row[0].int;
+    std.mem.sort(?i64, values, {}, struct {
+        fn lt(_: void, x: ?i64, y: ?i64) bool {
+            if (x == null or y == null) return x == null and y != null;
+            return x.? < y.?;
+        }
+    }.lt);
+    return values;
+}
+
+test "spilled INTERSECT and EXCEPT, with and without ALL, equal the ones in memory" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var diag: types.Diagnostic = .{ .arena = a };
+    const dir = try spill.testPath(a, &tmp, "spill");
+    var dummy: u8 = 0;
+    for ([_]bound.SetOp{ .intersect, .except }) |op| {
+        for ([_]bool{ false, true }) |all| {
+            const want = try runSpilledSetOp(a, op, all, null);
+            for ([_]usize{ 1, 8 * 1024 }) |budget| {
+                const got = try runSpilledSetOp(a, op, all, .{ .io = testing.io, .spill = .{ .dir = dir, .gauge = .{ .ctx = &dummy, .available = OpenGauge.available, .refused = OpenGauge.refused } }, .d = &diag, .budget = budget });
+                try testing.expectEqualSlices(?i64, want, got);
+                try testing.expectEqual(0, try spill.testEntries(dir));
+            }
+        }
+    }
 }

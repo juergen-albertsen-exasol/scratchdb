@@ -533,9 +533,13 @@ a table counts like any other memory. The limit cannot be set below what
 the tables hold. `scratchdb_memory()` shows the limit and its use, in
 bytes. A sort (`ORDER BY`, also with `LIMIT`/`OFFSET` and before
 `DISTINCT ON`) whose rows do not fit spills: it writes sorted runs to
-temporary files and merges them, with the same result. Aggregations,
-joins and windows do not spill yet, and a query's result must fit: at
-the limit they fail.
+temporary files and merges them, with the same result. So do `GROUP BY`
+with more groups than fit, `DISTINCT`, `UNION`, `INTERSECT` and
+`EXCEPT`: they write the rows of the groups they cannot keep to
+temporary files and finish them afterwards (the groups may then come in
+another order, as SQL allows without `ORDER BY`). A single group larger
+than the memory (`array_agg` of every row), joins and windows do not
+spill yet, and a query's result must fit: at the limit they fail.
 
 ```
 scratchdb> SET GLOBAL memory_limit = '64MiB';
