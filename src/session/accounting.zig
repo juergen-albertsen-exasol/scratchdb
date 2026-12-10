@@ -1,7 +1,9 @@
 //! An allocator that counts the bytes it hands out (design D5) and
 //! refuses those beyond its limit (design D2 of memory-limit). Every
 //! allocation that counts against `memory_limit` goes through the
-//! database's accounting allocator.
+//! database's accounting allocator. Before refusing, it asks its
+//! reclaimer (the table byte cache) to free memory (design D1 of
+//! table-byte-cache).
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
@@ -14,6 +16,16 @@ pub const AccountingAllocator = struct {
     /// Set when an allocation was refused for the limit; the session
     /// clears it before each statement.
     exceeded: std.atomic.Value(bool) = .init(false),
+    /// Frees memory that nothing needs (cached chunks) when an allocation
+    /// would exceed the limit; set at the allocator's final address.
+    reclaimer: ?Reclaimer = null,
+
+    /// `reclaim` frees at least `need` bytes through this allocator if it
+    /// can, and returns what it freed; it may allocate nothing.
+    pub const Reclaimer = struct {
+        ctx: *anyopaque,
+        reclaim: *const fn (ctx: *anyopaque, need: usize) usize,
+    };
 
     pub const no_limit = std.math.maxInt(usize);
 
@@ -44,15 +56,41 @@ pub const AccountingAllocator = struct {
         self.limit.store(saved, .monotonic);
     }
 
-    /// Counts `n` more bytes, unless that goes beyond the limit: then
-    /// nothing is counted and `exceeded` is set.
+    /// Counts `n` more bytes, unless that goes beyond the limit even
+    /// after the reclaimer freed what it could: then nothing is counted
+    /// and `exceeded` is set.
     fn reserve(self: *AccountingAllocator, n: usize) bool {
+        if (self.tryReserve(n)) |missing| {
+            const r = self.reclaimer orelse return self.refuse();
+            if (r.reclaim(r.ctx, missing) == 0) return self.refuse();
+            if (self.tryReserve(n) != null) return self.refuse();
+        }
+        return true;
+    }
+
+    /// Counts `n` more bytes if the limit allows; otherwise the bytes
+    /// missing.
+    fn tryReserve(self: *AccountingAllocator, n: usize) ?usize {
         const before = self.used.fetchAdd(n, .monotonic);
         const after = std.math.add(usize, before, n) catch std.math.maxInt(usize);
-        if (after <= self.limit.load(.monotonic)) return true;
+        const limit = self.limit.load(.monotonic);
+        if (after <= limit) return null;
         _ = self.used.fetchSub(n, .monotonic);
+        return after - limit;
+    }
+
+    fn refuse(self: *AccountingAllocator) bool {
         self.exceeded.store(true, .monotonic);
         return false;
+    }
+
+    /// Asks the reclaimer to free memory until `used` fits the limit, as
+    /// far as it can (a lowered limit, design D1 of table-byte-cache).
+    pub fn trim(self: *AccountingAllocator) void {
+        const r = self.reclaimer orelse return;
+        const used = self.bytesUsed();
+        const limit = self.limit.load(.monotonic);
+        if (used > limit) _ = r.reclaim(r.ctx, used - limit);
     }
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ret_addr: usize) ?[*]u8 {
@@ -133,4 +171,42 @@ test "refuses allocations beyond the limit" {
     a.free(big);
     a.free(small);
     try std.testing.expectEqual(0, acc.bytesUsed());
+}
+
+test "the reclaimer frees memory before a refusal" {
+    const Pool = struct {
+        a: std.mem.Allocator,
+        held: ?[]u8 = null,
+        calls: usize = 0,
+        fn reclaim(ctx: *anyopaque, need: usize) usize {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.calls += 1;
+            _ = need;
+            const h = p.held orelse return 0;
+            p.a.free(h);
+            p.held = null;
+            return h.len;
+        }
+    };
+    var acc = AccountingAllocator.init(std.testing.allocator);
+    const a = acc.allocator();
+    var pool: Pool = .{ .a = a };
+    acc.reclaimer = .{ .ctx = &pool, .reclaim = Pool.reclaim };
+    acc.setLimit(1000);
+    pool.held = try a.alloc(u8, 600);
+    // 600 held: 500 more fit only after the reclaimer frees the 600.
+    const buf = try a.alloc(u8, 500);
+    try std.testing.expectEqual(1, pool.calls);
+    try std.testing.expect(!acc.exceeded.load(.monotonic));
+    try std.testing.expectEqual(500, acc.bytesUsed());
+    // Nothing left to free: refused.
+    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 600));
+    try std.testing.expectEqual(2, pool.calls);
+    try std.testing.expect(acc.exceeded.load(.monotonic));
+    // A lowered limit trims.
+    pool.held = try a.alloc(u8, 300);
+    acc.setLimit(600);
+    acc.trim();
+    try std.testing.expectEqual(500, acc.bytesUsed());
+    a.free(buf);
 }

@@ -1,0 +1,81 @@
+# spec: openspec/specs/memory-management/spec.md — Cache contents through SQL
+
+# Scenario: Types
+query TTTTT
+SELECT typeof(entries), typeof(bytes), typeof(hits), typeof(misses), typeof(evictions) FROM scratchdb_cache_stats()
+----
+BIGINT BIGINT BIGINT BIGINT BIGINT
+
+# Scenario: Arguments are rejected
+statement error Error \[binding\]: .*scratchdb_cache
+SELECT * FROM scratchdb_cache(1)
+
+statement error Error \[binding\]: .*scratchdb_cache_stats
+SELECT * FROM scratchdb_cache_stats(1)
+
+# No entries: the columns are there, typed.
+query TTTTTTTTT
+SELECT typeof(catalog_name), typeof(schema_name), typeof(table_name), typeof(column_name), typeof(file), typeof(row_group), typeof(bytes), typeof(hits), typeof(segment) FROM scratchdb_cache()
+----
+
+query I
+SELECT count(*) FROM scratchdb_cache()
+----
+0
+
+# Scenario: Entries per column chunk
+load $__TEST_DIR__/contents
+
+statement ok
+CREATE TABLE p (x BIGINT, y VARCHAR)
+
+statement ok
+INSERT INTO p VALUES (1, 'a'), (2, 'b')
+
+statement ok
+CHECKPOINT
+
+query R
+SELECT sum(x) FROM p
+----
+3
+
+query IT rowsort
+SELECT x, y FROM p
+----
+1 a
+2 b
+
+query TTTT?I?IT
+SELECT catalog_name, schema_name, table_name, column_name, file LIKE '/%.parquet', row_group, bytes > 0, hits, segment FROM scratchdb_cache()
+----
+scratchdb public p x true 0 true 1 protected
+scratchdb public p y true 0 true 0 probationary
+
+# Scenario: Stats agree with the entries
+query ???III
+SELECT s.entries = (SELECT count(*) FROM scratchdb_cache()), s.bytes = (SELECT sum(bytes) FROM scratchdb_cache()), s.bytes = m.used_by_cache, s.hits, s.misses, s.evictions FROM scratchdb_cache_stats() AS s, scratchdb_memory() AS m
+----
+true true true 1 2 0
+
+# An attached catalog's tables carry its name.
+control substitution on
+
+statement ok
+ATTACH '$__TEST_DIR__/other' AS other
+
+statement ok
+CREATE TABLE other.public.q AS SELECT 7 AS z
+
+statement ok
+CHECKPOINT other
+
+query I
+SELECT z FROM other.q
+----
+7
+
+query TTTT
+SELECT catalog_name, schema_name, table_name, column_name FROM scratchdb_cache() WHERE catalog_name = 'other'
+----
+other public q z

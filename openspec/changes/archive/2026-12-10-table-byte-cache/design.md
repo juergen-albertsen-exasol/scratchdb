@@ -174,6 +174,15 @@ reclaim. Counters are read under the lock.
 - [Entries of a file kept only by an open transaction show without
   names] → NULL names, by D5.
 
+- [Measured at implementation (2026-12-10, Apple Silicon, release
+  build, 20,000,000 rows of two `BIGINT` columns, Snappy `PLAIN` table
+  files): a query over cached chunks took as long as the first one
+  (about 0.35 s each), since decoding dominates and the operating
+  system's page cache already held the file] → the cache pays off where
+  reads are slow (cold disks, object storage in step 24), not on a warm
+  local file system; whether a decoded tier or cheaper table-file
+  encodings (step 14.3) should follow is for the step 18 benchmark.
+
 ## Migration Plan
 
 None: nothing on disk changes.

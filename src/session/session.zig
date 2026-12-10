@@ -90,6 +90,9 @@ pub const Database = struct {
     /// Held for the whole of every statement (design D6 of transactions):
     /// statements of one database run one at a time.
     lock: std.Io.Mutex = .init,
+    /// Column chunks of tables' data files (change table-byte-cache);
+    /// installed by the first statement that reads under a memory limit.
+    cache: exec.cache.Cache = .{},
     /// Sessions not yet ended; `deinit` requires none.
     sessions: std.atomic.Value(usize) = .init(0),
     /// Whether `deinit` writes a checkpoint; tests turn it off to stand
@@ -159,10 +162,34 @@ pub const Database = struct {
         g.temp_directory = copy;
     }
 
-    /// The memory the limit leaves (design D7 of sort-spills).
+    /// The memory the limit leaves (design D7 of sort-spills), with the
+    /// cached chunks that could be freed (design D1 of table-byte-cache).
     fn available(ctx: *anyopaque) usize {
         const db: *Database = @ptrCast(@alignCast(ctx));
+        return db.accounting.limit.load(.monotonic) -| (db.accounting.bytesUsed() -| db.cache.evictable());
+    }
+
+    /// The memory the limit leaves beside everything allocated.
+    fn room(ctx: *anyopaque) usize {
+        const db: *Database = @ptrCast(@alignCast(ctx));
         return db.accounting.limit.load(.monotonic) -| db.accounting.bytesUsed();
+    }
+
+    fn reclaimCache(ctx: *anyopaque, need: usize) usize {
+        const c: *exec.cache.Cache = @ptrCast(@alignCast(ctx));
+        return c.reclaim(need);
+    }
+
+    /// The byte cache for a statement: none without a memory limit
+    /// (design D1 of table-byte-cache). Installs it and the accounting
+    /// allocator's reclaimer at the database's final address.
+    fn cacheFor(db: *Database) ?*exec.cache.Cache {
+        if (db.accounting.limit.load(.monotonic) == AccountingAllocator.no_limit) return null;
+        if (db.cache.gpa == null) {
+            db.cache.install(db.allocator(), db.io, .{ .ctx = db, .available = room });
+            db.accounting.reclaimer = .{ .ctx = &db.cache, .reclaim = reclaimCache };
+        }
+        return &db.cache;
     }
 
     /// Whether the limit refused an allocation; clears it.
@@ -182,6 +209,8 @@ pub const Database = struct {
     fn applyMemoryLimit(db: *Database) void {
         const limit = db.memoryLimit();
         db.accounting.setLimit(if (limit >= settings.no_memory_limit) AccountingAllocator.no_limit else @intCast(limit));
+        // A lowered limit trims the cache (design D1 of table-byte-cache).
+        db.accounting.trim();
     }
 
     /// The bytes committed table data holds in every catalog (design D4
@@ -205,13 +234,54 @@ pub const Database = struct {
     }
 
     /// What `scratchdb_memory()` returns. Under the lock.
-    pub fn memoryUsage(db: *const Database) plan.binder.Env.MemoryUsage {
-        return .{ .limit = db.memoryLimit(), .used = db.bytesUsed(), .used_by_tables = db.tableBytes() };
+    pub fn memoryUsage(db: *Database) plan.binder.Env.MemoryUsage {
+        return .{ .limit = db.memoryLimit(), .used = db.bytesUsed(), .used_by_tables = db.tableBytes(), .used_by_cache = db.cache.stats().bytes };
     }
 
     fn readMemory(ctx: *anyopaque) plan.binder.Env.MemoryUsage {
-        const db: *const Database = @ptrCast(@alignCast(ctx));
+        const db: *Database = @ptrCast(@alignCast(ctx));
         return db.memoryUsage();
+    }
+
+    fn cacheStats(ctx: *anyopaque) plan.binder.Env.CacheStats {
+        const db: *Database = @ptrCast(@alignCast(ctx));
+        const st = db.cache.stats();
+        return .{ .entries = st.entries, .bytes = st.bytes, .hits = st.hits, .misses = st.misses, .evictions = st.evictions };
+    }
+
+    /// The rows of `scratchdb_cache()` (design D5 of table-byte-cache):
+    /// names from the tables of every catalog's current snapshot whose
+    /// rows are stored in the entry's file. Under the lock.
+    fn cacheRows(ctx: *anyopaque, a: std.mem.Allocator) error{OutOfMemory}![]const plan.binder.Env.CacheRow {
+        const db: *Database = @ptrCast(@alignCast(ctx));
+        const listed = try db.cache.listing(a);
+        if (listed.len == 0) return &.{};
+        const Owner = struct { catalog: []const u8, schema: []const u8, table: *const exec.table.Table, file: *const exec.stored.File };
+        var owners: std.AutoHashMapUnmanaged(u64, Owner) = .empty;
+        var cats: std.ArrayList(*const Catalog) = .empty;
+        try cats.append(a, &db.main);
+        for (db.attached.items) |c| try cats.append(a, c);
+        for (cats.items) |cat| {
+            const snap = cat.current orelse continue;
+            for (snap.schemas) |schema| for (schema.entries) |e| switch (e) {
+                .table => |t| for (t.version.segments) |seg| if (seg.stored) |place| {
+                    try owners.put(a, place.file.id, .{ .catalog = cat.name, .schema = schema.name, .table = t.table, .file = place.file });
+                },
+                .view => {},
+            };
+        }
+        const rows = try a.alloc(plan.binder.Env.CacheRow, listed.len);
+        for (listed, rows) |l, *r| {
+            r.* = .{ .file = l.path, .row_group = l.key.group, .bytes = l.bytes, .hits = l.hits, .protected = l.segment == .protected };
+            const o = owners.get(l.key.file) orelse continue;
+            r.catalog = o.catalog;
+            r.schema = o.schema;
+            r.table = o.table.name;
+            for (o.file.fills, 0..) |fill, i| {
+                if (fill == .file and fill.file == l.key.column) r.column = o.table.columns[i].name;
+            }
+        }
+        return rows;
     }
 
     /// Opens the data directory `path` (design D4 of data-directory):
@@ -308,6 +378,9 @@ pub const Database = struct {
         }
         db.attached.deinit(gpa);
         db.main.deinitMain(gpa);
+        // After the catalogs, whose data files drop their entries.
+        db.accounting.reclaimer = null;
+        db.cache.deinit();
         db.extensions.deinit(db.allocator());
         db.types.deinit(db.allocator());
         db.zones.deinit();
@@ -738,10 +811,10 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         .settings = .{ .ctx = s, .value = settingValue },
         .tables = .{ .ctx = &held, .find = Held.find },
         .version = build_options.version,
-        .memory = .{ .ctx = db, .read = Database.readMemory },
+        .memory = .{ .ctx = db, .read = Database.readMemory, .cache = Database.cacheRows, .cache_stats = Database.cacheStats },
     };
     held.env = &env;
-    const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.timeZone(), .zones = &db.zones, .brotli = &db.brotli, .spill = try spillOf(db, a, &s.settings) };
+    const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.timeZone(), .zones = &db.zones, .brotli = &db.brotli, .spill = try spillOf(db, a, &s.settings), .cache = db.cacheFor() };
     switch (statement) {
         .create_table => |ct| return createTable(db, tx, a, env, exec_env, text, ct, d, result),
         .create_view => |cv| return createView(db, tx, a, env, text, cv, d),

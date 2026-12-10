@@ -564,11 +564,11 @@ scratchdb> CREATE TABLE t AS SELECT generate_series AS x FROM generate_series(1,
 | 1000000 |
 +---------+
 scratchdb> SELECT * FROM scratchdb_memory();
-+--------------+----------+----------------+-----------+
-| memory_limit |     used | used_by_tables | available |
-+--------------+----------+----------------+-----------+
-|     67108864 | 12859262 |       12832480 |  54249602 |
-+--------------+----------+----------------+-----------+
++--------------+----------+----------------+---------------+-----------+
+| memory_limit |     used | used_by_tables | used_by_cache | available |
++--------------+----------+----------------+---------------+-----------+
+|     67108864 | 12860878 |       12834624 |             0 |  54247986 |
++--------------+----------+----------------+---------------+-----------+
 scratchdb> SET GLOBAL memory_limit = '4MiB';
 Error [resources]: memory limit 4.0 MiB is below the 12.2 MiB that table data holds
 Hint: drop tables or choose a larger value
@@ -576,6 +576,37 @@ scratchdb> SET GLOBAL memory_limit = '16MiB';
 scratchdb> INSERT INTO t SELECT generate_series FROM generate_series(1, 10000000);
 Error [resources]: memory limit exceeded
 Hint: SET GLOBAL memory_limit raises it; SELECT * FROM scratchdb_memory() shows what uses memory
+```
+
+With a data directory, the column chunks queries read from tables'
+files stay in memory for later queries: a cache of the bytes as stored
+(compressed), shared by all sessions. It has no size of its own: it uses
+the memory `memory_limit` leaves, counts in `used` (`used_by_cache`),
+and gives memory back before any statement would fail or spill for it.
+A chunk read a second time is protected, so one large scan does not push
+out the data that is used again and again. `scratchdb_cache()` lists the
+cached chunks, `scratchdb_cache_stats()` counts hits, misses and
+evictions. Parquet files queried by path are not cached.
+
+```
+scratchdb> CREATE TABLE t AS SELECT generate_series AS x FROM generate_series(1, 1000000);
+scratchdb> CHECKPOINT;
+scratchdb> SELECT sum(x) FROM t;
+scratchdb> SELECT sum(x) FROM t;
+scratchdb> SELECT * FROM scratchdb_cache_stats();
++---------+---------+------+--------+-----------+
+| entries |   bytes | hits | misses | evictions |
++---------+---------+------+--------+-----------+
+|       9 | 4997404 |    9 |      9 |         0 |
++---------+---------+------+--------+-----------+
+scratchdb> SELECT table_name, column_name, row_group, bytes, hits, segment FROM scratchdb_cache() LIMIT 3;
++------------+-------------+-----------+--------+------+-----------+
+| table_name | column_name | row_group |  bytes | hits | segment   |
++------------+-------------+-----------+--------+------+-----------+
+| t          | x           |         0 | 614133 |    1 | protected |
+| t          | x           |         1 | 614057 |    1 | protected |
+| t          | x           |         2 | 614068 |    1 | protected |
++------------+-------------+-----------+--------+------+-----------+
 ```
 
 Temporary files go to `temp_directory`: by default `tmp` in the data

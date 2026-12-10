@@ -4,16 +4,16 @@
 statement ok
 SET GLOBAL memory_limit = '1GiB'
 
-query I??
-SELECT memory_limit, used >= used_by_tables, available = memory_limit - used FROM scratchdb_memory()
+query I??I
+SELECT memory_limit, used >= used_by_tables, available = memory_limit - used, used_by_cache FROM scratchdb_memory()
 ----
-1073741824 true true
+1073741824 true true 0
 
 # Scenario: Types
-query TTTT
-SELECT typeof(memory_limit), typeof(used), typeof(used_by_tables), typeof(available) FROM scratchdb_memory()
+query TTTTT
+SELECT typeof(memory_limit), typeof(used), typeof(used_by_tables), typeof(used_by_cache), typeof(available) FROM scratchdb_memory()
 ----
-BIGINT BIGINT BIGINT BIGINT
+BIGINT BIGINT BIGINT BIGINT BIGINT
 
 # Scenario: Arguments are rejected
 statement error Error \[binding\]: .*scratchdb_memory

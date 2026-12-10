@@ -65,6 +65,7 @@ const scan = @import("scan.zig");
 const stored = @import("stored.zig");
 const sort_mod = @import("sort.zig");
 const spill_mod = @import("spill.zig");
+const cache_mod = @import("cache.zig");
 const distinct_mod = @import("distinct.zig");
 const aggregate_mod = @import("aggregate.zig");
 const join_mod = @import("join.zig");
@@ -103,6 +104,9 @@ pub const Env = struct {
     /// Tests: every hash operator's budget instead of half of what the
     /// gauge says.
     spill_budget: ?usize = null,
+    /// The table byte cache that table scans read through (change
+    /// table-byte-cache); null: none.
+    cache: ?*cache_mod.Cache = null,
 };
 
 pub const default_recursion_limit: u64 = 1_000_000;
@@ -265,7 +269,7 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
             // batches. Stored rows are read from their files (design D3 of
             // tables-from-files); with positions (DML), nothing is pruned.
             const version: *const table_mod.Version = @ptrCast(@alignCast(table_scan.version));
-            try stored.push(gpa, version, .{ .read = table_scan.read, .filter = q.filter, .positions = table_scan.positions, .tz = x.tz() }, x.d, sink);
+            try stored.push(gpa, version, .{ .read = table_scan.read, .filter = q.filter, .positions = table_scan.positions, .tz = x.tz(), .cache = x.env.cache }, x.d, sink);
         },
         .join => |j| try runJoin(x, j, sink),
         .domain => |slot| _ = try sink.send(try x.runner.domain(slot)),

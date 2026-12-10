@@ -5,7 +5,9 @@
 //! file column and read type of each table column); `push` reads runs of
 //! stored rows for a query, one row group at a time, skipping row groups
 //! the filter rules out; a `Cursor` loads a stored segment's rows for code
-//! that copies or indexes them.
+//! that copies or indexes them. Queries read column chunks through the
+//! table byte cache (`cache.zig`, change table-byte-cache); cursors do
+//! not (its design D3).
 //!
 //! Values are read as the type of the column's Iceberg type and converted
 //! to the declared type: `TINYINT`/`SMALLINT` from `int`, `INTERVAL` from
@@ -21,6 +23,8 @@ const scan = @import("scan.zig");
 const prune = @import("prune.zig");
 const encoding = @import("encoding.zig");
 const table = @import("table.zig");
+const cache_mod = @import("cache.zig");
+const Cache = cache_mod.Cache;
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Sink = vector.Sink;
@@ -34,6 +38,10 @@ pub const Error = error{ Sql, OutOfMemory };
 /// Row groups opened by reads, for tests of pruning.
 pub var test_groups_read: usize = 0;
 
+/// Identities of data files, process-wide, so that a cache entry never
+/// outlives its file's (design D4 of table-byte-cache).
+var next_file_id: std.atomic.Value(u64) = .init(1);
+
 /// Where a stored segment's rows are: its file and its first row there.
 pub const Place = struct { file: *File, row: u64 };
 
@@ -43,6 +51,11 @@ pub const File = struct {
     /// Owns everything below but `io`.
     arena: std.heap.ArenaAllocator,
     refs: u32 = 1,
+    /// Its key in the byte cache.
+    id: u64,
+    /// The cache that holds chunks of it, which drops them when the
+    /// file is freed.
+    cache: ?*Cache = null,
     io: std.Io,
     /// Absolute.
     path: []const u8,
@@ -63,7 +76,7 @@ pub const File = struct {
     pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8, name: []const u8, declared: []const SqlType, read_types: []const SqlType, d: *Diagnostic) Error!*File {
         const f = try gpa.create(File);
         errdefer gpa.destroy(f);
-        f.* = .{ .arena = .init(gpa), .io = io, .path = undefined, .name = undefined, .footer = undefined, .fills = undefined, .read_types = undefined, .declared = undefined, .starts = undefined, .rows = 0 };
+        f.* = .{ .arena = .init(gpa), .id = next_file_id.fetchAdd(1, .monotonic), .io = io, .path = undefined, .name = undefined, .footer = undefined, .fills = undefined, .read_types = undefined, .declared = undefined, .starts = undefined, .rows = 0 };
         errdefer f.arena.deinit();
         const a = f.arena.allocator();
         f.path = try a.dupe(u8, path);
@@ -99,6 +112,7 @@ pub const File = struct {
     pub fn release(f: *File, gpa: std.mem.Allocator) void {
         f.refs -= 1;
         if (f.refs > 0) return;
+        if (f.cache) |c| c.dropFile(f.id);
         f.arena.deinit();
         gpa.destroy(f);
     }
@@ -146,51 +160,79 @@ pub fn damaged(d: *Diagnostic, name: []const u8, why: []const u8) Error {
 
 /// The column readers of one row group, positioned at row `at` of it.
 const Group = struct {
-    file: *const File,
+    file: *File,
     g: usize,
     /// Rows of the group read so far.
     at: u64 = 0,
     readers: []?parquet.ColumnReader,
+    /// Per column: a chunk the group owns (allocated with `chunk_gpa`),
+    /// or the cache entry whose bytes it reads (pinned).
     chunks: []?[]u8,
+    entries: []?*cache_mod.Entry,
+    chunk_gpa: std.mem.Allocator,
+    cache: ?*Cache,
 
-    /// Reads the chunks of the columns `wanted` says (all when empty).
-    fn open(gpa: std.mem.Allocator, file: *const File, g: usize, wanted: []const bool, d: *Diagnostic) Error!Group {
+    /// Reads the chunks of the columns `wanted` says (all when empty),
+    /// through `cache` if given.
+    fn open(gpa: std.mem.Allocator, file: *File, g: usize, wanted: []const bool, cache: ?*Cache, d: *Diagnostic) Error!Group {
         test_groups_read += 1;
         const n = file.declared.len;
-        const readers = try gpa.alloc(?parquet.ColumnReader, n);
-        errdefer gpa.free(readers);
-        const grp: Group = .{ .file = file, .g = g, .readers = readers, .chunks = try gpa.alloc(?[]u8, n) };
+        // Chunks offered to the cache come from its allocator, since it
+        // frees them (`gpa` may be a per-run arena).
+        const chunk_gpa = if (cache) |c| c.gpa orelse gpa else gpa;
+        var grp: Group = .{ .file = file, .g = g, .readers = &.{}, .chunks = &.{}, .entries = &.{}, .chunk_gpa = chunk_gpa, .cache = cache };
+        errdefer grp.deinit(gpa);
+        grp.readers = try gpa.alloc(?parquet.ColumnReader, n);
         @memset(grp.readers, null);
+        grp.chunks = try gpa.alloc(?[]u8, n);
         @memset(grp.chunks, null);
-        errdefer {
-            for (grp.readers, grp.chunks) |*r, c| {
-                if (r.*) |*cr| cr.deinit();
-                if (c) |buf| gpa.free(buf);
-            }
-            gpa.free(grp.chunks);
-        }
-        var handle = try fs.File.open(file.io, file.path, d);
-        defer handle.close();
-        if (handle.size != file.footer.size) return d.fail(.io, "could not read \"{s}\": the file changed while the query ran", .{file.path});
-        for (grp.readers, grp.chunks, file.fills, file.read_types, 0..) |*r, *chunk, fill, t, c| {
+        grp.entries = try gpa.alloc(?*cache_mod.Entry, n);
+        @memset(grp.entries, null);
+        var handle: ?fs.File = null;
+        defer if (handle) |*h| h.close();
+        for (grp.readers, grp.chunks, grp.entries, file.fills, file.read_types, 0..) |*r, *chunk, *entry, fill, t, c| {
             if (wanted.len > 0 and !wanted[c]) continue;
             const column = fill.file;
-            const range = file.footer.chunkRange(g, column);
-            const buf = try gpa.alloc(u8, range.len);
-            chunk.* = buf;
-            try handle.readAtOrFail(buf, range.offset, d);
-            r.* = try parquet.ColumnReader.init(file.footer, column, g, buf, t, gpa, d);
+            const key: cache_mod.Key = .{ .file = file.id, .group = @intCast(g), .column = @intCast(column) };
+            var cached: ?[]const u8 = null;
+            if (cache) |ca| if (ca.get(key)) |e| {
+                entry.* = e;
+                cached = e.bytes;
+            };
+            const bytes = cached orelse try grp.readChunk(&handle, column, key, chunk, entry, d);
+            r.* = try parquet.ColumnReader.init(file.footer, column, g, bytes, t, gpa, d);
         }
         return grp;
     }
 
-    fn deinit(grp: *Group, gpa: std.mem.Allocator) void {
-        for (grp.readers, grp.chunks) |*r, c| {
-            if (r.*) |*cr| cr.deinit();
-            if (c) |buf| gpa.free(buf);
+    /// Reads a column chunk from the file (opened on the first call),
+    /// and offers it to the cache.
+    fn readChunk(grp: *Group, handle: *?fs.File, column: usize, key: cache_mod.Key, chunk: *?[]u8, entry: *?*cache_mod.Entry, d: *Diagnostic) Error![]const u8 {
+        const file = grp.file;
+        if (handle.* == null) {
+            handle.* = try fs.File.open(file.io, file.path, d);
+            if (handle.*.?.size != file.footer.size) return d.fail(.io, "could not read \"{s}\": the file changed while the query ran", .{file.path});
         }
+        const range = file.footer.chunkRange(grp.g, column);
+        const buf = try grp.chunk_gpa.alloc(u8, range.len);
+        chunk.* = buf;
+        try handle.*.?.readAtOrFail(buf, range.offset, d);
+        const ca = grp.cache orelse return buf;
+        if (ca.put(key, buf, file.path)) |e| {
+            chunk.* = null;
+            entry.* = e;
+            file.cache = ca;
+        }
+        return buf;
+    }
+
+    fn deinit(grp: *Group, gpa: std.mem.Allocator) void {
+        for (grp.readers) |*r| if (r.*) |*cr| cr.deinit();
+        for (grp.chunks) |c| if (c) |buf| grp.chunk_gpa.free(buf);
+        for (grp.entries) |e| if (e) |entry| grp.cache.?.unpin(entry);
         gpa.free(grp.readers);
         gpa.free(grp.chunks);
+        gpa.free(grp.entries);
     }
 
     fn left(grp: *const Group) u64 {
@@ -289,6 +331,8 @@ pub const Reading = struct {
     /// Each row followed by its position in the version, a `BIGINT`.
     positions: bool = false,
     tz: types.timezone.Context = .{},
+    /// The table byte cache, if chunks are to be cached.
+    cache: ?*Cache = null,
 };
 
 /// Pushes the rows of `v` in order: held segments as their batches,
@@ -363,7 +407,7 @@ fn pushRun(gpa: std.mem.Allocator, f: *File, first: u64, count: u64, how: Readin
                 continue;
             }
         };
-        var grp = try Group.open(gpa, f, g, how.read, d);
+        var grp = try Group.open(gpa, f, g, how.read, how.cache, d);
         defer grp.deinit(gpa);
         if (row > g_start) try grp.skip(&scratch, row - g_start);
         while (row < stop_at) {
@@ -469,7 +513,7 @@ pub const Cursor = struct {
             c.group = null;
         }
         const g = f.groupOf(row);
-        c.group = try Group.open(c.gpa, f, g, c.wanted, c.d);
+        c.group = try Group.open(c.gpa, f, g, c.wanted, null, c.d);
         const grp = &c.group.?;
         if (row > f.starts[g]) try grp.skip(&c.scratch, row - f.starts[g]);
         return grp;

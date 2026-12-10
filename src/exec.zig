@@ -3,7 +3,7 @@
 //! functions, hash and nested-loop joins, `INTERSECT`/`EXCEPT`, limit), the statement's subqueries and CTE buffers,
 //! hashing, the Parquet scan and its pruning, calls of functions from
 //! loaded extensions, tables held in memory (versions, segments) or stored
-//! in their data files, the
+//! in their data files (with the byte cache of their column chunks), the
 //! catalog of schemas, tables and views, the insert sink, the sink of
 //! `DELETE`, `UPDATE`, upserts and `MERGE`, and the sink of `COPY ... TO` with its CSV, JSON and Parquet rows.
 //! Imports: `types`, `parquet`, `fs`, `plan`, `extension`.
@@ -30,6 +30,7 @@ pub const dml = @import("exec/dml.zig");
 pub const copy = @import("exec/copy.zig");
 pub const encoding = @import("exec/encoding.zig");
 pub const spill = @import("exec/spill.zig");
+pub const cache = @import("exec/cache.zig");
 
 test {
     _ = vector;
@@ -52,4 +53,5 @@ test {
     _ = copy;
     _ = encoding;
     _ = spill;
+    _ = cache;
 }

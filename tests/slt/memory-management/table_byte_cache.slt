@@ -1,0 +1,179 @@
+# spec: openspec/specs/memory-management/spec.md — Table byte cache
+
+# Scenario: Not for files queried by path or tables in memory
+statement ok
+CREATE TABLE m AS SELECT 1 AS x
+
+query I
+SELECT * FROM m
+----
+1
+
+query I
+SELECT count(*) FROM 'testdata/people.parquet'
+----
+3
+
+query IIII
+SELECT entries, bytes, hits, misses FROM scratchdb_cache_stats()
+----
+0 0 0 0
+
+# Scenario: A repeated query reads from the cache
+load $__TEST_DIR__/cache
+
+statement ok
+CREATE TABLE t AS SELECT generate_series AS x FROM generate_series(1, 1000000)
+
+statement ok
+CHECKPOINT
+
+query R
+SELECT sum(x) FROM t
+----
+500000500000
+
+query II
+SELECT misses, hits FROM scratchdb_cache_stats()
+----
+9 0
+
+query R
+SELECT sum(x) FROM t
+----
+500000500000
+
+query II
+SELECT misses, hits FROM scratchdb_cache_stats()
+----
+9 9
+
+# Scenario: Cached bytes count as memory
+query ??
+SELECT used_by_cache > 0, used >= used_by_tables + used_by_cache FROM scratchdb_memory()
+----
+true true
+
+# Scenario: Statements get memory from the cache
+statement ok
+SET GLOBAL memory_limit = '8MiB'
+
+query I
+SELECT array_length(array_agg(generate_series)) FROM generate_series(1, 200000)
+----
+200000
+
+query ?
+SELECT evictions > 0 FROM scratchdb_cache_stats()
+----
+true
+
+# Alone under the 3 MiB the cache left, the query fails.
+statement ok
+SET GLOBAL memory_limit = '3MiB'
+
+statement error Error \[resources\]: memory limit
+SELECT array_length(array_agg(generate_series)) FROM generate_series(1, 200000)
+
+# Scenario: Lowering the limit trims the cache
+statement ok
+SET GLOBAL memory_limit = '64MiB'
+
+query R
+SELECT sum(x) FROM t
+----
+500000500000
+
+query ?
+SELECT used_by_cache > 4000000 FROM scratchdb_memory()
+----
+true
+
+statement ok
+SET GLOBAL memory_limit = '2MiB'
+
+query ?
+SELECT used <= 2097152 FROM scratchdb_memory()
+----
+true
+
+query R
+SELECT sum(x) FROM t
+----
+500000500000
+
+statement ok
+RESET GLOBAL memory_limit
+
+# Scenario: Dropped tables leave the cache
+query R
+SELECT sum(x) FROM t
+----
+500000500000
+
+statement ok
+DROP TABLE t
+
+statement ok
+CHECKPOINT
+
+query I
+SELECT count(*) FROM scratchdb_cache()
+----
+0
+
+query I
+SELECT used_by_cache FROM scratchdb_memory()
+----
+0
+
+# Scenario: A one-off scan does not evict chunks read again
+load $__TEST_DIR__/scan
+
+statement ok
+CREATE TABLE hot AS SELECT generate_series AS h FROM generate_series(1, 1000)
+
+statement ok
+CREATE TABLE big AS SELECT generate_series AS b FROM generate_series(1, 3000000)
+
+statement ok
+CHECKPOINT
+
+statement ok
+SET GLOBAL memory_limit = '8MiB'
+
+query R
+SELECT sum(h) FROM hot
+----
+500500
+
+query R
+SELECT sum(h) FROM hot
+----
+500500
+
+query R
+SELECT sum(b) FROM big
+----
+4500001500000
+
+query ?
+SELECT evictions > 0 FROM scratchdb_cache_stats()
+----
+true
+
+query TI
+SELECT segment, hits FROM scratchdb_cache() WHERE table_name = 'hot'
+----
+protected 1
+
+statement ok
+RESET GLOBAL memory_limit
+
+# Scenario: Empty after opening
+restart
+
+query III
+SELECT entries, hits, misses FROM scratchdb_cache_stats()
+----
+0 0 0

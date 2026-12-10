@@ -278,7 +278,7 @@ src/parquet/          # Parquet reader and writer: Thrift compact protocol (read
 src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, table metadata, commits that create the next metadata file atomically (imports: types, parquet)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically, free disk space (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort (spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort (spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
@@ -1741,6 +1741,28 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    share as its operators deinit. `spill.formatBytes` copies
    `settings.formatSize` for the message (`exec` cannot import
    `session`).
+27. Table byte cache (`memory-management`, change `table-byte-cache`):
+   `exec/cache.zig`'s `Cache` lives in `Database.cache` and is installed
+   by `Database.cacheFor` (the first statement under a memory limit; none
+   without one) with the accounting allocator, which gets it as its
+   `Reclaimer`: `reserve` asks it to free the missing bytes before
+   refusing. Entries are column chunks keyed by (`stored.File.id`, row
+   group, file column), the bytes as stored; `stored.push` passes
+   `Reading.cache` to `Group.open`, which pins a hit (`get`) or reads a
+   miss into a buffer from `Cache.gpa` and hands it over (`put`; refused:
+   the group keeps and frees it), `Group.deinit` unpins; `Cursor` passes
+   none. Segmented LRU: `put` enters the probationary list, `get` moves
+   to the protected one and `demote`s its tail while it holds more than
+   80% of cached bytes plus `room` (limit minus used); `reclaim` frees
+   unpinned entries probationary first, under `tryLock` only, so a
+   reclaim inside the cache's own allocation frees nothing.
+   `File.release` calls `dropFile` (pinned entries freed at the last
+   unpin). `Database.available` (spill gauge) adds `evictable()`;
+   `applyMemoryLimit` calls `accounting.trim()`; `Database.deinit` frees
+   the cache after the catalogs. `scratchdb_cache()` and
+   `scratchdb_cache_stats()` bind in `Binder.tableRef` as `.values`
+   through `Env.Memory.cache`/`cache_stats`; `Database.cacheRows` names
+   entries from the current snapshots' stored segments.
 
 Pitfalls:
 

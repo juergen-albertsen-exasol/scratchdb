@@ -54,10 +54,30 @@ pub const Env = struct {
     pub const Memory = struct {
         ctx: *anyopaque,
         read: *const fn (ctx: *anyopaque) MemoryUsage,
+        /// `scratchdb_cache()` and `scratchdb_cache_stats()` (design D5
+        /// of table-byte-cache); without them the functions are unknown.
+        cache: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator) error{OutOfMemory}![]const CacheRow = null,
+        cache_stats: ?*const fn (ctx: *anyopaque) CacheStats = null,
     };
 
     /// Bytes; `limit` is `maxInt(i64)` without a limit.
-    pub const MemoryUsage = struct { limit: u64, used: u64, used_by_tables: u64 };
+    pub const MemoryUsage = struct { limit: u64, used: u64, used_by_tables: u64, used_by_cache: u64 = 0 };
+
+    /// One cached column chunk; names null when no current table's rows
+    /// are in its file.
+    pub const CacheRow = struct {
+        catalog: ?[]const u8 = null,
+        schema: ?[]const u8 = null,
+        table: ?[]const u8 = null,
+        column: ?[]const u8 = null,
+        file: []const u8,
+        row_group: u64,
+        bytes: u64,
+        hits: u64,
+        protected: bool,
+    };
+
+    pub const CacheStats = struct { entries: u64, bytes: u64, hits: u64, misses: u64, evictions: u64 };
 
     /// Looks a table or view up by its (qualified) name, case-insensitively
     /// (design D3 of schemas-and-views). A table found is held for the
@@ -3407,7 +3427,8 @@ const Binder = struct {
                     const usage = [_]struct { []const u8, i64 }{
                         .{ "memory_limit", limit },
                         .{ "used", used },
-                        .{ "used_by_tables", @intCast(@min(u.used_by_tables, std.math.maxInt(i64))) },
+                        .{ "used_by_tables", bigint(u.used_by_tables) },
+                        .{ "used_by_cache", bigint(u.used_by_cache) },
                         .{ "available", @max(0, limit - used) },
                     };
                     const row = try b.arena.alloc(*const bound.Expr, usage.len);
@@ -3420,6 +3441,58 @@ const Binder = struct {
                     rows[0] = row;
                     source = .{ .values = rows };
                     default_alias = "scratchdb_memory";
+                    break :table_ref;
+                };
+                if (b.env.memory) |m| if (m.cache_stats) |read_stats| if (std.ascii.eqlIgnoreCase(f.name.value, "scratchdb_cache_stats")) {
+                    if (f.args.len != 0) return b.d.fail(.binding, "scratchdb_cache_stats takes no arguments, not {d}", .{f.args.len});
+                    const st = read_stats(m.ctx);
+                    const stats = [_]struct { []const u8, u64 }{
+                        .{ "entries", st.entries },
+                        .{ "bytes", st.bytes },
+                        .{ "hits", st.hits },
+                        .{ "misses", st.misses },
+                        .{ "evictions", st.evictions },
+                    };
+                    const row = try b.arena.alloc(*const bound.Expr, stats.len);
+                    for (stats, row) |v, *cell| {
+                        cell.* = try b.constant(.bigint, .{ .int = bigint(v[1]) }, f.name.span);
+                        try names.append(b.arena, v[0]);
+                        try column_types.append(b.arena, .bigint);
+                    }
+                    const rows = try b.arena.alloc([]const *const bound.Expr, 1);
+                    rows[0] = row;
+                    source = .{ .values = rows };
+                    default_alias = "scratchdb_cache_stats";
+                    break :table_ref;
+                };
+                if (b.env.memory) |m| if (m.cache) |read_rows| if (std.ascii.eqlIgnoreCase(f.name.value, "scratchdb_cache")) {
+                    if (f.args.len != 0) return b.d.fail(.binding, "scratchdb_cache takes no arguments, not {d}", .{f.args.len});
+                    const entries = try read_rows(m.ctx, b.arena);
+                    const columns = [_]struct { []const u8, types.SqlType }{
+                        .{ "catalog_name", .varchar }, .{ "schema_name", .varchar }, .{ "table_name", .varchar },
+                        .{ "column_name", .varchar },  .{ "file", .varchar },        .{ "row_group", .bigint },
+                        .{ "bytes", .bigint },         .{ "hits", .bigint },         .{ "segment", .varchar },
+                    };
+                    for (columns) |c| {
+                        try names.append(b.arena, c[0]);
+                        try column_types.append(b.arena, c[1]);
+                    }
+                    const rows = try b.arena.alloc([]const *const bound.Expr, entries.len);
+                    for (entries, rows) |e, *row| {
+                        const cells = try b.arena.alloc(*const bound.Expr, columns.len);
+                        const texts = [_]?[]const u8{ e.catalog, e.schema, e.table, e.column, e.file };
+                        for (texts, cells[0..5]) |t, *cell| {
+                            cell.* = if (t) |v| try b.constant(.varchar, .{ .varchar = v }, f.name.span) else try b.constant(.varchar, .null, f.name.span);
+                        }
+                        cells[5] = try b.constant(.bigint, .{ .int = bigint(e.row_group) }, f.name.span);
+                        cells[6] = try b.constant(.bigint, .{ .int = bigint(e.bytes) }, f.name.span);
+                        cells[7] = try b.constant(.bigint, .{ .int = bigint(e.hits) }, f.name.span);
+                        cells[8] = try b.constant(.varchar, .{ .varchar = if (e.protected) "protected" else "probationary" }, f.name.span);
+                        row.* = cells;
+                    }
+                    // No rows: the source is still typed by its columns.
+                    source = .{ .values = rows };
+                    default_alias = "scratchdb_cache";
                     break :table_ref;
                 };
                 if (!std.ascii.eqlIgnoreCase(f.name.value, "read_parquet")) {
@@ -8975,4 +9048,9 @@ test "ordered aggregates: keys name arguments or are appended; others drop them 
     try expectError("SELECT percentile_cont(0.5) FROM (VALUES (1)) AS t(x)", .binding, &.{"WITHIN GROUP"});
     try expectError("SELECT percentile_cont(2) WITHIN GROUP (ORDER BY x) FROM (VALUES (1)) AS t(x)", .execution, &.{"between 0 and 1"});
     try expectError("SELECT string_agg(x, x) FROM (VALUES ('a')) AS t(x)", .binding, &.{"separator"});
+}
+
+/// A count as a `BIGINT` value.
+fn bigint(n: u64) i64 {
+    return @intCast(@min(n, std.math.maxInt(i64)));
 }

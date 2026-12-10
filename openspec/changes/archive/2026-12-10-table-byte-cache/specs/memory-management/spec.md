@@ -43,8 +43,8 @@ and offers SLRU eviction (from documentation).
 - **THEN** the result is `(true, true)`
 
 #### Scenario: Statements get memory from the cache
-- **WHEN** after that, `SET GLOBAL memory_limit` is set to the current `used` plus 4 MiB, and a query that needs about 6 MiB (`SELECT array_length(array_agg(generate_series)) FROM generate_series(1, 300000)`) is executed
-- **THEN** it returns `300000`, and `used_by_cache` afterwards is smaller than before
+- **WHEN** after that (about 5 MB of chunks cached), `SET GLOBAL memory_limit = '8MiB'` and `SELECT array_length(array_agg(generate_series)) FROM generate_series(1, 200000)` (which needs more than the 3 MiB the cache leaves, and fails alone under a limit of `3MiB`) are executed, then `SELECT evictions > 0 FROM scratchdb_cache_stats()`
+- **THEN** the query returns `200000` and the result is `true`
 
 #### Scenario: Lowering the limit trims the cache
 - **WHEN** after the table's chunks are cached, `SET GLOBAL memory_limit = '2MiB'` and `SELECT used <= 2097152 FROM scratchdb_memory()` are executed, then `SELECT sum(x) FROM t`
