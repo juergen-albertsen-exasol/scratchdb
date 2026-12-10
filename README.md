@@ -238,6 +238,20 @@ one's process id. On macOS the sync (`fsync`) protects commits against
 a crash of scratchdb or the operating system, but not necessarily
 against a power cut, since it does not flush the drive's cache.
 
+With a data directory, an `INSERT` or `CREATE TABLE ... AS` of at
+least 122,880 rows (one Parquet row group) writes its rows straight into
+a Parquet file in the directory's `loads/` folder instead of holding
+them in memory; the log only references the file, and the next
+checkpoint moves the file into the table as it is. So a load can be far
+larger than the memory limit:
+
+```sql
+SET GLOBAL memory_limit = '16MiB';
+CREATE TABLE big (x BIGINT);
+INSERT INTO big SELECT generate_series FROM generate_series(1, 4000000);  -- 4000000
+SELECT used_by_tables < 1048576 FROM scratchdb_memory();                  -- true
+```
+
 A checkpoint writes every table that changed since the last one as
 Parquet files and an Iceberg snapshot under `tables/<schema>/<table>-<id>/`
 in the data directory, writes the catalog (schemas, views, table
@@ -538,7 +552,8 @@ memory (or of the container's limit, if lower) and takes sizes such as
 [resources]: memory limit exceeded` and changes nothing; an insert into
 a table counts like any other memory. The limit cannot be set below what
 the tables hold in memory; with a data directory, rows a checkpoint
-wrote are read from the files and do not count. `scratchdb_memory()` shows the limit and its use, in
+wrote are read from the files and do not count, nor do the rows of a
+large load (below). `scratchdb_memory()` shows the limit and its use, in
 bytes. A sort (`ORDER BY`, also with `LIMIT`/`OFFSET` and before
 `DISTINCT ON`) whose rows do not fit spills: it writes sorted runs to
 temporary files and merges them, with the same result. So do `GROUP BY`

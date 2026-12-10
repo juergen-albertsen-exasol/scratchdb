@@ -292,8 +292,9 @@ pub fn extend(gpa: std.mem.Allocator, old: *const Version, built: *Built) error{
 /// `offset` on (design D5 of transactions: a commit's rows rebased onto
 /// rows committed meanwhile). A partly filled last segment of `onto` is
 /// copied and filled up, so the table does not fragment.
-/// Rows of `from` may be stored (rows others appended, committed and
-/// checkpointed): they are read through a cursor.
+/// A whole stored segment of `from` (rows a load wrote, design D6 of
+/// streaming-loads) is shared, not copied; rows of a stored segment
+/// `offset` cuts are read through a cursor.
 pub fn rebase(gpa: std.mem.Allocator, onto: *const Version, from: *const Version, offset: u64, column_types: []const SqlType, d: *types.Diagnostic) error{ OutOfMemory, Sql }!*Version {
     var built: Built = .{};
     defer built.deinit(gpa);
@@ -307,6 +308,13 @@ pub fn rebase(gpa: std.mem.Allocator, onto: *const Version, from: *const Version
         }
         var at: u32 = @intCast(skip);
         skip = 0;
+        if (src.stored != null and at == 0) {
+            try built.segments.ensureUnusedCapacity(gpa, 1);
+            src.retain();
+            built.segments.appendAssumeCapacity(src);
+            built.rows += src.len;
+            continue;
+        }
         const columns = try cursor.columns(src);
         while (at < src.len) {
             const target = try built.room(gpa, onto, column_types);
@@ -340,8 +348,10 @@ pub const Built = struct {
     /// when that is held; after a stored one it starts empty (design D2 of
     /// tables-from-files).
     pub fn room(b: *Built, gpa: std.mem.Allocator, onto: *const Version, column_types: []const SqlType) error{OutOfMemory}!*Segment {
-        if (b.segments.items.len > 0 and !b.segments.items[b.segments.items.len - 1].full()) {
-            return b.segments.items[b.segments.items.len - 1];
+        if (b.segments.items.len > 0) {
+            const last = b.segments.items[b.segments.items.len - 1];
+            // A stored segment (shared by `rebase`) takes no rows.
+            if (!last.full() and last.stored == null) return last;
         }
         const seg = try Segment.create(gpa, column_types);
         b.segments.append(gpa, seg) catch |err| {
@@ -677,6 +687,52 @@ test "unchangedPrefix and appended: shared segments, a refilled last segment, a 
     const shifted = try r2.finish();
     defer shifted.release(gpa);
     try testing.expectEqual(0, unchangedPrefix(old, shifted));
+}
+
+/// `onto` with the `n` rows of a new load file appended as stored
+/// segments, as `Insert.finish` builds them.
+pub fn loadedForTests(gpa: std.mem.Allocator, onto: *const Version, n: u64) !*Version {
+    const f = try stored_mod.File.forTests(gpa, n);
+    defer f.release(gpa);
+    var built: Built = .{};
+    errdefer built.deinit(gpa);
+    var row: u64 = 0;
+    while (row < n) {
+        const len: u32 = @intCast(@min(n - row, vector.batch_size));
+        try built.segments.append(gpa, try Segment.createStored(gpa, f, row, len));
+        row += len;
+    }
+    built.rows = n;
+    return extend(gpa, onto, &built);
+}
+
+test "rebase shares stored segments; no segment refills a stored one (streaming-loads)" {
+    const gpa = testing.allocator;
+    var test_d: types.Diagnostic = .{ .arena = gpa };
+    const bs = vector.batch_size;
+    // Others committed 5 rows meanwhile.
+    const onto = try intVersion(gpa, 0, 5);
+    defer onto.release(gpa);
+    // The transaction's version: 3 rows it saw, then a load of 2 segments.
+    const saw = try intVersion(gpa, 0, 3);
+    defer saw.release(gpa);
+    const mine = try loadedForTests(gpa, saw, bs + 7);
+    defer mine.release(gpa);
+    try testing.expectEqual(3, mine.segments.len);
+    const v = try rebase(gpa, onto, mine, 3, &.{.integer}, &test_d);
+    defer v.release(gpa);
+    // The held segment of `onto`, then the stored segments themselves.
+    try testing.expectEqual(3, v.segments.len);
+    try testing.expect(v.segments[0] == onto.segments[0]);
+    try testing.expect(v.segments[1] == mine.segments[1]);
+    try testing.expect(v.segments[2] == mine.segments[2]);
+    try testing.expectEqual(5 + bs + 7, v.rows);
+    // An insert after it starts a held segment of its own.
+    var built: Built = .{};
+    defer built.deinit(gpa);
+    const seg = try built.room(gpa, v, &.{.integer});
+    try testing.expect(seg.stored == null);
+    try testing.expectEqual(0, seg.len);
 }
 
 test "Rewrite: whole segments shared, partial ranges packed in order" {

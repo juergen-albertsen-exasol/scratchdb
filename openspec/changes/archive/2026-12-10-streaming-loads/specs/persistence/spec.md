@@ -36,12 +36,12 @@ transaction reads it; and at opening, every file in `loads/` that the
 write-ahead log does not reference (left by a crash) SHALL be deleted.
 
 #### Scenario: A load larger than the memory limit
-- **WHEN** with a data directory, `SET GLOBAL memory_limit = '8MiB'`, `CREATE TABLE big (x BIGINT)` and `INSERT INTO big SELECT generate_series FROM generate_series(1, 2000000)` are executed, and then `SELECT count(*), sum(x) FROM big` and `SELECT used_by_tables < 1048576 FROM scratchdb_memory()`
-- **THEN** the insert returns `count = 2000000`, and the results are `(2000000, 2000001000000)` and `true`
+- **WHEN** with a data directory, `SET GLOBAL memory_limit = '16MiB'`, `CREATE TABLE big (x BIGINT)` and `INSERT INTO big SELECT generate_series FROM generate_series(1, 4000000)` are executed, and then `SELECT count(*), sum(x) FROM big` and `SELECT used_by_tables < 1048576 FROM scratchdb_memory()`
+- **THEN** the insert returns `count = 4000000` (without a data directory it fails with category `resources`: its rows take 32 MB), and the results are `(4000000, 8000002000000)` and `true`
 
 #### Scenario: The log holds a reference
 - **WHEN** after that, the size of `scratchdb.wal` and the files in `loads/` are looked at, the process stops (no checkpoint at close), the database is opened again, and `SELECT count(*), sum(x) FROM big` is executed
-- **THEN** `scratchdb.wal` is smaller than 64 KiB, `loads/` holds one file, and the result is `(2000000, 2000001000000)`
+- **THEN** `scratchdb.wal` is smaller than 64 KiB, `loads/` holds one file, and the result is `(4000000, 8000002000000)`
 
 #### Scenario: The threshold
 - **WHEN** with a data directory, `CREATE TABLE s AS SELECT generate_series AS x FROM generate_series(1, 122879)` and then `CREATE TABLE l AS SELECT generate_series AS x FROM generate_series(1, 122880)` are executed
@@ -56,7 +56,7 @@ write-ahead log does not reference (left by a crash) SHALL be deleted.
 - **THEN** the first insert fails with category `constraint`, the second succeeds, and `SELECT count(*) FROM k` returns `200001`
 
 #### Scenario: Loaded rows keep their place among other rows
-- **WHEN** with a data directory, `CREATE TABLE o (x BIGINT)`, `BEGIN`, `INSERT INTO o VALUES (-2), (-1)`, `INSERT INTO o SELECT generate_series FROM generate_series(1, 150000)`, `INSERT INTO o VALUES (-3)` and `COMMIT` are executed, and `SELECT x FROM o LIMIT 3` and `SELECT x FROM o LIMIT 2 OFFSET 150000` are executed before and after the process stops and the database is opened again, and again after `CHECKPOINT` and opening again
+- **WHEN** with a data directory, `CREATE TABLE o (x BIGINT)`, `BEGIN`, `INSERT INTO o VALUES (-2), (-1)`, `INSERT INTO o SELECT generate_series FROM generate_series(1, 150000)`, `INSERT INTO o VALUES (-3)` and `COMMIT` are executed, and `SELECT x FROM o LIMIT 3` and `SELECT x FROM o LIMIT 2 OFFSET 150001` are executed before and after the process stops and the database is opened again, and again after `CHECKPOINT` and opening again
 - **THEN** the results are `-2`, `-1`, `1` and `150000`, `-3` every time, and the table's last Iceberg snapshot is an `append` that lists three data files of 2, 150,000 and 1 rows
 
 #### Scenario: A checkpoint takes a load file as it is

@@ -258,10 +258,10 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
                     if (prev) |p| try tables.settle(gpa, io, root, location, p.version, after, name, d);
                     try touched.append(a, .{ .location = location, .name = name, .prev = if (prev) |p| p.version else null });
                     const w = try tables.write(gpa, io, root, location, prev, unchanged, t, te.version, commit, name, d);
-                    defer if (w.path) |path| gpa.free(path);
+                    defer w.free(gpa);
                     now.version = w.version;
                     touched.items[touched.items.len - 1].version = now.version;
-                    files = try newFiles(gpa, io, if (prev) |p| p.files[0..w.kept] else &.{}, w.path, name, t, d);
+                    files = try newFiles(gpa, io, if (prev) |p| p.files[0..w.kept] else &.{}, w.paths, name, t, d);
                     try written.append(a, .{ .version = te.version, .id = t.id });
                 } else if (prev) |p| {
                     files = try gpa.dupe(*exec.stored.File, p.files);
@@ -338,18 +338,24 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
 }
 
 /// The data files of a table after a checkpoint wrote it: the first
-/// `kept` of its old ones (retained), then the new one at `path`.
-fn newFiles(gpa: std.mem.Allocator, io: std.Io, kept: []const *exec.stored.File, path: ?[]const u8, name: []const u8, t: *const exec.table.Table, d: *Diagnostic) Error![]*exec.stored.File {
-    const files = try gpa.alloc(*exec.stored.File, kept.len + @intFromBool(path != null));
-    errdefer gpa.free(files);
-    if (path) |p| {
+/// `kept` of its old ones (retained), then the new ones at `paths`.
+fn newFiles(gpa: std.mem.Allocator, io: std.Io, kept: []const *exec.stored.File, paths: []const []const u8, name: []const u8, t: *const exec.table.Table, d: *Diagnostic) Error![]*exec.stored.File {
+    const files = try gpa.alloc(*exec.stored.File, kept.len + paths.len);
+    var opened: usize = 0;
+    errdefer {
+        for (files[kept.len..][0..opened]) |f| f.release(gpa);
+        gpa.free(files);
+    }
+    if (paths.len > 0) {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
         const declared = try t.columnTypes(a);
-        const read_types = try a.alloc(types.SqlType, declared.len);
-        for (read_types, declared) |*rt, dt| rt.* = tables.readType(tables.icebergType(dt));
-        files[kept.len] = try exec.stored.File.open(gpa, io, p, name, declared, read_types, d);
+        const read_types = try tables.readTypes(a, t);
+        for (paths) |p| {
+            files[kept.len + opened] = try exec.stored.File.open(gpa, io, p, name, declared, read_types, d);
+            opened += 1;
+        }
     }
     @memcpy(files[0..kept.len], kept);
     for (kept) |f| f.retain();

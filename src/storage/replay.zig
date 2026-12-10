@@ -6,6 +6,9 @@
 //! partly filled last segment and adds the keys to the table's indexes.
 //! A rewrite (design D8 of delete-and-update) builds the table's next
 //! version from runs of its rows and new rows, then rebuilds its keys.
+//! Rows of load files (design D4 of streaming-loads) become stored
+//! segments over the files, each opened once; the table's keys are
+//! rebuilt over them.
 //!
 //! Whatever does not fit is damage: an unknown tag, a length beyond the
 //! payload, an identity or name that names nothing (or is taken), a
@@ -23,6 +26,8 @@ const Table = exec.table.Table;
 const Diagnostic = types.Diagnostic;
 const Decoder = encoding.Decoder;
 const Saved = @import("saved.zig").Saved;
+const tables = @import("tables.zig");
+const loads_mod = @import("loads.zig");
 const batch_size = exec.vector.batch_size;
 
 pub const Replayed = struct {
@@ -35,6 +40,9 @@ pub const Replayed = struct {
     end: u64,
     /// Whether a torn record follows `end`.
     torn: bool,
+    /// The load files the replayed records reference, one reference each
+    /// (owned by the caller).
+    loads: std.ArrayList(*exec.stored.File) = .empty,
 };
 
 /// Where replay starts: the catalog of the last checkpoint (design D10 of
@@ -50,14 +58,20 @@ pub const Start = struct {
     /// The saved settings, which `setting` changes update (design D4 of
     /// settings).
     saved: ?*Saved = null,
+    /// The data directory (absolute), whose `loads/` holds load files.
+    root: []const u8 = "",
 };
 
 /// Replays the log `file` of `size` bytes onto `start`. `where` names the
 /// data directory in messages. Fails with `io` when the log is damaged.
 pub fn replay(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, size: u64, lists: *types.ListTypes, where: []const u8, start_at: Start, d: *Diagnostic) error{ Sql, OutOfMemory }!Replayed {
-    var st: State = .{ .gpa = gpa, .lists = lists, .snap = start_at.snapshot, .max_id = start_at.max_id, .scratch = .init(gpa), .saved = start_at.saved, .d = d };
+    var st: State = .{ .gpa = gpa, .lists = lists, .snap = start_at.snapshot, .max_id = start_at.max_id, .scratch = .init(gpa), .saved = start_at.saved, .root = start_at.root, .io = io, .d = d };
     defer st.scratch.deinit();
     errdefer st.snap.release(gpa);
+    errdefer {
+        for (st.loads.items) |f| f.release(gpa);
+        st.loads.deinit(gpa);
+    }
     const buffer = try gpa.alloc(u8, 64 * 1024);
     defer gpa.free(buffer);
     var records: log_mod.Records = .{ .io = io, .file = file, .size = size, .buffer = buffer };
@@ -73,7 +87,7 @@ pub fn replay(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, size: u64, 
         const start = records.pos;
         switch (records.next() catch |err| return failRead(d, where, err)) {
             .end => break,
-            .torn => return .{ .snapshot = st.snap, .next_id = st.max_id + 1, .next_commit = next_commit, .end = start, .torn = true },
+            .torn => return .{ .snapshot = st.snap, .next_id = st.max_id + 1, .next_commit = next_commit, .end = start, .torn = true, .loads = st.loads },
             .damaged => |why| return damaged(d, where, start, why),
             .record => |rec| {
                 var reader = file.reader(io, buffer);
@@ -101,7 +115,7 @@ pub fn replay(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, size: u64, 
             },
         }
     }
-    return .{ .snapshot = st.snap, .next_id = st.max_id + 1, .next_commit = next_commit, .end = records.pos, .torn = false };
+    return .{ .snapshot = st.snap, .next_id = st.max_id + 1, .next_commit = next_commit, .end = records.pos, .torn = false, .loads = st.loads };
 }
 
 fn damaged(d: *Diagnostic, where: []const u8, at: u64, why: []const u8) error{ Sql, OutOfMemory } {
@@ -124,6 +138,10 @@ const State = struct {
     saved: ?*Saved = null,
     /// For failures to read the rows of stored segments.
     d: *Diagnostic,
+    root: []const u8 = "",
+    io: std.Io,
+    /// The load files opened so far.
+    loads: std.ArrayList(*exec.stored.File) = .empty,
 
     const Error = Decoder.Error || error{Sql};
 
@@ -195,6 +213,7 @@ const State = struct {
                 st.set(try st.snap.withEntry(gpa, s.id, e.name(), null));
             },
             .insert => try st.insert(dec, a),
+            .load => try st.load(dec, a),
             .rewrite => try st.rewrite(dec, a),
             .setting => {
                 const name = try dec.string(a);
@@ -283,9 +302,80 @@ const State = struct {
                     rows -= batch.len;
                 }
             },
+            2 => {
+                const f = try st.loadFile(dec, a, found.schema, t);
+                const first = try dec.int(u64);
+                const count = try dec.int(u64);
+                if (count == 0 or first > f.rows or count > f.rows - first) return st.bad("loads rows its file does not have");
+                var row = first;
+                while (row < first + count) {
+                    const len: u32 = @intCast(@min(first + count - row, batch_size));
+                    const seg = try exec.table.Segment.createStored(gpa, f, row, len);
+                    defer seg.release(gpa);
+                    try rw.share(seg);
+                    row += len;
+                }
+            },
             else => return st.bad("holds an unknown run"),
         };
         const v = try rw.finish();
+        defer v.release(gpa);
+        if (t.keys.len > 0) {
+            const indexes = try a.alloc(exec.hash.GroupTable, t.keys.len);
+            if (try exec.table.buildKeys(gpa, t, v, indexes, st.d) != null) return st.bad("breaks a constraint of its table");
+            for (t.keys, indexes) |*k, *index| {
+                std.mem.swap(exec.hash.GroupTable, &k.index, index);
+                index.deinit();
+            }
+        }
+        st.set(try st.snap.withEntry(gpa, found.schema, t.name, .{ .table = .{ .table = t, .version = v } }));
+    }
+
+    /// The load file a record references (design D4 of streaming-loads),
+    /// opened at its first reference, for table `t` of schema `schema`.
+    fn loadFile(st: *State, dec: *Decoder, a: std.mem.Allocator, schema_id: u64, t: *const Table) Error!*exec.stored.File {
+        const ref = try changes.readFileRef(dec, a);
+        if (ref.name.len == 0 or std.mem.indexOfAny(u8, ref.name, "/\\") != null or std.mem.eql(u8, ref.name, "..") or std.mem.eql(u8, ref.name, ".")) return st.bad("names a load file outside loads/");
+        if (ref.summaries.len != t.columns.len) return st.bad("references a load file of other columns");
+        for (st.loads.items) |f| {
+            if (std.mem.eql(u8, std.fs.path.basename(f.path), ref.name)) return f;
+        }
+        const s = try st.schema(schema_id);
+        const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ s.name, t.name });
+        const path = try std.fs.path.join(a, &.{ st.root, loads_mod.dir_name, ref.name });
+        try st.loads.ensureUnusedCapacity(st.gpa, 1);
+        const f = try exec.stored.File.open(st.gpa, st.io, path, name, try t.columnTypes(a), try tables.readTypes(a, t), st.d);
+        // Replay never deletes a file the log names; the directory lets
+        // them go once it holds them.
+        f.setLoad(ref.summaries) catch |err| {
+            f.release(st.gpa);
+            return err;
+        };
+        f.load.?.delete = false;
+        st.loads.appendAssumeCapacity(f);
+        return f;
+    }
+
+    /// Rows of a load file appended to a table; its keys rebuilt.
+    fn load(st: *State, dec: *Decoder, a: std.mem.Allocator) Error!void {
+        const gpa = st.gpa;
+        const found = st.findTable(try dec.int(u64)) orelse return st.bad("loads into a table that does not exist");
+        const t = found.entry.table;
+        const f = try st.loadFile(dec, a, found.schema, t);
+        const first = try dec.int(u64);
+        const count = try dec.int(u64);
+        if (count == 0 or first > f.rows or count > f.rows - first) return st.bad("loads rows its file does not have");
+        var built: exec.table.Built = .{};
+        defer built.deinit(gpa);
+        var row = first;
+        while (row < first + count) {
+            const len: u32 = @intCast(@min(first + count - row, batch_size));
+            try built.segments.ensureUnusedCapacity(gpa, 1);
+            built.segments.appendAssumeCapacity(try exec.table.Segment.createStored(gpa, f, row, len));
+            row += len;
+        }
+        built.rows = count;
+        const v = try exec.table.extend(gpa, found.entry.version, &built);
         defer v.release(gpa);
         if (t.keys.len > 0) {
             const indexes = try a.alloc(exec.hash.GroupTable, t.keys.len);

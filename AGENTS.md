@@ -279,7 +279,7 @@ src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoin
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically, free disk space (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
 src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort (spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
-src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
+src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, streaming loads (Parquet files in `loads/` the log references), checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
@@ -1777,6 +1777,35 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `scratchdb_cache_stats()` bind in `Binder.tableRef` as `.values`
    through `Env.Memory.cache`/`cache_stats`; `Database.cacheRows` names
    entries from the current snapshots' stored segments.
+28. Streaming loads (`persistence`, change `streaming-loads`): with a
+   data directory, `insertRows` gives the insert sink a `Loader`
+   (`insert.Loader`, implemented by `storage/loads.zig`'s `Writer`).
+   When `Insert` holds `insert.load_rows` (122,880) new rows,
+   `startLoad` writes them (without the refilled prefix of the version's
+   last segment) into `<data_dir>/loads/<16 hex>.parquet` through
+   `fs.Output` and the table file layout, frees them, and writes every
+   later batch there; `finish` commits the file (synced, directory
+   synced), opens it as a `stored.File` with `load` set (its column
+   summaries; `release` deletes the file at the last reference unless
+   `load.delete` is off) and extends the version with stored segments
+   over it. A failed statement or a rollback drops the last reference,
+   so the file goes. `changes.compute` logs appended stored segments as
+   `load` changes (tag 9: table, file reference: name and per-column
+   summaries, first row, count) and in rewrites as run kind 2; a
+   `Directory.commit` retains each new file in `Directory.loads` until
+   the next checkpoint (`close` turns `delete` off first, so the files
+   stay for replay). Replay (`replay.loadFile`) opens the named files
+   (a name with a path separator is damage; a missing file fails the
+   open) and rebuilds key indexes (`buildKeys`); `Directory.open`
+   deletes files in `loads/` no record names. `table.rebase` shares
+   whole stored segments and `Built.room` never refills one, so a load
+   committed after other inserts stays on disk. At a checkpoint's plain
+   append, `tables.piecesOf` splits the rows after the stored ones into
+   load files covered whole (`linkDataFile`: hard link to a new data
+   path, statistics from the summaries; writing the rows when the link
+   fails) and the rows between them (`writeDataFile` over a row range),
+   one data file each in row order (`Written.paths`); rewrites and
+   compaction write one file as before.
 
 Pitfalls:
 

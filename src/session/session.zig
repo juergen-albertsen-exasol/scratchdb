@@ -1175,6 +1175,16 @@ fn insertRows(tx: *Transaction, part: *Part, schema_id: u64, e: catalog.TableEnt
     defer ins.deinit();
     errdefer ins.undoKeys();
     if (skip.len > 0) try ins.skipConflicts(skip);
+    // With a data directory, a large insert writes a load file (design D2
+    // of streaming-loads).
+    var load: ?*storage.loads.Writer = null;
+    defer if (load) |l| l.destroy();
+    if (part.catalog.directory) |dir| if (!part.catalog.detached) {
+        const schema = part.work.schemaById(schema_id) orelse return d.fail(.internal, "a schema vanished", .{});
+        const name = try std.fmt.allocPrint(d.arena, "{s}.{s}", .{ schema.name, e.table.name });
+        load = try storage.loads.Writer.create(gpa, env.io, dir.path, e.table, name);
+        ins.loader = load.?.loader();
+    };
     try ins.run(env, p, d);
     const rows = ins.rows();
     const v = try ins.finish();
@@ -3496,8 +3506,14 @@ test "Opening beyond the limit (memory-management spec)" {
         try p.open(&t);
         // No checkpoint: the rows come back from the log into memory
         // (checkpointed rows would be read from their files instead).
+        // Inserts below the threshold of streaming loads, whose rows
+        // would be read from their load file.
         defer p.close(true);
-        try expectOk(&p.s, "CREATE TABLE t AS SELECT generate_series FROM generate_series(1, 1000000)");
+        try expectOk(&p.s, "CREATE TABLE t (generate_series BIGINT)");
+        var buf: [128]u8 = undefined;
+        for (0..10) |i| {
+            try expectOk(&p.s, try std.fmt.bufPrint(&buf, "INSERT INTO t SELECT * FROM generate_series({d}, {d})", .{ i * 100_000 + 1, (i + 1) * 100_000 }));
+        }
     }
     const file = try c.write("small.toml", "memory_limit = \"2MiB\"\n");
     var db = Database.init(testing.allocator, testing.io, .{});
@@ -3652,4 +3668,254 @@ test "The temporary directory: relative paths, saved across a restart, from the 
     try expectText(&s, "SELECT value || ' ' || source FROM information_schema.settings WHERE name = 'temp_directory'", "/var/tmp/saved SET GLOBAL");
     // A config file's value must be a string.
     try c.expectFailure("temp_directory = 5\n", .binding, &.{ "v.toml:1:", "temp_directory" }, null);
+}
+
+// Streaming loads (persistence spec, "Streaming loads"; change
+// streaming-loads): the scenarios that look at files or stop the process.
+// The others are in tests/slt/persistence/streaming_loads.slt.
+
+/// The names in `db/loads` of `t`, or "" when there is no such directory.
+fn loadNames(a: std.mem.Allocator, t: *DataDir) ![]const u8 {
+    return listing(a, t, "db/loads") catch |err| switch (err) {
+        error.FileNotFound => "",
+        else => err,
+    };
+}
+
+/// The current Iceberg version of the table at `sub`: its data files'
+/// paths and row counts, in the order of their rows.
+fn icebergDataFiles(a: std.mem.Allocator, t: *DataDir, sub: []const u8) ![]iceberg_mod.table.DataFile {
+    var d: types.Diagnostic = .{ .arena = a };
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/{s}", .{ t.tmp.sub_path, sub });
+    var ice = try iceberg_mod.Table.open(testing.allocator, testing.io, dir, &d);
+    defer ice.deinit();
+    const files = try a.dupe(iceberg_mod.table.DataFile, ice.files);
+    for (files) |*f| f.path = try a.dupe(u8, f.path);
+    std.sort.insertion(iceberg_mod.table.DataFile, files, {}, struct {
+        fn lt(_: void, x: iceberg_mod.table.DataFile, y: iceberg_mod.table.DataFile) bool {
+            return x.sequence_number < y.sequence_number;
+        }
+    }.lt);
+    return files;
+}
+
+/// The row counts of `files`, joined by commas.
+fn rowCounts(a: std.mem.Allocator, files: []const iceberg_mod.table.DataFile) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (files, 0..) |f, i| try out.print(a, "{s}{d}", .{ if (i == 0) "" else ",", f.record_count });
+    return out.items;
+}
+
+test "A load larger than the memory limit; the log holds a reference (streaming-loads)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(true);
+        try expectOk(&p.s, "SET GLOBAL memory_limit = '16MiB'");
+        try expectOk(&p.s, "CREATE TABLE big (x BIGINT)");
+        try expectText(&p.s, "INSERT INTO big SELECT generate_series FROM generate_series(1, 4000000)", "4000000");
+        try expectText(&p.s, "SELECT count(*) || ',' || sum(x) FROM big", "4000000,8000002000000");
+        try expectText(&p.s, "SELECT used_by_tables < 1048576 FROM scratchdb_memory()", "true");
+        // Scenario: The log holds a reference.
+        try testing.expect(try fileSize(&t, "db/scratchdb.wal") < 64 * 1024);
+        const names = try loadNames(a, &t);
+        try testing.expect(std.mem.endsWith(u8, names, ".parquet") and std.mem.indexOfScalar(u8, names, ' ') == null);
+        try expectOk(&p.s, "RESET GLOBAL memory_limit");
+    }
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(true);
+    try expectText(&p.s, "SELECT count(*) || ',' || sum(x) FROM big", "4000000,8000002000000");
+    try testing.expect(std.mem.indexOfScalar(u8, try loadNames(a, &t), ' ') == null);
+    // Without a data directory the same insert fails.
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    try expectOk(&s, "SET GLOBAL memory_limit = '16MiB'");
+    try expectOk(&s, "CREATE TABLE big (x BIGINT)");
+    try expectFailure(&s, "INSERT INTO big SELECT generate_series FROM generate_series(1, 4000000)", .resources, "memory limit");
+}
+
+test "The threshold; a failed statement and a rollback leave no file (streaming-loads)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(true);
+    try expectOk(&p.s, "CREATE TABLE s AS SELECT generate_series AS x FROM generate_series(1, 122879)");
+    try testing.expectEqualStrings("", try loadNames(a, &t));
+    try expectOk(&p.s, "CREATE TABLE l AS SELECT generate_series AS x FROM generate_series(1, 122880)");
+    const one = try loadNames(a, &t);
+    try testing.expect(one.len > 0 and std.mem.indexOfScalar(u8, one, ' ') == null);
+    try expectText(&p.s, "SELECT count(*) FROM s", "122879");
+    try expectText(&p.s, "SELECT count(*) FROM l", "122880");
+    try expectOk(&p.s, "CHECKPOINT");
+    try testing.expectEqualStrings("", try loadNames(a, &t));
+
+    try expectOk(&p.s, "CREATE TABLE k (id BIGINT PRIMARY KEY)");
+    try expectFailure(&p.s, "INSERT INTO k SELECT generate_series FROM generate_series(1, 200000) UNION ALL SELECT 5", .constraint, "duplicate key");
+    try testing.expectEqualStrings("", try loadNames(a, &t));
+    try expectOk(&p.s, "BEGIN");
+    try expectOk(&p.s, "INSERT INTO k SELECT generate_series FROM generate_series(1, 200000)");
+    try testing.expect((try loadNames(a, &t)).len > 0);
+    try expectOk(&p.s, "ROLLBACK");
+    try expectText(&p.s, "SELECT count(*) FROM k", "0");
+    try testing.expectEqualStrings("", try loadNames(a, &t));
+    // A table created and dropped in one transaction: its file goes too.
+    try expectOk(&p.s, "BEGIN");
+    try expectOk(&p.s, "CREATE TABLE gone AS SELECT generate_series AS x FROM generate_series(1, 200000)");
+    try expectOk(&p.s, "DROP TABLE gone");
+    try expectOk(&p.s, "COMMIT");
+    try testing.expectEqualStrings("", try loadNames(a, &t));
+}
+
+test "Keys of loaded rows across a restart; loaded rows changed in the same transaction (streaming-loads)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(true);
+        try expectOk(&p.s, "CREATE TABLE k (id BIGINT PRIMARY KEY)");
+        try expectOk(&p.s, "INSERT INTO k SELECT generate_series FROM generate_series(1, 200000)");
+        try expectOk(&p.s, "BEGIN");
+        try expectOk(&p.s, "CREATE TABLE r AS SELECT generate_series AS x FROM generate_series(1, 200000)");
+        try expectOk(&p.s, "DELETE FROM r WHERE x <= 10");
+        try expectOk(&p.s, "UPDATE r SET x = -x WHERE x = 199999");
+        try expectOk(&p.s, "COMMIT");
+    }
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    try expectFailure(&p.s, "INSERT INTO k VALUES (7)", .constraint, "duplicate key");
+    try expectOk(&p.s, "INSERT INTO k VALUES (200001)");
+    try expectText(&p.s, "SELECT count(*) FROM k", "200001");
+    try expectText(&p.s, "SELECT count(*) || ',' || sum(x) || ',' || min(x) FROM r", "199990,19999699947,-199999");
+}
+
+test "Loaded rows keep their place among other rows; a checkpoint takes a load file as it is (streaming-loads)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const first = "SELECT string_agg(x::VARCHAR, ',') FROM (SELECT x FROM o LIMIT 3)";
+    const last = "SELECT string_agg(x::VARCHAR, ',') FROM (SELECT x FROM o LIMIT 2 OFFSET 150001)";
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(true);
+        try expectOk(&p.s, "CREATE TABLE o (x BIGINT)");
+        try expectOk(&p.s, "BEGIN");
+        try expectOk(&p.s, "INSERT INTO o VALUES (-2), (-1)");
+        try expectOk(&p.s, "INSERT INTO o SELECT generate_series FROM generate_series(1, 150000)");
+        try expectOk(&p.s, "INSERT INTO o VALUES (-3)");
+        try expectOk(&p.s, "COMMIT");
+        try expectText(&p.s, first, "-2,-1,1");
+        try expectText(&p.s, last, "150000,-3");
+    }
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(false);
+        try expectText(&p.s, first, "-2,-1,1");
+        try expectText(&p.s, last, "150000,-3");
+        try expectOk(&p.s, "CHECKPOINT");
+        const files = try icebergDataFiles(a, &t, try tableSub(a, &t, "o"));
+        try testing.expectEqualStrings("2,150000,1", try rowCounts(a, files));
+        try testing.expectEqualStrings("operation=append added-data-files=3 deleted-data-files=0 total-data-files=3", try snapshotSummary(a, &t, try tableSub(a, &t, "o"), &file_counts));
+
+        // Scenario: A checkpoint takes a load file as it is.
+        try expectOk(&p.s, "CREATE TABLE c AS SELECT generate_series AS x FROM generate_series(1, 200000)");
+        const name = try loadNames(a, &t);
+        const before = try t.tmp.dir.statFile(testing.io, try std.fmt.allocPrint(a, "db/loads/{s}", .{name}), .{});
+        try expectOk(&p.s, "CHECKPOINT");
+        const sub = try tableSub(a, &t, "c");
+        const c_files = try icebergDataFiles(a, &t, sub);
+        try testing.expectEqualStrings("200000", try rowCounts(a, c_files));
+        try testing.expectEqualStrings("operation=append added-data-files=1 deleted-data-files=0 total-data-files=1", try snapshotSummary(a, &t, sub, &file_counts));
+        const after = try std.Io.Dir.cwd().statFile(testing.io, c_files[0].path, .{});
+        try testing.expectEqual(before.inode, after.inode);
+        try testing.expectEqualStrings("", try loadNames(a, &t));
+    }
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    try expectText(&p.s, first, "-2,-1,1");
+    try expectText(&p.s, last, "150000,-3");
+    try expectText(&p.s, "SELECT count(*) || ',' || sum(x) FROM c", "200000,20000100000");
+}
+
+test "A load committed after others; a transaction reads a load file after a checkpoint (streaming-loads)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(false);
+        var b = p.db.session();
+        defer b.deinit();
+        try expectOk(&p.s, "CREATE TABLE m (x BIGINT)");
+        try expectOk(&p.s, "BEGIN");
+        try expectOk(&p.s, "INSERT INTO m SELECT generate_series FROM generate_series(1, 200000)");
+        try expectOk(&b, "INSERT INTO m VALUES (0)");
+        try expectOk(&p.s, "COMMIT");
+        try expectText(&p.s, "SELECT count(*) || ',' || sum(x) || ',' || min(x) FROM m", "200001,20000100000,0");
+        try expectText(&p.s, "SELECT used_by_tables < 1048576 FROM scratchdb_memory()", "true");
+
+        // A transaction that read the loaded rows keeps reading them after
+        // a checkpoint took the file; the file goes when it ends.
+        try expectOk(&b, "BEGIN");
+        try expectText(&b, "SELECT count(*) FROM m", "200001");
+        try expectOk(&p.s, "DELETE FROM m WHERE x < 100");
+        try expectOk(&p.s, "CHECKPOINT");
+        try expectText(&b, "SELECT count(*) FROM m", "200001");
+        try testing.expect((try loadNames(a, &t)).len > 0);
+        try expectOk(&b, "COMMIT");
+        try expectOk(&p.s, "CHECKPOINT");
+        try testing.expectEqualStrings("", try loadNames(a, &t));
+    }
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    try expectText(&p.s, "SELECT count(*) || ',' || sum(x) || ',' || min(x) FROM m", "199901,20000095050,100");
+}
+
+test "Files a crash left behind are deleted at opening (streaming-loads)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(true);
+        try expectOk(&p.s, "CREATE TABLE f AS SELECT generate_series AS x FROM generate_series(1, 200000)");
+    }
+    const kept = try loadNames(a, &t);
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "db/loads/stray.parquet", .data = "PAR1" });
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(true);
+        // The referenced file stays, the other one goes.
+        try testing.expectEqualStrings(kept, try loadNames(a, &t));
+        try expectText(&p.s, "SELECT count(*) FROM f", "200000");
+    }
+    // A referenced file that is missing fails the open.
+    try t.tmp.dir.deleteFile(testing.io, try std.fmt.allocPrint(a, "db/loads/{s}", .{kept}));
+    try expectOpenFailure(&t, &.{kept});
 }

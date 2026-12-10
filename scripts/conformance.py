@@ -612,6 +612,7 @@ def suite_iceberg(args):
     # read by pyiceberg and DuckDB.
     yield from iceberg_checkpoint(args, directory, readers)
     yield from iceberg_dictionary(args, directory, readers)
+    yield from iceberg_load(args, directory, readers)
 
     # A table pyiceberg wrote: two appends and a delete, read by scratchdb.
     yield from iceberg_foreign(args, con, directory, tool, fetch)
@@ -681,6 +682,28 @@ def iceberg_dictionary(args, directory, readers):
     yield Outcome("dictionary/layout", ok, f"codecs {codecs}, {dictionaries} of {len(chunks)} chunks with a dictionary",
                   time.monotonic() - start)
     yield from readers("dictionary", tables[0], iceberg_rows(ids), which=("pyiceberg", "duckdb"))
+
+
+def iceberg_load(args, directory, readers):
+    """A table created from a query of 300,000 rows (step 14.4): the
+    statement writes a load file, and the checkpoint at close adds it to
+    the Iceberg table as it is (one data file, `loads/` empty afterwards);
+    pyiceberg and DuckDB read it as scratchdb does."""
+    data = directory / "datadir-load"
+    start = time.monotonic()
+    proc = subprocess.run([args.scratchdb, "--data-dir", str(data), "-c", f"CREATE TABLE t AS {BIG}"],
+                          capture_output=True, text=True, timeout=args.timeout, cwd=ROOT)
+    if proc.returncode != 0:
+        yield Outcome("load", False, (proc.stderr or proc.stdout).strip(), time.monotonic() - start)
+        return
+    tables = sorted((data / "tables" / "public").glob("t-*"))
+    files = sorted((tables[0] / "data").glob("*.parquet")) if len(tables) == 1 else []
+    left = sorted((data / "loads").glob("*")) if (data / "loads").exists() else []
+    yield Outcome("load/layout", len(files) == 1 and not left, f"data files {files}, left in loads/ {left}",
+                  time.monotonic() - start)
+    check = ("SELECT count(*) AS n, CAST(sum(x) AS VARCHAR) AS total, count(s) AS strings, "
+             "min(s) AS low, max(s) AS high, CAST(sum(length(s)) AS VARCHAR) AS chars FROM {src}")
+    yield from readers("load", tables[0], BIG, check=check, which=("pyiceberg", "duckdb"))
 
 
 def iceberg_foreign(args, con, directory, tool, fetch):

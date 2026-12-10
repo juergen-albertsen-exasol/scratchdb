@@ -182,3 +182,23 @@ segments (one reference each) and to `Directory.loads`.
 None: the log gains a tag and a run kind that older binaries refuse as
 damage, as any newer record; a data directory without `loads/` is as
 before.
+
+## What implementation showed
+
+- A load is not free of memory: the query that feeds it (here
+  `generate_series`), the writer's row group of compressed pages per
+  column, the dictionary, and the byte cache once queries read the file.
+  Under a limit of 8 MiB a load of 2,000,000 `BIGINT` rows failed; the
+  scenario therefore uses 16 MiB and 4,000,000 rows (32 MB of values,
+  which fails without a data directory).
+- `used_by_tables` counts every table of the database, so a scenario
+  that checks it after a load needs a directory without other tables
+  holding keys (the SLT file loads a second directory for it).
+- Tests that relied on one large `CREATE TABLE ... AS` being held in
+  memory (the memory-management test "Opening beyond the limit", the
+  "Checkpointed rows do not count" scenario) now insert in steps of
+  100,000 rows, below the threshold.
+- `tables.write` keeps the rewrite and compaction paths as they were
+  (one file from the first changed row on); only a plain append is split
+  into pieces (`piecesOf`), so a load file is linked only when nothing
+  before it in the append is rewritten.

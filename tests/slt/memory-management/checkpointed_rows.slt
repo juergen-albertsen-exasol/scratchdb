@@ -4,7 +4,38 @@
 load $__TEST_DIR__/checkpointed
 
 statement ok
-CREATE TABLE t AS SELECT generate_series AS x FROM generate_series(1, 1000000)
+CREATE TABLE t (x BIGINT)
+
+# Ten inserts, each below the threshold of streaming loads: held in memory.
+statement ok
+INSERT INTO t SELECT generate_series FROM generate_series(1, 100000)
+
+statement ok
+INSERT INTO t SELECT generate_series FROM generate_series(100001, 200000)
+
+statement ok
+INSERT INTO t SELECT generate_series FROM generate_series(200001, 300000)
+
+statement ok
+INSERT INTO t SELECT generate_series FROM generate_series(300001, 400000)
+
+statement ok
+INSERT INTO t SELECT generate_series FROM generate_series(400001, 500000)
+
+statement ok
+INSERT INTO t SELECT generate_series FROM generate_series(500001, 600000)
+
+statement ok
+INSERT INTO t SELECT generate_series FROM generate_series(600001, 700000)
+
+statement ok
+INSERT INTO t SELECT generate_series FROM generate_series(700001, 800000)
+
+statement ok
+INSERT INTO t SELECT generate_series FROM generate_series(800001, 900000)
+
+statement ok
+INSERT INTO t SELECT generate_series FROM generate_series(900001, 1000000)
 
 query ?
 SELECT used_by_tables >= 8000000 FROM scratchdb_memory()
@@ -35,3 +66,17 @@ SELECT count(*) FROM t WHERE x % 2 = 0
 
 statement ok
 RESET GLOBAL memory_limit
+
+# Scenario: Loaded rows do not count
+statement ok
+CREATE TABLE u AS SELECT generate_series AS x FROM generate_series(1, 1000000)
+
+query ?
+SELECT used_by_tables < 1048576 FROM scratchdb_memory()
+----
+true
+
+query IR
+SELECT count(*), sum(x) FROM u
+----
+1000000 500000500000

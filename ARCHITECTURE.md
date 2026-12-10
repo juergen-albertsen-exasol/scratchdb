@@ -640,6 +640,21 @@ flowchart LR
   the statement, so a statement takes effect completely or not at all.
   `CREATE TABLE ... AS` builds its table privately and puts it into the
   snapshot only when its rows are in.
+- **Streaming loads.** With a data directory, a statement whose new rows
+  reach one row group (122,880) gets a `Loader` (`insert.Loader`,
+  implemented by `storage/loads.zig`): the held new rows and all later
+  ones are written into one Parquet file in `loads/` (the table file
+  layout), and `finish` turns them into stored segments over that file
+  (`stored.File.load`: the file's column summaries; the file deletes
+  itself at its last release). Keys are checked as before. The log
+  records a reference to the file (`changes.zig` tag `load`, rewrite run
+  kind 2) instead of the rows; the `Directory` holds every logged load
+  file until a checkpoint, which hard-links a file that a table's
+  appended rows cover whole into the table's `data/` directory as one
+  Iceberg data file (statistics from the summaries; rows between such
+  files are written as files of their own, in row order). `rebase` shares
+  stored segments, so a load committed after others stays on disk.
+  Opening deletes files in `loads/` that no log record references.
 - **Deleting and updating.** `DELETE` and `UPDATE` bind as a query over
   the target table with a hidden `BIGINT` column of row positions (and,
   for `UPDATE`, the new values of every column, joined with `USING`/`FROM`
@@ -734,9 +749,11 @@ flowchart LR
   current snapshot and the next: schemas created or dropped, tables and
   views created, dropped or replaced (with their definitions and rows),
   rows appended to existing tables (only the new ones, column by column
-  per segment), and rewrites of tables (`DELETE`, `UPDATE`) as runs of
-  rows kept from the old version (by position) and new rows. A commit
-  that changes nothing writes nothing.
+  per segment), rows of a streaming load as a reference to its file in
+  `loads/` (name and column summaries), and rewrites of tables
+  (`DELETE`, `UPDATE`) as runs of rows kept from the old version (by
+  position), new rows, and rows of load files. A commit that changes
+  nothing writes nothing.
 - **Publish after the log.** The next snapshot becomes current only
   after its record is synced; a failed write is cut back and the
   transaction ends with `io`. If cutting back fails too, the log is
@@ -751,8 +768,9 @@ flowchart LR
 - **Checkpoints.** `CHECKPOINT`, a commit that leaves the log at 16 MiB
   or more (`Database.checkpoint_threshold`), and `Database.deinit` call
   `Directory.checkpoint`: every table that gained rows (or is new) since
-  the last checkpoint gets its new rows as one Parquet data file and a
-  new Iceberg version in `tables/<schema>/<table>-<id>/`, its snapshot
+  the last checkpoint gets its new rows as one Parquet data file (load
+  files linked as they are, the rows between them as files of their
+  own) and a new Iceberg version in `tables/<schema>/<table>-<id>/`, its snapshot
   summary marked with the commit number (`scratchdb.commit`); a table
   that lost or changed rows keeps its data files up to the first one
   holding such a row and gets the rest as one new file (an `overwrite`
@@ -1048,7 +1066,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 14.3–14.5 | Larger-than-memory tables | table file layout and compaction in `storage/tables.zig`; streaming loads into data files; DML and keys over stored rows |
+| 14.5 | Larger-than-memory tables | DML and keys over stored rows |
 | 15 | Parallel execution | threads run whole pipelines over chunks (morsels) of a source (a table's segments are natural morsels); the operators that collect their input keep per-thread state and merge it; the catalog, registries and the accounting allocator are shared by threads |
 | 16 | Flight SQL | a second interface over `session`; batches leave in Arrow layout; streaming results |
 | 20 | Users and permissions | permissions checked in `session`/`plan` |

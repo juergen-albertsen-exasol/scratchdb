@@ -70,6 +70,30 @@ pub const File = struct {
     /// The first row of each row group, and the file's rows at the end.
     starts: []const u64,
     rows: u64,
+    /// Set for a load file (design D3 of streaming-loads).
+    load: ?Load = null,
+
+    /// What a load file keeps besides its footer: written by a large
+    /// insert into the data directory's `loads/`.
+    pub const Load = struct {
+        /// Per column, as the writer summed it up (bounds in the file's
+        /// arena): its Iceberg statistics when a checkpoint links it.
+        summaries: []const parquet.writer.Summary,
+        /// Whether the file is deleted when its last reference goes; the
+        /// data directory clears it for files its log still names.
+        delete: bool = true,
+    };
+
+    /// Makes `f` a load file with `summaries` (copied).
+    pub fn setLoad(f: *File, summaries: []const parquet.writer.Summary) error{OutOfMemory}!void {
+        const a = f.arena.allocator();
+        const copy = try a.dupe(parquet.writer.Summary, summaries);
+        for (copy) |*s| {
+            s.bytes_min = try a.dupe(u8, s.bytes_min);
+            s.bytes_max = try a.dupe(u8, s.bytes_max);
+        }
+        f.load = .{ .summaries = copy };
+    }
 
     /// Reads the footer of the data file at `path` (absolute) and maps
     /// the table's columns to it by field id (`1 ..`).
@@ -105,6 +129,14 @@ pub const File = struct {
         return f;
     }
 
+    /// A load file of `rows` rows without a file behind it, for tests of
+    /// versions and log changes (never read; never deleted).
+    pub fn forTests(gpa: std.mem.Allocator, rows: u64) error{OutOfMemory}!*File {
+        const f = try gpa.create(File);
+        f.* = .{ .arena = .init(gpa), .id = next_file_id.fetchAdd(1, .monotonic), .io = undefined, .path = "", .name = "test", .footer = undefined, .fills = &.{}, .read_types = &.{}, .declared = &.{}, .starts = &.{}, .rows = rows, .load = .{ .summaries = &.{}, .delete = false } };
+        return f;
+    }
+
     pub fn retain(f: *File) void {
         f.refs += 1;
     }
@@ -113,6 +145,10 @@ pub const File = struct {
         f.refs -= 1;
         if (f.refs > 0) return;
         if (f.cache) |c| c.dropFile(f.id);
+        // Nothing needs a load file any more (design D3 of
+        // streaming-loads); a file that cannot be deleted is removed at
+        // the next opening.
+        if (f.load) |l| if (l.delete) std.Io.Dir.cwd().deleteFile(f.io, f.path) catch {};
         f.arena.deinit();
         gpa.destroy(f);
     }

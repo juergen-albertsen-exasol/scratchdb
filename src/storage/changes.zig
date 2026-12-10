@@ -13,6 +13,7 @@ const std = @import("std");
 const types = @import("../types.zig");
 const exec = @import("../exec.zig");
 const encoding = @import("../exec.zig").encoding;
+const parquet = @import("../parquet.zig");
 const catalog = exec.catalog;
 const Snapshot = catalog.Snapshot;
 const Schema = catalog.Schema;
@@ -31,7 +32,12 @@ pub const Tag = enum(u8) {
     rewrite = 7,
     /// A database-wide setting saved or dropped (design D4 of settings).
     setting = 8,
+    /// Rows of a load file (design D4 of streaming-loads).
+    load = 9,
 };
+
+/// The kind byte of a rewrite's run; never renumber.
+const RunKind = enum(u8) { keep = 0, rows = 1, load = 2 };
 
 /// One run of a rewrite (design D8 of delete-and-update): rows of the old
 /// version, or new rows (a part of a segment of the new version).
@@ -46,13 +52,15 @@ pub const Change = union(Tag) {
     create_table: struct { schema: u64, table: *const Table },
     create_view: struct { schema: u64, view: *const catalog.View },
     drop_entry: struct { schema: u64, name: []const u8 },
-    /// The rows of `version` from row `from` on.
-    insert: struct { table: *const Table, version: *const Version, from: u64 },
+    /// The rows `from .. to` of `version`, held in memory.
+    insert: struct { table: *const Table, version: *const Version, from: u64, to: u64 },
     /// The table's new version, built from the old one by `runs` in order.
     rewrite: struct { table: *const Table, runs: []const Run },
     /// `SET GLOBAL` (a value) or `RESET GLOBAL` (null); never computed
     /// from snapshots.
     setting: struct { name: []const u8, value: ?[]const u8 },
+    /// Rows `first .. first + count` of a load file.
+    load: struct { table: *const Table, file: *const exec.stored.File, first: u64, count: u64 },
 };
 
 /// Frees a list `compute` returned.
@@ -100,7 +108,7 @@ pub fn compute(gpa: std.mem.Allocator, old: *const Snapshot, next: *const Snapsh
                         errdefer gpa.free(runs);
                         try list.append(gpa, .{ .rewrite = .{ .table = ne.table.table, .runs = runs } });
                     } else if (nv.rows > ov.rows) {
-                        try list.append(gpa, .{ .insert = .{ .table = ne.table.table, .version = nv, .from = ov.rows } });
+                        try appendRows(gpa, &list, ne.table.table, nv, ov.rows);
                     }
                 }
                 continue;
@@ -160,6 +168,118 @@ fn keepRows(gpa: std.mem.Allocator, runs: *std.ArrayList(Run), first: u64, count
     try runs.append(gpa, .{ .keep = .{ .first = first, .count = count } });
 }
 
+/// The rows of `v` from row `from` on (design D4 of streaming-loads):
+/// `insert` changes for held rows, a `load` change for each run of
+/// segments whose rows follow each other in one load file.
+fn appendRows(gpa: std.mem.Allocator, list: *std.ArrayList(Change), t: *const Table, v: *const Version, from: u64) error{OutOfMemory}!void {
+    var at: u64 = 0;
+    // The first held row not yet in a change.
+    var held: ?u64 = null;
+    var i: usize = 0;
+    while (i < v.segments.len) {
+        const seg = v.segments[i];
+        const start = at;
+        if (start + seg.len <= from or seg.len == 0) {
+            at += seg.len;
+            i += 1;
+            continue;
+        }
+        const file = loadFile(seg);
+        if (file == null or start < from) {
+            if (held == null) held = @max(start, from);
+            at += seg.len;
+            i += 1;
+            continue;
+        }
+        if (held) |h| try list.append(gpa, .{ .insert = .{ .table = t, .version = v, .from = h, .to = start } });
+        held = null;
+        const place = seg.stored.?;
+        var rows: u64 = seg.len;
+        var j = i + 1;
+        while (j < v.segments.len) : (j += 1) {
+            const next = v.segments[j].stored orelse break;
+            if (next.file != place.file or next.row != place.row + rows) break;
+            rows += v.segments[j].len;
+        }
+        try list.append(gpa, .{ .load = .{ .table = t, .file = place.file, .first = place.row, .count = rows } });
+        at = start + rows;
+        i = j;
+    }
+    if (held) |h| if (v.rows > h) try list.append(gpa, .{ .insert = .{ .table = t, .version = v, .from = h, .to = v.rows } });
+}
+
+/// The load file a segment is stored in, if any.
+fn loadFile(seg: *const exec.table.Segment) ?*exec.stored.File {
+    const p = seg.stored orelse return null;
+    return if (p.file.load != null) p.file else null;
+}
+
+/// The load files `list` references, each once (owned by the caller).
+pub fn loadFiles(gpa: std.mem.Allocator, list: []const Change) error{OutOfMemory}![]*exec.stored.File {
+    var out: std.ArrayList(*exec.stored.File) = .empty;
+    errdefer out.deinit(gpa);
+    for (list) |c| switch (c) {
+        .load => |l| {
+            const f: *exec.stored.File = @constCast(l.file);
+            if (std.mem.indexOfScalar(*exec.stored.File, out.items, f) == null) try out.append(gpa, f);
+        },
+        .rewrite => |rw| for (rw.runs) |r| if (r == .rows) if (loadFile(r.rows.segment)) |f| {
+            if (std.mem.indexOfScalar(*exec.stored.File, out.items, f) == null) try out.append(gpa, f);
+        },
+        else => {},
+    };
+    return out.toOwnedSlice(gpa);
+}
+
+fn runKind(r: Run) RunKind {
+    return switch (r) {
+        .keep => .keep,
+        .rows => |n| if (n.segment.stored != null) .load else .rows,
+    };
+}
+
+/// A load file as the log names it: its name in `loads/` and its column
+/// summaries.
+fn fileRef(e: *encoding.Encoder, f: *const exec.stored.File) WriteError!void {
+    const l = f.load orelse return error.StoredRows;
+    try e.string(std.fs.path.basename(f.path));
+    try e.int(u32, @intCast(l.summaries.len));
+    for (l.summaries) |sm| {
+        try e.int(i64, sm.values);
+        try e.int(i64, sm.nulls);
+        try e.int(i64, sm.size);
+        try e.int(u8, @intFromBool(sm.has_bounds));
+        try e.int(i128, sm.int_min);
+        try e.int(i128, sm.int_max);
+        try e.int(u64, @bitCast(sm.float_min));
+        try e.int(u64, @bitCast(sm.float_max));
+        try e.string(sm.bytes_min);
+        try e.string(sm.bytes_max);
+    }
+}
+
+/// A load file reference read back: its name and summaries (in `a`).
+pub const FileRef = struct { name: []const u8, summaries: []parquet.writer.Summary };
+
+pub fn readFileRef(dec: *encoding.Decoder, a: std.mem.Allocator) encoding.Decoder.Error!FileRef {
+    const name = try dec.string(a);
+    // A summary takes at least 3 × 8 + 1 + 2 × 16 + 2 × 8 + 2 × 4 bytes.
+    const summaries = try a.alloc(parquet.writer.Summary, try dec.count(u32, 81));
+    for (summaries) |*sm| sm.* = .{
+        .values = try dec.int(i64),
+        .nulls = try dec.int(i64),
+        .size = try dec.int(i64),
+        .has_bounds = try dec.boolean(),
+        .int_min = try dec.int(i128),
+        .int_max = try dec.int(i128),
+        .float_min = @bitCast(try dec.int(u64)),
+        .float_max = @bitCast(try dec.int(u64)),
+        .bytes_min = try dec.string(a),
+        .bytes_max = try dec.string(a),
+    };
+    return .{ .name = name, .summaries = summaries };
+}
+
 /// The same table or view object, whatever its rows.
 fn sameObject(a: catalog.Entry, b: catalog.Entry) bool {
     return switch (a) {
@@ -173,7 +293,7 @@ fn created(gpa: std.mem.Allocator, list: *std.ArrayList(Change), schema: u64, e:
     switch (e) {
         .table => |t| {
             try list.append(gpa, .{ .create_table = .{ .schema = schema, .table = t.table } });
-            if (t.version.rows > 0) try list.append(gpa, .{ .insert = .{ .table = t.table, .version = t.version, .from = 0 } });
+            if (t.version.rows > 0) try appendRows(gpa, list, t.table, t.version, 0);
         },
         .view => |v| try list.append(gpa, .{ .create_view = .{ .schema = schema, .view = v } }),
     }
@@ -230,31 +350,41 @@ pub fn write(e: *encoding.Encoder, scratch: std.mem.Allocator, c: Change) WriteE
         },
         .rewrite => |rw| {
             try e.int(u64, rw.table.id);
-            // Adjacent pieces of new rows are one run of several chunks.
+            // Adjacent pieces of held new rows are one run of several
+            // chunks; rows of a load file are referenced (design D4 of
+            // streaming-loads).
             var count: u32 = 0;
             for (rw.runs, 0..) |r, i| {
-                if (r == .keep or i == 0 or rw.runs[i - 1] == .keep) count += 1;
+                const kind = runKind(r);
+                if (kind != .rows or i == 0 or runKind(rw.runs[i - 1]) != .rows) count += 1;
             }
             try e.int(u32, count);
             var i: usize = 0;
             while (i < rw.runs.len) {
-                switch (rw.runs[i]) {
-                    .keep => |k| {
-                        try e.int(u8, 0);
+                switch (runKind(rw.runs[i])) {
+                    .keep => {
+                        const k = rw.runs[i].keep;
+                        try e.int(u8, @backingInt(RunKind.keep));
                         try e.int(u64, k.first);
                         try e.int(u64, k.count);
+                        i += 1;
+                    },
+                    .load => {
+                        const n = rw.runs[i].rows;
+                        const place = n.segment.stored.?;
+                        try e.int(u8, @backingInt(RunKind.load));
+                        try fileRef(e, place.file);
+                        try e.int(u64, place.row + n.from);
+                        try e.int(u64, n.count);
                         i += 1;
                     },
                     .rows => {
                         var end = i;
                         var rows: u64 = 0;
-                        while (end < rw.runs.len and rw.runs[end] == .rows) : (end += 1) rows += rw.runs[end].rows.count;
-                        try e.int(u8, 1);
+                        while (end < rw.runs.len and runKind(rw.runs[end]) == .rows) : (end += 1) rows += rw.runs[end].rows.count;
+                        try e.int(u8, @backingInt(RunKind.rows));
                         try e.int(u64, rows);
-                        for (rw.runs[i..end]) |r| {
-                            if (r.rows.segment.stored != null) return error.StoredRows;
-                            try e.chunk(scratch, r.rows.segment.columns, r.rows.from, r.rows.count);
-                        }
+                        for (rw.runs[i..end]) |r| try e.chunk(scratch, r.rows.segment.columns, r.rows.from, r.rows.count);
                         i = end;
                     },
                 }
@@ -262,19 +392,23 @@ pub fn write(e: *encoding.Encoder, scratch: std.mem.Allocator, c: Change) WriteE
         },
         .insert => |ins| {
             try e.int(u64, ins.table.id);
-            try e.int(u64, ins.version.rows - ins.from);
-            // One chunk per segment (or the part of it from `from` on).
-            var skip = ins.from;
+            try e.int(u64, ins.to - ins.from);
+            // One chunk per segment (or the part of it within the range).
+            var at: u64 = 0;
             for (ins.version.segments) |seg| {
-                if (skip >= seg.len) {
-                    skip -= seg.len;
-                    continue;
-                }
-                const at: u32 = @intCast(skip);
-                skip = 0;
+                defer at += seg.len;
+                const lo = @max(at, ins.from);
+                const hi = @min(at + seg.len, ins.to);
+                if (lo >= hi) continue;
                 if (seg.stored != null) return error.StoredRows;
-                try e.chunk(scratch, seg.columns, at, seg.len - at);
+                try e.chunk(scratch, seg.columns, @intCast(lo - at), @intCast(hi - lo));
             }
+        },
+        .load => |l| {
+            try e.int(u64, l.table.id);
+            try fileRef(e, l.file);
+            try e.int(u64, l.first);
+            try e.int(u64, l.count);
         },
     }
 }
@@ -345,13 +479,14 @@ fn describe(a: std.mem.Allocator, old: *const Snapshot, next: *const Snapshot) !
             .create_table => |ct| try out.print(a, "create_table {d} {d} {s}", .{ ct.schema, ct.table.id, ct.table.name }),
             .create_view => |cv| try out.print(a, "create_view {d} {s}", .{ cv.schema, cv.view.name }),
             .drop_entry => |de| try out.print(a, "drop_entry {d} {s}", .{ de.schema, de.name }),
-            .insert => |ins| try out.print(a, "insert {d} {d}", .{ ins.table.id, ins.version.rows - ins.from }),
+            .insert => |ins| try out.print(a, "insert {d} {d}", .{ ins.table.id, ins.to - ins.from }),
+            .load => |l| try out.print(a, "load {d} {d}+{d}", .{ l.table.id, l.first, l.count }),
             .setting => |st| try out.print(a, "setting {s}", .{st.name}),
             .rewrite => |rw| {
                 try out.print(a, "rewrite {d}", .{rw.table.id});
                 for (rw.runs) |r| switch (r) {
                     .keep => |k| try out.print(a, " keep {d}+{d}", .{ k.first, k.count }),
-                    .rows => |n| try out.print(a, " rows {d}", .{n.count}),
+                    .rows => |n| try out.print(a, " {s} {d}", .{ @tagName(runKind(r)), n.count }),
                 };
             },
         }
@@ -500,4 +635,55 @@ test "the runs of a rewrite; appends stay appends" {
     }
     // Every row deleted.
     try testing.expectEqualStrings("", try describeRuns(a, old, empty));
+}
+
+test "an append split into insert and load changes; a rewrite with load runs (streaming-loads)" {
+    const gpa = testing.allocator;
+    var test_d: types.Diagnostic = .{ .arena = gpa };
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const bs = batch_size;
+
+    var base = try Snapshot.initial(gpa);
+    defer base.release(gpa);
+    base = try withTable(gpa, base, catalog.public_id, 1, "t", 3);
+    const t = base.schemaById(catalog.public_id).?.findTable("t").?;
+    // Two held rows, a load of bs + 5 rows, one held row.
+    const v1 = try addRows(gpa, t.version, 2);
+    defer v1.release(gpa);
+    const v2 = try exec.table.loadedForTests(gpa, v1, bs + 5);
+    defer v2.release(gpa);
+    const v3 = try addRows(gpa, v2, 1);
+    defer v3.release(gpa);
+    base.retain();
+    const next = try put(gpa, base, catalog.public_id, "t", .{ .table = .{ .table = t.table, .version = v3 } });
+    defer next.release(gpa);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "insert 1 2\nload 1 0+{d}\ninsert 1 1\n", .{bs + 5}), try describe(a, base, next));
+    const list = try compute(gpa, base, next);
+    defer free(gpa, list);
+    const files = try loadFiles(gpa, list);
+    defer gpa.free(files);
+    try testing.expectEqual(1, files.len);
+
+    // A delete of the first row in the transaction that loaded: from the
+    // snapshot before it, the held rows are copied, the load's segments
+    // are load runs, the last row is new. (From `next`, the load's
+    // segments are kept rows.)
+    var r = exec.table.Rewrite.init(gpa, &.{.integer}, &test_d);
+    defer r.deinit();
+    try r.keep(v3, 1, v3.rows - 1);
+    const v4 = try r.finish();
+    defer v4.release(gpa);
+    next.retain();
+    const after = try put(gpa, next, catalog.public_id, "t", .{ .table = .{ .table = t.table, .version = v4 } });
+    defer after.release(gpa);
+    const text = try describe(a, base, after);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "rewrite 1 rows 4 load {d} load 5 rows 1\n", .{bs}), text);
+    try testing.expect(std.mem.startsWith(u8, try describe(a, next, after), "rewrite 1 rows 4 keep "));
+    const rewrite = try compute(gpa, base, after);
+    defer free(gpa, rewrite);
+    const in_rewrite = try loadFiles(gpa, rewrite);
+    defer gpa.free(in_rewrite);
+    try testing.expectEqual(1, in_rewrite.len);
 }

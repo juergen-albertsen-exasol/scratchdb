@@ -7,6 +7,7 @@
 //!   scratchdb.wal      the write-ahead log: commits after the last checkpoint
 //!   scratchdb.catalog  the last checkpoint (design D3 of checkpoints)
 //!   tables/<schema>/<table>-<id>/   Iceberg tables
+//!   loads/<hex>.parquet  load files of large inserts (design D3 of streaming-loads)
 //! ```
 //!
 //! `Directory.open` creates a missing directory (with its parents), sets up
@@ -28,6 +29,7 @@ const log_mod = @import("log.zig");
 const replay_mod = @import("replay.zig");
 const changes = @import("changes.zig");
 const checkpoint_mod = @import("checkpoint.zig");
+const loads_mod = @import("loads.zig");
 const Saved = @import("saved.zig").Saved;
 const Diagnostic = types.Diagnostic;
 const Snapshot = exec.catalog.Snapshot;
@@ -62,6 +64,9 @@ pub const Directory = struct {
     stop: checkpoint_mod.Stop = .none,
     /// The saved database-wide settings (design D4 of settings).
     saved: Saved = .{},
+    /// The load files the log references, one reference each (design D3
+    /// of streaming-loads): kept until a checkpoint has taken their rows.
+    loads: std.ArrayList(*exec.stored.File) = .empty,
 
     pub const Opened = struct {
         directory: *Directory,
@@ -113,8 +118,11 @@ pub const Directory = struct {
             restored.snapshot.release(gpa);
             return failOpen(d, path, err);
         };
-        const replayed = try replay_mod.replay(gpa, io, wal, size, lists, path, .{ .snapshot = restored.snapshot, .max_id = restored.max_id, .after = restored.commit, .saved = &saved }, d);
+        var replayed = try replay_mod.replay(gpa, io, wal, size, lists, path, .{ .snapshot = restored.snapshot, .max_id = restored.max_id, .after = restored.commit, .saved = &saved, .root = root }, d);
         errdefer replayed.snapshot.release(gpa);
+        errdefer releaseLoads(gpa, &replayed.loads);
+        // Load files no record references were left by a crash.
+        removeUnreferenced(gpa, io, root, replayed.loads.items);
         if (replayed.torn) {
             // The commit was never acknowledged: cut it off.
             wal.setLength(io, replayed.end) catch |err| return failOpen(d, path, err);
@@ -137,7 +145,9 @@ pub const Directory = struct {
             .stored = stored,
             .checkpointed = restored.commit,
             .saved = saved,
+            .loads = replayed.loads,
         };
+        for (self.loads.items) |f| f.load.?.delete = true;
         return .{ .directory = self, .snapshot = replayed.snapshot, .next_id = @max(replayed.next_id, restored.next_id) };
     }
 
@@ -160,6 +170,10 @@ pub const Directory = struct {
         self.stop = .none;
         try checkpoint_mod.write(self.gpa, self.io, self.dir, self.path, snapshot, &self.stored, &self.retired, &self.saved, last, self.checkpointed, next_id, stop, d);
         self.checkpointed = last;
+        // The tables hold the loaded rows now: a load file goes when no
+        // open transaction reads it (design D3 of streaming-loads).
+        for (self.loads.items) |f| f.release(self.gpa);
+        self.loads.clearRetainingCapacity();
         if (stop == .after_catalog) return d.fail(.io, "checkpoint stopped before truncating the log (test)", .{});
         try self.log.truncate(d);
     }
@@ -169,6 +183,9 @@ pub const Directory = struct {
         const gpa = self.gpa;
         const io = self.io;
         self.log.file.close(io);
+        // The log still names them.
+        for (self.loads.items) |f| f.load.?.delete = false;
+        releaseLoads(gpa, &self.loads);
         checkpoint_mod.freeStored(gpa, &self.stored);
         checkpoint_mod.freeRetired(gpa, &self.retired);
         self.saved.deinit(gpa);
@@ -199,9 +216,50 @@ pub const Directory = struct {
         const list = try changes.compute(gpa, old, next);
         defer changes.free(gpa, list);
         if (list.len == 0) return;
+        // A durable record never names a file a crash could lose (design
+        // D4 of streaming-loads): the files are synced, their names too.
+        const files = try changes.loadFiles(gpa, list);
+        defer gpa.free(files);
+        if (files.len > 0) {
+            const loads_path = try std.fs.path.join(gpa, &.{ self.path, loads_mod.dir_name });
+            defer gpa.free(loads_path);
+            try loads_mod.syncDir(self.io, loads_path, d);
+        }
+        try self.loads.ensureUnusedCapacity(gpa, files.len);
         try self.log.append(gpa, list, d);
+        for (files) |f| {
+            if (std.mem.indexOfScalar(*exec.stored.File, self.loads.items, f) != null) continue;
+            f.retain();
+            self.loads.appendAssumeCapacity(f);
+        }
     }
 };
+
+fn releaseLoads(gpa: std.mem.Allocator, list: *std.ArrayList(*exec.stored.File)) void {
+    for (list.items) |f| f.release(gpa);
+    list.deinit(gpa);
+}
+
+/// Deletes every entry of `loads/` that is none of `referenced` (design
+/// D3 of streaming-loads). Errors are ignored: the next opening tries
+/// again.
+fn removeUnreferenced(gpa: std.mem.Allocator, io: std.Io, root: []const u8, referenced: []const *exec.stored.File) void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const path = std.fs.path.join(a, &.{ root, loads_mod.dir_name }) catch return;
+    var ld = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return;
+    defer ld.close(io);
+    var doomed: std.ArrayList([]const u8) = .empty;
+    var it = ld.iterate();
+    while (it.next(io) catch return) |entry| {
+        const kept = for (referenced) |f| {
+            if (std.mem.eql(u8, std.fs.path.basename(f.path), entry.name)) break true;
+        } else false;
+        if (!kept) doomed.append(a, a.dupe(u8, entry.name) catch return) catch return;
+    }
+    for (doomed.items) |name| ld.deleteTree(io, name) catch {};
+}
 
 fn exists(dir: std.Io.Dir, io: std.Io, name: []const u8, path: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!bool {
     dir.access(io, name, .{}) catch |err| return switch (err) {

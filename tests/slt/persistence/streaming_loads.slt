@@ -1,0 +1,202 @@
+# spec: openspec/specs/persistence/spec.md — Streaming loads
+# (Scenarios that look at files or stop the process are session tests in
+# src/session/session.zig.)
+
+load $__TEST_DIR__/loads
+
+# Scenario: A load larger than the memory limit
+statement ok
+SET GLOBAL memory_limit = '16MiB'
+
+statement ok
+CREATE TABLE big (x BIGINT)
+
+query I
+INSERT INTO big SELECT generate_series FROM generate_series(1, 4000000)
+----
+4000000
+
+query IR
+SELECT count(*), sum(x) FROM big
+----
+4000000 8000002000000
+
+query ?
+SELECT used_by_tables < 1048576 FROM scratchdb_memory()
+----
+true
+
+statement ok
+RESET GLOBAL memory_limit
+
+restart
+
+query IR
+SELECT count(*), sum(x) FROM big
+----
+4000000 8000002000000
+
+# Scenario: The threshold
+statement ok
+CREATE TABLE s AS SELECT generate_series AS x FROM generate_series(1, 122879)
+
+statement ok
+CREATE TABLE l AS SELECT generate_series AS x FROM generate_series(1, 122880)
+
+query II
+SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM l)
+----
+122879 122880
+
+# Scenario: A failed statement and a rollback leave no file
+statement ok
+CREATE TABLE k (id BIGINT PRIMARY KEY)
+
+statement error Error \[constraint\]: .*duplicate key
+INSERT INTO k SELECT generate_series FROM generate_series(1, 200000) UNION ALL SELECT 5
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO k SELECT generate_series FROM generate_series(1, 200000)
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM k
+----
+0
+
+# Scenario: Keys of loaded rows across a restart
+statement ok
+INSERT INTO k SELECT generate_series FROM generate_series(1, 200000)
+
+restart
+
+statement error Error \[constraint\]: .*duplicate key
+INSERT INTO k VALUES (7)
+
+statement ok
+INSERT INTO k VALUES (200001)
+
+query I
+SELECT count(*) FROM k
+----
+200001
+
+# Scenario: Loaded rows keep their place among other rows
+statement ok
+CREATE TABLE o (x BIGINT)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO o VALUES (-2), (-1)
+
+statement ok
+INSERT INTO o SELECT generate_series FROM generate_series(1, 150000)
+
+statement ok
+INSERT INTO o VALUES (-3)
+
+statement ok
+COMMIT
+
+query I
+SELECT x FROM o LIMIT 3
+----
+-2
+-1
+1
+
+query I
+SELECT x FROM o LIMIT 2 OFFSET 150001
+----
+150000
+-3
+
+restart
+
+query I
+SELECT x FROM o LIMIT 3
+----
+-2
+-1
+1
+
+query I
+SELECT x FROM o LIMIT 2 OFFSET 150001
+----
+150000
+-3
+
+# Scenario: A load committed after others
+# (A directory of its own: used_by_tables counts every table.)
+load $__TEST_DIR__/concurrent
+
+statement ok
+CREATE TABLE m (x BIGINT)
+
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+INSERT INTO m SELECT generate_series FROM generate_series(1, 200000)
+
+session b
+statement ok
+INSERT INTO m VALUES (0)
+
+session a
+statement ok
+COMMIT
+
+query IRI
+SELECT count(*), sum(x), min(x) FROM m
+----
+200001 20000100000 0
+
+query ?
+SELECT used_by_tables < 1048576 FROM scratchdb_memory()
+----
+true
+
+restart
+
+query IRI
+SELECT count(*), sum(x), min(x) FROM m
+----
+200001 20000100000 0
+
+# Scenario: Loaded rows changed in the same transaction
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE r AS SELECT generate_series AS x FROM generate_series(1, 200000)
+
+statement ok
+DELETE FROM r WHERE x <= 10
+
+statement ok
+UPDATE r SET x = -x WHERE x = 199999
+
+statement ok
+COMMIT
+
+query IRI
+SELECT count(*), sum(x), min(x) FROM r
+----
+199990 19999699947 -199999
+
+restart
+
+query IRI
+SELECT count(*), sum(x), min(x) FROM r
+----
+199990 19999699947 -199999

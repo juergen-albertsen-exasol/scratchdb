@@ -12,6 +12,11 @@
 //! index, or by an earlier row of the statement) are dropped before the
 //! checks.
 //!
+//! Loads (design D1 of streaming-loads): given a `Loader`, an insert whose
+//! new rows reach one row group of a table file hands them, and every
+//! later batch, to the loader instead of holding them; `finish` makes
+//! stored segments over the file the loader wrote.
+//!
 //! Keys (design D4 of transactions): a table that a transaction created is
 //! private to it, and its keys go straight into the table's indexes. For a
 //! committed table, a key must be absent from the committed index (the
@@ -27,6 +32,8 @@ const Vector = vector.Vector;
 const Batch = vector.Batch;
 const hash = @import("hash.zig");
 const eval = @import("eval.zig");
+const stored = @import("stored.zig");
+const parquet = @import("../parquet.zig");
 const Table = table_mod.Table;
 const Version = table_mod.Version;
 const Diagnostic = types.Diagnostic;
@@ -42,6 +49,22 @@ pub const Private = struct {
     /// Whether keys are first looked up in the committed index.
     check_committed: bool,
 };
+
+/// Where a large insert writes its rows (design D2 of streaming-loads):
+/// a load file of the data directory, written by the storage layer.
+pub const Loader = struct {
+    ctx: *anyopaque,
+    /// Writes rows `from .. from + n` of `columns` (the table's columns in
+    /// order, checked).
+    write: *const fn (ctx: *anyopaque, columns: []const Vector, from: u32, n: u32, d: *Diagnostic) Error!void,
+    /// Ends the file, makes it durable and opens it as a load file (one
+    /// reference, the caller's).
+    finish: *const fn (ctx: *anyopaque, d: *Diagnostic) Error!*stored.File,
+};
+
+/// New rows from which an insert with a loader writes a load file: one row
+/// group of a table file.
+pub const load_rows: u64 = parquet.writer.row_group_rows;
 
 pub const Insert = struct {
     gpa: std.mem.Allocator,
@@ -71,6 +94,12 @@ pub const Insert = struct {
     seen: []hash.GroupTable = &.{},
     /// Rows skipped so far.
     skipped: u64 = 0,
+    /// Where rows go from `load_rows` on (null: they are held).
+    loader: ?Loader = null,
+    /// Rows written to the loader so far; from the switch on, `built`
+    /// holds none.
+    loaded: u64 = 0,
+    loading: bool = false,
 
     /// An insert into `t` after the rows of `onto`. `private` holds the
     /// transaction's indexes of `t`'s keys for a committed table, null for
@@ -131,11 +160,25 @@ pub const Insert = struct {
 
     /// Rows inserted so far.
     pub fn rows(ins: *const Insert) u64 {
-        return ins.built.rows;
+        return ins.built.rows + ins.loaded;
     }
 
-    /// The version of `onto`'s rows and the inserted ones.
-    pub fn finish(ins: *Insert) error{OutOfMemory}!*Version {
+    /// The version of `onto`'s rows and the inserted ones: held, or
+    /// stored in the load file.
+    pub fn finish(ins: *Insert) Error!*Version {
+        if (!ins.loading) return table_mod.extend(ins.gpa, ins.onto, &ins.built);
+        const l = ins.loader.?;
+        const f = try l.finish(l.ctx, ins.d);
+        defer f.release(ins.gpa);
+        if (f.rows != ins.loaded) return ins.d.fail(.internal, "a load file of \"{s}\" holds {d} rows instead of {d}", .{ ins.table.name, f.rows, ins.loaded });
+        var row: u64 = 0;
+        while (row < f.rows) {
+            const len: u32 = @intCast(@min(f.rows - row, vector.batch_size));
+            try ins.built.segments.ensureUnusedCapacity(ins.gpa, 1);
+            ins.built.segments.appendAssumeCapacity(try table_mod.Segment.createStored(ins.gpa, f, row, len));
+            row += len;
+        }
+        ins.built.rows = ins.loaded;
         return table_mod.extend(ins.gpa, ins.onto, &ins.built);
     }
 
@@ -238,6 +281,14 @@ pub const Insert = struct {
     }
 
     fn copy(ins: *Insert, batch: *const Batch) Error!void {
+        if (ins.loader) |l| {
+            if (!ins.loading and ins.built.rows + batch.len >= load_rows) try ins.startLoad(l);
+            if (ins.loading) {
+                try l.write(l.ctx, batch.columns, 0, batch.len, ins.d);
+                ins.loaded += batch.len;
+                return;
+            }
+        }
         var from: u32 = 0;
         while (from < batch.len) {
             const s = try ins.built.room(ins.gpa, ins.onto, ins.column_types);
@@ -246,6 +297,21 @@ pub const Insert = struct {
             from += take;
         }
         ins.built.rows += batch.len;
+    }
+
+    /// Hands the rows held so far to the loader (without the rows of
+    /// `onto`'s last segment that the first new segment copied) and
+    /// frees them.
+    fn startLoad(ins: *Insert, l: Loader) Error!void {
+        var skip: u32 = if (ins.built.replaces_last) ins.onto.segments[ins.onto.segments.len - 1].len else 0;
+        for (ins.built.segments.items) |seg| {
+            const n = seg.len - skip;
+            if (n > 0) try l.write(l.ctx, seg.columns, skip, n, ins.d);
+            skip = 0;
+        }
+        ins.loaded = ins.built.rows;
+        ins.built.deinit(ins.gpa);
+        ins.loading = true;
     }
 };
 
