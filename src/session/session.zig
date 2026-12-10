@@ -2479,6 +2479,7 @@ fn snapshotSummary(a: std.mem.Allocator, t: *DataDir, sub: []const u8, keys: []c
 }
 
 const file_counts = [_][]const u8{ "operation", "added-data-files", "deleted-data-files", "total-data-files" };
+const dv_counts = file_counts ++ [_][]const u8{"total-delete-files"};
 
 test "Checkpoints after deletes and updates; a table emptied by DELETE (delete-and-update)" {
     var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
@@ -2498,19 +2499,21 @@ test "Checkpoints after deletes and updates; a table emptied by DELETE (delete-a
         try expectOk(&p.s, "INSERT INTO t VALUES (3, 'c'), (4, 'd')");
         try expectOk(&p.s, "CHECKPOINT");
         try testing.expectEqualStrings("operation=append added-data-files=1 deleted-data-files=0 total-data-files=2", try snapshotSummary(a, &t, sub, &file_counts));
-        // The first file holds no changed row: kept; the second one is
-        // written again with the changed row.
+        // The first file holds no changed row: kept; the second one, half
+        // of its rows deleted, is written again, the updated row last
+        // (design D7 of deletion-vectors).
         try expectOk(&p.s, "UPDATE t SET v = 'C' WHERE id = 3");
         try expectOk(&p.s, "CHECKPOINT");
         try testing.expectEqualStrings("operation=overwrite added-data-files=1 deleted-data-files=1 total-data-files=2", try snapshotSummary(a, &t, sub, &file_counts));
-        // A deleted first row: no file kept.
+        // A deleted first row: one deleted row against three left from the
+        // first file on, so a deletion vector.
         try expectOk(&p.s, "DELETE FROM t WHERE id = 1");
         try expectOk(&p.s, "CHECKPOINT");
-        try testing.expectEqualStrings("operation=overwrite added-data-files=1 deleted-data-files=2 total-data-files=1", try snapshotSummary(a, &t, sub, &file_counts));
+        try testing.expectEqualStrings("operation=delete added-data-files=0 deleted-data-files=0 total-data-files=2 total-delete-files=1", try snapshotSummary(a, &t, sub, &dv_counts));
         // Nothing changed: no new snapshot.
         try expectOk(&p.s, "UPDATE t SET v = 'x' WHERE false");
         try expectOk(&p.s, "CHECKPOINT");
-        try testing.expectEqualStrings("operation=overwrite added-data-files=1 deleted-data-files=2 total-data-files=1", try snapshotSummary(a, &t, sub, &file_counts));
+        try testing.expectEqualStrings("operation=delete added-data-files=0 deleted-data-files=0 total-data-files=2 total-delete-files=1", try snapshotSummary(a, &t, sub, &dv_counts));
 
         try expectOk(&p.s, "CREATE TABLE e (a INTEGER)");
         try expectOk(&p.s, "INSERT INTO e VALUES (1)");
@@ -2522,8 +2525,137 @@ test "Checkpoints after deletes and updates; a table emptied by DELETE (delete-a
     var p: Phase = undefined;
     try p.open(&t);
     defer p.close(false);
-    try expectText(&p.s, "SELECT string_agg(id || v, ',') FROM t", "2b,3C,4d");
+    try expectText(&p.s, "SELECT string_agg(id || v, ',') FROM t", "2b,4d,3C");
     try expectText(&p.s, "SELECT count(*) FROM e", "0");
+}
+
+const dv_summary = [_][]const u8{ "operation", "added-data-files", "deleted-data-files", "added-delete-files", "removed-delete-files", "total-data-files", "total-delete-files", "total-position-deletes" };
+
+test "Deletion vectors at checkpoints (deletion-vectors)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(false);
+        // Scenario: Deletion vectors.
+        try expectOk(&p.s, "CREATE TABLE d AS SELECT i AS id FROM range(10) AS r(i)");
+        try expectOk(&p.s, "CHECKPOINT");
+        try expectOk(&p.s, "DELETE FROM d WHERE id IN (2, 5)");
+        try expectOk(&p.s, "CHECKPOINT");
+        const d_sub = try tableSub(a, &t, "d");
+        try testing.expectEqualStrings("operation=delete added-data-files=0 deleted-data-files=0 added-delete-files=1 removed-delete-files=0 total-data-files=1 total-delete-files=1 total-position-deletes=2", try snapshotSummary(a, &t, d_sub, &dv_summary));
+        try testing.expect(std.mem.indexOf(u8, try listing(a, &t, try std.fmt.allocPrint(a, "{s}/data", .{d_sub})), ".puffin") != null);
+        // Scenario: An update after deletes.
+        try expectOk(&p.s, "UPDATE d SET id = id + 100 WHERE id = 7");
+        try expectOk(&p.s, "CHECKPOINT");
+        try testing.expectEqualStrings("operation=overwrite added-data-files=1 deleted-data-files=0 added-delete-files=1 removed-delete-files=1 total-data-files=2 total-delete-files=1 total-position-deletes=3", try snapshotSummary(a, &t, d_sub, &dv_summary));
+        try expectText(&p.s, "SELECT string_agg(id::VARCHAR, ',') FROM d", "0,1,3,4,6,8,9,107");
+
+        // Scenario: A data file without rows left.
+        try expectOk(&p.s, "CREATE TABLE f (a INTEGER)");
+        try expectOk(&p.s, "INSERT INTO f SELECT i FROM range(10) AS r(i)");
+        try expectOk(&p.s, "CHECKPOINT");
+        try expectOk(&p.s, "INSERT INTO f SELECT i FROM range(10, 13) AS r(i)");
+        try expectOk(&p.s, "CHECKPOINT");
+        try expectOk(&p.s, "DELETE FROM f WHERE a IN (1, 10, 11, 12)");
+        try expectOk(&p.s, "CHECKPOINT");
+        try testing.expectEqualStrings("operation=delete added-data-files=0 deleted-data-files=1 added-delete-files=1 removed-delete-files=0 total-data-files=1 total-delete-files=1 total-position-deletes=1", try snapshotSummary(a, &t, try tableSub(a, &t, "f"), &dv_summary));
+        try expectText(&p.s, "SELECT count(*) || ' ' || sum(a) FROM f", "9 44");
+
+        // Scenario: Many deleted rows rewrite the files.
+        try expectOk(&p.s, "CREATE TABLE h AS SELECT i AS a FROM range(10) AS r(i)");
+        try expectOk(&p.s, "CHECKPOINT");
+        try expectOk(&p.s, "DELETE FROM h WHERE a < 3");
+        try expectOk(&p.s, "CHECKPOINT");
+        const h_sub = try tableSub(a, &t, "h");
+        try testing.expectEqualStrings("operation=delete added-data-files=0 deleted-data-files=0 added-delete-files=1 removed-delete-files=0 total-data-files=1 total-delete-files=1 total-position-deletes=3", try snapshotSummary(a, &t, h_sub, &dv_summary));
+        try expectOk(&p.s, "DELETE FROM h WHERE a < 5");
+        try expectOk(&p.s, "CHECKPOINT");
+        try testing.expectEqualStrings("operation=overwrite added-data-files=1 deleted-data-files=1 added-delete-files=0 removed-delete-files=1 total-data-files=1 total-delete-files=0 total-position-deletes=0", try snapshotSummary(a, &t, h_sub, &dv_summary));
+        try expectText(&p.s, "SELECT string_agg(a::VARCHAR, ',') FROM h", "5,6,7,8,9");
+    }
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    try expectText(&p.s, "SELECT string_agg(id::VARCHAR, ',') FROM d", "0,1,3,4,6,8,9,107");
+    try expectText(&p.s, "SELECT count(*) || ' ' || sum(a) FROM f", "9 44");
+    try expectText(&p.s, "SELECT string_agg(a::VARCHAR, ',') FROM h", "5,6,7,8,9");
+    // A deletion vector read back keeps its rows deleted for later changes.
+    try expectOk(&p.s, "DELETE FROM d WHERE id = 0");
+    try expectOk(&p.s, "CHECKPOINT");
+    try expectText(&p.s, "SELECT string_agg(id::VARCHAR, ',') FROM d", "1,3,4,6,8,9,107");
+}
+
+test "A table of format version 2 is upgraded (deletion-vectors)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(false);
+        try expectOk(&p.s, "CREATE TABLE v AS SELECT i AS a FROM range(5) AS r(i)");
+        try expectOk(&p.s, "CHECKPOINT");
+    }
+    const sub = try tableSub(a, &t, "v");
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/{s}", .{ t.tmp.sub_path, sub });
+    var d: types.Diagnostic = .{ .arena = a };
+    try iceberg_mod.table.downgradeForTests(testing.allocator, testing.io, dir, &d);
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(false);
+        try expectOk(&p.s, "DELETE FROM v WHERE a = 1");
+        try expectOk(&p.s, "CHECKPOINT");
+    }
+    var ice = try iceberg_mod.Table.open(testing.allocator, testing.io, dir, &d);
+    defer ice.deinit();
+    try testing.expectEqual(3, iceberg_mod.schema.integerField(ice.meta, "format-version"));
+    try testing.expect(iceberg_mod.schema.integerField(ice.meta, "next-row-id") != null);
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    try expectText(&p.s, "SELECT string_agg(a::VARCHAR, ',') FROM v", "0,2,3,4");
+}
+
+test "Deletes of checkpointed rows hold no rows; the log holds a bit per row (deletion-vectors)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    const queries = [_][2][]const u8{
+        .{ "SELECT used_by_tables < 1048576 FROM scratchdb_memory()", "true" },
+        .{ "SELECT count(*) || ' ' || sum(x) FROM z", "900000 449999999988" },
+        .{ "SELECT string_agg(x::VARCHAR, ',') FROM (SELECT x FROM z LIMIT 2 OFFSET 899998)", "-2,-3" },
+    };
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(true);
+        try expectOk(&p.s, "CREATE TABLE z AS SELECT generate_series AS x FROM generate_series(1, 1000000)");
+        try expectOk(&p.s, "CHECKPOINT");
+        try expectOk(&p.s, "DELETE FROM z WHERE x % 10 = 0");
+        try expectOk(&p.s, "UPDATE z SET x = -x WHERE x <= 3");
+        for (queries) |q| try expectText(&p.s, q[0], q[1]);
+        try testing.expect(try fileSize(&t, "db/scratchdb.wal") < 1 << 20);
+    }
+    // Replayed from the log, then checkpointed and read back.
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(false);
+        for (queries) |q| try expectText(&p.s, q[0], q[1]);
+        try expectOk(&p.s, "CHECKPOINT");
+        for (queries) |q| try expectText(&p.s, q[0], q[1]);
+    }
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    for (queries) |q| try expectText(&p.s, q[0], q[1]);
 }
 
 /// A current data file of a table: its bytes and footer.
@@ -3166,11 +3298,12 @@ test "Stored rows: row groups pruned by a filter, read once by a rewrite (design
     exec.stored.test_groups_read = 0;
     try expectText(&p.s, "SELECT count(*) FROM t WHERE x < 0", "0");
     try testing.expectEqual(0, exec.stored.test_groups_read);
-    // Every segment changes: the scan reads each group once, and so does
-    // the rewrite's cursor, walking the segments in order.
+    // Every segment changes: the scan reads each group once; the rewrite
+    // reads none, as it masks stored rows instead of copying them (design
+    // D3 of deletion-vectors).
     exec.stored.test_groups_read = 0;
     try expectOk(&p.s, "UPDATE t SET s = 'changed' WHERE x % 1000 = 7");
-    try testing.expectEqual(6, exec.stored.test_groups_read);
+    try testing.expectEqual(3, exec.stored.test_groups_read);
     try expectText(&p.s, "SELECT count(*) FROM t WHERE s = 'changed'", "300");
     try expectText(&p.s, "SELECT s FROM t WHERE x = 123456", "123456");
     try expectOk(&p.s, "CHECKPOINT");

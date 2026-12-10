@@ -316,6 +316,25 @@ const State = struct {
                     row += len;
                 }
             },
+            3 => {
+                // A bit per row of an old segment: the rows kept (design
+                // D4 of deletion-vectors).
+                const first = try dec.int(u64);
+                const count = try dec.int(u32);
+                const bits = try dec.string(a);
+                if (count == 0 or first > old.rows or count > old.rows - first or bits.len != (@as(usize, count) + 7) / 8) return st.bad("keeps rows its table does not have");
+                var k: u32 = 0;
+                while (k < count) {
+                    if (bits[k / 8] >> @intCast(k % 8) & 1 == 0) {
+                        k += 1;
+                        continue;
+                    }
+                    var end = k + 1;
+                    while (end < count and bits[end / 8] >> @intCast(end % 8) & 1 == 1) end += 1;
+                    try rw.keep(old, first + k, end - k);
+                    k = end;
+                }
+            },
             else => return st.bad("holds an unknown run"),
         };
         const v = try rw.finish();

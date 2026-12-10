@@ -236,7 +236,7 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
     var touched: std.ArrayList(Touched) = .empty;
     // The versions whose segments are stored once the catalog file is
     // written, with their tables' new files.
-    var written: std.ArrayList(struct { version: *const exec.table.Version, id: u64 }) = .empty;
+    var written: std.ArrayList(struct { version: *const exec.table.Version, id: u64, from: u64, new_files: usize }) = .empty;
     errdefer if (stop == .none or stop == .fail_after_tables) rollBack(gpa, io, root, touched.items, after);
 
     const schemas = try a.alloc(catalog_file.Schema, snapshot.schemas.len);
@@ -261,8 +261,8 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
                     defer w.free(gpa);
                     now.version = w.version;
                     touched.items[touched.items.len - 1].version = now.version;
-                    files = try newFiles(gpa, io, if (prev) |p| p.files[0..w.kept] else &.{}, w.paths, name, t, d);
-                    try written.append(a, .{ .version = te.version, .id = t.id });
+                    files = try newFiles(gpa, io, if (prev) |p| p.files else &.{}, w.kept, w.paths, name, t, d);
+                    try written.append(a, .{ .version = te.version, .id = t.id, .from = w.from, .new_files = w.paths.len });
                 } else if (prev) |p| {
                     files = try gpa.dupe(*exec.stored.File, p.files);
                     for (files) |f| f.retain();
@@ -301,7 +301,10 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
     ok = true;
     // The rows written are read from their files from now on (design D2
     // of tables-from-files).
-    for (written.items) |w| tables.storeSegments(gpa, w.version, next.get(w.id).?.files);
+    for (written.items) |w| {
+        const files = next.get(w.id).?.files;
+        tables.storeSegments(gpa, w.version, w.from, files[files.len - w.new_files ..]);
+    }
     // Files the new versions no longer list are retired; nothing that can
     // fail comes after the catalog file, so a file that cannot be put on
     // the list is just released (only cleanup then misses it).
@@ -337,10 +340,13 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
     settleRetired(gpa, io, root, stored, retired);
 }
 
-/// The data files of a table after a checkpoint wrote it: the first
-/// `kept` of its old ones (retained), then the new ones at `paths`.
-fn newFiles(gpa: std.mem.Allocator, io: std.Io, kept: []const *exec.stored.File, paths: []const []const u8, name: []const u8, t: *const exec.table.Table, d: *Diagnostic) Error![]*exec.stored.File {
-    const files = try gpa.alloc(*exec.stored.File, kept.len + paths.len);
+/// The data files of a table after a checkpoint wrote it: those of its
+/// old ones that `kept` names (retained, in order), then the new ones at
+/// `paths`.
+fn newFiles(gpa: std.mem.Allocator, io: std.Io, old: []const *exec.stored.File, kept_at: []const usize, paths: []const []const u8, name: []const u8, t: *const exec.table.Table, d: *Diagnostic) Error![]*exec.stored.File {
+    const files = try gpa.alloc(*exec.stored.File, kept_at.len + paths.len);
+    const kept = files[0..kept_at.len];
+    for (kept, kept_at) |*k, i| k.* = old[i];
     var opened: usize = 0;
     errdefer {
         for (files[kept.len..][0..opened]) |f| f.release(gpa);
@@ -357,7 +363,6 @@ fn newFiles(gpa: std.mem.Allocator, io: std.Io, kept: []const *exec.stored.File,
             opened += 1;
         }
     }
-    @memcpy(files[0..kept.len], kept);
     for (kept) |f| f.retain();
     return files;
 }

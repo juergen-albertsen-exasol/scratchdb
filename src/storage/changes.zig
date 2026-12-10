@@ -37,13 +37,21 @@ pub const Tag = enum(u8) {
 };
 
 /// The kind byte of a rewrite's run; never renumber.
-const RunKind = enum(u8) { keep = 0, rows = 1, load = 2 };
+const RunKind = enum(u8) { keep = 0, rows = 1, load = 2, mask = 3 };
 
 /// One run of a rewrite (design D8 of delete-and-update): rows of the old
-/// version, or new rows (a part of a segment of the new version).
+/// version, new rows held in memory (a part of a held segment of the new
+/// version), or rows of a load file (design D4 of streaming-loads; for a
+/// masked segment, one run per range of its live rows, design D4 of
+/// deletion-vectors).
 pub const Run = union(enum) {
     keep: struct { first: u64, count: u64 },
     rows: struct { segment: *const exec.table.Segment, from: u32, count: u32 },
+    load: struct { file: *const exec.stored.File, first: u64, count: u64 },
+    /// The rows of the old segment `old` (at position `first`) that its
+    /// masked copy `new` keeps (design D4 of deletion-vectors): a bit
+    /// per row of `old` in the log.
+    mask: struct { first: u64, old: *const exec.table.Segment, new: *const exec.table.Segment },
 };
 
 pub const Change = union(Tag) {
@@ -130,10 +138,18 @@ pub fn runsOf(gpa: std.mem.Allocator, old: *const Version, new: *const Version) 
     defer by_segment.deinit(gpa);
     var by_lineage: std.AutoHashMapUnmanaged(u64, Place) = .empty;
     defer by_lineage.deinit(gpa);
+    // Stored segments by their file and first row: a masked segment of the
+    // new version keeps rows of the old one there (design D4 of
+    // deletion-vectors).
+    const FileRow = struct { file: *const exec.stored.File, row: u64 };
+    const Old = struct { first: u64, seg: *const exec.table.Segment };
+    var by_place: std.AutoHashMapUnmanaged(FileRow, Old) = .empty;
+    defer by_place.deinit(gpa);
     var at: u64 = 0;
     for (old.segments) |seg| {
         try by_segment.put(gpa, seg, at);
         try by_lineage.put(gpa, seg.lineage, .{ .first = at, .len = seg.len });
+        if (seg.stored) |p| try by_place.put(gpa, .{ .file = p.file, .row = p.row }, .{ .first = at, .seg = seg });
         at += seg.len;
     }
     var runs: std.ArrayList(Run) = .empty;
@@ -142,6 +158,14 @@ pub fn runsOf(gpa: std.mem.Allocator, old: *const Version, new: *const Version) 
         if (seg.len == 0) continue;
         if (by_segment.get(seg)) |first| {
             try keepRows(gpa, &runs, first, seg.len);
+            continue;
+        }
+        if (seg.stored) |p| {
+            if (by_place.get(.{ .file = p.file, .row = p.row })) |o| if (o.seg.stored.?.span == p.span) {
+                try runs.append(gpa, .{ .mask = .{ .first = o.first, .old = o.seg, .new = seg } });
+                continue;
+            };
+            try loadRuns(gpa, &runs, seg);
             continue;
         }
         // The old segment this one shares first rows with, if any.
@@ -154,6 +178,32 @@ pub fn runsOf(gpa: std.mem.Allocator, old: *const Version, new: *const Version) 
         if (seg.len > shared) try runs.append(gpa, .{ .rows = .{ .segment = seg, .from = shared, .count = seg.len - shared } });
     }
     return runs.toOwnedSlice(gpa);
+}
+
+/// The live rows of a stored segment as `load` runs, each joined to the
+/// last run when they follow each other in one file.
+fn loadRuns(gpa: std.mem.Allocator, runs: *std.ArrayList(Run), seg: *const exec.table.Segment) error{OutOfMemory}!void {
+    const p = seg.stored.?;
+    var k: u32 = 0;
+    while (k < p.span) {
+        if (p.isDeleted(k)) {
+            k += 1;
+            continue;
+        }
+        var end = k + 1;
+        while (end < p.span and !p.isDeleted(end)) end += 1;
+        const first = p.row + k;
+        const count: u64 = end - k;
+        k = end;
+        if (runs.items.len > 0) {
+            const last = &runs.items[runs.items.len - 1];
+            if (last.* == .load and last.load.file == p.file and last.load.first + last.load.count == first) {
+                last.load.count += count;
+                continue;
+            }
+        }
+        try runs.append(gpa, .{ .load = .{ .file = p.file, .first = first, .count = count } });
+    }
 }
 
 fn keepRows(gpa: std.mem.Allocator, runs: *std.ArrayList(Run), first: u64, count: u64) error{OutOfMemory}!void {
@@ -193,16 +243,16 @@ fn appendRows(gpa: std.mem.Allocator, list: *std.ArrayList(Change), t: *const Ta
         }
         if (held) |h| try list.append(gpa, .{ .insert = .{ .table = t, .version = v, .from = h, .to = start } });
         held = null;
-        const place = seg.stored.?;
-        var rows: u64 = seg.len;
-        var j = i + 1;
-        while (j < v.segments.len) : (j += 1) {
-            const next = v.segments[j].stored orelse break;
-            if (next.file != place.file or next.row != place.row + rows) break;
-            rows += v.segments[j].len;
+        // The live ranges of the file's segments (design D4 of
+        // deletion-vectors), joined where they follow each other.
+        var ranges: std.ArrayList(Run) = .empty;
+        defer ranges.deinit(gpa);
+        var j = i;
+        while (j < v.segments.len and loadFile(v.segments[j]) != null) : (j += 1) {
+            at += v.segments[j].len;
+            try loadRuns(gpa, &ranges, v.segments[j]);
         }
-        try list.append(gpa, .{ .load = .{ .table = t, .file = place.file, .first = place.row, .count = rows } });
-        at = start + rows;
+        for (ranges.items) |r| try list.append(gpa, .{ .load = .{ .table = t, .file = r.load.file, .first = r.load.first, .count = r.load.count } });
         i = j;
     }
     if (held) |h| if (v.rows > h) try list.append(gpa, .{ .insert = .{ .table = t, .version = v, .from = h, .to = v.rows } });
@@ -223,7 +273,8 @@ pub fn loadFiles(gpa: std.mem.Allocator, list: []const Change) error{OutOfMemory
             const f: *exec.stored.File = @constCast(l.file);
             if (std.mem.indexOfScalar(*exec.stored.File, out.items, f) == null) try out.append(gpa, f);
         },
-        .rewrite => |rw| for (rw.runs) |r| if (r == .rows) if (loadFile(r.rows.segment)) |f| {
+        .rewrite => |rw| for (rw.runs) |r| if (r == .load) {
+            const f: *exec.stored.File = @constCast(r.load.file);
             if (std.mem.indexOfScalar(*exec.stored.File, out.items, f) == null) try out.append(gpa, f);
         },
         else => {},
@@ -234,7 +285,9 @@ pub fn loadFiles(gpa: std.mem.Allocator, list: []const Change) error{OutOfMemory
 fn runKind(r: Run) RunKind {
     return switch (r) {
         .keep => .keep,
-        .rows => |n| if (n.segment.stored != null) .load else .rows,
+        .rows => .rows,
+        .load => .load,
+        .mask => .mask,
     };
 }
 
@@ -369,13 +422,31 @@ pub fn write(e: *encoding.Encoder, scratch: std.mem.Allocator, c: Change) WriteE
                         try e.int(u64, k.count);
                         i += 1;
                     },
+                    .mask => {
+                        const mk = rw.runs[i].mask;
+                        const op = mk.old.stored.?;
+                        const np = mk.new.stored.?;
+                        try e.int(u8, @backingInt(RunKind.mask));
+                        try e.int(u64, mk.first);
+                        try e.int(u32, mk.old.len);
+                        // Bit `i`: whether the old segment's row `i` stays.
+                        const bits = try scratch.alloc(u8, (mk.old.len + 7) / 8);
+                        @memset(bits, 0);
+                        var visible: u32 = 0;
+                        for (0..op.span) |k| {
+                            if (op.isDeleted(k)) continue;
+                            if (!np.isDeleted(k)) bits[visible / 8] |= @as(u8, 1) << @intCast(visible % 8);
+                            visible += 1;
+                        }
+                        try e.string(bits);
+                        i += 1;
+                    },
                     .load => {
-                        const n = rw.runs[i].rows;
-                        const place = n.segment.stored.?;
+                        const l = rw.runs[i].load;
                         try e.int(u8, @backingInt(RunKind.load));
-                        try fileRef(e, place.file);
-                        try e.int(u64, place.row + n.from);
-                        try e.int(u64, n.count);
+                        try fileRef(e, l.file);
+                        try e.int(u64, l.first);
+                        try e.int(u64, l.count);
                         i += 1;
                     },
                     .rows => {
@@ -384,7 +455,10 @@ pub fn write(e: *encoding.Encoder, scratch: std.mem.Allocator, c: Change) WriteE
                         while (end < rw.runs.len and runKind(rw.runs[end]) == .rows) : (end += 1) rows += rw.runs[end].rows.count;
                         try e.int(u8, @backingInt(RunKind.rows));
                         try e.int(u64, rows);
-                        for (rw.runs[i..end]) |r| try e.chunk(scratch, r.rows.segment.columns, r.rows.from, r.rows.count);
+                        for (rw.runs[i..end]) |r| {
+                            if (r.rows.segment.stored != null) return error.StoredRows;
+                            try e.chunk(scratch, r.rows.segment.columns, r.rows.from, r.rows.count);
+                        }
                         i = end;
                     },
                 }
@@ -486,7 +560,9 @@ fn describe(a: std.mem.Allocator, old: *const Snapshot, next: *const Snapshot) !
                 try out.print(a, "rewrite {d}", .{rw.table.id});
                 for (rw.runs) |r| switch (r) {
                     .keep => |k| try out.print(a, " keep {d}+{d}", .{ k.first, k.count }),
-                    .rows => |n| try out.print(a, " {s} {d}", .{ @tagName(runKind(r)), n.count }),
+                    .rows => |n| try out.print(a, " rows {d}", .{n.count}),
+                    .load => |l| try out.print(a, " load {d}", .{l.count}),
+                    .mask => |mk| try out.print(a, " mask {d}+{d}", .{ mk.first, mk.old.len }),
                 };
             },
         }
@@ -574,6 +650,8 @@ fn describeRuns(a: std.mem.Allocator, old: *const Version, new: *const Version) 
     for (runs) |r| switch (r) {
         .keep => |k| try out.print(a, "keep {d}+{d} ", .{ k.first, k.count }),
         .rows => |n| try out.print(a, "rows {d} ", .{n.count}),
+        .load => |l| try out.print(a, "load {d}+{d} ", .{ l.first, l.count }),
+        .mask => |mk| try out.print(a, "mask {d}+{d} ", .{ mk.first, mk.old.len }),
     };
     return out.items;
 }
@@ -679,11 +757,52 @@ test "an append split into insert and load changes; a rewrite with load runs (st
     const after = try put(gpa, next, catalog.public_id, "t", .{ .table = .{ .table = t.table, .version = v4 } });
     defer after.release(gpa);
     const text = try describe(a, base, after);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "rewrite 1 rows 4 load {d} load 5 rows 1\n", .{bs}), text);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "rewrite 1 rows 4 load {d} rows 1\n", .{bs + 5}), text);
     try testing.expect(std.mem.startsWith(u8, try describe(a, next, after), "rewrite 1 rows 4 keep "));
     const rewrite = try compute(gpa, base, after);
     defer free(gpa, rewrite);
     const in_rewrite = try loadFiles(gpa, rewrite);
     defer gpa.free(in_rewrite);
     try testing.expectEqual(1, in_rewrite.len);
+}
+
+test "masked stored segments as keep runs and load runs (deletion-vectors)" {
+    const gpa = testing.allocator;
+    var test_d: types.Diagnostic = .{ .arena = gpa };
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const bs = batch_size;
+    const empty = try Version.create(gpa, &.{});
+    defer empty.release(gpa);
+    // Two held rows, then two stored segments (bs and 5 rows) of a load file.
+    const held = try addRows(gpa, empty, 2);
+    defer held.release(gpa);
+    const old = try exec.table.loadedForTests(gpa, held, bs + 5);
+    defer old.release(gpa);
+    // Rows 3 and bs + 4 deleted (a row of each stored segment).
+    var r = exec.table.Rewrite.init(gpa, &.{.integer}, &test_d);
+    defer r.deinit();
+    try r.keep(old, 0, 3);
+    try r.keep(old, 4, bs);
+    try r.keep(old, bs + 5, 2);
+    const v = try r.finish();
+    defer v.release(gpa);
+    try testing.expectEqual(3, v.segments.len);
+    try testing.expect(v.segments[1].stored.?.deleted != null);
+    // From the old version: kept ranges around the deleted rows.
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "keep 0+2 mask 2+{d} mask {d}+5 ", .{ bs, bs + 2 }), try describeRuns(a, old, v));
+    // From before the load (the load and the delete in one commit): the
+    // live ranges of the file.
+    // (`v` only grew from `held`, so compute the runs directly.)
+    const runs = try runsOf(gpa, held, v);
+    defer gpa.free(runs);
+    var out: std.ArrayList(u8) = .empty;
+    for (runs) |run| switch (run) {
+        .keep => |k| try out.print(a, "keep {d}+{d} ", .{ k.first, k.count }),
+        .rows => |n| try out.print(a, "rows {d} ", .{n.count}),
+        .load => |l| try out.print(a, "load {d}+{d} ", .{ l.first, l.count }),
+        .mask => |mk| try out.print(a, "mask {d}+{d} ", .{ mk.first, mk.old.len }),
+    };
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "keep 0+2 load 0+1 load 2+{d} load {d}+2 ", .{ bs, bs + 3 }), out.items);
 }

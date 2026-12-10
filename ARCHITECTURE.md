@@ -123,7 +123,7 @@ flowchart TD
 | `sql` | Tokens with byte spans, splitting scripts at `;`, the AST, the recursive-descent parser (Pratt for expressions) | types, files, execution (imports `std` only) |
 | `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (own LZ4 block and Brotli decoders among them; Brotli's static dictionary embedded compressed, unpacked once per `Database`), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values); writing Parquet (`writer.zig`: `PLAIN` pages, or dictionary pages and `RLE_DICTIONARY` pages with a fallback to `PLAIN`, definition levels and the RLE/bit-packed hybrid, statistics, footer through a Thrift compact writer, our own Snappy and LZ4 block encoders) | vectors, plans, SQL |
 | `fs` | Opening files, reading byte ranges, expanding glob patterns, writing a file atomically (`output.zig`: checks, a temporary file, moved into place), the free disk space of a file system (`disk_space.zig`: `fstatfs` on Linux and macOS, the only platform code there) | Parquet, SQL; the seam for object storage (step 24) and the byte cache (step 14) |
-| `iceberg` | Iceberg tables in a directory (step 10.1, table format spike; since step 10.2.2.2 the tables of checkpoints, through `storage`): Avro object container files (`avro.zig`: schemas, a decoder bounded by its input, a writer), the table schema with field ids and bounds in Iceberg's binary form (`schema.zig`), manifests and manifest lists of format version 2 (`manifest.zig`), and opening and committing a table (`table.zig`: the newest `v<N>.metadata.json`, copy-on-write removal of data files, the next metadata file created only if absent, retried on the newest version when it still applies, else a `conflict`; checkpoints commit without retry, with table properties and extra summary fields; paths under the location the metadata names are relocated to where the table was opened, so a moved directory still reads). Also driven by the test tool `tests/iceberg/tool.zig` in `zig build conformance -- iceberg` | SQL, plans, vectors (data files are written by the caller with the Parquet writer) |
+| `iceberg` | Iceberg tables in a directory (step 10.1, table format spike; since step 10.2.2.2 the tables of checkpoints, through `storage`): Avro object container files (`avro.zig`: schemas, a decoder bounded by its input, a writer), the table schema with field ids and bounds in Iceberg's binary form (`schema.zig`), manifests and manifest lists of format version 2 and 3 (`manifest.zig`), deletion vectors (`dv.zig`: Roaring bitmaps in the portable 64-bit format, Puffin files), and opening and committing a table (`table.zig`: the newest `v<N>.metadata.json`, copy-on-write removal of data files, deletion vectors attached to their data files, commits of format version 3 with row lineage, the next metadata file created only if absent, retried on the newest version when it still applies, else a `conflict`; checkpoints commit without retry, with table properties and extra summary fields; paths under the location the metadata names are relocated to where the table was opened, so a moved directory still reads). Also driven by the test tool `tests/iceberg/tool.zig` in `zig build conformance -- iceberg` | SQL, plans, vectors (data files are written by the caller with the Parquet writer) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
 | `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort with its spilled runs and their merge, distinct, hash aggregation (both spilling to hash partitions), window functions (spilling by hash partitions of their `PARTITION BY` values), hash joins (a grace hash join when the build side does not fit), `INTERSECT`/`EXCEPT`, table functions and the select-list `unnest` expansion), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes) or stored in their data files (`stored.zig`: a data file's footer and column mapping, reading runs of stored rows with pruning, a cursor that loads stored segments) and the byte cache of their column chunks (`cache.zig`: segmented LRU, pinning, reclaim at the limit), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (`dml.zig`: row positions, new rows, the next version), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, rows appended to the Parquet writer); temporary files (`spill.zig`) and the encoding of types and row chunks shared by spilled runs and the write-ahead log (`encoding.zig`) | SQL text, sessions |
 | `storage` | The data directory (`directory.zig`: setting it up in a safe order, the `flock` on `scratchdb.lock`, the format marker), the write-ahead log (`log.zig`: framing, appending with `fsync`, cutting back a failed write, reading records and telling a torn tail from damage), the difference between two snapshots (`changes.zig`) and the encoding of definitions (rows through `exec`'s `encoding.zig`), replay into a snapshot at startup (`replay.zig`), checkpoints (`checkpoint.zig`: writing and restoring the catalog), the catalog file (`catalog_file.zig`) and tables as Iceberg tables (`tables.zig`: writing new rows as a data file and a version, loading them back, settling interrupted checkpoints) | SQL, sessions, plans (snapshots and tables come from `exec`, Iceberg tables from `iceberg`) |
@@ -622,7 +622,11 @@ flowchart LR
   commit, the checkpoint writer) reads them through a `stored.Cursor`,
   which continues where its last read ended, so a version walked in
   order is read once. An insert never refills a stored last segment: new
-  rows start a new segment.
+  rows start a new segment. A stored segment may be *masked*
+  (`stored.Place`: `span` rows of the file from its first row, and a
+  bitset of the deleted ones); its length counts the visible rows, the
+  scan gathers them out of each batch it reads, and positions count
+  visible rows only.
 - **Snapshot reads.** Binding a table reference retains the table and
   the version its transaction's working snapshot lists, so a statement
   reads every table as of its start, also one that it inserts into or
@@ -660,8 +664,12 @@ flowchart LR
   for `UPDATE`, the new values of every column, joined with `USING`/`FROM`
   items). The DML sink (`exec/dml.zig`) collects the positions (and new
   rows), sorts them and builds the next version with `table.Rewrite`:
-  segments without a changed row are shared, the others compacted into
-  fresh segments, rows in their order. A row matched twice by `UPDATE
+  segments without a changed row are shared, held ones with changed rows
+  compacted into fresh segments, rows in their order, and stored ones
+  masked (`Rewrite.keepRows`: the kept rows as a masked copy, nothing
+  read from the file; a segment left without rows is dropped). The new
+  version of a changed stored row goes to the end of the table, a
+  changed held row stays in its place. A row matched twice by `UPDATE
   ... FROM` is an error. Keys are checked once per statement: when rows
   go away or a key column is assigned, the indexes are rebuilt over the
   new version, and the transaction keeps the rebuilt ones (`full`
@@ -772,13 +780,21 @@ flowchart LR
   files linked as they are, the rows between them as files of their
   own) and a new Iceberg version in `tables/<schema>/<table>-<id>/`, its snapshot
   summary marked with the commit number (`scratchdb.commit`); a table
-  that lost or changed rows keeps its data files up to the first one
-  holding such a row and gets the rest as one new file (an `overwrite`
-  snapshot, or `delete` when nothing is left after the kept files). An
-  append that would leave eight small files (under 983,040 rows) at a
-  table's end merges them and the new rows into one file instead
+  whose version still shows its files' rows in order (some masked),
+  followed by other rows, gets *deletion vectors* (Iceberg format
+  version 3): a Puffin file in `data/` (`iceberg/dv.zig`: Roaring
+  bitmaps) with one blob per file that lost rows, a file without live
+  rows removed, the other rows appended; unless, from the first file
+  that lost rows on, the deleted rows are at least as many as the live
+  ones: then those files are replaced by one new file. Any other change
+  keeps the data files up to the first one holding a changed row and
+  writes the rest as one new file (an `overwrite` snapshot, or `delete`
+  when nothing is left after the kept files). An append to files that
+  lost no rows that would leave eight small files (under 983,040 rows)
+  at a table's end merges them and the new rows into one file instead
   (compaction, an `overwrite`); commits leave out manifests whose
-  entries are all deleted. Then
+  entries are all deleted. The log records a masked segment's deletes as
+  a bit per row (rewrite run kind 3). Then
   `scratchdb.catalog` (JSON: commit number, next id, schemas, views,
   tables with columns, SQL types, defaults, keys, location, version and
   row count) replaces the old one atomically, and the log is truncated
@@ -803,6 +819,7 @@ flowchart LR
   catalog from `scratchdb.catalog` and opens each table's version
   (`tables.open`: data files in sequence order, each footer read and its
   columns mapped by `field_id`, stored segments of 2,048 rows over it,
+  masked by the file's deletion vector,
   key indexes built from the key columns), first removing
   versions an interrupted checkpoint left (marked with a later commit);
   a version without the mark was written by another tool and fails the
@@ -1066,7 +1083,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 14.5 | Larger-than-memory tables | DML and keys over stored rows |
+| 14.5.2 | Key indexes larger than memory | the key indexes of `exec/table.zig` (`Key`), built by `buildKeys` and checked by the insert sink |
 | 15 | Parallel execution | threads run whole pipelines over chunks (morsels) of a source (a table's segments are natural morsels); the operators that collect their input keep per-thread state and merge it; the catalog, registries and the accounting allocator are shared by threads |
 | 16 | Flight SQL | a second interface over `session`; batches leave in Arrow layout; streaming results |
 | 20 | Users and permissions | permissions checked in `session`/`plan` |

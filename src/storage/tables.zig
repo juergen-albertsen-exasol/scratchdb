@@ -1,6 +1,7 @@
 //! Tables as Iceberg tables (design D4, D5, D7, D8, D9 of checkpoints):
 //! writing the rows a table gained since the last checkpoint as one
-//! Parquet data file and an `append` snapshot, opening a table's data
+//! Parquet data file and an `append` snapshot, the rows it lost as
+//! deletion vectors (design D7 of deletion-vectors), opening a table's data
 //! files as stored segments (design D2 of tables-from-files: rows are read
 //! from them, not loaded), storing the segments a checkpoint wrote, and
 //! settling table versions newer than the catalog file's (removing those
@@ -104,17 +105,18 @@ pub fn releaseFiles(gpa: std.mem.Allocator, files: []const *exec.stored.File) vo
     gpa.free(files);
 }
 
-/// Stores every segment of `v` whose rows lie within one of `files` (in
-/// row order; design D2 of tables-from-files): a held segment drops its
-/// vectors, a stored one points to the file that now holds its rows. A
-/// segment across two files stays as it is.
-pub fn storeSegments(gpa: std.mem.Allocator, v: *const Version, files: []const *exec.stored.File) void {
+/// Stores every segment of `v` from row `from` on whose rows lie within
+/// one of `files` (new files holding `v`'s rows from `from` on, in row
+/// order; design D2 of tables-from-files, D7 of deletion-vectors): a held
+/// segment drops its vectors, a stored one points to the file that now
+/// holds its rows, unmasked. A segment across two files stays as it is.
+pub fn storeSegments(gpa: std.mem.Allocator, v: *const Version, from: u64, files: []const *exec.stored.File) void {
     var k: usize = 0;
-    var file_start: u64 = 0;
+    var file_start: u64 = from;
     var at: u64 = 0;
     for (v.segments) |seg| {
         defer at += seg.len;
-        if (seg.len == 0) continue;
+        if (seg.len == 0 or at < from) continue;
         while (k < files.len and file_start + files[k].rows <= at) {
             file_start += files[k].rows;
             k += 1;
@@ -154,29 +156,82 @@ pub fn unchangedRows(layout: []const Piece, v: *const Version) u64 {
     return rows;
 }
 
-/// What `write` wrote: the new metadata version, how many of the stored
-/// data files (in row order) it kept, and the new data files' paths in
-/// row order (allocated with the `gpa` given; free with `free`).
+/// What `write` wrote: the new metadata version, which of the stored data
+/// files (indexes, in row order) it kept, the first row of the version
+/// that the new data files hold, and their paths in row order (allocated
+/// with the `gpa` given; free with `free`).
 pub const Written = struct {
     version: u32,
-    kept: usize,
+    kept: []const usize = &.{},
+    from: u64 = 0,
     paths: []const []const u8 = &.{},
 
     pub fn free(w: Written, gpa: std.mem.Allocator) void {
         for (w.paths) |p| gpa.free(p);
         gpa.free(w.paths);
+        gpa.free(w.kept);
     }
 };
 
+/// How a version relates to its table's stored data files (design D7 of
+/// deletion-vectors): per file (in row order) the rows the version no
+/// longer shows, and the first row after the files' rows.
+const Walk = struct {
+    deleted: []const []u64,
+    dead: []const u64,
+    appended_from: u64,
+};
+
+/// Walks `v`'s segments while they are stored in `files`, in file order
+/// and rising rows; null when a later segment refers to them again.
+fn walk(a: std.mem.Allocator, v: *const Version, files: []const *exec.stored.File) error{OutOfMemory}!?Walk {
+    const covered = try a.alloc([]u64, files.len);
+    for (covered, files) |*c, f| c.* = try iceberg.dv.empty(a, f.rows);
+    var index: std.AutoHashMapUnmanaged(*const exec.stored.File, usize) = .empty;
+    for (files, 0..) |f, i| try index.put(a, f, i);
+    var at: u64 = 0;
+    var appended_from: ?u64 = null;
+    var last: ?struct { file: usize, end: u64 } = null;
+    for (v.segments) |seg| {
+        const known: ?usize = if (seg.stored) |p| index.get(p.file) else null;
+        if (appended_from == null) {
+            if (known) |i| {
+                const p = seg.stored.?;
+                if (last) |l| if (l.file > i or (l.file == i and p.row < l.end)) return null;
+                if (p.row + p.span > files[i].rows) return null;
+                for (0..p.span) |k| if (!p.isDeleted(k)) iceberg.dv.set(covered[i], p.row + k);
+                last = .{ .file = i, .end = p.row + p.span };
+                at += seg.len;
+                continue;
+            }
+            appended_from = at;
+        }
+        if (known != null) return null;
+        at += seg.len;
+    }
+    const dead = try a.alloc(u64, files.len);
+    for (covered, files, dead) |c, f, *n| {
+        // The rows not covered are deleted.
+        for (c) |*w| w.* = ~w.*;
+        if (f.rows % 64 != 0) c[c.len - 1] &= (@as(u64, 1) << @intCast(f.rows % 64)) - 1;
+        n.* = iceberg.dv.cardinality(c);
+    }
+    return .{ .deleted = covered, .dead = dead, .appended_from = appended_from orelse at };
+}
+
 /// Writes `t`'s rows of `version` into its Iceberg table at `location`
 /// (created when `prev` is null) with a snapshot marked with `commit`;
-/// returns the new metadata version and the data files. `unchanged` is how many of the
-/// stored rows `version` still has first: all of them, and the rows after
-/// `prev.rows` are appended, load files as they are (design D5 of
-/// streaming-loads) and the rows between them as new files; fewer, and
-/// the data files from the first one holding a changed row on are
-/// replaced by one file of the rows from its start on (design D10 of
-/// delete-and-update). `name` names the table in messages.
+/// returns what it wrote. When the version shows the stored files' rows
+/// in order (some deleted) followed by other rows (design D7 of
+/// deletion-vectors): files that lost rows get deletion vectors (or go,
+/// when no row is left) and the other rows are appended, load files as
+/// they are (design D5 of streaming-loads) and the rows between them as
+/// new files; unless from the first file that lost rows on, the files
+/// hold at least as many deleted rows as live ones: then those files are
+/// replaced by one file of the version's rows from there on. Otherwise
+/// `unchanged` (how many of the stored rows the version still has first)
+/// decides as in design D10 of delete-and-update. `name` names the table
+/// in messages.
 pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []const u8, prev: ?Stored, unchanged: u64, t: *const Table, version: *const Version, commit: u64, name: []const u8, d: *Diagnostic) Error!Written {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -199,50 +254,107 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []c
         break :blk try iceberg.Table.createWith(gpa, io, dir, columns, &properties, d);
     };
     defer ice.deinit();
+    const stored_files: []const *exec.stored.File = if (prev) |p| p.files else &.{};
+    // The stored files as Iceberg lists them, in row order.
+    const files = try inRowOrder(a, ice.files);
+    if (files.len != stored_files.len) return damaged(d, name, "its Iceberg table does not list the data files it had");
+    for (files, stored_files) |f, sf| {
+        if (!std.mem.eql(u8, f.path, sf.path)) return damaged(d, name, "its Iceberg table does not list the data files it had");
+    }
+    // Rows of the version from which on the new files hold the rows.
     var from: u64 = if (prev) |p| p.rows else 0;
-    var kept: usize = if (prev) |p| p.files.len else 0;
+    var kept: std.ArrayList(usize) = .empty;
     var remove: std.ArrayList([]const u8) = .empty;
-    if (prev != null and unchanged < from) {
-        // Keep the files that end within the unchanged rows, in the order
-        // of their rows; replace the others.
-        const files = try inRowOrder(a, ice.files);
+    var deletes: std.ArrayList(iceberg.table.NewDv) = .empty;
+    // Whether the rows from `from` on go into one new file (a rewrite or
+    // a compaction) rather than pieces.
+    var one_file = false;
+    const walked = if (prev != null) try walk(a, version, stored_files) else null;
+    if (walked) |w| {
+        from = w.appended_from;
+        var first_changed: ?usize = null;
+        for (files, w.dead, 0..) |f, dead, i| {
+            const had: u64 = if (f.dv) |v| @intCast(v.cardinality) else 0;
+            if (dead != had) {
+                first_changed = i;
+                break;
+            }
+        }
+        if (first_changed) |fc| {
+            var dead_rows: u64 = 0;
+            var live_rows: u64 = 0;
+            for (stored_files[fc..], w.dead[fc..]) |sf, dead| {
+                dead_rows += dead;
+                live_rows += sf.rows - dead;
+            }
+            for (0..fc) |i| try kept.append(a, i);
+            if (dead_rows >= live_rows) {
+                // Mostly dead: the files from the first changed one on are
+                // replaced by the version's rows from there on.
+                from = 0;
+                for (stored_files[0..fc], w.dead[0..fc]) |sf, dead| from += sf.rows - dead;
+                for (files[fc..]) |f| try remove.append(a, f.location);
+                one_file = true;
+            } else {
+                var vectors: std.ArrayList(iceberg.dv.Vector) = .empty;
+                for (files[fc..], stored_files[fc..], w.dead[fc..], w.deleted[fc..], fc..) |f, sf, dead, bits, i| {
+                    const had: u64 = if (f.dv) |v| @intCast(v.cardinality) else 0;
+                    if (dead == sf.rows) {
+                        try remove.append(a, f.location);
+                        continue;
+                    }
+                    try kept.append(a, i);
+                    if (dead != had) try vectors.append(a, .{ .referenced = f.location, .bits = bits });
+                }
+                if (vectors.items.len > 0) try deletes.appendSlice(a, try writeVectors(io, a, &ice, vectors.items, d));
+            }
+        } else {
+            for (0..files.len) |i| try kept.append(a, i);
+            if (version.rows > from) {
+                // Rows appended: with the new file, would the small files
+                // at the end be `merged_files`? Then they and the new rows
+                // become one.
+                var tail: usize = 0;
+                var tail_rows: u64 = 0;
+                while (tail < files.len) : (tail += 1) {
+                    const f = files[files.len - 1 - tail];
+                    if (@as(u64, @intCast(f.record_count)) >= small_file_rows) break;
+                    tail_rows += @intCast(f.liveRows());
+                }
+                if (tail + 1 >= merged_files) {
+                    for (files[files.len - tail ..]) |f| try remove.append(a, f.location);
+                    kept.shrinkRetainingCapacity(files.len - tail);
+                    from -= tail_rows;
+                    one_file = true;
+                }
+            }
+        }
+    } else if (prev != null) {
+        // A version the walk cannot follow: keep the files that end within
+        // the unchanged rows, in the order of their rows; replace the
+        // others (design D10 of delete-and-update).
         var start: u64 = 0;
-        kept = 0;
-        for (files) |f| {
-            const end = start + @as(u64, @intCast(f.record_count));
+        for (files, 0..) |f, i| {
+            const end = start + @as(u64, @intCast(f.liveRows()));
             if (end <= unchanged and remove.items.len == 0) {
                 start = end;
-                kept += 1;
+                try kept.append(a, i);
                 continue;
             }
             try remove.append(a, f.location);
         }
         from = start;
-    } else if (version.rows <= from) {
-        return .{ .version = ice.version, .kept = kept };
-    } else if (prev != null) {
-        // Rows appended: with the new file, would the small files at the
-        // end be `merged_files`? Then they and the new rows become one.
-        const files = try inRowOrder(a, ice.files);
-        var tail: usize = 0;
-        var tail_rows: u64 = 0;
-        while (tail < files.len) : (tail += 1) {
-            const rows: u64 = @intCast(files[files.len - 1 - tail].record_count);
-            if (rows >= small_file_rows) break;
-            tail_rows += rows;
-        }
-        if (tail + 1 >= merged_files) {
-            for (files[files.len - tail ..]) |f| try remove.append(a, f.location);
-            kept = files.len - tail;
-            from -= tail_rows;
-        }
+        one_file = remove.items.len > 0;
     }
     var add: std.ArrayList(iceberg.table.NewFile) = .empty;
     // Until committed, the new files are no snapshot's.
     var committed = false;
-    defer if (!committed) for (add.items) |f| std.Io.Dir.cwd().deleteFile(io, f.path) catch {};
+    defer if (!committed) {
+        for (add.items) |f| std.Io.Dir.cwd().deleteFile(io, f.path) catch {};
+        if (deletes.items.len > 0) std.Io.Dir.cwd().deleteFile(io, deletes.items[0].path) catch {};
+    };
     if (version.rows > from) {
-        if (remove.items.len > 0) {
+        if (one_file) {
             try add.ensureUnusedCapacity(a, 1);
             add.appendAssumeCapacity(try writeDataFile(gpa, io, a, &ice, t, version, from, version.rows, d));
         } else for (try piecesOf(a, version, from)) |piece| {
@@ -253,9 +365,15 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []c
             }
         }
     }
+    const owned_kept = try gpa.dupe(usize, kept.items);
+    errdefer gpa.free(owned_kept);
+    if (add.items.len == 0 and remove.items.len == 0 and deletes.items.len == 0) {
+        committed = true;
+        return .{ .version = ice.version, .kept = owned_kept, .from = version.rows };
+    }
     const summary = [_]iceberg.table.Property{.{ .key = commit_field, .value = try std.fmt.allocPrint(a, "{d}", .{commit}) }};
-    const operation: iceberg.table.Operation = if (remove.items.len == 0) .append else if (add.items.len > 0) .overwrite else .delete;
-    ice.commit(.{ .operation = operation, .add = add.items, .remove = remove.items, .summary = &summary, .retry = false, .keep_snapshots = kept_versions }, d) catch |err| {
+    const operation: iceberg.table.Operation = if (remove.items.len == 0 and deletes.items.len == 0) .append else if (add.items.len > 0) .overwrite else .delete;
+    ice.commit(.{ .operation = operation, .add = add.items, .remove = remove.items, .deletes = deletes.items, .summary = &summary, .retry = false, .keep_snapshots = kept_versions }, d) catch |err| {
         if (err == error.Sql and d.category == .conflict) return changedByOthers(d, name, ice.version + 1);
         return err;
     };
@@ -270,7 +388,22 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []c
         p.* = try gpa.dupe(u8, f.path);
         done += 1;
     }
-    return .{ .version = ice.version, .kept = kept, .paths = paths };
+    return .{ .version = ice.version, .kept = owned_kept, .from = from, .paths = paths };
+}
+
+/// Writes `vectors` into one new Puffin file of the table (design D6 of
+/// deletion-vectors) and returns them as a commit adds them.
+fn writeVectors(io: std.Io, a: std.mem.Allocator, ice: *iceberg.Table, vectors: []const iceberg.dv.Vector, d: *Diagnostic) Error![]const iceberg.table.NewDv {
+    const pf = try iceberg.dv.puffin(a, vectors);
+    const path = try ice.newDeletePath(a);
+    const out = try a.create(fs.Output);
+    try out.create(io, path, false, d);
+    defer out.abort();
+    out.writer().writeAll(pf.bytes) catch return out.writeFailed(d);
+    try out.commit(d);
+    const list = try a.alloc(iceberg.table.NewDv, vectors.len);
+    for (list, vectors, pf.placed) |*l, v, p| l.* = .{ .referenced = v.referenced, .path = path, .file_size = @intCast(pf.bytes.len), .offset = p.offset, .size = p.size, .cardinality = p.cardinality };
+    return list;
 }
 
 /// A part of the rows a checkpoint appends (design D5 of
@@ -296,13 +429,13 @@ fn piecesOf(a: std.mem.Allocator, v: *const Version, from: u64) error{OutOfMemor
             i += 1;
             continue;
         }
-        if (start >= from) if (seg.stored) |place| if (place.file.load != null and place.row == 0) {
+        if (start >= from) if (seg.stored) |place| if (place.file.load != null and place.row == 0 and place.deleted == null) {
             // The run of the file's segments, in order from its first row.
             var rows: u64 = seg.len;
             var j = i + 1;
             while (j < v.segments.len) : (j += 1) {
                 const next = v.segments[j].stored orelse break;
-                if (next.file != place.file or next.row != rows) break;
+                if (next.file != place.file or next.row != rows or next.deleted != null) break;
                 rows += v.segments[j].len;
             }
             if (rows == place.file.rows) {
@@ -469,7 +602,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, root: []const u8, stored: Stored
     defer ice.deinit();
     if (ice.schema.columns.len != t.columns.len) return damaged(d, name, "its Iceberg schema does not match its columns");
     var rows: u64 = 0;
-    for (ice.files) |f| rows += @intCast(f.record_count);
+    for (ice.files) |f| rows += @intCast(f.liveRows());
     if (rows != stored.rows) return damaged(d, name, "its Iceberg table does not hold the rows the catalog file names");
     const read_types = try a.alloc(SqlType, t.columns.len);
     for (read_types, ice.schema.columns, t.columns) |*rt, ic, col| {
@@ -494,12 +627,23 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, root: []const u8, stored: Stored
         const f = try exec.stored.File.open(gpa, io, df.path, name, declared, read_types, d);
         files.appendAssumeCapacity(f);
         if (f.rows != @as(u64, @intCast(df.record_count))) return damaged(d, name, try std.fmt.allocPrint(d.arena, "its data file \"{s}\" does not hold the rows its manifest names", .{df.path}));
+        // The file's deleted rows (design D7 of deletion-vectors).
+        const deleted: ?[]const u64 = if (df.dv) |v| try readVector(a, io, v, f.rows, name, d) else null;
         var row: u64 = 0;
         while (row < f.rows) {
             const len: u32 = @intCast(@min(f.rows - row, exec.vector.batch_size));
+            defer row += len;
             try segments.ensureUnusedCapacity(gpa, 1);
+            if (deleted) |bits| {
+                const mask = try sliceBits(a, bits, row, len);
+                const dead = iceberg.dv.cardinality(mask);
+                if (dead == len) continue;
+                if (dead > 0) {
+                    segments.appendAssumeCapacity(try exec.table.Segment.createMasked(gpa, f, row, len, mask));
+                    continue;
+                }
+            }
             segments.appendAssumeCapacity(try exec.table.Segment.createStored(gpa, f, row, len));
-            row += len;
         }
     }
     const v = try Version.create(gpa, segments.items);
@@ -519,6 +663,29 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, root: []const u8, stored: Stored
 
 fn damaged(d: *Diagnostic, name: []const u8, why: []const u8) Error {
     return exec.stored.damaged(d, name, why);
+}
+
+/// The deleted rows of a data file of `rows` rows: its deletion vector's
+/// blob, read from its Puffin file.
+fn readVector(a: std.mem.Allocator, io: std.Io, v: iceberg.table.Dv, rows: u64, name: []const u8, d: *Diagnostic) Error![]const u64 {
+    var f = try fs.File.open(io, v.path, d);
+    defer f.close();
+    if (v.offset < 0 or v.size < 0 or @as(u64, @intCast(v.offset)) + @as(u64, @intCast(v.size)) > f.size) return damaged(d, name, try std.fmt.allocPrint(d.arena, "its deletion vector in \"{s}\" lies beyond the file", .{v.path}));
+    const bytes = try a.alloc(u8, @intCast(v.size));
+    try f.readAtOrFail(bytes, @intCast(v.offset), d);
+    const bits = iceberg.dv.readBlob(a, bytes, rows) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Corrupt => damaged(d, name, try std.fmt.allocPrint(d.arena, "its deletion vector in \"{s}\" is damaged", .{v.path})),
+    };
+    if (iceberg.dv.cardinality(bits) != @as(u64, @intCast(v.cardinality))) return damaged(d, name, try std.fmt.allocPrint(d.arena, "its deletion vector in \"{s}\" does not hold the rows its manifest names", .{v.path}));
+    return bits;
+}
+
+/// Bits `from .. from + n` of `bits` as a bitset of their own.
+fn sliceBits(a: std.mem.Allocator, bits: []const u64, from: u64, n: u32) error{OutOfMemory}![]u64 {
+    const out = try iceberg.dv.empty(a, n);
+    for (0..n) |k| if (iceberg.dv.isSet(bits, from + k)) iceberg.dv.set(out, k);
+    return out;
 }
 
 /// Settles the versions of the Iceberg table at `location` above
@@ -584,7 +751,10 @@ fn sweepFiles(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []
         try keep.put(a, try a.dupe(u8, std.fs.path.basename(ice.metadata_path)), {});
         if (ice.manifestList()) |list| try keep.put(a, try a.dupe(u8, std.fs.path.basename(list)), {});
         for (ice.manifests) |m| try keep.put(a, try a.dupe(u8, std.fs.path.basename(m.path)), {});
-        for (ice.files) |f| try keep.put(a, try a.dupe(u8, std.fs.path.basename(f.path)), {});
+        for (ice.files) |f| {
+            try keep.put(a, try a.dupe(u8, std.fs.path.basename(f.path)), {});
+            if (f.dv) |vec| try keep.put(a, try a.dupe(u8, std.fs.path.basename(vec.path)), {});
+        }
     }
     for ([_][]const u8{ "metadata", "data" }) |sub| {
         const path = try std.fs.path.join(a, &.{ dir, sub });

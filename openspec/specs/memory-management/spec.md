@@ -126,7 +126,11 @@ against the limit. With a data directory, the rows a checkpoint wrote,
 and the rows of load files (see the `persistence` spec, "Streaming
 loads"), are read from files (see the `persistence` spec, "Tables read
 from their files") and SHALL NOT count; their files' metadata (Parquet
-footers) and the key indexes SHALL count. A statement that adds table
+footers), the masks of their deleted rows (a bit per row of a changed
+part of a data file) and the key indexes SHALL count. `DELETE`, `UPDATE`,
+`MERGE` and `INSERT ... ON CONFLICT DO UPDATE` on such rows SHALL NOT
+bring the rows they keep into memory; the new rows they add count until a
+checkpoint writes them. A statement that adds table
 data (`INSERT`, `CREATE TABLE ... AS`, `UPDATE`, `MERGE`, `ATTACH`, ...)
 and would exceed the limit SHALL fail with category `resources` and a
 message containing `memory limit`, and SHALL change nothing: no row
@@ -156,6 +160,10 @@ TABLE`) SHALL release the memory its rows held.
 
 #### Scenario: Loaded rows do not count
 - **WHEN** with a data directory, `CREATE TABLE u AS SELECT generate_series AS x FROM generate_series(1, 1000000)` is executed and `SELECT used_by_tables < 1048576 FROM scratchdb_memory()` is read
+- **THEN** the result is `true`
+
+#### Scenario: Changes to checkpointed rows do not count
+- **WHEN** with a data directory, `CREATE TABLE c AS SELECT generate_series AS x FROM generate_series(1, 1000000)`, `CHECKPOINT` and `DELETE FROM c WHERE x % 3 = 0` are executed and `SELECT used_by_tables < 1048576 FROM scratchdb_memory()` is read
 - **THEN** the result is `true`
 
 ### Requirement: Queries at the limit

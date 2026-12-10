@@ -275,7 +275,7 @@ src/extension/        # the scratchdb-extension package: C boundary to extension
 src/types/            # SQL types (interned list types), decimal arithmetic, dates and times, UUIDs, time zones (TZif reader, POSIX rules, zone cache), Unicode case table (generated), LIKE matcher, regular expressions (Pike VM), string functions, value text, CSV fields and JSON strings, the TOML parser of config files, scalar casts (imports: std)
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
 src/parquet/          # Parquet reader and writer: Thrift compact protocol (read and write), metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW, the deprecated LZ4, Brotli with its embedded dictionary), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels), the writer of `COPY TO` and table files (`PLAIN` or dictionary pages, Snappy and LZ4 encoders, statistics) (imports: types)
-src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, table metadata, commits that create the next metadata file atomically (imports: types, parquet)
+src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, deletion vectors (Roaring bitmaps, Puffin files), table metadata, commits that create the next metadata file atomically (imports: types, parquet)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically, free disk space (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
 src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort (spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
@@ -1806,6 +1806,33 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    fails) and the rows between them (`writeDataFile` over a row range),
    one data file each in row order (`Written.paths`); rewrites and
    compaction write one file as before.
+29. Deletion vectors (`persistence`, change `deletion-vectors`): a
+   stored segment's `stored.Place` has `span` (rows of the file from
+   `row`) and `deleted` (a bitset over the span, null when none);
+   `Segment.len` counts visible rows. `stored.push` reads a run's row
+   groups as before and gathers live rows (`eval.gather`) per batch;
+   `Cursor.columns` copies live rows only. `Rewrite.keepRows` keeps a
+   range of a stored segment by masking (`pending`, flushed as the old
+   segment when nothing was deleted, dropped when nothing is kept, else
+   `createMasked`); `Segment.store` always unmasks. `Dml.finish` appends
+   the new versions of stored rows after every segment (`tail`), so an
+   updated stored row moves to the end. `changes.runsOf` matches a masked
+   segment to the old one of the same file, row and span (`mask` run,
+   kind 3: a bit per old row, replayed as `Rewrite.keep` per kept range);
+   a new masked load segment gives `load` runs of its live ranges. At a
+   checkpoint `tables.write` first `walk`s the version over `Stored.files`
+   (stored segments in file order with rising rows, then anything else):
+   files whose deleted count changed get deletion vectors in one Puffin
+   file (`iceberg.dv.puffin`, `Table.newDeletePath`; `Change.deletes`),
+   files without live rows are removed, unless from the first changed
+   file on deleted rows ≥ live rows (then one new file from there).
+   `Written` carries `kept` (file indexes) and `from` (the first row the
+   new files hold) for `storeSegments`. `iceberg.Table` writes format
+   version 3 (`next-row-id`, `first-row-id`, manifest list field 520),
+   accepts 1 to 3 when reading, attaches each deletion vector to its data
+   file (`DataFile.dv`, `liveRows`), refuses other delete files, and
+   checks `Change.deletes` on every attempt; `tables.open` reads each
+   vector (`readVector`) into masked segments, `sweep` keeps Puffin files.
 
 Pitfalls:
 

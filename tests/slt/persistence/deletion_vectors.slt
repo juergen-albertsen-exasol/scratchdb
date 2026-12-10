@@ -1,0 +1,143 @@
+# spec: openspec/specs/persistence/spec.md — Tables as Iceberg tables
+# (deletion vectors; the snapshots each checkpoint writes are checked by
+# the session tests "Deletion vectors at checkpoints")
+
+# Scenario: Deletion vectors
+load $__TEST_DIR__/dv
+
+statement ok
+CREATE TABLE d AS SELECT i AS id FROM range(10) AS r(i)
+
+statement ok
+CHECKPOINT
+
+statement ok
+DELETE FROM d WHERE id IN (2, 5)
+
+statement ok
+CHECKPOINT
+
+query T
+SELECT string_agg(id::VARCHAR, ',') FROM d
+----
+0,1,3,4,6,7,8,9
+
+# Scenario: An update after deletes
+statement ok
+UPDATE d SET id = id + 100 WHERE id = 7
+
+statement ok
+CHECKPOINT
+
+restart
+
+query T
+SELECT string_agg(id::VARCHAR, ',') FROM d
+----
+0,1,3,4,6,8,9,107
+
+# Scenario: A data file without rows left
+statement ok
+CREATE TABLE f (a INTEGER)
+
+statement ok
+INSERT INTO f SELECT i FROM range(10) AS r(i)
+
+statement ok
+CHECKPOINT
+
+statement ok
+INSERT INTO f SELECT i FROM range(10, 13) AS r(i)
+
+statement ok
+CHECKPOINT
+
+statement ok
+DELETE FROM f WHERE a IN (1, 10, 11, 12)
+
+statement ok
+CHECKPOINT
+
+query II
+SELECT count(*), sum(a) FROM f
+----
+9 44
+
+restart
+
+query II
+SELECT count(*), sum(a) FROM f
+----
+9 44
+
+# Scenario: Many deleted rows rewrite the files
+statement ok
+CREATE TABLE h AS SELECT i AS a FROM range(10) AS r(i)
+
+statement ok
+CHECKPOINT
+
+statement ok
+DELETE FROM h WHERE a < 3
+
+statement ok
+CHECKPOINT
+
+statement ok
+DELETE FROM h WHERE a < 5
+
+statement ok
+CHECKPOINT
+
+query T
+SELECT string_agg(a::VARCHAR, ',') FROM h
+----
+5,6,7,8,9
+
+restart
+
+query T
+SELECT string_agg(a::VARCHAR, ',') FROM h
+----
+5,6,7,8,9
+
+# Deleted rows of a large table, spread over its row groups, stay deleted
+# across restarts and checkpoints; updated rows come last.
+statement ok
+CREATE TABLE z AS SELECT generate_series AS x FROM generate_series(1, 300000)
+
+statement ok
+CHECKPOINT
+
+statement ok
+DELETE FROM z WHERE x % 10 = 0
+
+statement ok
+UPDATE z SET x = -x WHERE x <= 3
+
+query IR
+SELECT count(*), sum(x) FROM z
+----
+270000 40499999988
+
+query T
+SELECT string_agg(x::VARCHAR, ',') FROM (SELECT x FROM z LIMIT 4 OFFSET 269996)
+----
+299999,-1,-2,-3
+
+restart
+
+query IR
+SELECT count(*), sum(x) FROM z
+----
+270000 40499999988
+
+statement ok
+CHECKPOINT
+
+restart
+
+query T
+SELECT string_agg(x::VARCHAR, ',') FROM (SELECT x FROM z LIMIT 4 OFFSET 269996)
+----
+299999,-1,-2,-3

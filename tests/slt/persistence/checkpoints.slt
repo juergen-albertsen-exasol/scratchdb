@@ -294,12 +294,13 @@ CHECKPOINT
 
 restart
 
+# An updated row moves to the end of the table (deletion-vectors).
 query IT
 SELECT id, v FROM t
 ----
 2 b
-3 C
 4 d
+3 C
 
 # Changes after the restart, on the loaded table, checkpointed at close.
 statement ok
@@ -316,8 +317,8 @@ restart
 query IT
 SELECT id, v FROM t
 ----
-2 B
 3 C
+2 B
 5 e
 
 # Scenario: Checkpoint of a table emptied by DELETE

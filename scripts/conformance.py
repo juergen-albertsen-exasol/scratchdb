@@ -613,6 +613,7 @@ def suite_iceberg(args):
     yield from iceberg_checkpoint(args, directory, readers)
     yield from iceberg_dictionary(args, directory, readers)
     yield from iceberg_load(args, directory, readers)
+    yield from iceberg_deletes(args, directory, readers)
 
     # A table pyiceberg wrote: two appends and a delete, read by scratchdb.
     yield from iceberg_foreign(args, con, directory, tool, fetch)
@@ -704,6 +705,30 @@ def iceberg_load(args, directory, readers):
     check = ("SELECT count(*) AS n, CAST(sum(x) AS VARCHAR) AS total, count(s) AS strings, "
              "min(s) AS low, max(s) AS high, CAST(sum(length(s)) AS VARCHAR) AS chars FROM {src}")
     yield from readers("load", tables[0], BIG, check=check, which=("pyiceberg", "duckdb"))
+
+
+def iceberg_deletes(args, directory, readers):
+    """A checkpointed table of 300,000 rows (three row groups), then a
+    tenth of its rows deleted across all of them and three updated, and a
+    checkpoint (step 14.5.1): the table gets a deletion vector (a Puffin
+    file), and pyiceberg and DuckDB read it as scratchdb does."""
+    data = directory / "datadir-deletes"
+    start = time.monotonic()
+    for sql in (f"CREATE TABLE t AS {BIG}; CHECKPOINT",
+                "DELETE FROM t WHERE x % 10 = 0; UPDATE t SET s = 'changed' WHERE x <= 3; CHECKPOINT"):
+        proc = subprocess.run([args.scratchdb, "--data-dir", str(data), "-c", sql],
+                              capture_output=True, text=True, timeout=args.timeout, cwd=ROOT)
+        if proc.returncode != 0:
+            yield Outcome("deletes", False, (proc.stderr or proc.stdout).strip(), time.monotonic() - start)
+            return
+    tables = sorted((data / "tables" / "public").glob("t-*"))
+    puffins = sorted((tables[0] / "data").glob("*.puffin")) if len(tables) == 1 else []
+    yield Outcome("deletes/layout", len(puffins) == 1, f"Puffin files {puffins}", time.monotonic() - start)
+    want = (f"SELECT x, CASE WHEN x <= 3 THEN 'changed' ELSE s END AS s FROM ({BIG}) AS b WHERE x % 10 <> 0")
+    check = ("SELECT count(*) AS n, CAST(sum(x) AS VARCHAR) AS total, count(s) AS strings, "
+             "sum(CASE WHEN s = 'changed' THEN x END) AS changed, min(s) AS low, max(s) AS high, "
+             "CAST(sum(length(s)) AS VARCHAR) AS chars FROM {src}")
+    yield from readers("deletes", tables[0], want, check=check, which=("pyiceberg", "duckdb"))
 
 
 def iceberg_foreign(args, con, directory, tool, fetch):

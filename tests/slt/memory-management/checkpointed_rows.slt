@@ -80,3 +80,25 @@ query IR
 SELECT count(*), sum(x) FROM u
 ----
 1000000 500000500000
+
+# Scenario: Changes to checkpointed rows do not count
+load $__TEST_DIR__/changed
+
+statement ok
+CREATE TABLE c AS SELECT generate_series AS x FROM generate_series(1, 1000000)
+
+statement ok
+CHECKPOINT
+
+statement ok
+DELETE FROM c WHERE x % 3 = 0
+
+query ?
+SELECT used_by_tables < 1048576 FROM scratchdb_memory()
+----
+true
+
+query I
+SELECT count(*) FROM c
+----
+666667

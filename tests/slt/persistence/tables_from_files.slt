@@ -143,8 +143,8 @@ query IT
 SELECT id, v FROM k
 ----
 2 B
-3 C
 4 d
+3 C
 
 restart
 
@@ -152,8 +152,8 @@ query IT
 SELECT id, v FROM k
 ----
 2 B
-3 C
 4 d
+3 C
 
 statement error Error \[constraint\]: duplicate key \(id\) = \(4\)
 INSERT INTO k VALUES (4, 'z')

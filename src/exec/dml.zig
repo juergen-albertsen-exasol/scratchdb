@@ -203,6 +203,10 @@ pub const Dml = struct {
         }
         var rewrite = table_mod.Rewrite.init(m.gpa, m.column_types, m.d);
         defer rewrite.deinit();
+        // The new versions of changed stored rows, which go after every
+        // other row (design D3 of deletion-vectors).
+        var tail: std.ArrayList(u32) = .empty;
+        defer tail.deinit(m.gpa);
         var j: usize = 0;
         var start: u64 = 0;
         for (m.onto.segments) |seg| {
@@ -212,21 +216,29 @@ pub const Dml = struct {
                 try rewrite.share(seg);
                 continue;
             }
-            // Rows `at ..` of the segment not copied yet.
+            // Rows `at ..` of the segment not kept yet.
             var at: u32 = 0;
             while (j < n and m.positions.items[order[j]] < end) {
                 const k = order[j];
                 const row: u32 = @intCast(m.positions.items[k] - start);
-                if (row > at) try rewrite.copyRows(seg, at, row - at);
+                if (row > at) try rewrite.keepRows(seg, at, row - at);
                 if (m.kind != .delete and !(m.kind == .merge and m.drops.items[k])) {
-                    const holder = m.rows.items[k / vector.batch_size];
-                    try rewrite.copy(holder.columns, k % vector.batch_size, 1);
+                    if (seg.stored != null) {
+                        try tail.append(m.gpa, k);
+                    } else {
+                        const holder = m.rows.items[k / vector.batch_size];
+                        try rewrite.copy(holder.columns, k % vector.batch_size, 1);
+                    }
                 }
                 at = row + 1;
                 // Repeats of a position (DELETE through USING).
                 while (j < n and m.positions.items[order[j]] == m.positions.items[k]) j += 1;
             }
-            if (at < seg.len) try rewrite.copyRows(seg, at, seg.len - at);
+            if (at < seg.len) try rewrite.keepRows(seg, at, seg.len - at);
+        }
+        for (tail.items) |k| {
+            const holder = m.rows.items[k / vector.batch_size];
+            try rewrite.copy(holder.columns, k % vector.batch_size, 1);
         }
         return .{ .version = try rewrite.finish(), .rows = distinct };
     }

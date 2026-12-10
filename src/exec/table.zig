@@ -72,7 +72,26 @@ pub const Segment = struct {
     /// lineage.
     pub fn createStored(gpa: std.mem.Allocator, file: *stored_mod.File, row: u64, len: u32) error{OutOfMemory}!*Segment {
         const s = try gpa.create(Segment);
-        s.* = .{ .arena = .init(gpa), .len = len, .columns = &.{}, .lineage = next_lineage.fetchAdd(1, .monotonic), .stored = .{ .file = file, .row = row } };
+        s.* = .{ .arena = .init(gpa), .len = len, .columns = &.{}, .lineage = next_lineage.fetchAdd(1, .monotonic), .stored = .{ .file = file, .row = row, .span = len } };
+        file.retain();
+        return s;
+    }
+
+    /// A stored segment over `span` rows at row `row` of `file`, of which
+    /// those `deleted` marks (a bit per row, copied) are deleted, of a new
+    /// lineage (design D2 of deletion-vectors).
+    pub fn createMasked(gpa: std.mem.Allocator, file: *stored_mod.File, row: u64, span: u32, deleted: []const u64) error{OutOfMemory}!*Segment {
+        const s = try gpa.create(Segment);
+        s.* = .{ .arena = .init(gpa), .len = 0, .columns = &.{}, .lineage = next_lineage.fetchAdd(1, .monotonic) };
+        errdefer {
+            s.arena.deinit();
+            gpa.destroy(s);
+        }
+        const bits = try s.arena.allocator().dupe(u64, deleted);
+        var dead: u32 = 0;
+        for (bits) |w| dead += @popCount(w);
+        s.len = span - dead;
+        s.stored = .{ .file = file, .row = row, .span = span, .deleted = bits };
         file.retain();
         return s;
     }
@@ -85,17 +104,15 @@ pub const Segment = struct {
 
     /// Makes the segment stored at row `row` of `file`, which holds its
     /// rows (design D2 of tables-from-files): a held segment frees its
-    /// vectors, a stored one moves to the new place.
+    /// vectors, a stored one moves to the new place, without a mask (its
+    /// rows there are its live rows).
     pub fn store(s: *Segment, gpa: std.mem.Allocator, file: *stored_mod.File, row: u64) void {
         file.retain();
-        if (s.stored) |p| {
-            p.file.release(gpa);
-        } else {
-            s.arena.deinit();
-            s.arena = .init(gpa);
-            s.columns = &.{};
-        }
-        s.stored = .{ .file = file, .row = row };
+        if (s.stored) |p| p.file.release(gpa);
+        s.arena.deinit();
+        s.arena = .init(gpa);
+        s.columns = &.{};
+        s.stored = .{ .file = file, .row = row, .span = s.len };
     }
 
     pub fn retain(s: *Segment) void {
@@ -417,12 +434,16 @@ pub const Rewrite = struct {
     prefix_of: ?*const Segment = null,
     /// Reads the rows of stored segments that are copied.
     cursor: stored_mod.Cursor,
+    /// A stored segment some of whose rows `keepRows` kept so far, and
+    /// the mask of the rows not kept (design D3 of deletion-vectors).
+    pending: ?struct { seg: *Segment, deleted: []u64 } = null,
 
     pub fn init(gpa: std.mem.Allocator, column_types: []const SqlType, d: *types.Diagnostic) Rewrite {
         return .{ .gpa = gpa, .column_types = column_types, .cursor = .init(gpa, d) };
     }
 
     pub fn deinit(r: *Rewrite) void {
+        if (r.pending) |p| r.gpa.free(p.deleted);
         for (r.segments.items) |seg| seg.release(r.gpa);
         r.segments.deinit(r.gpa);
         r.cursor.deinit();
@@ -430,6 +451,7 @@ pub const Rewrite = struct {
 
     /// Adds `seg` as it is (retained).
     pub fn share(r: *Rewrite, seg: *Segment) error{OutOfMemory}!void {
+        try r.flush();
         try r.segments.append(r.gpa, seg);
         seg.retain();
         r.open = null;
@@ -437,12 +459,65 @@ pub const Rewrite = struct {
 
     /// Copies rows `from .. from + n` of `columns`.
     pub fn copy(r: *Rewrite, columns: []const Vector, from: u32, n: u32) error{ OutOfMemory, Sql }!void {
+        try r.flush();
         return r.copyFrom(null, columns, from, n);
+    }
+
+    /// Keeps rows `from .. from + n` of `seg` (its visible rows): a held
+    /// segment's are copied; a stored segment's are added to the pending
+    /// mask of that segment (design D3 of deletion-vectors), so the rows
+    /// stay in their file. Consecutive calls for one stored segment build
+    /// one segment.
+    pub fn keepRows(r: *Rewrite, seg: *Segment, from: u32, n: u32) error{ OutOfMemory, Sql }!void {
+        if (n == 0) return;
+        const place = seg.stored orelse return r.copyRows(seg, from, n);
+        if (r.pending) |p| if (p.seg != seg) try r.flush();
+        if (r.pending == null) {
+            // Start with every row of the span deleted.
+            const words = (place.span + 63) / 64;
+            const bits = try r.gpa.alloc(u64, words);
+            @memset(bits, ~@as(u64, 0));
+            if (place.span % 64 != 0) bits[words - 1] = (@as(u64, 1) << @intCast(place.span % 64)) - 1;
+            r.pending = .{ .seg = seg, .deleted = bits };
+        }
+        const bits = r.pending.?.deleted;
+        // Visible row `from` is the span row after `from` live ones.
+        var visible: u32 = 0;
+        var k: u32 = 0;
+        while (k < place.span and visible < from + n) : (k += 1) {
+            if (place.isDeleted(k)) continue;
+            if (visible >= from) bits[k / 64] &= ~(@as(u64, 1) << @intCast(k % 64));
+            visible += 1;
+        }
+    }
+
+    /// Emits the pending stored segment: shared when every row it had is
+    /// kept, else a masked copy (no segment when none is kept).
+    fn flush(r: *Rewrite) error{OutOfMemory}!void {
+        const p = r.pending orelse return;
+        r.pending = null;
+        defer r.gpa.free(p.deleted);
+        const place = p.seg.stored.?;
+        var dead: u32 = 0;
+        for (p.deleted) |w| dead += @popCount(w);
+        if (dead == place.span) return;
+        r.open = null;
+        if (dead == place.deletedRows()) {
+            try r.segments.append(r.gpa, p.seg);
+            p.seg.retain();
+            return;
+        }
+        const masked = try Segment.createMasked(r.gpa, place.file, place.row, place.span, p.deleted);
+        r.segments.append(r.gpa, masked) catch |err| {
+            masked.release(r.gpa);
+            return err;
+        };
     }
 
     /// Copies rows `from .. from + n` of `seg`. A fresh segment that
     /// starts with `seg`'s first rows records them as its `prefix`.
     pub fn copyRows(r: *Rewrite, seg: *const Segment, from: u32, n: u32) error{ OutOfMemory, Sql }!void {
+        try r.flush();
         return r.copyFrom(seg, try r.cursor.columns(seg), from, n);
     }
 
@@ -475,7 +550,7 @@ pub const Rewrite = struct {
     }
 
     /// Rows `first .. first + n` of `v`: whole segments shared, parts of
-    /// segments copied.
+    /// held segments copied, parts of stored ones masked (`keepRows`).
     pub fn keep(r: *Rewrite, v: *const Version, first: u64, n: u64) error{ OutOfMemory, Sql }!void {
         var start: u64 = 0;
         const end = first + n;
@@ -489,13 +564,14 @@ pub const Rewrite = struct {
             if (from == 0 and to == seg.len) {
                 try r.share(seg);
             } else {
-                try r.copyRows(seg, @intCast(from), @intCast(to - from));
+                try r.keepRows(seg, @intCast(from), @intCast(to - from));
             }
         }
     }
 
     /// The version built; the builder is empty afterwards.
     pub fn finish(r: *Rewrite) error{OutOfMemory}!*Version {
+        try r.flush();
         const v = try Version.create(r.gpa, r.segments.items);
         r.segments.clearRetainingCapacity();
         r.open = null;
@@ -733,6 +809,49 @@ test "rebase shares stored segments; no segment refills a stored one (streaming-
     const seg = try built.room(gpa, v, &.{.integer});
     try testing.expect(seg.stored == null);
     try testing.expectEqual(0, seg.len);
+}
+
+test "Rewrite.keepRows masks stored segments, shares whole ones, drops empty ones (deletion-vectors)" {
+    const gpa = testing.allocator;
+    var test_d: types.Diagnostic = .{ .arena = gpa };
+    const bs = vector.batch_size;
+    const empty = try Version.create(gpa, &.{});
+    defer empty.release(gpa);
+    // Three stored segments: bs, bs and 10 rows of one file.
+    const old = try loadedForTests(gpa, empty, 2 * bs + 10);
+    defer old.release(gpa);
+    var r = Rewrite.init(gpa, &.{.integer}, &test_d);
+    defer r.deinit();
+    // Rows 0..4 and 6.. of the first segment (row 5 deleted), none of the
+    // second, all of the third (in two calls).
+    try r.keep(old, 0, 5);
+    try r.keep(old, 6, bs - 6);
+    try r.keep(old, 2 * bs, 4);
+    try r.keep(old, 2 * bs + 4, 6);
+    const v = try r.finish();
+    defer v.release(gpa);
+    try testing.expectEqual(2, v.segments.len);
+    const masked = v.segments[0].stored.?;
+    try testing.expect(masked.file == old.segments[0].stored.?.file);
+    try testing.expectEqual(bs, masked.span);
+    try testing.expectEqual(bs - 1, v.segments[0].len);
+    try testing.expect(masked.isDeleted(5) and !masked.isDeleted(4) and !masked.isDeleted(6));
+    try testing.expect(v.segments[0].lineage != old.segments[0].lineage);
+    try testing.expect(v.segments[1] == old.segments[2]);
+    try testing.expectEqual(bs - 1 + 10, v.rows);
+
+    // Masking a masked segment: visible rows count around deleted ones.
+    var r2 = Rewrite.init(gpa, &.{.integer}, &test_d);
+    defer r2.deinit();
+    // Visible rows 0..5 are span rows 0..4 and 6; drop visible row 5.
+    try r2.keep(v, 0, 5);
+    try r2.keep(v, 6, v.rows - 6);
+    const v2 = try r2.finish();
+    defer v2.release(gpa);
+    const twice = v2.segments[0].stored.?;
+    try testing.expect(twice.isDeleted(5) and twice.isDeleted(6) and !twice.isDeleted(7));
+    try testing.expectEqual(bs - 2, v2.segments[0].len);
+    try testing.expectEqual(2, twice.deletedRows());
 }
 
 test "Rewrite: whole segments shared, partial ranges packed in order" {

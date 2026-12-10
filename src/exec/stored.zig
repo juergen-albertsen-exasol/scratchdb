@@ -22,6 +22,7 @@ const vector = @import("vector.zig");
 const scan = @import("scan.zig");
 const prune = @import("prune.zig");
 const encoding = @import("encoding.zig");
+const eval = @import("eval.zig");
 const table = @import("table.zig");
 const cache_mod = @import("cache.zig");
 const Cache = cache_mod.Cache;
@@ -42,8 +43,31 @@ pub var test_groups_read: usize = 0;
 /// outlives its file's (design D4 of table-byte-cache).
 var next_file_id: std.atomic.Value(u64) = .init(1);
 
-/// Where a stored segment's rows are: its file and its first row there.
-pub const Place = struct { file: *File, row: u64 };
+/// Where a stored segment's rows are: its file, its first row there and
+/// the rows of the file it covers from there; rows of that span a mask
+/// marks are deleted (design D2 of deletion-vectors), and the segment's
+/// length counts the others.
+pub const Place = struct {
+    file: *File,
+    row: u64,
+    span: u32,
+    /// A bit per row of the span, set for a deleted row; in the segment's
+    /// arena. Null: none deleted.
+    deleted: ?[]const u64 = null,
+
+    pub fn isDeleted(p: Place, i: u64) bool {
+        const bits = p.deleted orelse return false;
+        return bits[@intCast(i / 64)] >> @intCast(i % 64) & 1 == 1;
+    }
+
+    /// The number of deleted rows.
+    pub fn deletedRows(p: Place) u32 {
+        const bits = p.deleted orelse return 0;
+        var n: u32 = 0;
+        for (bits) |w| n += @popCount(w);
+        return n;
+    }
+};
 
 /// One data file of a table, reference counted by the segments stored in
 /// it and by the data directory's list of the table's files.
@@ -394,15 +418,36 @@ pub fn push(gpa: std.mem.Allocator, v: *const table.Version, how: Reading, d: *D
             continue;
         };
         // The run of stored segments whose rows follow each other in the file.
-        var rows: u64 = seg.len;
+        var span: u64 = place.span;
+        var visible: u64 = seg.len;
+        var masked = place.deleted != null;
         var j = i + 1;
         while (j < v.segments.len) : (j += 1) {
             const next = v.segments[j].stored orelse break;
-            if (next.file != place.file or next.row != place.row + rows) break;
-            rows += v.segments[j].len;
+            if (next.file != place.file or next.row != place.row + span) break;
+            span += next.span;
+            visible += v.segments[j].len;
+            masked = masked or next.deleted != null;
         }
-        if (try pushRun(gpa, place.file, place.row, rows, how, if (how.positions) at else null, d, sink) == .stop) return;
-        at += rows;
+        // The run's deleted rows as one bitset (design D2 of
+        // deletion-vectors).
+        var deleted: ?[]u64 = null;
+        defer if (deleted) |bits| gpa.free(bits);
+        if (masked) {
+            const bits = try gpa.alloc(u64, @intCast((span + 63) / 64));
+            @memset(bits, 0);
+            deleted = bits;
+            var off: u64 = 0;
+            for (v.segments[i..j]) |s| {
+                const p = s.stored.?;
+                if (p.deleted != null) for (0..p.span) |k| {
+                    if (p.isDeleted(k)) bits[@intCast((off + k) / 64)] |= @as(u64, 1) << @intCast((off + k) % 64);
+                };
+                off += p.span;
+            }
+        }
+        if (try pushRun(gpa, place.file, place.row, span, deleted, how, if (how.positions) at else null, d, sink) == .stop) return;
+        at += visible;
         i = j;
     }
 }
@@ -417,9 +462,10 @@ fn withPositions(a: std.mem.Allocator, columns: []const Vector, len: u32, first:
     return .{ .len = len, .columns = out };
 }
 
-/// Pushes rows `first .. first + count` of `f`; `position` is the first
-/// row's position in the version, when positions are wanted.
-fn pushRun(gpa: std.mem.Allocator, f: *File, first: u64, count: u64, how: Reading, position: ?u64, d: *Diagnostic, sink: Sink) Error!Flow {
+/// Pushes rows `first .. first + count` of `f` but those `deleted` marks
+/// (a bit per row of the run); `position` is the first row's position in
+/// the version, when positions are wanted.
+fn pushRun(gpa: std.mem.Allocator, f: *File, first: u64, count: u64, deleted: ?[]const u64, how: Reading, position: ?u64, d: *Diagnostic, sink: Sink) Error!Flow {
     if (count == 0) return .more;
     if (first + count > f.rows) return damaged(d, f.name, "its data file holds fewer rows than the table");
     var batch_state = std.heap.ArenaAllocator.init(gpa);
@@ -430,6 +476,9 @@ fn pushRun(gpa: std.mem.Allocator, f: *File, first: u64, count: u64, how: Readin
     defer gpa.free(stats);
     const end = first + count;
     var row = first;
+    // Rows pushed so far: the next one's position.
+    var pushed: u64 = 0;
+    var sel: [vector.batch_size]u16 = undefined;
     var g = f.groupOf(first);
     while (row < end) : (g += 1) {
         const g_start = f.starts[g];
@@ -451,8 +500,26 @@ fn pushRun(gpa: std.mem.Allocator, f: *File, first: u64, count: u64, how: Readin
             const a = batch_state.allocator();
             const n: u32 = @intCast(@min(stop_at - row, vector.batch_size));
             const columns = try grp.read(a, n, d);
-            const batch: Batch = if (position) |p| try withPositions(a, columns, n, p + (row - first)) else .{ .len = n, .columns = columns };
-            if (try sink.send(&batch) == .stop) return .stop;
+            var live = n;
+            if (deleted) |bits| {
+                live = 0;
+                for (0..n) |k| {
+                    const at = row - first + k;
+                    if (bits[@intCast(at / 64)] >> @intCast(at % 64) & 1 == 0) {
+                        sel[live] = @intCast(k);
+                        live += 1;
+                    }
+                }
+                if (live < n) {
+                    const rows: vector.Rows = .{ .count = live, .sel = sel[0..live] };
+                    for (columns) |*col| col.* = try eval.gather(a, col, rows);
+                }
+            }
+            if (live > 0) {
+                const batch: Batch = if (position) |p| try withPositions(a, columns, live, p + pushed) else .{ .len = live, .columns = columns };
+                if (try sink.send(&batch) == .stop) return .stop;
+            }
+            pushed += live;
             grp.release();
             row += n;
         }
@@ -517,22 +584,29 @@ pub const Cursor = struct {
         for (cols, f.declared, 0..) |*col, t, i| {
             col.* = if (c.wanted.len > 0 and !c.wanted[i]) try Vector.initConstant(a, t, .null, seg.len) else try Vector.init(a, t, seg.len);
         }
-        if (place.row + seg.len > f.rows) return damaged(c.d, f.name, "its data file holds fewer rows than the table");
+        if (place.row + place.span > f.rows) return damaged(c.d, f.name, "its data file holds fewer rows than the table");
         var row = place.row;
+        // Rows of the span read, and rows copied (the live ones).
+        var read: u32 = 0;
         var at: u32 = 0;
-        while (at < seg.len) {
+        while (read < place.span) {
             const grp = try c.position(f, row);
-            const n: u32 = @intCast(@min(seg.len - at, grp.left()));
+            const n: u32 = @intCast(@min(place.span - read, grp.left()));
             _ = c.scratch.reset(.retain_capacity);
             const got = try grp.read(c.scratch.allocator(), n, c.d);
-            for (cols, got) |*dst, *src| {
-                if (dst.constant) continue;
-                for (0..n) |k| try dst.set(a, at + @as(u32, @intCast(k)), src.get(@intCast(k)));
+            for (0..n) |k| {
+                if (place.isDeleted(read + k)) continue;
+                for (cols, got) |*dst, *src| {
+                    if (dst.constant) continue;
+                    try dst.set(a, at, src.get(@intCast(k)));
+                }
+                at += 1;
             }
             grp.release();
-            at += n;
+            read += n;
             row += n;
         }
+        if (at != seg.len) return damaged(c.d, f.name, "a segment's rows do not match its mask");
         c.loaded = .{ .seg = seg, .columns = cols };
         return cols;
     }

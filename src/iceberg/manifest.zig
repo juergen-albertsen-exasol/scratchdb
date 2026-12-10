@@ -1,13 +1,14 @@
-//! Iceberg manifests and manifest lists (format version 2) as Avro files
-//! (step 10.1): the schemas we write, reading entries from files any
-//! writer made (fields found by field id), and adapting records read from
-//! other writers' files to our schemas, so a commit can carry them over.
+//! Iceberg manifests and manifest lists as Avro files (step 10.1; format
+//! version 3 since change deletion-vectors): the schemas we write,
+//! reading entries from files any writer made (fields found by field id),
+//! and adapting records read from other writers' files to our schemas, so
+//! a commit can carry them over. Delete manifests hold deletion vectors.
 const std = @import("std");
 const avro = @import("avro.zig");
 
 pub const Error = error{ Corrupt, OutOfMemory };
 
-/// `manifest_entry` of format version 2 with the `data_file` fields we
+/// `manifest_entry` of format version 3 with the `data_file` fields we
 /// write; field ids from the Iceberg specification.
 pub const entry_schema_json =
     \\{"type":"record","name":"manifest_entry","fields":[
@@ -29,12 +30,16 @@ pub const entry_schema_json =
     \\{"name":"upper_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k129_v130","fields":[{"name":"key","type":"int","field-id":129},{"name":"value","type":"bytes","field-id":130}]},"logicalType":"map"}],"default":null,"field-id":128},
     \\{"name":"key_metadata","type":["null","bytes"],"default":null,"field-id":131},
     \\{"name":"split_offsets","type":["null",{"type":"array","items":"long","element-id":133}],"default":null,"field-id":132},
-    \\{"name":"sort_order_id","type":["null","int"],"default":null,"field-id":140}
+    \\{"name":"sort_order_id","type":["null","int"],"default":null,"field-id":140},
+    \\{"name":"first_row_id","type":["null","long"],"default":null,"field-id":142},
+    \\{"name":"referenced_data_file","type":["null","string"],"default":null,"field-id":143},
+    \\{"name":"content_offset","type":["null","long"],"default":null,"field-id":144},
+    \\{"name":"content_size_in_bytes","type":["null","long"],"default":null,"field-id":145}
     \\]},"field-id":2}
     \\]}
 ;
 
-/// `manifest_file` of format version 2.
+/// `manifest_file` of format version 3.
 pub const list_schema_json =
     \\{"type":"record","name":"manifest_file","fields":[
     \\{"name":"manifest_path","type":"string","field-id":500},
@@ -51,7 +56,8 @@ pub const list_schema_json =
     \\{"name":"existing_rows_count","type":"long","field-id":513},
     \\{"name":"deleted_rows_count","type":"long","field-id":514},
     \\{"name":"partitions","type":["null",{"type":"array","items":{"type":"record","name":"r508","fields":[{"name":"contains_null","type":"boolean","field-id":509},{"name":"contains_nan","type":["null","boolean"],"default":null,"field-id":518},{"name":"lower_bound","type":["null","bytes"],"default":null,"field-id":510},{"name":"upper_bound","type":["null","bytes"],"default":null,"field-id":511}]},"element-id":508}],"default":null,"field-id":507},
-    \\{"name":"key_metadata","type":["null","bytes"],"default":null,"field-id":519}
+    \\{"name":"key_metadata","type":["null","bytes"],"default":null,"field-id":519},
+    \\{"name":"first_row_id","type":["null","long"],"default":null,"field-id":520}
     \\]}
 ;
 
@@ -118,6 +124,13 @@ pub const Entry = struct {
     path: []const u8,
     record_count: i64,
     file_size: i64,
+    /// 0 data, 1 position deletes, 2 equality deletes.
+    content: i64,
+    /// A deletion vector's data file, blob offset and size.
+    referenced: ?[]const u8 = null,
+    content_offset: ?i64 = null,
+    content_size: ?i64 = null,
+    file_format: []const u8 = "",
     /// The `data_file` record as read.
     data_file: avro.Value,
 };
@@ -151,6 +164,11 @@ pub fn readManifest(arena: std.mem.Allocator, bytes: []const u8, m: ManifestFile
             .path = (df.getById(100) orelse return error.Corrupt).text() orelse return error.Corrupt,
             .record_count = (df.getById(103) orelse return error.Corrupt).integer() orelse return error.Corrupt,
             .file_size = (df.getById(104) orelse return error.Corrupt).integer() orelse return error.Corrupt,
+            .content = if (df.getById(134)) |c| c.integer() orelse 0 else 0,
+            .referenced = if (df.getById(143)) |ref| ref.text() else null,
+            .content_offset = optionalInt(df.getById(144)),
+            .content_size = optionalInt(df.getById(145)),
+            .file_format = if (df.getById(101)) |fmt| fmt.text() orelse "" else "",
             .data_file = df_value,
         };
     }
@@ -202,9 +220,26 @@ pub fn dataFileRecord(a: std.mem.Allocator, s: Schemas, path: []const u8, record
     values[8] = try map.of(a, r.fields[8], columns, .nulls);
     values[9] = try map.of(a, r.fields[9], columns, .lower);
     values[10] = try map.of(a, r.fields[10], columns, .upper);
-    values[11] = .null;
-    values[12] = .null;
-    values[13] = .null;
+    @memset(values[11..], .null);
+    return .{ .record = .{ .schema = r, .values = values } };
+}
+
+/// A `data_file` record of a deletion vector: a blob of the Puffin file
+/// at `path` (`size` bytes) at `offset`, `length` bytes, holding
+/// `cardinality` positions of the data file `referenced`.
+pub fn deletionVectorRecord(a: std.mem.Allocator, s: Schemas, path: []const u8, size: i64, referenced: []const u8, offset: i64, length: i64, cardinality: i64) error{OutOfMemory}!avro.Value {
+    const r = s.dataFile();
+    const values = try a.alloc(avro.Value, r.fields.len);
+    @memset(values, .null);
+    values[0] = .{ .int = 1 };
+    values[1] = .{ .string = path };
+    values[2] = .{ .string = "PUFFIN" };
+    values[3] = .{ .record = .{ .schema = r.fields[3].type.record, .values = &.{} } };
+    values[4] = .{ .long = cardinality };
+    values[5] = .{ .long = size };
+    values[15] = .{ .string = referenced };
+    values[16] = .{ .long = offset };
+    values[17] = .{ .long = length };
     return .{ .record = .{ .schema = r, .values = values } };
 }
 
@@ -280,6 +315,8 @@ pub fn adapt(a: std.mem.Allocator, v: avro.Value, dst: avro.Schema) Error!avro.V
 /// A manifest list entry record.
 pub const ListEntry = struct {
     path: []const u8,
+    /// 0 data, 1 deletes.
+    content: i32 = 0,
     length: i64,
     sequence_number: i64,
     min_sequence_number: i64,
@@ -297,7 +334,7 @@ pub fn listRecord(a: std.mem.Allocator, s: Schemas, e: ListEntry) error{OutOfMem
         .{ .string = e.path },
         .{ .long = e.length },
         .{ .int = 0 },
-        .{ .int = 0 },
+        .{ .int = e.content },
         .{ .long = e.sequence_number },
         .{ .long = e.min_sequence_number },
         .{ .long = e.added_snapshot_id },
@@ -309,8 +346,15 @@ pub fn listRecord(a: std.mem.Allocator, s: Schemas, e: ListEntry) error{OutOfMem
         .{ .long = e.deleted_rows },
         .{ .array = &.{} },
         .null,
+        .null,
     }) } };
 }
+
+/// Field indexes of a manifest list record of our schema.
+pub const list_content = 3;
+pub const list_added_rows = 10;
+pub const list_existing_rows = 11;
+pub const list_first_row_id = 15;
 
 // Tests
 
