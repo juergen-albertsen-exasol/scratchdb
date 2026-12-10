@@ -184,6 +184,25 @@ group and by `deinit`.
 
 ## Measurements
 
-To be filled in at implementation: the scan of a table over cached
-chunks before (Snappy, `PLAIN`) and after (LZ4, dictionaries), release
-build.
+Measured at implementation (2026-12-10, Apple Silicon, `-Doptimize=fast`,
+local disk, warm page cache): a table of 20,000,000 rows (`id` unique
+`BIGINT`, `k` `BIGINT` of 1,000 values, `s` `VARCHAR` of 100 values, `d`
+`DECIMAL` of 977 values), checkpointed once; each query run six times in
+one process, the time per query after the first:
+
+| | before (Snappy, `PLAIN`) | after (`LZ4_RAW`, dictionaries) |
+|---|---|---|
+| table files | 179 MB | 80 MB |
+| `sum(id)` (no dictionary) | 0.21 s | 0.21 s |
+| `sum(k)` | 0.137 s | 0.150 s |
+| `count(*) WHERE s = 'category 7'` | 0.33 s | 0.19 s |
+| `sum(d)` | 0.25 s | 0.15 s |
+
+Strings and decimals gain most (no per-value length prefixes or 16-byte
+values to decode, and the decoded dictionary is shared). A `BIGINT` of
+few values is about 10% slower: the reader decodes dictionary indexes
+one value at a time, which costs more than reading 8 bytes of `PLAIN`;
+unpacking bit-packed groups eight at a time (`levels.Decoder`) took back
+part of it. A batch path for dictionary indexes in the column reader is
+for the step 18 benchmark to call for; the files' halved size counts
+twice under `memory_limit`, as the cache holds compressed chunks.

@@ -274,7 +274,7 @@ src/main.zig          # the single scratchdb binary: calls cli.run
 src/extension/        # the scratchdb-extension package: C boundary to extensions (host function table, Arrow C Data Interface) and the Zig wrapper extension authors use (imports: std)
 src/types/            # SQL types (interned list types), decimal arithmetic, dates and times, UUIDs, time zones (TZif reader, POSIX rules, zone cache), Unicode case table (generated), LIKE matcher, regular expressions (Pike VM), string functions, value text, CSV fields and JSON strings, the TOML parser of config files, scalar casts (imports: std)
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
-src/parquet/          # Parquet reader and writer: Thrift compact protocol (read and write), metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW, the deprecated LZ4, Brotli with its embedded dictionary), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels), the writer of `COPY TO` (`PLAIN` pages, Snappy encoder, statistics) (imports: types)
+src/parquet/          # Parquet reader and writer: Thrift compact protocol (read and write), metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW, the deprecated LZ4, Brotli with its embedded dictionary), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels), the writer of `COPY TO` and table files (`PLAIN` or dictionary pages, Snappy and LZ4 encoders, statistics) (imports: types)
 src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, table metadata, commits that create the next metadata file atomically (imports: types, parquet)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically, free disk space (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
@@ -503,7 +503,9 @@ filter; then pyiceberg writes a table through a SQLite catalog (appends,
 a delete) and scratchdb must read it as pyiceberg does; finally the CLI
 checkpoints a data directory (`CREATE TABLE ... AS`, `INSERT`, `UPDATE`,
 `DELETE`, `CHECKPOINT`) and pyiceberg and DuckDB must read its table as
-scratchdb does. A case is a step and a reader. A new suite is a function in `SUITES` plus its
+scratchdb does, as they must a checkpointed table of repeated values,
+whose data file pyarrow must find `LZ4_RAW` (pyarrow says `LZ4`) with
+dictionary pages. A case is a step and a reader. A new suite is a function in `SUITES` plus its
 known-failures file, named in the step's `design.md`.
 
 **Pending scenarios.** The `.slt` files were written ahead of the engine, so some
@@ -1427,8 +1429,9 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    version, rows) records, `storage/tables.zig`'s `write` appends the
    rows after the stored count as one Parquet data file (field ids
    1..n; `TINYINT`/`SMALLINT` as `int`, `INTERVAL` as text, lists as
-   `binary` holding a one-row chunk of the log encoding) and commits an
-   Iceberg version (`retry = false`, summary `scratchdb.commit` = the
+   `binary` holding a one-row chunk of the log encoding; written with
+   `tables.table_file_options`: `LZ4_RAW`, dictionaries, change
+   `table-file-layout`) and commits an Iceberg version (`retry = false`, summary `scratchdb.commit` = the
    commit number; a new table's directory comes from
    `catalog_file.tableLocation`, escaped names, and gets the properties
    `scratchdb.sql-types` and `scratchdb.table-id`). Then
@@ -1436,6 +1439,17 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    atomically, and the log is truncated to its header (`Log.truncate`;
    failing that, the log is broken). On failure the versions written
    are removed (`tables.settle`) and new table directories deleted.
+   Compaction (change `table-file-layout`): when an append finds the
+   table's newest files (by sequence number) to be at least
+   `merged_files - 1` (7) small ones (under `small_file_rows`, 983,040),
+   `write` removes them and writes their rows with the new ones, as a
+   rewrite does (`kept` the files before them); `iceberg.Table.commit`
+   drops carried-over manifests without live entries. The writer's
+   dictionary (`writer.Dictionary`) keys each value's `PLAIN` bytes (a
+   string's with its length) in a hash map whose keys live in a per-chunk
+   arena; while it is active only the first page also keeps `PLAIN`
+   bytes (for the decision in `closePage`), and pages close by
+   `page_plain`, the `PLAIN` size, in either mode.
    `Directory.open` (format 1 is upgraded to 2) runs
    `checkpoint.restore` before replay: the catalog file is parsed
    (types by name through `catalog_file.parseType`; locations must stay

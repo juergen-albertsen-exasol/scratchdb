@@ -19,6 +19,10 @@ pub const Decoder = struct {
     value: u32 = 0,
     packed_start: usize = 0,
     packed_bit: usize = 0,
+    /// The current group of 8 packed values, unpacked at once; `group_pos`
+    /// is the next one to return (8: none left).
+    group: [8]u32 = undefined,
+    group_pos: u8 = 8,
 
     pub fn init(bytes: []const u8, bit_width: u6) Error!Decoder {
         if (bit_width > 32) return error.Invalid;
@@ -58,6 +62,7 @@ pub const Decoder = struct {
                 d.left = std.math.cast(u32, groups * 8) orelse return error.Invalid;
                 d.packed_start = d.pos;
                 d.packed_bit = 0;
+                d.group_pos = 8;
                 d.pos += size;
             }
         }
@@ -70,15 +75,36 @@ pub const Decoder = struct {
         if (d.rle) return d.value;
         const w = d.bit_width;
         if (w == 0) return 0;
-        // Gather `w` bits starting at bit `packed_bit`; at most 5 bytes.
-        const bit = d.packed_bit;
-        d.packed_bit += w;
-        const first = d.packed_start + bit / 8;
-        const shift: u6 = @intCast(bit % 8);
-        var window: u64 = 0;
-        const end = d.packed_start + (d.packed_bit + 7) / 8;
-        for (first..end, 0..) |i, k| window |= @as(u64, d.bytes[i]) << @intCast(k * 8);
-        return @intCast((window >> shift) & ((@as(u64, 1) << w) - 1));
+        if (d.group_pos == 8) d.unpackGroup();
+        d.group_pos += 1;
+        return d.group[d.group_pos - 1];
+    }
+
+    /// Unpacks the 8 values of `w` bits at bit `packed_bit` (a group
+    /// boundary: `w` whole bytes, checked by `nextRun`).
+    fn unpackGroup(d: *Decoder) void {
+        const w = d.bit_width;
+        const start = d.packed_start + d.packed_bit / 8;
+        d.packed_bit += @as(usize, w) * 8;
+        const mask = (@as(u64, 1) << w) - 1;
+        if (d.bytes.len - start >= @as(usize, w) + 8) {
+            // Each value lies within 8 bytes read from its first byte.
+            inline for (0..8) |k| {
+                const bit = k * @as(usize, w);
+                const window = std.mem.readInt(u64, d.bytes[start + bit / 8 ..][0..8], .little);
+                d.group[k] = @intCast((window >> @intCast(bit % 8)) & mask);
+            }
+        } else {
+            for (0..8) |k| {
+                const bit = k * @as(usize, w);
+                var window: u64 = 0;
+                const first = start + bit / 8;
+                const end = start + (bit + w + 7) / 8;
+                for (first..end, 0..) |i, n| window |= @as(u64, d.bytes[i]) << @intCast(n * 8);
+                d.group[k] = @intCast((window >> @intCast(bit % 8)) & mask);
+            }
+        }
+        d.group_pos = 0;
     }
 };
 

@@ -268,9 +268,10 @@ directory had, so a table dropped and created again, or replaced, gets a
 new directory; `<schema>` and `<table>` the names, with every byte other
 than ASCII letters, digits, `_` and `-` written as `%` and two hex digits.
 The tables SHALL be unpartitioned, their data files Parquet with
-Iceberg field ids, compressed with Snappy (decided 2026-12-07; DuckDB
-writes Snappy by default, from documentation). Each checkpoint of a table
-that only gained rows SHALL add one `append` snapshot with one data file.
+Iceberg field ids, encoded as "Table file encoding" says. Each
+checkpoint of a table that only gained rows SHALL add one `append`
+snapshot with one data file, unless "Compaction of table files" merges
+it with the table's newest small files.
 A checkpoint of a table that lost or changed rows (`DELETE`, `UPDATE`)
 SHALL keep the data files before the first one that holds such a row,
 and replace that file and every later one with one new data file holding
@@ -513,4 +514,67 @@ and an Iceberg reader (pyiceberg, Spark) reads data files per query
 #### Scenario: A data file missing under a running database
 - **WHEN** with a data directory, `CREATE TABLE m AS SELECT 1 AS x` and `CHECKPOINT` are executed, the table's data file is deleted by another process, and `SELECT x FROM m` is executed
 - **THEN** the query fails with category `io` and a message containing the data file's path, and `SELECT 1` succeeds
+
+### Requirement: Table file encoding
+The data files a checkpoint writes SHALL be compressed with `LZ4_RAW`
+(decided 2026-12-10; DuckDB and Spark write Snappy by default, Iceberg
+and Polars ZSTD, ClickHouse compresses its own parts with LZ4, all from
+documentation). Every column chunk of a column that is not `BOOLEAN`
+SHALL start dictionary encoded: a `PLAIN` dictionary page, then data
+pages of `RLE_DICTIONARY` values. When a chunk's dictionary would hold
+more than 1 MiB, the rest of the chunk SHALL be written in `PLAIN` data
+pages; when the chunk's first data page, dictionary encoded, together
+with its dictionary would take no fewer bytes than the page's values in
+`PLAIN` form, the whole chunk SHALL be written in `PLAIN` data pages
+without a dictionary (as parquet-mr and Arrow fall back, from
+documentation). `BOOLEAN` columns SHALL be written in `PLAIN` data
+pages. Row groups SHALL hold at most 122,880 rows. Data files written
+before this requirement (Snappy, `PLAIN`) SHALL be read as before.
+
+#### Scenario: A column of few distinct values is dictionary encoded
+- **WHEN** with a data directory, `CREATE TABLE t AS SELECT i AS id, 'status ' || (i % 4) AS s, i % 3 AS k, i % 2 = 0 AS b FROM range(10000) AS r(i)` and `CHECKPOINT` are executed
+- **THEN** the table's one data file has one row group whose column chunks are all compressed with `LZ4_RAW`; the chunks of `s` and `k` have a dictionary page of 4 and 3 values and list the encoding `RLE_DICTIONARY`; the chunk of `id` has no dictionary page (unique values); the chunk of `b` has none either
+
+#### Scenario: Rows read back from dictionary-encoded files
+- **WHEN** the database of the previous scenario is closed and opened again, and `SELECT count(*), count(DISTINCT s), sum(k), sum(id), count(*) FILTER (WHERE b) FROM t` is executed
+- **THEN** the result is `(10000, 4, 9999, 49995000, 5000)`
+
+#### Scenario: A dictionary that grows beyond 1 MiB
+- **WHEN** with a data directory, `CREATE TABLE w AS SELECT i, repeat('x', 50) || (i - i % 2) AS s FROM range(50000) AS r(i)` (every value twice in a row, 25,000 values of 51 to 55 bytes) and `CHECKPOINT` are executed, the database is closed and opened again, and `SELECT count(*), count(DISTINCT s), min(s), max(length(s)) FROM w` is executed
+- **THEN** the column chunk of `s` has a dictionary page and also data pages in `PLAIN` encoding, and the result is `(50000, 25000, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx0', 55)`
+
+#### Scenario: NULLs and a column without values
+- **WHEN** with a data directory, `CREATE TABLE n (a INTEGER, s VARCHAR)`, `INSERT INTO n SELECT CASE WHEN i % 3 = 0 THEN NULL ELSE i % 5 END, NULL FROM range(1000) AS r(i)` and `CHECKPOINT` are executed, the database is closed and opened again, and `SELECT count(a), count(DISTINCT a), count(s), sum(a) FROM n` is executed
+- **THEN** the result is `(666, 5, 0, 1332)`
+
+#### Scenario: Other tools read the encoded files
+- **WHEN** with a data directory, a table with a column of every type but lists and `INTERVAL` is created and filled with repeated values, `CHECKPOINT` is executed, and pyiceberg and DuckDB read the table directory
+- **THEN** both read the same rows as `SELECT * FROM` the table in scratchdb (checked by `zig build conformance -- iceberg`)
+
+### Requirement: Compaction of table files
+A data file of a table SHALL count as small when it holds fewer than
+983,040 rows (eight row groups). When a checkpoint writes rows a table
+gained, and the table's newest data files (in the order of their rows)
+are seven or more small files in a row, the checkpoint SHALL write the
+rows of those files and the new rows as one data file in an `overwrite`
+snapshot that removes them, instead of an `append` snapshot (decided
+2026-12-10; Iceberg compacts with its `rewrite_data_files` action, Delta
+Lake with `OPTIMIZE`, DuckLake with `ducklake_merge_adjacent_files`, all
+on request, from documentation). Files that are not small, and the files
+before them, SHALL be kept. The rows SHALL keep their order. A
+checkpoint that writes rows after `DELETE` or `UPDATE` SHALL replace
+files as "Tables as Iceberg tables" says. An Iceberg snapshot written by
+a checkpoint SHALL NOT list manifests whose entries are all deleted.
+
+#### Scenario: The eighth small file merges the run
+- **WHEN** with a data directory, `CREATE TABLE t (a INTEGER)` is executed, then eight times `INSERT INTO t VALUES (<n>)` (for n = 1 to 8) followed by `CHECKPOINT`
+- **THEN** after the seventh checkpoint the table's snapshot is an `append` with 7 data files; after the eighth it is an `overwrite` that adds 1 data file and deletes 7, with 1 data file in total; its manifest list names no manifest whose entries are all deleted after a ninth insert and checkpoint; and after the database is closed and opened again, `SELECT string_agg(a::VARCHAR, ',') FROM t` returns `'1,2,3,4,5,6,7,8'`
+
+#### Scenario: Large files are kept
+- **WHEN** with a data directory, `CREATE TABLE t AS SELECT i AS a FROM range(1000000) AS r(i)` and `CHECKPOINT` are executed, then eight times `INSERT INTO t VALUES (-1)` followed by `CHECKPOINT`
+- **THEN** after the last checkpoint the table has 2 data files: the first one of 1,000,000 rows, unchanged, and one of 8 rows; `SELECT count(*), sum(a) FROM t` returns `(1000008, 499999499992)`
+
+#### Scenario: Fewer than seven small files stay
+- **WHEN** with a data directory, `CREATE TABLE t (a INTEGER)`, `INSERT INTO t VALUES (1)`, `CHECKPOINT`, `INSERT INTO t VALUES (2)` and `CHECKPOINT` are executed
+- **THEN** the table's snapshot is an `append` with 2 data files
 

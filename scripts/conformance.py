@@ -611,6 +611,7 @@ def suite_iceberg(args):
     # A data directory checkpointed by scratchdb (step 10.2.2.2): its table
     # read by pyiceberg and DuckDB.
     yield from iceberg_checkpoint(args, directory, readers)
+    yield from iceberg_dictionary(args, directory, readers)
 
     # A table pyiceberg wrote: two appends and a delete, read by scratchdb.
     yield from iceberg_foreign(args, con, directory, tool, fetch)
@@ -650,6 +651,36 @@ def iceberg_checkpoint(args, directory, readers):
         return
     want = " UNION ALL ".join([iceberg_row(1, False), iceberg_row(33, False), iceberg_row(4, True), iceberg_row(5, False)])
     yield from readers("checkpoint", tables[0], want, which=("pyiceberg", "duckdb"))
+
+
+def iceberg_dictionary(args, directory, readers):
+    """A checkpointed table of 40 rows with two values per column (step
+    14.3): its data file is LZ4_RAW with dictionary pages, and pyiceberg
+    and DuckDB read it as scratchdb does."""
+    import pyarrow.parquet as pq
+
+    data = directory / "datadir-dictionary"
+    start = time.monotonic()
+    ids = list(range(1, 41))
+    proc = subprocess.run([args.scratchdb, "--data-dir", str(data), "-c", f"CREATE TABLE t AS {iceberg_rows(ids)}; CHECKPOINT"],
+                          capture_output=True, text=True, timeout=args.timeout, cwd=ROOT)
+    if proc.returncode != 0:
+        yield Outcome("dictionary", False, (proc.stderr or proc.stdout).strip(), time.monotonic() - start)
+        return
+    tables = sorted((data / "tables" / "public").glob("t-*"))
+    files = sorted((tables[0] / "data").glob("*.parquet")) if len(tables) == 1 else []
+    if len(files) != 1:
+        yield Outcome("dictionary", False, f"expected one data file, found {files}", time.monotonic() - start)
+        return
+    group = pq.ParquetFile(files[0]).metadata.row_group(0)
+    chunks = [group.column(c) for c in range(group.num_columns)]
+    codecs = {c.compression for c in chunks}
+    dictionaries = sum(1 for c in chunks if c.has_dictionary_page)
+    # pyarrow calls the codec LZ4_RAW "LZ4" (and the deprecated LZ4 "LZ4_HADOOP").
+    ok = codecs == {"LZ4"} and dictionaries > 0
+    yield Outcome("dictionary/layout", ok, f"codecs {codecs}, {dictionaries} of {len(chunks)} chunks with a dictionary",
+                  time.monotonic() - start)
+    yield from readers("dictionary", tables[0], iceberg_rows(ids), which=("pyiceberg", "duckdb"))
 
 
 def iceberg_foreign(args, con, directory, tool, fetch):

@@ -439,12 +439,18 @@ pub const Table = struct {
             added_rows = rows;
         }
         // The manifests carried over: rewritten where the change removes
-        // a file of theirs.
+        // a file of theirs; left out when every entry is deleted, since
+        // deleted entries belong to the snapshot that deleted them (design
+        // D6 of table-file-layout).
         for (t.manifests, t.entries) |m, es| {
             var touched = false;
+            var live = false;
             for (es) |e| {
-                if (e.status != .deleted and contains(change.remove, e.path)) touched = true;
+                if (e.status == .deleted) continue;
+                live = true;
+                if (contains(change.remove, e.path)) touched = true;
             }
+            if (!live) continue;
             if (!touched) {
                 try list.append(a, manifest.adapt(a, m.record, s.list) catch |err| return corruptAvro(d, m.path, err));
                 continue;
@@ -888,6 +894,36 @@ test "create, append, delete, replace and reopen" {
     try testing.expectEqualStrings("price", t.schema.columns[1].name);
     try testing.expectEqual(1, rowCount(&t));
     try testing.expectEqual(3, schema_mod.integerField(t.meta, "last-column-id"));
+}
+
+test "a manifest whose entries are all deleted is not carried on (table-file-layout D6)" {
+    var tt: TestTable = undefined;
+    try tt.init();
+    defer tt.deinit();
+    var t = try Table.create(testing.allocator, testing.io, tt.dir, &test_columns, &tt.d);
+    defer t.deinit();
+    const f1 = try tt.file(3);
+    const f2 = try tt.file(5);
+    try t.commit(.{ .operation = .append, .add = &.{f1} }, &tt.d);
+    try t.commit(.{ .operation = .append, .add = &.{f2} }, &tt.d);
+    // f1's manifest is rewritten with its entry deleted.
+    const f3 = try tt.file(2);
+    try t.commit(.{ .operation = .overwrite, .add = &.{f3}, .remove = &.{f1.path} }, &tt.d);
+    try testing.expectEqual(3, t.manifests.len);
+    // The next commit leaves it out.
+    const f4 = try tt.file(1);
+    try t.commit(.{ .operation = .append, .add = &.{f4} }, &tt.d);
+    try testing.expectEqual(3, t.manifests.len);
+    try testing.expectEqual(8, rowCount(&t));
+    for (t.entries) |es| {
+        var live = false;
+        for (es) |e| live = live or e.status != .deleted;
+        try testing.expect(live);
+    }
+    var r = try Table.open(testing.allocator, testing.io, tt.dir, &tt.d);
+    defer r.deinit();
+    try testing.expectEqual(8, rowCount(&r));
+    try testing.expectEqual(3, r.files.len);
 }
 
 test "a concurrent append is rebased; a concurrent removal of the same file conflicts" {

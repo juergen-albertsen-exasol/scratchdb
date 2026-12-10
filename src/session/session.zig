@@ -2516,6 +2516,152 @@ test "Checkpoints after deletes and updates; a table emptied by DELETE (delete-a
     try expectText(&p.s, "SELECT count(*) FROM e", "0");
 }
 
+/// A current data file of a table: its bytes and footer.
+const TableFile = struct { bytes: []const u8, file: parquet_mod.File };
+
+/// The data files of the current Iceberg version of the table at `sub`
+/// of `t`'s temporary directory, in row order.
+fn icebergFiles(a: std.mem.Allocator, t: *DataDir, sub: []const u8) ![]TableFile {
+    var d: types.Diagnostic = .{ .arena = a };
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/{s}", .{ t.tmp.sub_path, sub });
+    var ice = try iceberg_mod.Table.open(testing.allocator, testing.io, dir, &d);
+    defer ice.deinit();
+    const files = try a.dupe(iceberg_mod.table.DataFile, ice.files);
+    std.mem.sort(iceberg_mod.table.DataFile, files, {}, struct {
+        fn lt(_: void, x: iceberg_mod.table.DataFile, y: iceberg_mod.table.DataFile) bool {
+            return x.sequence_number < y.sequence_number;
+        }
+    }.lt);
+    const out = try a.alloc(TableFile, files.len);
+    for (out, files) |*o, f| {
+        const path = try a.dupe(u8, f.path);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, a, .unlimited);
+        o.* = .{ .bytes = bytes, .file = try parquet_mod.File.openWhole(a, path, bytes, &d) };
+    }
+    return out;
+}
+
+/// The pages of column `col` in the first row group of `f`.
+fn columnPages(a: std.mem.Allocator, f: TableFile, col: usize) !parquet_mod.writer.ChunkPages {
+    return parquet_mod.writer.chunkPages(a, f.bytes, f.file.row_groups[0].columns[col]);
+}
+
+test "Table file encoding (table-file-layout)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const Encoding = parquet_mod.metadata.Encoding;
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(false);
+        // persistence spec, "A column of few distinct values is dictionary encoded".
+        try expectOk(&p.s, "CREATE TABLE t AS SELECT i AS id, 'status ' || (i % 4) AS s, i % 3 AS k, i % 2 = 0 AS b FROM range(10000) AS r(i)");
+        try expectOk(&p.s, "CHECKPOINT");
+        const files = try icebergFiles(a, &t, try tableSub(a, &t, "t"));
+        try testing.expectEqual(1, files.len);
+        try testing.expectEqual(1, files[0].file.row_groups.len);
+        for (files[0].file.row_groups[0].columns) |c| try testing.expectEqual(parquet_mod.metadata.Codec.lz4_raw, c.codec);
+        const id = try columnPages(a, files[0], 0);
+        try testing.expectEqual(null, id.dictionary);
+        const s = try columnPages(a, files[0], 1);
+        try testing.expectEqual(4, s.dictionary.?);
+        try testing.expect(std.mem.indexOfScalar(Encoding, s.encodings, .rle_dictionary) != null);
+        const k = try columnPages(a, files[0], 2);
+        try testing.expectEqual(3, k.dictionary.?);
+        try testing.expect(std.mem.indexOfScalar(Encoding, k.encodings, .rle_dictionary) != null);
+        try testing.expectEqual(null, (try columnPages(a, files[0], 3)).dictionary);
+
+        // "A dictionary that grows beyond 1 MiB".
+        try expectOk(&p.s, "CREATE TABLE w AS SELECT i, repeat('x', 50) || (i - i % 2) AS s FROM range(50000) AS r(i)");
+        try expectOk(&p.s, "CHECKPOINT");
+        const w = try columnPages(a, (try icebergFiles(a, &t, try tableSub(a, &t, "w")))[0], 1);
+        try testing.expect(w.dictionary != null);
+        try testing.expectEqual(Encoding.rle_dictionary, w.encodings[0]);
+        try testing.expectEqual(Encoding.plain, w.encodings[w.encodings.len - 1]);
+
+        // "NULLs and a column without values".
+        try expectOk(&p.s, "CREATE TABLE n (a INTEGER, s VARCHAR)");
+        try expectOk(&p.s, "INSERT INTO n SELECT CASE WHEN i % 3 = 0 THEN NULL ELSE i % 5 END, NULL FROM range(1000) AS r(i)");
+        try expectOk(&p.s, "CHECKPOINT");
+    }
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    // "Rows read back from dictionary-encoded files".
+    try expectText(&p.s, "SELECT count(*) || ',' || count(DISTINCT s) || ',' || sum(k) || ',' || sum(id) || ',' || count(*) FILTER (WHERE b) FROM t", "10000,4,9999,49995000,5000");
+    try expectText(&p.s, "SELECT count(*) || ',' || count(DISTINCT s) || ',' || min(s) || ',' || max(length(s)) FROM w", "50000,25000,xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx0,55");
+    try expectText(&p.s, "SELECT count(a) || ',' || count(DISTINCT a) || ',' || count(s) || ',' || sum(a) FROM n", "666,5,0,1332");
+}
+
+test "Compaction of table files (table-file-layout)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(false);
+        // persistence spec, "The eighth small file merges the run".
+        try expectOk(&p.s, "CREATE TABLE t (a INTEGER)");
+        try expectOk(&p.s, "CHECKPOINT");
+        const sub = try tableSub(a, &t, "t");
+        for (1..9) |n| {
+            try expectOk(&p.s, try std.fmt.allocPrint(a, "INSERT INTO t VALUES ({d})", .{n}));
+            try expectOk(&p.s, "CHECKPOINT");
+            if (n == 7) try testing.expectEqualStrings("operation=append added-data-files=1 deleted-data-files=0 total-data-files=7", try snapshotSummary(a, &t, sub, &file_counts));
+        }
+        try testing.expectEqualStrings("operation=overwrite added-data-files=1 deleted-data-files=7 total-data-files=1", try snapshotSummary(a, &t, sub, &file_counts));
+        try expectOk(&p.s, "INSERT INTO t VALUES (9)");
+        try expectOk(&p.s, "CHECKPOINT");
+        {
+            // No manifest whose entries are all deleted.
+            var d: types.Diagnostic = .{ .arena = a };
+            var ice = try iceberg_mod.Table.open(testing.allocator, testing.io, try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/{s}", .{ t.tmp.sub_path, sub }), &d);
+            defer ice.deinit();
+            try testing.expectEqual(2, ice.manifests.len);
+            for (ice.entries) |es| {
+                var live = false;
+                for (es) |e| live = live or e.status != .deleted;
+                try testing.expect(live);
+            }
+        }
+
+        // "Fewer than seven small files stay".
+        try expectOk(&p.s, "CREATE TABLE u (a INTEGER)");
+        try expectOk(&p.s, "INSERT INTO u VALUES (1)");
+        try expectOk(&p.s, "CHECKPOINT");
+        try expectOk(&p.s, "INSERT INTO u VALUES (2)");
+        try expectOk(&p.s, "CHECKPOINT");
+        try testing.expectEqualStrings("operation=append added-data-files=1 deleted-data-files=0 total-data-files=2", try snapshotSummary(a, &t, try tableSub(a, &t, "u"), &file_counts));
+
+        // "Large files are kept".
+        try expectOk(&p.s, "CREATE TABLE big AS SELECT i AS a FROM range(1000000) AS r(i)");
+        try expectOk(&p.s, "CHECKPOINT");
+        for (0..8) |_| {
+            try expectOk(&p.s, "INSERT INTO big VALUES (-1)");
+            try expectOk(&p.s, "CHECKPOINT");
+        }
+        const files = try icebergFiles(a, &t, try tableSub(a, &t, "big"));
+        try testing.expectEqual(2, files.len);
+        var rows: [2]i64 = @splat(0);
+        for (files, &rows) |f, *r| {
+            for (f.file.row_groups) |rg| r.* += rg.num_rows;
+        }
+        try testing.expectEqual(1_000_000, rows[0]);
+        try testing.expectEqual(8, rows[1]);
+    }
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    try expectText(&p.s, "SELECT string_agg(a::VARCHAR, ',') FROM t", "1,2,3,4,5,6,7,8,9");
+    try expectText(&p.s, "SELECT count(*) || ',' || sum(a) FROM big", "1000008,499999499992");
+}
+
 test "Deletes and updates survive a restart without a checkpoint (delete-and-update)" {
     var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
     defer t.tmp.cleanup();

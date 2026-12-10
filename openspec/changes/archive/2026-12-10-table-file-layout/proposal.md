@@ -67,6 +67,8 @@ None.
 - `src/parquet/writer.zig`: writer options (codec, dictionary),
   dictionary pages, `RLE_DICTIONARY` data pages, the hybrid encoder for
   any bit width.
+- `src/parquet/levels.zig`: bit-packed groups unpacked eight at a time
+  (measured in design.md).
 - `src/storage/tables.zig`: table files with the new options;
   compaction of the newest small files.
 - `src/iceberg/table.zig`: manifests without live entries are dropped.

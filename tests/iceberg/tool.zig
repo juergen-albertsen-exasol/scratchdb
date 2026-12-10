@@ -194,7 +194,7 @@ const Tool = struct {
         defer out.abort();
         const specs = try t.a.alloc(scratchdb.parquet.writer.ColumnSpec, columns.len);
         for (specs, columns) |*s, c| s.* = .{ .name = c.name, .type = c.type.writeType(), .field_id = c.id };
-        var w = scratchdb.parquet.Writer.init(t.gpa, out.writer(), specs, "scratchdb " ++ scratchdb.version) catch |err| return t.writeFailed(&out, err);
+        var w = scratchdb.parquet.Writer.init(t.gpa, out.writer(), specs, "scratchdb " ++ scratchdb.version, .{}) catch |err| return t.writeFailed(&out, err);
         defer w.deinit();
         for (r.batches) |*batch| {
             var start: u32 = 0;

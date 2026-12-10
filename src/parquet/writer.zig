@@ -1,7 +1,10 @@
 //! The Parquet writer (design D5 of copy-to): one file of row groups of at
 //! most `row_group_rows` rows, every column `OPTIONAL`, data pages v1 with
-//! `PLAIN` values and RLE/bit-packed definition levels, Snappy-compressed,
-//! with min/max and null-count statistics per column chunk. It knows
+//! RLE/bit-packed definition levels, with min/max and null-count
+//! statistics per column chunk. `Options` choose the codec (Snappy or
+//! `LZ4_RAW`) and whether chunks are dictionary encoded (design D2 of
+//! table-file-layout: `RLE_DICTIONARY` pages after a `PLAIN` dictionary
+//! page, falling back to `PLAIN` pages); without, values are `PLAIN`. It knows
 //! nothing of vectors: the caller appends values column by column, then
 //! calls `endRows`. A row group is buffered (compressed) until it is
 //! complete; `finish` writes the footer.
@@ -9,6 +12,7 @@ const std = @import("std");
 const metadata = @import("metadata.zig");
 const thrift = @import("thrift.zig");
 const snappy = @import("snappy.zig");
+const lz4 = @import("lz4.zig");
 
 pub const Error = std.Io.Writer.Error || error{OutOfMemory};
 
@@ -18,6 +22,28 @@ pub const row_group_rows: u32 = 122_880;
 pub const page_bytes: usize = 1 << 20;
 /// String bounds longer than this are left out of the statistics.
 pub const max_bound_bytes: usize = 64;
+/// A chunk's dictionary holds at most this many bytes of `PLAIN` values
+/// (parquet-mr's and Arrow's default dictionary page limit).
+pub const dictionary_bytes: usize = 1 << 20;
+
+pub const Codec = enum {
+    snappy,
+    lz4_raw,
+
+    fn parquetCodec(c: Codec) metadata.Codec {
+        return switch (c) {
+            .snappy => .snappy,
+            .lz4_raw => .lz4_raw,
+        };
+    }
+};
+
+/// How a file is written: `COPY TO` uses the defaults, table files
+/// `LZ4_RAW` with dictionaries (design D7 of table-file-layout).
+pub const Options = struct {
+    codec: Codec = .snappy,
+    dictionary: bool = false,
+};
 
 /// What a column holds, which fixes its physical type and annotations.
 pub const WriteType = union(enum) {
@@ -177,12 +203,55 @@ const Stats = struct {
     }
 };
 
+/// The dictionary of a column chunk (design D2 of table-file-layout).
+const Dictionary = struct {
+    /// Whether values go into the dictionary; false for booleans, without
+    /// the option, and once the chunk fell back to `PLAIN` pages.
+    active: bool,
+    /// Whether the chunk's first page is still open: its values are kept
+    /// in `PLAIN` form too, to choose its encoding when it closes.
+    first_page: bool = true,
+    /// Whether a page of the chunk is dictionary encoded, so the chunk
+    /// needs its dictionary page.
+    used: bool = false,
+    /// Each value's `PLAIN` bytes (keys in `keys`) and its index.
+    map: std.StringHashMapUnmanaged(u32) = .empty,
+    keys: std.heap.ArenaAllocator,
+    /// The entries in `PLAIN` form, in index order.
+    bytes: std.ArrayList(u8) = .empty,
+    count: u32 = 0,
+    /// The current page's indexes, one per non-NULL value.
+    indexes: std.ArrayList(u32) = .empty,
+
+    fn reset(d: *Dictionary, active: bool) void {
+        d.active = active;
+        d.first_page = true;
+        d.used = false;
+        d.map.clearRetainingCapacity();
+        _ = d.keys.reset(.retain_capacity);
+        d.bytes.clearRetainingCapacity();
+        d.count = 0;
+        d.indexes.clearRetainingCapacity();
+    }
+
+    fn deinit(d: *Dictionary, gpa: std.mem.Allocator) void {
+        d.map.deinit(gpa);
+        d.keys.deinit();
+        d.bytes.deinit(gpa);
+        d.indexes.deinit(gpa);
+    }
+};
+
 const Column = struct {
     spec: ColumnSpec,
     /// The current page: one definition level per row, and the values in
-    /// `PLAIN` form (booleans one byte each, packed when the page ends).
+    /// `PLAIN` form (booleans one byte each, packed when the page ends),
+    /// unless the dictionary takes them (then only on the first page).
     levels: std.ArrayList(u8) = .empty,
     values: std.ArrayList(u8) = .empty,
+    /// The current page's values in `PLAIN` bytes, whatever the encoding.
+    page_plain: usize = 0,
+    dict: Dictionary,
     /// Finished pages of the current row group: headers and compressed
     /// bodies.
     pages: std.ArrayList(u8) = .empty,
@@ -198,6 +267,7 @@ const Column = struct {
     file_stats: Stats = .{},
 
     fn deinit(c: *Column, gpa: std.mem.Allocator) void {
+        c.dict.deinit(gpa);
         c.levels.deinit(gpa);
         c.values.deinit(gpa);
         c.pages.deinit(gpa);
@@ -211,6 +281,7 @@ pub const Writer = struct {
     out: *std.Io.Writer,
     columns: []Column,
     created_by: []const u8,
+    options: Options,
     /// Bytes written to `out` so far.
     pos: u64 = 0,
     /// Rows of the current row group, and of the file.
@@ -222,13 +293,15 @@ pub const Writer = struct {
     /// Scratch buffers for page bodies.
     body: std.ArrayList(u8) = .empty,
     packed_body: std.ArrayList(u8) = .empty,
+    /// A string value's `PLAIN` bytes, as a dictionary key.
+    key: std.ArrayList(u8) = .empty,
 
     /// Writes the magic bytes; `columns` and `created_by` must outlive the
     /// writer.
-    pub fn init(gpa: std.mem.Allocator, out: *std.Io.Writer, specs: []const ColumnSpec, created_by: []const u8) Error!Writer {
+    pub fn init(gpa: std.mem.Allocator, out: *std.Io.Writer, specs: []const ColumnSpec, created_by: []const u8, options: Options) Error!Writer {
         const columns = try gpa.alloc(Column, specs.len);
-        for (columns, specs) |*c, s| c.* = .{ .spec = s };
-        var w: Writer = .{ .gpa = gpa, .out = out, .columns = columns, .created_by = created_by };
+        for (columns, specs) |*c, s| c.* = .{ .spec = s, .dict = .{ .active = dictionaryFor(options, s.type), .keys = .init(gpa) } };
+        var w: Writer = .{ .gpa = gpa, .out = out, .columns = columns, .created_by = created_by, .options = options };
         errdefer w.deinit();
         try w.write("PAR1");
         return w;
@@ -240,6 +313,7 @@ pub const Writer = struct {
         w.row_groups.deinit(w.gpa);
         w.body.deinit(w.gpa);
         w.packed_body.deinit(w.gpa);
+        w.key.deinit(w.gpa);
     }
 
     fn write(w: *Writer, bytes: []const u8) Error!void {
@@ -281,9 +355,35 @@ pub const Writer = struct {
         c.stats.null_count += 1;
     }
 
+    /// A non-NULL value in `PLAIN` form: into the dictionary while it is
+    /// active, which it leaves when the value would grow it beyond
+    /// `dictionary_bytes` (the page so far closes first).
     fn present(w: *Writer, c: *Column, bytes: []const u8) Error!void {
-        try c.levels.append(w.gpa, 1);
-        try c.values.appendSlice(w.gpa, bytes);
+        const gpa = w.gpa;
+        if (c.dict.active) dict: {
+            const d = &c.dict;
+            const index = d.map.get(bytes) orelse blk: {
+                if (d.bytes.items.len + bytes.len > dictionary_bytes) {
+                    try w.closePage(c);
+                    d.active = false;
+                    break :dict;
+                }
+                try d.map.ensureUnusedCapacity(gpa, 1);
+                try d.bytes.appendSlice(gpa, bytes);
+                const key = try d.keys.allocator().dupe(u8, bytes);
+                d.map.putAssumeCapacity(key, d.count);
+                d.count += 1;
+                break :blk d.count - 1;
+            };
+            try d.indexes.append(gpa, index);
+            try c.levels.append(gpa, 1);
+            c.page_plain += bytes.len;
+            if (d.first_page) try c.values.appendSlice(gpa, bytes);
+            return;
+        }
+        try c.levels.append(gpa, 1);
+        try c.values.appendSlice(gpa, bytes);
+        c.page_plain += bytes.len;
     }
 
     pub fn appendBool(w: *Writer, col: usize, v: bool) Error!void {
@@ -335,9 +435,17 @@ pub const Writer = struct {
     pub fn appendBytes(w: *Writer, col: usize, v: []const u8) Error!void {
         const c = &w.columns[col];
         const len: u32 = @intCast(v.len);
-        try c.levels.append(w.gpa, 1);
-        try c.values.appendSlice(w.gpa, &std.mem.toBytes(std.mem.nativeToLittle(u32, len)));
-        try c.values.appendSlice(w.gpa, v);
+        if (c.dict.active) {
+            w.key.clearRetainingCapacity();
+            try w.key.appendSlice(w.gpa, &std.mem.toBytes(std.mem.nativeToLittle(u32, len)));
+            try w.key.appendSlice(w.gpa, v);
+            try w.present(c, w.key.items);
+        } else {
+            try c.levels.append(w.gpa, 1);
+            try c.values.appendSlice(w.gpa, &std.mem.toBytes(std.mem.nativeToLittle(u32, len)));
+            try c.values.appendSlice(w.gpa, v);
+            c.page_plain += 4 + v.len;
+        }
         try c.stats.bytes(w.gpa, v);
         try w.pageCheck(c);
     }
@@ -351,7 +459,7 @@ pub const Writer = struct {
     }
 
     fn pageCheck(w: *Writer, c: *Column) Error!void {
-        if (c.values.items.len >= page_bytes) try w.closePage(c);
+        if (c.page_plain >= page_bytes) try w.closePage(c);
     }
 
     /// Ends `n` rows, every column having got one value per row; a full
@@ -389,7 +497,10 @@ pub const Writer = struct {
     }
 
     /// Encodes the current page of `c` (levels, values), compresses it and
-    /// appends it with its header to the chunk's pages.
+    /// appends it with its header to the chunk's pages. The chunk's first
+    /// page keeps its dictionary only if the dictionary and the indexes
+    /// take fewer bytes than the `PLAIN` values (design D2 of
+    /// table-file-layout).
     fn closePage(w: *Writer, c: *Column) Error!void {
         const count = c.levels.items.len;
         if (count == 0) return;
@@ -399,7 +510,26 @@ pub const Writer = struct {
         try encodeLevels(gpa, &w.body, c.levels.items);
         const levels_len: u32 = @intCast(w.body.items.len - 4);
         std.mem.writeInt(u32, w.body.items[0..4], levels_len, .little);
-        if (c.spec.type == .boolean) {
+        const d = &c.dict;
+        var encoding: metadata.Encoding = .plain;
+        if (d.active) {
+            const values_start = w.body.items.len;
+            const width = bitWidth(d.count);
+            try w.body.append(gpa, width);
+            try encodeHybrid(gpa, &w.body, d.indexes.items, width);
+            const first = d.first_page;
+            d.first_page = false;
+            if (first and d.bytes.items.len + (w.body.items.len - values_start) >= c.values.items.len) {
+                // The dictionary saves nothing: `PLAIN` pages for the chunk.
+                w.body.shrinkRetainingCapacity(values_start);
+                d.reset(false);
+                try w.body.appendSlice(gpa, c.values.items);
+            } else {
+                d.used = true;
+                encoding = .rle_dictionary;
+            }
+            d.indexes.clearRetainingCapacity();
+        } else if (c.spec.type == .boolean) {
             // Bit-packed, least significant bit first.
             const vals = c.values.items;
             var i: usize = 0;
@@ -412,8 +542,7 @@ pub const Writer = struct {
             try w.body.appendSlice(gpa, c.values.items);
         }
         const body = w.body.items;
-        try w.packed_body.resize(gpa, snappy.maxEncodedLen(body.len));
-        const compressed = w.packed_body.items[0..snappy.encode(w.packed_body.items, body)];
+        const compressed = try w.compress(body);
 
         var header: std.ArrayList(u8) = .empty;
         defer header.deinit(gpa);
@@ -424,7 +553,7 @@ pub const Writer = struct {
         try t.fieldI32(3, @intCast(compressed.len));
         try t.fieldStruct(5);
         try t.fieldI32(1, @intCast(count));
-        try t.fieldI32(2, @backingInt(metadata.Encoding.plain));
+        try t.fieldI32(2, @backingInt(encoding));
         try t.fieldI32(3, @backingInt(metadata.Encoding.rle));
         try t.fieldI32(4, @backingInt(metadata.Encoding.rle));
         try t.endStruct();
@@ -437,6 +566,42 @@ pub const Writer = struct {
         c.num_values += @intCast(count);
         c.levels.clearRetainingCapacity();
         c.values.clearRetainingCapacity();
+        c.page_plain = 0;
+    }
+
+    /// `body` compressed with the file's codec, in `packed_body`.
+    fn compress(w: *Writer, body: []const u8) Error![]const u8 {
+        switch (w.options.codec) {
+            .snappy => {
+                try w.packed_body.resize(w.gpa, snappy.maxEncodedLen(body.len));
+                return w.packed_body.items[0..snappy.encode(w.packed_body.items, body)];
+            },
+            .lz4_raw => {
+                try w.packed_body.resize(w.gpa, lz4.maxEncodedLen(body.len));
+                return w.packed_body.items[0..lz4.encode(w.packed_body.items, body)];
+            },
+        }
+    }
+
+    /// The dictionary page of `c`'s chunk, header and compressed body;
+    /// returns its bytes (header included), uncompressed and compressed.
+    fn dictionaryPage(w: *Writer, c: *Column, out: *std.ArrayList(u8)) Error!struct { i64, i64 } {
+        const gpa = w.gpa;
+        const body = c.dict.bytes.items;
+        const compressed = try w.compress(body);
+        var t: thrift.Writer = .init(gpa, out);
+        t.beginStruct();
+        try t.fieldI32(1, @backingInt(metadata.PageType.dictionary_page));
+        try t.fieldI32(2, @intCast(body.len));
+        try t.fieldI32(3, @intCast(compressed.len));
+        try t.fieldStruct(7);
+        try t.fieldI32(1, @intCast(c.dict.count));
+        try t.fieldI32(2, @backingInt(metadata.Encoding.plain));
+        try t.endStruct();
+        try t.endStruct();
+        const header_len = out.items.len;
+        try out.appendSlice(gpa, compressed);
+        return .{ @intCast(header_len + body.len), @intCast(out.items.len) };
     }
 
     /// Writes every column chunk of the current row group and records the
@@ -449,9 +614,20 @@ pub const Writer = struct {
         var total_uncompressed: i64 = 0;
         var total_compressed: i64 = 0;
         const group_start = w.pos;
+        var dict_page: std.ArrayList(u8) = .empty;
+        defer dict_page.deinit(gpa);
         for (w.columns) |*c| {
             try w.closePage(c);
             const offset: i64 = @intCast(w.pos);
+            const used = c.dict.used;
+            if (used) {
+                dict_page.clearRetainingCapacity();
+                const sizes = try w.dictionaryPage(c, &dict_page);
+                try w.write(dict_page.items);
+                c.uncompressed += sizes[0];
+                c.compressed += sizes[1];
+            }
+            const data_offset: i64 = @intCast(w.pos);
             try w.write(c.pages.items);
             total_uncompressed += c.uncompressed;
             total_compressed += c.compressed;
@@ -460,16 +636,18 @@ pub const Writer = struct {
             try t.fieldI64(2, offset);
             try t.fieldStruct(3);
             try t.fieldI32(1, @backingInt(c.spec.type.physical()));
-            try t.fieldList(2, .i32, 2);
+            try t.fieldList(2, .i32, if (used) 3 else 2);
             try t.listI32(@backingInt(metadata.Encoding.plain));
             try t.listI32(@backingInt(metadata.Encoding.rle));
+            if (used) try t.listI32(@backingInt(metadata.Encoding.rle_dictionary));
             try t.fieldList(3, .binary, 1);
             try t.binary(c.spec.name);
-            try t.fieldI32(4, @backingInt(metadata.Codec.snappy));
+            try t.fieldI32(4, @backingInt(w.options.codec.parquetCodec()));
             try t.fieldI64(5, c.num_values);
             try t.fieldI64(6, c.uncompressed);
             try t.fieldI64(7, c.compressed);
-            try t.fieldI64(9, offset);
+            try t.fieldI64(9, data_offset);
+            if (used) try t.fieldI64(11, offset);
             try t.fieldStruct(12);
             try t.fieldI64(3, c.stats.null_count);
             if (c.stats.has) try writeBounds(&t, c);
@@ -484,6 +662,7 @@ pub const Writer = struct {
             c.compressed = 0;
             c.num_values = 0;
             c.stats.reset();
+            c.dict.reset(dictionaryFor(w.options, c.spec.type));
         }
         try t.fieldI64(2, total_uncompressed);
         try t.fieldI64(3, w.group_rows);
@@ -631,6 +810,71 @@ fn emptyLogical(t: *thrift.Writer, id: i16) Error!void {
     try t.endStruct();
 }
 
+fn dictionaryFor(options: Options, t: WriteType) bool {
+    return options.dictionary and t != .boolean;
+}
+
+/// The bit width of indexes below `count`, at least 1.
+fn bitWidth(count: u32) u8 {
+    if (count <= 2) return 1;
+    return @intCast(32 - @clz(count - 1));
+}
+
+/// `values` of `width` bits (1 to 32) in the RLE/bit-packed hybrid: a run
+/// of at least 8 equal values that starts at a group boundary is an RLE
+/// run (the value in `ceil(width / 8)` bytes), everything else bit-packed
+/// groups of 8 (the last one padded with zeros).
+pub fn encodeHybrid(gpa: std.mem.Allocator, out: *std.ArrayList(u8), values: []const u32, width: u8) error{OutOfMemory}!void {
+    std.debug.assert(width >= 1 and width <= 32);
+    var pending: usize = 0;
+    var i: usize = 0;
+    while (i < values.len) {
+        if ((i - pending) % 8 == 0) {
+            var run: usize = 1;
+            while (i + run < values.len and values[i + run] == values[i]) run += 1;
+            if (run >= 8) {
+                try packGroups(gpa, out, values[pending..i], width);
+                try varint(gpa, out, run << 1);
+                var v = values[i];
+                for (0..(width + 7) / 8) |_| {
+                    try out.append(gpa, @truncate(v));
+                    v >>= 8;
+                }
+                i += run;
+                pending = i;
+                continue;
+            }
+            // No run here: the whole group goes bit-packed.
+            i += @min(8, values.len - i);
+            continue;
+        }
+        i += 1;
+    }
+    try packGroups(gpa, out, values[pending..], width);
+}
+
+fn packGroups(gpa: std.mem.Allocator, out: *std.ArrayList(u8), values: []const u32, width: u8) error{OutOfMemory}!void {
+    if (values.len == 0) return;
+    const groups = (values.len + 7) / 8;
+    try varint(gpa, out, groups << 1 | 1);
+    const bytes = try out.addManyAsSlice(gpa, groups * width);
+    @memset(bytes, 0);
+    var acc: u64 = 0;
+    var bits: u6 = 0;
+    var at: usize = 0;
+    for (0..groups * 8) |k| {
+        const v: u64 = if (k < values.len) values[k] else 0;
+        acc |= v << bits;
+        bits += @intCast(width);
+        while (bits >= 8) {
+            bytes[at] = @truncate(acc);
+            at += 1;
+            acc >>= 8;
+            bits -= 8;
+        }
+    }
+}
+
 /// Definition levels of bit width 1 in the RLE/bit-packed hybrid: a run of
 /// at least 8 equal levels that starts at a group boundary is an RLE run,
 /// everything else bit-packed groups of 8 (the last one padded).
@@ -681,9 +925,13 @@ const types = @import("../types.zig");
 
 /// Writes a file with `specs` through `fill`, then opens it.
 fn roundTrip(t: *file.TestFile, specs: []const ColumnSpec, fill: *const fn (w: *Writer) Error!void) !void {
+    try roundTripWith(t, specs, fill, .{});
+}
+
+fn roundTripWith(t: *file.TestFile, specs: []const ColumnSpec, fill: *const fn (w: *Writer) Error!void, options: Options) !void {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var w: Writer = try .init(testing.allocator, &out.writer, specs, "scratchdb test");
+    var w: Writer = try .init(testing.allocator, &out.writer, specs, "scratchdb test", options);
     defer w.deinit();
     try fill(&w);
     try w.finish();
@@ -886,7 +1134,7 @@ test "field ids and the file's summary over several row groups" {
         .{ .name = "n", .type = .int64, .field_id = 7 },
         .{ .name = "s", .type = .string, .field_id = 8 },
     };
-    var w: Writer = try .init(testing.allocator, &out.writer, &specs, "scratchdb test");
+    var w: Writer = try .init(testing.allocator, &out.writer, &specs, "scratchdb test", .{});
     defer w.deinit();
     try fillMany(&w);
     try w.finish();
@@ -917,7 +1165,7 @@ test "field ids and the file's summary over several row groups" {
 test "a string bound summary spans row groups" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var w: Writer = try .init(testing.allocator, &out.writer, &.{.{ .name = "s", .type = .string }}, "scratchdb test");
+    var w: Writer = try .init(testing.allocator, &out.writer, &.{.{ .name = "s", .type = .string }}, "scratchdb test", .{});
     defer w.deinit();
     const words = [_][]const u8{ "m", "b", "z", "k" };
     var row: usize = 0;
@@ -957,4 +1205,184 @@ test "definition levels: RLE runs and bit-packed groups" {
     const mixed = [_]u8{ 1, 0, 1, 0, 1, 0, 1, 0 } ++ @as([10]u8, @splat(0));
     try encodeLevels(testing.allocator, &out, &mixed);
     try testing.expectEqualSlices(u8, &.{ 0x03, 0b01010101, 20, 0 }, out.items);
+}
+
+/// What a column chunk's pages are, for tests: the dictionary page's
+/// number of entries (null without one) and each data page's encoding.
+pub const ChunkPages = struct {
+    dictionary: ?i32,
+    encodings: []const metadata.Encoding,
+};
+
+/// Walks the pages of `chunk` in the file `bytes` (allocating from `a`,
+/// an arena). For tests of files the writer wrote.
+pub fn chunkPages(a: std.mem.Allocator, bytes: []const u8, chunk: metadata.ColumnChunk) !ChunkPages {
+    var pos: usize = @intCast(chunk.dictionary_page_offset orelse chunk.data_page_offset);
+    const end = pos + @as(usize, @intCast(chunk.total_compressed_size));
+    var dictionary: ?i32 = null;
+    var encodings: std.ArrayList(metadata.Encoding) = .empty;
+    while (pos < end) {
+        var r: thrift.Reader = .init(bytes[pos..end]);
+        const h = try metadata.decodePageHeader(&r);
+        pos += r.pos + @as(usize, @intCast(h.compressed_page_size));
+        if (h.dictionary_page) |dp| dictionary = dp.num_values;
+        if (h.data_page) |dp| try encodings.append(a, dp.encoding);
+    }
+    return .{ .dictionary = dictionary, .encodings = encodings.items };
+}
+
+const levels_mod = @import("levels.zig");
+
+test "the hybrid encoding reads back at every bit width (table-file-layout)" {
+    var prng = std.Random.DefaultPrng.init(7);
+    const rand = prng.random();
+    var values: [1000]u32 = undefined;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    for (1..33) |w| {
+        const width: u8 = @intCast(w);
+        const max: u64 = (@as(u64, 1) << @intCast(w)) - 1;
+        // Runs of random length, some of them long enough for RLE runs.
+        var i: usize = 0;
+        while (i < values.len) {
+            const v: u32 = @intCast(rand.uintAtMost(u64, max));
+            const run = @min(values.len - i, rand.uintAtMost(usize, 20) + 1);
+            @memset(values[i..][0..run], v);
+            i += run;
+        }
+        for (&[_]usize{ 0, 1, 7, 8, 9, 1000 }) |n| {
+            out.clearRetainingCapacity();
+            try encodeHybrid(testing.allocator, &out, values[0..n], width);
+            var d: levels_mod.Decoder = try .init(out.items, @intCast(width));
+            for (values[0..n]) |v| try testing.expectEqual(v, try d.next());
+        }
+    }
+    // 20 equal values: one RLE run, the value in one byte.
+    out.clearRetainingCapacity();
+    try encodeHybrid(testing.allocator, &out, &(@as([20]u32, @splat(5))), 3);
+    try testing.expectEqualSlices(u8, &.{ 40, 5 }, out.items);
+}
+
+const dict_options: Options = .{ .codec = .lz4_raw, .dictionary = true };
+
+fn fillDictionary(w: *Writer) Error!void {
+    // 3,000 rows: few distinct strings and ints (dictionary), unique
+    // ints (no dictionary), booleans (never), NULLs everywhere.
+    var buf: [32]u8 = undefined;
+    for (0..3000) |i| {
+        if (i % 10 == 0) {
+            for (0..4) |c| try w.appendNull(c);
+        } else {
+            try w.appendBytes(0, std.fmt.bufPrint(&buf, "status {d}", .{i % 4}) catch unreachable);
+            try w.appendI64(1, @intCast(i % 3));
+            try w.appendI64(2, @intCast(i));
+            try w.appendBool(3, i % 2 == 0);
+        }
+        try w.endRows(1);
+    }
+}
+
+test "dictionary chunks read back; unique values fall back after the first page (table-file-layout)" {
+    var t: file.TestFile = undefined;
+    try roundTripWith(&t, &.{ .{ .name = "s", .type = .string }, .{ .name = "k", .type = .int64 }, .{ .name = "id", .type = .int64 }, .{ .name = "b", .type = .boolean } }, fillDictionary, dict_options);
+    defer freeRoundTrip(&t);
+    const a = t.arena_state.allocator();
+    const rg = t.file.row_groups[0];
+    for (rg.columns) |c| try testing.expectEqual(metadata.Codec.lz4_raw, c.codec);
+    const s = try chunkPages(a, t.bytes, rg.columns[0]);
+    try testing.expectEqual(4, s.dictionary.?);
+    try testing.expectEqualSlices(metadata.Encoding, &.{.rle_dictionary}, s.encodings);
+    try testing.expectEqual(3, (try chunkPages(a, t.bytes, rg.columns[1])).dictionary.?);
+    const id = try chunkPages(a, t.bytes, rg.columns[2]);
+    try testing.expectEqual(null, id.dictionary);
+    try testing.expectEqualSlices(metadata.Encoding, &.{.plain}, id.encodings);
+    try testing.expectEqual(null, (try chunkPages(a, t.bytes, rg.columns[3])).dictionary);
+    const sv = try t.readAll(0, 777);
+    const kv = try t.readAll(1, 500);
+    const iv = try t.readAll(2, 2048);
+    const bv = try t.readAll(3, 100);
+    for (0..3000) |i| {
+        try testing.expectEqual(i % 10 != 0, sv.valid[i]);
+        if (i % 10 == 0) continue;
+        var buf: [32]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "status {d}", .{i % 4}), sv.out.data.string[i].slice());
+        try testing.expectEqual(@as(i64, @intCast(i % 3)), kv.out.data.i64[i]);
+        try testing.expectEqual(@as(i64, @intCast(i)), iv.out.data.i64[i]);
+        try testing.expectEqual(@intFromBool(i % 2 == 0), bv.out.data.boolean[i]);
+    }
+}
+
+const x50 = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+
+fn fillGrowing(w: *Writer) Error!void {
+    // 50,000 strings of about 55 bytes, each twice in a row: the first
+    // page halves its size through the dictionary, which then grows
+    // beyond `dictionary_bytes`.
+    var buf: [64]u8 = undefined;
+    for (0..50_000) |i| {
+        try w.appendBytes(0, std.fmt.bufPrint(&buf, "{s}{d}", .{ x50, i - i % 2 }) catch unreachable);
+        try w.endRows(1);
+    }
+}
+
+test "a dictionary beyond 1 MiB falls back to PLAIN pages (table-file-layout)" {
+    var t: file.TestFile = undefined;
+    try roundTripWith(&t, &.{.{ .name = "s", .type = .string }}, fillGrowing, dict_options);
+    defer freeRoundTrip(&t);
+    const a = t.arena_state.allocator();
+    const pages = try chunkPages(a, t.bytes, t.file.row_groups[0].columns[0]);
+    try testing.expect(pages.dictionary.? > 10_000 and pages.dictionary.? < 25_000);
+    try testing.expectEqual(metadata.Encoding.rle_dictionary, pages.encodings[0]);
+    try testing.expectEqual(metadata.Encoding.plain, pages.encodings[pages.encodings.len - 1]);
+    const s = try t.readAll(0, 2048);
+    var buf: [64]u8 = undefined;
+    for (s.out.data.string, 0..) |v, i| {
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "{s}{d}", .{ x50, i - i % 2 }), v.slice());
+    }
+}
+
+const test_floats = [_]f64{ 0.0, -0.0, std.math.nan(f64), 0.0, -0.0, std.math.nan(f64), 1.5, 1.5, 1.5, 1.5 };
+
+fn fillNullsAndFloats(w: *Writer) Error!void {
+    // A column of NULLs only; floats whose bits differ though they
+    // compare equal (or never do): 0.0 and -0.0, NaN.
+    for (0..1000) |i| {
+        try w.appendNull(0);
+        try w.appendF64(1, test_floats[i % test_floats.len]);
+        try w.endRows(1);
+    }
+}
+
+test "a column of NULLs and floats by their bits (table-file-layout)" {
+    var t: file.TestFile = undefined;
+    try roundTripWith(&t, &.{ .{ .name = "n", .type = .int32 }, .{ .name = "f", .type = .double } }, fillNullsAndFloats, dict_options);
+    defer freeRoundTrip(&t);
+    const a = t.arena_state.allocator();
+    const rg = t.file.row_groups[0];
+    try testing.expectEqual(null, (try chunkPages(a, t.bytes, rg.columns[0])).dictionary);
+    try testing.expectEqual(4, (try chunkPages(a, t.bytes, rg.columns[1])).dictionary.?);
+    const n = try t.readAll(0, 2048);
+    for (n.valid) |v| try testing.expect(!v);
+    const f = try t.readAll(1, 333);
+    for (f.out.data.f64, 0..) |v, i| {
+        const e = test_floats[i % test_floats.len];
+        if (std.math.isNan(e)) {
+            try testing.expect(std.math.isNan(v));
+        } else {
+            try testing.expectEqual(@as(u64, @bitCast(e)), @as(u64, @bitCast(v)));
+        }
+    }
+}
+
+test "COPY TO's defaults: Snappy and PLAIN (table-file-layout D7)" {
+    var t: file.TestFile = undefined;
+    try roundTrip(&t, &.{ .{ .name = "s", .type = .string }, .{ .name = "k", .type = .int64 }, .{ .name = "id", .type = .int64 }, .{ .name = "b", .type = .boolean } }, fillDictionary);
+    defer freeRoundTrip(&t);
+    const a = t.arena_state.allocator();
+    for (t.file.row_groups[0].columns) |c| {
+        try testing.expectEqual(metadata.Codec.snappy, c.codec);
+        const pages = try chunkPages(a, t.bytes, c);
+        try testing.expectEqual(null, pages.dictionary);
+        for (pages.encodings) |e| try testing.expectEqual(metadata.Encoding.plain, e);
+    }
 }

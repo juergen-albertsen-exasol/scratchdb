@@ -33,7 +33,7 @@ pub fn run(gpa: std.mem.Allocator, env: pipeline.Env, cp: *const CopyPlan, out: 
             const specs = try gpa.alloc(parquet.writer.ColumnSpec, columns.len);
             defer gpa.free(specs);
             for (specs, columns) |*s, c| s.* = .{ .name = c.name, .type = writeType(c.type) };
-            sink.parquet = parquet.Writer.init(gpa, out.writer(), specs, "scratchdb version " ++ build_options.version) catch |err| return sink.fail(err);
+            sink.parquet = parquet.Writer.init(gpa, out.writer(), specs, "scratchdb version " ++ build_options.version, .{}) catch |err| return sink.fail(err);
         },
         .csv => if (cp.header) {
             const w = out.writer();

@@ -121,7 +121,7 @@ flowchart TD
 |---|---|---|
 | `types` | SQL types and their physical layout, the type registry (names, aliases, types added at runtime; owned by the `Database`), interned list types (`ListTypes`, owned by the `Database`), decimal arithmetic, calendar math and date/time text (`datetime.zig`), intervals (`interval.zig`), time zones (`timezone.zig`: the TZif reader, POSIX footer rules, local ↔ UTC conversion, the zone cache a `Database` owns), Unicode simple case mapping (`case.zig` over the generated `unicode_case.zig`), tolerant UTF-8 stepping (`utf8.zig`), the `LIKE` matcher (`like.zig`), regular expressions (`regex.zig`: parser, compiler, Pike VM, `SIMILAR TO` translation) and the string functions (`strings.zig`), casts, value text, CSV fields and JSON strings (`text_formats.zig`), the TOML of config files (`toml.zig`), `Diagnostic` and error categories | everything else (imports `std` only; it reads zone files through `std.Io`) |
 | `sql` | Tokens with byte spans, splitting scripts at `;`, the AST, the recursive-descent parser (Pratt for expressions) | types, files, execution (imports `std` only) |
-| `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (own LZ4 block and Brotli decoders among them; Brotli's static dictionary embedded compressed, unpacked once per `Database`), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values); writing Parquet (`writer.zig`: `PLAIN` pages, definition levels, statistics, footer through a Thrift compact writer, our own Snappy encoder) | vectors, plans, SQL |
+| `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (own LZ4 block and Brotli decoders among them; Brotli's static dictionary embedded compressed, unpacked once per `Database`), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values); writing Parquet (`writer.zig`: `PLAIN` pages, or dictionary pages and `RLE_DICTIONARY` pages with a fallback to `PLAIN`, definition levels and the RLE/bit-packed hybrid, statistics, footer through a Thrift compact writer, our own Snappy and LZ4 block encoders) | vectors, plans, SQL |
 | `fs` | Opening files, reading byte ranges, expanding glob patterns, writing a file atomically (`output.zig`: checks, a temporary file, moved into place), the free disk space of a file system (`disk_space.zig`: `fstatfs` on Linux and macOS, the only platform code there) | Parquet, SQL; the seam for object storage (step 24) and the byte cache (step 14) |
 | `iceberg` | Iceberg tables in a directory (step 10.1, table format spike; since step 10.2.2.2 the tables of checkpoints, through `storage`): Avro object container files (`avro.zig`: schemas, a decoder bounded by its input, a writer), the table schema with field ids and bounds in Iceberg's binary form (`schema.zig`), manifests and manifest lists of format version 2 (`manifest.zig`), and opening and committing a table (`table.zig`: the newest `v<N>.metadata.json`, copy-on-write removal of data files, the next metadata file created only if absent, retried on the newest version when it still applies, else a `conflict`; checkpoints commit without retry, with table properties and extra summary fields; paths under the location the metadata names are relocated to where the table was opened, so a moved directory still reads). Also driven by the test tool `tests/iceberg/tool.zig` in `zig build conformance -- iceberg` | SQL, plans, vectors (data files are written by the caller with the Parquet writer) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
@@ -554,6 +554,14 @@ temporary file. Readers see the old file or the new one, never a part.
 The file is outside the transaction: `ROLLBACK` does not remove it. The same writer writes the data files of checkpoints and of the Iceberg
 spike (`iceberg`): with each column's Iceberg `field_id` in the schema, and its
 per-file summary (values, NULLs, bytes, bounds) feeding the manifest.
+`writer.Options` choose the codec and dictionaries: `COPY TO` and the
+spike write Snappy and `PLAIN`; table files are `LZ4_RAW` and dictionary
+encoded (step 14.3). A dictionary chunk keeps a hash map of each value's
+`PLAIN` bytes to its index; data pages hold the indexes in the hybrid
+encoding, and the dictionary page is written before them when the row
+group ends. A chunk falls back to `PLAIN` pages when its dictionary would
+pass 1 MiB, and drops the dictionary when its first page shows it saves
+nothing (unique values).
 
 ## Tables
 
@@ -748,7 +756,11 @@ flowchart LR
   summary marked with the commit number (`scratchdb.commit`); a table
   that lost or changed rows keeps its data files up to the first one
   holding such a row and gets the rest as one new file (an `overwrite`
-  snapshot, or `delete` when nothing is left after the kept files); then
+  snapshot, or `delete` when nothing is left after the kept files). An
+  append that would leave eight small files (under 983,040 rows) at a
+  table's end merges them and the new rows into one file instead
+  (compaction, an `overwrite`); commits leave out manifests whose
+  entries are all deleted. Then
   `scratchdb.catalog` (JSON: commit number, next id, schemas, views,
   tables with columns, SQL types, defaults, keys, location, version and
   row count) replaces the old one atomically, and the log is truncated

@@ -35,6 +35,15 @@ pub const commit_field = "scratchdb.commit";
 pub const types_property = "scratchdb.sql-types";
 pub const id_property = "scratchdb.table-id";
 
+/// How table files are written (design D1, D2 of table-file-layout).
+pub const table_file_options: parquet.writer.Options = .{ .codec = .lz4_raw, .dictionary = true };
+
+/// A data file with fewer rows is small (eight row groups), and a run of
+/// this many small files at a table's end is merged into one (design D5
+/// of table-file-layout).
+pub const small_file_rows: u64 = 8 * parquet.writer.row_group_rows;
+pub const merged_files = 8;
+
 /// The Iceberg type a column of SQL type `t` is stored as (design D5).
 pub fn icebergType(t: SqlType) IceType {
     return switch (t) {
@@ -186,12 +195,7 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []c
     if (prev != null and unchanged < from) {
         // Keep the files that end within the unchanged rows, in the order
         // of their rows; replace the others.
-        const files = try a.dupe(iceberg.table.DataFile, ice.files);
-        std.sort.insertion(iceberg.table.DataFile, files, {}, struct {
-            fn lt(_: void, x: iceberg.table.DataFile, y: iceberg.table.DataFile) bool {
-                return x.sequence_number < y.sequence_number;
-            }
-        }.lt);
+        const files = try inRowOrder(a, ice.files);
         var start: u64 = 0;
         kept = 0;
         for (files) |f| {
@@ -204,7 +208,25 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []c
             try remove.append(a, f.location);
         }
         from = start;
-    } else if (version.rows <= from) return .{ .version = ice.version, .kept = kept, .path = null };
+    } else if (version.rows <= from) {
+        return .{ .version = ice.version, .kept = kept, .path = null };
+    } else if (prev != null) {
+        // Rows appended: with the new file, would the small files at the
+        // end be `merged_files`? Then they and the new rows become one.
+        const files = try inRowOrder(a, ice.files);
+        var tail: usize = 0;
+        var tail_rows: u64 = 0;
+        while (tail < files.len) : (tail += 1) {
+            const rows: u64 = @intCast(files[files.len - 1 - tail].record_count);
+            if (rows >= small_file_rows) break;
+            tail_rows += rows;
+        }
+        if (tail + 1 >= merged_files) {
+            for (files[files.len - tail ..]) |f| try remove.append(a, f.location);
+            kept = files.len - tail;
+            from -= tail_rows;
+        }
+    }
     const file: ?iceberg.table.NewFile = if (version.rows > from) try writeDataFile(gpa, io, a, &ice, t, version, from, d) else null;
     const summary = [_]iceberg.table.Property{.{ .key = commit_field, .value = try std.fmt.allocPrint(a, "{d}", .{commit}) }};
     const operation: iceberg.table.Operation = if (remove.items.len == 0) .append else if (file != null) .overwrite else .delete;
@@ -216,6 +238,17 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []c
         return err;
     };
     return .{ .version = ice.version, .kept = kept, .path = if (file) |f| try gpa.dupe(u8, f.path) else null };
+}
+
+/// `files` sorted by sequence number, which is the order of their rows.
+fn inRowOrder(a: std.mem.Allocator, files: []const iceberg.table.DataFile) error{OutOfMemory}![]iceberg.table.DataFile {
+    const sorted = try a.dupe(iceberg.table.DataFile, files);
+    std.sort.insertion(iceberg.table.DataFile, sorted, {}, struct {
+        fn lt(_: void, x: iceberg.table.DataFile, y: iceberg.table.DataFile) bool {
+            return x.sequence_number < y.sequence_number;
+        }
+    }.lt);
+    return sorted;
 }
 
 fn changedByOthers(d: *Diagnostic, name: []const u8, version: u32) Error {
@@ -230,7 +263,7 @@ fn writeDataFile(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, ice: 
     defer out.abort();
     const specs = try a.alloc(parquet.writer.ColumnSpec, t.columns.len);
     for (specs, t.columns, 0..) |*s, col, i| s.* = .{ .name = col.name, .type = icebergType(col.type).writeType(), .field_id = @intCast(i + 1) };
-    var w = parquet.Writer.init(gpa, out.writer(), specs, "scratchdb") catch |err| return writeFailed(out, err, d);
+    var w = parquet.Writer.init(gpa, out.writer(), specs, "scratchdb", table_file_options) catch |err| return writeFailed(out, err, d);
     defer w.deinit();
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
@@ -322,12 +355,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, root: []const u8, stored: Stored
     }
     const declared = try t.columnTypes(a);
     // In the order the files were added, which is the order of the rows.
-    const sorted = try a.dupe(iceberg.table.DataFile, ice.files);
-    std.sort.insertion(iceberg.table.DataFile, sorted, {}, struct {
-        fn lt(_: void, x: iceberg.table.DataFile, y: iceberg.table.DataFile) bool {
-            return x.sequence_number < y.sequence_number;
-        }
-    }.lt);
+    const sorted = try inRowOrder(a, ice.files);
     var files: std.ArrayList(*exec.stored.File) = .empty;
     defer {
         for (files.items) |f| f.release(gpa);
