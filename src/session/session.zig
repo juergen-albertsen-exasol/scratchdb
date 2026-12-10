@@ -1176,7 +1176,7 @@ fn upsertRows(tx: *Transaction, part: *Part, schema_id: u64, e: catalog.TableEnt
     defer added.release(gpa);
     const column_types = try t.columnTypes(gpa);
     defer gpa.free(column_types);
-    const v = try exec.table.rebase(gpa, rewritten, added, 0, column_types);
+    const v = try exec.table.rebase(gpa, rewritten, added, 0, column_types, d);
     defer v.release(gpa);
     try publishRewrite(tx, part, schema_id, t, v, t.keys.len > 0, env, d);
     return changed.rows + m.new_count;
@@ -1193,11 +1193,8 @@ fn publishRewrite(tx: *Transaction, part: *Part, schema_id: u64, t: *exec.table.
     defer if (own_indexes) for (indexes) |*index| index.deinit();
     if (rebuild) {
         indexes = try gpa.alloc(exec.hash.GroupTable, t.keys.len);
-        if (try exec.table.buildKeys(gpa, t, v, indexes)) |dup| {
-            const key = &t.keys[dup.key];
-            const columns = try d.arena.alloc(exec.vector.Vector, key.columns.len);
-            for (columns, key.columns) |*c, col| c.* = dup.segment.columns[col];
-            return exec.insert.duplicate(d, t, key, columns, dup.row, env.time_zone);
+        if (try exec.table.buildKeys(gpa, t, v, indexes, d)) |dup| {
+            return exec.insert.duplicateValues(d, t, &t.keys[dup.key], dup.values, env.time_zone);
         }
         own_indexes = true;
     }
@@ -2907,6 +2904,109 @@ fn tableFiles(a: std.mem.Allocator, t: *DataDir, sub: []const u8) ![]const u8 {
     });
 }
 
+test "A data file missing under a running database (persistence spec, Tables read from their files)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(true);
+    try expectOk(&p.s, "CREATE TABLE m AS SELECT 1 AS x");
+    try expectOk(&p.s, "CHECKPOINT");
+    const data = try std.fmt.allocPrint(a, "{s}/data", .{try tableSub(a, &t, "m")});
+    const name = try listing(a, &t, data);
+    try t.tmp.dir.deleteFile(testing.io, try std.fmt.allocPrint(a, "{s}/{s}", .{ data, name }));
+    try expectFailure(&p.s, "SELECT x FROM m", .io, name);
+    try expectText(&p.s, "SELECT 1", "1");
+}
+
+test "Stored rows: row groups pruned by a filter, read once by a rewrite (design D3, D4 of tables-from-files)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(true);
+    // Three row groups: 122,880 + 122,880 + 54,240 rows.
+    try expectOk(&p.s, "CREATE TABLE t AS SELECT generate_series AS x, generate_series::VARCHAR AS s FROM generate_series(0, 299999)");
+    try expectOk(&p.s, "CHECKPOINT");
+    exec.stored.test_groups_read = 0;
+    try expectText(&p.s, "SELECT count(*) FROM t WHERE x >= 250000", "50000");
+    try testing.expectEqual(1, exec.stored.test_groups_read);
+    exec.stored.test_groups_read = 0;
+    try expectText(&p.s, "SELECT count(*) FROM t WHERE x < 0", "0");
+    try testing.expectEqual(0, exec.stored.test_groups_read);
+    // Every segment changes: the scan reads each group once, and so does
+    // the rewrite's cursor, walking the segments in order.
+    exec.stored.test_groups_read = 0;
+    try expectOk(&p.s, "UPDATE t SET s = 'changed' WHERE x % 1000 = 7");
+    try testing.expectEqual(6, exec.stored.test_groups_read);
+    try expectText(&p.s, "SELECT count(*) FROM t WHERE s = 'changed'", "300");
+    try expectText(&p.s, "SELECT s FROM t WHERE x = 123456", "123456");
+    try expectOk(&p.s, "CHECKPOINT");
+    try expectText(&p.s, "SELECT count(*) || ' ' || sum(x) FROM t WHERE s <> 'changed'", "299700 44954997900");
+}
+
+test "A data file a transaction still reads (persistence spec, Cleanup of table files)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(true);
+    try expectOk(&p.s, "CREATE TABLE t (a INTEGER)");
+    try expectOk(&p.s, "INSERT INTO t VALUES (1)");
+    try expectOk(&p.s, "CHECKPOINT");
+    const data = try std.fmt.allocPrint(a, "{s}/data", .{try tableSub(a, &t, "t")});
+    const first = try listing(a, &t, data);
+    var reader = p.db.session();
+    defer reader.deinit();
+    try expectOk(&reader, "BEGIN");
+    try expectText(&reader, "SELECT a FROM t", "1");
+    for ([_][]const u8{ "DELETE FROM t", "INSERT INTO t VALUES (2)", "INSERT INTO t VALUES (3)" }) |change| {
+        try expectOk(&p.s, change);
+        try expectOk(&p.s, "CHECKPOINT");
+    }
+    // The first file is in no kept version any more, but still read.
+    try testing.expect(std.mem.indexOf(u8, try listing(a, &t, data), first) != null);
+    try expectText(&reader, "SELECT a FROM t", "1");
+    try expectOk(&reader, "COMMIT");
+    try expectOk(&p.s, "INSERT INTO t VALUES (4)");
+    try expectOk(&p.s, "CHECKPOINT");
+    try testing.expect(std.mem.indexOf(u8, try listing(a, &t, data), first) == null);
+    try expectText(&p.s, "SELECT sum(a) FROM t", "9");
+}
+
+test "The directory of a dropped table a transaction still reads (persistence spec, Cleanup of table files)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(true);
+    try expectOk(&p.s, "CREATE TABLE d (a INTEGER)");
+    try expectOk(&p.s, "INSERT INTO d VALUES (1)");
+    try expectOk(&p.s, "CHECKPOINT");
+    const sub = try tableSub(a, &t, "d");
+    var reader = p.db.session();
+    defer reader.deinit();
+    try expectOk(&reader, "BEGIN");
+    try expectText(&reader, "SELECT a FROM d", "1");
+    try expectOk(&p.s, "DROP TABLE d");
+    try expectOk(&p.s, "CHECKPOINT");
+    try testing.expectEqualStrings(std.fs.path.basename(sub), try listing(a, &t, "db/tables/public"));
+    try expectText(&reader, "SELECT a FROM d", "1");
+    try expectOk(&reader, "COMMIT");
+    // Nothing to write, but the directory goes.
+    try expectOk(&p.s, "CHECKPOINT");
+    try testing.expectError(error.FileNotFound, t.tmp.dir.openDir(testing.io, sub, .{}));
+}
+
 test "Old versions are removed (table-file-cleanup)" {
     var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
     defer t.tmp.cleanup();
@@ -3175,7 +3275,9 @@ test "Opening beyond the limit (memory-management spec)" {
     {
         var p: Phase = undefined;
         try p.open(&t);
-        defer p.close(false);
+        // No checkpoint: the rows come back from the log into memory
+        // (checkpointed rows would be read from their files instead).
+        defer p.close(true);
         try expectOk(&p.s, "CREATE TABLE t AS SELECT generate_series FROM generate_series(1, 1000000)");
     }
     const file = try c.write("small.toml", "memory_limit = \"2MiB\"\n");

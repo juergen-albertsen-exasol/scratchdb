@@ -55,7 +55,7 @@ pub const Start = struct {
 /// Replays the log `file` of `size` bytes onto `start`. `where` names the
 /// data directory in messages. Fails with `io` when the log is damaged.
 pub fn replay(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, size: u64, lists: *types.ListTypes, where: []const u8, start_at: Start, d: *Diagnostic) error{ Sql, OutOfMemory }!Replayed {
-    var st: State = .{ .gpa = gpa, .lists = lists, .snap = start_at.snapshot, .max_id = start_at.max_id, .scratch = .init(gpa), .saved = start_at.saved };
+    var st: State = .{ .gpa = gpa, .lists = lists, .snap = start_at.snapshot, .max_id = start_at.max_id, .scratch = .init(gpa), .saved = start_at.saved, .d = d };
     defer st.scratch.deinit();
     errdefer st.snap.release(gpa);
     const buffer = try gpa.alloc(u8, 64 * 1024);
@@ -92,6 +92,8 @@ pub fn replay(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, size: u64, 
                 if (n <= after) continue;
                 st.record(&dec) catch |err| return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
+                    // Reading a checkpointed table's rows failed (`d` says why).
+                    error.Sql => error.Sql,
                     error.ReadFailed => failRead(d, where, reader.err orelse error.InputOutput),
                     error.Damaged => damaged(d, where, start, st.why),
                 };
@@ -120,8 +122,10 @@ const State = struct {
     /// What made the last record damaged.
     why: []const u8 = "cannot be decoded",
     saved: ?*Saved = null,
+    /// For failures to read the rows of stored segments.
+    d: *Diagnostic,
 
-    const Error = Decoder.Error;
+    const Error = Decoder.Error || error{Sql};
 
     fn bad(st: *State, why: []const u8) Error {
         st.why = why;
@@ -251,7 +255,7 @@ const State = struct {
         const t = found.entry.table;
         const old = found.entry.version;
         const column_types = try t.columnTypes(a);
-        var rw = exec.table.Rewrite.init(gpa, column_types);
+        var rw = exec.table.Rewrite.init(gpa, column_types, st.d);
         defer rw.deinit();
         var chunk_arena = std.heap.ArenaAllocator.init(gpa);
         defer chunk_arena.deinit();
@@ -285,7 +289,7 @@ const State = struct {
         defer v.release(gpa);
         if (t.keys.len > 0) {
             const indexes = try a.alloc(exec.hash.GroupTable, t.keys.len);
-            if (try exec.table.buildKeys(gpa, t, v, indexes) != null) return st.bad("breaks a constraint of its table");
+            if (try exec.table.buildKeys(gpa, t, v, indexes, st.d) != null) return st.bad("breaks a constraint of its table");
             for (t.keys, indexes) |*k, *index| {
                 std.mem.swap(exec.hash.GroupTable, &k.index, index);
                 index.deinit();

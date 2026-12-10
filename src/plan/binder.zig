@@ -1935,7 +1935,7 @@ const Binder = struct {
     /// whose filter and projections are over `source`'s row of `width`
     /// columns, as `select` does: only the columns used are read.
     fn markRead(b: *Binder, source: *bound.Source, width: usize, filter: ?*const bound.Expr, projections: []const *const bound.Expr) Error!void {
-        if (source.* != .parquet and source.* != .join) return;
+        if (source.* != .parquet and source.* != .table and source.* != .join) return;
         const read = try b.arena.alloc(bool, width);
         @memset(read, false);
         if (filter) |f| joins.markColumns(f, read);
@@ -2816,7 +2816,7 @@ const Binder = struct {
             if (window) |w| for (w.inputs) |e| if (hasUnnest(e)) return b.unnestHere("a window function");
             unnest = try b.assembleUnnest(projections.items, unnests);
         }
-        if (source == .parquet or source == .join) {
+        if (source == .parquet or source == .table or source == .join) {
             // Only the columns the query uses are read.
             const read = try b.arena.alloc(bool, source_types.len);
             @memset(read, false);

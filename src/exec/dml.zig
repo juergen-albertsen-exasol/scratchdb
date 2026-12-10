@@ -201,7 +201,7 @@ pub const Dml = struct {
             }
             distinct += 1;
         }
-        var rewrite = table_mod.Rewrite.init(m.gpa, m.column_types);
+        var rewrite = table_mod.Rewrite.init(m.gpa, m.column_types, m.d);
         defer rewrite.deinit();
         var j: usize = 0;
         var start: u64 = 0;

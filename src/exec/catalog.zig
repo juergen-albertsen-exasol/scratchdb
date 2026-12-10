@@ -20,6 +20,7 @@ const std = @import("std");
 const table = @import("table.zig");
 const Table = table.Table;
 const Version = table.Version;
+const Diagnostic = @import("../types.zig").Diagnostic;
 
 /// The only catalog's name.
 pub const catalog_name = "scratchdb";
@@ -301,7 +302,7 @@ pub const MergeResult = union(enum) {
 /// a table that others inserted into meanwhile are copied after theirs;
 /// rows others inserted into a table the transaction deleted from or
 /// updated are copied after its rows (design D7 of delete-and-update).
-pub fn merge(gpa: std.mem.Allocator, base: *const Snapshot, work: *const Snapshot, current: *const Snapshot) error{OutOfMemory}!MergeResult {
+pub fn merge(gpa: std.mem.Allocator, base: *const Snapshot, work: *const Snapshot, current: *const Snapshot, d: *Diagnostic) error{ OutOfMemory, Sql }!MergeResult {
     if (validate(base, work, current)) |conflict| return .{ .conflict = conflict };
     var result = try Snapshot.create(gpa, current.schemas);
     errdefer result.release(gpa);
@@ -339,9 +340,9 @@ pub fn merge(gpa: std.mem.Allocator, base: *const Snapshot, work: *const Snapsho
                     // delete-and-update): followed by the rows others
                     // appended meanwhile.
                     const v = if (table.appended(be.table.version, we.table.version))
-                        try table.rebase(gpa, ce.version, we.table.version, be.table.version.rows, types)
+                        try table.rebase(gpa, ce.version, we.table.version, be.table.version.rows, types, d)
                     else
-                        try table.rebase(gpa, we.table.version, ce.version, be.table.version.rows, types);
+                        try table.rebase(gpa, we.table.version, ce.version, be.table.version.rows, types, d);
                     defer v.release(gpa);
                     try replaceEntry(gpa, &s, we.name(), .{ .table = .{ .table = we.table.table, .version = v } });
                 }
@@ -558,7 +559,8 @@ test "schemas, tables and views: lookups by kind and case" {
 /// The merge of `work` onto `current`, both made from `base`; the
 /// conflict's name, or "" for a merge (whose snapshot is returned).
 fn mergeName(gpa: std.mem.Allocator, base: *Snapshot, work: *Snapshot, current: *Snapshot, merged: *?*Snapshot) ![]const u8 {
-    switch (try merge(gpa, base, work, current)) {
+    var d: Diagnostic = .{ .arena = gpa };
+    switch (try merge(gpa, base, work, current, &d)) {
         .merged => |m| {
             merged.* = m;
             return "";
@@ -598,7 +600,8 @@ fn insertX(gpa: std.mem.Allocator, snap: *Snapshot) !*Snapshot {
 /// Deletes `t`'s first row (a rewrite: its segment is copied).
 fn deleteT(gpa: std.mem.Allocator, snap: *Snapshot) !*Snapshot {
     const e = snap.schemaById(public_id).?.findTable("t").?;
-    var r = table.Rewrite.init(gpa, &.{ .integer, .varchar });
+    var test_d: Diagnostic = .{ .arena = gpa };
+    var r = table.Rewrite.init(gpa, &.{ .integer, .varchar }, &test_d);
     defer r.deinit();
     try r.keep(e.version, 1, e.version.rows - 1);
     const v = try r.finish();

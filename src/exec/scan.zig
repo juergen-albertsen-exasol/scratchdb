@@ -172,7 +172,7 @@ fn fileStats(f: bound.ParquetFile, stats: []?prune.ColumnStats, rows: u64) void 
 }
 
 /// The statistics of row group `g`, converted to the source columns' types.
-fn rowGroupStats(a: std.mem.Allocator, f: bound.ParquetFile, g: usize, source: bound.Parquet, column_types: []const types.SqlType, stats: []?prune.ColumnStats) Error!void {
+pub fn rowGroupStats(a: std.mem.Allocator, f: bound.ParquetFile, g: usize, source: bound.Parquet, column_types: []const types.SqlType, stats: []?prune.ColumnStats) Error!void {
     const rg = f.file.row_groups[g];
     fileStats(f, stats, @intCast(rg.num_rows));
     for (stats, f.columns, column_types, source.read) |*st, fill, t, wanted| {
@@ -313,7 +313,7 @@ fn structVector(a: std.mem.Allocator, v: *Vector, s: parquet.metadata.Column.Sup
     return levels;
 }
 
-fn output(v: *Vector) parquet.Output {
+pub fn output(v: *Vector) parquet.Output {
     return .{
         .validity = v.validity,
         .data = switch (v.data) {

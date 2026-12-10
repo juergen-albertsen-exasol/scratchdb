@@ -125,7 +125,7 @@ flowchart TD
 | `fs` | Opening files, reading byte ranges, expanding glob patterns, writing a file atomically (`output.zig`: checks, a temporary file, moved into place), the free disk space of a file system (`disk_space.zig`: `fstatfs` on Linux and macOS, the only platform code there) | Parquet, SQL; the seam for object storage (step 24) and the byte cache (step 14) |
 | `iceberg` | Iceberg tables in a directory (step 10.1, table format spike; since step 10.2.2.2 the tables of checkpoints, through `storage`): Avro object container files (`avro.zig`: schemas, a decoder bounded by its input, a writer), the table schema with field ids and bounds in Iceberg's binary form (`schema.zig`), manifests and manifest lists of format version 2 (`manifest.zig`), and opening and committing a table (`table.zig`: the newest `v<N>.metadata.json`, copy-on-write removal of data files, the next metadata file created only if absent, retried on the newest version when it still applies, else a `conflict`; checkpoints commit without retry, with table properties and extra summary fields; paths under the location the metadata names are relocated to where the table was opened, so a moved directory still reads). Also driven by the test tool `tests/iceberg/tool.zig` in `zig build conformance -- iceberg` | SQL, plans, vectors (data files are written by the caller with the Parquet writer) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
-| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort with its spilled runs and their merge, distinct, hash aggregation (both spilling to hash partitions), window functions (spilling by hash partitions of their `PARTITION BY` values), hash joins (a grace hash join when the build side does not fit), `INTERSECT`/`EXCEPT`, table functions and the select-list `unnest` expansion), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (`dml.zig`: row positions, new rows, the next version), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, rows appended to the Parquet writer); temporary files (`spill.zig`) and the encoding of types and row chunks shared by spilled runs and the write-ahead log (`encoding.zig`) | SQL text, sessions |
+| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort with its spilled runs and their merge, distinct, hash aggregation (both spilling to hash partitions), window functions (spilling by hash partitions of their `PARTITION BY` values), hash joins (a grace hash join when the build side does not fit), `INTERSECT`/`EXCEPT`, table functions and the select-list `unnest` expansion), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes) or stored in their data files (`stored.zig`: a data file's footer and column mapping, reading runs of stored rows with pruning, a cursor that loads stored segments), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (`dml.zig`: row positions, new rows, the next version), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, rows appended to the Parquet writer); temporary files (`spill.zig`) and the encoding of types and row chunks shared by spilled runs and the write-ahead log (`encoding.zig`) | SQL text, sessions |
 | `storage` | The data directory (`directory.zig`: setting it up in a safe order, the `flock` on `scratchdb.lock`, the format marker), the write-ahead log (`log.zig`: framing, appending with `fsync`, cutting back a failed write, reading records and telling a torn tail from damage), the difference between two snapshots (`changes.zig`) and the encoding of definitions (rows through `exec`'s `encoding.zig`), replay into a snapshot at startup (`replay.zig`), checkpoints (`checkpoint.zig`: writing and restoring the catalog), the catalog file (`catalog_file.zig`) and tables as Iceberg tables (`tables.zig`: writing new rows as a data file and a version, loading them back, settling interrupted checkpoints) | SQL, sessions, plans (snapshots and tables come from `exec`, Iceberg tables from `iceberg`) |
 | `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` and the setting values a session uses (`settings.zig`); the accounting allocator and its limit (`accounting.zig`) with the total memory it defaults from (`system_memory.zig`); the config file (`config.zig`); the tables of `information_schema`, built per statement (`introspection.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode (the only platform code there) | engine internals |
@@ -559,7 +559,8 @@ per-file summary (values, NULLs, bytes, bounds) feeding the manifest.
 
 Tables live in memory; with a data directory every commit is also
 written to its write-ahead log and replayed when the database is opened
-again (see "Data directory" below). The catalog
+again, and the rows a checkpoint wrote are read from the table's data
+files instead of memory (see "Data directory" below). The catalog
 (`exec/catalog.zig`), shared by all sessions of the database, is the
 main catalog `scratchdb` or one that `ATTACH` added (see "Catalogs"
 below): a list of schemas, starting with `public` (which cannot be
@@ -599,6 +600,21 @@ flowchart LR
   with its strings and list elements in its own arena. Both are reference
   counted. A table scan pushes each segment as a batch over its own
   vectors, without copying (operators never write into incoming batches).
+- **Stored segments.** With a data directory, a segment whose rows a
+  checkpoint wrote is *stored*: it keeps its length and lineage but no
+  vectors, and points to a `stored.File` (a data file's footer, the file
+  column and read type of each table column) and its first row there. A
+  checkpoint changes segments from held to stored in place, so every
+  version and transaction that lists them reads them from the file from
+  then on. The table scan reads consecutive stored segments of one file
+  as a run, row group by row group (`stored.push`: the used columns'
+  chunks, row groups skipped by the filter's statistics unless row
+  positions are wanted), converting values to the declared types. Code
+  that copies or indexes rows (`Rewrite`, `buildKeys`, key merges at
+  commit, the checkpoint writer) reads them through a `stored.Cursor`,
+  which continues where its last read ended, so a version walked in
+  order is read once. An insert never refills a stored last segment: new
+  rows start a new segment.
 - **Snapshot reads.** Binding a table reference retains the table and
   the version its transaction's working snapshot lists, so a statement
   reads every table as of its start, also one that it inserts into or
@@ -737,16 +753,27 @@ flowchart LR
   tables with columns, SQL types, defaults, keys, location, version and
   row count) replaces the old one atomically, and the log is truncated
   to its header. A failed checkpoint removes the versions it wrote.
+- **Storing rows.** Once the catalog file is written, the checkpoint
+  stores the segments of every table it wrote in their data files
+  (`tables.storeSegments`; a segment across two files stays held) and
+  keeps each table's files in order (`Stored.files`). A file no stored
+  version lists any more goes on the directory's `retired` list while
+  segments of open transactions still point to it; each
+  `Directory.checkpoint` (even with nothing to write) first releases the
+  retired files nothing else holds and cleans up after them.
 - **Cleanup.** A checkpoint's commit keeps two snapshots (the new one
   and its parent); afterwards `tables.sweep` deletes every file in a
   written table's `metadata/` and `data/` that its two newest versions
-  do not reference, and the directories of tables the new catalog file
-  no longer lists are deleted. A failed checkpoint sweeps the tables it
+  do not reference and no open transaction reads (retired files), and the
+  directories of tables the new catalog file no longer lists are deleted
+  once none of their files is in use. A failed checkpoint sweeps the tables it
   rolled back; opening sweeps every table and deletes whatever under
   `tables/` the catalog file does not list.
 - **Opening after a checkpoint.** `checkpoint.restore` builds the
-  catalog from `scratchdb.catalog`, loads each table from its version
-  (data files in sequence order, columns by `field_id`), first removing
+  catalog from `scratchdb.catalog` and opens each table's version
+  (`tables.open`: data files in sequence order, each footer read and its
+  columns mapped by `field_id`, stored segments of 2,048 rows over it,
+  key indexes built from the key columns), first removing
   versions an interrupted checkpoint left (marked with a later commit);
   a version without the mark was written by another tool and fails the
   open. Replay then skips log records up to the catalog's commit.
@@ -756,7 +783,7 @@ flowchart LR
     cp[CHECKPOINT / threshold / close] --> tw[tables.write<br/>new rows → Parquet file,<br/>Iceberg version + marker]
     tw --> cf[(scratchdb.catalog<br/>written atomically)]
     cf --> tr[log truncated]
-    open2[openDirectory] --> rs[checkpoint.restore<br/>settle, load tables]
+    open2[openDirectory] --> rs[checkpoint.restore<br/>settle, open tables:<br/>footers, key columns]
     cf --> rs
     rs --> rp[replay<br/>records after the catalog's commit]
 ```
@@ -808,6 +835,7 @@ flowchart LR
 | Loaded time zones (`types.Zones`) | the backing allocator (the zones are set up before the `Database` has its final address; a zone is a few KiB) | the `Database` closes |
 | Interned list types (`types.ListTypes`) | the backing allocator (as the zones) | the `Database` closes |
 | Catalog snapshots, schemas, tables, views; table segments (rows, strings, list elements), versions, key indexes, table definitions | the database's accounting allocator (a segment's arena over it) | nothing references them any more: snapshots hold schemas, schemas hold tables, views and versions, versions hold segments; the current snapshot, open transactions (`base`, `work`) and running statements hold snapshots or versions |
+| Data files' descriptions (`stored.File`: footer, column mapping) | accounting allocator | no stored segment points to the file and the data directory's lists (`Stored.files`, `retired`) no longer hold it |
 | A transaction and its private key indexes | accounting allocator | `COMMIT`, `ROLLBACK`, or the end of the session (or of the statement, for autocommit) |
 
 The accounting allocator counts every byte that counts against
@@ -930,8 +958,12 @@ counter passes its limit; `truncate` and `close` give its bytes back. A
 percentage is resolved when the file is created, against the free space
 of its file system (`fs/disk_space.zig`) plus the counter.
 
-Step 14 turns table memory into a cache of Parquet bytes. Out of memory is
-reported with static strings, since anything else would allocate.
+With a data directory, checkpointed rows are not in memory at all (step
+14.1): a stored segment counts only its own struct and, once per run, its
+file's description (footer); queries read stored rows one row group of
+the used columns at a time. Step 14.2 adds a cache of Parquet bytes sized
+by `memory_limit`. Out of memory is reported with static strings, since
+anything else would allocate.
 
 ## Errors
 
@@ -985,7 +1017,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 14 | Larger-than-memory tables | a byte cache in `fs` sized by `memory_limit` |
+| 14.2–14.5 | Larger-than-memory tables | a byte cache in `fs` sized by `memory_limit`, read by `stored.zig`; streaming loads into data files; DML and keys over stored rows |
 | 15 | Parallel execution | threads run whole pipelines over chunks (morsels) of a source (a table's segments are natural morsels); the operators that collect their input keep per-thread state and merge it; the catalog, registries and the accounting allocator are shared by threads |
 | 16 | Flight SQL | a second interface over `session`; batches leave in Arrow layout; streaming results |
 | 20 | Users and permissions | permissions checked in `session`/`plan` |

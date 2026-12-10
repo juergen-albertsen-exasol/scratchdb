@@ -304,7 +304,8 @@ const Part = union(enum) { keep: [2]u64, value: i64 };
 /// `UPDATE` result.
 fn rewritten(db: *Db, name: []const u8, parts: []const Part) !*Snapshot {
     const e = db.current.schemaById(catalog.public_id).?.findTable(name).?;
-    var r = exec.table.Rewrite.init(gpa, &.{.integer});
+    var test_d: types.Diagnostic = .{ .arena = gpa };
+    var r = exec.table.Rewrite.init(gpa, &.{.integer}, &test_d);
     defer r.deinit();
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

@@ -214,8 +214,10 @@ SELECT list_sort(list_distinct(tags)) AS tags, array_to_string(tags, ', ') AS te
 FROM (VALUES (['b', 'a', 'b'])) AS t(tags);
 ```
 
-Tables are held in memory. Without a data directory they last as long as
-the process; with one they survive restarts:
+Without a data directory, tables are held in memory and last as long as
+the process; with one they survive restarts, and the rows a checkpoint
+wrote (see below) are read from the table's Parquet files instead of
+being held in memory:
 
 ```sh
 scratchdb --data-dir ~/sales-db -c "CREATE TABLE t AS SELECT * FROM 'testdata/sales/*.parquet'"
@@ -242,8 +244,12 @@ in the data directory, writes the catalog (schemas, views, table
 locations) into `scratchdb.catalog`, and empties the log. It runs on
 `CHECKPOINT`, after a commit once the log has reached
 `checkpoint_threshold` (16 MiB unless set otherwise), and when
-the database closes; the next start loads the tables from their
-snapshots and replays the log after them. Other tools can read the
+the database closes; the next start opens the tables' files (reading
+their metadata and key columns, not their rows) and replays the log
+after them. Queries read checkpointed rows from the files, only the
+columns they use and only the row groups their filter does not rule
+out; rows committed since the last checkpoint stay in memory until the
+next one. Other tools can read the
 tables as of the last checkpoint, for example DuckDB with
 `iceberg_scan('<data-dir>/tables/public/t-2')` or pyiceberg, but must not
 write them: a version written by another tool fails the next checkpoint
@@ -531,7 +537,8 @@ memory (or of the container's limit, if lower) and takes sizes such as
 (`'50%'`). A statement that would go beyond it fails with `Error
 [resources]: memory limit exceeded` and changes nothing; an insert into
 a table counts like any other memory. The limit cannot be set below what
-the tables hold. `scratchdb_memory()` shows the limit and its use, in
+the tables hold in memory; with a data directory, rows a checkpoint
+wrote are read from the files and do not count. `scratchdb_memory()` shows the limit and its use, in
 bytes. A sort (`ORDER BY`, also with `LIMIT`/`OFFSET` and before
 `DISTINCT ON`) whose rows do not fit spills: it writes sorted runs to
 temporary files and merges them, with the same result. So do `GROUP BY`

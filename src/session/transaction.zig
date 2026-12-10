@@ -282,7 +282,7 @@ pub const Transaction = struct {
         if (p.base == db_current) {
             next = p.work;
             next.retain();
-        } else switch (try catalog.merge(gpa, p.base, p.work, db_current)) {
+        } else switch (try catalog.merge(gpa, p.base, p.work, db_current, d)) {
             .merged => |m| next = m,
             .conflict => |c| {
                 const name = if (c.schema) |s| (if (std.ascii.eqlIgnoreCase(s, catalog.default_schema)) c.name else try std.fmt.allocPrint(d.arena, "{s}.{s}", .{ s, c.name })) else c.name;
@@ -353,13 +353,17 @@ pub const Transaction = struct {
         defer columns.deinit(gpa);
         var new_rows: std.ArrayList(u16) = .empty;
         defer new_rows.deinit(gpa);
+        // Rows others appended may have been checkpointed since.
+        var cursor = exec.stored.Cursor.init(gpa, d);
+        defer cursor.deinit();
         for (k.table.keys, k.indexes) |*key, *index| {
             var start: u64 = 0;
             for (v.segments) |seg| {
                 defer start += seg.len;
                 if (start + seg.len <= from) continue;
+                const seg_columns = try cursor.columns(seg);
                 columns.clearRetainingCapacity();
-                for (key.columns) |c| try columns.append(gpa, seg.columns[c]);
+                for (key.columns) |c| try columns.append(gpa, seg_columns[c]);
                 new_rows.clearRetainingCapacity();
                 const first: u32 = @intCast(@max(from, start) - start);
                 rows: for (first..seg.len) |rr| {

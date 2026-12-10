@@ -76,6 +76,7 @@ pub const Log = struct {
                 error.OutOfMemory => error.OutOfMemory,
                 error.AddedType => d.fail(.internal, "a type added at runtime cannot be written to {s}", .{file_name}),
                 error.ConstantVector => d.fail(.internal, "a table holds a constant vector", .{}),
+                error.StoredRows => d.fail(.internal, "rows read from a table's files cannot be written to {s}", .{file_name}),
                 else => |e| failWrite(d, log.where, e),
             };
         };
@@ -83,7 +84,7 @@ pub const Log = struct {
         log.next_commit += 1;
     }
 
-    const WriteError = error{ OutOfMemory, AddedType, ConstantVector, InjectedFailure } || std.Io.File.Writer.Error || std.Io.File.WritePositionalError || std.Io.File.SyncError;
+    const WriteError = error{ OutOfMemory, AddedType, ConstantVector, StoredRows, InjectedFailure } || std.Io.File.Writer.Error || std.Io.File.WritePositionalError || std.Io.File.SyncError;
 
     /// Writes the record at `log.end` and syncs it; returns the payload's
     /// length.
@@ -145,7 +146,7 @@ pub const Log = struct {
 };
 
 /// The file writer's error behind an encoder's `WriteFailed`.
-fn fileError(fw: *std.Io.File.Writer, err: encoding.Encoder.Error) Log.WriteError {
+fn fileError(fw: *std.Io.File.Writer, err: changes.WriteError) Log.WriteError {
     return switch (err) {
         error.WriteFailed => fw.err orelse error.InputOutput,
         else => |e| e,

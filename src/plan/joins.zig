@@ -468,6 +468,8 @@ pub fn finish(a: std.mem.Allocator, j: *Join) Error!void {
 pub fn markRead(a: std.mem.Allocator, source: *bound.Source, used: []const bool) Error!void {
     switch (source.*) {
         .parquet => |*p| p.read = used,
+        // `used` may count a position column after the table's.
+        .table => |*t| t.read = used,
         .join => |j| {
             const lw = j.leftWidth();
             const rw = j.rightWidth();
@@ -482,7 +484,7 @@ pub fn markRead(a: std.mem.Allocator, source: *bound.Source, used: []const bool)
             try markInput(a, j.left, pair[0..lw]);
             try markInput(a, j.right, pair[lw..]);
         },
-        .one_row, .values, .table, .query, .cte, .domain, .set_operation, .recursive, .working, .generate => {},
+        .one_row, .values, .query, .cte, .domain, .set_operation, .recursive, .working, .generate => {},
     }
 }
 

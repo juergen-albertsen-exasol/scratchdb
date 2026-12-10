@@ -1,9 +1,10 @@
 //! Tables as Iceberg tables (design D4, D5, D7, D8, D9 of checkpoints):
 //! writing the rows a table gained since the last checkpoint as one
-//! Parquet data file and an `append` snapshot, loading a table's rows
-//! back by Parquet field id, and settling table versions newer than the
-//! catalog file's (removing those of unfinished checkpoints, refusing
-//! those of other tools).
+//! Parquet data file and an `append` snapshot, opening a table's data
+//! files as stored segments (design D2 of tables-from-files: rows are read
+//! from them, not loaded), storing the segments a checkpoint wrote, and
+//! settling table versions newer than the catalog file's (removing those
+//! of unfinished checkpoints, refusing those of other tools).
 //!
 //! Each column is stored as the nearest Iceberg type (`icebergType`);
 //! `INTERVAL` values as their text, list and struct values as a one-row chunk of the
@@ -16,7 +17,6 @@ const exec = @import("../exec.zig");
 const parquet = @import("../parquet.zig");
 const fs = @import("../fs.zig");
 const iceberg = @import("../iceberg.zig");
-const bound = @import("../plan/bound.zig");
 const encoding = @import("../exec.zig").encoding;
 const SqlType = types.SqlType;
 const Value = types.Value;
@@ -84,7 +84,37 @@ pub const Stored = struct {
     /// The segments of the version written, in memory only (design D10 of
     /// delete-and-update); owned by the directory.
     layout: []const Piece = &.{},
+    /// The version's data files in row order, one reference each (design
+    /// D5 of tables-from-files); owned by the directory.
+    files: []const *exec.stored.File = &.{},
 };
+
+/// Releases `files` and frees the list.
+pub fn releaseFiles(gpa: std.mem.Allocator, files: []const *exec.stored.File) void {
+    for (files) |f| f.release(gpa);
+    gpa.free(files);
+}
+
+/// Stores every segment of `v` whose rows lie within one of `files` (in
+/// row order; design D2 of tables-from-files): a held segment drops its
+/// vectors, a stored one points to the file that now holds its rows. A
+/// segment across two files stays as it is.
+pub fn storeSegments(gpa: std.mem.Allocator, v: *const Version, files: []const *exec.stored.File) void {
+    var k: usize = 0;
+    var file_start: u64 = 0;
+    var at: u64 = 0;
+    for (v.segments) |seg| {
+        defer at += seg.len;
+        if (seg.len == 0) continue;
+        while (k < files.len and file_start + files[k].rows <= at) {
+            file_start += files[k].rows;
+            k += 1;
+        }
+        if (k == files.len) return;
+        if (at + seg.len > file_start + files[k].rows) continue;
+        seg.store(gpa, files[k], at - file_start);
+    }
+}
 
 /// A segment as `Stored.layout` remembers it.
 pub const Piece = struct { lineage: u64, len: u32 };
@@ -115,15 +145,20 @@ pub fn unchangedRows(layout: []const Piece, v: *const Version) u64 {
     return rows;
 }
 
+/// What `write` wrote: the new metadata version, how many of the stored
+/// data files (in row order) it kept, and the new data file's path, if
+/// any (allocated with the `gpa` given).
+pub const Written = struct { version: u32, kept: usize, path: ?[]const u8 };
+
 /// Writes `t`'s rows of `version` into its Iceberg table at `location`
 /// (created when `prev` is null) with a snapshot marked with `commit`;
-/// returns the new metadata version. `unchanged` is how many of the
+/// returns the new metadata version and the data files. `unchanged` is how many of the
 /// stored rows `version` still has first: all of them, and the rows after
 /// `prev.rows` are appended; fewer, and the data files from the first one
 /// holding a changed row on are replaced by one file of the rows from its
 /// start on (design D10 of delete-and-update). `name` names the table in
 /// messages.
-pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []const u8, prev: ?Stored, unchanged: u64, t: *const Table, version: *const Version, commit: u64, name: []const u8, d: *Diagnostic) Error!u32 {
+pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []const u8, prev: ?Stored, unchanged: u64, t: *const Table, version: *const Version, commit: u64, name: []const u8, d: *Diagnostic) Error!Written {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -146,6 +181,7 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []c
     };
     defer ice.deinit();
     var from: u64 = if (prev) |p| p.rows else 0;
+    var kept: usize = if (prev) |p| p.files.len else 0;
     var remove: std.ArrayList([]const u8) = .empty;
     if (prev != null and unchanged < from) {
         // Keep the files that end within the unchanged rows, in the order
@@ -157,16 +193,18 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []c
             }
         }.lt);
         var start: u64 = 0;
+        kept = 0;
         for (files) |f| {
             const end = start + @as(u64, @intCast(f.record_count));
             if (end <= unchanged and remove.items.len == 0) {
                 start = end;
+                kept += 1;
                 continue;
             }
             try remove.append(a, f.location);
         }
         from = start;
-    } else if (version.rows <= from) return ice.version;
+    } else if (version.rows <= from) return .{ .version = ice.version, .kept = kept, .path = null };
     const file: ?iceberg.table.NewFile = if (version.rows > from) try writeDataFile(gpa, io, a, &ice, t, version, from, d) else null;
     const summary = [_]iceberg.table.Property{.{ .key = commit_field, .value = try std.fmt.allocPrint(a, "{d}", .{commit}) }};
     const operation: iceberg.table.Operation = if (remove.items.len == 0) .append else if (file != null) .overwrite else .delete;
@@ -177,7 +215,7 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []c
         if (err == error.Sql and d.category == .conflict) return changedByOthers(d, name, ice.version + 1);
         return err;
     };
-    return ice.version;
+    return .{ .version = ice.version, .kept = kept, .path = if (file) |f| try gpa.dupe(u8, f.path) else null };
 }
 
 fn changedByOthers(d: *Diagnostic, name: []const u8, version: u32) Error {
@@ -196,6 +234,10 @@ fn writeDataFile(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, ice: 
     defer w.deinit();
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
+    // Rows of stored segments (a rewrite writes from the first changed
+    // data file on) are read from their files.
+    var cursor = exec.stored.Cursor.init(gpa, d);
+    defer cursor.deinit();
     var skip = from;
     for (version.segments) |seg| {
         if (skip >= seg.len) {
@@ -204,10 +246,11 @@ fn writeDataFile(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, ice: 
         }
         var row: u32 = @intCast(skip);
         skip = 0;
+        const seg_columns = try cursor.columns(seg);
         while (row < seg.len) {
             _ = scratch.reset(.retain_capacity);
             const n = @min(seg.len - row, w.rowsLeft());
-            for (seg.columns, t.columns, 0..) |*vec, col, ci| {
+            for (seg_columns, t.columns, 0..) |*vec, col, ci| {
                 for (row..row + n) |r| {
                     appendValue(&w, scratch.allocator(), ci, col.type, vec, @intCast(r), d) catch |err| return switch (err) {
                         error.Sql, error.OutOfMemory => |e| e,
@@ -252,10 +295,16 @@ fn writeFailed(out: *fs.Output, err: parquet.writer.Error, d: *Diagnostic) Error
     };
 }
 
-/// Loads the rows of version `stored.version` of the Iceberg table at
-/// `stored.location` into `t` (empty, with its key indexes) and returns
-/// them as a version. `name` names the table in messages.
-pub fn load(gpa: std.mem.Allocator, io: std.Io, root: []const u8, stored: Stored, t: *Table, name: []const u8, d: *Diagnostic) Error!*Version {
+/// A table's rows as of its stored version: stored segments over its
+/// data files (owned: one reference each), in row order.
+pub const Opened = struct { version: *Version, files: []const *exec.stored.File };
+
+/// Opens version `stored.version` of the Iceberg table at
+/// `stored.location` for `t` (empty, with its key indexes; design D2 of
+/// tables-from-files): reads each data file's footer, makes stored
+/// segments of `batch_size` rows over it, and builds the key indexes from
+/// the key columns. `name` names the table in messages.
+pub fn open(gpa: std.mem.Allocator, io: std.Io, root: []const u8, stored: Stored, t: *Table, name: []const u8, d: *Diagnostic) Error!Opened {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -271,124 +320,55 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, root: []const u8, stored: Stored
         if (!ic.type.eql(icebergType(col.type))) return damaged(d, name, "its Iceberg schema does not match its columns");
         rt.* = readType(ic.type);
     }
-    const empty = try Version.create(gpa, &.{});
-    defer empty.release(gpa);
-    var ins = try exec.insert.Insert.begin(gpa, t, empty, null);
-    defer ins.deinit();
-    errdefer ins.undoKeys();
+    const declared = try t.columnTypes(a);
     // In the order the files were added, which is the order of the rows.
-    const files = try a.dupe(iceberg.table.DataFile, ice.files);
-    std.sort.insertion(iceberg.table.DataFile, files, {}, struct {
+    const sorted = try a.dupe(iceberg.table.DataFile, ice.files);
+    std.sort.insertion(iceberg.table.DataFile, sorted, {}, struct {
         fn lt(_: void, x: iceberg.table.DataFile, y: iceberg.table.DataFile) bool {
             return x.sequence_number < y.sequence_number;
         }
     }.lt);
-    var sink: LoadSink = .{ .gpa = gpa, .ins = &ins, .declared = ins.column_types, .read = read_types, .d = d, .name = name };
-    for (files) |f| {
-        const file = try openFooter(a, io, f.path, d);
-        const fills = try a.alloc(bound.Fill, t.columns.len);
-        for (fills, 0..) |*fill, i| {
-            const want: i32 = @intCast(i + 1);
-            const at = for (file.columns, 0..) |c, k| {
-                if (c.field_id == want and c.kind == .supported) break k;
-            } else return damaged(d, name, try std.fmt.allocPrint(a, "its data file \"{s}\" has no column with field id {d}", .{ f.path, want }));
-            fill.* = .{ .file = @intCast(at) };
-        }
-        const read = try a.alloc(bool, t.columns.len);
-        @memset(read, true);
-        const one = [_]bound.ParquetFile{.{ .path = f.path, .file = file, .columns = fills }};
-        try exec.scan.push(gpa, .{ .io = io }, .{ .files = &one, .read = read, .filename = null }, read_types, null, .{}, null, d, .{ .ctx = &sink, .push = LoadSink.push });
+    var files: std.ArrayList(*exec.stored.File) = .empty;
+    defer {
+        for (files.items) |f| f.release(gpa);
+        files.deinit(gpa);
     }
-    return ins.finish();
+    var segments: std.ArrayList(*exec.table.Segment) = .empty;
+    defer {
+        for (segments.items) |seg| seg.release(gpa);
+        segments.deinit(gpa);
+    }
+    for (sorted) |df| {
+        try files.ensureUnusedCapacity(gpa, 1);
+        const f = try exec.stored.File.open(gpa, io, df.path, name, declared, read_types, d);
+        files.appendAssumeCapacity(f);
+        if (f.rows != @as(u64, @intCast(df.record_count))) return damaged(d, name, try std.fmt.allocPrint(d.arena, "its data file \"{s}\" does not hold the rows its manifest names", .{df.path}));
+        var row: u64 = 0;
+        while (row < f.rows) {
+            const len: u32 = @intCast(@min(f.rows - row, exec.vector.batch_size));
+            try segments.ensureUnusedCapacity(gpa, 1);
+            segments.appendAssumeCapacity(try exec.table.Segment.createStored(gpa, f, row, len));
+            row += len;
+        }
+    }
+    const v = try Version.create(gpa, segments.items);
+    segments.clearRetainingCapacity();
+    errdefer v.release(gpa);
+    if (t.keys.len > 0) {
+        const indexes = try a.alloc(exec.hash.GroupTable, t.keys.len);
+        if (try exec.table.buildKeys(gpa, t, v, indexes, d) != null) return damaged(d, name, "its rows break a constraint of the table");
+        for (t.keys, indexes) |*k, *index| {
+            std.mem.swap(exec.hash.GroupTable, &k.index, index);
+            index.deinit();
+        }
+    }
+    const owned = try files.toOwnedSlice(gpa);
+    return .{ .version = v, .files = owned };
 }
 
 fn damaged(d: *Diagnostic, name: []const u8, why: []const u8) Error {
-    return d.failHint(.io, "table \"{s}\" in the data directory is damaged: {s}", .{ name, why }, "restore the data directory from a backup", .{});
+    return exec.stored.damaged(d, name, why);
 }
-
-/// A Parquet file's footer, read as the binder reads it.
-fn openFooter(a: std.mem.Allocator, io: std.Io, path: []const u8, d: *Diagnostic) Error!*const parquet.File {
-    var f = try fs.File.open(io, path, d);
-    defer f.close();
-    var tail = try a.alloc(u8, @intCast(@min(f.size, parquet.file.tail_size)));
-    try f.readAtOrFail(tail, f.size - tail.len, d);
-    const need = try parquet.File.footerSize(path, tail, f.size, d);
-    if (need > tail.len) {
-        tail = try a.alloc(u8, @intCast(need));
-        try f.readAtOrFail(tail, f.size - tail.len, d);
-    }
-    const file = try a.create(parquet.File);
-    file.* = try parquet.File.open(a, path, tail, f.size, null, d);
-    return file;
-}
-
-/// Converts scanned batches to the declared types and inserts them.
-const LoadSink = struct {
-    gpa: std.mem.Allocator,
-    ins: *exec.insert.Insert,
-    declared: []const SqlType,
-    read: []const SqlType,
-    d: *Diagnostic,
-    name: []const u8,
-
-    fn push(ctx: *anyopaque, batch: *const Batch) Error!exec.vector.Flow {
-        const s: *LoadSink = @ptrCast(@alignCast(ctx));
-        var arena_state = std.heap.ArenaAllocator.init(s.gpa);
-        defer arena_state.deinit();
-        const a = arena_state.allocator();
-        const columns = try a.alloc(Vector, batch.columns.len);
-        for (columns, batch.columns, s.declared, s.read) |*out, *in, want, have| {
-            if (std.meta.eql(want, have)) {
-                out.* = in.*;
-                continue;
-            }
-            out.* = try Vector.init(a, want, batch.len);
-            for (0..batch.len) |ri| {
-                const r: u32 = @intCast(ri);
-                const v = in.get(r);
-                if (v == .null) {
-                    try out.set(a, r, .null);
-                    continue;
-                }
-                try out.set(a, r, s.convert(a, v, want) catch |err| return switch (err) {
-                    error.OutOfMemory => error.OutOfMemory,
-                    error.Bad => damaged(s.d, s.name, "a value cannot be read back as its column's type"),
-                });
-            }
-        }
-        const converted: Batch = .{ .len = batch.len, .columns = columns };
-        s.ins.add(&converted, s.d) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            // A duplicate key or a NULL in a NOT NULL column.
-            error.Sql => damaged(s.d, s.name, "its rows break a constraint of the table"),
-        };
-        return .more;
-    }
-
-    fn convert(s: *LoadSink, a: std.mem.Allocator, v: Value, want: SqlType) error{ Bad, OutOfMemory }!Value {
-        _ = s;
-        switch (want) {
-            .tinyint => return .{ .int = std.math.cast(i8, v.int) orelse return error.Bad },
-            .smallint => return .{ .int = std.math.cast(i16, v.int) orelse return error.Bad },
-            .interval => return types.value.convert(a, v, .varchar, .interval, .{}) catch |err| switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                else => error.Bad,
-            },
-            .list, .@"struct", .map, .array => {
-                const bytes = v.varchar;
-                var r: std.Io.Reader = .fixed(bytes);
-                var dec: encoding.Decoder = .{ .r = &r, .remaining = bytes.len };
-                const b = dec.chunk(a, &.{want}, 1) catch |err| return switch (err) {
-                    error.OutOfMemory => error.OutOfMemory,
-                    else => error.Bad,
-                };
-                if (b.len != 1 or dec.remaining != 0) return error.Bad;
-                return b.columns[0].get(0);
-            },
-            else => return error.Bad,
-        }
-    }
-};
 
 /// Settles the versions of the Iceberg table at `location` above
 /// `version` (design D8 of checkpoints): versions written by checkpoints
@@ -424,12 +404,13 @@ pub const kept_versions = 2;
 /// table-file-cleanup): older metadata files, manifest lists, manifests
 /// and data files of failed or interrupted commits. Never fails: when a
 /// kept version cannot be read, nothing is deleted; a file that cannot be
-/// deleted stays.
-pub fn sweep(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []const u8, version: u32) void {
-    sweepFiles(gpa, io, root, location, version) catch {};
+/// deleted stays. The data files named in `in_use` (open transactions
+/// still read them, design D5 of tables-from-files) stay too.
+pub fn sweep(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []const u8, version: u32, in_use: []const []const u8) void {
+    sweepFiles(gpa, io, root, location, version, in_use) catch {};
 }
 
-fn sweepFiles(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []const u8, version: u32) !void {
+fn sweepFiles(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []const u8, version: u32, in_use: []const []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -438,6 +419,7 @@ fn sweepFiles(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []
     const dir = try std.fs.path.join(a, &.{ root, location });
     var keep: std.StringHashMapUnmanaged(void) = .empty;
     try keep.put(a, "version-hint.text", {});
+    for (in_use) |name| try keep.put(a, name, {});
     var v = version;
     while (v > 0 and version - v < kept_versions) : (v -= 1) {
         var ice = iceberg.Table.openVersion(gpa, io, dir, v, &d) catch |err| {

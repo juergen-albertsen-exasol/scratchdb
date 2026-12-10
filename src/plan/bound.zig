@@ -614,6 +614,10 @@ pub const TableScan = struct {
     /// Whether each row is followed by its position in the version, a
     /// `BIGINT` from 0 (design D2 of delete-and-update).
     positions: bool = false,
+    /// Per table column: whether the query uses it (empty: all). Stored
+    /// rows are read only for these columns; the others are NULL (design
+    /// D3 of tables-from-files).
+    read: []const bool = &.{},
     /// Per table column: whether it is `NOT NULL` (`DESCRIBE`, design D6
     /// of introspection).
     not_null: []const bool = &.{},

@@ -1,0 +1,34 @@
+## MODIFIED Requirements
+
+### Requirement: Table data counts against the limit
+The memory held by the rows and key indexes of every table SHALL count
+against the limit. With a data directory, the rows a checkpoint wrote are
+read from the table's files (see the `persistence` spec, "Tables read
+from their files") and SHALL NOT count; their files' metadata (Parquet
+footers) and the key indexes SHALL count. A statement that adds table
+data (`INSERT`, `CREATE TABLE ... AS`, `UPDATE`, `MERGE`, `ATTACH`, ...)
+and would exceed the limit SHALL fail with category `resources` and a
+message containing `memory limit`, and SHALL change nothing: no row
+becomes visible and `CREATE TABLE ... AS` creates no table. Dropping a
+table (`DROP TABLE`, `DROP SCHEMA ... CASCADE`, `CREATE OR REPLACE
+TABLE`) SHALL release the memory its rows held.
+
+#### Scenario: Insert beyond the limit
+- **WHEN** `SET GLOBAL memory_limit = '8MiB'`, `CREATE TABLE t (x BIGINT)`, `INSERT INTO t SELECT generate_series FROM generate_series(1, 100000)` and `INSERT INTO t SELECT generate_series FROM generate_series(1, 2000000)` are executed
+- **THEN** the first insert returns `count = 100000`; the second fails with category `resources` and a message containing `memory limit`; `SELECT count(*) FROM t` returns `100000`
+
+#### Scenario: Create table as beyond the limit
+- **WHEN** `SET GLOBAL memory_limit = '8MiB'` and `CREATE TABLE big AS SELECT generate_series FROM generate_series(1, 2000000)` are executed
+- **THEN** the create fails with category `resources` and a message containing `memory limit`, and `SELECT * FROM big` fails with category `binding`
+
+#### Scenario: Dropping a table releases its memory
+- **WHEN** `CREATE TABLE d AS SELECT generate_series FROM generate_series(1, 100000)` is executed, `SELECT used_by_tables FROM scratchdb_memory()` is read, then `DROP TABLE d` is executed and `used_by_tables` is read again
+- **THEN** the first value is at least `800000` (100000 BIGINT values) and the second is `0`; the same holds for `DROP SCHEMA ... CASCADE` and `CREATE OR REPLACE TABLE` with an empty table
+
+#### Scenario: Empty table holds no memory
+- **WHEN** `CREATE TABLE e (x BIGINT)` and `SELECT used_by_tables FROM scratchdb_memory()` are executed in a new database
+- **THEN** the value is `0`
+
+#### Scenario: Checkpointed rows do not count
+- **WHEN** with a data directory, `CREATE TABLE t AS SELECT generate_series AS x FROM generate_series(1, 1000000)` is executed, `SELECT used_by_tables >= 8000000 FROM scratchdb_memory()` is read, then `CHECKPOINT` is executed and `SELECT used_by_tables < 1048576 FROM scratchdb_memory()` is read
+- **THEN** both results are `true`, and then `SET GLOBAL memory_limit = '4MiB'` succeeds and `SELECT sum(x) FROM t WHERE x > 999000` returns `999500500`

@@ -53,6 +53,9 @@ pub const Directory = struct {
     log: log_mod.Log,
     /// What the last checkpoint wrote, per table id.
     stored: checkpoint_mod.Stored = .empty,
+    /// Data files no stored version lists that open transactions may still
+    /// read (design D5 of tables-from-files).
+    retired: checkpoint_mod.Retired = .empty,
     /// The last commit the last checkpoint holds (0: none yet).
     checkpointed: u64 = 0,
     /// For tests only: stop the next checkpoint as a crash would.
@@ -146,13 +149,16 @@ pub const Directory = struct {
     /// Writes a checkpoint of `snapshot`, the committed catalog (design
     /// D6 of checkpoints), and truncates the log. Nothing when the log
     /// holds no commit. `next_id` is the database's next identity.
+    /// Retired data files nothing reads any more are cleaned up first,
+    /// also when there is nothing to write.
     pub fn checkpoint(self: *Directory, snapshot: *const Snapshot, next_id: u64, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+        checkpoint_mod.settleRetired(self.gpa, self.io, self.path, &self.stored, &self.retired);
         if (!self.pending()) return;
         if (self.log.broken) return d.failHint(.io, "cannot write a checkpoint in \"{s}\": an earlier write of {s} failed and could not be undone", .{ self.where, log_mod.file_name }, "open the database again", .{});
         const last = self.log.next_commit - 1;
         const stop = self.stop;
         self.stop = .none;
-        try checkpoint_mod.write(self.gpa, self.io, self.dir, self.path, snapshot, &self.stored, &self.saved, last, self.checkpointed, next_id, stop, d);
+        try checkpoint_mod.write(self.gpa, self.io, self.dir, self.path, snapshot, &self.stored, &self.retired, &self.saved, last, self.checkpointed, next_id, stop, d);
         self.checkpointed = last;
         if (stop == .after_catalog) return d.fail(.io, "checkpoint stopped before truncating the log (test)", .{});
         try self.log.truncate(d);
@@ -164,6 +170,7 @@ pub const Directory = struct {
         const io = self.io;
         self.log.file.close(io);
         checkpoint_mod.freeStored(gpa, &self.stored);
+        checkpoint_mod.freeRetired(gpa, &self.retired);
         self.saved.deinit(gpa);
         self.lock.close(io);
         self.dir.close(io);

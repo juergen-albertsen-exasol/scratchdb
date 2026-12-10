@@ -5,7 +5,9 @@ Bounding the memory a database holds, through SQL: one limit per
 database (`SET GLOBAL memory_limit`, `SHOW memory_limit`, the config
 file), how sizes are written, what happens to statements at the limit
 (failure with category `resources`, nothing changed), table data under
-the limit, lowering it, and current usage (`scratchdb_memory()`). The
+the limit (with a data directory, checkpointed rows are read from their
+files and do not count, step 14.1), lowering it, and current usage
+(`scratchdb_memory()`). The
 limit counts what scratchdb allocates for the database (tables,
 statements, results), not the process's resident size. Sorts (step
 13.2), grouped aggregation, `DISTINCT` and set operations (step 13.3)
@@ -116,13 +118,16 @@ whose `name` is `memory_limit` with the same value, scope `global`.
 
 ### Requirement: Table data counts against the limit
 The memory held by the rows and key indexes of every table SHALL count
-against the limit. A statement that adds table data (`INSERT`, `CREATE
-TABLE ... AS`, `UPDATE`, `MERGE`, `ATTACH`, ...) and would exceed the
-limit SHALL fail with category `resources` and a message containing
-`memory limit`, and SHALL change nothing: no row becomes visible and
-`CREATE TABLE ... AS` creates no table. Dropping a table (`DROP TABLE`,
-`DROP SCHEMA ... CASCADE`, `CREATE OR REPLACE TABLE`) SHALL release the
-memory its rows held.
+against the limit. With a data directory, the rows a checkpoint wrote are
+read from the table's files (see the `persistence` spec, "Tables read
+from their files") and SHALL NOT count; their files' metadata (Parquet
+footers) and the key indexes SHALL count. A statement that adds table
+data (`INSERT`, `CREATE TABLE ... AS`, `UPDATE`, `MERGE`, `ATTACH`, ...)
+and would exceed the limit SHALL fail with category `resources` and a
+message containing `memory limit`, and SHALL change nothing: no row
+becomes visible and `CREATE TABLE ... AS` creates no table. Dropping a
+table (`DROP TABLE`, `DROP SCHEMA ... CASCADE`, `CREATE OR REPLACE
+TABLE`) SHALL release the memory its rows held.
 
 #### Scenario: Insert beyond the limit
 - **WHEN** `SET GLOBAL memory_limit = '8MiB'`, `CREATE TABLE t (x BIGINT)`, `INSERT INTO t SELECT generate_series FROM generate_series(1, 100000)` and `INSERT INTO t SELECT generate_series FROM generate_series(1, 2000000)` are executed
@@ -139,6 +144,10 @@ memory its rows held.
 #### Scenario: Empty table holds no memory
 - **WHEN** `CREATE TABLE e (x BIGINT)` and `SELECT used_by_tables FROM scratchdb_memory()` are executed in a new database
 - **THEN** the value is `0`
+
+#### Scenario: Checkpointed rows do not count
+- **WHEN** with a data directory, `CREATE TABLE t AS SELECT generate_series AS x FROM generate_series(1, 1000000)` is executed, `SELECT used_by_tables >= 8000000 FROM scratchdb_memory()` is read, then `CHECKPOINT` is executed and `SELECT used_by_tables < 1048576 FROM scratchdb_memory()` is read
+- **THEN** both results are `true`, and then `SET GLOBAL memory_limit = '4MiB'` succeeds and `SELECT sum(x) FROM t WHERE x > 999000` returns `999500500`
 
 ### Requirement: Queries at the limit
 The system SHALL fail a statement that needs more memory than the limit

@@ -278,7 +278,7 @@ src/parquet/          # Parquet reader and writer: Thrift compact protocol (read
 src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, table metadata, commits that create the next metadata file atomically (imports: types, parquet)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically, free disk space (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort (spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort (spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
@@ -1458,6 +1458,29 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    stored (`removeTable`) and `restore` everything under `tables/` the
    catalog file does not list (`removeUnlisted`, also without a catalog
    file).
+   Stored rows (`persistence`, change `tables-from-files`): a `Segment`
+   with `stored` set (`stored.Place`: a reference-counted `stored.File`,
+   the footer and column mapping of one data file, and the first row) has
+   no vectors; `Segment.store` turns a held segment into a stored one in
+   place (or re-points a stored one), so lineage and every version
+   sharing it stay valid. After a checkpoint's catalog file is written,
+   `tables.storeSegments` stores each written table's segments that lie
+   within one of its files (`Stored.files`, in row order); `restore`
+   builds versions of stored segments (`tables.open`, key indexes from
+   the key columns through `buildKeys`). The table source calls
+   `stored.push`: held segments as batches, runs of stored segments of
+   one file read row group by row group (`TableScan.read` from
+   `joins.markRead`; a row group skipped when `prune` rules out
+   `q.filter` and no positions are wanted; values converted from the
+   read types). Anything else that needs a segment's vectors goes through
+   a `stored.Cursor` (`Rewrite`, `buildKeys`, `rebase`, the key merge,
+   `tables.write`), which keeps its column readers and its last segment
+   between calls; `Built.room` never refills a stored segment, and the
+   log refuses stored rows (`error.StoredRows`: new rows are always
+   held). Files a version no longer lists go to `Directory.retired`
+   while segments still point to them; `checkpoint.settleRetired` (at
+   every `Directory.checkpoint`) releases them and sweeps or removes
+   their tables, and sweeps keep the ones still in use.
 16. Attached catalogs (`catalog`, `session/catalogs.zig`, change
    `attach`): `Database.main` is the main catalog `scratchdb` (a
    `Catalog` inside the `Database`), `Database.attached` the ones `ATTACH`

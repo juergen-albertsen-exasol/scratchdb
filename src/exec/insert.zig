@@ -252,13 +252,20 @@ pub const Insert = struct {
 /// The `constraint` failure for row `r` of a key's `columns` (design D8 of
 /// in-memory-tables), also at commit (design D4 of transactions).
 pub fn duplicate(d: *Diagnostic, t: *const Table, k: *const table_mod.Key, columns: []const Vector, r: u32, zone: types.Zone) Error {
+    const values = try d.arena.alloc(types.Value, columns.len);
+    for (values, columns) |*v, *col| v.* = col.get(r);
+    return duplicateValues(d, t, k, values, zone);
+}
+
+/// `duplicate` of the key values `key_values`.
+pub fn duplicateValues(d: *Diagnostic, t: *const Table, k: *const table_mod.Key, key_values: []const types.Value, zone: types.Zone) Error {
     const a = d.arena;
     var names: std.ArrayList(u8) = .empty;
     var values: std.ArrayList(u8) = .empty;
-    for (k.columns, columns, 0..) |c, *v, i| {
+    for (k.columns, key_values, 0..) |c, v, i| {
         const sep = if (i == 0) "" else ", ";
         try names.print(a, "{s}{s}", .{ sep, t.columns[c].name });
-        try values.print(a, "{s}{s}", .{ sep, try types.value.toText(a, v.get(r), v.type, zone) });
+        try values.print(a, "{s}{s}", .{ sep, try types.value.toText(a, v, t.columns[c].type, zone) });
     }
     return d.fail(.constraint, "duplicate key ({s}) = ({s}) violates the {s} constraint of table \"{s}\"", .{
         names.items,

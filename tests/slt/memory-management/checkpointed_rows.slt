@@ -1,0 +1,37 @@
+# spec: openspec/specs/memory-management/spec.md — Table data counts against the limit
+
+# Scenario: Checkpointed rows do not count
+load $__TEST_DIR__/checkpointed
+
+statement ok
+CREATE TABLE t AS SELECT generate_series AS x FROM generate_series(1, 1000000)
+
+query ?
+SELECT used_by_tables >= 8000000 FROM scratchdb_memory()
+----
+true
+
+statement ok
+CHECKPOINT
+
+query ?
+SELECT used_by_tables < 1048576 FROM scratchdb_memory()
+----
+true
+
+statement ok
+SET GLOBAL memory_limit = '4MiB'
+
+query R
+SELECT sum(x) FROM t WHERE x > 999000
+----
+999500500
+
+# A whole scan under the limit too: one row group at a time.
+query I
+SELECT count(*) FROM t WHERE x % 2 = 0
+----
+500000
+
+statement ok
+RESET GLOBAL memory_limit

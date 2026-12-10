@@ -6,6 +6,10 @@
 //! is new) since the last one, then the catalog file; the caller truncates the log. When it
 //! fails, the versions it wrote are removed again (`tables.settle` with
 //! the catalog's commit) and tables it created lose their directories.
+//! Once the catalog file is written, the segments it wrote are stored in
+//! their data files (design D2 of tables-from-files); data files no table
+//! version lists any more stay on the `Retired` list while open
+//! transactions still read them, and cleanup spares them (D5).
 const std = @import("std");
 const types = @import("../types.zig");
 const exec = @import("../exec.zig");
@@ -26,8 +30,65 @@ pub fn freeStored(gpa: std.mem.Allocator, stored: *Stored) void {
     while (it.next()) |s| {
         gpa.free(s.location);
         gpa.free(s.layout);
+        tables.releaseFiles(gpa, s.files);
     }
     stored.deinit(gpa);
+}
+
+/// Data files that no stored table version lists any more, with the
+/// location of their table (owned), each holding one reference (design D5
+/// of tables-from-files).
+pub const Retired = std.ArrayList(RetiredFile);
+pub const RetiredFile = struct { file: *exec.stored.File, location: []const u8 };
+
+pub fn freeRetired(gpa: std.mem.Allocator, retired: *Retired) void {
+    for (retired.items) |r| {
+        r.file.release(gpa);
+        gpa.free(r.location);
+    }
+    retired.deinit(gpa);
+}
+
+/// The names of the data files under `location` that open transactions
+/// still read.
+fn inUse(a: std.mem.Allocator, retired: *const Retired, location: []const u8) error{OutOfMemory}![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (retired.items) |r| {
+        if (std.mem.eql(u8, r.location, location)) try names.append(a, std.fs.path.basename(r.file.path));
+    }
+    return names.items;
+}
+
+/// Releases the retired files nothing reads any more, then cleans up what
+/// they leave: the table's files when it is still stored (`stored`), its
+/// directory when it was dropped and none of its files is in use.
+pub fn settleRetired(gpa: std.mem.Allocator, io: std.Io, root: []const u8, stored: *const Stored, retired: *Retired) void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var freed: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var i: usize = 0;
+    while (i < retired.items.len) {
+        const r = retired.items[i];
+        if (r.file.refs > 1) {
+            i += 1;
+            continue;
+        }
+        freed.put(a, a.dupe(u8, r.location) catch return, {}) catch return;
+        r.file.release(gpa);
+        gpa.free(r.location);
+        _ = retired.swapRemove(i);
+    }
+    for (freed.keys()) |location| {
+        const names = inUse(a, retired, location) catch return;
+        var it = stored.valueIterator();
+        const live = while (it.next()) |st| {
+            if (std.mem.eql(u8, st.location, location)) break st;
+        } else null;
+        if (live) |st| {
+            tables.sweep(gpa, io, root, location, st.version, names);
+        } else if (names.len == 0) removeTable(a, io, root, location);
+    }
 }
 
 /// Where a test stops a checkpoint: as a crash would (`after_tables`,
@@ -102,22 +163,29 @@ pub fn restore(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []cons
                 t.committed = true;
                 const s: tables.Stored = .{ .location = ct.location, .version = ct.version, .rows = ct.rows };
                 try tables.settle(gpa, io, root, ct.location, ct.version, c.commit, name, d);
-                tables.sweep(gpa, io, root, ct.location, ct.version);
-                const v = try tables.load(gpa, io, root, s, t, name, d);
+                tables.sweep(gpa, io, root, ct.location, ct.version, &.{});
+                const opened = try tables.open(gpa, io, root, s, t, name, d);
+                const v = opened.version;
                 t.retain();
                 entries.append(a, .{ .table = .{ .table = t, .version = v } }) catch |err| {
                     t.release(gpa);
                     v.release(gpa);
+                    tables.releaseFiles(gpa, opened.files);
                     return err;
                 };
-                const location = try gpa.dupe(u8, ct.location);
+                const location = gpa.dupe(u8, ct.location) catch |err| {
+                    tables.releaseFiles(gpa, opened.files);
+                    return err;
+                };
                 const layout = tables.layoutOf(gpa, v) catch |err| {
                     gpa.free(location);
+                    tables.releaseFiles(gpa, opened.files);
                     return err;
                 };
-                stored.put(gpa, ct.id, .{ .location = location, .version = ct.version, .rows = ct.rows, .layout = layout }) catch |err| {
+                stored.put(gpa, ct.id, .{ .location = location, .version = ct.version, .rows = ct.rows, .layout = layout, .files = opened.files }) catch |err| {
                     gpa.free(location);
                     gpa.free(layout);
+                    tables.releaseFiles(gpa, opened.files);
                     return err;
                 };
             },
@@ -158,7 +226,7 @@ const Touched = struct {
 /// tables, then the catalog file. `after` is the commit of the last
 /// checkpoint; `stored` is replaced by what this one wrote, only on
 /// success. On failure, what it wrote is removed (D7).
-pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const u8, snapshot: *const Snapshot, stored: *Stored, saved: *const Saved, commit: u64, after: u64, next_id: u64, stop: Stop, d: *Diagnostic) Error!void {
+pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const u8, snapshot: *const Snapshot, stored: *Stored, retired: *Retired, saved: *const Saved, commit: u64, after: u64, next_id: u64, stop: Stop, d: *Diagnostic) Error!void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -166,6 +234,9 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
     var ok = false;
     defer if (!ok) freeStored(gpa, &next);
     var touched: std.ArrayList(Touched) = .empty;
+    // The versions whose segments are stored once the catalog file is
+    // written, with their tables' new files.
+    var written: std.ArrayList(struct { version: *const exec.table.Version, id: u64 }) = .empty;
     errdefer if (stop == .none or stop == .fail_after_tables) rollBack(gpa, io, root, touched.items, after);
 
     const schemas = try a.alloc(catalog_file.Schema, snapshot.schemas.len);
@@ -182,20 +253,33 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
                 // Rows of the last checkpoint the table still has first
                 // (design D10 of delete-and-update).
                 const unchanged = if (prev) |p| tables.unchangedRows(p.layout, te.version) else 0;
+                var files: []*exec.stored.File = &.{};
                 if (prev == null or prev.?.rows != te.version.rows or unchanged != prev.?.rows) {
                     if (prev) |p| try tables.settle(gpa, io, root, location, p.version, after, name, d);
                     try touched.append(a, .{ .location = location, .name = name, .prev = if (prev) |p| p.version else null });
-                    now.version = try tables.write(gpa, io, root, location, prev, unchanged, t, te.version, commit, name, d);
+                    const w = try tables.write(gpa, io, root, location, prev, unchanged, t, te.version, commit, name, d);
+                    defer if (w.path) |path| gpa.free(path);
+                    now.version = w.version;
                     touched.items[touched.items.len - 1].version = now.version;
+                    files = try newFiles(gpa, io, if (prev) |p| p.files[0..w.kept] else &.{}, w.path, name, t, d);
+                    try written.append(a, .{ .version = te.version, .id = t.id });
+                } else if (prev) |p| {
+                    files = try gpa.dupe(*exec.stored.File, p.files);
+                    for (files) |f| f.retain();
                 }
-                const owned = try gpa.dupe(u8, location);
-                const layout = tables.layoutOf(gpa, te.version) catch |err| {
-                    gpa.free(owned);
+                const owned = gpa.dupe(u8, location) catch |err| {
+                    tables.releaseFiles(gpa, files);
                     return err;
                 };
-                next.put(gpa, t.id, .{ .location = owned, .version = now.version, .rows = now.rows, .layout = layout }) catch |err| {
+                const layout = tables.layoutOf(gpa, te.version) catch |err| {
+                    gpa.free(owned);
+                    tables.releaseFiles(gpa, files);
+                    return err;
+                };
+                next.put(gpa, t.id, .{ .location = owned, .version = now.version, .rows = now.rows, .layout = layout, .files = files }) catch |err| {
                     gpa.free(owned);
                     gpa.free(layout);
+                    tables.releaseFiles(gpa, files);
                     return err;
                 };
                 const columns = try a.alloc(catalog_file.Column, t.columns.len);
@@ -215,16 +299,61 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
     writeCatalog(io, dir, text) catch |err| return d.fail(.io, "cannot write {s} in \"{s}\": {s}", .{ catalog_file.file_name, root, @errorName(err) });
 
     ok = true;
-    // The catalog file is written: what it no longer needs can go
-    // (design D4, D5 of table-file-cleanup).
-    for (touched.items) |t| tables.sweep(gpa, io, root, t.location, t.version);
+    // The rows written are read from their files from now on (design D2
+    // of tables-from-files).
+    for (written.items) |w| tables.storeSegments(gpa, w.version, next.get(w.id).?.files);
+    // Files the new versions no longer list are retired; nothing that can
+    // fail comes after the catalog file, so a file that cannot be put on
+    // the list is just released (only cleanup then misses it).
     var it = stored.iterator();
     while (it.next()) |e| {
-        if (next.contains(e.key_ptr.*)) continue;
-        removeTable(a, io, root, e.value_ptr.location);
+        const listed: []const *exec.stored.File = if (next.get(e.key_ptr.*)) |n| n.files else &.{};
+        for (e.value_ptr.files) |f| {
+            if (std.mem.indexOfScalar(*exec.stored.File, listed, f) != null) continue;
+            f.retain();
+            const location = gpa.dupe(u8, e.value_ptr.location) catch {
+                f.release(gpa);
+                continue;
+            };
+            retired.append(gpa, .{ .file = f, .location = location }) catch {
+                f.release(gpa);
+                gpa.free(location);
+            };
+        }
     }
-    freeStored(gpa, stored);
+    const old_stored = stored.*;
     stored.* = next;
+    // The catalog file is written: what it no longer needs can go
+    // (design D4, D5 of table-file-cleanup), but files in use stay.
+    for (touched.items) |t| tables.sweep(gpa, io, root, t.location, t.version, inUse(a, retired, t.location) catch &.{});
+    var old_it = old_stored.iterator();
+    while (old_it.next()) |e| {
+        if (next.contains(e.key_ptr.*)) continue;
+        const names = inUse(a, retired, e.value_ptr.location) catch continue;
+        if (names.len == 0) removeTable(a, io, root, e.value_ptr.location);
+    }
+    var old = old_stored;
+    freeStored(gpa, &old);
+    settleRetired(gpa, io, root, stored, retired);
+}
+
+/// The data files of a table after a checkpoint wrote it: the first
+/// `kept` of its old ones (retained), then the new one at `path`.
+fn newFiles(gpa: std.mem.Allocator, io: std.Io, kept: []const *exec.stored.File, path: ?[]const u8, name: []const u8, t: *const exec.table.Table, d: *Diagnostic) Error![]*exec.stored.File {
+    const files = try gpa.alloc(*exec.stored.File, kept.len + @intFromBool(path != null));
+    errdefer gpa.free(files);
+    if (path) |p| {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const declared = try t.columnTypes(a);
+        const read_types = try a.alloc(types.SqlType, declared.len);
+        for (read_types, declared) |*rt, dt| rt.* = tables.readType(tables.icebergType(dt));
+        files[kept.len] = try exec.stored.File.open(gpa, io, p, name, declared, read_types, d);
+    }
+    @memcpy(files[0..kept.len], kept);
+    for (kept) |f| f.retain();
+    return files;
 }
 
 /// Deletes a table's directory, and its schema's directory if that is
@@ -291,7 +420,7 @@ fn rollBack(gpa: std.mem.Allocator, io: std.Io, root: []const u8, touched: []con
     for (touched) |t| {
         if (t.prev) |version| {
             tables.settle(gpa, io, root, t.location, version, after, t.name, &d) catch continue;
-            tables.sweep(gpa, io, root, t.location, version);
+            tables.sweep(gpa, io, root, t.location, version, &.{});
         } else {
             const path = std.fs.path.join(arena_state.allocator(), &.{ root, t.location }) catch continue;
             std.Io.Dir.cwd().deleteTree(io, path) catch {};

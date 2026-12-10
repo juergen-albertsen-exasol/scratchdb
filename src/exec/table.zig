@@ -12,10 +12,17 @@
 //! Statements of one database run one at a time, under the database's
 //! lock (design D6 of transactions), so counts are plain integers. The
 //! catalog that holds tables is `catalog.zig`.
+//!
+//! With a data directory, a segment whose rows a checkpoint wrote is
+//! stored (design D1 of tables-from-files): it keeps its length and
+//! lineage but no vectors, and its rows are read from its data file
+//! (`stored.zig`). Code that needs a segment's vectors gets them through
+//! a `stored.Cursor`.
 const std = @import("std");
 const types = @import("../types.zig");
 const vector = @import("vector.zig");
 const hash = @import("hash.zig");
+const stored_mod = @import("stored.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const SqlType = types.SqlType;
@@ -40,6 +47,9 @@ pub const Segment = struct {
     /// another lineage (a `Rewrite` copying an old segment up to its
     /// first changed row): those rows are the lineage's.
     prefix: ?Prefix = null,
+    /// Set when the rows are in a data file and not held (`columns` is
+    /// empty then).
+    stored: ?stored_mod.Place = null,
 
     pub const Prefix = struct { lineage: u64, rows: u32 };
 
@@ -58,9 +68,34 @@ pub const Segment = struct {
         return s;
     }
 
+    /// A stored segment of `len` rows at row `row` of `file`, of a new
+    /// lineage.
+    pub fn createStored(gpa: std.mem.Allocator, file: *stored_mod.File, row: u64, len: u32) error{OutOfMemory}!*Segment {
+        const s = try gpa.create(Segment);
+        s.* = .{ .arena = .init(gpa), .len = len, .columns = &.{}, .lineage = next_lineage.fetchAdd(1, .monotonic), .stored = .{ .file = file, .row = row } };
+        file.retain();
+        return s;
+    }
+
     fn destroy(s: *Segment, gpa: std.mem.Allocator) void {
+        if (s.stored) |p| p.file.release(gpa);
         s.arena.deinit();
         gpa.destroy(s);
+    }
+
+    /// Makes the segment stored at row `row` of `file`, which holds its
+    /// rows (design D2 of tables-from-files): a held segment frees its
+    /// vectors, a stored one moves to the new place.
+    pub fn store(s: *Segment, gpa: std.mem.Allocator, file: *stored_mod.File, row: u64) void {
+        file.retain();
+        if (s.stored) |p| {
+            p.file.release(gpa);
+        } else {
+            s.arena.deinit();
+            s.arena = .init(gpa);
+            s.columns = &.{};
+        }
+        s.stored = .{ .file = file, .row = row };
     }
 
     pub fn retain(s: *Segment) void {
@@ -91,8 +126,8 @@ pub const Segment = struct {
         return s.len == vector.batch_size;
     }
 
-    /// The segment's rows as a batch over its own vectors, which whoever
-    /// receives it must not change (design D3).
+    /// The rows of a held segment as a batch over its own vectors, which
+    /// whoever receives it must not change (design D3).
     pub fn batch(s: *const Segment) Batch {
         return .{ .len = s.len, .columns = s.columns };
     }
@@ -214,9 +249,18 @@ pub const Table = struct {
 
     /// The bytes the rows of `v` and the table's key indexes hold
     /// (design D4 of memory-limit): what counts as table data.
+    /// Stored rows count only with their file's description, once per run
+    /// of segments in one file (design D6 of tables-from-files).
     pub fn bytesHeld(t: *const Table, v: *const Version) usize {
         var n: usize = v.segments.len * @sizeOf(*Segment);
-        for (v.segments) |seg| n += seg.arena.queryCapacity() + @sizeOf(Segment);
+        var last: ?*const stored_mod.File = null;
+        for (v.segments) |seg| {
+            n += seg.arena.queryCapacity() + @sizeOf(Segment);
+            if (seg.stored) |p| {
+                if (p.file != last) n += p.file.bytesHeld();
+                last = p.file;
+            }
+        }
         for (t.keys) |*k| n += k.index.bytesAllocated();
         return n;
     }
@@ -248,9 +292,13 @@ pub fn extend(gpa: std.mem.Allocator, old: *const Version, built: *Built) error{
 /// `offset` on (design D5 of transactions: a commit's rows rebased onto
 /// rows committed meanwhile). A partly filled last segment of `onto` is
 /// copied and filled up, so the table does not fragment.
-pub fn rebase(gpa: std.mem.Allocator, onto: *const Version, from: *const Version, offset: u64, column_types: []const SqlType) error{OutOfMemory}!*Version {
+/// Rows of `from` may be stored (rows others appended, committed and
+/// checkpointed): they are read through a cursor.
+pub fn rebase(gpa: std.mem.Allocator, onto: *const Version, from: *const Version, offset: u64, column_types: []const SqlType, d: *types.Diagnostic) error{ OutOfMemory, Sql }!*Version {
     var built: Built = .{};
     defer built.deinit(gpa);
+    var cursor = stored_mod.Cursor.init(gpa, d);
+    defer cursor.deinit();
     var skip = offset;
     for (from.segments) |src| {
         if (skip >= src.len) {
@@ -259,10 +307,11 @@ pub fn rebase(gpa: std.mem.Allocator, onto: *const Version, from: *const Version
         }
         var at: u32 = @intCast(skip);
         skip = 0;
+        const columns = try cursor.columns(src);
         while (at < src.len) {
             const target = try built.room(gpa, onto, column_types);
             const take = @min(vector.batch_size - target.len, src.len - at);
-            try target.append(src.columns, at, take);
+            try target.append(columns, at, take);
             at += take;
             built.rows += take;
         }
@@ -287,7 +336,9 @@ pub const Built = struct {
 
     /// The segment new rows go into: the last one, or a new one when it is
     /// full. The first new segment starts with a copy of `onto`'s partly
-    /// filled last segment (copy-on-write, design D2 of in-memory-tables).
+    /// filled last segment (copy-on-write, design D2 of in-memory-tables)
+    /// when that is held; after a stored one it starts empty (design D2 of
+    /// tables-from-files).
     pub fn room(b: *Built, gpa: std.mem.Allocator, onto: *const Version, column_types: []const SqlType) error{OutOfMemory}!*Segment {
         if (b.segments.items.len > 0 and !b.segments.items[b.segments.items.len - 1].full()) {
             return b.segments.items[b.segments.items.len - 1];
@@ -298,7 +349,7 @@ pub const Built = struct {
             return err;
         };
         const old = onto.segments;
-        if (b.segments.items.len == 1 and old.len > 0 and !old[old.len - 1].full()) {
+        if (b.segments.items.len == 1 and old.len > 0 and !old[old.len - 1].full() and old[old.len - 1].stored == null) {
             const last = old[old.len - 1];
             try seg.append(last.columns, 0, last.len);
             seg.lineage = last.lineage;
@@ -354,14 +405,17 @@ pub const Rewrite = struct {
     open: ?*Segment = null,
     /// The segment whose first rows `open` holds so far (its `prefix`).
     prefix_of: ?*const Segment = null,
+    /// Reads the rows of stored segments that are copied.
+    cursor: stored_mod.Cursor,
 
-    pub fn init(gpa: std.mem.Allocator, column_types: []const SqlType) Rewrite {
-        return .{ .gpa = gpa, .column_types = column_types };
+    pub fn init(gpa: std.mem.Allocator, column_types: []const SqlType, d: *types.Diagnostic) Rewrite {
+        return .{ .gpa = gpa, .column_types = column_types, .cursor = .init(gpa, d) };
     }
 
     pub fn deinit(r: *Rewrite) void {
         for (r.segments.items) |seg| seg.release(r.gpa);
         r.segments.deinit(r.gpa);
+        r.cursor.deinit();
     }
 
     /// Adds `seg` as it is (retained).
@@ -372,17 +426,17 @@ pub const Rewrite = struct {
     }
 
     /// Copies rows `from .. from + n` of `columns`.
-    pub fn copy(r: *Rewrite, columns: []const Vector, from: u32, n: u32) error{OutOfMemory}!void {
+    pub fn copy(r: *Rewrite, columns: []const Vector, from: u32, n: u32) error{ OutOfMemory, Sql }!void {
         return r.copyFrom(null, columns, from, n);
     }
 
     /// Copies rows `from .. from + n` of `seg`. A fresh segment that
     /// starts with `seg`'s first rows records them as its `prefix`.
-    pub fn copyRows(r: *Rewrite, seg: *const Segment, from: u32, n: u32) error{OutOfMemory}!void {
-        return r.copyFrom(seg, seg.columns, from, n);
+    pub fn copyRows(r: *Rewrite, seg: *const Segment, from: u32, n: u32) error{ OutOfMemory, Sql }!void {
+        return r.copyFrom(seg, try r.cursor.columns(seg), from, n);
     }
 
-    fn copyFrom(r: *Rewrite, source: ?*const Segment, columns: []const Vector, from: u32, n: u32) error{OutOfMemory}!void {
+    fn copyFrom(r: *Rewrite, source: ?*const Segment, columns: []const Vector, from: u32, n: u32) error{ OutOfMemory, Sql }!void {
         var at = from;
         const end = from + n;
         while (at < end) {
@@ -412,7 +466,7 @@ pub const Rewrite = struct {
 
     /// Rows `first .. first + n` of `v`: whole segments shared, parts of
     /// segments copied.
-    pub fn keep(r: *Rewrite, v: *const Version, first: u64, n: u64) error{OutOfMemory}!void {
+    pub fn keep(r: *Rewrite, v: *const Version, first: u64, n: u64) error{ OutOfMemory, Sql }!void {
         var start: u64 = 0;
         const end = first + n;
         for (v.segments) |seg| {
@@ -441,26 +495,38 @@ pub const Rewrite = struct {
 };
 
 /// The first row of `v` whose key repeats an earlier row's: a key's index
-/// and the row's segment and place.
-pub const Duplicate = struct { key: usize, segment: *const Segment, row: u32 };
+/// and the row's key values (in the diagnostic's arena).
+pub const Duplicate = struct { key: usize, values: []const types.Value };
 
 /// Builds one index per key of `t` over the rows of `v` (design D5 of
-/// delete-and-update). On a duplicate, returns it (and frees what it
-/// built); otherwise fills `out` (one `GroupTable` per key, owned by the
-/// caller).
-pub fn buildKeys(gpa: std.mem.Allocator, t: *const Table, v: *const Version, out: []hash.GroupTable) error{OutOfMemory}!?Duplicate {
+/// delete-and-update), reading stored rows' key columns through a cursor.
+/// On a duplicate, returns it (and frees what it built); otherwise fills
+/// `out` (one `GroupTable` per key, owned by the caller).
+pub fn buildKeys(gpa: std.mem.Allocator, t: *const Table, v: *const Version, out: []hash.GroupTable, d: *types.Diagnostic) error{ OutOfMemory, Sql }!?Duplicate {
     var built: usize = 0;
     errdefer for (out[0..built]) |*index| index.deinit();
+    for (t.keys, out) |*k, *index| {
+        index.* = .init(gpa, k.index.column_types);
+        built += 1;
+    }
+    const wanted = try gpa.alloc(bool, t.columns.len);
+    defer gpa.free(wanted);
+    @memset(wanted, false);
+    for (t.keys) |*k| for (k.columns) |c| {
+        wanted[c] = true;
+    };
+    var cursor = stored_mod.Cursor.init(gpa, d);
+    defer cursor.deinit();
+    cursor.wanted = wanted;
     var key_columns: std.ArrayList(Vector) = .empty;
     defer key_columns.deinit(gpa);
     var new_rows: std.ArrayList(u16) = .empty;
     defer new_rows.deinit(gpa);
-    for (t.keys, out, 0..) |*k, *index, ki| {
-        index.* = .init(gpa, k.index.column_types);
-        built += 1;
-        for (v.segments) |seg| {
+    for (v.segments) |seg| {
+        const columns = try cursor.columns(seg);
+        for (t.keys, out, 0..) |*k, *index, ki| {
             key_columns.clearRetainingCapacity();
-            for (k.columns) |c| try key_columns.append(gpa, seg.columns[c]);
+            for (k.columns) |c| try key_columns.append(gpa, columns[c]);
             new_rows.clearRetainingCapacity();
             rows: for (0..seg.len) |rr| {
                 const row: u32 = @intCast(rr);
@@ -469,9 +535,11 @@ pub fn buildKeys(gpa: std.mem.Allocator, t: *const Table, v: *const Version, out
                 }
                 const found = try index.findOrInsert(key_columns.items, row);
                 if (!found.new) {
+                    const values = try d.arena.alloc(types.Value, k.columns.len);
+                    for (values, key_columns.items) |*val, *col| val.* = try vector.ownValue(d.arena, col.type, col.get(row));
                     for (out[0..built]) |*o| o.deinit();
                     built = 0;
-                    return .{ .key = ki, .segment = seg, .row = row };
+                    return .{ .key = ki, .values = values };
                 }
                 try new_rows.append(gpa, @intCast(row));
             }
@@ -524,12 +592,13 @@ fn expectRows(v: *const Version, want: []const i64) !void {
 
 test "rebase refills a partly filled last segment across a segment boundary" {
     const gpa = testing.allocator;
+    var test_d: types.Diagnostic = .{ .arena = gpa };
     const onto = try intVersion(gpa, 0, 2000);
     defer onto.release(gpa);
     // The transaction's version: 10 rows it saw, then 100 of its own.
     const mine = try intVersion(gpa, 10_000, 110);
     defer mine.release(gpa);
-    const v = try rebase(gpa, onto, mine, 10, &.{.integer});
+    const v = try rebase(gpa, onto, mine, 10, &.{.integer}, &test_d);
     defer v.release(gpa);
     try testing.expectEqual(2, v.segments.len);
     try testing.expectEqual(vector.batch_size, v.segments[0].len);
@@ -544,15 +613,16 @@ test "rebase refills a partly filled last segment across a segment boundary" {
 
 test "rebase of no rows, and onto an exactly full last segment" {
     const gpa = testing.allocator;
+    var test_d: types.Diagnostic = .{ .arena = gpa };
     const onto = try intVersion(gpa, 0, vector.batch_size);
     defer onto.release(gpa);
     const mine = try intVersion(gpa, 100, 5);
     defer mine.release(gpa);
-    const same = try rebase(gpa, onto, mine, 5, &.{.integer});
+    const same = try rebase(gpa, onto, mine, 5, &.{.integer}, &test_d);
     defer same.release(gpa);
     try testing.expectEqual(1, same.segments.len);
     try testing.expect(same.segments[0] == onto.segments[0]);
-    const v = try rebase(gpa, onto, mine, 2, &.{.integer});
+    const v = try rebase(gpa, onto, mine, 2, &.{.integer}, &test_d);
     defer v.release(gpa);
     // The full segment is shared, the new rows start a segment of their own.
     try testing.expectEqual(2, v.segments.len);
@@ -564,6 +634,7 @@ test "rebase of no rows, and onto an exactly full last segment" {
 
 test "unchangedPrefix and appended: shared segments, a refilled last segment, a compacted one, empty versions" {
     const gpa = testing.allocator;
+    var test_d: types.Diagnostic = .{ .arena = gpa };
     const bs = vector.batch_size;
     const empty = try Version.create(gpa, &.{});
     defer empty.release(gpa);
@@ -578,7 +649,7 @@ test "unchangedPrefix and appended: shared segments, a refilled last segment, a 
     // An append: the full segment shared, the last one refilled (same lineage).
     const more = try intVersion(gpa, 100_000, 5);
     defer more.release(gpa);
-    const grown = try rebase(gpa, old, more, 0, &.{.integer});
+    const grown = try rebase(gpa, old, more, 0, &.{.integer}, &test_d);
     defer grown.release(gpa);
     try testing.expect(grown.segments[0] == old.segments[0]);
     try testing.expect(grown.segments[1] != old.segments[1]);
@@ -588,7 +659,7 @@ test "unchangedPrefix and appended: shared segments, a refilled last segment, a 
     try testing.expect(!appended(grown, old));
 
     // A rewrite that keeps the first segment and compacts the second one.
-    var r = Rewrite.init(gpa, &.{.integer});
+    var r = Rewrite.init(gpa, &.{.integer}, &test_d);
     defer r.deinit();
     try r.keep(old, 0, bs + 3);
     try r.keep(old, bs + 4, 6);
@@ -600,7 +671,7 @@ test "unchangedPrefix and appended: shared segments, a refilled last segment, a 
     try testing.expect(!appended(old, rewritten));
 
     // A rewrite of the first segment changes everything from row 0 on.
-    var r2 = Rewrite.init(gpa, &.{.integer});
+    var r2 = Rewrite.init(gpa, &.{.integer}, &test_d);
     defer r2.deinit();
     try r2.keep(old, 1, old.rows - 1);
     const shifted = try r2.finish();
@@ -610,10 +681,11 @@ test "unchangedPrefix and appended: shared segments, a refilled last segment, a 
 
 test "Rewrite: whole segments shared, partial ranges packed in order" {
     const gpa = testing.allocator;
+    var test_d: types.Diagnostic = .{ .arena = gpa };
     const bs = vector.batch_size;
     const old = try intVersion(gpa, 0, 2 * bs + 4);
     defer old.release(gpa);
-    var r = Rewrite.init(gpa, &.{.integer});
+    var r = Rewrite.init(gpa, &.{.integer}, &test_d);
     defer r.deinit();
     // Rows 1..2, the whole second segment, then rows of the third.
     try r.keep(old, 1, 2);
@@ -636,7 +708,7 @@ test "Rewrite: whole segments shared, partial ranges packed in order" {
     try want.append(gpa, -1);
     try expectRows(v, want.items);
     // Copies fill a segment before starting another.
-    var r3 = Rewrite.init(gpa, &.{.integer});
+    var r3 = Rewrite.init(gpa, &.{.integer}, &test_d);
     defer r3.deinit();
     try r3.keep(old, 1, bs - 1);
     try r3.keep(old, bs + 1, 2);

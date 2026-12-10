@@ -10,6 +10,7 @@
 //! A change points into the snapshots it was computed from, which must
 //! outlive it. `write` encodes one change into a log record's payload.
 const std = @import("std");
+const types = @import("../types.zig");
 const exec = @import("../exec.zig");
 const encoding = @import("../exec.zig").encoding;
 const catalog = exec.catalog;
@@ -178,8 +179,12 @@ fn created(gpa: std.mem.Allocator, list: *std.ArrayList(Change), schema: u64, e:
     }
 }
 
-/// Encodes `c`. `scratch` is for the row lists of list columns.
-pub fn write(e: *encoding.Encoder, scratch: std.mem.Allocator, c: Change) encoding.Encoder.Error!void {
+pub const WriteError = encoding.Encoder.Error || error{StoredRows};
+
+/// Encodes `c`. `scratch` is for the row lists of list columns. New rows
+/// are held in memory: a segment is stored only after a checkpoint of a
+/// snapshot that lists it (design D4 of tables-from-files).
+pub fn write(e: *encoding.Encoder, scratch: std.mem.Allocator, c: Change) WriteError!void {
     try e.int(u8, @backingInt(std.meta.activeTag(c)));
     switch (c) {
         .create_schema => |s| {
@@ -246,7 +251,10 @@ pub fn write(e: *encoding.Encoder, scratch: std.mem.Allocator, c: Change) encodi
                         while (end < rw.runs.len and rw.runs[end] == .rows) : (end += 1) rows += rw.runs[end].rows.count;
                         try e.int(u8, 1);
                         try e.int(u64, rows);
-                        for (rw.runs[i..end]) |r| try e.chunk(scratch, r.rows.segment.columns, r.rows.from, r.rows.count);
+                        for (rw.runs[i..end]) |r| {
+                            if (r.rows.segment.stored != null) return error.StoredRows;
+                            try e.chunk(scratch, r.rows.segment.columns, r.rows.from, r.rows.count);
+                        }
                         i = end;
                     },
                 }
@@ -264,6 +272,7 @@ pub fn write(e: *encoding.Encoder, scratch: std.mem.Allocator, c: Change) encodi
                 }
                 const at: u32 = @intCast(skip);
                 skip = 0;
+                if (seg.stored != null) return error.StoredRows;
                 try e.chunk(scratch, seg.columns, at, seg.len - at);
             }
         },
@@ -436,6 +445,7 @@ fn describeRuns(a: std.mem.Allocator, old: *const Version, new: *const Version) 
 
 test "the runs of a rewrite; appends stay appends" {
     const gpa = testing.allocator;
+    var test_d: types.Diagnostic = .{ .arena = gpa };
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -454,7 +464,7 @@ test "the runs of a rewrite; appends stay appends" {
     // compacted (its rows before the deleted one kept), the third (partly
     // filled) shared.
     {
-        var r = exec.table.Rewrite.init(gpa, &.{.integer});
+        var r = exec.table.Rewrite.init(gpa, &.{.integer}, &test_d);
         defer r.deinit();
         try r.keep(old, 0, bs + 5);
         try r.keep(old, bs + 6, bs + 4);
@@ -464,7 +474,7 @@ test "the runs of a rewrite; appends stay appends" {
     }
     // An update in place: one row replaced in the second segment.
     {
-        var r = exec.table.Rewrite.init(gpa, &.{.integer});
+        var r = exec.table.Rewrite.init(gpa, &.{.integer}, &test_d);
         defer r.deinit();
         try r.keep(old, 0, bs + 7);
         try r.copy(old.segments[0].columns, 0, 1);
@@ -475,7 +485,7 @@ test "the runs of a rewrite; appends stay appends" {
     }
     // A delete, then an insert refilling the last segment of the rewrite.
     {
-        var r = exec.table.Rewrite.init(gpa, &.{.integer});
+        var r = exec.table.Rewrite.init(gpa, &.{.integer}, &test_d);
         defer r.deinit();
         try r.keep(old, 1, old.rows - 1);
         const v = try r.finish();
