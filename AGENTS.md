@@ -1775,8 +1775,11 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    none. Segmented LRU: `put` enters the probationary list, `get` moves
    to the protected one and `demote`s its tail while it holds more than
    80% of cached bytes plus `room` (limit minus used); `reclaim` frees
-   unpinned entries probationary first, under `tryLock` only, so a
-   reclaim inside the cache's own allocation frees nothing.
+   unpinned entries probationary first; a reclaim inside an allocation
+   of the thread holding the cache's lock (`Cache.owner`) frees
+   nothing, one from another thread waits for the lock (with `tryLock`
+   it gave up, and a parallel scan failed at the limit with cached bytes
+   to spare).
    `File.release` calls `dropFile` (pinned entries freed at the last
    unpin). `Database.available` (spill gauge) adds `evictable()`;
    `applyMemoryLimit` calls `accounting.trim()`; `Database.deinit` frees

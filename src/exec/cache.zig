@@ -78,6 +78,9 @@ pub const Cache = struct {
     io: ?std.Io = null,
     room: ?Room = null,
     mutex: std.Io.Mutex = .init,
+    /// The thread holding `mutex` (its id + 1), 0 for none: `reclaim`
+    /// called from inside an allocation of that thread frees nothing.
+    owner: std.atomic.Value(u64) = .init(0),
     map: std.AutoHashMapUnmanaged(Key, *Entry) = .empty,
     lists: [2]List = .{ .{}, .{} },
     hits: u64 = 0,
@@ -104,10 +107,16 @@ pub const Cache = struct {
 
     fn lock(c: *Cache) void {
         c.mutex.lockUncancelable(c.io.?);
+        c.owner.store(currentThread(), .monotonic);
     }
 
     fn unlock(c: *Cache) void {
+        c.owner.store(0, .monotonic);
         c.mutex.unlock(c.io.?);
+    }
+
+    fn currentThread() u64 {
+        return @as(u64, std.Thread.getCurrentId()) +% 1;
     }
 
     fn list(c: *Cache, s: Segment) *List {
@@ -178,11 +187,14 @@ pub const Cache = struct {
 
     /// Frees unpinned entries, probationary ones first, least recently
     /// used first, until at least `need` bytes are free; returns what it
-    /// freed. Frees nothing while the cache's lock is taken (design D7):
-    /// called from inside allocations.
+    /// freed. Called from inside allocations: frees nothing when the
+    /// calling thread holds the cache's lock (design D7 of
+    /// table-byte-cache), and waits for it when another thread holds it,
+    /// which never allocates through a lock of its own while holding it.
     pub fn reclaim(c: *Cache, need: usize) usize {
         const gpa = c.gpa orelse return 0;
-        if (!c.mutex.tryLock()) return 0;
+        if (c.owner.load(.monotonic) == currentThread()) return 0;
+        c.lock();
         defer c.unlock();
         var freed: usize = 0;
         for ([_]Segment{ .probationary, .protected }) |s| {
@@ -420,4 +432,33 @@ test "without install nothing is cached" {
     var bytes = [_]u8{0};
     try testing.expectEqual(null, c.put(keyOf(1, 0), &bytes, "f"));
     try testing.expectEqual(Stats{}, c.stats());
+}
+
+test "reclaim frees nothing inside its own thread's lock, and waits for another thread's" {
+    var room: Fixed = .{ .n = 1 << 20 };
+    var c: Cache = .{};
+    c.install(testing.allocator, testing.io, .{ .ctx = &room, .available = Fixed.available });
+    defer c.deinit();
+    for (0..4) |g| c.unpin(try putBytes(&c, keyOf(1, @intCast(g)), 100));
+    // An allocation inside the cache's own lock (as `put` makes).
+    c.lock();
+    try testing.expectEqual(0, c.reclaim(std.math.maxInt(usize)));
+    // Another thread at the limit while this one holds the lock: it
+    // waits and frees (it gave up and freed nothing before).
+    const Other = struct {
+        fn run(cache: *Cache, started: *std.atomic.Value(bool), freed: *usize) void {
+            started.store(true, .release);
+            freed.* = cache.reclaim(std.math.maxInt(usize));
+        }
+    };
+    var started: std.atomic.Value(bool) = .init(false);
+    var freed: usize = 0;
+    const t = try std.Thread.spawn(.{}, Other.run, .{ &c, &started, &freed });
+    while (!started.load(.acquire)) std.Thread.yield() catch {};
+    // Give it time to reach the lock.
+    testing.io.sleep(.fromMilliseconds(50), .awake) catch {};
+    c.unlock();
+    t.join();
+    try testing.expectEqual(4 * (100 + @sizeOf(Entry)), freed);
+    try testing.expectEqual(0, c.stats().entries);
 }
