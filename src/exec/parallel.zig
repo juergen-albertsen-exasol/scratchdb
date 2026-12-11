@@ -46,6 +46,8 @@ const stored = @import("stored.zig");
 const table_mod = @import("table.zig");
 const aggregate_mod = @import("aggregate.zig");
 const join_mod = @import("join.zig");
+const setop_mod = @import("setop.zig");
+const distinct_mod = @import("distinct.zig");
 const spill = @import("spill.zig");
 const subquery = @import("subquery.zig");
 const Batch = vector.Batch;
@@ -56,6 +58,7 @@ const Exec = pipeline.Exec;
 const Stage = pipeline.Stage;
 const Aggregate = aggregate_mod.Aggregate;
 const Join = join_mod.Join;
+const SetOp = setop_mod.SetOp;
 
 pub const Error = pipeline.Error;
 
@@ -64,6 +67,9 @@ pub var test_regions: std.atomic.Value(usize) = .init(0);
 pub var test_absorbs: std.atomic.Value(usize) = .init(0);
 /// Join builds that ran on several threads (tests).
 pub var test_parallel_builds: std.atomic.Value(usize) = .init(0);
+/// Set operation builds and probes that ran on several threads (tests).
+pub var test_setop_builds: std.atomic.Value(usize) = .init(0);
+pub var test_setop_probes: std.atomic.Value(usize) = .init(0);
 
 /// One step of a chain (design D1 of parallel-joins).
 pub const Step = union(enum) {
@@ -71,6 +77,9 @@ pub const Step = union(enum) {
     level: *const bound.Query,
     /// The probe of a join.
     join: *const bound.Join,
+    /// The probe of `INTERSECT` or `EXCEPT` without `ALL`, whose build
+    /// side is complete (design D2 of parallel-distinct).
+    setop: *const SetOp,
 };
 
 /// The steps threads run between a level and its source (design D4 of
@@ -176,6 +185,14 @@ fn aggregationSafe(g: *const bound.Aggregation, filter: ?*const bound.Expr) bool
     return true;
 }
 
+/// The keys of a level's `DISTINCT` (or `DISTINCT ON` without `ORDER
+/// BY`) right behind its first stage (design D1 of parallel-distinct).
+pub const LocalDistinct = struct {
+    key_types: []const types.SqlType,
+    /// Empty: the leading columns.
+    key_columns: []const u32,
+};
+
 /// The level a region ends in: what follows the chain.
 pub const Top = struct {
     /// The level's first stage (filter and projections into its
@@ -183,12 +200,16 @@ pub const Top = struct {
     stage: *Stage,
     /// The level's aggregation, if it has one.
     aggregate: ?*Aggregate,
+    /// The stage's downstream is the level's `DISTINCT`: threads drop
+    /// repeats before the gate.
+    distinct: ?LocalDistinct = null,
 };
 
 /// What the threads do at the end of the chain.
 const Mode = union(enum) {
-    /// Run the top level's stage, then the gate into its downstream.
-    stage: struct { filter: ?*const bound.Expr, projections: []const *const bound.Expr },
+    /// Run the top level's stage, then (with `distinct`) a filter of
+    /// repeats, then the gate into its downstream.
+    stage: struct { filter: ?*const bound.Expr, projections: []const *const bound.Expr, distinct: ?LocalDistinct = null },
     /// The gate straight into `sink` (the top level's own operator).
     gate,
     /// Per-thread partial aggregation, merged into `Top.aggregate`.
@@ -196,6 +217,9 @@ const Mode = union(enum) {
     /// Run the right input's stage, then a per-thread collector of the
     /// join's build rows (design D3 of parallel-joins).
     collect: struct { join: *Join, filter: ?*const bound.Expr, projections: []const *const bound.Expr },
+    /// Run the right input's stage, then count its rows per thread into
+    /// tables absorbed by `op` (design D3 of parallel-distinct).
+    count: struct { op: *SetOp, filter: ?*const bound.Expr, projections: []const *const bound.Expr },
     /// Nothing comes out: the segment ends in a spilled join's probe.
     none,
 
@@ -274,12 +298,54 @@ pub fn tryRun(x: *const Exec, q: *const bound.Query, top: Top) Error!bool {
         if (aggregationSafe(ag.aggregation, q.filter)) mode = .partial;
         sink = ag.sink();
     } else if (safeOpt(top.stage.filter) and safeAll(top.stage.projections)) {
-        mode = .{ .stage = .{ .filter = top.stage.filter, .projections = top.stage.projections } };
+        mode = .{ .stage = .{ .filter = top.stage.filter, .projections = top.stage.projections, .distinct = top.distinct } };
         sink = top.stage.downstream;
     } else {
         sink = top.stage.asSink();
     }
-    return runChain(x, a, q, chain, mode, sink, top.aggregate, chain.hasJoins());
+    return try runChain(x, a, q, chain, mode, sink, top.aggregate, chain.hasJoins()) != .declined;
+}
+
+/// Runs `operand`, an operand of the set operation that `q` reads, and
+/// per thread `q`'s first stage (`top`, design D2 of parallel-distinct):
+/// through `probe`'s read-only probe when given. Returns null, having run
+/// nothing, when it cannot; otherwise whether downstream said `stop`.
+pub fn tryRunOperand(x: *const Exec, q: *const bound.Query, operand: *const bound.Query, probe: ?*const SetOp, top: Top) Error!?bool {
+    if (x.env.threads <= 1 or top.aggregate != null or !streaming(operand)) return null;
+    if (!safeOpt(top.stage.filter) or !safeAll(top.stage.projections)) return null;
+    var arena_state = std.heap.ArenaAllocator.init(x.gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const below = (try chainOf(a, operand)) orelse return null;
+    var steps: std.ArrayList(Step) = .empty;
+    try steps.appendSlice(a, below.steps);
+    try steps.append(a, .{ .level = operand });
+    if (probe) |op| try steps.append(a, .{ .setop = op });
+    const chain: Chain = .{ .scan_level = below.scan_level, .steps = steps.items };
+    const mode: Mode = .{ .stage = .{ .filter = top.stage.filter, .projections = top.stage.projections, .distinct = top.distinct } };
+    const ending = try runChain(x, a, q, chain, mode, top.stage.downstream, null, chain.hasJoins());
+    if (ending == .declined) return null;
+    if (probe != null) _ = test_setop_probes.fetchAdd(1, .monotonic);
+    return ending == .stopped;
+}
+
+/// Counts the right input `right` of a set operation into `op` (design D3
+/// of parallel-distinct): on several threads when it is a chain,
+/// otherwise as one thread does.
+pub fn buildSetOp(x: *const Exec, right: *const bound.Query, op: *SetOp) Error!void {
+    if (x.env.threads > 1 and streaming(right)) {
+        var arena_state = std.heap.ArenaAllocator.init(x.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        if (try chainOf(a, right)) |chain| {
+            const mode: Mode = .{ .count = .{ .op = op, .filter = right.filter, .projections = right.projections } };
+            if (try runChain(x, a, right, chain, mode, nowhere(), null, chain.hasJoins()) != .declined) {
+                _ = test_setop_builds.fetchAdd(1, .monotonic);
+                return;
+            }
+        }
+    }
+    try pipeline.runQuery(x, right, op.buildSink());
 }
 
 /// Builds the right input of `j` into `op` (design D2, D3 of
@@ -320,9 +386,11 @@ fn nowhere() Sink {
 }
 
 /// Runs a chain (design D7 of parallel-joins): builds its joins, then its
-/// segments. Without joins and unless `force`, returns false when a
-/// region is not worth it (fewer than two morsels or threads).
-fn runChain(x: *const Exec, a: std.mem.Allocator, q: *const bound.Query, chain: Chain, mode: Mode, sink: Sink, aggregate: ?*Aggregate, force: bool) Error!bool {
+/// segments. Without joins and unless `force`, declines when a region is
+/// not worth it (fewer than two morsels or threads).
+fn runChain(x: *const Exec, a: std.mem.Allocator, q: *const bound.Query, chain: Chain, mode_in: Mode, sink_in: Sink, aggregate: ?*Aggregate, force: bool) Error!Run.Ending {
+    var mode = mode_in;
+    var sink = sink_in;
     const steps = chain.steps;
     const joins = try a.alloc(?*Join, steps.len);
     @memset(joins, null);
@@ -338,7 +406,7 @@ fn runChain(x: *const Exec, a: std.mem.Allocator, q: *const bound.Query, chain: 
         i -= 1;
         const bj = switch (steps[i]) {
             .join => |bj| bj,
-            .level => continue,
+            .level, .setop => continue,
         };
         const op = try x.gpa.create(Join);
         op.* = Join.init(x.gpa, bj, x.text, x.d, x.runner.access(), nowhere(), null) catch |err| {
@@ -356,6 +424,16 @@ fn runChain(x: *const Exec, a: std.mem.Allocator, q: *const bound.Query, chain: 
             break;
         }
     }
+    // DISTINCT aggregates merge their pairs once (design D4 of
+    // parallel-distinct): with unmatched build rows the chain runs two
+    // regions, so the level aggregates behind the gate.
+    if (mode == .partial and aggregate.?.hasDistinct()) {
+        for (joins) |op| if (op) |j| if (j.keepsBuildRows()) {
+            mode = .gate;
+            sink = aggregate.?.sink();
+            break;
+        };
+    }
     var run: Run = .{ .x = x, .q = q, .chain = chain, .joins = joins, .aggregate = aggregate, .sink = sink };
     // Segments, cut at spilled joins.
     var lo: usize = 0;
@@ -366,16 +444,12 @@ fn runChain(x: *const Exec, a: std.mem.Allocator, q: *const bound.Query, chain: 
         const op = joins[s] orelse continue;
         if (!op.frozen) continue;
         const go = try run.segment(lo, s + 1, from_scan, below, .none, force);
-        if (go == .declined) return false;
-        if (go == .stopped) return true;
+        if (go != .ran) return go;
         from_scan = false;
         below = op;
         lo = s + 1;
     }
-    return switch (try run.segment(lo, steps.len, from_scan, below, mode, force)) {
-        .declined => false,
-        .ran, .stopped => true,
-    };
+    return run.segment(lo, steps.len, from_scan, below, mode, force);
 }
 
 /// The state of one chain's run.
@@ -389,7 +463,7 @@ const Run = struct {
     /// Morsels of earlier regions: positions of later ones come after.
     base: u32 = 0,
 
-    const Ending = enum { ran, stopped, declined };
+    pub const Ending = enum { ran, stopped, declined };
 
     /// Runs steps `lo..hi` over the source (`from_scan`), the partitions
     /// of `below`, or nothing, then the finish morsels of its right and
@@ -417,7 +491,8 @@ const Run = struct {
                 // Under a memory limit, each thread needs room for a
                 // morsel's chunks and a page; the threads take at most half
                 // of what the limit leaves (design D3 of parallel-scans).
-                const per_thread = source.?.largestBytes() +| 2 * 1024 * 1024;
+                var per_thread = source.?.largestBytes() +| 2 * 1024 * 1024;
+                if (mode == .stage and mode.stage.distinct != null) per_thread +|= distinct_mod.Local.max_bytes;
                 const room = sp.gauge.available(sp.gauge.ctx) / 2;
                 threads = @min(threads, @max(1, room / per_thread));
                 if (!force and threads < 2) return .declined;
@@ -490,6 +565,14 @@ const Run = struct {
             // parallel-scans).
             if (ag.takeBudget()) |budget| r.share = @max(budget / (2 * threads), 1);
             r.raw = ag.isFrozen();
+            // A frozen level holds pairs of its own (design D4 of
+            // parallel-distinct).
+            r.serial_distinct = r.raw;
+        }
+        if (mode == .count) {
+            // As for partials: the threads' tables hold at most half the
+            // operator's budget (design D3 of parallel-distinct).
+            if (mode.count.op.takeBudget()) |budget| r.share = @max(budget / (2 * threads), 1);
         }
 
         // The other threads, then the statement's own (design D1).
@@ -507,7 +590,7 @@ const Run = struct {
             x.d.hint = if (f.hint) |h| try x.d.arena.dupe(u8, h) else null;
             return f.err;
         }
-        if (mode == .partial) try merge(x.gpa, run.aggregate.?, r.partials);
+        if (mode == .partial) try merge(x, run.aggregate.?, r.partials, r.serial_distinct);
         return r.stop_morsel != null;
     }
 };
@@ -573,6 +656,10 @@ const Region = struct {
     share: ?usize = null,
     /// The level's aggregation is frozen: threads push their rows into it.
     raw: bool = false,
+    /// The level's `DISTINCT` calls hold pairs of their own (a partial was
+    /// absorbed early): every partial's pairs are fed into them on one
+    /// thread (design D4 of parallel-distinct).
+    serial_distinct: bool = false,
 
     fn lock(r: *Region) void {
         r.mutex.lockUncancelable(r.x.env.io);
@@ -740,16 +827,24 @@ const PartialSink = struct {
         const r = p.r;
         const partial = p.slot.*.?;
         const level = r.aggregate.?;
+        const distinct = level.hasDistinct();
         for (partial.sets, 0..) |*set, s| {
             const n: u32 = if (set.keys.len == 0) 1 else set.groups.count();
             const ids = try r.x.gpa.alloc(u32, n);
             defer r.x.gpa.free(ids);
             for (ids, 0..) |*id, i| id.* = @intCast(i);
-            level.absorb(partial, s, ids) catch |err| {
+            const map = try r.x.gpa.alloc(u32, n);
+            defer r.x.gpa.free(map);
+            level.absorb(partial, s, ids, map) catch |err| {
+                r.fail(p.morsel, err, r.x.d, true);
+                return error.Sql;
+            };
+            if (distinct) level.feedDistinct(partial, s, map) catch |err| {
                 r.fail(p.morsel, err, r.x.d, true);
                 return error.Sql;
             };
         }
+        r.serial_distinct = true;
         _ = test_absorbs.fetchAdd(1, .monotonic);
         destroyPartial(r.x.gpa, partial);
         p.slot.* = null;
@@ -766,6 +861,7 @@ fn newPartial(r: *Region, d: *Diagnostic) Error!*Aggregate {
     p.* = try Aggregate.init(x.gpa, ag.aggregation, r.q.filter, x.text, d, null);
     p.tz = x.tz();
     p.position = 0;
+    for (p.sets) |*set| set.states.collect_distinct = true;
     return p;
 }
 
@@ -780,12 +876,52 @@ const Steps = struct {
     built_stages: usize = 0,
     /// Per step: its probe when it is a join (by step index).
     probes: []?join_mod.Probe,
+    /// Per step: its probe when it is a set operation.
+    readers: []?setop_mod.Reader,
 
     fn deinit(s: *Steps, gpa: std.mem.Allocator) void {
         for (s.stages[0..s.built_stages]) |*st| st.arena.deinit();
         gpa.free(s.stages);
         for (s.probes) |*p| if (p.*) |*probe| probe.deinit();
         gpa.free(s.probes);
+        for (s.readers) |*p| if (p.*) |*reader| reader.deinit();
+        gpa.free(s.readers);
+    }
+};
+
+/// The sink at the end of a thread's chain in `count` mode: counts rows
+/// into the thread's table and hands it to the operator when it outgrows
+/// its share (design D3 of parallel-distinct).
+const CountSink = struct {
+    r: *Region,
+    op: *SetOp,
+    local: setop_mod.Local,
+    morsel: u32 = 0,
+
+    fn asSink(c: *CountSink) Sink {
+        return .{ .ctx = c, .push = push };
+    }
+
+    fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
+        const c: *CountSink = @ptrCast(@alignCast(ctx));
+        try c.local.add(batch);
+        if (c.r.share) |share| if (c.local.bytes() > share) try c.hand();
+        return .more;
+    }
+
+    /// Absorbs the table into the operator (under the region's lock) and
+    /// empties it.
+    fn hand(c: *CountSink) Error!void {
+        const r = c.r;
+        r.lock();
+        defer r.unlock();
+        // Another thread failed: the statement fails with its error.
+        if (r.stopped) return;
+        c.op.absorb(&c.local) catch |err| {
+            r.fail(c.morsel, err, r.x.d, true);
+            return error.Sql;
+        };
+        c.local.reset();
     }
 };
 
@@ -811,6 +947,10 @@ fn workOrFail(r: *Region, w: usize) Error!void {
     if (r.mode == .partial) r.partials[w] = try newPartial(r, &d);
     var collector: ?join_mod.Collector = null;
     defer if (collector) |*c| c.deinit();
+    var local_distinct: ?distinct_mod.Local = null;
+    defer if (local_distinct) |*l| l.deinit();
+    var counter: ?CountSink = null;
+    defer if (counter) |*c| c.local.deinit();
 
     // The chain's steps, outermost first: each pushes into the one
     // after it; `entries[i]` is where step `i`'s rows go.
@@ -818,12 +958,25 @@ fn workOrFail(r: *Region, w: usize) Error!void {
     var copy: Steps = .{
         .stages = try gpa.alloc(Stage, steps.len + 1),
         .probes = try gpa.alloc(?join_mod.Probe, steps.len),
+        .readers = try gpa.alloc(?setop_mod.Reader, steps.len),
     };
     @memset(copy.probes, null);
+    @memset(copy.readers, null);
     defer copy.deinit(gpa);
     var head: Sink = switch (r.mode) {
         .stage => |st| blk: {
-            copy.stages[0] = .{ .arena = .init(gpa), .filter = st.filter, .projections = st.projections, .x = &wx, .downstream = gate.asSink() };
+            var after = gate.asSink();
+            if (st.distinct) |ld| {
+                local_distinct = distinct_mod.Local.init(gpa, ld.key_types, ld.key_columns, after);
+                after = local_distinct.?.sink();
+            }
+            copy.stages[0] = .{ .arena = .init(gpa), .filter = st.filter, .projections = st.projections, .x = &wx, .downstream = after };
+            copy.built_stages = 1;
+            break :blk copy.stages[0].asSink();
+        },
+        .count => |c| blk: {
+            counter = .{ .r = r, .op = c.op, .local = .init(gpa, c.op.rows.column_types) };
+            copy.stages[0] = .{ .arena = .init(gpa), .filter = c.filter, .projections = c.projections, .x = &wx, .downstream = counter.?.asSink() };
             copy.built_stages = 1;
             break :blk copy.stages[0].asSink();
         },
@@ -853,6 +1006,10 @@ fn workOrFail(r: *Region, w: usize) Error!void {
                 copy.probes[i] = try join_mod.Probe.init(op, &d, w, head);
                 head = copy.probes[i].?.sink();
             },
+            .setop => |op| {
+                copy.readers[i] = setop_mod.Reader.init(gpa, op, head);
+                head = copy.readers[i].?.sink();
+            },
         }
     }
     var file: ?fs.File = null;
@@ -863,6 +1020,7 @@ fn workOrFail(r: *Region, w: usize) Error!void {
     while (r.take()) |m| {
         gate.morsel = m;
         partial_sink.morsel = m;
+        if (counter) |*c| c.morsel = m;
         partial_sink.batch_no = 0;
         if (collector) |*c| c.startMorsel(r.base + m);
         const result: Error!Flow = switch (r.source.*) {
@@ -891,6 +1049,13 @@ fn workOrFail(r: *Region, w: usize) Error!void {
             if (!r.stopped or r.failure == null or r.failure.?.morsel != m) r.fail(m, err, &d, false);
         }
     }
+    // What a thread counted goes to the operator when it ends.
+    if (counter) |*c| if (c.local.rows.count() > 0) {
+        r.lock();
+        const failed = r.failure != null;
+        r.unlock();
+        if (!failed) c.hand() catch {};
+    };
 }
 
 /// Runs `func(ctx, i)` for `i` in `0..n` on up to `threads` threads
@@ -927,36 +1092,77 @@ pub fn forEach(x: *const Exec, n: usize, ctx: anytype, comptime func: fn (@TypeO
 }
 
 /// Merges the partial aggregations into the level's (design D6): per
-/// grouping set, every group in the order in which it first appeared.
-fn merge(gpa: std.mem.Allocator, level: *Aggregate, partials: []const ?*Aggregate) Error!void {
+/// grouping set, every group in the order in which it first appeared;
+/// then the pairs of `DISTINCT` calls (design D4 of parallel-distinct),
+/// on one thread when `serial_distinct`, else by partition on several.
+fn merge(x: *const Exec, level: *Aggregate, partials: []const ?*Aggregate, serial_distinct: bool) Error!void {
     const Entry = struct { position: u128, partial: u32, id: u32 };
+    const gpa = x.gpa;
+    const distinct = level.hasDistinct();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
     for (level.sets, 0..) |*set, s| {
+        // Per partial: where its groups went.
+        const maps = try a.alloc([]u32, partials.len);
+        for (maps, partials) |*m, p| m.* = if (p) |agg| try a.alloc(u32, agg.groupCount(s)) else &.{};
         if (set.keys.len == 0) {
-            for (partials) |p| if (p) |agg| try level.absorb(agg, s, &.{0});
-            continue;
-        }
-        var entries: std.ArrayList(Entry) = .empty;
-        defer entries.deinit(gpa);
-        for (partials, 0..) |p, pi| if (p) |agg| {
-            for (Aggregate.firstSeen(agg, s), 0..) |pos, id| try entries.append(gpa, .{ .position = pos, .partial = @intCast(pi), .id = @intCast(id) });
-        };
-        std.mem.sortUnstable(Entry, entries.items, {}, struct {
-            fn less(_: void, l: Entry, rr: Entry) bool {
-                return l.position < rr.position;
+            for (partials, maps) |p, m| if (p) |agg| try level.absorb(agg, s, &.{0}, m);
+        } else {
+            var entries: std.ArrayList(Entry) = .empty;
+            defer entries.deinit(gpa);
+            for (partials, 0..) |p, pi| if (p) |agg| {
+                for (Aggregate.firstSeen(agg, s), 0..) |pos, id| try entries.append(gpa, .{ .position = pos, .partial = @intCast(pi), .id = @intCast(id) });
+            };
+            std.mem.sortUnstable(Entry, entries.items, {}, struct {
+                fn less(_: void, l: Entry, rr: Entry) bool {
+                    return l.position < rr.position;
+                }
+            }.less);
+            const ids = try gpa.alloc(u32, entries.items.len);
+            defer gpa.free(ids);
+            // Runs of one partial's groups, absorbed in order.
+            var at: usize = 0;
+            while (at < entries.items.len) {
+                const pi = entries.items[at].partial;
+                var end = at;
+                while (end < entries.items.len and entries.items[end].partial == pi) : (end += 1) ids[end] = entries.items[end].id;
+                try level.absorb(partials[pi].?, s, ids[at..end], maps[pi]);
+                at = end;
             }
-        }.less);
-        const ids = try gpa.alloc(u32, entries.items.len);
-        defer gpa.free(ids);
-        // Runs of one partial's groups, absorbed in order.
-        var at: usize = 0;
-        while (at < entries.items.len) {
-            const pi = entries.items[at].partial;
-            var end = at;
-            while (end < entries.items.len and entries.items[end].partial == pi) : (end += 1) ids[end] = entries.items[end].id;
-            try level.absorb(partials[pi].?, s, ids[at..end]);
-            at = end;
         }
+        if (distinct) try mergeDistinct(x, level, s, partials, maps, serial_distinct);
     }
+}
+
+/// Adds the `DISTINCT` calls' pairs of set `s` of every partial to the
+/// level (design D4 of parallel-distinct); `maps` say where each
+/// partial's groups went.
+fn mergeDistinct(x: *const Exec, level: *Aggregate, s: usize, partials: []const ?*Aggregate, maps: []const []u32, serial: bool) Error!void {
+    if (serial) {
+        for (partials, maps) |p, m| if (p) |agg| try level.feedDistinct(agg, s, m);
+        return;
+    }
+    var arena_state = std.heap.ArenaAllocator.init(x.gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var present: std.ArrayList(*const Aggregate) = .empty;
+    var present_maps: std.ArrayList([]const u32) = .empty;
+    for (partials, maps) |p, m| if (p) |agg| {
+        try present.append(a, agg);
+        try present_maps.append(a, m);
+    };
+    var dm = try aggregate_mod.DistinctMerge.init(x.gpa, level, s, present.items, present_maps.items);
+    defer dm.deinit();
+    try forEach(x, dm.bucketTasks(), &dm, aggregate_mod.DistinctMerge.bucket);
+    try forEach(x, dm.partTasks(), &dm, aggregate_mod.DistinctMerge.mergePart);
+    if (dm.failure()) |f| {
+        x.d.category = f.category;
+        x.d.message = try x.d.arena.dupe(u8, f.message);
+        x.d.hint = if (f.hint) |h| try x.d.arena.dupe(u8, h) else null;
+        return error.Sql;
+    }
+    try dm.finish();
 }
 
 // Tests
@@ -1213,6 +1419,105 @@ test "joins: a small budget spills on several threads, with the rows of one thre
                 return error.TestUnexpectedResult;
             }
             try testing.expect(join_mod.test_freezes > before);
+            sorted.sort(got.rows);
+            try testing.expectEqual(want.rows.len, got.rows.len);
+            for (want.rows, got.rows) |x, y| try testing.expectEqualStrings(x, y);
+        }
+    }
+}
+
+test "DISTINCT and DISTINCT ON: threads drop repeats and give the rows of one thread, in order" {
+    const before = distinct_mod.Local.test_dropped.load(.monotonic);
+    try expectSameAsSerial("SELECT DISTINCT n % 97 FROM " ++ ten_files ++ " WHERE n > 7");
+    try expectSameAsSerial("SELECT DISTINCT n % 97 FROM " ++ ten_files ++ " WHERE n > 7 LIMIT 5 OFFSET 3");
+    try expectSameAsSerial("SELECT DISTINCT s, n % 3 FROM " ++ ten_files);
+    // The first row of each key, its other columns and hidden sort keys.
+    try expectSameAsSerial("SELECT DISTINCT ON (n % 5) n % 5, n, s FROM " ++ ten_files);
+    try expectSameAsSerial("SELECT DISTINCT n % 11 AS k FROM " ++ ten_files ++ " ORDER BY k DESC");
+    // Through a join.
+    try expectSameAsSerial("SELECT DISTINCT a.n % 13, b.s FROM " ++ ten_files ++ " AS a JOIN " ++ one_file ++ " AS b ON a.n = b.n");
+    try testing.expect(distinct_mod.Local.test_dropped.load(.monotonic) > before);
+}
+
+test "set operations: operands, builds and probes on several threads give the rows of one thread, in order" {
+    const builds = test_setop_builds.load(.monotonic);
+    const probes = test_setop_probes.load(.monotonic);
+    try expectSameAsSerial("SELECT n % 7 FROM " ++ ten_files ++ " UNION SELECT n % 11 + 5 FROM " ++ one_file);
+    try expectSameAsSerial("SELECT n % 7, s FROM " ++ ten_files ++ " UNION ALL SELECT n, s FROM " ++ one_file ++ " WHERE n < 10");
+    try expectSameAsSerial("SELECT n % 100 FROM " ++ ten_files ++ " INTERSECT SELECT n * 3 FROM " ++ one_file);
+    try expectSameAsSerial("SELECT n % 100, s IS NULL FROM " ++ ten_files ++ " EXCEPT SELECT n * 3, false FROM " ++ ten_files);
+    try expectSameAsSerial("SELECT n % 100 FROM " ++ ten_files ++ " INTERSECT SELECT n * 3 FROM " ++ one_file ++ " LIMIT 4");
+    // ALL: counted on several threads, probed on one.
+    try expectSameAsSerial("SELECT n % 100 FROM " ++ ten_files ++ " INTERSECT ALL SELECT n % 50 FROM " ++ ten_files);
+    try expectSameAsSerial("SELECT n % 100, s FROM " ++ ten_files ++ " EXCEPT ALL SELECT n % 50, s FROM " ++ ten_files);
+    // NULLs are equal; an empty right input.
+    try expectSameAsSerial("SELECT s FROM " ++ ten_files ++ " INTERSECT SELECT s FROM " ++ one_file ++ " WHERE s IS NULL OR n < 3");
+    try expectSameAsSerial("SELECT n % 10 FROM " ++ ten_files ++ " EXCEPT SELECT n FROM " ++ ten_files ++ " WHERE n + 0 < 0");
+    try testing.expect(test_setop_builds.load(.monotonic) > builds);
+    try testing.expect(test_setop_probes.load(.monotonic) > probes);
+}
+
+test "DISTINCT aggregates: pairs merged by partition give the results of one thread" {
+    const before = aggregate_mod.DistinctMerge.test_merges.load(.monotonic);
+    try expectSameAsSerial("SELECT n % 7 AS k, count(DISTINCT n % 100), sum(DISTINCT n % 13), avg(DISTINCT n % 10), min(DISTINCT s), max(DISTINCT s), count(*), count(DISTINCT s) FROM " ++ ten_files ++ " GROUP BY k");
+    try expectSameAsSerial("SELECT count(DISTINCT n), count(DISTINCT s), sum(DISTINCT n), round(stddev_samp(DISTINCT n % 17), 6), bool_or(DISTINCT n > 4990), sum(n) FROM " ++ ten_files);
+    try expectSameAsSerial("SELECT n % 3, count(DISTINCT n) FILTER (WHERE s IS NULL), count(DISTINCT n % 10) FILTER (WHERE n > 100) FROM " ++ ten_files ++ " GROUP BY 1");
+    try expectSameAsSerial("SELECT n % 3 AS a, n % 4 AS b, count(DISTINCT n % 50), grouping(n % 3, n % 4) FROM " ++ ten_files ++ " GROUP BY ROLLUP (n % 3, n % 4)");
+    try expectSameAsSerial("SELECT a.n % 5 AS k, count(DISTINCT b.s), count(DISTINCT a.n) FROM " ++ ten_files ++ " AS a JOIN " ++ one_file ++ " AS b ON a.n = b.n GROUP BY k");
+    try expectSameAsSerial("SELECT count(DISTINCT n), sum(DISTINCT n) FROM " ++ ten_files ++ " WHERE n + 0 < 0");
+    try testing.expect(aggregate_mod.DistinctMerge.test_merges.load(.monotonic) > before);
+    // Unmatched build rows run a second region: behind the gate.
+    try expectSameAsSerial("SELECT b.n % 3 AS k, count(DISTINCT a.n), count(*) FROM " ++ ten_files ++ " AS a RIGHT JOIN " ++ one_file ++ " AS b ON a.n = b.n + 4000 GROUP BY k");
+    // Not mergeable: on one thread behind the region.
+    try expectSameAsSerial("SELECT n % 4 AS k, string_agg(DISTINCT s, ',') FROM " ++ ten_files ++ " GROUP BY k");
+}
+
+test "DISTINCT, set operations and DISTINCT aggregates with small budgets give the rows of one thread" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const dir = try spill.testPath(a, &tmp, "spill");
+    const Open = struct {
+        fn available(_: *anyopaque) usize {
+            return std.math.maxInt(usize);
+        }
+        fn refused(_: *anyopaque) bool {
+            return false;
+        }
+    };
+    var dummy: u8 = 0;
+    const sorted = struct {
+        fn sort(rows: []const []const u8) void {
+            std.sort.pdq([]const u8, @constCast(rows), {}, struct {
+                fn less(_: void, x: []const u8, y: []const u8) bool {
+                    return std.mem.order(u8, x, y) == .lt;
+                }
+            }.less);
+        }
+    };
+    const queries = [_][]const u8{
+        "SELECT DISTINCT n % 1777, s IS NULL FROM " ++ ten_files,
+        "SELECT n % 1777 AS k, count(DISTINCT n), sum(DISTINCT n % 7), min(DISTINCT s) FROM " ++ ten_files ++ " GROUP BY k",
+        "SELECT count(DISTINCT n), count(DISTINCT n % 1000) FROM " ++ ten_files,
+        "SELECT n FROM " ++ ten_files ++ " EXCEPT SELECT n * 2 FROM " ++ ten_files,
+        "SELECT n % 3000 FROM " ++ ten_files ++ " INTERSECT ALL SELECT n % 1500 FROM " ++ ten_files,
+        "SELECT n % 3000, s FROM " ++ ten_files ++ " EXCEPT ALL SELECT n % 1500, s FROM " ++ ten_files,
+    };
+    for (queries) |sql| {
+        const want = try runWith(a, sql, .{ .io = testing.io, .threads = 1 });
+        try testing.expect(want.failed == null);
+        sorted.sort(want.rows);
+        for ([_]usize{ 1, 16 * 1024 }) |budget| {
+            var env: pipeline.Env = .{ .io = testing.io, .threads = 4 };
+            env.spill = .{ .dir = dir, .gauge = .{ .ctx = &dummy, .available = Open.available, .refused = Open.refused } };
+            env.spill_budget = budget;
+            const got = try runWith(a, sql, env);
+            if (got.failed) |m| {
+                std.debug.print("{s} failed: {s}\n", .{ sql, m });
+                return error.TestUnexpectedResult;
+            }
             sorted.sort(got.rows);
             try testing.expectEqual(want.rows.len, got.rows.len);
             for (want.rows, got.rows) |x, y| try testing.expectEqualStrings(x, y);

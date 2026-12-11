@@ -342,7 +342,9 @@ order. A single group whose aggregates need more memory than the limit
 leaves (an `array_agg` over every row) SHALL still fail as "Queries at
 the limit" says. The temporary files SHALL be gone when the statement
 ends, as for sorts. Without spilling (`temp_directory = ''`), these
-operators SHALL fail at the limit as "Queries at the limit" says.
+operators SHALL fail at the limit as "Queries at the limit" says. All of
+this SHALL hold at any number of threads (see the `query-execution`
+spec, "Parallel execution").
 
 #### Scenario: Grouped aggregation spills under a small limit
 - **WHEN** `SET GLOBAL memory_limit = '8MiB'` and `SELECT count(*), sum(c) FROM (SELECT generate_series % 500000 AS k, count(*) AS c FROM generate_series(1, 2000000) GROUP BY k)` are executed
@@ -387,6 +389,10 @@ operators SHALL fail at the limit as "Queries at the limit" says.
 #### Scenario: Spilling turned off
 - **WHEN** `SET GLOBAL memory_limit = '8MiB'`, `SET GLOBAL temp_directory = ''` and the queries of "Grouped aggregation spills under a small limit", "SELECT DISTINCT spills" and the `EXCEPT` of "INTERSECT and EXCEPT spill" are executed
 - **THEN** each fails with category `resources` and a message containing `memory limit`
+
+#### Scenario: DISTINCT, set operations and DISTINCT aggregates at the limit on several threads
+- **WHEN** `CREATE TABLE u AS SELECT generate_series AS x FROM generate_series(1, 200000)`, `SET threads = 4`, `SET GLOBAL memory_limit = '24MiB'` and `SELECT count(*), sum(x) FROM (SELECT DISTINCT x FROM u)`, `SELECT count(DISTINCT x), count(DISTINCT x % 1000) FROM u`, `SELECT count(*) FROM (SELECT x FROM u EXCEPT SELECT x * 2 FROM u)` and `SELECT count(*) FROM (SELECT x % 50000 FROM u INTERSECT ALL SELECT x % 25000 FROM u)` are executed
+- **THEN** the results are `(200000, 20000100000)`, `(200000, 1000)`, `100000` and `100000`
 
 ### Requirement: Hash joins spill to temporary files
 The system SHALL NOT fail a join with at least one equality between its

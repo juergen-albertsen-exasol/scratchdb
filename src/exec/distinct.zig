@@ -206,6 +206,85 @@ pub const Distinct = struct {
     }
 };
 
+/// One thread's filter in front of a parallel region's gate (design D1 of
+/// parallel-distinct): drops a row whose key this thread passed on
+/// before, so the level's `Distinct` behind the gate sees fewer rows. A
+/// thread's rows come in source order, so a dropped row is never the
+/// first of its group. The table is cleared beyond `max_bytes`; after a
+/// clear, a filter that dropped fewer than one row in eight turns itself
+/// off. Every column is passed on.
+pub const Local = struct {
+    downstream: Sink,
+    rows: hash.GroupTable,
+    batch_arena: std.heap.ArenaAllocator,
+    /// The columns that decide; empty: the leading ones.
+    key_columns: []const u32,
+    /// Rows seen and dropped since the last clear.
+    seen: u64 = 0,
+    dropped: u64 = 0,
+    /// Turned off: rows pass unchanged.
+    off: bool = false,
+
+    pub const max_bytes: usize = 4 << 20;
+
+    /// Rows dropped by every filter (tests).
+    pub var test_dropped: std.atomic.Value(usize) = .init(0);
+
+    pub fn init(gpa: std.mem.Allocator, key_types: []const SqlType, key_columns: []const u32, downstream: Sink) Local {
+        return .{ .downstream = downstream, .rows = .init(gpa, key_types), .batch_arena = .init(gpa), .key_columns = key_columns };
+    }
+
+    pub fn deinit(l: *Local) void {
+        l.rows.deinit();
+        l.batch_arena.deinit();
+    }
+
+    pub fn sink(l: *Local) Sink {
+        return .{ .ctx = l, .push = push };
+    }
+
+    fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
+        const l: *Local = @ptrCast(@alignCast(ctx));
+        if (l.off or batch.len == 0) return l.downstream.send(batch);
+        _ = l.batch_arena.reset(.retain_capacity);
+        const a = l.batch_arena.allocator();
+        const keys = if (l.key_columns.len == 0) batch.columns[0..l.rows.column_types.len] else blk: {
+            const picked = try a.alloc(Vector, l.key_columns.len);
+            for (picked, l.key_columns) |*dst, c| dst.* = batch.columns[c];
+            break :blk picked;
+        };
+        const sel = try a.alloc(u16, batch.len);
+        var n: u32 = 0;
+        for (0..batch.len) |ii| {
+            const i: u32 = @intCast(ii);
+            if ((try l.rows.findOrInsert(keys, i)).new) {
+                sel[n] = @intCast(i);
+                n += 1;
+            }
+        }
+        try l.rows.commit(keys, sel[0..n]);
+        l.seen += batch.len;
+        l.dropped += batch.len - n;
+        if (batch.len > n) _ = test_dropped.fetchAdd(batch.len - n, .monotonic);
+        if (l.rows.bytesAllocated() > max_bytes) {
+            // Values barely repeat: the level's `Distinct` does the work.
+            l.off = l.dropped * 8 < l.seen;
+            l.seen = 0;
+            l.dropped = 0;
+            const key_types = l.rows.column_types;
+            const gpa = l.rows.gpa;
+            l.rows.deinit();
+            l.rows = .init(gpa, key_types);
+        }
+        if (n == batch.len) return l.downstream.send(batch);
+        if (n == 0) return .more;
+        const columns = try a.alloc(Vector, batch.columns.len);
+        for (columns, batch.columns) |*dst, *src| dst.* = try eval.gather(a, src, .{ .count = n, .sel = sel[0..n] });
+        const out: Batch = .{ .len = n, .columns = columns };
+        return l.downstream.send(&out);
+    }
+};
+
 // Tests
 
 const testing = std.testing;
@@ -487,4 +566,58 @@ test "a spilled DISTINCT stops when downstream says so, also while draining" {
     }
     try d.finish();
     try testing.expect(stop.seen > 1000 and stop.seen <= 1500);
+}
+
+test "Local drops only later rows of a key, clears beyond its bytes and turns off when few rows repeat" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const key_types = [_]SqlType{.bigint};
+    var out: Collect = .{ .a = a };
+    var l = Local.init(testing.allocator, &key_types, &.{}, out.sink());
+    defer l.deinit();
+    // (key, carried): keys 1, 2, 1, 3, 2 then 3, 4.
+    const keys = [_][]const i64{ &.{ 1, 2, 1, 3, 2 }, &.{ 3, 4 } };
+    var carried: i64 = 0;
+    for (keys) |ks| {
+        var k = try Vector.init(a, .bigint, @intCast(ks.len));
+        var c = try Vector.init(a, .bigint, @intCast(ks.len));
+        for (ks, 0..) |x, i| {
+            try k.set(a, @intCast(i), .{ .int = x });
+            try c.set(a, @intCast(i), .{ .int = carried });
+            carried += 1;
+        }
+        const columns = [_]Vector{ k, c };
+        const batch: Batch = .{ .len = @intCast(ks.len), .columns = @constCast(&columns) };
+        try testing.expectEqual(Flow.more, try l.sink().send(&batch));
+    }
+    // The first row of each key, with its carried column.
+    try testing.expectEqual(4, out.rows.items.len);
+    for (out.rows.items, [_][2]i64{ .{ 1, 0 }, .{ 2, 1 }, .{ 3, 3 }, .{ 4, 6 } }) |row, want| {
+        try testing.expectEqual(want[0], row[0].int);
+        try testing.expectEqual(want[1], row[1].int);
+    }
+    // Distinct keys only: the table outgrows its bytes, is cleared and
+    // turns off; later repeats pass unchanged.
+    var next: i64 = 100;
+    while (!l.off) {
+        const n: u32 = vector.batch_size;
+        var k = try Vector.init(a, .bigint, n);
+        for (0..n) |i| {
+            try k.set(a, @intCast(i), .{ .int = next });
+            next += 1;
+        }
+        const columns = [_]Vector{ k, k };
+        const batch: Batch = .{ .len = n, .columns = @constCast(&columns) };
+        _ = try l.sink().send(&batch);
+        try testing.expect(next < 10_000_000);
+    }
+    try testing.expectEqual(0, l.rows.count());
+    const before = out.rows.items.len;
+    var k = try Vector.init(a, .bigint, 3);
+    for (0..3) |i| try k.set(a, @intCast(i), .{ .int = 1 });
+    const columns = [_]Vector{ k, k };
+    const batch: Batch = .{ .len = 3, .columns = @constCast(&columns) };
+    _ = try l.sink().send(&batch);
+    try testing.expectEqual(before + 3, out.rows.items.len);
 }

@@ -1,0 +1,202 @@
+# spec: openspec/specs/query-execution/spec.md — Parallel execution (DISTINCT, set operations, DISTINCT aggregates)
+#
+# `zig build slt` runs this file at 1 and at 4 threads (morsels of one
+# table segment); the records also set `threads` themselves.
+
+statement ok
+CREATE TABLE t AS SELECT generate_series AS x FROM generate_series(1, 300000)
+
+statement ok
+CREATE TABLE d AS SELECT generate_series AS k, 'v' || generate_series AS name FROM generate_series(1, 1000)
+
+# Scenario: DISTINCT keeps its order
+statement ok
+SET threads = 1
+
+query I
+SELECT DISTINCT x % 7 AS k FROM t
+----
+1
+2
+3
+4
+5
+6
+0
+
+query I
+SELECT DISTINCT x % 1000 AS k FROM t WHERE x > 1000 LIMIT 3
+----
+1
+2
+3
+
+query II
+SELECT DISTINCT ON (x % 4) x % 4 AS k, x FROM t WHERE x > 10
+----
+3 11
+0 12
+1 13
+2 14
+
+statement ok
+SET threads = 4
+
+query I
+SELECT DISTINCT x % 7 AS k FROM t
+----
+1
+2
+3
+4
+5
+6
+0
+
+query I
+SELECT DISTINCT x % 1000 AS k FROM t WHERE x > 1000 LIMIT 3
+----
+1
+2
+3
+
+query II
+SELECT DISTINCT ON (x % 4) x % 4 AS k, x FROM t WHERE x > 10
+----
+3 11
+0 12
+1 13
+2 14
+
+# Scenario: Set operations keep their order
+statement ok
+SET threads = 1
+
+query I
+SELECT x % 3 AS r FROM t UNION SELECT k + 2 FROM d WHERE k < 4
+----
+1
+2
+0
+3
+4
+5
+
+query I
+SELECT x % 10 AS r FROM t INTERSECT SELECT k FROM d WHERE k < 5
+----
+1
+2
+3
+4
+
+query I
+SELECT x % 10 AS r FROM t EXCEPT SELECT k FROM d WHERE k < 5
+----
+5
+6
+7
+8
+9
+0
+
+statement ok
+SET threads = 4
+
+query I
+SELECT x % 3 AS r FROM t UNION SELECT k + 2 FROM d WHERE k < 4
+----
+1
+2
+0
+3
+4
+5
+
+query I
+SELECT x % 10 AS r FROM t INTERSECT SELECT k FROM d WHERE k < 5
+----
+1
+2
+3
+4
+
+query I
+SELECT x % 10 AS r FROM t EXCEPT SELECT k FROM d WHERE k < 5
+----
+5
+6
+7
+8
+9
+0
+
+# Scenario: INTERSECT ALL and EXCEPT ALL count repeats
+statement ok
+SET threads = 4
+
+query I
+SELECT count(*) FROM (SELECT x % 1000 FROM t INTERSECT ALL SELECT k % 500 FROM d)
+----
+1000
+
+query I
+SELECT count(*) FROM (SELECT x % 1000 FROM t EXCEPT ALL SELECT k % 500 FROM d)
+----
+299000
+
+# Scenario: DISTINCT aggregates
+statement ok
+SET threads = 1
+
+query IIRI
+SELECT x % 5 AS g, count(DISTINCT x % 1000), sum(DISTINCT x % 7), count(DISTINCT x % 2) FILTER (WHERE x > 10) FROM t GROUP BY g
+----
+1 200 21 2
+2 200 21 2
+3 200 21 2
+4 200 21 2
+0 200 21 2
+
+query IIRII
+SELECT count(DISTINCT x), count(DISTINCT x % 100), avg(DISTINCT x % 10), min(DISTINCT x), max(DISTINCT x % 13) FROM t
+----
+300000 100 4.5 1 12
+
+statement ok
+SET threads = 4
+
+query IIRI
+SELECT x % 5 AS g, count(DISTINCT x % 1000), sum(DISTINCT x % 7), count(DISTINCT x % 2) FILTER (WHERE x > 10) FROM t GROUP BY g
+----
+1 200 21 2
+2 200 21 2
+3 200 21 2
+4 200 21 2
+0 200 21 2
+
+query IIRII
+SELECT count(DISTINCT x), count(DISTINCT x % 100), avg(DISTINCT x % 10), min(DISTINCT x), max(DISTINCT x % 13) FROM t
+----
+300000 100 4.5 1 12
+
+# Scenario: DISTINCT aggregates over a join
+statement ok
+SET threads = 1
+
+query III
+SELECT d.k % 3 AS g, count(DISTINCT t.x % 1000), count(DISTINCT t.x) FROM t JOIN d ON t.x % 1000 = d.k GROUP BY g
+----
+1 333 99900
+2 333 99900
+0 333 99900
+
+statement ok
+SET threads = 4
+
+query III
+SELECT d.k % 3 AS g, count(DISTINCT t.x % 1000), count(DISTINCT t.x) FROM t JOIN d ON t.x % 1000 = d.k GROUP BY g
+----
+1 333 99900
+2 333 99900
+0 333 99900

@@ -1936,6 +1936,31 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `Join.held`, spread over spill partitions in `first_spill`/`spread`;
    beyond the budget `freezing` is set and each collector writes its
    rows to its slot (`spillCollected`).
+33. Parallel `DISTINCT`, set operations and `DISTINCT` aggregates
+   (`query-execution`, change `parallel-distinct`): `runQuery` gives
+   `parallel.Top.distinct` (key types and columns) when the first stage
+   feeds the level's `DISTINCT` (or `DISTINCT ON` without `ORDER BY`);
+   in `stage` mode each thread puts a `distinct.Local` before the gate,
+   dropping rows whose key it passed before (a thread's rows come in
+   source order), cleared beyond 4 MiB and off after a clear that
+   dropped under one row in eight. `runSetOperation` gets the result
+   level and its `Top`: `parallel.tryRunOperand` runs an operand that is
+   streaming as a chain (its own chain, `.level` operand, for
+   `INTERSECT`/`EXCEPT` without `ALL` and a build side not frozen a
+   `.setop` step: a per-thread `setop.Reader`) into the result level's
+   stage; `parallel.buildSetOp` counts the right input in `count` mode
+   (`CountSink`: a `setop.Local` per thread, handed to `SetOp.absorb`
+   under the lock beyond `share` and at the thread's end). `Aggregate.mergeable`
+   admits `DISTINCT` calls of functions whose states combine; partials
+   set `States.collect_distinct` (a `DISTINCT` call only fills `seen`),
+   `absorb` skips `DISTINCT` calls and fills a map of where each group
+   went, and `parallel.merge` then runs `mergeDistinct`: a
+   `DistinctMerge` (`bucket` per call and partial, `mergePart` per call
+   and partition through `forEach`, `finish` combining partition states
+   into the level's), or `feedDistinct` on one thread after an early
+   absorption (`Region.serial_distinct`). `runChain` gates an
+   aggregation with `DISTINCT` calls when a join of the chain keeps build
+   rows (a second region would merge again).
 
 Pitfalls:
 

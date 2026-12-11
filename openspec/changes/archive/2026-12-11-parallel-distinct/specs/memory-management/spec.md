@@ -65,5 +65,5 @@ spec, "Parallel execution").
 - **THEN** each fails with category `resources` and a message containing `memory limit`
 
 #### Scenario: DISTINCT, set operations and DISTINCT aggregates at the limit on several threads
-- **WHEN** `CREATE TABLE u AS SELECT generate_series AS x FROM generate_series(1, 200000)`, `SET threads = 4`, `SET GLOBAL memory_limit = '24MiB'` and `SELECT count(*), sum(x) FROM (SELECT DISTINCT x FROM u)`, `SELECT count(DISTINCT x), count(DISTINCT x % 1000), sum(DISTINCT x) FROM u`, `SELECT count(*) FROM (SELECT x FROM u EXCEPT SELECT x * 2 FROM u)` and `SELECT count(*) FROM (SELECT x % 50000 FROM u INTERSECT ALL SELECT x % 25000 FROM u)` are executed
-- **THEN** the results are `(200000, 20000100000)`, `(200000, 1000, 20000100000)`, `100000` and `100000`
+- **WHEN** `CREATE TABLE u AS SELECT generate_series AS x FROM generate_series(1, 200000)`, `SET threads = 4`, `SET GLOBAL memory_limit = '24MiB'` and `SELECT count(*), sum(x) FROM (SELECT DISTINCT x FROM u)`, `SELECT count(DISTINCT x), count(DISTINCT x % 1000) FROM u`, `SELECT count(*) FROM (SELECT x FROM u EXCEPT SELECT x * 2 FROM u)` and `SELECT count(*) FROM (SELECT x % 50000 FROM u INTERSECT ALL SELECT x % 25000 FROM u)` are executed
+- **THEN** the results are `(200000, 20000100000)`, `(200000, 1000)`, `100000` and `100000`

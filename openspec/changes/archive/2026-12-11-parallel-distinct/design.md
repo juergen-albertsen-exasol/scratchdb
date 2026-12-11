@@ -165,6 +165,25 @@ level's operators spill as before.
   pairs] → bounded by the shares; a statement over the limit fails as
   "Queries at the limit" says.
 
+## Found during implementation
+
+- A grouped `DISTINCT` aggregate whose groups all stay in memory can
+  still fail at the limit, at any number of threads and before this
+  change too: with `CREATE TABLE u AS SELECT generate_series AS x FROM
+  generate_series(1, 200000)` and `memory_limit = '24MiB'`, `SELECT
+  count(*), sum(c) FROM (SELECT x % 50000 AS g, count(DISTINCT x) AS c,
+  sum(DISTINCT x % 3) AS s FROM u GROUP BY g)` fails with `resources`.
+  The `seen` tables of held groups keep growing after the aggregation
+  froze, and only rows of new groups spill. The scenario of the
+  `memory-management` delta spec therefore uses keyless `DISTINCT`
+  aggregates; spilling the pairs of held groups is left for a later
+  change.
+- Timings, release build, 20 million rows, 8 threads, against the commit
+  before: `count(DISTINCT x)` over 20 million distinct values 1.55 s →
+  0.46 s; grouped `count(DISTINCT s)` 0.68 s → 0.10 s; `SELECT DISTINCT
+  s` (50,000 values) 0.28 s → 0.03 s; an `EXCEPT` 0.59 s → 0.12 s.
+  Unchanged at one thread.
+
 ## Tests
 
 Spec scenarios as SQL logic tests at 1 and 4 threads

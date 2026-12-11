@@ -194,6 +194,77 @@ pub const SetOp = struct {
         }
     }
 
+    /// Takes the budget, if the operator spills and has none yet.
+    pub fn takeBudget(s: *SetOp) ?usize {
+        if (s.spilling) |*sp| if (s.budget == null) {
+            s.budget = sp.takeBudget();
+        };
+        return s.budget;
+    }
+
+    /// Adds one thread's counted rows (design D3 of parallel-distinct): a
+    /// row it holds gets the count added, any other is added with its
+    /// count, as if the rows had been pushed into `buildSink`. Frozen, a
+    /// row not held is spilled, `count` times for `ALL`, once otherwise.
+    pub fn absorb(s: *SetOp, l: *const Local) Error!void {
+        _ = s.takeBudget();
+        const total = l.rows.count();
+        var id: u32 = 0;
+        while (id < total) {
+            _ = s.batch_arena.reset(.retain_capacity);
+            const a = s.batch_arena.allocator();
+            // The ids of one chunk come one after another.
+            const chunk = l.rows.refs.items[id].chunk;
+            const columns = l.rows.chunks.items[chunk];
+            const first = id;
+            while (id < total and l.rows.refs.items[id].chunk == chunk) id += 1;
+            if (!s.frozen) {
+                const sel = try a.alloc(u16, id - first);
+                var n: u32 = 0;
+                for (first..id) |k| {
+                    const r = l.rows.refs.items[k].row;
+                    const c = l.counts.items[k];
+                    const found = try s.rows.findOrInsert(columns, r);
+                    if (found.new) {
+                        sel[n] = @intCast(r);
+                        n += 1;
+                        try s.counts.append(s.gpa, c);
+                    } else s.counts.items[found.id] += c;
+                }
+                try s.rows.commit(columns, sel[0..n]);
+                if (s.budget) |budget| if (s.depth < spill.levels and s.rows.bytesAllocated() + s.counts.capacity * @sizeOf(u64) > budget) {
+                    s.frozen = true;
+                };
+                continue;
+            }
+            // Frozen: rows not held go to the build partitions, in pieces
+            // of at most a batch.
+            const rows = try a.alloc(u16, vector.batch_size);
+            const hashes = try a.alloc(u64, vector.batch_size);
+            var n: usize = 0;
+            for (first..id) |k| {
+                const r = l.rows.refs.items[k].row;
+                const c = l.counts.items[k];
+                if (s.rows.find(columns, r)) |found| {
+                    s.counts.items[found] += c;
+                    continue;
+                }
+                const h = hash.hashRow(columns, r);
+                var copies: u64 = if (s.all) c else 1;
+                while (copies > 0) : (copies -= 1) {
+                    if (n == rows.len) {
+                        try s.spillRows(&s.build_parts, a, &.{ .len = 0, .columns = columns }, rows[0..n], hashes[0..n]);
+                        n = 0;
+                    }
+                    rows[n] = @intCast(r);
+                    hashes[n] = h;
+                    n += 1;
+                }
+            }
+            try s.spillRows(&s.build_parts, a, &.{ .len = 0, .columns = columns }, rows[0..n], hashes[0..n]);
+        }
+    }
+
     fn probe(ctx: *anyopaque, batch: *const Batch) Error!Flow {
         const s: *SetOp = @ptrCast(@alignCast(ctx));
         _ = s.batch_arena.reset(.retain_capacity);
@@ -232,6 +303,105 @@ pub const SetOp = struct {
         };
         if (flow == .stop) s.stopped = true;
         return flow;
+    }
+};
+
+/// One thread's counts of build rows (design D3 of parallel-distinct): the
+/// distinct rows of its morsels with how often each came, absorbed into
+/// the operator by `SetOp.absorb`.
+pub const Local = struct {
+    rows: hash.GroupTable,
+    counts: std.ArrayList(u64) = .empty,
+    batch_arena: std.heap.ArenaAllocator,
+
+    pub fn init(gpa: std.mem.Allocator, column_types: []const SqlType) Local {
+        return .{ .rows = .init(gpa, column_types), .batch_arena = .init(gpa) };
+    }
+
+    pub fn deinit(l: *Local) void {
+        l.rows.deinit();
+        l.counts.deinit(l.rows.gpa);
+        l.batch_arena.deinit();
+    }
+
+    /// The bytes the table and counts hold.
+    pub fn bytes(l: *const Local) usize {
+        return l.rows.bytesAllocated() + l.counts.capacity * @sizeOf(u64);
+    }
+
+    /// Empties the table, keeping nothing.
+    pub fn reset(l: *Local) void {
+        const gpa = l.rows.gpa;
+        const column_types = l.rows.column_types;
+        l.rows.deinit();
+        l.counts.clearAndFree(gpa);
+        l.rows = .init(gpa, column_types);
+    }
+
+    /// Counts the rows of `batch`.
+    pub fn add(l: *Local, batch: *const Batch) Error!void {
+        _ = l.batch_arena.reset(.retain_capacity);
+        const a = l.batch_arena.allocator();
+        const sel = try a.alloc(u16, batch.len);
+        var n: u32 = 0;
+        const gpa = l.rows.gpa;
+        for (0..batch.len) |ii| {
+            const i: u32 = @intCast(ii);
+            const found = try l.rows.findOrInsert(batch.columns, i);
+            if (found.new) {
+                sel[n] = @intCast(i);
+                n += 1;
+                try l.counts.append(gpa, 1);
+            } else l.counts.items[found.id] += 1;
+        }
+        try l.rows.commit(batch.columns, sel[0..n]);
+    }
+};
+
+/// One thread's probe of an operator whose build side is complete and not
+/// frozen, for `INTERSECT` and `EXCEPT` without `ALL` (design D2 of
+/// parallel-distinct): it only reads the operator, so several threads may
+/// probe it at once. Passing rows go downstream as a selection.
+pub const Reader = struct {
+    op: *const SetOp,
+    downstream: Sink,
+    batch_arena: std.heap.ArenaAllocator,
+
+    pub fn init(gpa: std.mem.Allocator, op: *const SetOp, downstream: Sink) Reader {
+        std.debug.assert(!op.all and !op.frozen);
+        return .{ .op = op, .downstream = downstream, .batch_arena = .init(gpa) };
+    }
+
+    pub fn deinit(r: *Reader) void {
+        r.batch_arena.deinit();
+    }
+
+    pub fn sink(r: *Reader) Sink {
+        return .{ .ctx = r, .push = push };
+    }
+
+    fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
+        const r: *Reader = @ptrCast(@alignCast(ctx));
+        _ = r.batch_arena.reset(.retain_capacity);
+        const a = r.batch_arena.allocator();
+        const sel = try a.alloc(u16, batch.len);
+        var n: u32 = 0;
+        const s = r.op;
+        for (0..batch.len) |ii| {
+            const i: u32 = @intCast(ii);
+            const c: u64 = if (s.rows.find(batch.columns, i)) |id| s.counts.items[id] else 0;
+            const pass = if (s.op == .intersect) c > 0 else c == 0;
+            if (pass) {
+                sel[n] = @intCast(i);
+                n += 1;
+            }
+        }
+        if (n == 0) return .more;
+        if (n == batch.len) return r.downstream.send(batch);
+        const columns = try a.alloc(Vector, batch.columns.len);
+        for (columns, batch.columns) |*dst, *src| dst.* = try eval.gather(a, src, .{ .count = n, .sel = sel[0..n] });
+        const out: Batch = .{ .len = n, .columns = columns };
+        return r.downstream.send(&out);
     }
 };
 
@@ -442,6 +612,81 @@ test "spilled INTERSECT and EXCEPT, with and without ALL, equal the ones in memo
             const want = try runSpilledSetOp(a, op, all, null);
             for ([_]usize{ 1, 8 * 1024 }) |budget| {
                 const got = try runSpilledSetOp(a, op, all, .{ .io = testing.io, .spill = .{ .dir = dir, .gauge = .{ .ctx = &dummy, .available = OpenGauge.available, .refused = OpenGauge.refused } }, .d = &diag, .budget = budget });
+                try testing.expectEqualSlices(?i64, want, got);
+                try testing.expectEqual(0, try spill.testEntries(dir));
+            }
+        }
+    }
+}
+
+/// Runs `op` over the right and left rows of `runSpilledSetOp`, the right
+/// ones counted by two thread tables absorbed into the operator, the left
+/// ones through a `Reader` when it may probe; returns the sorted values.
+fn runAbsorbedSetOp(a: std.mem.Allocator, op: bound.SetOp, all: bool, spilling: ?spill.Spilling) ![]const ?i64 {
+    const column_types = [_]SqlType{ .bigint, .varchar };
+    var out: Collect = .{ .a = a };
+    var s = SetOp.init(testing.allocator, &column_types, op, all, out.sink());
+    defer s.deinit();
+    s.spilling = spilling;
+    var locals = [_]Local{ .init(testing.allocator, &column_types), .init(testing.allocator, &column_types) };
+    defer for (&locals) |*l| l.deinit();
+    const sides = [_]struct { n: usize, m: i64 }{ .{ .n = 3000, .m = 700 }, .{ .n = 4000, .m = 900 } };
+    for (sides, 0..) |side, which| {
+        var i: usize = 0;
+        var reader: ?Reader = null;
+        defer if (reader) |*r| r.deinit();
+        if (which == 1) {
+            for (&locals) |*l| try s.absorb(l);
+            if (!all and !s.frozen) reader = .init(testing.allocator, &s, s.downstream);
+        }
+        while (i < side.n) {
+            const len: u32 = @intCast(@min(500, side.n - i));
+            var x = try Vector.init(a, .bigint, len);
+            var t = try Vector.init(a, .varchar, len);
+            for (0..len) |j| {
+                const v: i64 = @mod(@as(i64, @intCast(i + j)), side.m);
+                try x.set(a, @intCast(j), if (@mod(v, 50) == 0) .null else .{ .int = v });
+                try t.set(a, @intCast(j), .{ .varchar = if (@mod(v, 2) == 0) "even" else "odd" });
+            }
+            const columns = [_]Vector{ x, t };
+            const batch: Batch = .{ .len = len, .columns = @constCast(&columns) };
+            if (which == 0) {
+                // Alternate batches between the two thread tables.
+                try locals[(i / 500) % 2].add(&batch);
+            } else if (reader) |*r| {
+                _ = try r.sink().send(&batch);
+            } else _ = try s.probeSink().send(&batch);
+            i += len;
+        }
+    }
+    try s.finish();
+    if (spilling != null) try testing.expect(s.frozen);
+    const values = try a.alloc(?i64, out.rows.items.len);
+    for (values, out.rows.items) |*v, row| v.* = if (row[0] == .null) null else row[0].int;
+    std.mem.sort(?i64, values, {}, struct {
+        fn lt(_: void, x: ?i64, y: ?i64) bool {
+            if (x == null or y == null) return x == null and y != null;
+            return x.? < y.?;
+        }
+    }.lt);
+    return values;
+}
+
+test "thread tables absorbed into the operator and read-only probes equal one thread, also frozen" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var diag: types.Diagnostic = .{ .arena = a };
+    const dir = try spill.testPath(a, &tmp, "spill");
+    var dummy: u8 = 0;
+    for ([_]bound.SetOp{ .intersect, .except }) |op| {
+        for ([_]bool{ false, true }) |all| {
+            const want = try runSpilledSetOp(a, op, all, null);
+            try testing.expectEqualSlices(?i64, want, try runAbsorbedSetOp(a, op, all, null));
+            for ([_]usize{ 1, 8 * 1024 }) |budget| {
+                const got = try runAbsorbedSetOp(a, op, all, .{ .io = testing.io, .spill = .{ .dir = dir, .gauge = .{ .ctx = &dummy, .available = OpenGauge.available, .refused = OpenGauge.refused } }, .d = &diag, .budget = budget });
                 try testing.expectEqualSlices(?i64, want, got);
                 try testing.expectEqual(0, try spill.testEntries(dir));
             }

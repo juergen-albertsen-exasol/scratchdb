@@ -4961,10 +4961,14 @@ A query SHALL use up to as many threads as the session's setting
 `threads` says (see the `sql-admin` spec, "Threads setting") to read
 Parquet files and tables, to filter and project their rows (also through
 derived tables, CTEs and views between the source and the query level
-that reads them), for grouped aggregation, and for joins: building a
+that reads them), for grouped aggregation, for joins: building a
 join's hash table from its right input and probing it with the rows of
-its left input, also through several joins in a row. Its results SHALL
-NOT depend on the number of threads:
+its left input, also through several joins in a row, for `DISTINCT` and
+`DISTINCT ON` without `ORDER BY`, for the operands of `UNION`,
+`INTERSECT` and `EXCEPT`, and for `DISTINCT` aggregates of `count`,
+`sum`, `avg`, `min`, `max`, `bool_and`, `bool_or` and the variances and
+standard deviations. Its results SHALL NOT depend on the number of
+threads:
 
 - Without `ORDER BY`, rows SHALL come in the same order as with one
   thread: the order of the source (files in order, row groups in order;
@@ -4981,6 +4985,13 @@ NOT depend on the number of threads:
   order in which each group's first row appears in the source, unless the
   aggregation spills to temporary files (see the `memory-management`
   spec), when the order of groups is unspecified as with one thread.
+- `DISTINCT` and `DISTINCT ON` without `ORDER BY` SHALL keep the first
+  row of each group and return the rows in the same order as with one
+  thread, also under `LIMIT`; set operations SHALL return their rows in
+  the same order as with one thread: `UNION` the left operand's rows,
+  then the right one's, `INTERSECT` and `EXCEPT` in the order of the
+  left operand, unless they spill to temporary files (see the
+  `memory-management` spec).
 - Aggregate results SHALL be the same, except that `sum`, `avg` and the
   variances and standard deviations of `REAL` and `DOUBLE` values may
   differ in their last digits, since floating-point addition depends on
@@ -5057,4 +5068,24 @@ ELSE generate_series END AS k FROM generate_series(1, 10000)`.
 #### Scenario: The error of the first failing row in a join
 - **WHEN** `SET threads = 4` and `SELECT CASE WHEN t.x < 200000 THEN 1 / (t.x - 100001) ELSE CAST(d.name AS INTEGER) END FROM t JOIN d ON t.x % 1000 = d.k` are executed, where rows below 200000 divide by zero at `x = 100001` and every later row fails to cast `'v…'`
 - **THEN** the query fails with category `execution` and a message containing `division by zero`, as with one thread
+
+#### Scenario: DISTINCT keeps its order
+- **WHEN** for `threads` 1 and 4, `SET threads = <n>` and `SELECT DISTINCT x % 7 AS k FROM t`, `SELECT DISTINCT x % 1000 AS k FROM t WHERE x > 1000 LIMIT 3` and `SELECT DISTINCT ON (x % 4) x % 4 AS k, x FROM t WHERE x > 10` are executed
+- **THEN** at both values the first query returns `1`, `2`, `3`, `4`, `5`, `6`, `0` in this order, the second `1`, `2`, `3`, and the third `(3, 11)`, `(0, 12)`, `(1, 13)`, `(2, 14)` in this order
+
+#### Scenario: Set operations keep their order
+- **WHEN** for `threads` 1 and 4, `SET threads = <n>` and `SELECT x % 3 AS r FROM t UNION SELECT k + 2 FROM d WHERE k < 4`, `SELECT x % 10 AS r FROM t INTERSECT SELECT k FROM d WHERE k < 5` and `SELECT x % 10 AS r FROM t EXCEPT SELECT k FROM d WHERE k < 5` are executed
+- **THEN** at both values the first query returns `1`, `2`, `0`, `3`, `4`, `5` in this order, the second `1`, `2`, `3`, `4`, and the third `5`, `6`, `7`, `8`, `9`, `0`
+
+#### Scenario: INTERSECT ALL and EXCEPT ALL count repeats
+- **WHEN** `SET threads = 4` and `SELECT count(*) FROM (SELECT x % 1000 FROM t INTERSECT ALL SELECT k % 500 FROM d)` and `SELECT count(*) FROM (SELECT x % 1000 FROM t EXCEPT ALL SELECT k % 500 FROM d)` are executed
+- **THEN** the results are `1000` and `299000`
+
+#### Scenario: DISTINCT aggregates
+- **WHEN** for `threads` 1 and 4, `SET threads = <n>` and `SELECT x % 5 AS g, count(DISTINCT x % 1000), sum(DISTINCT x % 7), count(DISTINCT x % 2) FILTER (WHERE x > 10) FROM t GROUP BY g` and `SELECT count(DISTINCT x), count(DISTINCT x % 100), avg(DISTINCT x % 10), min(DISTINCT x), max(DISTINCT x % 13) FROM t` are executed
+- **THEN** at both values the first query returns `(1, 200, 21, 2)`, `(2, 200, 21, 2)`, `(3, 200, 21, 2)`, `(4, 200, 21, 2)`, `(0, 200, 21, 2)` in this order, and the second `(300000, 100, 4.5, 1, 12)`
+
+#### Scenario: DISTINCT aggregates over a join
+- **WHEN** for `threads` 1 and 4, `SET threads = <n>` and `SELECT d.k % 3 AS g, count(DISTINCT t.x % 1000), count(DISTINCT t.x) FROM t JOIN d ON t.x % 1000 = d.k GROUP BY g` are executed
+- **THEN** at both values the rows are `(1, 333, 99900)`, `(2, 333, 99900)`, `(0, 333, 99900)` in this order
 

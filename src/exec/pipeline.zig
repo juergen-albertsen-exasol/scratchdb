@@ -265,8 +265,18 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
         sink = aggregate.?.sink();
     }
     // A source that threads can read runs as a parallel region (design
-    // D4 of parallel-scans); otherwise on this thread.
-    if (!try parallel.tryRun(x, q, .{ .stage = &stage, .aggregate = if (aggregate) |*ag| ag else null })) switch (q.source) {
+    // D4 of parallel-scans); otherwise on this thread. When the stage
+    // feeds the level's DISTINCT, threads drop repeats first (design D1 of
+    // parallel-distinct).
+    var top: parallel.Top = .{ .stage = &stage, .aggregate = if (aggregate) |*ag| ag else null };
+    if (q.aggregation == null and q.window == null and q.unnest == null) {
+        if (q.distinct) {
+            top.distinct = .{ .key_types = projected[0..q.columns.len], .key_columns = &.{} };
+        } else if (q.distinct_on.len > 0 and q.order.len == 0) {
+            top.distinct = .{ .key_types = on_types, .key_columns = q.distinct_on };
+        }
+    }
+    if (!try parallel.tryRun(x, q, top)) switch (q.source) {
         .one_row => {
             const batch: Batch = .{ .len = 1, .columns = &.{} };
             _ = try sink.send(&batch);
@@ -289,7 +299,7 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
                 if (try sink.send(batch) == .stop) break;
             }
         } else try runQuery(x, c.query, sink),
-        .set_operation => |so| try runSetOperation(x, so, q.source_types, sink),
+        .set_operation => |so| try runSetOperation(x, q, so, top, sink),
         .recursive => |r| try runRecursive(x, r, sink),
         .working => |slot| for (try x.runner.workingRows(slot)) |*batch| {
             if (try sink.send(batch) == .stop) break;
@@ -308,22 +318,35 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     if (sort) |*so| try so.finish(after_sort);
 }
 
-/// Runs a set operation (design D7 of set-operations): `UNION` runs both
-/// inputs into `sink` (the level's distinct removes duplicates), stopping
-/// when it says `stop`; `INTERSECT` and `EXCEPT` run the right input into
-/// the operator's build side, then the left one through it.
-fn runSetOperation(x: *const Exec, so: *const bound.SetOperation, column_types: []const types.SqlType, sink: Sink) Error!void {
+/// Runs a set operation (design D7 of set-operations), the source of
+/// level `q`: `UNION` runs both inputs into `sink` (the level's distinct
+/// removes duplicates), stopping when it says `stop`; `INTERSECT` and
+/// `EXCEPT` run the right input into the operator's build side, then the
+/// left one through it. Operands threads can read run as parallel
+/// regions that end in `q`'s first stage (`top`), the probe of
+/// `INTERSECT` and `EXCEPT` without `ALL` on every thread (design D2, D3
+/// of parallel-distinct).
+fn runSetOperation(x: *const Exec, q: *const bound.Query, so: *const bound.SetOperation, top: parallel.Top, sink: Sink) Error!void {
     if (so.op == .@"union") {
         var watch: StopWatch = .{ .downstream = sink };
-        try runQuery(x, so.left, watch.asSink());
-        if (!watch.stopped) try runQuery(x, so.right, watch.asSink());
+        if (try parallel.tryRunOperand(x, q, so.left, null, top)) |stopped| {
+            if (stopped) return;
+        } else {
+            try runQuery(x, so.left, watch.asSink());
+            if (watch.stopped) return;
+        }
+        if (try parallel.tryRunOperand(x, q, so.right, null, top) == null) try runQuery(x, so.right, watch.asSink());
         return;
     }
-    var op = setop_mod.SetOp.init(x.gpa, column_types, so.op, so.all, sink);
+    var op = setop_mod.SetOp.init(x.gpa, q.source_types, so.op, so.all, sink);
     defer op.deinit();
     op.spilling = x.spilling();
-    try runQuery(x, so.right, op.buildSink());
-    if (op.probeNeeded()) try runQuery(x, so.left, op.probeSink());
+    try parallel.buildSetOp(x, so.right, &op);
+    if (!op.probeNeeded()) return;
+    if (!so.all and !op.frozen) {
+        if (try parallel.tryRunOperand(x, q, so.left, &op, top) != null) return;
+    }
+    try runQuery(x, so.left, op.probeSink());
     try op.finish();
 }
 

@@ -54,6 +54,10 @@ pub const States = struct {
     group_count: u32 = 0,
     /// Owned strings of `min`/`max` over `VARCHAR`.
     storage: std.heap.ArenaAllocator,
+    /// One thread's part of a parallel aggregation (design D4 of
+    /// parallel-distinct): a `DISTINCT` call only records its new (group,
+    /// arguments) pairs in `seen`; its state stays empty.
+    collect_distinct: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, calls: []const bound.AggregateCall, text: []const u8, d: *Diagnostic) Error!States {
         const states = try gpa.alloc(State, calls.len);
@@ -180,12 +184,16 @@ pub const Aggregate = struct {
     position: ?u128 = null,
 
     /// Whether per-thread aggregations of `g` can be merged into one
-    /// (design D6 of parallel-scans): no `DISTINCT` call, no call that
-    /// keeps its rows, no extension aggregate.
+    /// (design D6 of parallel-scans): no call that keeps its rows, no
+    /// extension aggregate; `DISTINCT` calls only of functions whose
+    /// states combine (design D4 of parallel-distinct).
     pub fn mergeable(g: *const bound.Aggregation) bool {
         if (g.mask != null) return false;
         for (g.aggregates) |*call| {
-            if (call.distinct) return false;
+            if (call.distinct) switch (call.function) {
+                .count, .sum, .avg, .min, .max, .bool_and, .bool_or, .stddev_samp, .stddev_pop, .var_samp, .var_pop => {},
+                else => return false,
+            };
             switch (call.function) {
                 .string_agg, .percentile_cont, .percentile_disc, .median, .array_agg, .external => return false,
                 .min, .max => if (call.args[0].type.physical() == .list or call.args[0].type.physical() == .@"struct") return false,
@@ -229,11 +237,20 @@ pub const Aggregate = struct {
         return from.sets[s].first.items;
     }
 
+    /// Whether some call is `DISTINCT`.
+    pub fn hasDistinct(a: *const Aggregate) bool {
+        for (a.aggregation.aggregates) |call| if (call.distinct) return true;
+        return false;
+    }
+
     /// Takes over groups `ids` of set `s` of `from`, an aggregation of the
     /// same plan, in this order (design D6 of parallel-scans): a group it
-    /// does not hold is added, also when frozen; the states combine. Then
-    /// it freezes if it holds more than its budget.
-    pub fn absorb(a: *Aggregate, from: *const Aggregate, s: usize, ids: []const u32) Error!void {
+    /// does not hold is added, also when frozen; the states combine, but
+    /// for `DISTINCT` calls, whose pairs `feedDistinct` or `DistinctMerge`
+    /// take over. Where each group went is written to `map` (by `from`'s
+    /// group id), if given. Then it freezes if it holds more than its
+    /// budget.
+    pub fn absorb(a: *Aggregate, from: *const Aggregate, s: usize, ids: []const u32, map: ?[]u32) Error!void {
         const g = a.aggregation;
         const set = &a.sets[s];
         const src_set = &from.sets[s];
@@ -241,9 +258,10 @@ pub const Aggregate = struct {
             _ = a.batch_arena.reset(.retain_capacity);
             const ba = a.batch_arena.allocator();
             for (g.aggregates, 0..) |call, i| {
-                if (call.function == .grouping) continue;
+                if (call.function == .grouping or call.distinct) continue;
                 try set.states.combine(ba, i, &src_set.states, &.{0}, &.{0});
             }
+            if (map) |m| m[0] = 0;
             return;
         }
         const column_types = src_set.groups.column_types;
@@ -275,9 +293,50 @@ pub const Aggregate = struct {
             }
             try set.groups.commit(keys, sel[0..added]);
             try set.states.grow(ba, set.groups.count());
+            if (map) |mp| for (src, dst) |x, y| {
+                mp[x] = y;
+            };
             for (g.aggregates, 0..) |call, i| {
-                if (call.function == .grouping) continue;
+                if (call.function == .grouping or call.distinct) continue;
                 try set.states.combine(ba, i, &src_set.states, src, dst);
+            }
+        }
+        a.checkFreeze();
+    }
+
+    /// The number of groups of set `s`.
+    pub fn groupCount(a: *const Aggregate, s: usize) u32 {
+        const set = &a.sets[s];
+        return if (set.keys.len == 0) 1 else set.groups.count();
+    }
+
+    /// Adds the (group, arguments) pairs `from`'s `DISTINCT` calls
+    /// collected in set `s` to this aggregation's own, on this thread
+    /// (design D4 of parallel-distinct): groups through `map` (from
+    /// `absorb`), each pair deduplicated and counted as one thread does.
+    pub fn feedDistinct(a: *Aggregate, from: *const Aggregate, s: usize, map: []const u32) Error!void {
+        const set = &a.sets[s];
+        for (a.aggregation.aggregates, 0..) |*call, i| {
+            if (!call.distinct) continue;
+            const seen = &(from.sets[s].states.states[i].seen orelse continue);
+            const total = seen.count();
+            var id: u32 = 0;
+            while (id < total) {
+                _ = a.batch_arena.reset(.retain_capacity);
+                const ba = a.batch_arena.allocator();
+                const m: u32 = @min(vector.batch_size, total - id);
+                const width = call.args.len + @intFromBool(call.filter != null);
+                const args = try ba.alloc(Vector, width);
+                for (args[0..call.args.len], call.args) |*col, e| col.* = try Vector.init(ba, e.type, m);
+                if (call.filter != null) args[call.args.len] = try Vector.initConstant(ba, .boolean, .{ .boolean = true }, m);
+                const gids = try ba.alloc(u32, m);
+                for (0..m) |j| {
+                    const r = seen.row(id + @as(u32, @intCast(j)));
+                    gids[j] = map[@intCast(r.columns[0].get(r.row).int)];
+                    for (args[0..call.args.len], r.columns[1..]) |*col, *v| try col.set(ba, @intCast(j), v.get(r.row));
+                }
+                try set.states.update(ba, i, args, gids);
+                id += m;
             }
         }
         a.checkFreeze();
@@ -789,6 +848,285 @@ pub const Aggregate = struct {
             start += len;
         }
         return false;
+    }
+};
+
+/// The partitions of a `DistinctMerge`.
+pub const distinct_parts = 64;
+
+/// Merges the (group, arguments) pairs that the partial aggregations of
+/// several threads collected for their `DISTINCT` calls into a level's
+/// states (design D4 of parallel-distinct), in three phases: `bucket`
+/// (per call and partial: each pair's partition by the hash of its level
+/// group and arguments), `mergePart` (per call and partition: the pairs
+/// of every partial deduplicated, each new one updating a state of the
+/// call without `DISTINCT`, per group of the partition), then `finish`
+/// (each partition's states combined into the level's). The first two
+/// may run on several threads, one task each; `finish` runs on one.
+pub const DistinctMerge = struct {
+    gpa: std.mem.Allocator,
+    level: *Aggregate,
+    s: usize,
+    partials: []const *const Aggregate,
+    /// Per partial: its groups' level ids.
+    maps: []const []const u32,
+    /// The `DISTINCT` calls' indexes.
+    calls: []const usize,
+    /// Per call: the call without `DISTINCT` and `FILTER`.
+    plain: []bound.AggregateCall,
+    /// Per call and partial: its pairs ordered by partition.
+    buckets: []Bucket,
+    /// Per call and partition.
+    parts: []Part,
+    arena: std.heap.ArenaAllocator,
+
+    const Bucket = struct {
+        order: []u32 = &.{},
+        /// Per pair (by `order`): its level group.
+        groups: []u32 = &.{},
+        starts: [distinct_parts + 1]u32 = @splat(0),
+    };
+
+    const Part = struct {
+        table: ?hash.GroupTable = null,
+        table_types: []SqlType = &.{},
+        states: ?States = null,
+        /// Per group of the partition: its level id.
+        level_ids: std.ArrayList(u32) = .empty,
+        diag_arena: ?std.heap.ArenaAllocator = null,
+        d: Diagnostic = .{ .arena = undefined },
+        failed: bool = false,
+    };
+
+    /// Merges counted (tests).
+    pub var test_merges: std.atomic.Value(usize) = .init(0);
+
+    /// `maps` must outlive the merge; `gpa` must be safe for threads.
+    pub fn init(gpa: std.mem.Allocator, level: *Aggregate, s: usize, partials: []const *const Aggregate, maps: []const []const u32) Error!DistinctMerge {
+        var m: DistinctMerge = .{
+            .gpa = gpa,
+            .level = level,
+            .s = s,
+            .partials = partials,
+            .maps = maps,
+            .calls = &.{},
+            .plain = &.{},
+            .buckets = &.{},
+            .parts = &.{},
+            .arena = .init(gpa),
+        };
+        errdefer m.arena.deinit();
+        const a = m.arena.allocator();
+        var calls: std.ArrayList(usize) = .empty;
+        for (level.aggregation.aggregates, 0..) |call, i| if (call.distinct) try calls.append(a, i);
+        m.calls = calls.items;
+        m.plain = try a.alloc(bound.AggregateCall, m.calls.len);
+        for (m.plain, m.calls) |*p, i| {
+            p.* = level.aggregation.aggregates[i];
+            p.distinct = false;
+            p.filter = null;
+        }
+        m.buckets = try a.alloc(Bucket, m.calls.len * partials.len);
+        @memset(m.buckets, .{});
+        m.parts = try a.alloc(Part, m.calls.len * distinct_parts);
+        @memset(m.parts, .{});
+        return m;
+    }
+
+    pub fn deinit(m: *DistinctMerge) void {
+        for (m.buckets) |b| {
+            m.gpa.free(b.order);
+            m.gpa.free(b.groups);
+        }
+        for (m.parts) |*p| m.freePart(p);
+        m.arena.deinit();
+    }
+
+    fn freePart(m: *DistinctMerge, p: *Part) void {
+        if (p.table) |*t| t.deinit();
+        p.table = null;
+        m.gpa.free(p.table_types);
+        p.table_types = &.{};
+        if (p.states) |*st| st.deinit();
+        p.states = null;
+        p.level_ids.deinit(m.gpa);
+        p.level_ids = .empty;
+        if (p.diag_arena) |*da| da.deinit();
+        p.diag_arena = null;
+    }
+
+    /// Tasks of `bucket`: one per call and partial.
+    pub fn bucketTasks(m: *const DistinctMerge) usize {
+        return m.buckets.len;
+    }
+
+    /// Tasks of `mergePart`: one per call and partition.
+    pub fn partTasks(m: *const DistinctMerge) usize {
+        return m.parts.len;
+    }
+
+    fn seenOf(m: *const DistinctMerge, c: usize, pi: usize) ?*const hash.GroupTable {
+        const st = &m.partials[pi].sets[m.s].states.states[m.calls[c]];
+        return if (st.seen) |*t| t else null;
+    }
+
+    /// Orders the pairs of call `task / partials` of partial `task %
+    /// partials` by partition.
+    pub fn bucket(m: *DistinctMerge, task: usize) error{OutOfMemory}!void {
+        const c = task / m.partials.len;
+        const pi = task % m.partials.len;
+        const seen = m.seenOf(c, pi) orelse return;
+        const b = &m.buckets[task];
+        const n = seen.count();
+        const part_of = try m.gpa.alloc(u8, n);
+        defer m.gpa.free(part_of);
+        const group_of = try m.gpa.alloc(u32, n);
+        defer m.gpa.free(group_of);
+        var counts: [distinct_parts]u32 = @splat(0);
+        for (0..n) |k| {
+            const r = seen.row(@intCast(k));
+            const g = m.maps[pi][@intCast(r.columns[0].get(r.row).int)];
+            const h = std.hash.Wyhash.hash(hash.hashRow(r.columns[1..], r.row), std.mem.asBytes(&g));
+            const p: u8 = @intCast(h >> 58);
+            part_of[k] = p;
+            group_of[k] = g;
+            counts[p] += 1;
+        }
+        b.order = try m.gpa.alloc(u32, n);
+        b.groups = try m.gpa.alloc(u32, n);
+        var at: u32 = 0;
+        for (counts, 0..) |cnt, p| {
+            b.starts[p] = at;
+            at += cnt;
+        }
+        b.starts[distinct_parts] = at;
+        var fill = b.starts;
+        for (0..n) |k| {
+            const p = part_of[k];
+            b.order[fill[p]] = @intCast(k);
+            b.groups[fill[p]] = group_of[k];
+            fill[p] += 1;
+        }
+    }
+
+    /// Deduplicates the pairs of call `task / distinct_parts` in partition
+    /// `task % distinct_parts` and aggregates the new ones. A failure (an
+    /// overflow) is kept in the partition's diagnostic for `failure`.
+    pub fn mergePart(m: *DistinctMerge, task: usize) error{OutOfMemory}!void {
+        m.mergeInto(task) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Sql => m.parts[task].failed = true,
+        };
+    }
+
+    fn mergeInto(m: *DistinctMerge, task: usize) Error!void {
+        const c = task / distinct_parts;
+        const p = task % distinct_parts;
+        const part = &m.parts[task];
+        const call = &m.plain[c];
+        const level = m.level;
+        part.diag_arena = .init(m.gpa);
+        part.d = .{ .arena = part.diag_arena.?.allocator() };
+        part.table_types = try m.gpa.alloc(SqlType, call.args.len + 1);
+        part.table_types[0] = .bigint;
+        for (part.table_types[1..], call.args) |*t, e| t.* = e.type;
+        part.table = .init(m.gpa, part.table_types);
+        part.states = States.init(m.gpa, m.plain[c .. c + 1], level.text, &part.d) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Sql => {
+                part.failed = true;
+                return;
+            },
+        };
+        const table = &part.table.?;
+        const states = &part.states.?;
+        // Level group id → the partition's group.
+        var local: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer local.deinit(m.gpa);
+        var batch_arena = std.heap.ArenaAllocator.init(m.gpa);
+        defer batch_arena.deinit();
+        for (0..m.partials.len) |pi| {
+            const seen = m.seenOf(c, pi) orelse continue;
+            const b = &m.buckets[c * m.partials.len + pi];
+            var at = b.starts[p];
+            const end = b.starts[p + 1];
+            while (at < end) {
+                _ = batch_arena.reset(.retain_capacity);
+                const ba = batch_arena.allocator();
+                const len: u32 = @min(vector.batch_size, end - at);
+                const columns = try ba.alloc(Vector, part.table_types.len);
+                for (columns, part.table_types) |*col, t| col.* = try Vector.init(ba, t, len);
+                for (0..len) |j| {
+                    const r = seen.row(b.order[at + j]);
+                    try columns[0].set(ba, @intCast(j), .{ .int = b.groups[at + j] });
+                    for (columns[1..], r.columns[1..]) |*col, *v| try col.set(ba, @intCast(j), v.get(r.row));
+                }
+                at += len;
+                const sel = try ba.alloc(u16, len);
+                var added: u32 = 0;
+                for (0..len) |j| {
+                    if ((try table.findOrInsert(columns, @intCast(j))).new) {
+                        sel[added] = @intCast(j);
+                        added += 1;
+                    }
+                }
+                try table.commit(columns, sel[0..added]);
+                if (added == 0 or part.failed) continue;
+                const ids = try ba.alloc(u32, added);
+                for (ids, sel[0..added]) |*id, j| {
+                    const g = b.groups[at - len + j];
+                    const entry = try local.getOrPut(m.gpa, g);
+                    if (!entry.found_existing) {
+                        entry.value_ptr.* = @intCast(part.level_ids.items.len);
+                        try part.level_ids.append(m.gpa, g);
+                    }
+                    id.* = entry.value_ptr.*;
+                }
+                states.grow(ba, @intCast(part.level_ids.items.len)) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Sql => {
+                        part.failed = true;
+                        continue;
+                    },
+                };
+                const args = try ba.alloc(Vector, call.args.len);
+                for (args, columns[1..]) |*dst, *src| dst.* = try eval_mod.gather(ba, src, .{ .count = added, .sel = sel[0..added] });
+                states.update(ba, 0, args, ids) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Sql => part.failed = true,
+                };
+            }
+        }
+        // The pairs are no longer needed.
+        table.deinit();
+        part.table = null;
+    }
+
+    /// The diagnostic of the lowest failing partition, if any.
+    pub fn failure(m: *const DistinctMerge) ?*const Diagnostic {
+        for (m.parts) |*p| if (p.failed) return &p.d;
+        return null;
+    }
+
+    /// Combines every partition's states into the level's.
+    pub fn finish(m: *DistinctMerge) Error!void {
+        _ = test_merges.fetchAdd(1, .monotonic);
+        const set = &m.level.sets[m.s];
+        var arena = std.heap.ArenaAllocator.init(m.gpa);
+        defer arena.deinit();
+        for (m.parts, 0..) |*part, task| {
+            const states = &(part.states orelse continue);
+            const n: u32 = @intCast(part.level_ids.items.len);
+            if (n > 0) {
+                _ = arena.reset(.retain_capacity);
+                const ba = arena.allocator();
+                const src = try ba.alloc(u32, n);
+                for (src, 0..) |*x, k| x.* = @intCast(k);
+                const i = m.calls[task / distinct_parts];
+                try set.states.states[i].combine(&set.states, ba, &states.states[0], src, part.level_ids.items);
+            }
+            m.freePart(part);
+        }
     }
 };
 
@@ -1333,6 +1671,7 @@ const State = struct {
         var rows: Rows = .{ .count = n };
         if (s.call.distinct) {
             rows = try s.distinctRows(a.gpa, ba, args, ids, receive_nulls);
+            if (a.collect_distinct) return;
         } else if (!receive_nulls and args.len > 0) {
             // A NULL `ORDER BY` key keeps its row (design D1 of ordered-aggregates).
             rows = try validRows(ba, args[0..@min(args.len, s.call.required orelse args.len)], n);
