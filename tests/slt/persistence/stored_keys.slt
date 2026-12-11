@@ -1,0 +1,283 @@
+# spec: openspec/specs/persistence/spec.md — Keys of stored rows
+# (The scenario that counts row groups read is a session test in
+# src/session/session.zig.)
+
+load $__TEST_DIR__/refused
+
+# Scenario: A checkpointed key is refused
+statement ok
+CREATE TABLE k (id BIGINT PRIMARY KEY, v VARCHAR)
+
+statement ok
+INSERT INTO k SELECT generate_series, 'v' FROM generate_series(1, 100000)
+
+statement ok
+CHECKPOINT
+
+statement error Error \[constraint\]: .*duplicate key
+INSERT INTO k VALUES (500, 'x')
+
+query I
+INSERT INTO k VALUES (100001, 'y'), (100002, 'z')
+----
+2
+
+query I
+SELECT count(*) FROM k
+----
+100002
+
+restart
+
+statement error Error \[constraint\]: .*duplicate key
+INSERT INTO k VALUES (500, 'x')
+
+statement error Error \[constraint\]: .*duplicate key
+INSERT INTO k VALUES (100002, 'x')
+
+query I
+SELECT count(*) FROM k
+----
+100002
+
+# Scenario: Keys of checkpointed rows hold no memory
+load $__TEST_DIR__/memory
+
+statement ok
+CREATE TABLE p (id BIGINT PRIMARY KEY)
+
+statement ok
+INSERT INTO p SELECT generate_series FROM generate_series(1, 100000)
+
+statement ok
+INSERT INTO p SELECT generate_series FROM generate_series(100001, 200000)
+
+statement ok
+INSERT INTO p SELECT generate_series FROM generate_series(200001, 300000)
+
+statement ok
+INSERT INTO p SELECT generate_series FROM generate_series(300001, 400000)
+
+statement ok
+INSERT INTO p SELECT generate_series FROM generate_series(400001, 500000)
+
+statement ok
+INSERT INTO p SELECT generate_series FROM generate_series(500001, 600000)
+
+statement ok
+INSERT INTO p SELECT generate_series FROM generate_series(600001, 700000)
+
+statement ok
+INSERT INTO p SELECT generate_series FROM generate_series(700001, 800000)
+
+statement ok
+INSERT INTO p SELECT generate_series FROM generate_series(800001, 900000)
+
+statement ok
+INSERT INTO p SELECT generate_series FROM generate_series(900001, 1000000)
+
+query ?
+SELECT used_by_tables >= 8000000 FROM scratchdb_memory()
+----
+true
+
+statement ok
+CHECKPOINT
+
+query ?
+SELECT used_by_tables < 1048576 FROM scratchdb_memory()
+----
+true
+
+restart
+
+query ?
+SELECT used_by_tables < 1048576 FROM scratchdb_memory()
+----
+true
+
+statement error Error \[constraint\]: .*duplicate key
+INSERT INTO p VALUES (999999)
+
+# Scenario: Deleted and changed stored keys are free
+load $__TEST_DIR__/changes
+
+statement ok
+CREATE TABLE d (id INTEGER PRIMARY KEY, v VARCHAR)
+
+statement ok
+INSERT INTO d VALUES (1, 'a'), (2, 'b'), (3, 'c')
+
+statement ok
+CHECKPOINT
+
+statement ok
+DELETE FROM d WHERE id = 1
+
+statement ok
+UPDATE d SET id = 20 WHERE id = 2
+
+query I
+INSERT INTO d VALUES (1, 'A'), (2, 'B')
+----
+2
+
+statement error Error \[constraint\]: .*duplicate key
+UPDATE d SET id = 3 WHERE id = 20
+
+query IT
+SELECT id, v FROM d ORDER BY id
+----
+1 A
+2 B
+3 c
+20 b
+
+restart
+
+query IT
+SELECT id, v FROM d ORDER BY id
+----
+1 A
+2 B
+3 c
+20 b
+
+statement error Error \[constraint\]: .*duplicate key
+INSERT INTO d VALUES (3, 'x')
+
+# Scenario: Upserts and MERGE against stored keys
+statement ok
+CREATE TABLE u (id INTEGER PRIMARY KEY, n INTEGER UNIQUE)
+
+statement ok
+INSERT INTO u VALUES (1, 10), (2, 20)
+
+statement ok
+CHECKPOINT
+
+query I
+INSERT INTO u VALUES (2, 99), (3, 30) ON CONFLICT DO NOTHING
+----
+1
+
+statement error Error \[constraint\]: .*duplicate key
+INSERT INTO u VALUES (4, 10) ON CONFLICT (id) DO UPDATE SET n = 0
+
+statement error Error \[constraint\]: .*duplicate key
+MERGE INTO u USING (SELECT 5 AS id, 20 AS n) s ON u.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.n)
+
+query II
+SELECT id, n FROM u ORDER BY id
+----
+1 10
+2 20
+3 30
+
+# Scenario: NULLs in stored UNIQUE keys
+statement ok
+CREATE TABLE n (a INTEGER, b INTEGER, UNIQUE (a, b))
+
+statement ok
+INSERT INTO n VALUES (1, NULL), (1, 2)
+
+statement ok
+CHECKPOINT
+
+query I
+INSERT INTO n VALUES (1, NULL)
+----
+1
+
+statement error Error \[constraint\]: .*duplicate key
+INSERT INTO n VALUES (1, 2)
+
+# Scenario: Loads into a table with a key
+load $__TEST_DIR__/loads
+
+statement ok
+CREATE TABLE l (id BIGINT PRIMARY KEY)
+
+statement ok
+INSERT INTO l SELECT generate_series FROM generate_series(1, 200000)
+
+statement error Error \[constraint\]: .*duplicate key
+INSERT INTO l VALUES (150000)
+
+statement error Error \[constraint\]: .*duplicate key
+INSERT INTO l SELECT generate_series FROM generate_series(199990, 400000)
+
+query I
+INSERT INTO l SELECT generate_series FROM generate_series(200001, 400000)
+----
+200000
+
+query IR
+SELECT count(*), sum(id) FROM l
+----
+400000 80000200000
+
+query ?
+SELECT used_by_tables < 1048576 FROM scratchdb_memory()
+----
+true
+
+# Scenario: A concurrent commit stored by a checkpoint
+load $__TEST_DIR__/concurrent
+
+statement ok
+CREATE TABLE c (id INTEGER PRIMARY KEY)
+
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+INSERT INTO c VALUES (1)
+
+session b
+statement ok
+INSERT INTO c VALUES (1)
+
+session b
+statement ok
+CHECKPOINT
+
+session a
+statement error Error \[constraint\]: .*duplicate key
+COMMIT
+
+query I
+SELECT count(*) FROM c
+----
+1
+
+# Scenario: A concurrent commit against a transaction's load
+statement ok
+CREATE TABLE cl (id BIGINT PRIMARY KEY)
+
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+INSERT INTO cl SELECT generate_series FROM generate_series(1, 200000)
+
+session a
+statement ok
+DELETE FROM cl WHERE id = 1
+
+session b
+statement ok
+INSERT INTO cl VALUES (150000)
+
+session a
+statement error Error \[constraint\]: .*duplicate key
+COMMIT
+
+query I
+SELECT count(*) FROM cl
+----
+1

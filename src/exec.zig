@@ -26,6 +26,7 @@ pub const table = @import("exec/table.zig");
 pub const stored = @import("exec/stored.zig");
 pub const catalog = @import("exec/catalog.zig");
 pub const insert = @import("exec/insert.zig");
+pub const keycheck = @import("exec/keycheck.zig");
 pub const dml = @import("exec/dml.zig");
 pub const copy = @import("exec/copy.zig");
 pub const encoding = @import("exec/encoding.zig");
@@ -49,6 +50,8 @@ test {
     _ = table;
     _ = catalog;
     _ = insert;
+    _ = keycheck;
+    _ = stored;
     _ = dml;
     _ = copy;
     _ = encoding;

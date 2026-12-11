@@ -103,6 +103,10 @@ pub const Transaction = struct {
     /// part's address stays valid while later ones are added.
     parts: std.ArrayList(*Part) = .empty,
     keys: std.ArrayList(PrivateKeys) = .empty,
+    /// The tables a statement of it loaded rows into (retained), whose
+    /// indexes drop the loaded keys after the commit (design D5 of
+    /// keys-from-files).
+    loaded: std.ArrayList(*Table) = .empty,
     /// The clock when the transaction began, in microseconds (design D7).
     now: i64,
 
@@ -161,6 +165,8 @@ pub const Transaction = struct {
         const gpa = tx.gpa;
         for (tx.keys.items) |*k| freeKeys(gpa, k);
         tx.keys.deinit(gpa);
+        for (tx.loaded.items) |t| t.release(gpa);
+        tx.loaded.deinit(gpa);
         for (tx.parts.items) |p| {
             p.work.release(gpa);
             p.base.release(gpa);
@@ -214,6 +220,25 @@ pub const Transaction = struct {
     pub fn forget(tx: *Transaction, m: StatementMark) void {
         for (m.works) |w| w.release(tx.gpa);
         tx.gpa.free(m.works);
+    }
+
+    /// Remembers that a statement loaded rows into `t` (design D5 of
+    /// keys-from-files).
+    pub fn noteLoaded(tx: *Transaction, t: *Table) error{OutOfMemory}!void {
+        if (t.keys.len == 0) return;
+        if (std.mem.indexOfScalar(*Table, tx.loaded.items, t) != null) return;
+        try tx.loaded.append(tx.gpa, t);
+        t.retain();
+    }
+
+    /// After the commit published `next`: the tables loaded into get
+    /// indexes over their held rows only, without the loaded keys (design
+    /// D1, D5 of keys-from-files). Cannot fail.
+    pub fn afterCommit(tx: *Transaction, next: *const Snapshot) void {
+        for (tx.loaded.items) |t| {
+            const v = versionOf(next, t) orelse continue;
+            exec.table.indexHeld(tx.gpa, t, v);
+        }
     }
 
     /// The private indexes for inserts into the committed table `t`, made
@@ -308,10 +333,14 @@ pub const Transaction = struct {
         const live = tx.keys.items;
         for (live) |*k| {
             if (!lists(p, k.table)) continue;
+            const base_v = versionOf(p.base, k.table);
+            const cur_v = versionOf(db_current, k.table) orelse continue;
             if (k.full) {
-                const base_v = versionOf(p.base, k.table) orelse continue;
-                const cur_v = versionOf(db_current, k.table) orelse continue;
-                if (cur_v != base_v) try addRows(gpa, k, cur_v, base_v.rows, zone, d);
+                const b = base_v orelse continue;
+                if (cur_v != b) {
+                    try addRows(gpa, k, cur_v, b.rows, zone, d);
+                    try ownLoads(gpa, k, b, cur_v, versionOf(p.work, k.table) orelse continue, zone, d);
+                }
                 continue;
             }
             for (k.indexes, k.table.keys) |*private, *key| {
@@ -319,6 +348,16 @@ pub const Transaction = struct {
                     const r = private.row(id);
                     return exec.insert.duplicate(d, k.table, key, r.columns, r.row, zone);
                 }
+            }
+            // Rows others committed since that are stored now: a load,
+            // or rows a checkpoint stored (design D5 of keys-from-files).
+            if (base_v != cur_v) {
+                const theirs = try newStored(gpa, base_v, cur_v);
+                defer gpa.free(theirs);
+                const probes = try gpa.alloc(?exec.keycheck.Probe, k.indexes.len);
+                defer gpa.free(probes);
+                for (probes, k.indexes) |*pr, *index| pr.* = .{ .index = index };
+                try exec.keycheck.checkStored(gpa, k.table, theirs, probes, null, zone, d);
             }
         }
         // Remember each committed index's size to undo the merge.
@@ -346,8 +385,75 @@ pub const Transaction = struct {
         return .{ .marks = owned_marks, .swaps = owned_swaps };
     }
 
+    /// The stored segments of `v` that `base` does not list (by
+    /// pointer: a segment a checkpoint stored in place keeps it); owned by
+    /// the caller.
+    fn newStored(gpa: std.mem.Allocator, base: ?*const exec.table.Version, v: *const exec.table.Version) error{OutOfMemory}![]*exec.table.Segment {
+        var old: std.AutoHashMapUnmanaged(*exec.table.Segment, void) = .empty;
+        defer old.deinit(gpa);
+        if (base) |b| for (b.segments) |seg| try old.put(gpa, seg, {});
+        var out: std.ArrayList(*exec.table.Segment) = .empty;
+        errdefer out.deinit(gpa);
+        for (v.segments) |seg| {
+            if (seg.stored == null or old.contains(seg)) continue;
+            try out.append(gpa, seg);
+        }
+        return out.toOwnedSlice(gpa);
+    }
+
+    /// For a `full` transaction: the keys of the rows others appended to
+    /// `cur` since `base` against the stored rows the transaction added
+    /// to its version `work` (its loads), whose keys its indexes over held
+    /// rows lack (design D5 of keys-from-files).
+    fn ownLoads(gpa: std.mem.Allocator, k: *PrivateKeys, base: *const exec.table.Version, cur: *const exec.table.Version, work: *const exec.table.Version, zone: types.Zone, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+        const mine = try newStored(gpa, base, work);
+        defer gpa.free(mine);
+        if (mine.len == 0) return;
+        const t = k.table;
+        const theirs = try gpa.alloc(GroupTable, t.keys.len);
+        defer gpa.free(theirs);
+        var built: usize = 0;
+        defer for (theirs[0..built]) |*index| index.deinit();
+        for (theirs, t.keys) |*index, *key| {
+            index.* = .init(gpa, key.index.column_types);
+            built += 1;
+        }
+        var columns: std.ArrayList(exec.vector.Vector) = .empty;
+        defer columns.deinit(gpa);
+        var new_rows: std.ArrayList(u16) = .empty;
+        defer new_rows.deinit(gpa);
+        var cursor = exec.stored.Cursor.init(gpa, d);
+        defer cursor.deinit();
+        for (t.keys, theirs) |*key, *index| {
+            var start: u64 = 0;
+            for (cur.segments) |seg| {
+                defer start += seg.len;
+                if (start + seg.len <= base.rows) continue;
+                const seg_columns = try cursor.columns(seg);
+                columns.clearRetainingCapacity();
+                for (key.columns) |c| try columns.append(gpa, seg_columns[c]);
+                new_rows.clearRetainingCapacity();
+                const first: u32 = @intCast(@max(base.rows, start) - start);
+                rows: for (first..seg.len) |rr| {
+                    const r: u32 = @intCast(rr);
+                    for (columns.items) |*col| {
+                        if (!col.isValid(r)) continue :rows;
+                    }
+                    if ((try index.findOrInsert(columns.items, r)).new) try new_rows.append(gpa, @intCast(r));
+                }
+                try index.commit(columns.items, new_rows.items);
+            }
+        }
+        const probes = try gpa.alloc(?exec.keycheck.Probe, t.keys.len);
+        defer gpa.free(probes);
+        for (probes, theirs) |*pr, *index| pr.* = .{ .index = index };
+        try exec.keycheck.checkStored(gpa, t, mine, probes, null, zone, d);
+    }
+
     /// Adds the keys of `v`'s rows from row `from` on to `k`'s indexes; a
-    /// key already there is a duplicate.
+    /// key already there is a duplicate. Keys of stored rows are only
+    /// looked up: the indexes cover held rows (design D1 of
+    /// keys-from-files).
     fn addRows(gpa: std.mem.Allocator, k: *PrivateKeys, v: *const exec.table.Version, from: u64, zone: types.Zone, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
         var columns: std.ArrayList(exec.vector.Vector) = .empty;
         defer columns.deinit(gpa);
@@ -370,6 +476,10 @@ pub const Transaction = struct {
                     const r: u32 = @intCast(rr);
                     for (columns.items) |*col| {
                         if (!col.isValid(r)) continue :rows;
+                    }
+                    if (seg.stored != null) {
+                        if (index.find(columns.items, r) != null) return exec.insert.duplicate(d, k.table, key, columns.items, r, zone);
+                        continue;
                     }
                     const found = try index.findOrInsert(columns.items, r);
                     if (!found.new) {

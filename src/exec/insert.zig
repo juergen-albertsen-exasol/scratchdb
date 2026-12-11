@@ -33,6 +33,8 @@ const Batch = vector.Batch;
 const hash = @import("hash.zig");
 const eval = @import("eval.zig");
 const stored = @import("stored.zig");
+const keycheck = @import("keycheck.zig");
+const cache_mod = @import("cache.zig");
 const parquet = @import("../parquet.zig");
 const Table = table_mod.Table;
 const Version = table_mod.Version;
@@ -100,6 +102,8 @@ pub const Insert = struct {
     /// holds none.
     loaded: u64 = 0,
     loading: bool = false,
+    /// The table byte cache that checks of stored rows read through.
+    cache: ?*cache_mod.Cache = null,
 
     /// An insert into `t` after the rows of `onto`. `private` holds the
     /// transaction's indexes of `t`'s keys for a committed table, null for
@@ -139,6 +143,7 @@ pub const Insert = struct {
     pub fn run(ins: *Insert, env: pipeline.Env, plan: *const bound.Plan, d: *Diagnostic) Error!void {
         ins.d = d;
         ins.zone = env.time_zone;
+        ins.cache = env.cache;
         try pipeline.run(ins.gpa, env, plan, d, .{ .ctx = ins, .push = push });
     }
 
@@ -182,6 +187,17 @@ pub const Insert = struct {
         return table_mod.extend(ins.gpa, ins.onto, &ins.built);
     }
 
+    /// Checks the keys added since `begin` against the stored rows of the
+    /// version the rows are added to, whose keys no index holds (design D3
+    /// of keys-from-files). Keys added before `begin` belong to rows of
+    /// that version.
+    pub fn checkStored(ins: *Insert, d: *Diagnostic) Error!void {
+        const probes = try ins.gpa.alloc(?keycheck.Probe, ins.table.keys.len);
+        defer ins.gpa.free(probes);
+        for (probes, ins.targets, ins.marks) |*p, target, m| p.* = .{ .index = target, .from = m };
+        try keycheck.checkStored(ins.gpa, ins.table, ins.onto.segments, probes, ins.cache, ins.zone, d);
+    }
+
     /// Takes the keys added since `begin` back out of their indexes.
     pub fn undoKeys(ins: *Insert) void {
         for (ins.targets, ins.marks) |target, m| target.truncate(m);
@@ -221,18 +237,20 @@ pub const Insert = struct {
             for (o.*, k.columns) |*v, c| v.* = batch.columns[c];
         }
         const counts = try a.alloc(u32, t.keys.len);
+        const in_stored = try ins.storedKeys(a, batch, key_columns);
         var sel: std.ArrayList(u16) = .empty;
         defer for (ins.seen) |*s| s.truncate(0);
         rows: for (0..batch.len) |rr| {
             const r: u32 = @intCast(rr);
             for (ins.seen, counts) |*s, *c| c.* = s.count();
-            for (t.keys, ins.targets, ins.seen, key_columns, ins.skip) |*k, target, *seen, columns, skip| {
+            for (t.keys, ins.targets, ins.seen, key_columns, ins.skip, in_stored) |*k, target, *seen, columns, skip, stored_rows| {
                 if (!skip) continue;
                 const has_null = for (columns) |*v| {
                     if (!v.isValid(r)) break true;
                 } else false;
                 if (has_null) continue;
-                const taken = (ins.check_committed and k.index.find(columns, r) != null) or
+                const taken = (if (stored_rows) |sr| sr[r] else false) or
+                    (ins.check_committed and k.index.find(columns, r) != null) or
                     target.find(columns, r) != null or
                     !(try seen.findOrInsert(columns, r)).new;
                 if (taken) {
@@ -244,6 +262,55 @@ pub const Insert = struct {
         }
         return sel.items;
     }
+
+    /// Per key (null where the key does not skip, or nothing is stored):
+    /// per row of `batch`, whether a stored row of the version has its key
+    /// (design D3 of keys-from-files).
+    fn storedKeys(ins: *Insert, a: std.mem.Allocator, batch: *const Batch, key_columns: []const []Vector) Error![]const ?[]const bool {
+        const t = ins.table;
+        const out = try a.alloc(?[]const bool, t.keys.len);
+        @memset(out, null);
+        const any_stored = for (ins.onto.segments) |seg| {
+            if (seg.stored != null) break true;
+        } else false;
+        if (!any_stored) return out;
+        const probes = try a.alloc(?keycheck.Probe, t.keys.len);
+        for (t.keys, ins.skip, key_columns, 0..) |*k, skip, columns, ki| {
+            if (!skip) continue;
+            var batch_keys: hash.GroupTable = .init(ins.gpa, k.index.column_types);
+            defer batch_keys.deinit();
+            var fresh: std.ArrayList(u16) = .empty;
+            rows: for (0..batch.len) |rr| {
+                const r: u32 = @intCast(rr);
+                for (columns) |*v| if (!v.isValid(r)) continue :rows;
+                if ((try batch_keys.findOrInsert(columns, r)).new) try fresh.append(a, @intCast(r));
+            }
+            try batch_keys.commit(columns, fresh.items);
+            const found = try a.alloc(bool, batch_keys.count());
+            @memset(found, false);
+            @memset(probes, null);
+            probes[ki] = .{ .index = &batch_keys };
+            var mark: Mark = .{ .found = found };
+            try keycheck.scan(ins.gpa, t, ins.onto.segments, probes, ins.cache, ins.d, .{ .ctx = &mark, .hit = Mark.hit });
+            const per_row = try a.alloc(bool, batch.len);
+            for (per_row, 0..) |*o, rr| {
+                const r: u32 = @intCast(rr);
+                o.* = if (batch_keys.find(columns, r)) |id| found[id] else false;
+            }
+            out[ki] = per_row;
+        }
+        return out;
+    }
+
+    const Mark = struct {
+        found: []bool,
+
+        fn hit(ctx: *anyopaque, _: usize, id: u32, _: []const Vector, _: u32) Error!bool {
+            const m: *Mark = @ptrCast(@alignCast(ctx));
+            m.found[id] = true;
+            return true;
+        }
+    };
 
     fn checkNotNull(ins: *Insert, batch: *const Batch) Error!void {
         const t = ins.table;

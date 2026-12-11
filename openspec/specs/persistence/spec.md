@@ -16,8 +16,10 @@ tools. Cleanup (step 10.2.2.3) keeps each table's two newest versions
 and deletes everything else under `tables/` that the catalog file does
 not need. Since step 14.1, the rows a checkpoint wrote are no longer held
 in memory: queries read them from the data files (used columns, row
-groups not ruled out by the filter), opening reads only footers and key
-columns, and data files open transactions still read outlive cleanup.
+groups not ruled out by the filter), opening reads only footers, and
+data files open transactions still read outlive cleanup. Since step
+14.5.2, key indexes hold only the keys of rows held in memory; keys of
+stored rows are checked by reading the data files' key columns.
 ## Requirements
 ### Requirement: Opening a data directory
 A database SHALL be opened either in memory or with a data directory. The
@@ -513,8 +515,8 @@ the column chunks they use and skipping row groups whose statistics show
 that no row can pass the query's filter. The rows of a load file (see
 "Streaming loads") SHALL be read in the same way from the moment its
 statement has written it. Opening a data directory SHALL read each data
-file's footer and the key columns of tables with keys (the key indexes
-stay in memory), but not the other columns. Other rows committed since
+file's footer, but none of its columns, key columns included (see "Keys
+of stored rows"). Other rows committed since
 the last checkpoint SHALL be held in memory until the next checkpoint
 writes them. Query results, declared types and constraints
 SHALL be the same as for rows held in memory, and row order SHALL be the
@@ -715,4 +717,58 @@ write-ahead log does not reference (left by a crash) SHALL be deleted.
 #### Scenario: Other tools read a loaded table
 - **WHEN** with a data directory, a table is created from a query of 200,000 rows, `CHECKPOINT` is executed, and pyiceberg and DuckDB read its table directory
 - **THEN** both read the same rows as `SELECT * FROM` the table in scratchdb (checked by `zig build conformance -- iceberg`)
+
+### Requirement: Keys of stored rows
+With a data directory, `PRIMARY KEY` and `UNIQUE` keys SHALL be enforced
+as for rows held in memory (same statements refused, category
+`constraint`, a message containing `duplicate key`), but the keys of rows
+read from data files (rows a checkpoint wrote, rows of load files) SHALL
+NOT be held in memory: a statement that adds keys SHALL check them
+against those rows by reading the key columns of the data files, skipping
+row groups whose statistics show that none of the new keys can be there.
+Only the keys of rows held in memory, and the keys a transaction adds
+until it commits, SHALL be held. A checkpoint SHALL release the keys of
+the rows it wrote, and opening a data directory SHALL hold no keys of
+stored rows. A `DELETE` SHALL NOT read key columns. A commit SHALL also
+check the transaction's new keys against rows other transactions
+committed after it began, also when a checkpoint stored them since.
+Decided 2026-12-11 for step 14.5.2: no key index on disk; PostgreSQL
+keeps a B-tree on disk, DuckDB an ART index in its database file,
+Snowflake and BigQuery do not enforce keys (from documentation).
+
+#### Scenario: A checkpointed key is refused
+- **WHEN** with a data directory, `CREATE TABLE k (id BIGINT PRIMARY KEY, v VARCHAR)`, `INSERT INTO k SELECT generate_series, 'v' FROM generate_series(1, 100000)` and `CHECKPOINT` are executed, and `INSERT INTO k VALUES (500, 'x')` and `INSERT INTO k VALUES (100001, 'y'), (100002, 'z')` are executed
+- **THEN** the first insert fails with category `constraint` and a message containing `duplicate key`, the second returns `count = 2`, and `SELECT count(*) FROM k` returns `100002`, before and after the database is closed and opened again
+
+#### Scenario: Keys of checkpointed rows hold no memory
+- **WHEN** with a data directory, `CREATE TABLE p (id BIGINT PRIMARY KEY)` and ten statements `INSERT INTO p SELECT generate_series FROM generate_series(<100000 k + 1>, <100000 (k + 1)>)` (for k = 0 to 9) are executed, `SELECT used_by_tables >= 8000000 FROM scratchdb_memory()` is read, then `CHECKPOINT` is executed and `SELECT used_by_tables < 1048576 FROM scratchdb_memory()` is read
+- **THEN** both results are `true`, also the second after the database is closed and opened again, and `INSERT INTO p VALUES (999999)` then fails with category `constraint`
+
+#### Scenario: Deleted and changed stored keys are free
+- **WHEN** with a data directory, `CREATE TABLE d (id INTEGER PRIMARY KEY, v VARCHAR)`, `INSERT INTO d VALUES (1, 'a'), (2, 'b'), (3, 'c')` and `CHECKPOINT` are executed, then `DELETE FROM d WHERE id = 1`, `UPDATE d SET id = 20 WHERE id = 2`, `INSERT INTO d VALUES (1, 'A'), (2, 'B')` and `UPDATE d SET id = 3 WHERE id = 20` are executed
+- **THEN** the inserts return `count = 2`, the last update fails with category `constraint`, and `SELECT id, v FROM d ORDER BY id` returns `(1, 'A')`, `(2, 'B')`, `(3, 'c')`, `(20, 'b')`
+
+#### Scenario: Upserts and MERGE against stored keys
+- **WHEN** with a data directory, `CREATE TABLE u (id INTEGER PRIMARY KEY, n INTEGER UNIQUE)`, `INSERT INTO u VALUES (1, 10), (2, 20)` and `CHECKPOINT` are executed, then `INSERT INTO u VALUES (2, 99), (3, 30) ON CONFLICT DO NOTHING`, `INSERT INTO u VALUES (4, 10) ON CONFLICT (id) DO UPDATE SET n = 0` and `MERGE INTO u USING (SELECT 5 AS id, 20 AS n) s ON u.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.n)` are executed
+- **THEN** the first returns `count = 1`, the second and the `MERGE` fail with category `constraint`, and `SELECT id, n FROM u ORDER BY id` returns `(1, 10)`, `(2, 20)`, `(3, 30)`
+
+#### Scenario: NULLs in stored UNIQUE keys
+- **WHEN** with a data directory, `CREATE TABLE n (a INTEGER, b INTEGER, UNIQUE (a, b))`, `INSERT INTO n VALUES (1, NULL), (1, 2)` and `CHECKPOINT` are executed, then `INSERT INTO n VALUES (1, NULL)` and `INSERT INTO n VALUES (1, 2)` are executed
+- **THEN** the first returns `count = 1`, the second fails with category `constraint`
+
+#### Scenario: Loads into a table with a key
+- **WHEN** with a data directory, `CREATE TABLE l (id BIGINT PRIMARY KEY)`, `INSERT INTO l SELECT generate_series FROM generate_series(1, 200000)` (a load) are executed, then `INSERT INTO l VALUES (150000)`, `INSERT INTO l SELECT generate_series FROM generate_series(199990, 400000)` and `INSERT INTO l SELECT generate_series FROM generate_series(200001, 400000)` are executed
+- **THEN** the first two fail with category `constraint`, the third returns `count = 200000`, `SELECT count(*), sum(id) FROM l` returns `(400000, 80000200000)`, and `SELECT used_by_tables < 1048576 FROM scratchdb_memory()` returns `true`
+
+#### Scenario: A concurrent commit stored by a checkpoint
+- **WHEN** with a data directory, `CREATE TABLE c (id INTEGER PRIMARY KEY)` is executed, session `a` executes `BEGIN` and `INSERT INTO c VALUES (1)`, session `b` executes `INSERT INTO c VALUES (1)` and `CHECKPOINT`, and session `a` executes `COMMIT`
+- **THEN** the commit fails with category `constraint`, and `SELECT count(*) FROM c` returns `1`
+
+#### Scenario: A concurrent commit against a transaction's load
+- **WHEN** with a data directory, `CREATE TABLE cl (id BIGINT PRIMARY KEY)` is executed, session `a` executes `BEGIN`, `INSERT INTO cl SELECT generate_series FROM generate_series(1, 200000)` (a load) and `DELETE FROM cl WHERE id = 1`, session `b` executes `INSERT INTO cl VALUES (150000)`, and session `a` executes `COMMIT`
+- **THEN** the commit fails with category `constraint`, and `SELECT count(*) FROM cl` returns `1`
+
+#### Scenario: Inserts read only the row groups of their keys
+- **WHEN** with a data directory, `CREATE TABLE r (id BIGINT PRIMARY KEY)`, `INSERT INTO r SELECT generate_series FROM generate_series(0, 299999)` (three row groups) and `CHECKPOINT` are executed, and `INSERT INTO r VALUES (300000)` and `INSERT INTO r VALUES (5)` are executed
+- **THEN** the first insert succeeds without reading a row group of the table's data file; the second fails with category `constraint` after reading one
 

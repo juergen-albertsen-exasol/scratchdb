@@ -125,7 +125,7 @@ flowchart TD
 | `fs` | Opening files, reading byte ranges, expanding glob patterns, writing a file atomically (`output.zig`: checks, a temporary file, moved into place), the free disk space of a file system (`disk_space.zig`: `fstatfs` on Linux and macOS, the only platform code there) | Parquet, SQL; the seam for object storage (step 24) and the byte cache (step 14) |
 | `iceberg` | Iceberg tables in a directory (step 10.1, table format spike; since step 10.2.2.2 the tables of checkpoints, through `storage`): Avro object container files (`avro.zig`: schemas, a decoder bounded by its input, a writer), the table schema with field ids and bounds in Iceberg's binary form (`schema.zig`), manifests and manifest lists of format version 2 and 3 (`manifest.zig`), deletion vectors (`dv.zig`: Roaring bitmaps in the portable 64-bit format, Puffin files), and opening and committing a table (`table.zig`: the newest `v<N>.metadata.json`, copy-on-write removal of data files, deletion vectors attached to their data files, commits of format version 3 with row lineage, the next metadata file created only if absent, retried on the newest version when it still applies, else a `conflict`; checkpoints commit without retry, with table properties and extra summary fields; paths under the location the metadata names are relocated to where the table was opened, so a moved directory still reads). Also driven by the test tool `tests/iceberg/tool.zig` in `zig build conformance -- iceberg` | SQL, plans, vectors (data files are written by the caller with the Parquet writer) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
-| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort with its spilled runs and their merge, distinct, hash aggregation (both spilling to hash partitions), window functions (spilling by hash partitions of their `PARTITION BY` values), hash joins (a grace hash join when the build side does not fit), `INTERSECT`/`EXCEPT`, table functions and the select-list `unnest` expansion), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes) or stored in their data files (`stored.zig`: a data file's footer and column mapping, reading runs of stored rows with pruning, a cursor that loads stored segments) and the byte cache of their column chunks (`cache.zig`: segmented LRU, pinning, reclaim at the limit), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (`dml.zig`: row positions, new rows, the next version), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, rows appended to the Parquet writer); temporary files (`spill.zig`) and the encoding of types and row chunks shared by spilled runs and the write-ahead log (`encoding.zig`) | SQL text, sessions |
+| `exec` | Columnar vectors and batches, expression evaluation, push pipelines and their operators (sort with its spilled runs and their merge, distinct, hash aggregation (both spilling to hash partitions), window functions (spilling by hash partitions of their `PARTITION BY` values), hash joins (a grace hash join when the build side does not fit), `INTERSECT`/`EXCEPT`, table functions and the select-list `unnest` expansion), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes) or stored in their data files (`stored.zig`: a data file's footer and column mapping, reading runs of stored rows with pruning, a cursor that loads stored segments) and the byte cache of their column chunks (`cache.zig`: segmented LRU, pinning, reclaim at the limit), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), the checks of keys against stored rows (`keycheck.zig`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (`dml.zig`: row positions, new rows, the next version), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, rows appended to the Parquet writer); temporary files (`spill.zig`) and the encoding of types and row chunks shared by spilled runs and the write-ahead log (`encoding.zig`) | SQL text, sessions |
 | `storage` | The data directory (`directory.zig`: setting it up in a safe order, the `flock` on `scratchdb.lock`, the format marker), the write-ahead log (`log.zig`: framing, appending with `fsync`, cutting back a failed write, reading records and telling a torn tail from damage), the difference between two snapshots (`changes.zig`) and the encoding of definitions (rows through `exec`'s `encoding.zig`), replay into a snapshot at startup (`replay.zig`), checkpoints (`checkpoint.zig`: writing and restoring the catalog), the catalog file (`catalog_file.zig`) and tables as Iceberg tables (`tables.zig`: writing new rows as a data file and a version, loading them back, settling interrupted checkpoints) | SQL, sessions, plans (snapshots and tables come from `exec`, Iceberg tables from `iceberg`) |
 | `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` and the setting values a session uses (`settings.zig`); the accounting allocator and its limit (`accounting.zig`) with the total memory it defaults from (`system_memory.zig`); the config file (`config.zig`); the tables of `information_schema`, built per statement (`introspection.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode (the only platform code there) | engine internals |
@@ -618,8 +618,8 @@ flowchart LR
   as a run, row group by row group (`stored.push`: the used columns'
   chunks, row groups skipped by the filter's statistics unless row
   positions are wanted), converting values to the declared types. Code
-  that copies or indexes rows (`Rewrite`, `buildKeys`, key merges at
-  commit, the checkpoint writer) reads them through a `stored.Cursor`,
+  that copies rows (`Rewrite`, key merges at commit, the checkpoint
+  writer) reads them through a `stored.Cursor`,
   which continues where its last read ended, so a version walked in
   order is read once. An insert never refills a stored last segment: new
   rows start a new segment. A stored segment may be *masked*
@@ -644,6 +644,15 @@ flowchart LR
   the statement, so a statement takes effect completely or not at all.
   `CREATE TABLE ... AS` builds its table privately and puts it into the
   snapshot only when its rows are in.
+- **Keys of stored rows.** Key indexes hold only the keys of held rows; a
+  checkpoint shrinks them to the rows still held, and opening reads no
+  key column. Keys a statement adds are checked against the stored rows
+  by `exec/keycheck.zig`: per key, a scan of its columns over the stored
+  segments that skips row groups whose statistics lie outside the range
+  of the new keys, through the byte cache. Inserts check once at the end
+  of the statement (`ON CONFLICT DO NOTHING` per batch), rewrites that may
+  add keys after indexing their held rows, and commits against stored
+  rows others committed since the transaction began.
 - **Streaming loads.** With a data directory, a statement whose new rows
   reach one row group (122,880) gets a `Loader` (`insert.Loader`,
   implemented by `storage/loads.zig`): the held new rows and all later
@@ -819,8 +828,8 @@ flowchart LR
   catalog from `scratchdb.catalog` and opens each table's version
   (`tables.open`: data files in sequence order, each footer read and its
   columns mapped by `field_id`, stored segments of 2,048 rows over it,
-  masked by the file's deletion vector,
-  key indexes built from the key columns), first removing
+  masked by the file's deletion vector; no key column is read), first
+  removing
   versions an interrupted checkpoint left (marked with a later commit);
   a version without the mark was written by another tool and fails the
   open. Replay then skips log records up to the catalog's commit.
@@ -830,7 +839,7 @@ flowchart LR
     cp[CHECKPOINT / threshold / close] --> tw[tables.write<br/>new rows → Parquet file,<br/>Iceberg version + marker]
     tw --> cf[(scratchdb.catalog<br/>written atomically)]
     cf --> tr[log truncated]
-    open2[openDirectory] --> rs[checkpoint.restore<br/>settle, open tables:<br/>footers, key columns]
+    open2[openDirectory] --> rs[checkpoint.restore<br/>settle, open tables:<br/>footers]
     cf --> rs
     rs --> rp[replay<br/>records after the catalog's commit]
 ```
@@ -1083,7 +1092,6 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 14.5.2 | Key indexes larger than memory | the key indexes of `exec/table.zig` (`Key`), built by `buildKeys` and checked by the insert sink |
 | 15 | Parallel execution | threads run whole pipelines over chunks (morsels) of a source (a table's segments are natural morsels); the operators that collect their input keep per-thread state and merge it; the catalog, registries and the accounting allocator are shared by threads |
 | 16 | Flight SQL | a second interface over `session`; batches leave in Arrow layout; streaming results |
 | 20 | Users and permissions | permissions checked in `session`/`plan` |

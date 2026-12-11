@@ -116,6 +116,10 @@ Snowflake and BigQuery do not enforce keys (from documentation).
 - **WHEN** with a data directory, `CREATE TABLE c (id INTEGER PRIMARY KEY)` is executed, session `a` executes `BEGIN` and `INSERT INTO c VALUES (1)`, session `b` executes `INSERT INTO c VALUES (1)` and `CHECKPOINT`, and session `a` executes `COMMIT`
 - **THEN** the commit fails with category `constraint`, and `SELECT count(*) FROM c` returns `1`
 
+#### Scenario: A concurrent commit against a transaction's load
+- **WHEN** with a data directory, `CREATE TABLE cl (id BIGINT PRIMARY KEY)` is executed, session `a` executes `BEGIN`, `INSERT INTO cl SELECT generate_series FROM generate_series(1, 200000)` (a load) and `DELETE FROM cl WHERE id = 1`, session `b` executes `INSERT INTO cl VALUES (150000)`, and session `a` executes `COMMIT`
+- **THEN** the commit fails with category `constraint`, and `SELECT count(*) FROM cl` returns `1`
+
 #### Scenario: Inserts read only the row groups of their keys
 - **WHEN** with a data directory, `CREATE TABLE r (id BIGINT PRIMARY KEY)`, `INSERT INTO r SELECT generate_series FROM generate_series(0, 299999)` (three row groups) and `CHECKPOINT` are executed, and `INSERT INTO r VALUES (300000)` and `INSERT INTO r VALUES (5)` are executed
 - **THEN** the first insert succeeds without reading a row group of the table's data file; the second fails with category `constraint` after reading one

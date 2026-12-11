@@ -393,7 +393,14 @@ pub const Reading = struct {
     tz: types.timezone.Context = .{},
     /// The table byte cache, if chunks are to be cached.
     cache: ?*Cache = null,
+    /// Per table column (empty: none): the range its values must fall
+    /// into; a row group whose statistics lie outside a range is skipped
+    /// (key checks, design D2 of keys-from-files). Not with `positions`.
+    ranges: []const ?Range = &.{},
 };
+
+/// The smallest and largest of a column's values, in its declared type.
+pub const Range = struct { min: Value, max: Value };
 
 /// Pushes the rows of `v` in order: held segments as their batches,
 /// runs of stored segments read from their file.
@@ -485,13 +492,13 @@ fn pushRun(gpa: std.mem.Allocator, f: *File, first: u64, count: u64, deleted: ?[
         const g_end = f.starts[g + 1];
         if (g_end <= row) continue;
         const stop_at = @min(end, g_end);
-        if (how.filter) |flt| if (position == null) {
+        if (position == null and (how.filter != null or how.ranges.len > 0)) {
             _ = scratch.reset(.retain_capacity);
-            if (try canSkip(scratch.allocator(), f, g, how, flt, stats)) {
+            if (try canSkip(scratch.allocator(), f, g, how, stats)) {
                 row = stop_at;
                 continue;
             }
-        };
+        }
         var grp = try Group.open(gpa, f, g, how.read, how.cache, d);
         defer grp.deinit(gpa);
         if (row > g_start) try grp.skip(&scratch, row - g_start);
@@ -527,10 +534,11 @@ fn pushRun(gpa: std.mem.Allocator, f: *File, first: u64, count: u64, deleted: ?[
     return .more;
 }
 
-/// Whether row group `g`'s statistics show that no row passes `filter`.
-/// Only columns read as their declared type, or as a wider integer, have
-/// usable bounds.
-fn canSkip(a: std.mem.Allocator, f: *const File, g: usize, how: Reading, filter: *const bound.Expr, stats: []?prune.ColumnStats) Error!bool {
+/// Whether row group `g`'s statistics show that no row passes `how`'s
+/// filter, or that a column's values lie outside its range. Only columns
+/// read as their declared type, or as a wider integer, have usable
+/// bounds.
+fn canSkip(a: std.mem.Allocator, f: *const File, g: usize, how: Reading, stats: []?prune.ColumnStats) Error!bool {
     const read = if (how.read.len > 0) how.read[0..f.declared.len] else blk: {
         const all = try a.alloc(bool, f.declared.len);
         @memset(all, true);
@@ -542,8 +550,22 @@ fn canSkip(a: std.mem.Allocator, f: *const File, g: usize, how: Reading, filter:
         if ((want == .tinyint or want == .smallint) and have == .integer) continue;
         st.* = null;
     }
+    if (how.ranges.len > 0) for (how.ranges, stats, f.declared) |range, st, t| {
+        const r = range orelse continue;
+        if (outside(t, r, st)) return true;
+    };
+    const filter = how.filter orelse return false;
     const rows = f.starts[g + 1] - f.starts[g];
     return prune.canSkip(a, filter, .{ .columns = stats, .rows = rows, .tz = how.tz });
+}
+
+/// Whether statistics `st` of a column of type `t` show that none of its
+/// values lies in `r`.
+fn outside(t: SqlType, r: Range, st: ?prune.ColumnStats) bool {
+    const s = st orelse return false;
+    if (s.max) |max| if (max != .null and types.value.order(t, max, r.min) == .lt) return true;
+    if (s.min) |min| if (min != .null and types.value.order(t, min, r.max) == .gt) return true;
+    return false;
 }
 
 /// Loads the rows of stored segments (design D4): `columns` returns a
@@ -629,3 +651,22 @@ pub const Cursor = struct {
         return grp;
     }
 };
+
+const testing = std.testing;
+
+test "outside: a row group is skipped only when its bounds miss the range (design D2 of keys-from-files)" {
+    const r: Range = .{ .min = .{ .int = 10 }, .max = .{ .int = 20 } };
+    try testing.expect(outside(.bigint, r, .{ .min = .{ .int = 0 }, .max = .{ .int = 9 } }));
+    try testing.expect(outside(.bigint, r, .{ .min = .{ .int = 21 }, .max = .{ .int = 30 } }));
+    try testing.expect(!outside(.bigint, r, .{ .min = .{ .int = 0 }, .max = .{ .int = 10 } }));
+    try testing.expect(!outside(.bigint, r, .{ .min = .{ .int = 20 }, .max = .{ .int = 30 } }));
+    try testing.expect(!outside(.bigint, r, .{ .min = .{ .int = 12 }, .max = .{ .int = 15 } }));
+    // Unknown or all-NULL bounds never skip.
+    try testing.expect(!outside(.bigint, r, null));
+    try testing.expect(!outside(.bigint, r, .{ .null_count = 5 }));
+    try testing.expect(outside(.bigint, r, .{ .max = .{ .int = 3 } }));
+    // Strings compare byte by byte.
+    const s: Range = .{ .min = .{ .varchar = "b" }, .max = .{ .varchar = "c" } };
+    try testing.expect(outside(.varchar, s, .{ .min = .{ .varchar = "ca" }, .max = .{ .varchar = "z" } }));
+    try testing.expect(!outside(.varchar, s, .{ .min = .{ .varchar = "a" }, .max = .{ .varchar = "bz" } }));
+}

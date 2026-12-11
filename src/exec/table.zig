@@ -584,10 +584,11 @@ pub const Rewrite = struct {
 /// and the row's key values (in the diagnostic's arena).
 pub const Duplicate = struct { key: usize, values: []const types.Value };
 
-/// Builds one index per key of `t` over the rows of `v` (design D5 of
-/// delete-and-update), reading stored rows' key columns through a cursor.
-/// On a duplicate, returns it (and frees what it built); otherwise fills
-/// `out` (one `GroupTable` per key, owned by the caller).
+/// Builds one index per key of `t` over the held rows of `v` (design D5
+/// of delete-and-update, D1 of keys-from-files: the keys of stored rows
+/// are checked from their files, `keycheck.zig`). On a duplicate, returns
+/// it (and frees what it built); otherwise fills `out` (one `GroupTable`
+/// per key, owned by the caller).
 pub fn buildKeys(gpa: std.mem.Allocator, t: *const Table, v: *const Version, out: []hash.GroupTable, d: *types.Diagnostic) error{ OutOfMemory, Sql }!?Duplicate {
     var built: usize = 0;
     errdefer for (out[0..built]) |*index| index.deinit();
@@ -595,21 +596,13 @@ pub fn buildKeys(gpa: std.mem.Allocator, t: *const Table, v: *const Version, out
         index.* = .init(gpa, k.index.column_types);
         built += 1;
     }
-    const wanted = try gpa.alloc(bool, t.columns.len);
-    defer gpa.free(wanted);
-    @memset(wanted, false);
-    for (t.keys) |*k| for (k.columns) |c| {
-        wanted[c] = true;
-    };
-    var cursor = stored_mod.Cursor.init(gpa, d);
-    defer cursor.deinit();
-    cursor.wanted = wanted;
     var key_columns: std.ArrayList(Vector) = .empty;
     defer key_columns.deinit(gpa);
     var new_rows: std.ArrayList(u16) = .empty;
     defer new_rows.deinit(gpa);
     for (v.segments) |seg| {
-        const columns = try cursor.columns(seg);
+        if (seg.stored != null) continue;
+        const columns = seg.columns;
         for (t.keys, out, 0..) |*k, *index, ki| {
             key_columns.clearRetainingCapacity();
             for (k.columns) |c| try key_columns.append(gpa, columns[c]);
@@ -633,6 +626,25 @@ pub fn buildKeys(gpa: std.mem.Allocator, t: *const Table, v: *const Version, out
         }
     }
     return null;
+}
+
+/// Rebuilds `t`'s committed key indexes over the held rows of `v`, its
+/// committed version (design D1 of keys-from-files): after a checkpoint
+/// stored rows, or a commit loaded some. Best effort: on failure the old
+/// indexes stay, which still cover every held row.
+pub fn indexHeld(gpa: std.mem.Allocator, t: *Table, v: *const Version) void {
+    if (t.keys.len == 0) return;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var d: types.Diagnostic = .{ .arena = arena_state.allocator() };
+    const indexes = gpa.alloc(hash.GroupTable, t.keys.len) catch return;
+    defer gpa.free(indexes);
+    const dup = buildKeys(gpa, t, v, indexes, &d) catch return;
+    if (dup != null) return;
+    for (t.keys, indexes) |*k, *index| {
+        std.mem.swap(hash.GroupTable, &k.index, index);
+        index.deinit();
+    }
 }
 
 const testing = std.testing;

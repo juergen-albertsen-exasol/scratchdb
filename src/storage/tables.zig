@@ -591,8 +591,8 @@ pub const Opened = struct { version: *Version, files: []const *exec.stored.File 
 /// Opens version `stored.version` of the Iceberg table at
 /// `stored.location` for `t` (empty, with its key indexes; design D2 of
 /// tables-from-files): reads each data file's footer, makes stored
-/// segments of `batch_size` rows over it, and builds the key indexes from
-/// the key columns. `name` names the table in messages.
+/// segments of `batch_size` rows over it; no key column is read (design
+/// D1 of keys-from-files). `name` names the table in messages.
 pub fn open(gpa: std.mem.Allocator, io: std.Io, root: []const u8, stored: Stored, t: *Table, name: []const u8, d: *Diagnostic) Error!Opened {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -649,14 +649,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, root: []const u8, stored: Stored
     const v = try Version.create(gpa, segments.items);
     segments.clearRetainingCapacity();
     errdefer v.release(gpa);
-    if (t.keys.len > 0) {
-        const indexes = try a.alloc(exec.hash.GroupTable, t.keys.len);
-        if (try exec.table.buildKeys(gpa, t, v, indexes, d) != null) return damaged(d, name, "its rows break a constraint of the table");
-        for (t.keys, indexes) |*k, *index| {
-            std.mem.swap(exec.hash.GroupTable, &k.index, index);
-            index.deinit();
-        }
-    }
+    // Every row is stored, so the key indexes stay empty: keys of stored
+    // rows are checked from the files (design D1 of keys-from-files).
     const owned = try files.toOwnedSlice(gpa);
     return .{ .version = v, .files = owned };
 }

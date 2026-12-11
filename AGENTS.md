@@ -278,7 +278,7 @@ src/parquet/          # Parquet reader and writer: Thrift compact protocol (read
 src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, deletion vectors (Roaring bitmaps, Puffin files), table metadata, commits that create the next metadata file atomically (imports: types, parquet)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically, free disk space (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort (spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort (spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`) and the checks of keys against stored rows, the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, streaming loads (Parquet files in `loads/` the log references), checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
@@ -1480,14 +1480,14 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    sharing it stay valid. After a checkpoint's catalog file is written,
    `tables.storeSegments` stores each written table's segments that lie
    within one of its files (`Stored.files`, in row order); `restore`
-   builds versions of stored segments (`tables.open`, key indexes from
-   the key columns through `buildKeys`). The table source calls
+   builds versions of stored segments (`tables.open`; no key column is
+   read, item 30). The table source calls
    `stored.push`: held segments as batches, runs of stored segments of
    one file read row group by row group (`TableScan.read` from
    `joins.markRead`; a row group skipped when `prune` rules out
    `q.filter` and no positions are wanted; values converted from the
    read types). Anything else that needs a segment's vectors goes through
-   a `stored.Cursor` (`Rewrite`, `buildKeys`, `rebase`, the key merge,
+   a `stored.Cursor` (`Rewrite`, `rebase`, the key merge,
    `tables.write`), which keeps its column readers and its last segment
    between calls; `Built.room` never refills a stored segment, and the
    log refuses stored rows (`error.StoredRows`: new rows are always
@@ -1536,7 +1536,8 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    the next version with `table.Rewrite`: untouched segments shared, the
    rows of touched ones copied, order kept. No row matched: the version
    stays (`count` 0). `session.changeRows` then rebuilds the key indexes
-   over the new version (`table.buildKeys`; a duplicate is `constraint`)
+   over the new version's held rows (`table.buildKeys`; a duplicate is
+   `constraint`; item 30 for stored rows)
    when the table has keys and rows went away or a key column was
    assigned, and `transaction.setKeys` hands them to the transaction:
    private keys in mode `full` replace the committed indexes at commit,
@@ -1796,7 +1797,7 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    the next checkpoint (`close` turns `delete` off first, so the files
    stay for replay). Replay (`replay.loadFile`) opens the named files
    (a name with a path separator is damage; a missing file fails the
-   open) and rebuilds key indexes (`buildKeys`); `Directory.open`
+   open; their keys go into no index, item 30); `Directory.open`
    deletes files in `loads/` no record names. `table.rebase` shares
    whole stored segments and `Built.room` never refills one, so a load
    committed after other inserts stays on disk. At a checkpoint's plain
@@ -1833,6 +1834,33 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    file (`DataFile.dv`, `liveRows`), refuses other delete files, and
    checks `Change.deletes` on every attempt; `tables.open` reads each
    vector (`readVector`) into masked segments, `sweep` keeps Puffin files.
+30. Keys of stored rows (`persistence`, change `keys-from-files`): a
+   committed table's `Key.index` holds the keys of every held live row of
+   its current version and only keys of live rows (it may hold keys of
+   rows stored since). `table.buildKeys` indexes held segments only;
+   `table.indexHeld` rebuilds a table's indexes over its held rows, best
+   effort (after a checkpoint's `storeSegments`, and after a commit for
+   the tables in `Transaction.loaded`, which `insertRows` fills when an
+   insert loaded). `tables.open` and replayed `load` records index
+   nothing. Keys of stored rows are checked by `exec/keycheck.zig`:
+   `scan` takes the stored segments of a list into a temporary version
+   and runs `stored.push` per key over the key's columns with
+   `Reading.ranges` (per column the minimum and maximum of the probe's
+   keys from its `from` on, none for `REAL`/`DOUBLE`), which skips a row
+   group whose statistics lie outside a range; each live row's key is
+   looked up in the probe (`GroupTable.find`), and a hit at an id at or
+   after `from` goes to a callback (`checkStored`: the `constraint`
+   failure of `insert.duplicate`). Inserts call `Insert.checkStored`
+   after their plan ran (probes: the targets from their marks, against
+   `onto`); `ON CONFLICT DO NOTHING` probes each batch's keys of each
+   skipping key first (`Insert.storedKeys`). `publishRewrite` probes the
+   rebuilt held indexes against the version's stored rows unless the
+   statement only deleted. At commit, `mergeKeys` probes an appending
+   transaction's private keys against the stored segments of the
+   current version that `base` does not list (`newStored`, by pointer);
+   a `full` one only looks up the keys of others' appended stored rows
+   (`addRows`) and checks others' appended keys against its own new
+   stored segments (`ownLoads`).
 
 Pitfalls:
 

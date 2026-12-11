@@ -510,6 +510,9 @@ pub const Database = struct {
         const next = c.finish();
         current.release(gpa);
         cat.current = next;
+        // Keys of the rows a load stored are not kept (design D5 of
+        // keys-from-files).
+        tx.afterCommit(next);
         const threshold = db.globals.checkpoint_threshold orelse db.defaults.checkpoint_threshold;
         if (cat.directory) |dir| if (dir.log.end >= threshold) cat.checkpointQuietly(gpa);
     }
@@ -1186,6 +1189,8 @@ fn insertRows(tx: *Transaction, part: *Part, schema_id: u64, e: catalog.TableEnt
         ins.loader = load.?.loader();
     };
     try ins.run(env, p, d);
+    try ins.checkStored(d);
+    if (ins.loading) try tx.noteLoaded(e.table);
     const rows = ins.rows();
     const v = try ins.finish();
     defer v.release(gpa);
@@ -1218,8 +1223,9 @@ fn changeRows(tx: *Transaction, part: *Part, schema_id: u64, e: catalog.TableEnt
     const changed = try m.finish();
     const v = changed.version orelse return 0;
     defer v.release(gpa);
-    const rebuild = t.keys.len > 0 and (kind == .delete or assignsKey(t, dp.assigned));
-    try publishRewrite(tx, part, schema_id, t, v, rebuild, env, d);
+    const assigns = kind != .delete and assignsKey(t, dp.assigned);
+    const rebuild = t.keys.len > 0 and (kind == .delete or assigns);
+    try publishRewrite(tx, part, schema_id, t, v, rebuild, rebuild and assigns, env, d);
     return changed.rows;
 }
 
@@ -1243,7 +1249,9 @@ fn upsertRows(tx: *Transaction, part: *Part, schema_id: u64, e: catalog.TableEnt
         defer ins.deinit();
         errdefer ins.undoKeys();
         ins.zone = env.time_zone;
+        ins.cache = env.cache;
         for (m.new_rows.items) |seg| try ins.add(&.{ .len = seg.len, .columns = seg.columns }, d);
+        try ins.checkStored(d);
         const v = try ins.finish();
         defer v.release(gpa);
         tx.setWork(part, try part.work.withEntry(gpa, schema_id, t.name, .{ .table = .{ .table = t, .version = v } }));
@@ -1261,14 +1269,18 @@ fn upsertRows(tx: *Transaction, part: *Part, schema_id: u64, e: catalog.TableEnt
     defer gpa.free(column_types);
     const v = try exec.table.rebase(gpa, rewritten, added, 0, column_types, d);
     defer v.release(gpa);
-    try publishRewrite(tx, part, schema_id, t, v, t.keys.len > 0, env, d);
+    try publishRewrite(tx, part, schema_id, t, v, t.keys.len > 0, t.keys.len > 0, env, d);
     return changed.rows + m.new_count;
 }
 
 /// Puts the rewritten version `v` of `t` into a new working snapshot of
-/// `part`, after rebuilding `t`'s key indexes over it when `rebuild` (a
-/// duplicate is the `constraint` failure of `INSERT`).
-fn publishRewrite(tx: *Transaction, part: *Part, schema_id: u64, t: *exec.table.Table, v: *exec.table.Version, rebuild: bool, env: exec.pipeline.Env, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+/// `part`, after rebuilding `t`'s key indexes over its held rows when
+/// `rebuild` (a duplicate is the `constraint` failure of `INSERT`) and,
+/// when the statement may have added keys (`probe`), checking them
+/// against its stored rows (design D4 of keys-from-files: new rows are
+/// held, and the held rows that were there before were distinct from the
+/// stored ones).
+fn publishRewrite(tx: *Transaction, part: *Part, schema_id: u64, t: *exec.table.Table, v: *exec.table.Version, rebuild: bool, probe: bool, env: exec.pipeline.Env, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
     const gpa = tx.gpa;
     var indexes: []exec.hash.GroupTable = &.{};
     defer gpa.free(indexes);
@@ -1280,6 +1292,12 @@ fn publishRewrite(tx: *Transaction, part: *Part, schema_id: u64, t: *exec.table.
             return exec.insert.duplicateValues(d, t, &t.keys[dup.key], dup.values, env.time_zone);
         }
         own_indexes = true;
+        if (probe) {
+            const probes = try gpa.alloc(?exec.keycheck.Probe, t.keys.len);
+            defer gpa.free(probes);
+            for (probes, indexes) |*pr, *index| pr.* = .{ .index = index };
+            try exec.keycheck.checkStored(gpa, t, v.segments, probes, env.cache, env.time_zone, d);
+        }
     }
     const next = try part.work.withEntry(gpa, schema_id, t.name, .{ .table = .{ .table = t, .version = v } });
     errdefer next.release(gpa);
@@ -3308,6 +3326,32 @@ test "Stored rows: row groups pruned by a filter, read once by a rewrite (design
     try expectText(&p.s, "SELECT s FROM t WHERE x = 123456", "123456");
     try expectOk(&p.s, "CHECKPOINT");
     try expectText(&p.s, "SELECT count(*) || ' ' || sum(x) FROM t WHERE s <> 'changed'", "299700 44954997900");
+}
+
+test "Inserts read only the row groups of their keys (persistence spec, Keys of stored rows)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(true);
+    // Three row groups: 0 .. 122,879, 122,880 .. 245,759, 245,760 .. 299,999.
+    try expectOk(&p.s, "CREATE TABLE r (id BIGINT PRIMARY KEY)");
+    try expectOk(&p.s, "INSERT INTO r SELECT generate_series FROM generate_series(0, 299999)");
+    try expectOk(&p.s, "CHECKPOINT");
+    exec.stored.test_groups_read = 0;
+    try expectOk(&p.s, "INSERT INTO r VALUES (300000)");
+    try testing.expectEqual(0, exec.stored.test_groups_read);
+    exec.stored.test_groups_read = 0;
+    try expectFailure(&p.s, "INSERT INTO r VALUES (5)", .constraint, "duplicate key");
+    try testing.expectEqual(1, exec.stored.test_groups_read);
+    // A key below every group's range.
+    exec.stored.test_groups_read = 0;
+    try expectOk(&p.s, "INSERT INTO r VALUES (-1)");
+    try testing.expectEqual(0, exec.stored.test_groups_read);
+    // ON CONFLICT DO NOTHING reads the group of its batch's keys.
+    exec.stored.test_groups_read = 0;
+    try expectText(&p.s, "INSERT INTO r VALUES (130000), (300001) ON CONFLICT DO NOTHING", "1");
+    try testing.expectEqual(2, exec.stored.test_groups_read);
 }
 
 test "A data file a transaction still reads (persistence spec, Cleanup of table files)" {

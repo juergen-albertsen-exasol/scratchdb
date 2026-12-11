@@ -375,7 +375,7 @@ const State = struct {
         return f;
     }
 
-    /// Rows of a load file appended to a table; its keys rebuilt.
+    /// Rows of a load file appended to a table.
     fn load(st: *State, dec: *Decoder, a: std.mem.Allocator) Error!void {
         const gpa = st.gpa;
         const found = st.findTable(try dec.int(u64)) orelse return st.bad("loads into a table that does not exist");
@@ -396,14 +396,8 @@ const State = struct {
         built.rows = count;
         const v = try exec.table.extend(gpa, found.entry.version, &built);
         defer v.release(gpa);
-        if (t.keys.len > 0) {
-            const indexes = try a.alloc(exec.hash.GroupTable, t.keys.len);
-            if (try exec.table.buildKeys(gpa, t, v, indexes, st.d) != null) return st.bad("breaks a constraint of its table");
-            for (t.keys, indexes) |*k, *index| {
-                std.mem.swap(exec.hash.GroupTable, &k.index, index);
-                index.deinit();
-            }
-        }
+        // Stored rows add no keys to the indexes (design D1 of
+        // keys-from-files).
         st.set(try st.snap.withEntry(gpa, found.schema, t.name, .{ .table = .{ .table = t, .version = v } }));
     }
 

@@ -236,7 +236,7 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
     var touched: std.ArrayList(Touched) = .empty;
     // The versions whose segments are stored once the catalog file is
     // written, with their tables' new files.
-    var written: std.ArrayList(struct { version: *const exec.table.Version, id: u64, from: u64, new_files: usize }) = .empty;
+    var written: std.ArrayList(struct { version: *const exec.table.Version, table: *exec.table.Table, id: u64, from: u64, new_files: usize }) = .empty;
     errdefer if (stop == .none or stop == .fail_after_tables) rollBack(gpa, io, root, touched.items, after);
 
     const schemas = try a.alloc(catalog_file.Schema, snapshot.schemas.len);
@@ -262,7 +262,7 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
                     now.version = w.version;
                     touched.items[touched.items.len - 1].version = now.version;
                     files = try newFiles(gpa, io, if (prev) |p| p.files else &.{}, w.kept, w.paths, name, t, d);
-                    try written.append(a, .{ .version = te.version, .id = t.id, .from = w.from, .new_files = w.paths.len });
+                    try written.append(a, .{ .version = te.version, .table = t, .id = t.id, .from = w.from, .new_files = w.paths.len });
                 } else if (prev) |p| {
                     files = try gpa.dupe(*exec.stored.File, p.files);
                     for (files) |f| f.retain();
@@ -304,6 +304,8 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
     for (written.items) |w| {
         const files = next.get(w.id).?.files;
         tables.storeSegments(gpa, w.version, w.from, files[files.len - w.new_files ..]);
+        // Their keys are no longer held (design D1 of keys-from-files).
+        exec.table.indexHeld(gpa, w.table, w.version);
     }
     // Files the new versions no longer list are retired; nothing that can
     // fail comes after the catalog file, so a file that cannot be put on
