@@ -450,7 +450,9 @@ fn runJoin(x: *const Exec, j: *const bound.Join, sink: Sink) Error!void {
     // join-spills).
     if (kept == null and j.left_keys.len > 0) op.spilling = x.spilling();
     if (!op.buildReady()) {
-        try runQuery(x, j.right, op.buildSink());
+        // An own build side may be built by several threads (design D3
+        // of parallel-joins).
+        if (kept == null) try parallel.buildJoin(x, j, &op) else try runQuery(x, j.right, op.buildSink());
         if (kept != null) {
             op.buildDone();
             x.runner.kept_fills += 1;

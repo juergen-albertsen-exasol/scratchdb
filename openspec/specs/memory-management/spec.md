@@ -402,7 +402,11 @@ together do not fit SHALL still fail as "Queries at the limit" says.
 Joins without an equality between the sides SHALL fail at the limit as
 "Queries at the limit" says. The temporary files SHALL be gone when the
 statement ends, as for sorts. Without spilling (`temp_directory = ''`),
-joins SHALL fail at the limit as "Queries at the limit" says.
+joins SHALL fail at the limit as "Queries at the limit" says. All of this
+SHALL hold at any number of threads (see the `query-execution` spec,
+"Parallel execution"): with several threads, each thread SHALL write the
+rows it reads to temporary files of its own, and the partitions SHALL be
+joined on several threads.
 
 #### Scenario: Inner join spills under a small limit
 - **WHEN** `SET GLOBAL memory_limit = '8MiB'` and `SELECT count(*), sum(b.v) FROM (SELECT generate_series AS k FROM generate_series(1, 1000000)) a JOIN (SELECT generate_series AS k, generate_series * 2 AS v FROM generate_series(1, 1000000)) b ON a.k = b.k` are executed
@@ -427,6 +431,10 @@ joins SHALL fail at the limit as "Queries at the limit" says.
 #### Scenario: Spilling turned off
 - **WHEN** `SET GLOBAL memory_limit = '8MiB'`, `SET GLOBAL temp_directory = ''` and the query of "Inner join spills under a small limit" are executed
 - **THEN** the query fails with category `resources` and a message containing `memory limit`
+
+#### Scenario: Joins spill on several threads
+- **WHEN** `CREATE TABLE ja AS SELECT generate_series AS k FROM generate_series(1, 1000000)`, `CREATE TABLE jb AS SELECT generate_series AS k, generate_series * 2 AS v FROM generate_series(1, 1000000)`, `SET threads = 4`, `SET GLOBAL memory_limit = '64MiB'` and `SELECT count(*), sum(jb.v) FROM ja JOIN jb ON ja.k = jb.k` and `SELECT count(*), count(ja.k), count(jb.k) FROM (SELECT k FROM ja WHERE k % 4 <> 0) AS a FULL JOIN (SELECT k + 500000 AS k FROM jb) AS b ON a.k = b.k` are executed, and the first join's build side does not fit in the budget the limit leaves
+- **THEN** the results are `(1000000, 1000001000000)` and `(1375000, 750000, 1000000)`
 
 ### Requirement: Windows spill to temporary files
 The system SHALL NOT fail window functions with `PARTITION BY` at the

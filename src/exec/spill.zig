@@ -119,15 +119,22 @@ pub const SpillFile = struct {
     /// Reads chunk `c` of rows of `column_types` into vectors in `a`.
     pub fn read(f: *SpillFile, a: std.mem.Allocator, c: Chunk, column_types: []const SqlType) error{ Sql, OutOfMemory }!vector.Batch {
         if (f.read_buffer.len == 0) f.read_buffer = try f.gpa.alloc(u8, buffer_size);
+        return f.readInto(f.read_buffer, f.sp.d, a, c, column_types);
+    }
+
+    /// `read` through the caller's buffer (`buffer_size` bytes) and
+    /// diagnostic: several threads may read one file at once, since reads
+    /// are positional (design D6 of parallel-joins).
+    pub fn readInto(f: *const SpillFile, buffer: []u8, d: *Diagnostic, a: std.mem.Allocator, c: Chunk, column_types: []const SqlType) error{ Sql, OutOfMemory }!vector.Batch {
         // No more than the chunk: chunks of a partition are spread over
         // the file, so reading ahead reads other partitions' rows.
-        const size: usize = @intCast(@max(@min(c.bytes, buffer_size), 64));
-        var r = f.file.?.reader(f.read_buffer[0..size], c.offset);
+        const size: usize = @intCast(@max(@min(c.bytes, buffer.len), 64));
+        var r = f.file.?.reader(buffer[0..size], c.offset);
         var dec: encoding.Decoder = .{ .r = &r.interface, .remaining = c.bytes };
         return dec.chunk(a, column_types, vector.batch_size) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
-            error.ReadFailed => fail(f.sp.d, f.sp.spill.dir, r.err orelse error.InputOutput),
-            error.Damaged => f.sp.d.fail(.internal, "spilled rows read back are damaged", .{}),
+            error.ReadFailed => fail(d, f.sp.spill.dir, r.err orelse error.InputOutput),
+            error.Damaged => d.fail(.internal, "spilled rows read back are damaged", .{}),
         };
     }
 };

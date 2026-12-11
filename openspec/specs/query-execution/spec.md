@@ -4961,13 +4961,22 @@ A query SHALL use up to as many threads as the session's setting
 `threads` says (see the `sql-admin` spec, "Threads setting") to read
 Parquet files and tables, to filter and project their rows (also through
 derived tables, CTEs and views between the source and the query level
-that reads them), and for grouped aggregation. Its results SHALL NOT
-depend on the number of threads:
+that reads them), for grouped aggregation, and for joins: building a
+join's hash table from its right input and probing it with the rows of
+its left input, also through several joins in a row. Its results SHALL
+NOT depend on the number of threads:
 
 - Without `ORDER BY`, rows SHALL come in the same order as with one
   thread: the order of the source (files in order, row groups in order;
   a table's rows in their order), filtered and projected. `LIMIT` and
   `OFFSET` without `ORDER BY` SHALL return the same rows.
+- A join that does not spill to temporary files SHALL return its rows in
+  the same order as with one thread: in the order of its left input,
+  each left row's matches in the order of the right input, the unmatched
+  right rows of a `RIGHT` or `FULL` join after all other rows, in the
+  order of the right input. The rows of a join that spills (see the
+  `memory-management` spec) SHALL come in an unspecified order, as with
+  one thread.
 - Grouped aggregation without `ORDER BY` SHALL return its groups in the
   order in which each group's first row appears in the source, unless the
   aggregation spills to temporary files (see the `memory-management`
@@ -4979,6 +4988,15 @@ depend on the number of threads:
 - When rows in several parts of the source would fail, the error SHALL be
   the one a single thread reports: that of the first failing row in source
   order, with its category and message.
+
+In the join scenarios of this requirement, `t` is the table of "Rows
+keep their order", `d` is `CREATE TABLE d AS SELECT generate_series AS
+k, 'v' || generate_series AS name FROM generate_series(1, 1000)`, `m` is
+`CREATE TABLE m AS SELECT generate_series % 3 AS k, generate_series AS
+seq FROM generate_series(1, 9000)`, `e` is `CREATE TABLE e AS SELECT
+generate_series * 2 AS k FROM generate_series(100000, 200000)` and `n`
+is `CREATE TABLE n AS SELECT CASE WHEN generate_series % 2 = 0 THEN NULL
+ELSE generate_series END AS k FROM generate_series(1, 10000)`.
 
 #### Scenario: Rows keep their order
 - **WHEN** `CREATE TABLE t AS SELECT generate_series AS x FROM generate_series(1, 300000)` is executed, then for `threads` 1 and 4, `SET threads = <n>` and `SELECT x FROM t WHERE x % 50000 = 7` and `SELECT x FROM t WHERE x % 3 = 0 LIMIT 3 OFFSET 50000`
@@ -5011,4 +5029,32 @@ depend on the number of threads:
 #### Scenario: Spilling aggregation on several threads
 - **WHEN** `CREATE TABLE u AS SELECT generate_series AS x FROM generate_series(1, 200000)`, `SET GLOBAL memory_limit = '24MiB'`, `SET threads = 4` and `SELECT count(*), sum(c), min(c), max(c) FROM (SELECT x, count(*) AS c FROM u GROUP BY x) AS g` are executed
 - **THEN** the row is `(200000, 200000, 1, 1)`
+
+#### Scenario: Joins keep their order
+- **WHEN** for `threads` 1 and 4, `SET threads = <n>`, `SELECT t.x, d.name FROM t JOIN d ON t.x % 1000 = d.k WHERE t.x % 37000 = 1` and `SELECT t.x FROM t JOIN d ON t.x % 1000 = d.k LIMIT 3 OFFSET 100000` are executed
+- **THEN** at both values the first query returns `(1, 'v1')`, `(37001, 'v1')`, `(74001, 'v1')`, `(111001, 'v1')`, `(148001, 'v1')`, `(185001, 'v1')`, `(222001, 'v1')`, `(259001, 'v1')`, `(296001, 'v1')` in this order, and the second `100101`, `100102`, `100103`
+
+#### Scenario: Matches in the order of the right input
+- **WHEN** for `threads` 1 and 4, `SET threads = <n>` and `SELECT x, string_agg(CAST(seq AS VARCHAR), ',') FILTER (WHERE seq < 20) FROM t JOIN m ON t.x = m.k GROUP BY x` are executed
+- **THEN** at both values the rows are `(1, '1,4,7,10,13,16,19')` and `(2, '2,5,8,11,14,17')` in this order
+
+#### Scenario: Several joins with aggregation
+- **WHEN** for `threads` 1 and 4, `SET threads = <n>` and `SELECT d.k % 3 AS g, count(*), sum(t.x), sum(m.seq) FROM t JOIN d ON t.x % 1000 = d.k JOIN m ON d.k = m.k GROUP BY g` are executed
+- **THEN** at both values the rows are `(1, 900000, 134550900000, 4049550000)` and `(2, 900000, 134551800000, 4050450000)` in this order
+
+#### Scenario: Outer joins and NULL keys
+- **WHEN** `SET threads = 4` and `SELECT count(*), count(e.k), count(t.x) FROM t FULL JOIN e ON t.x = e.k`, `SELECT count(*), count(e.k) FROM t LEFT JOIN e ON t.x = e.k`, `SELECT count(*), count(t.x) FROM t RIGHT JOIN e ON t.x = e.k`, `SELECT count(*), count(n.k) FROM t LEFT JOIN n ON t.x = n.k` and `SELECT count(*), count(n.k), count(t.x) FROM t FULL JOIN n ON t.x = n.k` are executed
+- **THEN** the results are `(350000, 100001, 300000)`, `(300000, 50001)`, `(100001, 50001)`, `(300000, 5000)` and `(305000, 5000, 300000)`
+
+#### Scenario: Unmatched right rows come last
+- **WHEN** for `threads` 1 and 4, `SET threads = <n>` and `SELECT t.x, e.k FROM t RIGHT JOIN e ON t.x = e.k WHERE t.x IS NULL LIMIT 3` are executed
+- **THEN** at both values the rows are `(NULL, 300002)`, `(NULL, 300004)`, `(NULL, 300006)` in this order
+
+#### Scenario: An empty right input
+- **WHEN** `SET threads = 4` and `SELECT count(*) FROM t JOIN (SELECT k FROM d WHERE k < 0) AS z ON t.x = z.k` and `SELECT count(*), count(z.k) FROM t LEFT JOIN (SELECT k FROM d WHERE k < 0) AS z ON t.x = z.k` are executed
+- **THEN** the results are `0` and `(300000, 0)`
+
+#### Scenario: The error of the first failing row in a join
+- **WHEN** `SET threads = 4` and `SELECT CASE WHEN t.x < 200000 THEN 1 / (t.x - 100001) ELSE CAST(d.name AS INTEGER) END FROM t JOIN d ON t.x % 1000 = d.k` are executed, where rows below 200000 divide by zero at `x = 100001` and every later row fails to cast `'v…'`
+- **THEN** the query fails with category `execution` and a message containing `division by zero`, as with one thread
 

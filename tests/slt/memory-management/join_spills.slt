@@ -55,3 +55,29 @@ RESET GLOBAL temp_directory
 
 statement ok
 RESET GLOBAL memory_limit
+
+# Scenario: Joins spill on several threads
+statement ok
+CREATE TABLE ja AS SELECT generate_series AS k FROM generate_series(1, 1000000)
+
+statement ok
+CREATE TABLE jb AS SELECT generate_series AS k, generate_series * 2 AS v FROM generate_series(1, 1000000)
+
+statement ok
+SET threads = 4
+
+statement ok
+SET GLOBAL memory_limit = '64MiB'
+
+query IR
+SELECT count(*), sum(jb.v) FROM ja JOIN jb ON ja.k = jb.k
+----
+1000000 1000001000000
+
+query III
+SELECT count(*), count(a.k), count(b.k) FROM (SELECT k FROM ja WHERE k % 4 <> 0) AS a FULL JOIN (SELECT k + 500000 AS k FROM jb) AS b ON a.k = b.k
+----
+1375000 750000 1000000
+
+statement ok
+RESET GLOBAL memory_limit

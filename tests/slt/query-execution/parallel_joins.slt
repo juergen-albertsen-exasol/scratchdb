@@ -1,0 +1,172 @@
+# spec: openspec/specs/query-execution/spec.md — Parallel execution (joins)
+#
+# `zig build slt` runs this file at 1 and at 4 threads (morsels of one
+# table segment); the records also set `threads` themselves.
+
+statement ok
+CREATE TABLE t AS SELECT generate_series AS x FROM generate_series(1, 300000)
+
+statement ok
+CREATE TABLE d AS SELECT generate_series AS k, 'v' || generate_series AS name FROM generate_series(1, 1000)
+
+statement ok
+CREATE TABLE m AS SELECT generate_series % 3 AS k, generate_series AS seq FROM generate_series(1, 9000)
+
+statement ok
+CREATE TABLE e AS SELECT generate_series * 2 AS k FROM generate_series(100000, 200000)
+
+statement ok
+CREATE TABLE n AS SELECT CASE WHEN generate_series % 2 = 0 THEN NULL ELSE generate_series END AS k FROM generate_series(1, 10000)
+
+# Scenario: Joins keep their order
+statement ok
+SET threads = 1
+
+query IT
+SELECT t.x, d.name FROM t JOIN d ON t.x % 1000 = d.k WHERE t.x % 37000 = 1
+----
+1 v1
+37001 v1
+74001 v1
+111001 v1
+148001 v1
+185001 v1
+222001 v1
+259001 v1
+296001 v1
+
+query I
+SELECT t.x FROM t JOIN d ON t.x % 1000 = d.k LIMIT 3 OFFSET 100000
+----
+100101
+100102
+100103
+
+statement ok
+SET threads = 4
+
+query IT
+SELECT t.x, d.name FROM t JOIN d ON t.x % 1000 = d.k WHERE t.x % 37000 = 1
+----
+1 v1
+37001 v1
+74001 v1
+111001 v1
+148001 v1
+185001 v1
+222001 v1
+259001 v1
+296001 v1
+
+query I
+SELECT t.x FROM t JOIN d ON t.x % 1000 = d.k LIMIT 3 OFFSET 100000
+----
+100101
+100102
+100103
+
+# Scenario: Matches in the order of the right input
+statement ok
+SET threads = 1
+
+query IT
+SELECT x, string_agg(CAST(seq AS VARCHAR), ',') FILTER (WHERE seq < 20) FROM t JOIN m ON t.x = m.k GROUP BY x
+----
+1 1,4,7,10,13,16,19
+2 2,5,8,11,14,17
+
+statement ok
+SET threads = 4
+
+query IT
+SELECT x, string_agg(CAST(seq AS VARCHAR), ',') FILTER (WHERE seq < 20) FROM t JOIN m ON t.x = m.k GROUP BY x
+----
+1 1,4,7,10,13,16,19
+2 2,5,8,11,14,17
+
+# Scenario: Several joins with aggregation
+statement ok
+SET threads = 1
+
+query IIRR
+SELECT d.k % 3 AS g, count(*), sum(t.x), sum(m.seq) FROM t JOIN d ON t.x % 1000 = d.k JOIN m ON d.k = m.k GROUP BY g
+----
+1 900000 134550900000 4049550000
+2 900000 134551800000 4050450000
+
+statement ok
+SET threads = 4
+
+query IIRR
+SELECT d.k % 3 AS g, count(*), sum(t.x), sum(m.seq) FROM t JOIN d ON t.x % 1000 = d.k JOIN m ON d.k = m.k GROUP BY g
+----
+1 900000 134550900000 4049550000
+2 900000 134551800000 4050450000
+
+# Scenario: Outer joins and NULL keys
+statement ok
+SET threads = 4
+
+query III
+SELECT count(*), count(e.k), count(t.x) FROM t FULL JOIN e ON t.x = e.k
+----
+350000 100001 300000
+
+query II
+SELECT count(*), count(e.k) FROM t LEFT JOIN e ON t.x = e.k
+----
+300000 50001
+
+query II
+SELECT count(*), count(t.x) FROM t RIGHT JOIN e ON t.x = e.k
+----
+100001 50001
+
+query II
+SELECT count(*), count(n.k) FROM t LEFT JOIN n ON t.x = n.k
+----
+300000 5000
+
+query III
+SELECT count(*), count(n.k), count(t.x) FROM t FULL JOIN n ON t.x = n.k
+----
+305000 5000 300000
+
+# Scenario: Unmatched right rows come last
+statement ok
+SET threads = 1
+
+query II
+SELECT t.x, e.k FROM t RIGHT JOIN e ON t.x = e.k WHERE t.x IS NULL LIMIT 3
+----
+NULL 300002
+NULL 300004
+NULL 300006
+
+statement ok
+SET threads = 4
+
+query II
+SELECT t.x, e.k FROM t RIGHT JOIN e ON t.x = e.k WHERE t.x IS NULL LIMIT 3
+----
+NULL 300002
+NULL 300004
+NULL 300006
+
+# Scenario: An empty right input
+statement ok
+SET threads = 4
+
+query I
+SELECT count(*) FROM t JOIN (SELECT k FROM d WHERE k < 0) AS z ON t.x = z.k
+----
+0
+
+query II
+SELECT count(*), count(z.k) FROM t LEFT JOIN (SELECT k FROM d WHERE k < 0) AS z ON t.x = z.k
+----
+300000 0
+
+# Scenario: The error of the first failing row in a join
+query error Error \[execution\]: .*division by zero
+SELECT CASE WHEN t.x < 200000 THEN 1 / (t.x - 100001) ELSE CAST(d.name AS INTEGER) END FROM t JOIN d ON t.x % 1000 = d.k

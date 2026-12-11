@@ -231,6 +231,52 @@ pub const GroupTable = struct {
         return null;
     }
 
+    /// `find` with the row's hash given (design D3 of parallel-joins).
+    pub fn findHashed(t: *const GroupTable, columns: []const Vector, i: u32, h: u64) ?u32 {
+        if (t.table.len == 0) return null;
+        const mask = t.table.len - 1;
+        var pos = h & mask;
+        while (t.table[pos] != 0) : (pos = (pos + 1) & mask) {
+            const k = t.table[pos] - 1;
+            if (t.hashes.items[k] != h) continue;
+            const r = t.refs.items[k];
+            if (r.chunk == pending) continue;
+            if (equalRows(t.chunks.items[r.chunk], r.row, columns, i)) return k;
+        }
+        return null;
+    }
+
+    /// Makes `columns` a chunk of the table without copying it: they must
+    /// outlive the table (design D3 of parallel-joins). Rows of it are
+    /// added by `insertHashed`. Every row added before must be committed.
+    pub fn adopt(t: *GroupTable, columns: []Vector) error{OutOfMemory}!u32 {
+        std.debug.assert(t.committed == t.refs.items.len);
+        try t.chunks.append(t.gpa, columns);
+        return @intCast(t.chunks.items.len - 1);
+    }
+
+    /// The id of row `i` of the adopted chunk `chunk` (hash `h`): an
+    /// existing row's, or a new one, committed at once.
+    pub fn insertHashed(t: *GroupTable, chunk: u32, i: u32, h: u64) error{OutOfMemory}!Found {
+        try t.reserve(t.refs.items.len + 1);
+        const columns = t.chunks.items[chunk];
+        const mask = t.table.len - 1;
+        var pos = h & mask;
+        while (t.table[pos] != 0) : (pos = (pos + 1) & mask) {
+            const k = t.table[pos] - 1;
+            if (t.hashes.items[k] != h) continue;
+            const r = t.refs.items[k];
+            if (equalRows(t.chunks.items[r.chunk], r.row, columns, i)) return .{ .id = k, .new = false };
+        }
+        try t.refs.ensureUnusedCapacity(t.gpa, 1);
+        try t.hashes.ensureUnusedCapacity(t.gpa, 1);
+        t.refs.appendAssumeCapacity(.{ .chunk = chunk, .row = i });
+        t.hashes.appendAssumeCapacity(h);
+        t.table[pos] = @intCast(t.refs.items.len);
+        t.committed = @intCast(t.refs.items.len);
+        return .{ .id = @intCast(t.refs.items.len - 1), .new = true };
+    }
+
     /// Copies the rows added since the last commit: rows `sel` of
     /// `columns`, in the order they were added.
     pub fn commit(t: *GroupTable, columns: []const Vector, sel: []const u16) error{OutOfMemory}!void {
@@ -565,4 +611,56 @@ test "GroupTable.firstIn and addAll: a transaction's keys checked and merged" {
     var probe = try Vector.init(a, .varchar, 1);
     try probe.set(a, 0, .{ .varchar = "a key longer than twelve: 17" });
     try testing.expectEqual(@as(?u32, 17), committed.find(&.{probe}, 0));
+}
+
+test "adopted chunks: insertHashed and findHashed agree with findOrInsert and find" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const key_types = [_]SqlType{ .bigint, .varchar };
+    const n = 300;
+    var chunks: [2][]Vector = undefined;
+    for (&chunks, 0..) |*chunk, c| {
+        chunk.* = try a.alloc(Vector, 2);
+        chunk.*[0] = try Vector.init(a, .bigint, n);
+        chunk.*[1] = try Vector.init(a, .varchar, n);
+        for (0..n) |i| {
+            const k: i64 = @intCast((i + c * 100) % 250);
+            try chunk.*[0].set(a, @intCast(i), .{ .int = k });
+            try chunk.*[1].set(a, @intCast(i), if (@mod(k, 7) == 0) .null else .{ .varchar = if (@mod(k, 2) == 0) "an even key, longer than twelve" else "odd" });
+        }
+    }
+    var adopted = GroupTable.init(testing.allocator, &key_types);
+    defer adopted.deinit();
+    var copied = GroupTable.init(testing.allocator, &key_types);
+    defer copied.deinit();
+    var sel: [n]u16 = undefined;
+    for (chunks) |chunk| {
+        const c = try adopted.adopt(chunk);
+        var fresh: usize = 0;
+        for (0..n) |i| {
+            const row: u32 = @intCast(i);
+            const h = hashRow(chunk, row);
+            const x = try adopted.insertHashed(c, row, h);
+            const y = try copied.findOrInsert(chunk, row);
+            try testing.expectEqual(y.id, x.id);
+            try testing.expectEqual(y.new, x.new);
+            if (y.new) {
+                sel[fresh] = @intCast(i);
+                fresh += 1;
+            }
+        }
+        try copied.commit(chunk, sel[0..fresh]);
+    }
+    try testing.expectEqual(@as(u32, 250), adopted.count());
+    for (chunks) |chunk| for (0..n) |i| {
+        const row: u32 = @intCast(i);
+        try testing.expectEqual(copied.find(chunk, row), adopted.findHashed(chunk, row, hashRow(chunk, row)));
+    };
+    var probe = try Vector.init(a, .bigint, 1);
+    try probe.set(a, 0, .{ .int = 999 });
+    var name = try Vector.init(a, .varchar, 1);
+    try name.set(a, 0, .{ .varchar = "odd" });
+    const missing = [_]Vector{ probe, name };
+    try testing.expectEqual(@as(?u32, null), adopted.findHashed(&missing, 0, hashRow(&missing, 0)));
 }

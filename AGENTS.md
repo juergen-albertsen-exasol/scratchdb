@@ -1903,6 +1903,36 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    recursive CTE runs with `threads = 1` (its `gpa` is an arena).
    `parquet.brotli.Dictionary.get` publishes its words with a
    compare-and-swap.
+32. Parallel joins (`query-execution`, change `parallel-joins`): a chain
+   is a list of `parallel.Step`s, bottom-up: `level` (filter and
+   projections) or `join` (a probe). `chainOf` passes a `.join` source
+   that is not LATERAL, has no `keep_build`, whose keys, residual and
+   merged columns are `safe`, and whose left input is streaming (join
+   step, then the left level). `runChain` makes the chain's `Join`s and
+   builds them outermost first (`buildJoin`, which `pipeline.runJoin`
+   uses too); an empty inner/right/cross build stops there (nothing
+   below it is read). `buildJoin` runs a right input that is a chain as
+   a region with the `collect` top: per worker a `join.Collector`
+   copies rows and keys into `Build.arenas[w]`, hashes them and groups
+   the rows by `tablePart` (counting sort: `order`, `starts`), each
+   chunk tagged (morsel + `Run.base`, batch); `prepareParts` sorts the
+   chunks by tag, numbers the rows, and makes `table_parts` (64) key
+   tables (`Build.parts`; one for serial builds), which `forEach` fills
+   with `insertPart` (one thread per table, rows in id order,
+   `GroupTable.adopt`/`insertHashed` without copying keys). Probes
+   hash once and look up their table (`Build.lookup`). Each thread has
+   a `join.Probe` per join step (`Steps`), the build side read only;
+   `matched` is set with `@atomicStore`. The work runs as segments
+   (`Run.segment`), cut at frozen joins: the first reads the source
+   and ends in the frozen join's probe (`Mode.none`: probe rows to
+   `Join.slots[w]`), later ones read `Source.partitions` (16 pairs,
+   `Join.drainPair`, a deeper join with its own slot, budget / threads,
+   reading with `SpillFile.readInto`). After each segment its in-memory
+   right and full joins run `Probe.unmatched` as `Source.finishes`
+   morsels on one thread. Collectors freeze the join together: bytes in
+   `Join.held`, spread over spill partitions in `first_spill`/`spread`;
+   beyond the budget `freezing` is set and each collector writes its
+   rows to its slot (`spillCollected`).
 
 Pitfalls:
 

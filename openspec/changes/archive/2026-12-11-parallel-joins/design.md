@@ -207,7 +207,7 @@ the level's aggregation is already frozen.
 ### D9 Where it lives
 
 `src/exec/join.zig`: `Build.parts`, `Collector`, `Probe`, `Slot`,
-`finalizeParallel` (the partitioned insert), the drain of one partition
+`prepareParts` and `insertPart` (the partitioned insert), the drain of one partition
 pair (`drainPair`). `src/exec/parallel.zig`: steps, segments, the
 `collect` top, partition and finish sources, `buildJoin` (parallel or
 serial) used by `runJoin` too, and `forEach` (threads over indexes, for
@@ -227,3 +227,11 @@ the table partitions). `src/exec/hash.zig`: `findHashed`, `adopt`,
   anyway; counts and results are not affected.
 - [Unbalanced partitions (one hot key)] → a partition's insert runs on
   one thread; with 64 partitions others keep the remaining threads busy.
+- [Found while testing: the byte cache's `reclaim` (step 14.2) takes
+  its mutex with `tryLock` so that a reclaim from inside the cache's own
+  allocation frees nothing; it also gives up when another thread holds
+  the mutex, so a thread at the memory limit can fail although cached
+  bytes could be freed] → not fixed here (not a join issue); one run of
+  `zig build check` failed `streaming_loads.slt` ("A load larger than
+  the memory limit", a scan at 4 threads under 16 MiB) and 22 reruns
+  passed. A fix tells the cache's own thread apart from others.
