@@ -99,6 +99,9 @@ SET GLOBAL temp_directory = '/var/tmp/spill'
 statement ok
 SET TimeZone = 'Asia/Tokyo'
 
+statement ok
+SET threads = 4
+
 query TTT
 SHOW ALL
 ----
@@ -108,6 +111,7 @@ data_dir NULL default
 max_temp_directory_size 90% of available disk space default
 memory_limit 1.0 GiB SET GLOBAL
 temp_directory /var/tmp/spill SET GLOBAL
+threads 4 SET
 TimeZone Asia/Tokyo SET
 
 statement ok
@@ -124,7 +128,7 @@ statement ok
 SET GLOBAL checkpoint_threshold = 1024
 
 query TTTT
-SELECT name, value, scope, source FROM information_schema.settings WHERE name NOT IN ('memory_limit', 'temp_directory') ORDER BY lower(name)
+SELECT name, value, scope, source FROM information_schema.settings WHERE name NOT IN ('memory_limit', 'temp_directory', 'threads') ORDER BY lower(name)
 ----
 checkpoint_threshold 1.0 KiB global SET GLOBAL
 config_file NULL bootstrap default

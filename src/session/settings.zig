@@ -33,10 +33,11 @@ pub const Setting = enum {
     max_temp_directory_size,
     memory_limit,
     temp_directory,
+    threads,
     time_zone,
 
     /// Every setting, ordered by name ignoring case (`SHOW ALL`).
-    pub const all = [_]Setting{ .checkpoint_threshold, .config_file, .data_dir, .max_temp_directory_size, .memory_limit, .temp_directory, .time_zone };
+    pub const all = [_]Setting{ .checkpoint_threshold, .config_file, .data_dir, .max_temp_directory_size, .memory_limit, .temp_directory, .threads, .time_zone };
 
     /// The name `SHOW` and messages use.
     pub fn name(s: Setting) []const u8 {
@@ -48,6 +49,7 @@ pub const Setting = enum {
             .max_temp_directory_size => "max_temp_directory_size",
             .memory_limit => "memory_limit",
             .temp_directory => "temp_directory",
+            .threads => "threads",
         };
     }
 
@@ -58,7 +60,7 @@ pub const Setting = enum {
 
     pub fn scope(s: Setting) Scope {
         return switch (s) {
-            .time_zone => .session,
+            .time_zone, .threads => .session,
             .data_dir, .config_file => .bootstrap,
             .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => .global,
         };
@@ -73,6 +75,7 @@ pub const Setting = enum {
             .memory_limit => "The most memory the database holds for tables, statements and results",
             .temp_directory => "The directory of temporary files, written when a query spills; '' turns spilling off",
             .max_temp_directory_size => "The most bytes the temporary files of all statements hold together: a size, or a percentage of the disk space available to them",
+            .threads => "The most threads one query uses (parallel execution)",
         };
     }
 
@@ -108,6 +111,8 @@ pub const Value = union(enum) {
     /// An absolute path, or `''`; allocated by whoever parsed it (the
     /// database keeps its own copy).
     path: []const u8,
+    /// `threads` (design D2 of parallel-scans).
+    threads: u32,
 };
 
 /// `max_temp_directory_size`: bytes, or a percentage of the disk space
@@ -123,6 +128,7 @@ pub const default_temp_cap: TempCap = .{ .percent = 90 };
 /// The values a session set for itself (`SET`); null: none.
 pub const Settings = struct {
     time_zone: ?Zone = null,
+    threads: ?u32 = null,
 };
 
 /// The database-wide values (`SET GLOBAL`), also those of the config file;
@@ -134,6 +140,7 @@ pub const Globals = struct {
     /// Not owned: the database keeps the copy it points to.
     temp_directory: ?[]const u8 = null,
     max_temp_directory_size: ?TempCap = null,
+    threads: ?u32 = null,
 
     /// Sets (or, for null, drops) the value of a session or global setting.
     /// A path is not copied.
@@ -144,6 +151,7 @@ pub const Globals = struct {
             .memory_limit => g.memory_limit = if (v) |x| x.size else null,
             .temp_directory => g.temp_directory = if (v) |x| x.path else null,
             .max_temp_directory_size => g.max_temp_directory_size = if (v) |x| x.cap else null,
+            .threads => g.threads = if (v) |x| x.threads else null,
             .data_dir, .config_file => {},
         }
     }
@@ -155,6 +163,7 @@ pub const Globals = struct {
             .memory_limit => g.memory_limit != null,
             .temp_directory => g.temp_directory != null,
             .max_temp_directory_size => g.max_temp_directory_size != null,
+            .threads => g.threads != null,
             .data_dir, .config_file => false,
         };
     }
@@ -172,7 +181,18 @@ pub const Defaults = struct {
     /// The operating system's temporary directory (design D2 of
     /// sort-spills): the default `temp_directory` in memory.
     temp_directory: []const u8 = "/tmp",
+    /// The cores the process may use (design D2 of parallel-scans).
+    threads: u32 = 1,
 };
+
+/// The most `threads`.
+pub const max_threads: u32 = 1024;
+
+/// The default of `threads`: the cores the process may use, 1 if unknown.
+pub fn cpuCount() u32 {
+    const n = std.Thread.getCpuCount() catch return 1;
+    return @intCast(std.math.clamp(n, 1, max_threads));
+}
 
 /// The largest value `memory_limit` shows: no limit.
 pub const no_memory_limit: u64 = std.math.maxInt(i64);
@@ -231,6 +251,11 @@ pub const View = struct {
         return v.own.time_zone orelse v.globals.time_zone orelse v.file.time_zone orelse v.defaults.time_zone;
     }
 
+    /// The most threads a query of the session uses.
+    pub fn threads(v: View) u32 {
+        return v.own.threads orelse v.globals.threads orelse v.file.threads orelse v.defaults.threads;
+    }
+
     pub fn checkpointThreshold(v: View) u64 {
         return v.globals.checkpoint_threshold orelse v.file.checkpoint_threshold orelse v.defaults.checkpoint_threshold;
     }
@@ -261,6 +286,7 @@ pub const View = struct {
             .checkpoint_threshold => try formatSize(a, v.checkpointThreshold()),
             .memory_limit => try formatSize(a, v.memoryLimit()),
             .temp_directory => try a.dupe(u8, try v.tempDirectory(a)),
+            .threads => try std.fmt.allocPrint(a, "{d}", .{v.threads()}),
             .max_temp_directory_size => switch (v.maxTempDirectorySize()) {
                 .bytes => |n| try formatSize(a, n),
                 .percent => |p| try std.fmt.allocPrint(a, "{d}% of available disk space", .{p}),
@@ -279,6 +305,7 @@ pub const View = struct {
             .data_dir => if (v.data_dir == null) .default else v.data_dir_source,
             .config_file => if (v.config_file == null) .default else v.config_source,
             .time_zone => if (v.own.time_zone != null) .set else v.globalSource(s),
+            .threads => if (v.own.threads != null) .set else v.globalSource(s),
             .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => v.globalSource(s),
         };
     }
@@ -325,6 +352,7 @@ pub fn set(a: std.mem.Allocator, p: Parsing, own: *Settings, statement: ast.Set,
     if (statement.global) return .{ .setting = s, .value = v, .text = if (v) |x| try canonical(a, x) else null };
     switch (s) {
         .time_zone => own.time_zone = if (v) |x| x.zone else null,
+        .threads => own.threads = if (v) |x| x.threads else null,
         .data_dir, .config_file, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
@@ -341,6 +369,7 @@ pub fn reset(own: *Settings, statement: ast.SettingName, d: *Diagnostic) error{ 
     if (statement.global) return .{ .setting = s, .value = null, .text = null };
     switch (s) {
         .time_zone => own.time_zone = null,
+        .threads => own.threads = null,
         .data_dir, .config_file, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
@@ -351,8 +380,8 @@ pub fn reset(own: *Settings, statement: ast.SettingName, d: *Diagnostic) error{ 
 fn parseExpr(a: std.mem.Allocator, p: Parsing, s: Setting, e: *const ast.Expr, d: *Diagnostic) error{ Sql, OutOfMemory }!Value {
     const text: []const u8 = switch (e.kind) {
         .string => |t| t,
-        .integer => |t| if (s.isSize()) t else return notString(s, d),
-        .unary => |u| if (s.isSize() and u.op == .neg and u.operand.kind == .integer) try std.fmt.allocPrint(a, "-{s}", .{u.operand.kind.integer}) else return notString(s, d),
+        .integer => |t| if (s.isSize() or s == .threads) t else return notString(s, d),
+        .unary => |u| if ((s.isSize() or s == .threads) and u.op == .neg and u.operand.kind == .integer) try std.fmt.allocPrint(a, "-{s}", .{u.operand.kind.integer}) else return notString(s, d),
         else => return notString(s, d),
     };
     return parseText(p, s, text, d);
@@ -362,6 +391,7 @@ fn notString(s: Setting, d: *Diagnostic) error{ Sql, OutOfMemory } {
     return switch (s) {
         .time_zone => d.failHint(.binding, "SET {s} takes a string literal", .{s.name()}, "e.g. SET {s} = 'Europe/Berlin'", .{s.name()}),
         .temp_directory => d.failHint(.binding, "SET {s} takes a string literal", .{s.name()}, "e.g. SET GLOBAL {s} = '/var/tmp/scratchdb', or '' to turn spilling off", .{s.name()}),
+        .threads => d.failHint(.type, "invalid value for threads: {s} is no integer", .{s.name()}, "a number of threads from 1 to {d}", .{max_threads}),
         else => d.failHint(.binding, "SET {s} takes a string literal", .{s.name()}, "e.g. SET GLOBAL {s} = '64MiB'", .{s.name()}),
     };
 }
@@ -374,6 +404,7 @@ pub fn parseText(p: Parsing, s: Setting, text: []const u8, d: *Diagnostic) error
         .memory_limit => .{ .size = try parseMemoryLimit(p.total_memory, text, d) },
         .temp_directory => .{ .path = try parsePath(p, text, d) },
         .max_temp_directory_size => .{ .cap = try parseTempCap(text, d) },
+        .threads => .{ .threads = try parseThreads(text, d) },
         .data_dir, .config_file => readOnly(s, d),
     };
 }
@@ -432,6 +463,17 @@ fn parseTempCap(text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!Temp
     return .{ .bytes = parseSize(t) orelse return invalidSize(s, text, d) };
 }
 
+/// A number of threads (design D2 of parallel-scans): an integer from 1
+/// to `max_threads`, spaces around it allowed.
+fn parseThreads(text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!u32 {
+    const t = std.mem.trim(u8, text, " ");
+    const n = std.fmt.parseInt(u32, t, 10) catch 0;
+    if (n < 1 or n > max_threads or !std.ascii.isDigit(if (t.len > 0) t[0] else ' ')) {
+        return d.failHint(.type, "invalid value for threads: \"{s}\"", .{text}, "a number of threads from 1 to {d}", .{max_threads});
+    }
+    return n;
+}
+
 /// The text `parseText` reads back as `v`.
 fn canonical(a: std.mem.Allocator, v: Value) error{OutOfMemory}![]const u8 {
     return switch (v) {
@@ -442,6 +484,7 @@ fn canonical(a: std.mem.Allocator, v: Value) error{OutOfMemory}![]const u8 {
             .percent => |p| std.fmt.allocPrint(a, "{d}%", .{p}),
         },
         .path => |t| a.dupe(u8, t),
+        .threads => |n| std.fmt.allocPrint(a, "{d}", .{n}),
     };
 }
 

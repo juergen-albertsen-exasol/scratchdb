@@ -1,7 +1,8 @@
 //! Execution: vectors and batches, kernels, the expression evaluator, push
 //! pipelines and their operators (sort, distinct, hash aggregation, window
 //! functions, hash and nested-loop joins, `INTERSECT`/`EXCEPT`, limit), the statement's subqueries and CTE buffers,
-//! hashing, the Parquet scan and its pruning, calls of functions from
+//! hashing, the Parquet scan and its pruning, parallel regions (morsels
+//! read by several threads, their order kept by a gate), calls of functions from
 //! loaded extensions, tables held in memory (versions, segments) or stored
 //! in their data files (with the byte cache of their column chunks), the
 //! catalog of schemas, tables and views, the insert sink, the sink of
@@ -32,6 +33,7 @@ pub const copy = @import("exec/copy.zig");
 pub const encoding = @import("exec/encoding.zig");
 pub const spill = @import("exec/spill.zig");
 pub const cache = @import("exec/cache.zig");
+pub const parallel = @import("exec/parallel.zig");
 
 test {
     _ = vector;
@@ -57,4 +59,5 @@ test {
     _ = encoding;
     _ = spill;
     _ = cache;
+    _ = parallel;
 }

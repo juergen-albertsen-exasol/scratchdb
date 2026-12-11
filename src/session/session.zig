@@ -98,6 +98,9 @@ pub const Database = struct {
     /// Whether `deinit` writes a checkpoint; tests turn it off to stand
     /// for a process that stops.
     checkpoint_at_close: bool = true,
+    /// The rows of held segments a morsel of a parallel scan takes
+    /// (design D3 of parallel-scans); tests lower it.
+    morsel_rows: u32 = exec.pipeline.default_morsel_rows,
 
     /// How a database is opened (design D4 of time-zones).
     pub const Options = struct {
@@ -135,6 +138,7 @@ pub const Database = struct {
         // Through `backing` too: list types live as long as the database.
         db.lists = .init(backing, io);
         db.defaults.time_zone = db.zones.lookup(options.time_zone) catch .utc;
+        db.defaults.threads = settings.cpuCount();
         // The default limit (design D5 of memory-limit).
         db.defaults.total_memory = system_memory.total(io);
         db.defaults.memory_limit = if (db.defaults.total_memory) |t| system_memory.defaultLimit(t) else null;
@@ -817,7 +821,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         .memory = .{ .ctx = db, .read = Database.readMemory, .cache = Database.cacheRows, .cache_stats = Database.cacheStats },
     };
     held.env = &env;
-    const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.timeZone(), .zones = &db.zones, .brotli = &db.brotli, .spill = try spillOf(db, a, &s.settings), .cache = db.cacheFor() };
+    const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.timeZone(), .zones = &db.zones, .brotli = &db.brotli, .spill = try spillOf(db, a, &s.settings), .cache = db.cacheFor(), .threads = db.view(&s.settings).threads(), .morsel_rows = db.morsel_rows };
     switch (statement) {
         .create_table => |ct| return createTable(db, tx, a, env, exec_env, text, ct, d, result),
         .create_view => |cv| return createView(db, tx, a, env, text, cv, d),
@@ -3671,6 +3675,22 @@ test "Saved and from the config file (memory-management spec)" {
     // An integer in the file is a number of bytes; a value below 1 MiB fails.
     try c.expectFailure("memory_limit = 1\n", .type, &.{ "v.toml:1:", "memory_limit", "\"1\"" }, null);
     try c.expectFailure("memory_limit = \"512KiB\"\n", .type, &.{ "v.toml:1:", "memory_limit", "512KiB" }, null);
+}
+
+test "Threads from the config file (sql-admin spec)" {
+    var c = ConfigDir.init();
+    defer c.deinit();
+    const file = try c.write("t.toml", "threads = 2\n");
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    try loadConfigOk(&db, file, .command_line);
+    var s = db.session();
+    defer s.deinit();
+    try expectText(&s, "SELECT value || ' ' || source FROM information_schema.settings WHERE name = 'threads'", "2 config file");
+    try expectOk(&s, "SET threads = 3");
+    try expectText(&s, "SELECT current_setting('threads')", "3");
+    try c.expectFailure("threads = 0\n", .type, &.{ "v.toml:1:", "threads", "\"0\"" }, null);
+    try c.expectFailure("threads = \"many\"\n", .type, &.{ "v.toml:1:", "threads", "many" }, null);
 }
 
 test "Opening beyond the limit (memory-management spec)" {

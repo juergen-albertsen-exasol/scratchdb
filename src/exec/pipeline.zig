@@ -75,6 +75,7 @@ const subquery = @import("subquery.zig");
 const hash = @import("hash.zig");
 const table_mod = @import("table.zig");
 const generate = @import("generate.zig");
+const parallel = @import("parallel.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Diagnostic = types.Diagnostic;
@@ -107,9 +108,17 @@ pub const Env = struct {
     /// The table byte cache that table scans read through (change
     /// table-byte-cache); null: none.
     cache: ?*cache_mod.Cache = null,
+    /// The most threads a query uses (design D2 of parallel-scans).
+    threads: u32 = 1,
+    /// The rows of held table segments one morsel takes (design D3 of
+    /// parallel-scans); tests lower it.
+    morsel_rows: u32 = default_morsel_rows,
 };
 
 pub const default_recursion_limit: u64 = 1_000_000;
+
+/// As many rows as a row group of a table's data file.
+pub const default_morsel_rows: u32 = 122_880;
 
 /// What every query of a statement runs with.
 pub const Exec = struct {
@@ -255,7 +264,9 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
         aggregate.?.spilling = x.spilling();
         sink = aggregate.?.sink();
     }
-    switch (q.source) {
+    // A source that threads can read runs as a parallel region (design
+    // D4 of parallel-scans); otherwise on this thread.
+    if (!try parallel.tryRun(x, q, .{ .stage = &stage, .aggregate = if (aggregate) |*ag| ag else null })) switch (q.source) {
         .one_row => {
             const batch: Batch = .{ .len = 1, .columns = &.{} };
             _ = try sink.send(&batch);
@@ -288,7 +299,7 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
             const domain = if (g.domain) |slot| try x.runner.domain(slot) else null;
             try generate.push(gpa, &ctx, g, domain, q.source_types, sink);
         },
-    }
+    };
     if (aggregate) |*ag| try ag.finish(stage.asSink());
     if (window) |*wi| try wi.finish(post.asSink());
     // Spilled rows of DISTINCT come after everything above has ended.
@@ -348,6 +359,8 @@ fn runRecursive(x: *const Exec, r: *const bound.Recursive, sink: Sink) Error!voi
     defer step_arena.deinit();
     var step_exec = x.*;
     step_exec.gpa = step_arena.allocator();
+    // The arena is not safe for threads (design D4 of parallel-scans).
+    step_exec.env.threads = 1;
     var runs: u64 = 0;
     while (!rounds.stopped and rounds.batches[rounds.next].items.len > 0) {
         if (runs == x.env.recursion_limit) {
@@ -558,14 +571,14 @@ fn pushValues(x: *const Exec, rows: []const []const *const bound.Expr, column_ty
 
 /// Filter and projection of one query level (after aggregation: `HAVING`
 /// and projection over the grouped rows).
-const Stage = struct {
+pub const Stage = struct {
     arena: std.heap.ArenaAllocator,
     filter: ?*const bound.Expr,
     projections: []const *const bound.Expr,
     x: *const Exec,
     downstream: Sink,
 
-    fn asSink(s: *Stage) Sink {
+    pub fn asSink(s: *Stage) Sink {
         return .{ .ctx = s, .push = push };
     }
 

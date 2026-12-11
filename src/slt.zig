@@ -3,8 +3,8 @@
 //! scratchdb binary.
 //! Imports: the `scratchdb` library module.
 //!
-//! Usage: `scratchdb-slt [--extension-dir <dir>] [--dialect sqlite] <path>
-//! [path filter]` runs every `.slt` file under the directory whose path
+//! Usage: `scratchdb-slt [--extension-dir <dir>] [--dialect sqlite]
+//! [--threads <n>] [--morsel-rows <n>] <path> [path filter]` runs every `.slt` file under the directory whose path
 //! contains the filter (or the one file `<path>`), prints failures and a
 //! summary, and exits with 1 if any record failed. `__EXTENSION_DIR__` in a
 //! record's SQL stands for `<dir>`, the directory of the built test
@@ -12,6 +12,10 @@
 //! `.test` files) as SQLite's runner does (design D11 of in-memory-tables).
 //! `load <dir>` and `restart` records open a file's database with a data
 //! directory and open it again (design D12 of data-directory).
+//! `--threads` sets the default of the setting `threads` of every
+//! database, `--morsel-rows` the rows of held table segments a morsel of a
+//! parallel scan takes (design D3 of parallel-scans), so that small test
+//! tables take the parallel paths.
 const std = @import("std");
 const scratchdb = @import("scratchdb");
 
@@ -29,9 +33,11 @@ pub fn main(init: std.process.Init) !u8 {
     const out = &out_file.interface;
     defer out.flush() catch {};
 
-    const usage = "usage: scratchdb-slt [--extension-dir <dir>] [--dialect sqlite] <path> [path filter]\n";
+    const usage = "usage: scratchdb-slt [--extension-dir <dir>] [--dialect sqlite] [--threads <n>] [--morsel-rows <n>] <path> [path filter]\n";
     var extension_dir: ?[]const u8 = null;
     var dialect: parser.Dialect = .scratchdb;
+    var threads: ?u32 = null;
+    var morsel_rows: ?u32 = null;
     while (args.len >= 3) {
         if (std.mem.eql(u8, args[1], "--extension-dir")) {
             extension_dir = args[2];
@@ -40,6 +46,13 @@ pub fn main(init: std.process.Init) !u8 {
                 try out.writeAll(usage);
                 return 2;
             };
+        } else if (std.mem.eql(u8, args[1], "--threads") or std.mem.eql(u8, args[1], "--morsel-rows")) {
+            const n = std.fmt.parseInt(u32, args[2], 10) catch 0;
+            if (n == 0) {
+                try out.writeAll(usage);
+                return 2;
+            }
+            if (args[1][2] == 't') threads = n else morsel_rows = n;
         } else break;
         args = args[2..];
     }
@@ -49,17 +62,22 @@ pub fn main(init: std.process.Init) !u8 {
     }
     const filter = if (args.len == 3) args[2] else "";
 
-    var engine_state: SessionEngine = .{ .gpa = gpa, .io = io };
+    var engine_state: SessionEngine = .{ .gpa = gpa, .io = io, .threads = threads, .morsel_rows = morsel_rows };
+    if (threads) |n| try out.print("threads: {d}{s}", .{ n, if (morsel_rows == null) "\n" else "" });
+    if (morsel_rows) |n| try out.print("{s}morsel rows: {d}\n", .{ if (threads == null) "" else ", ", n });
     defer engine_state.deinit();
     var r: runner.Runner = .{ .gpa = gpa, .io = io, .engine = engine_state.engine(), .out = out, .extension_dir = extension_dir, .dialect = dialect };
-    try runDirectory(&r, args[1], filter);
+    // Runs with other options at the same time get other temporary
+    // directories.
+    const tmp_root = try std.fmt.allocPrint(init.arena.allocator(), ".zig-cache/slt-tmp-{d}-{d}", .{ threads orelse 0, morsel_rows orelse 0 });
+    try runDirectory(&r, args[1], filter, tmp_root);
     try runner.writeSummary(r.stats, out);
     return if (r.stats.failed == 0 and r.stats.files > 0) 0 else 1;
 }
 
 /// Runs every `.slt` file under `path` whose path contains `filter`, in path
 /// order, each with its own temporary directory for `$__TEST_DIR__`.
-fn runDirectory(r: *runner.Runner, path: []const u8, filter: []const u8) !void {
+fn runDirectory(r: *runner.Runner, path: []const u8, filter: []const u8, tmp_root: []const u8) !void {
     const io = r.io;
     var arena_state = std.heap.ArenaAllocator.init(r.gpa);
     defer arena_state.deinit();
@@ -70,7 +88,7 @@ fn runDirectory(r: *runner.Runner, path: []const u8, filter: []const u8) !void {
         // One file.
         error.NotDir => {
             const source = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
-            return r.runSource(path, source, ".zig-cache/slt-tmp");
+            return r.runSource(path, source, tmp_root);
         },
         else => |e| return e,
     };
@@ -85,7 +103,6 @@ fn runDirectory(r: *runner.Runner, path: []const u8, filter: []const u8) !void {
     }
     std.mem.sort([]const u8, files.items, {}, lessThan);
 
-    const tmp_root = ".zig-cache/slt-tmp";
     for (files.items, 0..) |file, i| {
         const source = try dir.readFileAlloc(io, file, arena, .unlimited);
         const test_dir = try std.fmt.allocPrint(arena, "{s}/{d}", .{ tmp_root, i });
@@ -112,6 +129,9 @@ const SessionEngine = struct {
     io: std.Io,
     db: ?*scratchdb.Database = null,
     sessions: std.ArrayList(Named) = .empty,
+    /// The default of `threads` and the rows of a table morsel, if given.
+    threads: ?u32 = null,
+    morsel_rows: ?u32 = null,
 
     const Named = struct { name: []const u8, session: scratchdb.Session };
 
@@ -143,6 +163,8 @@ const SessionEngine = struct {
         e.deinit();
         const db = try e.gpa.create(scratchdb.Database);
         db.* = .init(e.gpa, e.io, .{});
+        if (e.threads) |n| db.defaults.threads = n;
+        if (e.morsel_rows) |n| db.morsel_rows = n;
         if (data_dir) |path| {
             var d: scratchdb.types.Diagnostic = .{ .arena = arena };
             db.openDirectory(path, &d) catch |err| {

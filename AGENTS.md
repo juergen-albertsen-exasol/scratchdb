@@ -278,7 +278,7 @@ src/parquet/          # Parquet reader and writer: Thrift compact protocol (read
 src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, deletion vectors (Roaring bitmaps, Puffin files), table metadata, commits that create the next metadata file atomically (imports: types, parquet)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically, free disk space (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, sort (spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`) and the checks of keys against stored rows, the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, parallel regions (morsels of a source on several threads, the gate that keeps their order, partial aggregations merged in order of first appearance), sort (spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`) and the checks of keys against stored rows, the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, streaming loads (Parquet files in `loads/` the log references), checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
@@ -333,7 +333,7 @@ platform.
 zig build                         # debug build (zig-out/bin/scratchdb)
 zig build test                    # all tests: unit tests and SQL logic tests (--summary all: every test with its result)
 zig build unit                    # unit tests only (library, extension package, binary, SLT runner, extension scope test, CLI checks)
-zig build slt                     # SQL logic tests; zig build slt -- <path substring> runs matching files
+zig build slt                     # SQL logic tests at 1 and at 4 threads; zig build slt -- <path substring> runs matching files
 zig build bench -Doptimize=safe   # kernel benchmark over ~10 million values (compare build modes)
 zig build run -- -c "SELECT 1"    # run the binary
 zig build test-extensions         # build the test extensions into zig-out/test-extensions/ (zig build slt and unit build them anyway)
@@ -423,7 +423,13 @@ SELECT x / 0 FROM (VALUES (1)) AS t(x)
 Name `.slt` files after the requirement they cover, and put a comment at the top
 linking to the spec (`# spec: openspec/specs/<capability>/spec.md — <Requirement>`).
 The runner (`src/slt/`, executable `scratchdb-slt`) is written in Zig and
-calls the session layer in-process. It gives each file a fresh session of a fresh
+calls the session layer in-process. `zig build slt` runs the suite twice,
+at the same time: with `--threads 1`, and with `--threads 4
+--morsel-rows 2048` (one held table segment per morsel), so tables of
+more than 2,048 rows take the parallel paths; each run has its own
+temporary directories (`.zig-cache/slt-tmp-<threads>-<morsel rows>`).
+A record whose result would differ between the two (a `DOUBLE` sum over
+many rows) rounds it. It gives each file a fresh session of a fresh
 database (so `SET GLOBAL` does not leak between files), with the repository
 root as working directory. `__EXTENSION_DIR__` in a record's SQL stands
 for the directory of the built test extensions (`zig build slt` passes it
@@ -1862,8 +1868,49 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    (`addRows`) and checks others' appended keys against its own new
    stored segments (`ownLoads`).
 
+31. Parallel regions (`query-execution`, change `parallel-scans`):
+   `pipeline.runQuery` asks `parallel.tryRun` before running a level's
+   source. `chainOf` walks `.query` and inlined `.cte` sources whose
+   levels only filter and project (`streaming`) down to a `.parquet` or
+   `.table` source (no positions); every expression threads evaluate must
+   pass `safe` (no `.subquery`, no `.external_call`). With
+   `Env.threads > 1` and at least two morsels (`scan.morsels`: row
+   groups after pruning; `stored.morsels`: held segments up to
+   `Env.morsel_rows`, a stored run per row group with its deletion bits
+   and their offset), a `Region` runs `work` on `threads - 1` tasks of
+   `std.Io.Group.concurrent` and on the statement's thread. Each worker
+   has its own `Diagnostic`, `Exec` copy (`wx.d`) and `Stage`s; `take`
+   hands out morsels in order, at most `2 × threads` ahead of
+   `next_emit` (a `std.Io.Condition`). Modes: `stage` (the level's first
+   stage per thread, then `GateSink`), `gate` (the chain only, into the
+   level's own first operator) and `partial` (`PartialSink` into a
+   per-thread `Aggregate` with `position` set: `(morsel << 64) | (batch
+   << 16)`, a new group's row added, recorded in `SetState.first`). The
+   gate: the worker of `next_emit` pushes under the region's mutex after
+   flushing its buffer; others copy batches into their morsel's
+   `Buffer`; `finished` advances `next_emit` over done morsels, flushing
+   them. `fail` keeps the earliest morsel's failure (copied into
+   `failure_arena`) and lowers `limit`; failures downstream of the gate
+   or in the level's aggregation stop the region (`stopped`). At the end
+   `merge` sorts every partial's groups by position and the level's
+   `Aggregate.absorb`s them (keys inserted even when frozen,
+   `States.combine`); keyless sets combine partial by partial. With a
+   budget, a partial above `budget / (2 × threads)` is absorbed at once
+   (`absorbHeld`); once the level's aggregation is frozen (`raw`),
+   workers push their batches into it under the mutex.
+   `Aggregate.mergeable` excludes `DISTINCT`, ordered, list/struct
+   `min`/`max` and extension aggregates and masks. The recursive part of a
+   recursive CTE runs with `threads = 1` (its `gpa` is an arena).
+   `parquet.brotli.Dictionary.get` publishes its words with a
+   compare-and-swap.
+
 Pitfalls:
 
+- **A database's backing allocator and threads:** parallel regions
+  allocate from the session's accounting allocator on several threads,
+  so the backing allocator must be safe for threads (`std.process.Init.gpa`
+  and `std.testing.allocator` are); an `ArenaAllocator` is not, which is
+  why the recursive part of a recursive CTE runs on one thread.
 - **`createDirPath` and symbolic links:** `std.Io.Dir.createDirPath`
   checks an existing part of the path without following symbolic links,
   so it fails with `NotDir` for `/tmp` on macOS (a link to

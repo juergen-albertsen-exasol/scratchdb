@@ -183,7 +183,7 @@ pub const File = struct {
     }
 
     /// The row group holding row `row` (< `rows`).
-    fn groupOf(f: *const File, row: u64) usize {
+    pub fn groupOf(f: *const File, row: u64) usize {
         // starts[lo] <= row < starts[hi] throughout; `hi` ends at `lo + 1`.
         var lo: usize = 0;
         var hi: usize = f.starts.len - 1;
@@ -453,9 +453,119 @@ pub fn push(gpa: std.mem.Allocator, v: *const table.Version, how: Reading, d: *D
                 off += p.span;
             }
         }
-        if (try pushRun(gpa, place.file, place.row, span, deleted, how, if (how.positions) at else null, d, sink) == .stop) return;
+        if (try pushRun(gpa, place.file, place.row, span, deleted, 0, how, if (how.positions) at else null, d, sink) == .stop) return;
         at += visible;
         i = j;
+    }
+}
+
+/// A part of a version that one thread of a parallel scan reads (design D3
+/// of parallel-scans): held segments, or rows of one row group of a
+/// stored run.
+pub const Morsel = union(enum) {
+    /// Segments `first .. end` of the version, all held.
+    held: struct { first: u32, end: u32 },
+    /// Rows `first .. first + count` of `file`; `deleted` is the run's
+    /// bitset of deleted rows, `bit` the bit of row `first` in it.
+    stored: struct { file: *File, first: u64, count: u64, deleted: ?[]const u64, bit: u64 },
+};
+
+/// The morsels of a version, in row order, and the bitsets they share.
+pub const Morsels = struct {
+    list: []Morsel,
+    bits: [][]u64,
+
+    pub fn deinit(m: *Morsels, gpa: std.mem.Allocator) void {
+        gpa.free(m.list);
+        for (m.bits) |b| gpa.free(b);
+        gpa.free(m.bits);
+    }
+};
+
+/// Cuts `v` into morsels: runs of held segments of up to `morsel_rows`
+/// rows, and each row group of a run of stored segments on its own.
+pub fn morsels(gpa: std.mem.Allocator, v: *const table.Version, morsel_rows: u64) Error!Morsels {
+    var list: std.ArrayList(Morsel) = .empty;
+    errdefer list.deinit(gpa);
+    var bits: std.ArrayList([]u64) = .empty;
+    errdefer {
+        for (bits.items) |b| gpa.free(b);
+        bits.deinit(gpa);
+    }
+    var i: usize = 0;
+    while (i < v.segments.len) {
+        const seg = v.segments[i];
+        const place = seg.stored orelse {
+            var j = i;
+            var rows: u64 = 0;
+            while (j < v.segments.len and v.segments[j].stored == null and (j == i or rows + v.segments[j].len <= morsel_rows)) : (j += 1) rows += v.segments[j].len;
+            try list.append(gpa, .{ .held = .{ .first = @intCast(i), .end = @intCast(j) } });
+            i = j;
+            continue;
+        };
+        // The run of stored segments whose rows follow each other in the file.
+        var span: u64 = place.span;
+        var masked = place.deleted != null;
+        var j = i + 1;
+        while (j < v.segments.len) : (j += 1) {
+            const next = v.segments[j].stored orelse break;
+            if (next.file != place.file or next.row != place.row + span) break;
+            span += next.span;
+            masked = masked or next.deleted != null;
+        }
+        var deleted: ?[]u64 = null;
+        if (masked) {
+            const b = try gpa.alloc(u64, @intCast((span + 63) / 64));
+            errdefer gpa.free(b);
+            @memset(b, 0);
+            var off: u64 = 0;
+            for (v.segments[i..j]) |sg| {
+                const p = sg.stored.?;
+                if (p.deleted != null) for (0..p.span) |k| {
+                    if (p.isDeleted(k)) b[@intCast((off + k) / 64)] |= @as(u64, 1) << @intCast((off + k) % 64);
+                };
+                off += p.span;
+            }
+            try bits.append(gpa, b);
+            deleted = b;
+        }
+        const f = place.file;
+        if (place.row + span > f.rows) {
+            // `pushRun` reports the damage.
+            try list.append(gpa, .{ .stored = .{ .file = f, .first = place.row, .count = span, .deleted = deleted, .bit = 0 } });
+        } else {
+            var row = place.row;
+            const end = place.row + span;
+            var g = f.groupOf(row);
+            while (row < end) : (g += 1) {
+                const stop_at = @min(end, f.starts[g + 1]);
+                if (stop_at <= row) continue;
+                try list.append(gpa, .{ .stored = .{ .file = f, .first = row, .count = stop_at - row, .deleted = deleted, .bit = row - place.row } });
+                row = stop_at;
+            }
+        }
+        i = j;
+    }
+    const owned_bits = try bits.toOwnedSlice(gpa);
+    errdefer {
+        for (owned_bits) |b| gpa.free(b);
+        gpa.free(owned_bits);
+    }
+    return .{ .list = try list.toOwnedSlice(gpa), .bits = owned_bits };
+}
+
+/// Pushes the rows of one morsel of `v` (no positions, design D3 of
+/// parallel-scans).
+pub fn pushMorsel(gpa: std.mem.Allocator, v: *const table.Version, m: Morsel, how: Reading, d: *Diagnostic, sink: Sink) Error!Flow {
+    switch (m) {
+        .held => |h| {
+            for (v.segments[h.first..h.end]) |seg| {
+                const batch = seg.batch();
+                if (try sink.send(&batch) == .stop) return .stop;
+            }
+            return .more;
+        },
+        .stored => |r| return pushRun(gpa, r.file, r.first, r.count, r.deleted, r.bit, how, null, d, sink),
     }
 }
 
@@ -472,7 +582,7 @@ fn withPositions(a: std.mem.Allocator, columns: []const Vector, len: u32, first:
 /// Pushes rows `first .. first + count` of `f` but those `deleted` marks
 /// (a bit per row of the run); `position` is the first row's position in
 /// the version, when positions are wanted.
-fn pushRun(gpa: std.mem.Allocator, f: *File, first: u64, count: u64, deleted: ?[]const u64, how: Reading, position: ?u64, d: *Diagnostic, sink: Sink) Error!Flow {
+fn pushRun(gpa: std.mem.Allocator, f: *File, first: u64, count: u64, deleted: ?[]const u64, bit_base: u64, how: Reading, position: ?u64, d: *Diagnostic, sink: Sink) Error!Flow {
     if (count == 0) return .more;
     if (first + count > f.rows) return damaged(d, f.name, "its data file holds fewer rows than the table");
     var batch_state = std.heap.ArenaAllocator.init(gpa);
@@ -511,7 +621,7 @@ fn pushRun(gpa: std.mem.Allocator, f: *File, first: u64, count: u64, deleted: ?[
             if (deleted) |bits| {
                 live = 0;
                 for (0..n) |k| {
-                    const at = row - first + k;
+                    const at = bit_base + row - first + k;
                     if (bits[@intCast(at / 64)] >> @intCast(at % 64) & 1 == 0) {
                         sel[live] = @intCast(k);
                         live += 1;

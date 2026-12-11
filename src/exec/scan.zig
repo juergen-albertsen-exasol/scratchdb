@@ -47,20 +47,35 @@ pub fn push(
     d: *Diagnostic,
     sink: Sink,
 ) Error!void {
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
+    const list = try morsels(gpa, source, column_types, filter, tz);
+    defer gpa.free(list);
+    var file: ?fs.File = null;
+    defer if (file) |*h| h.close();
+    var open_index: u32 = 0;
+    for (list) |m| {
+        if (file != null and open_index != m.file) {
+            file.?.close();
+            file = null;
+        }
+        open_index = m.file;
+        // A stop ends the scan before the next row group or file.
+        if (try pushMorsel(gpa, reader, source, column_types, brotli, d, sink, m, &file) == .stop) return;
+    }
+}
+
+/// A row group the scan reads: the unit a thread of a parallel scan takes
+/// (design D3 of parallel-scans).
+pub const Morsel = struct { file: u32, group: u32 };
+
+/// The row groups of `source` that pruning keeps, in file and row-group
+/// order (design D5 of zig-parquet-file-sets); owned by the caller.
+pub fn morsels(gpa: std.mem.Allocator, source: bound.Parquet, column_types: []const types.SqlType, filter: ?*const bound.Expr, tz: types.timezone.Context) Error![]Morsel {
     var prune_state = std.heap.ArenaAllocator.init(gpa);
     defer prune_state.deinit();
-    const readers = try gpa.alloc(?parquet.ColumnReader, column_types.len);
-    defer gpa.free(readers);
-    const chunks = try gpa.alloc(?[]u8, column_types.len);
-    defer gpa.free(chunks);
     const stats = try gpa.alloc(?prune.ColumnStats, column_types.len);
     defer gpa.free(stats);
-    // Struct columns: a reader and a chunk per leaf (design D6 of structs).
-    const structs = try gpa.alloc(?StructLeaves, column_types.len);
-    defer gpa.free(structs);
-
+    var out: std.ArrayList(Morsel) = .empty;
+    errdefer out.deinit(gpa);
     for (source.files, 0..) |f, fi| {
         if (filter) |flt| {
             _ = prune_state.reset(.retain_capacity);
@@ -69,8 +84,6 @@ pub fn push(
             fileStats(f, stats, rows);
             if (prune.canSkip(prune_state.allocator(), flt, .{ .columns = stats, .rows = rows, .tz = tz })) continue;
         }
-        var file: ?fs.File = null;
-        defer if (file) |*h| h.close();
         for (f.file.row_groups, 0..) |rg, g| {
             const rows: u64 = @intCast(rg.num_rows);
             if (filter) |flt| {
@@ -79,82 +92,113 @@ pub fn push(
                 if (prune.canSkip(prune_state.allocator(), flt, .{ .columns = stats, .rows = rows, .tz = tz })) continue;
             }
             if (rows == 0) continue;
-            if (reader == .io and file == null) {
-                file = try fs.File.open(reader.io, f.path, d);
-                if (file.?.size != f.file.size) return d.fail(.io, "could not read \"{s}\": the file changed while the query ran", .{f.path});
-            }
-            @memset(readers, null);
-            @memset(chunks, null);
-            @memset(structs, null);
-            defer for (readers, chunks, structs) |*r, c, *st| {
-                if (r.*) |*cr| cr.deinit();
-                if (c) |buf| gpa.free(buf);
-                if (st.*) |*sl| sl.deinit(gpa);
-            };
-            for (source.read, readers, chunks, structs, f.columns, 0..) |wanted, *r, *chunk, *st, fill, c| {
-                if (!wanted) continue;
-                const file_column = switch (fill) {
-                    .file => |i| i,
-                    .constant => continue,
-                };
-                const supported = f.file.columns[file_column].kind.supported;
-                if (supported.fields != null) {
-                    st.* = try StructLeaves.open(gpa, f, file, reader, fi, g, f.file.columns[file_column].name, supported, brotli, d);
-                    continue;
-                }
-                const range = f.file.chunkRange(g, file_column);
-                const bytes: []const u8 = switch (reader) {
-                    .io => blk: {
-                        const buf = try gpa.alloc(u8, range.len);
-                        chunk.* = buf;
-                        try file.?.readAtOrFail(buf, range.offset, d);
-                        break :blk buf;
-                    },
-                    .memory => |m| m[fi][@intCast(range.offset)..][0..range.len],
-                };
-                r.* = try parquet.ColumnReader.init(f.file, file_column, g, bytes, column_types[c], gpa, d);
-                r.*.?.brotli = brotli;
-            }
-            var left = rows;
-            while (left > 0) {
-                _ = arena_state.reset(.retain_capacity);
-                const a = arena_state.allocator();
-                const n: u32 = @intCast(@min(left, vector.batch_size));
-                const columns = try a.alloc(Vector, column_types.len);
-                for (columns, column_types, readers, structs, f.columns) |*col, t, *r, *st, fill| {
-                    if (st.*) |*sl| {
-                        if (t == .map) {
-                            col.* = try mapVector(a, t, sl.readers, n, d, f.path);
-                        } else {
-                            var k: usize = 0;
-                            col.* = try Vector.init(a, t, n);
-                            _ = try structVector(a, col, sl.shape, sl.readers, &k, n);
-                        }
-                    } else if (r.*) |*cr| {
-                        if (t == .list) {
-                            col.* = try listVector(a, t, try cr.readLists(a, n), 0);
-                        } else {
-                            col.* = try Vector.init(a, t, n);
-                            try cr.read(n, output(col), 0);
-                        }
-                    } else {
-                        // Constants, and file columns the query does not use.
-                        const v: types.Value = switch (fill) {
-                            .constant => |v| v,
-                            .file => .null,
-                        };
-                        col.* = try Vector.initConstant(a, t, v, n);
-                    }
-                }
-                const batch: Batch = .{ .len = n, .columns = columns };
-                // A stop ends the scan before the next row group or file.
-                if (try sink.send(&batch) == .stop) return;
-                for (readers) |*r| if (r.*) |*cr| cr.releaseRetired();
-                for (structs) |*st| if (st.*) |*sl| for (sl.readers) |*cr| cr.releaseRetired();
-                left -= n;
-            }
+            try out.append(gpa, .{ .file = @intCast(fi), .group = @intCast(g) });
         }
     }
+    return out.toOwnedSlice(gpa);
+}
+
+/// Pushes the rows of one row group in batches. `file` is the open file
+/// of `m.file`, or null: then it is opened, and left open for the caller
+/// to close.
+pub fn pushMorsel(
+    gpa: std.mem.Allocator,
+    reader: Reader,
+    source: bound.Parquet,
+    column_types: []const types.SqlType,
+    brotli: ?*parquet.brotli.Dictionary,
+    d: *Diagnostic,
+    sink: Sink,
+    m: Morsel,
+    file: *?fs.File,
+) Error!Flow {
+    const fi: usize = m.file;
+    const g: usize = m.group;
+    const f = source.files[fi];
+    const rows: u64 = @intCast(f.file.row_groups[g].num_rows);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const readers = try gpa.alloc(?parquet.ColumnReader, column_types.len);
+    defer gpa.free(readers);
+    const chunks = try gpa.alloc(?[]u8, column_types.len);
+    defer gpa.free(chunks);
+    // Struct columns: a reader and a chunk per leaf (design D6 of structs).
+    const structs = try gpa.alloc(?StructLeaves, column_types.len);
+    defer gpa.free(structs);
+    if (reader == .io and file.* == null) {
+        file.* = try fs.File.open(reader.io, f.path, d);
+        if (file.*.?.size != f.file.size) return d.fail(.io, "could not read \"{s}\": the file changed while the query ran", .{f.path});
+    }
+    @memset(readers, null);
+    @memset(chunks, null);
+    @memset(structs, null);
+    defer for (readers, chunks, structs) |*r, c, *st| {
+        if (r.*) |*cr| cr.deinit();
+        if (c) |buf| gpa.free(buf);
+        if (st.*) |*sl| sl.deinit(gpa);
+    };
+    for (source.read, readers, chunks, structs, f.columns, 0..) |wanted, *r, *chunk, *st, fill, c| {
+        if (!wanted) continue;
+        const file_column = switch (fill) {
+            .file => |i| i,
+            .constant => continue,
+        };
+        const supported = f.file.columns[file_column].kind.supported;
+        if (supported.fields != null) {
+            st.* = try StructLeaves.open(gpa, f, file.*, reader, fi, g, f.file.columns[file_column].name, supported, brotli, d);
+            continue;
+        }
+        const range = f.file.chunkRange(g, file_column);
+        const bytes: []const u8 = switch (reader) {
+            .io => blk: {
+                const buf = try gpa.alloc(u8, range.len);
+                chunk.* = buf;
+                try file.*.?.readAtOrFail(buf, range.offset, d);
+                break :blk buf;
+            },
+            .memory => |mem| mem[fi][@intCast(range.offset)..][0..range.len],
+        };
+        r.* = try parquet.ColumnReader.init(f.file, file_column, g, bytes, column_types[c], gpa, d);
+        r.*.?.brotli = brotli;
+    }
+    var left = rows;
+    while (left > 0) {
+        _ = arena_state.reset(.retain_capacity);
+        const a = arena_state.allocator();
+        const n: u32 = @intCast(@min(left, vector.batch_size));
+        const columns = try a.alloc(Vector, column_types.len);
+        for (columns, column_types, readers, structs, f.columns) |*col, t, *r, *st, fill| {
+            if (st.*) |*sl| {
+                if (t == .map) {
+                    col.* = try mapVector(a, t, sl.readers, n, d, f.path);
+                } else {
+                    var k: usize = 0;
+                    col.* = try Vector.init(a, t, n);
+                    _ = try structVector(a, col, sl.shape, sl.readers, &k, n);
+                }
+            } else if (r.*) |*cr| {
+                if (t == .list) {
+                    col.* = try listVector(a, t, try cr.readLists(a, n), 0);
+                } else {
+                    col.* = try Vector.init(a, t, n);
+                    try cr.read(n, output(col), 0);
+                }
+            } else {
+                // Constants, and file columns the query does not use.
+                const v: types.Value = switch (fill) {
+                    .constant => |v| v,
+                    .file => .null,
+                };
+                col.* = try Vector.initConstant(a, t, v, n);
+            }
+        }
+        const batch: Batch = .{ .len = n, .columns = columns };
+        if (try sink.send(&batch) == .stop) return .stop;
+        for (readers) |*r| if (r.*) |*cr| cr.releaseRetired();
+        for (structs) |*st| if (st.*) |*sl| for (sl.readers) |*cr| cr.releaseRetired();
+        left -= n;
+    }
+    return .more;
 }
 
 /// What is known of a whole file: its constant columns (`filename`,

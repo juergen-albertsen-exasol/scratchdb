@@ -116,6 +116,9 @@ const SetState = struct {
     /// The rows of groups that are not in the frozen table (design D3 of
     /// aggregation-spills).
     parts: spill.Partitions = .{ .depth = 0 },
+    /// Per group: where its first row was (design D6 of parallel-scans);
+    /// filled only while `Aggregate.position` is set.
+    first: std.ArrayList(u128) = .empty,
 };
 
 /// No group: a row that is no member of the set, or was spilled.
@@ -170,6 +173,115 @@ pub const Aggregate = struct {
     file: ?spill.SpillFile = null,
     /// Partition passes run (tests).
     passes: usize = 0,
+    /// The position of the current batch's first row (morsel, batch,
+    /// row 0) when the aggregation is one thread's part of a parallel
+    /// one: every new group records its row's position in `first`
+    /// (design D6 of parallel-scans).
+    position: ?u128 = null,
+
+    /// Whether per-thread aggregations of `g` can be merged into one
+    /// (design D6 of parallel-scans): no `DISTINCT` call, no call that
+    /// keeps its rows, no extension aggregate.
+    pub fn mergeable(g: *const bound.Aggregation) bool {
+        if (g.mask != null) return false;
+        for (g.aggregates) |*call| {
+            if (call.distinct) return false;
+            switch (call.function) {
+                .string_agg, .percentile_cont, .percentile_disc, .median, .array_agg, .external => return false,
+                .min, .max => if (call.args[0].type.physical() == .list or call.args[0].type.physical() == .@"struct") return false,
+                else => {},
+            }
+        }
+        return true;
+    }
+
+    /// The bytes the aggregation holds.
+    pub fn heldBytes(a: *const Aggregate) usize {
+        return a.counter.bytes;
+    }
+
+    /// Takes the budget, if the aggregation spills and has none yet.
+    pub fn takeBudget(a: *Aggregate) ?usize {
+        if (a.spilling) |*sp| if (a.budget == null) {
+            a.budget = sp.takeBudget();
+        };
+        return a.budget;
+    }
+
+    /// Freezes the tables when they hold more than the budget (design D3
+    /// of aggregation-spills).
+    fn checkFreeze(a: *Aggregate) void {
+        if (!a.frozen) if (a.budget) |budget| if (a.counter.bytes > if (a.merge_groups) budget / 2 else budget) {
+            a.frozen = !a.merge_groups or for (a.sets) |*set| {
+                if (set.groups.count() > 1) break true;
+            } else false;
+        };
+    }
+
+    /// Whether the tables are frozen.
+    pub fn isFrozen(a: *const Aggregate) bool {
+        return a.frozen;
+    }
+
+    /// The groups of set `s` of `from` that `first` records, with where
+    /// each first appeared.
+    pub fn firstSeen(from: *const Aggregate, s: usize) []const u128 {
+        return from.sets[s].first.items;
+    }
+
+    /// Takes over groups `ids` of set `s` of `from`, an aggregation of the
+    /// same plan, in this order (design D6 of parallel-scans): a group it
+    /// does not hold is added, also when frozen; the states combine. Then
+    /// it freezes if it holds more than its budget.
+    pub fn absorb(a: *Aggregate, from: *const Aggregate, s: usize, ids: []const u32) Error!void {
+        const g = a.aggregation;
+        const set = &a.sets[s];
+        const src_set = &from.sets[s];
+        if (set.keys.len == 0) {
+            _ = a.batch_arena.reset(.retain_capacity);
+            const ba = a.batch_arena.allocator();
+            for (g.aggregates, 0..) |call, i| {
+                if (call.function == .grouping) continue;
+                try set.states.combine(ba, i, &src_set.states, &.{0}, &.{0});
+            }
+            return;
+        }
+        const column_types = src_set.groups.column_types;
+        var at: usize = 0;
+        while (at < ids.len) {
+            _ = a.batch_arena.reset(.retain_capacity);
+            const ba = a.batch_arena.allocator();
+            const src = ids[at..@min(ids.len, at + vector.batch_size)];
+            at += src.len;
+            const m: u32 = @intCast(src.len);
+            const keys = try ba.alloc(Vector, column_types.len);
+            for (keys, column_types, 0..) |*col, t, c| {
+                col.* = try Vector.init(ba, t, m);
+                for (src, 0..) |sid, j| {
+                    const r = src_set.groups.row(sid);
+                    try col.set(ba, @intCast(j), r.columns[c].get(r.row));
+                }
+            }
+            const dst = try ba.alloc(u32, m);
+            const sel = try ba.alloc(u16, m);
+            var added: u32 = 0;
+            for (dst, 0..) |*d, j| {
+                const found = try set.groups.findOrInsert(keys, @intCast(j));
+                d.* = found.id;
+                if (found.new) {
+                    sel[added] = @intCast(j);
+                    added += 1;
+                }
+            }
+            try set.groups.commit(keys, sel[0..added]);
+            try set.states.grow(ba, set.groups.count());
+            for (g.aggregates, 0..) |call, i| {
+                if (call.function == .grouping) continue;
+                try set.states.combine(ba, i, &src_set.states, src, dst);
+            }
+        }
+        a.checkFreeze();
+    }
 
     pub fn init(gpa: std.mem.Allocator, g: *const bound.Aggregation, filter: ?*const bound.Expr, text: []const u8, d: *Diagnostic, subqueries: ?eval_mod.Subqueries) Error!Aggregate {
         const counter = try gpa.create(spill.Counter);
@@ -280,6 +392,7 @@ pub const Aggregate = struct {
             set.groups.deinit();
             a.gpa.free(set.keys);
             set.parts.deinit(a.backing);
+            set.first.deinit(a.gpa);
         }
         a.gpa.free(a.sets);
         for (a.row_types) |rt| a.gpa.free(rt);
@@ -349,11 +462,7 @@ pub const Aggregate = struct {
         }
         // In merge mode the held groups stay while partitions are drained,
         // so they get half the budget, each pass the other half.
-        if (!a.frozen) if (a.budget) |budget| if (a.counter.bytes > if (a.merge_groups) budget / 2 else budget) {
-            a.frozen = !a.merge_groups or for (a.sets) |*set| {
-                if (set.groups.count() > 1) break true;
-            } else false;
-        };
+        a.checkFreeze();
         // Hash aggregation needs all of its input.
         return .more;
     }
@@ -400,6 +509,7 @@ pub const Aggregate = struct {
             }
             try set.groups.commit(set_keys, sel[0..added]);
             try set.states.grow(ba, set.groups.count());
+            if (a.position) |base| for (sel[0..added]) |r| try set.first.append(a.gpa, base | r);
         }
         const update_count: u32 = if (update) |u| @intCast(u.len) else n;
         if (update_count > 0) {

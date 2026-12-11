@@ -296,10 +296,19 @@ pub fn build(b: *std.Build) void {
     slt_run.setCwd(b.path("."));
     slt_run.addArg("--extension-dir");
     slt_run.addDirectoryArg(test_extensions);
-    slt_run.addArg("tests/slt");
+    slt_run.addArgs(&.{ "--threads", "1", "tests/slt" });
     slt_run.addPassthruArgs();
-    const slt_step = b.step("slt", "Run SQL logic tests (tests/slt), optionally filtered by path after --");
+    const slt_step = b.step("slt", "Run SQL logic tests (tests/slt) at 1 and at 4 threads, optionally filtered by path after --");
     slt_step.dependOn(&slt_run.step);
+    // Once more on 4 threads, with a morsel per table segment, so small
+    // test tables take the parallel paths (design D3 of parallel-scans).
+    const slt_parallel = b.addRunArtifact(slt_exe);
+    slt_parallel.setCwd(b.path("."));
+    slt_parallel.addArg("--extension-dir");
+    slt_parallel.addDirectoryArg(test_extensions);
+    slt_parallel.addArgs(&.{ "--threads", "4", "--morsel-rows", "2048", "tests/slt" });
+    slt_parallel.addPassthruArgs();
+    slt_step.dependOn(&slt_parallel.step);
 
     // zig build bench: kernel benchmark; pass -Doptimize to compare modes.
     const bench_exe = b.addExecutable(.{

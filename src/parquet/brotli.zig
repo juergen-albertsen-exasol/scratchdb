@@ -37,25 +37,32 @@ const embedded_dictionary = @embedFile("brotli_dictionary.bin.br");
 /// it. Not shared between threads (scans run on one thread today).
 pub const Dictionary = struct {
     gpa: Allocator,
-    words: ?[]u8 = null,
+    /// The unpacked words; published once, so threads of a parallel
+    /// scan may read pages at the same time (design D8 of
+    /// parallel-scans).
+    words: std.atomic.Value(?[*]u8) = .init(null),
 
     pub fn init(gpa: Allocator) Dictionary {
         return .{ .gpa = gpa };
     }
 
     pub fn deinit(self: *Dictionary) void {
-        if (self.words) |w| self.gpa.free(w);
-        self.words = null;
+        if (self.words.load(.acquire)) |w| self.gpa.free(w[0..dictionary_len]);
+        self.words.store(null, .release);
     }
 
-    /// The dictionary's bytes, unpacking them the first time.
+    /// The dictionary's bytes, unpacking them the first time. Threads that
+    /// race unpack a copy each; the first one published stays.
     pub fn get(self: *Dictionary) Error![]const u8 {
-        if (self.words) |w| return w;
+        if (self.words.load(.acquire)) |w| return w[0..dictionary_len];
         const words = try self.gpa.alloc(u8, dictionary_len);
         errdefer self.gpa.free(words);
         // Decoded without a dictionary: a reference to one is corrupt.
         try decode(self.gpa, words, embedded_dictionary, null);
-        self.words = words;
+        if (self.words.cmpxchgStrong(null, words.ptr, .acq_rel, .acquire)) |won| {
+            self.gpa.free(words);
+            return won.?[0..dictionary_len];
+        }
         return words;
     }
 };

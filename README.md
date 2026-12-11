@@ -540,9 +540,19 @@ scratchdb> SHOW ALL;
 | max_temp_directory_size | 90% of available disk space | default      |
 | memory_limit            | 38.4 GiB                    | default      |
 | temp_directory          | /var/lib/sdb/tmp            | default      |
+| threads                 | 12                          | default      |
 | TimeZone                | Asia/Tokyo                  | SET          |
 +-------------------------+-----------------------------+--------------+
 ```
+
+Queries use every core: scans of Parquet files and tables, filters,
+projections and `GROUP BY` run on as many threads as the setting
+`threads` says (default: the number of cores; `SET threads = 4` for the
+session, `SET GLOBAL threads = 4` for every session). Results are the
+same at any number of threads: rows without `ORDER BY` keep the order of
+their source, groups the order in which they first appear, and an error
+is the one a single thread would report. Only `DOUBLE` sums and averages
+may differ in their last digits.
 
 `memory_limit` bounds the memory the database holds: table data, running
 statements and their results. It defaults to 80% of the machine's

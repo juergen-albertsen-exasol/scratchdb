@@ -1,0 +1,91 @@
+# spec: openspec/specs/sql-admin/spec.md — Threads setting, Listing settings
+
+# Scenario: Default
+query ?
+SELECT CAST(current_setting('threads') AS INTEGER) >= 1
+----
+true
+
+# Scenario: The threads row
+query TT
+SELECT scope, source FROM information_schema.settings WHERE name = 'threads'
+----
+session default
+
+# Scenario: Set for the session and globally
+session a
+statement ok
+SET GLOBAL threads = 3
+
+session a
+statement ok
+SET threads = '2'
+
+session b
+query TT
+SHOW threads
+----
+threads 3
+
+session a
+query TT
+SHOW threads
+----
+threads 2
+
+session a
+statement ok
+RESET threads
+
+session a
+query TT
+SHOW threads
+----
+threads 3
+
+session a
+query TT
+SELECT value, source FROM information_schema.settings WHERE name = 'threads'
+----
+3 SET GLOBAL
+
+session a
+statement ok
+RESET GLOBAL threads
+
+# Scenario: Invalid values
+statement error Error \[type\]: .*threads
+SET threads = 0
+
+statement error Error \[type\]: .*threads
+SET threads = 1025
+
+statement error Error \[type\]: .*threads
+SET threads = 'many'
+
+statement error Error \[type\]: .*threads
+SET threads = '2.5'
+
+statement error Error \[type\]: .*threads
+SET threads = -1
+
+statement ok
+SET threads = ' 4 '
+
+query TT
+SHOW threads
+----
+threads 4
+
+query T
+SELECT current_setting('THREADS')
+----
+4
+
+statement ok
+SET threads = 1024
+
+query TT
+SHOW threads
+----
+threads 1024

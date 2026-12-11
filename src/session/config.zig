@@ -102,10 +102,10 @@ pub fn apply(a: std.mem.Allocator, parsing: settings.Parsing, shown: []const u8,
                 };
                 loaded.values.put(s, v);
             },
-            .time_zone, .checkpoint_threshold, .memory_limit, .max_temp_directory_size => {
+            .time_zone, .checkpoint_threshold, .memory_limit, .max_temp_directory_size, .threads => {
                 const value_text: []const u8 = switch (e.value) {
                     .string => |t| t,
-                    .integer => |n| if (s.isSize()) try std.fmt.allocPrint(a, "{d}", .{n}) else return notString(s, shown, e.line, d),
+                    .integer => |n| if (s.isSize() or s == .threads) try std.fmt.allocPrint(a, "{d}", .{n}) else return notString(s, shown, e.line, d),
                     else => return notString(s, shown, e.line, d),
                 };
                 const v = settings.parseText(parsing, s, value_text, d) catch |err| {

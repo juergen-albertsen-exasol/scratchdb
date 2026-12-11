@@ -1,7 +1,11 @@
 # spec: openspec/specs/parquet-reader/spec.md — LIMIT stops reading
 #
 # The second row group of pruning.parquet (n 1000 to 1999) is garbage: a
-# query that reads it fails.
+# query that reads it fails. Each query runs at 1 and at 4 threads (zig
+# build slt runs the file at both; the second run sets it here).
+
+statement ok
+SET threads = 4
 
 # Scenario: LIMIT stops before a broken row group
 query I

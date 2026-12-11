@@ -1,0 +1,198 @@
+# spec: openspec/specs/query-execution/spec.md — Parallel execution
+#
+# `zig build slt` runs this file at 1 and at 4 threads (morsels of one
+# table segment); the records also set `threads` themselves.
+
+statement ok
+CREATE TABLE t AS SELECT generate_series AS x FROM generate_series(1, 300000)
+
+# Scenario: Rows keep their order
+statement ok
+SET threads = 1
+
+query I
+SELECT x FROM t WHERE x % 50000 = 7
+----
+7
+50007
+100007
+150007
+200007
+250007
+
+query I
+SELECT x FROM t WHERE x % 3 = 0 LIMIT 3 OFFSET 50000
+----
+150003
+150006
+150009
+
+statement ok
+SET threads = 4
+
+query I
+SELECT x FROM t WHERE x % 50000 = 7
+----
+7
+50007
+100007
+150007
+200007
+250007
+
+query I
+SELECT x FROM t WHERE x % 3 = 0 LIMIT 3 OFFSET 50000
+----
+150003
+150006
+150009
+
+# Every row, in order, through a projection.
+query IR
+SELECT count(*), sum(CASE WHEN p = x - 1 THEN 1 ELSE 0 END) FROM (SELECT x, lag(x) OVER () AS p FROM (SELECT x * 1 AS x FROM t) AS s) AS w
+----
+300000 299999
+
+# Scenario: Groups in order of first appearance
+statement ok
+SET threads = 1
+
+query IIRII
+SELECT x % 5 AS k, count(*), sum(x), min(x), max(x) FROM t GROUP BY k
+----
+1 60000 8999910000 1 299996
+2 60000 8999970000 2 299997
+3 60000 9000030000 3 299998
+4 60000 9000090000 4 299999
+0 60000 9000150000 5 300000
+
+statement ok
+SET threads = 4
+
+query IIRII
+SELECT x % 5 AS k, count(*), sum(x), min(x), max(x) FROM t GROUP BY k
+----
+1 60000 8999910000 1 299996
+2 60000 8999970000 2 299997
+3 60000 9000030000 3 299998
+4 60000 9000090000 4 299999
+0 60000 9000150000 5 300000
+
+# Many groups, first appearing in every morsel.
+query IIR
+SELECT k, c, s FROM (SELECT (x * 7919) % 100003 AS k, count(*) AS c, sum(x) AS s FROM t GROUP BY k) AS g LIMIT 4
+----
+7919 3 300012
+15838 3 300015
+23757 3 300018
+31676 3 300021
+
+query IR
+SELECT count(*), sum(c) FROM (SELECT x % 100003 AS k, count(*) AS c FROM t GROUP BY k) AS g
+----
+100003 300000
+
+# Grouping sets, HAVING and an empty set.
+query III
+SELECT x % 2 AS a, x % 3 AS b, count(*) FROM t GROUP BY ROLLUP (a, b) HAVING count(*) > 50000
+----
+1 NULL 150000
+0 NULL 150000
+NULL NULL 300000
+
+# Scenario: Aggregates over a whole table
+query IIRT
+SELECT count(*), count(DISTINCT x % 7), sum(x), string_agg(CAST(x AS VARCHAR), ',') FILTER (WHERE x <= 3 OR x > 299998) FROM t
+----
+300000 7 45000150000 1,2,3,299999,300000
+
+query IIII??
+SELECT count(*), count(x), min(x), max(x), bool_and(x > 0), bool_or(x > 299999) FROM t
+----
+300000 300000 1 300000 true true
+
+query IRR
+SELECT count(*), sum(x), avg(x) FROM t WHERE x > 1000000
+----
+0 NULL NULL
+
+# Scenario: Parallel reads of Parquet files
+query IRI
+SELECT count(*), sum(n), count(s) FROM 'testdata/many_rows.parquet'
+----
+5000 12497500 4285
+
+query I
+SELECT n FROM 'testdata/many_rows.parquet' WHERE n % 1000 = 999
+----
+999
+1999
+2999
+3999
+4999
+
+# Scenario: Through views and derived tables
+statement ok
+CREATE VIEW v AS SELECT x, x % 10 AS d FROM t WHERE x > 100
+
+query II
+SELECT d, count(*) FROM (SELECT d FROM v WHERE d < 3) AS s GROUP BY d
+----
+1 29990
+2 29990
+0 29990
+
+query I
+WITH c AS (SELECT x * 2 AS y FROM t WHERE x % 100000 = 1) SELECT y FROM c
+----
+2
+200002
+400002
+
+# Scenario: The error of the first failing row
+statement error Error \[execution\]: .*division by zero
+SELECT CASE WHEN n < 3000 THEN 1 / (n - 5) ELSE CAST(s AS INTEGER) END FROM 'testdata/many_rows.parquet'
+
+statement error Error \[execution\]: .*division by zero
+SELECT sum(CASE WHEN n < 3000 THEN 1 / (n - 5) ELSE CAST(s AS INTEGER) END) FROM 'testdata/many_rows.parquet' GROUP BY n % 3
+
+statement error Error \[execution\]: .*division by zero
+SELECT CASE WHEN x < 290000 THEN 1 / (x - 2000) ELSE CAST(CAST(x AS VARCHAR) || 'z' AS INTEGER) END FROM t
+
+# Scenario: Floating-point sums
+statement ok
+SET threads = 1
+
+query RR
+SELECT round(sum(x / 7.0::DOUBLE), 3), round(avg(x * 0.5::DOUBLE), 3) FROM t
+----
+6428592857.143 75000.25
+
+statement ok
+SET threads = 4
+
+query RR
+SELECT round(sum(x / 7.0::DOUBLE), 3), round(avg(x * 0.5::DOUBLE), 3) FROM t
+----
+6428592857.143 75000.25
+
+# Subqueries keep the level on one thread; results are the same.
+query I
+SELECT count(*) FROM t WHERE x > (SELECT 299990)
+----
+10
+
+# Scenario: Spilling aggregation on several threads
+statement ok
+CREATE TABLE u AS SELECT generate_series AS x FROM generate_series(1, 200000)
+
+statement ok
+SET GLOBAL memory_limit = '24MiB'
+
+query IRII
+SELECT count(*), sum(c), min(c), max(c) FROM (SELECT x, count(*) AS c FROM u GROUP BY x) AS g
+----
+200000 200000 1 1
+
+statement ok
+RESET GLOBAL memory_limit
