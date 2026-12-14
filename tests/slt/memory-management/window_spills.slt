@@ -54,3 +54,21 @@ RESET GLOBAL temp_directory
 
 statement ok
 RESET GLOBAL memory_limit
+
+# Scenario: Windows spill on several threads
+statement ok
+CREATE TABLE u AS SELECT generate_series AS x FROM generate_series(1, 200000)
+
+statement ok
+SET threads = 4
+
+statement ok
+SET GLOBAL memory_limit = '24MiB'
+
+query IRR
+SELECT count(*), sum(r), sum(s) FROM (SELECT row_number() OVER (PARTITION BY x % 10000 ORDER BY x) AS r, sum(x) OVER (PARTITION BY x % 10000) AS s FROM u)
+----
+200000 2100000 400002000000
+
+statement ok
+RESET GLOBAL memory_limit

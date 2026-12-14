@@ -25,8 +25,19 @@
 //! Order: per key, NULLs first or last as the key says (independent of the
 //! direction), then the order `<` uses (numbers numerically, NaN above
 //! every number and equal to NaN, -0.0 equal to 0.0, strings by byte,
-//! `false < true`), reversed for `DESC`. Rows equal in every key come in no
-//! particular order.
+//! `false < true`), reversed for `DESC`. Rows equal in every key come in
+//! the order of their *positions* (design D1 of parallel-sort-and-window):
+//! the order is total. In memory a chunk keeps the position of its first
+//! row (`Pos.base`, the row added), or one per row after a compaction; a
+//! spilled run holds them as a hidden `BIGINT` column after the sort's
+//! columns, with an ascending key after the query's keys. On one thread a
+//! position counts the rows pushed; a parallel region sets `position`
+//! before each push to `(morsel << 40) | (batch << 16)`.
+//!
+//! In a parallel region (design D3) every thread has a sort of its own,
+//! which writes its spilled runs into the level's sort's file (`host`);
+//! when the region ends, the level's sort `adopt`s the threads' rows. With
+//! `workers`, `finish` and spills sort on several threads (design D4).
 //!
 //! Memory: from the allocator given to `init` (the session's accounting
 //! allocator), held until `deinit`; temporary files are closed (and so
@@ -38,6 +49,7 @@ const vector = @import("vector.zig");
 const eval = @import("eval.zig");
 const encoding = @import("encoding.zig");
 const spill_mod = @import("spill.zig");
+const workers_mod = @import("workers.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Sink = vector.Sink;
@@ -50,6 +62,13 @@ pub const Error = error{ Sql, OutOfMemory };
 
 /// A stored row: chunk and row within it.
 const Ref = struct { chunk: u32, row: u32 };
+
+/// The positions of a chunk's rows (design D1 of parallel-sort-and-window):
+/// the first row's, the others following; or one per row.
+const Pos = union(enum) { base: u64, rows: []const u64 };
+
+/// Runs threads' sorts wrote into their host's file (tests).
+pub var test_host_runs: std.atomic.Value(usize) = .init(0);
 
 /// The smallest budget of a spilling sort.
 pub const min_budget: usize = 1 << 20;
@@ -74,23 +93,46 @@ const Run = struct {
     largest: u64,
 };
 
+/// The level's sort that a thread's sort writes its runs into, and the
+/// lock that guards it (design D3 of parallel-sort-and-window).
+pub const Host = struct {
+    sort: *Sort,
+    io: std.Io,
+    mutex: *std.Io.Mutex,
+};
+
 pub const Sort = struct {
     gpa: std.mem.Allocator,
-    /// Types of all columns, hidden keys included.
+    /// Types of all columns, hidden keys included, then the position
+    /// (owned).
     column_types: []const SqlType,
+    /// The query's keys, then the position's (owned).
     keys: []const bound.SortKey,
     /// The leading columns `finish` emits.
     visible: usize,
     /// For top-N: the number of rows to keep. Null keeps every row.
     keep: ?u64,
     storage: std.heap.ArenaAllocator,
-    /// Copies of the pushed batches (allocated in `storage`).
+    /// Copies of the pushed batches (allocated in `storage`), without
+    /// the position column.
     chunks: std.ArrayList([]Vector) = .empty,
+    /// Per chunk: its rows' positions.
+    positions: std.ArrayList(Pos) = .empty,
     /// Every stored row (full sort, or top-N after a spill), or the heap
     /// (top-N).
     refs: std.ArrayList(Ref) = .empty,
     /// Rows in `chunks`, live or dead.
     stored: usize = 0,
+    /// The position of the next pushed batch's first row.
+    position: u64 = 0,
+    /// Rows came from a spill or from other sorts: never a heap again.
+    collected: bool = false,
+    /// Storage taken over from other sorts (`adopt`).
+    adopted: std.ArrayList(std.heap.ArenaAllocator) = .empty,
+    /// Sorts refs on several threads (design D4); null: on this one.
+    workers: ?workers_mod.Workers = null,
+    /// A thread's sort: runs go into the host's file.
+    host: ?*const Host = null,
     /// Null: the sort never spills.
     spilling: ?Spilling = null,
     /// The bytes the held rows may take before they spill; set at the
@@ -113,12 +155,34 @@ pub const Sort = struct {
     spill_buffer: []u8 = &.{},
     spill_out: ?Builder = null,
 
-    pub fn init(gpa: std.mem.Allocator, column_types: []const SqlType, keys: []const bound.SortKey, visible: usize, keep: ?u64) Sort {
-        return .{ .gpa = gpa, .column_types = column_types, .keys = keys, .visible = visible, .keep = keep, .storage = .init(gpa) };
+    pub fn init(gpa: std.mem.Allocator, column_types: []const SqlType, keys: []const bound.SortKey, visible: usize, keep: ?u64) error{OutOfMemory}!Sort {
+        const all_types = try gpa.alloc(SqlType, column_types.len + 1);
+        errdefer gpa.free(all_types);
+        @memcpy(all_types[0..column_types.len], column_types);
+        all_types[column_types.len] = .bigint;
+        const all_keys = try gpa.alloc(bound.SortKey, keys.len + 1);
+        @memcpy(all_keys[0..keys.len], keys);
+        all_keys[keys.len] = .{ .column = @intCast(column_types.len), .descending = false, .nulls_first = false };
+        return .{ .gpa = gpa, .column_types = all_types, .keys = all_keys, .visible = visible, .keep = keep, .storage = .init(gpa) };
+    }
+
+    /// The column types without the position.
+    pub fn inputTypes(s: *const Sort) []const SqlType {
+        return s.column_types[0 .. s.column_types.len - 1];
+    }
+
+    /// The query's keys.
+    pub fn inputKeys(s: *const Sort) []const bound.SortKey {
+        return s.keys[0 .. s.keys.len - 1];
     }
 
     pub fn deinit(s: *Sort) void {
+        s.gpa.free(s.column_types);
+        s.gpa.free(s.keys);
+        for (s.adopted.items) |*a| a.deinit();
+        s.adopted.deinit(s.gpa);
         s.chunks.deinit(s.gpa);
+        s.positions.deinit(s.gpa);
         s.refs.deinit(s.gpa);
         s.storage.deinit();
         s.runs.deinit(s.gpa);
@@ -145,21 +209,29 @@ pub const Sort = struct {
 
     /// Whether the rows are kept in a heap (top-N, nothing spilled yet).
     fn heapMode(s: *const Sort) bool {
-        return s.keep != null and s.runs.items.len == 0;
+        return s.keep != null and !s.collected and s.runs.items.len == 0;
+    }
+
+    /// Takes the budget (half of what the gauge says, at least
+    /// `min_budget`) and what spills write with, if not done yet; null
+    /// when the sort does not spill.
+    pub fn takeBudget(s: *Sort) error{OutOfMemory}!?usize {
+        const sp = s.spilling orelse return null;
+        if (s.budget == null) s.budget = sp.budget orelse @max(sp.spill.gauge.available(sp.spill.gauge.ctx) / 2, min_budget);
+        if (s.spill_out == null) try s.reserve();
+        return s.budget;
     }
 
     fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
         const s: *Sort = @ptrCast(@alignCast(ctx));
         if (batch.len == 0 or s.keep == 0) return .more;
-        if (s.spilling) |sp| if (s.budget == null) {
-            s.budget = sp.budget orelse @max(sp.spill.gauge.available(sp.spill.gauge.ctx) / 2, min_budget);
-            try s.reserve();
-        };
+        _ = try s.takeBudget();
         s.add(batch) catch |err| {
             // Refused for the limit: spill, then copy the batch again, once.
             try s.spillOr(err);
             try s.add(batch);
         };
+        s.position += batch.len;
         if (s.heapMode() and s.stored > vector.batch_size and s.stored - s.refs.items.len > s.refs.items.len) {
             s.compact() catch |err| try s.spillOr(err);
         }
@@ -171,8 +243,11 @@ pub const Sort = struct {
     /// batch is taken.
     fn add(s: *Sort, batch: *const Batch) error{OutOfMemory}!void {
         const chunk: u32 = @intCast(s.chunks.items.len);
-        const copy = try copyRows(s.storage.allocator(), s.column_types, batch.columns, batch.len, null);
-        try s.chunks.append(s.gpa, copy);
+        const copy = try copyRows(s.storage.allocator(), s.inputTypes(), batch.columns[0..s.inputTypes().len], batch.len, null);
+        try s.chunks.ensureUnusedCapacity(s.gpa, 1);
+        try s.positions.ensureUnusedCapacity(s.gpa, 1);
+        s.chunks.appendAssumeCapacity(copy);
+        s.positions.appendAssumeCapacity(.{ .base = s.position });
         s.stored += batch.len;
         if (s.keep) |keep| if (s.heapMode()) {
             try s.refs.ensureUnusedCapacity(s.gpa, @intCast(@min(batch.len, keep -| s.refs.items.len)));
@@ -196,7 +271,34 @@ pub const Sort = struct {
 
     /// The bytes the held rows take.
     fn held(s: *const Sort) usize {
-        return s.storage.queryCapacity() + s.refs.capacity * @sizeOf(Ref) + s.chunks.capacity * @sizeOf([]Vector);
+        var n = s.storage.queryCapacity() + s.refs.capacity * @sizeOf(Ref) + s.chunks.capacity * (@sizeOf([]Vector) + @sizeOf(Pos));
+        for (s.adopted.items) |*a| n += a.queryCapacity();
+        return n;
+    }
+
+    /// Takes over the rows of `p`, a thread's sort whose runs went into
+    /// this one's file (design D3); `p` is left empty.
+    pub fn adopt(s: *Sort, p: *Sort) error{OutOfMemory}!void {
+        if (p.refs.items.len == 0) return;
+        // Room first, so that nothing below fails half way.
+        try s.chunks.ensureUnusedCapacity(s.gpa, p.chunks.items.len);
+        try s.positions.ensureUnusedCapacity(s.gpa, p.positions.items.len);
+        try s.refs.ensureUnusedCapacity(s.gpa, p.refs.items.len);
+        try s.adopted.ensureUnusedCapacity(s.gpa, p.adopted.items.len + 1);
+        const base: u32 = @intCast(s.chunks.items.len);
+        s.chunks.appendSliceAssumeCapacity(p.chunks.items);
+        s.positions.appendSliceAssumeCapacity(p.positions.items);
+        for (p.refs.items) |r| s.refs.appendAssumeCapacity(.{ .chunk = base + r.chunk, .row = r.row });
+        s.adopted.appendAssumeCapacity(p.storage);
+        s.adopted.appendSliceAssumeCapacity(p.adopted.items);
+        p.storage = .init(p.gpa);
+        p.adopted.clearRetainingCapacity();
+        p.chunks.clearRetainingCapacity();
+        p.positions.clearRetainingCapacity();
+        p.refs.clearRetainingCapacity();
+        s.stored += p.stored;
+        p.stored = 0;
+        s.collected = true;
     }
 
     /// Top-N: keeps `r` if it is among the `keep` smallest rows so far.
@@ -234,13 +336,17 @@ pub const Sort = struct {
         var fresh = std.heap.ArenaAllocator.init(s.gpa);
         errdefer fresh.deinit();
         const live = s.refs.items;
-        const columns = try fresh.allocator().alloc(Vector, s.column_types.len);
-        for (columns, s.column_types, 0..) |*col, t, c| {
+        const columns = try fresh.allocator().alloc(Vector, s.inputTypes().len);
+        for (columns, s.inputTypes(), 0..) |*col, t, c| {
             col.* = try Vector.init(fresh.allocator(), t, @intCast(live.len));
             for (live, 0..) |r, i| try col.set(fresh.allocator(), @intCast(i), s.chunks.items[r.chunk][c].get(r.row));
         }
+        const rows = try fresh.allocator().alloc(u64, live.len);
+        for (rows, live) |*p, r| p.* = s.positionOf(r);
         s.chunks.clearRetainingCapacity();
+        s.positions.clearRetainingCapacity();
         try s.chunks.append(s.gpa, columns);
+        try s.positions.append(s.gpa, .{ .rows = rows });
         for (live, 0..) |*r, i| r.* = .{ .chunk = 0, .row = @intCast(i) };
         s.stored = live.len;
         s.storage.deinit();
@@ -249,56 +355,79 @@ pub const Sort = struct {
 
     /// The held rows, sorted, cut to `keep`.
     fn sortedRefs(s: *Sort) []const Ref {
-        std.sort.pdq(Ref, s.refs.items, s, lessThan);
+        const ctx: *const Sort = s;
+        if (s.workers) |wk| {
+            // A refused buffer is no failure: it sorted on this thread.
+            if (wk.sort(s.gpa, Ref, s.refs.items, ctx, lessThan)) if (s.spilling) |sp| {
+                _ = sp.spill.gauge.refused(sp.spill.gauge.ctx);
+            };
+        } else std.sort.pdq(Ref, s.refs.items, ctx, lessThan);
         const n = if (s.keep) |k| @min(s.refs.items.len, k) else s.refs.items.len;
         return s.refs.items[0..n];
     }
 
-    /// The temporary file `i`, created on first use.
-    fn file(s: *Sort, i: u1) Error!*TempFile {
+    /// The temporary file `i`, created on first use; failures go to `d`.
+    fn file(s: *Sort, i: u1, d: *Diagnostic) Error!*TempFile {
         if (s.files[i] == null) {
             const sp = &s.spilling.?;
-            s.files[i] = try TempFile.open(sp.io, sp.spill, sp.d);
+            s.files[i] = try TempFile.open(sp.io, sp.spill, d);
         }
         return &s.files[i].?;
     }
 
-    /// Writes the held rows as a run and frees them.
+    /// Writes the held rows as a run (into the host's file, under its
+    /// lock, for a thread's sort) and frees them.
     fn spillRun(s: *Sort) Error!void {
         const refs = s.sortedRefs();
-        const f = try s.file(s.current);
-        var w = RunWriter.over(s, f, s.end, s.spill_buffer);
-        const out = &s.spill_out.?;
+        if (s.host) |h| {
+            h.mutex.lockUncancelable(h.io);
+            defer h.mutex.unlock(h.io);
+            try h.sort.writeRun(s, refs);
+            _ = test_host_runs.fetchAdd(1, .monotonic);
+        } else try s.writeRun(s, refs);
+        s.spills += 1;
+        s.collected = true;
+        // Everything is freed: the refs take a third of a row of one
+        // BIGINT, and the merge after the last run needs the memory.
+        s.refs.clearAndFree(s.gpa);
+        s.chunks.clearAndFree(s.gpa);
+        s.positions.clearAndFree(s.gpa);
+        s.stored = 0;
+        _ = s.storage.reset(.free_all);
+        for (s.adopted.items) |*a| a.deinit();
+        s.adopted.clearAndFree(s.gpa);
+    }
+
+    /// Writes rows `refs` of `from` as a run at the end of this sort's
+    /// current file; failures go to `from`'s diagnostic.
+    fn writeRun(s: *Sort, from: *Sort, refs: []const Ref) Error!void {
+        const d = from.spilling.?.d;
+        const f = try s.file(s.current, d);
+        var w = RunWriter.over(from, f, s.end, from.spill_buffer);
+        const out = &from.spill_out.?;
         defer out.reset();
         for (refs) |r| {
-            try out.add(s.chunks.items[r.chunk], r.row);
+            try out.addPositioned(from.chunks.items[r.chunk], r.row, from.positionOf(r));
             if (out.len == vector.batch_size) try w.chunk(out);
         }
         if (out.len > 0) try w.chunk(out);
         const run = try w.finish();
         try s.runs.append(s.gpa, run);
         s.end = run.offset + run.bytes;
-        try f.grow(s.end, s.spilling.?.d);
-        s.spills += 1;
-        // Everything is freed: the refs take a third of a row of one
-        // BIGINT, and the merge after the last run needs the memory.
-        s.refs.clearAndFree(s.gpa);
-        s.chunks.clearAndFree(s.gpa);
-        s.stored = 0;
-        _ = s.storage.reset(.free_all);
+        try f.grow(s.end, d);
     }
 
     /// Orders the rows and pushes them downstream; stops when it says so.
     pub fn finish(s: *Sort, downstream: Sink) Error!void {
         if (s.runs.items.len > 0) return s.mergeRuns(downstream);
-        std.sort.pdq(Ref, s.refs.items, s, lessThan);
+        const sorted = s.sortedRefs();
         var arena_state = std.heap.ArenaAllocator.init(s.gpa);
         defer arena_state.deinit();
         var start: usize = 0;
-        while (start < s.refs.items.len) {
+        while (start < sorted.len) {
             _ = arena_state.reset(.retain_capacity);
             const a = arena_state.allocator();
-            const refs = s.refs.items[start..@min(s.refs.items.len, start + vector.batch_size)];
+            const refs = sorted[start..@min(sorted.len, start + vector.batch_size)];
             const n: u32 = @intCast(refs.len);
             const columns = try a.alloc(Vector, s.visible);
             for (columns, s.column_types[0..s.visible], 0..) |*col, t, c| {
@@ -348,7 +477,7 @@ pub const Sort = struct {
     /// then empties the file they were in.
     fn mergePass(s: *Sort, fan_in: usize) Error!void {
         const to: u1 = 1 - s.current;
-        const f = try s.file(to);
+        const f = try s.file(to, s.spilling.?.d);
         var merged: std.ArrayList(Run) = .empty;
         defer merged.deinit(s.gpa);
         var end: u64 = 0;
@@ -388,7 +517,17 @@ pub const Sort = struct {
     }
 
     fn order(s: *const Sort, x: Ref, y: Ref) std.math.Order {
-        return orderRows(s.keys, s.chunks.items[x.chunk], x.row, s.chunks.items[y.chunk], y.row);
+        const ord = orderRows(s.inputKeys(), s.chunks.items[x.chunk], x.row, s.chunks.items[y.chunk], y.row);
+        if (ord != .eq) return ord;
+        return std.math.order(s.positionOf(x), s.positionOf(y));
+    }
+
+    /// The position of a held row.
+    fn positionOf(s: *const Sort, r: Ref) u64 {
+        return switch (s.positions.items[r.chunk]) {
+            .base => |b| b + r.row,
+            .rows => |rows| rows[r.row],
+        };
     }
 };
 
@@ -434,6 +573,21 @@ const Builder = struct {
             for (b.columns, b.column_types) |*col, t| col.* = try Vector.init(a, t, vector.batch_size);
         }
         for (b.columns, from[0..b.columns.len]) |*col, *src| try col.set(a, b.len, src.get(row));
+        b.len += 1;
+    }
+
+    /// Appends row `row` of `from`, held columns without the position,
+    /// then `position` as the last column.
+    fn addPositioned(b: *Builder, from: []const Vector, row: u32, position: u64) error{OutOfMemory}!void {
+        const a = b.arena.allocator();
+        if (b.len == 0) {
+            b.columns = try a.alloc(Vector, b.column_types.len);
+            for (b.columns, b.column_types) |*col, t| col.* = try Vector.init(a, t, vector.batch_size);
+        }
+        const n = b.columns.len - 1;
+        for (b.columns[0..n], from[0..n]) |*col, *src| try col.set(a, b.len, src.get(row));
+        b.columns[n].data.i64[b.len] = @intCast(position);
+        b.columns[n].setValid(b.len, true);
         b.len += 1;
     }
 
@@ -780,7 +934,7 @@ test "full sort over several batches: every type, both directions, NULL placemen
                     .{ .column = @intCast(c), .descending = descending, .nulls_first = nulls_first },
                     .{ .column = 0, .descending = !descending, .nulls_first = !nulls_first },
                 };
-                var s = Sort.init(testing.allocator, &test_types, &keys, test_types.len, null);
+                var s = try Sort.init(testing.allocator, &test_types, &keys, test_types.len, null);
                 defer s.deinit();
                 try feed(a, &s, c, rows);
                 var out: Collect = .{ .a = a };
@@ -800,7 +954,7 @@ test "hidden columns are dropped and stop is honored" {
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const keys = [_]bound.SortKey{.{ .column = 6, .descending = false, .nulls_first = false }};
-    var s = Sort.init(testing.allocator, &test_types, &keys, 2, null);
+    var s = try Sort.init(testing.allocator, &test_types, &keys, 2, null);
     defer s.deinit();
     try feed(a, &s, 99, 2 * vector.batch_size + 1);
     var out: Collect = .{ .a = a, .stop_after = 1 };
@@ -815,7 +969,7 @@ test "the output width: hidden keys dropped, or kept in sorted order for DISTINC
     const a = arena_state.allocator();
     const keys = [_]bound.SortKey{.{ .column = 6, .descending = true, .nulls_first = false }};
     for ([_]usize{ 2, test_types.len }) |width| {
-        var s = Sort.init(testing.allocator, &test_types, &keys, width, null);
+        var s = try Sort.init(testing.allocator, &test_types, &keys, width, null);
         defer s.deinit();
         try feed(a, &s, 99, vector.batch_size + 5);
         var out: Collect = .{ .a = a };
@@ -839,13 +993,13 @@ test "top-N equals the first rows of the full sort, with ties and NULLs" {
         .{ .column = 1, .descending = false, .nulls_first = false },
     };
     for ([_]u64{ 0, 1, 7, 100, vector.batch_size + 5, rows + 10 }) |keep| {
-        var full = Sort.init(testing.allocator, &test_types, &keys, test_types.len, null);
+        var full = try Sort.init(testing.allocator, &test_types, &keys, test_types.len, null);
         defer full.deinit();
         try feed(a, &full, 5, rows);
         var all: Collect = .{ .a = a };
         try full.finish(all.sink());
 
-        var top = Sort.init(testing.allocator, &test_types, &keys, test_types.len, keep);
+        var top = try Sort.init(testing.allocator, &test_types, &keys, test_types.len, keep);
         defer top.deinit();
         try feed(a, &top, 5, rows);
         // Compaction keeps storage near the budget.
@@ -984,8 +1138,8 @@ const SpillTest = struct {
 
     /// A sort over the test types that spills whenever it holds more than
     /// a batch (or as `budget` says).
-    fn sort(t: *SpillTest, keys: []const bound.SortKey, visible: usize, keep: ?u64, budget: ?usize, fan_in: ?usize) Sort {
-        var s = Sort.init(t.limited.allocator(), &test_types, keys, visible, keep);
+    fn sort(t: *SpillTest, keys: []const bound.SortKey, visible: usize, keep: ?u64, budget: ?usize, fan_in: ?usize) !Sort {
+        var s = try Sort.init(t.limited.allocator(), &test_types, keys, visible, keep);
         s.spilling = t.spilling(budget, fan_in);
         return s;
     }
@@ -993,7 +1147,7 @@ const SpillTest = struct {
 
 /// The rows of an in-memory full sort of `rows` rows of `seed`.
 fn inMemory(a: std.mem.Allocator, keys: []const bound.SortKey, seed: u64, rows: usize, keep: ?u64) !Collect {
-    var s = Sort.init(testing.allocator, &test_types, keys, test_types.len, keep);
+    var s = try Sort.init(testing.allocator, &test_types, keys, test_types.len, keep);
     defer s.deinit();
     try feed(a, &s, seed, rows);
     var out: Collect = .{ .a = a };
@@ -1023,7 +1177,7 @@ test "a spilled sort equals the in-memory sort: every type, both directions, NUL
                     .{ .column = 0, .descending = !descending, .nulls_first = !nulls_first },
                 };
                 const want = try inMemory(a, &keys, c, rows, null);
-                var s = t.sort(&keys, test_types.len, null, 1, null);
+                var s = try t.sort(&keys, test_types.len, null, 1, null);
                 defer s.deinit();
                 try feed(a, &s, c, rows);
                 try testing.expect(s.spills >= 2);
@@ -1054,7 +1208,7 @@ test "a spilled top-N equals the first rows of the full sort" {
     };
     const all = try inMemory(a, &keys, 5, rows, null);
     for ([_]u64{ 0, 1, 7, 100, vector.batch_size + 5, 3 * vector.batch_size, rows + 10 }) |keep| {
-        var s = t.sort(&keys, test_types.len, keep, 1, null);
+        var s = try t.sort(&keys, test_types.len, keep, 1, null);
         defer s.deinit();
         try feed(a, &s, 5, rows);
         // A heap of no more than a batch never spills.
@@ -1076,7 +1230,7 @@ test "a spilled sort: hidden columns dropped, stop honored during the merge" {
     const keys = [_]bound.SortKey{ .{ .column = 1, .descending = false, .nulls_first = false }, .{ .column = 6, .descending = true, .nulls_first = false } };
     const rows = 4 * vector.batch_size + 1;
     {
-        var s = t.sort(&keys, 2, null, 1, null);
+        var s = try t.sort(&keys, 2, null, 1, null);
         defer s.deinit();
         try feed(a, &s, 99, rows);
         try testing.expect(s.spills > 0);
@@ -1088,7 +1242,7 @@ test "a spilled sort: hidden columns dropped, stop honored during the merge" {
         for (out.rows.items[1..], 0..) |row, i| try testing.expect(refCompare(&first, out.rows.items[i], row) != .gt);
     }
     {
-        var s = t.sort(&keys, 2, null, 1, null);
+        var s = try t.sort(&keys, 2, null, 1, null);
         defer s.deinit();
         try feed(a, &s, 99, rows);
         var out: Collect = .{ .a = a, .stop_after = 1 };
@@ -1109,7 +1263,7 @@ test "a merge in several passes over two files" {
     const rows = 12 * vector.batch_size + 99;
     const want = try inMemory(a, &keys, 7, rows, null);
     for ([_]?u64{ null, 5 * vector.batch_size }) |keep| {
-        var s = t.sort(&keys, test_types.len, keep, 1, 2);
+        var s = try t.sort(&keys, test_types.len, keep, 1, 2);
         defer s.deinit();
         try feed(a, &s, 7, rows);
         try testing.expect(s.spills >= 5);
@@ -1138,7 +1292,7 @@ test "a refusal for the limit spills and copies the batch again" {
         t.limited.limit = 2 << 20;
         t.limited.slack = 4 << 10;
         defer t.limited.slack = null;
-        var s = t.sort(&keys, test_types.len, null, std.math.maxInt(usize), 2);
+        var s = try t.sort(&keys, test_types.len, null, std.math.maxInt(usize), 2);
         defer s.deinit();
         try feed(a, &s, 3, rows);
         try testing.expect(s.spills > 0);
@@ -1152,7 +1306,7 @@ test "a refusal for the limit spills and copies the batch again" {
         // A refusal with no more than a batch held fails, and keeps the
         // refusal for the session to report.
         t.limited.limit = 64 << 10;
-        var s = t.sort(&keys, test_types.len, null, std.math.maxInt(usize), null);
+        var s = try t.sort(&keys, test_types.len, null, std.math.maxInt(usize), null);
         defer s.deinit();
         try testing.expectError(error.OutOfMemory, feed(a, &s, 3, rows));
         try testing.expectEqual(0, s.spills);
@@ -1162,7 +1316,7 @@ test "a refusal for the limit spills and copies the batch again" {
         // Without spilling, a refusal fails as before.
         t.limited.limit = 2 << 20;
         t.limited.refusal = false;
-        var s = Sort.init(t.limited.allocator(), &test_types, &keys, test_types.len, null);
+        var s = try Sort.init(t.limited.allocator(), &test_types, &keys, test_types.len, null);
         defer s.deinit();
         try testing.expectError(error.OutOfMemory, feed(a, &s, 3, rows));
     }
@@ -1178,7 +1332,7 @@ test "an unusable temporary directory fails with io" {
     try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "x" });
     t.dir = try spill_mod.testPath(t.arena.allocator(), &t.tmp, "file/sub");
     const keys = [_]bound.SortKey{.{ .column = 0, .descending = false, .nulls_first = false }};
-    var s = t.sort(&keys, test_types.len, null, 1, null);
+    var s = try t.sort(&keys, test_types.len, null, 1, null);
     defer s.deinit();
     try testing.expectError(error.Sql, feed(a, &s, 3, 3 * vector.batch_size));
     try testing.expectEqual(types.Category.io, t.d.category);
@@ -1250,7 +1404,7 @@ test "lists and structs sort the same spilled and in memory" {
     const rows = 5 * vector.batch_size + 7;
     var outs: [2]Texts = .{ .{ .a = a, .column_types = &column_types }, .{ .a = a, .column_types = &column_types } };
     for (&outs, 0..) |*out, pass| {
-        var s = Sort.init(t.limited.allocator(), &column_types, &keys, column_types.len, null);
+        var s = try Sort.init(t.limited.allocator(), &column_types, &keys, column_types.len, null);
         defer s.deinit();
         if (pass == 1) s.spilling = t.spilling(1, null);
         var prng = std.Random.DefaultPrng.init(11);
@@ -1289,4 +1443,138 @@ test "lists and structs sort the same spilled and in memory" {
     try testing.expectEqual(rows, outs[0].rows.items.len);
     for (outs[0].rows.items, outs[1].rows.items) |x, y| try testing.expectEqualStrings(x, y);
     try testing.expectEqual(0, t.limited.used);
+}
+
+// Ties in input order (design D1 of parallel-sort-and-window)
+
+const tie_types = [_]SqlType{ .bigint, .bigint };
+const tie_keys = [_]bound.SortKey{.{ .column = 0, .descending = false, .nulls_first = false }};
+
+/// Pushes rows `from..to` as (`seq % 5`, `seq`), in batches of `step`,
+/// setting each batch's position to `position(seq)` when given.
+fn feedTies(a: std.mem.Allocator, s: *Sort, from: usize, to: usize, step: usize, position: ?*const fn (usize) u64) !void {
+    var at = from;
+    while (at < to) {
+        const n: u32 = @intCast(@min(step, to - at));
+        const columns = try a.alloc(Vector, 2);
+        for (columns) |*col| col.* = try Vector.init(a, .bigint, n);
+        for (0..n) |i| {
+            try columns[0].set(a, @intCast(i), .{ .int = @intCast((at + i) % 5) });
+            try columns[1].set(a, @intCast(i), .{ .int = @intCast(at + i) });
+        }
+        if (position) |p| s.position = p(at);
+        const batch: Batch = .{ .len = n, .columns = columns };
+        _ = try s.sink().send(&batch);
+        at += n;
+    }
+}
+
+/// Expects `c`'s rows sorted by key and then by `seq`, `count` of them,
+/// and returns them.
+fn expectTiesInOrder(c: *const Collect, count: usize) !void {
+    try testing.expectEqual(count, c.rows.items.len);
+    for (c.rows.items[0..count -| 1], c.rows.items[@min(1, count)..]) |x, y| {
+        const kx = x[0].int;
+        const ky = y[0].int;
+        try testing.expect(kx < ky or (kx == ky and x[1].int < y[1].int));
+    }
+}
+
+test "ties come in input order: full sort, top-N, spilled runs" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const rows = 5 * vector.batch_size + 77;
+    {
+        var s = try Sort.init(testing.allocator, &tie_types, &tie_keys, 2, null);
+        defer s.deinit();
+        try feedTies(a, &s, 0, rows, 1000, null);
+        var out: Collect = .{ .a = a };
+        try s.finish(out.sink());
+        try expectTiesInOrder(&out, rows);
+    }
+    {
+        // Top-N with compactions: the heap's positions survive them.
+        var s = try Sort.init(testing.allocator, &tie_types, &tie_keys, 2, 700);
+        defer s.deinit();
+        try feedTies(a, &s, 0, rows, 300, null);
+        var out: Collect = .{ .a = a };
+        try s.finish(out.sink());
+        try expectTiesInOrder(&out, 700);
+        // The first 700 rows of key 0, in order.
+        for (out.rows.items, 0..) |r, i| try testing.expectEqual(@as(i64, @intCast(5 * i)), r[1].int);
+    }
+    {
+        var t = SpillTest.init();
+        defer t.deinit();
+        try t.setUp();
+        for ([_]?u64{ null, 3000 }) |keep| {
+            var s = try Sort.init(t.limited.allocator(), &tie_types, &tie_keys, 2, keep);
+            defer s.deinit();
+            s.spilling = t.spilling(1, 2);
+            try feedTies(a, &s, 0, rows, 2048, null);
+            try testing.expect(s.spills > 1);
+            var out: Collect = .{ .a = a };
+            try s.finish(out.sink());
+            try expectTiesInOrder(&out, keep orelse rows);
+        }
+    }
+}
+
+fn evenOdd(seq: usize) u64 {
+    // Batches of 100 rows: batch b at position b << 16.
+    return @as(u64, seq / 100) << 16;
+}
+
+test "adopt: the rows of several sorts, ties by position" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const rows = 30 * 100;
+    for ([_]?u64{ null, 250 }) |keep| {
+        var level = try Sort.init(testing.allocator, &tie_types, &tie_keys, 2, keep);
+        defer level.deinit();
+        // Two "threads" taking every other batch.
+        var parts: [2]Sort = undefined;
+        for (&parts) |*p| p.* = try Sort.init(testing.allocator, &tie_types, &tie_keys, 2, keep);
+        defer for (&parts) |*p| p.deinit();
+        var b: usize = 0;
+        while (b * 100 < rows) : (b += 1) try feedTies(a, &parts[b % 2], b * 100, b * 100 + 100, 100, evenOdd);
+        for (&parts) |*p| try level.adopt(p);
+        var out: Collect = .{ .a = a };
+        try level.finish(out.sink());
+        try expectTiesInOrder(&out, keep orelse rows);
+    }
+}
+
+test "a thread's sort writes its runs into its host's file" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var t = SpillTest.init();
+    defer t.deinit();
+    try t.setUp();
+    const rows = 100 * 100;
+    var level = try Sort.init(t.limited.allocator(), &tie_types, &tie_keys, 2, null);
+    defer level.deinit();
+    level.spilling = t.spilling(null, null);
+    _ = try level.takeBudget();
+    var mutex: std.Io.Mutex = .init;
+    const host: Host = .{ .sort = &level, .io = testing.io, .mutex = &mutex };
+    var parts: [2]Sort = undefined;
+    for (&parts) |*p| {
+        p.* = try Sort.init(t.limited.allocator(), &tie_types, &tie_keys, 2, null);
+        p.spilling = t.spilling(null, null);
+        p.budget = 1;
+        p.host = &host;
+    }
+    defer for (&parts) |*p| p.deinit();
+    var b: usize = 0;
+    while (b * 100 < rows) : (b += 1) try feedTies(a, &parts[b % 2], b * 100, b * 100 + 100, 100, evenOdd);
+    try testing.expect(level.runs.items.len > 2);
+    try testing.expect(parts[0].runs.items.len == 0);
+    for (&parts) |*p| try level.adopt(p);
+    var out: Collect = .{ .a = a };
+    try level.finish(out.sink());
+    try expectTiesInOrder(&out, rows);
 }

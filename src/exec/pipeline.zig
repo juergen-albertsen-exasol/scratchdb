@@ -102,8 +102,8 @@ pub const Env = struct {
     /// Spilling of sorts, aggregation, `DISTINCT` and set operations
     /// (design D7 of sort-spills, D2 of aggregation-spills); null: none.
     spill: ?spill_mod.Spill = null,
-    /// Tests: every hash operator's budget instead of half of what the
-    /// gauge says.
+    /// Tests: every hash operator's and sort's budget instead of half of
+    /// what the gauge says.
     spill_budget: ?usize = null,
     /// The table byte cache that table scans read through (change
     /// table-byte-cache); null: none.
@@ -197,8 +197,9 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
         // or DISTINCT ON, every row; under DISTINCT ON the sort passes on
         // every projection.
         const keep: ?u64 = if (q.limit_groups > 0 or q.distinct_on.len > 0) null else if (limit) |n| std.math.add(u64, n, offset) catch null else null;
-        sort = .init(gpa, projected, q.order, if (q.distinct_on.len > 0) projected.len else q.columns.len, keep);
-        if (x.env.spill) |sp| sort.?.spilling = .{ .io = x.env.io, .spill = sp, .d = x.d };
+        sort = try .init(gpa, projected, q.order, if (q.distinct_on.len > 0) projected.len else q.columns.len, keep);
+        if (x.env.spill) |sp| sort.?.spilling = .{ .io = x.env.io, .spill = sp, .d = x.d, .budget = x.env.spill_budget };
+        if (x.env.threads > 1) sort.?.workers = parallel.workersOf(x);
         head = sort.?.sink();
     } else if (q.distinct_on.len > 0) {
         // Without ORDER BY the order of the groups is free, so it spills
@@ -246,6 +247,7 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     if (q.window) |w| {
         window = try window_mod.Window.init(gpa, w, x.text, x.d, x.runner.access(), x.tz());
         window.?.spilling = x.spilling();
+        if (x.env.threads > 1) window.?.workers = parallel.workersOf(x);
     }
     var stage: Stage = .{
         .arena = .init(gpa),
@@ -270,6 +272,11 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     // parallel-distinct).
     var top: parallel.Top = .{ .stage = &stage, .aggregate = if (aggregate) |*ag| ag else null };
     if (q.aggregation == null and q.window == null and q.unnest == null) {
+        // The stage feeds the sort: threads sort their rows themselves
+        // (design D3 of parallel-sort-and-window).
+        if (!q.distinct) if (sort) |*so| {
+            top.sort = so;
+        };
         if (q.distinct) {
             top.distinct = .{ .key_types = projected[0..q.columns.len], .key_columns = &.{} };
         } else if (q.distinct_on.len > 0 and q.order.len == 0) {

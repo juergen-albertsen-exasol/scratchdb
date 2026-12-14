@@ -48,7 +48,9 @@ const aggregate_mod = @import("aggregate.zig");
 const join_mod = @import("join.zig");
 const setop_mod = @import("setop.zig");
 const distinct_mod = @import("distinct.zig");
+const sort_mod = @import("sort.zig");
 const spill = @import("spill.zig");
+const workers = @import("workers.zig");
 const subquery = @import("subquery.zig");
 const Batch = vector.Batch;
 const Sink = vector.Sink;
@@ -59,6 +61,7 @@ const Stage = pipeline.Stage;
 const Aggregate = aggregate_mod.Aggregate;
 const Join = join_mod.Join;
 const SetOp = setop_mod.SetOp;
+const Sort = sort_mod.Sort;
 
 pub const Error = pipeline.Error;
 
@@ -67,6 +70,8 @@ pub var test_regions: std.atomic.Value(usize) = .init(0);
 pub var test_absorbs: std.atomic.Value(usize) = .init(0);
 /// Join builds that ran on several threads (tests).
 pub var test_parallel_builds: std.atomic.Value(usize) = .init(0);
+/// Regions that sorted on several threads (tests).
+pub var test_sort_regions: std.atomic.Value(usize) = .init(0);
 /// Set operation builds and probes that ran on several threads (tests).
 pub var test_setop_builds: std.atomic.Value(usize) = .init(0);
 pub var test_setop_probes: std.atomic.Value(usize) = .init(0);
@@ -203,6 +208,9 @@ pub const Top = struct {
     /// The stage's downstream is the level's `DISTINCT`: threads drop
     /// repeats before the gate.
     distinct: ?LocalDistinct = null,
+    /// The stage's downstream is the level's sort: threads sort their
+    /// rows themselves (design D3 of parallel-sort-and-window).
+    sort: ?*Sort = null,
 };
 
 /// What the threads do at the end of the chain.
@@ -220,6 +228,9 @@ const Mode = union(enum) {
     /// Run the right input's stage, then count its rows per thread into
     /// tables absorbed by `op` (design D3 of parallel-distinct).
     count: struct { op: *SetOp, filter: ?*const bound.Expr, projections: []const *const bound.Expr },
+    /// Run the top level's stage, then a sort per thread, adopted by
+    /// `sort` when the region ends (design D3 of parallel-sort-and-window).
+    sort: struct { sort: *Sort, filter: ?*const bound.Expr, projections: []const *const bound.Expr },
     /// Nothing comes out: the segment ends in a spilled join's probe.
     none,
 
@@ -297,6 +308,9 @@ pub fn tryRun(x: *const Exec, q: *const bound.Query, top: Top) Error!bool {
     if (top.aggregate) |ag| {
         if (aggregationSafe(ag.aggregation, q.filter)) mode = .partial;
         sink = ag.sink();
+    } else if (top.sort != null and safeOpt(top.stage.filter) and safeAll(top.stage.projections)) {
+        mode = .{ .sort = .{ .sort = top.sort.?, .filter = top.stage.filter, .projections = top.stage.projections } };
+        sink = nowhere();
     } else if (safeOpt(top.stage.filter) and safeAll(top.stage.projections)) {
         mode = .{ .stage = .{ .filter = top.stage.filter, .projections = top.stage.projections, .distinct = top.distinct } };
         sink = top.stage.downstream;
@@ -569,6 +583,19 @@ const Run = struct {
             // parallel-distinct).
             r.serial_distinct = r.raw;
         }
+        if (mode == .sort) {
+            const level = mode.sort.sort;
+            r.sorts = try a.alloc(?*Sort, threads);
+            @memset(r.sorts, null);
+            r.host = .{ .sort = level, .io = x.env.io, .mutex = &r.mutex };
+            // The threads' sorts together hold at most the budget.
+            if (try level.takeBudget()) |budget| r.share = @max(budget / threads, 1);
+            _ = test_sort_regions.fetchAdd(1, .monotonic);
+        }
+        defer for (r.sorts) |p| if (p) |so| {
+            so.deinit();
+            x.gpa.destroy(so);
+        };
         if (mode == .count) {
             // As for partials: the threads' tables hold at most half the
             // operator's budget (design D3 of parallel-distinct).
@@ -591,6 +618,7 @@ const Run = struct {
             return f.err;
         }
         if (mode == .partial) try merge(x, run.aggregate.?, r.partials, r.serial_distinct);
+        if (mode == .sort) for (r.sorts) |p| if (p) |so| try mode.sort.sort.adopt(so);
         return r.stop_morsel != null;
     }
 };
@@ -660,6 +688,11 @@ const Region = struct {
     /// absorbed early): every partial's pairs are fed into them on one
     /// thread (design D4 of parallel-distinct).
     serial_distinct: bool = false,
+    /// Per thread in `sort` mode: its sort, adopted by the level's when
+    /// the region ends.
+    sorts: []?*Sort = &.{},
+    /// The level's sort and the lock its file is written under.
+    host: sort_mod.Host = undefined,
 
     fn lock(r: *Region) void {
         r.mutex.lockUncancelable(r.x.env.io);
@@ -870,6 +903,47 @@ fn destroyPartial(gpa: std.mem.Allocator, p: *Aggregate) void {
     gpa.destroy(p);
 }
 
+/// A thread's sort in `sort` mode (design D3 of parallel-sort-and-window):
+/// the level's columns, keys and `keep`, a share of its budget, runs
+/// written into its file.
+fn newSort(r: *Region, d: *Diagnostic) Error!*Sort {
+    const level = r.mode.sort.sort;
+    const p = try r.x.gpa.create(Sort);
+    errdefer r.x.gpa.destroy(p);
+    p.* = try Sort.init(r.x.gpa, level.inputTypes(), level.inputKeys(), level.visible, level.keep);
+    if (level.spilling) |sp| {
+        p.spilling = sp;
+        p.spilling.?.d = d;
+        p.budget = r.share;
+        p.host = &r.host;
+    }
+    return p;
+}
+
+/// The sink before a thread's sort: sets the position of each batch's
+/// first row, `(morsel << 40) | (batch << 16)`, so that the sort orders
+/// ties as their source does (design D1 of parallel-sort-and-window).
+const PositionSink = struct {
+    sort: *Sort,
+    d: *Diagnostic,
+    /// The morsel, counted over the chain's regions.
+    morsel: u64 = 0,
+    batch_no: u64 = 0,
+
+    fn asSink(p: *PositionSink) Sink {
+        return .{ .ctx = p, .push = push };
+    }
+
+    fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
+        const p: *PositionSink = @ptrCast(@alignCast(ctx));
+        if (batch.len == 0) return .more;
+        if (p.morsel >= 1 << 23 or p.batch_no >= 1 << 24) return p.d.fail(.internal, "too many morsels or batches for a parallel sort", .{});
+        p.sort.position = (p.morsel << 40) | (p.batch_no << 16);
+        p.batch_no += 1;
+        return p.sort.sink().send(batch);
+    }
+};
+
 /// One thread's copy of a segment's steps (design D1 of parallel-joins).
 const Steps = struct {
     stages: []Stage,
@@ -951,6 +1025,7 @@ fn workOrFail(r: *Region, w: usize) Error!void {
     defer if (local_distinct) |*l| l.deinit();
     var counter: ?CountSink = null;
     defer if (counter) |*c| c.local.deinit();
+    var positioner: ?PositionSink = null;
 
     // The chain's steps, outermost first: each pushes into the one
     // after it; `entries[i]` is where step `i`'s rows go.
@@ -977,6 +1052,16 @@ fn workOrFail(r: *Region, w: usize) Error!void {
         .count => |c| blk: {
             counter = .{ .r = r, .op = c.op, .local = .init(gpa, c.op.rows.column_types) };
             copy.stages[0] = .{ .arena = .init(gpa), .filter = c.filter, .projections = c.projections, .x = &wx, .downstream = counter.?.asSink() };
+            copy.built_stages = 1;
+            break :blk copy.stages[0].asSink();
+        },
+        .sort => |st| blk: {
+            const so = try newSort(r, &d);
+            r.lock();
+            r.sorts[w] = so;
+            r.unlock();
+            positioner = .{ .sort = so, .d = &d };
+            copy.stages[0] = .{ .arena = .init(gpa), .filter = st.filter, .projections = st.projections, .x = &wx, .downstream = positioner.?.asSink() };
             copy.built_stages = 1;
             break :blk copy.stages[0].asSink();
         },
@@ -1021,6 +1106,10 @@ fn workOrFail(r: *Region, w: usize) Error!void {
         gate.morsel = m;
         partial_sink.morsel = m;
         if (counter) |*c| c.morsel = m;
+        if (positioner) |*ps| {
+            ps.morsel = @as(u64, r.base) + m;
+            ps.batch_no = 0;
+        }
         partial_sink.batch_no = 0;
         if (collector) |*c| c.startMorsel(r.base + m);
         const result: Error!Flow = switch (r.source.*) {
@@ -1061,34 +1150,12 @@ fn workOrFail(r: *Region, w: usize) Error!void {
 /// Runs `func(ctx, i)` for `i` in `0..n` on up to `threads` threads
 /// (design D3 of parallel-joins: the key tables of a build).
 pub fn forEach(x: *const Exec, n: usize, ctx: anytype, comptime func: fn (@TypeOf(ctx), usize) error{OutOfMemory}!void) Error!void {
-    const Ctx = @TypeOf(ctx);
-    const State = struct {
-        ctx: Ctx,
-        n: usize,
-        next: std.atomic.Value(usize) = .init(0),
-        failed: std.atomic.Value(bool) = .init(false),
+    return workersOf(x).forEach(n, ctx, func);
+}
 
-        fn loop(s: *@This()) void {
-            while (!s.failed.load(.monotonic)) {
-                const i = s.next.fetchAdd(1, .monotonic);
-                if (i >= s.n) return;
-                func(s.ctx, i) catch {
-                    s.failed.store(true, .monotonic);
-                    return;
-                };
-            }
-        }
-    };
-    var state: State = .{ .ctx = ctx, .n = n };
-    const io = x.env.io;
-    var group: std.Io.Group = .init;
-    const threads = @min(x.env.threads, n);
-    for (1..threads) |_| {
-        group.concurrent(io, State.loop, .{&state}) catch break;
-    }
-    State.loop(&state);
-    group.await(io) catch {};
-    if (state.failed.load(.monotonic)) return error.OutOfMemory;
+/// The statement's threads as `Workers`.
+pub fn workersOf(x: *const Exec) workers.Workers {
+    return .{ .io = x.env.io, .threads = x.env.threads };
 }
 
 /// Merges the partial aggregations into the level's (design D6): per
@@ -1522,6 +1589,107 @@ test "DISTINCT, set operations and DISTINCT aggregates with small budgets give t
             try testing.expectEqual(want.rows.len, got.rows.len);
             for (want.rows, got.rows) |x, y| try testing.expectEqualStrings(x, y);
         }
+    }
+}
+
+test "sorts: threads sort their rows and give the rows of one thread, in order" {
+    const before = test_sort_regions.load(.monotonic);
+    try expectSameAsSerial("SELECT n, s FROM " ++ ten_files ++ " ORDER BY n % 7, s DESC");
+    try expectSameAsSerial("SELECT n, s FROM " ++ ten_files ++ " ORDER BY n % 3 LIMIT 20 OFFSET 2000");
+    try expectSameAsSerial("SELECT n % 5, n, s FROM " ++ ten_files ++ " ORDER BY n % 5 LIMIT 3");
+    try expectSameAsSerial("SELECT n FROM " ++ ten_files ++ " WHERE n % 2 = 0 ORDER BY n % 10 DESC");
+    try expectSameAsSerial("SELECT DISTINCT ON (n % 5) n % 5 AS k, n, s FROM " ++ ten_files ++ " ORDER BY n % 5, s NULLS FIRST");
+    try expectSameAsSerial("SELECT a.n, b.s FROM " ++ ten_files ++ " AS a JOIN " ++ one_file ++ " AS b ON a.n = b.n ORDER BY b.s NULLS FIRST, a.n % 2 LIMIT 50");
+    // No rows.
+    try expectSameAtThreads("SELECT n FROM " ++ ten_files ++ " WHERE n < 0 ORDER BY n");
+    try testing.expect(test_sort_regions.load(.monotonic) > before);
+}
+
+test "sorts: the threads' sorts spill into the level's file, with the rows of one thread" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const dir = try spill.testPath(a, &tmp, "spill");
+    const Open = struct {
+        fn available(_: *anyopaque) usize {
+            return std.math.maxInt(usize);
+        }
+        fn refused(_: *anyopaque) bool {
+            return false;
+        }
+    };
+    var dummy: u8 = 0;
+    const queries = [_][]const u8{
+        "SELECT n, s FROM " ++ ten_files ++ " ORDER BY n % 7, s DESC",
+        "SELECT n, s FROM " ++ ten_files ++ " ORDER BY s NULLS FIRST LIMIT 3000 OFFSET 7",
+        // No join: the forced budget spills it, and rows of a spilled join
+        // come in another order (the spec's exception).
+    };
+    for (queries) |sql| {
+        const want = try runWith(a, sql, .{ .io = testing.io, .threads = 1 });
+        try testing.expect(want.failed == null);
+        for ([_]u32{ 1, 4, 12 }) |threads| {
+            var env: pipeline.Env = .{ .io = testing.io, .threads = threads };
+            env.spill = .{ .dir = dir, .gauge = .{ .ctx = &dummy, .available = Open.available, .refused = Open.refused } };
+            env.spill_budget = 64 * 1024;
+            const before = sort_mod.test_host_runs.load(.monotonic);
+            const got = try runWith(a, sql, env);
+            if (got.failed) |m| {
+                std.debug.print("{s} failed: {s}\n", .{ sql, m });
+                return error.TestUnexpectedResult;
+            }
+            if (threads > 1) try testing.expect(sort_mod.test_host_runs.load(.monotonic) > before);
+            try testing.expectEqual(want.rows.len, got.rows.len);
+            for (want.rows, got.rows) |x, y| try testing.expectEqualStrings(x, y);
+        }
+    }
+}
+
+/// `sql` gives the rows of one thread, in order, at 4 and 12 threads (with
+/// or without a region).
+fn expectSameAtThreads(sql: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const want = try runWith(a, sql, .{ .io = testing.io, .threads = 1 });
+    if (want.failed) |m| {
+        std.debug.print("{s} failed: {s}\n", .{ sql, m });
+        return error.TestUnexpectedResult;
+    }
+    for ([_]u32{ 4, 12 }) |threads| {
+        const got = try runWith(a, sql, .{ .io = testing.io, .threads = threads });
+        try testing.expect(got.failed == null);
+        try testing.expectEqual(want.rows.len, got.rows.len);
+        for (want.rows, got.rows) |x, y| try testing.expectEqualStrings(x, y);
+    }
+}
+
+const window_mod = @import("window.zig");
+
+/// 120,000 rows: partitions of about 15,000 rows by `k` (and NULL), peers
+/// by `o`.
+const window_rows = "(SELECT generate_series AS g, CASE WHEN generate_series % 11 = 0 THEN NULL ELSE generate_series % 7 END AS k, generate_series % 13 AS o, CASE WHEN generate_series % 5 = 0 THEN NULL ELSE 's' || (generate_series % 101) END AS s, generate_series * 0.5::DOUBLE AS f FROM generate_series(1, 120000))";
+
+test "windows: ranges of partitions on several threads give the results of one thread" {
+    const before = window_mod.test_ranges;
+    try expectSameAtThreads("SELECT g, row_number() OVER (PARTITION BY k ORDER BY o), rank() OVER (PARTITION BY k ORDER BY o), dense_rank() OVER (PARTITION BY k ORDER BY o DESC), ntile(4) OVER (PARTITION BY k ORDER BY g), percent_rank() OVER (PARTITION BY k ORDER BY o), cume_dist() OVER (PARTITION BY k ORDER BY o) FROM " ++ window_rows);
+    try expectSameAtThreads("SELECT g, lag(s, 2) OVER (PARTITION BY k ORDER BY o), lead(s) IGNORE NULLS OVER (PARTITION BY k ORDER BY o), first_value(s) OVER (PARTITION BY k ORDER BY o ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING), last_value(s) IGNORE NULLS OVER (PARTITION BY k ORDER BY g), nth_value(s, 3) OVER (PARTITION BY k ORDER BY o) FROM " ++ window_rows);
+    try expectSameAtThreads("SELECT g, sum(f) OVER (PARTITION BY k ORDER BY g ROWS BETWEEN 5 PRECEDING AND 5 FOLLOWING), avg(g) OVER (PARTITION BY k ORDER BY o RANGE BETWEEN 2 PRECEDING AND CURRENT ROW), count(DISTINCT s) OVER (PARTITION BY k ORDER BY g ROWS BETWEEN 10 PRECEDING AND CURRENT ROW), string_agg(s, ',') OVER (PARTITION BY k ORDER BY g ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), sum(g) OVER (PARTITION BY k), max(s) OVER (PARTITION BY k ORDER BY g) FROM " ++ window_rows);
+    // Several specifications, one without PARTITION BY, and QUALIFY.
+    try expectSameAtThreads("SELECT g, row_number() OVER (ORDER BY o), sum(g) OVER (PARTITION BY o ORDER BY g), lag(g) OVER (PARTITION BY k, o ORDER BY g DESC) FROM " ++ window_rows ++ " QUALIFY g % 97 = 0");
+    try testing.expect(window_mod.test_ranges > before);
+}
+
+test "windows: the error of the first failing call and partition, at any number of threads" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const sql = "SELECT ntile(CASE WHEN g = 119999 THEN 0 ELSE 2 END) OVER (PARTITION BY g % 1000 ORDER BY g), nth_value(g, CASE WHEN g = 1 THEN 0 ELSE 1 END) OVER (PARTITION BY g % 1000 ORDER BY g), ntile(CASE WHEN g = 2 THEN -1 ELSE 2 END) OVER (PARTITION BY g % 1000 ORDER BY g) FROM " ++ window_rows;
+    for ([_]u32{ 1, 4, 12 }) |threads| {
+        const got = try runWith(a, sql, .{ .io = testing.io, .threads = threads });
+        try testing.expectEqualStrings("argument of ntile must be greater than zero, not 0", got.failed.?);
     }
 }
 

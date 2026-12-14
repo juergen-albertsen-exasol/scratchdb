@@ -240,6 +240,9 @@ the query holds outside the sort (its result, aggregation, joins,
 windows) SHALL still count against the limit. The temporary files of a
 statement SHALL be gone when the statement ends, whether it succeeds or
 fails, and SHALL NOT appear as files in `temp_directory` while it runs.
+All of this SHALL hold at any number of threads (see the
+`query-execution` spec, "Parallel execution"): rows equal in every
+sort key SHALL then come in the same order as with one thread.
 Without spilling (`temp_directory = ''`), a sort at the limit SHALL fail
 as "Queries at the limit" says.
 
@@ -278,6 +281,10 @@ as "Queries at the limit" says.
 #### Scenario: Other operators still count
 - **WHEN** `SET GLOBAL memory_limit = '8MiB'` and `SELECT generate_series FROM generate_series(1, 2000000) ORDER BY generate_series` are executed
 - **THEN** the query fails with category `resources` and a message containing `memory limit` (the sort spills, but its 2,000,000-row result does not fit)
+
+#### Scenario: Sort spills on several threads
+- **WHEN** `CREATE TABLE u AS SELECT generate_series AS x FROM generate_series(1, 200000)`, `SET threads = 4`, `SET GLOBAL memory_limit = '24MiB'` and `SELECT x, length(p) FROM (SELECT x, repeat('p', 100) || x AS p FROM u) ORDER BY x % 1000, x DESC LIMIT 2 OFFSET 199` and `SELECT count(*), sum(x) FROM (SELECT x FROM (SELECT x, repeat('p', 100) || x AS p FROM u) ORDER BY p)` are executed
+- **THEN** the first result is `(1000, 104)`, `(199001, 106)` in this order, and the second `(200000, 20000100000)`
 
 ### Requirement: Temporary directory
 The global setting `temp_directory` SHALL name the directory that
@@ -456,6 +463,8 @@ fit, SHALL still fail as "Queries at the limit" says. The temporary
 files SHALL be gone when the statement ends, as for sorts. Without
 spilling (`temp_directory = ''`), windows SHALL fail at the limit as
 "Queries at the limit" says.
+All of this SHALL hold at any number of threads (see the `query-execution`
+spec, "Parallel execution").
 
 #### Scenario: Ranking and aggregates over many partitions
 - **WHEN** `SET GLOBAL memory_limit = '8MiB'` and `SELECT count(*), sum(r), sum(s) FROM (SELECT row_number() OVER (PARTITION BY generate_series % 100000 ORDER BY generate_series) AS r, sum(generate_series) OVER (PARTITION BY generate_series % 100000) AS s FROM generate_series(1, 1000000))` are executed
@@ -484,6 +493,10 @@ spilling (`temp_directory = ''`), windows SHALL fail at the limit as
 #### Scenario: Spilling turned off
 - **WHEN** `SET GLOBAL memory_limit = '8MiB'`, `SET GLOBAL temp_directory = ''` and the query of "Ranking and aggregates over many partitions" are executed
 - **THEN** the query fails with category `resources` and a message containing `memory limit`
+
+#### Scenario: Windows spill on several threads
+- **WHEN** the table `u` of "Sort spills on several threads" exists, `SET threads = 4`, `SET GLOBAL memory_limit = '24MiB'` and `SELECT count(*), sum(r), sum(s) FROM (SELECT row_number() OVER (PARTITION BY x % 10000 ORDER BY x) AS r, sum(x) OVER (PARTITION BY x % 10000) AS s FROM u)` are executed
+- **THEN** the result is `(200000, 2100000, 400002000000)`
 
 ### Requirement: Cap on temporary files
 The global setting `max_temp_directory_size` SHALL cap the bytes that

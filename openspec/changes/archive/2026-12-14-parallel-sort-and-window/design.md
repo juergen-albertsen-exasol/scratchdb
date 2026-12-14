@@ -31,10 +31,17 @@ by the memory limit; spilling works as before.
 
 ### D1 Stable sorts: the input position as the last key
 
-Every `Sort` orders by its keys and then by each row's *position*: a
-hidden `BIGINT` column appended after the sort's columns, with an
-ascending key on it appended after the query's keys. `Sort.init`
-builds both (allocated; it now fails with `OutOfMemory`). On one thread
+Every `Sort` orders by its keys and then by each row's *position*. In
+memory a chunk keeps its first row's position (`Pos.base`; the others
+follow), or one per row after a top-N compaction (`Pos.rows`); a
+spilled run holds positions as a hidden `BIGINT` column after the
+sort's columns, with an ascending key on it appended after the query's
+keys, so the merge of runs compares them like any key. `Sort.init`
+builds the column types and keys with the position (allocated; it now
+fails with `OutOfMemory`). Implementation showed why positions are not
+a column in memory: 8 more bytes per held row made the export of a
+spilled 2,000,000-row sort under an 8 MiB limit (`sort_spills.slt`)
+fail at the limit. On one thread
 the position is a counter of the rows pushed; in a region it is
 `(morsel << 40) | (batch << 16) | row`, where `morsel` counts morsels of
 the chain's earlier regions too (`Run.base`), `batch` counts the
@@ -48,7 +55,8 @@ reach 2^23 (the position must stay positive); a morsel that pushes
 The order becomes total, so nothing else needs a tie rule: the top-N
 heap, sorted runs, the merge of runs and the parallel sort (D2) all
 just compare keys. `finish` emits only the visible columns, as before.
-The position costs 8 bytes per row in memory and in spilled runs.
+The position costs 8 bytes per row in spilled runs and 16 bytes per
+chunk in memory.
 
 The window's sort of row positions (one per specification) breaks ties
 by the position itself (its arrival index in `refs`), which costs

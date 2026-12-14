@@ -278,7 +278,7 @@ src/parquet/          # Parquet reader and writer: Thrift compact protocol (read
 src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, deletion vectors (Roaring bitmaps, Puffin files), table metadata, commits that create the next metadata file atomically (imports: types, parquet)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically, free disk space (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, parallel regions (morsels of a source on several threads, the gate that keeps their order, partial aggregations merged in order of first appearance), sort (spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`) and the checks of keys against stored rows, the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, parallel regions (morsels of a source on several threads, the gate that keeps their order, partial aggregations merged in order of first appearance, sorts per thread), tasks and a parallel sort on several threads (`workers.zig`), sort (ties in input order; spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`) and the checks of keys against stored rows, the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, streaming loads (Parquet files in `loads/` the log references), checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
@@ -1961,6 +1961,37 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    absorption (`Region.serial_distinct`). `runChain` gates an
    aggregation with `DISTINCT` calls when a join of the chain keeps build
    rows (a second region would merge again).
+
+34. Parallel sorts and windows (`query-execution`, change
+   `parallel-sort-and-window`): a `Sort` orders ties by position
+   (`Sort.order` after the keys): in memory per chunk (`Pos.base`, the
+   first row's; `Pos.rows` after a top-N `compact`), in spilled runs a
+   hidden `BIGINT` column after the columns with an ascending key after
+   the query's (`column_types`/`keys` hold both, `inputTypes`/`inputKeys`
+   not; `Builder.addPositioned` writes it). On one thread `position`
+   counts pushed rows; `parallel.PositionSink` sets it before each push
+   to `(morsel << 40) | (batch << 16)`. `exec/workers.zig`'s `Workers`
+   (`io`, `threads`) has `forEach` and `sort` (slices sorted by `pdq` on
+   threads, merged in rounds split by `coRank`; under 16,384 items, or
+   without a buffer, `pdq` on the caller's thread, the gauge refusal then
+   cleared). `pipeline.runQuery` sets `workers` on sorts and windows when
+   `threads > 1` and `Top.sort` when the first stage feeds the sort (no
+   `DISTINCT`); `tryRun` then runs `Mode.sort`: per thread the stage, a
+   `PositionSink` and a `Sort` (`newSort`: budget `budget / threads`,
+   `host` = the region's `sort_mod.Host`), whose `spillRun` writes into
+   the level sort's file under the region mutex (`writeRun(from, refs)`);
+   after the region the level sort `adopt`s each (chunks, positions,
+   refs rebased, arenas kept in `adopted`, `collected` set, so no heap).
+   `Window.finish` sorts positions per specification (`SortContext`
+   ties by arrival index) with `Workers.sort`, `computeRanges` cuts at
+   the first partition start `range_rows` (32,768) on, and each `Range`
+   computes in a view (`Window` copy with its own `storage`,
+   `batch_arena`, `Diagnostic`) through `forEach` (one thread with an
+   extension aggregate); compute functions write at the sorted index
+   (`k`), `SpecResult` keeps the last specification's positions and the
+   others' inverse, `emit` finds a value through `rangeOf`. The failure
+   kept is the lowest call slot, then the lowest range. `drain`'s
+   windows inherit `workers`.
 
 Pitfalls:
 

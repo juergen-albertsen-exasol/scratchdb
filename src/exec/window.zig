@@ -60,6 +60,7 @@ const hash = @import("hash.zig");
 const aggregate = @import("aggregate.zig");
 const eval_mod = @import("eval.zig");
 const spill = @import("spill.zig");
+const workers_mod = @import("workers.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Sink = vector.Sink;
@@ -79,8 +80,11 @@ const max_rows: usize = std.math.maxInt(u32) - 1;
 /// What `finish` allocates per row beyond the rows themselves, roughly
 /// (design D1 of window-spills): sorted positions, peer groups and frame
 /// bounds, plus a result value per call.
-const finish_bytes_per_row = 24;
-const finish_bytes_per_call = 16;
+const finish_bytes_per_row = 28;
+const finish_bytes_per_call = 20;
+
+/// Tests: how often a specification was cut into several ranges.
+pub var test_ranges: usize = 0;
 
 /// Tests: how often a window froze.
 pub var test_freezes: usize = 0;
@@ -203,6 +207,9 @@ pub const Window = struct {
     file: ?*spill.SpillFile = null,
     owns_file: bool = false,
     parts: spill.Partitions = .{ .depth = 0 },
+    /// Sorts and computes on several threads (design D5 of
+    /// parallel-sort-and-window); null: on this one.
+    workers: ?workers_mod.Workers = null,
 
     pub fn init(gpa: std.mem.Allocator, w: *const bound.Window, text: []const u8, d: *Diagnostic, subqueries: ?eval_mod.Subqueries, tz: types.timezone.Context) Error!Window {
         const input_types = try gpa.alloc(SqlType, w.inputs.len);
@@ -400,6 +407,7 @@ pub const Window = struct {
             next_plan.* = .{ .inputs = inputs, .calls = rest.items };
             next = try Window.init(gpa, next_plan, w.text, w.d, w.subqueries, w.tz);
             next.?.spilling = w.spilling;
+            next.?.workers = w.workers;
             const map = try pa.alloc(u32, width + calls.len);
             for (map[0..width], 0..) |*m, i| m.* = @intCast(i);
             @memcpy(map[width..], place);
@@ -415,6 +423,7 @@ pub const Window = struct {
             var sub = try Window.init(gpa, first_plan, w.text, w.d, w.subqueries, w.tz);
             defer sub.deinit();
             sub.spilling = w.spilling;
+            sub.workers = w.workers;
             sub.budget = w.budget;
             sub.depth = w.depth + 1;
             sub.file = w.file;
@@ -439,48 +448,171 @@ pub const Window = struct {
         return w.column(r, c).get(r.row);
     }
 
-    /// Computes every call and pushes the rows downstream (design D5).
+    /// Computes every call and pushes the rows downstream (design D5 of
+    /// zig-window-functions, D5 of parallel-sort-and-window): per
+    /// specification, sorts row positions, cuts them into ranges of whole
+    /// partitions and computes each range as a task, on several threads
+    /// with `workers`; then emits the rows in the last specification's
+    /// order.
     pub fn finish(w: *Window, downstream: Sink) Error!void {
         if (w.frozen) return w.drain(downstream);
         const n: u32 = @intCast(w.refs.items.len);
         if (n == 0) return;
+        const gpa = w.gpa;
         const calls = w.window.calls;
         const offsets = try w.evalOffsets();
-        const results = try w.storage.allocator().alloc(Vector, calls.len);
-        for (results, calls) |*r, c| r.* = try Vector.init(w.storage.allocator(), c.type, n);
 
-        const positions = try w.gpa.alloc(u32, n);
-        defer w.gpa.free(positions);
-        const group_of = try w.gpa.alloc(u32, n);
-        defer w.gpa.free(group_of);
-        var parts: std.ArrayList(u32) = .empty;
-        defer parts.deinit(w.gpa);
-        var peers: std.ArrayList(u32) = .empty;
-        defer peers.deinit(w.gpa);
-        const done = try w.gpa.alloc(bool, calls.len);
-        defer w.gpa.free(done);
+        // Per call: its specification and its place among that one's calls.
+        const call_spec = try gpa.alloc(u32, calls.len);
+        defer gpa.free(call_spec);
+        const call_slot = try gpa.alloc(u32, calls.len);
+        defer gpa.free(call_slot);
+        var specs: std.ArrayList(SpecResult) = .empty;
+        defer {
+            for (specs.items) |*sr| sr.deinit(gpa);
+            specs.deinit(gpa);
+        }
+        const done = try gpa.alloc(bool, calls.len);
+        defer gpa.free(done);
         @memset(done, false);
-
-        var spec_calls: std.ArrayList(u32) = .empty;
-        defer spec_calls.deinit(w.gpa);
         for (calls, 0..) |*first, i| {
             if (done[i]) continue;
-            // The calls of this specification.
-            spec_calls.clearRetainingCapacity();
+            var list: std.ArrayList(u32) = .empty;
+            errdefer list.deinit(gpa);
             for (calls[i..], i..) |*other, j| {
                 if (!done[j] and sameSpec(first, other)) {
                     done[j] = true;
-                    try spec_calls.append(w.gpa, @intCast(j));
+                    call_spec[j] = @intCast(specs.items.len);
+                    call_slot[j] = @intCast(list.items.len);
+                    try list.append(gpa, @intCast(j));
                 }
             }
+            try specs.ensureUnusedCapacity(gpa, 1);
+            specs.appendAssumeCapacity(.{ .calls = try list.toOwnedSlice(gpa) });
+        }
+
+        for (specs.items, 0..) |*sr, si| {
+            const first = &calls[sr.calls[0]];
+            const positions = try gpa.alloc(u32, n);
+            sr.positions = positions;
             for (positions, 0..) |*p, k| p.* = @intCast(k);
             const ctx: SortContext = .{ .w = w, .partition = first.partition, .order = first.order };
-            std.sort.pdq(u32, positions, ctx, SortContext.lessThan);
-            try w.boundaries(positions, first, &parts, &peers, group_of);
-            const spec: Spec = .{ .positions = positions, .parts = parts.items, .peers = peers.items, .group_of = group_of };
-            for (spec_calls.items) |ci| try w.compute(ci, results, &spec, offsets[ci]);
+            if (w.workers) |wk| {
+                if (wk.sort(gpa, u32, positions, ctx, SortContext.lessThan)) w.clearRefusal();
+            } else std.sort.pdq(u32, positions, ctx, SortContext.lessThan);
+            try w.computeRanges(sr, positions, offsets);
+            if (si + 1 < specs.items.len) {
+                // Only the last specification's order is needed as such.
+                const inverse = try gpa.alloc(u32, n);
+                for (positions, 0..) |pos, k| inverse[pos] = @intCast(k);
+                sr.inverse = inverse;
+                gpa.free(positions);
+                sr.positions = null;
+            }
         }
-        try w.emit(downstream, results, positions);
+        try w.emit(downstream, specs.items, call_spec, call_slot);
+    }
+
+    /// A refused buffer of the parallel sort is no failure: clears it.
+    fn clearRefusal(w: *Window) void {
+        if (w.spilling) |sp| _ = sp.spill.gauge.refused(sp.spill.gauge.ctx);
+    }
+
+    /// Cuts the sorted `positions` into ranges of whole partitions and
+    /// computes `sr`'s calls over each (design D5 of
+    /// parallel-sort-and-window); the first failure, by call and then by
+    /// range, is the statement's.
+    fn computeRanges(w: *Window, sr: *SpecResult, positions: []const u32, offsets: []const Offsets) Error!void {
+        const gpa = w.gpa;
+        const calls = w.window.calls;
+        const first = &calls[sr.calls[0]];
+        const n: u32 = @intCast(positions.len);
+        var starts: std.ArrayList(u32) = .empty;
+        defer starts.deinit(gpa);
+        var start: u32 = 0;
+        while (start < n) {
+            try starts.append(gpa, start);
+            if (first.partition.len == 0 or n - start <= range_rows) break;
+            var next = start + range_rows;
+            while (next < n and w.samePartition(first.partition, positions[next - 1], positions[next])) next += 1;
+            start = next;
+        }
+        try starts.append(gpa, n);
+        if (builtin.is_test and starts.items.len > 2) test_ranges += 1;
+        const ranges = try gpa.alloc(Range, starts.items.len - 1);
+        sr.ranges = ranges;
+        for (ranges, 0..) |*r, i| r.* = .{ .start = starts.items[i], .end = starts.items[i + 1], .d = .{ .arena = undefined } };
+        var made: usize = 0;
+        errdefer {
+            for (ranges[0..made]) |*r| r.deinit();
+            sr.ranges = &.{};
+            gpa.free(ranges);
+        }
+        for (ranges) |*r| {
+            r.view = w.*;
+            r.view.storage = .init(gpa);
+            r.view.batch_arena = .init(gpa);
+            r.diag_arena = .init(gpa);
+            r.d = .{ .arena = r.diag_arena.allocator() };
+            made += 1;
+        }
+        for (ranges) |*r| r.view.d = &r.d;
+        const job: RangeJob = .{ .w = w, .sr = sr, .positions = positions, .offsets = offsets };
+        // Extension code may not be safe for threads.
+        const serial = for (sr.calls) |ci| {
+            const c = &calls[ci];
+            if (c.function == .aggregate and c.function.aggregate.function == .external) break true;
+        } else false;
+        if (w.workers != null and !serial and ranges.len > 1) {
+            try w.workers.?.forEach(ranges.len, &job, RangeJob.run);
+        } else for (0..ranges.len) |i| try RangeJob.run(&job, i);
+        var worst: ?*Range = null;
+        for (ranges) |*r| {
+            const slot = r.failed orelse continue;
+            if (worst == null or slot < worst.?.failed.?) worst = r;
+        }
+        if (worst) |r| {
+            if (r.err == error.OutOfMemory) return error.OutOfMemory;
+            w.d.category = r.d.category;
+            w.d.message = try w.d.arena.dupe(u8, r.d.message);
+            w.d.hint = if (r.d.hint) |h| try w.d.arena.dupe(u8, h) else null;
+            return error.Sql;
+        }
+    }
+
+    /// Whether the rows at arrival positions `a` and `b` are of one
+    /// partition by `cols`.
+    fn samePartition(w: *const Window, cols: []const u32, a: u32, b: u32) bool {
+        const ra = w.refs.items[a];
+        const rb = w.refs.items[b];
+        for (cols) |c| {
+            if (!hash.equalAt(w.column(ra, c), ra.row, w.column(rb, c), rb.row)) return false;
+        }
+        return true;
+    }
+
+    /// Computes range `r`'s calls in its view (a task).
+    fn computeRange(w: *const Window, r: *Range, sr: *const SpecResult, positions: []const u32, offsets: []const Offsets) Error!void {
+        const v = &r.view;
+        const gpa = w.gpa;
+        const calls = w.window.calls;
+        const local = positions[r.start..r.end];
+        const group_of = try gpa.alloc(u32, local.len);
+        defer gpa.free(group_of);
+        var parts: std.ArrayList(u32) = .empty;
+        defer parts.deinit(gpa);
+        var peers: std.ArrayList(u32) = .empty;
+        defer peers.deinit(gpa);
+        const first = &calls[sr.calls[0]];
+        try v.boundaries(local, first, &parts, &peers, group_of);
+        const spec: Spec = .{ .positions = local, .parts = parts.items, .peers = peers.items, .group_of = group_of };
+        r.results = try v.storage.allocator().alloc(Vector, sr.calls.len);
+        for (r.results, sr.calls) |*res, ci| res.* = try Vector.init(v.storage.allocator(), calls[ci].type, @intCast(local.len));
+        for (sr.calls, 0..) |ci, slot| {
+            r.failed = @intCast(slot);
+            try v.compute(ci, &r.results[slot], &spec, offsets[ci]);
+        }
+        r.failed = null;
     }
 
     /// Every frame offset's value (design D5): evaluated once, before any
@@ -594,21 +726,26 @@ pub const Window = struct {
                 const ord = w.orderKeys(&.{.{ .column = c, .descending = false, .nulls_first = false }}, rx, ry);
                 if (ord != .eq) return ord == .lt;
             }
-            return w.orderKeys(ctx.order, rx, ry) == .lt;
+            return switch (w.orderKeys(ctx.order, rx, ry)) {
+                .lt => true,
+                .gt => false,
+                // Peers in arrival order (design D1 of
+                // parallel-sort-and-window).
+                .eq => x < y,
+            };
         }
     };
 
-    /// Fills `results[ci]` for every row.
-    fn compute(w: *Window, ci: u32, results: []Vector, spec: *const Spec, offsets: Offsets) Error!void {
+    /// Fills `out` for every row of `spec`, at its sorted index.
+    fn compute(w: *Window, ci: u32, out: *Vector, spec: *const Spec, offsets: Offsets) Error!void {
         const call = &w.window.calls[ci];
-        const out = &results[ci];
         const positions = spec.positions;
         const parts = spec.parts;
         const peers = spec.peers;
         switch (call.function) {
             .row_number => for (0..parts.len - 1) |pi| {
                 const ps = parts[pi];
-                for (ps..parts[pi + 1]) |k| setInt(out, positions[k], @intCast(k - ps + 1));
+                for (ps..parts[pi + 1]) |k| setInt(out, @intCast(k), @intCast(k - ps + 1));
             },
             .rank, .dense_rank => {
                 var pi: usize = 0;
@@ -622,7 +759,7 @@ pub const Window = struct {
                     dense += 1;
                     const ps = parts[pi - 1];
                     const v: i64 = if (call.function == .rank) @as(i64, gs) - ps + 1 else dense;
-                    for (gs..peers[gi + 1]) |k| setInt(out, positions[k], v);
+                    for (gs..peers[gi + 1]) |k| setInt(out, @intCast(k), v);
                 }
             },
             .lag, .lead => if (call.ignore_nulls) try w.offsetsIgnoringNulls(call, out, spec) else try w.lagLead(call, out, spec),
@@ -664,10 +801,10 @@ pub const Window = struct {
                 const target = (if (call.function == .lag) std.math.sub(i64, here, offset) else std.math.add(i64, here, offset)) catch null;
                 if (target) |t| if (t >= ps and t < pe) {
                     const tr = refs[positions[@intCast(t)]];
-                    try copySlot(w.storage.allocator(), out, pos, w.column(tr, x_col), tr.row);
+                    try copySlot(w.storage.allocator(), out, @intCast(k), w.column(tr, x_col), tr.row);
                     continue;
                 };
-                if (default_col) |dc| try copySlot(w.storage.allocator(), out, pos, w.column(r, dc), r.row);
+                if (default_col) |dc| try copySlot(w.storage.allocator(), out, @intCast(k), w.column(r, dc), r.row);
             }
         }
     }
@@ -725,7 +862,7 @@ pub const Window = struct {
                 if (offset_value == .null) continue;
                 const offset: i128 = offset_value.int;
                 if (offset == 0) {
-                    try copySlot(w.storage.allocator(), out, pos, w.column(r, x_col), r.row);
+                    try copySlot(w.storage.allocator(), out, @intCast(k), w.column(r, x_col), r.row);
                     continue;
                 }
                 const back = (offset > 0) == (call.function == .lag);
@@ -733,10 +870,10 @@ pub const Window = struct {
                 const index: i128 = if (back) @as(i128, nn.nn[k]) - distance else @as(i128, nn.nn[k + 1]) + distance - 1;
                 if (index >= nn.nn[ps] and index < nn.nn[pe]) {
                     const tr = refs[positions[nn.list[@intCast(index)]]];
-                    try copySlot(w.storage.allocator(), out, pos, w.column(tr, x_col), tr.row);
+                    try copySlot(w.storage.allocator(), out, @intCast(k), w.column(tr, x_col), tr.row);
                     continue;
                 }
-                if (default_col) |dc| try copySlot(w.storage.allocator(), out, pos, w.column(r, dc), r.row);
+                if (default_col) |dc| try copySlot(w.storage.allocator(), out, @intCast(k), w.column(r, dc), r.row);
             }
         }
     }
@@ -759,7 +896,7 @@ pub const Window = struct {
                 const r = s % buckets;
                 const p: u64 = k - ps;
                 const bucket = if (p < r * (q + 1)) p / (q + 1) + 1 else r + (p - r * (q + 1)) / q + 1;
-                setInt(out, pos, @intCast(bucket));
+                setInt(out, @intCast(k), @intCast(bucket));
             }
         }
     }
@@ -777,9 +914,8 @@ pub const Window = struct {
                     (if (s == 1) 0.0 else @as(f64, @floatFromInt(spec.peers[g] - ps)) / (s - 1))
                 else
                     @as(f64, @floatFromInt(spec.peers[g + 1] - ps)) / s;
-                const pos = spec.positions[k];
-                out.data.f64[pos] = v;
-                out.setValid(pos, true);
+                out.data.f64[k] = v;
+                out.setValid(@intCast(k), true);
             }
         }
     }
@@ -913,7 +1049,7 @@ pub const Window = struct {
             };
             const t = target orelse continue;
             const tr = w.refs.items[spec.positions[t]];
-            try copySlot(w.storage.allocator(), out, pos, w.column(tr, x_col), tr.row);
+            try copySlot(w.storage.allocator(), out, k, w.column(tr, x_col), tr.row);
         }
     }
 
@@ -976,7 +1112,7 @@ pub const Window = struct {
             for (0..len) |i| {
                 const v = values_out.get(@intCast(i));
                 const p = first + @as(u32, @intCast(i));
-                for (parts[p]..parts[p + 1]) |k| try out.set(storage, positions[k], v);
+                for (parts[p]..parts[p + 1]) |k| try out.set(storage, @intCast(k), v);
             }
             first += len;
         }
@@ -1026,7 +1162,7 @@ pub const Window = struct {
                     used += 1;
                     value = (try states.finalize(w.batch_arena.allocator(), 0, pi, 1)).get(0);
                 }
-                try out.set(storage, positions[k], value.?);
+                try out.set(storage, @intCast(k), value.?);
             }
         }
     }
@@ -1068,7 +1204,7 @@ pub const Window = struct {
             }
             try feed.flush();
             const values_out = try states.finalize(ba, 0, 0, len);
-            for (0..len) |i| try out.set(storage, positions[kb + i], values_out.get(@intCast(i)));
+            for (0..len) |i| try out.set(storage, @intCast(kb + i), values_out.get(@intCast(i)));
             kb = ke;
         }
     }
@@ -1088,17 +1224,21 @@ pub const Window = struct {
         return args;
     }
 
-    /// Pushes the rows in the order of `positions`: the input columns,
-    /// then the results.
-    fn emit(w: *Window, downstream: Sink, results: []const Vector, positions: []const u32) Error!void {
+    /// Pushes the rows in the last specification's order: the input
+    /// columns, then the results, each found through its row's sorted
+    /// index in its specification and the range holding it.
+    fn emit(w: *Window, downstream: Sink, specs: []const SpecResult, call_spec: []const u32, call_slot: []const u32) Error!void {
         const width = w.input_types.len;
+        const calls = w.window.calls;
+        const last = specs.len - 1;
+        const positions = specs[last].positions.?;
         var start: usize = 0;
         while (start < positions.len) {
             _ = w.batch_arena.reset(.retain_capacity);
             const ba = w.batch_arena.allocator();
             const slice = positions[start..@min(positions.len, start + vector.batch_size)];
             const len: u32 = @intCast(slice.len);
-            const columns = try ba.alloc(Vector, width + results.len);
+            const columns = try ba.alloc(Vector, width + calls.len);
             for (columns[0..width], w.input_types, 0..) |*col, t, c| {
                 col.* = try Vector.init(ba, t, len);
                 for (slice, 0..) |pos, i| {
@@ -1106,14 +1246,94 @@ pub const Window = struct {
                     try copySlot(ba, col, @intCast(i), w.column(r, @intCast(c)), r.row);
                 }
             }
-            for (columns[width..], results) |*col, *res| {
-                col.* = try Vector.init(ba, res.type, len);
-                for (slice, 0..) |pos, i| try copySlot(ba, col, @intCast(i), res, pos);
+            for (columns[width..], calls, call_spec, call_slot) |*col, c, si, slot| {
+                col.* = try Vector.init(ba, c.type, len);
+                const sr = &specs[si];
+                for (slice, 0..) |pos, i| {
+                    const k: u32 = if (si == last) @intCast(start + i) else sr.inverse.?[pos];
+                    const r = sr.rangeOf(k);
+                    try copySlot(ba, col, @intCast(i), &r.results[slot], k - r.start);
+                }
             }
             const batch: Batch = .{ .len = len, .columns = columns };
             if (try downstream.send(&batch) == .stop) return;
             start += slice.len;
         }
+    }
+};
+
+/// Rows per range of whole partitions (design D5 of
+/// parallel-sort-and-window): a range ends at the first partition start
+/// at least this many rows after its own start, so the ranges depend on
+/// the rows only.
+const range_rows: u32 = 32_768;
+
+/// One range of a specification's sorted rows, computed in a view of the
+/// window: a shallow copy sharing its rows, with its own storage (which
+/// holds the results), batch arena and diagnostic.
+const Range = struct {
+    start: u32,
+    end: u32,
+    view: Window = undefined,
+    diag_arena: std.heap.ArenaAllocator = undefined,
+    d: Diagnostic,
+    /// Per call of the specification: its results at sorted indexes
+    /// `start..end`, from 0.
+    results: []Vector = &.{},
+    /// The call (its place in the specification) that failed, and how.
+    failed: ?u32 = null,
+    err: Error = error.Sql,
+
+    fn deinit(r: *Range) void {
+        r.view.storage.deinit();
+        r.view.batch_arena.deinit();
+        r.diag_arena.deinit();
+    }
+};
+
+/// What a specification computed (design D5 of parallel-sort-and-window).
+const SpecResult = struct {
+    /// Its calls (indexes into the window's calls).
+    calls: []const u32,
+    /// Sorted arrival positions; kept for the last specification only.
+    positions: ?[]u32 = null,
+    /// Per arrival position its sorted index; for the others.
+    inverse: ?[]u32 = null,
+    ranges: []Range = &.{},
+
+    fn deinit(sr: *SpecResult, gpa: std.mem.Allocator) void {
+        for (sr.ranges) |*r| r.deinit();
+        gpa.free(sr.ranges);
+        if (sr.positions) |p| gpa.free(p);
+        if (sr.inverse) |i| gpa.free(i);
+        gpa.free(sr.calls);
+    }
+
+    /// The range holding sorted index `k`.
+    fn rangeOf(sr: *const SpecResult, k: u32) *const Range {
+        var lo: usize = 0;
+        var hi: usize = sr.ranges.len;
+        while (hi - lo > 1) {
+            const mid = (lo + hi) / 2;
+            if (sr.ranges[mid].start <= k) lo = mid else hi = mid;
+        }
+        return &sr.ranges[lo];
+    }
+};
+
+/// The ranges of one specification as tasks.
+const RangeJob = struct {
+    w: *const Window,
+    sr: *SpecResult,
+    positions: []const u32,
+    offsets: []const Offsets,
+
+    fn run(j: *const RangeJob, i: usize) error{OutOfMemory}!void {
+        const r = &j.sr.ranges[i];
+        j.w.computeRange(r, j.sr, j.positions, j.offsets) catch |err| {
+            if (r.failed == null) r.failed = 0;
+            r.err = err;
+        };
     }
 };
 

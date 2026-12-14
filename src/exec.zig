@@ -2,7 +2,8 @@
 //! pipelines and their operators (sort, distinct, hash aggregation, window
 //! functions, hash and nested-loop joins, `INTERSECT`/`EXCEPT`, limit), the statement's subqueries and CTE buffers,
 //! hashing, the Parquet scan and its pruning, parallel regions (morsels
-//! read by several threads, their order kept by a gate), calls of functions from
+//! read by several threads, their order kept by a gate), work spread over
+//! threads (tasks and a parallel sort), calls of functions from
 //! loaded extensions, tables held in memory (versions, segments) or stored
 //! in their data files (with the byte cache of their column chunks), the
 //! catalog of schemas, tables and views, the insert sink, the sink of
@@ -34,6 +35,7 @@ pub const encoding = @import("exec/encoding.zig");
 pub const spill = @import("exec/spill.zig");
 pub const cache = @import("exec/cache.zig");
 pub const parallel = @import("exec/parallel.zig");
+pub const workers = @import("exec/workers.zig");
 
 test {
     _ = vector;
@@ -60,4 +62,5 @@ test {
     _ = spill;
     _ = cache;
     _ = parallel;
+    _ = workers;
 }

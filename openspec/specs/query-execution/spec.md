@@ -4967,8 +4967,9 @@ its left input, also through several joins in a row, for `DISTINCT` and
 `DISTINCT ON` without `ORDER BY`, for the operands of `UNION`,
 `INTERSECT` and `EXCEPT`, and for `DISTINCT` aggregates of `count`,
 `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or` and the variances and
-standard deviations. Its results SHALL NOT depend on the number of
-threads:
+standard deviations, for sorts (`ORDER BY`, with and without `LIMIT`)
+and for window functions: sorting each window's rows and computing its
+partitions. Its results SHALL NOT depend on the number of threads:
 
 - Without `ORDER BY`, rows SHALL come in the same order as with one
   thread: the order of the source (files in order, row groups in order;
@@ -4992,13 +4993,27 @@ threads:
   then the right one's, `INTERSECT` and `EXCEPT` in the order of the
   left operand, unless they spill to temporary files (see the
   `memory-management` spec).
+- `ORDER BY` SHALL return rows that are equal in every sort key in the
+  same order as with one thread, also when the sort spills to temporary
+  files (see the `memory-management` spec), unless they come from a join
+  that spills, whose order is unspecified; `LIMIT` and `OFFSET` after
+  `ORDER BY` SHALL return the same rows.
+- Window functions SHALL return the same results as with one thread,
+  also for rows equal in every `PARTITION BY` and `ORDER BY` key of the
+  window (`row_number`, `lag`, `first_value`, `ROWS` frames over such
+  peers), and without `ORDER BY` the rows SHALL come in the same order
+  as with one thread, unless the window spills to temporary files (see
+  the `memory-management` spec).
 - Aggregate results SHALL be the same, except that `sum`, `avg` and the
   variances and standard deviations of `REAL` and `DOUBLE` values may
   differ in their last digits, since floating-point addition depends on
   its order.
 - When rows in several parts of the source would fail, the error SHALL be
   the one a single thread reports: that of the first failing row in source
-  order, with its category and message.
+  order, with its category and message. When window functions fail in
+  several partitions, the error SHALL be the one a single thread
+  reports: that of the first failing call of the select list, in its
+  first failing partition.
 
 In the join scenarios of this requirement, `t` is the table of "Rows
 keep their order", `d` is `CREATE TABLE d AS SELECT generate_series AS
@@ -5088,4 +5103,36 @@ ELSE generate_series END AS k FROM generate_series(1, 10000)`.
 #### Scenario: DISTINCT aggregates over a join
 - **WHEN** for `threads` 1 and 4, `SET threads = <n>` and `SELECT d.k % 3 AS g, count(DISTINCT t.x % 1000), count(DISTINCT t.x) FROM t JOIN d ON t.x % 1000 = d.k GROUP BY g` are executed
 - **THEN** at both values the rows are `(1, 333, 99900)`, `(2, 333, 99900)`, `(0, 333, 99900)` in this order
+
+#### Scenario: Sorted rows
+- **WHEN** for `threads` 1 and 4, `SET threads = <n>` and `SELECT x FROM t WHERE x % 1000 = 7 ORDER BY x DESC LIMIT 3` and `SELECT x % 7 AS k, x FROM t ORDER BY k, x DESC LIMIT 2 OFFSET 42856` are executed
+- **THEN** at both values the first query returns `299007`, `298007`, `297007` in this order, and the second `(0, 7)`, `(1, 300000)`
+
+#### Scenario: Tied rows keep their order
+- **WHEN** for `threads` 1 and 4, `SET threads = <n>` and `SELECT x % 3 AS k, x FROM t ORDER BY k LIMIT 3 OFFSET 99999`, `SELECT x FROM t ORDER BY x % 2 LIMIT 3` and `SELECT x FROM (SELECT x FROM t ORDER BY x % 2) AS s LIMIT 3 OFFSET 150000` are executed
+- **THEN** at both values the first query returns `(0, 300000)`, `(1, 1)`, `(1, 4)`, the second `2`, `4`, `6`, and the third `1`, `3`, `5`, each in this order
+
+#### Scenario: A sorted join
+- **WHEN** for `threads` 1 and 4, `SET threads = <n>` and `SELECT t.x, d.name FROM t JOIN d ON t.x % 1000 = d.k ORDER BY d.k DESC, t.x LIMIT 3` are executed
+- **THEN** at both values the rows are `(999, 'v999')`, `(1999, 'v999')`, `(2999, 'v999')` in this order
+
+#### Scenario: The error of the first failing row in a sort
+- **WHEN** `SET threads = 4` and `SELECT CASE WHEN x < 200000 THEN 1 / (x - 100001) ELSE CAST('v' || x AS INTEGER) END AS v FROM t ORDER BY v` are executed
+- **THEN** the query fails with category `execution` and a message containing `division by zero`, as with one thread
+
+#### Scenario: Window functions over many partitions
+- **WHEN** for `threads` 1 and 4, `SET threads = <n>` and `SELECT x, row_number() OVER (PARTITION BY x % 1000 ORDER BY x DESC) AS r, sum(x) OVER (PARTITION BY x % 1000) AS s, lag(x) OVER (PARTITION BY x % 1000 ORDER BY x) AS p FROM t QUALIFY x % 100000 = 0` are executed
+- **THEN** at both values the rows are `(100000, 201, 45150000, 99000)`, `(200000, 101, 45150000, 199000)`, `(300000, 1, 45150000, 299000)` in this order
+
+#### Scenario: Peers in a window keep their order
+- **WHEN** for `threads` 1 and 4, `SET threads = <n>` and `SELECT x, row_number() OVER (PARTITION BY x % 2 ORDER BY x % 3) AS r FROM t QUALIFY r <= 2 ORDER BY x % 2, r` are executed
+- **THEN** at both values the rows are `(6, 1)`, `(12, 2)`, `(3, 1)`, `(9, 2)` in this order
+
+#### Scenario: A window without PARTITION BY
+- **WHEN** for `threads` 1 and 4, `SET threads = <n>` and `SELECT x, sum(x) OVER (ORDER BY x DESC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS s, rank() OVER (ORDER BY x % 10) AS rk FROM t QUALIFY x IN (1, 150000, 300000) ORDER BY x` are executed
+- **THEN** at both values the rows are `(1, 3, 30001)`, `(150000, 450000, 1)`, `(300000, 599999, 1)`
+
+#### Scenario: The error of the first failing window call
+- **WHEN** `SET threads = 4` and `SELECT ntile(CASE WHEN x = 299999 THEN 0 ELSE 2 END) OVER (PARTITION BY x % 1000 ORDER BY x), nth_value(x, CASE WHEN x = 1 THEN 0 ELSE 1 END) OVER (PARTITION BY x % 1000 ORDER BY x) FROM t` are executed, where `ntile` fails in the partition of `x % 1000 = 999` and `nth_value` in that of `x % 1000 = 1`
+- **THEN** the query fails with category `execution` and a message containing `ntile`, as with one thread
 
