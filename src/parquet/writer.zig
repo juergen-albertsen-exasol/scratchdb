@@ -8,6 +8,12 @@
 //! nothing of vectors: the caller appends values column by column, then
 //! calls `endRows`. A row group is buffered (compressed) until it is
 //! complete; `finish` writes the footer.
+//!
+//! Row groups are encoded by an `Encoder` into a `Group` of bytes that a
+//! `Writer` appends at the file's end (design D2 of parallel-writes), so
+//! the row groups of one file can be encoded on several threads and
+//! written in order; the `Writer`'s own `append*` functions use its own
+//! encoder.
 const std = @import("std");
 const metadata = @import("metadata.zig");
 const thrift = @import("thrift.zig");
@@ -255,116 +261,115 @@ const Column = struct {
     /// Finished pages of the current row group: headers and compressed
     /// bodies.
     pages: std.ArrayList(u8) = .empty,
+    /// The dictionary page of the row group taken last.
+    dict_page: std.ArrayList(u8) = .empty,
+    /// Whether `pages` (and `dict_page`) belong to a taken row group:
+    /// cleared when the next page closes.
+    pages_taken: bool = false,
     /// Bytes of the current chunk before and after compression, headers
     /// included.
     uncompressed: i64 = 0,
     compressed: i64 = 0,
     num_values: i64 = 0,
     stats: Stats = .{},
-    /// The whole file's values, compressed bytes and statistics.
-    file_values: i64 = 0,
-    file_size: i64 = 0,
-    file_stats: Stats = .{},
 
     fn deinit(c: *Column, gpa: std.mem.Allocator) void {
         c.dict.deinit(gpa);
         c.levels.deinit(gpa);
         c.values.deinit(gpa);
         c.pages.deinit(gpa);
+        c.dict_page.deinit(gpa);
         c.stats.deinit(gpa);
-        c.file_stats.deinit(gpa);
     }
 };
 
-pub const Writer = struct {
+/// One column chunk of an encoded row group: its dictionary page (empty
+/// when it has none) and data pages, its sizes and statistics. The pages
+/// are the encoder's, borrowed until its next row group starts.
+const Chunk = struct {
+    dict_page: []const u8 = &.{},
+    pages: []const u8 = &.{},
+    dictionary: bool = false,
+    num_values: i64 = 0,
+    uncompressed: i64 = 0,
+    compressed: i64 = 0,
+    stats: Stats = .{},
+};
+
+/// An encoded row group (design D2 of parallel-writes): its column chunks'
+/// pages, ready to be appended to a file at any offset. An `Encoder`
+/// fills it; a `Writer` appends it before the encoder gets more rows (the
+/// pages are the encoder's, so a row group's pages are held once, with
+/// the capacity they keep from row group to row group).
+pub const Group = struct {
+    rows: u32 = 0,
+    chunks: []Chunk,
+
+    pub fn init(gpa: std.mem.Allocator, columns: usize) error{OutOfMemory}!Group {
+        const chunks = try gpa.alloc(Chunk, columns);
+        for (chunks) |*c| c.* = .{};
+        return .{ .chunks = chunks };
+    }
+
+    pub fn deinit(g: *Group, gpa: std.mem.Allocator) void {
+        for (g.chunks) |*c| c.stats.deinit(gpa);
+        gpa.free(g.chunks);
+    }
+};
+
+/// Encodes the rows of one row group at a time (design D2 of
+/// parallel-writes): the caller appends values column by column, calls
+/// `endRows`, and `take`s the encoded group when it is full or the input
+/// ends. Encoders of one file's row groups may run on different threads;
+/// a row group's bytes depend only on its rows.
+pub const Encoder = struct {
     gpa: std.mem.Allocator,
-    out: *std.Io.Writer,
     columns: []Column,
-    created_by: []const u8,
     options: Options,
-    /// Bytes written to `out` so far.
-    pos: u64 = 0,
-    /// Rows of the current row group, and of the file.
+    /// Rows of the current row group.
     group_rows: u32 = 0,
-    total_rows: i64 = 0,
-    /// Each finished row group's `RowGroup` struct, serialized.
-    row_groups: std.ArrayList(u8) = .empty,
-    row_group_count: usize = 0,
     /// Scratch buffers for page bodies.
     body: std.ArrayList(u8) = .empty,
     packed_body: std.ArrayList(u8) = .empty,
     /// A string value's `PLAIN` bytes, as a dictionary key.
     key: std.ArrayList(u8) = .empty,
 
-    /// Writes the magic bytes; `columns` and `created_by` must outlive the
-    /// writer.
-    pub fn init(gpa: std.mem.Allocator, out: *std.Io.Writer, specs: []const ColumnSpec, created_by: []const u8, options: Options) Error!Writer {
+    /// `specs` must outlive the encoder.
+    pub fn init(gpa: std.mem.Allocator, specs: []const ColumnSpec, options: Options) error{OutOfMemory}!Encoder {
         const columns = try gpa.alloc(Column, specs.len);
         for (columns, specs) |*c, s| c.* = .{ .spec = s, .dict = .{ .active = dictionaryFor(options, s.type), .keys = .init(gpa) } };
-        var w: Writer = .{ .gpa = gpa, .out = out, .columns = columns, .created_by = created_by, .options = options };
-        errdefer w.deinit();
-        try w.write("PAR1");
-        return w;
+        return .{ .gpa = gpa, .columns = columns, .options = options };
     }
 
-    pub fn deinit(w: *Writer) void {
-        for (w.columns) |*c| c.deinit(w.gpa);
-        w.gpa.free(w.columns);
-        w.row_groups.deinit(w.gpa);
-        w.body.deinit(w.gpa);
-        w.packed_body.deinit(w.gpa);
-        w.key.deinit(w.gpa);
-    }
-
-    fn write(w: *Writer, bytes: []const u8) Error!void {
-        try w.out.writeAll(bytes);
-        w.pos += bytes.len;
-    }
-
-    /// The whole file's statistics of column `col`; complete after
-    /// `finish`.
-    pub fn summary(w: *const Writer, col: usize) Summary {
-        const c = &w.columns[col];
-        const s = &c.file_stats;
-        const bounded = s.has and s.bytes_ok and switch (c.spec.type) {
-            .uuid, .interval => false,
-            else => true,
-        };
-        return .{
-            .values = c.file_values,
-            .nulls = s.null_count,
-            .size = c.file_size,
-            .has_bounds = bounded,
-            .int_min = s.int_min,
-            .int_max = s.int_max,
-            .float_min = s.float_min,
-            .float_max = s.float_max,
-            .bytes_min = s.bytes_min.items,
-            .bytes_max = s.bytes_max.items,
-        };
+    pub fn deinit(e: *Encoder) void {
+        for (e.columns) |*c| c.deinit(e.gpa);
+        e.gpa.free(e.columns);
+        e.body.deinit(e.gpa);
+        e.packed_body.deinit(e.gpa);
+        e.key.deinit(e.gpa);
     }
 
     /// Rows that still fit the current row group.
-    pub fn rowsLeft(w: *const Writer) u32 {
-        return row_group_rows - w.group_rows;
+    pub fn rowsLeft(e: *const Encoder) u32 {
+        return row_group_rows - e.group_rows;
     }
 
-    pub fn appendNull(w: *Writer, col: usize) Error!void {
-        const c = &w.columns[col];
-        try c.levels.append(w.gpa, 0);
+    pub fn appendNull(e: *Encoder, col: usize) Error!void {
+        const c = &e.columns[col];
+        try c.levels.append(e.gpa, 0);
         c.stats.null_count += 1;
     }
 
     /// A non-NULL value in `PLAIN` form: into the dictionary while it is
     /// active, which it leaves when the value would grow it beyond
     /// `dictionary_bytes` (the page so far closes first).
-    fn present(w: *Writer, c: *Column, bytes: []const u8) Error!void {
-        const gpa = w.gpa;
+    fn present(e: *Encoder, c: *Column, bytes: []const u8) Error!void {
+        const gpa = e.gpa;
         if (c.dict.active) dict: {
             const d = &c.dict;
             const index = d.map.get(bytes) orelse blk: {
                 if (d.bytes.items.len + bytes.len > dictionary_bytes) {
-                    try w.closePage(c);
+                    try e.closePage(c);
                     d.active = false;
                     break :dict;
                 }
@@ -386,114 +391,123 @@ pub const Writer = struct {
         c.page_plain += bytes.len;
     }
 
-    pub fn appendBool(w: *Writer, col: usize, v: bool) Error!void {
-        const c = &w.columns[col];
-        try w.present(c, &.{@intFromBool(v)});
+    pub fn appendBool(e: *Encoder, col: usize, v: bool) Error!void {
+        const c = &e.columns[col];
+        try e.present(c, &.{@intFromBool(v)});
         c.stats.int(@intFromBool(v));
-        try w.pageCheck(c);
+        try e.pageCheck(c);
     }
 
     /// `int8`, `int16`, `int32`, `date` and decimals of precision ≤ 9.
-    pub fn appendI32(w: *Writer, col: usize, v: i32) Error!void {
-        const c = &w.columns[col];
-        try w.present(c, &std.mem.toBytes(std.mem.nativeToLittle(i32, v)));
+    pub fn appendI32(e: *Encoder, col: usize, v: i32) Error!void {
+        const c = &e.columns[col];
+        try e.present(c, &std.mem.toBytes(std.mem.nativeToLittle(i32, v)));
         c.stats.int(v);
-        try w.pageCheck(c);
+        try e.pageCheck(c);
     }
 
     /// `int64`, times, timestamps and decimals of precision ≤ 18.
-    pub fn appendI64(w: *Writer, col: usize, v: i64) Error!void {
-        const c = &w.columns[col];
-        try w.present(c, &std.mem.toBytes(std.mem.nativeToLittle(i64, v)));
+    pub fn appendI64(e: *Encoder, col: usize, v: i64) Error!void {
+        const c = &e.columns[col];
+        try e.present(c, &std.mem.toBytes(std.mem.nativeToLittle(i64, v)));
         c.stats.int(v);
-        try w.pageCheck(c);
+        try e.pageCheck(c);
     }
 
     /// Decimals of precision > 18: 16 bytes, big-endian two's complement.
-    pub fn appendI128(w: *Writer, col: usize, v: i128) Error!void {
-        const c = &w.columns[col];
-        try w.present(c, &std.mem.toBytes(std.mem.nativeToBig(i128, v)));
+    pub fn appendI128(e: *Encoder, col: usize, v: i128) Error!void {
+        const c = &e.columns[col];
+        try e.present(c, &std.mem.toBytes(std.mem.nativeToBig(i128, v)));
         c.stats.int(v);
-        try w.pageCheck(c);
+        try e.pageCheck(c);
     }
 
-    pub fn appendF32(w: *Writer, col: usize, v: f32) Error!void {
-        const c = &w.columns[col];
-        try w.present(c, &std.mem.toBytes(std.mem.nativeToLittle(u32, @bitCast(v))));
+    pub fn appendF32(e: *Encoder, col: usize, v: f32) Error!void {
+        const c = &e.columns[col];
+        try e.present(c, &std.mem.toBytes(std.mem.nativeToLittle(u32, @bitCast(v))));
         c.stats.float(v);
-        try w.pageCheck(c);
+        try e.pageCheck(c);
     }
 
-    pub fn appendF64(w: *Writer, col: usize, v: f64) Error!void {
-        const c = &w.columns[col];
-        try w.present(c, &std.mem.toBytes(std.mem.nativeToLittle(u64, @bitCast(v))));
+    pub fn appendF64(e: *Encoder, col: usize, v: f64) Error!void {
+        const c = &e.columns[col];
+        try e.present(c, &std.mem.toBytes(std.mem.nativeToLittle(u64, @bitCast(v))));
         c.stats.float(v);
-        try w.pageCheck(c);
+        try e.pageCheck(c);
     }
 
     /// `string` and `binary`; at most 2 GiB per value.
-    pub fn appendBytes(w: *Writer, col: usize, v: []const u8) Error!void {
-        const c = &w.columns[col];
+    pub fn appendBytes(e: *Encoder, col: usize, v: []const u8) Error!void {
+        const c = &e.columns[col];
         const len: u32 = @intCast(v.len);
         if (c.dict.active) {
-            w.key.clearRetainingCapacity();
-            try w.key.appendSlice(w.gpa, &std.mem.toBytes(std.mem.nativeToLittle(u32, len)));
-            try w.key.appendSlice(w.gpa, v);
-            try w.present(c, w.key.items);
+            e.key.clearRetainingCapacity();
+            try e.key.appendSlice(e.gpa, &std.mem.toBytes(std.mem.nativeToLittle(u32, len)));
+            try e.key.appendSlice(e.gpa, v);
+            try e.present(c, e.key.items);
         } else {
-            try c.levels.append(w.gpa, 1);
-            try c.values.appendSlice(w.gpa, &std.mem.toBytes(std.mem.nativeToLittle(u32, len)));
-            try c.values.appendSlice(w.gpa, v);
+            try c.levels.append(e.gpa, 1);
+            try c.values.appendSlice(e.gpa, &std.mem.toBytes(std.mem.nativeToLittle(u32, len)));
+            try c.values.appendSlice(e.gpa, v);
             c.page_plain += 4 + v.len;
         }
-        try c.stats.bytes(w.gpa, v);
-        try w.pageCheck(c);
+        try c.stats.bytes(e.gpa, v);
+        try e.pageCheck(c);
     }
 
     /// `uuid` (16 bytes) and `interval` (12 bytes); no bounds.
-    pub fn appendFixed(w: *Writer, col: usize, v: []const u8) Error!void {
-        const c = &w.columns[col];
+    pub fn appendFixed(e: *Encoder, col: usize, v: []const u8) Error!void {
+        const c = &e.columns[col];
         std.debug.assert(v.len == c.spec.type.typeLength().?);
-        try w.present(c, v);
-        try w.pageCheck(c);
+        try e.present(c, v);
+        try e.pageCheck(c);
     }
 
-    fn pageCheck(w: *Writer, c: *Column) Error!void {
-        if (c.page_plain >= page_bytes) try w.closePage(c);
+    fn pageCheck(e: *Encoder, c: *Column) Error!void {
+        if (c.page_plain >= page_bytes) try e.closePage(c);
     }
 
-    /// Ends `n` rows, every column having got one value per row; a full
-    /// row group is written. `n` is at most `rowsLeft()`.
-    pub fn endRows(w: *Writer, n: u32) Error!void {
-        std.debug.assert(n <= w.rowsLeft());
-        w.group_rows += n;
-        w.total_rows += n;
-        if (w.group_rows == row_group_rows) try w.flushRowGroup();
+    /// Ends `n` rows, every column having got one value per row. `n` is
+    /// at most `rowsLeft()`.
+    pub fn endRows(e: *Encoder, n: u32) void {
+        std.debug.assert(n <= e.rowsLeft());
+        e.group_rows += n;
     }
 
-    /// Ends the file: the last row group and the footer. `out` is not
-    /// flushed.
-    pub fn finish(w: *Writer) Error!void {
-        if (w.group_rows > 0) try w.flushRowGroup();
-        var meta: std.ArrayList(u8) = .empty;
-        defer meta.deinit(w.gpa);
-        var t: thrift.Writer = .init(w.gpa, &meta);
-        t.beginStruct();
-        try t.fieldI32(1, 1);
-        try t.fieldList(2, .@"struct", w.columns.len + 1);
-        t.beginStruct();
-        try t.fieldBinary(4, "schema");
-        try t.fieldI32(5, @intCast(w.columns.len));
-        try t.endStruct();
-        for (w.columns) |*c| try schemaElement(&t, c.spec);
-        try t.fieldI64(3, w.total_rows);
-        try t.fieldList(4, .@"struct", w.row_group_count);
-        try meta.appendSlice(w.gpa, w.row_groups.items);
-        try t.fieldBinary(6, w.created_by);
-        try t.endStruct();
-        try w.write(meta.items);
-        try w.write(&std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(meta.items.len))));
-        try w.write("PAR1");
+    /// Encodes the current row group into `g` (whose earlier content is
+    /// replaced) and starts the next one.
+    pub fn take(e: *Encoder, g: *Group) Error!void {
+        std.debug.assert(g.chunks.len == e.columns.len);
+        g.rows = e.group_rows;
+        for (e.columns, g.chunks) |*c, *ch| {
+            try e.closePage(c);
+            // A column without a page in this row group (no rows).
+            if (c.pages_taken) {
+                c.pages.clearRetainingCapacity();
+                c.pages_taken = false;
+            }
+            c.dict_page.clearRetainingCapacity();
+            ch.dictionary = c.dict.used;
+            if (ch.dictionary) {
+                const sizes = try e.dictionaryPage(c, &c.dict_page);
+                c.uncompressed += sizes[0];
+                c.compressed += sizes[1];
+            }
+            // Borrowed until the next page of the column closes.
+            ch.dict_page = c.dict_page.items;
+            ch.pages = c.pages.items;
+            c.pages_taken = true;
+            ch.num_values = c.num_values;
+            ch.uncompressed = c.uncompressed;
+            ch.compressed = c.compressed;
+            std.mem.swap(Stats, &ch.stats, &c.stats);
+            c.stats.reset();
+            c.uncompressed = 0;
+            c.compressed = 0;
+            c.num_values = 0;
+            c.dict.reset(dictionaryFor(e.options, c.spec.type));
+        }
+        e.group_rows = 0;
     }
 
     /// Encodes the current page of `c` (levels, values), compresses it and
@@ -501,29 +515,33 @@ pub const Writer = struct {
     /// page keeps its dictionary only if the dictionary and the indexes
     /// take fewer bytes than the `PLAIN` values (design D2 of
     /// table-file-layout).
-    fn closePage(w: *Writer, c: *Column) Error!void {
+    fn closePage(e: *Encoder, c: *Column) Error!void {
         const count = c.levels.items.len;
         if (count == 0) return;
-        const gpa = w.gpa;
-        w.body.clearRetainingCapacity();
-        try w.body.appendNTimes(gpa, 0, 4);
-        try encodeLevels(gpa, &w.body, c.levels.items);
-        const levels_len: u32 = @intCast(w.body.items.len - 4);
-        std.mem.writeInt(u32, w.body.items[0..4], levels_len, .little);
+        if (c.pages_taken) {
+            c.pages.clearRetainingCapacity();
+            c.pages_taken = false;
+        }
+        const gpa = e.gpa;
+        e.body.clearRetainingCapacity();
+        try e.body.appendNTimes(gpa, 0, 4);
+        try encodeLevels(gpa, &e.body, c.levels.items);
+        const levels_len: u32 = @intCast(e.body.items.len - 4);
+        std.mem.writeInt(u32, e.body.items[0..4], levels_len, .little);
         const d = &c.dict;
         var encoding: metadata.Encoding = .plain;
         if (d.active) {
-            const values_start = w.body.items.len;
+            const values_start = e.body.items.len;
             const width = bitWidth(d.count);
-            try w.body.append(gpa, width);
-            try encodeHybrid(gpa, &w.body, d.indexes.items, width);
+            try e.body.append(gpa, width);
+            try encodeHybrid(gpa, &e.body, d.indexes.items, width);
             const first = d.first_page;
             d.first_page = false;
-            if (first and d.bytes.items.len + (w.body.items.len - values_start) >= c.values.items.len) {
+            if (first and d.bytes.items.len + (e.body.items.len - values_start) >= c.values.items.len) {
                 // The dictionary saves nothing: `PLAIN` pages for the chunk.
-                w.body.shrinkRetainingCapacity(values_start);
+                e.body.shrinkRetainingCapacity(values_start);
                 d.reset(false);
-                try w.body.appendSlice(gpa, c.values.items);
+                try e.body.appendSlice(gpa, c.values.items);
             } else {
                 d.used = true;
                 encoding = .rle_dictionary;
@@ -536,13 +554,13 @@ pub const Writer = struct {
             while (i < vals.len) : (i += 8) {
                 var b: u8 = 0;
                 for (vals[i..@min(vals.len, i + 8)], 0..) |v, k| b |= v << @intCast(k);
-                try w.body.append(gpa, b);
+                try e.body.append(gpa, b);
             }
         } else {
-            try w.body.appendSlice(gpa, c.values.items);
+            try e.body.appendSlice(gpa, c.values.items);
         }
-        const body = w.body.items;
-        const compressed = try w.compress(body);
+        const body = e.body.items;
+        const compressed = try e.compress(body);
 
         var header: std.ArrayList(u8) = .empty;
         defer header.deinit(gpa);
@@ -570,25 +588,27 @@ pub const Writer = struct {
     }
 
     /// `body` compressed with the file's codec, in `packed_body`.
-    fn compress(w: *Writer, body: []const u8) Error![]const u8 {
-        switch (w.options.codec) {
+    fn compress(e: *Encoder, body: []const u8) Error![]const u8 {
+        switch (e.options.codec) {
             .snappy => {
-                try w.packed_body.resize(w.gpa, snappy.maxEncodedLen(body.len));
-                return w.packed_body.items[0..snappy.encode(w.packed_body.items, body)];
+                try e.packed_body.resize(e.gpa, snappy.maxEncodedLen(body.len));
+                return e.packed_body.items[0..snappy.encode(e.packed_body.items, body)];
             },
             .lz4_raw => {
-                try w.packed_body.resize(w.gpa, lz4.maxEncodedLen(body.len));
-                return w.packed_body.items[0..lz4.encode(w.packed_body.items, body)];
+                try e.packed_body.resize(e.gpa, lz4.maxEncodedLen(body.len));
+                return e.packed_body.items[0..lz4.encode(e.packed_body.items, body)];
             },
         }
     }
 
-    /// The dictionary page of `c`'s chunk, header and compressed body;
-    /// returns its bytes (header included), uncompressed and compressed.
-    fn dictionaryPage(w: *Writer, c: *Column, out: *std.ArrayList(u8)) Error!struct { i64, i64 } {
-        const gpa = w.gpa;
+    /// Appends the dictionary page of `c`'s chunk, header and compressed
+    /// body, to `out`; returns its bytes (header included), uncompressed
+    /// and compressed.
+    fn dictionaryPage(e: *Encoder, c: *Column, out: *std.ArrayList(u8)) Error!struct { i64, i64 } {
+        const gpa = e.gpa;
         const body = c.dict.bytes.items;
-        const compressed = try w.compress(body);
+        const compressed = try e.compress(body);
+        const before = out.items.len;
         var t: thrift.Writer = .init(gpa, out);
         t.beginStruct();
         try t.fieldI32(1, @backingInt(metadata.PageType.dictionary_page));
@@ -599,89 +619,226 @@ pub const Writer = struct {
         try t.fieldI32(2, @backingInt(metadata.Encoding.plain));
         try t.endStruct();
         try t.endStruct();
-        const header_len = out.items.len;
+        const header_len = out.items.len - before;
         try out.appendSlice(gpa, compressed);
-        return .{ @intCast(header_len + body.len), @intCast(out.items.len) };
+        return .{ @intCast(header_len + body.len), @intCast(out.items.len - before) };
+    }
+};
+
+/// What the file holds of one column so far.
+const FileColumn = struct {
+    values: i64 = 0,
+    size: i64 = 0,
+    stats: Stats = .{},
+};
+
+/// A Parquet file (design D5 of copy-to, D2 of parallel-writes): row
+/// groups are appended in order, either encoded by the writer's own
+/// `enc` (the `append*` functions and `endRows`, which writes a full row
+/// group) or encoded elsewhere (`addGroup`).
+pub const Writer = struct {
+    gpa: std.mem.Allocator,
+    out: *std.Io.Writer,
+    specs: []const ColumnSpec,
+    created_by: []const u8,
+    options: Options,
+    enc: Encoder,
+    /// The row group `enc` encodes into.
+    group: Group,
+    files: []FileColumn,
+    /// Bytes written to `out` so far.
+    pos: u64 = 0,
+    /// Rows of the file.
+    total_rows: i64 = 0,
+    /// Each finished row group's `RowGroup` struct, serialized.
+    row_groups: std.ArrayList(u8) = .empty,
+    row_group_count: usize = 0,
+
+    /// Writes the magic bytes; `specs` and `created_by` must outlive the
+    /// writer.
+    pub fn init(gpa: std.mem.Allocator, out: *std.Io.Writer, specs: []const ColumnSpec, created_by: []const u8, options: Options) Error!Writer {
+        var enc = try Encoder.init(gpa, specs, options);
+        errdefer enc.deinit();
+        var group = try Group.init(gpa, specs.len);
+        errdefer group.deinit(gpa);
+        const files = try gpa.alloc(FileColumn, specs.len);
+        for (files) |*f| f.* = .{};
+        var w: Writer = .{ .gpa = gpa, .out = out, .specs = specs, .created_by = created_by, .options = options, .enc = enc, .group = group, .files = files };
+        errdefer w.deinit();
+        try w.write("PAR1");
+        return w;
     }
 
-    /// Writes every column chunk of the current row group and records the
-    /// row group's metadata.
-    fn flushRowGroup(w: *Writer) Error!void {
+    pub fn deinit(w: *Writer) void {
+        for (w.files) |*f| f.stats.deinit(w.gpa);
+        w.gpa.free(w.files);
+        w.enc.deinit();
+        w.group.deinit(w.gpa);
+        w.row_groups.deinit(w.gpa);
+    }
+
+    fn write(w: *Writer, bytes: []const u8) Error!void {
+        try w.out.writeAll(bytes);
+        w.pos += bytes.len;
+    }
+
+    /// The whole file's statistics of column `col`; complete after
+    /// `finish`.
+    pub fn summary(w: *const Writer, col: usize) Summary {
+        const f = &w.files[col];
+        const s = &f.stats;
+        const bounded = s.has and s.bytes_ok and switch (w.specs[col].type) {
+            .uuid, .interval => false,
+            else => true,
+        };
+        return .{
+            .values = f.values,
+            .nulls = s.null_count,
+            .size = f.size,
+            .has_bounds = bounded,
+            .int_min = s.int_min,
+            .int_max = s.int_max,
+            .float_min = s.float_min,
+            .float_max = s.float_max,
+            .bytes_min = s.bytes_min.items,
+            .bytes_max = s.bytes_max.items,
+        };
+    }
+
+    /// Rows that still fit the current row group.
+    pub fn rowsLeft(w: *const Writer) u32 {
+        return w.enc.rowsLeft();
+    }
+
+    pub fn appendNull(w: *Writer, col: usize) Error!void {
+        return w.enc.appendNull(col);
+    }
+    pub fn appendBool(w: *Writer, col: usize, v: bool) Error!void {
+        return w.enc.appendBool(col, v);
+    }
+    pub fn appendI32(w: *Writer, col: usize, v: i32) Error!void {
+        return w.enc.appendI32(col, v);
+    }
+    pub fn appendI64(w: *Writer, col: usize, v: i64) Error!void {
+        return w.enc.appendI64(col, v);
+    }
+    pub fn appendI128(w: *Writer, col: usize, v: i128) Error!void {
+        return w.enc.appendI128(col, v);
+    }
+    pub fn appendF32(w: *Writer, col: usize, v: f32) Error!void {
+        return w.enc.appendF32(col, v);
+    }
+    pub fn appendF64(w: *Writer, col: usize, v: f64) Error!void {
+        return w.enc.appendF64(col, v);
+    }
+    pub fn appendBytes(w: *Writer, col: usize, v: []const u8) Error!void {
+        return w.enc.appendBytes(col, v);
+    }
+    pub fn appendFixed(w: *Writer, col: usize, v: []const u8) Error!void {
+        return w.enc.appendFixed(col, v);
+    }
+
+    /// Ends `n` rows, every column having got one value per row; a full
+    /// row group is written. `n` is at most `rowsLeft()`.
+    pub fn endRows(w: *Writer, n: u32) Error!void {
+        w.enc.endRows(n);
+        if (w.enc.group_rows == row_group_rows) try w.flushOwn();
+    }
+
+    fn flushOwn(w: *Writer) Error!void {
+        try w.enc.take(&w.group);
+        try w.addGroup(&w.group);
+    }
+
+    /// Ends the file: the last row group of `enc` and the footer. `out` is
+    /// not flushed.
+    pub fn finish(w: *Writer) Error!void {
+        if (w.enc.group_rows > 0) try w.flushOwn();
+        var meta: std.ArrayList(u8) = .empty;
+        defer meta.deinit(w.gpa);
+        var t: thrift.Writer = .init(w.gpa, &meta);
+        t.beginStruct();
+        try t.fieldI32(1, 1);
+        try t.fieldList(2, .@"struct", w.specs.len + 1);
+        t.beginStruct();
+        try t.fieldBinary(4, "schema");
+        try t.fieldI32(5, @intCast(w.specs.len));
+        try t.endStruct();
+        for (w.specs) |s| try schemaElement(&t, s);
+        try t.fieldI64(3, w.total_rows);
+        try t.fieldList(4, .@"struct", w.row_group_count);
+        try meta.appendSlice(w.gpa, w.row_groups.items);
+        try t.fieldBinary(6, w.created_by);
+        try t.endStruct();
+        try w.write(meta.items);
+        try w.write(&std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(meta.items.len))));
+        try w.write("PAR1");
+    }
+
+    /// Appends the encoded row group `g` (of an encoder with the writer's
+    /// specs and options; not empty) and records its metadata. Row groups
+    /// of `enc` not yet ended would be out of order: the caller uses one
+    /// way or the other.
+    pub fn addGroup(w: *Writer, g: *const Group) Error!void {
+        if (g.rows == 0) return;
         const gpa = w.gpa;
+        const group_start = w.pos;
         var t: thrift.Writer = .init(gpa, &w.row_groups);
         t.beginStruct();
-        try t.fieldList(1, .@"struct", w.columns.len);
+        try t.fieldList(1, .@"struct", w.specs.len);
         var total_uncompressed: i64 = 0;
         var total_compressed: i64 = 0;
-        const group_start = w.pos;
-        var dict_page: std.ArrayList(u8) = .empty;
-        defer dict_page.deinit(gpa);
-        for (w.columns) |*c| {
-            try w.closePage(c);
+        for (g.chunks, w.specs, w.files) |*ch, spec, *f| {
             const offset: i64 = @intCast(w.pos);
-            const used = c.dict.used;
-            if (used) {
-                dict_page.clearRetainingCapacity();
-                const sizes = try w.dictionaryPage(c, &dict_page);
-                try w.write(dict_page.items);
-                c.uncompressed += sizes[0];
-                c.compressed += sizes[1];
-            }
+            try w.write(ch.dict_page);
             const data_offset: i64 = @intCast(w.pos);
-            try w.write(c.pages.items);
-            total_uncompressed += c.uncompressed;
-            total_compressed += c.compressed;
+            try w.write(ch.pages);
+            total_uncompressed += ch.uncompressed;
+            total_compressed += ch.compressed;
             // ColumnChunk
             t.beginStruct();
             try t.fieldI64(2, offset);
             try t.fieldStruct(3);
-            try t.fieldI32(1, @backingInt(c.spec.type.physical()));
-            try t.fieldList(2, .i32, if (used) 3 else 2);
+            try t.fieldI32(1, @backingInt(spec.type.physical()));
+            try t.fieldList(2, .i32, if (ch.dictionary) 3 else 2);
             try t.listI32(@backingInt(metadata.Encoding.plain));
             try t.listI32(@backingInt(metadata.Encoding.rle));
-            if (used) try t.listI32(@backingInt(metadata.Encoding.rle_dictionary));
+            if (ch.dictionary) try t.listI32(@backingInt(metadata.Encoding.rle_dictionary));
             try t.fieldList(3, .binary, 1);
-            try t.binary(c.spec.name);
+            try t.binary(spec.name);
             try t.fieldI32(4, @backingInt(w.options.codec.parquetCodec()));
-            try t.fieldI64(5, c.num_values);
-            try t.fieldI64(6, c.uncompressed);
-            try t.fieldI64(7, c.compressed);
+            try t.fieldI64(5, ch.num_values);
+            try t.fieldI64(6, ch.uncompressed);
+            try t.fieldI64(7, ch.compressed);
             try t.fieldI64(9, data_offset);
-            if (used) try t.fieldI64(11, offset);
+            if (ch.dictionary) try t.fieldI64(11, offset);
             try t.fieldStruct(12);
-            try t.fieldI64(3, c.stats.null_count);
-            if (c.stats.has) try writeBounds(&t, c);
+            try t.fieldI64(3, ch.stats.null_count);
+            if (ch.stats.has) try writeBounds(&t, &ch.stats, spec.type);
             try t.endStruct();
             try t.endStruct();
             try t.endStruct();
-            c.file_values += c.num_values;
-            c.file_size += c.compressed;
-            try c.file_stats.merge(gpa, &c.stats, c.spec.type);
-            c.pages.clearRetainingCapacity();
-            c.uncompressed = 0;
-            c.compressed = 0;
-            c.num_values = 0;
-            c.stats.reset();
-            c.dict.reset(dictionaryFor(w.options, c.spec.type));
+            f.values += ch.num_values;
+            f.size += ch.compressed;
+            try f.stats.merge(gpa, &ch.stats, spec.type);
         }
         try t.fieldI64(2, total_uncompressed);
-        try t.fieldI64(3, w.group_rows);
+        try t.fieldI64(3, g.rows);
         try t.fieldI64(5, @intCast(group_start));
         try t.fieldI64(6, total_compressed);
         try t.endStruct();
         w.row_group_count += 1;
-        w.group_rows = 0;
+        w.total_rows += g.rows;
     }
 };
 
 /// `max_value` (5) and `min_value` (6) in `PLAIN` form.
-fn writeBounds(t: *thrift.Writer, c: *Column) Error!void {
-    const s = &c.stats;
+fn writeBounds(t: *thrift.Writer, s: *const Stats, ty: WriteType) Error!void {
     var min_buf: [16]u8 = undefined;
     var max_buf: [16]u8 = undefined;
     var min: []const u8 = undefined;
     var max: []const u8 = undefined;
-    switch (c.spec.type.physical()) {
+    switch (ty.physical()) {
         .boolean => {
             min_buf[0] = @intCast(s.int_min);
             max_buf[0] = @intCast(s.int_max);
@@ -719,7 +876,7 @@ fn writeBounds(t: *thrift.Writer, c: *Column) Error!void {
         },
         .fixed_len_byte_array => {
             // Decimals only; UUIDs and intervals get no bounds.
-            if (c.spec.type != .decimal) return;
+            if (ty != .decimal) return;
             std.mem.writeInt(i128, &min_buf, s.int_min, .big);
             std.mem.writeInt(i128, &max_buf, s.int_max, .big);
             min = &min_buf;
@@ -965,7 +1122,7 @@ fn fillAll(w: *Writer) Error!void {
     try w.appendI64(15, -1);
     try w.appendFixed(16, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 });
     try w.appendFixed(17, &.{ 1, 0, 0, 0, 2, 0, 0, 0, 0xe8, 0x03, 0, 0 });
-    for (0..w.columns.len) |c| try w.appendNull(c);
+    for (0..w.specs.len) |c| try w.appendNull(c);
     try w.appendBool(0, false);
     try w.appendI32(1, 7);
     try w.appendI32(2, -300);
@@ -1385,4 +1542,78 @@ test "COPY TO's defaults: Snappy and PLAIN (table-file-layout D7)" {
         try testing.expectEqual(null, pages.dictionary);
         for (pages.encodings) |e| try testing.expectEqual(metadata.Encoding.plain, e);
     }
+}
+
+/// Row `r` of the test file of `encoderBytes`: a number, a string of few
+/// values, a NULL every seventh row.
+fn appendEncoderRow(e: *Encoder, r: usize) Error!void {
+    try e.appendI64(0, @intCast(r * 3));
+    var buf: [16]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "v{d}", .{r % 1000}) catch return error.OutOfMemory;
+    try e.appendBytes(1, s);
+    if (r % 7 == 0) try e.appendNull(2) else try e.appendF64(2, @floatFromInt(r));
+}
+
+const encoder_specs = [_]ColumnSpec{
+    .{ .name = "n", .type = .int64 },
+    .{ .name = "s", .type = .string },
+    .{ .name = "f", .type = .double },
+};
+
+test "row groups of separate encoders give the writer's bytes (parallel-writes D2)" {
+    const rows = 2 * row_group_rows + 1000;
+    for ([_]Options{ .{}, .{ .codec = .lz4_raw, .dictionary = true } }) |options| {
+        // The writer's own encoder.
+        var own: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer own.deinit();
+        {
+            var w: Writer = try .init(testing.allocator, &own.writer, &encoder_specs, "scratchdb test", options);
+            defer w.deinit();
+            var r: usize = 0;
+            while (r < rows) {
+                const n = @min(rows - r, w.rowsLeft());
+                for (r..r + n) |k| try appendEncoderRow(&w.enc, k);
+                try w.endRows(@intCast(n));
+                r += n;
+            }
+            try w.finish();
+        }
+        // One encoder per row group, the groups taken first and appended
+        // afterwards.
+        var apart: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer apart.deinit();
+        {
+            var w: Writer = try .init(testing.allocator, &apart.writer, &encoder_specs, "scratchdb test", options);
+            defer w.deinit();
+            // The groups borrow their encoders' pages: all kept until the
+            // groups are appended.
+            var groups: [3]Group = undefined;
+            var encoders: [3]Encoder = undefined;
+            for (&groups, &encoders, 0..) |*g, *e, i| {
+                e.* = try Encoder.init(testing.allocator, &encoder_specs, options);
+                g.* = try Group.init(testing.allocator, encoder_specs.len);
+                const from = i * row_group_rows;
+                const to = @min(rows, from + row_group_rows);
+                for (from..to) |k| try appendEncoderRow(e, k);
+                e.endRows(@intCast(to - from));
+                try e.take(g);
+            }
+            defer for (&groups, &encoders) |*g, *e| {
+                g.deinit(testing.allocator);
+                e.deinit();
+            };
+            for (&groups) |*g| try w.addGroup(g);
+            try w.finish();
+        }
+        try testing.expectEqualSlices(u8, own.written(), apart.written());
+        try testing.expectEqual(@as(usize, 3), countGroups(apart.written()));
+    }
+}
+
+/// The row groups a file's footer lists.
+fn countGroups(bytes: []const u8) usize {
+    var t: file.TestFile = undefined;
+    file.openFixture(&t, "g.parquet", bytes) catch return 0;
+    defer t.deinit();
+    return t.file.row_groups.len;
 }

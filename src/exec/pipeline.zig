@@ -113,6 +113,10 @@ pub const Env = struct {
     /// The rows of held table segments one morsel takes (design D3 of
     /// parallel-scans); tests lower it.
     morsel_rows: u32 = default_morsel_rows,
+    /// The memory limit's gauge, whenever a limit is set: writers keep
+    /// fewer blocks in flight when it leaves little (design D3 of
+    /// parallel-writes); null: no limit.
+    gauge: ?spill_mod.Gauge = null,
 };
 
 pub const default_recursion_limit: u64 = 1_000_000;

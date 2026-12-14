@@ -161,14 +161,16 @@ pub const Directory = struct {
     /// holds no commit. `next_id` is the database's next identity.
     /// Retired data files nothing reads any more are cleaned up first,
     /// also when there is nothing to write.
-    pub fn checkpoint(self: *Directory, snapshot: *const Snapshot, next_id: u64, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+    /// Data files are written as `writing` says (design D4 of
+    /// parallel-writes).
+    pub fn checkpoint(self: *Directory, snapshot: *const Snapshot, next_id: u64, writing: exec.writes.Writing, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
         checkpoint_mod.settleRetired(self.gpa, self.io, self.path, &self.stored, &self.retired);
         if (!self.pending()) return;
         if (self.log.broken) return d.failHint(.io, "cannot write a checkpoint in \"{s}\": an earlier write of {s} failed and could not be undone", .{ self.where, log_mod.file_name }, "open the database again", .{});
         const last = self.log.next_commit - 1;
         const stop = self.stop;
         self.stop = .none;
-        try checkpoint_mod.write(self.gpa, self.io, self.dir, self.path, snapshot, &self.stored, &self.retired, &self.saved, last, self.checkpointed, next_id, stop, d);
+        try checkpoint_mod.write(self.gpa, self.io, self.dir, self.path, snapshot, &self.stored, &self.retired, &self.saved, last, self.checkpointed, next_id, stop, writing, d);
         self.checkpointed = last;
         // The tables hold the loaded rows now: a load file goes when no
         // open transaction reads it (design D3 of streaming-loads).

@@ -201,7 +201,7 @@ const Tool = struct {
             while (start < batch.len) {
                 const n = @min(batch.len - start, w.rowsLeft());
                 for (batch.columns, r.columns, 0..) |*col, rc, ci| {
-                    for (start..start + n) |row| copy.appendParquet(&w, ci, rc.type, col.get(@intCast(row)), t.d) catch |err| return switch (err) {
+                    for (start..start + n) |row| copy.appendParquet(&w.enc, ci, rc.type, col.get(@intCast(row)), t.d) catch |err| return switch (err) {
                         error.Sql => error.Sql,
                         else => |e| t.writeFailed(&out, e),
                     };

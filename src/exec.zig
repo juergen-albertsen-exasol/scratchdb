@@ -31,6 +31,7 @@ pub const insert = @import("exec/insert.zig");
 pub const keycheck = @import("exec/keycheck.zig");
 pub const dml = @import("exec/dml.zig");
 pub const copy = @import("exec/copy.zig");
+pub const writes = @import("exec/writes.zig");
 pub const encoding = @import("exec/encoding.zig");
 pub const spill = @import("exec/spill.zig");
 pub const cache = @import("exec/cache.zig");

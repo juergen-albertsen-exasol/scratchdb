@@ -196,6 +196,19 @@ pub const Database = struct {
         return &db.cache;
     }
 
+    /// The memory limit's gauge; null without a limit.
+    fn gauge(db: *Database) ?exec.spill.Gauge {
+        if (db.accounting.limit.load(.monotonic) == AccountingAllocator.no_limit) return null;
+        return .{ .ctx = db, .available = available, .refused = refused };
+    }
+
+    /// How checkpoints write (design D4 of parallel-writes): the
+    /// database-wide `threads`, and the gauge.
+    fn writing(db: *Database) exec.writes.Writing {
+        const none: settings.Settings = .{};
+        return .{ .threads = db.view(&none).threads(), .gauge = db.gauge() };
+    }
+
     /// Whether the limit refused an allocation; clears it.
     fn refused(ctx: *anyopaque) bool {
         const db: *Database = @ptrCast(@alignCast(ctx));
@@ -375,9 +388,9 @@ pub const Database = struct {
         // A clean close writes a checkpoint; a failure loses nothing, as
         // the log keeps the commits.
         const gpa = db.allocator();
-        if (db.checkpoint_at_close) db.main.checkpointQuietly(gpa);
+        if (db.checkpoint_at_close) db.main.checkpointQuietly(gpa, db.writing());
         for (db.attached.items) |c| {
-            c.detach(gpa, db.checkpoint_at_close);
+            c.detach(gpa, db.writing(), db.checkpoint_at_close);
             c.release(gpa);
         }
         db.attached.deinit(gpa);
@@ -419,10 +432,10 @@ pub const Database = struct {
         const gpa = db.allocator();
         if (c.name) |n| {
             const cat = db.findCatalog(n.value) orelse return noCatalog(d, n.value);
-            return cat.checkpoint(gpa, d);
+            return cat.checkpoint(gpa, db.writing(), d);
         }
-        try db.main.checkpoint(gpa, d);
-        for (db.attached.items) |cat| try cat.checkpoint(gpa, d);
+        try db.main.checkpoint(gpa, db.writing(), d);
+        for (db.attached.items) |cat| try cat.checkpoint(gpa, db.writing(), d);
     }
 
     /// The main catalog's current snapshot, made on first use. Under the
@@ -469,7 +482,7 @@ pub const Database = struct {
             return err;
         };
         db.attached.append(gpa, c) catch |err| {
-            c.detach(gpa, false);
+            c.detach(gpa, db.writing(), false);
             c.release(gpa);
             return err;
         };
@@ -485,7 +498,7 @@ pub const Database = struct {
         for (db.attached.items, 0..) |c, i| {
             if (!std.ascii.eqlIgnoreCase(c.name, dt.name.value)) continue;
             _ = db.attached.orderedRemove(i);
-            c.detach(gpa, true);
+            c.detach(gpa, db.writing(), true);
             c.release(gpa);
             return;
         }
@@ -518,7 +531,7 @@ pub const Database = struct {
         // keys-from-files).
         tx.afterCommit(next);
         const threshold = db.globals.checkpoint_threshold orelse db.defaults.checkpoint_threshold;
-        if (cat.directory) |dir| if (dir.log.end >= threshold) cat.checkpointQuietly(gpa);
+        if (cat.directory) |dir| if (dir.log.end >= threshold) cat.checkpointQuietly(gpa, db.writing());
     }
 };
 
@@ -821,7 +834,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         .memory = .{ .ctx = db, .read = Database.readMemory, .cache = Database.cacheRows, .cache_stats = Database.cacheStats },
     };
     held.env = &env;
-    const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.timeZone(), .zones = &db.zones, .brotli = &db.brotli, .spill = try spillOf(db, a, &s.settings), .cache = db.cacheFor(), .threads = db.view(&s.settings).threads(), .morsel_rows = db.morsel_rows };
+    const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.timeZone(), .zones = &db.zones, .brotli = &db.brotli, .spill = try spillOf(db, a, &s.settings), .cache = db.cacheFor(), .threads = db.view(&s.settings).threads(), .morsel_rows = db.morsel_rows, .gauge = db.gauge() };
     switch (statement) {
         .create_table => |ct| return createTable(db, tx, a, env, exec_env, text, ct, d, result),
         .create_view => |cv| return createView(db, tx, a, env, text, cv, d),
@@ -1189,7 +1202,7 @@ fn insertRows(tx: *Transaction, part: *Part, schema_id: u64, e: catalog.TableEnt
     if (part.catalog.directory) |dir| if (!part.catalog.detached) {
         const schema = part.work.schemaById(schema_id) orelse return d.fail(.internal, "a schema vanished", .{});
         const name = try std.fmt.allocPrint(d.arena, "{s}.{s}", .{ schema.name, e.table.name });
-        load = try storage.loads.Writer.create(gpa, env.io, dir.path, e.table, name);
+        load = try storage.loads.Writer.create(gpa, env.io, dir.path, e.table, name, .{ .threads = env.threads, .gauge = env.gauge });
         ins.loader = load.?.loader();
     };
     try ins.run(env, p, d);
@@ -4115,4 +4128,117 @@ test "Files a crash left behind are deleted at opening (streaming-loads)" {
     // A referenced file that is missing fails the open.
     try t.tmp.dir.deleteFile(testing.io, try std.fmt.allocPrint(a, "db/loads/{s}", .{kept}));
     try expectOpenFailure(&t, &.{kept});
+}
+
+test "COPY writes the same bytes at any number of threads (data-export spec, Writing on several threads)" {
+    var c: CopyDir = undefined;
+    c.init();
+    defer c.deinit();
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    const q = "SELECT x, x % 7 AS k, 'v' || (x % 1000) AS s FROM generate_series(1, 300000) AS g(x)";
+    for ([_][]const u8{ "1", "4" }) |n| {
+        try expectOk(&s, try std.fmt.allocPrint(c.arena_state.allocator(), "SET threads = {s}", .{n}));
+        for ([_][]const u8{ "parquet", "csv", "json" }) |ext| {
+            const text = try std.fmt.allocPrint(c.arena_state.allocator(), "COPY ({s}) TO 'D/f{s}.{s}'", .{ q, n, ext });
+            try expectText(&s, try c.sql(text), "300000");
+        }
+    }
+    for ([_][]const u8{ "parquet", "csv", "json" }) |ext| {
+        const a = c.arena_state.allocator();
+        const one = try c.read(try std.fmt.allocPrint(a, "f1.{s}", .{ext}));
+        const four = try c.read(try std.fmt.allocPrint(a, "f4.{s}", .{ext}));
+        try testing.expect(one.len > 1 << 20);
+        try testing.expectEqualSlices(u8, one, four);
+        if (std.mem.eql(u8, ext, "parquet")) continue;
+        const csv = std.mem.eql(u8, ext, "csv");
+        try testing.expectEqual(@as(usize, if (csv) 300001 else 300000), std.mem.count(u8, four, "\n"));
+        const body = four[0 .. four.len - 1];
+        const last = body[std.mem.lastIndexOfScalar(u8, body, '\n').? + 1 ..];
+        if (csv) {
+            try testing.expect(std.mem.startsWith(u8, four, "x,k,s\n1,1,v1\n"));
+            try testing.expectEqualStrings("300000,1,v0", last);
+        } else try testing.expectEqualStrings("{\"x\":300000,\"k\":1,\"s\":\"v0\"}", last);
+    }
+}
+
+/// The bytes of every file under `sub` of `t`'s directory (recursively),
+/// in order of their paths, with the paths' last parts left out (names
+/// are random).
+fn treeBytes(a: std.mem.Allocator, t: *DataDir, sub: []const u8) ![]const []const u8 {
+    var dir = try t.tmp.dir.openDir(testing.io, sub, .{ .iterate = true });
+    defer dir.close(testing.io);
+    var walker = try dir.walk(a);
+    defer walker.deinit();
+    var paths: std.ArrayList([]const u8) = .empty;
+    while (try walker.next(testing.io)) |e| if (e.kind == .file) try paths.append(a, try a.dupe(u8, e.path));
+    std.mem.sort([]const u8, paths.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+    const out = try a.alloc([]const u8, paths.items.len);
+    for (out, paths.items) |*o, p| o.* = try dir.readFileAlloc(testing.io, p, a, .unlimited);
+    return out;
+}
+
+test "The same table files at any number of threads (persistence spec, Table files written on several threads)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var files: [2][]const []const u8 = undefined;
+    var loads: [2][]const []const u8 = undefined;
+    for ([_][]const u8{ "1", "4" }, 0..) |n, i| {
+        var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+        defer t.tmp.cleanup();
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(true);
+        try expectOk(&p.s, try std.fmt.allocPrint(a, "SET GLOBAL threads = {s}", .{n}));
+        try expectOk(&p.s, "CREATE TABLE t AS SELECT x, 'v' || (x % 1000) AS s FROM generate_series(1, 300000) AS g(x)");
+        try expectOk(&p.s, "CREATE TABLE h AS SELECT x FROM generate_series(1, 100000) AS g(x)");
+        try expectOk(&p.s, "INSERT INTO h SELECT x FROM generate_series(100001, 200000) AS g(x)");
+        loads[i] = try treeBytes(a, &t, "db/loads");
+        try expectOk(&p.s, "CHECKPOINT");
+        // Data files only: metadata holds times and random names.
+        var data: std.ArrayList([]const u8) = .empty;
+        for ([_][]const u8{"db/tables"}) |sub| {
+            var dir = try t.tmp.dir.openDir(testing.io, sub, .{ .iterate = true });
+            defer dir.close(testing.io);
+            var walker = try dir.walk(a);
+            defer walker.deinit();
+            var paths: std.ArrayList([]const u8) = .empty;
+            while (try walker.next(testing.io)) |e| if (e.kind == .file and std.mem.endsWith(u8, e.path, ".parquet")) try paths.append(a, try a.dupe(u8, e.path));
+            // Tables in order of their directories (named after them).
+            std.mem.sort([]const u8, paths.items, {}, struct {
+                fn lt(_: void, x: []const u8, y: []const u8) bool {
+                    return std.mem.order(u8, std.fs.path.dirname(std.fs.path.dirname(x).?).?, std.fs.path.dirname(std.fs.path.dirname(y).?).?) == .lt;
+                }
+            }.lt);
+            for (paths.items) |path| try data.append(a, try dir.readFileAlloc(testing.io, path, a, .unlimited));
+        }
+        files[i] = data.items;
+    }
+    try testing.expectEqual(@as(usize, 1), loads[0].len);
+    try testing.expectEqual(loads[0].len, loads[1].len);
+    for (loads[0], loads[1]) |x, y| try testing.expectEqualSlices(u8, x, y);
+    try testing.expectEqual(@as(usize, 2), files[0].len);
+    try testing.expectEqual(files[0].len, files[1].len);
+    for (files[0], files[1]) |x, y| try testing.expectEqualSlices(u8, x, y);
+}
+
+test "Checkpoints use the global threads, not the session's (persistence spec, Table files written on several threads)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    try expectOk(&s, "SET GLOBAL threads = 3");
+    try expectOk(&s, "SET threads = 7");
+    try testing.expectEqual(@as(u32, 3), db.writing().threads);
+    try expectOk(&s, "RESET GLOBAL threads");
+    try testing.expectEqual(db.defaults.threads, db.writing().threads);
+    // The default limit (a share of the memory) gives a gauge.
+    try testing.expect(db.writing().gauge != null);
 }

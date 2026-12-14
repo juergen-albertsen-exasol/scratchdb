@@ -232,7 +232,7 @@ fn walk(a: std.mem.Allocator, v: *const Version, files: []const *exec.stored.Fil
 /// `unchanged` (how many of the stored rows the version still has first)
 /// decides as in design D10 of delete-and-update. `name` names the table
 /// in messages.
-pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []const u8, prev: ?Stored, unchanged: u64, t: *const Table, version: *const Version, commit: u64, name: []const u8, d: *Diagnostic) Error!Written {
+pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []const u8, prev: ?Stored, unchanged: u64, t: *const Table, version: *const Version, commit: u64, name: []const u8, writing: exec.writes.Writing, d: *Diagnostic) Error!Written {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -356,12 +356,12 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []c
     if (version.rows > from) {
         if (one_file) {
             try add.ensureUnusedCapacity(a, 1);
-            add.appendAssumeCapacity(try writeDataFile(gpa, io, a, &ice, t, version, from, version.rows, d));
+            add.appendAssumeCapacity(try writeDataFile(gpa, io, a, &ice, t, version, from, version.rows, writing, d));
         } else for (try piecesOf(a, version, from)) |piece| {
             try add.ensureUnusedCapacity(a, 1);
             switch (piece) {
-                .link => |f| add.appendAssumeCapacity(try linkDataFile(gpa, io, a, &ice, t, version, f, d)),
-                .write => |r| add.appendAssumeCapacity(try writeDataFile(gpa, io, a, &ice, t, version, r.from, r.to, d)),
+                .link => |f| add.appendAssumeCapacity(try linkDataFile(gpa, io, a, &ice, t, version, f, writing, d)),
+                .write => |r| add.appendAssumeCapacity(try writeDataFile(gpa, io, a, &ice, t, version, r.from, r.to, writing, d)),
             }
         }
     }
@@ -458,12 +458,12 @@ fn piecesOf(a: std.mem.Allocator, v: *const Version, from: u64) error{OutOfMemor
 /// A load file added to the Iceberg table as it is: hard-linked to a new
 /// data path, its statistics from its summaries. Where the file system
 /// refuses the link, its rows are written as a new file.
-fn linkDataFile(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, ice: *iceberg.Table, t: *const Table, version: *const Version, f: *const exec.stored.File, d: *Diagnostic) Error!iceberg.table.NewFile {
+fn linkDataFile(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, ice: *iceberg.Table, t: *const Table, version: *const Version, f: *const exec.stored.File, writing: exec.writes.Writing, d: *Diagnostic) Error!iceberg.table.NewFile {
     const path = try ice.newDataPath(a);
     const cwd = std.Io.Dir.cwd();
     cwd.hardLink(f.path, cwd, path, io, .{}) catch {
         const first = firstRowOf(version, f) orelse return d.fail(.internal, "a load file of \"{s}\" is not in its table", .{t.name});
-        return writeDataFile(gpa, io, a, ice, t, version, first, first + f.rows, d);
+        return writeDataFile(gpa, io, a, ice, t, version, first, first + f.rows, writing, d);
     };
     const l = f.load.?;
     const stats = try a.alloc(iceberg.manifest.ColumnStats, t.columns.len);
@@ -498,16 +498,19 @@ fn changedByOthers(d: *Diagnostic, name: []const u8, version: u32) Error {
     return d.failHint(.io, "table \"{s}\" was changed by another tool: its Iceberg version {d} was not written by scratchdb", .{ name, version }, "other tools may read scratchdb's tables but not write them; remove that version's metadata file and later ones", .{});
 }
 
-/// One Parquet file of `t`'s rows `from .. to` of `version`.
-fn writeDataFile(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, ice: *iceberg.Table, t: *const Table, version: *const Version, from: u64, to: u64, d: *Diagnostic) Error!iceberg.table.NewFile {
+/// One Parquet file of `t`'s rows `from .. to` of `version`, its row
+/// groups encoded on up to `writing.threads` threads (design D4 of
+/// parallel-writes).
+fn writeDataFile(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, ice: *iceberg.Table, t: *const Table, version: *const Version, from: u64, to: u64, writing: exec.writes.Writing, d: *Diagnostic) Error!iceberg.table.NewFile {
     const path = try ice.newDataPath(a);
     const out = try a.create(fs.Output);
     try out.create(io, path, false, d);
     defer out.abort();
-    var w = parquet.Writer.init(gpa, out.writer(), try columnSpecs(a, t), "scratchdb", table_file_options) catch |err| return writeFailed(out, err, d);
-    defer w.deinit();
-    var scratch = std.heap.ArenaAllocator.init(gpa);
-    defer scratch.deinit();
+    var ctx: FileCtx = .{ .table = t, .specs = try columnSpecs(a, t), .out = out };
+    ctx.w = parquet.Writer.init(gpa, out.writer(), ctx.specs, "scratchdb", table_file_options) catch |err| return writeFailed(out, err, d);
+    defer ctx.w.?.deinit();
+    var ahead: FileAhead = .init(gpa, io, &ctx, writing);
+    defer ahead.deinit();
     // Rows of stored segments (a rewrite writes from the first changed
     // data file on) are read from their files.
     var cursor = exec.stored.Cursor.init(gpa, d);
@@ -518,25 +521,12 @@ fn writeDataFile(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, ice: 
         const lo = @max(at, from);
         const hi = @min(at + seg.len, to);
         if (lo >= hi) continue;
-        var row: u32 = @intCast(lo - at);
-        const end: u32 = @intCast(hi - at);
-        const seg_columns = try cursor.columns(seg);
-        while (row < end) {
-            _ = scratch.reset(.retain_capacity);
-            const n = @min(end - row, w.rowsLeft());
-            for (seg_columns, t.columns, 0..) |*vec, col, ci| {
-                for (row..row + n) |r| {
-                    appendValue(&w, scratch.allocator(), ci, col.type, vec, @intCast(r), d) catch |err| return switch (err) {
-                        error.Sql, error.OutOfMemory => |e| e,
-                        error.WriteFailed => writeFailed(out, error.WriteFailed, d),
-                        error.AddedType, error.ConstantVector => d.fail(.internal, "a column of \"{s}\" cannot be written", .{t.name}),
-                    };
-                }
-            }
-            w.endRows(n) catch |err| return writeFailed(out, err, d);
-            row += n;
-        }
+        // A held segment's vectors stay as they are; the cursor's are
+        // replaced by the next segment's.
+        try ahead.add(try cursor.columns(seg), @intCast(lo - at), @intCast(hi - lo), seg.stored == null, d);
     }
+    try ahead.finish(d);
+    const w = &ctx.w.?;
     w.finish() catch |err| return writeFailed(out, err, d);
     try out.commit(d);
     const stats = try a.alloc(iceberg.manifest.ColumnStats, t.columns.len);
@@ -545,6 +535,79 @@ fn writeDataFile(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, ice: 
         s.* = .{ .id = @intCast(i + 1), .size = sum.size, .values = sum.values, .nulls = sum.nulls, .bounds = try iceberg.schema.bounds(a, icebergType(col.type), sum) };
     }
     return .{ .path = path, .record_count = @intCast(to - from), .size = @intCast(w.pos), .columns = stats };
+}
+
+/// A table file being written: data files of checkpoints and load files.
+pub const FileCtx = struct {
+    table: *const Table,
+    specs: []const parquet.writer.ColumnSpec,
+    out: *fs.Output,
+    w: ?parquet.Writer = null,
+};
+
+pub const FileAhead = exec.writes.Ahead(FileCtx, FileBlock);
+
+/// A row group of a table file (design D4 of parallel-writes).
+pub const FileBlock = struct {
+    pub const block_rows = parquet.writer.row_group_rows;
+    enc: parquet.writer.Encoder,
+    group: parquet.writer.Group,
+    /// Values of one batch (strings of `INTERVAL`, encoded nested values).
+    scratch: std.heap.ArenaAllocator,
+
+    pub fn init(ctx: *FileCtx, gpa: std.mem.Allocator) Error!FileBlock {
+        var enc = try parquet.writer.Encoder.init(gpa, ctx.specs, table_file_options);
+        errdefer enc.deinit();
+        return .{ .enc = enc, .group = try .init(gpa, ctx.specs.len), .scratch = .init(gpa) };
+    }
+
+    pub fn deinit(b: *FileBlock, gpa: std.mem.Allocator) void {
+        b.enc.deinit();
+        b.group.deinit(gpa);
+        b.scratch.deinit();
+    }
+
+    pub fn encode(b: *FileBlock, ctx: *const FileCtx, columns: []const Vector, from: u32, n: u32, d: *Diagnostic) Error!void {
+        const t = ctx.table;
+        _ = b.scratch.reset(.retain_capacity);
+        const sa = b.scratch.allocator();
+        for (columns, t.columns, 0..) |*vec, col, ci| {
+            // A constant nested value is encoded from a vector of one row.
+            var one: Vector = undefined;
+            const flat = vec.constant and isNested(col.type);
+            if (flat) {
+                one = try Vector.init(sa, col.type, 1);
+                try one.set(sa, 0, vec.get(0));
+            }
+            for (from..from + n) |r| {
+                const src, const at: u32 = if (flat) .{ &one, 0 } else .{ vec, @intCast(r) };
+                appendValue(&b.enc, sa, ci, col.type, src, at, d) catch |err| return switch (err) {
+                    error.Sql, error.OutOfMemory => |e| e,
+                    error.WriteFailed, error.AddedType, error.ConstantVector => d.fail(.internal, "a column of \"{s}\" cannot be written", .{t.name}),
+                };
+            }
+        }
+        b.enc.endRows(n);
+    }
+
+    pub fn seal(b: *FileBlock, ctx: *const FileCtx, d: *Diagnostic) Error!void {
+        _ = b.scratch.reset(.retain_capacity);
+        b.enc.take(&b.group) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.WriteFailed => d.fail(.internal, "a row group of \"{s}\" could not be encoded", .{ctx.table.name}),
+        };
+    }
+
+    pub fn emit(b: *FileBlock, ctx: *FileCtx, d: *Diagnostic) Error!void {
+        ctx.w.?.addGroup(&b.group) catch |err| return writeFailed(ctx.out, err, d);
+    }
+};
+
+fn isNested(t: SqlType) bool {
+    return switch (t) {
+        .list, .@"struct", .map, .array => true,
+        else => false,
+    };
 }
 
 /// The Parquet columns of `t`'s data files: Iceberg types, field ids
@@ -562,7 +625,7 @@ pub fn readTypes(a: std.mem.Allocator, t: *const Table) error{OutOfMemory}![]Sql
     return out;
 }
 
-pub fn appendValue(w: *parquet.Writer, scratch: std.mem.Allocator, ci: usize, t: SqlType, vec: *const Vector, row: u32, d: *Diagnostic) (parquet.writer.Error || encoding.Encoder.Error || error{Sql})!void {
+pub fn appendValue(w: *parquet.writer.Encoder, scratch: std.mem.Allocator, ci: usize, t: SqlType, vec: *const Vector, row: u32, d: *Diagnostic) (parquet.writer.Error || encoding.Encoder.Error || error{Sql})!void {
     const v = vec.get(row);
     if (v == .null) return w.appendNull(ci);
     switch (t) {

@@ -78,27 +78,27 @@ pub const Catalog = struct {
 
     /// Writes a checkpoint (design D6 of checkpoints); nothing without a
     /// data directory.
-    pub fn checkpoint(c: *Catalog, gpa: std.mem.Allocator, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+    pub fn checkpoint(c: *Catalog, gpa: std.mem.Allocator, writing: exec.writes.Writing, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
         const dir = c.directory orelse return;
-        try dir.checkpoint(try c.snapshot(gpa), c.next_id, d);
+        try dir.checkpoint(try c.snapshot(gpa), c.next_id, writing, d);
     }
 
     /// A checkpoint whose failure is ignored: after a commit, which is
     /// durable already, at `DETACH` and at close.
-    pub fn checkpointQuietly(c: *Catalog, gpa: std.mem.Allocator) void {
+    pub fn checkpointQuietly(c: *Catalog, gpa: std.mem.Allocator, writing: exec.writes.Writing) void {
         const dir = c.directory orelse return;
         const current = c.current orelse return;
         if (!dir.pending()) return;
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
         var d: Diagnostic = .{ .arena = arena_state.allocator() };
-        dir.checkpoint(current, c.next_id, &d) catch {};
+        dir.checkpoint(current, c.next_id, writing, &d) catch {};
     }
 
     /// Closes the data directory (releasing its lock) and marks the
     /// catalog detached; the caller drops the database's reference.
-    pub fn detach(c: *Catalog, gpa: std.mem.Allocator, checkpoint_first: bool) void {
-        if (checkpoint_first) c.checkpointQuietly(gpa);
+    pub fn detach(c: *Catalog, gpa: std.mem.Allocator, writing: exec.writes.Writing, checkpoint_first: bool) void {
+        if (checkpoint_first) c.checkpointQuietly(gpa, writing);
         if (c.directory) |dir| dir.close();
         c.directory = null;
         c.detached = true;

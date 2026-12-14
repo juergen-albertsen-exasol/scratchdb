@@ -535,7 +535,7 @@ test "saved settings round-trip through the log and the catalog file" {
         try testing.expectEqual(2, db.dir.saved.map.count());
         try testing.expectEqualStrings("Asia/Tokyo", db.dir.saved.map.get("TimeZone").?);
         try testing.expectEqualStrings("1024", db.dir.saved.map.get("checkpoint_threshold").?);
-        try db.dir.checkpoint(db.current, db.next_id, &f.d);
+        try db.dir.checkpoint(db.current, db.next_id, .{}, &f.d);
         try testing.expectEqual(log_mod.header_len, (try f.wal()).len);
         try db.dir.saveSetting(gpa, "checkpoint_threshold", null, &f.d);
     }

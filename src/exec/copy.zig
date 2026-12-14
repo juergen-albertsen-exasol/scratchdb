@@ -9,31 +9,42 @@ const fs = @import("../fs.zig");
 const plan = @import("../plan.zig");
 const vector = @import("vector.zig");
 const pipeline = @import("pipeline.zig");
+const writes = @import("writes.zig");
 const build_options = @import("build_options");
 
 const Diagnostic = types.Diagnostic;
 const SqlType = types.SqlType;
 const Value = types.Value;
 const Batch = vector.Batch;
+const Vector = vector.Vector;
 const CopyPlan = plan.binder.CopyPlan;
 
 pub const Error = error{ Sql, OutOfMemory };
 
 /// Runs `cp`'s query into `out`; returns the number of rows written. The
-/// output is neither committed nor aborted here.
+/// output is neither committed nor aborted here. Rows are encoded in
+/// blocks on up to `env.threads` threads and written in order (design D3
+/// of parallel-writes).
 pub fn run(gpa: std.mem.Allocator, env: pipeline.Env, cp: *const CopyPlan, out: *fs.Output, d: *Diagnostic) Error!u64 {
     const columns = cp.plan.query.columns;
-    var sink: Sink = .{ .gpa = gpa, .cp = cp, .out = out, .d = d, .zone = env.time_zone, .types = undefined };
     const col_types = try gpa.alloc(SqlType, columns.len);
     defer gpa.free(col_types);
     for (col_types, columns) |*t, c| t.* = c.type;
-    sink.types = col_types;
+    var ctx: Ctx = .{ .cp = cp, .out = out, .zone = env.time_zone, .types = col_types };
+    const writing: writes.Writing = .{ .threads = env.threads, .gauge = env.gauge };
     switch (cp.format) {
         .parquet => {
             const specs = try gpa.alloc(parquet.writer.ColumnSpec, columns.len);
             defer gpa.free(specs);
             for (specs, columns) |*s, c| s.* = .{ .name = c.name, .type = writeType(c.type) };
-            sink.parquet = parquet.Writer.init(gpa, out.writer(), specs, "scratchdb version " ++ build_options.version, .{}) catch |err| return sink.fail(err);
+            ctx.specs = specs;
+            ctx.parquet = parquet.Writer.init(gpa, out.writer(), specs, "scratchdb version " ++ build_options.version, .{}) catch |err| return ctx.fail(err, d);
+            defer ctx.parquet.?.deinit();
+            var sink: Sink(ParquetBlock) = .{ .ahead = .init(gpa, env.io, &ctx, writing) };
+            defer sink.ahead.deinit();
+            try sink.run(gpa, env, cp, d);
+            ctx.parquet.?.finish() catch |err| return ctx.fail(err, d);
+            return sink.rows;
         },
         .csv => if (cp.header) {
             const w = out.writer();
@@ -45,9 +56,9 @@ pub fn run(gpa: std.mem.Allocator, env: pipeline.Env, cp: *const CopyPlan, out: 
         },
         .json => {},
     }
-    defer if (sink.parquet) |*p| p.deinit();
-    try pipeline.run(gpa, env, &cp.plan, d, .{ .ctx = &sink, .push = Sink.push });
-    if (sink.parquet) |*p| p.finish() catch |err| return sink.fail(err);
+    var sink: Sink(TextBlock) = .{ .ahead = .init(gpa, env.io, &ctx, writing) };
+    defer sink.ahead.deinit();
+    try sink.run(gpa, env, cp, d);
     return sink.rows;
 }
 
@@ -74,81 +85,146 @@ pub fn writeType(t: SqlType) parquet.writer.WriteType {
     };
 }
 
-const Sink = struct {
-    gpa: std.mem.Allocator,
+/// What every block of one `COPY` reads, and the output.
+const Ctx = struct {
     cp: *const CopyPlan,
     out: *fs.Output,
-    d: *Diagnostic,
     zone: types.Zone,
     types: []const SqlType,
+    specs: []const parquet.writer.ColumnSpec = &.{},
     parquet: ?parquet.Writer = null,
-    rows: u64 = 0,
 
-    fn fail(s: *Sink, err: parquet.writer.Error) Error {
+    fn fail(ctx: *const Ctx, err: parquet.writer.Error, d: *Diagnostic) Error {
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
-            error.WriteFailed => s.out.writeFailed(s.d),
+            error.WriteFailed => ctx.out.writeFailed(d),
+        };
+    }
+};
+
+/// The query's sink: hands every batch to the blocks.
+fn Sink(comptime Block: type) type {
+    return struct {
+        const Self = @This();
+        ahead: writes.Ahead(Ctx, Block),
+        d: *Diagnostic = undefined,
+        rows: u64 = 0,
+
+        fn run(s: *Self, gpa: std.mem.Allocator, env: pipeline.Env, cp: *const CopyPlan, d: *Diagnostic) Error!void {
+            s.d = d;
+            try pipeline.run(gpa, env, &cp.plan, d, .{ .ctx = s, .push = push });
+            try s.ahead.finish(d);
+        }
+
+        fn push(ctx: *anyopaque, batch: *const Batch) Error!pipeline.Flow {
+            const s: *Self = @ptrCast(@alignCast(ctx));
+            try s.ahead.add(batch.columns, 0, batch.len, false, s.d);
+            s.rows += batch.len;
+            return .more;
+        }
+    };
+}
+
+/// A Parquet row group (design D2 of parallel-writes).
+const ParquetBlock = struct {
+    pub const block_rows = parquet.writer.row_group_rows;
+    enc: parquet.writer.Encoder,
+    group: parquet.writer.Group,
+
+    pub fn init(ctx: *Ctx, gpa: std.mem.Allocator) Error!ParquetBlock {
+        var enc = try parquet.writer.Encoder.init(gpa, ctx.specs, .{});
+        errdefer enc.deinit();
+        return .{ .enc = enc, .group = try .init(gpa, ctx.specs.len) };
+    }
+
+    pub fn deinit(b: *ParquetBlock, gpa: std.mem.Allocator) void {
+        b.enc.deinit();
+        b.group.deinit(gpa);
+    }
+
+    pub fn encode(b: *ParquetBlock, ctx: *const Ctx, columns: []const Vector, from: u32, n: u32, d: *Diagnostic) Error!void {
+        for (columns, ctx.types, 0..) |*col, t, ci| {
+            for (from..from + n) |r| appendParquet(&b.enc, ci, t, col.get(@intCast(r)), d) catch |err| return switch (err) {
+                error.Sql, error.OutOfMemory => |e| e,
+                // The encoder writes into memory only.
+                error.WriteFailed => d.fail(.internal, "a row group could not be encoded", .{}),
+            };
+        }
+        b.enc.endRows(n);
+    }
+
+    pub fn seal(b: *ParquetBlock, _: *const Ctx, d: *Diagnostic) Error!void {
+        b.enc.take(&b.group) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.WriteFailed => d.fail(.internal, "a row group could not be encoded", .{}),
         };
     }
 
-    fn push(ctx: *anyopaque, batch: *const Batch) Error!pipeline.Flow {
-        const s: *Sink = @ptrCast(@alignCast(ctx));
-        if (s.parquet) |*p| {
-            var start: u32 = 0;
-            while (start < batch.len) {
-                const n = @min(batch.len - start, p.rowsLeft());
-                for (batch.columns, s.types, 0..) |*col, t, ci| {
-                    for (start..start + n) |r| appendParquet(p, ci, t, col.get(@intCast(r)), s.d) catch |err| return switch (err) {
-                        error.Sql => error.Sql,
-                        else => |e| s.fail(e),
-                    };
-                }
-                p.endRows(n) catch |err| return s.fail(err);
-                start += n;
-            }
-        } else {
-            var arena_state = std.heap.ArenaAllocator.init(s.gpa);
-            defer arena_state.deinit();
-            const a = arena_state.allocator();
-            const w = s.out.writer();
-            for (0..batch.len) |r| {
-                (if (s.cp.format == .csv) s.csvRow(a, w, batch, @intCast(r)) else s.jsonRow(a, w, batch, @intCast(r))) catch |err| return switch (err) {
-                    error.OutOfMemory => error.OutOfMemory,
-                    error.WriteFailed => s.out.writeFailed(s.d),
-                };
-                if (r % 256 == 255) _ = arena_state.reset(.retain_capacity);
-            }
-        }
-        s.rows += batch.len;
-        return .more;
-    }
-
-    fn csvRow(s: *Sink, a: std.mem.Allocator, w: *std.Io.Writer, batch: *const Batch, r: u32) (std.Io.Writer.Error || error{OutOfMemory})!void {
-        for (batch.columns, s.types, 0..) |*col, t, i| {
-            if (i > 0) try w.writeByte(s.cp.delimiter);
-            const v = col.get(r);
-            // NULL is an empty field; an empty string is written as "".
-            if (v != .null) try types.text_formats.writeCsvField(w, try types.value.toText(a, v, t, s.zone), s.cp.delimiter);
-        }
-        try w.writeByte('\n');
-    }
-
-    fn jsonRow(s: *Sink, a: std.mem.Allocator, w: *std.Io.Writer, batch: *const Batch, r: u32) (std.Io.Writer.Error || error{OutOfMemory})!void {
-        try w.writeByte('{');
-        var first = true;
-        for (batch.columns, s.types, s.cp.plan.query.columns) |*col, t, c| {
-            const v = col.get(r);
-            // A NULL leaves its key out.
-            if (v == .null) continue;
-            if (!first) try w.writeByte(',');
-            first = false;
-            try types.text_formats.writeJsonString(w, c.name);
-            try w.writeByte(':');
-            try jsonValue(a, w, v, t, s.zone);
-        }
-        try w.writeAll("}\n");
+    pub fn emit(b: *ParquetBlock, ctx: *Ctx, d: *Diagnostic) Error!void {
+        ctx.parquet.?.addGroup(&b.group) catch |err| return ctx.fail(err, d);
     }
 };
+
+/// CSV or JSON lines of up to `block_rows` rows.
+const TextBlock = struct {
+    pub const block_rows: u32 = 16 * vector.batch_size;
+    text: std.Io.Writer.Allocating,
+    /// Values' text of the rows being encoded, reset every 256 rows.
+    scratch: std.heap.ArenaAllocator,
+
+    pub fn init(_: *Ctx, gpa: std.mem.Allocator) Error!TextBlock {
+        return .{ .text = .init(gpa), .scratch = .init(gpa) };
+    }
+
+    pub fn deinit(b: *TextBlock, _: std.mem.Allocator) void {
+        b.text.deinit();
+        b.scratch.deinit();
+    }
+
+    pub fn encode(b: *TextBlock, ctx: *const Ctx, columns: []const Vector, from: u32, n: u32, _: *Diagnostic) Error!void {
+        const w = &b.text.writer;
+        for (from..from + n) |r| {
+            const a = b.scratch.allocator();
+            (if (ctx.cp.format == .csv) csvRow(ctx, a, w, columns, @intCast(r)) else jsonRow(ctx, a, w, columns, @intCast(r))) catch return error.OutOfMemory;
+            if (r % 256 == 255) _ = b.scratch.reset(.retain_capacity);
+        }
+    }
+
+    pub fn seal(b: *TextBlock, _: *const Ctx, _: *Diagnostic) Error!void {
+        _ = b.scratch.reset(.retain_capacity);
+    }
+
+    pub fn emit(b: *TextBlock, ctx: *Ctx, d: *Diagnostic) Error!void {
+        ctx.out.writer().writeAll(b.text.written()) catch return ctx.out.writeFailed(d);
+        b.text.clearRetainingCapacity();
+    }
+};
+
+fn csvRow(ctx: *const Ctx, a: std.mem.Allocator, w: *std.Io.Writer, columns: []const Vector, r: u32) (std.Io.Writer.Error || error{OutOfMemory})!void {
+    for (columns, ctx.types, 0..) |*col, t, i| {
+        if (i > 0) try w.writeByte(ctx.cp.delimiter);
+        const v = col.get(r);
+        // NULL is an empty field; an empty string is written as "".
+        if (v != .null) try types.text_formats.writeCsvField(w, try types.value.toText(a, v, t, ctx.zone), ctx.cp.delimiter);
+    }
+    try w.writeByte('\n');
+}
+
+fn jsonRow(ctx: *const Ctx, a: std.mem.Allocator, w: *std.Io.Writer, columns: []const Vector, r: u32) (std.Io.Writer.Error || error{OutOfMemory})!void {
+    try w.writeByte('{');
+    var first = true;
+    for (columns, ctx.types, ctx.cp.plan.query.columns) |*col, t, c| {
+        const v = col.get(r);
+        // A NULL leaves its key out.
+        if (v == .null) continue;
+        if (!first) try w.writeByte(',');
+        first = false;
+        try types.text_formats.writeJsonString(w, c.name);
+        try w.writeByte(':');
+        try jsonValue(a, w, v, t, ctx.zone);
+    }
+    try w.writeAll("}\n");
+}
 
 /// A value as JSON (design D8 of copy-to): numbers and booleans bare,
 /// non-finite doubles and every other value as strings, lists as arrays.
@@ -202,9 +278,9 @@ fn jsonValue(a: std.mem.Allocator, w: *std.Io.Writer, v: Value, t: SqlType, zone
     }
 }
 
-/// Appends one value of column `ci` (of SQL type `t`) to the Parquet
-/// writer.
-pub fn appendParquet(p: *parquet.Writer, ci: usize, t: SqlType, v: Value, d: *Diagnostic) (parquet.writer.Error || error{Sql})!void {
+/// Appends one value of column `ci` (of SQL type `t`) to a Parquet row
+/// group's encoder.
+pub fn appendParquet(p: *parquet.writer.Encoder, ci: usize, t: SqlType, v: Value, d: *Diagnostic) (parquet.writer.Error || error{Sql})!void {
     if (v == .null) return p.appendNull(ci);
     switch (t.base()) {
         .boolean => try p.appendBool(ci, v.boolean),

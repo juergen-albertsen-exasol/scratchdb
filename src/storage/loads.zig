@@ -26,26 +26,29 @@ pub const dir_name = "loads";
 pub const Writer = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    /// Paths, specs and types.
+    /// Paths, specs and the output.
     arena: std.heap.ArenaAllocator,
-    /// Values of one batch (strings of `INTERVAL`, encoded nested values).
-    scratch: std.heap.ArenaAllocator,
     table: *const Table,
     /// `schema.table`, for messages.
     name: []const u8,
     /// The data directory's `loads/`.
     dir: []const u8,
+    writing: exec.writes.Writing,
     /// Set at the first rows.
     path: []const u8 = "",
-    out: ?*fs.Output = null,
-    w: ?parquet.Writer = null,
+    ctx: tables.FileCtx = undefined,
+    ahead: ?tables.FileAhead = null,
+    /// Whether the output is in place (and closed).
+    placed: bool = false,
 
     /// A writer of a load file of `t` in the data directory `root`
-    /// (absolute). `name` names the table in messages.
-    pub fn create(gpa: std.mem.Allocator, io: std.Io, root: []const u8, t: *const Table, name: []const u8) error{OutOfMemory}!*Writer {
+    /// (absolute). `name` names the table in messages. Row groups are
+    /// encoded on up to `writing.threads` threads (design D4 of
+    /// parallel-writes).
+    pub fn create(gpa: std.mem.Allocator, io: std.Io, root: []const u8, t: *const Table, name: []const u8, writing: exec.writes.Writing) error{OutOfMemory}!*Writer {
         const self = try gpa.create(Writer);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .io = io, .arena = .init(gpa), .scratch = .init(gpa), .table = t, .name = undefined, .dir = undefined };
+        self.* = .{ .gpa = gpa, .io = io, .arena = .init(gpa), .table = t, .name = undefined, .dir = undefined, .writing = writing };
         errdefer self.arena.deinit();
         const a = self.arena.allocator();
         self.name = try a.dupe(u8, name);
@@ -55,9 +58,11 @@ pub const Writer = struct {
 
     /// Frees the writer; a file not finished is deleted.
     pub fn destroy(self: *Writer) void {
-        if (self.w) |*w| w.deinit();
-        if (self.out) |o| o.abort();
-        self.scratch.deinit();
+        if (self.ahead) |*ah| {
+            ah.deinit();
+            self.ctx.w.?.deinit();
+            if (!self.placed) self.ctx.out.abort();
+        }
         self.arena.deinit();
         self.gpa.destroy(self);
     }
@@ -67,7 +72,7 @@ pub const Writer = struct {
     }
 
     /// Creates `loads/` if needed and the file.
-    fn begin(self: *Writer, d: *Diagnostic) Error!*parquet.Writer {
+    fn begin(self: *Writer, d: *Diagnostic) Error!*tables.FileAhead {
         const a = self.arena.allocator();
         std.Io.Dir.cwd().createDir(self.io, self.dir, .default_dir) catch |err| switch (err) {
             error.PathAlreadyExists => {},
@@ -78,51 +83,30 @@ pub const Writer = struct {
         self.path = try std.fmt.allocPrint(a, "{s}/{x:0>16}.parquet", .{ self.dir, std.mem.readInt(u64, &random, .little) });
         const out = try a.create(fs.Output);
         try out.create(self.io, self.path, false, d);
-        self.out = out;
-        self.w = parquet.Writer.init(self.gpa, out.writer(), try tables.columnSpecs(a, self.table), "scratchdb", tables.table_file_options) catch |err| return tables.writeFailed(out, err, d);
-        return &self.w.?;
+        errdefer out.abort();
+        self.ctx = .{ .table = self.table, .specs = try tables.columnSpecs(a, self.table), .out = out };
+        self.ctx.w = parquet.Writer.init(self.gpa, out.writer(), self.ctx.specs, "scratchdb", tables.table_file_options) catch |err| return tables.writeFailed(out, err, d);
+        self.ahead = .init(self.gpa, self.io, &self.ctx, self.writing);
+        return &self.ahead.?;
     }
 
     fn write(ctx: *anyopaque, columns: []const Vector, from: u32, n: u32, d: *Diagnostic) exec.insert.Error!void {
         const self: *Writer = @ptrCast(@alignCast(ctx));
-        const w = if (self.w) |*w| w else try self.begin(d);
-        const t = self.table;
-        var row = from;
-        const end = from + n;
-        while (row < end) {
-            _ = self.scratch.reset(.retain_capacity);
-            const sa = self.scratch.allocator();
-            const take = @min(end - row, w.rowsLeft());
-            for (columns, t.columns, 0..) |*vec, col, ci| {
-                // A constant nested value is encoded from a vector of one row.
-                var one: Vector = undefined;
-                const flat = vec.constant and isNested(col.type);
-                if (flat) {
-                    one = try Vector.init(sa, col.type, 1);
-                    try one.set(sa, 0, vec.get(0));
-                }
-                for (row..row + take) |r| {
-                    const src, const at: u32 = if (flat) .{ &one, 0 } else .{ vec, @intCast(r) };
-                    tables.appendValue(w, sa, ci, col.type, src, at, d) catch |err| return switch (err) {
-                        error.Sql, error.OutOfMemory => |e| e,
-                        error.WriteFailed => tables.writeFailed(self.out.?, error.WriteFailed, d),
-                        error.AddedType, error.ConstantVector => d.fail(.internal, "a column of \"{s}\" cannot be written", .{t.name}),
-                    };
-                }
-            }
-            w.endRows(take) catch |err| return tables.writeFailed(self.out.?, err, d);
-            row += take;
-        }
+        const ahead = if (self.ahead) |*ah| ah else try self.begin(d);
+        // The insert's batch is gone after the call: copied.
+        try ahead.add(columns, from, n, false, d);
     }
 
     fn finish(ctx: *anyopaque, d: *Diagnostic) exec.insert.Error!*exec.stored.File {
         const self: *Writer = @ptrCast(@alignCast(ctx));
-        const w = &(self.w orelse return d.fail(.internal, "a load file of \"{s}\" was never started", .{self.name}));
-        const out = self.out.?;
+        const ahead = if (self.ahead) |*ah| ah else return d.fail(.internal, "a load file of \"{s}\" was never started", .{self.name});
+        try ahead.finish(d);
+        const w = &self.ctx.w.?;
+        const out = self.ctx.out;
         w.finish() catch |err| return tables.writeFailed(out, err, d);
         try out.commit(d);
         // In place: from here on the file is deleted on failure.
-        self.out = null;
+        self.placed = true;
         out.abort();
         errdefer std.Io.Dir.cwd().deleteFile(self.io, self.path) catch {};
         try syncDir(self.io, self.dir, d);
@@ -137,13 +121,6 @@ pub const Writer = struct {
         return f;
     }
 };
-
-fn isNested(t: types.SqlType) bool {
-    return switch (t) {
-        .list, .@"struct", .map, .array => true,
-        else => false,
-    };
-}
 
 /// Makes the names in the directory `path` durable.
 pub fn syncDir(io: std.Io, path: []const u8, d: *Diagnostic) Error!void {

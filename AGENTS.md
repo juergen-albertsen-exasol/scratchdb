@@ -274,11 +274,11 @@ src/main.zig          # the single scratchdb binary: calls cli.run
 src/extension/        # the scratchdb-extension package: C boundary to extensions (host function table, Arrow C Data Interface) and the Zig wrapper extension authors use (imports: std)
 src/types/            # SQL types (interned list types), decimal arithmetic, dates and times, UUIDs, time zones (TZif reader, POSIX rules, zone cache), Unicode case table (generated), LIKE matcher, regular expressions (Pike VM), string functions, value text, CSV fields and JSON strings, the TOML parser of config files, scalar casts (imports: std)
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
-src/parquet/          # Parquet reader and writer: Thrift compact protocol (read and write), metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW, the deprecated LZ4, Brotli with its embedded dictionary), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels), the writer of `COPY TO` and table files (`PLAIN` or dictionary pages, Snappy and LZ4 encoders, statistics) (imports: types)
+src/parquet/          # Parquet reader and writer: Thrift compact protocol (read and write), metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW, the deprecated LZ4, Brotli with its embedded dictionary), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels), the writer of `COPY TO` and table files (row groups encoded apart and appended in order, `PLAIN` or dictionary pages, Snappy and LZ4 encoders, statistics) (imports: types)
 src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, deletion vectors (Roaring bitmaps, Puffin files), table metadata, commits that create the next metadata file atomically (imports: types, parquet)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically, free disk space (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, parallel regions (morsels of a source on several threads, the gate that keeps their order, partial aggregations merged in order of first appearance, sorts per thread), tasks and a parallel sort on several threads (`workers.zig`), sort (ties in input order; spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`) and the checks of keys against stored rows, the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, parallel regions (morsels of a source on several threads, the gate that keeps their order, partial aggregations merged in order of first appearance, sorts per thread), tasks and a parallel sort on several threads (`workers.zig`), sort (ties in input order; spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`) and the checks of keys against stored rows, the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) with blocks of a file encoded on several threads and written in order (`writes.zig`), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, streaming loads (Parquet files in `loads/` the log references), checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone (imports: all above)
 src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
@@ -1992,6 +1992,35 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    others' inverse, `emit` finds a value through `rangeOf`. The failure
    kept is the lowest call slot, then the lowest range. `drain`'s
    windows inherit `workers`.
+
+35. Parallel writes (`data-export`, `persistence`, change
+   `parallel-writes`): `exec/writes.zig`'s `Ahead(Ctx, Block)` cuts a
+   writer's rows into blocks of `Block.block_rows` (a Parquet row group;
+   `copy.TextBlock`: 32,768 CSV/JSON lines), `encode`s each full block's
+   rows and `seal`s it on a task of its own (`std.Io.concurrent`, a
+   future per slot; in place when none can be had) and `emit`s blocks in
+   order on the caller's thread (`emitOldest`), so files do not depend on
+   the thread count and a failure is the earliest block's (copied from
+   the slot's `Diagnostic`). Slots form a ring of up to `threads + 1`
+   (`slotAt`, `rotate`); rows are copied into the slot's arena
+   (`copy`, `sort.copyRows`) unless `stable` (a table's held segments).
+   With `threads = 1` blocks are encoded in place as rows arrive. Every
+   slot allocates through its `spill.Counter`; under a limit
+   (`Writing.gauge`: `pipeline.Env.gauge`, `Database.gauge`) the first
+   block is encoded in place (`Slot.in_place`) and gives `peak`; a later
+   one goes to a task only when the gauge leaves `(count + 2) × peak`,
+   else the blocks in flight are emitted and it is encoded in place.
+   `parquet.writer.Encoder` encodes one row group and `take`s it into a
+   `Group` (per chunk the encoder's dictionary page and pages, borrowed
+   until its next page closes, so pages are not copied; statistics
+   swapped out); `Writer.addGroup` appends it and
+   merges the statistics into `files` (`summary`); `Writer` keeps an
+   `enc` of its own for `append*`/`endRows`. Users: `copy.ParquetBlock`
+   and `TextBlock` (`COPY TO`), `tables.FileBlock` (`writeDataFile`, and
+   `loads.Writer`, which takes `env.threads`), checkpoints at
+   `Database.writing()` (the global `threads`), passed through
+   `Catalog.checkpoint`, `Directory.checkpoint`, `checkpoint.write` and
+   `tables.write`.
 
 Pitfalls:
 

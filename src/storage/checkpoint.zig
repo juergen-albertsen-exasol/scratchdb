@@ -226,7 +226,7 @@ const Touched = struct {
 /// tables, then the catalog file. `after` is the commit of the last
 /// checkpoint; `stored` is replaced by what this one wrote, only on
 /// success. On failure, what it wrote is removed (D7).
-pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const u8, snapshot: *const Snapshot, stored: *Stored, retired: *Retired, saved: *const Saved, commit: u64, after: u64, next_id: u64, stop: Stop, d: *Diagnostic) Error!void {
+pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const u8, snapshot: *const Snapshot, stored: *Stored, retired: *Retired, saved: *const Saved, commit: u64, after: u64, next_id: u64, stop: Stop, writing: exec.writes.Writing, d: *Diagnostic) Error!void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -257,7 +257,7 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
                 if (prev == null or prev.?.rows != te.version.rows or unchanged != prev.?.rows) {
                     if (prev) |p| try tables.settle(gpa, io, root, location, p.version, after, name, d);
                     try touched.append(a, .{ .location = location, .name = name, .prev = if (prev) |p| p.version else null });
-                    const w = try tables.write(gpa, io, root, location, prev, unchanged, t, te.version, commit, name, d);
+                    const w = try tables.write(gpa, io, root, location, prev, unchanged, t, te.version, commit, name, writing, d);
                     defer w.free(gpa);
                     now.version = w.version;
                     touched.items[touched.items.len - 1].version = now.version;

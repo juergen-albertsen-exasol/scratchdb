@@ -1,0 +1,80 @@
+# spec: openspec/specs/data-export/spec.md — Writing on several threads
+# The files' bytes at 1 and 4 threads are compared by the Zig test
+# "COPY writes the same bytes at any number of threads" in
+# src/session/session.zig.
+
+control substitution on
+
+# Scenario: The same Parquet file at any number of threads
+statement ok
+SET threads = 1
+
+query I
+COPY (SELECT x, x % 7 AS k, 'v' || (x % 1000) AS s FROM generate_series(1, 300000) AS g(x)) TO '$__TEST_DIR__/p1.parquet'
+----
+300000
+
+statement ok
+SET threads = 4
+
+query I
+COPY (SELECT x, x % 7 AS k, 'v' || (x % 1000) AS s FROM generate_series(1, 300000) AS g(x)) TO '$__TEST_DIR__/p4.parquet'
+----
+300000
+
+query I
+SELECT x FROM '$__TEST_DIR__/p4.parquet' WHERE x % 50000 = 7
+----
+7
+50007
+100007
+150007
+200007
+250007
+
+query IRRI
+SELECT count(*), sum(x), sum(k), count(DISTINCT s) FROM '$__TEST_DIR__/p4.parquet'
+----
+300000 45000150000 899998 1000
+
+# The same rows in the same order in both files.
+query I
+SELECT count(*) FROM (SELECT x, row_number() OVER () AS n FROM '$__TEST_DIR__/p1.parquet') a JOIN (SELECT x, row_number() OVER () AS n FROM '$__TEST_DIR__/p4.parquet') b ON a.n = b.n AND a.x = b.x
+----
+300000
+
+# Scenario: The same CSV and JSON files at any number of threads
+# (lines and bytes: the Zig test named above)
+query I
+COPY (SELECT x, x % 7 AS k, 'v' || (x % 1000) AS s FROM generate_series(1, 300000) AS g(x)) TO '$__TEST_DIR__/c4.csv'
+----
+300000
+
+query I
+COPY (SELECT x, x % 7 AS k, 'v' || (x % 1000) AS s FROM generate_series(1, 300000) AS g(x)) TO '$__TEST_DIR__/j4.json'
+----
+300000
+
+# Scenario: The first failing row's error
+statement error Error \[execution\]: INTERVAL '-1 day' cannot
+COPY (SELECT x, CASE x WHEN 130000 THEN INTERVAL '-1 day' WHEN 250000 THEN INTERVAL '-2 days' ELSE INTERVAL '1 day' END AS i FROM generate_series(1, 300000) AS g(x)) TO '$__TEST_DIR__/bad.parquet'
+
+statement error Error \[io\]:
+SELECT count(*) FROM '$__TEST_DIR__/bad.parquet'
+
+# Scenario: Writing under a memory limit
+statement ok
+SET GLOBAL memory_limit = '16MiB'
+
+query I
+COPY (SELECT x, x * 2 AS y FROM generate_series(1, 4000000) AS g(x)) TO '$__TEST_DIR__/big.parquet'
+----
+4000000
+
+statement ok
+RESET GLOBAL memory_limit
+
+query IR
+SELECT count(*), sum(y) FROM '$__TEST_DIR__/big.parquet'
+----
+4000000 16000004000000

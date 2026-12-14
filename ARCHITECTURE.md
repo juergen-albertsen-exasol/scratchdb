@@ -121,11 +121,11 @@ flowchart TD
 |---|---|---|
 | `types` | SQL types and their physical layout, the type registry (names, aliases, types added at runtime; owned by the `Database`), interned list types (`ListTypes`, owned by the `Database`), decimal arithmetic, calendar math and date/time text (`datetime.zig`), intervals (`interval.zig`), time zones (`timezone.zig`: the TZif reader, POSIX footer rules, local ↔ UTC conversion, the zone cache a `Database` owns), Unicode simple case mapping (`case.zig` over the generated `unicode_case.zig`), tolerant UTF-8 stepping (`utf8.zig`), the `LIKE` matcher (`like.zig`), regular expressions (`regex.zig`: parser, compiler, Pike VM, `SIMILAR TO` translation) and the string functions (`strings.zig`), casts, value text, CSV fields and JSON strings (`text_formats.zig`), the TOML of config files (`toml.zig`), `Diagnostic` and error categories | everything else (imports `std` only; it reads zone files through `std.Io`) |
 | `sql` | Tokens with byte spans, splitting scripts at `;`, the AST, the recursive-descent parser (Pratt for expressions) | types, files, execution (imports `std` only) |
-| `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (own LZ4 block and Brotli decoders among them; Brotli's static dictionary embedded compressed, unpacked once per `Database`), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values); writing Parquet (`writer.zig`: `PLAIN` pages, or dictionary pages and `RLE_DICTIONARY` pages with a fallback to `PLAIN`, definition levels and the RLE/bit-packed hybrid, statistics, footer through a Thrift compact writer, our own Snappy and LZ4 block encoders) | vectors, plans, SQL |
+| `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (own LZ4 block and Brotli decoders among them; Brotli's static dictionary embedded compressed, unpacked once per `Database`), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values); writing Parquet (`writer.zig`: row groups encoded by an `Encoder` into a `Group` that the file's `Writer` appends, so row groups can be encoded on several threads; `PLAIN` pages, or dictionary pages and `RLE_DICTIONARY` pages with a fallback to `PLAIN`, definition levels and the RLE/bit-packed hybrid, statistics, footer through a Thrift compact writer, our own Snappy and LZ4 block encoders) | vectors, plans, SQL |
 | `fs` | Opening files, reading byte ranges, expanding glob patterns, writing a file atomically (`output.zig`: checks, a temporary file, moved into place), the free disk space of a file system (`disk_space.zig`: `fstatfs` on Linux and macOS, the only platform code there) | Parquet, SQL; the seam for object storage (step 24) and the byte cache (step 14) |
 | `iceberg` | Iceberg tables in a directory (step 10.1, table format spike; since step 10.2.2.2 the tables of checkpoints, through `storage`): Avro object container files (`avro.zig`: schemas, a decoder bounded by its input, a writer), the table schema with field ids and bounds in Iceberg's binary form (`schema.zig`), manifests and manifest lists of format version 2 and 3 (`manifest.zig`), deletion vectors (`dv.zig`: Roaring bitmaps in the portable 64-bit format, Puffin files), and opening and committing a table (`table.zig`: the newest `v<N>.metadata.json`, copy-on-write removal of data files, deletion vectors attached to their data files, commits of format version 3 with row lineage, the next metadata file created only if absent, retried on the newest version when it still applies, else a `conflict`; checkpoints commit without retry, with table properties and extra summary fields; paths under the location the metadata names are relocated to where the table was opened, so a moved directory still reads). Also driven by the test tool `tests/iceberg/tool.zig` in `zig build conformance -- iceberg` | SQL, plans, vectors (data files are written by the caller with the Parquet writer) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
-| `exec` | Columnar vectors and batches, expression evaluation, push pipelines, parallel regions (morsels on several threads, a gate that keeps their order, partial aggregations, join builds and probes, per-thread `DISTINCT`, set operation operands and `DISTINCT` aggregate pairs, per-thread sorts) and tasks on several threads (`workers.zig`: a parallel sort) and their operators (sort with its spilled runs and their merge, distinct, hash aggregation (both spilling to hash partitions), window functions (spilling by hash partitions of their `PARTITION BY` values), hash joins (a grace hash join when the build side does not fit), `INTERSECT`/`EXCEPT`, table functions and the select-list `unnest` expansion), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes) or stored in their data files (`stored.zig`: a data file's footer and column mapping, reading runs of stored rows with pruning, a cursor that loads stored segments) and the byte cache of their column chunks (`cache.zig`: segmented LRU, pinning, reclaim at the limit), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), the checks of keys against stored rows (`keycheck.zig`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (`dml.zig`: row positions, new rows, the next version), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, rows appended to the Parquet writer); temporary files (`spill.zig`) and the encoding of types and row chunks shared by spilled runs and the write-ahead log (`encoding.zig`) | SQL text, sessions |
+| `exec` | Columnar vectors and batches, expression evaluation, push pipelines, parallel regions (morsels on several threads, a gate that keeps their order, partial aggregations, join builds and probes, per-thread `DISTINCT`, set operation operands and `DISTINCT` aggregate pairs, per-thread sorts) and tasks on several threads (`workers.zig`: a parallel sort) and their operators (sort with its spilled runs and their merge, distinct, hash aggregation (both spilling to hash partitions), window functions (spilling by hash partitions of their `PARTITION BY` values), hash joins (a grace hash join when the build side does not fit), `INTERSECT`/`EXCEPT`, table functions and the select-list `unnest` expansion), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes) or stored in their data files (`stored.zig`: a data file's footer and column mapping, reading runs of stored rows with pruning, a cursor that loads stored segments) and the byte cache of their column chunks (`cache.zig`: segmented LRU, pinning, reclaim at the limit), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), the checks of keys against stored rows (`keycheck.zig`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (`dml.zig`: row positions, new rows, the next version), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, Parquet row groups), blocks of a file encoded on several threads and written in order (`writes.zig`); temporary files (`spill.zig`) and the encoding of types and row chunks shared by spilled runs and the write-ahead log (`encoding.zig`) | SQL text, sessions |
 | `storage` | The data directory (`directory.zig`: setting it up in a safe order, the `flock` on `scratchdb.lock`, the format marker), the write-ahead log (`log.zig`: framing, appending with `fsync`, cutting back a failed write, reading records and telling a torn tail from damage), the difference between two snapshots (`changes.zig`) and the encoding of definitions (rows through `exec`'s `encoding.zig`), replay into a snapshot at startup (`replay.zig`), checkpoints (`checkpoint.zig`: writing and restoring the catalog), the catalog file (`catalog_file.zig`) and tables as Iceberg tables (`tables.zig`: writing new rows as a data file and a version, loading them back, settling interrupted checkpoints) | SQL, sessions, plans (snapshots and tables come from `exec`, Iceberg tables from `iceberg`) |
 | `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` and the setting values a session uses (`settings.zig`); the accounting allocator and its limit (`accounting.zig`) with the total memory it defaults from (`system_memory.zig`); the config file (`config.zig`); the tables of `information_schema`, built per statement (`introspection.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode (the only platform code there) | engine internals |
@@ -635,12 +635,22 @@ and are fuzz-tested.
 anything touches the disk; then `fs.Output` checks the target (no
 directory; an existing file only with `OVERWRITE`; an existing parent) and
 creates a temporary file in the target's directory (on Linux without
-`OVERWRITE` an unnamed one). The query runs into `exec/copy.zig`'s sink:
-CSV and JSON rows go straight into a 64 KiB buffered writer; Parquet rows
-are appended column by column to `parquet.Writer`, which buffers one row
-group (at most 122,880 rows, its pages Snappy-compressed) and writes it
-when full, with min/max and null-count statistics that our own pruning
-reads. At the end the writer adds the footer, and the output is flushed,
+`OVERWRITE` an unnamed one). The query runs into `exec/copy.zig`'s sink,
+which hands its batches to `exec/writes.zig`'s `Ahead` (change
+`parallel-writes`): rows are cut into blocks, a Parquet row group (at
+most 122,880 rows) or 32,768 CSV or JSON lines; a full block is encoded
+by a task of its own (`std.Io.concurrent`, rows copied into the block)
+while the next fills, and blocks are written in order on the sink's
+thread, so a file's bytes do not depend on the number of threads. With
+one thread blocks are encoded in place, without copies. A Parquet block
+is a `parquet.writer.Encoder` that `take`s its row group into a
+`Group` (each column chunk's pages, borrowed from the encoder until it
+encodes more, and statistics); `parquet.Writer.addGroup` appends it to the file and writes
+the row group's metadata, with min/max and null-count statistics that
+our own pruning reads. Under a memory limit the first block is encoded in place, and a later
+one goes to a task only when the limit leaves room for it beside those
+in flight (from the largest block so far); otherwise it is encoded in
+place, as with one thread. At the end the writer adds the footer, and the output is flushed,
 synced and moved into place by a hard link (no `OVERWRITE`, so a file that
 appeared meanwhile is never replaced) or a rename; any failure deletes the
 temporary file. Readers see the old file or the new one, never a part.
@@ -654,7 +664,20 @@ encoded (step 14.3). A dictionary chunk keeps a hash map of each value's
 encoding, and the dictionary page is written before them when the row
 group ends. A chunk falls back to `PLAIN` pages when its dictionary would
 pass 1 MiB, and drops the dictionary when its first page shows it saves
-nothing (unique values).
+nothing (unique values). Load files and the data files of checkpoints
+(`storage/tables.zig`, `FileBlock`) go through `Ahead` too: load files
+at the session's `threads`, checkpoints at the database-wide value; a
+table's held segments are not copied (they stay as they are), rows a
+cursor reads from stored segments are.
+
+```mermaid
+flowchart LR
+    sink[sink:<br/>batches in order] --> fill[block being filled<br/>rows copied]
+    fill -- full --> t1[task: encode +<br/>compress block k]
+    fill -- full --> t2[task: block k+1]
+    t1 --> out[file: blocks<br/>appended in order]
+    t2 --> out
+```
 
 ## Tables
 
@@ -1185,7 +1208,6 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 15.4 | Parallel writes | the parallel regions of `exec/parallel.zig` (steps 15.1 to 15.3) extend to writers per thread |
 | 16 | Flight SQL | a second interface over `session`; batches leave in Arrow layout; streaming results |
 | 20 | Users and permissions | permissions checked in `session`/`plan` |
 | 23 | Extensions | the registries built so far (table functions, types, codecs, settings, `COPY TO` writers, catalogs, services, authentication) are opened through the host function table |
