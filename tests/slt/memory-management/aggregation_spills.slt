@@ -34,6 +34,24 @@ SELECT count(*), sum(d), sum(s) FROM (SELECT generate_series % 200000 AS k, coun
 ----
 200000 600000 100000
 
+# Scenario: DISTINCT aggregates with many values in few groups
+query IRR
+SELECT count(*), sum(c), sum(s) FROM (SELECT generate_series % 1000 AS g, count(DISTINCT generate_series) AS c, sum(DISTINCT generate_series % 3) AS s FROM generate_series(1, 2000000) GROUP BY g)
+----
+1000 2000000 3000
+
+# Scenario: DISTINCT aggregates without GROUP BY
+query IRI
+SELECT count(DISTINCT generate_series), sum(DISTINCT generate_series % 1000), count(*) FROM generate_series(1, 2000000)
+----
+2000000 499500 2000000
+
+# Scenario: DISTINCT aggregates with FILTER and NULLs
+query IIR
+SELECT count(DISTINCT generate_series) FILTER (WHERE generate_series % 2 = 0), count(DISTINCT CASE WHEN generate_series % 3 = 0 THEN NULL ELSE generate_series END), sum(generate_series) FROM generate_series(1, 2000000)
+----
+1000000 1333334 2000001000000
+
 # Scenario: Grouping sets
 query IRI
 SELECT count(*), sum(n), sum(gr) FROM (SELECT a, b, count(*) AS n, grouping(a, b) AS gr FROM (SELECT generate_series % 1000 AS a, generate_series % 997 AS b FROM generate_series(1, 500000)) GROUP BY GROUPING SETS ((a, b), (a), ()))
@@ -96,6 +114,9 @@ SELECT count(*) FROM (SELECT DISTINCT generate_series % 600000 FROM generate_ser
 query error Error \[resources\]: memory limit exceeded
 SELECT count(*) FROM (SELECT generate_series FROM generate_series(1, 1000000) EXCEPT SELECT generate_series * 2 FROM generate_series(1, 600000))
 
+query error Error \[resources\]: memory limit exceeded
+SELECT count(DISTINCT generate_series), sum(DISTINCT generate_series % 1000), count(*) FROM generate_series(1, 2000000)
+
 statement ok
 RESET GLOBAL temp_directory
 
@@ -131,6 +152,12 @@ query I
 SELECT count(*) FROM (SELECT x % 50000 FROM u INTERSECT ALL SELECT x % 25000 FROM u)
 ----
 100000
+
+# Scenario: Grouped DISTINCT aggregates of held groups on several threads
+query IRR
+SELECT count(*), sum(c), sum(s) FROM (SELECT x % 50000 AS g, count(DISTINCT x) AS c, sum(DISTINCT x % 3) AS s FROM u GROUP BY g)
+----
+50000 200000 150000
 
 statement ok
 RESET GLOBAL memory_limit

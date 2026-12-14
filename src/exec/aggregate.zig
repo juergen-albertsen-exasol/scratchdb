@@ -123,6 +123,10 @@ const SetState = struct {
     /// Per group: where its first row was (design D6 of parallel-scans);
     /// filled only while `Aggregate.position` is set.
     first: std.ArrayList(u128) = .empty,
+    /// Per aggregate call: the (group id, arguments) pairs of `DISTINCT`
+    /// calls of held groups after the freeze (design D1 of
+    /// distinct-aggregate-spills); empty until the first is written.
+    pairs: []spill.Partitions = &.{},
 };
 
 /// No group: a row that is no member of the set, or was spilled.
@@ -177,6 +181,10 @@ pub const Aggregate = struct {
     file: ?spill.SpillFile = null,
     /// Partition passes run (tests).
     passes: usize = 0,
+    /// Partitions of `DISTINCT` pairs drained, and the deepest level one
+    /// was split to (tests).
+    pair_parts: usize = 0,
+    pair_depth: u32 = 0,
     /// The position of the current batch's first row (morsel, batch,
     /// row 0) when the aggregation is one thread's part of a parallel
     /// one: every new group records its row's position in `first`
@@ -335,7 +343,8 @@ pub const Aggregate = struct {
                     gids[j] = map[@intCast(r.columns[0].get(r.row).int)];
                     for (args[0..call.args.len], r.columns[1..]) |*col, *v| try col.set(ba, @intCast(j), v.get(r.row));
                 }
-                try set.states.update(ba, i, args, gids);
+                // A frozen level keeps no new pairs of its held groups.
+                if (a.frozen) try a.spillPairs(set, i, ba, args, gids) else try set.states.update(ba, i, args, gids);
                 id += m;
             }
         }
@@ -451,6 +460,7 @@ pub const Aggregate = struct {
             set.groups.deinit();
             a.gpa.free(set.keys);
             set.parts.deinit(a.backing);
+            a.freePairs(set);
             set.first.deinit(a.gpa);
         }
         a.gpa.free(a.sets);
@@ -590,13 +600,16 @@ pub const Aggregate = struct {
             }
             if (kept > 0) for (args, 0..) |call_args, i| {
                 if (g.aggregates[i].function == .grouping) continue;
-                if (kept == update_count) {
-                    try set.states.update(ba, i, call_args, update_ids);
-                    continue;
+                // Frozen: a `DISTINCT` call's pairs of held groups are
+                // spilled (design D1 of distinct-aggregate-spills).
+                const pairs = mode == .frozen and g.aggregates[i].distinct;
+                var picked = call_args;
+                if (kept < update_count) {
+                    const dense = try ba.alloc(Vector, call_args.len);
+                    for (dense, call_args) |*p, *v| p.* = try eval_mod.gather(ba, v, .{ .count = kept, .sel = keep[0..kept] });
+                    picked = dense;
                 }
-                const picked = try ba.alloc(Vector, call_args.len);
-                for (picked, call_args) |*p, *v| p.* = try eval_mod.gather(ba, v, .{ .count = kept, .sel = keep[0..kept] });
-                try set.states.update(ba, i, picked, update_ids);
+                if (pairs) try a.spillPairs(set, i, ba, picked, update_ids) else try set.states.update(ba, i, picked, update_ids);
             };
         }
         if (spill_count == 0) return;
@@ -648,6 +661,7 @@ pub const Aggregate = struct {
             return;
         }
         for (a.sets) |*set| {
+            try a.drainPairs(set);
             if (try a.emit(set, downstream)) return;
         }
         if (!a.frozen) return;
@@ -695,6 +709,7 @@ pub const Aggregate = struct {
             .parts = .{ .depth = depth },
         };
         defer {
+            a.freePairs(&pass);
             pass.states.deinit();
             pass.groups.deinit();
             pass.parts.deinit(a.backing);
@@ -751,6 +766,7 @@ pub const Aggregate = struct {
             }
             return false;
         }
+        try a.drainPairs(&pass);
         if (try a.emit(&pass, downstream)) return true;
         try a.resetSet(&pass);
         for (&pass.parts.lists) |*list| {
@@ -759,6 +775,135 @@ pub const Aggregate = struct {
             list.clearAndFree(a.backing);
         }
         return false;
+    }
+
+    /// Writes the new (group, arguments) pairs of `DISTINCT` call `i` of
+    /// held groups to `set.pairs[i]` (design D1 of
+    /// distinct-aggregate-spills): `args` (with the `FILTER` vector last)
+    /// are dense over the rows, `ids` their groups. Rows the call would
+    /// drop and pairs its `seen` table holds are not written.
+    fn spillPairs(a: *Aggregate, set: *SetState, i: usize, ba: std.mem.Allocator, args: []const Vector, ids: []const u32) Error!void {
+        const call = &a.aggregation.aggregates[i];
+        const state = &set.states.states[i];
+        const n: u32 = @intCast(ids.len);
+        const width = call.args.len;
+        const keep_nulls = receivesNulls(call);
+        _ = try state.pairTypes(set.states.gpa);
+        const columns = try ba.alloc(Vector, width + 1);
+        columns[0] = try Vector.init(ba, .bigint, n);
+        for (ids, 0..) |id, r| {
+            columns[0].data.i64[r] = id;
+            columns[0].setValid(@intCast(r), true);
+        }
+        @memcpy(columns[1..], args[0..width]);
+        const rows = try ba.alloc(u16, n);
+        const hashes = try ba.alloc(u64, n);
+        var m: usize = 0;
+        rows: for (0..n) |rr| {
+            const r: u32 = @intCast(rr);
+            if (call.filter != null) {
+                const v = args[width].get(r);
+                if (v != .boolean or !v.boolean) continue;
+            }
+            if (!keep_nulls) for (args[0..width]) |*v| if (!v.isValid(r)) continue :rows;
+            if (state.seen) |*t| if (t.find(columns, r) != null) continue;
+            rows[m] = @intCast(r);
+            hashes[m] = hash.hashRow(columns, r);
+            m += 1;
+        }
+        if (m == 0) return;
+        if (set.pairs.len == 0) {
+            set.pairs = try a.backing.alloc(spill.Partitions, a.aggregation.aggregates.len);
+            @memset(set.pairs, .{ .depth = 0 });
+        }
+        if (a.file == null) a.file = .init(a.backing, a.spilling.?);
+        try set.pairs[i].add(&a.file.?, ba, columns, rows[0..m], hashes[0..m]);
+    }
+
+    /// Frees a set's pair partitions.
+    fn freePairs(a: *Aggregate, set: *SetState) void {
+        for (set.pairs) |*p| p.deinit(a.backing);
+        a.backing.free(set.pairs);
+        set.pairs = &.{};
+    }
+
+    /// Adds the spilled pairs of `set` to its states, call by call and
+    /// partition by partition (design D2 of distinct-aggregate-spills);
+    /// the `seen` tables are freed first.
+    fn drainPairs(a: *Aggregate, set: *SetState) Error!void {
+        if (set.pairs.len == 0) return;
+        for (set.pairs, set.states.states, 0..) |*parts, *state, i| {
+            if (!a.aggregation.aggregates[i].distinct) continue;
+            if (state.seen) |*t| t.deinit();
+            state.seen = null;
+            for (&parts.lists) |*list| {
+                if (list.items.len == 0) continue;
+                try a.drainPairPart(set, i, list.items, 1);
+                list.clearAndFree(a.backing);
+            }
+        }
+        a.freePairs(set);
+    }
+
+    /// Counts the pairs `chunks` of call `i` of `set` once each, in a
+    /// table of their own; beyond the budget, pairs the table does not
+    /// hold go to partitions at level `depth`, drained after it is freed.
+    fn drainPairPart(a: *Aggregate, set: *SetState, i: usize, chunks: []const spill.Chunk, depth: u32) Error!void {
+        const call = &a.aggregation.aggregates[i];
+        const state = &set.states.states[i];
+        const pair_types = state.seen_types;
+        a.pair_parts += 1;
+        a.pair_depth = @max(a.pair_depth, depth);
+        // What the budget leaves beside the groups held, at least an
+        // eighth of it (as merge mode's passes).
+        const budget = if (a.budget) |b| @max(b -| a.counter.bytes, b / 8) else null;
+        var counter: spill.Counter = .{ .backing = a.gpa };
+        state.seen = .init(counter.allocator(), pair_types);
+        defer if (state.seen) |*t| {
+            t.deinit();
+            state.seen = null;
+        };
+        var deeper: spill.Partitions = .{ .depth = depth };
+        defer deeper.deinit(a.backing);
+        var frozen = false;
+        for (chunks) |chunk| {
+            _ = a.batch_arena.reset(.retain_capacity);
+            const ba = a.batch_arena.allocator();
+            const batch = try a.file.?.read(ba, chunk, pair_types);
+            const n: u32 = @intCast(batch.len);
+            if (frozen) {
+                const table = &state.seen.?;
+                const rows = try ba.alloc(u16, n);
+                const hashes = try ba.alloc(u64, n);
+                var m: usize = 0;
+                for (0..n) |rr| {
+                    const r: u32 = @intCast(rr);
+                    if (table.find(batch.columns, r) != null) continue;
+                    rows[m] = @intCast(r);
+                    hashes[m] = hash.hashRow(batch.columns, r);
+                    m += 1;
+                }
+                try deeper.add(&a.file.?, ba, batch.columns, rows[0..m], hashes[0..m]);
+                continue;
+            }
+            const ids = try ba.alloc(u32, n);
+            for (ids, 0..) |*id, r| id.* = @intCast(batch.columns[0].get(@intCast(r)).int);
+            const args = try ba.alloc(Vector, call.args.len + @intFromBool(call.filter != null));
+            @memcpy(args[0..call.args.len], batch.columns[1..]);
+            if (call.filter != null) args[call.args.len] = try Vector.initConstant(ba, .boolean, .{ .boolean = true }, n);
+            try set.states.update(ba, i, args, ids);
+            if (depth < spill.levels) if (budget) |b| if (counter.bytes > b) {
+                frozen = true;
+            };
+        }
+        if (state.seen) |*t| t.deinit();
+        state.seen = null;
+        if (!frozen) return;
+        for (&deeper.lists) |*list| {
+            if (list.items.len == 0) continue;
+            try a.drainPairPart(set, i, list.items, depth + 1);
+            list.clearAndFree(a.backing);
+        }
     }
 
     /// Adds the groups of `from` in partition `part` at level `depth` to
@@ -1129,6 +1274,16 @@ pub const DistinctMerge = struct {
         }
     }
 };
+
+/// Whether `call` gets rows with a NULL argument.
+fn receivesNulls(call: *const bound.AggregateCall) bool {
+    return switch (call.function) {
+        .external => |f| f.kind.aggregate.flags & abi.aggregate_receive_nulls != 0,
+        // `array_agg` keeps NULLs (design D8 of list-values).
+        .array_agg => true,
+        else => false,
+    };
+}
 
 /// The rows of `input` at positions `sel` of `rows`.
 fn absoluteRows(ba: std.mem.Allocator, rows: Rows, sel: []const u16) error{OutOfMemory}![]u16 {
@@ -1660,12 +1815,7 @@ const State = struct {
             }
         }
         const n: u32 = @intCast(ids.len);
-        const receive_nulls = switch (s.call.function) {
-            .external => |f| f.kind.aggregate.flags & abi.aggregate_receive_nulls != 0,
-            // `array_agg` keeps NULLs (design D8 of list-values).
-            .array_agg => true,
-            else => false,
-        };
+        const receive_nulls = receivesNulls(s.call);
         // Rows with a NULL argument are skipped (unless the function asks
         // for them); with DISTINCT, also rows seen before in their group.
         var rows: Rows = .{ .count = n };
@@ -2007,16 +2157,22 @@ const State = struct {
         }
     }
 
+    /// The types of a `DISTINCT` call's (group id, arguments) pairs,
+    /// made on first use.
+    fn pairTypes(s: *State, gpa: std.mem.Allocator) error{OutOfMemory}![]SqlType {
+        if (s.seen_types.len == 0) {
+            s.seen_types = try gpa.alloc(SqlType, s.call.args.len + 1);
+            s.seen_types[0] = .bigint;
+            for (s.seen_types[1..], s.call.args) |*t, e| t.* = e.type;
+        }
+        return s.seen_types;
+    }
+
     /// The rows whose (group, arguments) were not seen before; with
     /// `keep_nulls` false, rows with a NULL argument are left out first.
     fn distinctRows(s: *State, gpa: std.mem.Allocator, ba: std.mem.Allocator, args: []const Vector, ids: []const u32, keep_nulls: bool) Error!Rows {
         const n: u32 = @intCast(ids.len);
-        if (s.seen == null) {
-            s.seen_types = try gpa.alloc(SqlType, args.len + 1);
-            s.seen_types[0] = .bigint;
-            for (s.seen_types[1..], s.call.args) |*t, e| t.* = e.type;
-            s.seen = .init(gpa, s.seen_types);
-        }
+        if (s.seen == null) s.seen = .init(gpa, try s.pairTypes(gpa));
         const table = &s.seen.?;
         const columns = try ba.alloc(Vector, args.len + 1);
         columns[0] = try Vector.init(ba, .bigint, n);
@@ -2537,6 +2693,12 @@ const TextRows = struct {
 /// value, its text, a filter flag, a mask), spilling with `budget` or not
 /// at all; returns the rows sorted.
 fn runSpillTest(a: std.mem.Allocator, g: *const bound.Aggregation, out_types: []const SqlType, batches: usize, budget: ?usize, dir: []const u8, passes: *usize) ![]const []const u8 {
+    return runSpillTestPairs(a, g, out_types, batches, budget, dir, passes, null);
+}
+
+/// `runSpillTest`, also giving the pair partitions drained and the
+/// deepest level of them (design D2 of distinct-aggregate-spills).
+fn runSpillTestPairs(a: std.mem.Allocator, g: *const bound.Aggregation, out_types: []const SqlType, batches: usize, budget: ?usize, dir: []const u8, passes: *usize, pairs: ?*[2]usize) ![]const []const u8 {
     var d: Diagnostic = .{ .arena = a };
     var ag = try Aggregate.init(testing.allocator, g, null, "", &d, null);
     defer ag.deinit();
@@ -2573,6 +2735,7 @@ fn runSpillTest(a: std.mem.Allocator, g: *const bound.Aggregation, out_types: []
     try ag.finish(out.sink());
     if (budget != null) try testing.expect(ag.frozen);
     passes.* = ag.passes;
+    if (pairs) |p| p.* = .{ ag.pair_parts, ag.pair_depth };
     return out.sorted();
 }
 
@@ -2627,5 +2790,52 @@ test "a spilled aggregation equals the one in memory: grouping sets, a mask, FIL
                 try testing.expectEqual(0, try spill.testEntries(dir));
             }
         }
+    }
+}
+
+test "DISTINCT aggregates of held groups spill their pairs and equal the ones in memory" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const dir = try spill.testPath(a, &tmp, "spill");
+
+    const k: bound.Expr = .{ .type = .bigint, .span = zero_span, .kind = .{ .column = 0 } };
+    const k2: bound.Expr = .{ .type = .bigint, .span = zero_span, .kind = .{ .column = 1 } };
+    const v: bound.Expr = .{ .type = .bigint, .span = zero_span, .kind = .{ .column = 2 } };
+    const s: bound.Expr = .{ .type = .varchar, .span = zero_span, .kind = .{ .column = 3 } };
+    const f: bound.Expr = .{ .type = .boolean, .span = zero_span, .kind = .{ .column = 4 } };
+    // Three groups and the empty set: thousands of values per group.
+    const keys = [_]*const bound.Expr{&k2};
+    const v_args = [_]*const bound.Expr{&v};
+    const s_args = [_]*const bound.Expr{&s};
+    // `k` is NULL in every 13th row.
+    const k_args = [_]*const bound.Expr{&k};
+    const calls = [_]bound.AggregateCall{
+        .{ .function = .count_star, .args = &.{}, .distinct = false, .type = .bigint, .span = zero_span },
+        .{ .function = .count, .args = &v_args, .distinct = true, .filter = &f, .type = .bigint, .span = zero_span },
+        .{ .function = .sum, .args = &v_args, .distinct = true, .type = .{ .decimal = .{ .precision = 38, .scale = 0 } }, .span = zero_span },
+        .{ .function = .count, .args = &s_args, .distinct = true, .type = .bigint, .span = zero_span },
+        .{ .function = .count, .args = &k_args, .distinct = true, .type = .bigint, .span = zero_span },
+        .{ .function = .min, .args = &v_args, .distinct = false, .type = .bigint, .span = zero_span },
+    };
+    const sets = [_][]const u32{ &.{0}, &.{} };
+    const g: bound.Aggregation = .{ .keys = &keys, .aggregates = &calls, .sets = &sets };
+    const out_types = try a.alloc(SqlType, keys.len + calls.len);
+    for (out_types[0..keys.len], keys) |*t, e| t.* = e.type;
+    for (out_types[keys.len..], calls) |*t, c| t.* = c.type;
+    var passes: usize = 0;
+    const want = try runSpillTest(a, &g, out_types, 12, null, dir, &passes);
+    try testing.expectEqual(4, want.len);
+    for ([_]usize{ 1, 16 * 1024, 64 * 1024 }) |budget| {
+        var pairs: [2]usize = .{ 0, 0 };
+        const got = try runSpillTestPairs(a, &g, out_types, 12, budget, dir, &passes, &pairs);
+        try testing.expect(pairs[0] > 0);
+        // A budget of one byte splits every partition again.
+        if (budget == 1) try testing.expect(pairs[1] > 1);
+        try testing.expectEqual(want.len, got.len);
+        for (want, got) |x, y| try testing.expectEqualStrings(x, y);
+        try testing.expectEqual(0, try spill.testEntries(dir));
     }
 }

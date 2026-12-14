@@ -1711,7 +1711,15 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `Ordered.combine` copies rows in order), its budget what the budget
    leaves beside `Aggregate.counter`, at least an eighth; a frozen pass
    is the prior of the passes below it; a held set of one group never
-   freezes.
+   freezes. Frozen (the level or a pass), a `DISTINCT` call does not
+   update held groups: `spillPairs` writes their new (group id,
+   arguments) pairs, after the `FILTER`, NULL and frozen-`seen` checks,
+   to `SetState.pairs[i]` (hashed over the pair); `drainPairs` runs
+   before the set's `emit`, frees the `seen` tables and counts each
+   partition through a fresh table swapped into `seen`
+   (`drainPairPart`), splitting deeper beyond the budget (change
+   `distinct-aggregate-spills`). `feedDistinct` into a frozen level
+   spills too.
 24. Join spills (`memory-management`, change `join-spills`): `runJoin`
    sets `Join.spilling` for joins with keys whose build side is their
    own (not `keep_build`; LATERAL joins never). The join takes its

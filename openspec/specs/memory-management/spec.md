@@ -10,8 +10,9 @@ files and do not count, step 14.1), lowering it, and current usage
 (`scratchdb_memory()`). The
 limit counts what scratchdb allocates for the database (tables,
 statements, results), not the process's resident size. Sorts (step
-13.2), grouped aggregation, `DISTINCT` and set operations (step 13.3)
-spill to temporary files in `temp_directory` instead of failing, as do
+13.2), grouped aggregation, `DISTINCT` and set operations (step 13.3;
+the distinct values of `DISTINCT` aggregates of groups held in memory,
+step 15.5) spill to temporary files in `temp_directory` instead of failing, as do
 hash joins (step 13.4) and windows (step 13.5), capped by
 `max_temp_directory_size` (step 13.6). With a data directory, the
 column chunks queries read from tables' files are cached in the memory
@@ -338,20 +339,23 @@ The system SHALL NOT fail grouped aggregation (`GROUP BY`, also with
 `GROUPING SETS`, `ROLLUP` and `CUBE`), `SELECT DISTINCT`, `UNION`,
 `DISTINCT ON` without `ORDER BY`, `INTERSECT` and `EXCEPT` (with and
 without `ALL`) at the memory limit because of the number of groups or
-distinct rows they see:
-they SHALL write the rows they cannot keep to temporary files in
-`temp_directory` and finish them after their input has ended, returning
-the same rows as without the limit, for every aggregate function,
-`FILTER` and `DISTINCT` aggregates included. The rows MAY come in a
-different order (no order is promised without `ORDER BY`); `DISTINCT
-ON` and `DISTINCT` SHALL still keep the first row of each group in input
-order. A single group whose aggregates need more memory than the limit
-leaves (an `array_agg` over every row) SHALL still fail as "Queries at
-the limit" says. The temporary files SHALL be gone when the statement
-ends, as for sorts. Without spilling (`temp_directory = ''`), these
-operators SHALL fail at the limit as "Queries at the limit" says. All of
-this SHALL hold at any number of threads (see the `query-execution`
-spec, "Parallel execution").
+distinct rows they see, nor a `DISTINCT` aggregate (`count(DISTINCT x)`,
+`sum(DISTINCT x)`, ...), with or without `GROUP BY`, because of the
+number of distinct values it sees, also within one group:
+they SHALL write the rows (or, for `DISTINCT` aggregates of groups kept
+in memory, the group's distinct values) they cannot keep to temporary
+files in `temp_directory` and finish them after their input has ended,
+returning the same rows as without the limit, for every aggregate
+function, `FILTER`, NULL arguments and `DISTINCT` aggregates included.
+The rows MAY come in a different order (no order is promised without
+`ORDER BY`); `DISTINCT ON` and `DISTINCT` SHALL still keep the first row
+of each group in input order. A single group whose aggregates need more
+memory than the limit leaves (an `array_agg` over every row) SHALL still
+fail as "Queries at the limit" says. The temporary files SHALL be gone
+when the statement ends, as for sorts. Without spilling (`temp_directory
+= ''`), these operators SHALL fail at the limit as "Queries at the limit"
+says. All of this SHALL hold at any number of threads (see the
+`query-execution` spec, "Parallel execution").
 
 #### Scenario: Grouped aggregation spills under a small limit
 - **WHEN** `SET GLOBAL memory_limit = '8MiB'` and `SELECT count(*), sum(c) FROM (SELECT generate_series % 500000 AS k, count(*) AS c FROM generate_series(1, 2000000) GROUP BY k)` are executed
@@ -368,6 +372,18 @@ spec, "Parallel execution").
 #### Scenario: DISTINCT aggregates
 - **WHEN** `SET GLOBAL memory_limit = '8MiB'` and `SELECT count(*), sum(d), sum(s) FROM (SELECT generate_series % 200000 AS k, count(DISTINCT generate_series % 3) AS d, sum(DISTINCT generate_series % 2) AS s FROM generate_series(1, 1000000) GROUP BY k)` are executed
 - **THEN** the result is `(200000, 600000, 100000)`
+
+#### Scenario: DISTINCT aggregates with many values in few groups
+- **WHEN** `SET GLOBAL memory_limit = '8MiB'` and `SELECT count(*), sum(c), sum(s) FROM (SELECT generate_series % 1000 AS g, count(DISTINCT generate_series) AS c, sum(DISTINCT generate_series % 3) AS s FROM generate_series(1, 2000000) GROUP BY g)` are executed
+- **THEN** the result is `(1000, 2000000, 3000)`: each group's 2,000 values counted once, and its remainders 0, 1 and 2 summed once
+
+#### Scenario: DISTINCT aggregates without GROUP BY
+- **WHEN** `SET GLOBAL memory_limit = '8MiB'` and `SELECT count(DISTINCT generate_series), sum(DISTINCT generate_series % 1000), count(*) FROM generate_series(1, 2000000)` are executed
+- **THEN** the result is `(2000000, 499500, 2000000)`
+
+#### Scenario: DISTINCT aggregates with FILTER and NULLs
+- **WHEN** `SET GLOBAL memory_limit = '8MiB'` and `SELECT count(DISTINCT generate_series) FILTER (WHERE generate_series % 2 = 0), count(DISTINCT CASE WHEN generate_series % 3 = 0 THEN NULL ELSE generate_series END), sum(generate_series) FROM generate_series(1, 2000000)` are executed
+- **THEN** the result is `(1000000, 1333334, 2000001000000)`: rows the `FILTER` drops and NULL values are not counted
 
 #### Scenario: Grouping sets
 - **WHEN** `SET GLOBAL memory_limit = '8MiB'` and `SELECT count(*), sum(n), sum(gr) FROM (SELECT a, b, count(*) AS n, grouping(a, b) AS gr FROM (SELECT generate_series % 1000 AS a, generate_series % 997 AS b FROM generate_series(1, 500000)) GROUP BY GROUPING SETS ((a, b), (a), ()))` are executed
@@ -394,12 +410,16 @@ spec, "Parallel execution").
 - **THEN** the query fails with category `resources` and a message containing `memory limit`
 
 #### Scenario: Spilling turned off
-- **WHEN** `SET GLOBAL memory_limit = '8MiB'`, `SET GLOBAL temp_directory = ''` and the queries of "Grouped aggregation spills under a small limit", "SELECT DISTINCT spills" and the `EXCEPT` of "INTERSECT and EXCEPT spill" are executed
+- **WHEN** `SET GLOBAL memory_limit = '8MiB'`, `SET GLOBAL temp_directory = ''` and the queries of "Grouped aggregation spills under a small limit", "SELECT DISTINCT spills", the `EXCEPT` of "INTERSECT and EXCEPT spill" and "DISTINCT aggregates without GROUP BY" are executed
 - **THEN** each fails with category `resources` and a message containing `memory limit`
 
 #### Scenario: DISTINCT, set operations and DISTINCT aggregates at the limit on several threads
 - **WHEN** `CREATE TABLE u AS SELECT generate_series AS x FROM generate_series(1, 200000)`, `SET threads = 4`, `SET GLOBAL memory_limit = '24MiB'` and `SELECT count(*), sum(x) FROM (SELECT DISTINCT x FROM u)`, `SELECT count(DISTINCT x), count(DISTINCT x % 1000) FROM u`, `SELECT count(*) FROM (SELECT x FROM u EXCEPT SELECT x * 2 FROM u)` and `SELECT count(*) FROM (SELECT x % 50000 FROM u INTERSECT ALL SELECT x % 25000 FROM u)` are executed
 - **THEN** the results are `(200000, 20000100000)`, `(200000, 1000)`, `100000` and `100000`
+
+#### Scenario: Grouped DISTINCT aggregates of held groups on several threads
+- **WHEN** the table `u` of the scenario above, `SET threads = 4`, `SET GLOBAL memory_limit = '24MiB'` and `SELECT count(*), sum(c), sum(s) FROM (SELECT x % 50000 AS g, count(DISTINCT x) AS c, sum(DISTINCT x % 3) AS s FROM u GROUP BY g)` are executed
+- **THEN** the result is `(50000, 200000, 150000)`
 
 ### Requirement: Hash joins spill to temporary files
 The system SHALL NOT fail a join with at least one equality between its
