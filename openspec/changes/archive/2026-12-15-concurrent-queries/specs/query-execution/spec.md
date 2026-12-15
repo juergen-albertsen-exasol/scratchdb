@@ -44,4 +44,4 @@ the same time as one writer, as scratchdb does.
 
 #### Scenario: The memory limit with other sessions
 - **WHEN** `SET GLOBAL memory_limit = '8MiB'` and `SET GLOBAL temp_directory = ''` are executed, session A executes `SELECT list(x) FROM generate_series(1, 5000000) AS s(x)`, and meanwhile session B executes `SELECT 1` repeatedly
-- **THEN** A's query fails with category `resources` and the message `memory limit exceeded`, and every one of B's queries returns `1`
+- **THEN** A's query fails with category `resources` and the message `memory limit exceeded` (not `out of memory`), and each of B's queries returns `1` or, when A has used up the limit, fails with `memory limit exceeded` too

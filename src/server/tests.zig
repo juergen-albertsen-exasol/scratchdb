@@ -554,3 +554,89 @@ test "connections: two clients, no HTTP/2, a request too large" {
     try testing.expectEqualStrings("8", r.header("grpc-status").?); // RESOURCE_EXHAUSTED
     try testing.expectEqualStrings("1", try c.single("SELECT 1 AS a"));
 }
+
+/// Holds the first query that leaves the database lock until released
+/// (`Database.test_running`; design D6 of concurrent-queries); waits end
+/// after 10 s.
+const HoldFirst = struct {
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    taken: bool = false,
+    entered: bool = false,
+    released: bool = false,
+    timed_out: bool = false,
+
+    const wait_time: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
+
+    fn run(ctx: *anyopaque) void {
+        const h: *HoldFirst = @ptrCast(@alignCast(ctx));
+        const io = testing.io;
+        h.mutex.lockUncancelable(io);
+        defer h.mutex.unlock(io);
+        if (h.taken) return;
+        h.taken = true;
+        h.entered = true;
+        h.cond.broadcast(io);
+        while (!h.released) h.cond.waitTimeout(io, &h.mutex, wait_time) catch {
+            h.timed_out = true;
+            return;
+        };
+    }
+
+    fn awaitEntered(h: *HoldFirst) bool {
+        const io = testing.io;
+        h.mutex.lockUncancelable(io);
+        defer h.mutex.unlock(io);
+        while (!h.entered) h.cond.waitTimeout(io, &h.mutex, wait_time) catch return false;
+        return true;
+    }
+
+    fn release(h: *HoldFirst) void {
+        const io = testing.io;
+        h.mutex.lockUncancelable(io);
+        defer h.mutex.unlock(io);
+        h.released = true;
+        h.cond.broadcast(io);
+    }
+};
+
+/// A client's query on a thread of its own.
+const QueryThread = struct {
+    client: *Client,
+    text: []const u8,
+    value: ?[]const u8 = null,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn work(q: *QueryThread) void {
+        defer q.done.store(true, .release);
+        q.value = q.client.single(q.text) catch null;
+    }
+};
+
+test "a running query does not hold up another client (flight-sql spec, Flight SQL over gRPC)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connect(f.server.port);
+    defer c.close();
+    var d: Client = undefined;
+    try d.connect(f.server.port);
+    defer d.close();
+    _ = try c.handshake(basic);
+    _ = try d.handshake(basic);
+    try c.exec("CREATE TABLE t AS SELECT 1 AS a");
+
+    var hold: HoldFirst = .{};
+    f.db.test_running = .{ .ctx = &hold, .run = HoldFirst.run };
+    var q: QueryThread = .{ .client = &c, .text = "SELECT sum(a) AS s FROM t" };
+    const thread = try std.Thread.spawn(.{}, QueryThread.work, .{&q});
+    try testing.expect(hold.awaitEntered());
+    try d.exec("INSERT INTO t VALUES (2)");
+    try testing.expectEqualStrings("3", try d.single("SELECT sum(a) AS s FROM t"));
+    try testing.expect(!q.done.load(.acquire));
+    hold.release();
+    thread.join();
+    try testing.expect(!hold.timed_out);
+    try testing.expectEqualStrings("1", q.value orelse return error.TestUnexpectedResult);
+}

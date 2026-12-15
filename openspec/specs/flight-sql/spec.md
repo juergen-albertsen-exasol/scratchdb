@@ -21,9 +21,10 @@ results as Arrow IPC streams in `FlightData` messages.
 
 Each connection SHALL be served independently: several clients SHALL be
 connected at the same time, each with its own calls, and their
-statements SHALL interleave statement by statement (a statement runs
-under the database's lock, as on the CLI; step 16.2 lets queries run at
-the same time). A connection that breaks the protocol (bytes that are no
+queries SHALL run at the same time, and no statement of a client SHALL
+wait for another client's running query (see query-execution, "Queries
+of several sessions run at the same time"); statements that write run
+one at a time. A connection that breaks the protocol (bytes that are no
 HTTP/2, a malformed frame or header block) SHALL be closed without
 affecting other connections. A request message larger than 256 MiB
 SHALL fail with `RESOURCE_EXHAUSTED`.
@@ -39,6 +40,10 @@ SHALL fail with `RESOURCE_EXHAUSTED`.
 #### Scenario: A request too large
 - **WHEN** a client sends a `GetFlightInfo` whose gRPC message is 300 MiB long
 - **THEN** the call fails with `RESOURCE_EXHAUSTED`, and the client's next `GetFlightInfo` for `SELECT 1 AS a` on the same connection succeeds
+
+#### Scenario: A running query does not hold up another client
+- **WHEN** clients A and B connect and authenticate, `CREATE TABLE t AS SELECT 1 AS a` is executed, A executes `SELECT sum(a) AS s FROM t`, held running by a test hook, and meanwhile B executes `INSERT INTO t VALUES (2)` and `SELECT sum(a) AS s FROM t`
+- **THEN** B's statements complete while A's query runs and B receives the single row `3`; A then receives the single row `1`
 
 ### Requirement: Handshake and bearer tokens
 A Flight SQL client SHALL authenticate with the Flight `Handshake` call,

@@ -168,7 +168,7 @@ pub const File = struct {
     pub fn release(f: *File, gpa: std.mem.Allocator) void {
         f.refs -= 1;
         if (f.refs > 0) return;
-        if (f.cache) |c| c.dropFile(f.id);
+        if (@atomicLoad(?*Cache, &f.cache, .acquire)) |c| c.dropFile(f.id);
         // Nothing needs a load file any more (design D3 of
         // streaming-loads); a file that cannot be deleted is removed at
         // the next opening.
@@ -281,7 +281,10 @@ const Group = struct {
         if (ca.put(key, buf, file.path)) |e| {
             chunk.* = null;
             entry.* = e;
-            file.cache = ca;
+            // Readers of several threads (parallel scans, queries of
+            // several sessions) set it alike (design D2 of
+            // concurrent-queries).
+            @atomicStore(?*Cache, &file.cache, ca, .release);
         }
         return buf;
     }

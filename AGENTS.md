@@ -1353,8 +1353,9 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    snapshot that shares what it does not change (`Snapshot.with`,
    `withEntry`, `Schema.with`). Each catalog's `Catalog.current` is its
    last committed snapshot (made on first use; item 16). `Session.execute` holds `Database.lock`
-   (`std.Io.Mutex`) for the whole statement, so statements of one
-   database run one at a time and plain reference counts suffice; results
+   (`std.Io.Mutex`), so statements that write run one at a time and plain
+   reference counts suffice: they change only under the lock, also for
+   queries, which run their pipelines outside it (item 37); results
    are freed outside it (the accounting allocator counts atomically).
    `ast.Transaction` statements (`transactionStatement`) are not bound,
    nor are `SET`/`RESET`/`SHOW`/`LOAD`, which stay outside transactions.
@@ -2064,6 +2065,27 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `Server.stop` wakes `accept` by connecting to its own port, sends
    `GOAWAY`, waits up to a second for running calls, then shuts the
    sockets down.
+
+37. Queries outside the lock (`query-execution`, change
+   `concurrent-queries`): in `runInTransaction`, once a query's plan is
+   bound and its result columns are set, `Database.leave` waits while
+   `waiting > 0` (`changed`, a `std.Io.Condition` on the lock), counts the
+   query in `running`, unlocks and runs `test_running` (a test hook); the
+   pipeline runs; a deferred `Database.enter` locks again and counts it
+   out, so `Held.release`, the mark's restore and the transaction's end
+   run under the lock. `copyTo` does the same around creating, writing
+   and committing the file. Nothing in `exec` retains or releases
+   versions, segments, tables or stored files while a pipeline runs, so
+   their plain reference counts stay safe; `stored.File.cache` is written
+   and read atomically, and `spillOf` copies `temp_directory` into the
+   statement's arena (`SET GLOBAL` frees the database's copy).
+   `tables.storeSegments` changes segments in place, so checkpoints run
+   only with `running` at 0: `commit` skips its automatic checkpoint
+   otherwise, and `Database.checkpoint` and `detach` call
+   `waitForQueries` (counts itself in `waiting`, waits until `running`
+   is 0). `execute` takes a memory failure for the limit's when
+   `AccountingAllocator.refusals` grew while it ran (`exceeded` is left
+   to the spill gauge). Every other statement keeps the lock to its end.
 
 Pitfalls:
 

@@ -65,9 +65,9 @@ ports, config file), decided for steps 10.2.2.1, 12 and 16.
 foreground: one task accepts connections on 127.0.0.1, one task per
 connection reads its HTTP/2 frames, and one task per call runs it. A
 call finds its session by its bearer token (a `Handshake` creates both),
-runs its one statement with `Session.execute` under the database lock,
-and keeps the collected `Result` until `DoGet` sends it as Arrow
-batches. SIGINT or SIGTERM stop the server: no new connections,
+runs its one statement with `Session.execute` (a query runs outside the
+database lock, so clients' queries run at the same time), and keeps the
+collected `Result` until `DoGet` sends it as Arrow batches. SIGINT or SIGTERM stop the server: no new connections,
 `GOAWAY` to every client, a second's grace for running calls, then the
 database closes as at the CLI's end.
 
@@ -186,7 +186,7 @@ sequenceDiagram
     I->>I: session.splitScript (split at semicolons)
     loop each statement
         I->>S: execute(text)
-        S->>S: take the database's lock (one statement at a time)
+        S->>S: take the database's lock (statements that write: one at a time)
         S->>P: parse into AST (statement arena)
         alt BEGIN / COMMIT / ROLLBACK
             S->>S: session/transaction: open, commit (validate, merge, publish) or discard
@@ -204,9 +204,11 @@ sequenceDiagram
             S->>S: store the query's text in a new working snapshot
         else COPY ... TO
             S->>B: bind options, format and the query
+            S->>S: leave the lock (as a query)
             S->>F: check the target, create a temporary file
             S->>X: pipeline.run into the COPY sink (CSV, JSON or Parquet writer)
             S->>F: flush, sync, move into place (on failure: delete)
+            S->>S: take the lock again
         else CREATE TABLE / INSERT
             S->>B: bind the definition, the rows' query
             B-->>S: table definition, insert plan
@@ -231,10 +233,12 @@ sequenceDiagram
             B->>F: glob paths, read footers only
             F-->>B: schemas, statistics
             B-->>S: bound.Plan (typed, names resolved)
+            S->>S: leave the lock (after any waiting checkpoint)
             S->>X: pipeline.run(plan)
             X->>F: read column chunks (byte ranges)
             X->>R: push batches (≤ 2,048 rows)
             R-->>X: Flow (more | stop)
+            S->>S: take the lock again
         end
         S->>S: failed: back to the statement's starting snapshot; autocommit: commit
         S-->>I: Outcome: Result or Failure
@@ -292,7 +296,24 @@ sequenceDiagram
 - **Execute** (`src/exec/`): the plan runs as one push pipeline (next
   section). The session's sink copies each batch into the `Result`'s arena,
   so a result is complete when `execute` returns; streaming results to a
-  client comes with Flight SQL (step 16).
+  client comes with step 16.2.2.
+- **The lock** (`Database.lock`, change `concurrent-queries`): a
+  statement takes it when it starts. Statements that write (`INSERT`,
+  `UPDATE`, `DELETE`, `MERGE`, DDL), settings, `LOAD`, `ATTACH`,
+  `DETACH`, `CHECKPOINT` and transaction control keep it to their end, so
+  they run one at a time. A query (`SHOW` lists included) and `COPY ...
+  TO` keep it only while they parse and bind: then `Database.leave`
+  counts them in `running` and unlocks, the pipeline runs on the tables
+  `Held` retained (immutable, their reference counts untouched until the
+  end), and `Database.enter` locks again to release them. A checkpoint
+  turns held segments into stored ones in place, so it runs only with
+  `running` at 0: an automatic one after a commit is skipped while
+  queries run, and `CHECKPOINT` and `DETACH` wait (`waitForQueries`,
+  counted in `waiting`, during which no query leaves the lock). The
+  registries a pipeline reaches through its plan (extension functions,
+  added types) are read and appended to only under the lock and keep each
+  entry where it is; the zone cache, list interning, the byte cache and
+  the accounting allocator have locks or atomics of their own.
 
 The full walkthrough, clause by clause, is "How a statement runs" under
 "Engine notes" in `AGENTS.md`.
@@ -1241,7 +1262,6 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 16.2.1 | Concurrent queries | queries run outside the database lock on their snapshot (`Session.execute`); checkpoints wait for them |
 | 16.2.2 | Streamed results | `DoGet` sends batches as the pipeline produces them (a sink in `server` instead of the collected `Result`) |
 | 16.3 | Updates and prepared statements | `DoPut` and the prepared statement actions in `flight_sql.zig`; parameters bound through `plan` |
 | 16.4 | Flight SQL metadata | the metadata commands in `flight_sql.zig`, answered from `information_schema` |

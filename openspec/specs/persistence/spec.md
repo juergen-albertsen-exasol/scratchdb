@@ -234,6 +234,15 @@ A checkpoint SHALL happen:
 - when a database with a data directory is closed cleanly. A failure
   there SHALL lose nothing: the log keeps the commits.
 
+A checkpoint SHALL NOT change what queries running at the same time read
+(see query-execution, "Queries of several sessions run at the same
+time"): while queries of other sessions run, an automatic checkpoint
+SHALL be put off (the commit succeeds, and a later commit that leaves the
+log at the threshold or more checkpoints when no query runs), and
+`CHECKPOINT` and `DETACH` SHALL wait until the queries running when they
+started have ended; a query that starts while they wait SHALL wait for
+them.
+
 A checkpoint SHALL write nothing when nothing was committed since the last
 one. A failed `CHECKPOINT` SHALL fail with category `io`, keep every
 commit (the log is not truncated), and leave the database working.
@@ -261,6 +270,14 @@ commit (the log is not truncated), and leave the database working.
 #### Scenario: Dropped and replaced tables after a checkpoint
 - **WHEN** with a data directory, `CREATE TABLE a (x INTEGER)`, `INSERT INTO a VALUES (1)`, `CREATE VIEW v AS SELECT x FROM a`, `CHECKPOINT`, `CREATE OR REPLACE TABLE a (y VARCHAR)`, `INSERT INTO a VALUES ('n')`, `CHECKPOINT`, `DROP VIEW v`, `CHECKPOINT` are executed, the database is closed and opened again, and `SELECT * FROM a` and `SELECT * FROM v` are executed
 - **THEN** the first returns the column `y` and the single row `('n')`, and the second fails with category `binding`
+
+#### Scenario: CHECKPOINT waits for a running query
+- **WHEN** with a data directory, `CREATE TABLE t (a INTEGER)` and `INSERT INTO t VALUES (1), (2), (3)` are executed, session A executes `SELECT sum(a) FROM t`, held running by a test hook, and meanwhile session B executes `INSERT INTO t VALUES (4)` and then `CHECKPOINT`
+- **THEN** B's `INSERT` returns while A's query runs, B's `CHECKPOINT` returns only after A's query has ended, A's query returns `6`, and afterwards `scratchdb.wal` holds no commit
+
+#### Scenario: Automatic checkpoint put off while a query runs
+- **WHEN** with a data directory whose database's checkpoint threshold is lowered to 1 KiB, `CREATE TABLE t (a VARCHAR)` is executed, session A executes `SELECT count(*) FROM t`, held running by a test hook, and meanwhile session B inserts 1,000 rows of `VARCHAR` values of 10 bytes in one statement; after A's query has ended, B executes `INSERT INTO t VALUES ('x')`
+- **THEN** after B's first insert returns, `scratchdb.wal` still holds its commit; after B's second insert, `scratchdb.wal` holds no commit, and `SELECT count(*) FROM t` returns `1001`
 
 ### Requirement: Tables as Iceberg tables
 A checkpoint SHALL store each table as an Iceberg table (format version 3,

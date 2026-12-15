@@ -13,9 +13,13 @@ pub const AccountingAllocator = struct {
     used: std.atomic.Value(usize) = .init(0),
     /// The most bytes it hands out; `no_limit` while none is set.
     limit: std.atomic.Value(usize) = .init(no_limit),
-    /// Set when an allocation was refused for the limit; the session
-    /// clears it before each statement.
+    /// Set when an allocation was refused for the limit; the spill gauge
+    /// reads and clears it.
     exceeded: std.atomic.Value(bool) = .init(false),
+    /// Allocations refused for the limit so far: a statement that ran out
+    /// of memory ran into the limit when it grew while the statement ran
+    /// (design D4 of concurrent-queries).
+    refusals: std.atomic.Value(u64) = .init(0),
     /// Frees memory that nothing needs (cached chunks) when an allocation
     /// would exceed the limit; set at the allocator's final address.
     reclaimer: ?Reclaimer = null,
@@ -81,6 +85,7 @@ pub const AccountingAllocator = struct {
 
     fn refuse(self: *AccountingAllocator) bool {
         self.exceeded.store(true, .monotonic);
+        _ = self.refusals.fetchAdd(1, .monotonic);
         return false;
     }
 

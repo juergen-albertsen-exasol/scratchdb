@@ -6,9 +6,11 @@
 //! rows, in batches) or a `Failure` (category, message, hint). Scripts are
 //! split with `splitScript`, so every interface splits statements the same
 //! way. Sessions of one database may run on several threads: `execute`
-//! holds the database's lock, so statements run one at a time, and each
-//! runs in the session's open transaction or in one of its own (design D2,
-//! D6 of transactions).
+//! holds the database's lock, so statements that write run one at a time;
+//! queries and `COPY ... TO` bind under it and run their pipelines outside
+//! it, on the tables they bound (design D1, D2 of concurrent-queries).
+//! Each statement runs in the session's open transaction or in one of its
+//! own (design D2, D6 of transactions).
 const std = @import("std");
 const types = @import("../types.zig");
 const sql = @import("../sql.zig");
@@ -94,9 +96,22 @@ pub const Database = struct {
     main: Catalog = .{ .name = catalog.catalog_name },
     /// The catalogs `ATTACH` added, in that order (design D2 of attach).
     attached: std.ArrayList(*Catalog) = .empty,
-    /// Held for the whole of every statement (design D6 of transactions):
-    /// statements of one database run one at a time.
+    /// Held for every statement (design D6 of transactions), except while
+    /// a query runs its pipeline (design D2 of concurrent-queries):
+    /// statements that write run one at a time.
     lock: std.Io.Mutex = .init,
+    /// Queries running outside the lock (design D2 of
+    /// concurrent-queries). Under the lock.
+    running: usize = 0,
+    /// Checkpoints waiting for the running queries to end (design D3 of
+    /// concurrent-queries); no query leaves the lock meanwhile. Under the
+    /// lock.
+    waiting: usize = 0,
+    /// Broadcast when `running` or `waiting` changes.
+    changed: std.Io.Condition = .init,
+    /// Runs right after a query has left the lock (tests hold queries
+    /// running with it; design D6 of concurrent-queries).
+    test_running: ?Hook = null,
     /// Column chunks of tables' data files (change table-byte-cache);
     /// installed by the first statement that reads under a memory limit.
     cache: exec.cache.Cache = .{},
@@ -447,8 +462,45 @@ pub const Database = struct {
     /// `CHECKPOINT [name]` (design D6 of checkpoints, D8 of attach):
     /// every catalog with a data directory, or the one named; nothing in
     /// memory. Under the lock.
+    /// A function a test runs at a point of a statement.
+    pub const Hook = struct {
+        ctx: *anyopaque,
+        run: *const fn (ctx: *anyopaque) void,
+    };
+
+    /// A query leaves the lock to run its pipeline (design D2 of
+    /// concurrent-queries): it waits while a checkpoint waits, then counts
+    /// itself running. Under the lock; returns without it.
+    fn leave(db: *Database) void {
+        while (db.waiting > 0) db.changed.waitUncancelable(db.io, &db.lock);
+        db.running += 1;
+        db.lock.unlock(db.io);
+        if (db.test_running) |h| h.run(h.ctx);
+    }
+
+    /// The query is done running: takes the lock again (the caller holds
+    /// it afterwards) and counts the query out.
+    fn enter(db: *Database) void {
+        db.lock.lockUncancelable(db.io);
+        db.running -= 1;
+        if (db.running == 0) db.changed.broadcast(db.io);
+    }
+
+    /// Waits until no query runs outside the lock (design D3 of
+    /// concurrent-queries); queries that want to leave the lock meanwhile
+    /// wait for the caller. Under the lock, which is released while it
+    /// waits.
+    fn waitForQueries(db: *Database) void {
+        if (db.running == 0) return;
+        db.waiting += 1;
+        while (db.running > 0) db.changed.waitUncancelable(db.io, &db.lock);
+        db.waiting -= 1;
+        db.changed.broadcast(db.io);
+    }
+
     fn checkpoint(db: *Database, c: sql.ast.Checkpoint, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
         const gpa = db.allocator();
+        db.waitForQueries();
         if (c.name) |n| {
             const cat = db.findCatalog(n.value) orelse return noCatalog(d, n.value);
             return cat.checkpoint(gpa, db.writing(), d);
@@ -514,6 +566,9 @@ pub const Database = struct {
         if (std.ascii.eqlIgnoreCase(dt.name.value, db.main.name)) {
             return d.fail(.binding, "the main catalog scratchdb cannot be detached", .{});
         }
+        // The checkpoint must not change what running queries read
+        // (design D3 of concurrent-queries); the list may change meanwhile.
+        db.waitForQueries();
         for (db.attached.items, 0..) |c, i| {
             if (!std.ascii.eqlIgnoreCase(c.name, dt.name.value)) continue;
             _ = db.attached.orderedRemove(i);
@@ -550,7 +605,9 @@ pub const Database = struct {
         // keys-from-files).
         tx.afterCommit(next);
         const threshold = db.globals.checkpoint_threshold orelse db.defaults.checkpoint_threshold;
-        if (cat.directory) |dir| if (dir.log.end >= threshold) cat.checkpointQuietly(gpa, db.writing());
+        // Put off while queries run (design D3 of concurrent-queries): a
+        // later commit checkpoints.
+        if (cat.directory) |dir| if (dir.log.end >= threshold and db.running == 0) cat.checkpointQuietly(gpa, db.writing());
     }
 };
 
@@ -661,8 +718,9 @@ pub const Session = struct {
     }
 
     /// Executes one statement. Only running out of memory while reporting a
-    /// failure is returned as an error. Statements of one database run one
-    /// at a time (design D6 of transactions).
+    /// failure is returned as an error. Statements of one database that
+    /// write run one at a time (design D6 of transactions); queries run at
+    /// the same time as other statements (design D1 of concurrent-queries).
     pub fn execute(s: *Session, text: []const u8) error{OutOfMemory}!Outcome {
         const db = s.db;
         db.lock.lockUncancelable(db.io);
@@ -677,15 +735,23 @@ pub const Session = struct {
         var ok = false;
         defer if (!ok) result.deinit();
 
-        db.accounting.exceeded.store(false, .monotonic);
+        // Refusals of other sessions' statements count too while this one
+        // runs; an out-of-memory failure beside them is taken for the
+        // limit's (design D4 of concurrent-queries).
+        const refusals = db.accounting.refusals.load(.monotonic);
+        const limited = struct {
+            fn f(acc: *const AccountingAllocator, before: u64) bool {
+                return acc.refusals.load(.monotonic) != before;
+            }
+        }.f;
         runStatement(s, a, text, &d, &result) catch |err| switch (err) {
             error.Sql => return fail(gpa, d.category, d.message, d.hint) catch |e| {
-                if (db.accounting.exceeded.load(.monotonic)) return limitFailure(gpa);
+                if (limited(&db.accounting, refusals)) return limitFailure(gpa);
                 return e;
             },
             // Reporting must not allocate: memory has just run out.
             error.OutOfMemory => {
-                if (db.accounting.exceeded.load(.monotonic)) return limitFailure(gpa);
+                if (limited(&db.accounting, refusals)) return limitFailure(gpa);
                 return .{ .failure = .{ .arena = .init(gpa), .category = .resources, .message = "out of memory", .hint = null } };
             },
         };
@@ -698,7 +764,9 @@ pub const Session = struct {
 /// directory that is not `''`.
 fn spillOf(db: *Database, a: std.mem.Allocator, own: *const settings.Settings) error{OutOfMemory}!?exec.spill.Spill {
     if (db.accounting.limit.load(.monotonic) == AccountingAllocator.no_limit) return null;
-    const dir = try db.view(own).tempDirectory(a);
+    // A copy: `SET GLOBAL temp_directory` frees the database's while the
+    // statement may run outside the lock (design D2 of concurrent-queries).
+    const dir = try a.dupe(u8, try db.view(own).tempDirectory(a));
     if (dir.len == 0) return null;
     const cap: exec.spill.Cap = switch (db.view(own).maxTempDirectorySize()) {
         .bytes => |n| .{ .bytes = n },
@@ -881,7 +949,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
             const e = schema.findTable(mp.table.name) orelse return d.fail(.internal, "table \"{s}\" vanished", .{mp.table.name});
             return countResult(result, try upsertRows(tx, part, schema.id, e, exec_env, &mp.plan, .merge, 0, d));
         },
-        .copy => |c| return countResult(result, try copyTo(a, gpa, env, exec_env, text, c, d)),
+        .copy => |c| return countResult(result, try copyTo(db, a, gpa, env, exec_env, text, c, d)),
         .describe => |ds| return describe(a, env, text, ds, d, result),
         else => {},
     }
@@ -892,6 +960,10 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
     result.columns = columns;
 
     var sink: ResultSink = .{ .result = result };
+    // Outside the lock (design D1, D2 of concurrent-queries); taken again
+    // before the held tables are released.
+    db.leave();
+    defer db.enter();
     try exec.pipeline.run(gpa, exec_env, &p, d, sink.asSink());
     result.batches = sink.batches.items;
 }
@@ -985,8 +1057,11 @@ fn notNull(q: *const plan.bound.Query, i: usize) bool {
 /// is checked and a temporary file created, the query's rows are written,
 /// and the file is moved into place. Any failure deletes the temporary
 /// file. The file is not part of the transaction. Returns the row count.
-fn copyTo(a: std.mem.Allocator, gpa: std.mem.Allocator, env: plan.binder.Env, exec_env: exec.pipeline.Env, text: []const u8, c: sql.ast.Copy, d: *types.Diagnostic) error{ Sql, OutOfMemory }!u64 {
+fn copyTo(db: *Database, a: std.mem.Allocator, gpa: std.mem.Allocator, env: plan.binder.Env, exec_env: exec.pipeline.Env, text: []const u8, c: sql.ast.Copy, d: *types.Diagnostic) error{ Sql, OutOfMemory }!u64 {
     const cp = try plan.binder.bindCopy(a, env, text, c, d);
+    // Outside the lock, as a query (design D1 of concurrent-queries).
+    db.leave();
+    defer db.enter();
     const out = try a.create(fs.Output);
     try out.create(exec_env.io, cp.path, cp.overwrite, d);
     defer out.abort();
@@ -4291,4 +4366,355 @@ test "Checkpoints use the global threads, not the session's (persistence spec, T
     try testing.expectEqual(db.defaults.threads, db.writing().threads);
     // The default limit (a share of the memory) gives a gauge.
     try testing.expect(db.writing().gauge != null);
+}
+
+// Queries of several sessions at the same time (query-execution spec,
+// "Queries of several sessions run at the same time"; design D6 of
+// concurrent-queries). A `Gate` holds the queries of the threads it was
+// told about in `Database.test_running`, until released or until as many
+// queries as it needs are inside; every wait ends after 10 s, so a
+// statement held up by the lock fails the test instead of hanging it.
+
+const Gate = struct {
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    held: [4]std.Thread.Id = undefined,
+    held_len: usize = 0,
+    /// Queries that have come into the hook.
+    entered: u32 = 0,
+    /// The queries inside leave once this many came in.
+    need: u32 = std.math.maxInt(u32),
+    released: bool = false,
+    timed_out: bool = false,
+
+    const wait_time: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
+
+    fn hook(g: *Gate) Database.Hook {
+        return .{ .ctx = g, .run = run };
+    }
+
+    fn run(ctx: *anyopaque) void {
+        const g: *Gate = @ptrCast(@alignCast(ctx));
+        g.mutex.lockUncancelable(g.io);
+        defer g.mutex.unlock(g.io);
+        const me = std.Thread.getCurrentId();
+        if (std.mem.indexOfScalar(std.Thread.Id, g.held[0..g.held_len], me) == null) return;
+        g.entered += 1;
+        g.cond.broadcast(g.io);
+        while (!g.released and g.entered < g.need) {
+            g.cond.waitTimeout(g.io, &g.mutex, wait_time) catch {
+                g.timed_out = true;
+                return;
+            };
+        }
+    }
+
+    /// Holds the queries of the calling thread from now on.
+    fn holdMe(g: *Gate) void {
+        g.mutex.lockUncancelable(g.io);
+        defer g.mutex.unlock(g.io);
+        g.held[g.held_len] = std.Thread.getCurrentId();
+        g.held_len += 1;
+    }
+
+    /// Waits until `n` queries came in; false after the timeout.
+    fn awaitEntered(g: *Gate, n: u32) bool {
+        g.mutex.lockUncancelable(g.io);
+        defer g.mutex.unlock(g.io);
+        while (g.entered < n) g.cond.waitTimeout(g.io, &g.mutex, wait_time) catch return false;
+        return true;
+    }
+
+    fn release(g: *Gate) void {
+        g.mutex.lockUncancelable(g.io);
+        defer g.mutex.unlock(g.io);
+        g.released = true;
+        g.cond.broadcast(g.io);
+    }
+
+    fn timedOut(g: *Gate) bool {
+        g.mutex.lockUncancelable(g.io);
+        defer g.mutex.unlock(g.io);
+        return g.timed_out;
+    }
+};
+
+/// Statements run in a session of their own on a thread of their own;
+/// the last one is held by the gate (if any). Earlier statements must
+/// succeed (`setup_failed` otherwise).
+const Background = struct {
+    db: *Database,
+    texts: []const []const u8,
+    gate: ?*Gate,
+    outcome: ?Outcome = null,
+    setup_failed: bool = false,
+    done: std.atomic.Value(bool) = .init(false),
+    thread: std.Thread = undefined,
+
+    fn start(b: *Background) !void {
+        b.thread = try std.Thread.spawn(.{}, work, .{b});
+    }
+
+    fn work(b: *Background) void {
+        defer b.done.store(true, .release);
+        var s = b.db.session();
+        defer s.deinit();
+        for (b.texts, 0..) |text, i| {
+            if (i + 1 == b.texts.len) {
+                if (b.gate) |g| g.holdMe();
+                b.outcome = s.execute(text) catch null;
+                return;
+            }
+            var o = s.execute(text) catch {
+                b.setup_failed = true;
+                return;
+            };
+            defer o.deinit();
+            if (o == .failure) b.setup_failed = true;
+        }
+    }
+
+    fn join(b: *Background) void {
+        b.thread.join();
+    }
+
+    fn deinit(b: *Background) void {
+        if (b.outcome) |*o| o.deinit();
+    }
+
+    /// The single value of the last statement's result, as text.
+    fn expectText(b: *Background, expected: []const u8) !void {
+        try testing.expect(!b.setup_failed);
+        const o = &(b.outcome orelse return error.TestUnexpectedResult);
+        switch (o.*) {
+            .failure => |*f| {
+                std.debug.print("{f}\n", .{f});
+                return error.TestUnexpectedResult;
+            },
+            .result => |*r| {
+                var rows = r.rows();
+                try testing.expect(rows.next());
+                var buf: [64]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&buf);
+                try types.value.writeText(&w, rows.value(0), r.columns[0].type, r.time_zone);
+                try testing.expectEqualStrings(expected, w.buffered());
+            },
+        }
+    }
+
+    fn expectFailure(b: *Background, category: Category, fragment: []const u8) !void {
+        try testing.expect(!b.setup_failed);
+        const o = &(b.outcome orelse return error.TestUnexpectedResult);
+        switch (o.*) {
+            .failure => |f| {
+                try testing.expectEqual(category, f.category);
+                try testing.expect(std.mem.indexOf(u8, f.message, fragment) != null);
+            },
+            .result => return error.TestUnexpectedResult,
+        }
+    }
+};
+
+test "Other sessions' statements do not wait for a running query (query-execution spec)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var gate: Gate = .{ .io = testing.io };
+    db.test_running = gate.hook();
+    var s = db.session();
+    defer s.deinit();
+    try expectOk(&s, "CREATE TABLE t (a INTEGER)");
+    try expectOk(&s, "INSERT INTO t VALUES (1), (2), (3)");
+    var a: Background = .{ .db = &db, .texts = &.{"SELECT sum(a) FROM t"}, .gate = &gate };
+    defer a.deinit();
+    try a.start();
+    try testing.expect(gate.awaitEntered(1));
+    try expectOk(&s, "INSERT INTO t VALUES (4)");
+    try expectText(&s, "SELECT sum(a) FROM t", "10");
+    try expectOk(&s, "CREATE TABLE u (b INTEGER)");
+    try expectOk(&s, "SET threads = 2");
+    try expectOk(&s, "BEGIN");
+    try expectOk(&s, "COMMIT");
+    // All of it while A's query ran.
+    try testing.expect(!a.done.load(.acquire));
+    gate.release();
+    a.join();
+    try testing.expect(!gate.timedOut());
+    try a.expectText("6");
+}
+
+test "Two queries run together (query-execution spec)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var gate: Gate = .{ .io = testing.io, .need = 2 };
+    db.test_running = gate.hook();
+    var a: Background = .{ .db = &db, .texts = &.{"SELECT count(*) FROM generate_series(1, 1000)"}, .gate = &gate };
+    defer a.deinit();
+    var b: Background = .{ .db = &db, .texts = &.{"SELECT count(*) FROM generate_series(1, 1000)"}, .gate = &gate };
+    defer b.deinit();
+    try a.start();
+    try b.start();
+    a.join();
+    b.join();
+    // Each waited inside until the other came in.
+    try testing.expect(!gate.timedOut());
+    try a.expectText("1000");
+    try b.expectText("1000");
+}
+
+test "A query sees its own transaction's changes (query-execution spec)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var gate: Gate = .{ .io = testing.io };
+    db.test_running = gate.hook();
+    var s = db.session();
+    defer s.deinit();
+    try expectOk(&s, "CREATE TABLE t (a INTEGER)");
+    try expectOk(&s, "INSERT INTO t VALUES (1)");
+    var a: Background = .{ .db = &db, .texts = &.{ "BEGIN", "INSERT INTO t VALUES (2)", "SELECT sum(a) FROM t" }, .gate = &gate };
+    defer a.deinit();
+    try a.start();
+    try testing.expect(gate.awaitEntered(1));
+    try expectText(&s, "SELECT sum(a) FROM t", "1");
+    try testing.expect(!a.done.load(.acquire));
+    gate.release();
+    a.join();
+    try testing.expect(!gate.timedOut());
+    try a.expectText("3");
+}
+
+test "A failing query (query-execution spec)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var gate: Gate = .{ .io = testing.io };
+    db.test_running = gate.hook();
+    var s = db.session();
+    defer s.deinit();
+    try expectOk(&s, "CREATE TABLE t (a INTEGER)");
+    try expectOk(&s, "INSERT INTO t VALUES (1)");
+    var a: Background = .{ .db = &db, .texts = &.{"SELECT 1 / (a - a) FROM t"}, .gate = &gate };
+    defer a.deinit();
+    try a.start();
+    try testing.expect(gate.awaitEntered(1));
+    try expectOk(&s, "INSERT INTO t VALUES (2)");
+    try testing.expect(!a.done.load(.acquire));
+    gate.release();
+    a.join();
+    try testing.expect(!gate.timedOut());
+    try a.expectFailure(.execution, "division by zero");
+    try expectText(&s, "SELECT count(*) FROM t", "2");
+}
+
+test "COPY TO runs at the same time (query-execution spec)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/t.csv", .{tmp.sub_path});
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var gate: Gate = .{ .io = testing.io };
+    db.test_running = gate.hook();
+    var s = db.session();
+    defer s.deinit();
+    try expectOk(&s, "CREATE TABLE t (a INTEGER)");
+    try expectOk(&s, "INSERT INTO t VALUES (1), (2)");
+    var a: Background = .{ .db = &db, .texts = &.{try std.fmt.allocPrint(arena, "COPY t TO '{s}' (HEADER false)", .{path})}, .gate = &gate };
+    defer a.deinit();
+    try a.start();
+    try testing.expect(gate.awaitEntered(1));
+    try expectOk(&s, "INSERT INTO t VALUES (3)");
+    try testing.expect(!a.done.load(.acquire));
+    gate.release();
+    a.join();
+    try testing.expect(!gate.timedOut());
+    try a.expectText("2");
+    const content = try tmp.dir.readFileAlloc(testing.io, "t.csv", arena, .limited(1 << 10));
+    try testing.expectEqualStrings("1\n2\n", content);
+}
+
+test "The memory limit with other sessions (query-execution spec)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    try expectOk(&s, "SET GLOBAL memory_limit = '8MiB'");
+    try expectOk(&s, "SET GLOBAL temp_directory = ''");
+    var a: Background = .{ .db = &db, .texts = &.{"SELECT list(x) FROM generate_series(1, 5000000) AS s(x)"}, .gate = null };
+    defer a.deinit();
+    try a.start();
+    // B's statements start and end while A runs; each may run into the
+    // limit A uses up, but none clears what A ran into.
+    var runs: usize = 0;
+    while (!a.done.load(.acquire) or runs == 0) : (runs += 1) {
+        var o = try s.execute("SELECT 1");
+        defer o.deinit();
+        if (o == .failure) try testing.expectEqualStrings("memory limit exceeded", o.failure.message);
+    }
+    a.join();
+    try a.expectFailure(.resources, "memory limit exceeded");
+    try testing.expectEqualStrings("memory limit exceeded", a.outcome.?.failure.message);
+    try expectOk(&s, "RESET GLOBAL memory_limit");
+}
+
+// Checkpoints and running queries (persistence spec, "Checkpoints";
+// design D3 of concurrent-queries).
+
+test "CHECKPOINT waits for a running query (persistence spec)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(true);
+    var gate: Gate = .{ .io = testing.io };
+    p.db.test_running = gate.hook();
+    try expectOk(&p.s, "CREATE TABLE t (a INTEGER)");
+    try expectOk(&p.s, "INSERT INTO t VALUES (1), (2), (3)");
+    var a: Background = .{ .db = &p.db, .texts = &.{"SELECT sum(a) FROM t"}, .gate = &gate };
+    defer a.deinit();
+    try a.start();
+    try testing.expect(gate.awaitEntered(1));
+    var b: Background = .{ .db = &p.db, .texts = &.{ "INSERT INTO t VALUES (4)", "CHECKPOINT" }, .gate = null };
+    defer b.deinit();
+    try b.start();
+    // B's insert went through; its checkpoint waits for A's query.
+    try std.Io.sleep(testing.io, .fromMilliseconds(200), .awake);
+    try testing.expect(!a.done.load(.acquire));
+    try testing.expect(!b.done.load(.acquire));
+    try testing.expect(try fileSize(&t, "db/scratchdb.wal") > 8);
+    gate.release();
+    a.join();
+    b.join();
+    try testing.expect(!gate.timedOut());
+    try a.expectText("6");
+    try testing.expect(!b.setup_failed);
+    try testing.expect(b.outcome.? == .result);
+    try testing.expectEqual(8, try fileSize(&t, "db/scratchdb.wal"));
+    try expectText(&p.s, "SELECT sum(a) FROM t", "10");
+}
+
+test "Automatic checkpoint put off while a query runs (persistence spec)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(true);
+    var gate: Gate = .{ .io = testing.io };
+    p.db.test_running = gate.hook();
+    try expectOk(&p.s, "SET GLOBAL checkpoint_threshold = '1KiB'");
+    try expectOk(&p.s, "CREATE TABLE t (a VARCHAR)");
+    var a: Background = .{ .db = &p.db, .texts = &.{"SELECT count(*) FROM t"}, .gate = &gate };
+    defer a.deinit();
+    try a.start();
+    try testing.expect(gate.awaitEntered(1));
+    try expectOk(&p.s, "INSERT INTO t SELECT lpad(x::VARCHAR, 10, '0') FROM generate_series(1, 1000) AS s(x)");
+    try testing.expect(try fileSize(&t, "db/scratchdb.wal") > 1024);
+    gate.release();
+    a.join();
+    try testing.expect(!gate.timedOut());
+    try a.expectText("0");
+    try expectOk(&p.s, "INSERT INTO t VALUES ('x')");
+    try testing.expectEqual(8, try fileSize(&t, "db/scratchdb.wal"));
+    try expectText(&p.s, "SELECT count(*) FROM t", "1001");
 }
