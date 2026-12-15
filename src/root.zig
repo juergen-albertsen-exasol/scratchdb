@@ -11,7 +11,9 @@ pub const iceberg = @import("iceberg.zig");
 pub const plan = @import("plan.zig");
 pub const exec = @import("exec.zig");
 pub const storage = @import("storage.zig");
+pub const wire = @import("wire.zig");
 pub const session = @import("session.zig");
+pub const server = @import("server.zig");
 pub const cli = @import("cli.zig");
 
 pub const Database = session.Database;
@@ -38,6 +40,8 @@ test {
     _ = plan;
     _ = exec;
     _ = storage;
+    _ = wire;
+    _ = server;
     _ = session;
     _ = cli;
 }

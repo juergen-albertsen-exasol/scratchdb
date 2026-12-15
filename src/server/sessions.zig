@@ -1,0 +1,272 @@
+//! Tokens, sessions and held results (flight-sql spec, "Handshake and
+//! bearer tokens", "Token is a session"; design D5 of flight-sql-server).
+//! A successful `Handshake` makes an `Entry`: a new token, a session of the
+//! server's database, and the results its statements left for `DoGet`.
+//! Calls carry the token; `CloseSession` ends it. The password is held
+//! here as a digest only, never by the database.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const session = @import("../session.zig");
+const grpc = @import("../wire.zig").grpc;
+
+pub const user = "scratchdb";
+
+/// The bytes of a token; sent as 64 hex digits.
+pub const token_bytes = 32;
+pub const Token = [token_bytes * 2]u8;
+
+/// A held result's ticket: `t` and 16 hex digits.
+pub const Ticket = [17]u8;
+
+/// One token's session.
+pub const Entry = struct {
+    token: Token,
+    session: session.Session,
+    /// Taken by a call for its whole run: a session runs one statement at
+    /// a time, while a client may send two calls of a token at once.
+    call_lock: Io.Mutex = .init,
+    /// The registry's reference and one per running call; under the
+    /// registry's lock.
+    refs: usize = 1,
+    /// Held results by ticket number, under `results_lock` (a `DoGet` may
+    /// run while another call of the token holds `call_lock`).
+    results_lock: Io.Mutex = .init,
+    results: std.AutoHashMapUnmanaged(u64, session.Result) = .empty,
+    next_ticket: u64 = 1,
+
+    /// Keeps `result` for `DoGet` and returns its ticket.
+    pub fn hold(e: *Entry, gpa: Allocator, io: Io, result: session.Result) Allocator.Error!Ticket {
+        e.results_lock.lockUncancelable(io);
+        defer e.results_lock.unlock(io);
+        const n = e.next_ticket;
+        try e.results.put(gpa, n, result);
+        e.next_ticket += 1;
+        var t: Ticket = undefined;
+        t[0] = 't';
+        const digits = std.fmt.bytesToHex(std.mem.toBytes(std.mem.nativeToBig(u64, n)), .lower);
+        @memcpy(t[1..], &digits);
+        return t;
+    }
+
+    /// Takes the result of `ticket` (single use); null when this entry
+    /// holds none of that ticket.
+    pub fn take(e: *Entry, io: Io, ticket: []const u8) ?session.Result {
+        if (ticket.len != 17 or ticket[0] != 't') return null;
+        const n = std.fmt.parseInt(u64, ticket[1..], 16) catch return null;
+        e.results_lock.lockUncancelable(io);
+        defer e.results_lock.unlock(io);
+        const kv = e.results.fetchRemove(n) orelse return null;
+        return kv.value;
+    }
+
+    fn destroy(e: *Entry, gpa: Allocator) void {
+        var it = e.results.valueIterator();
+        while (it.next()) |r| r.deinit();
+        e.results.deinit(gpa);
+        // Rolls back an open transaction.
+        e.session.deinit();
+        gpa.destroy(e);
+    }
+};
+
+pub const Registry = struct {
+    gpa: Allocator,
+    io: Io,
+    db: *session.Database,
+    password_digest: [32]u8,
+    lock: Io.Mutex = .init,
+    entries: std.AutoHashMapUnmanaged(Token, *Entry) = .empty,
+
+    pub fn init(gpa: Allocator, io: Io, db: *session.Database, password: []const u8) Registry {
+        return .{ .gpa = gpa, .io = io, .db = db, .password_digest = digest(password) };
+    }
+
+    /// Ends every session; no call may run any more.
+    pub fn deinit(r: *Registry) void {
+        var it = r.entries.valueIterator();
+        while (it.next()) |e| e.*.destroy(r.gpa);
+        r.entries.deinit(r.gpa);
+    }
+
+    pub const HandshakeResult = union(enum) {
+        token: Token,
+        failure: grpc.Failure,
+    };
+
+    /// Checks Basic credentials and makes a new session.
+    pub fn handshake(r: *Registry, authorization: ?[]const u8) Allocator.Error!HandshakeResult {
+        const header = authorization orelse return unauthenticated("the handshake needs an authorization header with Basic credentials");
+        const encoded = std.mem.trim(u8, afterScheme(header, "Basic") orelse return unauthenticated("the handshake needs Basic credentials"), " ");
+        var buf: [512]u8 = undefined;
+        const decoded = decodeBase64(encoded, &buf) orelse return unauthenticated("malformed Basic credentials");
+        const colon = std.mem.indexOfScalar(u8, decoded, ':') orelse return unauthenticated("malformed Basic credentials: no ':' between user and password");
+        const name = decoded[0..colon];
+        const password = decoded[colon + 1 ..];
+        // Compared in constant time, over digests of equal length.
+        const ok = std.crypto.timing_safe.eql([32]u8, digest(password), r.password_digest);
+        if (!std.mem.eql(u8, name, user)) return .{ .failure = .{ .status = .unauthenticated, .message = "unknown user: the only user is scratchdb" } };
+        if (!ok) return .{ .failure = .{ .status = .unauthenticated, .message = "password authentication failed for user scratchdb" } };
+
+        var raw: [token_bytes]u8 = undefined;
+        r.io.randomSecure(&raw) catch return .{ .failure = .{ .status = .internal, .message = "no secure random source for a token" } };
+        const token = std.fmt.bytesToHex(raw, .lower);
+        const e = try r.gpa.create(Entry);
+        e.* = .{ .token = token, .session = r.db.session() };
+        r.lock.lockUncancelable(r.io);
+        defer r.lock.unlock(r.io);
+        r.entries.put(r.gpa, token, e) catch |err| {
+            e.destroy(r.gpa);
+            return err;
+        };
+        return .{ .token = token };
+    }
+
+    /// The entry of a call's bearer token, with a reference the caller
+    /// gives back with `release`; null: `UNAUTHENTICATED`.
+    pub fn acquire(r: *Registry, authorization: ?[]const u8) ?*Entry {
+        const header = authorization orelse return null;
+        const token_text = std.mem.trim(u8, afterScheme(header, "Bearer") orelse return null, " ");
+        if (token_text.len != @sizeOf(Token)) return null;
+        r.lock.lockUncancelable(r.io);
+        defer r.lock.unlock(r.io);
+        const e = r.entries.get(token_text[0..@sizeOf(Token)].*) orelse return null;
+        e.refs += 1;
+        return e;
+    }
+
+    pub fn release(r: *Registry, e: *Entry) void {
+        r.lock.lockUncancelable(r.io);
+        e.refs -= 1;
+        const last = e.refs == 0;
+        r.lock.unlock(r.io);
+        if (last) e.destroy(r.gpa);
+    }
+
+    /// Removes the entry's token; the session ends with the last
+    /// reference.
+    pub fn close(r: *Registry, e: *Entry) void {
+        r.lock.lockUncancelable(r.io);
+        const removed = r.entries.remove(e.token);
+        if (removed) e.refs -= 1;
+        r.lock.unlock(r.io);
+    }
+
+    /// Sessions open (tests).
+    pub fn count(r: *Registry) usize {
+        r.lock.lockUncancelable(r.io);
+        defer r.lock.unlock(r.io);
+        return r.entries.count();
+    }
+};
+
+fn unauthenticated(message: []const u8) Registry.HandshakeResult {
+    return .{ .failure = .{ .status = .unauthenticated, .message = message } };
+}
+
+fn digest(password: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(password, &out, .{});
+    return out;
+}
+
+/// The rest of `header` after `scheme` and a space (scheme case-insensitive).
+fn afterScheme(header: []const u8, scheme: []const u8) ?[]const u8 {
+    if (header.len <= scheme.len or !std.ascii.eqlIgnoreCase(header[0..scheme.len], scheme) or header[scheme.len] != ' ') return null;
+    return header[scheme.len + 1 ..];
+}
+
+/// Base64 with or without `=` padding (ADBC's Go client sends none).
+fn decodeBase64(text: []const u8, buf: []u8) ?[]const u8 {
+    const trimmed = std.mem.trimEnd(u8, text, "=");
+    if (text.len - trimmed.len > 2) return null;
+    const d = std.base64.standard_no_pad.Decoder;
+    const n = d.calcSizeForSlice(trimmed) catch return null;
+    if (n > buf.len) return null;
+    d.decode(buf[0..n], trimmed) catch return null;
+    return buf[0..n];
+}
+
+/// A password of 24 characters from `[A-Za-z0-9]` (server spec, "Server
+/// password"), by rejection sampling over secure random bytes.
+pub fn generatePassword(io: Io) Io.RandomSecureError![24]u8 {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    var out: [24]u8 = undefined;
+    var n: usize = 0;
+    var bytes: [64]u8 = undefined;
+    while (n < out.len) {
+        try io.randomSecure(&bytes);
+        for (bytes) |b| {
+            // 248 = 4 × 62: values above it would favour the first letters.
+            if (b >= 248 or n == out.len) continue;
+            out[n] = alphabet[b % alphabet.len];
+            n += 1;
+        }
+    }
+    return out;
+}
+
+const testing = std.testing;
+
+test "base64 with and without padding" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("scratchdb:compat-pw", decodeBase64("c2NyYXRjaGRiOmNvbXBhdC1wdw", &buf).?);
+    try testing.expectEqualStrings("scratchdb:compat-pw", decodeBase64("c2NyYXRjaGRiOmNvbXBhdC1wdw==", &buf).?);
+    try testing.expect(decodeBase64("!!!", &buf) == null);
+    try testing.expect(decodeBase64("YQ===", &buf) == null);
+}
+
+test "generated passwords" {
+    const a = try generatePassword(testing.io);
+    const b = try generatePassword(testing.io);
+    try testing.expect(!std.mem.eql(u8, &a, &b));
+    for (a) |c| try testing.expect(std.ascii.isAlphanumeric(c));
+}
+
+test "handshakes, tokens, held results and closing" {
+    var db = session.Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var r: Registry = .init(testing.allocator, testing.io, &db, "pw");
+    defer r.deinit();
+
+    const basic = "Basic c2NyYXRjaGRiOnB3"; // scratchdb:pw
+    const one = (try r.handshake(basic)).token;
+    const two = (try r.handshake("basic c2NyYXRjaGRiOnB3")).token;
+    try testing.expect(!std.mem.eql(u8, &one, &two));
+    try testing.expectEqual(@as(usize, 2), r.count());
+
+    try testing.expectEqualStrings("password authentication failed for user scratchdb", (try r.handshake("Basic c2NyYXRjaGRiOndyb25n")).failure.message); // scratchdb:wrong
+    try testing.expect(std.mem.indexOf(u8, (try r.handshake("Basic cG9zdGdyZXM6cHc=")).failure.message, "scratchdb") != null); // postgres:pw
+    try testing.expectEqual(grpc.Status.unauthenticated, (try r.handshake(null)).failure.status);
+    try testing.expectEqual(grpc.Status.unauthenticated, (try r.handshake("Basic !!!")).failure.status);
+    try testing.expectEqual(grpc.Status.unauthenticated, (try r.handshake("Bearer abc")).failure.status);
+
+    var header: [7 + 64]u8 = undefined;
+    _ = try std.fmt.bufPrint(&header, "Bearer {s}", .{&one});
+    try testing.expect(r.acquire(null) == null);
+    try testing.expect(r.acquire("Bearer not-a-token") == null);
+    try testing.expect(r.acquire(basic) == null);
+    const e = r.acquire(&header).?;
+    // A held result: single use, only in its own entry.
+    const outcome = try e.session.execute("SELECT 1 AS a");
+    const ticket = try e.hold(testing.allocator, testing.io, outcome.result);
+    try testing.expectEqualStrings("t0000000000000001", &ticket);
+    var other_header: [7 + 64]u8 = undefined;
+    _ = try std.fmt.bufPrint(&other_header, "Bearer {s}", .{&two});
+    const other = r.acquire(&other_header).?;
+    try testing.expect(other.take(testing.io, &ticket) == null);
+    r.release(other);
+    try testing.expect(e.take(testing.io, "nope") == null);
+    var taken = e.take(testing.io, &ticket).?;
+    taken.deinit();
+    try testing.expect(e.take(testing.io, &ticket) == null);
+    // A result never redeemed is freed with the session.
+    var kept = try e.session.execute("SELECT 2 AS b");
+    _ = try e.hold(testing.allocator, testing.io, kept.result);
+    _ = &kept;
+    // Closing: the token is gone at once; the session ends with the call.
+    r.close(e);
+    try testing.expect(r.acquire(&header) == null);
+    try testing.expectEqual(@as(usize, 1), r.count());
+    r.release(e);
+}

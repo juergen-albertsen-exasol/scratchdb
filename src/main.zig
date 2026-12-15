@@ -44,6 +44,8 @@ pub fn main(init: std.process.Init) !u8 {
         .database = database,
         .data_dir = init.environ_map.get("SCRATCHDB_DATA_DIR"),
         .config = init.environ_map.get("SCRATCHDB_CONFIG"),
+        .password = init.environ_map.get("SCRATCHDB_PASSWORD"),
+        .listen = init.environ_map.get("SCRATCHDB_LISTEN"),
     });
     stdout.interface.flush() catch {};
     stderr.interface.flush() catch {};

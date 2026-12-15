@@ -428,4 +428,93 @@ list interning and type registry) safe for threads.
 
 ## Found during implementation
 
-(Filled in while applying.)
+- **What ADBC sends (spike, task 1.1; `adbc-driver-flightsql` 1.x, grpc-go
+  1.84, logged through pyarrow's Flight server behind a frame-logging
+  proxy).** `connect` sends `Handshake` with `authorization: Basic ...`
+  and *no request message* (HEADERS, then an empty DATA frame with
+  `END_STREAM`), so the handshake must not wait for a
+  `HandshakeRequest`; it reads the response header `authorization:
+  Bearer ...`. Then `GetFlightInfo(CommandGetSqlInfo)` for the single id
+  8 (`FLIGHT_SQL_SERVER_TRANSACTION`) and `DoGet` of its ticket.
+  `cursor.execute("SELECT 1")` first calls the action
+  `CreatePreparedStatement`; on `UNIMPLEMENTED` it falls back to
+  `GetFlightInfo(CommandStatementQuery)` and `DoGet`, so this step's
+  scope holds (step 16.3 then serves the prepared path). `close()`
+  calls the action `CloseSession` (empty body), then sends `GOAWAY`.
+- **`FLIGHT_SQL_SERVER_TRANSACTION`** is read from the union member
+  `int32_bitmask`: answering 1 (`TRANSACTION`) made ADBC call
+  `BeginTransaction`; with 0 (`NONE`) it warns "Cannot disable
+  autocommit" and goes on.
+- **Frames**: grpc-go's first SETTINGS frame is empty (defaults: 64 KiB
+  windows, 16 KiB frames); it sends connection-level `WINDOW_UPDATE`s
+  after each response and a `PING` (bandwidth estimation) around each
+  call, so the `PING` abuse limit of D2 must stay far above that rate.
+  Every request is HEADERS then one DATA frame with `END_STREAM`.
+- **`wire` is a folder, not a module**: D1 says `src/wire/` "imports
+  only `std`", and it does, but like `types`, `sql` and the rest it is a
+  folder of the one library module (`src/root.zig` imports
+  `src/wire.zig`); only `extension` is a module of its own in
+  `build.zig`, because extension authors import it. Fixtures reach the
+  wire tests through `unit_fixtures` as for every other folder.
+- **Streams and the call's task**: once a request is handed to its
+  call, that call's task may `release` (and free) the stream at any
+  moment, so the reader changes a stream's state only under the
+  connection's lock and writes frames after unlocking it (a writer holds
+  `write_lock` and may take `lock` when the socket fails, so the reader
+  never takes them in the other order). A first version that touched the
+  stream after unlocking freed memory under the reader.
+- **A request too large**: the server reads gRPC length prefixes as DATA
+  arrives; a prefix above 256 MiB (or a body past the limit) drops the
+  bytes and hands the stream to its call at once, which answers
+  `RESOURCE_EXHAUSTED`; `release` then resets the still open request
+  stream with `NO_ERROR` (RFC 9113, 8.1), and DATA that was already on
+  its way is counted against the connection window and dropped.
+- **A header list too large** is decoded to its end anyway, so the HPACK
+  dynamic table stays in step with the client's, and the stream is
+  refused with `REFUSED_STREAM`; only a malformed block is a connection
+  error.
+- **pyarrow's extension metadata**: pyarrow writes
+  `ARROW:extension:metadata` (empty) before `ARROW:extension:name`, so
+  readers look keys up (`Field.metaValue`) instead of relying on order.
+- **Arrays from values (D7)**: `results.zig` builds each Arrow array
+  from the column's values (`Vector.get`), one recursive function per
+  SQL type, rather than copying validity words and value buffers as D7
+  describes. Constant vectors, lists, fixed-size arrays (a NULL row
+  still takes `size` child slots), structs and maps take one path, and
+  the output is the same; copying buffers directly is an optimization
+  for later (step 16.2 streams results and is the place to measure it).
+  A batch's body is estimated per row and cut below 4 MiB less 64 KiB
+  for the message's header.
+- **`FlightData` without copying bodies**: `flight.FlightData.writeHead`
+  writes a message up to its body (the `data_header` field, then the tag
+  and length of `data_body`), so the body's buffers are sent as they
+  are.
+- **Waking `accept` on stop**: `shutdown` of a listening socket does not
+  wake a blocked `accept` on macOS (the first server test hung there).
+  `Server.stop` sets `stopping` and connects to its own port; `run`
+  closes that connection and leaves its loop.
+- **A request too large, in tests**: the server checks the declared
+  length of a gRPC message against the 256 MiB limit as its prefix
+  arrives, so the test sends only a prefix declaring 300 MiB, not the
+  bytes themselves.
+- **Signals without a pipe (D10)**: Zig 0.17's `std.posix` has no
+  `pipe`, so the SIGINT/SIGTERM handlers set an atomic flag instead
+  (also async-signal-safe), and a watcher task (`cli/serve.zig`, `watch`)
+  polls it every 50 ms and calls `Server.stop`. In-process tests pass a
+  `Control` of their own and set its flag.
+- **`listen` shows the list as given**: `startServing` gets the parsed
+  list (`flight=127.0.0.1:0` for `--listen flight=0`) and the bound port
+  separately, as the sql-admin scenario "Ports of the running server"
+  says; only `flight_port` shows the bound port.
+- **ADBC against `serve` (task 4.8)**: `zig build compat` passed on the
+  first run (`adbc-driver-flightsql` 1.x through its DB-API: DDL and DML
+  without parameters, every type of the scenario through `fetchall()`
+  and `fetch_arrow_table()`, an error's message); it found nothing
+  beyond what the spike (1.1) recorded. The JDBC part prints that it is
+  skipped until step 16.3 (`COMPAT_JDBC=1` runs it anyway).
+- **Skipping the default port**: a test that writes to stderr fails
+  under `zig build`, so the scenarios on port 50051 return
+  `error.SkipZigTest` when the port is taken (the runner counts skips)
+  instead of printing a message. The library's tests and the process
+  checks run in parallel and both use 50051, so a start that finds the
+  port taken after the probe is a skip as well.

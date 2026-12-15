@@ -2,13 +2,15 @@
 //! JSON), `run` (the entry point `main.zig` calls), and the interactive
 //! shell with its line editor and terminal layer (raw mode, width; the only
 //! platform code here).
-//! Imports: `session`, `types`.
+//! `serve` (`cli/serve.zig`) starts the Flight SQL server.
+//! Imports: `session`, `types`, `server`.
 
 pub const output = @import("cli/output.zig");
 pub const shell = @import("cli/shell.zig");
 pub const editor = @import("cli/editor.zig");
 pub const terminal = @import("cli/terminal.zig");
 const run_impl = @import("cli/run.zig");
+const serve = @import("cli/serve.zig");
 
 pub const run = run_impl.run;
 pub const Io = run_impl.Io;
@@ -20,4 +22,5 @@ test {
     _ = editor;
     _ = terminal;
     _ = run_impl;
+    _ = serve;
 }

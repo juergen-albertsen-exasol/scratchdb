@@ -1018,6 +1018,110 @@ def main() -> None:
     zoneinfo(out)
     (out / "not_parquet.parquet").write_bytes(b"this is plain text, not a Parquet file\n")
     (out / "corrupt.parquet").write_bytes(corrupt())
+    arrow_fixtures(out)
+
+
+def write_stream(out: pathlib.Path, name: str, table: pa.Table) -> None:
+    """An Arrow IPC stream (what `FlightData` messages carry), one batch per
+    record batch of `table`."""
+    path = out / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with pa.OSFile(str(path), "wb") as f, pa.ipc.new_stream(f, table.schema) as w:
+        for batch in table.to_batches():
+            w.write_batch(batch)
+
+
+def arrow_scalars() -> pa.Table:
+    """Every scalar Arrow type of the flight-sql spec's table, a row of values
+    and a row of NULLs."""
+    uuid = bytes.fromhex("00112233445566778899aabbccddeeff")
+    zone = pa.timestamp("us", tz="Europe/Berlin")
+    columns = {
+        "nul": pa.array([None, None], pa.null()),
+        "b": pa.array([True, None], pa.bool_()),
+        "i8": pa.array([-1, None], pa.int8()),
+        "i16": pa.array([300, None], pa.int16()),
+        "i32": pa.array([2, None], pa.int32()),
+        "i64": pa.array([1, None], pa.int64()),
+        "f32": pa.array([0.5, None], pa.float32()),
+        "f64": pa.array([1.5, None], pa.float64()),
+        "d": pa.array([D("1.25"), None], pa.decimal128(5, 2)),
+        "s": pa.array(["x", None], pa.utf8()),
+        "bin": pa.array([b"\x00\xff", None], pa.binary()),
+        "dt": pa.array([19724, None], pa.date32()),
+        "t": pa.array([3723500000, None], pa.time64("us")),
+        "ts": pa.array([1704164645000000, None], pa.timestamp("us")),
+        "tz": pa.array([1704164645000000, None], zone),
+        "iv": pa.array([pa.MonthDayNano([1, 2, 3000000000]), None], pa.month_day_nano_interval()),
+        "u": pa.ExtensionArray.from_storage(pa.uuid(), pa.array([uuid, None], pa.binary(16))),
+    }
+    return pa.table(columns)
+
+
+def arrow_nested() -> pa.Table:
+    """Lists, fixed-size lists, structs and maps, with a NULL row and a NULL
+    element; two batches, so a stream has more than one record batch."""
+    struct = pa.struct([("k", pa.int64()), ("v", pa.utf8())])
+    columns = {
+        "l": pa.array([["a", None], None, []], pa.list_(pa.utf8())),
+        "a": pa.array([[1, 2], None, [3, None]], pa.list_(pa.int32(), 2)),
+        "st": pa.array([{"k": 1, "v": "x"}, None, {"k": None, "v": "y"}], struct),
+        "m": pa.array([[("one", 1)], None, []], pa.map_(pa.utf8(), pa.int64())),
+    }
+    table = pa.table(columns)
+    return pa.concat_tables([table.slice(0, 2), table.slice(2)])
+
+
+def arrow_sql_info() -> pa.Table:
+    """The shape of a `GetSqlInfo` result: `info_name: uint32`, `value`: the
+    dense union Flight SQL fixes; a string, a bool and an int32 value."""
+    fields = [
+        pa.field("string_value", pa.utf8()),
+        pa.field("bool_value", pa.bool_()),
+        pa.field("bigint_value", pa.int64()),
+        pa.field("int32_bitmask", pa.int32()),
+        pa.field("string_list", pa.list_(pa.utf8())),
+        pa.field("int32_to_int32_list_map", pa.map_(pa.int32(), pa.list_(pa.int32()))),
+    ]
+    children = [
+        pa.array(["scratchdb"], pa.utf8()),
+        pa.array([False], pa.bool_()),
+        pa.array([], pa.int64()),
+        pa.array([0], pa.int32()),
+        pa.array([], pa.list_(pa.utf8())),
+        pa.array([], pa.map_(pa.int32(), pa.list_(pa.int32()))),
+    ]
+    union = pa.UnionArray.from_dense(
+        pa.array([0, 1, 3], pa.int8()),
+        pa.array([0, 0, 0], pa.int32()),
+        children,
+        [f.name for f in fields],
+    )
+    schema = pa.schema([pa.field("info_name", pa.uint32(), nullable=False), pa.field("value", union.type, nullable=False)])
+    return pa.Table.from_arrays([pa.array([0, 3, 8], pa.uint32()), union], schema=schema)
+
+
+def flight_messages(out: pathlib.Path) -> None:
+    """Protobuf bytes of Flight messages as pyarrow's Flight serializes them,
+    for the decoders in src/wire/flight.zig."""
+    import pyarrow.flight as fl
+
+    path = out / "flight"
+    path.mkdir(parents=True, exist_ok=True)
+    schema = pa.schema([("id", pa.int64()), ("name", pa.utf8())])
+    descriptor = fl.FlightDescriptor.for_command(b"command bytes")
+    info = fl.FlightInfo(schema, descriptor, [fl.FlightEndpoint(b"t0000000000000001", [])], 2, -1)
+    (path / "flight_info.bin").write_bytes(info.serialize())
+    (path / "descriptor.bin").write_bytes(descriptor.serialize())
+    (path / "ticket.bin").write_bytes(fl.Ticket(b"t0000000000000001").serialize())
+    (path / "action.bin").write_bytes(fl.Action("CloseSession", b"").serialize())
+
+
+def arrow_fixtures(out: pathlib.Path) -> None:
+    write_stream(out, "arrow/scalars.arrows", arrow_scalars())
+    write_stream(out, "arrow/nested.arrows", arrow_nested())
+    write_stream(out, "arrow/sql_info.arrows", arrow_sql_info())
+    flight_messages(out)
 
 
 if __name__ == "__main__":

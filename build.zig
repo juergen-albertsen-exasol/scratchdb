@@ -17,6 +17,13 @@ const dist_targets = [_][]const u8{
 /// Parquet fixtures unit tests embed (`@embedFile("fixtures/<name>")`);
 /// only tests reference them, so the binary does not contain them.
 const unit_fixtures = [_][]const u8{
+    "arrow/scalars.arrows",
+    "arrow/nested.arrows",
+    "arrow/sql_info.arrows",
+    "flight/flight_info.bin",
+    "flight/descriptor.bin",
+    "flight/ticket.bin",
+    "flight/action.bin",
     "people.parquet",
     "empty.parquet",
     "types.parquet",
@@ -150,7 +157,7 @@ const unit_fixtures = [_][]const u8{
 };
 
 /// Files `zig fmt` formats and checks.
-const fmt_paths = [_][]const u8{ "build.zig", "build.zig.zon", "src", "tests/extensions", "tests/iceberg", "scripts/clean.zig" };
+const fmt_paths = [_][]const u8{ "build.zig", "build.zig.zon", "src", "tests/extensions", "tests/iceberg", "tests/serve", "scripts/clean.zig" };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -290,6 +297,20 @@ pub fn build(b: *std.Build) void {
     });
     scope_module.addOptions("scope_options", scope_options);
     unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = scope_module, .use_llvm = true })).step);
+    // server spec: process checks of `scratchdb serve` against the built
+    // binary (tests/serve/check.zig; change flight-sql-server).
+    const serve_options = b.addOptions();
+    serve_options.addOptionPath("binary", exe.getEmittedBin());
+    serve_options.addOptionPathDirectory("extension_dir", test_extensions);
+    const serve_module = b.createModule(.{
+        .root_source_file = b.path("tests/serve/check.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = optimize != .debug, // see scratchdb-slt
+        .imports = &.{.{ .name = "scratchdb", .module = native.lib }},
+    });
+    serve_module.addOptions("serve_options", serve_options);
+    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = serve_module, .use_llvm = true })).step);
 
     // zig build slt [-- <path filter>]: SQL logic tests under tests/slt/.
     const slt_run = b.addRunArtifact(slt_exe);

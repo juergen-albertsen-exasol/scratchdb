@@ -2,17 +2,21 @@
 //! `--help`, `-c <sql>`, SQL from stdin or the interactive shell,
 //! `--format table|csv|json`, `--data-dir <dir>` (or
 //! `SCRATCHDB_DATA_DIR`), `--config <file>` (or `SCRATCHDB_CONFIG`, else
-//! `<data-dir>/scratchdb.toml`; `openDatabase`). Exit codes: 0 success, 1 a
-//! statement failed or the database could not be opened, 2 a usage error.
+//! `<data-dir>/scratchdb.toml`; `openDatabase`), and the subcommand
+//! `serve` (`serve.zig`). Exit codes: 0 success, 1 a statement failed or
+//! the database could not be opened, 2 a usage error.
 const std = @import("std");
 const session = @import("../session.zig");
 const output = @import("output.zig");
 const shell = @import("shell.zig");
+const serve = @import("serve.zig");
 const types = @import("../types.zig");
 const root = @import("../root.zig");
 
 pub const usage =
     \\usage: scratchdb [-c <sql>] [--format table|csv|json] [--data-dir <dir>]
+    \\                 [--config <file>]
+    \\       scratchdb serve [--listen <list>] [--memory | --data-dir <dir>]
     \\                 [--config <file>]
     \\
     \\Runs SQL given with -c, or read from stdin, and prints each result.
@@ -28,6 +32,16 @@ pub const usage =
     \\                    <data-dir>/scratchdb.toml if it exists
     \\  --version         print the version
     \\  --help            print this help
+    \\
+    \\serve: serves the database over Arrow Flight SQL on 127.0.0.1 until
+    \\SIGINT (Ctrl-C) or SIGTERM. It needs --data-dir (or SCRATCHDB_DATA_DIR,
+    \\or data_dir in the config file) or --memory.
+    \\  --listen <list>   listeners, e.g. flight=0 (a free port) or
+    \\                    flight=127.0.0.1:50051; default: $SCRATCHDB_LISTEN,
+    \\                    else listen in the config file, else flight=50051
+    \\  --memory          hold the database in memory only
+    \\The password of the user scratchdb is $SCRATCHDB_PASSWORD, else one
+    \\generated at start and printed to stderr.
     \\
 ;
 
@@ -47,6 +61,13 @@ pub const Io = struct {
     data_dir: ?[]const u8 = null,
     /// `SCRATCHDB_CONFIG`, set by the binary; empty counts as unset.
     config: ?[]const u8 = null,
+    /// `SCRATCHDB_PASSWORD` and `SCRATCHDB_LISTEN` for `serve`; empty
+    /// counts as unset.
+    password: ?[]const u8 = null,
+    listen: ?[]const u8 = null,
+    /// For in-process tests of `serve`: how they stop it and learn its
+    /// port. Null: signal handlers stop it.
+    control: ?*serve.Control = null,
 };
 
 /// How the database is opened: the data directory and the config file,
@@ -61,6 +82,7 @@ pub const Start = struct {
 /// Runs the command line `args` (without the program name) and returns the
 /// exit code. Output goes to `io`; the caller flushes.
 pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
+    if (args.len > 0 and std.mem.eql(u8, args[0], "serve")) return serve.run(gpa, args[1..], io);
     var command: ?[]const u8 = null;
     var format: output.Format = .table;
     var start: Start = .{};
@@ -111,6 +133,11 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
             if (value.len == 0) return usageError(io, "option --config needs a value", .{});
             start.config = value;
             start.config_origin = .command_line;
+        } else if (std.mem.eql(u8, arg, "--listen") or std.mem.startsWith(u8, arg, "--listen=") or std.mem.eql(u8, arg, "--memory")) {
+            const name = if (std.mem.startsWith(u8, arg, "--listen")) "--listen" else "--memory";
+            return usageError(io, "option {s} needs the subcommand serve first: scratchdb serve {s} ...", .{ name, name });
+        } else if (std.mem.eql(u8, arg, "serve")) {
+            return usageError(io, "serve must be the first argument: scratchdb serve [options]", .{});
         } else {
             return usageError(io, "unknown option '{s}'", .{arg});
         }
@@ -612,4 +639,61 @@ test "a missing or invalid config file stops startup" {
         try testing.expect(contains(c.stderr.written(), "--config"));
         try testing.expect(contains(c.stderr.written(), "usage:"));
     }
+}
+
+// `serve` on the command line (server spec; cli-shell spec, "Single
+// binary").
+
+/// `run` with `args`, expecting `code` and every one of `words` on stderr.
+fn expectServeError(args: []const []const u8, code: u8, words: []const []const u8) !void {
+    var c = try runCaptured(args, "");
+    defer c.deinit();
+    if (c.code != code) std.debug.print("{any}: stderr: {s}\n", .{ args, c.stderr.written() });
+    try testing.expectEqual(code, c.code);
+    for (words) |w| {
+        if (!contains(c.stderr.written(), w)) {
+            std.debug.print("{any}: no '{s}' in: {s}\n", .{ args, w, c.stderr.written() });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expect(!contains(c.stderr.written(), "listening on"));
+}
+
+test "help names serve and its options" {
+    for ([_][]const []const u8{ &.{"--help"}, &.{ "serve", "--help" } }) |args| {
+        var c = try runCaptured(args, "");
+        defer c.deinit();
+        try testing.expectEqual(0, c.code);
+        for ([_][]const u8{ "serve", "--listen", "--memory", "SCRATCHDB_PASSWORD", "SCRATCHDB_DATA_DIR", "interactive" }) |word| try testing.expect(contains(c.stdout.written(), word));
+    }
+}
+
+test "serve: usage errors" {
+    try expectServeError(&.{ "serve", "--memory", "--listen" }, 2, &.{ "--listen", "usage:" });
+    try expectServeError(&.{ "serve", "--memory", "-c", "SELECT 1" }, 2, &.{ "-c", "usage:" });
+    try expectServeError(&.{ "serve", "--memory", "--format", "csv" }, 2, &.{ "--format", "usage:" });
+    try expectServeError(&.{ "--listen", "flight=6000", "-c", "SELECT 1" }, 2, &.{ "--listen", "usage:" });
+    try expectServeError(&.{ "--memory", "-c", "SELECT 1" }, 2, &.{ "--memory", "usage:" });
+    try expectServeError(&.{ "serve", "--memory", "now" }, 2, &.{ "now", "usage:" });
+    try expectServeError(&.{"serve"}, 2, &.{ "--data-dir", "--memory" });
+    // The listener list.
+    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=off" }, 2, &.{"at least one"});
+    try expectServeError(&.{ "serve", "--memory", "--listen", "pg=5433" }, 2, &.{ "pg", "flight" });
+    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=0,flight=off" }, 2, &.{"flight"});
+    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=70000" }, 2, &.{"flight=70000"});
+    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=abc" }, 2, &.{"flight=abc"});
+    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=0," }, 2, &.{});
+    try expectServeError(&.{ "serve", "--memory", "--listen", "" }, 2, &.{});
+    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=0.0.0.0:50051" }, 2, &.{"127.0.0.1"});
+    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=localhost:0" }, 2, &.{"127.0.0.1"});
+}
+
+test "serve: --memory with --data-dir, and a fault in the config key listen" {
+    var t = Tmp.init();
+    defer t.deinit();
+    try expectServeError(&.{ "serve", "--memory", "--data-dir", t.path("db") }, 2, &.{ "--memory", "--data-dir" });
+    try testing.expect(!t.exists("db"));
+    const config = try t.write("s.toml", "\n\nlisten = \"pg=1\"\n");
+    const at = try std.fmt.allocPrint(t.arena_state.allocator(), "{s}:3:", .{config});
+    try expectServeError(&.{ "serve", "--memory", "--config", config }, 1, &.{at});
 }

@@ -12,6 +12,7 @@ pub const system_memory = @import("session/system_memory.zig");
 pub const extensions = @import("session/extensions.zig");
 pub const settings = @import("session/settings.zig");
 pub const config = @import("session/config.zig");
+pub const listen = @import("session/listen.zig");
 pub const local_zone = @import("session/local_zone.zig");
 pub const transaction = @import("session/transaction.zig");
 pub const catalogs = @import("session/catalogs.zig");
@@ -33,6 +34,7 @@ test {
     _ = extensions;
     _ = settings;
     _ = config;
+    _ = listen;
     _ = local_zone;
     _ = transaction;
     _ = catalogs;

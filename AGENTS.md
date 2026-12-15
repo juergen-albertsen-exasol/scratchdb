@@ -280,12 +280,15 @@ src/fs/               # file access: positional reads of byte ranges, glob match
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
 src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, parallel regions (morsels of a source on several threads, the gate that keeps their order, partial aggregations merged in order of first appearance, sorts per thread), tasks and a parallel sort on several threads (`workers.zig`), sort (ties in input order; spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`) and the checks of keys against stored rows, the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) with blocks of a file encoded on several threads and written in order (`writes.zig`), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, streaming loads (Parquet files in `loads/` the log references), checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
-src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone (imports: all above)
-src/cli/              # argument parsing, output formats, cli.run, interactive shell, line editor, terminal layer (imports: session, types)
+src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone, the listener list of `serve` (`listen.zig`) (imports: all above)
+src/wire/             # protocols of the server, our own: protobuf and the Flight and Flight SQL messages, HTTP/2 (frames, HPACK with Huffman, connections of both roles, flow control), gRPC (framing, status, trailers), flatbuffers, Arrow IPC (types, schema and batch messages, a reader) (imports: std)
+src/server/           # the Flight SQL server of `scratchdb serve`: listener, connections and call tasks, stop (`server.zig`), results as Arrow arrays (`results.zig`), tokens, sessions and held results (`sessions.zig`), the Flight SQL calls (`flight_sql.zig`, `sql_info.zig`) (imports: session, types, wire)
+src/cli/              # argument parsing, output formats, cli.run, `serve` (options, password, signals), interactive shell, line editor, terminal layer (imports: session, types, server)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
 tests/extensions/     # test extensions (built as .sdbx by zig build test-extensions, not shipped) and the extension scope test
 tests/iceberg/        # scratchdb-iceberg, the step 10.1 spike's tool (create, append, delete, replace, sql over Iceberg tables), run by zig build conformance -- iceberg
+tests/serve/          # process checks of scratchdb serve against the built binary (signals, ports, passwords, data directories), run by zig build unit
 tests/compat/         # client compatibility programs (ADBC, Flight SQL JDBC), run by zig build compat
 tests/conformance/    # known failures per conformance suite (zig build conformance)
 testdata/             # small, checked-in fixtures (see testdata/README.md)
@@ -305,8 +308,9 @@ Directories under `src/` are introduced by an OpenSpec change whose
 Each directory `src/<name>/` has a root file `src/<name>.zig` (the Zig
 standard library's convention) with the `//!` doc comment and the exports.
 Imports point one way: `types` ← `sql`, `parquet`, `fs` ← `plan` ← `exec`
-← `storage` ← `session` ← `cli`/`slt`; `iceberg` imports `types` and `parquet`,
-and `storage` imports it; `extension` is a leaf like `types` (it imports
+← `storage` ← `session` ← `server` ← `cli`, and `session` ← `slt`; `iceberg`
+imports `types` and `parquet`, and `storage` imports it; `wire` imports only
+`std` and only `server` imports it; `extension` is a leaf like `types` (it imports
 only `std`), used by `plan`, `exec` and `session`, and is also the
 `scratchdb-extension` module that extensions import.
 
@@ -323,7 +327,9 @@ Linux distributions ship it; it compiles the test zone in
 JDK (`brew install openjdk`), plus network access to fetch ADBC, pyarrow and
 the Flight SQL JDBC jar. `scripts/writers.py` (run by hand, see
 "Fixtures" below) needs `uv`, a JDK and network access too. `zig build
-compat` needs `scratchdb serve`, which the Zig engine does not have yet.
+compat` runs ADBC against `scratchdb serve --memory`; its JDBC part is
+skipped until step 16.3 brings prepared statements (`COMPAT_JDBC=1`
+runs it anyway).
 
 Every task is a `zig build` step, defined in `build.zig`; `zig build -l`
 lists them. There is no other task runner, so the same commands work on every
@@ -332,7 +338,7 @@ platform.
 ```sh
 zig build                         # debug build (zig-out/bin/scratchdb)
 zig build test                    # all tests: unit tests and SQL logic tests (--summary all: every test with its result)
-zig build unit                    # unit tests only (library, extension package, binary, SLT runner, extension scope test, CLI checks)
+zig build unit                    # unit tests only (library, extension package, binary, SLT runner, extension scope test, CLI checks, serve process checks)
 zig build slt                     # SQL logic tests at 1 and at 4 threads; zig build slt -- <path substring> runs matching files
 zig build bench -Doptimize=safe   # kernel benchmark over ~10 million values (compare build modes)
 zig build run -- -c "SELECT 1"    # run the binary
@@ -525,7 +531,7 @@ label fails the run. A change that implements a feature adds its label to
 `SessionEngine.supported` (`src/slt.zig`). Remove the `onlyif` lines once a
 label is supported. Labels: `order_by`, `limit` (step 4.1);
 `aggregates` (step 4.2); `joins` (step 4.3); `cte` (step 4.4.1); `window` (step 4.5.1); `types` (lists and series, steps 11.1 and 11.2: supported; no record carries it any more); `settings` (step 12.2: supported; no record carries it any more); `introspection` (step 12.1: supported; no record carries it any more); `tables` (step 8.1); `schemas`, `views` (step 8.2); `copy` (step 9);
-`memory_limit` (step 13.1: supported; no record carries it any more); `server` (step 16).
+`memory_limit` (step 13.1: supported; no record carries it any more); `server` (step 16.1: supported; no record carries it any more).
 
 **Fixtures:** keep files in `testdata/` small (KBs, not MBs). Parquet
 fixtures are written by `scripts/fixtures.py` (`zig build fixtures`); add a
@@ -2030,6 +2036,35 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `Catalog.checkpoint`, `Directory.checkpoint`, `checkpoint.write` and
    `tables.write`.
 
+36. The Flight SQL server (`server`, `flight-sql`, change
+   `flight-sql-server`): `cli/serve.zig` parses the options after
+   `serve`, opens the database as the CLI does (`--memory` or a data
+   directory is required), takes the listener list (`--listen`, else
+   `SCRATCHDB_LISTEN`, else the config key `listen`; `session/listen.zig`
+   parses all three) and the password, binds through `server.Server.init`
+   (127.0.0.1 only), sets `Database.serving` (read by the settings
+   `listen` and `flight_port`, and by `LOAD`, refused while serving),
+   installs the SIGINT/SIGTERM handlers (they set an atomic flag that a
+   watcher task polls) and writes the two startup lines. `Server.run`
+   accepts on the caller's task; each connection runs `http2.Connection`
+   on a task of its own (its reader on that task, frames written under
+   `write_lock`), and each complete request (`END_STREAM`) goes to a call
+   task: `flight_sql.Service.handle`. A call checks the gRPC request,
+   decodes its one message, and finds its session by the bearer token
+   (`sessions.Registry.acquire`; the `Handshake` makes the token and a
+   `Session`). `GetFlightInfo` of a `CommandStatementQuery` splits the
+   text (exactly one statement), runs it under the entry's `call_lock`
+   with `Session.execute`, keeps the `Result` under a ticket (`t` and 16
+   hex digits, `Entry.hold`) and answers with its schema; `DoGet` takes
+   the result (once) and sends it: the schema, then batches cut by
+   `results.Sender` (at most 2,048 rows, a body under 4 MiB), each array
+   built from the column's values (`results.build`), the body's buffers
+   sent as they are after `FlightData.writeHead`. Failures become a
+   status by category (`flight_sql.statusOf`) with the CLI's text.
+   `Server.stop` wakes `accept` by connecting to its own port, sends
+   `GOAWAY`, waits up to a second for running calls, then shuts the
+   sockets down.
+
 Pitfalls:
 
 - **A database's backing allocator and threads:** parallel regions
@@ -2256,11 +2291,27 @@ What real clients do, independent of the engine. Details in the archived `design
 
 - **Server:** install signal handlers before announcing that the server is
   ready, or a signal sent right after the announcement is lost.
+- **Waking `accept`:** on macOS, `shutdown` of a listening socket does not
+  end a blocked `accept`; connect to the listener instead.
 - **Flight SQL:**
   - Send results without view types (`Utf8View` → `Utf8`, `BinaryView` →
     `Binary`, also nested), for clients such as the Arrow JDBC driver.
   - Basic credentials must be decoded with or without base64 padding, because
     ADBC's Go client sends them unpadded.
+  - ADBC's `Handshake` carries no request message (HEADERS, then an empty
+    DATA frame with `END_STREAM`): do not wait for a `HandshakeRequest`.
+    It reads the token from the response header `authorization: Bearer ...`.
+  - At connect ADBC asks `GetSqlInfo` for `FLIGHT_SQL_SERVER_TRANSACTION`
+    and reads it from the union member `int32_bitmask`: 1 makes it call
+    `BeginTransaction`, 0 (`NONE`) makes it warn "Cannot disable
+    autocommit" and go on.
+  - ADBC's `cursor.execute` first tries the action
+    `CreatePreparedStatement` and falls back to `GetFlightInfo` with a
+    `CommandStatementQuery` on `UNIMPLEMENTED`; `close()` sends the action
+    `CloseSession`, then `GOAWAY`.
+  - grpc-go sends a `PING` around each call (bandwidth estimation) and a
+    connection-level `WINDOW_UPDATE` after each response: limits on
+    `PING`s must stay far above that rate.
   - A `DoPut` without parameters is one descriptor-only message, so skip
     `FlightData` with an empty header before decoding.
   - ADBC sends a whole ingest batch as one gRPC message; accept messages far

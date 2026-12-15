@@ -1,0 +1,411 @@
+# flight-sql Specification
+
+## Purpose
+Arrow Flight SQL is the programmatic interface of scratchdb: clients such
+as ADBC connect to `scratchdb serve` over gRPC, authenticate with the
+server password and receive a bearer token that is their session, run
+statement queries and receive the results as Arrow batches, and see
+errors as gRPC status with the CLI's text. This spec covers what step
+16.1 serves (handshake, statement queries, server information, closing a
+session); prepared statements and updates, metadata and bulk ingest are
+still in `openspec/reference/flight-sql/` and follow with steps 16.3 to
+16.5, streamed results and concurrent queries with step 16.2.
+## Requirements
+### Requirement: Flight SQL over gRPC
+The server SHALL speak Arrow Flight SQL: the gRPC service
+`arrow.flight.protocol.FlightService` over HTTP/2 without TLS (clients
+connect to `grpc://127.0.0.1:<port>`; HTTP/2 with prior knowledge, no
+upgrade from HTTP/1.1), with Flight SQL commands packed as
+`google.protobuf.Any` in `FlightDescriptor`s, tickets and actions, and
+results as Arrow IPC streams in `FlightData` messages.
+
+Each connection SHALL be served independently: several clients SHALL be
+connected at the same time, each with its own calls, and their
+statements SHALL interleave statement by statement (a statement runs
+under the database's lock, as on the CLI; step 16.2 lets queries run at
+the same time). A connection that breaks the protocol (bytes that are no
+HTTP/2, a malformed frame or header block) SHALL be closed without
+affecting other connections. A request message larger than 256 MiB
+SHALL fail with `RESOURCE_EXHAUSTED`.
+
+#### Scenario: Two clients at once
+- **WHEN** clients A and B connect and authenticate, A executes `CREATE TABLE t AS SELECT 1 AS a`, B executes `INSERT INTO t VALUES (2)`, and A executes `SELECT sum(a) AS s FROM t`
+- **THEN** A receives the single row `3`
+
+#### Scenario: A connection that is no HTTP/2
+- **WHEN** a client connects and sends `GET / HTTP/1.1\r\nHost: x\r\n\r\n`, and a second client then connects, authenticates and executes `SELECT 1 AS a`
+- **THEN** the server closes the first connection, and the second client receives the single row `1`
+
+#### Scenario: A request too large
+- **WHEN** a client sends a `GetFlightInfo` whose gRPC message is 300 MiB long
+- **THEN** the call fails with `RESOURCE_EXHAUSTED`, and the client's next `GetFlightInfo` for `SELECT 1 AS a` on the same connection succeeds
+
+### Requirement: Handshake and bearer tokens
+A Flight SQL client SHALL authenticate with the Flight `Handshake` call,
+sending the header `authorization: Basic <base64(user:password)>` (with
+or without `=` padding). With user `scratchdb` and the server password
+(see the `server` spec), the handshake SHALL succeed and return the
+response header `authorization: Bearer <token>` (also in the
+`HandshakeResponse` payload). Each successful handshake SHALL return a
+new token of at least 32 random bytes.
+
+Every other call SHALL carry `authorization: Bearer <token>` with a token
+that is still valid. The handshake SHALL fail with gRPC status
+`UNAUTHENTICATED`:
+- for a wrong password, with a message containing `password
+  authentication failed`;
+- for a user other than `scratchdb`, with a message containing
+  `scratchdb`;
+- for a missing or malformed `authorization` header.
+
+Calls other than the handshake SHALL fail with gRPC status
+`UNAUTHENTICATED` when the bearer token is missing or unknown, or when
+the call carries Basic credentials instead of a token.
+
+#### Scenario: Successful handshake
+- **WHEN** a client sends `Handshake` with Basic credentials `scratchdb` and the server password, then executes `SELECT 1 AS a` with the returned bearer token
+- **THEN** the handshake returns a header `authorization` starting with `Bearer `, and the query returns the single row `1`
+
+#### Scenario: Credentials without padding
+- **WHEN** the server password is `compat-pw` and a client sends `Handshake` with `authorization: Basic c2NyYXRjaGRiOmNvbXBhdC1wdw` (base64 of `scratchdb:compat-pw` without its `=`)
+- **THEN** the handshake succeeds
+
+#### Scenario: Two handshakes, two tokens
+- **WHEN** a client sends two successful handshakes
+- **THEN** the two bearer tokens differ
+
+#### Scenario: Wrong password
+- **WHEN** a client sends `Handshake` with Basic credentials `scratchdb` and `wrong`
+- **THEN** the call fails with `UNAUTHENTICATED` and a message containing `password authentication failed`
+
+#### Scenario: Unknown user
+- **WHEN** a client sends `Handshake` with Basic credentials `postgres` and the server password
+- **THEN** the call fails with `UNAUTHENTICATED` and a message containing `scratchdb`
+
+#### Scenario: Malformed credentials
+- **WHEN** a client sends `Handshake` without an `authorization` header, and then with `authorization: Basic !!!`
+- **THEN** both fail with `UNAUTHENTICATED`
+
+#### Scenario: Call without a token
+- **WHEN** a client calls `GetFlightInfo` for the statement query `SELECT 1` without an `authorization` header
+- **THEN** the call fails with `UNAUTHENTICATED`
+
+#### Scenario: Unknown token
+- **WHEN** a client calls `GetFlightInfo` for `SELECT 1` with `authorization: Bearer not-a-token`
+- **THEN** the call fails with `UNAUTHENTICATED`
+
+#### Scenario: Basic credentials on a statement call
+- **WHEN** a client calls `GetFlightInfo` for `SELECT 1` with Basic credentials `scratchdb` and the server password instead of a token
+- **THEN** the call fails with `UNAUTHENTICATED`
+
+### Requirement: Token is a session
+Each bearer token SHALL have its own session of the server's one
+database, created by the handshake. Every call carrying the token SHALL
+run in that session, from any connection:
+- `SET` SHALL apply to later calls with the same token only;
+- `SET GLOBAL` SHALL apply to all sessions, including open ones;
+- tables, views and schemas SHALL be visible to all sessions;
+- a transaction opened with `BEGIN` SHALL stay open across calls of the
+  token until `COMMIT` or `ROLLBACK`, and its changes SHALL be invisible
+  to other tokens until it commits.
+
+The action `CloseSession` SHALL end the token's session: it SHALL return
+the status `CLOSED`, roll back an open transaction, free the results the
+session still holds, and later calls with that token SHALL fail with
+`UNAUTHENTICATED`. Sessions not closed SHALL live until the server stops.
+
+#### Scenario: Settings persist across calls of one token
+- **WHEN** a client executes `SET TimeZone = 'Asia/Tokyo'` and, in a later call with the same token, `SHOW TimeZone`
+- **THEN** the second call returns the single row `('TimeZone', 'Asia/Tokyo')`
+
+#### Scenario: Settings are per token
+- **WHEN** token A executes `SET TimeZone = 'Asia/Tokyo'`, and token B from a second handshake executes `SELECT current_setting('TimeZone') = 'Asia/Tokyo' AS same`
+- **THEN** token B receives the single row `false`
+
+#### Scenario: Tables are shared
+- **WHEN** token A executes `CREATE TABLE t (id INTEGER)` and `INSERT INTO t VALUES (1), (2)`, and token B then executes `SELECT count(*) AS n FROM t`
+- **THEN** token B receives the single row `2`
+
+#### Scenario: Global settings reach open sessions
+- **WHEN** tokens A and B exist, A executes `SET GLOBAL memory_limit = '2GiB'`, and B then executes `SHOW memory_limit`
+- **THEN** B receives the single row `('memory_limit', '2.0 GiB')`
+
+#### Scenario: A transaction across calls
+- **WHEN** the table `t` holds 2 rows, token A executes `BEGIN` and `INSERT INTO t VALUES (3)` in separate calls, token B executes `SELECT count(*) AS n FROM t`, token A executes `COMMIT`, and token B executes the same query again
+- **THEN** token B receives `2` and then `3`
+
+#### Scenario: Close the session
+- **WHEN** a client calls the action `CloseSession` with its token, then executes `SELECT 1` with the same token
+- **THEN** the action returns the status `CLOSED`, and the query fails with `UNAUTHENTICATED`
+
+#### Scenario: Closing rolls back
+- **WHEN** token A executes `BEGIN` and `CREATE TABLE gone (a INTEGER)`, calls `CloseSession`, and token B executes `SELECT * FROM gone`
+- **THEN** token B's query fails with `INVALID_ARGUMENT` and a message starting with `Error [binding]:`
+
+### Requirement: Statement queries
+`GetFlightInfo` with `CommandStatementQuery` SHALL accept exactly one SQL
+statement of any kind the CLI accepts and SHALL run it before it
+returns, as the CLI runs it, in the token's session. Its `FlightInfo`
+SHALL carry:
+- the result's schema (see "Arrow result types");
+- exactly one endpoint, without locations (the client reuses its
+  connection), whose ticket `DoGet` redeems for the result's rows;
+- `total_records`: the number of rows;
+- `total_bytes`: `-1`.
+
+Statements that return no rows on the CLI (`CREATE`, `DROP`, `SET`,
+`BEGIN`, ...) SHALL return a schema without fields and no rows;
+`INSERT`, `CREATE TABLE ... AS` and `COPY ... TO` SHALL return their
+single `count` column. A statement that fails SHALL fail
+`GetFlightInfo` (see "Errors as gRPC status") and give no ticket. This
+deviates from the reference, where a query runs when its ticket is
+redeemed: results are collected before they are sent (decided
+2026-12-14; step 16.2 runs queries while sending).
+
+A ticket SHALL be redeemable once, and only with the token of the
+session that created it. Otherwise `DoGet` SHALL fail with `NOT_FOUND`.
+A text with no statement or with several statements SHALL fail with
+`INVALID_ARGUMENT` and a message starting with `Error [syntax]:`.
+
+#### Scenario: Query
+- **WHEN** a client executes the statement query `SELECT id, name FROM (VALUES (1, 'alice'), (2, 'bob')) AS t(id, name) ORDER BY id`
+- **THEN** the `FlightInfo` schema has the fields `id` and `name`, `total_records` is 2, and `DoGet` returns the rows `(1, 'alice')` and `(2, 'bob')`
+
+#### Scenario: Empty result
+- **WHEN** a client executes the statement query `SELECT 1 AS a WHERE false`
+- **THEN** the `FlightInfo` schema has the field `a`, `total_records` is 0, and `DoGet` returns no rows
+
+#### Scenario: DDL through a statement query
+- **WHEN** a client calls `GetFlightInfo` for the statement query `CREATE TABLE q (id INTEGER)` and, without calling `DoGet`, executes `SELECT count(*) AS n FROM q`
+- **THEN** the first `FlightInfo` schema has no fields, and the second query returns the single row `0`
+
+#### Scenario: Insert through a statement query
+- **WHEN** the table `q` exists and a client executes the statement query `INSERT INTO q VALUES (1), (2)`
+- **THEN** `DoGet` returns one column `count` with the single row `2`
+
+#### Scenario: Ticket redeemed twice
+- **WHEN** a client redeems the ticket of the statement query `SELECT 1 AS a` with `DoGet` twice
+- **THEN** the first `DoGet` returns the single row `1`, and the second fails with `NOT_FOUND`
+
+#### Scenario: Ticket of another session
+- **WHEN** token A gets the ticket of the statement query `SELECT 1 AS a`, and token B redeems it with `DoGet`
+- **THEN** the `DoGet` fails with `NOT_FOUND`, and token A can still redeem it and receives the single row `1`
+
+#### Scenario: A ticket that was never issued
+- **WHEN** a client calls `DoGet` with the ticket bytes `nope`
+- **THEN** the call fails with `NOT_FOUND`
+
+#### Scenario: Several statements
+- **WHEN** a client calls `GetFlightInfo` for the statement query `SELECT 1; SELECT 2`
+- **THEN** the call fails with `INVALID_ARGUMENT` and a message starting with `Error [syntax]:`
+
+#### Scenario: No statement
+- **WHEN** a client calls `GetFlightInfo` for the statement query `  -- nothing`
+- **THEN** the call fails with `INVALID_ARGUMENT` and a message starting with `Error [syntax]:`
+
+### Requirement: Sending results
+`DoGet` SHALL send the ticket's result as an Arrow IPC stream: the
+schema, then the rows in record batches in result order, then the end of
+the stream, and finish the call with status `OK`. A record batch SHALL
+hold at most 2,048 rows, and a `FlightData` message SHALL be at most
+4 MiB unless one row alone is larger, so clients with gRPC's default
+receive limit of 4 MiB read every result. An empty result SHALL send the
+schema and no batch.
+
+A result SHALL be held by the session from `GetFlightInfo` until it is
+redeemed or the session is closed, and its memory SHALL count against
+`memory_limit` while it is held. Sending SHALL NOT hold the database's
+lock: other sessions' statements SHALL run while a client reads a
+result.
+
+#### Scenario: Large result
+- **WHEN** a client executes `SELECT generate_series AS v FROM generate_series(1, 1000000)` and sums the received values
+- **THEN** it receives 1000000 rows in batches of at most 2048 rows, with the sum `500000500000`
+
+#### Scenario: Long strings
+- **WHEN** a client executes `SELECT repeat('x', 1000000) AS s FROM generate_series(1, 20)`
+- **THEN** it receives 20 rows, each a string of 1000000 characters, and no `FlightData` message is longer than 4 MiB
+
+#### Scenario: Error while the query runs
+- **WHEN** a client executes `SELECT 1 / (generate_series - 100000) AS x FROM generate_series(1, 200000)`
+- **THEN** `GetFlightInfo` fails with `INVALID_ARGUMENT` and a message starting with `Error [execution]:`, and no ticket is returned
+
+#### Scenario: Another session runs while a result is held
+- **WHEN** token A gets the `FlightInfo` of `SELECT generate_series FROM generate_series(1, 1000000)` without redeeming its ticket, and token B executes `SELECT 1 AS a`
+- **THEN** token B receives the single row `1`, and token A then redeems its ticket and receives 1000000 rows
+
+### Requirement: Arrow result types
+Result schemas SHALL use the result's column names, as the CLI shows
+them, and every field SHALL be nullable. Column types SHALL map to Arrow
+types as follows, inside lists, arrays, structs and maps too:
+
+| SQL type | Arrow type |
+|---|---|
+| the type of `NULL` | `Null` |
+| `BOOLEAN` | `Bool` |
+| `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT` | `Int8`, `Int16`, `Int32`, `Int64` |
+| `REAL`, `DOUBLE` | `Float32`, `Float64` |
+| `DECIMAL(p,s)` | `Decimal128(p, s)` |
+| `VARCHAR` | `Utf8` (never `Utf8View`) |
+| `BYTEA` | `Binary` (never `BinaryView`) |
+| `DATE` | `Date32` |
+| `TIME` | `Time64(microsecond)` |
+| `TIMESTAMP` | `Timestamp(microsecond)` without time zone |
+| `TIMESTAMP WITH TIME ZONE` | `Timestamp(microsecond, <zone>)`, the session's time zone when the statement ran |
+| `INTERVAL` | `Interval(MONTH_DAY_NANO)` |
+| `UUID` | `FixedSizeBinary(16)` with the extension name `arrow.uuid`, its 16 bytes in order |
+| `T[]` | `List<T>` |
+| `T[n]` | `FixedSizeList<T>(n)` |
+| `STRUCT(...)` | `Struct` with the same field names |
+| `MAP(K, V)` | `Map` of the entries `key` (not nullable) and `value` |
+
+NULL values SHALL be Arrow nulls. An `INTERVAL`'s microseconds SHALL be
+sent as nanoseconds; a value whose microseconds exceed about ±292 years
+(beyond `i64` nanoseconds) SHALL fail the statement with category
+`execution` and a message containing `INTERVAL` (decided with step 5's
+dates and times, design D1 of dates-and-times).
+
+#### Scenario: Scalar types
+- **WHEN** a client executes `SELECT 1 AS i, CAST(2 AS INTEGER) AS n, CAST(1.5 AS DOUBLE) AS f, 1.25 AS d, 'x' AS s, true AS t, DATE '2024-01-02' AS dt, CAST(NULL AS VARCHAR) AS z, NULL AS u`
+- **THEN** the field types are `Int64`, `Int32`, `Float64`, `Decimal128(3, 2)`, `Utf8`, `Bool`, `Date32`, `Utf8`, `Null`, and the values are `1`, `2`, `1.5`, `1.25`, `x`, `true`, 2024-01-02, null and null
+
+#### Scenario: Small integers, floats and bytes
+- **WHEN** a client executes `SELECT CAST(-1 AS TINYINT) AS a, CAST(300 AS SMALLINT) AS b, CAST(0.5 AS REAL) AS c, X'00FF' AS d`
+- **THEN** the field types are `Int8`, `Int16`, `Float32`, `Binary`, and the values are `-1`, `300`, `0.5` and the bytes `00 ff`
+
+#### Scenario: Dates and times
+- **WHEN** a client executes `SET TimeZone = 'Europe/Berlin'` and then `SELECT TIME '01:02:03.5' AS t, TIMESTAMP '2024-01-02 03:04:05' AS ts, TIMESTAMPTZ '2024-01-02 03:04:05+00' AS tz, INTERVAL '1 month 2 days 3 seconds' AS iv`
+- **THEN** the field types are `Time64(microsecond)`, `Timestamp(microsecond)` without zone, `Timestamp(microsecond, "Europe/Berlin")` and `Interval(MONTH_DAY_NANO)`; the values are 3723500000 µs, 1704164645000000 µs, 1704164645000000 µs and (1 month, 2 days, 3000000000 ns)
+
+#### Scenario: An interval too long for nanoseconds
+- **WHEN** a client executes `SELECT INTERVAL '3000000 hours' AS iv` (1.08 × 10^16 microseconds, more than `i64` nanoseconds hold), and then `SELECT INTERVAL '2000000 hours' AS iv`
+- **THEN** the first call fails with `INVALID_ARGUMENT` and a message starting with `Error [execution]:` and containing `INTERVAL`, and the second returns (0 months, 0 days, 7200000000000000000 ns)
+
+#### Scenario: UUID
+- **WHEN** a client executes `SELECT CAST('00112233-4455-6677-8899-aabbccddeeff' AS UUID) AS u`
+- **THEN** the field type is `FixedSizeBinary(16)` with the metadata `ARROW:extension:name` = `arrow.uuid`, and the value is the bytes `00 11 22 33 44 55 66 77 88 99 aa bb cc dd ee ff`
+
+#### Scenario: Table column of type VARCHAR
+- **WHEN** a client executes `CREATE TABLE p (id INTEGER, name VARCHAR)`, `INSERT INTO p VALUES (1, 'alice'), (2, 'bob')` and `SELECT name FROM p ORDER BY id`
+- **THEN** the field `name` has the type `Utf8` and the values are `alice`, `bob`
+
+#### Scenario: Nested types
+- **WHEN** a client executes `SELECT ['a', NULL] AS l, CAST([1, 2] AS INTEGER[2]) AS a, {'k': 1, 'v': 'x'} AS s, MAP {'one': 1} AS m, CAST(NULL AS VARCHAR[]) AS n`
+- **THEN** `l` is a `List<Utf8>` with the value `['a', null]`, `a` a `FixedSizeList<Int32>(2)` with `[1, 2]`, `s` a `Struct` of `k` (`Int64`) and `v` (`Utf8`) with `{k: 1, v: 'x'}`, `m` a `Map` of `Utf8` to `Int64` with `{'one': 1}`, and `n` a `List<Utf8>` whose value is null
+
+#### Scenario: Column names
+- **WHEN** a client executes `SELECT 1 + 1, 2 AS "Two words"`
+- **THEN** the field names are `1 + 1` and `Two words`, as the CLI shows them
+
+### Requirement: Errors as gRPC status
+A failed call SHALL fail with a gRPC status whose message is the error as
+the CLI renders it, `Error [<category>]: <message>`, followed by
+`\nHint: <hint>` when the error has a hint. The status code SHALL be
+determined by the category:
+- `syntax`, `binding`, `type`, `execution` and `io` → `INVALID_ARGUMENT`;
+- `constraint` → `FAILED_PRECONDITION`;
+- `conflict` → `ABORTED` (a concurrent transaction's change: retrying may
+  succeed; the category did not exist when the reference was written);
+- `resources` → `RESOURCE_EXHAUSTED`;
+- `internal` → `INTERNAL`.
+
+Errors SHALL NOT end the session.
+
+#### Scenario: Error categories as status codes
+- **WHEN** a client executes, one by one, `SELEC 1`, `SELECT foo`, `SELECT CAST('abc' AS INTEGER)`, `SELECT 1 / 0`, `SELECT * FROM 'testdata/does_not_exist.parquet'`
+- **THEN** each call fails with `INVALID_ARGUMENT` and messages starting with `Error [syntax]:`, `Error [binding]:`, `Error [type]:`, `Error [execution]:` and `Error [io]:`, the second message contains `foo`, the fourth contains `Hint:` and `NULLIF`, and afterwards `SELECT 1 AS a` with the same token returns the single row `1`
+
+#### Scenario: Constraint errors
+- **WHEN** a client executes `CREATE TABLE nn (id INTEGER NOT NULL)` and `INSERT INTO nn VALUES (NULL)`
+- **THEN** the insert fails with `FAILED_PRECONDITION` and a message starting with `Error [constraint]:` and containing `id`
+
+#### Scenario: Conflict errors
+- **WHEN** token A executes `BEGIN` and `CREATE TABLE c (a INTEGER)`; token B executes `BEGIN` and `CREATE TABLE c (b INTEGER)`; token A executes `COMMIT`; token B executes `COMMIT`
+- **THEN** token B's `COMMIT` fails with `ABORTED` and a message starting with `Error [conflict]:`
+
+#### Scenario: Resources errors
+- **WHEN** a client executes `SET GLOBAL memory_limit = '8MiB'` and `SELECT generate_series FROM generate_series(1, 5000000)`
+- **THEN** the query fails with `RESOURCE_EXHAUSTED` and a message containing `memory limit`, and after `RESET GLOBAL memory_limit` the token's `SELECT 1 AS a` returns the single row `1`
+
+### Requirement: Server information
+The server SHALL answer `GetFlightInfo` with `CommandGetSqlInfo`, and
+`DoGet` of its ticket, with these values in the Flight SQL `GetSqlInfo`
+schema:
+- `FLIGHT_SQL_SERVER_NAME` = `scratchdb`;
+- `FLIGHT_SQL_SERVER_VERSION` = the package version (as `SELECT
+  version()` contains it);
+- `FLIGHT_SQL_SERVER_ARROW_VERSION` = the version of the Arrow columnar
+  format the server writes;
+- `FLIGHT_SQL_SERVER_READ_ONLY` = `false`;
+- `FLIGHT_SQL_SERVER_SQL` = `true`;
+- `FLIGHT_SQL_SERVER_SUBSTRAIT` = `false`;
+- `FLIGHT_SQL_SERVER_TRANSACTION` = `NONE` (Flight SQL's transaction
+  calls; SQL `BEGIN` and `COMMIT` work in statements).
+
+A request without info ids SHALL return all of them. A request for ids
+not in this list SHALL return only the listed ones it asked for.
+
+#### Scenario: Server name and transactions
+- **WHEN** a client calls `GetSqlInfo` for `FLIGHT_SQL_SERVER_NAME` and `FLIGHT_SQL_SERVER_TRANSACTION`
+- **THEN** it receives two rows: the name `scratchdb` and the transaction support `NONE`
+
+#### Scenario: All information
+- **WHEN** a client calls `GetSqlInfo` without info ids
+- **THEN** it receives the seven values above, with `FLIGHT_SQL_SERVER_VERSION` equal to the scratchdb package version
+
+#### Scenario: Unknown ids
+- **WHEN** a client calls `GetSqlInfo` for `FLIGHT_SQL_SERVER_NAME` and the id `999999`
+- **THEN** it receives the single row of the name
+
+### Requirement: Unsupported commands
+These calls SHALL fail with `UNIMPLEMENTED` and a message naming the
+command (`<command> is not supported`):
+- Substrait plans (`CommandStatementSubstraitPlan`);
+- the actions `BeginTransaction`, `EndTransaction`, `BeginSavepoint` and
+  `EndSavepoint`;
+- `CancelQuery` and `CancelFlightInfo`;
+- until the steps that bring them: `DoPut` (statement updates and
+  prepared statements, step 16.3; ingest, step 16.5), the prepared
+  statement actions (step 16.3) and the metadata commands
+  (`CommandGetCatalogs`, `CommandGetDbSchemas`, `CommandGetTables`,
+  `CommandGetTableTypes`, `CommandGetXdbcTypeInfo`, the key commands;
+  step 16.4);
+- `ListFlights`, `DoExchange`, `PollFlightInfo`, `GetSchema`, other
+  actions and descriptors whose command is unknown.
+
+The session SHALL stay usable.
+
+#### Scenario: Substrait plan
+- **WHEN** a client calls `GetFlightInfo` for a `CommandStatementSubstraitPlan`, then executes `SELECT 1 AS a`
+- **THEN** the first call fails with `UNIMPLEMENTED` and a message containing `Substrait`, and the query returns the single row `1`
+
+#### Scenario: Transactions
+- **WHEN** a client calls the action `BeginTransaction`
+- **THEN** the call fails with `UNIMPLEMENTED` and a message containing `BeginTransaction`
+
+#### Scenario: A command of a later step
+- **WHEN** a client calls `GetFlightInfo` for `CommandGetTables`
+- **THEN** the call fails with `UNIMPLEMENTED` and a message containing `CommandGetTables`
+
+#### Scenario: An unknown command
+- **WHEN** a client calls `GetFlightInfo` with a command packed as `type.googleapis.com/x.Unknown`
+- **THEN** the call fails with `UNIMPLEMENTED` and a message containing `x.Unknown`
+
+### Requirement: Client compatibility
+The Python ADBC driver `adbc-driver-flightsql`, through its DB-API, SHALL
+work against `scratchdb serve`, tested by `zig build compat`. It connects
+with user `scratchdb` and the server password and SHALL:
+- run queries, and DDL and DML without parameters;
+- read `INTEGER`, `BIGINT`, `DOUBLE`, `DECIMAL`, `VARCHAR`, `BOOLEAN`,
+  `DATE`, `TIMESTAMP`, list and NULL values with their native types,
+  through `fetchall()` and `fetch_arrow_table()`;
+- see errors with the `Error [<category>]:` message.
+
+Parameters, update counts and the Flight SQL JDBC driver (which prepares
+every statement) follow with step 16.3, metadata with step 16.4, ingest
+with step 16.5.
+
+#### Scenario: ADBC from Python
+- **WHEN** a Python script connects with `adbc_driver_flightsql.dbapi.connect("grpc://127.0.0.1:<f>", db_kwargs={"username": "scratchdb", "password": <pw>})`, executes `CREATE TABLE p (id INTEGER, name VARCHAR)` and `INSERT INTO p VALUES (1, 'alice')`, and fetches `SELECT id, name, CAST(1.5 AS DOUBLE), CAST(1.25 AS DECIMAL(5,2)), true, DATE '2024-01-02', TIMESTAMP '2024-01-02 03:04:05', [1, 2], CAST(NULL AS INTEGER) FROM p`, once with `fetchall()` and once with `fetch_arrow_table()`
+- **THEN** `fetchall()` returns `[(1, 'alice', 1.5, Decimal('1.25'), True, date(2024, 1, 2), datetime(2024, 1, 2, 3, 4, 5), [1, 2], None)]`, the Arrow table has 1 row and the field `name` of type `string`, and executing `SELECT foo` raises an error whose message contains `Error [binding]:`
+

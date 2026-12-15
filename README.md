@@ -34,8 +34,8 @@ functions (`row_number`, `rank`, `dense_rank`, `lag`, `lead`,
 `cume_dist` and every aggregate, with `OVER (PARTITION BY ... ORDER BY
 ...)`, `ROWS`/`RANGE`/`GROUPS` frames with `EXCLUDE`, `IGNORE NULLS` and
 named windows of a `WINDOW` clause; `QUALIFY` filters on their results), and scalar and aggregate functions
-from extensions loaded with `LOAD`;
-tables and the server come with the next roadmap steps.
+from extensions loaded with `LOAD`; `scratchdb serve` serves a
+database over Arrow Flight SQL (see "Server" below).
 
 ```sh
 scratchdb -c "SELECT 1 + 2 AS three, 'a' || 'b' AS s"
@@ -688,6 +688,8 @@ $ scratchdb --config /srv/scratchdb.toml -c "SHOW ALL"
 | checkpoint_threshold    | 64.0 MiB                    | config file  |
 | config_file             | /srv/scratchdb.toml         | command line |
 | data_dir                | /srv/sales-db               | config file  |
+| flight_port             | NULL                        | default      |
+| listen                  | NULL                        | default      |
 | max_temp_directory_size | 90% of available disk space | default      |
 | memory_limit            | 8.0 GiB                     | config file  |
 | temp_directory          | /srv/sales-db/tmp           | default      |
@@ -810,6 +812,45 @@ cd zig-out/test-extensions
 scratchdb -c "LOAD 'hello.sdbx'; SELECT hello('world')"
 scratchdb -c "LOAD 'hello.sdbx'; SELECT longest(s) FROM (VALUES ('a'), ('ccc'), ('bb')) AS t(s)"
 ```
+
+**Server.** `scratchdb serve` holds one database and serves it over
+Arrow Flight SQL until Ctrl-C or SIGTERM, which close it as the CLI does
+at its end. It needs `--data-dir` (or `SCRATCHDB_DATA_DIR`, or
+`data_dir` in the config file) or `--memory`, so a server never loses
+its data silently. It listens on 127.0.0.1 only, on port 50051 unless
+`--listen` says otherwise (`flight=0` picks a free port; also
+`SCRATCHDB_LISTEN` or `listen` in the config file). Clients log in as
+`scratchdb` with the password of `SCRATCHDB_PASSWORD`, or with one
+generated at start and printed:
+
+```
+$ scratchdb serve --memory --listen flight=0
+listening on 127.0.0.1:62313 (Arrow Flight SQL)
+connect: grpc://127.0.0.1:62313 (user scratchdb, password DhuFsomFIFJVLofYO4jnb7s2)
+```
+
+Each login is a session of its own (its settings, its transaction);
+tables, views and `SET GLOBAL` are shared. Results arrive as Arrow
+batches, errors as gRPC status with the `Error [<category>]:` text, and
+`SHOW flight_port` tells the port. With ADBC from Python
+(`pip install adbc-driver-flightsql pyarrow`):
+
+```python
+import adbc_driver_flightsql.dbapi as flight_sql
+
+with flight_sql.connect(
+    "grpc://127.0.0.1:62313",
+    db_kwargs={"username": "scratchdb", "password": "DhuFsomFIFJVLofYO4jnb7s2"},
+) as conn:
+    with conn.cursor() as cur:
+        cur.execute("SELECT name, age FROM 'testdata/people.parquet' ORDER BY name")
+        print(cur.fetchall())  # [('alice', 34), ('bob', None), ('carol', 27)]
+```
+
+`LOAD` is refused on a server (any client with the password could load
+native code into it). Prepared statements and parameters, catalog
+metadata and bulk ingest follow in the next roadmap steps, and with them
+the Flight SQL JDBC driver, which prepares every statement.
 
 Output formats are `table` (default),
 `csv` and `json`; errors go to stderr as `Error [<category>]: <message>`, with

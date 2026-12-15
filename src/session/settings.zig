@@ -30,6 +30,8 @@ pub const Setting = enum {
     checkpoint_threshold,
     config_file,
     data_dir,
+    flight_port,
+    listen,
     max_temp_directory_size,
     memory_limit,
     temp_directory,
@@ -37,7 +39,7 @@ pub const Setting = enum {
     time_zone,
 
     /// Every setting, ordered by name ignoring case (`SHOW ALL`).
-    pub const all = [_]Setting{ .checkpoint_threshold, .config_file, .data_dir, .max_temp_directory_size, .memory_limit, .temp_directory, .threads, .time_zone };
+    pub const all = [_]Setting{ .checkpoint_threshold, .config_file, .data_dir, .flight_port, .listen, .max_temp_directory_size, .memory_limit, .temp_directory, .threads, .time_zone };
 
     /// The name `SHOW` and messages use.
     pub fn name(s: Setting) []const u8 {
@@ -45,6 +47,8 @@ pub const Setting = enum {
             .time_zone => "TimeZone",
             .data_dir => "data_dir",
             .config_file => "config_file",
+            .flight_port => "flight_port",
+            .listen => "listen",
             .checkpoint_threshold => "checkpoint_threshold",
             .max_temp_directory_size => "max_temp_directory_size",
             .memory_limit => "memory_limit",
@@ -61,7 +65,7 @@ pub const Setting = enum {
     pub fn scope(s: Setting) Scope {
         return switch (s) {
             .time_zone, .threads => .session,
-            .data_dir, .config_file => .bootstrap,
+            .data_dir, .config_file, .flight_port, .listen => .bootstrap,
             .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => .global,
         };
     }
@@ -71,6 +75,8 @@ pub const Setting = enum {
             .time_zone => "The time zone TIMESTAMP WITH TIME ZONE values are read, shown, cast and taken apart in",
             .data_dir => "The data directory of the database, or NULL for a database held in memory (--data-dir)",
             .config_file => "The config file read when the database was opened, or NULL (--config)",
+            .flight_port => "The port the Arrow Flight SQL listener of scratchdb serve is bound to, or NULL without a server (--listen)",
+            .listen => "The listeners of scratchdb serve, one entry per protocol, or NULL without a server (--listen)",
             .checkpoint_threshold => "The size of the write-ahead log at which a commit is followed by a checkpoint",
             .memory_limit => "The most memory the database holds for tables, statements and results",
             .temp_directory => "The directory of temporary files, written when a query spills; '' turns spilling off",
@@ -84,6 +90,7 @@ pub const Setting = enum {
         return switch (s) {
             .data_dir => "--data-dir",
             .config_file => "--config",
+            .flight_port, .listen => "--listen",
             else => "",
         };
     }
@@ -152,7 +159,7 @@ pub const Globals = struct {
             .temp_directory => g.temp_directory = if (v) |x| x.path else null,
             .max_temp_directory_size => g.max_temp_directory_size = if (v) |x| x.cap else null,
             .threads => g.threads = if (v) |x| x.threads else null,
-            .data_dir, .config_file => {},
+            .data_dir, .config_file, .flight_port, .listen => {},
         }
     }
 
@@ -164,7 +171,7 @@ pub const Globals = struct {
             .temp_directory => g.temp_directory != null,
             .max_temp_directory_size => g.max_temp_directory_size != null,
             .threads => g.threads != null,
-            .data_dir, .config_file => false,
+            .data_dir, .config_file, .flight_port, .listen => false,
         };
     }
 };
@@ -232,6 +239,17 @@ pub const Source = enum {
     }
 };
 
+/// What `scratchdb serve` started with (server spec; design D10 of
+/// flight-sql-server).
+pub const Serving = struct {
+    /// The listener list in normal form (`listen.normal`).
+    listen: []const u8,
+    /// The port the Flight SQL listener is bound to.
+    flight_port: ?u16,
+    /// Where the list came from (`default` without one).
+    source: Source,
+};
+
 /// Everything a setting's value depends on, for one session.
 pub const View = struct {
     own: *const Settings,
@@ -244,6 +262,8 @@ pub const View = struct {
     /// The absolute path of the config file read, if any.
     config_file: ?[]const u8,
     config_source: Source,
+    /// Null when the process runs no server.
+    serving: ?Serving = null,
 
     /// The zone the session uses: its own, else the database's, else the
     /// config file's.
@@ -283,6 +303,8 @@ pub const View = struct {
             .time_zone => try zoneText(a, v.timeZone()),
             .data_dir => if (v.data_dir) |path| try a.dupe(u8, path) else null,
             .config_file => if (v.config_file) |path| try a.dupe(u8, path) else null,
+            .flight_port => if (v.serving) |sv| (if (sv.flight_port) |port| try std.fmt.allocPrint(a, "{d}", .{port}) else null) else null,
+            .listen => if (v.serving) |sv| try a.dupe(u8, sv.listen) else null,
             .checkpoint_threshold => try formatSize(a, v.checkpointThreshold()),
             .memory_limit => try formatSize(a, v.memoryLimit()),
             .temp_directory => try a.dupe(u8, try v.tempDirectory(a)),
@@ -304,6 +326,7 @@ pub const View = struct {
         return switch (s) {
             .data_dir => if (v.data_dir == null) .default else v.data_dir_source,
             .config_file => if (v.config_file == null) .default else v.config_source,
+            .flight_port, .listen => if (v.serving) |sv| sv.source else .default,
             .time_zone => if (v.own.time_zone != null) .set else v.globalSource(s),
             .threads => if (v.own.threads != null) .set else v.globalSource(s),
             .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => v.globalSource(s),
@@ -353,7 +376,7 @@ pub fn set(a: std.mem.Allocator, p: Parsing, own: *Settings, statement: ast.Set,
     switch (s) {
         .time_zone => own.time_zone = if (v) |x| x.zone else null,
         .threads => own.threads = if (v) |x| x.threads else null,
-        .data_dir, .config_file, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
+        .data_dir, .config_file, .flight_port, .listen, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
 }
@@ -370,7 +393,7 @@ pub fn reset(own: *Settings, statement: ast.SettingName, d: *Diagnostic) error{ 
     switch (s) {
         .time_zone => own.time_zone = null,
         .threads => own.threads = null,
-        .data_dir, .config_file, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
+        .data_dir, .config_file, .flight_port, .listen, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
 }
@@ -405,7 +428,7 @@ pub fn parseText(p: Parsing, s: Setting, text: []const u8, d: *Diagnostic) error
         .temp_directory => .{ .path = try parsePath(p, text, d) },
         .max_temp_directory_size => .{ .cap = try parseTempCap(text, d) },
         .threads => .{ .threads = try parseThreads(text, d) },
-        .data_dir, .config_file => readOnly(s, d),
+        .data_dir, .config_file, .flight_port, .listen => readOnly(s, d),
     };
 }
 

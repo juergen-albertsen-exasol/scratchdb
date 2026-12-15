@@ -6,6 +6,7 @@
 const std = @import("std");
 const types = @import("../types.zig");
 const settings = @import("settings.zig");
+const listen_mod = @import("listen.zig");
 const toml = types.toml;
 const Diagnostic = types.Diagnostic;
 const Setting = settings.Setting;
@@ -41,6 +42,8 @@ pub const Loaded = struct {
     /// The data directory it names, absolute (relative values are taken
     /// relative to the file's directory).
     data_dir: ?[]const u8 = null,
+    /// The listener list of `scratchdb serve` (key `listen`).
+    listen: ?listen_mod.Listen = null,
 };
 
 /// Reads and checks the file at `path`; null when `origin` is `data_dir`
@@ -85,6 +88,14 @@ pub fn apply(a: std.mem.Allocator, parsing: settings.Parsing, shown: []const u8,
         slot.* = e.line;
         switch (s) {
             .config_file => return d.failHint(.binding, "{s}:{d}: config_file cannot be set in a config file", .{ shown, e.line }, "it is the path of the file read (--config)", .{}),
+            .flight_port => return d.failHint(.binding, "{s}:{d}: flight_port cannot be set in a config file", .{ shown, e.line }, "choose the port with listen, e.g. listen = \"flight=6000\"", .{}),
+            .listen => {
+                if (e.value != .string) return d.failHint(.binding, "{s}:{d}: listen takes a string", .{ shown, e.line }, "e.g. listen = \"flight=0\"", .{});
+                loaded.listen = listen_mod.parse(e.value.string, d) catch |err| {
+                    if (err == error.Sql) try d.prefix("{s}:{d}: ", .{ shown, e.line });
+                    return err;
+                };
+            },
             .data_dir => {
                 if (origin == .data_dir) return d.failHint(.binding, "{s}:{d}: data_dir cannot be set in the data directory's {s}", .{ shown, e.line, data_dir_file }, "set it with --data-dir or SCRATCHDB_DATA_DIR", .{});
                 if (e.value != .string) return d.failHint(.binding, "{s}:{d}: data_dir takes a string", .{ shown, e.line }, "e.g. data_dir = \"/var/lib/scratchdb\"", .{});

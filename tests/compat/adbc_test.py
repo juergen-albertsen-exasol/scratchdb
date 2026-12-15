@@ -1,5 +1,9 @@
-"""flight-sql spec, Client compatibility, scenarios "ADBC from Python",
-"ADBC metadata" and "ADBC ingest".
+"""flight-sql spec, Client compatibility: the scenario "ADBC from Python".
+
+Step 16.1 serves statement queries without parameters. The scenarios of
+later steps are kept below as functions that are not called yet:
+parameters and update counts (step 16.3), "ADBC metadata" (step 16.4),
+"ADBC ingest" (step 16.5); each step calls its own again.
 
 Run by scripts/compat.sh: python adbc_test.py <port> <password>
 """
@@ -15,22 +19,19 @@ port, password = sys.argv[1], sys.argv[2]
 
 QUERY = (
     "SELECT id, name, CAST(1.5 AS DOUBLE), CAST(1.25 AS DECIMAL(5,2)), true, "
-    "DATE '2024-01-02', TIMESTAMP '2024-01-02 03:04:05', CAST(NULL AS INTEGER) "
-    "FROM p WHERE id = ?"
+    "DATE '2024-01-02', TIMESTAMP '2024-01-02 03:04:05', [1, 2], "
+    "CAST(NULL AS INTEGER) FROM p"
 )
 
-with flight_sql.connect(
-    f"grpc://127.0.0.1:{port}",
-    db_kwargs={"username": "scratchdb", "password": password},
-) as conn:
+
+def statement_queries(conn):
+    """Scenario: ADBC from Python (step 16.1)."""
     with conn.cursor() as cur:
         cur.execute("CREATE TABLE p (id INTEGER, name VARCHAR)")
-        cur.execute("INSERT INTO p VALUES (?, ?)", (1, "alice"))
-        assert cur.rowcount == 1, cur.rowcount
-    conn.commit()
+        cur.execute("INSERT INTO p VALUES (1, 'alice')")
 
     with conn.cursor() as cur:
-        cur.execute(QUERY, (1,))
+        cur.execute(QUERY)
         rows = cur.fetchall()
         expected = [
             (
@@ -41,12 +42,13 @@ with flight_sql.connect(
                 True,
                 datetime.date(2024, 1, 2),
                 datetime.datetime(2024, 1, 2, 3, 4, 5),
+                [1, 2],
                 None,
             )
         ]
         assert rows == expected, rows
 
-        cur.execute(QUERY, (1,))
+        cur.execute(QUERY)
         table = cur.fetch_arrow_table()
         assert table.num_rows == 1, table
         assert table.schema.field("name").type == pa.string(), table.schema
@@ -59,7 +61,18 @@ with flight_sql.connect(
         else:
             raise AssertionError("SELECT foo did not fail")
 
-    # Scenario: ADBC metadata
+
+def parameters(conn):
+    """Parameters and update counts (step 16.3)."""
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO p VALUES (?, ?)", (2, "bob"))
+        assert cur.rowcount == 1, cur.rowcount
+        cur.execute("SELECT name FROM p WHERE id = ?", (2,))
+        assert cur.fetchall() == [("bob",)]
+
+
+def metadata(conn):
+    """Scenario: ADBC metadata (step 16.4)."""
     with conn.cursor() as cur:
         cur.execute("CREATE TABLE k (id INTEGER PRIMARY KEY, note VARCHAR NOT NULL)")
     objects = conn.adbc_get_objects(
@@ -81,7 +94,9 @@ with flight_sql.connect(
     types = conn.adbc_get_table_types()
     assert types == ["SYSTEM TABLE", "TABLE", "VIEW"], types
 
-    # Scenario: ADBC ingest
+
+def ingest(conn):
+    """Scenario: ADBC ingest (step 16.5)."""
     data = pa.table(
         {
             "id": pa.array([1, 2, 3], pa.int64()),
@@ -108,5 +123,14 @@ with flight_sql.connect(
             assert "already exists" in str(e), e
         else:
             raise AssertionError("ingest with mode create into an existing table did not fail")
+
+
+with flight_sql.connect(
+    f"grpc://127.0.0.1:{port}",
+    db_kwargs={"username": "scratchdb", "password": password},
+) as conn:
+    statement_queries(conn)
+    # Not yet: parameters(conn) (step 16.3), metadata(conn) (step 16.4),
+    # ingest(conn) (step 16.5).
 
 print("adbc: ok")

@@ -18,12 +18,12 @@ the roadmap step that brings them.
 flowchart LR
     user([Human at a terminal])
     script([Script or pipe])
-    client([ADBC / JDBC client]):::planned
+    client([ADBC client])
     agent([Agent over MCP]):::planned
 
     subgraph proc [scratchdb process: one binary]
         cli[CLI<br/>src/cli]
-        flight[Flight SQL server<br/>step 16]:::planned
+        flight[Flight SQL server<br/>src/server, src/wire]
         mcp[MCP server<br/>extension, step 25]:::planned
         session[Session layer<br/>src/session]
         engine[Engine<br/>sql → plan → exec]
@@ -38,10 +38,10 @@ flowchart LR
 
     user --> cli
     script --> cli
-    client -.-> flight
+    client -->|gRPC over HTTP/2,<br/>127.0.0.1 only| flight
     agent -.-> mcp
     cli --> session
-    flight -.-> session
+    flight --> session
     mcp -.-> session
     session --> engine
     engine <--> tables
@@ -61,6 +61,32 @@ can do goes through SQL (principle 7 in `AGENTS.md`); interfaces only add
 presentation. The single exception is process bootstrap (data directory,
 ports, config file), decided for steps 10.2.2.1, 12 and 16.
 
+`scratchdb serve` (step 16.1) runs the Flight SQL server in the
+foreground: one task accepts connections on 127.0.0.1, one task per
+connection reads its HTTP/2 frames, and one task per call runs it. A
+call finds its session by its bearer token (a `Handshake` creates both),
+runs its one statement with `Session.execute` under the database lock,
+and keeps the collected `Result` until `DoGet` sends it as Arrow
+batches. SIGINT or SIGTERM stop the server: no new connections,
+`GOAWAY` to every client, a second's grace for running calls, then the
+database closes as at the CLI's end.
+
+```mermaid
+flowchart LR
+    client([Flight SQL client])
+    subgraph serve [scratchdb serve]
+        accept[accept loop<br/>Server.run]
+        conn[connection task<br/>http2.Connection]
+        call[call task<br/>flight_sql.Service.handle]
+        reg[sessions.Registry<br/>token → Session,<br/>held results]
+        res[results.zig<br/>Result → Arrow arrays]
+    end
+    db[(Database)]
+    client --> accept --> conn --> call
+    call --> reg --> db
+    call --> res
+```
+
 ## Modules
 
 Each directory `src/<name>/` is one module with a root file
@@ -71,7 +97,9 @@ point one way, from the interfaces down to `types`:
 flowchart TD
     main[main.zig<br/>the binary]
     slt[slt<br/>SQL logic test runner,<br/>own executable]
-    cli[cli<br/>arguments, output formats,<br/>shell, line editor, terminal]
+    cli[cli<br/>arguments, output formats,<br/>shell, line editor, terminal,<br/>serve]
+    server[server<br/>listener, connections, calls,<br/>sessions by token, results<br/>as Arrow arrays]
+    wire[wire<br/>protobuf, HTTP/2, HPACK,<br/>gRPC, flatbuffers, Arrow IPC]
     session[session<br/>Database, Session, Result,<br/>accounting allocator with the memory limit, LOAD,<br/>settings, config file, OS time zone]
     storage[storage<br/>data directory, lock,<br/>write-ahead log, replay,<br/>checkpoints, catalog file]
     exec[exec<br/>vectors, eval, pipelines,<br/>parallel regions,<br/>operators, Parquet scan,<br/>tables, insert and COPY sinks]
@@ -88,6 +116,9 @@ flowchart TD
     main --> cli
     slt -->|scratchdb module| session
     cli --> session
+    cli --> server
+    server --> session
+    server --> wire
     session --> exec
     session --> storage
     storage --> exec
@@ -128,7 +159,9 @@ flowchart TD
 | `exec` | Columnar vectors and batches, expression evaluation, push pipelines, parallel regions (morsels on several threads, a gate that keeps their order, partial aggregations, join builds and probes, per-thread `DISTINCT`, set operation operands and `DISTINCT` aggregate pairs, per-thread sorts) and tasks on several threads (`workers.zig`: a parallel sort) and their operators (sort with its spilled runs and their merge, distinct, hash aggregation (both spilling to hash partitions), window functions (spilling by hash partitions of their `PARTITION BY` values), hash joins (a grace hash join when the build side does not fit), `INTERSECT`/`EXCEPT`, table functions and the select-list `unnest` expansion), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes) or stored in their data files (`stored.zig`: a data file's footer and column mapping, reading runs of stored rows with pruning, a cursor that loads stored segments) and the byte cache of their column chunks (`cache.zig`: segmented LRU, pinning, reclaim at the limit), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), the checks of keys against stored rows (`keycheck.zig`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (`dml.zig`: row positions, new rows, the next version), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, Parquet row groups), blocks of a file encoded on several threads and written in order (`writes.zig`); temporary files (`spill.zig`) and the encoding of types and row chunks shared by spilled runs and the write-ahead log (`encoding.zig`) | SQL text, sessions |
 | `storage` | The data directory (`directory.zig`: setting it up in a safe order, the `flock` on `scratchdb.lock`, the format marker), the write-ahead log (`log.zig`: framing, appending with `fsync`, cutting back a failed write, reading records and telling a torn tail from damage), the difference between two snapshots (`changes.zig`) and the encoding of definitions (rows through `exec`'s `encoding.zig`), replay into a snapshot at startup (`replay.zig`), checkpoints (`checkpoint.zig`: writing and restoring the catalog), the catalog file (`catalog_file.zig`) and tables as Iceberg tables (`tables.zig`: writing new rows as a data file and a version, loading them back, settling interrupted checkpoints) | SQL, sessions, plans (snapshots and tables come from `exec`, Iceberg tables from `iceberg`) |
 | `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` and the setting values a session uses (`settings.zig`); the accounting allocator and its limit (`accounting.zig`) with the total memory it defaults from (`system_memory.zig`); the config file (`config.zig`); the tables of `information_schema`, built per statement (`introspection.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
-| `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode (the only platform code there) | engine internals |
+| `wire` | The protocols of the server, our own: protobuf and the Flight and Flight SQL messages (`protobuf.zig`, `flight.zig`), HTTP/2 with HPACK and Huffman, connections of both roles, flow control and limits (`http2.zig`, `hpack.zig`, `huffman.zig`), gRPC framing, status and trailers (`grpc.zig`), flatbuffers and Arrow IPC messages, writer and reader (`flatbuffers.zig`, `arrow.zig`) | SQL, sessions (imports `std` only) |
+| `server` | The Flight SQL server: the listener, connection and call tasks, stop with a grace (`server.zig`); tokens, a `Session` per token, held results and tickets (`sessions.zig`); results as Arrow arrays cut into batches (`results.zig`); the Flight SQL calls and server information (`flight_sql.zig`, `sql_info.zig`) | the command line, signals |
+| `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode and signal handlers of `serve` (the only platform code there), `serve` (`serve.zig`: options, data directory rule, listener list, password, startup lines) | engine internals |
 | `extension` | The C boundary to extensions (`abi`: function table, Arrow C Data Interface) and the Zig wrapper extension authors use | the engine (a leaf like `types`) |
 | `slt` | The `.slt` parser, a small regex matcher for error expectations, the runner | engine internals (uses the public `scratchdb` module) |
 
@@ -1208,7 +1241,12 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 16 | Flight SQL | a second interface over `session`; batches leave in Arrow layout; streaming results |
+| 16.2 | Concurrent queries, streamed results | statements run outside the database lock on their snapshot; `DoGet` sends batches as the pipeline produces them (a sink in `server` instead of the collected `Result`) |
+| 16.3 | Updates and prepared statements | `DoPut` and the prepared statement actions in `flight_sql.zig`; parameters bound through `plan` |
+| 16.4 | Flight SQL metadata | the metadata commands in `flight_sql.zig`, answered from `information_schema` |
+| 16.5 | Bulk ingest | `DoPut` of `CommandStatementIngest`: Arrow batches (the IPC reader in `wire`) into the insert sink |
+| 16.6 | CLI client mode | `cli` connects through `wire`'s HTTP/2 client and gRPC calls |
+| 16.7 | TLS for `serve` | a TLS layer under `http2.Connection` |
 | 20 | Users and permissions | permissions checked in `session`/`plan` |
 | 23 | Extensions | the registries built so far (table functions, types, codecs, settings, `COPY TO` writers, catalogs, services, authentication) are opened through the host function table |
 | 24 | Object storage | `fs` gains remote file systems through an extension |

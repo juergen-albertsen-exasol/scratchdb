@@ -1,25 +1,57 @@
 # spec: openspec/specs/sql-admin/spec.md — Bootstrap settings
-# ("Listed in SHOW ALL" and "Ports of the running server": Zig tests, added with
-# the step that implements them, since SHOW ALL cannot be filtered in SQL)
+# ("Ports of the running server" and "The default port" need a server:
+# tests in src/server/tests.zig)
 
 # Scenario: No listener
-onlyif server
 query TT
 SHOW flight_port
 ----
 flight_port NULL
 
+query TT
+SHOW listen
+----
+listen NULL
+
+query ?
+SELECT current_setting('flight_port') IS NULL AS a
+----
+true
+
+query ?
+SELECT current_setting('listen') IS NULL AS a
+----
+true
+
+# Scenario: Listed in SHOW ALL
+query T
+SELECT name FROM information_schema.settings WHERE name IN ('flight_port', 'listen') ORDER BY name
+----
+flight_port
+listen
+
 # Scenario: Read-only
-onlyif server
 statement error Error \[binding\]: .*flight_port.*read-only.*--listen
 SET flight_port = 6000
 
-onlyif server
 statement error Error \[binding\]: .*flight_port.*read-only.*--listen
 SET GLOBAL flight_port = 6000
 
-onlyif server
+statement error Error \[binding\]: .*listen.*read-only.*--listen
+RESET listen
+
+statement error Error \[binding\]: .*listen.*read-only.*--listen
+SET GLOBAL listen = 'flight=0'
+
+statement error Error \[binding\]: .*listen.*read-only.*--listen
+RESET GLOBAL listen
+
 query TT
 SHOW flight_port
 ----
 flight_port NULL
+
+query TT
+SHOW listen
+----
+listen NULL

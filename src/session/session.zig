@@ -21,6 +21,7 @@ const AccountingAllocator = @import("accounting.zig").AccountingAllocator;
 const Extensions = @import("extensions.zig").Extensions;
 pub const settings = @import("settings.zig");
 pub const config = @import("config.zig");
+pub const listen = @import("listen.zig");
 const transaction_mod = @import("transaction.zig");
 const Transaction = transaction_mod.Transaction;
 const Part = transaction_mod.Part;
@@ -72,6 +73,12 @@ pub const Database = struct {
     config_source: settings.Source = .default,
     /// The data directory the config file names (absolute), owned.
     config_data_dir: ?[]u8 = null,
+    /// The listener list the config file names (key `listen`).
+    config_listen: ?listen.Listen = null,
+    /// Set by `scratchdb serve` once it listens (design D10 of
+    /// flight-sql-server); its `listen` text is owned. Read by the
+    /// settings `flight_port` and `listen`, and `LOAD` refuses to run.
+    serving: ?settings.Serving = null,
     /// The copies `globals.temp_directory` and `file.temp_directory`
     /// point to.
     globals_temp_directory: ?[]u8 = null,
@@ -343,6 +350,7 @@ pub const Database = struct {
         const owned_path = try gpa.dupe(u8, loaded.path);
         errdefer gpa.free(owned_path);
         db.config_data_dir = if (loaded.data_dir) |dir| try gpa.dupe(u8, dir) else null;
+        db.config_listen = loaded.listen;
         db.config_path = owned_path;
         db.config_source = origin.source();
         var values = loaded.values;
@@ -352,9 +360,19 @@ pub const Database = struct {
         db.applyMemoryLimit();
     }
 
+    /// Marks the database as held by `scratchdb serve`, listening as `l`
+    /// with the Flight SQL listener bound to `flight_port` (design D10 of
+    /// flight-sql-server).
+    pub fn startServing(db: *Database, l: listen.Listen, source: settings.Source, flight_port: ?u16) error{OutOfMemory}!void {
+        const gpa = db.allocator();
+        const text = try listen.normal(gpa, l);
+        if (db.serving) |old| gpa.free(old.listen);
+        db.serving = .{ .listen = text, .flight_port = flight_port, .source = source };
+    }
+
     /// The settings as a session sees them.
     fn view(db: *const Database, own: *const settings.Settings) settings.View {
-        return .{ .own = own, .globals = &db.globals, .file = &db.file, .defaults = &db.defaults, .data_dir = db.dataDir(), .data_dir_source = db.data_dir_source, .config_file = db.config_path, .config_source = db.config_source };
+        return .{ .own = own, .globals = &db.globals, .file = &db.file, .defaults = &db.defaults, .data_dir = db.dataDir(), .data_dir_source = db.data_dir_source, .config_file = db.config_path, .config_source = db.config_source, .serving = db.serving };
     }
 
     /// `SET GLOBAL` or `RESET GLOBAL`: saved first with a data directory
@@ -405,6 +423,7 @@ pub const Database = struct {
         db.brotli.deinit();
         if (db.config_path) |p| gpa.free(p);
         if (db.config_data_dir) |p| gpa.free(p);
+        if (db.serving) |sv| gpa.free(sv.listen);
         if (db.globals_temp_directory) |p| gpa.free(p);
         if (db.file_temp_directory) |p| gpa.free(p);
         db.* = undefined;
@@ -730,7 +749,12 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
         .transaction => |t| return transactionStatement(s, t, d),
         // Not part of transactions (design D8 of transactions); a result
         // without columns and rows.
-        .load => |l| return db.extensions.load(gpa, io, l.path, d),
+        .load => |l| {
+            // Before the file is touched (server spec, "Extensions are not
+            // loaded by the server"; design D11 of flight-sql-server).
+            if (db.serving != null) return d.failHint(.binding, "LOAD is not allowed on the server (scratchdb serve)", .{}, "extensions can be loaded only in the CLI until allow_extension_loading exists", .{});
+            return db.extensions.load(gpa, io, l.path, d);
+        },
         .checkpoint => |c| return db.checkpoint(c, d),
         .attach => |at| return db.attach(at, d),
         .detach => |dt| return db.detach(dt, d),
@@ -3114,6 +3138,32 @@ test "The data directory's file; data_dir relative to a named file" {
     try testing.expectError(error.Sql, db.loadConfig(try c.path("none.toml"), .command_line, &d));
     try testing.expectEqual(Category.io, d.category);
     try testing.expect(std.mem.indexOf(u8, d.message, "none.toml") != null);
+}
+
+test "The listener list of the config file, and a database that serves" {
+    var c = ConfigDir.init();
+    defer c.deinit();
+    {
+        var db = Database.init(testing.allocator, testing.io, .{});
+        defer db.deinit();
+        try loadConfigOk(&db, try c.write("l.toml", "listen = \"flight=0\"\n"), .command_line);
+        try testing.expectEqual(@as(?u16, 0), db.config_listen.?.flight);
+        // Serving: the bootstrap settings show it, and LOAD is refused
+        // before the file is touched (server spec, "Extensions are not
+        // loaded by the server").
+        try db.startServing(db.config_listen.?, .config_file, 41234);
+        var s = db.session();
+        defer s.deinit();
+        try expectText(&s, "SELECT current_setting('flight_port')", "41234");
+        try expectText(&s, "SELECT current_setting('listen')", "flight=127.0.0.1:0");
+        try expectText(&s, "SELECT source FROM information_schema.settings WHERE name = 'listen'", "config file");
+        try expectFailure(&s, "LOAD '/does/not/exist.sdbx'", .binding, "LOAD is not allowed on the server");
+        try expectText(&s, "SELECT 1", "1");
+    }
+    try c.expectFailure("listen = \"pg=5433\"\n", .binding, &.{ "v.toml:1:", "pg" }, "the only protocol is flight");
+    try c.expectFailure("\nlisten = \"flight=0.0.0.0:1\"\n", .binding, &.{ "v.toml:2:", "127.0.0.1" }, null);
+    try c.expectFailure("listen = 5\n", .binding, &.{ "v.toml:1:", "listen takes a string" }, null);
+    try c.expectFailure("flight_port = \"6000\"\n", .binding, &.{ "v.toml:1:", "flight_port cannot be set" }, null);
 }
 
 test "Unknown keys, invalid values and syntax in the config file" {

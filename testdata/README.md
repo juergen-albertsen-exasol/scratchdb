@@ -225,3 +225,16 @@ and Linux distributions ship):
 | `UTC`, `Europe/Berlin`, `America/New_York`, `Asia/Kolkata` | copies of the system's `/usr/share/zoneinfo` files (tz database, public domain) |
 | `Test/Slim` | `zoneinfo-src/test.zi` compiled by `zic -b slim`: a Berlin-like zone whose transitions end in 1996, so later instants need the footer's POSIX rule |
 | `Test/NoFooter` | the same zone compiled by `zic -b fat`, cut to its 32-bit block and marked version 1: no 64-bit data, no footer |
+
+## Arrow IPC streams and Flight messages
+
+Written by `arrow_fixtures` in `scripts/fixtures.py` (pyarrow) for the unit
+tests of `src/wire/` (the Arrow IPC reader and the Flight protobuf
+decoders), embedded through `unit_fixtures` in `build.zig`:
+
+| File | What |
+|---|---|
+| `arrow/scalars.arrows` | an IPC stream of one batch with every scalar type of the flight-sql spec's table (`null`, `bool`, `int8` to `int64`, `float`/`double`, `decimal128(5,2)`, `utf8`, `binary`, `date32`, `time64[us]`, `timestamp[us]` with and without the zone `Europe/Berlin`, `month_day_nano`, `arrow.uuid`): a row of values (`true`, `-1`, `300`, `2`, `1`, `0.5`, `1.5`, `1.25`, `x`, `00 ff`, 2024-01-02, 01:02:03.5, 2024-01-02 03:04:05, (1, 2, 3000000000), `00112233-4455-6677-8899-aabbccddeeff`) and a row of NULLs |
+| `arrow/nested.arrows` | two batches (2 rows, 1 row) of `list<utf8>`, `fixed_size_list<int32>[2]`, `struct<k: int64, v: utf8>` and `map<utf8, int64>`, with NULL rows, NULL elements and empty lists |
+| `arrow/sql_info.arrows` | the shape of a `GetSqlInfo` result: `info_name: uint32` and the dense union Flight SQL fixes, holding a string, a bool and an `int32_bitmask` value |
+| `flight/flight_info.bin`, `descriptor.bin`, `ticket.bin`, `action.bin` | protobuf bytes of a `FlightInfo` (schema `id int64, name utf8`, a command descriptor, one endpoint with the ticket `t0000000000000001`, 2 records, -1 bytes), that `FlightDescriptor`, that `Ticket` and the `Action` `CloseSession`, as pyarrow's Flight serializes them |
