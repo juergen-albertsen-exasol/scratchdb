@@ -1241,7 +1241,8 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 16.2 | Concurrent queries, streamed results | statements run outside the database lock on their snapshot; `DoGet` sends batches as the pipeline produces them (a sink in `server` instead of the collected `Result`) |
+| 16.2.1 | Concurrent queries | queries run outside the database lock on their snapshot (`Session.execute`); checkpoints wait for them |
+| 16.2.2 | Streamed results | `DoGet` sends batches as the pipeline produces them (a sink in `server` instead of the collected `Result`) |
 | 16.3 | Updates and prepared statements | `DoPut` and the prepared statement actions in `flight_sql.zig`; parameters bound through `plan` |
 | 16.4 | Flight SQL metadata | the metadata commands in `flight_sql.zig`, answered from `information_schema` |
 | 16.5 | Bulk ingest | `DoPut` of `CommandStatementIngest`: Arrow batches (the IPC reader in `wire`) into the insert sink |

@@ -9,7 +9,7 @@ errors as gRPC status with the CLI's text. This spec covers what step
 16.1 serves (handshake, statement queries, server information, closing a
 session); prepared statements and updates, metadata and bulk ingest are
 still in `openspec/reference/flight-sql/` and follow with steps 16.3 to
-16.5, streamed results and concurrent queries with step 16.2.
+16.5, streamed results with step 16.2.2.
 ## Requirements
 ### Requirement: Flight SQL over gRPC
 The server SHALL speak Arrow Flight SQL: the gRPC service
@@ -160,7 +160,7 @@ single `count` column. A statement that fails SHALL fail
 `GetFlightInfo` (see "Errors as gRPC status") and give no ticket. This
 deviates from the reference, where a query runs when its ticket is
 redeemed: results are collected before they are sent (decided
-2026-12-14; step 16.2 runs queries while sending).
+2026-12-14; step 16.2.2 runs queries while sending).
 
 A ticket SHALL be redeemable once, and only with the token of the
 session that created it. Otherwise `DoGet` SHALL fail with `NOT_FOUND`.
