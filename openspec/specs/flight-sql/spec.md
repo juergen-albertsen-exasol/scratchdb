@@ -8,7 +8,7 @@ statement queries and receive the results as Arrow batches, and see
 errors as gRPC status with the CLI's text. This spec covers what step
 16.1 serves (handshake, statement queries, server information, closing a
 session); prepared statements and updates, metadata and bulk ingest are
-still in `openspec/reference/flight-sql/` and follow with steps 16.3 to
+still in `openspec/reference/flight-sql/` and follow with steps 16.3.2 to
 16.5, streamed results with step 16.2.2.
 ## Requirements
 ### Requirement: Flight SQL over gRPC
@@ -398,8 +398,8 @@ command (`<command> is not supported`):
   `EndSavepoint`;
 - `CancelQuery` and `CancelFlightInfo`;
 - until the steps that bring them: `DoPut` (statement updates and
-  prepared statements, step 16.3; ingest, step 16.5), the prepared
-  statement actions (step 16.3) and the metadata commands
+  prepared statements, step 16.3.2; ingest, step 16.5), the prepared
+  statement actions (step 16.3.2) and the metadata commands
   (`CommandGetCatalogs`, `CommandGetDbSchemas`, `CommandGetTables`,
   `CommandGetTableTypes`, `CommandGetXdbcTypeInfo`, the key commands;
   step 16.4);
@@ -435,7 +435,7 @@ with user `scratchdb` and the server password and SHALL:
 - see errors with the `Error [<category>]:` message.
 
 Parameters, update counts and the Flight SQL JDBC driver (which prepares
-every statement) follow with step 16.3, metadata with step 16.4, ingest
+every statement) follow with step 16.3.2, metadata with step 16.4, ingest
 with step 16.5.
 
 #### Scenario: ADBC from Python

@@ -1273,7 +1273,8 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 16.3 | Updates and prepared statements | `DoPut` and the prepared statement actions in `flight_sql.zig`; parameters bound through `plan` |
+| 16.3.1 | Statement parameters | parameter tokens in `sql`, typed by `plan`'s binder; `PREPARE`/`EXECUTE`/`DEALLOCATE` run by `session`, which keeps a session's prepared statements |
+| 16.3.2 | Flight SQL updates and prepared statements | `DoPut` and the prepared statement actions in `flight_sql.zig`, over the session's prepared statements; parameter values from Arrow batches (the IPC reader in `wire`) |
 | 16.4 | Flight SQL metadata | the metadata commands in `flight_sql.zig`, answered from `information_schema` |
 | 16.5 | Bulk ingest | `DoPut` of `CommandStatementIngest`: Arrow batches (the IPC reader in `wire`) into the insert sink |
 | 16.6 | CLI client mode | `cli` connects through `wire`'s HTTP/2 client and gRPC calls |

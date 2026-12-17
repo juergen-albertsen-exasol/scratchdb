@@ -328,7 +328,7 @@ JDK (`brew install openjdk`), plus network access to fetch ADBC, pyarrow and
 the Flight SQL JDBC jar. `scripts/writers.py` (run by hand, see
 "Fixtures" below) needs `uv`, a JDK and network access too. `zig build
 compat` runs ADBC against `scratchdb serve --memory`; its JDBC part is
-skipped until step 16.3 brings prepared statements (`COMPAT_JDBC=1`
+skipped until step 16.3.2 brings prepared statements (`COMPAT_JDBC=1`
 runs it anyway).
 
 Every task is a `zig build` step, defined in `build.zig`; `zig build -l`

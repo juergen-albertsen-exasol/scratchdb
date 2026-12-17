@@ -2,7 +2,7 @@
 
 Step 16.1 serves statement queries without parameters. The scenarios of
 later steps are kept below as functions that are not called yet:
-parameters and update counts (step 16.3), "ADBC metadata" (step 16.4),
+parameters and update counts (step 16.3.2), "ADBC metadata" (step 16.4),
 "ADBC ingest" (step 16.5); each step calls its own again.
 
 Run by scripts/compat.sh: python adbc_test.py <port> <password>
@@ -63,7 +63,7 @@ def statement_queries(conn):
 
 
 def parameters(conn):
-    """Parameters and update counts (step 16.3)."""
+    """Parameters and update counts (step 16.3.2)."""
     with conn.cursor() as cur:
         cur.execute("INSERT INTO p VALUES (?, ?)", (2, "bob"))
         assert cur.rowcount == 1, cur.rowcount
@@ -130,7 +130,7 @@ with flight_sql.connect(
     db_kwargs={"username": "scratchdb", "password": password},
 ) as conn:
     statement_queries(conn)
-    # Not yet: parameters(conn) (step 16.3), metadata(conn) (step 16.4),
+    # Not yet: parameters(conn) (step 16.3.2), metadata(conn) (step 16.4),
     # ingest(conn) (step 16.5).
 
 print("adbc: ok")
