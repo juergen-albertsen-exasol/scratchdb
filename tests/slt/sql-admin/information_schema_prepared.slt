@@ -1,0 +1,21 @@
+# spec: openspec/specs/sql-admin/spec.md — information_schema
+
+# Scenario: Prepared statements are listed
+statement ok
+PREPARE by_id AS SELECT $1 + 1 AS a
+
+query TT
+SELECT name, statement FROM information_schema.prepared_statements
+----
+by_id SELECT $1 + 1 AS a
+
+query TITT
+SELECT statement_name, ordinal_position, parameter_name, data_type FROM information_schema.prepared_statement_parameters
+----
+by_id 1 $1 BIGINT
+
+query T
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'information_schema' AND table_name LIKE 'prepared%' ORDER BY 1
+----
+prepared_statement_parameters
+prepared_statements

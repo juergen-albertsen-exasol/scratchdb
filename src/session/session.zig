@@ -41,6 +41,7 @@ const catalog = exec.catalog;
 const Vector = exec.vector.Vector;
 pub const Batch = exec.vector.Batch;
 pub const Column = plan.bound.Column;
+const SqlType = types.SqlType;
 pub const Value = types.Value;
 pub const Category = types.Category;
 pub const Zone = types.Zone;
@@ -743,6 +744,9 @@ pub const Session = struct {
     settings: settings.Settings,
     /// The open transaction (`BEGIN`), if any.
     transaction: ?*Transaction = null,
+    /// The session's prepared statements (design D4 of
+    /// statement-parameters), in the order they were prepared.
+    prepared: std.ArrayList(*Prepared) = .empty,
 
     /// The zone the session uses: its own, else the database's.
     pub fn timeZone(s: *const Session) Zone {
@@ -755,6 +759,8 @@ pub const Session = struct {
         db.lock.lockUncancelable(db.io);
         if (s.transaction) |tx| tx.rollback();
         db.lock.unlock(db.io);
+        for (s.prepared.items) |p| p.destroy();
+        s.prepared.deinit(db.allocator());
         _ = db.sessions.fetchSub(1, .monotonic);
         s.* = undefined;
     }
@@ -766,7 +772,7 @@ pub const Session = struct {
     pub fn execute(s: *Session, text: []const u8) error{OutOfMemory}!Outcome {
         var statement_arena = std.heap.ArenaAllocator.init(s.db.allocator());
         defer statement_arena.deinit();
-        return s.run(text, &statement_arena, null);
+        return s.run(text, &statement_arena, null, .statement);
     }
 
     /// Like `execute`, except that a query (`SELECT`, `VALUES`, `WITH`, a
@@ -785,7 +791,7 @@ pub const Session = struct {
             gpa.destroy(q);
             return err;
         };
-        var outcome = s.run(own_text, &q.arena, q) catch |err| {
+        var outcome = s.run(own_text, &q.arena, q, .statement) catch |err| {
             q.arena.deinit();
             gpa.destroy(q);
             return err;
@@ -803,7 +809,33 @@ pub const Session = struct {
         };
     }
 
-    fn run(s: *Session, text: []const u8, statement_arena: *std.heap.ArenaAllocator, pending: ?*Query) error{OutOfMemory}!Outcome {
+    /// Prepares one statement, which may hold parameters, without a name
+    /// and without keeping it (design D7 of statement-parameters): its
+    /// parameter types and result columns. Free a prepared one with
+    /// `Prepared.destroy`.
+    pub fn prepare(s: *Session, text: []const u8) error{OutOfMemory}!PrepareOutcome {
+        var statement_arena = std.heap.ArenaAllocator.init(s.db.allocator());
+        defer statement_arena.deinit();
+        switch (try s.run(text, &statement_arena, null, .anonymous)) {
+            .failure => |f| return .{ .failure = f },
+            .result => |r| {
+                var result = r;
+                result.deinit();
+                // The anonymous one is the last.
+                return .{ .prepared = s.prepared.pop().? };
+            },
+        }
+    }
+
+    /// The prepared statement `name`, matched ASCII case-insensitively.
+    fn findPrepared(s: *const Session, name: []const u8) ?usize {
+        for (s.prepared.items, 0..) |p, i| {
+            if (std.ascii.eqlIgnoreCase(p.name, name)) return i;
+        }
+        return null;
+    }
+
+    fn run(s: *Session, text: []const u8, statement_arena: *std.heap.ArenaAllocator, pending: ?*Query, mode: RunMode) error{OutOfMemory}!Outcome {
         const db = s.db;
         db.lock.lockUncancelable(db.io);
         defer db.lock.unlock(db.io);
@@ -819,7 +851,7 @@ pub const Session = struct {
         // runs; an out-of-memory failure beside them is taken for the
         // limit's (design D4 of concurrent-queries).
         const refusals = db.accounting.refusals.load(.monotonic);
-        runStatement(s, a, text, &d, &result, pending) catch |err| switch (err) {
+        runStatement(s, a, text, &d, &result, pending, mode) catch |err| switch (err) {
             error.Sql => return fail(gpa, d.category, d.message, d.hint) catch |e| {
                 if (limitedSince(&db.accounting, refusals)) return limitFailure(gpa);
                 return e;
@@ -833,6 +865,35 @@ pub const Session = struct {
         ok = true;
         return .{ .result = result };
     }
+};
+
+/// How `Session.run` reads its text: as a statement, or as a statement
+/// to prepare without a name (`Session.prepare`).
+const RunMode = enum { statement, anonymous };
+
+/// A prepared statement (design D4 of statement-parameters): everything
+/// in its own arena.
+pub const Prepared = struct {
+    arena: std.heap.ArenaAllocator,
+    /// As written; empty for one `Session.prepare` made.
+    name: []const u8,
+    /// The statement's text.
+    text: []const u8,
+    /// One per parameter.
+    types: []const SqlType,
+    /// A query's result columns; null for other statements.
+    columns: ?[]const Column,
+
+    pub fn destroy(p: *Prepared) void {
+        var arena = p.arena;
+        arena.deinit();
+    }
+};
+
+/// What `Session.prepare` gives.
+pub const PrepareOutcome = union(enum) {
+    prepared: *Prepared,
+    failure: Failure,
 };
 
 /// What `Session.open` gives.
@@ -1011,16 +1072,29 @@ fn fail(gpa: std.mem.Allocator, category: Category, message: []const u8, hint: ?
 
 /// With `pending`, a query is bound into it instead of running (design D2
 /// of streamed-results).
-fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.Diagnostic, result: *Result, pending: ?*Query) error{ Sql, OutOfMemory }!void {
+fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.Diagnostic, result: *Result, pending: ?*Query, mode: RunMode) error{ Sql, OutOfMemory }!void {
     const db = s.db;
-    const gpa = db.allocator();
-    const io = db.io;
     var failure: sql.parser.Failure = .{};
     // Parsed beyond the memory limit (its memory is bounded by the text),
     // so that `SET GLOBAL memory_limit` can raise a limit that is used up
     // (design D7 of memory-limit).
     const limit = db.accounting.suspendLimit();
-    const parsed = sql.parser.parse(a, text, &failure);
+    const parsed: sql.parser.Error!sql.ast.Statement = switch (mode) {
+        .statement => sql.parser.parse(a, text, &failure),
+        // A statement to prepare under no name (design D7 of
+        // statement-parameters).
+        .anonymous => if (sql.parser.parsePrepared(a, text, &failure)) |pp| blk: {
+            const inner = try a.create(sql.ast.Statement);
+            inner.* = pp.statement;
+            break :blk .{ .prepare = .{
+                .name = .{ .value = "", .quoted = true, .span = .{ .start = 0, .end = 0 } },
+                .types = &.{},
+                .statement = inner,
+                .statement_span = .{ .start = 0, .end = @intCast(text.len) },
+                .parameters = pp.parameters,
+            } };
+        } else |err| err,
+    };
     db.accounting.resumeLimit(limit);
     const statement = parsed catch |err| switch (err) {
         error.SyntaxError => return if (failure.hint) |h|
@@ -1029,7 +1103,20 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
             d.fail(.syntax, "{s}", .{failure.message}),
         error.OutOfMemory => return error.OutOfMemory,
     };
+    return runParsed(s, a, text, statement, null, d, result, pending);
+}
+
+/// Runs a parsed statement; `params` are the parameters of a prepared
+/// statement `EXECUTE` runs (design D6 of statement-parameters).
+fn runParsed(s: *Session, a: std.mem.Allocator, text: []const u8, statement: sql.ast.Statement, params: ?*plan.binder.Env.Parameters, d: *types.Diagnostic, result: *Result, pending: ?*Query) error{ Sql, OutOfMemory }!void {
+    const db = s.db;
+    const gpa = db.allocator();
+    const io = db.io;
     switch (statement) {
+        // The session's, not the catalog's (design D4 of
+        // statement-parameters).
+        .deallocate => |da| return deallocate(s, da, d),
+        .execute => |ex| return executePrepared(s, a, text, ex, d, result, pending),
         .transaction => |t| return transactionStatement(s, t, d),
         // Not part of transactions (design D8 of transactions); a result
         // without columns and rows.
@@ -1066,7 +1153,7 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
     defer if (own and !(pending != null and pending.?.bound)) tx.rollback();
     // A failed statement undoes only itself.
     const mark = try tx.mark();
-    runInTransaction(s, tx, a, text, statement, d, result, pending) catch |err| {
+    runInTransaction(s, tx, a, text, statement, params, d, result, pending) catch |err| {
         tx.restore(mark);
         return err;
     };
@@ -1113,7 +1200,7 @@ fn transactionStatement(s: *Session, t: sql.ast.Transaction, d: *types.Diagnosti
 }
 
 /// Runs a statement that reads or changes the catalog in `tx`.
-fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: []const u8, statement: sql.ast.Statement, d: *types.Diagnostic, result: *Result, pending: ?*Query) error{ Sql, OutOfMemory }!void {
+fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: []const u8, statement: sql.ast.Statement, params: ?*plan.binder.Env.Parameters, d: *types.Diagnostic, result: *Result, pending: ?*Query) error{ Sql, OutOfMemory }!void {
     const db = s.db;
     const gpa = db.allocator();
     const io = db.io;
@@ -1129,7 +1216,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
     }
     // The tables the statement reads, held until it ends (design D2 of
     // in-memory-tables), also after a failure.
-    var held: Held = .{ .gpa = gpa, .db = db, .tx = tx, .arena = a, .own = &s.settings };
+    var held: Held = .{ .gpa = gpa, .db = db, .tx = tx, .arena = a, .own = &s.settings, .prepared = s.prepared.items };
     defer if (!(pending != null and pending.?.bound)) held.release();
     // The transaction's start and the session's zone (design D5 of
     // time-zones, D7 of transactions): one instant and one zone for every
@@ -1146,6 +1233,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         .tables = .{ .ctx = &held, .find = Held.find },
         .version = build_options.version,
         .memory = .{ .ctx = db, .read = Database.readMemory, .cache = Database.cacheRows, .cache_stats = Database.cacheStats },
+        .parameters = params,
     };
     held.env = &env;
     const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.timeZone(), .zones = &db.zones, .brotli = &db.brotli, .spill = try spillOf(db, a, &s.settings), .cache = db.cacheFor(), .threads = db.view(&s.settings).threads(), .morsel_rows = db.morsel_rows, .gauge = db.gauge() };
@@ -1173,6 +1261,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         },
         .copy => |c| return countResult(result, try copyTo(db, a, gpa, env, exec_env, text, c, d)),
         .describe => |ds| return describe(a, env, text, ds, d, result),
+        .prepare => |pr| return prepareStatement(s, a, env, text, pr, d),
         else => {},
     }
     const p = try plan.binder.bind(a, env, text, statement, d);
@@ -1219,7 +1308,104 @@ fn showList(s: *Session, tx: *Transaction, a: std.mem.Allocator, kind: sql.ast.S
         error.SyntaxError => return d.fail(.internal, "SHOW {s}: {s}", .{ @tagName(kind), failure.message }),
         error.OutOfMemory => return error.OutOfMemory,
     };
-    return runInTransaction(s, tx, a, query_text, statement, d, result, pending);
+    return runInTransaction(s, tx, a, query_text, statement, null, d, result, pending);
+}
+
+/// `PREPARE` (design D4, D5 of statement-parameters): the statement bound
+/// once to fix its parameters' types, then once more with them fixed for
+/// its result columns; kept in the session.
+fn prepareStatement(s: *Session, a: std.mem.Allocator, env_in: plan.binder.Env, text: []const u8, pr: sql.ast.Prepare, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    if (pr.name.value.len > 0 and s.findPrepared(pr.name.value) != null) {
+        return d.failHint(.binding, "prepared statement {f} already exists", .{quoted(pr.name.value)}, "DEALLOCATE {s} first", .{pr.name.value});
+    }
+    const slots = try a.alloc(?SqlType, pr.parameters);
+    @memset(slots, null);
+    for (pr.types, 0..) |tn, i| slots[i] = try plan.binder.bindTypeName(a, env_in, text, tn, d);
+    var params: plan.binder.Env.Parameters = .{ .types = slots };
+    var env = env_in;
+    env.parameters = &params;
+    _ = try bindPrepared(a, env, text, pr.statement.*, d);
+    for (slots) |*t| {
+        if (t.* == null) t.* = .varchar;
+    }
+    const columns = try bindPrepared(a, env, text, pr.statement.*, d);
+
+    const gpa = s.db.allocator();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const pa = arena.allocator();
+    const types_out = try pa.alloc(SqlType, slots.len);
+    for (types_out, slots) |*o, t| o.* = t.?;
+    const columns_out: ?[]const Column = if (columns) |cs| blk: {
+        const out = try pa.alloc(Column, cs.len);
+        for (out, cs) |*o, c| o.* = .{ .name = try pa.dupe(u8, c.name), .type = c.type };
+        break :blk out;
+    } else null;
+    const p = try pa.create(Prepared);
+    p.* = .{
+        .arena = undefined,
+        .name = try pa.dupe(u8, pr.name.value),
+        .text = try pa.dupe(u8, text[pr.statement_span.start..pr.statement_span.end]),
+        .types = types_out,
+        .columns = columns_out,
+    };
+    try s.prepared.ensureUnusedCapacity(gpa, 1);
+    p.arena = arena;
+    s.prepared.appendAssumeCapacity(p);
+}
+
+/// Binds a statement that `PREPARE` keeps, if it is one that binds: a
+/// query's result columns, null for any other statement.
+fn bindPrepared(a: std.mem.Allocator, env: plan.binder.Env, text: []const u8, statement: sql.ast.Statement, d: *types.Diagnostic) error{ Sql, OutOfMemory }!?[]const Column {
+    switch (statement) {
+        .query => {
+            const p = try plan.binder.bind(a, env, text, statement, d);
+            return p.query.columns;
+        },
+        .insert => |ins| _ = try plan.binder.bindInsert(a, env, text, ins, d),
+        .update => |up| _ = try plan.binder.bindUpdate(a, env, text, up, d),
+        .delete => |del| _ = try plan.binder.bindDelete(a, env, text, del, d),
+        .merge => |m| _ = try plan.binder.bindMerge(a, env, text, m, d),
+        else => {},
+    }
+    return null;
+}
+
+/// `EXECUTE` (design D6 of statement-parameters): the prepared statement
+/// parsed again and run in its place with the values bound.
+fn executePrepared(s: *Session, a: std.mem.Allocator, text: []const u8, ex: sql.ast.Execute, d: *types.Diagnostic, result: *Result, pending: ?*Query) error{ Sql, OutOfMemory }!void {
+    const i = s.findPrepared(ex.name.value) orelse
+        return d.failHint(.binding, "prepared statement {f} does not exist", .{quoted(ex.name.value)}, "PREPARE {s} AS <statement> first", .{ex.name.value});
+    const p = s.prepared.items[i];
+    if (ex.values.len != p.types.len) {
+        return d.fail(.binding, "prepared statement {f} takes {d} parameter{s}, but {d} value{s} given", .{ quoted(p.name), p.types.len, if (p.types.len == 1) "" else "s", ex.values.len, if (ex.values.len == 1) " was" else "s were" });
+    }
+    // The binder's text holds both the values and the statement, which
+    // is parsed from a copy that starts with spaces as long as the rest,
+    // so that spans point into the combined text.
+    const combined = try std.mem.concat(a, u8, &.{ text, "\n", p.text });
+    const padded = try a.dupe(u8, combined);
+    @memset(padded[0 .. text.len + 1], ' ');
+    var failure: sql.parser.Failure = .{};
+    const parsed = sql.parser.parsePrepared(a, padded, &failure) catch |err| switch (err) {
+        error.SyntaxError => return d.fail(.internal, "prepared statement {f} does not parse: {s}", .{ quoted(p.name), failure.message }),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    const slots = try a.alloc(?SqlType, p.types.len);
+    for (slots, p.types) |*o, t| o.* = t;
+    var params: plan.binder.Env.Parameters = .{ .types = slots, .values = ex.values };
+    return runParsed(s, a, combined, parsed.statement, &params, d, result, pending);
+}
+
+/// `DEALLOCATE` (design D4 of statement-parameters).
+fn deallocate(s: *Session, da: sql.ast.Deallocate, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    const n = da.name orelse {
+        for (s.prepared.items) |p| p.destroy();
+        s.prepared.clearRetainingCapacity();
+        return;
+    };
+    const i = s.findPrepared(n.value) orelse return d.fail(.binding, "prepared statement {f} does not exist", .{quoted(n.value)});
+    s.prepared.orderedRemove(i).destroy();
 }
 
 /// `DESCRIBE` (design D6 of introspection): the query bound, one row per
@@ -1320,6 +1506,9 @@ const Held = struct {
     arena: std.mem.Allocator,
     /// The session's own settings, for `information_schema.settings`.
     own: *const settings.Settings,
+    /// The session's prepared statements, for `information_schema`
+    /// (design D8 of statement-parameters).
+    prepared: []const *Prepared = &.{},
     tables: std.ArrayList(catalog.TableEntry) = .empty,
     /// The statement's binder environment, for binding views while
     /// `information_schema.columns` is built (design D3 of introspection).
@@ -1378,7 +1567,9 @@ const Held = struct {
             const p = try catalogPart(h.db, h.tx, c.name) orelse continue;
             try list.append(h.arena, .{ .name = c.name, .data_dir = if (c.directory) |dir| dir.path else null, .snapshot = p.work });
         }
-        return .{ .catalogs = list.items, .functions = &h.db.extensions.registry, .settings = h.db.view(h.own), .ctx = h, .view_columns = viewColumns };
+        const prepared = try h.arena.alloc(introspection.PreparedStatement, h.prepared.len);
+        for (prepared, h.prepared) |*o, p| o.* = .{ .name = p.name, .statement = p.text, .types = p.types };
+        return .{ .catalogs = list.items, .functions = &h.db.extensions.registry, .settings = h.db.view(h.own), .prepared = prepared, .ctx = h, .view_columns = viewColumns };
     }
 
     /// A view's columns, by binding `SELECT * FROM` it; null when it does
@@ -1923,6 +2114,62 @@ fn expectColumns(s: *Session, text: []const u8, expected: []const u8) !void {
             try testing.expectEqualStrings(expected, try columnSummary(arena.allocator(), r));
         },
     }
+}
+
+test "Session.prepare: parameter types and result columns, nothing kept (design D7 of statement-parameters)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    try expectOk(&s, "CREATE TABLE p (id INTEGER, name VARCHAR)");
+
+    {
+        const outcome = try s.prepare("SELECT name, id + ? AS n FROM p WHERE id = ?");
+        const p = outcome.prepared;
+        defer p.destroy();
+        try testing.expectEqual(2, p.types.len);
+        // Next to an INTEGER column: INTEGER (the sum is BIGINT).
+        try testing.expect(p.types[0].eql(.integer));
+        try testing.expect(p.types[1].eql(.integer));
+        const columns = p.columns.?;
+        try testing.expectEqual(2, columns.len);
+        try testing.expectEqualStrings("name", columns[0].name);
+        try testing.expect(columns[0].type.eql(.varchar));
+        try testing.expectEqualStrings("n", columns[1].name);
+        try testing.expect(columns[1].type.eql(.bigint));
+    }
+    {
+        const outcome = try s.prepare("INSERT INTO p VALUES ($1, $2)");
+        const p = outcome.prepared;
+        defer p.destroy();
+        try testing.expect(p.types[0].eql(.integer));
+        try testing.expect(p.types[1].eql(.varchar));
+        try testing.expect(p.columns == null);
+    }
+    {
+        // A statement without parameters, not bound.
+        const outcome = try s.prepare("CREATE TABLE q (a INTEGER)");
+        const p = outcome.prepared;
+        defer p.destroy();
+        try testing.expectEqual(0, p.types.len);
+    }
+    {
+        var outcome: PrepareOutcome = try s.prepare("SELECT nope + $1");
+        defer outcome.failure.deinit();
+        try testing.expectEqual(Category.binding, outcome.failure.category);
+    }
+    {
+        var outcome: PrepareOutcome = try s.prepare("PREPARE x AS SELECT 1");
+        defer outcome.failure.deinit();
+        try testing.expectEqual(Category.syntax, outcome.failure.category);
+    }
+    // Nothing is kept, and the statements PREPARE keeps are apart.
+    try testing.expectEqual(0, s.prepared.items.len);
+    try expectOk(&s, "PREPARE a AS SELECT 1");
+    const outcome = try s.prepare("SELECT 2");
+    outcome.prepared.destroy();
+    try testing.expectEqual(1, s.prepared.items.len);
+    try testing.expectEqualStrings("a", s.prepared.items[0].name);
 }
 
 test "results have named, typed columns and rows" {

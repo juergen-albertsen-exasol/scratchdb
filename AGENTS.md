@@ -259,7 +259,7 @@ missing from the layout or from the module table in `ARCHITECTURE.md`,
 - **Capability names** are user-facing areas: `query-execution`,
   `parquet-reader`, `sql-admin`, `sql-types`, `cli-shell`, `catalog`, `table-storage`,
   `data-export`, `memory-management`, `mcp-server`, `server`, `flight-sql`,
-  `extensions`, `transactions`, `persistence`, …
+  `extensions`, `transactions`, `persistence`, `prepared-statements`, …
 - Useful commands: `openspec list`, `openspec list --specs`, `openspec show <item>`,
   `openspec view`, `openspec validate --all --strict`.
 
@@ -2107,6 +2107,31 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `Database.streams` (lock order: the database lock, `streams_lock`, a
    buffer's mutex), so a client that stops reading holds no checkpoint
    up. `next` returns the failure only after every chunk before it.
+
+38. Prepared statements (`prepared-statements`, change
+   `statement-parameters`): the tokenizer reads `?` and `$<digits>` as
+   `parameter` tokens, the parser numbers them (`?` from left to right;
+   `parameter_form` refuses mixing) into `ast.Expr.parameter` and keeps
+   the highest number. `parser.parse` refuses a statement with a
+   parameter unless it is `PREPARE`; `parsePrepared` (`EXECUTE`, and
+   interfaces) allows them in queries and DML only, as `PREPARE` does.
+   `PREPARE`, `EXECUTE` and `DEALLOCATE` are a statement's first word
+   only. `Session.prepared` holds `Prepared`s (name, text, types, a
+   query's columns, in an arena each); `DEALLOCATE` is run before any
+   transaction, `PREPARE` inside one (`prepareStatement`, after the
+   binder `Env` is made), `EXECUTE` by `executePrepared`, which parses the
+   kept text from `<spaces as long as the EXECUTE text and a newline><text>`
+   and runs it through `runParsed` with `Env.parameters` and the binder
+   text `<EXECUTE text>\n<text>`. Preparing binds twice: first with
+   unfixed parameters as untyped placeholders (`VARCHAR` constant `''`,
+   `bound.Expr.parameter` set), which `coerce` and `adaptTo` turn into a
+   typed NULL constant while fixing `Parameters.types` (`fixParameter`;
+   next to a decimal `DECIMAL(38,s)`), unfixed ones then `VARCHAR`;
+   second with all fixed, for the result columns. Executing, a
+   parameter binds its value once per binder (`Binder.parameter_values`)
+   through `constantExpr` and `parameterConversion` (a quoted literal as
+   one of the type, else assignment rules). `Session.prepare` runs the
+   same path under the name `""` (which no user can write) and pops it.
 
 Pitfalls:
 

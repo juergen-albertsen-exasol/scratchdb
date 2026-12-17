@@ -254,9 +254,14 @@ sequenceDiagram
   as written. The statement kinds are queries, `CREATE TABLE`, `INSERT`,
   `DELETE`, `UPDATE`, `DROP TABLE`, `CREATE VIEW`, `DROP VIEW`, `CREATE SCHEMA`, `DROP
   SCHEMA`, `COPY ... TO`, `LOAD`, `SET`, `SHOW` and `RESET` of a setting,
-  `SHOW TABLES`/`SCHEMAS`/`DATABASES`, `DESCRIBE`, and the
+  `SHOW TABLES`/`SCHEMAS`/`DATABASES`, `DESCRIBE`, the
   transaction statements (`BEGIN`, `COMMIT`, `ROLLBACK` and their
-  synonyms). Table and
+  synonyms), and `PREPARE`, `EXECUTE` and `DEALLOCATE`. Parameters
+  (`$1`, `?`) parse only inside a prepared statement; `EXECUTE` parses
+  the kept text again and runs it in its own place, with the values
+  bound as the parameters (the binder's `Env.parameters`), so every
+  statement kind runs as if written directly. Preparing binds the
+  statement to fix its parameters' types from their context. Table and
   view names take up to three parts (`catalog.schema.name`), column
   references up to four.
 - **Settings** (`src/session/settings.zig`): one table describes every
@@ -277,7 +282,8 @@ sequenceDiagram
 - **Introspection** (`src/session/introspection.zig`): a name in the
   schema `information_schema` resolves to a table built for the
   statement from the snapshots it sees (every catalog's schemas, tables,
-  views, columns, and the function names), as a `Version` of fresh
+  views, columns, and the function names) and from its session (settings,
+  prepared statements), as a `Version` of fresh
   segments that the binder gets like any table's (`TableInfo.system`
   refuses writes). The columns of views come from binding `SELECT * FROM`
   each view. `SHOW TABLES`, `SHOW SCHEMAS` and `SHOW DATABASES` run fixed
@@ -1273,8 +1279,7 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 16.3.1 | Statement parameters | parameter tokens in `sql`, typed by `plan`'s binder; `PREPARE`/`EXECUTE`/`DEALLOCATE` run by `session`, which keeps a session's prepared statements |
-| 16.3.2 | Flight SQL updates and prepared statements | `DoPut` and the prepared statement actions in `flight_sql.zig`, over the session's prepared statements; parameter values from Arrow batches (the IPC reader in `wire`) |
+| 16.3.2 | Flight SQL updates and prepared statements | `DoPut` and the prepared statement actions in `flight_sql.zig`, over `Session.prepare` and the session's prepared statements; parameter values from Arrow batches (the IPC reader in `wire`) |
 | 16.4 | Flight SQL metadata | the metadata commands in `flight_sql.zig`, answered from `information_schema` |
 | 16.5 | Bulk ingest | `DoPut` of `CommandStatementIngest`: Arrow batches (the IPC reader in `wire`) into the insert sink |
 | 16.6 | CLI client mode | `cli` connects through `wire`'s HTTP/2 client and gRPC calls |

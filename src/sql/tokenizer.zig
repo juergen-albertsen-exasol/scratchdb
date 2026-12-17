@@ -54,6 +54,9 @@ pub const Kind = enum {
     rbrace,
     /// `:=`: named arguments (`struct_pack(a := 1)`).
     colon_equals,
+    /// `?` or `$` followed by digits (`$12`): a statement parameter
+    /// (design D1 of statement-parameters).
+    parameter,
     eof,
 };
 
@@ -153,6 +156,11 @@ pub const Tokenizer = struct {
             ',' => .comma,
             ';' => .semicolon,
             ':' => if (t.eat(':')) .double_colon else if (t.eat('=')) .colon_equals else .colon,
+            '?' => .parameter,
+            '$' => if (t.pos < s.len and std.ascii.isDigit(s[t.pos])) blk: {
+                while (t.pos < s.len and std.ascii.isDigit(s[t.pos])) t.pos += 1;
+                break :blk .parameter;
+            } else return fail(failure, start, "unexpected character \"$\""),
             '{' => .lbrace,
             '}' => .rbrace,
             else => return fail(failure, start, "unexpected character"),
@@ -327,6 +335,14 @@ test "operators" {
     try expectKinds("x::INT", &.{ .identifier, .double_colon, .identifier });
 }
 
+test "parameters" {
+    try expectKinds("? $1 $12 ?? a=?", &.{ .parameter, .parameter, .parameter, .parameter, .parameter, .identifier, .eq, .parameter });
+    try expectKinds("'?' \"$1\" -- ? $1\n/* ? */", &.{ .string, .quoted_identifier });
+    var failure: Failure = .{};
+    var t = try Tokenizer.init("$123+1", &failure);
+    try testing.expectEqualStrings("$123", (try t.next(&failure)).text(t.source));
+}
+
 test "comments and whitespace" {
     try expectKinds("SELECT -- a comment; with semicolon\n 1 /* block\n comment */ + 2", &.{ .identifier, .integer, .plus, .integer });
     try expectKinds("1 -- comment at the end", &.{.integer});
@@ -336,7 +352,9 @@ test "syntax errors" {
     try expectIncomplete("SELECT 'abc", 7, "unterminated string");
     try expectIncomplete("SELECT \"abc", 7, "unterminated quoted name");
     try expectIncomplete("SELECT /* x", 7, "unterminated comment");
-    try expectFailure("SELECT 1 ? 2", 9, "unexpected character");
+    try expectFailure("SELECT 1 # 2", 9, "unexpected character");
+    try expectFailure("SELECT $x", 7, "unexpected character \"$\"");
+    try expectFailure("SELECT $", 7, "unexpected character \"$\"");
     try expectFailure("SELECT \"\"", 7, "empty quoted name");
     try expectFailure("SELECT 'a\xffb'", 9, "invalid UTF-8 in SQL text");
 }

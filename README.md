@@ -481,7 +481,8 @@ catalog, attached ones included). `DESCRIBE` lists the columns of a table,
 a view, a Parquet file, `read_parquet(...)` or a query, with their types
 and whether they may be NULL. The read-only schema `information_schema`
 has the tables `catalogs`, `schemata`, `tables`, `columns`, `views`,
-`routines` (every function name) and `settings` for queries of their own. `version()`
+`routines` (every function name), `settings` and the session's prepared
+statements (below) for queries of their own. `version()`
 returns `scratchdb` and the version.
 
 ```
@@ -512,6 +513,49 @@ scratchdb> SELECT table_name, column_name, data_type FROM information_schema.col
 +------------+-------------+---------------+
 ```
 
+
+A statement can be prepared once and executed many times with different
+values. `PREPARE name AS <statement>` takes parameters `$1`, `$2`, ... or
+`?` (numbered from left to right, never both in one statement) in a
+query, `INSERT`, `UPDATE`, `DELETE` or `MERGE`; each parameter takes the
+type its place implies (`amount > $1` with a `DECIMAL(10,2)` column:
+`DECIMAL(38,2)`; with no hint, `VARCHAR`), or the type listed in
+`PREPARE name (INTEGER, ...) AS ...`. `EXECUTE name(value, ...)` runs the
+statement with the values converted to those types, and `DEALLOCATE
+name` (or `ALL`) forgets it. Prepared statements belong to their session;
+`information_schema.prepared_statements` and
+`information_schema.prepared_statement_parameters` list them.
+
+```
+scratchdb> PREPARE big AS SELECT id, amount FROM orders WHERE amount > $1 ORDER BY id;
+scratchdb> EXECUTE big(40);
++----+--------+
+| id | amount |
++----+--------+
+|  2 | 120.00 |
+|  3 |  42.00 |
++----+--------+
+
+scratchdb> PREPARE add AS INSERT INTO orders VALUES (?, ?);
+scratchdb> EXECUTE add(4, 7.25);
++-------+
+| count |
++-------+
+|     1 |
++-------+
+
+scratchdb> SELECT statement_name, parameter_name, data_type FROM information_schema.prepared_statement_parameters;
++----------------+----------------+---------------+
+| statement_name | parameter_name | data_type     |
++----------------+----------------+---------------+
+| big            | $1             | DECIMAL(38,2) |
+| add            | $1             | INTEGER       |
+| add            | $2             | DECIMAL(10,2) |
++----------------+----------------+---------------+
+
+scratchdb> EXECUTE big('cheap');
+Error [type]: 'cheap' is not a valid DECIMAL(38,2)
+```
 
 Settings are changed with `SET`, read with `SHOW` or
 `current_setting(...)` and returned to their defaults with `RESET`.

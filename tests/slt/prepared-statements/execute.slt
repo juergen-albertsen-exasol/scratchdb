@@ -1,0 +1,244 @@
+# spec: openspec/specs/prepared-statements/spec.md — EXECUTE
+
+# Scenario: NULL parameter
+statement ok
+CREATE TABLE p (id INTEGER, name VARCHAR)
+
+statement ok
+INSERT INTO p VALUES (1, 'alice'), (2, 'bob')
+
+statement ok
+PREPARE q AS SELECT name FROM p WHERE id = $1
+
+query T
+EXECUTE q(NULL)
+----
+
+statement ok
+DEALLOCATE ALL
+
+# Scenario: Inserting through a prepared statement
+statement ok
+CREATE TABLE r (id INTEGER, name VARCHAR)
+
+statement ok
+PREPARE ins AS INSERT INTO r VALUES (?, ?)
+
+query I
+EXECUTE ins(3, 'carol')
+----
+1
+
+query I
+EXECUTE ins(4, NULL)
+----
+1
+
+query IT
+SELECT id, name FROM r ORDER BY id
+----
+3 carol
+4 NULL
+
+statement ok
+DEALLOCATE ALL
+
+# Scenario: Values are converted to the parameter types
+statement ok
+PREPARE q AS SELECT $1 + 1 AS a, typeof($1) AS t
+
+query IT
+EXECUTE q('41')
+----
+42 BIGINT
+
+query IT
+EXECUTE q(41)
+----
+42 BIGINT
+
+query IT
+EXECUTE q(CAST(41 AS SMALLINT))
+----
+42 BIGINT
+
+query IT
+EXECUTE q(2 * 20 + 1)
+----
+42 BIGINT
+
+# Scenario: Unconvertible values
+statement error Error \[type\]: .*abc
+EXECUTE q('abc')
+
+statement error Error \[type\]: .*\$1
+EXECUTE q(true)
+
+statement ok
+DEALLOCATE ALL
+
+# Scenario: Wrong number of values
+statement ok
+PREPARE q AS SELECT $1 AS a
+
+statement error Error \[binding\]: .*parameter
+EXECUTE q(1, 2)
+
+statement error Error \[binding\]: .*parameter
+EXECUTE q
+
+# Scenario: Unknown prepared statement
+statement error Error \[binding\]: .*does not exist
+EXECUTE nope(1)
+
+# Scenario: Values cannot reference columns
+statement error Error \[binding\]:
+EXECUTE q(x)
+
+statement error Error \[binding\]:
+EXECUTE q(count(*))
+
+statement ok
+DEALLOCATE ALL
+
+# Scenario: A statement without parameters
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+PREPARE ins AS INSERT INTO t VALUES (1)
+
+query I
+EXECUTE ins
+----
+1
+
+query I
+EXECUTE ins()
+----
+1
+
+statement ok
+PREPARE n AS SELECT count(*) AS n FROM t
+
+query I
+EXECUTE n
+----
+2
+
+statement ok
+DEALLOCATE ALL
+
+# Scenario: DDL is checked when executed
+statement ok
+PREPARE mk AS CREATE TABLE made (a INTEGER)
+
+statement ok
+EXECUTE mk
+
+query I
+SELECT count(*) FROM made
+----
+0
+
+statement error .*already exists
+EXECUTE mk
+
+statement ok
+DEALLOCATE ALL
+
+# Scenario: Binding again sees the current catalog
+statement ok
+CREATE TABLE c (a INTEGER)
+
+statement ok
+PREPARE q AS SELECT * FROM c
+
+statement ok
+DROP TABLE c
+
+statement ok
+CREATE TABLE c (a INTEGER, b VARCHAR)
+
+statement ok
+INSERT INTO c VALUES (1, 'x')
+
+query IT
+EXECUTE q
+----
+1 x
+
+statement ok
+DEALLOCATE ALL
+
+# Scenario: EXECUTE in a transaction
+statement ok
+CREATE TABLE tx (a INTEGER)
+
+statement ok
+PREPARE ins AS INSERT INTO tx VALUES ($1)
+
+statement ok
+BEGIN
+
+statement ok
+EXECUTE ins(1)
+
+query I
+SELECT count(*) FROM tx
+----
+1
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM tx
+----
+0
+
+# Errors inside the statement quote its text
+statement ok
+PREPARE div AS SELECT 10 / $1 AS x
+
+query error Error \[execution\]: .*(?i:zero)
+EXECUTE div(0)
+
+# Parameters in a subquery, a CTE and UPDATE/DELETE/MERGE
+statement ok
+PREPARE sub AS WITH w AS (SELECT id FROM p WHERE id >= $1) SELECT name FROM p WHERE id IN (SELECT id FROM w) AND name <> $2 ORDER BY name
+
+query T
+EXECUTE sub(1, 'bob')
+----
+alice
+
+statement ok
+PREPARE up AS UPDATE p SET name = $2 WHERE id = $1
+
+query I
+EXECUTE up(2, 'robert')
+----
+1
+
+statement ok
+PREPARE del AS DELETE FROM p WHERE name = ?
+
+query I
+EXECUTE del('robert')
+----
+1
+
+statement ok
+PREPARE m AS MERGE INTO p USING (SELECT CAST($1 AS INTEGER) AS id, $2 AS name) AS s ON p.id = s.id WHEN MATCHED THEN UPDATE SET name = s.name WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.name)
+
+query I
+EXECUTE m(5, 'eve')
+----
+1
+
+query IT
+SELECT id, name FROM p ORDER BY id
+----
+1 alice
+5 eve

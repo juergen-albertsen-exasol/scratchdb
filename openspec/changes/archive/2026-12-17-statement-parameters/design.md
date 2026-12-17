@@ -2,11 +2,12 @@
 
 Step 16.3 was split on 2026-12-17: this change (16.3.1) brings statement
 parameters to the engine and SQL, step 16.3.2 the Flight SQL calls on top
-of it. Three decisions of that day hold (rows in `ROADMAP.md` "Decided"):
-parameters are part of SQL with `PREPARE`/`EXECUTE`/`DEALLOCATE`;
-parameter types come from context when the statement is prepared, with an
-optional type list (PostgreSQL's model, not DuckDB's typing by value at
-each `EXECUTE`); `$n` and `?` are both accepted but never mixed.
+of it. The project owner decided three things that day (moved here from
+the "Decided" table of `ROADMAP.md` when the change was archived):
+
+- Statement parameters are part of SQL (decided 2026-12-17): the engine parses and types parameters, and `PREPARE name AS <statement>`, `EXECUTE name(<values>)` and `DEALLOCATE name` are SQL statements of a session; a Flight SQL prepared-statement handle is one of the session's prepared statements, so every parameter scenario is also testable in `.slt` files. PostgreSQL (`$1` only) and DuckDB (`$1` and `?`) have these statements (tested); MySQL has `PREPARE s FROM '<text>'` with `EXECUTE s USING @v` (documentation). Rejected: parameters only through the engine's API for Flight SQL, as in SQLite (tested; its C API only) and Snowflake or ClickHouse (driver bind variables, from documentation), which leaves parameters untestable in SQL logic tests
+- Parameter types (decided 2026-12-17): a parameter is typed when the statement is prepared, from its context, as an untyped quoted literal is (`id = $1` with `id INTEGER`: `INTEGER`; `$1 + 1`: `BIGINT`, as `'2' + 1` is today; no context: `VARCHAR`); `PREPARE name(type, ...) AS ...` may give the types explicitly; at `EXECUTE` (and Flight SQL binding) each value is cast to its parameter's type, failing with `type`. PostgreSQL does the same (tested: `pg_prepared_statements` shows `integer`, `integer`, `text` for those examples; it has the type list), as Oracle and SQL Server drivers describe parameters at prepare time (documentation). Rejected: DuckDB's typing from the values at every `EXECUTE` (tested: parameter types `UNKNOWN`, `typeof($1)` `INTEGER` for `42`, `VARCHAR` for `'x'`), since Flight SQL must report a parameter schema before values arrive; and inference without the type list (DuckDB: "not implemented")
+- Parameter forms (decided 2026-12-17): SQL text accepts `$1`, `$2`, ... and `?`; each `?` is the next of `$1`, `$2`, ... from left to right, and a statement that uses both forms fails with `syntax` (as the reference spec says). `?` and `$` start no token today. DuckDB accepts both (tested; it lets them mix, `? + $1` running as `$1 + $1` and `$2 + ?` failing with a count mismatch), PostgreSQL only `$n` (tested: `?` is a syntax error), MySQL only `?` (documentation). Rejected: mixing as SQLite numbers it (tested: `?2, ?` gives `?3`), since the engines disagree on its meaning; and `$n` only, since ADBC and JDBC send `?`
 
 Today the tokenizer rejects `$` and `?`. The binder already types an
 untyped quoted literal from its context (`bound.Expr.untyped`, resolved
@@ -174,6 +175,20 @@ of a list column: `information_schema` has no list columns, and
 `pg_prepared_statements` (with a `regtype[]` column), DuckDB
 `duckdb_prepared_statements()` (with a `VARCHAR[]`); neither is part of
 the SQL standard.
+
+### D9. What implementation showed
+
+- The context is the operand's own type, as for a quoted literal: in
+  `id + $1` with `id INTEGER` the parameter is `INTEGER` (the sum
+  `BIGINT`), while `$1 + 1` gives `BIGINT` because the constant `1` is
+  one. PostgreSQL types both the same way.
+- A parameter in a derived table's select list has no context there
+  (`USING (SELECT $1 AS id)` is `VARCHAR`, as `SELECT '5' AS id` is, and
+  as PostgreSQL types it); comparing it with an `INTEGER` column then
+  fails with `type`. Writing `CAST($1 AS INTEGER)` fixes the type.
+- Placeholders needed no change outside `coerce` and `adaptTo`: every
+  scenario, including `MERGE`, CTEs, subqueries, `LIMIT` and `UPDATE`,
+  passed once those two fixed the types.
 
 ## Risks / Trade-offs
 

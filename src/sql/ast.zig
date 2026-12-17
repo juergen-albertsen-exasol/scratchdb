@@ -164,6 +164,9 @@ pub const Expr = struct {
         bytes: []const u8,
         boolean: bool,
         null,
+        /// `$n`, or `?` numbered from left to right: a parameter of a
+        /// prepared statement, from 1 (design D1 of statement-parameters).
+        parameter: u16,
         column: ColumnRef,
         unary: struct { op: UnaryOp, operand: *const Expr },
         binary: struct { op: BinaryOp, left: *const Expr, right: *const Expr },
@@ -769,6 +772,33 @@ pub const Statement = union(enum) {
     drop_view: DropView,
     transaction: Transaction,
     copy: Copy,
+    prepare: Prepare,
+    execute: Execute,
+    deallocate: Deallocate,
+};
+
+/// `PREPARE name [(type, ...)] AS statement` (design D3 of
+/// statement-parameters).
+pub const Prepare = struct {
+    name: Name,
+    types: []const TypeName,
+    statement: *const Statement,
+    /// The prepared statement's text, which the session keeps.
+    statement_span: Span,
+    /// Its number of parameters: its highest number, or the number of
+    /// types when that is larger.
+    parameters: u16,
+};
+
+/// `EXECUTE name [(value, ...)]`.
+pub const Execute = struct {
+    name: Name,
+    values: []const *const Expr,
+};
+
+/// `DEALLOCATE [PREPARE] {name | ALL}`; `name` is null for `ALL`.
+pub const Deallocate = struct {
+    name: ?Name,
 };
 
 /// `COPY { name | (query) } TO 'path' [[WITH] (option, ...)]` (design D1

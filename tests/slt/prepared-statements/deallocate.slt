@@ -1,0 +1,37 @@
+# spec: openspec/specs/prepared-statements/spec.md — DEALLOCATE
+
+# Scenario: Deallocate one and all
+statement ok
+PREPARE a AS SELECT 1
+
+statement ok
+PREPARE b AS SELECT 2
+
+statement ok
+DEALLOCATE a
+
+statement error Error \[binding\]: .*does not exist
+EXECUTE a
+
+query I
+SELECT count(*) FROM information_schema.prepared_statements
+----
+1
+
+statement ok
+DEALLOCATE PREPARE ALL
+
+query I
+SELECT count(*) FROM information_schema.prepared_statements
+----
+0
+
+statement ok
+PREPARE a AS SELECT 1
+
+statement ok
+DEALLOCATE PREPARE A
+
+# Scenario: Deallocate an unknown name
+statement error Error \[binding\]: .*does not exist
+DEALLOCATE nope

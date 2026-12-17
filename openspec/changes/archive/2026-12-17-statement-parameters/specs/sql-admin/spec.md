@@ -30,7 +30,7 @@ these tables, whose columns are `VARCHAR` except `ordinal_position`
 - `settings`: one row per setting, as "Listing settings" describes.
 - `prepared_statements`: `name`, `statement` (the prepared statement's
   text, without `PREPARE name AS`), one row per prepared statement of the
-  statement's session, by name;
+  statement's session, in the order they were prepared;
 - `prepared_statement_parameters`: `statement_name`, `ordinal_position`
   (from 1), `parameter_name` (`$1`, `$2`, ...), `data_type` (the SQL type
   name, as in `columns`), one row per parameter of every prepared

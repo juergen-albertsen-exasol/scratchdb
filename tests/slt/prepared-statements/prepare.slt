@@ -1,0 +1,101 @@
+# spec: openspec/specs/prepared-statements/spec.md — PREPARE
+
+# Scenario: Prepare and execute
+statement ok
+CREATE TABLE p (id INTEGER, name VARCHAR)
+
+statement ok
+INSERT INTO p VALUES (1, 'alice'), (2, 'bob')
+
+statement ok
+PREPARE by_id AS SELECT name FROM p WHERE id = $1
+
+query T
+EXECUTE by_id(2)
+----
+bob
+
+query T
+EXECUTE BY_ID(1)
+----
+alice
+
+statement ok
+PREPARE "Quoted" AS SELECT 3 AS x
+
+query I
+EXECUTE "Quoted"
+----
+3
+
+# Scenario: Binding errors at PREPARE
+statement error Error \[binding\]: .*nope
+PREPARE q AS SELECT * FROM nope WHERE a = $1
+
+statement error Error \[binding\]: .*nope
+PREPARE q AS SELECT nope FROM (VALUES (1)) AS t(a)
+
+statement error Error \[binding\]:
+PREPARE q AS INSERT INTO nope VALUES ($1)
+
+query I
+SELECT count(*) FROM information_schema.prepared_statements WHERE name = 'q'
+----
+0
+
+# Scenario: Name already in use
+statement ok
+PREPARE q AS SELECT 1
+
+statement error Error \[binding\]: .*already exists
+PREPARE Q AS SELECT 2
+
+query I
+EXECUTE q
+----
+1
+
+# Scenario: Statements that cannot be prepared
+statement error Error \[syntax\]:
+PREPARE r AS PREPARE s AS SELECT 1
+
+statement error Error \[syntax\]:
+PREPARE r AS EXECUTE q
+
+statement error Error \[syntax\]:
+PREPARE r AS DEALLOCATE q
+
+statement ok
+DEALLOCATE ALL
+
+# Scenario: Prepared statements outlive a rollback
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+PREPARE q AS SELECT count(*) AS n FROM t
+
+query I
+EXECUTE q
+----
+0
+
+statement ok
+ROLLBACK
+
+query T
+SELECT name FROM information_schema.prepared_statements
+----
+q
+
+statement error Error \[binding\]: .*t
+EXECUTE q
+
+# The words stay names
+query I
+SELECT prepare + execute + deallocate FROM (VALUES (1, 2, 3)) AS v(prepare, execute, deallocate)
+----
+6

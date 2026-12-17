@@ -282,6 +282,10 @@ pub const Expr = struct {
     /// A quoted string literal whose type its context has not fixed yet
     /// (binder only; always false in finished plans' casts and operators).
     untyped: bool = false,
+    /// A parameter `$n` while its statement is prepared (design D5 of
+    /// statement-parameters): set on the untyped placeholder of a
+    /// parameter whose type its context has not fixed yet; 0 otherwise.
+    parameter: u16 = 0,
 
     pub const Kind = union(enum) {
         constant: Value,

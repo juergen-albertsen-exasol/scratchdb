@@ -31,7 +31,40 @@ pub fn parse(arena: std.mem.Allocator, source: []const u8, failure: *Failure) Er
         if (token.kind == .eof) break;
     }
     var p: Parser = .{ .arena = arena, .source = source, .tokens = tokens.items, .failure = failure };
-    return p.statement();
+    const statement = try p.statement();
+    // Parameters only in a prepared statement (design D2 of
+    // statement-parameters).
+    if (statement != .prepare) if (p.first_parameter) |at| {
+        p.failure.* = .{
+            .position = at,
+            .message = "parameters ($1, ?) are allowed only in a prepared statement",
+            .hint = "PREPARE name AS <statement>, then EXECUTE name(<values>)",
+        };
+        return error.SyntaxError;
+    };
+    return statement;
+}
+
+/// A statement that may hold parameters, and their number (design D2 of
+/// statement-parameters): what `EXECUTE` runs, and what an interface
+/// prepares. The rules are those of a statement inside `PREPARE`.
+pub const Prepared = struct {
+    statement: ast.Statement,
+    parameters: u16,
+};
+
+pub fn parsePrepared(arena: std.mem.Allocator, source: []const u8, failure: *Failure) Error!Prepared {
+    var tokens: std.ArrayList(Token) = .empty;
+    var tf: tokenizer.Failure = .{};
+    var t = tokenizer.Tokenizer.init(source, &tf) catch return tokenizerFailure(failure, tf);
+    while (true) {
+        const token = t.next(&tf) catch return tokenizerFailure(failure, tf);
+        try tokens.append(arena, token);
+        if (token.kind == .eof) break;
+    }
+    var p: Parser = .{ .arena = arena, .source = source, .tokens = tokens.items, .failure = failure };
+    const statement = try p.preparedStatement();
+    return .{ .statement = statement.*, .parameters = p.max_parameter };
 }
 
 /// Parses exactly one query (a view's stored text, design D4 of
@@ -96,6 +129,13 @@ const Parser = struct {
     /// clause a query ended with: a set operator there gets a message about
     /// parentheses (design D2 of set-operations).
     clauses_end: ?usize = null,
+    /// The parameters seen so far (design D1 of statement-parameters): the
+    /// form of the first, the number of `?`, the highest number, and where
+    /// the first one is.
+    parameter_form: enum { none, dollar, question } = .none,
+    questions: u16 = 0,
+    max_parameter: u16 = 0,
+    first_parameter: ?u32 = null,
 
     fn peek(p: *const Parser) Token {
         return p.tokens[p.i];
@@ -160,6 +200,11 @@ const Parser = struct {
         return error.SyntaxError;
     }
 
+    fn failHint(p: *Parser, position: u32, comptime fmt: []const u8, args: anytype, hint: []const u8) Error {
+        p.failure.* = .{ .position = position, .message = try std.fmt.allocPrint(p.arena, fmt, args), .hint = hint };
+        return error.SyntaxError;
+    }
+
     /// A syntax error at the current token.
     fn unexpected(p: *Parser) Error {
         const token = p.peek();
@@ -207,9 +252,104 @@ const Parser = struct {
         }
         if (p.isKeyword(first, "describe")) return .{ .describe = try p.describe() };
         if (p.isKeyword(first, "reset")) return .{ .reset = try p.settingStatement() };
+        if (p.isKeyword(first, "prepare")) return .{ .prepare = try p.prepare() };
+        if (p.isKeyword(first, "execute")) return .{ .execute = try p.execute() };
+        if (p.isKeyword(first, "deallocate")) return .{ .deallocate = try p.deallocate() };
         const q = try p.query();
         if (p.peek().kind != .eof) return p.unexpected();
         return .{ .query = q };
+    }
+
+    /// `PREPARE name [(type, ...)] AS statement` (design D3 of
+    /// statement-parameters).
+    fn prepare(p: *Parser) Error!ast.Prepare {
+        _ = p.advance();
+        const n = try p.name();
+        var type_names: std.ArrayList(ast.TypeName) = .empty;
+        if (p.eat(.lparen)) {
+            while (true) {
+                try type_names.append(p.arena, try p.typeName());
+                if (!p.eat(.comma)) break;
+            }
+            _ = try p.expect(.rparen);
+        }
+        try p.expectKeyword("as");
+        const start = p.peek().start;
+        const inner = try p.preparedStatement();
+        if (type_names.items.len > std.math.maxInt(u16)) return p.fail(start, "a prepared statement takes at most 65535 parameters", .{});
+        return .{
+            .name = n,
+            .types = type_names.items,
+            .statement = inner,
+            .statement_span = .{ .start = start, .end = p.previousEnd() },
+            .parameters = @max(p.max_parameter, @as(u16, @intCast(type_names.items.len))),
+        };
+    }
+
+    /// The statement of `PREPARE` or `parsePrepared`: anything but the
+    /// three statements of prepared statements, with parameters only in
+    /// queries and DML (design D2 of statement-parameters).
+    fn preparedStatement(p: *Parser) Error!*const ast.Statement {
+        const first = p.peek();
+        for ([_][]const u8{ "prepare", "execute", "deallocate" }) |word| {
+            if (p.isKeyword(first, word)) return p.fail(first.start, "{s} cannot be prepared", .{try upper(p.arena, word)});
+        }
+        const inner = try p.arena.create(ast.Statement);
+        inner.* = try p.statement();
+        if (p.first_parameter) |at| switch (inner.*) {
+            .query, .insert, .update, .delete, .merge => {},
+            else => return p.fail(at, "parameters are allowed only in queries, INSERT, UPDATE, DELETE and MERGE", .{}),
+        };
+        return inner;
+    }
+
+    /// `EXECUTE name [(value, ...)]`.
+    fn execute(p: *Parser) Error!ast.Execute {
+        _ = p.advance();
+        const n = try p.name();
+        var items: std.ArrayList(*const ast.Expr) = .empty;
+        if (p.eat(.lparen)) {
+            if (!p.eat(.rparen)) {
+                while (true) {
+                    try items.append(p.arena, try p.expr(0));
+                    if (!p.eat(.comma)) break;
+                }
+                _ = try p.expect(.rparen);
+            }
+        }
+        if (p.peek().kind != .eof) return p.unexpected();
+        return .{ .name = n, .values = items.items };
+    }
+
+    /// `DEALLOCATE [PREPARE] {name | ALL}`.
+    fn deallocate(p: *Parser) Error!ast.Deallocate {
+        _ = p.advance();
+        _ = p.eatKeyword("prepare");
+        const n: ?ast.Name = if (p.eatKeyword("all")) null else try p.name();
+        if (p.peek().kind != .eof) return p.unexpected();
+        return .{ .name = n };
+    }
+
+    /// A parameter token (design D1 of statement-parameters).
+    fn parameter(p: *Parser, token: Token) Error!u16 {
+        const text = token.text(p.source);
+        const form: @TypeOf(p.parameter_form) = if (text[0] == '?') .question else .dollar;
+        if (p.parameter_form != .none and p.parameter_form != form) {
+            return p.failHint(token.start, "cannot mix ? and $n parameters in one statement", .{}, "number them all ($1, $2, ...) or write ? for each");
+        }
+        p.parameter_form = form;
+        const n: u16 = if (form == .question) blk: {
+            if (p.questions == std.math.maxInt(u16)) return p.fail(token.start, "a prepared statement takes at most 65535 parameters", .{});
+            p.questions += 1;
+            break :blk p.questions;
+        } else blk: {
+            const v = std.fmt.parseInt(u32, text[1..], 10) catch std.math.maxInt(u32);
+            if (v == 0 or v > std.math.maxInt(u16)) return p.fail(token.start, "parameter {s} is out of range: parameters are numbered from $1 to $65535", .{text});
+            break :blk @intCast(v);
+        };
+        p.max_parameter = @max(p.max_parameter, n);
+        if (p.first_parameter == null) p.first_parameter = token.start;
+        return n;
     }
 
     const transaction_words = [_][]const u8{ "begin", "start", "commit", "end", "rollback", "abort", "savepoint", "release" };
@@ -1910,6 +2050,10 @@ const Parser = struct {
                 _ = p.advance();
                 return p.newExpr(span, .{ .string = try tokenizer.unquote(p.arena, token.text(p.source)) });
             },
+            .parameter => {
+                _ = p.advance();
+                return p.newExpr(span, .{ .parameter = try p.parameter(token) });
+            },
             .binary_string => {
                 _ = p.advance();
                 const text = token.text(p.source);
@@ -2651,6 +2795,7 @@ fn render(w: *std.Io.Writer, source: []const u8, e: *const ast.Expr) std.Io.Writ
         .bytes => |s| try w.print("X'{x}'", .{s}),
         .boolean => |b| try w.writeAll(if (b) "TRUE" else "FALSE"),
         .null => try w.writeAll("NULL"),
+        .parameter => |n| try w.print("${d}", .{n}),
         .column => |c| {
             if (c.catalog) |q| try w.print("{s}.", .{q.value});
             if (c.schema) |q| try w.print("{s}.", .{q.value});
@@ -2888,6 +3033,59 @@ fn expectSyntaxError(source: []const u8, message: []const u8) !void {
     var failure: Failure = .{};
     try testing.expectError(error.SyntaxError, parse(arena_state.allocator(), source, &failure));
     try testing.expectEqualStrings(message, failure.message);
+}
+
+test "parameters: numbering, forms and where they are allowed (design D1, D2 of statement-parameters)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var failure: Failure = .{};
+
+    const pr = (try parse(arena, "PREPARE q (INTEGER) AS SELECT ? + 1, ? FROM t WHERE a = ?", &failure)).prepare;
+    try testing.expectEqualStrings("q", pr.name.value);
+    try testing.expectEqual(1, pr.types.len);
+    try testing.expectEqual(3, pr.parameters);
+    const items = pr.statement.query.body.select.items;
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try render(&w, "", items[0].expr.expr);
+    try render(&w, "", items[1].expr.expr);
+    try testing.expectEqualStrings("($1 + 1)$2", w.buffered());
+
+    // The kept text is the statement after AS; more types than numbers.
+    const source = "PREPARE r(INT, INT, INT) AS SELECT $2";
+    const r = (try parse(arena, source, &failure)).prepare;
+    try testing.expectEqualStrings("SELECT $2", source[r.statement_span.start..r.statement_span.end]);
+    try testing.expectEqual(3, r.parameters);
+
+    const pp = try parsePrepared(arena, "UPDATE t SET a = $3 WHERE b = $1", &failure);
+    try testing.expectEqual(3, pp.parameters);
+    try testing.expect(pp.statement == .update);
+    try testing.expectEqual(0, (try parsePrepared(arena, "CREATE TABLE t (a INTEGER)", &failure)).parameters);
+
+    const e = (try parse(arena, "EXECUTE q(1, 'a' || 'b')", &failure)).execute;
+    try testing.expectEqual(2, e.values.len);
+    try testing.expectEqual(0, (try parse(arena, "EXECUTE q", &failure)).execute.values.len);
+    try testing.expectEqual(0, (try parse(arena, "execute q()", &failure)).execute.values.len);
+    try testing.expect((try parse(arena, "DEALLOCATE PREPARE ALL", &failure)).deallocate.name == null);
+    try testing.expectEqualStrings("q", (try parse(arena, "deallocate q", &failure)).deallocate.name.?.value);
+
+    try expectSyntaxError("PREPARE q AS SELECT ? + $1", "cannot mix ? and $n parameters in one statement");
+    try expectSyntaxError("PREPARE q AS SELECT $1, ?", "cannot mix ? and $n parameters in one statement");
+    try expectSyntaxError("PREPARE q AS SELECT $0", "parameter $0 is out of range: parameters are numbered from $1 to $65535");
+    try expectSyntaxError("PREPARE q AS SELECT $99999999999", "parameter $99999999999 is out of range: parameters are numbered from $1 to $65535");
+    try expectSyntaxError("SELECT 1 + ?", "parameters ($1, ?) are allowed only in a prepared statement");
+    try expectSyntaxError("EXECUTE q($1)", "parameters ($1, ?) are allowed only in a prepared statement");
+    try expectSyntaxError("PREPARE q AS SET threads = $1", "parameters are allowed only in queries, INSERT, UPDATE, DELETE and MERGE");
+    try expectSyntaxError("PREPARE q AS PREPARE r AS SELECT 1", "PREPARE cannot be prepared");
+    try expectSyntaxError("PREPARE q AS execute r", "EXECUTE cannot be prepared");
+    try testing.expectError(error.SyntaxError, parsePrepared(arena, "SELECT $1 FROM t; SELECT 2", &failure));
+    try testing.expectError(error.SyntaxError, parsePrepared(arena, "DEALLOCATE ALL", &failure));
+
+    // Where the first parameter is.
+    try testing.expectError(error.SyntaxError, parse(arena, "SELECT a, $2", &failure));
+    try testing.expectEqual(10, failure.position);
+    try testing.expect(failure.hint != null);
 }
 
 test "COPY: tables, queries, targets and options (design D1 of copy-to)" {
@@ -4360,6 +4558,8 @@ test "fuzz: splitting and parsing never panic or leak" {
         "SELECT 'unterminated",
         "SELECT X'AB01', x'', X'ABC', X'GG', x 'a', X'0a' || X'0B'; SELECT X'AB",
         "LOAD 'x'",
+        "PREPARE q (INTEGER, VARCHAR[]) AS SELECT ? + 1 FROM t WHERE a = ? LIMIT ?; EXECUTE q(1, '{a}', 2 * 3); DEALLOCATE PREPARE ALL",
+        "PREPARE q AS SELECT $2, $65535, $0, $65536, $ 1, $x, ? $1; EXECUTE q; DEALLOCATE q",
         "SELECT x IS NOT UNKNOWN, a = b IS TRUE, NOT c IS FALSE IS NOT NULL, d IS (TRUE), e IS",
         "LOAD x",
         "COPY s.t TO 'a.csv' WITH (FORMAT csv, HEADER false, DELIMITER ';', OVERWRITE); COPY (SELECT 1) TO 'b' (format 'JSON', x 1.5)",

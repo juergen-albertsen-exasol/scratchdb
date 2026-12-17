@@ -156,8 +156,16 @@ these tables, whose columns are `VARCHAR` except `ordinal_position`
   for a built-in function), one row per function name and kind,
   aliases included;
 - `settings`: one row per setting, as "Listing settings" describes.
+- `prepared_statements`: `name`, `statement` (the prepared statement's
+  text, without `PREPARE name AS`), one row per prepared statement of the
+  statement's session, in the order they were prepared;
+- `prepared_statement_parameters`: `statement_name`, `ordinal_position`
+  (from 1), `parameter_name` (`$1`, `$2`, ...), `data_type` (the SQL type
+  name, as in `columns`), one row per parameter of every prepared
+  statement of the statement's session.
 
-The listings SHALL cover every catalog, whichever catalog's
+The prepared statements are the session's own whichever catalog's
+`information_schema` is named. The other listings SHALL cover every catalog, whichever catalog's
 `information_schema` is named, and SHALL show the catalog as the
 statement sees it: its own transaction's changes included. The schema
 name is matched case-insensitively. `information_schema.<name>` refers
@@ -208,6 +216,10 @@ SHALL fail with category `binding` and a message containing
 #### Scenario: Queries over information_schema
 - **WHEN** `CREATE TABLE a (x INTEGER, y INTEGER)`, `CREATE TABLE b (x INTEGER)` and `SELECT t.table_name, count(*) FROM information_schema.tables AS t JOIN information_schema.columns AS c ON c.table_name = t.table_name AND c.table_schema = t.table_schema WHERE t.table_schema = 'public' GROUP BY t.table_name ORDER BY 1` are executed
 - **THEN** the rows are `('a', 2)`, `('b', 1)`
+
+#### Scenario: Prepared statements are listed
+- **WHEN** `PREPARE by_id AS SELECT $1 + 1 AS a`, `SELECT name, statement FROM information_schema.prepared_statements` and `SELECT statement_name, ordinal_position, parameter_name, data_type FROM information_schema.prepared_statement_parameters` are executed
+- **THEN** the first result is `('by_id', 'SELECT $1 + 1 AS a')` and the second `('by_id', 1, '$1', 'BIGINT')`
 
 ### Requirement: Listing statements
 `SHOW TABLES` SHALL return the columns `table_catalog`, `table_schema`,

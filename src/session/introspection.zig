@@ -29,6 +29,8 @@ pub const Table = enum {
     views,
     routines,
     settings,
+    prepared_statements,
+    prepared_statement_parameters,
 
     /// The table `name` names, case-insensitively.
     pub fn find(name: []const u8) ?Table {
@@ -39,7 +41,7 @@ pub const Table = enum {
     }
 
     /// In the order `information_schema.tables` lists them (by name).
-    pub const all = [_]Table{ .catalogs, .columns, .routines, .schemata, .settings, .tables, .views };
+    pub const all = [_]Table{ .catalogs, .columns, .prepared_statement_parameters, .prepared_statements, .routines, .schemata, .settings, .tables, .views };
 
     pub fn columnList(t: Table) []const Column {
         return switch (t) {
@@ -50,6 +52,8 @@ pub const Table = enum {
             .views => &views_columns,
             .routines => &routines_columns,
             .settings => &settings_columns,
+            .prepared_statements => &prepared_statements_columns,
+            .prepared_statement_parameters => &prepared_statement_parameters_columns,
         };
     }
 };
@@ -66,6 +70,8 @@ const tables_columns = [_]Column{ vc("table_catalog"), vc("table_schema"), vc("t
 const columns_columns = [_]Column{ vc("table_catalog"), vc("table_schema"), vc("table_name"), vc("column_name"), .{ .name = "ordinal_position", .type = .integer }, vc("column_default"), vc("is_nullable"), vc("data_type") };
 const views_columns = [_]Column{ vc("table_catalog"), vc("table_schema"), vc("table_name"), vc("view_definition") };
 const routines_columns = [_]Column{ vc("routine_name"), vc("routine_type"), vc("function_type"), vc("extension") };
+const prepared_statements_columns = [_]Column{ vc("name"), vc("statement") };
+const prepared_statement_parameters_columns = [_]Column{ vc("statement_name"), .{ .name = "ordinal_position", .type = .integer }, vc("parameter_name"), vc("data_type") };
 const settings_columns = [_]Column{ vc("name"), vc("value"), vc("scope"), vc("source"), vc("source_file"), vc("description") };
 
 /// A catalog as the statement sees it.
@@ -83,10 +89,20 @@ pub const Source = struct {
     /// The settings as the statement's session sees them (design D3 of
     /// settings).
     settings: settings.View,
+    /// The prepared statements of the statement's session (design D8 of
+    /// statement-parameters).
+    prepared: []const PreparedStatement = &.{},
     ctx: *anyopaque,
     /// A view's columns, bound now; null when its query no longer binds
     /// (design D3).
     view_columns: *const fn (ctx: *anyopaque, catalog_name: []const u8, schema: []const u8, view: []const u8) error{OutOfMemory}!?[]const plan.bound.Column,
+};
+
+/// A prepared statement as `information_schema` lists it.
+pub const PreparedStatement = struct {
+    name: []const u8,
+    statement: []const u8,
+    types: []const SqlType,
 };
 
 /// Rows appended into segments of `batch_size` rows.
@@ -184,6 +200,14 @@ pub fn build(gpa: std.mem.Allocator, a: std.mem.Allocator, src: Source, t: Table
         .settings => for (settings.Setting.all) |it| {
             const source = src.settings.source(it);
             try rows.add(&.{ text(it.name()), optionalText(try src.settings.value(a, it)), text(@tagName(it.scope())), text(source.text()), optionalText(src.settings.sourceFile(it)), text(it.description()) });
+        },
+        .prepared_statements => for (src.prepared) |p| {
+            try rows.add(&.{ text(p.name), text(p.statement) });
+        },
+        .prepared_statement_parameters => for (src.prepared) |p| {
+            for (p.types, 1..) |pt, i| {
+                try rows.add(&.{ text(p.name), .{ .int = @intCast(i) }, text(try std.fmt.allocPrint(a, "${d}", .{i})), text(try typeName(a, pt)) });
+            }
         },
     };
     return rows.finish();

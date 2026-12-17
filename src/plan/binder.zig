@@ -50,6 +50,20 @@ pub const Env = struct {
     /// The database's memory, which `scratchdb_memory()` returns (design
     /// D9 of memory-limit); without it the function is unknown.
     memory: ?Memory = null,
+    /// The parameters of a prepared statement (design D5, D6 of
+    /// statement-parameters); without them a parameter is an error.
+    parameters: ?*Parameters = null,
+
+    /// The parameters `$1`, `$2`, ... of a statement being prepared or
+    /// executed.
+    pub const Parameters = struct {
+        /// One per parameter. While preparing, null for a type no context
+        /// has fixed yet; the binder fixes them. Executing, all set.
+        types: []?SqlType,
+        /// The values of `EXECUTE`, one per parameter, as expressions in
+        /// the binder's text; null while preparing.
+        values: ?[]const *const ast.Expr = null,
+    };
 
     pub const Memory = struct {
         ctx: *anyopaque,
@@ -436,6 +450,12 @@ fn formatOfPath(path: []const u8) ?struct { format: CopyFormat, extension: []con
     return null;
 }
 
+/// A type name of `PREPARE`'s list (design D5 of statement-parameters).
+pub fn bindTypeName(arena: std.mem.Allocator, env: Env, text: []const u8, tn: ast.TypeName, d: *Diagnostic) Error!SqlType {
+    var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
+    return b.typeOf(tn);
+}
+
 /// Binds a query. Other statements are run by the session without binding.
 pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast.Statement, d: *Diagnostic) Error!bound.Plan {
     var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
@@ -446,7 +466,7 @@ pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast
             // schemas-and-views).
             break :blk .{ .query = top, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = b.text };
         },
-        .load, .checkpoint, .attach, .detach, .set, .show, .show_list, .describe, .reset, .create_table, .insert, .delete, .update, .merge, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction, .copy => d.fail(.internal, "not a query", .{}),
+        .load, .checkpoint, .attach, .detach, .set, .show, .show_list, .describe, .reset, .create_table, .insert, .delete, .update, .merge, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction, .copy, .prepare, .execute, .deallocate => d.fail(.internal, "not a query", .{}),
     };
 }
 
@@ -742,7 +762,7 @@ fn anyAggregate(exprs: []const *const bound.Expr) bool {
 /// The first column reference in `e`, if any.
 fn firstColumn(e: *const ast.Expr) ?*const ast.Expr {
     return switch (e.kind) {
-        .integer, .decimal, .float, .string, .bytes, .boolean, .null => null,
+        .integer, .decimal, .float, .string, .bytes, .boolean, .null, .parameter => null,
         .column => e,
         .unary => |u| firstColumn(u.operand),
         .binary => |x| firstColumn(x.left) orelse firstColumn(x.right),
@@ -774,7 +794,7 @@ fn firstColumn(e: *const ast.Expr) ?*const ast.Expr {
 /// zig-correlated-subqueries).
 fn collectColumns(a: std.mem.Allocator, e: *const ast.Expr, out: *std.ArrayList(*const ast.Expr)) error{OutOfMemory}!bool {
     switch (e.kind) {
-        .integer, .decimal, .float, .string, .bytes, .boolean, .null => return true,
+        .integer, .decimal, .float, .string, .bytes, .boolean, .null, .parameter => return true,
         .column => {
             try out.append(a, e);
             return true;
@@ -1145,6 +1165,9 @@ const Binder = struct {
     d: *Diagnostic,
     /// The columns of the last table bound by `parquetFiles`.
     table_columns: std.ArrayList(TableColumn) = .empty,
+    /// The bound values of `EXECUTE`'s parameters, each made at its first
+    /// use (design D6 of statement-parameters).
+    parameter_values: []?*const bound.Expr = &.{},
     agg: AggScope = .{ .forbidden = "this clause" },
     win: WinScope = .{ .forbidden = "this clause" },
     /// Where a select-list `unnest` may appear (design D3 of
@@ -4382,6 +4405,7 @@ const Binder = struct {
             .bytes => |s| return b.constant(.bytea, .{ .varchar = s }, span),
             .boolean => |v| return b.constant(.boolean, .{ .boolean = v }, span),
             .null => return b.constant(.null, .null, span),
+            .parameter => |n| return b.parameter(n, span),
             .column => |c| {
                 if (c.qualifier == null and !hasColumn(scope, c.name.value)) {
                     if (try b.resolveAlias(c.name, scope.aliases)) |alias| return alias;
@@ -4700,6 +4724,13 @@ const Binder = struct {
     /// it has). Other expressions are returned unchanged.
     fn adaptTo(b: *Binder, e: *const bound.Expr, other: SqlType) Error!*const bound.Expr {
         if (!e.untyped) return e;
+        // A parameter next to a decimal takes all digits before the point
+        // (design D5 of statement-parameters).
+        if (e.parameter != 0) return b.fixParameter(e.parameter, switch (other) {
+            .null => .varchar,
+            .decimal => |dt| types.sql_type.decimal(38, dt.scale),
+            else => other,
+        }, e.span);
         const s = e.kind.constant.varchar;
         return switch (other) {
             .null, .varchar => b.coerce(e, .varchar),
@@ -4709,6 +4740,53 @@ const Binder = struct {
             },
             else => b.coerce(e, other),
         };
+    }
+
+    /// A parameter `$n` (design D5, D6 of statement-parameters): executing,
+    /// its value converted to its type, bound once; preparing, a NULL of
+    /// its type once fixed, else an untyped placeholder that `coerce` and
+    /// `adaptTo` fix.
+    fn parameter(b: *Binder, n: u16, span: ast.Span) Error!*const bound.Expr {
+        const ps = b.env.parameters orelse
+            return b.d.failHint(.binding, "parameter ${d} is allowed only in a prepared statement", .{n}, "PREPARE name AS <statement>, then EXECUTE name(<values>)", .{});
+        if (n == 0 or n > ps.types.len) return b.d.fail(.internal, "parameter ${d} of {d}", .{ n, ps.types.len });
+        const i = n - 1;
+        if (ps.values) |vals| {
+            if (b.parameter_values.len == 0) {
+                b.parameter_values = try b.arena.alloc(?*const bound.Expr, ps.types.len);
+                @memset(b.parameter_values, null);
+            }
+            if (b.parameter_values[i]) |e| return e;
+            const t = ps.types[i] orelse return b.d.fail(.internal, "parameter ${d} has no type", .{n});
+            const raw = try b.constantExpr(vals[i], "EXECUTE", "a parameter's value");
+            const e = try b.parameterConversion(raw, t, n);
+            b.parameter_values[i] = e;
+            return e;
+        }
+        if (ps.types[i]) |t| return b.constant(t, .null, span);
+        return b.newExpr(.{ .type = .varchar, .span = span, .kind = .{ .constant = .{ .varchar = "" } }, .untyped = true, .parameter = n });
+    }
+
+    /// Fixes the type of parameter `n` to `t` unless it has one, and
+    /// returns its placeholder as a `t`.
+    fn fixParameter(b: *Binder, n: u16, t: SqlType, span: ast.Span) Error!*const bound.Expr {
+        const ps = b.env.parameters orelse return b.d.fail(.internal, "parameter ${d} without parameters", .{n});
+        const slot = &ps.types[n - 1];
+        if (slot.* == null) slot.* = t;
+        const placeholder = try b.constant(slot.*.?, .null, span);
+        if (slot.*.?.eql(t)) return placeholder;
+        return b.explicitCast(placeholder, t, span);
+    }
+
+    /// A value of `EXECUTE` as a parameter of type `t`: a quoted literal
+    /// read as one of `t`, anything else converted as an assignment.
+    fn parameterConversion(b: *Binder, e: *const bound.Expr, t: SqlType, n: u16) Error!*const bound.Expr {
+        if ((e.untyped and types.value.castable(.varchar, t)) or e.type == .null) return b.coerce(e, t);
+        if (e.type.eql(t)) return e;
+        if (!assignable(e.type, t) or !types.value.castable(e.type, t)) {
+            return b.d.failHint(.type, "parameter ${d} of type {f} cannot take a value of type {f}: {s}", .{ n, t, if (e.untyped) SqlType.varchar else e.type, b.spanText(e.span) }, "convert the value explicitly: CAST({s} AS {f})", .{ b.spanText(e.span), t });
+        }
+        return b.explicitCast(e, t, e.span);
     }
 
     fn literalError(b: *Binder, s: []const u8, t: SqlType, err: anyerror) Error {
@@ -4723,6 +4801,7 @@ const Binder = struct {
     /// Converts `e` to `target`: adapts untyped literals and NULL, inserts a
     /// cast node for numeric widening. Callers ensure the families fit.
     fn coerce(b: *Binder, e: *const bound.Expr, target: SqlType) Error!*const bound.Expr {
+        if (e.parameter != 0) return b.fixParameter(e.parameter, target, e.span);
         if (e.type.eql(target) and !e.untyped) return e;
         if (target.isListLike() and e.kind == .constant and e.kind.constant == .varchar) {
             // List text, checked now and converted per batch (design D4

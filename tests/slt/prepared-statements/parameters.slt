@@ -1,0 +1,94 @@
+# spec: openspec/specs/prepared-statements/spec.md — Parameters in SQL text
+
+# Scenario: Question marks are numbered from left to right
+statement ok
+PREPARE q AS SELECT ? AS a, ? AS b
+
+query TT
+EXECUTE q(1, 'x')
+----
+1 x
+
+statement ok
+DEALLOCATE ALL
+
+# Scenario: Dollar parameters may repeat and come in any order
+statement ok
+PREPARE q AS SELECT $2 AS a, $1 AS b, $2 AS c
+
+query TTT
+EXECUTE q('x', 'y')
+----
+y x y
+
+statement ok
+DEALLOCATE ALL
+
+# Scenario: Question marks in strings and comments
+statement ok
+PREPARE q AS SELECT '?' AS a /* ? */, "?" FROM (VALUES (1)) AS t("?") WHERE "?" = ? -- ?
+
+query TI
+EXECUTE q(1)
+----
+? 1
+
+statement ok
+DEALLOCATE ALL
+
+# Scenario: Mixed forms
+statement error Error \[syntax\]: .*cannot mix
+PREPARE q AS SELECT ? + $1
+
+statement error Error \[syntax\]: .*cannot mix
+PREPARE q AS SELECT $1, ?
+
+# Scenario: Invalid parameter numbers
+statement error Error \[syntax\]:
+PREPARE q AS SELECT $0
+
+statement error Error \[syntax\]:
+PREPARE q AS SELECT $65536
+
+statement error Error \[syntax\]:
+PREPARE q AS SELECT $x
+
+statement ok
+PREPARE q AS SELECT $65535 IS NULL AS n
+
+statement ok
+DEALLOCATE q
+
+# Scenario: Parameters outside a prepared statement
+statement error Error \[syntax\]: .*prepared statement
+SELECT $1
+
+statement error Error \[syntax\]: .*prepared statement
+SELECT ?
+
+statement ok
+PREPARE q AS SELECT $1 AS a
+
+statement error Error \[syntax\]: .*prepared statement
+EXECUTE q($1)
+
+statement error Error \[syntax\]: .*prepared statement
+CREATE TABLE d (a INTEGER DEFAULT $1)
+
+statement ok
+DEALLOCATE q
+
+# Scenario: Parameters in other statements
+statement error Error \[syntax\]: .*parameters
+PREPARE q AS CREATE TABLE t AS SELECT $1 AS a
+
+statement error Error \[syntax\]:
+PREPARE q AS SET threads = $1
+
+statement error Error \[syntax\]: .*parameters
+PREPARE q AS COPY (SELECT $1) TO 'x.csv'
+
+query I
+SELECT count(*) FROM information_schema.prepared_statements
+----
+0

@@ -1,0 +1,64 @@
+# spec: openspec/specs/prepared-statements/spec.md — Parameter types
+
+# Scenario: Types from context
+statement ok
+CREATE TABLE p (id INTEGER, name VARCHAR, price DECIMAL(10,2), day DATE)
+
+statement ok
+PREPARE q AS SELECT $1 + 1 AS a, $2 AS b FROM p WHERE id = $3 AND price < $4 AND day = CAST($5 AS DATE) AND $6 LIMIT $7
+
+query TT
+SELECT parameter_name, data_type FROM information_schema.prepared_statement_parameters WHERE statement_name = 'q' ORDER BY ordinal_position
+----
+$1 BIGINT
+$2 VARCHAR
+$3 INTEGER
+$4 DECIMAL(38,2)
+$5 DATE
+$6 BOOLEAN
+$7 BIGINT
+
+# Scenario: Types from the columns of an insert and an update
+statement ok
+PREPARE ins AS INSERT INTO p VALUES (?, ?, ?, ?)
+
+statement ok
+PREPARE upd AS UPDATE p SET price = $2 WHERE id = $1
+
+query TIT
+SELECT statement_name, ordinal_position, data_type FROM information_schema.prepared_statement_parameters WHERE statement_name IN ('ins', 'upd') ORDER BY 1, 2
+----
+ins 1 INTEGER
+ins 2 VARCHAR
+ins 3 DECIMAL(10,2)
+ins 4 DATE
+upd 1 INTEGER
+upd 2 DECIMAL(10,2)
+
+# Scenario: Explicit types and unused numbers
+statement ok
+PREPARE e (INTEGER, DOUBLE, DATE) AS SELECT $1 AS a, $3 AS c
+
+statement ok
+PREPARE r AS SELECT $2 AS b
+
+query TIT
+SELECT statement_name, ordinal_position, data_type FROM information_schema.prepared_statement_parameters WHERE statement_name IN ('e', 'r') ORDER BY 1, 2
+----
+e 1 INTEGER
+e 2 DOUBLE
+e 3 DATE
+r 1 VARCHAR
+r 2 VARCHAR
+
+query I?
+EXECUTE e('7', 1.5, '2024-01-02')
+----
+7 2024-01-02
+
+# Scenario: Two untyped parameters in arithmetic
+statement error Error \[type\]:
+PREPARE bad AS SELECT $1 + $2
+
+statement error Error \[type\]:
+SELECT '1' + '2'
