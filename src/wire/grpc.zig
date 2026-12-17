@@ -232,6 +232,12 @@ pub const CallError = http2.Client.Error || error{MalformedReply};
 /// Calls `path` with one request message (in `arena`) and the extra
 /// `headers` (`authorization` and the like).
 pub fn call(client: *http2.Client, arena: Allocator, path: []const u8, headers: []const Header, request: []const u8) CallError!Reply {
+    var st = try begin(client, arena, path, headers, request);
+    return end(client, arena, &st);
+}
+
+/// Sends the request of `call` without reading the reply; `end` reads it.
+pub fn begin(client: *http2.Client, arena: Allocator, path: []const u8, headers: []const Header, request: []const u8) CallError!http2.Client.State {
     var list: std.ArrayList(Header) = .empty;
     try list.appendSlice(arena, &.{
         .{ .name = ":method", .value = "POST" },
@@ -244,7 +250,12 @@ pub fn call(client: *http2.Client, arena: Allocator, path: []const u8, headers: 
     try list.appendSlice(arena, headers);
     var body: std.ArrayList(u8) = .empty;
     try appendMessage(arena, &body, request);
-    const r = try client.call(arena, list.items, body.items);
+    return client.request(arena, list.items, body.items);
+}
+
+/// Reads the reply of a call `begin` sent.
+pub fn end(client: *http2.Client, arena: Allocator, st: *http2.Client.State) CallError!Reply {
+    const r = try client.response(arena, st);
     var messages: std.ArrayList([]const u8) = .empty;
     var it: Messages = .{ .body = r.body };
     while (it.next() catch return error.MalformedReply) |m| try messages.append(arena, m);

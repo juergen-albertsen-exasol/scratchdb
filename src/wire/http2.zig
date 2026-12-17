@@ -914,6 +914,13 @@ pub const Client = struct {
     /// Sends a request with `body` and reads until its stream ends. The
     /// response lives in `arena`.
     pub fn call(c: *Client, arena: Allocator, headers: []const Header, body: []const u8) Error!Response {
+        var st = try c.request(arena, headers, body);
+        return c.response(arena, &st);
+    }
+
+    /// Sends a request with `body` without reading its response (tests of
+    /// clients that stop reading); `response` reads it.
+    pub fn request(c: *Client, arena: Allocator, headers: []const Header, body: []const u8) Error!State {
         const id = c.next_stream;
         c.next_stream += 2;
         var block = try encodeHeaders(c.gpa, headers);
@@ -938,11 +945,17 @@ pub const Client = struct {
             if (last) try c.writer.flush();
         }
         try c.writer.flush();
-        while (!st.done) try c.readOne(arena, &st);
+        return st;
+    }
+
+    /// Reads until the stream of `st` ends.
+    pub fn response(c: *Client, arena: Allocator, st: *State) Error!Response {
+        while (!st.done) try c.readOne(arena, st);
         return st.response;
     }
 
-    const State = struct {
+    /// A request sent, its response not yet read.
+    pub const State = struct {
         id: u31,
         send_window: i64,
         response: Response = .{},

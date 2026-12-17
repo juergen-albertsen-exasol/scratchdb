@@ -241,7 +241,11 @@ SHALL be put off (the commit succeeds, and a later commit that leaves the
 log at the threshold or more checkpoints when no query runs), and
 `CHECKPOINT` and `DETACH` SHALL wait until the queries running when they
 started have ended; a query that starts while they wait SHALL wait for
-them.
+them. A query whose rows a Flight SQL client reads as they are produced
+(see flight-sql, "Streamed results") SHALL NOT hold them up when its
+client stops reading: while `CHECKPOINT` or `DETACH` waits, such a query
+SHALL keep running without waiting for its client, holding the rest of
+its rows in memory for the client (counted against `memory_limit`).
 
 A checkpoint SHALL write nothing when nothing was committed since the last
 one. A failed `CHECKPOINT` SHALL fail with category `io`, keep every
@@ -278,6 +282,10 @@ commit (the log is not truncated), and leave the database working.
 #### Scenario: Automatic checkpoint put off while a query runs
 - **WHEN** with a data directory whose database's checkpoint threshold is lowered to 1 KiB, `CREATE TABLE t (a VARCHAR)` is executed, session A executes `SELECT count(*) FROM t`, held running by a test hook, and meanwhile session B inserts 1,000 rows of `VARCHAR` values of 10 bytes in one statement; after A's query has ended, B executes `INSERT INTO t VALUES ('x')`
 - **THEN** after B's first insert returns, `scratchdb.wal` still holds its commit; after B's second insert, `scratchdb.wal` holds no commit, and `SELECT count(*) FROM t` returns `1001`
+
+#### Scenario: CHECKPOINT while a Flight SQL client stops reading
+- **WHEN** with a data directory, a Flight SQL client executes `SELECT generate_series AS v FROM generate_series(1, 3000000)` and stops reading after the first messages, and, while that query waits for its client, a second client executes `CREATE TABLE t AS SELECT 1 AS a`, `SELECT count(*) AS n FROM t` and `CHECKPOINT`
+- **THEN** each of the second client's statements returns, `SELECT count(*)` returns `1`, and afterwards the first client reads 3000000 rows with the sum `4500001500000`
 
 ### Requirement: Tables as Iceberg tables
 A checkpoint SHALL store each table as an Iceberg table (format version 3,

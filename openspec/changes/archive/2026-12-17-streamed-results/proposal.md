@@ -47,7 +47,9 @@ None.
   `total_records` -1), "Sending results" (batches sent as produced, an
   error after rows, the scenario of an error while the query runs), the
   `INTERVAL` scenario of "Arrow result types"; new requirement "Streamed
-  results" from the reference, adapted.
+  results" from the reference, adapted; the memory-limit scenario of
+  "Errors as gRPC status" (a streamed result no longer reaches the limit
+  by its size alone).
 - `persistence`: "Checkpoints" says that a stream whose client does not
   read does not hold up `CHECKPOINT` and `DETACH`.
 

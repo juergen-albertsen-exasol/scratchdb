@@ -65,9 +65,13 @@ ports, config file), decided for steps 10.2.2.1, 12 and 16.
 foreground: one task accepts connections on 127.0.0.1, one task per
 connection reads its HTTP/2 frames, and one task per call runs it. A
 call finds its session by its bearer token (a `Handshake` creates both),
-runs its one statement with `Session.execute` (a query runs outside the
-database lock, so clients' queries run at the same time), and keeps the
-collected `Result` until `DoGet` sends it as Arrow batches. SIGINT or SIGTERM stop the server: no new connections,
+opens its one statement with `Session.open`: a query is only bound and
+kept as a `Query` under the ticket, any other statement runs and its
+collected `Result` is kept. `DoGet` of a query starts it on a task of its
+own (outside the database lock, so clients' queries run at the same
+time), which puts batches into the query's bounded buffer
+(`session/stream.zig`, 4 MiB) while the call's task takes them and sends
+them as Arrow batches; a slow client makes only its own query wait. SIGINT or SIGTERM stop the server: no new connections,
 `GOAWAY` to every client, a second's grace for running calls, then the
 database closes as at the CLI's end.
 
@@ -78,7 +82,7 @@ flowchart LR
         accept[accept loop<br/>Server.run]
         conn[connection task<br/>http2.Connection]
         call[call task<br/>flight_sql.Service.handle]
-        reg[sessions.Registry<br/>token → Session,<br/>held results]
+        reg[sessions.Registry<br/>token → Session,<br/>held results and queries]
         res[results.zig<br/>Result → Arrow arrays]
     end
     db[(Database)]
@@ -158,9 +162,9 @@ flowchart TD
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
 | `exec` | Columnar vectors and batches, expression evaluation, push pipelines, parallel regions (morsels on several threads, a gate that keeps their order, partial aggregations, join builds and probes, per-thread `DISTINCT`, set operation operands and `DISTINCT` aggregate pairs, per-thread sorts) and tasks on several threads (`workers.zig`: a parallel sort) and their operators (sort with its spilled runs and their merge, distinct, hash aggregation (both spilling to hash partitions), window functions (spilling by hash partitions of their `PARTITION BY` values), hash joins (a grace hash join when the build side does not fit), `INTERSECT`/`EXCEPT`, table functions and the select-list `unnest` expansion), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes) or stored in their data files (`stored.zig`: a data file's footer and column mapping, reading runs of stored rows with pruning, a cursor that loads stored segments) and the byte cache of their column chunks (`cache.zig`: segmented LRU, pinning, reclaim at the limit), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), the checks of keys against stored rows (`keycheck.zig`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (`dml.zig`: row positions, new rows, the next version), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, Parquet row groups), blocks of a file encoded on several threads and written in order (`writes.zig`); temporary files (`spill.zig`) and the encoding of types and row chunks shared by spilled runs and the write-ahead log (`encoding.zig`) | SQL text, sessions |
 | `storage` | The data directory (`directory.zig`: setting it up in a safe order, the `flock` on `scratchdb.lock`, the format marker), the write-ahead log (`log.zig`: framing, appending with `fsync`, cutting back a failed write, reading records and telling a torn tail from damage), the difference between two snapshots (`changes.zig`) and the encoding of definitions (rows through `exec`'s `encoding.zig`), replay into a snapshot at startup (`replay.zig`), checkpoints (`checkpoint.zig`: writing and restoring the catalog), the catalog file (`catalog_file.zig`) and tables as Iceberg tables (`tables.zig`: writing new rows as a data file and a version, loading them back, settling interrupted checkpoints) | SQL, sessions, plans (snapshots and tables come from `exec`, Iceberg tables from `iceberg`) |
-| `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` and the setting values a session uses (`settings.zig`); the accounting allocator and its limit (`accounting.zig`) with the total memory it defaults from (`system_memory.zig`); the config file (`config.zig`); the tables of `information_schema`, built per statement (`introspection.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
+| `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`, `open` with its `Query`); the buffer between a streamed query and its consumer (`stream.zig`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` and the setting values a session uses (`settings.zig`); the accounting allocator and its limit (`accounting.zig`) with the total memory it defaults from (`system_memory.zig`); the config file (`config.zig`); the tables of `information_schema`, built per statement (`introspection.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `wire` | The protocols of the server, our own: protobuf and the Flight and Flight SQL messages (`protobuf.zig`, `flight.zig`), HTTP/2 with HPACK and Huffman, connections of both roles, flow control and limits (`http2.zig`, `hpack.zig`, `huffman.zig`), gRPC framing, status and trailers (`grpc.zig`), flatbuffers and Arrow IPC messages, writer and reader (`flatbuffers.zig`, `arrow.zig`) | SQL, sessions (imports `std` only) |
-| `server` | The Flight SQL server: the listener, connection and call tasks, stop with a grace (`server.zig`); tokens, a `Session` per token, held results and tickets (`sessions.zig`); results as Arrow arrays cut into batches (`results.zig`); the Flight SQL calls and server information (`flight_sql.zig`, `sql_info.zig`) | the command line, signals |
+| `server` | The Flight SQL server: the listener, connection and call tasks, stop with a grace (`server.zig`); tokens, a `Session` per token, held results, queries and tickets (`sessions.zig`); results as Arrow arrays cut into batches (`results.zig`); the Flight SQL calls and server information (`flight_sql.zig`, `sql_info.zig`) | the command line, signals |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode and signal handlers of `serve` (the only platform code there), `serve` (`serve.zig`: options, data directory rule, listener list, password, startup lines) | engine internals |
 | `extension` | The C boundary to extensions (`abi`: function table, Arrow C Data Interface) and the Zig wrapper extension authors use | the engine (a leaf like `types`) |
 | `slt` | The `.slt` parser, a small regex matcher for error expectations, the runner | engine internals (uses the public `scratchdb` module) |
@@ -295,8 +299,11 @@ sequenceDiagram
   as column indexes and typed expressions.
 - **Execute** (`src/exec/`): the plan runs as one push pipeline (next
   section). The session's sink copies each batch into the `Result`'s arena,
-  so a result is complete when `execute` returns; streaming results to a
-  client comes with step 16.2.2.
+  so a result is complete when `execute` returns. `Session.open` (change
+  `streamed-results`) stops a query after binding and hands its plan,
+  arena, `Held` tables and own transaction to a `Query`, whose pipeline
+  later copies each batch into a chunk of a bounded buffer for a
+  consumer (the Flight SQL server's `DoGet`).
 - **The lock** (`Database.lock`, change `concurrent-queries`): a
   statement takes it when it starts. Statements that write (`INSERT`,
   `UPDATE`, `DELETE`, `MERGE`, DDL), settings, `LOAD`, `ATTACH`,
@@ -309,7 +316,11 @@ sequenceDiagram
   turns held segments into stored ones in place, so it runs only with
   `running` at 0: an automatic one after a commit is skipped while
   queries run, and `CHECKPOINT` and `DETACH` wait (`waitForQueries`,
-  counted in `waiting`, during which no query leaves the lock). The
+  counted in `waiting`, during which no query leaves the lock). While a
+  checkpoint waits, `Database.draining` is above 0 and every registered
+  stream buffer is woken, so streamed queries stop waiting for their
+  consumers and finish into memory: a client that stops reading holds no
+  checkpoint up (design D4 of `streamed-results`). The
   registries a pipeline reaches through its plan (extension functions,
   added types) are read and appended to only under the lock and keep each
   entry where it is; the zone cache, list interning, the byte cache and
@@ -1262,7 +1273,6 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 16.2.2 | Streamed results | `DoGet` sends batches as the pipeline produces them (a sink in `server` instead of the collected `Result`) |
 | 16.3 | Updates and prepared statements | `DoPut` and the prepared statement actions in `flight_sql.zig`; parameters bound through `plan` |
 | 16.4 | Flight SQL metadata | the metadata commands in `flight_sql.zig`, answered from `information_schema` |
 | 16.5 | Bulk ingest | `DoPut` of `CommandStatementIngest`: Arrow batches (the IPC reader in `wire`) into the insert sink |

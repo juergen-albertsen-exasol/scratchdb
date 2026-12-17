@@ -19,6 +19,21 @@ pub const Token = [token_bytes * 2]u8;
 /// A held result's ticket: `t` and 16 hex digits.
 pub const Ticket = [17]u8;
 
+/// What a ticket stands for: a statement's collected result, or a query
+/// bound at `GetFlightInfo` that runs at `DoGet` (design D5 of
+/// streamed-results).
+pub const Held = union(enum) {
+    result: session.Result,
+    query: *session.Query,
+
+    pub fn deinit(h: *Held) void {
+        switch (h.*) {
+            .result => |*r| r.deinit(),
+            .query => |q| q.deinit(),
+        }
+    }
+};
+
 /// One token's session.
 pub const Entry = struct {
     token: Token,
@@ -29,14 +44,14 @@ pub const Entry = struct {
     /// The registry's reference and one per running call; under the
     /// registry's lock.
     refs: usize = 1,
-    /// Held results by ticket number, under `results_lock` (a `DoGet` may
-    /// run while another call of the token holds `call_lock`).
+    /// Held results and queries by ticket number, under `results_lock` (a
+    /// `DoGet` may run while another call of the token holds `call_lock`).
     results_lock: Io.Mutex = .init,
-    results: std.AutoHashMapUnmanaged(u64, session.Result) = .empty,
+    results: std.AutoHashMapUnmanaged(u64, Held) = .empty,
     next_ticket: u64 = 1,
 
     /// Keeps `result` for `DoGet` and returns its ticket.
-    pub fn hold(e: *Entry, gpa: Allocator, io: Io, result: session.Result) Allocator.Error!Ticket {
+    pub fn hold(e: *Entry, gpa: Allocator, io: Io, result: Held) Allocator.Error!Ticket {
         e.results_lock.lockUncancelable(io);
         defer e.results_lock.unlock(io);
         const n = e.next_ticket;
@@ -51,7 +66,7 @@ pub const Entry = struct {
 
     /// Takes the result of `ticket` (single use); null when this entry
     /// holds none of that ticket.
-    pub fn take(e: *Entry, io: Io, ticket: []const u8) ?session.Result {
+    pub fn take(e: *Entry, io: Io, ticket: []const u8) ?Held {
         if (ticket.len != 17 or ticket[0] != 't') return null;
         const n = std.fmt.parseInt(u64, ticket[1..], 16) catch return null;
         e.results_lock.lockUncancelable(io);
@@ -61,6 +76,7 @@ pub const Entry = struct {
     }
 
     fn destroy(e: *Entry, gpa: Allocator) void {
+        // Queries first: they release what they hold under the lock.
         var it = e.results.valueIterator();
         while (it.next()) |r| r.deinit();
         e.results.deinit(gpa);
@@ -249,7 +265,7 @@ test "handshakes, tokens, held results and closing" {
     const e = r.acquire(&header).?;
     // A held result: single use, only in its own entry.
     const outcome = try e.session.execute("SELECT 1 AS a");
-    const ticket = try e.hold(testing.allocator, testing.io, outcome.result);
+    const ticket = try e.hold(testing.allocator, testing.io, .{ .result = outcome.result });
     try testing.expectEqualStrings("t0000000000000001", &ticket);
     var other_header: [7 + 64]u8 = undefined;
     _ = try std.fmt.bufPrint(&other_header, "Bearer {s}", .{&two});
@@ -262,7 +278,9 @@ test "handshakes, tokens, held results and closing" {
     try testing.expect(e.take(testing.io, &ticket) == null);
     // A result never redeemed is freed with the session.
     var kept = try e.session.execute("SELECT 2 AS b");
-    _ = try e.hold(testing.allocator, testing.io, kept.result);
+    _ = try e.hold(testing.allocator, testing.io, .{ .result = kept.result });
+    // A query never run is released with the session.
+    _ = try e.hold(testing.allocator, testing.io, .{ .query = (try e.session.open("SELECT 3 AS c")).query });
     _ = &kept;
     // Closing: the token is gone at once; the session ends with the call.
     r.close(e);

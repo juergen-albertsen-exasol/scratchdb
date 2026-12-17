@@ -2054,13 +2054,18 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    decodes its one message, and finds its session by the bearer token
    (`sessions.Registry.acquire`; the `Handshake` makes the token and a
    `Session`). `GetFlightInfo` of a `CommandStatementQuery` splits the
-   text (exactly one statement), runs it under the entry's `call_lock`
-   with `Session.execute`, keeps the `Result` under a ticket (`t` and 16
-   hex digits, `Entry.hold`) and answers with its schema; `DoGet` takes
-   the result (once) and sends it: the schema, then batches cut by
-   `results.Sender` (at most 2,048 rows, a body under 4 MiB), each array
-   built from the column's values (`results.build`), the body's buffers
-   sent as they are after `FlightData.writeHead`. Failures become a
+   text (exactly one statement), opens it under the entry's `call_lock`
+   with `Session.open`, keeps the `sessions.Held` (a collected `Result`,
+   or a bound `*Query`, change `streamed-results`) under a ticket (`t` and
+   16 hex digits, `Entry.hold`) and answers with its schema
+   (`total_records` -1 for a query); `DoGet` takes it (once) and sends
+   it: the schema, then batches cut by `results.Sender` (at most 2,048
+   rows, a body under 4 MiB), each array built from the column's values
+   (`results.build`), the body's buffers sent as they are after
+   `FlightData.writeHead`; a query is started (`Query.stream`) and its
+   chunks sent as `Query.next` gives them, each checked for `INTERVAL`s
+   too long for Arrow (`checkIntervals`) first; a failed send returns,
+   and `Query.deinit` cancels the query. Failures become a
    status by category (`flight_sql.statusOf`) with the CLI's text.
    `Server.stop` wakes `accept` by connecting to its own port, sends
    `GOAWAY`, waits up to a second for running calls, then shuts the
@@ -2086,6 +2091,22 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    is 0). `execute` takes a memory failure for the limit's when
    `AccountingAllocator.refusals` grew while it ran (`exceeded` is left
    to the spill gauge). Every other statement keeps the lock to its end.
+   `Session.open` (change `streamed-results`) runs a statement as
+   `execute` does with a `pending` `Query`: at the point where a query's
+   pipeline would run, `runInTransaction` moves the plan, the `Held`
+   list, the pipeline `Env` and the columns into it (`bound`), and
+   `runStatement` hands it the statement's own transaction (never
+   committed; rolled back by `Query.deinit`). The query owns a copy of
+   the statement text (plans point into it) and the statement arena.
+   `Query.stream` runs `produce` on a task of its own (`io.concurrent`;
+   none to be had: inline, with no bound): `leave`, the pipeline into a
+   `ChunkSink` (each batch copied into a `stream.Chunk` with its own
+   arena), `enter`. `stream.Buffer.put` waits while 4 MiB or more are
+   queued, unless cancelled or `Database.draining` is above 0:
+   `waitForQueries` raises it and wakes the buffers registered in
+   `Database.streams` (lock order: the database lock, `streams_lock`, a
+   buffer's mutex), so a client that stops reading holds no checkpoint
+   up. `next` returns the failure only after every chunk before it.
 
 Pitfalls:
 
@@ -2206,6 +2227,10 @@ Pitfalls:
   inside a statement needs the same arrangement, and the plan must carry
   the grown `Binder.text`, since execution errors quote spans (a view's
   `6 / (a - 2)`).
+- **A bound plan points into its text:** literals and the spans error
+  messages quote are slices of the statement's text, so a plan that runs
+  after its caller's text is gone (`Session.open`'s `Query`) keeps a copy;
+  without it a constant `LIKE` pattern read garbage at `DoGet`.
 - **The catalog's first snapshot:** `Database.current` is made by the
   first statement that is not `SET`/`SHOW`/`RESET`/`LOAD`, a plain
   `SELECT 1` included, so a test that compares `bytesUsed` runs one

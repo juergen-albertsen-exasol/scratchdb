@@ -221,3 +221,19 @@ control ends with a failed send and its query is cancelled.
   the query waits for room (a test hook, `Database.test_stream_full`),
   a second client executes `INSERT`, a query and `CHECKPOINT`, all of
   which return; then the first client reads every row.
+
+## Found during implementation
+
+- A bound plan points into the statement's text (literals, the spans
+  error messages quote), and the server frees the request's text after
+  `GetFlightInfo`: a constant `LIKE` pattern then read garbage at
+  `DoGet`. `Session.open` copies the text into the query's arena (a
+  pitfall in `AGENTS.md`).
+- The flight-sql scenario of a query reaching `memory_limit` used a
+  5,000,000-row result under 8 MiB, which failed only because the result
+  was collected; streamed, it succeeds. The scenario ("Errors as gRPC
+  status") now uses a query that needs the memory itself (`string_agg`
+  of 5,000,000 numbers into one string).
+- The test client of `src/server/tests.zig` decodes a `DoGet`'s messages
+  also when the call fails, so tests see the batches sent before an
+  error.

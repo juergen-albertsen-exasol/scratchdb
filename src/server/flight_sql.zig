@@ -1,8 +1,10 @@
 //! The Flight SQL calls (flight-sql spec; design D5, D6, D8 and D9 of
-//! flight-sql-server): `Service.handle` answers one request on its own
-//! task: `Handshake`, `GetFlightInfo` of a statement query or of
-//! `CommandGetSqlInfo`, `DoGet` of their tickets, and the action
-//! `CloseSession`. Everything else is `UNIMPLEMENTED`.
+//! flight-sql-server, D5 of streamed-results): `Service.handle` answers one
+//! request on its own task: `Handshake`, `GetFlightInfo` of a statement
+//! query (a query is bound there and runs at `DoGet`, which sends its
+//! batches as they come) or of `CommandGetSqlInfo`, `DoGet` of their
+//! tickets, and the action `CloseSession`. Everything else is
+//! `UNIMPLEMENTED`.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -101,32 +103,35 @@ pub const Service = struct {
             const what = if (statements.len == 0) "no statement" else "several statements";
             return call.finish(.invalid_argument, try std.fmt.allocPrint(a, "Error [syntax]: expected one statement, found {s}", .{what}));
         }
-        var outcome = blk: {
+        // A query is only bound here and runs at `DoGet`; other statements
+        // run now (design D1, D2 of streamed-results).
+        var opened = blk: {
             entry.call_lock.lockUncancelable(svc.io);
             defer entry.call_lock.unlock(svc.io);
-            break :blk try entry.session.execute(statements[0].text(text));
+            break :blk try entry.session.open(statements[0].text(text));
         };
-        var held = false;
-        defer if (!held) outcome.deinit();
-        const result = switch (outcome) {
-            .failure => |*f| return call.finish(statusOf(f.category), try std.fmt.allocPrint(a, "{f}", .{f})),
-            .result => |*r| r,
+        var held: sessions.Held = switch (opened) {
+            .failure => |*f| {
+                defer f.deinit();
+                return call.finish(statusOf(f.category), try std.fmt.allocPrint(a, "{f}", .{f}));
+            },
+            .result => |r| .{ .result = r },
+            .query => |q| .{ .query = q },
         };
-        {
-            var d: types.Diagnostic = .{ .arena = a };
-            results.checkIntervals(result, &d) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Sql => {
-                    const text_out = if (d.hint) |h| try std.fmt.allocPrint(a, "Error [{s}]: {s}\nHint: {s}", .{ @tagName(d.category), d.message, h }) else try std.fmt.allocPrint(a, "Error [{s}]: {s}", .{ @tagName(d.category), d.message });
-                    return call.finish(statusOf(d.category), text_out);
-                },
-            };
+        var kept = false;
+        defer if (!kept) held.deinit();
+        const columns, const zone, const rows: i64 = switch (held) {
+            .result => |*r| .{ r.columns, r.time_zone, @intCast(r.row_count) },
+            // Not known before the query has run.
+            .query => |q| .{ q.columns, q.time_zone, -1 },
+        };
+        if (held == .result) {
+            if (try intervalFailure(a, held.result.columns, held.result.batches)) |failure| return call.finish(failure.status, failure.message);
         }
         var zone_buf: [64]u8 = undefined;
-        const fields = try results.fields(a, result.columns, try a.dupe(u8, result.time_zone.name(&zone_buf)));
-        const rows: i64 = @intCast(result.row_count);
-        const ticket = try entry.hold(svc.gpa, svc.io, result.*);
-        held = true;
+        const fields = try results.fields(a, columns, try a.dupe(u8, zone.name(&zone_buf)));
+        const ticket = try entry.hold(svc.gpa, svc.io, held);
+        kept = true;
         const statement_ticket = try flight.packAlloc(a, .TicketStatementQuery, flight.TicketStatementQuery{ .statement_handle = try a.dupe(u8, &ticket) });
         try sendInfo(a, call, descriptor, fields, statement_ticket, rows);
     }
@@ -137,33 +142,71 @@ pub const Service = struct {
         switch (any.command() orelse return notFound(call)) {
             .TicketStatementQuery => {
                 const t = flight.TicketStatementQuery.decode(any.value) catch return notFound(call);
-                var result = entry.take(svc.io, t.statement_handle) orelse return notFound(call);
-                defer result.deinit();
-                var zone_buf: [64]u8 = undefined;
-                const fields = try results.fields(a, result.columns, try a.dupe(u8, result.time_zone.name(&zone_buf)));
-                try sendSchema(a, call, fields);
-                var sender: results.Sender = .{ .result = &result };
-                var batch_arena = std.heap.ArenaAllocator.init(svc.gpa);
-                defer batch_arena.deinit();
-                while (true) {
-                    _ = batch_arena.reset(.retain_capacity);
-                    const ba = batch_arena.allocator();
-                    const chunk = sender.next(ba) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        error.TooLarge => return call.finish(.internal, "a value is too large for an Arrow batch"),
-                    } orelse break;
-                    try sendBatch(ba, call, chunk.length, chunk.columns);
+                var held = entry.take(svc.io, t.statement_handle) orelse return notFound(call);
+                defer held.deinit();
+                switch (held) {
+                    .result => |*r| {
+                        try svc.sendSchema(a, call, r.columns, r.time_zone);
+                        try svc.sendBatches(call, r.columns, r.batches);
+                        try call.finish(.ok, "");
+                    },
+                    .query => |q| try svc.streamQuery(a, call, q),
                 }
-                try call.finish(.ok, "");
             },
             .CommandGetSqlInfo => {
                 const ids = flight.decodeSqlInfo(a, any.value) catch return notFound(call);
                 const table = try sql_info.build(a, ids);
-                try sendSchema(a, call, &sql_info.fields);
+                try sendSchemaFields(a, call, &sql_info.fields);
                 try sendBatch(a, call, table.length, table.columns);
                 try call.finish(.ok, "");
             },
             else => return notFound(call),
+        }
+    }
+
+    /// Runs `q` and sends its batches as they come (design D3, D5 of
+    /// streamed-results). A failed send leaves the query to the caller's
+    /// `deinit`, which cancels it.
+    fn streamQuery(svc: *Service, a: Allocator, call: *grpc.Call, q: *session.Query) http2.SendError!void {
+        try svc.sendSchema(a, call, q.columns, q.time_zone);
+        q.stream();
+        while (true) {
+            var next = q.next();
+            switch (next) {
+                .chunk => |c| {
+                    defer c.destroy(svc.registry.db.allocator());
+                    const batches: []const session.Batch = (&c.batch)[0..1];
+                    if (try intervalFailure(a, q.columns, batches)) |failure| return call.finish(failure.status, failure.message);
+                    try svc.sendBatches(call, q.columns, batches);
+                },
+                .end => return call.finish(.ok, ""),
+                .failure => |*f| {
+                    defer f.deinit();
+                    return call.finish(statusOf(f.category), try std.fmt.allocPrint(a, "{f}", .{f}));
+                },
+            }
+        }
+    }
+
+    fn sendSchema(_: *Service, a: Allocator, call: *grpc.Call, columns: []const session.Column, zone: types.Zone) http2.SendError!void {
+        var zone_buf: [64]u8 = undefined;
+        const fields = try results.fields(a, columns, try a.dupe(u8, zone.name(&zone_buf)));
+        try sendSchemaFields(a, call, fields);
+    }
+
+    /// Sends `batches` as record batches of at most 2,048 rows and 4 MiB.
+    fn sendBatches(svc: *Service, call: *grpc.Call, columns: []const session.Column, batches: []const session.Batch) http2.SendError!void {
+        var sender: results.Sender = .{ .columns = columns, .batches = batches };
+        var batch_arena = std.heap.ArenaAllocator.init(svc.gpa);
+        defer batch_arena.deinit();
+        while (true) {
+            _ = batch_arena.reset(.retain_capacity);
+            const ba = batch_arena.allocator();
+            const chunk = sender.next(ba) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.TooLarge => return call.finish(.internal, "a value is too large for an Arrow batch"),
+            } orelse return;
+            try sendBatch(ba, call, chunk.length, chunk.columns);
         }
     }
 
@@ -187,6 +230,21 @@ pub fn statusOf(c: types.Category) grpc.Status {
         .resources => .resource_exhausted,
         .internal => .internal,
     };
+}
+
+const StatusText = struct { status: grpc.Status, message: []const u8 };
+
+/// The failure of an `INTERVAL` too long for Arrow in `batches`, if any.
+fn intervalFailure(a: Allocator, columns: []const session.Column, batches: []const session.Batch) Allocator.Error!?StatusText {
+    var d: types.Diagnostic = .{ .arena = a };
+    results.checkIntervals(columns, batches, &d) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Sql => {
+            const text = if (d.hint) |h| try std.fmt.allocPrint(a, "Error [{s}]: {s}\nHint: {s}", .{ @tagName(d.category), d.message, h }) else try std.fmt.allocPrint(a, "Error [{s}]: {s}", .{ @tagName(d.category), d.message });
+            return .{ .status = statusOf(d.category), .message = text };
+        },
+    };
+    return null;
 }
 
 fn malformed(call: *grpc.Call, what: []const u8) http2.SendError!void {
@@ -213,7 +271,7 @@ fn sendInfo(a: Allocator, call: *grpc.Call, descriptor: flight.FlightDescriptor,
     try call.finish(.ok, "");
 }
 
-fn sendSchema(a: Allocator, call: *grpc.Call, fields: []const arrow.Field) http2.SendError!void {
+fn sendSchemaFields(a: Allocator, call: *grpc.Call, fields: []const arrow.Field) http2.SendError!void {
     const header = try arrow.schemaMessage(a, fields);
     var head: std.ArrayList(u8) = .empty;
     try flight.FlightData.writeHead(a, &head, header, 0);

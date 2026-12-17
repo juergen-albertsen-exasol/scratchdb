@@ -9,6 +9,9 @@
 //! holds the database's lock, so statements that write run one at a time;
 //! queries and `COPY ... TO` bind under it and run their pipelines outside
 //! it, on the tables they bound (design D1, D2 of concurrent-queries).
+//! `open` binds a query and returns it as a `Query` that runs later and
+//! puts its batches into a bounded buffer for a consumer (design D2, D3
+//! of streamed-results).
 //! Each statement runs in the session's open transaction or in one of its
 //! own (design D2, D6 of transactions).
 const std = @import("std");
@@ -29,13 +32,14 @@ const Transaction = transaction_mod.Transaction;
 const Part = transaction_mod.Part;
 const catalogs = @import("catalogs.zig");
 const introspection = @import("introspection.zig");
+const stream_mod = @import("stream.zig");
 const system_memory = @import("system_memory.zig");
 const build_options = @import("build_options");
 const Catalog = catalogs.Catalog;
 const catalog = exec.catalog;
 
 const Vector = exec.vector.Vector;
-const Batch = exec.vector.Batch;
+pub const Batch = exec.vector.Batch;
 pub const Column = plan.bound.Column;
 pub const Value = types.Value;
 pub const Category = types.Category;
@@ -112,6 +116,16 @@ pub const Database = struct {
     /// Runs right after a query has left the lock (tests hold queries
     /// running with it; design D6 of concurrent-queries).
     test_running: ?Hook = null,
+    /// Above 0 while a checkpoint waits for running queries: streamed
+    /// queries then do not wait for their consumers (design D4 of
+    /// streamed-results).
+    draining: std.atomic.Value(u32) = .init(0),
+    /// The buffers of streamed queries running now, under `streams_lock`
+    /// (taken after `lock`, before a buffer's own mutex).
+    streams: std.ArrayList(*stream_mod.Buffer) = .empty,
+    streams_lock: std.Io.Mutex = .init,
+    /// Runs when a streamed query first waits for its consumer (tests).
+    test_stream_full: ?Hook = null,
     /// Column chunks of tables' data files (change table-byte-cache);
     /// installed by the first statement that reads under a memory limit.
     cache: exec.cache.Cache = .{},
@@ -427,6 +441,7 @@ pub const Database = struct {
             c.release(gpa);
         }
         db.attached.deinit(gpa);
+        db.streams.deinit(gpa);
         db.main.deinitMain(gpa);
         // After the catalogs, whose data files drop their entries.
         db.accounting.reclaimer = null;
@@ -493,9 +508,36 @@ pub const Database = struct {
     fn waitForQueries(db: *Database) void {
         if (db.running == 0) return;
         db.waiting += 1;
+        // Streamed queries stop waiting for their consumers (design D4 of
+        // streamed-results), so a client that does not read holds nothing
+        // up.
+        _ = db.draining.fetchAdd(1, .acq_rel);
+        db.wakeStreams();
         while (db.running > 0) db.changed.waitUncancelable(db.io, &db.lock);
+        _ = db.draining.fetchSub(1, .acq_rel);
         db.waiting -= 1;
         db.changed.broadcast(db.io);
+    }
+
+    fn wakeStreams(db: *Database) void {
+        db.streams_lock.lockUncancelable(db.io);
+        defer db.streams_lock.unlock(db.io);
+        for (db.streams.items) |b| b.wake();
+    }
+
+    fn addStream(db: *Database, b: *stream_mod.Buffer) error{OutOfMemory}!void {
+        db.streams_lock.lockUncancelable(db.io);
+        defer db.streams_lock.unlock(db.io);
+        try db.streams.append(db.allocator(), b);
+    }
+
+    fn removeStream(db: *Database, b: *stream_mod.Buffer) void {
+        db.streams_lock.lockUncancelable(db.io);
+        defer db.streams_lock.unlock(db.io);
+        for (db.streams.items, 0..) |x, i| if (x == b) {
+            _ = db.streams.swapRemove(i);
+            return;
+        };
     }
 
     fn checkpoint(db: *Database, c: sql.ast.Checkpoint, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
@@ -722,12 +764,50 @@ pub const Session = struct {
     /// write run one at a time (design D6 of transactions); queries run at
     /// the same time as other statements (design D1 of concurrent-queries).
     pub fn execute(s: *Session, text: []const u8) error{OutOfMemory}!Outcome {
+        var statement_arena = std.heap.ArenaAllocator.init(s.db.allocator());
+        defer statement_arena.deinit();
+        return s.run(text, &statement_arena, null);
+    }
+
+    /// Like `execute`, except that a query (`SELECT`, `VALUES`, `WITH`, a
+    /// set operation, the `SHOW` lists) is only bound: it is returned as a
+    /// `Query` to run later, reading the data as of now (design D2 of
+    /// streamed-results). Every other statement runs as `execute` runs it.
+    pub fn open(s: *Session, text: []const u8) error{OutOfMemory}!Opened {
+        const db = s.db;
+        const gpa = db.allocator();
+        const q = try gpa.create(Query);
+        q.* = .{ .db = db, .arena = .init(gpa), .buffer = .init(gpa, db.io, &db.draining) };
+        // The plan points into the text (literals, spans for messages), so
+        // the query keeps its own copy.
+        const own_text = q.arena.allocator().dupe(u8, text) catch |err| {
+            q.arena.deinit();
+            gpa.destroy(q);
+            return err;
+        };
+        var outcome = s.run(own_text, &q.arena, q) catch |err| {
+            q.arena.deinit();
+            gpa.destroy(q);
+            return err;
+        };
+        if (q.bound) {
+            outcome.deinit();
+            return .{ .query = q };
+        }
+        q.buffer.deinit();
+        q.arena.deinit();
+        gpa.destroy(q);
+        return switch (outcome) {
+            .result => |r| .{ .result = r },
+            .failure => |f| .{ .failure = f },
+        };
+    }
+
+    fn run(s: *Session, text: []const u8, statement_arena: *std.heap.ArenaAllocator, pending: ?*Query) error{OutOfMemory}!Outcome {
         const db = s.db;
         db.lock.lockUncancelable(db.io);
         defer db.lock.unlock(db.io);
         const gpa = db.allocator();
-        var statement_arena = std.heap.ArenaAllocator.init(gpa);
-        defer statement_arena.deinit();
         const a = statement_arena.allocator();
         var d: types.Diagnostic = .{ .arena = a };
 
@@ -739,19 +819,14 @@ pub const Session = struct {
         // runs; an out-of-memory failure beside them is taken for the
         // limit's (design D4 of concurrent-queries).
         const refusals = db.accounting.refusals.load(.monotonic);
-        const limited = struct {
-            fn f(acc: *const AccountingAllocator, before: u64) bool {
-                return acc.refusals.load(.monotonic) != before;
-            }
-        }.f;
-        runStatement(s, a, text, &d, &result) catch |err| switch (err) {
+        runStatement(s, a, text, &d, &result, pending) catch |err| switch (err) {
             error.Sql => return fail(gpa, d.category, d.message, d.hint) catch |e| {
-                if (limited(&db.accounting, refusals)) return limitFailure(gpa);
+                if (limitedSince(&db.accounting, refusals)) return limitFailure(gpa);
                 return e;
             },
             // Reporting must not allocate: memory has just run out.
             error.OutOfMemory => {
-                if (limited(&db.accounting, refusals)) return limitFailure(gpa);
+                if (limitedSince(&db.accounting, refusals)) return limitFailure(gpa);
                 return .{ .failure = .{ .arena = .init(gpa), .category = .resources, .message = "out of memory", .hint = null } };
             },
         };
@@ -759,6 +834,145 @@ pub const Session = struct {
         return .{ .result = result };
     }
 };
+
+/// What `Session.open` gives.
+pub const Opened = union(enum) {
+    /// A statement that is no query, run to its end.
+    result: Result,
+    failure: Failure,
+    /// A query bound, to run with `Query.stream`; end it with `deinit`.
+    query: *Query,
+};
+
+/// A query bound by `Session.open` and run later, its batches pushed into
+/// a bounded buffer for a consumer (design D2, D3 of streamed-results). It
+/// needs nothing of its session after binding: it owns the statement's
+/// arena (with a copy of its text, which the plan points into), the tables
+/// it holds and, without an open transaction, the statement's own
+/// transaction.
+pub const Query = struct {
+    db: *Database,
+    /// The statement's arena: the plan and what binding made.
+    arena: std.heap.ArenaAllocator,
+    buffer: stream_mod.Buffer,
+    bound: bool = false,
+    held: Held = undefined,
+    /// The statement's own transaction (autocommit); never committed, as
+    /// a query changes nothing.
+    own: ?*Transaction = null,
+    plan: plan.bound.Plan = undefined,
+    exec_env: exec.pipeline.Env = undefined,
+    columns: []const Column = &.{},
+    time_zone: Zone = .utc,
+    future: ?std.Io.Future(void) = null,
+    started: bool = false,
+
+    /// Starts the query on a task of its own; `next` takes its batches.
+    /// Without a task to be had, it runs here first with no bound on the
+    /// buffer.
+    pub fn stream(q: *Query) void {
+        std.debug.assert(!q.started);
+        q.started = true;
+        q.buffer.full_hook = if (q.db.test_stream_full) |h| .{ .ctx = h.ctx, .run = h.run } else null;
+        q.future = q.db.io.concurrent(produce, .{q}) catch blk: {
+            q.buffer.limit = std.math.maxInt(usize);
+            produce(q);
+            break :blk null;
+        };
+    }
+
+    /// The next batch, then the end or the failure (after every batch).
+    pub fn next(q: *Query) stream_mod.Next {
+        return q.buffer.next();
+    }
+
+    /// Stops a running query and releases everything; any thread.
+    pub fn deinit(q: *Query) void {
+        const db = q.db;
+        const gpa = db.allocator();
+        if (q.started) {
+            q.buffer.cancel();
+            if (q.future) |*f| f.await(db.io);
+        }
+        db.lock.lockUncancelable(db.io);
+        q.held.release();
+        if (q.own) |tx| tx.rollback();
+        db.lock.unlock(db.io);
+        q.buffer.deinit();
+        q.arena.deinit();
+        gpa.destroy(q);
+    }
+
+    fn produce(q: *Query) void {
+        const db = q.db;
+        const gpa = db.allocator();
+        const failure = q.runPipeline() catch |err| switch (err) {
+            // Reporting must not allocate: memory has just run out.
+            error.OutOfMemory => limitFailure(gpa).failure,
+        };
+        q.buffer.finish(failure);
+    }
+
+    fn runPipeline(q: *Query) error{OutOfMemory}!?Failure {
+        const db = q.db;
+        const gpa = db.allocator();
+        var d: types.Diagnostic = .{ .arena = q.arena.allocator() };
+        var sink: ChunkSink = .{ .q = q };
+        const refusals = db.accounting.refusals.load(.monotonic);
+        db.addStream(&q.buffer) catch {
+            if (limitedSince(&db.accounting, refusals)) return limitFailure(gpa).failure;
+            return .{ .arena = .init(gpa), .category = .resources, .message = "out of memory", .hint = null };
+        };
+        defer db.removeStream(&q.buffer);
+        db.lock.lockUncancelable(db.io);
+        // Outside the lock while the pipeline runs, as `runInTransaction`
+        // runs queries (design D2 of concurrent-queries).
+        db.leave();
+        const ran = exec.pipeline.run(gpa, q.exec_env, &q.plan, &d, sink.asSink());
+        db.enter();
+        db.lock.unlock(db.io);
+        ran catch |err| switch (err) {
+            error.Sql => {
+                const o = fail(gpa, d.category, d.message, d.hint) catch |e| {
+                    if (limitedSince(&db.accounting, refusals)) return limitFailure(gpa).failure;
+                    return e;
+                };
+                return o.failure;
+            },
+            error.OutOfMemory => {
+                if (limitedSince(&db.accounting, refusals)) return limitFailure(gpa).failure;
+                return .{ .arena = .init(gpa), .category = .resources, .message = "out of memory", .hint = null };
+            },
+        };
+        return null;
+    }
+};
+
+/// Copies each pushed batch into a chunk of a query's buffer.
+const ChunkSink = struct {
+    q: *Query,
+
+    fn asSink(s: *ChunkSink) exec.pipeline.Sink {
+        return .{ .ctx = s, .push = push };
+    }
+
+    fn push(ctx: *anyopaque, batch: *const Batch) exec.pipeline.Error!exec.pipeline.Flow {
+        const s: *ChunkSink = @ptrCast(@alignCast(ctx));
+        const gpa = s.q.db.allocator();
+        if (s.q.buffer.isCancelled()) return .stop;
+        const c = try stream_mod.Chunk.create(gpa);
+        c.batch = copyBatch(c.arena.allocator(), s.q.columns, batch) catch |err| {
+            c.destroy(gpa);
+            return err;
+        };
+        return if (try s.q.buffer.put(c)) .more else .stop;
+    }
+};
+
+/// Whether the memory limit refused an allocation since `before`.
+fn limitedSince(acc: *const AccountingAllocator, before: u64) bool {
+    return acc.refusals.load(.monotonic) != before;
+}
 
 /// Spilling (design D7 of sort-spills): with a limit and a temporary
 /// directory that is not `''`.
@@ -795,7 +1009,9 @@ fn fail(gpa: std.mem.Allocator, category: Category, message: []const u8, hint: ?
     return .{ .failure = f };
 }
 
-fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+/// With `pending`, a query is bound into it instead of running (design D2
+/// of streamed-results).
+fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.Diagnostic, result: *Result, pending: ?*Query) error{ Sql, OutOfMemory }!void {
     const db = s.db;
     const gpa = db.allocator();
     const io = db.io;
@@ -845,14 +1061,20 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
     // design D2 of transactions).
     const own = s.transaction == null;
     const tx = s.transaction orelse try Transaction.begin(gpa, &db.main, clock(io));
-    defer if (own) tx.rollback();
+    // A bound query keeps its own transaction until it ends (it changes
+    // nothing, so it is never committed).
+    defer if (own and !(pending != null and pending.?.bound)) tx.rollback();
     // A failed statement undoes only itself.
     const mark = try tx.mark();
-    runInTransaction(s, tx, a, text, statement, d, result) catch |err| {
+    runInTransaction(s, tx, a, text, statement, d, result, pending) catch |err| {
         tx.restore(mark);
         return err;
     };
     tx.forget(mark);
+    if (pending) |q| if (q.bound) {
+        if (own) q.own = tx;
+        return;
+    };
     if (own) try db.commit(tx, s.timeZone(), d);
 }
 
@@ -891,7 +1113,7 @@ fn transactionStatement(s: *Session, t: sql.ast.Transaction, d: *types.Diagnosti
 }
 
 /// Runs a statement that reads or changes the catalog in `tx`.
-fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: []const u8, statement: sql.ast.Statement, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: []const u8, statement: sql.ast.Statement, d: *types.Diagnostic, result: *Result, pending: ?*Query) error{ Sql, OutOfMemory }!void {
     const db = s.db;
     const gpa = db.allocator();
     const io = db.io;
@@ -902,13 +1124,13 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         .drop_view => |dv| return dropObject(db, tx, dv.name, dv.if_exists, .view, d),
         .create_schema => |cs| return createSchema(db, tx, cs, d),
         .drop_schema => |ds| return dropSchema(db, tx, ds, d),
-        .show_list => |sl| return showList(s, tx, a, sl.kind, d, result),
+        .show_list => |sl| return showList(s, tx, a, sl.kind, d, result, pending),
         else => {},
     }
     // The tables the statement reads, held until it ends (design D2 of
     // in-memory-tables), also after a failure.
     var held: Held = .{ .gpa = gpa, .db = db, .tx = tx, .arena = a, .own = &s.settings };
-    defer held.release();
+    defer if (!(pending != null and pending.?.bound)) held.release();
     // The transaction's start and the session's zone (design D5 of
     // time-zones, D7 of transactions): one instant and one zone for every
     // part of the statement.
@@ -954,6 +1176,20 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         else => {},
     }
     const p = try plan.binder.bind(a, env, text, statement, d);
+    if (pending) |q| {
+        // Run later, outside this statement (design D2 of
+        // streamed-results).
+        const columns = try a.alloc(Column, p.query.columns.len);
+        for (columns, p.query.columns) |*c, src| c.* = .{ .name = src.name, .type = src.type };
+        held.env = null;
+        q.held = held;
+        q.plan = p;
+        q.exec_env = exec_env;
+        q.columns = columns;
+        q.time_zone = s.timeZone();
+        q.bound = true;
+        return;
+    }
     const ra = result.arena.allocator();
     const columns = try ra.alloc(Column, p.query.columns.len);
     for (columns, p.query.columns) |*c, src| c.* = .{ .name = try ra.dupe(u8, src.name), .type = src.type };
@@ -971,7 +1207,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
 /// `SHOW TABLES`, `SHOW SCHEMAS`, `SHOW DATABASES` (design D5 of
 /// introspection): their queries over `information_schema`, run in their
 /// place.
-fn showList(s: *Session, tx: *Transaction, a: std.mem.Allocator, kind: sql.ast.ShowList.Kind, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+fn showList(s: *Session, tx: *Transaction, a: std.mem.Allocator, kind: sql.ast.ShowList.Kind, d: *types.Diagnostic, result: *Result, pending: ?*Query) error{ Sql, OutOfMemory }!void {
     const query_text = switch (kind) {
         .tables => "SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema <> 'information_schema' ORDER BY 1, 2, 3",
         .schemas => "SELECT catalog_name, schema_name FROM information_schema.schemata WHERE schema_name <> 'information_schema' ORDER BY 1, 2",
@@ -983,7 +1219,7 @@ fn showList(s: *Session, tx: *Transaction, a: std.mem.Allocator, kind: sql.ast.S
         error.SyntaxError => return d.fail(.internal, "SHOW {s}: {s}", .{ @tagName(kind), failure.message }),
         error.OutOfMemory => return error.OutOfMemory,
     };
-    return runInTransaction(s, tx, a, query_text, statement, d, result);
+    return runInTransaction(s, tx, a, query_text, statement, d, result, pending);
 }
 
 /// `DESCRIBE` (design D6 of introspection): the query bound, one row per
@@ -1644,19 +1880,24 @@ const ResultSink = struct {
     fn push(ctx: *anyopaque, batch: *const Batch) exec.pipeline.Error!exec.pipeline.Flow {
         const s: *ResultSink = @ptrCast(@alignCast(ctx));
         const ra = s.result.arena.allocator();
-        const columns = try ra.alloc(Vector, batch.columns.len);
-        for (columns, batch.columns, s.result.columns) |*dst, *src, c| {
-            dst.* = try Vector.init(ra, c.type, batch.len);
-            for (0..batch.len) |ii| {
-                const i: u32 = @intCast(ii);
-                try dst.set(ra, i, src.get(i));
-            }
-        }
-        try s.batches.append(ra, .{ .len = batch.len, .columns = columns });
+        try s.batches.append(ra, try copyBatch(ra, s.result.columns, batch));
         s.result.row_count += batch.len;
         return .more;
     }
 };
+
+/// A copy of `batch` in `ra`, its columns of the types of `columns`.
+fn copyBatch(ra: std.mem.Allocator, columns: []const Column, batch: *const Batch) error{OutOfMemory}!Batch {
+    const vectors = try ra.alloc(Vector, batch.columns.len);
+    for (vectors, batch.columns, columns) |*dst, *src, c| {
+        dst.* = try Vector.init(ra, c.type, batch.len);
+        for (0..batch.len) |ii| {
+            const i: u32 = @intCast(ii);
+            try dst.set(ra, i, src.get(i));
+        }
+    }
+    return .{ .len = batch.len, .columns = vectors };
+}
 
 // Tests -------------------------------------------------------------------
 
@@ -4717,4 +4958,257 @@ test "Automatic checkpoint put off while a query runs (persistence spec)" {
     try expectOk(&p.s, "INSERT INTO t VALUES ('x')");
     try testing.expectEqual(8, try fileSize(&t, "db/scratchdb.wal"));
     try expectText(&p.s, "SELECT count(*) FROM t", "1001");
+}
+
+// Queries bound now and run later (flight-sql spec, "Statement queries",
+// "Streamed results"; persistence spec, "Checkpoints"; design D2, D3, D4
+// of streamed-results).
+
+/// What a streamed query gave: its rows, the sum of its first column (an
+/// integer) and its failure, if any.
+const Drained = struct {
+    rows: u64 = 0,
+    chunks: u64 = 0,
+    sum: i128 = 0,
+    failure: ?Failure = null,
+
+    fn deinit(d: *Drained) void {
+        if (d.failure) |*f| f.deinit();
+    }
+};
+
+fn drain(q: *Query) Drained {
+    var out: Drained = .{};
+    while (true) switch (q.next()) {
+        .chunk => |c| {
+            defer c.destroy(q.db.allocator());
+            out.chunks += 1;
+            out.rows += c.batch.len;
+            for (0..c.batch.len) |i| switch (c.batch.columns[0].get(@intCast(i))) {
+                .int => |v| out.sum += v,
+                .decimal => |v| out.sum += v,
+                else => {},
+            };
+        },
+        .end => return out,
+        .failure => |f| {
+            out.failure = f;
+            return out;
+        },
+    };
+}
+
+fn openQuery(s: *Session, text: []const u8) !*Query {
+    var o = try s.open(text);
+    switch (o) {
+        .query => |q| return q,
+        .failure => |*f| {
+            defer f.deinit();
+            std.debug.print("{s}: {f}\n", .{ text, f });
+            return error.TestUnexpectedResult;
+        },
+        .result => |*r| {
+            r.deinit();
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+test "open: a query is bound, then streamed" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    const q = try openQuery(&s, "SELECT x AS v FROM generate_series(1, 5000) AS g(x)");
+    defer q.deinit();
+    try testing.expectEqual(@as(usize, 1), q.columns.len);
+    try testing.expectEqualStrings("v", q.columns[0].name);
+    q.stream();
+    var d = drain(q);
+    defer d.deinit();
+    try testing.expect(d.failure == null);
+    try testing.expectEqual(@as(u64, 5000), d.rows);
+    try testing.expectEqual(@as(i128, 12_502_500), d.sum);
+    try testing.expect(d.chunks >= 3);
+    // An empty result.
+    const e = try openQuery(&s, "SELECT 1 AS a WHERE false");
+    defer e.deinit();
+    e.stream();
+    var de = drain(e);
+    defer de.deinit();
+    try testing.expectEqual(@as(u64, 0), de.rows);
+    try testing.expect(de.failure == null);
+    // The SHOW lists are queries too.
+    const sh = try openQuery(&s, "SHOW TABLES");
+    sh.deinit();
+}
+
+test "open: the query keeps its text, which the caller may free" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    const text = try testing.allocator.dupe(u8, "SELECT count(*) AS n FROM generate_series(1, 10) AS g(x) WHERE 'abc/db' LIKE '%/db'");
+    const q = try openQuery(&s, text);
+    defer q.deinit();
+    @memset(text, ' ');
+    testing.allocator.free(text);
+    q.stream();
+    var d = drain(q);
+    defer d.deinit();
+    try testing.expect(d.failure == null);
+    try testing.expectEqual(@as(i128, 10), d.sum);
+}
+
+test "open: other statements run, and binding errors fail at once" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    {
+        var o = try s.open("CREATE TABLE t (a INTEGER)");
+        defer if (o == .result) o.result.deinit();
+        try testing.expect(o == .result);
+        try testing.expectEqual(@as(usize, 0), o.result.columns.len);
+    }
+    {
+        var o = try s.open("INSERT INTO t VALUES (1), (2)");
+        defer if (o == .result) o.result.deinit();
+        try testing.expect(o == .result);
+        try testing.expectEqual(@as(usize, 1), o.result.row_count);
+    }
+    {
+        var o = try s.open("SELECT nope FROM t");
+        defer if (o == .failure) o.failure.deinit();
+        try testing.expect(o == .failure);
+        try testing.expectEqual(Category.binding, o.failure.category);
+    }
+    // Neither was left open: the session goes on.
+    try expectText(&s, "SELECT sum(a) FROM t", "3");
+}
+
+test "a query reads the data as of open, also after its transaction ended" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    var other = db.session();
+    defer other.deinit();
+    try expectOk(&s, "CREATE TABLE t AS SELECT 1 AS a");
+    const q = try openQuery(&s, "SELECT sum(a) AS s FROM t");
+    defer q.deinit();
+    try expectOk(&other, "INSERT INTO t VALUES (2)");
+    q.stream();
+    var d = drain(q);
+    defer d.deinit();
+    try testing.expectEqual(@as(i128, 1), d.sum);
+
+    try expectOk(&s, "BEGIN");
+    try expectOk(&s, "INSERT INTO t VALUES (4)");
+    const r = try openQuery(&s, "SELECT sum(a) AS s FROM t");
+    defer r.deinit();
+    try expectOk(&s, "ROLLBACK");
+    r.stream();
+    var dr = drain(r);
+    defer dr.deinit();
+    try testing.expectEqual(@as(i128, 7), dr.sum);
+    try expectText(&s, "SELECT sum(a) FROM t", "3");
+}
+
+test "a streamed query that fails after rows" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    const q = try openQuery(&s, "SELECT 1 // (x - 50000) AS v FROM generate_series(1, 100000) AS g(x)");
+    defer q.deinit();
+    q.stream();
+    var d = drain(q);
+    defer d.deinit();
+    try testing.expect(d.rows > 0 and d.rows < 50000);
+    const f = d.failure orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(Category.execution, f.category);
+}
+
+/// Set when a streamed query first waits for its consumer.
+const StreamFull = struct {
+    hit: std.atomic.Value(bool) = .init(false),
+
+    fn hook(f: *StreamFull) Database.Hook {
+        return .{ .ctx = f, .run = run };
+    }
+
+    fn run(ctx: *anyopaque) void {
+        const f: *StreamFull = @ptrCast(@alignCast(ctx));
+        f.hit.store(true, .release);
+    }
+
+    /// Waits up to 10 s.
+    fn await(f: *StreamFull) bool {
+        for (0..10_000) |_| {
+            if (f.hit.load(.acquire)) return true;
+            std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+        }
+        return false;
+    }
+};
+
+/// Waits up to 10 s for a background session to finish.
+fn awaitDone(b: *Background) bool {
+    for (0..10_000) |_| {
+        if (b.done.load(.acquire)) return true;
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    return false;
+}
+
+test "CHECKPOINT while a streamed query's consumer reads nothing (persistence spec)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(true);
+    var full: StreamFull = .{};
+    p.db.test_stream_full = full.hook();
+    const q = try openQuery(&p.s, "SELECT x AS v FROM generate_series(1, 1000000) AS g(x)");
+    defer q.deinit();
+    q.stream();
+    try testing.expect(full.await());
+    var b: Background = .{ .db = &p.db, .texts = &.{ "CREATE TABLE t AS SELECT 1 AS a", "SELECT count(*) FROM t", "CHECKPOINT" }, .gate = null };
+    defer b.deinit();
+    try b.start();
+    const done = awaitDone(&b);
+    // Read in any case, so that a failure does not leave the thread waiting.
+    var d = drain(q);
+    defer d.deinit();
+    b.join();
+    try testing.expect(done);
+    try testing.expect(!b.setup_failed);
+    try testing.expect(b.outcome.? == .result);
+    try testing.expect(d.failure == null);
+    try testing.expectEqual(@as(u64, 1_000_000), d.rows);
+    try testing.expectEqual(@as(i128, 500_000_500_000), d.sum);
+    try testing.expectEqual(8, try fileSize(&t, "db/scratchdb.wal"));
+}
+
+test "a streamed query given up by its consumer ends" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    var full: StreamFull = .{};
+    db.test_stream_full = full.hook();
+    const q = try openQuery(&s, "SELECT x AS v FROM generate_series(1, 1000000) AS g(x)");
+    q.stream();
+    try testing.expect(full.await());
+    switch (q.next()) {
+        .chunk => |c| c.destroy(db.allocator()),
+        else => return error.TestUnexpectedResult,
+    }
+    q.deinit();
+    db.lock.lockUncancelable(db.io);
+    const running = db.running;
+    db.lock.unlock(db.io);
+    try testing.expectEqual(@as(usize, 0), running);
+    try expectOk(&s, "CHECKPOINT");
 }

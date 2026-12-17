@@ -4,7 +4,9 @@
 //! settings (`SET`, `SHOW`, `RESET`) and the config file, catalogs (the main one and the
 //! attached data directories), transactions (snapshot isolation over the
 //! catalogs' snapshots, one statement at a time per database),
-//! the operating system's time zone. Every interface goes through it.
+//! the operating system's time zone, and queries bound now and run later
+//! into a bounded buffer (`open`, `Query`, `stream`). Every interface goes
+//! through it.
 //! Imports: `types`, `sql`, `plan`, `exec`.
 
 pub const accounting = @import("session/accounting.zig");
@@ -23,7 +25,11 @@ pub const Session = session_impl.Session;
 pub const Result = session_impl.Result;
 pub const Failure = session_impl.Failure;
 pub const Outcome = session_impl.Outcome;
+pub const Opened = session_impl.Opened;
+pub const Query = session_impl.Query;
+pub const stream = @import("session/stream.zig");
 pub const Column = session_impl.Column;
+pub const Batch = session_impl.Batch;
 pub const Statement = session_impl.Statement;
 pub const splitScript = session_impl.splitScript;
 pub const completeScript = session_impl.completeScript;
@@ -39,4 +45,5 @@ test {
     _ = transaction;
     _ = catalogs;
     _ = session_impl;
+    _ = stream;
 }

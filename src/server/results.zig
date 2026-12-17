@@ -1,7 +1,7 @@
 //! Results to Arrow (flight-sql spec, "Arrow result types" and "Sending
 //! results"; design D7 of flight-sql-server): the schema of a `Result`'s
 //! columns, the check that every `INTERVAL` fits Arrow's nanoseconds (run
-//! before a ticket is handed out), and `Sender`, which cuts a result into
+//! over each batch before it is sent), and `Sender`, which cuts batches into
 //! chunks of at most 2,048 rows and a body under the message limit and
 //! builds each chunk's arrays.
 //!
@@ -85,10 +85,10 @@ const uuid_metadata = [_]arrow.KeyValue{.{ .key = "ARROW:extension:name", .value
 
 /// Fails with `execution` when an `INTERVAL` of the result (nested ones
 /// too) holds more microseconds than `i64` nanoseconds can.
-pub fn checkIntervals(result: *const session.Result, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
-    for (result.columns, 0..) |c, ci| {
+pub fn checkIntervals(columns: []const session.Column, batches: []const session.Batch, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+    for (columns, 0..) |c, ci| {
         if (!hasInterval(c.type)) continue;
-        for (result.batches) |b| {
+        for (batches) |b| {
             for (0..b.len) |row| try checkValue(c.type, b.columns[ci].get(@intCast(row)), d);
         }
     }
@@ -141,9 +141,10 @@ pub const Chunk = struct {
     columns: []arrow.Array,
 };
 
-/// Walks a result in chunks for `DoGet`.
+/// Walks batches of a result in chunks for `DoGet`.
 pub const Sender = struct {
-    result: *const session.Result,
+    columns: []const session.Column,
+    batches: []const session.Batch,
     batch: usize = 0,
     row: u32 = 0,
     /// Tests lower it to see results cut.
@@ -151,7 +152,7 @@ pub const Sender = struct {
 
     /// The next chunk, or null after the last; its arrays live in `a`.
     pub fn next(s: *Sender, a: Allocator) Error!?Chunk {
-        const r = s.result;
+        const r = s;
         while (s.batch < r.batches.len and s.row >= r.batches[s.batch].len) {
             s.batch += 1;
             s.row = 0;
@@ -293,7 +294,7 @@ pub fn build(a: Allocator, t: SqlType, values: []const Value) Error!arrow.Array 
                 const iv: types.Interval = if (v == .null) .{} else v.interval;
                 std.mem.writeInt(i32, out[i * 16 ..][0..4], iv.months, .little);
                 std.mem.writeInt(i32, out[i * 16 + 4 ..][0..4], iv.days, .little);
-                // Checked before the ticket was handed out (`checkIntervals`).
+                // Checked before the batch is sent (`checkIntervals`).
                 std.mem.writeInt(i64, out[i * 16 + 8 ..][0..8], nanos(iv.micros) orelse return error.TooLarge, .little);
             }
             try bufs.append(a, out);
@@ -383,7 +384,7 @@ fn convert(s: *session.Session, text: []const u8, limit: usize) !Converted {
     const a = c.arena_state.allocator();
     var zone_buf: [64]u8 = undefined;
     const fs = try fields(a, r.columns, try a.dupe(u8, r.time_zone.name(&zone_buf)));
-    var sender: Sender = .{ .result = r, .limit = limit };
+    var sender: Sender = .{ .columns = r.columns, .batches = r.batches, .limit = limit };
     var chunks: std.ArrayList([]const arrow.Array) = .empty;
     var lengths: std.ArrayList(usize) = .empty;
     while (try sender.next(a)) |chunk| {
@@ -517,10 +518,10 @@ test "intervals too long for nanoseconds" {
         defer arena_state.deinit();
         var d: Diagnostic = .{ .arena = arena_state.allocator() };
         if (case[1]) {
-            try testing.expectError(error.Sql, checkIntervals(&outcome.result, &d));
+            try testing.expectError(error.Sql, checkIntervals(outcome.result.columns, outcome.result.batches, &d));
             try testing.expectEqual(types.Category.execution, d.category);
             try testing.expect(std.mem.indexOf(u8, d.message, "INTERVAL") != null);
-        } else try checkIntervals(&outcome.result, &d);
+        } else try checkIntervals(outcome.result.columns, outcome.result.batches, &d);
     }
 }
 

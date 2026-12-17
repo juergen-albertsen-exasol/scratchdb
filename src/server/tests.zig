@@ -22,8 +22,19 @@ const Fixture = struct {
     run: std.Io.Future(void),
 
     fn start(f: *Fixture) !void {
+        return f.startIn(null);
+    }
+
+    /// With a data directory at `dir` (else in memory).
+    fn startIn(f: *Fixture, dir: ?[]const u8) !void {
         f.db = session.Database.init(testing.allocator, testing.io, .{});
         errdefer f.db.deinit();
+        if (dir) |path| {
+            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena_state.deinit();
+            var d: @import("../types.zig").Diagnostic = .{ .arena = arena_state.allocator() };
+            try f.db.openDirectory(path, &d);
+        }
         f.server = try Server.init(testing.allocator, testing.io, &f.db, password, 0);
         f.run = try testing.io.concurrent(Server.run, .{&f.server});
     }
@@ -48,11 +59,19 @@ pub const Client = struct {
     bearer: []const u8 = "",
 
     pub fn connect(c: *Client, port: u16) !void {
+        return c.connectWindow(port, null);
+    }
+
+    /// With the stream and connection window `window` (HTTP/2's default
+    /// 65,535 bytes at least), so that a client that stops reading stops
+    /// the server's sending soon.
+    pub fn connectWindow(c: *Client, port: u16, window: ?u32) !void {
         const to: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
         c.* = .{ .stream = try to.connect(testing.io, .{ .mode = .stream }), .arena = .init(testing.allocator) };
         c.reader = c.stream.reader(testing.io, &c.rbuf);
         c.writer = c.stream.writer(testing.io, &c.wbuf);
         c.http = .init(testing.allocator, &c.reader.interface, &c.writer.interface);
+        if (window) |w| c.http.window = w;
         try c.http.start();
     }
 
@@ -99,6 +118,15 @@ pub const Client = struct {
             for (r.batches) |b| n += b.length;
             return n;
         }
+
+        /// The sum of the first column, an `Int64`.
+        fn sum(r: Rows) i64 {
+            var n: i64 = 0;
+            for (r.batches) |b| {
+                for (0..b.length) |i| n += std.mem.readInt(i64, b.columns[0].buffers[1][i * 8 ..][0..8], .little);
+            }
+            return n;
+        }
     };
 
     /// `GetFlightInfo` of `text`, then `DoGet` of its ticket.
@@ -114,8 +142,30 @@ pub const Client = struct {
     }
 
     fn doGet(c: *Client, ticket: []const u8) !Rows {
-        const r = try c.call(.DoGet, c.bearer, try flight.encodeAlloc(c.a(), flight.Ticket{ .ticket = ticket }));
-        if (r.status != .ok) return .{ .status = r.status, .message = r.message };
+        var st = try c.startGet(ticket);
+        return c.finishGet(&st);
+    }
+
+    /// The ticket of a statement query's `FlightInfo`.
+    fn ticketOf(c: *Client, text: []const u8) ![]const u8 {
+        const r = try c.info(c.bearer, .CommandStatementQuery, flight.CommandStatementQuery{ .query = text });
+        if (r.status != .ok) {
+            std.debug.print("{s}: {s}\n", .{ text, r.message });
+            return error.TestUnexpectedResult;
+        }
+        return (try flight.FlightInfo.decode(r.messages[0])).ticket.?;
+    }
+
+    /// Sends a `DoGet` without reading its reply.
+    fn startGet(c: *Client, ticket: []const u8) !http2.Client.State {
+        const headers: []const grpc.Header = &.{.{ .name = "authorization", .value = c.bearer }};
+        return grpc.begin(&c.http, c.a(), flight.Method.DoGet.path(), headers, try flight.encodeAlloc(c.a(), flight.Ticket{ .ticket = ticket }));
+    }
+
+    /// Reads a `DoGet`'s reply: its batches also when it failed after
+    /// them.
+    fn finishGet(c: *Client, st: *http2.Client.State) !Rows {
+        const r = try grpc.end(&c.http, c.a(), st);
         var fields: []arrow.Field = &.{};
         var batches: std.ArrayList(arrow.RecordBatch) = .empty;
         var longest: usize = 0;
@@ -127,7 +177,7 @@ pub const Client = struct {
                 fields = try arrow.readSchema(c.a(), msg);
             } else try batches.append(c.a(), try arrow.readBatch(c.a(), msg, fields));
         }
-        return .{ .status = .ok, .message = "", .fields = fields, .batches = batches.items, .longest = longest };
+        return .{ .status = r.status, .message = r.message, .fields = fields, .batches = batches.items, .longest = longest };
     }
 
     /// The value of a one-row, one-column query, as text.
@@ -232,7 +282,8 @@ test "statement queries: rows, an empty result, tickets" {
     const r = try c.query("SELECT i, 'x' || i AS s FROM range(5000) AS t(i)");
     try testing.expectEqual(grpc.Status.ok, r.status);
     try testing.expectEqual(@as(usize, 5000), r.count());
-    try testing.expectEqual(@as(i64, 5000), r.total_records);
+    // Not known before the query runs (design D5 of streamed-results).
+    try testing.expectEqual(@as(i64, -1), r.total_records);
     try testing.expectEqualStrings("s", r.fields[1].name);
     for (r.batches) |b| try testing.expect(b.length <= 2048);
 
@@ -352,7 +403,9 @@ test "errors as gRPC status" {
     try startsWith(conflict.message, "Error [conflict]:");
 
     try c.exec("SET GLOBAL memory_limit = '8MiB'");
-    const big = try c.query("SELECT generate_series FROM generate_series(1, 5000000)");
+    // A result is streamed, not held: the query itself must need the
+    // memory.
+    const big = try c.query("SELECT length(string_agg(generate_series::VARCHAR, ',')) AS n FROM generate_series(1, 5000000)");
     try testing.expectEqual(grpc.Status.resource_exhausted, big.status);
     try contains(big.message, "memory limit");
     try c.exec("RESET GLOBAL memory_limit");
@@ -440,14 +493,14 @@ test "statement queries and their results" {
     try testing.expectEqual(@as(usize, 2), q.info_fields.len);
     try testing.expectEqualStrings("id", q.info_fields[0].name);
     try testing.expectEqualStrings("name", q.info_fields[1].name);
-    try testing.expectEqual(@as(i64, 2), q.total_records);
+    try testing.expectEqual(@as(i64, -1), q.total_records);
     try testing.expectEqual(@as(usize, 2), q.count());
     try testing.expectEqualStrings("1", try cell(c.a(), q, 0));
     try testing.expectEqualStrings("alice", try cell(c.a(), q, 1));
     // Empty result.
     const empty = try c.query("SELECT 1 AS a WHERE false");
     try testing.expectEqualStrings("a", empty.info_fields[0].name);
-    try testing.expectEqual(@as(i64, 0), empty.total_records);
+    try testing.expectEqual(@as(i64, -1), empty.total_records);
     try testing.expectEqual(@as(usize, 0), empty.count());
     // DDL through a statement query, without DoGet.
     const ddl = try c.info(c.bearer, .CommandStatementQuery, flight.CommandStatementQuery{ .query = "CREATE TABLE q (id INTEGER)" });
@@ -457,6 +510,7 @@ test "statement queries and their results" {
     try testing.expectEqualStrings("0", try c.single("SELECT count(*) AS n FROM q"));
     // Insert through a statement query.
     const insert = try c.query("INSERT INTO q VALUES (1), (2)");
+    try testing.expectEqual(@as(i64, 1), insert.total_records);
     try testing.expectEqualStrings("count", insert.fields[0].name);
     try testing.expectEqualStrings("2", try cell(c.a(), insert, 0));
 
@@ -486,11 +540,26 @@ test "statement queries and their results" {
     try testing.expectEqual(@as(usize, 20), long.count());
     try testing.expect(long.longest <= 4 << 20);
     try testing.expectEqual(@as(usize, 1000000), (try cell(c.a(), long, 0)).len);
-    // Error while the query runs: no ticket.
-    const failed = try c.info(c.bearer, .CommandStatementQuery, flight.CommandStatementQuery{ .query = "SELECT 1 / (generate_series - 100000) AS x FROM generate_series(1, 200000)" });
+    // Error while the query runs, after the first rows (Streamed
+    // results): GetFlightInfo succeeds, the stream ends with the error.
+    const failed = try c.query("SELECT 1 / (generate_series - 100000) AS x FROM generate_series(1, 200000)");
     try testing.expectEqual(grpc.Status.invalid_argument, failed.status);
     try startsWith(failed.message, "Error [execution]:");
-    try testing.expectEqual(@as(usize, 0), failed.messages.len);
+    try testing.expect(failed.batches.len >= 1);
+    try testing.expect(failed.count() < 100000);
+    // A query that does not bind: no ticket.
+    const unbound = try c.info(c.bearer, .CommandStatementQuery, flight.CommandStatementQuery{ .query = "SELECT nope FROM (VALUES (1)) AS t(a)" });
+    try testing.expectEqual(grpc.Status.invalid_argument, unbound.status);
+    try startsWith(unbound.message, "Error [binding]:");
+    try testing.expectEqual(@as(usize, 0), unbound.messages.len);
+    // An interval too long for nanoseconds fails the stream.
+    const long_iv = try c.query("SELECT INTERVAL '3000000 hours' AS iv");
+    try testing.expectEqual(grpc.Status.invalid_argument, long_iv.status);
+    try startsWith(long_iv.message, "Error [execution]:");
+    try contains(long_iv.message, "INTERVAL");
+    const fits = try c.query("SELECT INTERVAL '2000000 hours' AS iv");
+    try testing.expectEqual(grpc.Status.ok, fits.status);
+    try testing.expectEqual(@as(i64, 7200000000000000000), std.mem.readInt(i64, fits.batches[0].columns[0].buffers[1][8..16], .little));
     // Another session runs while a result is held.
     const held = try c.info(c.bearer, .CommandStatementQuery, flight.CommandStatementQuery{ .query = "SELECT generate_series FROM generate_series(1, 1000000)" });
     try testing.expectEqualStrings("1", try d.single("SELECT 1 AS a"));
@@ -639,4 +708,163 @@ test "a running query does not hold up another client (flight-sql spec, Flight S
     thread.join();
     try testing.expect(!hold.timed_out);
     try testing.expectEqualStrings("1", q.value orelse return error.TestUnexpectedResult);
+}
+
+// Streamed results (flight-sql spec, "Statement queries", "Streamed
+// results"; persistence spec, "Checkpoints"; design D2 to D5 of
+// streamed-results).
+
+test "queries are bound at GetFlightInfo and run at DoGet" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connect(f.server.port);
+    defer c.close();
+    var d: Client = undefined;
+    try d.connect(f.server.port);
+    defer d.close();
+    _ = try c.handshake(basic);
+    _ = try d.handshake(basic);
+    try c.exec("CREATE TABLE t AS SELECT 1 AS a");
+    // The data as of GetFlightInfo.
+    const ticket = try c.ticketOf("SELECT sum(a) AS s FROM t");
+    try d.exec("INSERT INTO t VALUES (2)");
+    try testing.expectEqualStrings("1", try cell(c.a(), try c.doGet(ticket), 0));
+    try testing.expectEqualStrings("3", try c.single("SELECT sum(a) AS s FROM t"));
+    // Bound in a transaction that ended before the ticket was redeemed.
+    try c.exec("BEGIN");
+    try c.exec("INSERT INTO t VALUES (4)");
+    const in_tx = try c.ticketOf("SELECT sum(a) AS s FROM t");
+    try c.exec("ROLLBACK");
+    try testing.expectEqualStrings("7", try cell(c.a(), try c.doGet(in_tx), 0));
+    try testing.expectEqualStrings("3", try c.single("SELECT sum(a) AS s FROM t"));
+    // SHOW TABLES is a query too.
+    const show = try c.query("SHOW TABLES");
+    try testing.expectEqual(grpc.Status.ok, show.status);
+    try testing.expectEqual(@as(i64, -1), show.total_records);
+    try testing.expectEqual(@as(usize, 4), show.info_fields.len);
+    try testing.expectEqualStrings("table_name", show.info_fields[2].name);
+    try testing.expectEqual(@as(usize, 1), show.count());
+}
+
+/// Set when a streamed query first waits for its client.
+const StreamFull = struct {
+    hit: std.atomic.Value(bool) = .init(false),
+
+    fn hook(s: *StreamFull) session.Database.Hook {
+        return .{ .ctx = s, .run = run };
+    }
+
+    fn run(ctx: *anyopaque) void {
+        const s: *StreamFull = @ptrCast(@alignCast(ctx));
+        s.hit.store(true, .release);
+    }
+};
+
+/// Waits up to 10 s for `flag`.
+fn awaitFlag(flag: *const std.atomic.Value(bool)) bool {
+    for (0..10_000) |_| {
+        if (flag.load(.acquire)) return true;
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    return false;
+}
+
+/// A client's statements on a thread of its own: each must succeed; the
+/// last one's single value is kept.
+const Statements = struct {
+    client: *Client,
+    texts: []const []const u8,
+    value: ?[]const u8 = null,
+    failed: bool = false,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn work(s: *Statements) void {
+        defer s.done.store(true, .release);
+        for (s.texts, 0..) |text, i| {
+            if (i + 1 == s.texts.len) {
+                s.value = s.client.single(text) catch null;
+                if (s.value == null) s.failed = true;
+            } else s.client.exec(text) catch {
+                s.failed = true;
+                return;
+            };
+        }
+    }
+};
+
+fn runningQueries(db: *session.Database) usize {
+    db.lock.lockUncancelable(db.io);
+    defer db.lock.unlock(db.io);
+    return db.running;
+}
+
+test "a client that stops reading holds up only its own query, also CHECKPOINT (flight-sql and persistence specs)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/db", .{tmp.sub_path});
+    var f: Fixture = undefined;
+    try f.startIn(dir);
+    defer f.stop();
+    var full: StreamFull = .{};
+    f.db.test_stream_full = full.hook();
+    var c: Client = undefined;
+    try c.connectWindow(f.server.port, 65535);
+    defer c.close();
+    var d: Client = undefined;
+    try d.connect(f.server.port);
+    defer d.close();
+    _ = try c.handshake(basic);
+    _ = try d.handshake(basic);
+
+    var get = try c.startGet(try c.ticketOf("SELECT generate_series AS v FROM generate_series(1, 3000000)"));
+    // A reads nothing; its query fills the buffer and waits.
+    try testing.expect(awaitFlag(&full.hit));
+    var b: Statements = .{ .client = &d, .texts = &.{ "CREATE TABLE t AS SELECT 1 AS a", "CHECKPOINT", "SELECT count(*) AS n FROM t" } };
+    const thread = try std.Thread.spawn(.{}, Statements.work, .{&b});
+    const done = awaitFlag(&b.done);
+    // Read in any case, so that a failure does not leave B waiting.
+    const rows = try c.finishGet(&get);
+    thread.join();
+    try testing.expect(done);
+    try testing.expect(!b.failed);
+    try testing.expectEqualStrings("1", b.value.?);
+    try testing.expectEqual(grpc.Status.ok, rows.status);
+    try testing.expectEqual(@as(usize, 3000000), rows.count());
+    try testing.expectEqual(@as(i64, 4500001500000), rows.sum());
+    // The checkpoint emptied the log.
+    try testing.expectEqual(@as(u64, 8), (try tmp.dir.statFile(testing.io, "db/scratchdb.wal", .{})).size);
+}
+
+test "a client that goes away ends its query (flight-sql spec, Streamed results)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var full: StreamFull = .{};
+    f.db.test_stream_full = full.hook();
+    var d: Client = undefined;
+    try d.connect(f.server.port);
+    defer d.close();
+    _ = try d.handshake(basic);
+    {
+        var c: Client = undefined;
+        try c.connectWindow(f.server.port, 65535);
+        defer c.close();
+        _ = try c.handshake(basic);
+        _ = try c.startGet(try c.ticketOf("SELECT generate_series AS v FROM generate_series(1, 3000000)"));
+        try testing.expect(awaitFlag(&full.hit));
+    }
+    try d.exec("CHECKPOINT");
+    try testing.expectEqualStrings("1", try d.single("SELECT 1 AS a"));
+    var ended = false;
+    for (0..10_000) |_| {
+        if (runningQueries(&f.db) == 0) {
+            ended = true;
+            break;
+        }
+        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    }
+    try testing.expect(ended);
 }
