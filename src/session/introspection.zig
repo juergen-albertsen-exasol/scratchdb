@@ -31,6 +31,8 @@ pub const Table = enum {
     settings,
     prepared_statements,
     prepared_statement_parameters,
+    table_constraints,
+    key_column_usage,
 
     /// The table `name` names, case-insensitively.
     pub fn find(name: []const u8) ?Table {
@@ -41,7 +43,7 @@ pub const Table = enum {
     }
 
     /// In the order `information_schema.tables` lists them (by name).
-    pub const all = [_]Table{ .catalogs, .columns, .prepared_statement_parameters, .prepared_statements, .routines, .schemata, .settings, .tables, .views };
+    pub const all = [_]Table{ .catalogs, .columns, .key_column_usage, .prepared_statement_parameters, .prepared_statements, .routines, .schemata, .settings, .table_constraints, .tables, .views };
 
     pub fn columnList(t: Table) []const Column {
         return switch (t) {
@@ -54,6 +56,8 @@ pub const Table = enum {
             .settings => &settings_columns,
             .prepared_statements => &prepared_statements_columns,
             .prepared_statement_parameters => &prepared_statement_parameters_columns,
+            .table_constraints => &table_constraints_columns,
+            .key_column_usage => &key_column_usage_columns,
         };
     }
 };
@@ -72,6 +76,8 @@ const views_columns = [_]Column{ vc("table_catalog"), vc("table_schema"), vc("ta
 const routines_columns = [_]Column{ vc("routine_name"), vc("routine_type"), vc("function_type"), vc("extension") };
 const prepared_statements_columns = [_]Column{ vc("name"), vc("statement") };
 const prepared_statement_parameters_columns = [_]Column{ vc("statement_name"), .{ .name = "ordinal_position", .type = .integer }, vc("parameter_name"), vc("data_type") };
+const table_constraints_columns = [_]Column{ vc("constraint_catalog"), vc("constraint_schema"), vc("constraint_name"), vc("table_catalog"), vc("table_schema"), vc("table_name"), vc("constraint_type") };
+const key_column_usage_columns = [_]Column{ vc("constraint_catalog"), vc("constraint_schema"), vc("constraint_name"), vc("table_catalog"), vc("table_schema"), vc("table_name"), vc("column_name"), .{ .name = "ordinal_position", .type = .integer } };
 const settings_columns = [_]Column{ vc("name"), vc("value"), vc("scope"), vc("source"), vc("source_file"), vc("description") };
 
 /// A catalog as the statement sees it.
@@ -194,6 +200,24 @@ pub fn build(gpa: std.mem.Allocator, a: std.mem.Allocator, src: Source, t: Table
                 }
             }
         },
+        .table_constraints, .key_column_usage => for (src.catalogs) |c| {
+            for (c.snapshot.schemas) |s| {
+                for (try sortedEntries(a, s)) |e| {
+                    if (e != .table) continue;
+                    const tbl = e.table.table;
+                    // The primary key first, then the others in order.
+                    for ([_]bool{ true, false }) |primary| for (tbl.keys) |key| {
+                        if (key.primary != primary) continue;
+                        const name = try keyName(a, tbl, key);
+                        if (t == .table_constraints) {
+                            try rows.add(&.{ text(c.name), text(s.name), text(name), text(c.name), text(s.name), text(tbl.name), text(if (key.primary) "PRIMARY KEY" else "UNIQUE") });
+                        } else for (key.columns, 1..) |col, i| {
+                            try rows.add(&.{ text(c.name), text(s.name), text(name), text(c.name), text(s.name), text(tbl.name), text(tbl.columns[col].name), .{ .int = @intCast(i) } });
+                        }
+                    };
+                }
+            }
+        },
         .routines => for (try routineList(a, src.functions)) |r| {
             try rows.add(&.{ text(r.name), text("FUNCTION"), text(r.kind), optionalText(r.extension) });
         },
@@ -211,6 +235,19 @@ pub fn build(gpa: std.mem.Allocator, a: std.mem.Allocator, src: Source, t: Table
         },
     };
     return rows.finish();
+}
+
+/// A key's generated name (design D6 of flight-sql-metadata): the table,
+/// the key's columns in key order, then `pkey` or `key`, joined by `_`.
+pub fn keyName(a: std.mem.Allocator, tbl: *const exec.table.Table, key: exec.table.Key) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, tbl.name);
+    for (key.columns) |col| {
+        try out.append(a, '_');
+        try out.appendSlice(a, tbl.columns[col].name);
+    }
+    try out.appendSlice(a, if (key.primary) "_pkey" else "_key");
+    return out.items;
 }
 
 /// A type's SQL name (`DECIMAL(10,2)`).

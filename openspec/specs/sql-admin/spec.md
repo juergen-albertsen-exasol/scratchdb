@@ -162,7 +162,22 @@ these tables, whose columns are `VARCHAR` except `ordinal_position`
 - `prepared_statement_parameters`: `statement_name`, `ordinal_position`
   (from 1), `parameter_name` (`$1`, `$2`, ...), `data_type` (the SQL type
   name, as in `columns`), one row per parameter of every prepared
-  statement of the statement's session.
+  statement of the statement's session;
+- `table_constraints`: `constraint_catalog`, `constraint_schema`,
+  `constraint_name`, `table_catalog`, `table_schema`, `table_name`,
+  `constraint_type` (`'PRIMARY KEY'` or `'UNIQUE'`), one row per key of
+  every table, its primary key first, then its `UNIQUE` keys in the order
+  the table declares them;
+- `key_column_usage`: `constraint_catalog`, `constraint_schema`,
+  `constraint_name`, `table_catalog`, `table_schema`, `table_name`,
+  `column_name`, `ordinal_position` (the column's position in the key,
+  from 1), one row per column of every key.
+
+A key's name is generated, as DuckDB generates it: the table's name and
+the key's columns in key order, joined by `_`, then `_pkey` for a primary
+key or `_key` for a `UNIQUE` key (`orders_id_pkey`, `k_a_b_pkey`,
+`u_x_key`). A key's catalog and schema are its table's. `NOT NULL` is no
+row of `table_constraints`.
 
 The prepared statements are the session's own whichever catalog's
 `information_schema` is named. The other listings SHALL cover every catalog, whichever catalog's
@@ -220,6 +235,14 @@ SHALL fail with category `binding` and a message containing
 #### Scenario: Prepared statements are listed
 - **WHEN** `PREPARE by_id AS SELECT $1 + 1 AS a`, `SELECT name, statement FROM information_schema.prepared_statements` and `SELECT statement_name, ordinal_position, parameter_name, data_type FROM information_schema.prepared_statement_parameters` are executed
 - **THEN** the first result is `('by_id', 'SELECT $1 + 1 AS a')` and the second `('by_id', 1, '$1', 'BIGINT')`
+
+#### Scenario: Keys are listed
+- **WHEN** `CREATE TABLE k (b INTEGER, a INTEGER, c VARCHAR UNIQUE, PRIMARY KEY (a, b))`, `SELECT constraint_name, table_name, constraint_type FROM information_schema.table_constraints` and `SELECT constraint_name, column_name, ordinal_position FROM information_schema.key_column_usage` are executed
+- **THEN** the first result is `('k_a_b_pkey', 'k', 'PRIMARY KEY')`, `('k_c_key', 'k', 'UNIQUE')` and the second `('k_a_b_pkey', 'a', 1)`, `('k_a_b_pkey', 'b', 2)`, `('k_c_key', 'c', 1)`
+
+#### Scenario: A table without keys
+- **WHEN** `CREATE TABLE n (x INTEGER NOT NULL)` and `SELECT count(*) FROM information_schema.table_constraints WHERE table_name = 'n'` are executed
+- **THEN** the count is `0`
 
 ### Requirement: Listing statements
 `SHOW TABLES` SHALL return the columns `table_catalog`, `table_schema`,

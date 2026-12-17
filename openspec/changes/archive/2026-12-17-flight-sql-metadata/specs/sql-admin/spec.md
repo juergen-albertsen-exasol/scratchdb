@@ -38,7 +38,8 @@ these tables, whose columns are `VARCHAR` except `ordinal_position`
 - `table_constraints`: `constraint_catalog`, `constraint_schema`,
   `constraint_name`, `table_catalog`, `table_schema`, `table_name`,
   `constraint_type` (`'PRIMARY KEY'` or `'UNIQUE'`), one row per key of
-  every table, in the order the table declares its keys;
+  every table, its primary key first, then its `UNIQUE` keys in the order
+  the table declares them;
 - `key_column_usage`: `constraint_catalog`, `constraint_schema`,
   `constraint_name`, `table_catalog`, `table_schema`, `table_name`,
   `column_name`, `ordinal_position` (the column's position in the key,

@@ -3,8 +3,8 @@
 //! flight-sql-prepared-statements): `Service.handle` answers one request
 //! on its own task: `Handshake`, `GetFlightInfo` of a statement query or a
 //! prepared statement (a query is bound there and runs at `DoGet`, which
-//! sends its batches as they come) or of `CommandGetSqlInfo`, `DoGet` of
-//! their tickets, `DoPut` of statement updates, parameter values and
+//! sends its batches as they come), of `CommandGetSqlInfo` or of a
+//! metadata command (`metadata.zig`), `DoGet` of their tickets, `DoPut` of statement updates, parameter values and
 //! prepared updates, and the actions `CloseSession`,
 //! `CreatePreparedStatement` and `ClosePreparedStatement`. Everything else
 //! is `UNIMPLEMENTED`.
@@ -22,6 +22,7 @@ const sessions = @import("sessions.zig");
 const results = @import("results.zig");
 const sql_info = @import("sql_info.zig");
 const params = @import("params.zig");
+const metadata = @import("metadata.zig");
 
 pub const Service = struct {
     gpa: Allocator,
@@ -108,7 +109,15 @@ pub const Service = struct {
                 try sendInfo(a, call, descriptor, &sql_info.fields, descriptor.cmd, @intCast(table.length));
             },
             .CommandStatementSubstraitPlan => try call.finish(.unimplemented, "CommandStatementSubstraitPlan is not supported: Substrait plans are not supported"),
-            else => try call.finish(.unimplemented, try std.fmt.allocPrint(a, "{s} is not supported", .{@tagName(command)})),
+            else => {
+                const request = metadata.Request.decode(a, command, any.value) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Malformed => return malformed(call, @tagName(command)),
+                } orelse return call.finish(.unimplemented, try std.fmt.allocPrint(a, "{s} is not supported", .{@tagName(command)}));
+                // The rows are read at `DoGet`, whose ticket is the command
+                // (design D2 of flight-sql-metadata).
+                try sendInfo(a, call, descriptor, request.fields(), descriptor.cmd, -1);
+            },
         }
     }
 
@@ -195,7 +204,30 @@ pub const Service = struct {
                 try sendBatch(a, call, table.length, table.columns);
                 try call.finish(.ok, "");
             },
-            else => return notFound(call),
+            else => |command| {
+                const request = metadata.Request.decode(a, command, any.value) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Malformed => return notFound(call),
+                } orelse return notFound(call);
+                const answer = blk: {
+                    entry.call_lock.lockUncancelable(svc.io);
+                    defer entry.call_lock.unlock(svc.io);
+                    break :blk try metadata.answer(a, &entry.session, request);
+                };
+                const rows = switch (answer) {
+                    .failure => |f| return call.finish(statusOf(f.category), f.message),
+                    .rows => |r| r,
+                };
+                try sendSchemaFields(a, call, rows.fields);
+                var start: usize = 0;
+                while (start < rows.rows.len) {
+                    const end = @min(rows.rows.len, start + results.max_rows);
+                    const part = rows.rows[start..end];
+                    try sendBatch(a, call, part.len, try metadata.build(a, rows.fields, part));
+                    start = end;
+                }
+                try call.finish(.ok, "");
+            },
         }
     }
 

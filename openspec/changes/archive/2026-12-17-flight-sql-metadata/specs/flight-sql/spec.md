@@ -53,6 +53,9 @@ Filters:
   sequence of characters, `_` SHALL match one character, and `\` SHALL
   make the next character match itself. Every other character SHALL match
   itself, with case significant. An absent pattern SHALL match every name.
+  A pattern that ends in a single `\` SHALL fail the call with
+  `INVALID_ARGUMENT`, category `execution`, and the session SHALL stay
+  usable.
 - `GetTables` takes a list of table types. A non-empty list SHALL keep only
   rows whose `table_type` is in it. An empty list SHALL keep all rows.
 
@@ -80,13 +83,17 @@ Filters:
 - **WHEN** a client calls `GetTables` with the schema pattern `information_schema` and the table name pattern `col%`, then with the schema pattern `information\_schema` and the table name pattern `t_bles`, then with the table name pattern `t\_bles`
 - **THEN** the first call returns the single row `(scratchdb, information_schema, columns, SYSTEM TABLE)`, the second the single row `(scratchdb, information_schema, tables, SYSTEM TABLE)`, and the third no rows
 
+#### Scenario: A pattern ending in the escape character
+- **WHEN** a client calls `GetTables` with the table name pattern `x\`, then executes `SELECT 1 AS a`
+- **THEN** the call fails with `INVALID_ARGUMENT` and a message starting with `Error [execution]:` and containing `escape`, and the query returns the single row `1`
+
 #### Scenario: Table name pattern
 - **WHEN** a client calls `GetTables` with the table name pattern `_` and the table types `TABLE` and `VIEW`
 - **THEN** it receives the rows for `t` and `v` only
 
 #### Scenario: Table schemas
 - **WHEN** a client calls `GetTables` with the schema pattern `sales`, the table name pattern `orders` and `include_schema`, then with the table name pattern `v` and `include_schema`
-- **THEN** the first row's schema has the fields `id` (`Int32`, not nullable), `note` (`Utf8`, not nullable) and `amount` (`Decimal128(10, 2)`, nullable), and the second row's schema the single field `one` (`Int32`, nullable)
+- **THEN** the first row's schema has the fields `id` (`Int32`, not nullable), `note` (`Utf8`, not nullable) and `amount` (`Decimal128(10, 2)`, nullable), and the second row's schema the single field `one` (`Int64`, nullable)
 
 #### Scenario: A view that no longer binds
 - **WHEN** a client executes `CREATE TABLE b (x INTEGER)`, `CREATE VIEW w AS SELECT x FROM b` and `DROP TABLE b`, then calls `GetTables` with the table name pattern `w` and `include_schema`

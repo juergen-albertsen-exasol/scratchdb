@@ -1,9 +1,9 @@
 """flight-sql spec, Client compatibility: the scenario "ADBC from Python".
 
-Steps 16.1 and 16.3.2 serve statement queries, parameters and update
-counts ("ADBC parameters"). The scenarios of later steps are kept below as
-functions that are not called yet: "ADBC metadata" (step 16.4), "ADBC
-ingest" (step 16.5); each step calls its own.
+Steps 16.1, 16.3.2 and 16.4 serve statement queries, parameters and
+update counts ("ADBC parameters") and metadata ("ADBC metadata"). The
+scenario of a later step is kept below as a function that is not called
+yet: "ADBC ingest" (step 16.5).
 
 Run by scripts/compat.sh: python adbc_test.py <port> <password>
 """
@@ -134,6 +134,7 @@ with flight_sql.connect(
 ) as conn:
     statement_queries(conn)
     parameters(conn)
-    # Not yet: metadata(conn) (step 16.4), ingest(conn) (step 16.5).
+    metadata(conn)
+    # Not yet: ingest(conn) (step 16.5).
 
 print("adbc: ok")

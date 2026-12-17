@@ -481,8 +481,10 @@ catalog, attached ones included). `DESCRIBE` lists the columns of a table,
 a view, a Parquet file, `read_parquet(...)` or a query, with their types
 and whether they may be NULL. The read-only schema `information_schema`
 has the tables `catalogs`, `schemata`, `tables`, `columns`, `views`,
-`routines` (every function name), `settings` and the session's prepared
-statements (below) for queries of their own. `version()`
+`routines` (every function name), `settings`, the keys of tables
+(`table_constraints`, `key_column_usage`, with generated names such as
+`orders_id_pkey`) and the session's prepared statements (below) for
+queries of their own. `version()`
 returns `scratchdb` and the version.
 
 ```
@@ -905,7 +907,19 @@ with conn.cursor() as cur:
     print(cur.fetchall())  # [('bob',)]
 ```
 
-Catalog metadata and bulk ingest follow in the next roadmap steps.
+Clients' metadata calls work too: ADBC's `adbc_get_objects`,
+`adbc_get_table_schema` and `adbc_get_table_types`, and the JDBC driver's
+`DatabaseMetaData` (`getCatalogs`, `getSchemas`, `getTables`,
+`getColumns`, `getPrimaryKeys`, `getTypeInfo`). They show what
+`information_schema` shows, attached catalogs included, and the tables of
+`information_schema` as `SYSTEM TABLE`:
+
+```python
+tables = conn.adbc_get_objects(depth="tables", db_schema_filter="public").read_all()
+print(conn.adbc_get_table_schema("p"))  # id: int32, name: string
+```
+
+Bulk ingest follows in the next roadmap step.
 
 Output formats are `table` (default),
 `csv` and `json`; errors go to stderr as `Error [<category>]: <message>`, with

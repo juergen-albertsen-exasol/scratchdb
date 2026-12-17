@@ -387,6 +387,144 @@ pub const CommandStatementQuery = struct {
     }
 };
 
+/// `CommandGetDbSchemas`: the optional catalog and schema pattern (an
+/// absent field is null, an empty one "").
+pub const CommandGetDbSchemas = struct {
+    catalog: ?[]const u8 = null,
+    db_schema_filter_pattern: ?[]const u8 = null,
+
+    pub fn decode(bytes: []const u8) Error!CommandGetDbSchemas {
+        var c: CommandGetDbSchemas = .{};
+        var r: Reader = .init(bytes);
+        while (try r.next()) |f| switch (f.number) {
+            1 => c.catalog = try f.bytes(),
+            2 => c.db_schema_filter_pattern = try f.bytes(),
+            else => {},
+        };
+        return c;
+    }
+
+    pub fn encode(c: CommandGetDbSchemas, w: Writer) Allocator.Error!void {
+        if (c.catalog) |v| try w.bytesAlways(1, v);
+        if (c.db_schema_filter_pattern) |v| try w.bytesAlways(2, v);
+    }
+};
+
+/// `CommandGetTables`; `table_types` in the decoder's allocator.
+pub const CommandGetTables = struct {
+    catalog: ?[]const u8 = null,
+    db_schema_filter_pattern: ?[]const u8 = null,
+    table_name_filter_pattern: ?[]const u8 = null,
+    table_types: []const []const u8 = &.{},
+    include_schema: bool = false,
+
+    pub fn decode(gpa: Allocator, bytes: []const u8) (Error || Allocator.Error)!CommandGetTables {
+        var c: CommandGetTables = .{};
+        var kinds: std.ArrayList([]const u8) = .empty;
+        errdefer kinds.deinit(gpa);
+        var r: Reader = .init(bytes);
+        while (try r.next()) |f| switch (f.number) {
+            1 => c.catalog = try f.bytes(),
+            2 => c.db_schema_filter_pattern = try f.bytes(),
+            3 => c.table_name_filter_pattern = try f.bytes(),
+            4 => try kinds.append(gpa, try f.bytes()),
+            5 => c.include_schema = try f.boolean(),
+            else => {},
+        };
+        c.table_types = try kinds.toOwnedSlice(gpa);
+        return c;
+    }
+
+    pub fn encode(c: CommandGetTables, w: Writer) Allocator.Error!void {
+        if (c.catalog) |v| try w.bytesAlways(1, v);
+        if (c.db_schema_filter_pattern) |v| try w.bytesAlways(2, v);
+        if (c.table_name_filter_pattern) |v| try w.bytesAlways(3, v);
+        for (c.table_types) |t| try w.bytesAlways(4, t);
+        if (c.include_schema) try w.boolean(5, true);
+    }
+};
+
+/// `CommandGetPrimaryKeys`, `CommandGetExportedKeys` and
+/// `CommandGetImportedKeys`, which share their fields.
+pub const TableRef = struct {
+    catalog: ?[]const u8 = null,
+    db_schema: ?[]const u8 = null,
+    table: []const u8 = "",
+
+    pub fn decode(bytes: []const u8) Error!TableRef {
+        var c: TableRef = .{};
+        var r: Reader = .init(bytes);
+        while (try r.next()) |f| switch (f.number) {
+            1 => c.catalog = try f.bytes(),
+            2 => c.db_schema = try f.bytes(),
+            3 => c.table = try f.bytes(),
+            else => {},
+        };
+        return c;
+    }
+
+    pub fn encode(c: TableRef, w: Writer) Allocator.Error!void {
+        if (c.catalog) |v| try w.bytesAlways(1, v);
+        if (c.db_schema) |v| try w.bytesAlways(2, v);
+        try w.bytes(3, c.table);
+    }
+};
+
+/// `CommandGetCrossReference`: the primary key's table, then the foreign
+/// key's.
+pub const CommandGetCrossReference = struct {
+    pk: TableRef = .{},
+    fk: TableRef = .{},
+
+    pub fn decode(bytes: []const u8) Error!CommandGetCrossReference {
+        var c: CommandGetCrossReference = .{};
+        var r: Reader = .init(bytes);
+        while (try r.next()) |f| switch (f.number) {
+            1 => c.pk.catalog = try f.bytes(),
+            2 => c.pk.db_schema = try f.bytes(),
+            3 => c.pk.table = try f.bytes(),
+            4 => c.fk.catalog = try f.bytes(),
+            5 => c.fk.db_schema = try f.bytes(),
+            6 => c.fk.table = try f.bytes(),
+            else => {},
+        };
+        return c;
+    }
+
+    pub fn encode(c: CommandGetCrossReference, w: Writer) Allocator.Error!void {
+        if (c.pk.catalog) |v| try w.bytesAlways(1, v);
+        if (c.pk.db_schema) |v| try w.bytesAlways(2, v);
+        try w.bytes(3, c.pk.table);
+        if (c.fk.catalog) |v| try w.bytesAlways(4, v);
+        if (c.fk.db_schema) |v| try w.bytesAlways(5, v);
+        try w.bytes(6, c.fk.table);
+    }
+};
+
+/// `CommandGetXdbcTypeInfo`: an optional XDBC type code.
+pub const CommandGetXdbcTypeInfo = struct {
+    data_type: ?i32 = null,
+
+    pub fn decode(bytes: []const u8) Error!CommandGetXdbcTypeInfo {
+        var c: CommandGetXdbcTypeInfo = .{};
+        var r: Reader = .init(bytes);
+        while (try r.next()) |f| switch (f.number) {
+            1 => c.data_type = @bitCast(try f.uint32()),
+            else => {},
+        };
+        return c;
+    }
+
+    pub fn encode(c: CommandGetXdbcTypeInfo, w: Writer) Allocator.Error!void {
+        if (c.data_type) |v| try w.int64(1, v);
+    }
+};
+
+/// An empty message (`CommandGetCatalogs`, `CommandGetTableTypes`).
+pub const Empty = struct {
+    pub fn encode(_: Empty, _: Writer) Allocator.Error!void {}
+};
+
 pub const TicketStatementQuery = struct {
     statement_handle: []const u8 = "",
 
@@ -645,6 +783,38 @@ test "messages round trip" {
     const ids = try decodeSqlInfo(gpa, ids_bytes);
     defer gpa.free(ids);
     try testing.expectEqualSlices(u32, &.{ 0, 1, 504 }, ids);
+    const tables = try encodeAlloc(gpa, CommandGetTables{ .catalog = "", .table_name_filter_pattern = "t%", .table_types = &.{ "TABLE", "VIEW" }, .include_schema = true });
+    defer gpa.free(tables);
+    const tables_back = try CommandGetTables.decode(gpa, tables);
+    defer gpa.free(tables_back.table_types);
+    try testing.expectEqualStrings("", tables_back.catalog.?);
+    try testing.expect(tables_back.db_schema_filter_pattern == null);
+    try testing.expectEqualStrings("t%", tables_back.table_name_filter_pattern.?);
+    try testing.expectEqual(@as(usize, 2), tables_back.table_types.len);
+    try testing.expectEqualStrings("VIEW", tables_back.table_types[1]);
+    try testing.expect(tables_back.include_schema);
+    const schemas = try encodeAlloc(gpa, CommandGetDbSchemas{ .db_schema_filter_pattern = "p%" });
+    defer gpa.free(schemas);
+    const schemas_back = try CommandGetDbSchemas.decode(schemas);
+    try testing.expect(schemas_back.catalog == null);
+    try testing.expectEqualStrings("p%", schemas_back.db_schema_filter_pattern.?);
+    const cross = try encodeAlloc(gpa, CommandGetCrossReference{ .pk = .{ .table = "a" }, .fk = .{ .db_schema = "s", .table = "b" } });
+    defer gpa.free(cross);
+    const cross_back = try CommandGetCrossReference.decode(cross);
+    try testing.expectEqualStrings("a", cross_back.pk.table);
+    try testing.expectEqualStrings("s", cross_back.fk.db_schema.?);
+    try testing.expectEqualStrings("b", cross_back.fk.table);
+    const keys = try encodeAlloc(gpa, TableRef{ .db_schema = "sales", .table = "orders" });
+    defer gpa.free(keys);
+    const keys_back = try TableRef.decode(keys);
+    try testing.expect(keys_back.catalog == null);
+    try testing.expectEqualStrings("orders", keys_back.table);
+    inline for (.{ @as(?i32, null), @as(?i32, 93), @as(?i32, -7) }) |code| {
+        const info = try encodeAlloc(gpa, CommandGetXdbcTypeInfo{ .data_type = code });
+        defer gpa.free(info);
+        try testing.expectEqual(code, (try CommandGetXdbcTypeInfo.decode(info)).data_type);
+    }
+
     const ticket = try packAlloc(gpa, .TicketStatementQuery, TicketStatementQuery{ .statement_handle = "h" });
     defer gpa.free(ticket);
     const any = try Any.decode(ticket);
@@ -672,6 +842,11 @@ fn fuzzDecoders(_: void, smith: *testing.Smith) anyerror!void {
     _ = ActionCreatePreparedStatementResult.decode(input) catch {};
     _ = PutResult.decode(input) catch {};
     _ = DoPutUpdateResult.decode(input) catch {};
+    _ = CommandGetDbSchemas.decode(input) catch {};
+    if (CommandGetTables.decode(testing.allocator, input)) |t| testing.allocator.free(t.table_types) else |_| {}
+    _ = TableRef.decode(input) catch {};
+    _ = CommandGetCrossReference.decode(input) catch {};
+    _ = CommandGetXdbcTypeInfo.decode(input) catch {};
     if (Any.decode(input)) |a| {
         _ = a.command();
         _ = a.typeName();
@@ -680,10 +855,16 @@ fn fuzzDecoders(_: void, smith: *testing.Smith) anyerror!void {
 }
 
 test "fuzz: Flight message decoders" {
-    try testing.fuzz({}, fuzzDecoders, .{ .corpus = &.{
-        adbc_sql_info,
-        adbc_query,
-        @embedFile("fixtures/flight/flight_info.bin"),
-        @embedFile("fixtures/flight/action.bin"),
-    } });
+    try testing.fuzz({}, fuzzDecoders, .{
+        .corpus = &.{
+            adbc_sql_info,
+            adbc_query,
+            @embedFile("fixtures/flight/flight_info.bin"),
+            @embedFile("fixtures/flight/action.bin"),
+            // CommandGetTables: catalog "", table pattern "t%", type TABLE, include_schema.
+            "\x0a\x00\x1a\x02t%\x22\x05TABLE\x28\x01",
+            // CommandGetXdbcTypeInfo with -7, sign-extended.
+            "\x08\xf9\xff\xff\xff\xff\xff\xff\xff\xff\x01",
+        },
+    });
 }

@@ -19,11 +19,13 @@ SELECT table_name, table_type FROM information_schema.tables WHERE table_schema 
 ----
 catalogs VIEW
 columns VIEW
+key_column_usage VIEW
 prepared_statement_parameters VIEW
 prepared_statements VIEW
 routines VIEW
 schemata VIEW
 settings VIEW
+table_constraints VIEW
 tables VIEW
 views VIEW
 

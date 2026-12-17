@@ -2,7 +2,8 @@
 //! specs; change flight-sql-server): results as Arrow arrays
 //! (`results.zig`), tokens, sessions and prepared statement handles
 //! (`sessions.zig`), the Flight SQL calls (`flight_sql.zig`,
-//! `sql_info.zig`), parameter values from Arrow (`params.zig`), and here
+//! `sql_info.zig`, `metadata.zig`), parameter values from Arrow
+//! (`params.zig`), and here
 //! the listener, its connections and shutdown (design D2 and D10).
 //! Imports `session` and below, and `wire` for the protocols; `cli`
 //! imports it for `serve`.
@@ -24,6 +25,7 @@ pub const sessions = @import("server/sessions.zig");
 pub const sql_info = @import("server/sql_info.zig");
 pub const flight_sql = @import("server/flight_sql.zig");
 pub const params = @import("server/params.zig");
+pub const metadata = @import("server/metadata.zig");
 
 /// How long `stop` waits for running calls.
 pub const grace_ns: u64 = std.time.ns_per_s;

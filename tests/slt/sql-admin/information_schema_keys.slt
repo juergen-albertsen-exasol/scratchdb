@@ -1,0 +1,78 @@
+# spec: openspec/specs/sql-admin/spec.md — information_schema
+
+control substitution on
+
+# Scenario: Keys are listed
+statement ok
+CREATE TABLE k (b INTEGER, a INTEGER, c VARCHAR UNIQUE, PRIMARY KEY (a, b))
+
+query TTT
+SELECT constraint_name, table_name, constraint_type FROM information_schema.table_constraints
+----
+k_a_b_pkey k PRIMARY KEY
+k_c_key k UNIQUE
+
+query TTI
+SELECT constraint_name, column_name, ordinal_position FROM information_schema.key_column_usage
+----
+k_a_b_pkey a 1
+k_a_b_pkey b 2
+k_c_key c 1
+
+# Scenario: A table without keys
+statement ok
+CREATE TABLE n (x INTEGER NOT NULL)
+
+query I
+SELECT count(*) FROM information_schema.table_constraints WHERE table_name = 'n'
+----
+0
+
+# Catalog and schema of a key are its table's; the names keep the spelling.
+statement ok
+CREATE SCHEMA sales
+
+statement ok
+CREATE TABLE sales."Orders" ("Id" INTEGER PRIMARY KEY)
+
+query TTTTTT
+SELECT constraint_catalog, constraint_schema, constraint_name, table_catalog, table_schema, table_name FROM information_schema.table_constraints WHERE table_schema = 'sales'
+----
+scratchdb sales Orders_Id_pkey scratchdb sales Orders
+
+query TTTTI
+SELECT constraint_catalog, constraint_schema, table_name, column_name, ordinal_position FROM information_schema.key_column_usage WHERE table_schema = 'sales'
+----
+scratchdb sales Orders Id 1
+
+# Both tables are listed among information_schema's own.
+query TT
+SELECT table_name, table_type FROM information_schema.tables WHERE table_name IN ('table_constraints', 'key_column_usage') ORDER BY 1
+----
+key_column_usage VIEW
+table_constraints VIEW
+
+# Read-only.
+statement error Error \[binding\]: .*information_schema is read-only
+DELETE FROM information_schema.table_constraints
+
+# Keys of an attached catalog.
+statement ok
+ATTACH '$__TEST_DIR__/keys' AS att
+
+statement ok
+CREATE TABLE att.p (x INTEGER PRIMARY KEY)
+
+query TTT
+SELECT constraint_catalog, table_catalog, constraint_name FROM information_schema.table_constraints WHERE table_catalog = 'att'
+----
+att att p_x_pkey
+
+# A dropped table's keys go with it.
+statement ok
+DROP TABLE k
+
+query I
+SELECT count(*) FROM information_schema.key_column_usage WHERE table_name = 'k'
+----
+0

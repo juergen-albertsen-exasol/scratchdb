@@ -314,6 +314,29 @@ pub const Client = struct {
         return cell(c.a(), r, r.fields.len - 1);
     }
 
+    /// `GetFlightInfo` of a metadata command, then `DoGet` of its ticket.
+    pub fn meta(c: *Client, command: flight.Command, message: anytype) !Rows {
+        const r = try c.info(c.bearer, command, message);
+        if (r.status != .ok) return .{ .status = r.status, .message = r.message };
+        const fi = try flight.FlightInfo.decode(r.messages[0]);
+        var rows = try c.doGet(fi.ticket.?);
+        rows.total_records = fi.total_records;
+        var schema: arrow.StreamReader = .{ .bytes = fi.schema };
+        rows.info_fields = try arrow.readSchema(c.a(), (try schema.next()).?);
+        return rows;
+    }
+
+    /// The rows of a metadata command that must succeed, each as its
+    /// first `n` columns' values joined by `|` (`Utf8` or `Int32`).
+    pub fn metaText(c: *Client, command: flight.Command, message: anytype, n: usize) ![]const []const u8 {
+        const r = try c.meta(command, message);
+        if (r.status != .ok) {
+            std.debug.print("{s}: {s}\n", .{ @tagName(command), r.message });
+            return error.TestUnexpectedResult;
+        }
+        return rowTexts(c.a(), r, n);
+    }
+
     pub fn exec(c: *Client, text: []const u8) !void {
         const r = try c.query(text);
         if (r.status != .ok) {
@@ -398,6 +421,253 @@ pub fn cell(a: Allocator, r: Client.Rows, col: usize) ![]const u8 {
         .utf8 => x.buffers[2][@intCast(std.mem.readInt(i32, x.buffers[1][0..4], .little))..@intCast(std.mem.readInt(i32, x.buffers[1][4..8], .little))],
         else => error.TestUnexpectedResult,
     };
+}
+
+/// Every row's first `n` values as text, joined by `|`.
+pub fn rowTexts(a: Allocator, r: Client.Rows, n: usize) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (r.batches) |b| {
+        for (0..b.length) |row| {
+            var line: std.ArrayList(u8) = .empty;
+            for (0..n) |col| {
+                if (col > 0) try line.append(a, '|');
+                const x = b.columns[col];
+                if (!arrow.isValid(x, row)) {
+                    try line.appendSlice(a, "NULL");
+                    continue;
+                }
+                switch (r.fields[col].type) {
+                    .utf8 => {
+                        const o = x.buffers[1];
+                        const from: usize = @intCast(std.mem.readInt(i32, o[row * 4 ..][0..4], .little));
+                        const to: usize = @intCast(std.mem.readInt(i32, o[(row + 1) * 4 ..][0..4], .little));
+                        try line.appendSlice(a, x.buffers[2][from..to]);
+                    },
+                    .int => try line.print(a, "{d}", .{std.mem.readInt(i32, x.buffers[1][row * 4 ..][0..4], .little)}),
+                    else => return error.TestUnexpectedResult,
+                }
+            }
+            try out.append(a, line.items);
+        }
+    }
+    return out.items;
+}
+
+/// The Arrow schema in the `table_schema` (column 4) of row `row`.
+fn tableSchemaOf(a: Allocator, r: Client.Rows, row: usize) ![]const arrow.Field {
+    const x = r.batches[0].columns[4];
+    const o = x.buffers[1];
+    const from: usize = @intCast(std.mem.readInt(i32, o[row * 4 ..][0..4], .little));
+    const to: usize = @intCast(std.mem.readInt(i32, o[(row + 1) * 4 ..][0..4], .little));
+    var reader: arrow.StreamReader = .{ .bytes = x.buffers[2][from..to] };
+    return arrow.readSchema(a, (try reader.next()).?);
+}
+
+fn expectLines(expected: []const []const u8, actual: []const []const u8) !void {
+    if (expected.len != actual.len) {
+        std.debug.print("expected {d} rows, got {d}:\n", .{ expected.len, actual.len });
+        for (actual) |l| std.debug.print("  {s}\n", .{l});
+        return error.TestUnexpectedResult;
+    }
+    for (expected, actual) |e, x| try testing.expectEqualStrings(e, x);
+}
+
+const Empty = struct {
+    pub fn encode(_: @This(), _: anytype) !void {}
+};
+
+/// The schema of the "Catalog metadata" and "Keys" scenarios.
+fn metadataSetup(c: *Client) !void {
+    for ([_][]const u8{
+        "CREATE SCHEMA sales",
+        "CREATE TABLE sales.orders (id INTEGER PRIMARY KEY, note VARCHAR NOT NULL, amount DECIMAL(10,2))",
+        "CREATE TABLE t (a BIGINT)",
+        "CREATE VIEW v AS SELECT 1 AS one",
+    }) |text| _ = try c.updateCount(text);
+}
+
+test "catalog metadata (flight-sql spec, Catalog metadata)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/att", .{tmp.sub_path});
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connect(f.server.port);
+    defer c.close();
+    _ = try c.handshake(basic);
+    try metadataSetup(&c);
+
+    // Catalogs.
+    try expectLines(&.{"scratchdb"}, try c.metaText(.CommandGetCatalogs, Empty{}, 1));
+    // Schemas, and their patterns.
+    try expectLines(&.{ "scratchdb|information_schema", "scratchdb|public", "scratchdb|sales" }, try c.metaText(.CommandGetDbSchemas, flight.CommandGetDbSchemas{}, 2));
+    try expectLines(&.{"scratchdb|public"}, try c.metaText(.CommandGetDbSchemas, flight.CommandGetDbSchemas{ .db_schema_filter_pattern = "p%" }, 2));
+    try expectLines(&.{}, try c.metaText(.CommandGetDbSchemas, flight.CommandGetDbSchemas{ .db_schema_filter_pattern = "SALES" }, 2));
+    try expectLines(&.{}, try c.metaText(.CommandGetDbSchemas, flight.CommandGetDbSchemas{ .catalog = "other" }, 2));
+    try expectLines(&.{}, try c.metaText(.CommandGetDbSchemas, flight.CommandGetDbSchemas{ .catalog = "" }, 2));
+    // User tables and views.
+    const user_types: []const []const u8 = &.{ "TABLE", "VIEW" };
+    try expectLines(&.{ "scratchdb|public|t|TABLE", "scratchdb|public|v|VIEW", "scratchdb|sales|orders|TABLE" }, try c.metaText(.CommandGetTables, flight.CommandGetTables{ .table_types = user_types }, 4));
+    // System tables and the pattern's escape.
+    try expectLines(&.{"scratchdb|information_schema|columns|SYSTEM TABLE"}, try c.metaText(.CommandGetTables, flight.CommandGetTables{ .db_schema_filter_pattern = "information_schema", .table_name_filter_pattern = "col%" }, 4));
+    try expectLines(&.{"scratchdb|information_schema|tables|SYSTEM TABLE"}, try c.metaText(.CommandGetTables, flight.CommandGetTables{ .db_schema_filter_pattern = "information\\_schema", .table_name_filter_pattern = "t_bles" }, 4));
+    try expectLines(&.{}, try c.metaText(.CommandGetTables, flight.CommandGetTables{ .table_name_filter_pattern = "t\\_bles" }, 4));
+    // Table name pattern.
+    try expectLines(&.{ "scratchdb|public|t|TABLE", "scratchdb|public|v|VIEW" }, try c.metaText(.CommandGetTables, flight.CommandGetTables{ .table_name_filter_pattern = "_", .table_types = user_types }, 4));
+    // Unknown table.
+    try expectLines(&.{}, try c.metaText(.CommandGetTables, flight.CommandGetTables{ .table_name_filter_pattern = "nope" }, 4));
+    // Table types.
+    try expectLines(&.{ "SYSTEM TABLE", "TABLE", "VIEW" }, try c.metaText(.CommandGetTableTypes, Empty{}, 1));
+
+    // Table schemas.
+    const orders = try c.meta(.CommandGetTables, flight.CommandGetTables{ .db_schema_filter_pattern = "sales", .table_name_filter_pattern = "orders", .include_schema = true });
+    try testing.expectEqual(grpc.Status.ok, orders.status);
+    try testing.expectEqual(@as(usize, 1), orders.count());
+    const of = try tableSchemaOf(c.a(), orders, 0);
+    try testing.expectEqual(@as(usize, 3), of.len);
+    try testing.expectEqualStrings("id", of[0].name);
+    try testing.expect(of[0].type.eql(.{ .int = .{ .bits = 32, .signed = true } }) and !of[0].nullable);
+    try testing.expectEqualStrings("note", of[1].name);
+    try testing.expect(of[1].type.eql(.utf8) and !of[1].nullable);
+    try testing.expectEqualStrings("amount", of[2].name);
+    try testing.expect(of[2].type.eql(.{ .decimal = .{ .precision = 10, .scale = 2 } }) and of[2].nullable);
+    const view = try c.meta(.CommandGetTables, flight.CommandGetTables{ .table_name_filter_pattern = "v", .include_schema = true });
+    const vf = try tableSchemaOf(c.a(), view, 0);
+    try testing.expectEqual(@as(usize, 1), vf.len);
+    try testing.expectEqualStrings("one", vf[0].name);
+    try testing.expect(vf[0].type.eql(.{ .int = .{ .bits = 64, .signed = true } }) and vf[0].nullable);
+    // Ticket from GetFlightInfo: the schema with table_schema.
+    try testing.expectEqual(@as(usize, 5), orders.info_fields.len);
+    try testing.expectEqualStrings("table_schema", orders.info_fields[4].name);
+    try testing.expect(orders.info_fields[4].type.eql(.binary) and !orders.info_fields[4].nullable);
+    try testing.expectEqual(@as(i64, -1), orders.total_records);
+    try testing.expectEqual(@as(usize, 4), (try c.meta(.CommandGetTables, flight.CommandGetTables{})).info_fields.len);
+
+    // A view that no longer binds.
+    _ = try c.updateCount("CREATE TABLE b (x INTEGER)");
+    _ = try c.updateCount("CREATE VIEW w AS SELECT x FROM b");
+    _ = try c.updateCount("DROP TABLE b");
+    const broken = try c.meta(.CommandGetTables, flight.CommandGetTables{ .table_name_filter_pattern = "w", .include_schema = true });
+    try expectLines(&.{"scratchdb|public|w|VIEW"}, try rowTexts(c.a(), broken, 4));
+    try testing.expectEqual(@as(usize, 0), (try tableSchemaOf(c.a(), broken, 0)).len);
+
+    // A failing pattern fails the call, and the session goes on.
+    const bad = try c.meta(.CommandGetTables, flight.CommandGetTables{ .table_name_filter_pattern = "x\\" });
+    try testing.expectEqual(grpc.Status.invalid_argument, bad.status);
+    try startsWith(bad.message, "Error [execution]:");
+    try contains(bad.message, "escape");
+    try testing.expectEqualStrings("1", try c.single("SELECT 1 AS a"));
+
+    // Attached catalogs.
+    _ = try c.updateCount(try std.fmt.allocPrint(c.a(), "ATTACH '{s}' AS att", .{dir}));
+    _ = try c.updateCount("CREATE TABLE att.t3 (x INTEGER)");
+    try expectLines(&.{ "att", "scratchdb" }, try c.metaText(.CommandGetCatalogs, Empty{}, 1));
+    try expectLines(&.{"att|public|t3|TABLE"}, try c.metaText(.CommandGetTables, flight.CommandGetTables{ .catalog = "att", .table_types = &.{"TABLE"} }, 4));
+}
+
+test "metadata follows DDL and the own transaction (flight-sql spec, Catalog metadata)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c1: Client = undefined;
+    try c1.connect(f.server.port);
+    defer c1.close();
+    _ = try c1.handshake(basic);
+    var c2: Client = undefined;
+    try c2.connect(f.server.port);
+    defer c2.close();
+    _ = try c2.handshake(basic);
+
+    // Metadata follows DDL.
+    const t2: flight.CommandGetTables = .{ .table_name_filter_pattern = "t2" };
+    try expectLines(&.{}, try c1.metaText(.CommandGetTables, t2, 4));
+    _ = try c2.updateCount("CREATE TABLE t2 (x INTEGER)");
+    try expectLines(&.{"scratchdb|public|t2|TABLE"}, try c1.metaText(.CommandGetTables, t2, 4));
+    // Uncommitted DDL of the own session.
+    _ = try c1.updateCount("BEGIN");
+    _ = try c1.updateCount("CREATE TABLE t4 (x INTEGER)");
+    const t4: flight.CommandGetTables = .{ .table_name_filter_pattern = "t4", .include_schema = true };
+    try expectLines(&.{"scratchdb|public|t4|TABLE"}, try c1.metaText(.CommandGetTables, t4, 4));
+    try expectLines(&.{}, try c2.metaText(.CommandGetTables, t4, 4));
+    _ = try c1.updateCount("ROLLBACK");
+    try expectLines(&.{}, try c1.metaText(.CommandGetTables, t4, 4));
+}
+
+test "type information (flight-sql spec, Type information)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connect(f.server.port);
+    defer c.close();
+    _ = try c.handshake(basic);
+
+    const all = try c.meta(.CommandGetXdbcTypeInfo, flight.CommandGetXdbcTypeInfo{});
+    try testing.expectEqual(grpc.Status.ok, all.status);
+    try expectLines(&.{
+        "BOOLEAN|-7", "TINYINT|-6", "BIGINT|-5",    "BYTEA|-3",                    "UUID|-2",     "DECIMAL|3",
+        "INTEGER|4",  "SMALLINT|5", "REAL|7",       "DOUBLE|8",                    "INTERVAL|10", "VARCHAR|12",
+        "DATE|91",    "TIME|92",    "TIMESTAMP|93", "TIMESTAMP WITH TIME ZONE|93",
+    }, try rowTexts(c.a(), all, 2));
+    try testing.expectEqual(@as(usize, 19), all.fields.len);
+    // DECIMAL: column_size 38, create_params, nullable 1, scales 0 to 38.
+    const b = all.batches[0];
+    const int32At = struct {
+        fn get(x: arrow.Array, row: usize) i32 {
+            return std.mem.readInt(i32, x.buffers[1][row * 4 ..][0..4], .little);
+        }
+    }.get;
+    try testing.expectEqual(@as(i32, 38), int32At(b.columns[2], 5));
+    try testing.expectEqual(@as(i32, 1), int32At(b.columns[6], 5));
+    try testing.expectEqual(@as(i32, 0), int32At(b.columns[13], 5));
+    try testing.expectEqual(@as(i32, 38), int32At(b.columns[14], 5));
+    const params_col = b.columns[5];
+    const items = params_col.children[0];
+    try testing.expectEqual(@as(i32, 0), int32At(params_col, 5));
+    try testing.expectEqual(@as(i32, 2), int32At(params_col, 6));
+    try testing.expectEqualStrings("precisionscale", items.buffers[2]);
+    // VARCHAR: case sensitive, no column size; BOOLEAN not case sensitive.
+    try testing.expect(!arrow.isValid(b.columns[2], 11));
+    try testing.expect(b.columns[7].buffers[1][11 / 8] & (1 << (11 % 8)) != 0);
+    try testing.expect(b.columns[7].buffers[1][0] & 1 == 0);
+    // One type code.
+    try expectLines(&.{ "TIMESTAMP|93", "TIMESTAMP WITH TIME ZONE|93" }, try c.metaText(.CommandGetXdbcTypeInfo, flight.CommandGetXdbcTypeInfo{ .data_type = 93 }, 2));
+    try expectLines(&.{}, try c.metaText(.CommandGetXdbcTypeInfo, flight.CommandGetXdbcTypeInfo{ .data_type = 1 }, 2));
+}
+
+test "keys (flight-sql spec, Keys)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connect(f.server.port);
+    defer c.close();
+    _ = try c.handshake(basic);
+    try metadataSetup(&c);
+
+    try expectLines(&.{"scratchdb|sales|orders|id|orders_id_pkey|1"}, try c.metaText(.CommandGetPrimaryKeys, flight.TableRef{ .db_schema = "sales", .table = "orders" }, 6));
+    _ = try c.updateCount("CREATE TABLE k (b INTEGER, a INTEGER, PRIMARY KEY (a, b))");
+    try expectLines(&.{ "scratchdb|public|k|a|k_a_b_pkey|1", "scratchdb|public|k|b|k_a_b_pkey|2" }, try c.metaText(.CommandGetPrimaryKeys, flight.TableRef{ .table = "k" }, 6));
+    _ = try c.updateCount("CREATE TABLE u (x INTEGER UNIQUE)");
+    for ([_][]const u8{ "u", "t", "nope", "ORDERS", "v" }) |name| {
+        try expectLines(&.{}, try c.metaText(.CommandGetPrimaryKeys, flight.TableRef{ .table = name }, 6));
+    }
+    try expectLines(&.{}, try c.metaText(.CommandGetPrimaryKeys, flight.TableRef{ .catalog = "", .table = "orders" }, 6));
+    // Foreign keys.
+    inline for (.{ flight.Command.CommandGetExportedKeys, flight.Command.CommandGetImportedKeys }) |command| {
+        const r = try c.meta(command, flight.TableRef{ .table = "orders" });
+        try testing.expectEqual(grpc.Status.ok, r.status);
+        try testing.expectEqual(@as(usize, 0), r.count());
+        try testing.expectEqual(@as(usize, 13), r.fields.len);
+        try testing.expectEqualStrings("delete_rule", r.fields[12].name);
+    }
+    const cross = try c.meta(.CommandGetCrossReference, flight.CommandGetCrossReference{ .pk = .{ .table = "orders" }, .fk = .{ .table = "t" } });
+    try testing.expectEqual(grpc.Status.ok, cross.status);
+    try testing.expectEqual(@as(usize, 0), cross.count());
+    try testing.expectEqual(@as(usize, 13), cross.fields.len);
 }
 
 pub fn startsWith(text: []const u8, prefix: []const u8) !void {
@@ -618,15 +888,9 @@ test "server information and unsupported commands" {
         try testing.expectEqualStrings("info_name", rows.fields[0].name);
     }
 
-    const Empty = struct {
-        pub fn encode(_: @This(), _: anytype) !void {}
-    };
     const substrait = try c.info(c.bearer, .CommandStatementSubstraitPlan, Empty{});
     try testing.expectEqual(grpc.Status.unimplemented, substrait.status);
     try contains(substrait.message, "Substrait");
-    const tables = try c.info(c.bearer, .CommandGetTables, Empty{});
-    try testing.expectEqual(grpc.Status.unimplemented, tables.status);
-    try contains(tables.message, "CommandGetTables");
     const unknown_any = try flight.encodeAlloc(c.a(), flight.Any{ .type_url = "type.googleapis.com/x.Unknown" });
     const unknown = try c.call(.GetFlightInfo, c.bearer, try flight.encodeAlloc(c.a(), flight.FlightDescriptor{ .type = .cmd, .cmd = unknown_any }));
     try testing.expectEqual(grpc.Status.unimplemented, unknown.status);

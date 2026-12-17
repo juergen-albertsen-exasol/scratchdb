@@ -1,6 +1,5 @@
-// flight-sql spec, Client compatibility, scenario "Flight SQL JDBC"; the
-// scenario "JDBC DatabaseMetaData" (metadata, not called until step 16.4)
-// is kept for then.
+// flight-sql spec, Client compatibility, scenarios "Flight SQL JDBC" and
+// "JDBC DatabaseMetaData".
 // Run by scripts/compat.sh:
 //   java --add-opens=java.base/java.nio=ALL-UNNAMED -cp <flight-sql-jdbc-driver.jar> \
 //     FlightJdbcTest.java <port> <password>
@@ -109,7 +108,7 @@ public class FlightJdbcTest {
                 }
                 check(message.contains("Error [binding]:"), "message " + message);
             }
-            // Not yet: metadata(conn) (step 16.4).
+            metadata(conn);
         }
         System.out.println("flight jdbc: ok");
     }

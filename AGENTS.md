@@ -282,7 +282,7 @@ src/exec/             # vectors (list views among them), batches, kernels, expre
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, streaming loads (Parquet files in `loads/` the log references), checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone, the listener list of `serve` (`listen.zig`) (imports: all above)
 src/wire/             # protocols of the server, our own: protobuf and the Flight and Flight SQL messages, HTTP/2 (frames, HPACK with Huffman, connections of both roles, flow control), gRPC (framing, status, trailers), flatbuffers, Arrow IPC (types, schema and batch messages, a reader) (imports: std)
-src/server/           # the Flight SQL server of `scratchdb serve`: listener, connections and call tasks, stop (`server.zig`), results as Arrow arrays (`results.zig`), tokens, sessions, held results and prepared statement handles (`sessions.zig`), parameter values from Arrow arrays (`params.zig`), the Flight SQL calls (`flight_sql.zig`, `sql_info.zig`) (imports: session, types, wire)
+src/server/           # the Flight SQL server of `scratchdb serve`: listener, connections and call tasks, stop (`server.zig`), results as Arrow arrays (`results.zig`), tokens, sessions, held results and prepared statement handles (`sessions.zig`), parameter values from Arrow arrays (`params.zig`), the Flight SQL calls (`flight_sql.zig`, `sql_info.zig`), the metadata calls as queries over `information_schema` (`metadata.zig`) (imports: session, types, wire)
 src/cli/              # argument parsing, output formats, cli.run, `serve` (options, password, signals), interactive shell, line editor, terminal layer (imports: session, types, server)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
@@ -2157,6 +2157,26 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    (`http2.Handler.early`, `flight_sql.answersEarly`; the stream is
    `early`, later data is dropped).
 
+40. Flight SQL metadata (`flight-sql`, `sql-admin`, change
+   `flight-sql-metadata`): `metadata.Request.decode` turns the metadata
+   commands into a `Request` (null for any other command);
+   `GetFlightInfo` answers `Request.fields` with the command as ticket
+   and `total_records` -1, and `DoGet` runs `metadata.answer` under the
+   entry's `call_lock`: catalogs, schemas, tables and primary keys are
+   `Session.execute` of queries over `information_schema` (`Where`:
+   values as literals with `'` doubled, patterns through `LIKE`, whose
+   default escape `\` and case-sensitive match are the protocol's;
+   absent filters add nothing, so the catalog `""` matches nothing),
+   their cells copied (`Cell`) before the result is freed, the table
+   types filtered in Zig. `include_schema` opens `SELECT * FROM
+   "c"."s"."n"` per object with `Session.open` (bound, released at once)
+   for `results.fields`, nullability from `information_schema.columns`.
+   `metadata.build` makes the arrays (`utf8`, `binary`, `int32`,
+   `uint8`, `bool`, a list of `utf8`) per batch of 2,048 rows. Keys are
+   `information_schema.table_constraints` and `key_column_usage`
+   (`introspection.keyName`: table, columns, `_pkey`/`_key`; the primary
+   key first).
+
 Pitfalls:
 
 - **A database's backing allocator and threads:** parallel regions
@@ -2422,7 +2442,14 @@ What real clients do, independent of the engine. Details in the archived `design
     `FlightData` with an empty header before decoding.
   - ADBC sends a whole ingest batch as one gRPC message; accept messages far
     larger than gRPC's usual 4 MiB default (up to 256 MiB).
-  - An empty catalog filter (`""`) matches nothing.
+  - An empty catalog filter (`""`) matches nothing ("objects without a
+    catalog"); clients that mean any catalog leave the field out (ADBC,
+    JDBC with `null`), so the optional fields of metadata commands must
+    tell absent from empty.
+  - ADBC's `adbc_get_objects(depth="all")` and `adbc_get_table_schema`
+    call `GetTables` with `include_schema` and read the columns and their
+    nullability from each row's `table_schema`; JDBC's `getColumns` does
+    the same and filters columns itself.
   - SQL `TIMESTAMP WITH TIME ZONE` has no zone unless the session sets one;
     ingest keeps an Arrow field's zone.
   - The Flight SQL JDBC driver answers `getTypeInfo()` itself, with no rows,
