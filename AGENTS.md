@@ -282,7 +282,7 @@ src/exec/             # vectors (list views among them), batches, kernels, expre
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, streaming loads (Parquet files in `loads/` the log references), checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone, the listener list of `serve` (`listen.zig`) (imports: all above)
 src/wire/             # protocols of the server, our own: protobuf and the Flight and Flight SQL messages, HTTP/2 (frames, HPACK with Huffman, connections of both roles, flow control), gRPC (framing, status, trailers), flatbuffers, Arrow IPC (types, schema and batch messages, a reader) (imports: std)
-src/server/           # the Flight SQL server of `scratchdb serve`: listener, connections and call tasks, stop (`server.zig`), results as Arrow arrays (`results.zig`), tokens, sessions and held results (`sessions.zig`), the Flight SQL calls (`flight_sql.zig`, `sql_info.zig`) (imports: session, types, wire)
+src/server/           # the Flight SQL server of `scratchdb serve`: listener, connections and call tasks, stop (`server.zig`), results as Arrow arrays (`results.zig`), tokens, sessions, held results and prepared statement handles (`sessions.zig`), parameter values from Arrow arrays (`params.zig`), the Flight SQL calls (`flight_sql.zig`, `sql_info.zig`) (imports: session, types, wire)
 src/cli/              # argument parsing, output formats, cli.run, `serve` (options, password, signals), interactive shell, line editor, terminal layer (imports: session, types, server)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
@@ -327,9 +327,8 @@ Linux distributions ship it; it compiles the test zone in
 JDK (`brew install openjdk`), plus network access to fetch ADBC, pyarrow and
 the Flight SQL JDBC jar. `scripts/writers.py` (run by hand, see
 "Fixtures" below) needs `uv`, a JDK and network access too. `zig build
-compat` runs ADBC against `scratchdb serve --memory`; its JDBC part is
-skipped until step 16.3.2 brings prepared statements (`COMPAT_JDBC=1`
-runs it anyway).
+compat` runs ADBC and the Flight SQL JDBC driver against `scratchdb
+serve --memory`.
 
 Every task is a `zig build` step, defined in `build.zig`; `zig build -l`
 lists them. There is no other task runner, so the same commands work on every
@@ -2133,6 +2132,31 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    one of the type, else assignment rules). `Session.prepare` runs the
    same path under the name `""` (which no user can write) and pops it.
 
+39. Flight SQL updates and prepared statements (`flight-sql`, change
+   `flight-sql-prepared-statements`): `DoPut` gets the whole body
+   (`flight_sql.Service.doPut`: `FlightData` messages, the first one's
+   descriptor names the command; schema and batches read by
+   `readParameters`). `CommandStatementUpdate` runs one statement unless
+   `Session.returnsRows` (parse only) says it returns rows, and answers
+   `Result.count` (set by `countResult`; 0 without one). The actions
+   `CreatePreparedStatement`/`ClosePreparedStatement` keep a
+   `session.Prepared` from `Session.prepare` under a handle (`h` and 16
+   hex digits) in the token's `sessions.Entry` (`addHandle`,
+   `findHandle`, `closeHandle`; `PreparedHandle.bind` copies the bound
+   values). `server/params.zig` turns Arrow arrays into
+   `session.ParameterValue` rows (a `Utf8` value is untyped, read like a
+   quoted literal; every buffer read is bounds-checked). The binder takes
+   them as `Env.Parameters.constants`: `runPreparedValues` writes their
+   text as the first line of the binder text (spans point there) and
+   copies strings into the statement arena. `Session.openPrepared` serves
+   `GetFlightInfo` of `CommandPreparedStatementQuery` (the reply shared
+   with statement queries, `replyOpened`); `Session.executeRows` runs
+   `CommandPreparedStatementUpdate` once per row, several rows inside
+   `BEGIN`/`COMMIT` when no transaction is open (a failing row rolls all
+   back). A statement update is answered before its request stream ends
+   (`http2.Handler.early`, `flight_sql.answersEarly`; the stream is
+   `early`, later data is dropped).
+
 Pitfalls:
 
 - **A database's backing allocator and threads:** parallel regions
@@ -2380,7 +2404,17 @@ What real clients do, independent of the engine. Details in the archived `design
   - ADBC's `cursor.execute` first tries the action
     `CreatePreparedStatement` and falls back to `GetFlightInfo` with a
     `CommandStatementQuery` on `UNIMPLEMENTED`; `close()` sends the action
-    `CloseSession`, then `GOAWAY`.
+    `CloseSession`, then `GOAWAY`. With parameters it binds them by
+    `DoPut` with `CommandPreparedStatementQuery` (one row) or runs
+    `CommandPreparedStatementUpdate` (`executemany`: all rows in one
+    batch).
+  - The Flight SQL JDBC driver prepares every statement, also a plain
+    `Statement`'s query; an empty dataset schema makes it treat the
+    statement as an update. `Statement.executeUpdate` sends `DoPut` with
+    `CommandStatementUpdate` and ends its request stream only after the
+    `PutResult` has come (Arrow Java 20: `startPut`, `read`,
+    `getResult`, no `completed`), so a server that waits for
+    `END_STREAM` hangs; its prepared statements call `completed` first.
   - grpc-go sends a `PING` around each call (bandwidth estimation) and a
     connection-level `WINDOW_UPDATE` after each response: limits on
     `PING`s must stay far above that rate.

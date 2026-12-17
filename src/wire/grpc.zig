@@ -87,6 +87,14 @@ pub fn singleMessage(body: []const u8) union(enum) { message: []const u8, failur
     return .{ .message = msg };
 }
 
+/// The first message of `body`, if it has arrived whole.
+pub fn firstMessage(body: []const u8) ?[]const u8 {
+    if (body.len < 5 or body[0] != 0) return null;
+    const len = std.mem.readInt(u32, body[1..5], .big);
+    if (len > body.len - 5) return null;
+    return body[5..][0..len];
+}
+
 pub fn messageFailure(err: error{ Malformed, Compressed, TooLarge }) Failure {
     return switch (err) {
         error.Malformed => .{ .status = .internal, .message = "malformed gRPC message" },
@@ -236,8 +244,25 @@ pub fn call(client: *http2.Client, arena: Allocator, path: []const u8, headers: 
     return end(client, arena, &st);
 }
 
+/// Calls `path` with several request messages (a client stream, as
+/// `DoPut` takes).
+pub fn callMessages(client: *http2.Client, arena: Allocator, path: []const u8, headers: []const Header, requests: []const []const u8) CallError!Reply {
+    var st = try beginMessages(client, arena, path, headers, requests);
+    return end(client, arena, &st);
+}
+
 /// Sends the request of `call` without reading the reply; `end` reads it.
 pub fn begin(client: *http2.Client, arena: Allocator, path: []const u8, headers: []const Header, request: []const u8) CallError!http2.Client.State {
+    return beginMessages(client, arena, path, headers, &.{request});
+}
+
+pub fn beginMessages(client: *http2.Client, arena: Allocator, path: []const u8, headers: []const Header, requests: []const []const u8) CallError!http2.Client.State {
+    return beginEnding(client, arena, path, headers, requests, true);
+}
+
+/// `beginMessages`; with `end_stream` false the request stream stays open
+/// (as the Flight SQL JDBC driver's statement updates do until answered).
+pub fn beginEnding(client: *http2.Client, arena: Allocator, path: []const u8, headers: []const Header, requests: []const []const u8, end_stream: bool) CallError!http2.Client.State {
     var list: std.ArrayList(Header) = .empty;
     try list.appendSlice(arena, &.{
         .{ .name = ":method", .value = "POST" },
@@ -249,8 +274,8 @@ pub fn begin(client: *http2.Client, arena: Allocator, path: []const u8, headers:
     });
     try list.appendSlice(arena, headers);
     var body: std.ArrayList(u8) = .empty;
-    try appendMessage(arena, &body, request);
-    return client.request(arena, list.items, body.items);
+    for (requests) |request| try appendMessage(arena, &body, request);
+    return client.requestEnding(arena, list.items, body.items, end_stream);
 }
 
 /// Reads the reply of a call `begin` sent.

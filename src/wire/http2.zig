@@ -4,7 +4,8 @@
 //!
 //! `Connection` is the server's end. One task runs `serve`, which reads
 //! every frame; when a request has arrived (its headers and its body up to
-//! `END_STREAM`) it hands the stream to `Handler.request`, which answers it
+//! `END_STREAM`, or earlier when `Handler.early` says the body so far
+//! suffices) it hands the stream to `Handler.request`, which answers it
 //! on a task of its own with `sendHeaders`, `sendData` and `release`. Those
 //! wait for flow-control window that the reader's `WINDOW_UPDATE`s grant.
 //! Every resource of a connection is bounded (`Limits`), and a protocol
@@ -257,6 +258,12 @@ pub const Handler = struct {
     /// A request has arrived (or is `oversize`). Called on the reader's
     /// task: start a task that answers it and calls `release`.
     request: *const fn (ctx: *anyopaque, conn: *Connection, stream: *Stream) void,
+    /// Whether a request still arriving can be answered from its body so
+    /// far (a client that waits for the answer before it ends its stream).
+    /// Called on the reader's task under the connection's lock after each
+    /// DATA frame without `END_STREAM`; it only reads the stream. Once it
+    /// says yes, the stream is `early` and later data is dropped.
+    early: ?*const fn (ctx: *anyopaque, stream: *const Stream) bool = null,
 };
 
 pub const Stream = struct {
@@ -273,6 +280,9 @@ pub const Stream = struct {
     /// The handler has it until `release`.
     in_call: bool = false,
     dispatched: bool = false,
+    /// Dispatched before `END_STREAM` by `Handler.early`: `body` holds what
+    /// had arrived then, possibly ending in part of a message.
+    early: bool = false,
     send_window: i64,
     recv_window: i64,
     recv_unacked: u32 = 0,
@@ -648,7 +658,7 @@ pub const Connection = struct {
             if (conn_credit > 0) try c.writeLocked(.window_update, 0, 0, &windowUpdate(conn_credit));
             return c.resetStream(h.stream, code);
         }
-        if (!s.oversize and !s.reset) {
+        if (!s.oversize and !s.reset and !s.dispatched) {
             if (s.body.items.len + data.len > c.limits.max_body) {
                 c.setOversize(s);
             } else {
@@ -679,7 +689,13 @@ pub const Connection = struct {
             return c.endStreamLocked(s);
         }
         const credit = takeCredit(&s.recv_unacked, &s.recv_window, c.limits.stream_window);
-        const start_call = s.oversize and !s.dispatched;
+        var start_call = s.oversize and !s.dispatched;
+        if (!start_call and !s.dispatched and !s.reset) if (c.handler.early) |early| {
+            if (early(c.handler.ctx, s)) {
+                s.early = true;
+                start_call = true;
+            }
+        };
         if (start_call) c.markDispatched(s);
         c.lock.unlock(c.io);
         if (conn_credit > 0) try c.writeLocked(.window_update, 0, 0, &windowUpdate(conn_credit));
@@ -921,11 +937,17 @@ pub const Client = struct {
     /// Sends a request with `body` without reading its response (tests of
     /// clients that stop reading); `response` reads it.
     pub fn request(c: *Client, arena: Allocator, headers: []const Header, body: []const u8) Error!State {
+        return c.requestEnding(arena, headers, body, true);
+    }
+
+    /// `request`, but with `end_stream` false the stream stays open after
+    /// `body` (a client that waits for the response first).
+    pub fn requestEnding(c: *Client, arena: Allocator, headers: []const Header, body: []const u8, end_stream: bool) Error!State {
         const id = c.next_stream;
         c.next_stream += 2;
         var block = try encodeHeaders(c.gpa, headers);
         defer block.deinit(c.gpa);
-        try writeHeaderBlock(c.writer, id, block.items, body.len == 0, c.peer.max_frame_size);
+        try writeHeaderBlock(c.writer, id, block.items, end_stream and body.len == 0, c.peer.max_frame_size);
         try c.writer.flush();
         var st: State = .{ .id = id, .send_window = c.peer.initial_window_size };
         var sent: usize = 0;
@@ -938,7 +960,7 @@ pub const Client = struct {
             }
             const n = @min(body.len - sent, @as(usize, @intCast(room)), c.peer.max_frame_size);
             const last = sent + n == body.len;
-            try writeFrame(c.writer, .data, if (last) flag.end_stream else 0, id, body[sent..][0..n]);
+            try writeFrame(c.writer, .data, if (last and end_stream) flag.end_stream else 0, id, body[sent..][0..n]);
             c.send_window -= @intCast(n);
             st.send_window -= @intCast(n);
             sent += n;

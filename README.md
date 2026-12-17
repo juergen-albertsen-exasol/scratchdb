@@ -892,9 +892,20 @@ with flight_sql.connect(
 ```
 
 `LOAD` is refused on a server (any client with the password could load
-native code into it). Prepared statements and parameters, catalog
-metadata and bulk ingest follow in the next roadmap steps, and with them
-the Flight SQL JDBC driver, which prepares every statement.
+native code into it). Statement updates report the rows they changed,
+and prepared statements take parameters (`?` or `$1`) bound as Arrow
+values, so ADBC's `cursor.execute(sql, params)` and `executemany` and the
+Flight SQL JDBC driver's `Statement` and `PreparedStatement` work:
+
+```python
+with conn.cursor() as cur:
+    cur.execute("CREATE TABLE p (id INTEGER, name VARCHAR)")
+    cur.executemany("INSERT INTO p VALUES (?, ?)", [(1, "alice"), (2, "bob")])
+    cur.execute("SELECT name FROM p WHERE id = ?", (2,))
+    print(cur.fetchall())  # [('bob',)]
+```
+
+Catalog metadata and bulk ingest follow in the next roadmap steps.
 
 Output formats are `table` (default),
 `csv` and `json`; errors go to stderr as `Error [<category>]: <message>`, with

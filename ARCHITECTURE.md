@@ -71,7 +71,14 @@ collected `Result` is kept. `DoGet` of a query starts it on a task of its
 own (outside the database lock, so clients' queries run at the same
 time), which puts batches into the query's bounded buffer
 (`session/stream.zig`, 4 MiB) while the call's task takes them and sends
-them as Arrow batches; a slow client makes only its own query wait. SIGINT or SIGTERM stop the server: no new connections,
+them as Arrow batches; a slow client makes only its own query wait.
+`DoPut` runs statement updates (answered as soon as their first message
+is in) and binds parameter values: Arrow batches converted into typed
+values (`server/params.zig`) for a prepared statement the actions
+`CreatePreparedStatement`/`ClosePreparedStatement` keep under a handle
+in the token's entry; a prepared query runs through `GetFlightInfo`
+like a statement query, a prepared update once per parameter row in one
+transaction. SIGINT or SIGTERM stop the server: no new connections,
 `GOAWAY` to every client, a second's grace for running calls, then the
 database closes as at the CLI's end.
 
@@ -82,13 +89,15 @@ flowchart LR
         accept[accept loop<br/>Server.run]
         conn[connection task<br/>http2.Connection]
         call[call task<br/>flight_sql.Service.handle]
-        reg[sessions.Registry<br/>token → Session,<br/>held results and queries]
+        reg[sessions.Registry<br/>token → Session,<br/>held results and queries,<br/>prepared handles]
+        params[params.zig<br/>Arrow values → parameters]
         res[results.zig<br/>Result → Arrow arrays]
     end
     db[(Database)]
     client --> accept --> conn --> call
     call --> reg --> db
     call --> res
+    call --> params
 ```
 
 ## Modules
@@ -164,7 +173,7 @@ flowchart TD
 | `storage` | The data directory (`directory.zig`: setting it up in a safe order, the `flock` on `scratchdb.lock`, the format marker), the write-ahead log (`log.zig`: framing, appending with `fsync`, cutting back a failed write, reading records and telling a torn tail from damage), the difference between two snapshots (`changes.zig`) and the encoding of definitions (rows through `exec`'s `encoding.zig`), replay into a snapshot at startup (`replay.zig`), checkpoints (`checkpoint.zig`: writing and restoring the catalog), the catalog file (`catalog_file.zig`) and tables as Iceberg tables (`tables.zig`: writing new rows as a data file and a version, loading them back, settling interrupted checkpoints) | SQL, sessions, plans (snapshots and tables come from `exec`, Iceberg tables from `iceberg`) |
 | `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`, `open` with its `Query`); the buffer between a streamed query and its consumer (`stream.zig`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` and the setting values a session uses (`settings.zig`); the accounting allocator and its limit (`accounting.zig`) with the total memory it defaults from (`system_memory.zig`); the config file (`config.zig`); the tables of `information_schema`, built per statement (`introspection.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `wire` | The protocols of the server, our own: protobuf and the Flight and Flight SQL messages (`protobuf.zig`, `flight.zig`), HTTP/2 with HPACK and Huffman, connections of both roles, flow control and limits (`http2.zig`, `hpack.zig`, `huffman.zig`), gRPC framing, status and trailers (`grpc.zig`), flatbuffers and Arrow IPC messages, writer and reader (`flatbuffers.zig`, `arrow.zig`) | SQL, sessions (imports `std` only) |
-| `server` | The Flight SQL server: the listener, connection and call tasks, stop with a grace (`server.zig`); tokens, a `Session` per token, held results, queries and tickets (`sessions.zig`); results as Arrow arrays cut into batches (`results.zig`); the Flight SQL calls and server information (`flight_sql.zig`, `sql_info.zig`) | the command line, signals |
+| `server` | The Flight SQL server: the listener, connection and call tasks, stop with a grace (`server.zig`); tokens, a `Session` per token, held results, queries, tickets and prepared statement handles (`sessions.zig`); results as Arrow arrays cut into batches (`results.zig`); parameter values from Arrow arrays (`params.zig`); the Flight SQL calls and server information (`flight_sql.zig`, `sql_info.zig`) | the command line, signals |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode and signal handlers of `serve` (the only platform code there), `serve` (`serve.zig`: options, data directory rule, listener list, password, startup lines) | engine internals |
 | `extension` | The C boundary to extensions (`abi`: function table, Arrow C Data Interface) and the Zig wrapper extension authors use | the engine (a leaf like `types`) |
 | `slt` | The `.slt` parser, a small regex matcher for error expectations, the runner | engine internals (uses the public `scratchdb` module) |
@@ -1279,7 +1288,6 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 16.3.2 | Flight SQL updates and prepared statements | `DoPut` and the prepared statement actions in `flight_sql.zig`, over `Session.prepare` and the session's prepared statements; parameter values from Arrow batches (the IPC reader in `wire`) |
 | 16.4 | Flight SQL metadata | the metadata commands in `flight_sql.zig`, answered from `information_schema` |
 | 16.5 | Bulk ingest | `DoPut` of `CommandStatementIngest`: Arrow batches (the IPC reader in `wire`) into the insert sink |
 | 16.6 | CLI client mode | `cli` connects through `wire`'s HTTP/2 client and gRPC calls |

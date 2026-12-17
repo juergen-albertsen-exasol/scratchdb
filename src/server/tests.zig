@@ -191,6 +191,129 @@ pub const Client = struct {
         return cell(c.a(), r, r.fields.len - 1);
     }
 
+    /// `DoPut` with `command`: the descriptor, then the schema and one
+    /// batch of `values`, if any.
+    fn doPut(c: *Client, command: flight.Command, message: anytype, values: ?Values) !grpc.Reply {
+        const cmd = try flight.packAlloc(c.a(), command, message);
+        const descriptor: flight.FlightDescriptor = .{ .type = .cmd, .cmd = cmd };
+        var messages: std.ArrayList([]const u8) = .empty;
+        if (values) |v| {
+            const schema = try arrow.schemaMessage(c.a(), v.fields);
+            try messages.append(c.a(), try flight.encodeAlloc(c.a(), flight.FlightData{ .descriptor = descriptor, .data_header = schema }));
+            const batch = try arrow.batchMessage(c.a(), v.length, v.columns);
+            const body = try std.mem.concat(c.a(), u8, batch.parts);
+            try messages.append(c.a(), try flight.encodeAlloc(c.a(), flight.FlightData{ .data_header = batch.metadata, .data_body = body }));
+        } else try messages.append(c.a(), try flight.encodeAlloc(c.a(), flight.FlightData{ .descriptor = descriptor }));
+        const headers: []const grpc.Header = &.{.{ .name = "authorization", .value = c.bearer }};
+        return grpc.callMessages(&c.http, c.a(), flight.Method.DoPut.path(), headers, messages.items);
+    }
+
+    pub const Update = struct { status: grpc.Status, message: []const u8, count: i64 = 0 };
+
+    fn updateOf(r: grpc.Reply) !Update {
+        if (r.status != .ok) return .{ .status = r.status, .message = r.message };
+        try testing.expectEqual(@as(usize, 1), r.messages.len);
+        const put = try flight.PutResult.decode(r.messages[0]);
+        return .{ .status = .ok, .message = "", .count = (try flight.DoPutUpdateResult.decode(put.app_metadata)).record_count };
+    }
+
+    /// A statement update whose request stream stays open until the
+    /// answer has come, as the Flight SQL JDBC driver sends it.
+    pub fn updateOpen(c: *Client, text: []const u8) !Update {
+        const cmd = try flight.packAlloc(c.a(), .CommandStatementUpdate, flight.CommandStatementUpdate{ .query = text });
+        const first = try flight.encodeAlloc(c.a(), flight.FlightData{ .descriptor = .{ .type = .cmd, .cmd = cmd } });
+        const headers: []const grpc.Header = &.{.{ .name = "authorization", .value = c.bearer }};
+        var st = try grpc.beginEnding(&c.http, c.a(), flight.Method.DoPut.path(), headers, &.{first}, false);
+        return updateOf(try grpc.end(&c.http, c.a(), &st));
+    }
+
+    /// A statement update.
+    pub fn update(c: *Client, text: []const u8) !Update {
+        return updateOf(try c.doPut(.CommandStatementUpdate, flight.CommandStatementUpdate{ .query = text }, null));
+    }
+
+    /// The record count of a statement update that must succeed.
+    pub fn updateCount(c: *Client, text: []const u8) !i64 {
+        const u = try c.update(text);
+        if (u.status != .ok) {
+            std.debug.print("{s}: {s}\n", .{ text, u.message });
+            return error.TestUnexpectedResult;
+        }
+        return u.count;
+    }
+
+    pub const Prepared = struct {
+        status: grpc.Status,
+        message: []const u8,
+        handle: []const u8 = "",
+        dataset: []const arrow.Field = &.{},
+        parameters: []const arrow.Field = &.{},
+    };
+
+    /// `CreatePreparedStatement`.
+    pub fn prepare(c: *Client, text: []const u8) !Prepared {
+        const body = try flight.packAlloc(c.a(), .ActionCreatePreparedStatementRequest, flight.ActionCreatePreparedStatementRequest{ .query = text });
+        const r = try c.call(.DoAction, c.bearer, try flight.encodeAlloc(c.a(), flight.Action{ .type = "CreatePreparedStatement", .body = body }));
+        if (r.status != .ok) return .{ .status = r.status, .message = r.message };
+        try testing.expectEqual(@as(usize, 1), r.messages.len);
+        const any = try flight.Any.decode((try flight.ActionResult.decode(r.messages[0])).body);
+        try testing.expectEqual(flight.Command.ActionCreatePreparedStatementResult, any.command().?);
+        const p = try flight.ActionCreatePreparedStatementResult.decode(any.value);
+        return .{ .status = .ok, .message = "", .handle = p.handle, .dataset = try c.schemaOf(p.dataset_schema), .parameters = try c.schemaOf(p.parameter_schema) };
+    }
+
+    /// The handle of a statement that must prepare.
+    pub fn handleOf(c: *Client, text: []const u8) ![]const u8 {
+        const p = try c.prepare(text);
+        if (p.status != .ok) {
+            std.debug.print("{s}: {s}\n", .{ text, p.message });
+            return error.TestUnexpectedResult;
+        }
+        return p.handle;
+    }
+
+    fn schemaOf(c: *Client, bytes: []const u8) ![]const arrow.Field {
+        var r: arrow.StreamReader = .{ .bytes = bytes };
+        return arrow.readSchema(c.a(), (try r.next()).?);
+    }
+
+    /// `ClosePreparedStatement`.
+    pub fn closePrepared(c: *Client, handle: []const u8) !grpc.Reply {
+        const body = try flight.packAlloc(c.a(), .ActionClosePreparedStatementRequest, flight.PreparedStatementHandle{ .handle = handle });
+        return c.call(.DoAction, c.bearer, try flight.encodeAlloc(c.a(), flight.Action{ .type = "ClosePreparedStatement", .body = body }));
+    }
+
+    /// `DoPut` with `CommandPreparedStatementQuery`: values bound.
+    pub fn bind(c: *Client, handle: []const u8, values: ?Values) !grpc.Reply {
+        return c.doPut(.CommandPreparedStatementQuery, flight.PreparedStatementHandle{ .handle = handle }, values);
+    }
+
+    /// `DoPut` with `CommandPreparedStatementUpdate`.
+    pub fn executeUpdate(c: *Client, handle: []const u8, values: ?Values) !Update {
+        return updateOf(try c.doPut(.CommandPreparedStatementUpdate, flight.PreparedStatementHandle{ .handle = handle }, values));
+    }
+
+    /// `GetFlightInfo` of a prepared statement, then `DoGet`.
+    pub fn executeQuery(c: *Client, handle: []const u8) !Rows {
+        const r = try c.info(c.bearer, .CommandPreparedStatementQuery, flight.PreparedStatementHandle{ .handle = handle });
+        if (r.status != .ok) return .{ .status = r.status, .message = r.message };
+        const fi = try flight.FlightInfo.decode(r.messages[0]);
+        var rows = try c.doGet(fi.ticket.?);
+        rows.total_records = fi.total_records;
+        return rows;
+    }
+
+    /// The value of a prepared query's one row and last column, as text.
+    pub fn executeSingle(c: *Client, handle: []const u8) ![]const u8 {
+        const r = try c.executeQuery(handle);
+        if (r.status != .ok) {
+            std.debug.print("{s}\n", .{r.message});
+            return error.TestUnexpectedResult;
+        }
+        try testing.expectEqual(@as(usize, 1), r.count());
+        return cell(c.a(), r, r.fields.len - 1);
+    }
+
     pub fn exec(c: *Client, text: []const u8) !void {
         const r = try c.query(text);
         if (r.status != .ok) {
@@ -199,6 +322,65 @@ pub const Client = struct {
         }
     }
 };
+
+/// Parameter values for a `DoPut`: fields and one batch.
+pub const Values = struct {
+    fields: []const arrow.Field,
+    columns: []const arrow.Array,
+    length: usize,
+};
+
+const int64_type: arrow.Type = .{ .int = .{ .bits = 64, .signed = true } };
+
+/// An `Int64` array; null entries are NULL.
+fn int64s(a: Allocator, values: []const ?i64) !arrow.Array {
+    const data = try a.alloc(u8, values.len * 8);
+    const validity = try a.alloc(u8, (values.len + 7) / 8);
+    @memset(validity, 0);
+    var nulls: usize = 0;
+    for (values, 0..) |v, i| {
+        std.mem.writeInt(i64, data[i * 8 ..][0..8], v orelse 0, .little);
+        if (v != null) validity[i / 8] |= @as(u8, 1) << @intCast(i % 8) else nulls += 1;
+    }
+    return .{ .length = values.len, .null_count = nulls, .buffers = try a.dupe([]const u8, &.{ validity, data }) };
+}
+
+/// A `Utf8` array; null entries are NULL.
+fn utf8s(a: Allocator, values: []const ?[]const u8) !arrow.Array {
+    const offsets = try a.alloc(u8, (values.len + 1) * 4);
+    const validity = try a.alloc(u8, (values.len + 7) / 8);
+    @memset(validity, 0);
+    var data: std.ArrayList(u8) = .empty;
+    var nulls: usize = 0;
+    std.mem.writeInt(i32, offsets[0..4], 0, .little);
+    for (values, 0..) |v, i| {
+        if (v) |text| {
+            try data.appendSlice(a, text);
+            validity[i / 8] |= @as(u8, 1) << @intCast(i % 8);
+        } else nulls += 1;
+        std.mem.writeInt(i32, offsets[(i + 1) * 4 ..][0..4], @intCast(data.items.len), .little);
+    }
+    return .{ .length = values.len, .null_count = nulls, .buffers = try a.dupe([]const u8, &.{ validity, offsets, data.items }) };
+}
+
+/// One `Int64` parameter column.
+fn oneInt(a: Allocator, values: []const ?i64) !Values {
+    return .{ .fields = try a.dupe(arrow.Field, &.{.{ .name = "$1", .type = int64_type }}), .columns = try a.dupe(arrow.Array, &.{try int64s(a, values)}), .length = values.len };
+}
+
+/// One `Utf8` parameter column.
+fn oneText(a: Allocator, values: []const ?[]const u8) !Values {
+    return .{ .fields = try a.dupe(arrow.Field, &.{.{ .name = "$1", .type = .utf8 }}), .columns = try a.dupe(arrow.Array, &.{try utf8s(a, values)}), .length = values.len };
+}
+
+/// An `Int64` and a `Utf8` parameter column.
+fn intAndText(a: Allocator, ids: []const ?i64, names: []const ?[]const u8) !Values {
+    return .{
+        .fields = try a.dupe(arrow.Field, &.{ .{ .name = "$1", .type = int64_type }, .{ .name = "$2", .type = .utf8 } }),
+        .columns = try a.dupe(arrow.Array, &.{ try int64s(a, ids), try utf8s(a, names) }),
+        .length = ids.len,
+    };
+}
 
 /// The first row's value of column `col`, as text.
 pub fn cell(a: Allocator, r: Client.Rows, col: usize) ![]const u8 {
@@ -452,6 +634,9 @@ test "server information and unsupported commands" {
     const begin = try c.call(.DoAction, c.bearer, try flight.encodeAlloc(c.a(), flight.Action{ .type = "BeginTransaction" }));
     try testing.expectEqual(grpc.Status.unimplemented, begin.status);
     try contains(begin.message, "BeginTransaction");
+    const ingest = try c.doPut(.CommandStatementIngest, Empty{}, null);
+    try testing.expectEqual(grpc.Status.unimplemented, ingest.status);
+    try contains(ingest.message, "CommandStatementIngest");
     try testing.expectEqual(grpc.Status.unimplemented, (try c.call(.ListFlights, c.bearer, "")).status);
     try testing.expectEqualStrings("1", try c.single("SELECT 1 AS a"));
 }
@@ -867,4 +1052,242 @@ test "a client that goes away ends its query (flight-sql spec, Streamed results)
         try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
     }
     try testing.expect(ended);
+}
+
+test "statement updates (flight-sql spec, Statement updates)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connect(f.server.port);
+    defer c.close();
+    _ = try c.handshake(basic);
+
+    // Update counts.
+    try testing.expectEqual(@as(i64, 0), try c.updateCount("CREATE TABLE u (id INTEGER)"));
+    try testing.expectEqual(@as(i64, 3), try c.updateCount("INSERT INTO u VALUES (1), (2), (3)"));
+    try testing.expectEqual(@as(i64, 2), try c.updateCount("CREATE TABLE u2 AS SELECT * FROM u WHERE id > 1"));
+    try testing.expectEqual(@as(i64, 2), try c.updateCount("DELETE FROM u WHERE id < 3"));
+    try testing.expectEqual(@as(i64, 1), try c.updateCount("UPDATE u SET id = 4"));
+    try testing.expectEqual(@as(i64, 0), try c.updateCount("DROP TABLE u2"));
+    try testing.expectEqualStrings("4", try c.single("SELECT id FROM u"));
+    // Answered before the request stream ends (the JDBC driver's way).
+    try testing.expectEqual(@as(i64, 1), (try c.updateOpen("INSERT INTO u VALUES (5)")).count);
+    try testing.expectEqualStrings("2", try c.single("SELECT count(*) AS n FROM u"));
+
+    // A query as an update.
+    for ([_][]const u8{ "SELECT 1", "SHOW threads" }) |text| {
+        const u = try c.update(text);
+        try testing.expectEqual(grpc.Status.invalid_argument, u.status);
+        try startsWith(u.message, "Error [binding]:");
+        try contains(u.message, "returns rows");
+    }
+
+    // A failing update; several statements.
+    const nope = try c.update("INSERT INTO nope VALUES (1)");
+    try testing.expectEqual(grpc.Status.invalid_argument, nope.status);
+    try startsWith(nope.message, "Error [binding]:");
+    const several = try c.update("CREATE TABLE a (x INTEGER); CREATE TABLE b (x INTEGER)");
+    try testing.expectEqual(grpc.Status.invalid_argument, several.status);
+    try startsWith(several.message, "Error [syntax]:");
+    try testing.expectEqualStrings("0", try c.single("SELECT count(*) AS n FROM information_schema.tables WHERE table_name IN ('a', 'b')"));
+}
+
+test "prepared statements: schemas, binding, reuse (flight-sql spec, Prepared statements)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connect(f.server.port);
+    defer c.close();
+    _ = try c.handshake(basic);
+    const a = c.a();
+    try c.exec("CREATE TABLE p (id INTEGER, name VARCHAR)");
+    try c.exec("INSERT INTO p VALUES (1, 'alice'), (2, 'bob')");
+
+    // Schemas are reported.
+    const by_id = try c.prepare("SELECT name FROM p WHERE id = $1");
+    try testing.expectEqual(grpc.Status.ok, by_id.status);
+    try testing.expectEqual(@as(usize, 1), by_id.parameters.len);
+    try testing.expectEqualStrings("$1", by_id.parameters[0].name);
+    try testing.expect(by_id.parameters[0].type.eql(.{ .int = .{ .bits = 32, .signed = true } }));
+    try testing.expectEqual(@as(usize, 1), by_id.dataset.len);
+    try testing.expectEqualStrings("name", by_id.dataset[0].name);
+    try testing.expect(by_id.dataset[0].type.eql(.utf8));
+    const insert = try c.prepare("INSERT INTO p VALUES (?, ?)");
+    try testing.expectEqual(@as(usize, 2), insert.parameters.len);
+    try testing.expectEqualStrings("$2", insert.parameters[1].name);
+    try testing.expect(insert.parameters[0].type.eql(.{ .int = .{ .bits = 32, .signed = true } }));
+    try testing.expect(insert.parameters[1].type.eql(.utf8));
+    try testing.expectEqual(@as(usize, 0), insert.dataset.len);
+
+    // Schemas of SHOW and DESCRIBE.
+    inline for (.{ .{ "SHOW threads", "value", 2 }, .{ "SHOW TABLES", "table_type", 4 }, .{ "DESCRIBE p", "is_nullable", 3 } }) |case| {
+        const shown = try c.prepare(case[0]);
+        try testing.expectEqual(@as(usize, case[2]), shown.dataset.len);
+        try testing.expectEqualStrings(case[1], shown.dataset[case[2] - 1].name);
+    }
+
+    // Query with a parameter; reuse; values bound again.
+    try testing.expectEqual(grpc.Status.ok, (try c.bind(by_id.handle, try oneInt(a, &.{2}))).status);
+    try testing.expectEqualStrings("bob", try c.executeSingle(by_id.handle));
+    const bound = try c.bind(by_id.handle, try oneInt(a, &.{1}));
+    try testing.expectEqual(grpc.Status.ok, bound.status);
+    const ack = try flight.PutResult.decode(bound.messages[0]);
+    try testing.expectEqualStrings(by_id.handle, (try flight.PreparedStatementHandle.decode(ack.app_metadata)).handle);
+    try testing.expectEqualStrings("alice", try c.executeSingle(by_id.handle));
+    try testing.expectEqualStrings("alice", try c.executeSingle(by_id.handle));
+    // Text values, read like quoted literals.
+    _ = try c.bind(by_id.handle, try oneText(a, &.{"2"}));
+    try testing.expectEqualStrings("bob", try c.executeSingle(by_id.handle));
+    // A NULL value.
+    _ = try c.bind(by_id.handle, try oneInt(a, &.{null}));
+    const none = try c.executeQuery(by_id.handle);
+    try testing.expectEqual(grpc.Status.ok, none.status);
+    try testing.expectEqual(@as(usize, 0), none.count());
+
+    // Question-mark parameters.
+    const marks = try c.prepare("SELECT name FROM p WHERE id = ? AND name <> '?'");
+    try testing.expectEqual(@as(usize, 1), marks.parameters.len);
+    try testing.expectEqualStrings("$1", marks.parameters[0].name);
+    _ = try c.bind(marks.handle, try oneInt(a, &.{2}));
+    try testing.expectEqualStrings("bob", try c.executeSingle(marks.handle));
+    const mixed = try c.prepare("SELECT ? + $1");
+    try testing.expectEqual(grpc.Status.invalid_argument, mixed.status);
+    try startsWith(mixed.message, "Error [syntax]:");
+
+    // Without parameters, executed without binding.
+    const count = try c.prepare("SELECT count(*) AS n FROM p");
+    try testing.expectEqual(@as(usize, 0), count.parameters.len);
+    try testing.expectEqualStrings("2", try c.executeSingle(count.handle));
+
+    // Binding errors at prepare: no handle.
+    const nope = try c.prepare("SELECT nope FROM p");
+    try testing.expectEqual(grpc.Status.invalid_argument, nope.status);
+    try startsWith(nope.message, "Error [binding]:");
+    // Handles are not the SQL statements' prepared statements.
+    try testing.expectEqualStrings("0", try c.single("SELECT count(*) AS n FROM information_schema.prepared_statements"));
+}
+
+test "prepared updates (flight-sql spec, Prepared statements)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connect(f.server.port);
+    defer c.close();
+    _ = try c.handshake(basic);
+    const a = c.a();
+    try c.exec("CREATE TABLE p (id INTEGER, name VARCHAR)");
+    try c.exec("INSERT INTO p VALUES (1, 'alice'), (2, 'bob')");
+
+    // Several parameter rows.
+    const insert = try c.handleOf("INSERT INTO p VALUES ($1, $2)");
+    const two = try c.executeUpdate(insert, try intAndText(a, &.{ 3, 4 }, &.{ "carol", "dave" }));
+    try testing.expectEqual(grpc.Status.ok, two.status);
+    try testing.expectEqual(@as(i64, 2), two.count);
+    try testing.expectEqualStrings("4", try c.single("SELECT count(*) AS n FROM p"));
+
+    // A failing row leaves no rows.
+    const texts: Values = .{
+        .fields = &.{ .{ .name = "$1", .type = .utf8 }, .{ .name = "$2", .type = .utf8 } },
+        .columns = &.{ try utf8s(a, &.{ "5", "x" }), try utf8s(a, &.{ "eve", "frank" }) },
+        .length = 2,
+    };
+    const failed = try c.executeUpdate(insert, texts);
+    try testing.expectEqual(grpc.Status.invalid_argument, failed.status);
+    try startsWith(failed.message, "Error [type]:");
+    try testing.expectEqualStrings("4", try c.single("SELECT count(*) AS n FROM p"));
+
+    // An update without parameters; a query as an update.
+    const create = try c.handleOf("CREATE TABLE q (a INTEGER)");
+    const created = try c.executeUpdate(create, null);
+    try testing.expectEqual(grpc.Status.ok, created.status);
+    try testing.expectEqual(@as(i64, 0), created.count);
+    try testing.expectEqualStrings("0", try c.single("SELECT count(*) AS n FROM q"));
+    const query = try c.handleOf("SELECT 1 AS a");
+    const as_update = try c.executeUpdate(query, null);
+    try testing.expectEqual(grpc.Status.invalid_argument, as_update.status);
+    try contains(as_update.message, "returns rows");
+
+    // DML through a prepared query.
+    _ = try c.bind(insert, try intAndText(a, &.{5}, &.{"eve"}));
+    const inserted = try c.executeQuery(insert);
+    try testing.expectEqual(grpc.Status.ok, inserted.status);
+    try testing.expectEqual(@as(i64, 1), inserted.total_records);
+    try testing.expectEqualStrings("count", inserted.fields[0].name);
+    try testing.expectEqualStrings("1", try cell(a, inserted, 0));
+    try testing.expectEqualStrings("5", try c.single("SELECT count(*) AS n FROM p"));
+}
+
+test "prepared statement errors (flight-sql spec, Prepared statements)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connect(f.server.port);
+    defer c.close();
+    _ = try c.handshake(basic);
+    const a = c.a();
+    try c.exec("CREATE TABLE p (id INTEGER, name VARCHAR)");
+    try c.exec("INSERT INTO p VALUES (1, 'alice'), (2, 'bob')");
+    const by_id = try c.handleOf("SELECT name FROM p WHERE id = $1");
+
+    // Missing values, before anything is bound.
+    const missing = try c.executeQuery(by_id);
+    try testing.expectEqual(grpc.Status.invalid_argument, missing.status);
+    try startsWith(missing.message, "Error [binding]:");
+    try contains(missing.message, "parameter");
+    const insert = try c.handleOf("INSERT INTO p VALUES ($1, $2)");
+    const no_rows = try c.executeUpdate(insert, try intAndText(a, &.{}, &.{}));
+    try testing.expectEqual(grpc.Status.invalid_argument, no_rows.status);
+    try contains(no_rows.message, "parameter");
+
+    // An unconvertible value.
+    _ = try c.bind(by_id, try oneText(a, &.{"abc"}));
+    const abc = try c.executeQuery(by_id);
+    try testing.expectEqual(grpc.Status.invalid_argument, abc.status);
+    try startsWith(abc.message, "Error [type]:");
+
+    // An unsupported Arrow type.
+    const item = [_]arrow.Field{.{ .name = "item", .type = int64_type }};
+    const offsets = [_]u8{ 0, 0, 0, 0, 1, 0, 0, 0 };
+    const list: Values = .{
+        .fields = &.{.{ .name = "$1", .type = .list, .children = &item }},
+        .columns = &.{.{ .length = 1, .buffers = &.{ "", &offsets }, .children = &.{try int64s(a, &.{7})} }},
+        .length = 1,
+    };
+    const listed = try c.bind(by_id, list);
+    try testing.expectEqual(grpc.Status.invalid_argument, listed.status);
+    try startsWith(listed.message, "Error [type]:");
+    try contains(listed.message, "parameter");
+
+    // Wrong number of columns; several rows for a query.
+    const columns = try c.bind(by_id, try intAndText(a, &.{1}, &.{"x"}));
+    try testing.expectEqual(grpc.Status.invalid_argument, columns.status);
+    try startsWith(columns.message, "Error [binding]:");
+    try contains(columns.message, "parameter");
+    const rows = try c.bind(by_id, try oneInt(a, &.{ 1, 2 }));
+    try testing.expectEqual(grpc.Status.invalid_argument, rows.status);
+    try contains(rows.message, "parameter");
+
+    // A parameter in SET.
+    const set = try c.prepare("SET threads = $1");
+    try testing.expectEqual(grpc.Status.invalid_argument, set.status);
+    try startsWith(set.message, "Error [syntax]:");
+
+    // A closed handle.
+    try testing.expectEqual(grpc.Status.ok, (try c.closePrepared(by_id)).status);
+    try testing.expectEqual(grpc.Status.not_found, (try c.executeQuery(by_id)).status);
+    try testing.expectEqual(grpc.Status.not_found, (try c.bind(by_id, try oneInt(a, &.{1}))).status);
+    try testing.expectEqual(grpc.Status.not_found, (try c.closePrepared(by_id)).status);
+
+    // A handle of another session.
+    const theirs = try c.handleOf("SELECT 1 AS a");
+    const first = c.bearer;
+    _ = try c.handshake(basic);
+    try testing.expectEqual(grpc.Status.not_found, (try c.executeQuery(theirs)).status);
+    try testing.expectEqual(grpc.Status.not_found, (try c.executeUpdate(theirs, null)).status);
+    c.bearer = first;
+    try testing.expectEqualStrings("1", try c.executeSingle(theirs));
 }

@@ -1,9 +1,11 @@
 //! The Arrow Flight SQL server of `scratchdb serve` (server and flight-sql
 //! specs; change flight-sql-server): results as Arrow arrays
-//! (`results.zig`), tokens and sessions (`sessions.zig`), the Flight SQL
-//! calls (`flight_sql.zig`, `sql_info.zig`), and here the listener, its
-//! connections and shutdown (design D2 and D10). Imports `session` and
-//! below, and `wire` for the protocols; `cli` imports it for `serve`.
+//! (`results.zig`), tokens, sessions and prepared statement handles
+//! (`sessions.zig`), the Flight SQL calls (`flight_sql.zig`,
+//! `sql_info.zig`), parameter values from Arrow (`params.zig`), and here
+//! the listener, its connections and shutdown (design D2 and D10).
+//! Imports `session` and below, and `wire` for the protocols; `cli`
+//! imports it for `serve`.
 //!
 //! `Server.run` accepts on the caller's task; each connection runs on a
 //! task of `connections`, each request on a task of its connection's
@@ -21,6 +23,7 @@ pub const results = @import("server/results.zig");
 pub const sessions = @import("server/sessions.zig");
 pub const sql_info = @import("server/sql_info.zig");
 pub const flight_sql = @import("server/flight_sql.zig");
+pub const params = @import("server/params.zig");
 
 /// How long `stop` waits for running calls.
 pub const grace_ns: u64 = std.time.ns_per_s;
@@ -149,7 +152,7 @@ pub const Server = struct {
         var reader = stream.reader(s.io, &read_buffer);
         var writer = stream.writer(s.io, &write_buffer);
         var c: Connection = .{ .server = s, .stream = stream, .http = undefined };
-        c.http = .init(s.gpa, s.io, &reader.interface, &writer.interface, .{}, .{ .ctx = &c, .request = Connection.onRequest });
+        c.http = .init(s.gpa, s.io, &reader.interface, &writer.interface, .{}, .{ .ctx = &c, .request = Connection.onRequest, .early = Connection.early });
         defer c.http.deinit();
         {
             s.lock.lockUncancelable(s.io);
@@ -177,6 +180,10 @@ const Connection = struct {
     http: http2.Connection,
     calls: Io.Group = .init,
 
+    fn early(_: *anyopaque, stream: *const http2.Stream) bool {
+        return flight_sql.answersEarly(stream);
+    }
+
     fn onRequest(ctx: *anyopaque, conn: *http2.Connection, stream: *http2.Stream) void {
         const c: *Connection = @ptrCast(@alignCast(ctx));
         const svc = &c.server.service;
@@ -189,5 +196,6 @@ test {
     _ = sessions;
     _ = sql_info;
     _ = flight_sql;
+    _ = params;
     _ = @import("server/tests.zig");
 }

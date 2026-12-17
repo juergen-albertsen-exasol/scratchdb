@@ -203,6 +203,12 @@ pub const FlightData = struct {
     }
 
     pub fn encode(d: FlightData, w: Writer) Allocator.Error!void {
+        if (d.descriptor) |fd| {
+            var n = w.begin();
+            errdefer n.deinit();
+            try fd.encode(n.writer());
+            try n.end(1);
+        }
         try w.bytes(2, d.data_header);
         try w.bytes(3, d.app_metadata);
         try w.bytes(1000, d.data_body);
@@ -349,6 +355,9 @@ pub const Command = enum {
     CommandGetImportedKeys,
     CommandGetCrossReference,
     TicketStatementQuery,
+    ActionCreatePreparedStatementRequest,
+    ActionCreatePreparedStatementResult,
+    ActionClosePreparedStatementRequest,
 
     pub fn typeUrl(c: Command) []const u8 {
         return switch (c) {
@@ -393,6 +402,96 @@ pub const TicketStatementQuery = struct {
 
     pub fn encode(t: TicketStatementQuery, w: Writer) Allocator.Error!void {
         try w.bytes(1, t.statement_handle);
+    }
+};
+
+/// `CommandStatementUpdate`, and `ActionCreatePreparedStatementRequest`
+/// (the same fields: the text and an optional transaction id).
+pub const CommandStatementUpdate = CommandStatementQuery;
+pub const ActionCreatePreparedStatementRequest = CommandStatementQuery;
+
+/// `CommandPreparedStatementQuery`, `CommandPreparedStatementUpdate`,
+/// `ActionClosePreparedStatementRequest` and
+/// `DoPutPreparedStatementResult`: one handle (field 1).
+pub const PreparedStatementHandle = struct {
+    handle: []const u8 = "",
+
+    pub fn decode(bytes: []const u8) Error!PreparedStatementHandle {
+        var h: PreparedStatementHandle = .{};
+        var r: Reader = .init(bytes);
+        while (try r.next()) |f| switch (f.number) {
+            1 => h.handle = try f.bytes(),
+            else => {},
+        };
+        return h;
+    }
+
+    pub fn encode(h: PreparedStatementHandle, w: Writer) Allocator.Error!void {
+        try w.bytes(1, h.handle);
+    }
+};
+
+/// `ActionCreatePreparedStatementResult`: the handle and the two
+/// encapsulated IPC schema messages.
+pub const ActionCreatePreparedStatementResult = struct {
+    handle: []const u8 = "",
+    dataset_schema: []const u8 = "",
+    parameter_schema: []const u8 = "",
+
+    pub fn decode(bytes: []const u8) Error!ActionCreatePreparedStatementResult {
+        var c: ActionCreatePreparedStatementResult = .{};
+        var r: Reader = .init(bytes);
+        while (try r.next()) |f| switch (f.number) {
+            1 => c.handle = try f.bytes(),
+            2 => c.dataset_schema = try f.bytes(),
+            3 => c.parameter_schema = try f.bytes(),
+            else => {},
+        };
+        return c;
+    }
+
+    pub fn encode(c: ActionCreatePreparedStatementResult, w: Writer) Allocator.Error!void {
+        try w.bytes(1, c.handle);
+        try w.bytes(2, c.dataset_schema);
+        try w.bytes(3, c.parameter_schema);
+    }
+};
+
+/// `PutResult`, the reply messages of `DoPut`.
+pub const PutResult = struct {
+    app_metadata: []const u8 = "",
+
+    pub fn decode(bytes: []const u8) Error!PutResult {
+        var p: PutResult = .{};
+        var r: Reader = .init(bytes);
+        while (try r.next()) |f| switch (f.number) {
+            1 => p.app_metadata = try f.bytes(),
+            else => {},
+        };
+        return p;
+    }
+
+    pub fn encode(p: PutResult, w: Writer) Allocator.Error!void {
+        try w.bytes(1, p.app_metadata);
+    }
+};
+
+/// `DoPutUpdateResult`: the record count of a statement update.
+pub const DoPutUpdateResult = struct {
+    record_count: i64 = 0,
+
+    pub fn decode(bytes: []const u8) Error!DoPutUpdateResult {
+        var d: DoPutUpdateResult = .{};
+        var r: Reader = .init(bytes);
+        while (try r.next()) |f| switch (f.number) {
+            1 => d.record_count = try f.int64(),
+            else => {},
+        };
+        return d;
+    }
+
+    pub fn encode(d: DoPutUpdateResult, w: Writer) Allocator.Error!void {
+        try w.int64(1, d.record_count);
     }
 };
 
@@ -507,6 +606,29 @@ test "messages round trip" {
     const back = try FlightData.decode(data);
     try testing.expectEqualStrings("head", back.data_header);
     try testing.expectEqualStrings("body", back.data_body);
+    try testing.expect(back.descriptor == null);
+    const with_descriptor = try encodeAlloc(gpa, FlightData{ .descriptor = .{ .type = .cmd, .cmd = "cmd" }, .data_header = "head" });
+    defer gpa.free(with_descriptor);
+    const back_descriptor = try FlightData.decode(with_descriptor);
+    try testing.expectEqualStrings("cmd", back_descriptor.descriptor.?.cmd);
+    try testing.expectEqualStrings("head", back_descriptor.data_header);
+
+    const update = try packAlloc(gpa, .CommandPreparedStatementUpdate, PreparedStatementHandle{ .handle = "h1" });
+    defer gpa.free(update);
+    const update_any = try Any.decode(update);
+    try testing.expectEqual(Command.CommandPreparedStatementUpdate, update_any.command().?);
+    try testing.expectEqualStrings("h1", (try PreparedStatementHandle.decode(update_any.value)).handle);
+    const created = try encodeAlloc(gpa, ActionCreatePreparedStatementResult{ .handle = "h", .dataset_schema = "d", .parameter_schema = "p" });
+    defer gpa.free(created);
+    const created_back = try ActionCreatePreparedStatementResult.decode(created);
+    try testing.expectEqualStrings("h", created_back.handle);
+    try testing.expectEqualStrings("d", created_back.dataset_schema);
+    try testing.expectEqualStrings("p", created_back.parameter_schema);
+    const count = try encodeAlloc(gpa, DoPutUpdateResult{ .record_count = 3 });
+    defer gpa.free(count);
+    const put = try encodeAlloc(gpa, PutResult{ .app_metadata = count });
+    defer gpa.free(put);
+    try testing.expectEqual(@as(i64, 3), (try DoPutUpdateResult.decode((try PutResult.decode(put)).app_metadata)).record_count);
 
     const hs = try encodeAlloc(gpa, Handshake{ .payload = "tok" });
     defer gpa.free(hs);
@@ -546,6 +668,10 @@ fn fuzzDecoders(_: void, smith: *testing.Smith) anyerror!void {
     _ = Action.decode(input) catch {};
     _ = CommandStatementQuery.decode(input) catch {};
     _ = TicketStatementQuery.decode(input) catch {};
+    _ = PreparedStatementHandle.decode(input) catch {};
+    _ = ActionCreatePreparedStatementResult.decode(input) catch {};
+    _ = PutResult.decode(input) catch {};
+    _ = DoPutUpdateResult.decode(input) catch {};
     if (Any.decode(input)) |a| {
         _ = a.command();
         _ = a.typeName();

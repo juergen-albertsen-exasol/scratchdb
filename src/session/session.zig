@@ -662,6 +662,11 @@ pub const Result = struct {
     /// The zone `TIMESTAMP WITH TIME ZONE` values are shown in: the
     /// session's when the statement ran.
     time_zone: Zone = .utc,
+    /// The rows a statement reports in its `count` column (`INSERT`,
+    /// `CREATE TABLE ... AS`, `COPY`, `DELETE`, `UPDATE`, `MERGE`); null
+    /// for every other statement (design D5 of
+    /// flight-sql-prepared-statements).
+    count: ?u64 = null,
 
     pub fn deinit(r: *Result) void {
         r.arena.deinit();
@@ -780,6 +785,85 @@ pub const Session = struct {
     /// `Query` to run later, reading the data as of now (design D2 of
     /// streamed-results). Every other statement runs as `execute` runs it.
     pub fn open(s: *Session, text: []const u8) error{OutOfMemory}!Opened {
+        return s.openMode(text, .statement);
+    }
+
+    /// Like `open`, for the prepared statement `p` (one `prepare` made)
+    /// with `values`, one per parameter (design D8 of
+    /// flight-sql-prepared-statements).
+    pub fn openPrepared(s: *Session, p: *const Prepared, values: []const ParameterValue) error{OutOfMemory}!Opened {
+        return s.openMode("", .{ .prepared = .{ .p = p, .values = values } });
+    }
+
+    /// Runs the prepared statement `p` once per row of `rows` (each one
+    /// value per parameter) and sums the rows they report (design D7 of
+    /// flight-sql-prepared-statements): several rows run in one
+    /// transaction when none is open, so a failing row leaves none of
+    /// them.
+    pub fn executeRows(s: *Session, p: *const Prepared, rows: []const []const ParameterValue) error{OutOfMemory}!RowsOutcome {
+        const batch = rows.len > 1 and s.transaction == null;
+        if (batch) {
+            var begun = try s.execute("BEGIN");
+            if (begun == .failure) return .{ .failure = begun.failure };
+            begun.deinit();
+        }
+        var total: u64 = 0;
+        for (rows) |row| {
+            var statement_arena = std.heap.ArenaAllocator.init(s.db.allocator());
+            defer statement_arena.deinit();
+            const outcome = s.run("", &statement_arena, null, .{ .prepared = .{ .p = p, .values = row } }) catch |err| {
+                if (batch) s.rollbackQuietly();
+                return err;
+            };
+            switch (outcome) {
+                .failure => |f| {
+                    if (batch) s.rollbackQuietly();
+                    return .{ .failure = f };
+                },
+                .result => |r| {
+                    var result = r;
+                    defer result.deinit();
+                    total += result.count orelse 0;
+                },
+            }
+        }
+        if (batch) {
+            var committed = try s.execute("COMMIT");
+            if (committed == .failure) return .{ .failure = committed.failure };
+            committed.deinit();
+        }
+        return .{ .count = total };
+    }
+
+    /// Ends the open transaction without reporting anything.
+    fn rollbackQuietly(s: *Session) void {
+        const db = s.db;
+        db.lock.lockUncancelable(db.io);
+        defer db.lock.unlock(db.io);
+        if (s.transaction) |tx| tx.rollback();
+        s.transaction = null;
+    }
+
+    /// Whether `text` is a statement that returns rows: a query, `SHOW`,
+    /// a `SHOW` list, `DESCRIBE`, or `EXECUTE` of a prepared query (design
+    /// D6 of flight-sql-prepared-statements). Only parsed; a text that
+    /// does not parse is no such statement.
+    pub fn returnsRows(s: *const Session, text: []const u8) error{OutOfMemory}!bool {
+        var arena = std.heap.ArenaAllocator.init(s.db.allocator());
+        defer arena.deinit();
+        var failure: sql.parser.Failure = .{};
+        const statement = sql.parser.parse(arena.allocator(), text, &failure) catch |err| switch (err) {
+            error.SyntaxError => return false,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        return switch (statement) {
+            .query, .show, .show_list, .describe => true,
+            .execute => |ex| if (s.findPrepared(ex.name.value)) |i| s.prepared.items[i].columns != null else false,
+            else => false,
+        };
+    }
+
+    fn openMode(s: *Session, text: []const u8, mode: RunMode) error{OutOfMemory}!Opened {
         const db = s.db;
         const gpa = db.allocator();
         const q = try gpa.create(Query);
@@ -791,7 +875,7 @@ pub const Session = struct {
             gpa.destroy(q);
             return err;
         };
-        var outcome = s.run(own_text, &q.arena, q, .statement) catch |err| {
+        var outcome = s.run(own_text, &q.arena, q, mode) catch |err| {
             q.arena.deinit();
             gpa.destroy(q);
             return err;
@@ -867,9 +951,29 @@ pub const Session = struct {
     }
 };
 
-/// How `Session.run` reads its text: as a statement, or as a statement
-/// to prepare without a name (`Session.prepare`).
-const RunMode = enum { statement, anonymous };
+/// How `Session.run` reads its text: as a statement, as a statement to
+/// prepare without a name (`Session.prepare`), or (no text) a prepared
+/// statement with values (`Session.openPrepared`, `executeRows`).
+const RunMode = union(enum) {
+    statement,
+    anonymous,
+    prepared: struct { p: *const Prepared, values: []const ParameterValue },
+};
+
+/// A parameter value given as a typed constant (Flight SQL binding,
+/// design D2 of flight-sql-prepared-statements); `untyped` text is read
+/// like a quoted literal.
+pub const ParameterValue = struct {
+    type: SqlType,
+    value: Value,
+    untyped: bool = false,
+};
+
+/// What `Session.executeRows` gives.
+pub const RowsOutcome = union(enum) {
+    count: u64,
+    failure: Failure,
+};
 
 /// A prepared statement (design D4 of statement-parameters): everything
 /// in its own arena.
@@ -1094,6 +1198,10 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
                 .parameters = pp.parameters,
             } };
         } else |err| err,
+        .prepared => |run| {
+            db.accounting.resumeLimit(limit);
+            return runPreparedValues(s, a, run.p, run.values, d, result, pending);
+        },
     };
     db.accounting.resumeLimit(limit);
     const statement = parsed catch |err| switch (err) {
@@ -1297,18 +1405,23 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
 /// introspection): their queries over `information_schema`, run in their
 /// place.
 fn showList(s: *Session, tx: *Transaction, a: std.mem.Allocator, kind: sql.ast.ShowList.Kind, d: *types.Diagnostic, result: *Result, pending: ?*Query) error{ Sql, OutOfMemory }!void {
-    const query_text = switch (kind) {
-        .tables => "SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema <> 'information_schema' ORDER BY 1, 2, 3",
-        .schemas => "SELECT catalog_name, schema_name FROM information_schema.schemata WHERE schema_name <> 'information_schema' ORDER BY 1, 2",
-        .databases => "SELECT catalog_name AS database_name, data_dir FROM information_schema.catalogs",
-        .all => "SELECT name, value, source FROM information_schema.settings ORDER BY lower(name)",
-    };
+    const query_text = showListQuery(kind);
     var failure: sql.parser.Failure = .{};
     const statement = sql.parser.parse(a, query_text, &failure) catch |err| switch (err) {
         error.SyntaxError => return d.fail(.internal, "SHOW {s}: {s}", .{ @tagName(kind), failure.message }),
         error.OutOfMemory => return error.OutOfMemory,
     };
     return runInTransaction(s, tx, a, query_text, statement, null, d, result, pending);
+}
+
+/// The query a `SHOW` list runs.
+fn showListQuery(kind: sql.ast.ShowList.Kind) []const u8 {
+    return switch (kind) {
+        .tables => "SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema <> 'information_schema' ORDER BY 1, 2, 3",
+        .schemas => "SELECT catalog_name, schema_name FROM information_schema.schemata WHERE schema_name <> 'information_schema' ORDER BY 1, 2",
+        .databases => "SELECT catalog_name AS database_name, data_dir FROM information_schema.catalogs",
+        .all => "SELECT name, value, source FROM information_schema.settings ORDER BY lower(name)",
+    };
 }
 
 /// `PREPARE` (design D4, D5 of statement-parameters): the statement bound
@@ -1366,10 +1479,30 @@ fn bindPrepared(a: std.mem.Allocator, env: plan.binder.Env, text: []const u8, st
         .update => |up| _ = try plan.binder.bindUpdate(a, env, text, up, d),
         .delete => |del| _ = try plan.binder.bindDelete(a, env, text, del, d),
         .merge => |m| _ = try plan.binder.bindMerge(a, env, text, m, d),
+        // Statements with rows that are not queries report their columns
+        // too, so that clients that prepare every statement read their
+        // rows (design D6 of flight-sql-prepared-statements); they are
+        // checked only when executed.
+        .show => return &show_columns,
+        .describe => return &describe_columns,
+        .show_list => |sl| {
+            const query_text = showListQuery(sl.kind);
+            var failure: sql.parser.Failure = .{};
+            const statement_of_list = sql.parser.parse(a, query_text, &failure) catch |err| switch (err) {
+                error.SyntaxError => return d.fail(.internal, "SHOW {s}: {s}", .{ @tagName(sl.kind), failure.message }),
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            const p = try plan.binder.bind(a, env, query_text, statement_of_list, d);
+            return p.query.columns;
+        },
         else => {},
     }
     return null;
 }
+
+/// The columns of `SHOW <setting>` and of `DESCRIBE`.
+const show_columns = [_]Column{ .{ .name = "name", .type = .varchar }, .{ .name = "value", .type = .varchar } };
+const describe_columns = [_]Column{ .{ .name = "column_name", .type = .varchar }, .{ .name = "data_type", .type = .varchar }, .{ .name = "is_nullable", .type = .varchar } };
 
 /// `EXECUTE` (design D6 of statement-parameters): the prepared statement
 /// parsed again and run in its place with the values bound.
@@ -1380,12 +1513,62 @@ fn executePrepared(s: *Session, a: std.mem.Allocator, text: []const u8, ex: sql.
     if (ex.values.len != p.types.len) {
         return d.fail(.binding, "prepared statement {f} takes {d} parameter{s}, but {d} value{s} given", .{ quoted(p.name), p.types.len, if (p.types.len == 1) "" else "s", ex.values.len, if (ex.values.len == 1) " was" else "s were" });
     }
-    // The binder's text holds both the values and the statement, which
-    // is parsed from a copy that starts with spaces as long as the rest,
-    // so that spans point into the combined text.
-    const combined = try std.mem.concat(a, u8, &.{ text, "\n", p.text });
+    return runPreparedText(s, a, text, p, .{ .values = ex.values }, d, result, pending);
+}
+
+/// A prepared statement run with typed values (design D2 of
+/// flight-sql-prepared-statements): the values' text, each value's span
+/// over its own, is the first line of the binder's text, as `EXECUTE`'s
+/// text is.
+fn runPreparedValues(s: *Session, a: std.mem.Allocator, p: *const Prepared, values: []const ParameterValue, d: *types.Diagnostic, result: *Result, pending: ?*Query) error{ Sql, OutOfMemory }!void {
+    if (values.len != p.types.len) {
+        return d.fail(.binding, "the prepared statement takes {d} parameter{s}, but {d} value{s} given", .{ p.types.len, if (p.types.len == 1) "" else "s", values.len, if (values.len == 1) " was" else "s were" });
+    }
+    const zone = s.timeZone();
+    var head: std.Io.Writer.Allocating = .init(a);
+    const constants = try a.alloc(plan.binder.Env.Constant, values.len);
+    for (values, constants, 0..) |v, *c, i| {
+        if (i > 0) head.writer.writeAll(", ") catch return error.OutOfMemory;
+        const start = head.written().len;
+        writeValueText(&head.writer, v, zone) catch return error.OutOfMemory;
+        // Strings into the statement's arena: a bound query runs later,
+        // after the caller's values may be gone.
+        const value: Value = if (v.value == .varchar) .{ .varchar = try a.dupe(u8, v.value.varchar) } else v.value;
+        c.* = .{ .type = v.type, .value = value, .untyped = v.untyped, .span = .{ .start = @intCast(start), .end = @intCast(head.written().len) } };
+    }
+    return runPreparedText(s, a, head.written(), p, .{ .constants = constants }, d, result, pending);
+}
+
+/// A value's text in the first line of a prepared statement's binder
+/// text: `NULL`, text quoted as a literal, else the value's text.
+fn writeValueText(w: *std.Io.Writer, v: ParameterValue, zone: Zone) std.Io.Writer.Error!void {
+    if (v.value == .null) return w.writeAll("NULL");
+    if (v.untyped) {
+        try w.writeByte('\'');
+        for (v.value.varchar) |ch| {
+            if (ch == '\'') try w.writeByte('\'');
+            try w.writeByte(ch);
+        }
+        return w.writeByte('\'');
+    }
+    return types.value.writeText(w, v.value, v.type, zone);
+}
+
+/// Values of a prepared statement: `EXECUTE`'s expressions, or typed
+/// constants.
+const PreparedValues = union(enum) {
+    values: []const *const sql.ast.Expr,
+    constants: []const plan.binder.Env.Constant,
+};
+
+/// Runs `p` in place with `values`: the binder's text holds `head` (the
+/// values' text) and then the statement, which is parsed from a copy that
+/// starts with spaces as long as `head` and a newline, so that spans
+/// point into the combined text.
+fn runPreparedText(s: *Session, a: std.mem.Allocator, head: []const u8, p: *const Prepared, values: PreparedValues, d: *types.Diagnostic, result: *Result, pending: ?*Query) error{ Sql, OutOfMemory }!void {
+    const combined = try std.mem.concat(a, u8, &.{ head, "\n", p.text });
     const padded = try a.dupe(u8, combined);
-    @memset(padded[0 .. text.len + 1], ' ');
+    @memset(padded[0 .. head.len + 1], ' ');
     var failure: sql.parser.Failure = .{};
     const parsed = sql.parser.parsePrepared(a, padded, &failure) catch |err| switch (err) {
         error.SyntaxError => return d.fail(.internal, "prepared statement {f} does not parse: {s}", .{ quoted(p.name), failure.message }),
@@ -1393,7 +1576,10 @@ fn executePrepared(s: *Session, a: std.mem.Allocator, text: []const u8, ex: sql.
     };
     const slots = try a.alloc(?SqlType, p.types.len);
     for (slots, p.types) |*o, t| o.* = t;
-    var params: plan.binder.Env.Parameters = .{ .types = slots, .values = ex.values };
+    var params: plan.binder.Env.Parameters = switch (values) {
+        .values => |v| .{ .types = slots, .values = v },
+        .constants => |c| .{ .types = slots, .constants = c },
+    };
     return runParsed(s, a, combined, parsed.statement, &params, d, result, pending);
 }
 
@@ -2029,6 +2215,7 @@ fn countResult(result: *Result, rows: u64) error{OutOfMemory}!void {
     result.columns = columns;
     result.batches = batches;
     result.row_count = 1;
+    result.count = rows;
 }
 
 /// `current_setting(name)` for the binder: the value as text, or a
@@ -2170,6 +2357,128 @@ test "Session.prepare: parameter types and result columns, nothing kept (design 
     outcome.prepared.destroy();
     try testing.expectEqual(1, s.prepared.items.len);
     try testing.expectEqualStrings("a", s.prepared.items[0].name);
+}
+
+test "prepared statements with typed values, rows and counts (design D2, D5 to D8 of flight-sql-prepared-statements)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    try expectOk(&s, "CREATE TABLE p (id INTEGER, name VARCHAR)");
+
+    // Result.count: set for counted statements only.
+    {
+        var o = try s.execute("INSERT INTO p VALUES (1, 'alice'), (2, 'bob')");
+        defer o.deinit();
+        try testing.expectEqual(@as(?u64, 2), o.result.count);
+        var q = try s.execute("SELECT 1");
+        defer q.deinit();
+        try testing.expectEqual(@as(?u64, null), q.result.count);
+        var d = try s.execute("DELETE FROM p WHERE id = 99");
+        defer d.deinit();
+        try testing.expectEqual(@as(?u64, 0), d.result.count);
+    }
+
+    // Returns rows: parsed only.
+    try testing.expect(try s.returnsRows("SELECT 1"));
+    try testing.expect(try s.returnsRows("SHOW threads"));
+    try testing.expect(try s.returnsRows("SHOW TABLES"));
+    try testing.expect(try s.returnsRows("DESCRIBE p"));
+    try testing.expect(!(try s.returnsRows("INSERT INTO p VALUES (3, 'c')")));
+    try testing.expect(!(try s.returnsRows("SELEC 1")));
+    try expectOk(&s, "PREPARE q AS SELECT 1");
+    try expectOk(&s, "PREPARE i AS INSERT INTO p VALUES (9, 'z')");
+    try testing.expect(try s.returnsRows("EXECUTE q"));
+    try testing.expect(!(try s.returnsRows("EXECUTE i")));
+    try testing.expect(!(try s.returnsRows("EXECUTE nope")));
+
+    // Prepared SHOW and DESCRIBE report their columns.
+    inline for (.{ .{ "SHOW threads", "value" }, .{ "SHOW TABLES", "table_type" }, .{ "DESCRIBE p", "is_nullable" } }) |case| {
+        const outcome = try s.prepare(case[0]);
+        const p = outcome.prepared;
+        defer p.destroy();
+        const columns = p.columns.?;
+        try testing.expectEqualStrings(case[1], columns[columns.len - 1].name);
+    }
+
+    const by_id = (try s.prepare("SELECT name FROM p WHERE id = $1")).prepared;
+    defer by_id.destroy();
+    // A typed value, converted by assignment.
+    {
+        var o = try s.openPrepared(by_id, &.{.{ .type = .bigint, .value = .{ .int = 2 } }});
+        try testing.expect(o == .query);
+        defer o.query.deinit();
+        o.query.stream();
+        var next = o.query.next();
+        try testing.expect(next == .chunk);
+        defer next.chunk.destroy(db.allocator());
+        try testing.expectEqualStrings("bob", next.chunk.batch.columns[0].get(0).varchar);
+    }
+    // Untyped text, read as a quoted literal; a NULL; a failing one.
+    {
+        var text: [1]u8 = .{'1'};
+        var o = try s.openPrepared(by_id, &.{.{ .type = .varchar, .value = .{ .varchar = &text }, .untyped = true }});
+        defer o.query.deinit();
+        // The value was copied: changing the caller's bytes changes nothing.
+        text[0] = '2';
+        o.query.stream();
+        var next = o.query.next();
+        defer next.chunk.destroy(db.allocator());
+        try testing.expectEqualStrings("alice", next.chunk.batch.columns[0].get(0).varchar);
+    }
+    {
+        var o = try s.openPrepared(by_id, &.{.{ .type = .null, .value = .null }});
+        defer o.query.deinit();
+        o.query.stream();
+        try testing.expect(o.query.next() == .end);
+    }
+    {
+        var o = try s.openPrepared(by_id, &.{.{ .type = .varchar, .value = .{ .varchar = "it's" }, .untyped = true }});
+        defer o.failure.deinit();
+        try testing.expectEqual(Category.type, o.failure.category);
+        try testing.expect(std.mem.indexOf(u8, o.failure.message, "it's") != null);
+    }
+    {
+        var o = try s.openPrepared(by_id, &.{});
+        defer o.failure.deinit();
+        try testing.expectEqual(Category.binding, o.failure.category);
+        try testing.expect(std.mem.indexOf(u8, o.failure.message, "parameter") != null);
+    }
+
+    // Rows: summed counts; a failing row rolls the batch back.
+    const insert = (try s.prepare("INSERT INTO p VALUES ($1, $2)")).prepared;
+    defer insert.destroy();
+    {
+        const rows: []const []const ParameterValue = &.{
+            &.{ .{ .type = .integer, .value = .{ .int = 3 } }, .{ .type = .varchar, .value = .{ .varchar = "carol" } } },
+            &.{ .{ .type = .integer, .value = .{ .int = 4 } }, .{ .type = .varchar, .value = .{ .varchar = "dave" } } },
+        };
+        const o = try s.executeRows(insert, rows);
+        try testing.expectEqual(@as(u64, 2), o.count);
+        try testing.expect(s.transaction == null);
+    }
+    {
+        const rows: []const []const ParameterValue = &.{
+            &.{ .{ .type = .varchar, .value = .{ .varchar = "5" }, .untyped = true }, .{ .type = .varchar, .value = .{ .varchar = "eve" } } },
+            &.{ .{ .type = .varchar, .value = .{ .varchar = "x" }, .untyped = true }, .{ .type = .varchar, .value = .{ .varchar = "frank" } } },
+        };
+        var o = try s.executeRows(insert, rows);
+        defer o.failure.deinit();
+        try testing.expectEqual(Category.type, o.failure.category);
+        try testing.expect(s.transaction == null);
+    }
+    var count = try s.execute("SELECT count(*) FROM p");
+    defer count.deinit();
+    try testing.expectEqual(@as(i64, 4), count.result.batches[0].columns[0].get(0).int);
+    // One row inside an open transaction is a statement of it.
+    try expectOk(&s, "BEGIN");
+    {
+        const rows: []const []const ParameterValue = &.{&.{ .{ .type = .integer, .value = .{ .int = 5 } }, .{ .type = .null, .value = .null } }};
+        const o = try s.executeRows(insert, rows);
+        try testing.expectEqual(@as(u64, 1), o.count);
+        try testing.expect(s.transaction != null);
+    }
+    try expectOk(&s, "ROLLBACK");
 }
 
 test "results have named, typed columns and rows" {

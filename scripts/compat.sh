@@ -64,14 +64,6 @@ uv run --quiet --no-project --with 'adbc-driver-flightsql>=1.13' --with pyarrow 
   python -W "ignore:Cannot disable autocommit" tests/compat/adbc_test.py "$port" "$PASSWORD"
 
 echo "==> Flight SQL JDBC"
-# The driver prepares every statement, which step 16.3.2 brings; until then
-# this part is switched off.
-if [[ "${COMPAT_JDBC:-0}" != 1 ]]; then
-  echo "skipped: the Flight SQL JDBC driver prepares every statement (step 16.3.2)"
-  echo
-  echo "All compatibility checks passed (JDBC skipped until step 16.3.2)."
-  exit 0
-fi
 start_server
 # Arrow Java needs java.nio opened (JDK 17+) and sun.misc.Unsafe allowed
 # (refused by default on recent JDKs; the flag exists from JDK 23). The driver

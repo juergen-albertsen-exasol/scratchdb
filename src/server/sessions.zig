@@ -2,8 +2,10 @@
 //! bearer tokens", "Token is a session"; design D5 of flight-sql-server).
 //! A successful `Handshake` makes an `Entry`: a new token, a session of the
 //! server's database, and the results its statements left for `DoGet`.
-//! Calls carry the token; `CloseSession` ends it. The password is held
-//! here as a digest only, never by the database.
+//! Calls carry the token; `CloseSession` ends it. An entry also keeps the
+//! prepared statements its token created and their bound values (design
+//! D1 of flight-sql-prepared-statements). The password is held here as a
+//! digest only, never by the database.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -18,6 +20,56 @@ pub const Token = [token_bytes * 2]u8;
 
 /// A held result's ticket: `t` and 16 hex digits.
 pub const Ticket = [17]u8;
+
+/// A prepared statement's handle: `h` and 16 hex digits.
+pub const Handle = [17]u8;
+
+/// `prefix` and the 16 hex digits of `n`.
+fn numbered(prefix: u8, n: u64) [17]u8 {
+    var t: [17]u8 = undefined;
+    t[0] = prefix;
+    const digits = std.fmt.bytesToHex(std.mem.toBytes(std.mem.nativeToBig(u64, n)), .lower);
+    @memcpy(t[1..], &digits);
+    return t;
+}
+
+/// The number of a ticket or handle `numbered` made, null for anything
+/// else.
+fn numberOf(prefix: u8, bytes: []const u8) ?u64 {
+    if (bytes.len != 17 or bytes[0] != prefix) return null;
+    return std.fmt.parseInt(u64, bytes[1..], 16) catch null;
+}
+
+/// A prepared statement of a token: what `Session.prepare` made, and the
+/// values bound to it last.
+pub const PreparedHandle = struct {
+    prepared: *session.Prepared,
+    bound: ?Bound = null,
+
+    pub const Bound = struct {
+        arena: std.heap.ArenaAllocator,
+        values: []const session.ParameterValue,
+    };
+
+    /// Keeps a copy of `values` (strings too), replacing what was bound.
+    pub fn bind(h: *PreparedHandle, gpa: Allocator, values: []const session.ParameterValue) Allocator.Error!void {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const copy = try a.dupe(session.ParameterValue, values);
+        for (copy) |*v| {
+            if (v.value == .varchar) v.value = .{ .varchar = try a.dupe(u8, v.value.varchar) };
+        }
+        if (h.bound) |*old| old.arena.deinit();
+        h.bound = .{ .arena = arena, .values = copy };
+    }
+
+    fn destroy(h: *PreparedHandle, gpa: Allocator) void {
+        if (h.bound) |*b| b.arena.deinit();
+        h.prepared.destroy();
+        gpa.destroy(h);
+    }
+};
 
 /// What a ticket stands for: a statement's collected result, or a query
 /// bound at `GetFlightInfo` that runs at `DoGet` (design D5 of
@@ -49,6 +101,10 @@ pub const Entry = struct {
     results_lock: Io.Mutex = .init,
     results: std.AutoHashMapUnmanaged(u64, Held) = .empty,
     next_ticket: u64 = 1,
+    /// Prepared statements by handle number; used under `call_lock`, as
+    /// every call that touches them runs statements of the session.
+    handles: std.AutoHashMapUnmanaged(u64, *PreparedHandle) = .empty,
+    next_handle: u64 = 1,
 
     /// Keeps `result` for `DoGet` and returns its ticket.
     pub fn hold(e: *Entry, gpa: Allocator, io: Io, result: Held) Allocator.Error!Ticket {
@@ -57,22 +113,44 @@ pub const Entry = struct {
         const n = e.next_ticket;
         try e.results.put(gpa, n, result);
         e.next_ticket += 1;
-        var t: Ticket = undefined;
-        t[0] = 't';
-        const digits = std.fmt.bytesToHex(std.mem.toBytes(std.mem.nativeToBig(u64, n)), .lower);
-        @memcpy(t[1..], &digits);
-        return t;
+        return numbered('t', n);
     }
 
     /// Takes the result of `ticket` (single use); null when this entry
     /// holds none of that ticket.
     pub fn take(e: *Entry, io: Io, ticket: []const u8) ?Held {
-        if (ticket.len != 17 or ticket[0] != 't') return null;
-        const n = std.fmt.parseInt(u64, ticket[1..], 16) catch return null;
+        const n = numberOf('t', ticket) orelse return null;
         e.results_lock.lockUncancelable(io);
         defer e.results_lock.unlock(io);
         const kv = e.results.fetchRemove(n) orelse return null;
         return kv.value;
+    }
+
+    /// Keeps `p` (owned from now on) and returns its handle; under
+    /// `call_lock`.
+    pub fn addHandle(e: *Entry, gpa: Allocator, p: *session.Prepared) Allocator.Error!Handle {
+        const h = try gpa.create(PreparedHandle);
+        errdefer gpa.destroy(h);
+        try e.handles.ensureUnusedCapacity(gpa, 1);
+        h.* = .{ .prepared = p };
+        const n = e.next_handle;
+        e.handles.putAssumeCapacity(n, h);
+        e.next_handle += 1;
+        return numbered('h', n);
+    }
+
+    /// The prepared statement of `handle`; null when this entry has none
+    /// of that handle. Under `call_lock`.
+    pub fn findHandle(e: *Entry, handle: []const u8) ?*PreparedHandle {
+        return e.handles.get(numberOf('h', handle) orelse return null);
+    }
+
+    /// Discards the prepared statement of `handle`; false when this entry
+    /// has none of that handle. Under `call_lock`.
+    pub fn closeHandle(e: *Entry, gpa: Allocator, handle: []const u8) bool {
+        const kv = e.handles.fetchRemove(numberOf('h', handle) orelse return false) orelse return false;
+        kv.value.destroy(gpa);
+        return true;
     }
 
     fn destroy(e: *Entry, gpa: Allocator) void {
@@ -80,6 +158,9 @@ pub const Entry = struct {
         var it = e.results.valueIterator();
         while (it.next()) |r| r.deinit();
         e.results.deinit(gpa);
+        var handles = e.handles.valueIterator();
+        while (handles.next()) |h| h.*.destroy(gpa);
+        e.handles.deinit(gpa);
         // Rolls back an open transaction.
         e.session.deinit();
         gpa.destroy(e);
@@ -282,6 +363,18 @@ test "handshakes, tokens, held results and closing" {
     // A query never run is released with the session.
     _ = try e.hold(testing.allocator, testing.io, .{ .query = (try e.session.open("SELECT 3 AS c")).query });
     _ = &kept;
+    // Handles: only in their own entry, until closed; one never closed is
+    // freed with the session.
+    const handle = try e.addHandle(testing.allocator, (try e.session.prepare("SELECT $1 AS a")).prepared);
+    try testing.expectEqualStrings("h0000000000000001", &handle);
+    try e.findHandle(&handle).?.bind(testing.allocator, &.{.{ .type = .varchar, .value = .{ .varchar = "x" }, .untyped = true }});
+    try e.findHandle(&handle).?.bind(testing.allocator, &.{.{ .type = .null, .value = .null }});
+    try testing.expect(e.findHandle("t0000000000000001") == null);
+    try testing.expect(e.findHandle("h0000000000000002") == null);
+    try testing.expect(e.closeHandle(testing.allocator, &handle));
+    try testing.expect(!e.closeHandle(testing.allocator, &handle));
+    try testing.expect(e.findHandle(&handle) == null);
+    _ = try e.addHandle(testing.allocator, (try e.session.prepare("SELECT 1")).prepared);
     // Closing: the token is gone at once; the session ends with the call.
     r.close(e);
     try testing.expect(r.acquire(&header) == null);

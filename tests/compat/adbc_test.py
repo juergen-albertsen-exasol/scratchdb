@@ -1,9 +1,9 @@
 """flight-sql spec, Client compatibility: the scenario "ADBC from Python".
 
-Step 16.1 serves statement queries without parameters. The scenarios of
-later steps are kept below as functions that are not called yet:
-parameters and update counts (step 16.3.2), "ADBC metadata" (step 16.4),
-"ADBC ingest" (step 16.5); each step calls its own again.
+Steps 16.1 and 16.3.2 serve statement queries, parameters and update
+counts ("ADBC parameters"). The scenarios of later steps are kept below as
+functions that are not called yet: "ADBC metadata" (step 16.4), "ADBC
+ingest" (step 16.5); each step calls its own.
 
 Run by scripts/compat.sh: python adbc_test.py <port> <password>
 """
@@ -63,12 +63,15 @@ def statement_queries(conn):
 
 
 def parameters(conn):
-    """Parameters and update counts (step 16.3.2)."""
+    """Scenario: ADBC parameters (step 16.3.2)."""
     with conn.cursor() as cur:
         cur.execute("INSERT INTO p VALUES (?, ?)", (2, "bob"))
         assert cur.rowcount == 1, cur.rowcount
         cur.execute("SELECT name FROM p WHERE id = ?", (2,))
         assert cur.fetchall() == [("bob",)]
+        cur.executemany("INSERT INTO p VALUES (?, ?)", [(3, "carol"), (4, "dave")])
+        cur.execute("SELECT count(*) FROM p")
+        assert cur.fetchone()[0] == 4
 
 
 def metadata(conn):
@@ -130,7 +133,7 @@ with flight_sql.connect(
     db_kwargs={"username": "scratchdb", "password": password},
 ) as conn:
     statement_queries(conn)
-    # Not yet: parameters(conn) (step 16.3.2), metadata(conn) (step 16.4),
-    # ingest(conn) (step 16.5).
+    parameters(conn)
+    # Not yet: metadata(conn) (step 16.4), ingest(conn) (step 16.5).
 
 print("adbc: ok")

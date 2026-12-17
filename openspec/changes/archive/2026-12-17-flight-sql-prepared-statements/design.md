@@ -123,6 +123,23 @@ one `PutResult`: a `DoPutUpdateResult` for updates, a
 `DoPutPreparedStatementResult` with the same handle for a bind (clients
 that read it keep using the handle; older ones ignore it).
 
+Found while running the JDBC driver (Arrow Java 20): its
+`FlightSqlClient.executeUpdate` calls `startPut` and then waits for the
+`PutResult` before `getResult`, never `completed`, so its request stream
+ends only after the answer; requests dispatched at `END_STREAM` hang
+forever. Its prepared statements call `putNext` and `completed` first,
+and ADBC ends every stream. So `http2.Handler` gained `early`: after each
+DATA frame without `END_STREAM` the reader asks it (under the connection
+lock) whether the body so far suffices; the server's
+`flight_sql.answersEarly` says yes for a `DoPut` whose first gRPC message
+is whole and names `CommandStatementUpdate`. The stream is then
+dispatched and marked `early`; data arriving later is dropped (credited
+for flow control, never appended, so the call reads `body` without a
+race), `dispatch` passes only the first message, and `release` resets
+the unfinished stream with `NO_ERROR` after the response, as RFC 9113
+8.1 allows. The test client's `grpc.beginEnding(..., false)` sends such
+a request.
+
 ### D5. Update counts come from `Result.count`
 
 `countResult` sets a new field `Result.count` (`?u64`) beside its

@@ -63,6 +63,19 @@ pub const Env = struct {
         /// The values of `EXECUTE`, one per parameter, as expressions in
         /// the binder's text; null while preparing.
         values: ?[]const *const ast.Expr = null,
+        /// Values given as typed constants instead (Flight SQL binding,
+        /// design D2 of flight-sql-prepared-statements), one per
+        /// parameter; their spans point into the binder's text.
+        constants: ?[]const Constant = null,
+    };
+
+    /// A parameter value given as a constant: `untyped` for text read
+    /// like a quoted literal.
+    pub const Constant = struct {
+        type: SqlType,
+        value: Value,
+        untyped: bool = false,
+        span: ast.Span,
     };
 
     pub const Memory = struct {
@@ -4751,14 +4764,17 @@ const Binder = struct {
             return b.d.failHint(.binding, "parameter ${d} is allowed only in a prepared statement", .{n}, "PREPARE name AS <statement>, then EXECUTE name(<values>)", .{});
         if (n == 0 or n > ps.types.len) return b.d.fail(.internal, "parameter ${d} of {d}", .{ n, ps.types.len });
         const i = n - 1;
-        if (ps.values) |vals| {
+        if (ps.values != null or ps.constants != null) {
             if (b.parameter_values.len == 0) {
                 b.parameter_values = try b.arena.alloc(?*const bound.Expr, ps.types.len);
                 @memset(b.parameter_values, null);
             }
             if (b.parameter_values[i]) |e| return e;
             const t = ps.types[i] orelse return b.d.fail(.internal, "parameter ${d} has no type", .{n});
-            const raw = try b.constantExpr(vals[i], "EXECUTE", "a parameter's value");
+            const raw = if (ps.constants) |cs|
+                try b.newExpr(.{ .type = cs[i].type, .span = cs[i].span, .kind = .{ .constant = cs[i].value }, .untyped = cs[i].untyped })
+            else
+                try b.constantExpr(ps.values.?[i], "EXECUTE", "a parameter's value");
             const e = try b.parameterConversion(raw, t, n);
             b.parameter_values[i] = e;
             return e;

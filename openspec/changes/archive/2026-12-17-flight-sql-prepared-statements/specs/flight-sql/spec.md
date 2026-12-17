@@ -17,11 +17,18 @@ A statement that returns rows (a query, `SHOW`, the `SHOW` lists,
 containing `returns rows`, without running. Several or no statements
 SHALL fail as for statement queries; a failing statement fails the call
 as a statement query does (see "Errors as gRPC status"). A command with
-a `transaction_id` SHALL fail with `UNIMPLEMENTED`.
+a `transaction_id` SHALL fail with `UNIMPLEMENTED`. The server SHALL
+answer as soon as the stream's first message has arrived, without
+waiting for the client to end its request stream (the Flight SQL JDBC
+driver ends it only after the answer).
 
 #### Scenario: Update counts
 - **WHEN** a client executes as statement updates, one by one, `CREATE TABLE u (id INTEGER)`, `INSERT INTO u VALUES (1), (2), (3)`, `CREATE TABLE u2 AS SELECT * FROM u WHERE id > 1`, `DELETE FROM u WHERE id < 3`, `UPDATE u SET id = 4`, `DROP TABLE u2`
 - **THEN** the record counts are `0`, `3`, `2`, `2`, `1`, `0`, and the statement query `SELECT id FROM u` returns the single row `4`
+
+#### Scenario: Answer before the request ends
+- **WHEN** a client sends `INSERT INTO u VALUES (5)` as a statement update after the scenario "Update counts" and does not end its request stream until the answer has come
+- **THEN** the record count is `1`, and `SELECT count(*) AS n FROM u` returns `2`
 
 #### Scenario: Query as an update
 - **WHEN** a client executes `SELECT 1` and then `SHOW threads` as statement updates

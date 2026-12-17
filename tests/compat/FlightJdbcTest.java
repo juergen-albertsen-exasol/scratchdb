@@ -1,5 +1,6 @@
-// flight-sql spec, Client compatibility, scenarios "Flight SQL JDBC" and
-// "JDBC DatabaseMetaData".
+// flight-sql spec, Client compatibility, scenario "Flight SQL JDBC"; the
+// scenario "JDBC DatabaseMetaData" (metadata, not called until step 16.4)
+// is kept for then.
 // Run by scripts/compat.sh:
 //   java --add-opens=java.base/java.nio=ALL-UNNAMED -cp <flight-sql-jdbc-driver.jar> \
 //     FlightJdbcTest.java <port> <password>
@@ -74,6 +75,10 @@ public class FlightJdbcTest {
                 int count = ps.executeUpdate();
                 check(count == 1, "executeUpdate " + count);
             }
+            try (Statement st = conn.createStatement()) {
+                int count = st.executeUpdate("DELETE FROM p WHERE id = 99");
+                check(count == 0, "executeUpdate of DELETE " + count);
+            }
 
             String sql = "SELECT id, name, CAST(1.5 AS DOUBLE), CAST(1.25 AS DECIMAL(5,2)), true, "
                 + "DATE '2024-01-02', TIMESTAMP '2024-01-02 03:04:05', CAST(NULL AS INTEGER) "
@@ -104,7 +109,7 @@ public class FlightJdbcTest {
                 }
                 check(message.contains("Error [binding]:"), "message " + message);
             }
-            metadata(conn);
+            // Not yet: metadata(conn) (step 16.4).
         }
         System.out.println("flight jdbc: ok");
     }
