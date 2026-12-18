@@ -896,6 +896,45 @@ This is also the way into a data directory while a server holds it: a
 second `scratchdb --data-dir` on it fails with "in use", and its hint
 names `--connect`.
 
+**TLS.** With `--tls-cert <file>` and `--tls-key <file>` (or
+`SCRATCHDB_TLS_CERT` and `SCRATCHDB_TLS_KEY`, or `tls_cert` and `tls_key`
+in the config file, relative to it) the server speaks TLS 1.3 only, on
+the same port, and no plaintext. The certificate file holds the
+server's certificate first, then any intermediates (PEM); the key is an
+unencrypted PEM key, P-256, P-384, RSA or Ed25519, in PKCS #8 (`BEGIN
+PRIVATE KEY`) or SEC 1 (`BEGIN EC PRIVATE KEY`) form. Every fault (a
+missing file, a key of another certificate, an encrypted key) stops the
+start; an expired certificate only warns. `SHOW tls_cert` tells the file
+in use. Clients connect with `grpc+tls://`; the CLI checks the
+certificate against the system's trusted roots, or against the PEM file
+of `--tls-ca` (or `SCRATCHDB_TLS_CA`), which is how a private
+certificate authority's certificates are trusted, and there is no switch
+to skip the check:
+
+```
+$ scratchdb serve --memory --listen flight=0 --tls-cert server.pem --tls-key server.key
+listening on 127.0.0.1:51152 (Arrow Flight SQL over TLS)
+connect: grpc+tls://127.0.0.1:51152 (user scratchdb, password DhuFsomFIFJVLofYO4jnb7s2)
+$ scratchdb --connect grpc+tls://localhost:51152 --tls-ca ca.pem -c "SELECT 1 + 2 AS three"
+Password for scratchdb at grpc+tls://localhost:51152:
++-------+
+| three |
++-------+
+|     3 |
++-------+
+$ scratchdb --connect grpc+tls://localhost:51152 -c "SELECT 1"
+Password for scratchdb at grpc+tls://localhost:51152:
+Error [io]: cannot connect to grpc+tls://localhost:51152: the server's certificate is not trusted (issued by an authority that is not trusted)
+```
+
+Other clients need the same authority: ADBC takes its PEM text as
+`db_kwargs["adbc.flight.sql.client_option.tls_root_certs"]` with a
+`grpc+tls://` URI, the Flight SQL JDBC driver its path as
+`useEncryption=true&tlsRootCerts=<file>`. `testdata/tls/` holds test
+certificates (`ca.pem` and `server-ec.pem` with `server-ec.key`, for
+`localhost` and `127.0.0.1`); they are public, so never use them for
+anything but tests.
+
 Each login is a session of its own (its settings, its transaction);
 tables, views and `SET GLOBAL` are shared. Results arrive as Arrow
 batches, errors as gRPC status with the `Error [<category>]:` text, and

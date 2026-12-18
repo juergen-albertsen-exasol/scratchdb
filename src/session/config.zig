@@ -44,6 +44,10 @@ pub const Loaded = struct {
     data_dir: ?[]const u8 = null,
     /// The listener list of `scratchdb serve` (key `listen`).
     listen: ?listen_mod.Listen = null,
+    /// The certificate and key of TLS (keys `tls_cert`, `tls_key`),
+    /// absolute: relative to the file's directory (change tls-serve).
+    tls_cert: ?[]const u8 = null,
+    tls_key: ?[]const u8 = null,
 };
 
 /// Reads and checks the file at `path`; null when `origin` is `data_dir`
@@ -95,6 +99,12 @@ pub fn apply(a: std.mem.Allocator, parsing: settings.Parsing, shown: []const u8,
                     if (err == error.Sql) try d.prefix("{s}:{d}: ", .{ shown, e.line });
                     return err;
                 };
+            },
+            .tls_cert, .tls_key => {
+                if (e.value != .string or e.value.string.len == 0) return d.failHint(.binding, "{s}:{d}: {s} takes the path of a file", .{ shown, e.line, s.name() }, "e.g. {s} = \"{s}\"", .{ s.name(), if (s == .tls_cert) "server.pem" else "server.key" });
+                const base = std.fs.path.dirname(loaded.path) orelse ".";
+                const path = try std.fs.path.resolve(a, &.{ base, e.value.string });
+                if (s == .tls_cert) loaded.tls_cert = path else loaded.tls_key = path;
             },
             .data_dir => {
                 if (origin == .data_dir) return d.failHint(.binding, "{s}:{d}: data_dir cannot be set in the data directory's {s}", .{ shown, e.line, data_dir_file }, "set it with --data-dir or SCRATCHDB_DATA_DIR", .{});

@@ -92,6 +92,17 @@ SIGINT or SIGTERM stop the server: no new connections,
 `GOAWAY` to every client, a second's grace for running calls, then the
 database closes as at the CLI's end.
 
+With `--tls-cert` and `--tls-key` (step 16.7) the server speaks TLS 1.3
+on its port: `server/tls.zig` loads and checks the certificate chain and
+key at startup (any fault stops the start), and each connection task
+runs the handshake (the library `tls.zig`, ALPN `h2`) before HTTP/2,
+which then reads and writes the connection's cleartext. HTTP/2, gRPC and
+Flight SQL do not change:
+
+```
+socket ─► TLS record layer (tls.zig, per connection) ─► http2.Connection ─► calls
+```
+
 ```mermaid
 flowchart LR
     client([Flight SQL client])
@@ -122,7 +133,9 @@ schema and batches go through bulk ingest's checked readers
 text is parsed back into category, message and hint, so `cli/output.zig`
 and the error output print both as they print local ones. The shell and
 the script runner take a `shell.Runner` (a local `Session` or the
-client), so everything else is the same code.
+client), so everything else is the same code. With `grpc+tls://` the
+client runs the library's TLS client over its socket first, checking the
+server's certificate against `--tls-ca` or the system's roots.
 
 ## Modules
 
@@ -135,7 +148,8 @@ flowchart TD
     main[main.zig<br/>the binary]
     slt[slt<br/>SQL logic test runner,<br/>own executable]
     cli[cli<br/>arguments, output formats,<br/>shell, line editor, terminal,<br/>serve]
-    server[server<br/>listener, connections, calls,<br/>sessions by token, results<br/>as Arrow arrays]
+    server[server<br/>listener, connections, calls,<br/>sessions by token, results<br/>as Arrow arrays, TLS]
+    tlslib([tls.zig<br/>dependency: TLS 1.3/1.2])
     wire[wire<br/>protobuf, HTTP/2, HPACK,<br/>gRPC, flatbuffers, Arrow IPC]
     session[session<br/>Database, Session, Result,<br/>accounting allocator with the memory limit, LOAD,<br/>settings, config file, OS time zone]
     storage[storage<br/>data directory, lock,<br/>write-ahead log, replay,<br/>checkpoints, catalog file]
@@ -156,6 +170,7 @@ flowchart TD
     cli --> server
     server --> session
     server --> wire
+    server --> tlslib
     session --> exec
     session --> storage
     storage --> exec
@@ -197,7 +212,7 @@ flowchart TD
 | `storage` | The data directory (`directory.zig`: setting it up in a safe order, the `flock` on `scratchdb.lock`, the format marker), the write-ahead log (`log.zig`: framing, appending with `fsync`, cutting back a failed write, reading records and telling a torn tail from damage), the difference between two snapshots (`changes.zig`) and the encoding of definitions (rows through `exec`'s `encoding.zig`), replay into a snapshot at startup (`replay.zig`), checkpoints (`checkpoint.zig`: writing and restoring the catalog), the catalog file (`catalog_file.zig`) and tables as Iceberg tables (`tables.zig`: writing new rows as a data file and a version, loading them back, settling interrupted checkpoints) | SQL, sessions, plans (snapshots and tables come from `exec`, Iceberg tables from `iceberg`) |
 | `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`, `open` with its `Query`); the buffer between a streamed query and its consumer (`stream.zig`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` and the setting values a session uses (`settings.zig`); the accounting allocator and its limit (`accounting.zig`) with the total memory it defaults from (`system_memory.zig`); the config file (`config.zig`); the tables of `information_schema`, built per statement (`introspection.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `wire` | The protocols of the server, our own: protobuf and the Flight and Flight SQL messages (`protobuf.zig`, `flight.zig`), HTTP/2 with HPACK and Huffman, connections of both roles, flow control and limits (`http2.zig`, `hpack.zig`, `huffman.zig`), gRPC framing, status and trailers (`grpc.zig`), flatbuffers and Arrow IPC messages, writer and reader (`flatbuffers.zig`, `arrow.zig`) | SQL, sessions (imports `std` only) |
-| `server` | The Flight SQL server: the listener, connection and call tasks, stop with a grace (`server.zig`); tokens, a `Session` per token, held results, queries, tickets and prepared statement handles (`sessions.zig`); results as Arrow arrays cut into batches (`results.zig`); parameter values from Arrow arrays (`params.zig`); bulk ingest's Arrow fields and arrays (`ingest.zig`); the Flight SQL calls, server information and metadata (`flight_sql.zig`, `sql_info.zig`, `metadata.zig`: queries over `information_schema`) | the command line, signals |
+| `server` | The Flight SQL server: the listener, connection and call tasks, stop with a grace (`server.zig`); tokens, a `Session` per token, held results, queries, tickets and prepared statement handles (`sessions.zig`); results as Arrow arrays cut into batches (`results.zig`); parameter values from Arrow arrays (`params.zig`); bulk ingest's Arrow fields and arrays (`ingest.zig`); the Flight SQL calls, server information and metadata (`flight_sql.zig`, `sql_info.zig`, `metadata.zig`: queries over `information_schema`); the client of `--connect` (`client.zig`); TLS certificates, keys and handshakes over the dependency `tls.zig` (`tls.zig`) | the command line, signals |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor, terminal raw mode and signal handlers of `serve` (the only platform code there), `serve` (`serve.zig`: options, data directory rule, listener list, password, startup lines) | engine internals |
 | `extension` | The C boundary to extensions (`abi`: function table, Arrow C Data Interface) and the Zig wrapper extension authors use | the engine (a leaf like `types`) |
 | `slt` | The `.slt` parser, a small regex matcher for error expectations, the runner | engine internals (uses the public `scratchdb` module) |
@@ -1312,7 +1327,6 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 16.7 | TLS for `serve` | a TLS layer under `http2.Connection` |
 | 18 | Users and permissions | permissions checked in `session`/`plan` |
 | 19 | Server limits | expiry and cancellation in `server/sessions.zig` and the call tasks; a statement timeout checked by the pipeline between pushes |
 | 20 | `ALTER TABLE` | new `exec/catalog.zig` changes, logged by `storage/changes.zig`, checkpointed as Iceberg schema evolution |

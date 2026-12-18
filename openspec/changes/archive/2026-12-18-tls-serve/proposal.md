@@ -16,8 +16,8 @@ localhost, and only with TLS (ROADMAP.md, "TLS for `scratchdb serve`" under
   SQL listener speaks only TLS, offering ALPN `h2` as gRPC clients require.
   Its lines on stderr say so: `listening on 127.0.0.1:<port> (Arrow Flight
   SQL over TLS)` and `connect: grpc+tls://127.0.0.1:<port> (...)`.
-- Certificates and keys are PEM files: a certificate chain, and an RSA,
-  ECDSA (P-256, P-384, P-521) or Ed25519 key. A missing or unreadable file,
+- Certificates and keys are PEM files: a certificate chain of at most
+  16,000 bytes, and an RSA, ECDSA (P-256, P-384) or Ed25519 key. A missing or unreadable file,
   a file that is not PEM, a key of another kind, or a key that does not
   belong to the certificate stops `serve` before it listens (`Error
   [io]:`, exit code 1). Giving only one of the two is a usage error (exit

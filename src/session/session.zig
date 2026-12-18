@@ -83,6 +83,10 @@ pub const Database = struct {
     config_data_dir: ?[]u8 = null,
     /// The listener list the config file names (key `listen`).
     config_listen: ?listen.Listen = null,
+    /// The config file's `tls_cert` and `tls_key`, absolute (change
+    /// tls-serve).
+    config_tls_cert: ?[]const u8 = null,
+    config_tls_key: ?[]const u8 = null,
     /// Set by `scratchdb serve` once it listens (design D10 of
     /// flight-sql-server); its `listen` text is owned. Read by the
     /// settings `flight_port` and `listen`, and `LOAD` refuses to run.
@@ -382,6 +386,8 @@ pub const Database = struct {
         errdefer gpa.free(owned_path);
         db.config_data_dir = if (loaded.data_dir) |dir| try gpa.dupe(u8, dir) else null;
         db.config_listen = loaded.listen;
+        db.config_tls_cert = if (loaded.tls_cert) |p| try gpa.dupe(u8, p) else null;
+        db.config_tls_key = if (loaded.tls_key) |p| try gpa.dupe(u8, p) else null;
         db.config_path = owned_path;
         db.config_source = origin.source();
         var values = loaded.values;
@@ -391,14 +397,38 @@ pub const Database = struct {
         db.applyMemoryLimit();
     }
 
+    /// The certificate and key `scratchdb serve` speaks TLS with, for
+    /// `startServing` (change tls-serve).
+    pub const ServingTls = struct {
+        cert: []const u8,
+        cert_source: settings.Source,
+        key: []const u8,
+        key_source: settings.Source,
+    };
+
     /// Marks the database as held by `scratchdb serve`, listening as `l`
     /// with the Flight SQL listener bound to `flight_port` (design D10 of
-    /// flight-sql-server).
-    pub fn startServing(db: *Database, l: listen.Listen, source: settings.Source, flight_port: ?u16) error{OutOfMemory}!void {
+    /// flight-sql-server), speaking TLS with `tls` when given.
+    pub fn startServing(db: *Database, l: listen.Listen, source: settings.Source, flight_port: ?u16, tls: ?ServingTls) error{OutOfMemory}!void {
         const gpa = db.allocator();
         const text = try listen.normal(gpa, l);
-        if (db.serving) |old| gpa.free(old.listen);
-        db.serving = .{ .listen = text, .flight_port = flight_port, .source = source };
+        errdefer gpa.free(text);
+        var next: settings.Serving = .{ .listen = text, .flight_port = flight_port, .source = source };
+        if (tls) |t| {
+            next.tls_cert = try gpa.dupe(u8, t.cert);
+            errdefer gpa.free(next.tls_cert.?);
+            next.tls_key = try gpa.dupe(u8, t.key);
+            next.tls_cert_source = t.cert_source;
+            next.tls_key_source = t.key_source;
+        }
+        if (db.serving) |old| freeServing(gpa, old);
+        db.serving = next;
+    }
+
+    fn freeServing(gpa: std.mem.Allocator, sv: settings.Serving) void {
+        gpa.free(sv.listen);
+        if (sv.tls_cert) |p| gpa.free(p);
+        if (sv.tls_key) |p| gpa.free(p);
     }
 
     /// The settings as a session sees them.
@@ -455,7 +485,9 @@ pub const Database = struct {
         db.brotli.deinit();
         if (db.config_path) |p| gpa.free(p);
         if (db.config_data_dir) |p| gpa.free(p);
-        if (db.serving) |sv| gpa.free(sv.listen);
+        if (db.serving) |sv| freeServing(gpa, sv);
+        if (db.config_tls_cert) |p| gpa.free(p);
+        if (db.config_tls_key) |p| gpa.free(p);
         if (db.globals_temp_directory) |p| gpa.free(p);
         if (db.file_temp_directory) |p| gpa.free(p);
         db.* = undefined;
@@ -4182,7 +4214,7 @@ test "The listener list of the config file, and a database that serves" {
         // Serving: the bootstrap settings show it, and LOAD is refused
         // before the file is touched (server spec, "Extensions are not
         // loaded by the server").
-        try db.startServing(db.config_listen.?, .config_file, 41234);
+        try db.startServing(db.config_listen.?, .config_file, 41234, null);
         var s = db.session();
         defer s.deinit();
         try expectText(&s, "SELECT current_setting('flight_port')", "41234");

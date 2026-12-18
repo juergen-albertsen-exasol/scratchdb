@@ -15,6 +15,8 @@ import adbc_driver_flightsql.dbapi as flight_sql
 import pyarrow as pa
 
 port, password = sys.argv[1], sys.argv[2]
+# Optional: a CA file, which means TLS (server spec, "TLS"; change tls-serve).
+ca = sys.argv[3] if len(sys.argv) > 3 else None
 
 QUERY = (
     "SELECT id, name, CAST(1.5 AS DOUBLE), CAST(1.25 AS DECIMAL(5,2)), true, "
@@ -137,13 +139,19 @@ def ingest(conn):
         assert cur.fetchall() == [("x", [1, 2], {"x": 5})], "nest"
 
 
+db_kwargs = {"username": "scratchdb", "password": password}
+if ca is not None:
+    with open(ca) as f:
+        db_kwargs["adbc.flight.sql.client_option.tls_root_certs"] = f.read()
+scheme = "grpc+tls" if ca is not None else "grpc"
+
 with flight_sql.connect(
-    f"grpc://127.0.0.1:{port}",
-    db_kwargs={"username": "scratchdb", "password": password},
+    f"{scheme}://127.0.0.1:{port}",
+    db_kwargs=db_kwargs,
 ) as conn:
     statement_queries(conn)
     parameters(conn)
     metadata(conn)
     ingest(conn)
 
-print("adbc: ok")
+print("adbc: ok" + (" (TLS)" if ca is not None else ""))

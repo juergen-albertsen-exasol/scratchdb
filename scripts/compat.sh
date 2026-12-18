@@ -41,15 +41,21 @@ stop_server() {
 }
 trap stop_server EXIT
 
-# Start a fresh server (each client gets an empty database) and set $port.
+# Start a fresh server (each client gets an empty database) and set $port;
+# with the argument tls, it speaks TLS with the test certificate.
 start_server() {
   stop_server
   local label="Arrow Flight SQL"
+  local tls_args=()
+  if [[ "${1:-}" == tls ]]; then
+    label="Arrow Flight SQL over TLS"
+    tls_args=(--tls-cert testdata/tls/server-ec.pem --tls-key testdata/tls/server-ec.key)
+  fi
   local log="$work/serve.log"
   # Empty the log first: the redirection below happens in the background
   # job, so the loop could still read the previous server's port.
   : >"$log"
-  SCRATCHDB_PASSWORD=$PASSWORD zig-out/bin/scratchdb serve --memory --listen flight=0 2>"$log" &
+  SCRATCHDB_PASSWORD=$PASSWORD zig-out/bin/scratchdb serve --memory --listen flight=0 ${tls_args[@]+"${tls_args[@]}"} 2>"$log" &
   pid=$!
   for _ in $(seq 1 100); do
     port=$(sed -n "s/.*listening on 127\.0\.0\.1:\([0-9]*\) ($label).*/\1/p" "$log")
@@ -61,10 +67,18 @@ start_server() {
   exit 1
 }
 
+run_adbc() {
+  uv run --quiet --no-project --with 'adbc-driver-flightsql>=1.13' --with pyarrow \
+    python -W "ignore:Cannot disable autocommit" tests/compat/adbc_test.py "$port" "$PASSWORD" "$@"
+}
+
 echo "==> ADBC (Flight SQL)"
 start_server
-uv run --quiet --no-project --with 'adbc-driver-flightsql>=1.13' --with pyarrow \
-  python -W "ignore:Cannot disable autocommit" tests/compat/adbc_test.py "$port" "$PASSWORD"
+run_adbc
+
+echo "==> ADBC (Flight SQL over TLS)"
+start_server tls
+run_adbc testdata/tls/ca.pem
 
 echo "==> Flight SQL JDBC"
 start_server
@@ -78,7 +92,15 @@ java_major=$(java -XshowSettings:properties -version 2>&1 | sed -n 's/.*java.spe
 if (( ${java_major:-0} >= 23 )); then
   java_flags+=(--sun-misc-unsafe-memory-access=allow)
 fi
+# Over TLS the driver's netty loads a native library (JDK 22+ warns).
+if (( ${java_major:-0} >= 22 )); then
+  java_flags+=(--enable-native-access=ALL-UNNAMED)
+fi
 java "${java_flags[@]}" -cp "$flight_jar" tests/compat/FlightJdbcTest.java "$port" "$PASSWORD"
+
+echo "==> Flight SQL JDBC over TLS"
+start_server tls
+java "${java_flags[@]}" -cp "$flight_jar" tests/compat/FlightJdbcTest.java "$port" "$PASSWORD" testdata/tls/ca.pem
 
 echo
 echo "All compatibility checks passed."

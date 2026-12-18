@@ -13,6 +13,16 @@ SHOW listen
 ----
 listen NULL
 
+query TT
+SHOW tls_cert
+----
+tls_cert NULL
+
+query TT
+SHOW tls_key
+----
+tls_key NULL
+
 query ?
 SELECT current_setting('flight_port') IS NULL AS a
 ----
@@ -25,10 +35,12 @@ true
 
 # Scenario: Listed in SHOW ALL
 query T
-SELECT name FROM information_schema.settings WHERE name IN ('flight_port', 'listen') ORDER BY name
+SELECT name FROM information_schema.settings WHERE name IN ('flight_port', 'listen', 'tls_cert', 'tls_key') ORDER BY name
 ----
 flight_port
 listen
+tls_cert
+tls_key
 
 # Scenario: Read-only
 statement error Error \[binding\]: .*flight_port.*read-only.*--listen
@@ -46,6 +58,12 @@ SET GLOBAL listen = 'flight=0'
 statement error Error \[binding\]: .*listen.*read-only.*--listen
 RESET GLOBAL listen
 
+statement error Error \[binding\]: .*tls_cert.*read-only.*--tls-cert
+SET tls_cert = 'c.pem'
+
+statement error Error \[binding\]: .*tls_key.*read-only.*--tls-key
+RESET GLOBAL tls_key
+
 query TT
 SHOW flight_port
 ----
@@ -55,3 +73,8 @@ query TT
 SHOW listen
 ----
 listen NULL
+
+query TT
+SHOW tls_cert
+----
+tls_cert NULL

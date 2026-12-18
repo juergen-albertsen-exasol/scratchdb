@@ -282,7 +282,7 @@ src/exec/             # vectors (list views among them), batches, kernels, expre
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, streaming loads (Parquet files in `loads/` the log references), checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone, the listener list of `serve` (`listen.zig`) (imports: all above)
 src/wire/             # protocols of the server, our own: protobuf and the Flight and Flight SQL messages, HTTP/2 (frames, HPACK with Huffman, connections of both roles, flow control), gRPC (framing, status, trailers), flatbuffers, Arrow IPC (types, schema and batch messages, a reader) (imports: std)
-src/server/           # the Flight SQL server of `scratchdb serve`: listener, connections and call tasks, stop (`server.zig`), results as Arrow arrays (`results.zig`), tokens, sessions, held results and prepared statement handles (`sessions.zig`), parameter values from Arrow arrays (`params.zig`), the Flight SQL calls (`flight_sql.zig`, `sql_info.zig`), the metadata calls as queries over `information_schema` (`metadata.zig`), bulk ingest's Arrow fields as SQL types and its arrays checked and read (`ingest.zig`), the Flight SQL client of the CLI's `--connect` (`client.zig`) (imports: session, types, wire)
+src/server/           # the Flight SQL server of `scratchdb serve`: listener, connections and call tasks, stop (`server.zig`), results as Arrow arrays (`results.zig`), tokens, sessions, held results and prepared statement handles (`sessions.zig`), parameter values from Arrow arrays (`params.zig`), the Flight SQL calls (`flight_sql.zig`, `sql_info.zig`), the metadata calls as queries over `information_schema` (`metadata.zig`), bulk ingest's Arrow fields as SQL types and its arrays checked and read (`ingest.zig`), the Flight SQL client of the CLI's `--connect` (`client.zig`), TLS: certificate and key loaded and checked, handshakes (`tls.zig`) (imports: session, types, wire, tls)
 src/cli/              # argument parsing, output formats, cli.run, client mode (`--connect`, `--password`), `serve` (options, password, signals), interactive shell, line editor, terminal layer (password prompt without echo) (imports: session, types, server)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
@@ -295,6 +295,7 @@ testdata/             # small, checked-in fixtures (see testdata/README.md)
 scripts/check-docs.sh # mechanical doc-drift checks, part of zig build check
 scripts/fixtures.py   # writes the Parquet fixtures in testdata/ (zig build fixtures)
 scripts/writers.py    # writes testdata/writers/ with DuckDB, Polars, DataFusion, arrow-rs, Spark (run by hand; needs uv and a JDK)
+scripts/certs.py      # writes the test certificates and keys in testdata/tls/ (run by hand: uv run scripts/certs.py testdata/tls; commit the result)
 scripts/unicode.py    # writes src/types/unicode_case.zig from the Unicode Character Database (zig build unicode)
 scripts/compat.sh     # client compatibility tests over Flight SQL (zig build compat)
 scripts/conformance.py # external conformance suites: TPC-H, SQLite's sqllogictest corpus, files written by COPY read by DuckDB and pyarrow (zig build conformance)
@@ -310,7 +311,8 @@ standard library's convention) with the `//!` doc comment and the exports.
 Imports point one way: `types` ← `sql`, `parquet`, `fs` ← `plan` ← `exec`
 ← `storage` ← `session` ← `server` ← `cli`, and `session` ← `slt`; `iceberg`
 imports `types` and `parquet`, and `storage` imports it; `wire` imports only
-`std` and only `server` imports it; `extension` is a leaf like `types` (it imports
+`std` and only `server` imports it, as only `server` imports the
+dependency `tls`; `extension` is a leaf like `types` (it imports
 only `std`), used by `plan`, `exec` and `session`, and is also the
 `scratchdb-extension` module that extensions import.
 
@@ -318,7 +320,7 @@ only `std`), used by `plan`, `exec` and `session`, and is also the
 
 Prerequisites: Zig 0.17.1 exactly (`brew install zig`; `minimum_zig_version`
 in `build.zig.zon`) and the `openspec` CLI (`npm install -g
-@fission-ai/openspec`). For `zig build fixtures`, `zig build compat`, `zig build conformance` and `zig build unicode` only: [`uv`](https://docs.astral.sh/uv/)
+@fission-ai/openspec`). For `zig build fixtures`, `zig build compat`, `zig build conformance`, `zig build unicode` and `scripts/certs.py` only: [`uv`](https://docs.astral.sh/uv/)
 (`brew install uv`; `zig build unicode` also needs network access to
 unicode.org, `zig build conformance` to fetch DuckDB, pyiceberg, DuckDB's `tpch` and
 `iceberg` extensions and SQLite's sqllogictest corpus), and for `zig build fixtures` also `zic` (macOS and
@@ -338,6 +340,7 @@ platform.
 zig build                         # debug build (zig-out/bin/scratchdb)
 zig build test                    # all tests: unit tests and SQL logic tests (--summary all: every test with its result)
 zig build unit                    # unit tests only (library, extension package, binary, SLT runner, extension scope test, CLI checks, serve process checks)
+zig build unit -Dtest-filter=TLS  # only the library's unit tests whose names contain the text (repeatable); the other test binaries still run
 zig build slt                     # SQL logic tests at 1 and at 4 threads; zig build slt -- <path substring> runs matching files
 zig build bench -Doptimize=safe   # kernel benchmark over ~10 million values (compare build modes)
 zig build run -- -c "SELECT 1"    # run the binary
@@ -581,6 +584,7 @@ benchmark data is generated, never committed.
 | Dependency | Version | Used for | Size cost |
 |---|---|---|---|
 | Zig | 0.17.1 (exact) | compiler and standard library | — |
+| `tls` | [tls.zig](https://github.com/ianic/tls.zig) (MIT), commit `99a8cd4` (`build.zig.zon`, pinned by commit and hash) | TLS 1.3 server and TLS 1.2/1.3 client of `serve` and `--connect` (change `tls-serve`); imported only by `server` (`src/server/tls.zig`) | left to the owner's spot check |
 
 Zig breaks APIs between releases; upgrade it in a change of its own, with the
 SQL logic tests as the regression net.
@@ -2068,7 +2072,22 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    status by category (`flight_sql.statusOf`) with the CLI's text.
    `Server.stop` wakes `accept` by connecting to its own port, sends
    `GOAWAY`, waits up to a second for running calls, then shuts the
-   sockets down.
+   sockets down. With TLS (change `tls-serve`): `cli/serve.zig` takes
+   `--tls-cert`/`--tls-key` (else `SCRATCHDB_TLS_CERT`/`_KEY`, else the
+   config keys, `Database.config_tls_cert`/`_key`), both or neither,
+   and `server.tls.load` reads and checks both files (our own PEM and DER
+   checks before the library's key parser; `Bundle.parseCert` without a
+   clock, so an expired certificate is kept for its warning; public keys
+   compared) into a `tls.Pair` that `Server.init` gets. `serveConnection`
+   registers the connection in `open` first (`ready` once HTTP/2 runs,
+   so `stop` sends `GOAWAY` only to ready ones), peeks at the first three
+   bytes (a handshake record, else closed), runs `tls.accept` (TLS 1.3,
+   ALPN `h2`) on the connection's task, and gives HTTP/2 the
+   connection's cleartext reader and writer; the library writes and
+   flushes a record per write and keeps its state atomic, so the call
+   tasks' writes under `write_lock` and the reader's task need nothing
+   more. `Database.startServing` keeps the absolute paths for the
+   settings `tls_cert`/`tls_key`.
 
 37. Queries outside the lock (`query-execution`, change
    `concurrent-queries`): in `runInTransaction`, once a query's plan is
@@ -2217,7 +2236,13 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    status text `Error [<category>]: ...` becomes a `Failure` again
    (`client.parseFailure`); any other status, and connection errors, are
    `io` failures naming the URI; after an HTTP/2 error the client is `lost`.
-   `close` sends `CloseSession`.
+   `close` sends `CloseSession`. `grpc+tls://` (`Address.tls`) loads the
+   roots first (`--tls-ca`/`SCRATCHDB_TLS_CA` through
+   `Bundle.addCertsFromFilePath`, else `Bundle.rescan`), then runs
+   `tls.lib.client` (host as server name, ALPN `h2`) and HTTP/2 over its
+   cleartext reader and writer; a refused certificate (an error whose name
+   contains `Certificate`) becomes `the server's certificate is not
+   trusted (...)`.
 
 Pitfalls:
 
@@ -2226,6 +2251,10 @@ Pitfalls:
   so the backing allocator must be safe for threads (`std.process.Init.gpa`
   and `std.testing.allocator` are); an `ArenaAllocator` is not, which is
   why the recursive part of a recursive CTE runs on one thread.
+- **A plaintext client of a TLS server:** tls.zig reads the HTTP/2
+  preface `PRI * HTTP/2.0` as a record header announcing 8,264 bytes and
+  waits for them while the client waits for an answer; the server peeks
+  at the first bytes and closes unless they start a handshake record.
 - **A stopped server still listens:** `Server.stop` ends the accept
   loop, but the listening socket stays bound until `Server.deinit`; a
   client that connects in between gets a connection that nobody accepts,
@@ -2504,6 +2533,11 @@ What real clients do, independent of the engine. Details in the archived `design
     the same and filters columns itself.
   - SQL `TIMESTAMP WITH TIME ZONE` has no zone unless the session sets one;
     ingest keeps an Arrow field's zone.
+  - TLS: ADBC takes the trusted roots as PEM text in the database option
+    `adbc.flight.sql.client_option.tls_root_certs` with a `grpc+tls://`
+    URI; the Flight SQL JDBC driver takes a path, `useEncryption=true&tlsRootCerts=<file>`.
+    Both offer ALPN `h2` and check the host against the certificate's
+    IP address entries for `127.0.0.1`.
   - The Flight SQL JDBC driver answers `getTypeInfo()` itself, with no rows,
     without calling `GetXdbcTypeInfo`.
   - The Flight SQL JDBC driver needs `--add-opens=java.base/java.nio=ALL-UNNAMED`,

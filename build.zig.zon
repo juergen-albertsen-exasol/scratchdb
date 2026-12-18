@@ -3,7 +3,12 @@
     .version = "0.0.0",
     .fingerprint = 0x8347bb6be83a00e, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        .tls = .{
+            .url = "git+https://github.com/ianic/tls.zig#99a8cd402414f3e42759007d121a08b57e563fbb",
+            .hash = "tls-0.1.0-ER2e0n2qBgAlljr_7Ws2Ne4sQtZRpeuC7PcW1jXXQ0Mh",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

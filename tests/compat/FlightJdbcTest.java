@@ -62,8 +62,12 @@ public class FlightJdbcTest {
     }
 
     public static void main(String[] args) throws Exception {
+        // An optional third argument names a CA file: TLS (change tls-serve).
+        String tls = args.length > 2
+            ? "useEncryption=true&tlsRootCerts=" + args[2]
+            : "useEncryption=false";
         String url = "jdbc:arrow-flight-sql://127.0.0.1:" + args[0]
-            + "/?useEncryption=false&user=scratchdb&password=" + args[1];
+            + "/?" + tls + "&user=scratchdb&password=" + args[1];
         try (Connection conn = DriverManager.getConnection(url)) {
             try (Statement st = conn.createStatement()) {
                 st.execute("CREATE TABLE p (id INTEGER, name VARCHAR)");

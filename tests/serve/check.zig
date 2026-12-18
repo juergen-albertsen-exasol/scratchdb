@@ -344,3 +344,29 @@ test "LOAD over Flight SQL, of a valid test extension" {
     try testing.expect(std.mem.indexOf(u8, failed, "LOAD") != null and std.mem.indexOf(u8, failed, "server") != null);
     try expectExit(try p.signal(.TERM), 0);
 }
+
+test "TLS: the binary serves over TLS, and its CLI connects with grpc+tls://" {
+    var p: Proc = undefined;
+    try p.start(&.{ "serve", "--memory", "--listen", "flight=0", "--tls-cert", "testdata/tls/server-ec.pem", "--tls-key", "testdata/tls/server-ec.key" }, &.{pw});
+    defer p.deinit();
+    try p.expectStderr("(Arrow Flight SQL over TLS)");
+    try p.expectStderr("connect: grpc+tls://127.0.0.1:");
+    var buf: [64]u8 = undefined;
+    const uri = try std.fmt.bufPrint(&buf, "grpc+tls://localhost:{d}", .{p.port});
+    const r = try std.process.run(gpa, io, .{ .argv = &.{ options.binary, "--connect", uri, "--tls-ca", "testdata/tls/ca.pem", "--password", "pw", "-c", "SELECT 1 AS a", "--format", "csv" } });
+    defer gpa.free(r.stdout);
+    defer gpa.free(r.stderr);
+    try expectExit(r.term, 0);
+    try testing.expectEqualStrings("a\n1\n", r.stdout);
+    try expectExit(try p.signal(.TERM), 0);
+}
+
+test "TLS: a missing key file stops the start" {
+    var p: Proc = undefined;
+    try p.start(&.{ "serve", "--memory", "--listen", "flight=0", "--tls-cert", "testdata/tls/server-ec.pem", "--tls-key", "/nonexistent/none.key" }, &.{pw});
+    defer p.deinit();
+    try expectExit(try p.wait(), 1);
+    try p.expectStderr("Error [io]:");
+    try p.expectStderr("/nonexistent/none.key");
+    try testing.expect(std.mem.indexOf(u8, p.stderr.items, "listening on") == null);
+}

@@ -47,6 +47,9 @@ pub fn main(init: std.process.Init) !u8 {
         .config = init.environ_map.get("SCRATCHDB_CONFIG"),
         .password = init.environ_map.get("SCRATCHDB_PASSWORD"),
         .listen = init.environ_map.get("SCRATCHDB_LISTEN"),
+        .tls_cert = init.environ_map.get("SCRATCHDB_TLS_CERT"),
+        .tls_key = init.environ_map.get("SCRATCHDB_TLS_KEY"),
+        .tls_ca = init.environ_map.get("SCRATCHDB_TLS_CA"),
     });
     stdout.interface.flush() catch {};
     stderr.interface.flush() catch {};

@@ -206,7 +206,10 @@ pub fn build(b: *std.Build) void {
     // LLVM always: Zig's own x86_64 backend (the debug default on x86_64)
     // ignores -ffuzz, so `--fuzz` would run without coverage instrumentation.
     const unit_step = b.step("unit", "Run unit tests only");
-    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native.lib, .use_llvm = true })).step);
+    // -Dtest-filter=<text>: only the library's tests whose names contain
+    // <text> (repeatable), for a quick look while working.
+    const test_filters = b.option([]const []const u8, "test-filter", "Run only the library's unit tests whose names contain this text (zig build unit)") orelse &.{};
+    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native.lib, .use_llvm = true, .filters = test_filters })).step);
     unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native.ext, .use_llvm = true })).step);
     unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.root_module, .use_llvm = true })).step);
     unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = slt_exe.root_module, .use_llvm = true })).step);
@@ -606,13 +609,26 @@ fn addScratchdb(
     const strip = optimize != .debug;
     const link_libc = linkLibc(target);
     const ext = extensionModule(b, target, optimize, ext_options);
+    // TLS of `scratchdb serve` and the CLI client (change tls-serve): built
+    // from the dependency's source as a module of our own, so it has the
+    // strip setting of every other module. Used by `src/server/` only.
+    const tls = b.createModule(.{
+        .root_source_file = b.dependency("tls", .{}).path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = link_libc,
+    });
     const lib = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
         .link_libc = link_libc,
-        .imports = &.{.{ .name = "scratchdb-extension", .module = ext }},
+        .imports = &.{
+            .{ .name = "scratchdb-extension", .module = ext },
+            .{ .name = "tls", .module = tls },
+        },
     });
     lib.addOptions("build_options", options);
     for (unit_fixtures) |name| {

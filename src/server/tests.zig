@@ -11,6 +11,7 @@ const grpc = wire.grpc;
 const flight = wire.flight;
 const arrow = wire.arrow;
 const Server = @import("../server.zig").Server;
+const tls = @import("tls.zig");
 
 const password = "compat-pw";
 /// base64 of `scratchdb:compat-pw`, without its `=`.
@@ -20,13 +21,32 @@ const Fixture = struct {
     db: session.Database,
     server: Server,
     run: std.Io.Future(void),
+    /// The certificate and key of a TLS server.
+    pair: ?tls.Pair = null,
 
     fn start(f: *Fixture) !void {
         return f.startIn(null);
     }
 
+    /// A server in memory speaking TLS with `testdata/tls/<name>.pem` and
+    /// `<name>.key`.
+    fn startTls(f: *Fixture, name: []const u8) !void {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        var d: @import("../types.zig").Diagnostic = .{ .arena = a };
+        f.pair = try tls.load(testing.allocator, testing.io, try std.fmt.allocPrint(a, "testdata/tls/{s}.pem", .{name}), try std.fmt.allocPrint(a, "testdata/tls/{s}.key", .{name}), &d);
+        errdefer f.pair.?.deinit(testing.allocator);
+        return f.startWith(null, &f.pair.?);
+    }
+
     /// With a data directory at `dir` (else in memory).
     fn startIn(f: *Fixture, dir: ?[]const u8) !void {
+        f.pair = null;
+        return f.startWith(dir, null);
+    }
+
+    fn startWith(f: *Fixture, dir: ?[]const u8, pair: ?*tls.Pair) !void {
         f.db = session.Database.init(testing.allocator, testing.io, .{});
         errdefer f.db.deinit();
         if (dir) |path| {
@@ -35,7 +55,7 @@ const Fixture = struct {
             var d: @import("../types.zig").Diagnostic = .{ .arena = arena_state.allocator() };
             try f.db.openDirectory(path, &d);
         }
-        f.server = try Server.init(testing.allocator, testing.io, &f.db, password, 0);
+        f.server = try Server.init(testing.allocator, testing.io, &f.db, password, 0, pair);
         f.run = try testing.io.concurrent(Server.run, .{&f.server});
     }
 
@@ -44,6 +64,7 @@ const Fixture = struct {
         f.run.await(testing.io);
         f.server.deinit();
         f.db.deinit();
+        if (f.pair) |*p| p.deinit(testing.allocator);
     }
 };
 
@@ -57,6 +78,55 @@ pub const Client = struct {
     arena: std.heap.ArenaAllocator,
     /// `Bearer <token>` after `handshake`.
     bearer: []const u8 = "",
+    /// With TLS (`connectTls`): the connection and its cleartext reader
+    /// and writer, which HTTP/2 uses.
+    secure: ?tls.lib.Connection = null,
+    crbuf: [32 * 1024]u8 = undefined,
+    cwbuf: [32 * 1024]u8 = undefined,
+    creader: tls.lib.Connection.Reader = undefined,
+    cwriter: tls.lib.Connection.Writer = undefined,
+
+    pub const TlsOptions = struct {
+        /// The roots to trust; null: none.
+        ca: ?[]const u8 = "testdata/tls/ca.pem",
+        host: []const u8 = "127.0.0.1",
+        suites: []const tls.lib.config.CipherSuite = tls.lib.config.cipher_suites.all,
+        alpn: []const []const u8 = tls.alpn,
+        diagnostic: ?*tls.lib.config.Client.Diagnostic = null,
+        /// Key updates after this many records (design D2's test).
+        max_encrypt_seq: ?u64 = null,
+    };
+
+    /// Connects over TLS; fails when the handshake fails.
+    pub fn connectTls(c: *Client, port: u16, o: TlsOptions) !void {
+        const to: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+        c.* = .{ .stream = try to.connect(testing.io, .{ .mode = .stream }), .arena = .init(testing.allocator) };
+        errdefer {
+            c.stream.close(testing.io);
+            c.arena.deinit();
+        }
+        c.reader = c.stream.reader(testing.io, &c.rbuf);
+        c.writer = c.stream.writer(testing.io, &c.wbuf);
+        var roots: std.crypto.Certificate.Bundle = .empty;
+        defer roots.deinit(testing.allocator);
+        const now = std.Io.Clock.real.now(testing.io);
+        if (o.ca) |path| try roots.addCertsFromFilePath(testing.allocator, testing.io, now, std.Io.Dir.cwd(), path);
+        var rng = try tls.Random.init(testing.io);
+        c.secure = try tls.lib.client(&c.reader.interface, &c.writer.interface, .{
+            .rng = rng.random(),
+            .now = now,
+            .host = o.host,
+            .root_ca = roots,
+            .cipher_suites = o.suites,
+            .alpn_protocols = o.alpn,
+            .diagnostic = o.diagnostic,
+        });
+        if (o.max_encrypt_seq) |m| c.secure.?.max_encrypt_seq = m;
+        c.creader = c.secure.?.reader(&c.crbuf);
+        c.cwriter = c.secure.?.writer(&c.cwbuf);
+        c.http = .init(testing.allocator, &c.creader.interface, &c.cwriter.interface);
+        try c.http.start();
+    }
 
     pub fn connect(c: *Client, port: u16) !void {
         return c.connectWindow(port, null);
@@ -77,6 +147,7 @@ pub const Client = struct {
 
     pub fn close(c: *Client) void {
         c.http.deinit();
+        if (c.secure) |*sc| sc.close() catch {};
         c.stream.close(testing.io);
         c.arena.deinit();
     }
@@ -1944,4 +2015,112 @@ test "bulk ingest under the memory limit (flight-sql spec, Bulk ingest)" {
     try expectFailed(try ingestOne(&c, mode("big", .replace), &.{field("v", int64_t)}, &.{try fixedArray(a, i64, values)}), .resource_exhausted, "Error [resources]:", "");
     _ = try c.updateCount("RESET GLOBAL memory_limit");
     try testing.expectEqualStrings("1", try c.single("SELECT CAST(id AS VARCHAR) FROM big"));
+}
+
+// TLS (server spec, "TLS"; flight-sql spec, "Flight SQL over gRPC"; change
+// tls-serve).
+
+test "TLS: handshake, ALPN and every kind of key (server spec, TLS)" {
+    for ([_][]const u8{ "server-ec", "server-rsa", "server-ed25519", "server-chain" }) |name| {
+        var f: Fixture = undefined;
+        try f.startTls(name);
+        defer f.stop();
+        var diag: tls.lib.config.Client.Diagnostic = .{};
+        var c: Client = undefined;
+        try c.connectTls(f.server.port, .{ .diagnostic = &diag });
+        defer c.close();
+        try testing.expectEqual(tls.lib.config.Version.tls_1_3, diag.tls_version);
+        try testing.expectEqualStrings("h2", c.secure.?.alpn_protocol.?);
+        try testing.expectEqual(grpc.Status.ok, (try c.handshake(basic)).status);
+        try testing.expectEqualStrings("1", try c.single("SELECT 1 AS a"));
+    }
+}
+
+test "TLS: failed handshakes close only their connection (server spec, TLS)" {
+    var f: Fixture = undefined;
+    try f.startTls("server-ec");
+    defer f.stop();
+
+    // A plaintext client: the HTTP/2 preface is no ClientHello.
+    {
+        var c: Client = undefined;
+        try c.connect(f.server.port);
+        defer c.close();
+        try testing.expect(if (c.handshake(basic)) |_| false else |_| true);
+    }
+    // A client that trusts no authority refuses the certificate.
+    {
+        var c: Client = undefined;
+        try testing.expect(if (c.connectTls(f.server.port, .{ .ca = null })) |_| blk: {
+            c.close();
+            break :blk false;
+        } else |_| true);
+    }
+    // TLS 1.2 only, and an ALPN protocol other than h2.
+    {
+        var c: Client = undefined;
+        try testing.expect(if (c.connectTls(f.server.port, .{ .suites = tls.lib.config.cipher_suites.tls12 })) |_| blk: {
+            c.close();
+            break :blk false;
+        } else |_| true);
+    }
+    {
+        var c: Client = undefined;
+        try testing.expect(if (c.connectTls(f.server.port, .{ .alpn = &.{"http/1.1"} })) |_| blk: {
+            c.close();
+            break :blk false;
+        } else |_| true);
+    }
+    // No ALPN at all is accepted, and the server goes on.
+    var c: Client = undefined;
+    try c.connectTls(f.server.port, .{ .alpn = &.{} });
+    defer c.close();
+    _ = try c.handshake(basic);
+    try testing.expectEqualStrings("1", try c.single("SELECT 1 AS a"));
+}
+
+test "TLS: two clients at once (flight-sql spec, Flight SQL inside TLS)" {
+    var f: Fixture = undefined;
+    try f.startTls("server-ec");
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connectTls(f.server.port, .{});
+    defer c.close();
+    var d: Client = undefined;
+    try d.connectTls(f.server.port, .{ .host = "localhost" });
+    defer d.close();
+    _ = try c.handshake(basic);
+    _ = try d.handshake(basic);
+    try c.exec("CREATE TABLE t AS SELECT 1 AS a");
+    try d.exec("INSERT INTO t VALUES (2)");
+    try testing.expectEqualStrings("3", try c.single("SELECT sum(a) AS s FROM t"));
+}
+
+test "TLS: reads and writes on different tasks with key updates (design D2 of tls-serve)" {
+    var f: Fixture = undefined;
+    try f.startTls("server-ec");
+    defer f.stop();
+    // The server updates its keys every 7 records it sends, the client
+    // every 5; a large result goes out while the client sends window
+    // updates, so both directions update while the other one runs.
+    f.server.test_max_encrypt_seq = 7;
+    var c: Client = undefined;
+    try c.connectTls(f.server.port, .{ .max_encrypt_seq = 5 });
+    defer c.close();
+    _ = try c.handshake(basic);
+    const r = try c.query("SELECT CAST(i AS BIGINT) AS i FROM range(300000) t(i)");
+    try testing.expectEqual(grpc.Status.ok, r.status);
+    try testing.expectEqual(@as(usize, 300000), r.count());
+    try testing.expectEqual(@as(i64, 299999 * 300000 / 2), r.sum());
+    try testing.expectEqualStrings("2", try c.single("SELECT 2 AS b"));
+}
+
+test "TLS: stop ends a connection still in its handshake" {
+    var f: Fixture = undefined;
+    try f.startTls("server-ec");
+    const to: std.Io.net.IpAddress = .{ .ip4 = .loopback(f.server.port) };
+    const raw = try to.connect(testing.io, .{ .mode = .stream });
+    defer raw.close(testing.io);
+    // Sends nothing; `stop` must not wait for it.
+    f.stop();
 }

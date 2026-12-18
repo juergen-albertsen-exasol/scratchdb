@@ -39,17 +39,20 @@ The other choices below are proposed by the agent.
 
 `build.zig.zon` declares `.tls = .{ .url =
 "git+https://github.com/ianic/tls.zig#<commit>", .hash = ... }` (through
-`zig fetch --save`). The commit is the head of `main` when the change is
-applied: 99a8cd4 (2026-12-09) as of the research, unless something newer
-passes the checks of task 1. `build.zig` adds the module `tls` as an
-import of the `server` module only. `server` already imports `session`,
-`types` and `wire`, and `cli` reaches TLS only through `server`. `wire`
-stays std-only.
+`zig fetch --save`). The commit is `99a8cd402414f3e42759007d121a08b57e563fbb`
+(2026-12-09), the head of `main` when the change was applied; its own
+tests pass with Zig 0.17.1 (88 passed, 1 skipped; task 1.1). Reading its
+code found the P-521, chain size and PKCS #1 limits that D4 handles. In
+`build.zig` the module is built from the dependency's `src/root.zig` with
+our `strip` setting and imported by the library module (the project is
+one module; only files under `src/server/` import `tls`). `cli` reaches
+TLS only through `server`, and `wire` stays std-only.
 
 What it gives us: a TLS 1.3 server (handshake, key schedule, record
 layer, key updates, alerts) and a TLS 1.2/1.3 client with chain and host
 name verification, ALPN on both sides, and RSA-PSS, ECDSA and Ed25519
-keys. Its API runs over a caller's `std.Io.Reader`/`Writer`
+keys (on the server: RSA-PSS, ECDSA P-256 and P-384, Ed25519; a P-521
+key parses, but the server cannot sign with it, so D4 refuses it). Its API runs over a caller's `std.Io.Reader`/`Writer`
 (`tls.server(input, output, opt)`, `tls.client(...)`) and returns a
 `Connection` with its own `reader()`/`writer()` interfaces, so it fits
 between the socket and `wire.http2` without changes to either.
@@ -93,7 +96,14 @@ cleartext reader and writer get 32 KiB each, as today's buffers do. All
 four live on the connection task's stack. They are not counted against
 `memory_limit`, which today's buffers are not either. A failed handshake
 returns from `serveConnection` before HTTP/2 starts: the stream closes and
-nothing is logged.
+nothing is logged. Before the handshake the server peeks at the first
+three bytes and closes unless they start a handshake record (content type
+22, version 3.x): the library would read a plaintext client's `PRI *
+HTTP/2.0` as a record header announcing 8,264 bytes and wait for them,
+while the client waits for an answer (found by the test "failed
+handshakes"). A connection is in the server's `open` list from its start
+(`ready` set once HTTP/2 runs), so `stop` shuts down one still in its
+handshake; `GOAWAY` goes to ready connections only.
 
 **Reading and writing from different tasks.** HTTP/2 reads on the
 connection's task while call tasks write under `write_lock`.
@@ -148,14 +158,28 @@ key)`:
 1. Reads both files whole. A file over 1 MiB is refused as "not a
    certificate/key".
 2. Parses the PEM `CERTIFICATE` blocks (DER) and checks that the first
-   parses as X.509 (`std.crypto.Certificate.parse`). It parses the key
-   with the library's `PrivateKey` parser (RSA PKCS #1/#8, EC SEC 1/PKCS
-   #8, Ed25519 PKCS #8). An encrypted PKCS #8 key (`ENCRYPTED PRIVATE
-   KEY`) is refused by name.
-3. Checks that the key belongs to the certificate. It signs a fixed
-   message with the key and verifies the signature with the certificate's
-   public key, in the scheme the handshake will use. This catches every
-   key type with one path, at the cost of one signature at startup.
+   parses as X.509 (`std.crypto.Certificate.parse`) and that the chain is
+   at most 16,000 bytes: the library sends the Certificate message as one
+   record of at most 16 KiB, so a longer chain would fail every handshake
+   (found reading the code, task 1.1). It parses the key
+   with the library's `PrivateKey` parser (PEM `PRIVATE KEY`, PKCS #8:
+   RSA, EC, Ed25519; PEM `EC PRIVATE KEY`, SEC 1). The parser has no PKCS
+   #1 RSA (`RSA PRIVATE KEY`, found in task 2.1); such a key is refused
+   with a hint to convert it (`openssl pkcs8 -topk8 -nocrypt`) rather than
+   converted by us. An encrypted PKCS #8 key (`ENCRYPTED PRIVATE
+   KEY`) is refused by name, and so is a P-521 key (the library's
+   CertificateVerify signs with P-256, P-384, RSA-PSS and Ed25519 only).
+3. Checks that the key belongs to the certificate by comparing public
+   keys: the EC point derived from the secret with the certificate's
+   (both as uncompressed SEC 1), the Ed25519 public key with the
+   certificate's 32 bytes, the RSA modulus with the certificate's.
+   (Planned as signing and verifying a message; comparing is simpler and
+   says the same.) Before the library's key parser runs, `load` walks the
+   key's DER itself and checks an EC secret has its curve's length,
+   because the parser copies it into a fixed array unchecked. It builds
+   the certificate bundle with `Bundle.parseCert` and no clock, because
+   std's `addCerts*` drop expired certificates, and the expired-certificate
+   warning needs the certificate kept.
 4. Compares the certificate's validity with the clock. Outside it, `serve`
    prints the warning line (`warning: the TLS certificate expired on
    YYYY-MM-DD; clients will refuse it`, or `is not valid before ...`).
@@ -215,6 +239,14 @@ self-signed certificates without teaching users to switch checks off.
 `grpc://` URI) and `Io.tls_ca` from `SCRATCHDB_TLS_CA`, which `main.zig`
 passes as it passes `SCRATCHDB_PASSWORD`.
 
+As built: the roots are loaded before the socket is opened, so a bad
+`--tls-ca` connects to nothing. A `grpc://` client of a TLS server gets
+the existing lost-connection failure (`the connection to <uri> was
+lost`), since the server closes on the HTTP/2 preface; a `grpc+tls://`
+client of a plaintext server gets `TLS handshake failed (the server
+closed the connection; does it speak TLS?)`. Both name the URI and are
+`io`, as the spec asks.
+
 ### D8. Test certificates
 
 `testdata/tls/` holds PEM files written by a new script
@@ -231,6 +263,10 @@ would change every file on each run). They are:
 - `wronghost.pem`/`.key`: issued for `db.example` only;
 - `expired.pem`/`.key`: valid 2000-01-01 to 2001-01-01;
 - `other-ec.key`: a second P-256 key;
+- `p521.pem`/`.key`: a P-521 pair (refused);
+- `server-rsa-pkcs1.key`: `server-rsa.key` in PKCS #1 form (refused);
+- `long-chain.pem`: `server-ec.pem` followed by enough intermediates to
+  pass 16,000 bytes;
 - `encrypted.key`: `server-ec.key` as encrypted PKCS #8.
 
 The script uses the Python package `cryptography` (PyCA; Apache-2.0 or
@@ -264,7 +300,15 @@ differ from OpenSSL's, so the script would not run the same everywhere.
   of the fuzz input and a discarding writer, with the test certificate)
   and the cleartext reader after a handshake, with seed inputs captured
   from a real ClientHello. A crash there is a library bug we patch and
-  report.
+  report. As built, one fuzz test covers both: the seeds are the
+  library client's ClientHello (captured at test time by running the
+  client against an empty reader), that hello followed by records, a cut
+  hello and plaintext HTTP/2, and after a handshake that succeeds the
+  cleartext reader reads the rest. A real handshake from fuzz bytes is
+  out of reach (the client's key share and Finished depend on the
+  server's random), so the records after it reach the record header and
+  the authentication check, which is all an attacker without the keys
+  reaches too.
 - `zig build compat`: `scripts/compat.sh` runs both clients twice, once
   plaintext and once against a TLS server (the label `Arrow Flight SQL
   over TLS`). `adbc_test.py` and `FlightJdbcTest.java` take a scheme and

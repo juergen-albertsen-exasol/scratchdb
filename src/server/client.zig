@@ -17,6 +17,7 @@ const types = @import("../types.zig");
 const session = @import("../session.zig");
 const wire = @import("../wire.zig");
 const ingest = @import("ingest.zig");
+const tls = @import("tls.zig");
 const http2 = wire.http2;
 const grpc = wire.grpc;
 const flight = wire.flight;
@@ -33,10 +34,10 @@ pub const Address = struct {
     /// Without brackets.
     host: []const u8,
     port: u16,
+    /// `grpc+tls://` (change tls-serve).
+    tls: bool = false,
 
     pub const Problem = enum {
-        /// `grpc+tls://`: step 16.7.
-        tls,
         /// Any other `<scheme>://`.
         scheme,
         /// Nothing before the port.
@@ -51,8 +52,7 @@ pub const Address = struct {
         /// The usage message for `uri`.
         pub fn describe(p: Problem, w: *std.Io.Writer, uri: []const u8) std.Io.Writer.Error!void {
             switch (p) {
-                .tls => try w.print("TLS is not supported yet: '{s}' needs grpc+tls://; connect with grpc://host:port", .{uri}),
-                .scheme => try w.print("unsupported scheme in '{s}': use grpc://host:port", .{uri}),
+                .scheme => try w.print("unsupported scheme in '{s}': use grpc://host:port or grpc+tls://host:port", .{uri}),
                 .no_host => try w.print("no host in '{s}': use grpc://host:port", .{uri}),
                 .port => try w.print("the port in '{s}' must be a number from 1 to 65535", .{uri}),
                 .trailing => try w.print("'{s}' has something after the port: use grpc://host:port", .{uri}),
@@ -63,14 +63,16 @@ pub const Address = struct {
 
     pub const Parsed = union(enum) { ok: Address, problem: Problem };
 
-    /// `grpc://host:port`, `host:port` or either without the port. The
-    /// host is a slice of `uri`.
+    /// `grpc://host:port`, `grpc+tls://host:port`, `host:port` or any of
+    /// them without the port. The host is a slice of `uri`.
     pub fn parse(uri: []const u8) Parsed {
         var rest = uri;
+        var secure = false;
         if (std.mem.indexOf(u8, rest, "://")) |i| {
             const scheme = rest[0..i];
-            if (std.ascii.eqlIgnoreCase(scheme, "grpc+tls")) return .{ .problem = .tls };
-            if (!std.ascii.eqlIgnoreCase(scheme, "grpc") and !std.ascii.eqlIgnoreCase(scheme, "grpc+tcp")) return .{ .problem = .scheme };
+            if (std.ascii.eqlIgnoreCase(scheme, "grpc+tls")) {
+                secure = true;
+            } else if (!std.ascii.eqlIgnoreCase(scheme, "grpc") and !std.ascii.eqlIgnoreCase(scheme, "grpc+tcp")) return .{ .problem = .scheme };
             rest = rest[i + 3 ..];
         }
         var host: []const u8 = undefined;
@@ -95,15 +97,17 @@ pub const Address = struct {
         }
         // A single trailing `/` is allowed, nothing more.
         if (after.len > 0 and !std.mem.eql(u8, after, "/")) return .{ .problem = .trailing };
-        return .{ .ok = .{ .host = host, .port = port } };
+        return .{ .ok = .{ .host = host, .port = port, .tls = secure } };
     }
 
-    /// `grpc://host:port`, an IPv6 address in brackets.
+    /// `grpc://host:port` or `grpc+tls://host:port`, an IPv6 address in
+    /// brackets.
     pub fn format(a: Address, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const scheme = if (a.tls) "grpc+tls" else "grpc";
         if (std.mem.indexOfScalar(u8, a.host, ':') != null)
-            try w.print("grpc://[{s}]:{d}", .{ a.host, a.port })
+            try w.print("{s}://[{s}]:{d}", .{ scheme, a.host, a.port })
         else
-            try w.print("grpc://{s}:{d}", .{ a.host, a.port });
+            try w.print("{s}://{s}:{d}", .{ scheme, a.host, a.port });
     }
 };
 
@@ -124,6 +128,13 @@ pub const Client = struct {
     wbuf: [32 * 1024]u8 = undefined,
     reader: std.Io.net.Stream.Reader = undefined,
     writer: std.Io.net.Stream.Writer = undefined,
+    /// With TLS: the connection, and the cleartext reader and writer
+    /// HTTP/2 uses (design D7 of tls-serve).
+    secure: ?tls.lib.Connection = null,
+    crbuf: [32 * 1024]u8 = undefined,
+    cwbuf: [32 * 1024]u8 = undefined,
+    creader: tls.lib.Connection.Reader = undefined,
+    cwriter: tls.lib.Connection.Writer = undefined,
     http: http2.Client = undefined,
     /// `Bearer <token>`, the server session (design D5).
     bearer: []u8 = &.{},
@@ -135,10 +146,22 @@ pub const Client = struct {
     lost: bool = false,
 
     /// Connects to `address`, starts HTTP/2 and signs in with `password`.
+    /// With `grpc+tls://`, the server's certificate must lead to a root
+    /// of the PEM file `ca` (else the system's roots) and name the host.
     /// `zoneinfo_dir` must outlive the client.
-    pub fn connect(gpa: Allocator, io: std.Io, address: Address, password: []const u8, zoneinfo_dir: []const u8) Allocator.Error!Connected {
+    pub fn connect(gpa: Allocator, io: std.Io, address: Address, password: []const u8, zoneinfo_dir: []const u8, ca: ?[]const u8) Allocator.Error!Connected {
         const uri = try std.fmt.allocPrint(gpa, "{f}", .{address});
         errdefer gpa.free(uri);
+        // The roots first: a bad file connects to nothing.
+        var roots: std.crypto.Certificate.Bundle = .empty;
+        defer roots.deinit(gpa);
+        const now = std.Io.Clock.real.now(io);
+        if (address.tls) {
+            if (try loadRoots(gpa, io, now, &roots, ca)) |failure| {
+                gpa.free(uri);
+                return .{ .failure = failure };
+            }
+        }
         const stream = open(io, address) catch |err| {
             defer gpa.free(uri);
             return .{ .failure = try ioFailure(gpa, "cannot connect to {s}: {s}", .{ uri, reason(err) }) };
@@ -150,7 +173,23 @@ pub const Client = struct {
         c.* = .{ .gpa = gpa, .io = io, .uri = uri, .stream = stream, .lists = .init(gpa, io), .zones = .init(gpa, io, zoneinfo_dir) };
         c.reader = c.stream.reader(io, &c.rbuf);
         c.writer = c.stream.writer(io, &c.wbuf);
-        c.http = .init(gpa, &c.reader.interface, &c.writer.interface);
+        var input: *std.Io.Reader = &c.reader.interface;
+        var output: *std.Io.Writer = &c.writer.interface;
+        if (address.tls) {
+            var rng = tls.Random.init(io) catch |err| return c.failConnect(err);
+            c.secure = tls.lib.client(input, output, .{
+                .rng = rng.random(),
+                .now = now,
+                .host = address.host,
+                .root_ca = roots,
+                .alpn_protocols = tls.alpn,
+            }) catch |err| return c.failConnect(err);
+            c.creader = c.secure.?.reader(&c.crbuf);
+            c.cwriter = c.secure.?.writer(&c.cwbuf);
+            input = &c.creader.interface;
+            output = &c.cwriter.interface;
+        }
+        c.http = .init(gpa, input, output);
         const refused = c.handshake(password) catch |err| {
             c.lost = true;
             c.close();
@@ -162,6 +201,39 @@ pub const Client = struct {
             return .{ .failure = failure };
         }
         return .{ .client = c };
+    }
+
+    /// A failed TLS handshake: the failure, the client freed (design D7
+    /// of tls-serve).
+    fn failConnect(c: *Client, err: anyerror) Allocator.Error!Connected {
+        c.http = .init(c.gpa, &c.reader.interface, &c.writer.interface);
+        c.lost = true;
+        const name = @errorName(err);
+        const failure = if (std.mem.indexOf(u8, name, "Certificate") != null)
+            ioFailure(c.gpa, "cannot connect to {s}: the server's certificate is not trusted ({s})", .{ c.uri, certificateReason(err) })
+        else
+            ioFailure(c.gpa, "cannot connect to {s}: TLS handshake failed ({s})", .{ c.uri, handshakeReason(err) });
+        c.close();
+        return .{ .failure = try failure };
+    }
+
+    /// The roots of `ca`, else the system's; the failure of a file that
+    /// cannot be read or holds no certificate.
+    fn loadRoots(gpa: Allocator, io: std.Io, now: std.Io.Timestamp, roots: *std.crypto.Certificate.Bundle, ca: ?[]const u8) Allocator.Error!?session.Failure {
+        if (ca) |path| {
+            roots.addCertsFromFilePath(gpa, io, now, std.Io.Dir.cwd(), path) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.FileNotFound => return try ioFailure(gpa, "cannot read the trusted roots \"{s}\": no such file", .{path}),
+                else => return try ioFailure(gpa, "cannot read the trusted roots \"{s}\": {s}", .{ path, @errorName(err) }),
+            };
+            if (roots.map.count() == 0) return try ioFailure(gpa, "the trusted roots \"{s}\" hold no PEM certificate", .{path});
+            return null;
+        }
+        roots.rescan(gpa, io, now) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return try ioFailure(gpa, "cannot read the system's trusted roots ({s}): give them with --tls-ca", .{@errorName(err)}),
+        };
+        return null;
     }
 
     fn open(io: std.Io, address: Address) !std.Io.net.Stream {
@@ -204,6 +276,7 @@ pub const Client = struct {
             } else |_| {}
         }
         c.http.deinit();
+        if (c.secure) |*sc| sc.close() catch {};
         c.stream.close(c.io);
         c.zones.deinit();
         c.lists.deinit();
@@ -340,6 +413,24 @@ fn ioFailure(gpa: Allocator, comptime fmt: []const u8, args: anytype) Allocator.
     return .{ .arena = arena_state, .category = .io, .message = message, .hint = null };
 }
 
+/// Why the server's certificate was refused, in words.
+fn certificateReason(err: anyerror) []const u8 {
+    return switch (err) {
+        error.CertificateIssuerNotFound => "issued by an authority that is not trusted",
+        error.CertificateHostMismatch => "issued for another host",
+        error.CertificateExpired => "expired or not valid yet",
+        else => @errorName(err),
+    };
+}
+
+/// Why a TLS handshake failed, in words.
+fn handshakeReason(err: anyerror) []const u8 {
+    return switch (err) {
+        error.EndOfStream, error.ReadFailed, error.WriteFailed, error.ConnectionResetByPeer => "the server closed the connection; does it speak TLS?",
+        else => @errorName(err),
+    };
+}
+
 /// Why a connection could not be made, in words.
 fn reason(err: anyerror) []const u8 {
     return switch (err) {
@@ -408,7 +499,14 @@ test "addresses of --connect (design D9 of cli-client-mode)" {
     try expectAddress("[::1]", "grpc://[::1]:50051");
     try expectAddress("grpc://h:65535", "grpc://h:65535");
 
-    try expectProblem("grpc+tls://127.0.0.1:50051", .tls);
+    try expectAddress("grpc+tls://127.0.0.1:50051", "grpc+tls://127.0.0.1:50051");
+    try expectAddress("GRPC+TLS://localhost", "grpc+tls://localhost:50051");
+    try expectAddress("grpc+tls://[::1]:7000", "grpc+tls://[::1]:7000");
+    try expectAddress("grpc+tls://db.example", "grpc+tls://db.example:50051");
+    try testing.expect(Address.parse("grpc+tls://h:1").ok.tls);
+    try testing.expect(!Address.parse("h:1").ok.tls);
+    try expectProblem("grpc+tls://", .no_host);
+    try expectProblem("grpc+tls://h:1/db", .trailing);
     try expectProblem("http://127.0.0.1:50051", .scheme);
     try expectProblem("grpc://", .no_host);
     try expectProblem(":50051", .no_host);
@@ -426,8 +524,8 @@ test "addresses of --connect (design D9 of cli-client-mode)" {
 
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try Address.Problem.tls.describe(&w, "grpc+tls://h:1");
-    try testing.expect(std.mem.indexOf(u8, w.buffered(), "TLS") != null);
+    try Address.Problem.scheme.describe(&w, "http://h:1");
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "grpc+tls://") != null);
 }
 
 test "status names, also of codes the enum does not name" {

@@ -19,10 +19,10 @@ const server = @import("../server.zig");
 pub const usage =
     \\usage: scratchdb [-c <sql>] [--format table|csv|json] [--data-dir <dir>]
     \\                 [--config <file>]
-    \\       scratchdb --connect <uri> [--password <pw>] [-c <sql>]
-    \\                 [--format table|csv|json]
+    \\       scratchdb --connect <uri> [--password <pw>] [--tls-ca <file>]
+    \\                 [-c <sql>] [--format table|csv|json]
     \\       scratchdb serve [--listen <list>] [--memory | --data-dir <dir>]
-    \\                 [--config <file>]
+    \\                 [--config <file>] [--tls-cert <file> --tls-key <file>]
     \\
     \\Runs SQL given with -c, or read from stdin, and prints each result.
     \\Without -c and with stdin a terminal, an interactive shell starts.
@@ -36,8 +36,11 @@ pub const usage =
     \\                    default: $SCRATCHDB_CONFIG, else
     \\                    <data-dir>/scratchdb.toml if it exists
     \\  --connect <uri>   run the SQL on a running scratchdb serve instead,
-    \\                    e.g. grpc://127.0.0.1:50051 (the address serve
-    \\                    prints); host:port alone works too
+    \\                    e.g. grpc://127.0.0.1:50051 or grpc+tls://... (the
+    \\                    address serve prints); host:port alone works too
+    \\  --tls-ca <file>   with grpc+tls://, trust the PEM certificates in
+    \\                    <file>; default: $SCRATCHDB_TLS_CA, else the
+    \\                    system's trusted roots
     \\  --password <pw>   the password of the user scratchdb on that server;
     \\                    default: $SCRATCHDB_PASSWORD, else asked for
     \\                    when stdin is a terminal
@@ -51,10 +54,26 @@ pub const usage =
     \\                    flight=127.0.0.1:50051; default: $SCRATCHDB_LISTEN,
     \\                    else listen in the config file, else flight=50051
     \\  --memory          hold the database in memory only
+    \\  --tls-cert <file> speak TLS with the PEM certificate chain in <file>;
+    \\                    default: $SCRATCHDB_TLS_CERT, else tls_cert in the
+    \\                    config file, else no TLS
+    \\  --tls-key <file>  the private key of that certificate (PKCS #8 or
+    \\                    SEC 1 PEM); default: $SCRATCHDB_TLS_KEY, else
+    \\                    tls_key in the config file
     \\The password of the user scratchdb is $SCRATCHDB_PASSWORD, else one
     \\generated at start and printed to stderr.
     \\
 ;
+
+/// The name of an option only `serve` takes, if `arg` is one.
+fn serveOnly(arg: []const u8) ?[]const u8 {
+    for ([_][]const u8{ "--listen", "--tls-cert", "--tls-key" }) |name| {
+        if (std.mem.eql(u8, arg, name)) return name;
+        if (std.mem.startsWith(u8, arg, name) and arg.len > name.len and arg[name.len] == '=') return name;
+    }
+    if (std.mem.eql(u8, arg, "--memory")) return "--memory";
+    return null;
+}
 
 pub const Io = struct {
     /// File access for the database (Parquet files in `FROM`).
@@ -76,6 +95,12 @@ pub const Io = struct {
     /// counts as unset.
     password: ?[]const u8 = null,
     listen: ?[]const u8 = null,
+    /// `SCRATCHDB_TLS_CERT` and `SCRATCHDB_TLS_KEY` for `serve`, and
+    /// `SCRATCHDB_TLS_CA` for `--connect` (change tls-serve); empty counts
+    /// as unset.
+    tls_cert: ?[]const u8 = null,
+    tls_key: ?[]const u8 = null,
+    tls_ca: ?[]const u8 = null,
     /// For in-process tests of `serve`: how they stop it and learn its
     /// port. Null: signal handlers stop it.
     control: ?*serve.Control = null,
@@ -105,6 +130,7 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
     var start: Start = .{};
     var connect: ?[]const u8 = null;
     var password: ?[]const u8 = null;
+    var tls_ca: ?[]const u8 = null;
     // Named on the command line (not by a variable): refused with --connect.
     var local_option: ?[]const u8 = null;
     if (io.data_dir) |dir| if (dir.len > 0) {
@@ -156,6 +182,14 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
             start.config = value;
             start.config_origin = .command_line;
             local_option = "--config";
+        } else if (std.mem.eql(u8, arg, "--tls-ca") or std.mem.startsWith(u8, arg, "--tls-ca=")) {
+            const value = if (std.mem.startsWith(u8, arg, "--tls-ca=")) arg["--tls-ca=".len..] else blk: {
+                i += 1;
+                if (i == args.len) return usageError(io, "option --tls-ca needs a value: a PEM file of trusted certificates", .{});
+                break :blk args[i];
+            };
+            if (value.len == 0) return usageError(io, "option --tls-ca needs a value: a PEM file of trusted certificates", .{});
+            tls_ca = value;
         } else if (std.mem.eql(u8, arg, "--connect") or std.mem.startsWith(u8, arg, "--connect=")) {
             const value = if (std.mem.startsWith(u8, arg, "--connect=")) arg["--connect=".len..] else blk: {
                 i += 1;
@@ -172,8 +206,7 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
             };
             if (value.len == 0) return usageError(io, "option --password needs a value", .{});
             password = value;
-        } else if (std.mem.eql(u8, arg, "--listen") or std.mem.startsWith(u8, arg, "--listen=") or std.mem.eql(u8, arg, "--memory")) {
-            const name = if (std.mem.startsWith(u8, arg, "--listen")) "--listen" else "--memory";
+        } else if (serveOnly(arg)) |name| {
             return usageError(io, "option {s} needs the subcommand serve first: scratchdb serve {s} ...", .{ name, name });
         } else if (std.mem.eql(u8, arg, "serve")) {
             return usageError(io, "serve must be the first argument: scratchdb serve [options]", .{});
@@ -184,8 +217,9 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
 
     if (connect) |uri| {
         if (local_option) |name| return usageError(io, "option {s} cannot be used with --connect: the server opens its own database", .{name});
-        return runClient(gpa, uri, password, command, format, io);
+        return runClient(gpa, uri, password, tls_ca, command, format, io);
     }
+    if (tls_ca != null) return usageError(io, "option --tls-ca needs --connect grpc+tls://<host>:<port>: it is the trusted roots of a server's certificate", .{});
     if (password != null) return usageError(io, "option --password needs --connect <uri>: it is the password of a server", .{});
 
     var db = session.Database.init(gpa, io.system, io.database);
@@ -213,7 +247,7 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
 
 /// Client mode (cli-shell spec, "Client mode" and "Password in client
 /// mode"): `-c`, stdin or the shell run on the server at `uri`.
-fn runClient(gpa: std.mem.Allocator, uri: []const u8, option_password: ?[]const u8, command: ?[]const u8, format: output.Format, io: Io) !u8 {
+fn runClient(gpa: std.mem.Allocator, uri: []const u8, option_password: ?[]const u8, option_ca: ?[]const u8, command: ?[]const u8, format: output.Format, io: Io) !u8 {
     const address = switch (server.client.Address.parse(uri)) {
         .ok => |a| a,
         .problem => |p| {
@@ -224,6 +258,10 @@ fn runClient(gpa: std.mem.Allocator, uri: []const u8, option_password: ?[]const 
             return 2;
         },
     };
+    if (option_ca != null and !address.tls) return usageError(io, "option --tls-ca needs a grpc+tls:// address: '{s}' does not use TLS", .{uri});
+    // The variable counts only for TLS (and empty as unset).
+    const env_ca: ?[]const u8 = if (io.tls_ca) |p| (if (p.len > 0) p else null) else null;
+    const ca: ?[]const u8 = if (address.tls) option_ca orelse env_ca else null;
     const env_password: ?[]const u8 = if (io.password) |p| (if (p.len > 0) p else null) else null;
     const password = option_password orelse env_password orelse blk: {
         const secret = io.secret orelse return usageError(io, "--connect needs the server's password: give --password <pw> or set SCRATCHDB_PASSWORD", .{});
@@ -232,7 +270,7 @@ fn runClient(gpa: std.mem.Allocator, uri: []const u8, option_password: ?[]const 
         const line = (try secret.read(prompt)) orelse return usageError(io, "--connect needs the server's password: give --password <pw> or set SCRATCHDB_PASSWORD", .{});
         break :blk line;
     };
-    var client = switch (try server.Client.connect(gpa, io.system, address, password, io.database.zoneinfo_dir)) {
+    var client = switch (try server.Client.connect(gpa, io.system, address, password, io.database.zoneinfo_dir, ca)) {
         .client => |c| c,
         .failure => |failure| {
             var f = failure;
@@ -769,7 +807,7 @@ test "help names serve and its options" {
         var c = try runCaptured(args, "");
         defer c.deinit();
         try testing.expectEqual(0, c.code);
-        for ([_][]const u8{ "serve", "--listen", "--memory", "SCRATCHDB_PASSWORD", "SCRATCHDB_DATA_DIR", "interactive", "--connect", "--password" }) |word| try testing.expect(contains(c.stdout.written(), word));
+        for ([_][]const u8{ "serve", "--listen", "--memory", "SCRATCHDB_PASSWORD", "SCRATCHDB_DATA_DIR", "interactive", "--connect", "--password", "--tls-cert", "--tls-key", "SCRATCHDB_TLS_CERT", "--tls-ca", "SCRATCHDB_TLS_CA", "grpc+tls://" }) |word| try testing.expect(contains(c.stdout.written(), word));
     }
 }
 
@@ -779,6 +817,8 @@ test "serve: usage errors" {
     try expectServeError(&.{ "serve", "--memory", "--format", "csv" }, 2, &.{ "--format", "usage:" });
     try expectServeError(&.{ "--listen", "flight=6000", "-c", "SELECT 1" }, 2, &.{ "--listen", "usage:" });
     try expectServeError(&.{ "--memory", "-c", "SELECT 1" }, 2, &.{ "--memory", "usage:" });
+    try expectServeError(&.{ "--tls-cert", "c.pem", "-c", "SELECT 1" }, 2, &.{ "--tls-cert", "usage:" });
+    try expectServeError(&.{ "--tls-key=k.pem", "-c", "SELECT 1" }, 2, &.{ "--tls-key", "usage:" });
     try expectServeError(&.{ "serve", "--memory", "now" }, 2, &.{ "now", "usage:" });
     try expectServeError(&.{"serve"}, 2, &.{ "--data-dir", "--memory" });
     // The listener list.
@@ -814,12 +854,33 @@ const Remote = struct {
     uri_buf: [64]u8 = undefined,
     uri: []const u8 = "",
 
+    /// With TLS: the pair the server speaks it with.
+    pair: ?server.tls.Pair = null,
+
     fn start(r: *Remote) !void {
+        return r.startWith(null);
+    }
+
+    /// A server speaking TLS with `testdata/tls/<name>.pem` and `.key`.
+    fn startTls(r: *Remote, name: []const u8) !void {
+        return r.startWith(name);
+    }
+
+    fn startWith(r: *Remote, tls_name: ?[]const u8) !void {
         r.* = .{ .db = session.Database.init(testing.allocator, testing.io, .{}), .server = undefined, .task = undefined };
         errdefer r.db.deinit();
-        r.server = try server.Server.init(testing.allocator, testing.io, &r.db, "pw", 0);
+        if (tls_name) |name| {
+            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena_state.deinit();
+            const a = arena_state.allocator();
+            var d: types.Diagnostic = .{ .arena = a };
+            r.pair = try server.tls.load(testing.allocator, testing.io, try std.fmt.allocPrint(a, "testdata/tls/{s}.pem", .{name}), try std.fmt.allocPrint(a, "testdata/tls/{s}.key", .{name}), &d);
+        }
+        errdefer if (r.pair) |*p| p.deinit(testing.allocator);
+        r.server = try server.Server.init(testing.allocator, testing.io, &r.db, "pw", 0, if (r.pair) |*p| p else null);
         r.task = try testing.io.concurrent(server.Server.run, .{&r.server});
-        r.uri = try std.fmt.bufPrint(&r.uri_buf, "grpc://127.0.0.1:{d}", .{r.server.port});
+        const scheme = if (tls_name != null) "grpc+tls" else "grpc";
+        r.uri = try std.fmt.bufPrint(&r.uri_buf, "{s}://127.0.0.1:{d}", .{ scheme, r.server.port });
     }
 
     /// Stops the server; `deinit` frees it.
@@ -834,6 +895,7 @@ const Remote = struct {
         r.stop();
         r.server.deinit();
         r.db.deinit();
+        if (r.pair) |*p| p.deinit(testing.allocator);
     }
 };
 
@@ -843,13 +905,14 @@ const ClientEnv = struct {
     data_dir: ?[]const u8 = null,
     secret: ?shell.SecretSource = null,
     lines: ?shell.LineSource = null,
+    tls_ca: ?[]const u8 = null,
 };
 
 fn runClientCaptured(args: []const []const u8, env: ClientEnv) !Captured {
     var c: Captured = .{ .code = 0, .stdout = .init(testing.allocator), .stderr = .init(testing.allocator) };
     errdefer c.deinit();
     var in: std.Io.Reader = .fixed(env.stdin);
-    c.code = try run(testing.allocator, args, .{ .system = testing.io, .stdin = &in, .stdout = &c.stdout.writer, .stderr = &c.stderr.writer, .password = env.password, .data_dir = env.data_dir, .secret = env.secret, .lines = env.lines });
+    c.code = try run(testing.allocator, args, .{ .system = testing.io, .stdin = &in, .stdout = &c.stdout.writer, .stderr = &c.stderr.writer, .password = env.password, .data_dir = env.data_dir, .secret = env.secret, .lines = env.lines, .tls_ca = env.tls_ca });
     return c;
 }
 
@@ -1017,7 +1080,9 @@ test "client mode: usage errors" {
     const cases = [_]struct { args: []const []const u8, word: []const u8 }{
         .{ .args = &.{"--connect"}, .word = "--connect" },
         .{ .args = &.{ "--connect", "" }, .word = "--connect" },
-        .{ .args = &.{ "--connect", "grpc+tls://127.0.0.1:50051", "-c", "SELECT 1" }, .word = "TLS" },
+        .{ .args = &.{ "--tls-ca", "ca.pem", "-c", "SELECT 1" }, .word = "--tls-ca" },
+        .{ .args = &.{ "--connect", "grpc://127.0.0.1:50051", "--tls-ca", "ca.pem", "-c", "SELECT 1" }, .word = "--tls-ca" },
+        .{ .args = &.{ "--connect", "grpc+tls://127.0.0.1:50051", "--tls-ca=", "-c", "SELECT 1" }, .word = "--tls-ca" },
         .{ .args = &.{ "--connect", "http://127.0.0.1:50051", "-c", "SELECT 1" }, .word = "http://" },
         .{ .args = &.{ "--connect", "grpc://127.0.0.1:70000", "-c", "SELECT 1" }, .word = "70000" },
         .{ .args = &.{ "--connect", "grpc://", "-c", "SELECT 1" }, .word = "'grpc://'" },
@@ -1108,5 +1173,96 @@ test "client mode: where the password comes from" {
         defer c.deinit();
         try expectOutput(&c, 0, "mem\ntrue\n");
         try testing.expect(!t.exists("other"));
+    }
+}
+
+// Client mode over TLS (cli-shell spec, "Client mode"; change tls-serve).
+
+const test_ca = "testdata/tls/ca.pem";
+
+test "client mode over TLS: a query, localhost, roots from the variable, the shell" {
+    var r: Remote = undefined;
+    try r.startTls("server-ec");
+    defer r.deinit();
+    try expectRemote(&r, &.{ "--tls-ca", test_ca, "-c", "SELECT 1 AS a", "--format", "csv" }, 0, "a\n1\n");
+    {
+        var buf: [64]u8 = undefined;
+        const local = try std.fmt.bufPrint(&buf, "grpc+tls://localhost:{d}", .{r.server.port});
+        var c = try runClientCaptured(&.{ "--connect", local, "--tls-ca=" ++ test_ca, "--password", "pw", "-c", "SELECT 1 AS a", "--format", "csv" }, .{});
+        defer c.deinit();
+        try expectOutput(&c, 0, "a\n1\n");
+    }
+    {
+        var c = try runClientCaptured(&.{ "--connect", r.uri, "--password", "pw", "-c", "SELECT 1 AS a", "--format", "csv" }, .{ .tls_ca = test_ca });
+        defer c.deinit();
+        try expectOutput(&c, 0, "a\n1\n");
+    }
+    // The shell's first line.
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err.deinit();
+    var in: std.Io.Reader = .fixed("");
+    var lines: StoppingLines = .{ .reads = &.{.{ .line = ".quit" }}, .out = &out.writer, .remote = &r, .stop_at = 99 };
+    const code = try run(testing.allocator, &.{ "--connect", r.uri, "--tls-ca", test_ca, "--password", "pw" }, .{ .system = testing.io, .stdin = &in, .stdout = &out.writer, .stderr = &err.writer, .lines = lines.source() });
+    try testing.expectEqual(0, code);
+    const first = try std.fmt.allocPrint(testing.allocator, "scratchdb {s} (connected to {s})\n", .{ root.version, r.uri });
+    defer testing.allocator.free(first);
+    try testing.expect(std.mem.startsWith(u8, out.written(), first));
+}
+
+/// `--connect <uri> --password pw -c "SELECT 1"` and `extra`, failing
+/// with exit code 1 and every one of `words` on stderr, nothing on stdout.
+fn expectClientFailure(uri: []const u8, extra: []const []const u8, env: ClientEnv, words: []const []const u8) !void {
+    var all: std.ArrayList([]const u8) = .empty;
+    defer all.deinit(testing.allocator);
+    try all.appendSlice(testing.allocator, &.{ "--connect", uri, "--password", "pw", "-c", "SELECT 1" });
+    try all.appendSlice(testing.allocator, extra);
+    var c = try runClientCaptured(all.items, env);
+    defer c.deinit();
+    if (c.code != 1) std.debug.print("{any}: {s}\n", .{ all.items, c.stderr.written() });
+    try testing.expectEqual(1, c.code);
+    try expectContains(c.stderr.written(), words);
+    try testing.expectEqualStrings("", c.stdout.written());
+}
+
+test "client mode over TLS: certificates that are refused, files of roots" {
+    var r: Remote = undefined;
+    try r.startTls("server-ec");
+    defer r.deinit();
+    // The system's roots do not hold the test authority.
+    try expectClientFailure(r.uri, &.{}, .{}, &.{ "Error [io]:", r.uri, "certificate" });
+    // Files of roots that hold no certificate.
+    try expectClientFailure(r.uri, &.{ "--tls-ca", "/nonexistent/none.pem" }, .{}, &.{ "Error [io]:", "/nonexistent/none.pem" });
+    try expectClientFailure(r.uri, &.{ "--tls-ca", "testdata/tls/server-ec.key" }, .{}, &.{ "Error [io]:", "testdata/tls/server-ec.key" });
+    // The variable is ignored for grpc://; a grpc:// client of a TLS
+    // server fails as a connection.
+    var buf: [64]u8 = undefined;
+    const plain = try std.fmt.bufPrint(&buf, "grpc://127.0.0.1:{d}", .{r.server.port});
+    try expectClientFailure(plain, &.{}, .{ .tls_ca = test_ca }, &.{ "Error [io]:", plain });
+    // The server goes on.
+    try expectRemote(&r, &.{ "--tls-ca", test_ca, "-c", "SELECT 2 AS b", "--format", "csv" }, 0, "b\n2\n");
+}
+
+test "client mode over TLS: another host, expired, a plaintext server" {
+    {
+        var r: Remote = undefined;
+        try r.startTls("wronghost");
+        defer r.deinit();
+        try expectClientFailure(r.uri, &.{ "--tls-ca", test_ca }, .{}, &.{ "Error [io]:", "certificate" });
+    }
+    {
+        var r: Remote = undefined;
+        try r.startTls("expired");
+        defer r.deinit();
+        try expectClientFailure(r.uri, &.{ "--tls-ca", test_ca }, .{}, &.{ "Error [io]:", "certificate" });
+    }
+    {
+        var r: Remote = undefined;
+        try r.start();
+        defer r.deinit();
+        var buf: [64]u8 = undefined;
+        const secure = try std.fmt.bufPrint(&buf, "grpc+tls://127.0.0.1:{d}", .{r.server.port});
+        try expectClientFailure(secure, &.{ "--tls-ca", test_ca }, .{}, &.{ "Error [io]:", secure });
     }
 }

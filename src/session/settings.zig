@@ -37,9 +37,11 @@ pub const Setting = enum {
     temp_directory,
     threads,
     time_zone,
+    tls_cert,
+    tls_key,
 
     /// Every setting, ordered by name ignoring case (`SHOW ALL`).
-    pub const all = [_]Setting{ .checkpoint_threshold, .config_file, .data_dir, .flight_port, .listen, .max_temp_directory_size, .memory_limit, .temp_directory, .threads, .time_zone };
+    pub const all = [_]Setting{ .checkpoint_threshold, .config_file, .data_dir, .flight_port, .listen, .max_temp_directory_size, .memory_limit, .temp_directory, .threads, .time_zone, .tls_cert, .tls_key };
 
     /// The name `SHOW` and messages use.
     pub fn name(s: Setting) []const u8 {
@@ -54,6 +56,8 @@ pub const Setting = enum {
             .memory_limit => "memory_limit",
             .temp_directory => "temp_directory",
             .threads => "threads",
+            .tls_cert => "tls_cert",
+            .tls_key => "tls_key",
         };
     }
 
@@ -65,7 +69,7 @@ pub const Setting = enum {
     pub fn scope(s: Setting) Scope {
         return switch (s) {
             .time_zone, .threads => .session,
-            .data_dir, .config_file, .flight_port, .listen => .bootstrap,
+            .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key => .bootstrap,
             .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => .global,
         };
     }
@@ -82,6 +86,8 @@ pub const Setting = enum {
             .temp_directory => "The directory of temporary files, written when a query spills; '' turns spilling off",
             .max_temp_directory_size => "The most bytes the temporary files of all statements hold together: a size, or a percentage of the disk space available to them",
             .threads => "The most threads one query uses (parallel execution)",
+            .tls_cert => "The certificate file scratchdb serve speaks TLS with, or NULL without TLS or without a server (--tls-cert)",
+            .tls_key => "The private key file scratchdb serve speaks TLS with, or NULL without TLS or without a server (--tls-key)",
         };
     }
 
@@ -91,6 +97,8 @@ pub const Setting = enum {
             .data_dir => "--data-dir",
             .config_file => "--config",
             .flight_port, .listen => "--listen",
+            .tls_cert => "--tls-cert",
+            .tls_key => "--tls-key",
             else => "",
         };
     }
@@ -159,7 +167,7 @@ pub const Globals = struct {
             .temp_directory => g.temp_directory = if (v) |x| x.path else null,
             .max_temp_directory_size => g.max_temp_directory_size = if (v) |x| x.cap else null,
             .threads => g.threads = if (v) |x| x.threads else null,
-            .data_dir, .config_file, .flight_port, .listen => {},
+            .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key => {},
         }
     }
 
@@ -171,7 +179,7 @@ pub const Globals = struct {
             .temp_directory => g.temp_directory != null,
             .max_temp_directory_size => g.max_temp_directory_size != null,
             .threads => g.threads != null,
-            .data_dir, .config_file, .flight_port, .listen => false,
+            .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key => false,
         };
     }
 };
@@ -248,6 +256,12 @@ pub const Serving = struct {
     flight_port: ?u16,
     /// Where the list came from (`default` without one).
     source: Source,
+    /// The absolute paths of the certificate and key of TLS, and where
+    /// each came from; null without TLS (change tls-serve).
+    tls_cert: ?[]const u8 = null,
+    tls_cert_source: Source = .default,
+    tls_key: ?[]const u8 = null,
+    tls_key_source: Source = .default,
 };
 
 /// Everything a setting's value depends on, for one session.
@@ -305,6 +319,8 @@ pub const View = struct {
             .config_file => if (v.config_file) |path| try a.dupe(u8, path) else null,
             .flight_port => if (v.serving) |sv| (if (sv.flight_port) |port| try std.fmt.allocPrint(a, "{d}", .{port}) else null) else null,
             .listen => if (v.serving) |sv| try a.dupe(u8, sv.listen) else null,
+            .tls_cert => if (v.serving) |sv| (if (sv.tls_cert) |p| try a.dupe(u8, p) else null) else null,
+            .tls_key => if (v.serving) |sv| (if (sv.tls_key) |p| try a.dupe(u8, p) else null) else null,
             .checkpoint_threshold => try formatSize(a, v.checkpointThreshold()),
             .memory_limit => try formatSize(a, v.memoryLimit()),
             .temp_directory => try a.dupe(u8, try v.tempDirectory(a)),
@@ -327,6 +343,8 @@ pub const View = struct {
             .data_dir => if (v.data_dir == null) .default else v.data_dir_source,
             .config_file => if (v.config_file == null) .default else v.config_source,
             .flight_port, .listen => if (v.serving) |sv| sv.source else .default,
+            .tls_cert => if (v.serving) |sv| (if (sv.tls_cert != null) sv.tls_cert_source else .default) else .default,
+            .tls_key => if (v.serving) |sv| (if (sv.tls_key != null) sv.tls_key_source else .default) else .default,
             .time_zone => if (v.own.time_zone != null) .set else v.globalSource(s),
             .threads => if (v.own.threads != null) .set else v.globalSource(s),
             .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => v.globalSource(s),
@@ -376,7 +394,7 @@ pub fn set(a: std.mem.Allocator, p: Parsing, own: *Settings, statement: ast.Set,
     switch (s) {
         .time_zone => own.time_zone = if (v) |x| x.zone else null,
         .threads => own.threads = if (v) |x| x.threads else null,
-        .data_dir, .config_file, .flight_port, .listen, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
+        .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
 }
@@ -393,7 +411,7 @@ pub fn reset(own: *Settings, statement: ast.SettingName, d: *Diagnostic) error{ 
     switch (s) {
         .time_zone => own.time_zone = null,
         .threads => own.threads = null,
-        .data_dir, .config_file, .flight_port, .listen, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
+        .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
 }
@@ -428,7 +446,7 @@ pub fn parseText(p: Parsing, s: Setting, text: []const u8, d: *Diagnostic) error
         .temp_directory => .{ .path = try parsePath(p, text, d) },
         .max_temp_directory_size => .{ .cap = try parseTempCap(text, d) },
         .threads => .{ .threads = try parseThreads(text, d) },
-        .data_dir, .config_file, .flight_port, .listen => readOnly(s, d),
+        .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key => readOnly(s, d),
     };
 }
 

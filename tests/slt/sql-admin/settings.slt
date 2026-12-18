@@ -115,6 +115,8 @@ memory_limit 1.0 GiB SET GLOBAL
 temp_directory /var/tmp/spill SET GLOBAL
 threads 4 SET
 TimeZone Asia/Tokyo SET
+tls_cert NULL default
+tls_key NULL default
 
 statement ok
 RESET TimeZone
@@ -139,6 +141,8 @@ flight_port NULL bootstrap default
 listen NULL bootstrap default
 max_temp_directory_size 90% of available disk space global default
 TimeZone UTC session default
+tls_cert NULL bootstrap default
+tls_key NULL bootstrap default
 
 query T
 SELECT source_file FROM information_schema.settings GROUP BY source_file

@@ -2,7 +2,9 @@
 //! options after `serve`, the data directory rule (`--memory` or a data
 //! directory), the listener list (`--listen`, else `SCRATCHDB_LISTEN`, else
 //! the config key `listen`), the password (`SCRATCHDB_PASSWORD`, else
-//! generated), the two startup lines, and a stop on SIGINT or SIGTERM.
+//! generated), TLS (`--tls-cert`/`--tls-key`, else `SCRATCHDB_TLS_CERT`/
+//! `SCRATCHDB_TLS_KEY`, else the config keys; change tls-serve), the
+//! startup lines, and a stop on SIGINT or SIGTERM.
 //!
 //! Signal handlers only set an atomic flag (async-signal-safe); a watcher
 //! task polls it and calls `Server.stop`. In-process tests pass their own
@@ -62,6 +64,19 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: run_mod.Io) !u8
         listen_text = text;
         listen_source = .environment;
     };
+    // TLS: each of certificate and key from the highest source that has it.
+    var tls_cert: ?[]const u8 = null;
+    var tls_cert_source: session.settings.Source = .default;
+    var tls_key: ?[]const u8 = null;
+    var tls_key_source: session.settings.Source = .default;
+    if (io.tls_cert) |p| if (p.len > 0) {
+        tls_cert = p;
+        tls_cert_source = .environment;
+    };
+    if (io.tls_key) |p| if (p.len > 0) {
+        tls_key = p;
+        tls_key_source = .environment;
+    };
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -74,6 +89,16 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: run_mod.Io) !u8
         } else if (optionValue(args, &i, "--listen")) |value| {
             listen_text = value orelse return usageError(io, "option --listen needs a value", .{});
             listen_source = .command_line;
+        } else if (optionValue(args, &i, "--tls-cert")) |value| {
+            const path = value orelse return usageError(io, "option --tls-cert needs a value", .{});
+            if (path.len == 0) return usageError(io, "option --tls-cert needs a value", .{});
+            tls_cert = path;
+            tls_cert_source = .command_line;
+        } else if (optionValue(args, &i, "--tls-key")) |value| {
+            const path = value orelse return usageError(io, "option --tls-key needs a value", .{});
+            if (path.len == 0) return usageError(io, "option --tls-key needs a value", .{});
+            tls_key = path;
+            tls_key_source = .command_line;
         } else if (optionValue(args, &i, "--data-dir")) |value| {
             const dir = value orelse return usageError(io, "option --data-dir needs a value", .{});
             if (dir.len == 0) return usageError(io, "option --data-dir needs a value", .{});
@@ -129,6 +154,36 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: run_mod.Io) !u8
     // `parse` refuses a list with every protocol off.
     const port = chosen.flight orelse return usageError(io, "at least one protocol must listen", .{});
 
+    // TLS: both or neither (design D5 of tls-serve), then the files.
+    if (tls_cert == null) if (db.config_tls_cert) |p| {
+        tls_cert = p;
+        tls_cert_source = .config_file;
+    };
+    if (tls_key == null) if (db.config_tls_key) |p| {
+        tls_key = p;
+        tls_key_source = .config_file;
+    };
+    if ((tls_cert == null) != (tls_key == null)) {
+        const given = if (tls_cert != null) "a certificate" else "a key";
+        return usageError(io, "TLS needs both --tls-cert and --tls-key (or SCRATCHDB_TLS_CERT and SCRATCHDB_TLS_KEY, or tls_cert and tls_key in the config file); only {s} was given", .{given});
+    }
+    var pair: ?server_mod.tls.Pair = null;
+    defer if (pair) |*p| p.deinit(gpa);
+    var serving_tls: ?session.Database.ServingTls = null;
+    if (tls_cert) |cert| {
+        const key = tls_key.?;
+        pair = server_mod.tls.load(gpa, io.system, cert, key, &d) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Sql => return failure(io, &d),
+        };
+        serving_tls = .{
+            .cert = try absolute(arena, io.system, cert),
+            .cert_source = tls_cert_source,
+            .key = try absolute(arena, io.system, key),
+            .key_source = tls_key_source,
+        };
+    }
+
     var password_buf: [24]u8 = undefined;
     const from_env = if (io.password) |p| p.len > 0 else false;
     const password: []const u8 = if (from_env) io.password.? else blk: {
@@ -139,23 +194,30 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: run_mod.Io) !u8
         break :blk &password_buf;
     };
 
-    var server = server_mod.Server.init(gpa, io.system, &db, password, port) catch |err| {
+    var server = server_mod.Server.init(gpa, io.system, &db, password, port, if (pair) |*p| p else null) catch |err| {
         try io.stderr.print("Error [io]: cannot listen on 127.0.0.1:{d}: {s}; choose another port with --listen\n", .{ port, @errorName(err) });
         return 1;
     };
     defer server.deinit();
-    try db.startServing(chosen, listen_source, server.port);
+    try db.startServing(chosen, listen_source, server.port, serving_tls);
 
     // Handlers before the announcement (AGENTS.md, "Client protocol notes").
     const control = io.control orelse blk: {
         installSignalHandlers();
         break :blk &signal_control;
     };
-    try io.stderr.print("listening on 127.0.0.1:{d} (Arrow Flight SQL)\n", .{server.port});
+    if (pair) |*p| {
+        var buf: [160]u8 = undefined;
+        const now = std.Io.Clock.real.now(io.system).toSeconds();
+        if (p.warning(now, &buf)) |line| try io.stderr.print("{s}\n", .{line});
+    }
+    const over_tls = if (pair != null) " over TLS" else "";
+    const scheme = if (pair != null) "grpc+tls" else "grpc";
+    try io.stderr.print("listening on 127.0.0.1:{d} (Arrow Flight SQL{s})\n", .{ server.port, over_tls });
     if (from_env) {
-        try io.stderr.print("connect: grpc://127.0.0.1:{d} (user scratchdb, password from SCRATCHDB_PASSWORD)\n", .{server.port});
+        try io.stderr.print("connect: {s}://127.0.0.1:{d} (user scratchdb, password from SCRATCHDB_PASSWORD)\n", .{ scheme, server.port });
     } else {
-        try io.stderr.print("connect: grpc://127.0.0.1:{d} (user scratchdb, password {s})\n", .{ server.port, password });
+        try io.stderr.print("connect: {s}://127.0.0.1:{d} (user scratchdb, password {s})\n", .{ scheme, server.port, password });
     }
     try io.stderr.flush();
     control.port.store(server.port, .release);
@@ -209,6 +271,16 @@ fn open(a: std.mem.Allocator, db: *session.Database, start: run_mod.Start, memor
     } else if (!memory) return error.NoDatabase;
 }
 
+/// The absolute path of an existing file, as the settings show it.
+fn absolute(a: std.mem.Allocator, io: std.Io, path: []const u8) error{OutOfMemory}![]const u8 {
+    if (std.fs.path.isAbsolute(path)) return a.dupe(u8, path);
+    return std.Io.Dir.cwd().realPathFileAlloc(io, path, a) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // It was just read; keep it as given if it cannot be resolved.
+        else => a.dupe(u8, path),
+    };
+}
+
 fn usageError(io: run_mod.Io, comptime fmt: []const u8, args: anytype) !u8 {
     try io.stderr.print("scratchdb serve: " ++ fmt ++ "\n\n", args);
     try io.stderr.writeAll(run_mod.usage);
@@ -241,15 +313,17 @@ const Served = struct {
     in: std.Io.Reader = .fixed(""),
     task: std.Io.Future(anyerror!u8) = undefined,
 
-    fn start(s: *Served, args: []const []const u8, env: struct { data_dir: ?[]const u8 = null, password: ?[]const u8 = null }) !void {
+    const Env = struct { data_dir: ?[]const u8 = null, password: ?[]const u8 = null, tls_cert: ?[]const u8 = null, tls_key: ?[]const u8 = null };
+
+    fn start(s: *Served, args: []const []const u8, env: Env) !void {
         s.* = .{ .stderr = .init(testing.allocator), .stdout = .init(testing.allocator) };
-        s.task = try testing.io.concurrent(runIt, .{ s, args, env.data_dir, env.password });
+        s.task = try testing.io.concurrent(runIt, .{ s, args, env });
         // Until the startup lines are out, or `run` ended early.
         while (s.control.port.load(.acquire) == 0) try std.Io.sleep(testing.io, .fromMilliseconds(5), .awake);
     }
 
-    fn runIt(s: *Served, args: []const []const u8, data_dir: ?[]const u8, password: ?[]const u8) anyerror!u8 {
-        const code = try run(testing.allocator, args, .{ .system = testing.io, .stdin = &s.in, .stdout = &s.stdout.writer, .stderr = &s.stderr.writer, .data_dir = data_dir, .password = password, .control = &s.control });
+    fn runIt(s: *Served, args: []const []const u8, env: Env) anyerror!u8 {
+        const code = try run(testing.allocator, args, .{ .system = testing.io, .stdin = &s.in, .stdout = &s.stdout.writer, .stderr = &s.stderr.writer, .data_dir = env.data_dir, .password = env.password, .tls_cert = env.tls_cert, .tls_key = env.tls_key, .control = &s.control });
         // `start` waits for a port; a failed start sets one too.
         if (s.control.port.load(.acquire) == 0) s.control.port.store(1, .release);
         return code;
@@ -408,4 +482,190 @@ test "the default port" {
     }
     try testing.expectEqual(@as(u8, 0), try s.stop());
     try client.contains(s.stderr.written(), "listening on 127.0.0.1:50051 (Arrow Flight SQL)");
+}
+
+// TLS (server spec, "TLS"; sql-admin spec, "Bootstrap settings"; change
+// tls-serve).
+
+const ec_cert = "testdata/tls/server-ec.pem";
+const ec_key = "testdata/tls/server-ec.key";
+
+/// `SELECT 1 AS a` over TLS, trusting `ca.pem`; the client is closed.
+fn queryTls(port: u16) !void {
+    var c: client.Client = undefined;
+    try c.connectTls(port, .{});
+    defer c.close();
+    _ = try c.handshake("Basic c2NyYXRjaGRiOnB3"); // scratchdb:pw
+    try testing.expectEqualStrings("1", try c.single("SELECT 1 AS a"));
+}
+
+/// A server that failed to start: `code`, every one of `words` on stderr,
+/// no `listening on` line.
+fn expectStartFailure(args: []const []const u8, env: Served.Env, code: u8, words: []const []const u8) !void {
+    var s: Served = undefined;
+    try s.start(args, env);
+    defer s.deinit();
+    const got = try s.task.await(testing.io);
+    const err = s.stderr.written();
+    if (got != code) std.debug.print("{any}: {s}\n", .{ args, err });
+    try testing.expectEqual(code, got);
+    for (words) |w| try client.contains(err, w);
+    try testing.expect(std.mem.indexOf(u8, err, "listening on") == null);
+}
+
+test "TLS: a TLS server, its lines and settings" {
+    var s: Served = undefined;
+    try s.start(&.{ "--memory", "--listen", "flight=0", "--tls-cert", ec_cert, "--tls-key=" ++ ec_key }, .{ .password = "pw" });
+    defer s.deinit();
+    {
+        var c: client.Client = undefined;
+        try c.connectTls(s.port(), .{});
+        defer c.close();
+        _ = try c.handshake("Basic c2NyYXRjaGRiOnB3");
+        try testing.expectEqualStrings("1", try c.single("SELECT 1 AS a"));
+        // sql-admin spec, "Paths of a TLS server": absolute, from the
+        // command line.
+        try testing.expectEqualStrings("true", try c.single("SELECT current_setting('tls_cert') LIKE '/%/testdata/tls/server-ec.pem' AS p"));
+        try testing.expectEqualStrings("true", try c.single("SELECT current_setting('tls_key') LIKE '/%/testdata/tls/server-ec.key' AS p"));
+        try testing.expectEqualStrings("command line", try c.single("SELECT source FROM information_schema.settings WHERE name = 'tls_cert'"));
+        const r = try c.query("SET tls_cert = 'x.pem'");
+        try client.contains(r.message, "--tls-cert");
+    }
+    try testing.expectEqual(@as(u8, 0), try s.stop());
+    const err = s.stderr.written();
+    const line = try std.fmt.allocPrint(testing.allocator, "listening on 127.0.0.1:{d} (Arrow Flight SQL over TLS)\nconnect: grpc+tls://127.0.0.1:{d} (user scratchdb, password from SCRATCHDB_PASSWORD)\n", .{ s.port(), s.port() });
+    defer testing.allocator.free(line);
+    try client.contains(err, line);
+    try testing.expect(std.mem.indexOf(u8, err, "warning:") == null);
+}
+
+test "TLS: a generated password in the grpc+tls hint" {
+    var s: Served = undefined;
+    try s.start(&.{ "--memory", "--listen", "flight=0" }, .{ .password = "", .tls_cert = ec_cert, .tls_key = ec_key });
+    defer s.deinit();
+    try testing.expectEqual(@as(u8, 0), try s.stop());
+    const err = s.stderr.written();
+    const hint = try std.fmt.allocPrint(testing.allocator, "connect: grpc+tls://127.0.0.1:{d} (user scratchdb, password ", .{s.port()});
+    defer testing.allocator.free(hint);
+    try client.contains(err, hint);
+}
+
+test "TLS: from the variables and the config file; the option wins" {
+    // The variables.
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--memory", "--listen", "flight=0" }, .{ .password = "pw", .tls_cert = ec_cert, .tls_key = ec_key });
+        defer s.deinit();
+        try queryTls(s.port());
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+        try client.contains(s.stderr.written(), "(Arrow Flight SQL over TLS)");
+    }
+    // The config file, paths relative to it.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const cwd = std.Io.Dir.cwd();
+    try cwd.copyFile(ec_cert, tmp.dir, "server-ec.pem", testing.io, .{});
+    try cwd.copyFile(ec_key, tmp.dir, "server-ec.key", testing.io, .{});
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "s.toml", .data = "listen = \"flight=0\"\ntls_cert = \"server-ec.pem\"\ntls_key = \"server-ec.key\"\n" });
+    var cbuf: [160]u8 = undefined;
+    const config = try std.fmt.bufPrint(&cbuf, "{s}/s.toml", .{dir});
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--memory", "--config", config }, .{ .password = "pw" });
+        defer s.deinit();
+        {
+            var c: client.Client = undefined;
+            try c.connectTls(s.port(), .{});
+            defer c.close();
+            _ = try c.handshake("Basic c2NyYXRjaGRiOnB3");
+            try testing.expectEqualStrings("config file", try c.single("SELECT source FROM information_schema.settings WHERE name = 'tls_key'"));
+            try testing.expectEqualStrings("true", try c.single("SELECT current_setting('tls_key') LIKE '/%/server-ec.key' AS p"));
+        }
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+        try client.contains(s.stderr.written(), "(Arrow Flight SQL over TLS)");
+    }
+    // The options win over variables naming files that do not exist.
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--memory", "--listen", "flight=0", "--tls-cert", ec_cert, "--tls-key", ec_key }, .{ .password = "pw", .tls_cert = "/nonexistent.pem", .tls_key = "/nonexistent.key" });
+        defer s.deinit();
+        try queryTls(s.port());
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+    }
+}
+
+test "TLS: plaintext with empty variables" {
+    var s: Served = undefined;
+    try s.start(&.{ "--memory", "--listen", "flight=0" }, .{ .password = "pw", .tls_cert = "", .tls_key = "" });
+    defer s.deinit();
+    {
+        var c: client.Client = undefined;
+        try c.connect(s.port());
+        defer c.close();
+        _ = try c.handshake("Basic c2NyYXRjaGRiOnB3");
+        try testing.expectEqualStrings("1", try c.single("SELECT 1 AS a"));
+        // sql-admin spec, "A plaintext server".
+        try testing.expectEqualStrings("true", try c.single("SELECT current_setting('tls_cert') IS NULL AND current_setting('tls_key') IS NULL AS n"));
+    }
+    try testing.expectEqual(@as(u8, 0), try s.stop());
+    const line = try std.fmt.allocPrint(testing.allocator, "listening on 127.0.0.1:{d} (Arrow Flight SQL)\nconnect: grpc://127.0.0.1:{d}", .{ s.port(), s.port() });
+    defer testing.allocator.free(line);
+    try client.contains(s.stderr.written(), line);
+}
+
+test "TLS: start failures" {
+    const mem = [_][]const u8{ "--memory", "--listen", "flight=0" };
+    const pw: Served.Env = .{ .password = "pw" };
+    // Only one of certificate and key.
+    try expectStartFailure(&(mem ++ [_][]const u8{ "--tls-cert", ec_cert }), pw, 2, &.{ "--tls-cert", "--tls-key" });
+    try expectStartFailure(&mem, .{ .password = "pw", .tls_key = ec_key }, 2, &.{ "--tls-cert", "--tls-key" });
+    try expectStartFailure(&(mem ++ [_][]const u8{"--tls-cert"}), pw, 2, &.{"--tls-cert"});
+    try expectStartFailure(&(mem ++ [_][]const u8{ "--tls-key=", "x" }), pw, 2, &.{"--tls-key"});
+    // Missing files.
+    try expectStartFailure(&(mem ++ [_][]const u8{ "--tls-cert", "/nonexistent/none.pem", "--tls-key", ec_key }), pw, 1, &.{ "Error [io]:", "/nonexistent/none.pem" });
+    try expectStartFailure(&(mem ++ [_][]const u8{ "--tls-cert", ec_cert, "--tls-key", "/nonexistent/none.key" }), pw, 1, &.{ "Error [io]:", "/nonexistent/none.key" });
+    // Files of the wrong kind.
+    const Case = struct { cert: []const u8, key: []const u8, words: []const []const u8 };
+    const cases = [_]Case{
+        .{ .cert = ec_key, .key = ec_key, .words = &.{ ec_key, "certificate" } },
+        .{ .cert = ec_cert, .key = ec_cert, .words = &.{ ec_cert, "key" } },
+        .{ .cert = ec_cert, .key = "testdata/tls/encrypted.key", .words = &.{ "testdata/tls/encrypted.key", "key" } },
+        .{ .cert = "testdata/tls/p521.pem", .key = "testdata/tls/p521.key", .words = &.{ "testdata/tls/p521.key", "key" } },
+        .{ .cert = "testdata/tls/long-chain.pem", .key = ec_key, .words = &.{ "testdata/tls/long-chain.pem", "certificate" } },
+        .{ .cert = "testdata/tls/server-rsa.pem", .key = "testdata/tls/server-rsa-pkcs1.key", .words = &.{ "testdata/tls/server-rsa-pkcs1.key", "key", "openssl pkcs8 -topk8 -nocrypt" } },
+        // A key of another certificate.
+        .{ .cert = ec_cert, .key = "testdata/tls/server-rsa.key", .words = &.{"does not match"} },
+        .{ .cert = ec_cert, .key = "testdata/tls/other-ec.key", .words = &.{"does not match"} },
+    };
+    for (cases) |case| {
+        try expectStartFailure(&(mem ++ [_][]const u8{ "--tls-cert", case.cert, "--tls-key", case.key }), pw, 1, &.{"Error [io]:"});
+        try expectStartFailure(&(mem ++ [_][]const u8{ "--tls-cert", case.cert, "--tls-key", case.key }), pw, 1, case.words);
+    }
+}
+
+test "TLS: an expired certificate starts with a warning" {
+    var s: Served = undefined;
+    try s.start(&.{ "--memory", "--listen", "flight=0", "--tls-cert", "testdata/tls/expired.pem", "--tls-key", "testdata/tls/expired.key" }, .{ .password = "pw" });
+    defer s.deinit();
+    try testing.expectEqual(@as(u8, 0), try s.stop());
+    const err = s.stderr.written();
+    const warn = std.mem.indexOf(u8, err, "warning:") orelse return error.TestUnexpectedResult;
+    const listening = std.mem.indexOf(u8, err, "(Arrow Flight SQL over TLS)") orelse return error.TestUnexpectedResult;
+    try testing.expect(warn < listening);
+    const line_end = std.mem.indexOfScalarPos(u8, err, warn, '\n').?;
+    try client.contains(err[warn..line_end], "certificate");
+    try client.contains(err[warn..line_end], "2001-01-01");
+}
+
+test "TLS: a config file fault" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "s.toml", .data = "listen = \"flight=0\"\ntls_cert = 7\n" });
+    var buf: [160]u8 = undefined;
+    const config = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/s.toml", .{tmp.sub_path});
+    var at_buf: [180]u8 = undefined;
+    const at = try std.fmt.bufPrint(&at_buf, "{s}:2:", .{config});
+    try expectStartFailure(&.{ "--memory", "--config", config }, .{ .password = "pw" }, 1, &.{ at, "tls_cert" });
 }

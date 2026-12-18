@@ -4,8 +4,9 @@
 //! (`sessions.zig`), the Flight SQL calls (`flight_sql.zig`,
 //! `sql_info.zig`, `metadata.zig`), parameter values from Arrow
 //! (`params.zig`), bulk ingest's Arrow arrays (`ingest.zig`), the client
-//! of the CLI's client mode (`client.zig`, change cli-client-mode), and
-//! here the listener, its connections and shutdown (design D2 and D10).
+//! of the CLI's client mode (`client.zig`, change cli-client-mode), TLS
+//! (`tls.zig`, change tls-serve), and here the listener, its connections
+//! and shutdown (design D2 and D10).
 //! Imports `session` and below, and `wire` for the protocols; `cli`
 //! imports it for `serve` and `--connect`.
 //!
@@ -14,6 +15,9 @@
 //! `calls`. `stop` (from a signal's watcher, or a test) closes the
 //! listener, sends `GOAWAY` everywhere, gives running calls up to a second,
 //! then shuts every socket down, which ends the connections' readers.
+//! With TLS, a connection's handshake runs on its own task before HTTP/2
+//! starts (design D2 of tls-serve); a connection is in `open` from its
+//! start, so `stop` also ends one still in its handshake.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -30,6 +34,7 @@ pub const metadata = @import("server/metadata.zig");
 pub const ingest = @import("server/ingest.zig");
 pub const client = @import("server/client.zig");
 pub const Client = client.Client;
+pub const tls = @import("server/tls.zig");
 
 /// How long `stop` waits for running calls.
 pub const grace_ns: u64 = std.time.ns_per_s;
@@ -47,12 +52,18 @@ pub const Server = struct {
     lock: Io.Mutex = .init,
     open: std.ArrayList(*Connection) = .empty,
     stopping: bool = false,
+    /// The certificate and key of TLS; null: plaintext.
+    tls_pair: ?*tls.Pair,
+    /// Tests: key updates after this many records the server sends.
+    test_max_encrypt_seq: ?u64 = null,
 
     pub const BindError = Io.net.IpAddress.ListenError;
 
-    /// Binds 127.0.0.1:`port` (0: a free port). The server must not move
-    /// once `run` starts (`service` points to `registry`).
-    pub fn init(gpa: Allocator, io: Io, db: *session.Database, password: []const u8, port: u16) BindError!Server {
+    /// Binds 127.0.0.1:`port` (0: a free port), speaking TLS with
+    /// `tls_pair` when it is given (the caller keeps it until `deinit`).
+    /// The server must not move once `run` starts (`service` points to
+    /// `registry`).
+    pub fn init(gpa: Allocator, io: Io, db: *session.Database, password: []const u8, port: u16, tls_pair: ?*tls.Pair) BindError!Server {
         const address: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
         const listener = try address.listen(io, .{ .reuse_address = true });
         return .{
@@ -63,6 +74,7 @@ pub const Server = struct {
             .service = undefined,
             .listener = listener,
             .port = listener.socket.address.getPort(),
+            .tls_pair = tls_pair,
         };
     }
 
@@ -132,7 +144,7 @@ pub const Server = struct {
     }
 
     fn goAway(c: *Connection, _: Io) void {
-        c.http.goAway(.no_error);
+        if (c.ready) c.http.goAway(.no_error);
     }
 
     fn shutdownSocket(c: *Connection, io: Io) void {
@@ -143,6 +155,7 @@ pub const Server = struct {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
         for (s.open.items) |c| {
+            if (!c.ready) continue;
             c.http.lock.lockUncancelable(s.io);
             const n = c.http.in_calls;
             c.http.lock.unlock(s.io);
@@ -153,13 +166,13 @@ pub const Server = struct {
 
     fn serveConnection(s: *Server, stream: Io.net.Stream) void {
         defer stream.close(s.io);
+        // The socket's buffers; with TLS they carry ciphertext, and the
+        // reader's holds a whole record (`tls.lib.input_buffer_len`).
         var read_buffer: [32 * 1024]u8 = undefined;
         var write_buffer: [32 * 1024]u8 = undefined;
         var reader = stream.reader(s.io, &read_buffer);
         var writer = stream.writer(s.io, &write_buffer);
         var c: Connection = .{ .server = s, .stream = stream, .http = undefined };
-        c.http = .init(s.gpa, s.io, &reader.interface, &writer.interface, .{}, .{ .ctx = &c, .request = Connection.onRequest, .early = Connection.early });
-        defer c.http.deinit();
         {
             s.lock.lockUncancelable(s.io);
             defer s.lock.unlock(s.io);
@@ -174,6 +187,37 @@ pub const Server = struct {
             };
             s.lock.unlock(s.io);
         }
+        var input: *Io.Reader = &reader.interface;
+        var output: *Io.Writer = &writer.interface;
+        // With TLS: the handshake, then HTTP/2 over the cleartext reader
+        // and writer (design D2 of tls-serve). A failed handshake closes
+        // the connection, quietly.
+        var secure: tls.lib.Connection = undefined;
+        var clear_read_buffer: [32 * 1024]u8 = undefined;
+        var clear_write_buffer: [32 * 1024]u8 = undefined;
+        var clear_reader: tls.lib.Connection.Reader = undefined;
+        var clear_writer: tls.lib.Connection.Writer = undefined;
+        if (s.tls_pair) |pair| {
+            secure = tls.accept(s.io, input, output, pair) catch return;
+            if (s.test_max_encrypt_seq) |m| secure.max_encrypt_seq = m;
+            clear_reader = secure.reader(&clear_read_buffer);
+            clear_writer = secure.writer(&clear_write_buffer);
+            input = &clear_reader.interface;
+            output = &clear_writer.interface;
+        }
+        defer if (s.tls_pair != null) secure.close() catch {};
+        c.http = .init(s.gpa, s.io, input, output, .{}, .{ .ctx = &c, .request = Connection.onRequest, .early = Connection.early });
+        defer c.http.deinit();
+        {
+            s.lock.lockUncancelable(s.io);
+            defer s.lock.unlock(s.io);
+            c.ready = true;
+        }
+        defer {
+            s.lock.lockUncancelable(s.io);
+            c.ready = false;
+            s.lock.unlock(s.io);
+        }
         c.http.serve() catch {};
         c.http.awaitCalls();
         c.calls.await(s.io) catch {};
@@ -185,6 +229,9 @@ const Connection = struct {
     stream: Io.net.Stream,
     http: http2.Connection,
     calls: Io.Group = .init,
+    /// `http` is set up (under the server's lock): `stop` sends `GOAWAY`
+    /// to ready connections only, and shuts every socket down.
+    ready: bool = false,
 
     fn early(_: *anyopaque, stream: *const http2.Stream) bool {
         return flight_sql.answersEarly(stream);
@@ -206,4 +253,5 @@ test {
     _ = ingest;
     _ = client;
     _ = @import("server/tests.zig");
+    _ = @import("server/tls.zig");
 }

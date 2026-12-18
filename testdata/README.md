@@ -238,3 +238,34 @@ decoders), embedded through `unit_fixtures` in `build.zig`:
 | `arrow/nested.arrows` | two batches (2 rows, 1 row) of `list<utf8>`, `fixed_size_list<int32>[2]`, `struct<k: int64, v: utf8>` and `map<utf8, int64>`, with NULL rows, NULL elements and empty lists |
 | `arrow/sql_info.arrows` | the shape of a `GetSqlInfo` result: `info_name: uint32` and the dense union Flight SQL fixes, holding a string, a bool and an `int32_bitmask` value |
 | `flight/flight_info.bin`, `descriptor.bin`, `ticket.bin`, `action.bin` | protobuf bytes of a `FlightInfo` (schema `id int64, name utf8`, a command descriptor, one endpoint with the ticket `t0000000000000001`, 2 records, -1 bytes), that `FlightDescriptor`, that `Ticket` and the `Action` `CloseSession`, as pyarrow's Flight serializes them |
+
+## `tls/`
+
+TLS test certificates and keys (change `tls-serve`, design D8) for the
+`server` spec's "TLS", the `cli-shell` spec's client mode over TLS and
+`zig build compat`. `scripts/certs.py` writes them (it needs `uv`; run by
+hand and commit the result, as new keys change every file):
+
+```sh
+uv run scripts/certs.py testdata/tls
+```
+
+These keys are public test material: never use them for anything else.
+Certificates are valid from 2026-01-01 to 2126-01-01 unless said otherwise;
+server certificates name DNS `localhost` and IP `127.0.0.1`.
+
+| File | What |
+|---|---|
+| `ca.pem`, `ca.key` | the test root `scratchdb test CA` (P-256) |
+| `intermediate.pem` | `scratchdb test intermediate` (P-256), issued by the root |
+| `server-ec.pem`, `server-ec.key` | a server pair, P-256, the key in SEC 1 form (`EC PRIVATE KEY`) |
+| `server-rsa.pem`, `server-rsa.key` | a server pair, RSA 2048, the key in PKCS #8 |
+| `server-rsa-pkcs1.key` | `server-rsa.key` in PKCS #1 form (`RSA PRIVATE KEY`), which `serve` refuses |
+| `server-ed25519.pem`, `server-ed25519.key` | a server pair, Ed25519 |
+| `server-chain.pem`, `server-chain.key` | a server certificate issued by the intermediate, followed by the intermediate |
+| `wronghost.pem`, `wronghost.key` | a server pair for DNS `db.example` only |
+| `expired.pem`, `expired.key` | a server pair valid from 2000-01-01 to 2001-01-01 |
+| `other-ec.key` | a P-256 key of no certificate |
+| `p521.pem`, `p521.key` | a P-521 server pair, which `serve` refuses |
+| `encrypted.key` | `server-ec.key` as encrypted PKCS #8 (password `scratchdb`) |
+| `long-chain.pem` | `server-ec.pem` followed by distinct CA certificates until the chain passes 16,000 bytes of DER |

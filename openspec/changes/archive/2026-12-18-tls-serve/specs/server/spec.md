@@ -13,9 +13,10 @@ config file's directory for a config file key.
 
 The certificate file SHALL hold one or more PEM `CERTIFICATE` blocks: the
 server's certificate first, then any intermediate certificates, all sent
-to clients. The key file SHALL hold one PEM private key: RSA (PKCS #1 or
-PKCS #8), ECDSA over P-256, P-384 or P-521 (SEC 1 or PKCS #8) or Ed25519
-(PKCS #8), unencrypted.
+to clients. The key file SHALL hold one PEM private key: RSA (PKCS #8,
+`BEGIN PRIVATE KEY`), ECDSA over P-256 or P-384 (SEC 1 or PKCS #8) or Ed25519
+(PKCS #8), unencrypted. The chain SHALL be at most 16,000 bytes of DER in
+all, so that it fits in one TLS record.
 
 With TLS, the listener SHALL accept only TLS 1.3 connections, SHALL offer
 the ALPN protocol `h2` and select it when the client offers it, and SHALL
@@ -31,11 +32,13 @@ followed by a message to stderr, closing the database, and exiting with
 code 1, without a `listening on` line:
 - a certificate or key file that does not exist or cannot be read (the
   message SHALL contain the path);
-- a certificate file without a PEM `CERTIFICATE` block, or whose first
-  certificate cannot be parsed (the message SHALL contain the path and
-  `certificate`);
-- a key file without a PEM private key, or with a key of another kind or
-  an encrypted key (the message SHALL contain the path and `key`);
+- a certificate file without a PEM `CERTIFICATE` block, whose first
+  certificate cannot be parsed, or whose chain is longer than 16,000
+  bytes (the message SHALL contain the path and `certificate`);
+- a key file without a PEM private key, or with a key of another kind
+  (P-521 included), an encrypted key, or an RSA key in PKCS #1 form
+  (`BEGIN RSA PRIVATE KEY`, with a hint naming `openssl pkcs8 -topk8
+  -nocrypt`) (the message SHALL contain the path and `key`);
 - a key that does not belong to the certificate's public key (the message
   SHALL contain `does not match`).
 
@@ -104,8 +107,8 @@ self-signed certificate when none is configured; DuckDB has no server
 - **THEN** both exit with code 1, stderr contains `Error [io]:` and the missing path, and no `listening on` line
 
 #### Scenario: Files of the wrong kind
-- **WHEN** the server is started with `--tls-cert testdata/tls/server-ec.key` (a key as certificate), then with `--tls-key testdata/tls/server-ec.pem` (a certificate as key), then with `--tls-key testdata/tls/encrypted.key` (an encrypted PKCS #8 key), each other file as in "A TLS server"
-- **THEN** each exits with code 1 and stderr contains `Error [io]:` and the path given, the first also `certificate`, the second and third also `key`
+- **WHEN** the server is started with `--tls-cert testdata/tls/server-ec.key` (a key as certificate), then with `--tls-key testdata/tls/server-ec.pem` (a certificate as key), then with `--tls-key testdata/tls/encrypted.key` (an encrypted PKCS #8 key), then with `--tls-cert testdata/tls/p521.pem --tls-key testdata/tls/p521.key` (a P-521 pair), then with `--tls-cert testdata/tls/long-chain.pem` (a chain of more than 16,000 bytes) and `server-ec.key`, then with `--tls-cert testdata/tls/server-rsa.pem --tls-key testdata/tls/server-rsa-pkcs1.key` (the RSA key in PKCS #1 form), each other file as in "A TLS server"
+- **THEN** each exits with code 1 and stderr contains `Error [io]:` and the path given, the first and fifth also `certificate`, the second, third, fourth and sixth also `key`, the sixth also `openssl pkcs8 -topk8 -nocrypt`
 
 #### Scenario: A key of another certificate
 - **WHEN** the server is started with `--tls-cert testdata/tls/server-ec.pem --tls-key testdata/tls/server-rsa.key`, and then with `--tls-cert testdata/tls/server-ec.pem --tls-key testdata/tls/other-ec.key` (another P-256 key)
