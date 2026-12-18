@@ -7,7 +7,7 @@ file with `COPY ... TO`: syntax, options (`FORMAT`, `OVERWRITE`, `HEADER`,
 overwrite protection and atomic writes, result and errors.
 
 Relative paths are resolved against the process's working directory. Which
-paths may be written is not restricted yet (step 20 of `ROADMAP.md`).
+paths may be written is not restricted yet (step 18 of `ROADMAP.md`).
 ## Requirements
 ### Requirement: Copy a query or table to a file
 The system SHALL accept `COPY <table> TO '<path>'` and `COPY (<query>) TO

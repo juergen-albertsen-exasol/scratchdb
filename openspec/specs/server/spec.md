@@ -167,7 +167,7 @@ The listener SHALL bind `127.0.0.1` only, never other addresses. An entry
 of `--listen` MAY name the host `127.0.0.1`. Any other host (including
 `localhost`, `0.0.0.0` and IPv6 addresses) SHALL fail with exit code 2
 and a message containing `127.0.0.1`. Other hosts are reserved until
-users and permissions exist (step 20).
+users and permissions exist (step 18).
 
 If the port cannot be bound, `serve` SHALL write `Error [io]: ` followed
 by a message containing the port number and `--listen` to stderr, close
@@ -229,7 +229,7 @@ On a database that `serve` holds, `LOAD '<path>'` SHALL fail with
 category `binding` and a message containing `LOAD` and `server`, without
 opening the file, and the session SHALL stay usable. The CLI keeps `LOAD`
 (see the `extensions` spec). Reason: any client with the password could
-otherwise load native code into the server process; step 23 brings the
+otherwise load native code into the server process; step 29 brings the
 setting `allow_extension_loading`, off for `serve`. PostgreSQL allows
 `LOAD` to superusers only, MySQL's `INSTALL PLUGIN` needs privileges and
 loads from `plugin_dir` only, ClickHouse loads no native code through

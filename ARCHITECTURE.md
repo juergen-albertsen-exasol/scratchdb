@@ -24,7 +24,7 @@ flowchart LR
     subgraph proc [scratchdb process: one binary]
         cli[CLI<br/>src/cli]
         flight[Flight SQL server<br/>src/server, src/wire]
-        mcp[MCP server<br/>extension, step 25]:::planned
+        mcp[MCP server<br/>extension, step 31]:::planned
         session[Session layer<br/>src/session]
         engine[Engine<br/>sql → plan → exec]
         tables[(Catalog in memory<br/>schemas, tables, views)]
@@ -34,7 +34,7 @@ flowchart LR
     files[(Parquet files<br/>local disk)]
     datadir[(Data directory<br/>write-ahead log, lock<br/>src/storage)]
     checkpoints[(Iceberg tables, catalog file<br/>checkpoints<br/>src/storage)]
-    s3[(Object storage<br/>step 24)]:::planned
+    s3[(Object storage<br/>step 30)]:::planned
 
     user --> cli
     script --> cli
@@ -190,7 +190,7 @@ flowchart TD
 | `types` | SQL types and their physical layout, the type registry (names, aliases, types added at runtime; owned by the `Database`), interned list types (`ListTypes`, owned by the `Database`), decimal arithmetic, calendar math and date/time text (`datetime.zig`), intervals (`interval.zig`), time zones (`timezone.zig`: the TZif reader, POSIX footer rules, local ↔ UTC conversion, the zone cache a `Database` owns), Unicode simple case mapping (`case.zig` over the generated `unicode_case.zig`), tolerant UTF-8 stepping (`utf8.zig`), the `LIKE` matcher (`like.zig`), regular expressions (`regex.zig`: parser, compiler, Pike VM, `SIMILAR TO` translation) and the string functions (`strings.zig`), casts, value text, CSV fields and JSON strings (`text_formats.zig`), the TOML of config files (`toml.zig`), `Diagnostic` and error categories | everything else (imports `std` only; it reads zone files through `std.Io`) |
 | `sql` | Tokens with byte spans, splitting scripts at `;`, the AST, the recursive-descent parser (Pratt for expressions) | types, files, execution (imports `std` only) |
 | `parquet` | Reading Parquet: Thrift compact protocol, footer and schema mapping (list columns included), codecs (own LZ4 block and Brotli decoders among them; Brotli's static dictionary embedded compressed, unpacked once per `Database`), level and value decoders, column readers that fill arrays (for list columns: per-level offsets, sizes and validity plus the leaf values); writing Parquet (`writer.zig`: row groups encoded by an `Encoder` into a `Group` that the file's `Writer` appends, so row groups can be encoded on several threads; `PLAIN` pages, or dictionary pages and `RLE_DICTIONARY` pages with a fallback to `PLAIN`, definition levels and the RLE/bit-packed hybrid, statistics, footer through a Thrift compact writer, our own Snappy and LZ4 block encoders) | vectors, plans, SQL |
-| `fs` | Opening files, reading byte ranges, expanding glob patterns, writing a file atomically (`output.zig`: checks, a temporary file, moved into place), the free disk space of a file system (`disk_space.zig`: `fstatfs` on Linux and macOS, the only platform code there) | Parquet, SQL; the seam for object storage (step 24) and the byte cache (step 14) |
+| `fs` | Opening files, reading byte ranges, expanding glob patterns, writing a file atomically (`output.zig`: checks, a temporary file, moved into place), the free disk space of a file system (`disk_space.zig`: `fstatfs` on Linux and macOS, the only platform code there) | Parquet, SQL; the seam for object storage (step 30) and the byte cache (step 14) |
 | `iceberg` | Iceberg tables in a directory (step 10.1, table format spike; since step 10.2.2.2 the tables of checkpoints, through `storage`): Avro object container files (`avro.zig`: schemas, a decoder bounded by its input, a writer), the table schema with field ids and bounds in Iceberg's binary form (`schema.zig`), manifests and manifest lists of format version 2 and 3 (`manifest.zig`), deletion vectors (`dv.zig`: Roaring bitmaps in the portable 64-bit format, Puffin files), and opening and committing a table (`table.zig`: the newest `v<N>.metadata.json`, copy-on-write removal of data files, deletion vectors attached to their data files, commits of format version 3 with row lineage, the next metadata file created only if absent, retried on the newest version when it still applies, else a `conflict`; checkpoints commit without retry, with table properties and extra summary fields; paths under the location the metadata names are relocated to where the table was opened, so a moved directory still reads). Also driven by the test tool `tests/iceberg/tool.zig` in `zig build conformance -- iceberg` | SQL, plans, vectors (data files are written by the caller with the Parquet writer) |
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
 | `exec` | Columnar vectors and batches, expression evaluation, push pipelines, parallel regions (morsels on several threads, a gate that keeps their order, partial aggregations, join builds and probes, per-thread `DISTINCT`, set operation operands and `DISTINCT` aggregate pairs, per-thread sorts) and tasks on several threads (`workers.zig`: a parallel sort) and their operators (sort with its spilled runs and their merge, distinct, hash aggregation (both spilling to hash partitions), window functions (spilling by hash partitions of their `PARTITION BY` values), hash joins (a grace hash join when the build side does not fit), `INTERSECT`/`EXCEPT`, table functions and the select-list `unnest` expansion), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes) or stored in their data files (`stored.zig`: a data file's footer and column mapping, reading runs of stored rows with pruning, a cursor that loads stored segments) and the byte cache of their column chunks (`cache.zig`: segmented LRU, pinning, reclaim at the limit), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), the checks of keys against stored rows (`keycheck.zig`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (`dml.zig`: row positions, new rows, the next version), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, Parquet row groups), blocks of a file encoded on several threads and written in order (`writes.zig`); temporary files (`spill.zig`) and the encoding of types and row chunks shared by spilled runs and the write-ahead log (`encoding.zig`) | SQL text, sessions |
@@ -1313,10 +1313,15 @@ the engine" in `ROADMAP.md`.
 | Step | What it adds | Where it attaches |
 |---|---|---|
 | 16.7 | TLS for `serve` | a TLS layer under `http2.Connection` |
-| 20 | Users and permissions | permissions checked in `session`/`plan` |
-| 23 | Extensions | the registries built so far (table functions, types, codecs, settings, `COPY TO` writers, catalogs, services, authentication) are opened through the host function table |
-| 24 | Object storage | `fs` gains remote file systems through an extension |
-| 26 | Scale-out | shared storage, then distributed plans; nothing may assume one process owns the data |
+| 18 | Users and permissions | permissions checked in `session`/`plan` |
+| 19 | Server limits | expiry and cancellation in `server/sessions.zig` and the call tasks; a statement timeout checked by the pipeline between pushes |
+| 20 | `ALTER TABLE` | new `exec/catalog.zig` changes, logged by `storage/changes.zig`, checkpointed as Iceberg schema evolution |
+| 21 | `EXPLAIN` | a text rendering of the bound plan after `plan/joins.zig`; `ANALYZE` counts in the pipeline operators |
+| 22.1, 22.2 | Reading CSV and JSON files | sources next to the Parquet scan, bound like Parquet file sets in `plan` |
+| 23 | Join order | a reordering pass over join sources in `plan`, after join pushdown |
+| 29 | Extensions | the registries built so far (table functions, types, codecs, settings, `COPY TO` writers, catalogs, services, authentication) are opened through the host function table |
+| 30 | Object storage | `fs` gains remote file systems through an extension |
+| 32 | Scale-out | shared storage, then distributed plans; nothing may assume one process owns the data |
 
 ## Keeping this document current
 

@@ -488,7 +488,7 @@ const Parser = struct {
         }
     }
 
-    /// `LOAD '<path>'`; loading by name comes later (step 23).
+    /// `LOAD '<path>'`; loading by name comes later (step 29).
     fn load(p: *Parser) Error!ast.Load {
         const first = p.advance();
         const token = p.peek();

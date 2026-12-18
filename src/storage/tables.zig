@@ -60,7 +60,7 @@ pub fn icebergType(t: SqlType) IceType {
         .timestamptz => .timestamptz,
         .uuid => .uuid,
         .bytea, .list, .@"struct", .map, .array => .binary,
-        // Tables have no NULL columns and no added types (step 23).
+        // Tables have no NULL columns and no added types (step 29).
         .varchar, .interval, .null, .added => .string,
     };
 }

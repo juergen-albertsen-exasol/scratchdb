@@ -2,7 +2,7 @@
 //! over directories (design D1 of zig-parquet-file-sets), and files
 //! written atomically (design D3 of copy-to), and the free disk space
 //! of a file system (design D3 of temp-file-cap). The boundary that
-//! object storage (step 24) and the byte cache (step 14) extend.
+//! object storage (step 30) and the byte cache (step 14) extend.
 //! Imports: `types`.
 
 pub const file = @import("fs/file.zig");

@@ -10,7 +10,7 @@ const Diagnostic = types.Diagnostic;
 
 pub const default_flight_port: u16 = 50051;
 
-/// The only host a listener may name until users exist (step 20).
+/// The only host a listener may name until users exist (step 18).
 pub const host = "127.0.0.1";
 
 /// The protocols and their ports; null: off.

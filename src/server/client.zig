@@ -25,7 +25,7 @@ const arrow = wire.arrow;
 /// The port when `--connect` names none: `serve`'s default listener.
 pub const default_port: u16 = 50051;
 
-/// The user every client signs in as (until step 20).
+/// The user every client signs in as (until step 18).
 pub const user = "scratchdb";
 
 /// A server named by `--connect` (design D9).
