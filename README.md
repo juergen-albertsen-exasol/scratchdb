@@ -875,6 +875,27 @@ listening on 127.0.0.1:62313 (Arrow Flight SQL)
 connect: grpc://127.0.0.1:62313 (user scratchdb, password DhuFsomFIFJVLofYO4jnb7s2)
 ```
 
+The CLI connects to a running server with `--connect` and the address
+`serve` printed (`host:port` alone works too; the port defaults to
+50051). `-c`, SQL from stdin and the interactive shell then run on the
+server, and results print exactly as they do locally. The password comes
+from `--password`, else `SCRATCHDB_PASSWORD`, else a prompt that does not
+echo it; one run is one server session, closed when the CLI ends:
+
+```
+$ scratchdb --connect grpc://127.0.0.1:62313 -c "SELECT 1 + 2 AS three"
+Password for scratchdb at grpc://127.0.0.1:62313:
++-------+
+| three |
++-------+
+|     3 |
++-------+
+```
+
+This is also the way into a data directory while a server holds it: a
+second `scratchdb --data-dir` on it fails with "in use", and its hint
+names `--connect`.
+
 Each login is a session of its own (its settings, its transaction);
 tables, views and `SET GLOBAL` are shared. Results arrive as Arrow
 batches, errors as gRPC status with the `Error [<category>]:` text, and

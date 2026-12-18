@@ -285,15 +285,19 @@ fn checkEmpty(dir: std.Io.Dir, io: std.Io, path: []const u8, d: *Diagnostic) err
 }
 
 /// The holder's process id, read back from the lock file.
+/// The holder is often a running `scratchdb serve`, which the CLI reaches
+/// as a client (persistence spec, "One process per data directory").
+const in_use_hint = "only one process (and one database) may open a data directory; if it is a running scratchdb serve, connect to it with scratchdb --connect grpc://127.0.0.1:<port>";
+
 fn inUse(io: std.Io, lock: std.Io.File, path: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory } {
     var buf: [32]u8 = undefined;
     const n = lock.readPositionalAll(io, &buf, 0) catch 0;
     const text = std.mem.trim(u8, buf[0..n], " \n");
     // Empty when the holder has only just locked it.
     if (std.fmt.parseInt(u64, text, 10)) |pid| {
-        return d.failHint(.io, "data directory \"{s}\" is in use by process {d}", .{ path, pid }, "only one process (and one database) may open a data directory", .{});
+        return d.failHint(.io, "data directory \"{s}\" is in use by process {d}", .{ path, pid }, in_use_hint, .{});
     } else |_| {}
-    return d.failHint(.io, "data directory \"{s}\" is in use by another process", .{path}, "only one process (and one database) may open a data directory", .{});
+    return d.failHint(.io, "data directory \"{s}\" is in use by another process", .{path}, in_use_hint, .{});
 }
 
 fn writePid(io: std.Io, lock: std.Io.File) !void {
@@ -509,5 +513,6 @@ test "A second open fails, naming the process" {
     var pid_buf: [24]u8 = undefined;
     const pid = try std.fmt.bufPrint(&pid_buf, "process {d}", .{processId()});
     try f.expectFailure("d", &.{ f.path("d"), "in use", pid });
+    try testing.expect(std.mem.indexOf(u8, f.d.hint.?, "scratchdb --connect") != null);
     try testing.expectEqualStrings(before, try f.tmp.dir.readFileAlloc(testing.io, "d/scratchdb.lock", f.arena_state.allocator(), .unlimited));
 }

@@ -5,6 +5,7 @@
 const std = @import("std");
 const types = @import("../types.zig");
 const exec = @import("../exec.zig");
+const session = @import("session.zig");
 const SqlType = types.SqlType;
 const Value = types.Value;
 const Segment = exec.table.Segment;
@@ -72,6 +73,42 @@ pub fn buildStream(gpa: std.mem.Allocator, column_types: []const SqlType, batche
     const v = try Version.create(gpa, segments.items);
     segments.clearRetainingCapacity();
     return v;
+}
+
+/// A `Result` of the rows of `batches` (design D3 of cli-client-mode: a
+/// result a client received): names copied, values copied into vectors of
+/// at most `batch_size` rows, all in the result's arena (from `gpa`).
+/// `columns`' nested types must outlive the result.
+pub fn resultOf(gpa: std.mem.Allocator, columns: []const Column, batches: []const Batch, zone: types.Zone) error{OutOfMemory}!session.Result {
+    var r: session.Result = .{ .arena = .init(gpa), .columns = &.{}, .batches = &.{}, .row_count = 0, .time_zone = zone };
+    errdefer r.deinit();
+    const a = r.arena.allocator();
+    const cols = try a.alloc(session.Column, columns.len);
+    for (cols, columns) |*c, in| c.* = .{ .name = try a.dupe(u8, in.name), .type = in.type };
+    r.columns = cols;
+    var out: std.ArrayList(session.Batch) = .empty;
+    var last: ?*session.Batch = null;
+    for (batches) |b| {
+        var row: u32 = 0;
+        while (row < b.len) : (row += 1) {
+            if (last == null or last.?.len == exec.vector.batch_size) {
+                const vectors = try a.alloc(exec.vector.Vector, cols.len);
+                for (vectors, cols) |*v, c| {
+                    v.* = try exec.vector.Vector.init(a, c.type, exec.vector.batch_size);
+                    v.len = 0;
+                }
+                try out.append(a, .{ .len = 0, .columns = vectors });
+                last = &out.items[out.items.len - 1];
+            }
+            const target = last.?;
+            for (target.columns, b.columns) |*v, reader| try v.set(a, target.len, reader.get(reader.ctx, row));
+            target.len += 1;
+            for (target.columns) |*v| v.len = target.len;
+        }
+        r.row_count += b.len;
+    }
+    r.batches = out.items;
+    return r;
 }
 
 /// `"catalog"."schema"."table"`, each part quoted.
@@ -168,4 +205,34 @@ test "the stream holds every row of every batch" {
     }
     try testing.expectEqual(@as(usize, 3002), rows);
     try testing.expectEqual(@as(i64, 2999 * 3000 / 2 + 1000 + 1001), sum);
+}
+
+test "a result of every row of every batch (design D3 of cli-client-mode)" {
+    const gpa = testing.allocator;
+    const zero: i64 = 0;
+    const thousand: i64 = 1000;
+    const batches = [_]Batch{
+        .{ .len = 3000, .columns = &.{.{ .ctx = &zero, .get = constant }} },
+        .{ .len = 0, .columns = &.{.{ .ctx = &zero, .get = constant }} },
+        .{ .len = 2, .columns = &.{.{ .ctx = &thousand, .get = constant }} },
+    };
+    var name_buf = "n".*;
+    var r = try resultOf(gpa, &.{.{ .name = &name_buf, .type = .bigint }}, &batches, .{ .fixed = 3600 });
+    defer r.deinit();
+    name_buf[0] = 'x';
+    try testing.expectEqualStrings("n", r.columns[0].name);
+    try testing.expectEqual(@as(usize, 3002), r.row_count);
+    try testing.expect(r.time_zone.eql(.{ .fixed = 3600 }));
+    var it = r.rows();
+    var rows: usize = 0;
+    var sum: i64 = 0;
+    while (it.next()) : (rows += 1) sum += it.value(0).int;
+    try testing.expectEqual(@as(usize, 3002), rows);
+    try testing.expectEqual(@as(i64, 2999 * 3000 / 2 + 1000 + 1001), sum);
+    for (r.batches) |b| try testing.expect(b.len <= exec.vector.batch_size);
+
+    var empty = try resultOf(gpa, &.{.{ .name = "e", .type = .varchar }}, &.{}, .utc);
+    defer empty.deinit();
+    try testing.expectEqual(@as(usize, 0), empty.row_count);
+    try testing.expectEqual(@as(usize, 0), empty.batches.len);
 }

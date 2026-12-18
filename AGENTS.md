@@ -282,8 +282,8 @@ src/exec/             # vectors (list views among them), batches, kernels, expre
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, streaming loads (Parquet files in `loads/` the log references), checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone, the listener list of `serve` (`listen.zig`) (imports: all above)
 src/wire/             # protocols of the server, our own: protobuf and the Flight and Flight SQL messages, HTTP/2 (frames, HPACK with Huffman, connections of both roles, flow control), gRPC (framing, status, trailers), flatbuffers, Arrow IPC (types, schema and batch messages, a reader) (imports: std)
-src/server/           # the Flight SQL server of `scratchdb serve`: listener, connections and call tasks, stop (`server.zig`), results as Arrow arrays (`results.zig`), tokens, sessions, held results and prepared statement handles (`sessions.zig`), parameter values from Arrow arrays (`params.zig`), the Flight SQL calls (`flight_sql.zig`, `sql_info.zig`), the metadata calls as queries over `information_schema` (`metadata.zig`), bulk ingest's Arrow fields as SQL types and its arrays checked and read (`ingest.zig`) (imports: session, types, wire)
-src/cli/              # argument parsing, output formats, cli.run, `serve` (options, password, signals), interactive shell, line editor, terminal layer (imports: session, types, server)
+src/server/           # the Flight SQL server of `scratchdb serve`: listener, connections and call tasks, stop (`server.zig`), results as Arrow arrays (`results.zig`), tokens, sessions, held results and prepared statement handles (`sessions.zig`), parameter values from Arrow arrays (`params.zig`), the Flight SQL calls (`flight_sql.zig`, `sql_info.zig`), the metadata calls as queries over `information_schema` (`metadata.zig`), bulk ingest's Arrow fields as SQL types and its arrays checked and read (`ingest.zig`), the Flight SQL client of the CLI's `--connect` (`client.zig`) (imports: session, types, wire)
+src/cli/              # argument parsing, output formats, cli.run, client mode (`--connect`, `--password`), `serve` (options, password, signals), interactive shell, line editor, terminal layer (password prompt without echo) (imports: session, types, server)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
 tests/extensions/     # test extensions (built as .sdbx by zig build test-extensions, not shipped) and the extension scope test
@@ -2199,6 +2199,26 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    version as a system table; targets are always written with catalog
    and schema, so a user table of that name is never shadowed.
 
+42. CLI client mode (`cli-shell`, change `cli-client-mode`): `cli/run.zig`
+   reads `--connect`/`--password` (refusing `--data-dir`/`--config` with
+   `--connect`, ignoring their variables), parses the address with
+   `server.client.Address.parse` and takes the password from the option,
+   `Io.password` or `Io.secret` (`terminal.Interactive.readSecret`: `ECHO`
+   off, canonical mode kept). `server.Client.connect` signs in once; the
+   script runner and the shell take a `shell.Runner` (`Runner.local` over a
+   `Session`, or `executeRemote` over the client), so splitting, printing
+   and stopping at failures are one code path. `Client.execute` sends
+   `GetFlightInfo` of a `CommandStatementQuery` and `DoGet` of its ticket
+   (every statement kind: the server runs non-queries at `GetFlightInfo`),
+   reads the schema and batches with `ingest.columns` (`null_type`) and
+   `ingest.readers`, and builds the `Result` with `session.ingest.resultOf`
+   in the client's own `types.ListTypes`, the zone from the first
+   `TIMESTAMP WITH TIME ZONE` field through its own `types.Zones`. A
+   status text `Error [<category>]: ...` becomes a `Failure` again
+   (`client.parseFailure`); any other status, and connection errors, are
+   `io` failures naming the URI; after an HTTP/2 error the client is `lost`.
+   `close` sends `CloseSession`.
+
 Pitfalls:
 
 - **A database's backing allocator and threads:** parallel regions
@@ -2206,6 +2226,11 @@ Pitfalls:
   so the backing allocator must be safe for threads (`std.process.Init.gpa`
   and `std.testing.allocator` are); an `ArenaAllocator` is not, which is
   why the recursive part of a recursive CTE runs on one thread.
+- **A stopped server still listens:** `Server.stop` ends the accept
+  loop, but the listening socket stays bound until `Server.deinit`; a
+  client that connects in between gets a connection that nobody accepts,
+  and the client (which has no timeout) waits forever. A test of "no
+  server" frees the server first.
 - **`createDirPath` and symbolic links:** `std.Io.Dir.createDirPath`
   checks an existing part of the path without following symbolic links,
   so it fails with `NotDir` for `/tmp` on macOS (a link to

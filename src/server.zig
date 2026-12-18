@@ -3,10 +3,11 @@
 //! (`results.zig`), tokens, sessions and prepared statement handles
 //! (`sessions.zig`), the Flight SQL calls (`flight_sql.zig`,
 //! `sql_info.zig`, `metadata.zig`), parameter values from Arrow
-//! (`params.zig`), bulk ingest's Arrow arrays (`ingest.zig`), and here
-//! the listener, its connections and shutdown (design D2 and D10).
+//! (`params.zig`), bulk ingest's Arrow arrays (`ingest.zig`), the client
+//! of the CLI's client mode (`client.zig`, change cli-client-mode), and
+//! here the listener, its connections and shutdown (design D2 and D10).
 //! Imports `session` and below, and `wire` for the protocols; `cli`
-//! imports it for `serve`.
+//! imports it for `serve` and `--connect`.
 //!
 //! `Server.run` accepts on the caller's task; each connection runs on a
 //! task of `connections`, each request on a task of its connection's
@@ -27,6 +28,8 @@ pub const flight_sql = @import("server/flight_sql.zig");
 pub const params = @import("server/params.zig");
 pub const metadata = @import("server/metadata.zig");
 pub const ingest = @import("server/ingest.zig");
+pub const client = @import("server/client.zig");
+pub const Client = client.Client;
 
 /// How long `stop` waits for running calls.
 pub const grace_ns: u64 = std.time.ns_per_s;
@@ -201,5 +204,6 @@ test {
     _ = flight_sql;
     _ = params;
     _ = ingest;
+    _ = client;
     _ = @import("server/tests.zig");
 }

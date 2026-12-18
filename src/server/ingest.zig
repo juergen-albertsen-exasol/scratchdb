@@ -39,13 +39,20 @@ pub fn TypeResult(comptime T: type) type {
     return union(enum) { ok: T, problem: Problem };
 }
 
+/// How `columns` maps fields.
+pub const Options = struct {
+    /// Whether the Arrow `Null` type is the SQL type `NULL` (a result the
+    /// client reads, design D3 of cli-client-mode); ingest refuses it.
+    null_type: bool = false,
+};
+
 /// The SQL columns of the stream's fields, nested types interned in
 /// `lists` (thread-safe). Paths and names are slices of `fields` or of
 /// `a`.
-pub fn columns(a: Allocator, lists: *types.ListTypes, fields: []const arrow.Field) Allocator.Error!TypeResult([]Ingest.Column) {
+pub fn columns(a: Allocator, lists: *types.ListTypes, fields: []const arrow.Field, options: Options) Allocator.Error!TypeResult([]Ingest.Column) {
     const out = try a.alloc(Ingest.Column, fields.len);
     for (out, fields) |*o, f| {
-        const t = switch (try sqlType(a, lists, f, f.name)) {
+        const t = switch (try sqlType(a, lists, f, f.name, options)) {
             .ok => |t| t,
             .problem => |p| return .{ .problem = p },
         };
@@ -58,9 +65,9 @@ fn unsupported(path: []const u8, name: []const u8) TypeResult(SqlType) {
     return .{ .problem = .{ .kind = .unsupported, .path = path, .type_name = name } };
 }
 
-fn sqlType(a: Allocator, lists: *types.ListTypes, f: arrow.Field, path: []const u8) Allocator.Error!TypeResult(SqlType) {
+fn sqlType(a: Allocator, lists: *types.ListTypes, f: arrow.Field, path: []const u8, options: Options) Allocator.Error!TypeResult(SqlType) {
     const t: SqlType = switch (f.type) {
-        .null => return unsupported(path, "Null"),
+        .null => if (options.null_type) .null else return unsupported(path, "Null"),
         .bool => .boolean,
         .int => |it| if (it.signed) switch (it.bits) {
             8 => .tinyint,
@@ -90,7 +97,7 @@ fn sqlType(a: Allocator, lists: *types.ListTypes, f: arrow.Field, path: []const 
         .timestamp => |ts| if (ts.zone != null) .timestamptz else .timestamp,
         .interval_month_day_nano => .interval,
         .list, .large_list => blk: {
-            const e = switch (try sqlType(a, lists, f.children[0], try std.fmt.allocPrint(a, "{s}[]", .{path}))) {
+            const e = switch (try sqlType(a, lists, f.children[0], try std.fmt.allocPrint(a, "{s}[]", .{path}), options)) {
                 .ok => |e| e,
                 .problem => |p| return .{ .problem = p },
             };
@@ -98,7 +105,7 @@ fn sqlType(a: Allocator, lists: *types.ListTypes, f: arrow.Field, path: []const 
         },
         .fixed_list => |n| blk: {
             if (n < 1 or n > types.sql_type.max_array_size) return unsupported(path, "FixedSizeList of this size (an array has 1 to 100000 elements)");
-            const e = switch (try sqlType(a, lists, f.children[0], try std.fmt.allocPrint(a, "{s}[]", .{path}))) {
+            const e = switch (try sqlType(a, lists, f.children[0], try std.fmt.allocPrint(a, "{s}[]", .{path}), options)) {
                 .ok => |e| e,
                 .problem => |p| return .{ .problem = p },
             };
@@ -110,7 +117,7 @@ fn sqlType(a: Allocator, lists: *types.ListTypes, f: arrow.Field, path: []const 
             for (fields, f.children) |*o, c| {
                 const child_path = try std.fmt.allocPrint(a, "{s}.{s}", .{ path, c.name });
                 if (c.name.len == 0) return unsupported(child_path, "Struct with a field without a name");
-                o.* = .{ .name = c.name, .type = switch (try sqlType(a, lists, c, child_path)) {
+                o.* = .{ .name = c.name, .type = switch (try sqlType(a, lists, c, child_path, options)) {
                     .ok => |ct| ct,
                     .problem => |p| return .{ .problem = p },
                 } };
@@ -120,11 +127,11 @@ fn sqlType(a: Allocator, lists: *types.ListTypes, f: arrow.Field, path: []const 
         .map => blk: {
             const entries = f.children[0];
             if (entries.type != .struct_ or entries.children.len != 2) return malformedType(path);
-            const key = switch (try sqlType(a, lists, entries.children[0], try std.fmt.allocPrint(a, "{s}.key", .{path}))) {
+            const key = switch (try sqlType(a, lists, entries.children[0], try std.fmt.allocPrint(a, "{s}.key", .{path}), options)) {
                 .ok => |k| k,
                 .problem => |p| return .{ .problem = p },
             };
-            const value = switch (try sqlType(a, lists, entries.children[1], try std.fmt.allocPrint(a, "{s}.value", .{path}))) {
+            const value = switch (try sqlType(a, lists, entries.children[1], try std.fmt.allocPrint(a, "{s}.value", .{path}), options)) {
                 .ok => |v| v,
                 .problem => |p| return .{ .problem = p },
             };
@@ -268,12 +275,15 @@ fn check(n: *const Node, len: usize) CheckError!void {
     const a = n.array;
     if (a.length < len or a.length > std.math.maxInt(u32)) return error.Malformed;
     if (a.buffers.len != n.field.type.bufferCount()) return error.Malformed;
-    if (a.null_count > 0) {
+    // A `Null` array has no buffers: every row is NULL.
+    if (a.null_count > 0 and n.field.type != .null) {
         if (a.buffers.len == 0 or a.buffers[0].len < (a.length + 7) / 8) return error.Malformed;
     }
     const length = a.length;
     switch (n.field.type) {
-        .null, .dense_union => return error.Malformed,
+        // Only a column `columns` typed `NULL` (`Options.null_type`).
+        .null => if (n.type != .null) return error.Malformed,
+        .dense_union => return error.Malformed,
         .bool => try need(a.buffers[1], (length + 7) / 8),
         .int => |it| try need(a.buffers[1], length * (it.bits / 8)),
         .float => |p| try need(a.buffers[1], length * @as(usize, if (p == .single) 4 else if (p == .double) 8 else 2)),
@@ -449,7 +459,7 @@ const Fixture = struct {
     fn read(f: *Fixture, field: arrow.Field, arr: arrow.Array) !TypeResult([]Value) {
         const a = f.arena.allocator();
         const fields = try a.dupe(arrow.Field, &.{field});
-        const cols = switch (try columns(a, &f.lists, fields)) {
+        const cols = switch (try columns(a, &f.lists, fields, .{})) {
             .ok => |c| c,
             .problem => |p| return .{ .problem = p },
         };
@@ -465,7 +475,7 @@ const Fixture = struct {
 
     fn typeOf(f: *Fixture, field: arrow.Field) ![]const u8 {
         const a = f.arena.allocator();
-        const cols = (try columns(a, &f.lists, &.{field})).ok;
+        const cols = (try columns(a, &f.lists, &.{field}, .{})).ok;
         return std.fmt.allocPrint(a, "{f}", .{cols[0].type});
     }
 };
@@ -503,11 +513,44 @@ test "the SQL type of every Arrow type" {
     try testing.expectEqualStrings("MAP(VARCHAR, INTEGER)", try f.typeOf(.{ .name = "x", .type = .{ .map = .{} }, .children = &entries }));
     // Unsupported, named by their path.
     const half = [_]arrow.Field{.{ .name = "h", .type = .{ .float = .half } }};
-    const p = (try columns(f.arena.allocator(), &f.lists, &.{.{ .name = "s", .type = .struct_, .children = &half }})).problem;
+    const p = (try columns(f.arena.allocator(), &f.lists, &.{.{ .name = "s", .type = .struct_, .children = &half }}, .{})).problem;
     try testing.expectEqual(Problem.Kind.unsupported, p.kind);
     try testing.expectEqualStrings("s.h", p.path);
-    try testing.expectEqual(Problem.Kind.unsupported, (try columns(f.arena.allocator(), &f.lists, &.{.{ .name = "n", .type = .null }})).problem.kind);
-    try testing.expectEqual(Problem.Kind.unsupported, (try columns(f.arena.allocator(), &f.lists, &.{.{ .name = "z", .type = .{ .fixed_list = 0 }, .children = &item }})).problem.kind);
+    try testing.expectEqual(Problem.Kind.unsupported, (try columns(f.arena.allocator(), &f.lists, &.{.{ .name = "n", .type = .null }}, .{})).problem.kind);
+    try testing.expectEqual(Problem.Kind.unsupported, (try columns(f.arena.allocator(), &f.lists, &.{.{ .name = "z", .type = .{ .fixed_list = 0 }, .children = &item }}, .{})).problem.kind);
+}
+
+test "the Null type is NULL only when asked for (design D3 of cli-client-mode)" {
+    var f: Fixture = .init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const fields = [_]arrow.Field{.{ .name = "n", .type = .null }};
+    try testing.expectEqual(Problem.Kind.unsupported, (try columns(a, &f.lists, &fields, .{})).problem.kind);
+    const cols = (try columns(a, &f.lists, &fields, .{ .null_type = true })).ok;
+    try testing.expect(cols[0].type == .null);
+    // A Null array has no buffers; every row reads as NULL.
+    const arr: arrow.Array = .{ .length = 3, .null_count = 3, .buffers = &.{} };
+    var arrs = [_]arrow.Array{arr};
+    const batch: arrow.RecordBatch = .{ .length = 3, .columns = &arrs };
+    const bs = (try readers(a, &fields, cols, &.{batch})).ok;
+    for (0..3) |i| try testing.expect(bs[0].columns[0].get(bs[0].columns[0].ctx, @intCast(i)) == .null);
+    // A list of NULLs (`SELECT [NULL]`).
+    const item = [_]arrow.Field{.{ .name = "item", .type = .null }};
+    const list_fields = [_]arrow.Field{.{ .name = "l", .type = .list, .children = &item }};
+    const list_cols = (try columns(a, &f.lists, &list_fields, .{ .null_type = true })).ok;
+    try testing.expectEqualStrings("NULL[]", try std.fmt.allocPrint(a, "{f}", .{list_cols[0].type}));
+    const offsets = le(i32, &.{ 0, 2 });
+    const child: arrow.Array = .{ .length = 2, .null_count = 2, .buffers = &.{} };
+    var kids = [_]arrow.Array{child};
+    const list: arrow.Array = .{ .length = 1, .buffers = &.{ &.{}, &offsets }, .children = &kids };
+    var lists = [_]arrow.Array{list};
+    const lb = (try readers(a, &list_fields, list_cols, &.{.{ .length = 1, .columns = &lists }})).ok;
+    const v = lb[0].columns[0].get(lb[0].columns[0].ctx, 0);
+    try testing.expectEqual(@as(u32, 2), v.list.len);
+    try testing.expect(v.list.element(1) == .null);
+    // A Null array under a column of another type is malformed.
+    const int_cols = (try columns(a, &f.lists, &.{.{ .name = "x", .type = i64_type }}, .{})).ok;
+    try testing.expectEqual(Problem.Kind.malformed, (try readers(a, &fields, int_cols, &.{batch})).problem.kind);
 }
 
 test "values of scalar, list, struct and map arrays" {
@@ -592,7 +635,7 @@ fn fuzzBatch(_: void, smith: *testing.Smith) anyerror!void {
         .{ .length = length, .buffers = &.{ "", bytes } },
     };
     const a = f.arena.allocator();
-    const cols = (try columns(a, &f.lists, &fields)).ok;
+    const cols = (try columns(a, &f.lists, &fields, .{})).ok;
     const batch: arrow.RecordBatch = .{ .length = length, .columns = try a.dupe(arrow.Array, &columns_in) };
     switch (try readers(a, &fields, cols, &.{batch})) {
         .problem => {},

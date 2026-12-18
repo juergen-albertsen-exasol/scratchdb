@@ -5,8 +5,9 @@
 is started and stopped, which database it holds (`--data-dir` or
 `--memory`), where it listens (`--listen`, 127.0.0.1 only), how clients
 authenticate (the server password), and what it refuses (`LOAD`). The
-protocol it speaks is in the `flight-sql` spec. The CLI client mode and
-TLS (steps 16.6 and 16.7) are still in `openspec/reference/server/`.
+protocol it speaks is in the `flight-sql` spec; the CLI's client mode
+(`scratchdb --connect`) is in the `cli-shell` spec. TLS is step 16.7 in
+`ROADMAP.md`.
 ## Requirements
 ### Requirement: Serve command
 `scratchdb serve` SHALL start a server in the foreground that holds one

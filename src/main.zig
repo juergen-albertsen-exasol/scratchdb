@@ -41,6 +41,7 @@ pub fn main(init: std.process.Init) !u8 {
         .stdout = &stdout.interface,
         .stderr = &stderr.interface,
         .lines = if (interactive) |*i| i.source() else null,
+        .secret = if (interactive) |*i| i.secretSource() else null,
         .database = database,
         .data_dir = init.environ_map.get("SCRATCHDB_DATA_DIR"),
         .config = init.environ_map.get("SCRATCHDB_CONFIG"),

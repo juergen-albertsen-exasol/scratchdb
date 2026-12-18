@@ -18,7 +18,7 @@ the roadmap step that brings them.
 flowchart LR
     user([Human at a terminal])
     script([Script or pipe])
-    client([ADBC client])
+    client([ADBC client,<br/>scratchdb --connect])
     agent([Agent over MCP]):::planned
 
     subgraph proc [scratchdb process: one binary]
@@ -109,6 +109,20 @@ flowchart LR
     call --> res
     call --> params
 ```
+
+The CLI's client mode (`scratchdb --connect`, step 16.6) is a Flight SQL
+client of such a server: `server/client.zig`'s `Client` (in `server`,
+the only module that imports `wire`) connects, signs in with the
+`Handshake` and keeps the bearer token, so one CLI run is one server
+session, and runs each statement the CLI splits off as `GetFlightInfo`
+of a `CommandStatementQuery`, then `DoGet` of its ticket. The reply's
+schema and batches go through bulk ingest's checked readers
+(`server/ingest.zig`, with the Arrow `Null` type allowed) into a
+`session.Result` (`session.ingest.resultOf`), and a failure's status
+text is parsed back into category, message and hint, so `cli/output.zig`
+and the error output print both as they print local ones. The shell and
+the script runner take a `shell.Runner` (a local `Session` or the
+client), so everything else is the same code.
 
 ## Modules
 
@@ -1298,7 +1312,6 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 16.6 | CLI client mode | `cli` connects through `wire`'s HTTP/2 client and gRPC calls |
 | 16.7 | TLS for `serve` | a TLS layer under `http2.Connection` |
 | 20 | Users and permissions | permissions checked in `session`/`plan` |
 | 23 | Extensions | the registries built so far (table functions, types, codecs, settings, `COPY TO` writers, catalogs, services, authentication) are opened through the host function table |

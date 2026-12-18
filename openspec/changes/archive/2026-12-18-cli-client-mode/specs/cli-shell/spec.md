@@ -104,7 +104,7 @@ followed by the second line and prompt "Interactive shell" specifies.
 - **THEN** the second prints `n\n2\n`
 
 #### Scenario: Every format and nested types
-- **WHEN** `SELECT [1, NULL, 3] AS l, {'a': 1, 'b': 'x'} AS s, MAP {'k': 2} AS m, X'AB01' AS b, '' AS e, DECIMAL '1.50' AS d, DATE '2024-01-05' AS dt, INTERVAL '1 day' AS i, UUID 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS u, CAST(1.5 AS REAL) AS r, true AS t` is run through the server with `--format table`, `--format csv` and `--format json`
+- **WHEN** `SELECT [1, NULL, 3] AS l, {'a': 1, 'b': 'x'} AS s, MAP {'k': 2} AS m, X'AB01' AS b, '' AS e, CAST('1.50' AS DECIMAL(5,2)) AS d, DATE '2024-01-05' AS dt, INTERVAL '1 day' AS i, CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID) AS u, CAST(1.5 AS REAL) AS r, true AS t, TIMESTAMPTZ '2024-07-01 12:00:00+00' AS tz, [] AS el, NULL AS n` is run through the server with `--format table`, `--format csv` and `--format json`
 - **THEN** each output equals what `scratchdb -c` prints for the same query and format locally
 
 #### Scenario: Time zones of the server session

@@ -110,6 +110,31 @@ pub const Interactive = struct {
         return .{ .ctx = i, .readLineFn = readLine };
     }
 
+    /// Reads a password: echo off, the terminal's own line editing kept
+    /// (design D7 of cli-client-mode).
+    pub fn secretSource(i: *Interactive) shell.SecretSource {
+        return .{ .ctx = i, .readFn = readSecret };
+    }
+
+    fn readSecret(ctx: *anyopaque, prompt: []const u8) shell.ReadError!?[]const u8 {
+        const i: *Interactive = @ptrCast(@alignCast(ctx));
+        const saved = posix.tcgetattr(i.terminal.stdin.handle) catch null;
+        if (saved) |old| {
+            var quiet = old;
+            quiet.lflag.ECHO = false;
+            posix.tcsetattr(i.terminal.stdin.handle, .DRAIN, quiet) catch {};
+        }
+        defer if (saved) |old| posix.tcsetattr(i.terminal.stdin.handle, .DRAIN, old) catch {};
+        const read = try i.plain.source().readLine(prompt);
+        // The line break the terminal did not echo.
+        try i.out.writeByte('\n');
+        try i.out.flush();
+        return switch (read) {
+            .line => |text| text,
+            .eof, .interrupt => null,
+        };
+    }
+
     fn readLine(ctx: *anyopaque, prompt: []const u8) shell.ReadError!shell.Line {
         const i: *Interactive = @ptrCast(@alignCast(ctx));
         if (!i.editing) return i.plain.source().readLine(prompt);

@@ -429,7 +429,7 @@ pub const Service = struct {
         };
         const stream = try readStream(a, call, datas) orelse return;
         const lists = &svc.registry.db.lists;
-        const columns = switch (try ingest.columns(a, lists, stream.fields)) {
+        const columns = switch (try ingest.columns(a, lists, stream.fields, .{})) {
             .ok => |c| c,
             .problem => |p| return ingestProblem(a, call, p),
         };

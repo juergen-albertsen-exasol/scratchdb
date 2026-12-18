@@ -2,9 +2,11 @@
 //! `--help`, `-c <sql>`, SQL from stdin or the interactive shell,
 //! `--format table|csv|json`, `--data-dir <dir>` (or
 //! `SCRATCHDB_DATA_DIR`), `--config <file>` (or `SCRATCHDB_CONFIG`, else
-//! `<data-dir>/scratchdb.toml`; `openDatabase`), and the subcommand
-//! `serve` (`serve.zig`). Exit codes: 0 success, 1 a statement failed or
-//! the database could not be opened, 2 a usage error.
+//! `<data-dir>/scratchdb.toml`; `openDatabase`), `--connect <uri>` and
+//! `--password` (client mode: the statements run on a server through
+//! `server.Client`; change cli-client-mode), and the subcommand `serve`
+//! (`serve.zig`). Exit codes: 0 success, 1 a statement failed or the
+//! database (or server) could not be opened (reached), 2 a usage error.
 const std = @import("std");
 const session = @import("../session.zig");
 const output = @import("output.zig");
@@ -12,10 +14,13 @@ const shell = @import("shell.zig");
 const serve = @import("serve.zig");
 const types = @import("../types.zig");
 const root = @import("../root.zig");
+const server = @import("../server.zig");
 
 pub const usage =
     \\usage: scratchdb [-c <sql>] [--format table|csv|json] [--data-dir <dir>]
     \\                 [--config <file>]
+    \\       scratchdb --connect <uri> [--password <pw>] [-c <sql>]
+    \\                 [--format table|csv|json]
     \\       scratchdb serve [--listen <list>] [--memory | --data-dir <dir>]
     \\                 [--config <file>]
     \\
@@ -30,6 +35,12 @@ pub const usage =
     \\  --config <file>   read settings from the TOML file <file>;
     \\                    default: $SCRATCHDB_CONFIG, else
     \\                    <data-dir>/scratchdb.toml if it exists
+    \\  --connect <uri>   run the SQL on a running scratchdb serve instead,
+    \\                    e.g. grpc://127.0.0.1:50051 (the address serve
+    \\                    prints); host:port alone works too
+    \\  --password <pw>   the password of the user scratchdb on that server;
+    \\                    default: $SCRATCHDB_PASSWORD, else asked for
+    \\                    when stdin is a terminal
     \\  --version         print the version
     \\  --help            print this help
     \\
@@ -68,7 +79,13 @@ pub const Io = struct {
     /// For in-process tests of `serve`: how they stop it and learn its
     /// port. Null: signal handlers stop it.
     control: ?*serve.Control = null,
+    /// Set by the caller when stdin is a terminal: reads a password
+    /// without echo (`--connect` without `--password` or
+    /// `SCRATCHDB_PASSWORD`; design D7 of cli-client-mode).
+    secret: ?SecretSource = null,
 };
+
+pub const SecretSource = shell.SecretSource;
 
 /// How the database is opened: the data directory and the config file,
 /// each with where it was named.
@@ -86,6 +103,10 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
     var command: ?[]const u8 = null;
     var format: output.Format = .table;
     var start: Start = .{};
+    var connect: ?[]const u8 = null;
+    var password: ?[]const u8 = null;
+    // Named on the command line (not by a variable): refused with --connect.
+    var local_option: ?[]const u8 = null;
     if (io.data_dir) |dir| if (dir.len > 0) {
         start.data_dir = dir;
         start.data_dir_source = .environment;
@@ -124,6 +145,7 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
             if (value.len == 0) return usageError(io, "option --data-dir needs a value", .{});
             start.data_dir = value;
             start.data_dir_source = .command_line;
+            local_option = "--data-dir";
         } else if (std.mem.eql(u8, arg, "--config") or std.mem.startsWith(u8, arg, "--config=")) {
             const value = if (std.mem.startsWith(u8, arg, "--config=")) arg["--config=".len..] else blk: {
                 i += 1;
@@ -133,6 +155,23 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
             if (value.len == 0) return usageError(io, "option --config needs a value", .{});
             start.config = value;
             start.config_origin = .command_line;
+            local_option = "--config";
+        } else if (std.mem.eql(u8, arg, "--connect") or std.mem.startsWith(u8, arg, "--connect=")) {
+            const value = if (std.mem.startsWith(u8, arg, "--connect=")) arg["--connect=".len..] else blk: {
+                i += 1;
+                if (i == args.len) return usageError(io, "option --connect needs a value: the server's address, e.g. grpc://127.0.0.1:50051", .{});
+                break :blk args[i];
+            };
+            if (value.len == 0) return usageError(io, "option --connect needs a value: the server's address, e.g. grpc://127.0.0.1:50051", .{});
+            connect = value;
+        } else if (std.mem.eql(u8, arg, "--password") or std.mem.startsWith(u8, arg, "--password=")) {
+            const value = if (std.mem.startsWith(u8, arg, "--password=")) arg["--password=".len..] else blk: {
+                i += 1;
+                if (i == args.len) return usageError(io, "option --password needs a value", .{});
+                break :blk args[i];
+            };
+            if (value.len == 0) return usageError(io, "option --password needs a value", .{});
+            password = value;
         } else if (std.mem.eql(u8, arg, "--listen") or std.mem.startsWith(u8, arg, "--listen=") or std.mem.eql(u8, arg, "--memory")) {
             const name = if (std.mem.startsWith(u8, arg, "--listen")) "--listen" else "--memory";
             return usageError(io, "option {s} needs the subcommand serve first: scratchdb serve {s} ...", .{ name, name });
@@ -142,6 +181,12 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
             return usageError(io, "unknown option '{s}'", .{arg});
         }
     }
+
+    if (connect) |uri| {
+        if (local_option) |name| return usageError(io, "option {s} cannot be used with --connect: the server opens its own database", .{name});
+        return runClient(gpa, uri, password, command, format, io);
+    }
+    if (password != null) return usageError(io, "option --password needs --connect <uri>: it is the password of a server", .{});
 
     var db = session.Database.init(gpa, io.system, io.database);
     defer db.deinit();
@@ -164,6 +209,61 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
         break :blk script_owned.?;
     };
     return runScript(gpa, &db, script, format, io);
+}
+
+/// Client mode (cli-shell spec, "Client mode" and "Password in client
+/// mode"): `-c`, stdin or the shell run on the server at `uri`.
+fn runClient(gpa: std.mem.Allocator, uri: []const u8, option_password: ?[]const u8, command: ?[]const u8, format: output.Format, io: Io) !u8 {
+    const address = switch (server.client.Address.parse(uri)) {
+        .ok => |a| a,
+        .problem => |p| {
+            try io.stderr.writeAll("scratchdb: option --connect: ");
+            try p.describe(io.stderr, uri);
+            try io.stderr.writeAll("\n\n");
+            try io.stderr.writeAll(usage);
+            return 2;
+        },
+    };
+    const env_password: ?[]const u8 = if (io.password) |p| (if (p.len > 0) p else null) else null;
+    const password = option_password orelse env_password orelse blk: {
+        const secret = io.secret orelse return usageError(io, "--connect needs the server's password: give --password <pw> or set SCRATCHDB_PASSWORD", .{});
+        const prompt = try std.fmt.allocPrint(gpa, "Password for {s} at {f}: ", .{ server.client.user, address });
+        defer gpa.free(prompt);
+        const line = (try secret.read(prompt)) orelse return usageError(io, "--connect needs the server's password: give --password <pw> or set SCRATCHDB_PASSWORD", .{});
+        break :blk line;
+    };
+    var client = switch (try server.Client.connect(gpa, io.system, address, password, io.database.zoneinfo_dir)) {
+        .client => |c| c,
+        .failure => |failure| {
+            var f = failure;
+            defer f.deinit();
+            try io.stderr.print("{f}\n", .{&f});
+            return 1;
+        },
+    };
+    defer client.close();
+    const runner: shell.Runner = .{ .ctx = client, .executeFn = executeRemote };
+    if (command == null) {
+        if (io.lines) |lines| return shell.runWith(gpa, runner, client.uri, lines, format, io.stdout, io.stderr);
+    }
+    var script_owned: ?[]u8 = null;
+    defer if (script_owned) |s| gpa.free(s);
+    const script = command orelse blk: {
+        script_owned = io.stdin.allocRemaining(gpa, .unlimited) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try io.stderr.writeAll("scratchdb: cannot read stdin\n");
+                return 1;
+            },
+        };
+        break :blk script_owned.?;
+    };
+    return runStatements(gpa, runner, script, format, io);
+}
+
+fn executeRemote(ctx: *anyopaque, text: []const u8) error{OutOfMemory}!session.Outcome {
+    const c: *server.Client = @ptrCast(@alignCast(ctx));
+    return c.execute(text);
 }
 
 /// Reads the config file and opens `db`'s data directory (cli-shell spec,
@@ -212,12 +312,17 @@ fn usageError(io: Io, comptime fmt: []const u8, args: anytype) !u8 {
 pub fn runScript(gpa: std.mem.Allocator, db: *session.Database, script: []const u8, format: output.Format, io: Io) !u8 {
     var s = db.session();
     defer s.deinit();
+    return runStatements(gpa, .local(&s), script, format, io);
+}
+
+/// `runScript` over `runner` (a session or a server's client).
+fn runStatements(gpa: std.mem.Allocator, runner: shell.Runner, script: []const u8, format: output.Format, io: Io) !u8 {
     const statements = try session.splitScript(gpa, script);
     defer gpa.free(statements);
     // A blank line between printed results; LOAD prints nothing.
     var printed = false;
     for (statements) |statement| {
-        var outcome = try s.execute(statement.text(script));
+        var outcome = try runner.execute(statement.text(script));
         defer outcome.deinit();
         switch (outcome) {
             .failure => |*f| {
@@ -664,7 +769,7 @@ test "help names serve and its options" {
         var c = try runCaptured(args, "");
         defer c.deinit();
         try testing.expectEqual(0, c.code);
-        for ([_][]const u8{ "serve", "--listen", "--memory", "SCRATCHDB_PASSWORD", "SCRATCHDB_DATA_DIR", "interactive" }) |word| try testing.expect(contains(c.stdout.written(), word));
+        for ([_][]const u8{ "serve", "--listen", "--memory", "SCRATCHDB_PASSWORD", "SCRATCHDB_DATA_DIR", "interactive", "--connect", "--password" }) |word| try testing.expect(contains(c.stdout.written(), word));
     }
 }
 
@@ -696,4 +801,312 @@ test "serve: --memory with --data-dir, and a fault in the config key listen" {
     const config = try t.write("s.toml", "\n\nlisten = \"pg=1\"\n");
     const at = try std.fmt.allocPrint(t.arena_state.allocator(), "{s}:3:", .{config});
     try expectServeError(&.{ "serve", "--memory", "--config", config }, 1, &.{at});
+}
+
+// Client mode (cli-shell spec, "Client mode" and "Password in client
+// mode"): a server in this process on a free port, the CLI against it.
+
+const Remote = struct {
+    db: session.Database,
+    server: server.Server,
+    task: std.Io.Future(void),
+    stopped: bool = false,
+    uri_buf: [64]u8 = undefined,
+    uri: []const u8 = "",
+
+    fn start(r: *Remote) !void {
+        r.* = .{ .db = session.Database.init(testing.allocator, testing.io, .{}), .server = undefined, .task = undefined };
+        errdefer r.db.deinit();
+        r.server = try server.Server.init(testing.allocator, testing.io, &r.db, "pw", 0);
+        r.task = try testing.io.concurrent(server.Server.run, .{&r.server});
+        r.uri = try std.fmt.bufPrint(&r.uri_buf, "grpc://127.0.0.1:{d}", .{r.server.port});
+    }
+
+    /// Stops the server; `deinit` frees it.
+    fn stop(r: *Remote) void {
+        if (r.stopped) return;
+        r.stopped = true;
+        r.server.stop();
+        r.task.await(testing.io);
+    }
+
+    fn deinit(r: *Remote) void {
+        r.stop();
+        r.server.deinit();
+        r.db.deinit();
+    }
+};
+
+const ClientEnv = struct {
+    stdin: []const u8 = "",
+    password: ?[]const u8 = null,
+    data_dir: ?[]const u8 = null,
+    secret: ?shell.SecretSource = null,
+    lines: ?shell.LineSource = null,
+};
+
+fn runClientCaptured(args: []const []const u8, env: ClientEnv) !Captured {
+    var c: Captured = .{ .code = 0, .stdout = .init(testing.allocator), .stderr = .init(testing.allocator) };
+    errdefer c.deinit();
+    var in: std.Io.Reader = .fixed(env.stdin);
+    c.code = try run(testing.allocator, args, .{ .system = testing.io, .stdin = &in, .stdout = &c.stdout.writer, .stderr = &c.stderr.writer, .password = env.password, .data_dir = env.data_dir, .secret = env.secret, .lines = env.lines });
+    return c;
+}
+
+/// `--connect <uri> --password pw` and `args`, expecting `code` and stdout.
+fn expectRemote(r: *const Remote, args: []const []const u8, code: u8, stdout: []const u8) !void {
+    var all: std.ArrayList([]const u8) = .empty;
+    defer all.deinit(testing.allocator);
+    try all.appendSlice(testing.allocator, &.{ "--connect", r.uri, "--password", "pw" });
+    try all.appendSlice(testing.allocator, args);
+    var c = try runClientCaptured(all.items, .{});
+    defer c.deinit();
+    try expectOutput(&c, code, stdout);
+}
+
+fn expectContains(text: []const u8, words: []const []const u8) !void {
+    for (words) |w| {
+        if (!contains(text, w)) {
+            std.debug.print("no '{s}' in: {s}\n", .{ w, text });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "client mode: a query, a bare address, and statements sharing one server session" {
+    var r: Remote = undefined;
+    try r.start();
+    defer r.deinit();
+    try expectRemote(&r, &.{ "-c", "SELECT 10 AS a, 'x' AS name, NULL AS b" }, 0,
+        \\+----+------+------+
+        \\|  a | name | b    |
+        \\+----+------+------+
+        \\| 10 | x    | NULL |
+        \\+----+------+------+
+        \\
+    );
+    {
+        const bare = r.uri["grpc://".len..];
+        var c = try runClientCaptured(&.{ "--connect", bare, "--password", "pw", "-c", "SELECT 1 AS a", "--format", "csv" }, .{});
+        defer c.deinit();
+        try expectOutput(&c, 0, "a\n1\n");
+        const eq = try std.fmt.allocPrint(testing.allocator, "--connect={s}", .{r.uri});
+        defer testing.allocator.free(eq);
+        var d = try runClientCaptured(&.{ eq, "--password=pw", "-c", "SELECT 2 AS b", "--format=csv" }, .{});
+        defer d.deinit();
+        try expectOutput(&d, 0, "b\n2\n");
+    }
+    try expectRemote(&r, &.{ "--format", "csv", "-c", "SET TimeZone = 'Asia/Tokyo'; CREATE TABLE t (x INTEGER); BEGIN; INSERT INTO t VALUES (1), (NULL); SELECT current_setting('TimeZone') AS z, count(*) AS n, count(x) AS nx FROM t; COMMIT" }, 0, "count\n2\n\nz,n,nx\nAsia/Tokyo,2,1\n");
+    // Changes are the server's.
+    try expectRemote(&r, &.{ "-c", "SELECT count(*) AS n FROM t", "--format", "csv" }, 0, "n\n2\n");
+    // A transaction left open is rolled back when the CLI ends.
+    try expectRemote(&r, &.{ "-c", "BEGIN; INSERT INTO t VALUES (3)" }, 0, "+-------+\n| count |\n+-------+\n|     1 |\n+-------+\n");
+    try expectRemote(&r, &.{ "-c", "SELECT count(*) AS n FROM t", "--format", "csv" }, 0, "n\n2\n");
+    // The time zone of the server session; an empty result; no columns.
+    try expectRemote(&r, &.{ "--format", "csv", "-c", "SET TimeZone = 'Asia/Kolkata'; SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AS t" }, 0, "t\n2024-07-01 17:30:00+05:30\n");
+    try expectRemote(&r, &.{ "--format", "json", "-c", "SET TimeZone = 'UTC'; SELECT 1 AS x WHERE false" }, 0, "[]\n");
+    // Statements from stdin.
+    var all = [_][]const u8{ "--connect", r.uri, "--password", "pw", "--format", "csv" };
+    var c = try runClientCaptured(&all, .{ .stdin = "SELECT 1 AS a; SELECT 2 AS b;" });
+    defer c.deinit();
+    try expectOutput(&c, 0, "a\n1\n\nb\n2\n");
+}
+
+test "client mode: every format and type prints as locally" {
+    var r: Remote = undefined;
+    try r.start();
+    defer r.deinit();
+    const query = "SET TimeZone = 'Asia/Kolkata'; SELECT [1, NULL, 3] AS l, {'a': 1, 'b': 'x'} AS s, MAP {'k': 2} AS m, X'AB01' AS b, '' AS e, CAST('1.50' AS DECIMAL(5,2)) AS d, DATE '2024-01-05' AS dt, INTERVAL '1 day' AS i, CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID) AS u, CAST(1.5 AS REAL) AS r, true AS t, TIME '10:00:01.5' AS tm, TIMESTAMP '2024-01-05 10:00' AS ts, CAST(5 AS TINYINT) AS ti, CAST(7 AS SMALLINT) AS si, CAST([1.5, 2] AS DOUBLE[2]) AS arr, [] AS el, NULL AS n, [[1], [2, 3]] AS nn, TIMESTAMPTZ '2024-07-01 12:00:00+00' AS tz, CAST(NULL AS INTEGER) AS ni, 'héllo' AS h UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1, NULL";
+    for ([_][]const u8{ "table", "csv", "json" }) |format| {
+        var local = try runCaptured(&.{ "--format", format, "-c", query }, "");
+        defer local.deinit();
+        try testing.expectEqual(0, local.code);
+        var remote = try runClientCaptured(&.{ "--connect", r.uri, "--password", "pw", "--format", format, "-c", query }, .{});
+        defer remote.deinit();
+        if (remote.code != 0) std.debug.print("stderr: {s}\n", .{remote.stderr.written()});
+        try testing.expectEqual(0, remote.code);
+        try testing.expectEqualStrings(local.stdout.written(), remote.stdout.written());
+    }
+}
+
+test "client mode: failures" {
+    var r: Remote = undefined;
+    try r.start();
+    defer r.deinit();
+    {
+        var c = try runClientCaptured(&.{ "--connect", r.uri, "--password", "pw", "--format", "csv", "-c", "SELECT 1 AS a; SELECT 1 / 0; SELECT 3 AS c" }, .{});
+        defer c.deinit();
+        try expectOutput(&c, 1, "a\n1\n");
+        try expectContains(c.stderr.written(), &.{ "Error [execution]:", "division by zero", "\nHint: " });
+    }
+    {
+        // A refused password.
+        var c = try runClientCaptured(&.{ "--connect", r.uri, "--password", "wrong", "-c", "SELECT 1" }, .{});
+        defer c.deinit();
+        try expectOutput(&c, 1, "");
+        try expectContains(c.stderr.written(), &.{ "Error [io]:", r.uri, "password authentication failed" });
+    }
+}
+
+test "client mode: no server" {
+    // A port that was free a moment ago: a server bound it and was freed
+    // (a stopped server keeps its listener until it is freed).
+    var r: Remote = undefined;
+    try r.start();
+    var uri_buf: [64]u8 = undefined;
+    const uri = try std.fmt.bufPrint(&uri_buf, "{s}", .{r.uri});
+    r.deinit();
+    var c = try runClientCaptured(&.{ "--connect", uri, "--password", "pw", "-c", "SELECT 1" }, .{});
+    defer c.deinit();
+    try expectOutput(&c, 1, "");
+    try expectContains(c.stderr.written(), &.{ "Error [io]:", uri, "cannot connect" });
+}
+
+/// Replays lines and stops the server before line `stop_at`.
+const StoppingLines = struct {
+    reads: []const shell.Line,
+    out: *std.Io.Writer,
+    remote: *Remote,
+    stop_at: usize,
+    next: usize = 0,
+
+    fn source(s: *StoppingLines) shell.LineSource {
+        return .{ .ctx = s, .readLineFn = readLine };
+    }
+
+    fn readLine(ctx: *anyopaque, p: []const u8) shell.ReadError!shell.Line {
+        const s: *StoppingLines = @ptrCast(@alignCast(ctx));
+        try s.out.writeAll(p);
+        if (s.next == s.stop_at) s.remote.stop();
+        if (s.next == s.reads.len) return .eof;
+        s.next += 1;
+        return s.reads[s.next - 1];
+    }
+};
+
+test "client mode: the interactive shell, and a lost connection" {
+    var r: Remote = undefined;
+    try r.start();
+    defer r.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err.deinit();
+    var in: std.Io.Reader = .fixed("");
+    var lines: StoppingLines = .{
+        .reads = &.{ .{ .line = "SET TimeZone = 'UTC';" }, .{ .line = "SELECT 1" }, .{ .line = "AS a;" }, .{ .line = "SELEC 2;" }, .{ .line = "SELECT 3 AS c;" }, .{ .line = "SELECT 4 AS d;" }, .{ .line = ".quit" } },
+        .out = &out.writer,
+        .remote = &r,
+        .stop_at = 4,
+    };
+    const code = try run(testing.allocator, &.{ "--connect", r.uri, "--password", "pw", "--format", "csv" }, .{ .system = testing.io, .stdin = &in, .stdout = &out.writer, .stderr = &err.writer, .lines = lines.source() });
+    try testing.expectEqual(0, code);
+    const first = try std.fmt.allocPrint(testing.allocator, "scratchdb {s} (connected to {s})\nEnter \".help\" for usage hints.\n", .{ root.version, r.uri });
+    defer testing.allocator.free(first);
+    try testing.expect(std.mem.startsWith(u8, out.written(), first));
+    try testing.expectEqualStrings("scratchdb> scratchdb>      -> a\n1\n\nscratchdb> scratchdb> scratchdb> scratchdb> ", out.written()[first.len..]);
+    // The syntax error, then the lost connection twice.
+    const e = err.written();
+    try expectContains(e, &.{"Error [syntax]:"});
+    const lost = try std.fmt.allocPrint(testing.allocator, "Error [io]: the connection to {s} was lost\n", .{r.uri});
+    defer testing.allocator.free(lost);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, e, lost));
+}
+
+test "client mode: usage errors" {
+    const cases = [_]struct { args: []const []const u8, word: []const u8 }{
+        .{ .args = &.{"--connect"}, .word = "--connect" },
+        .{ .args = &.{ "--connect", "" }, .word = "--connect" },
+        .{ .args = &.{ "--connect", "grpc+tls://127.0.0.1:50051", "-c", "SELECT 1" }, .word = "TLS" },
+        .{ .args = &.{ "--connect", "http://127.0.0.1:50051", "-c", "SELECT 1" }, .word = "http://" },
+        .{ .args = &.{ "--connect", "grpc://127.0.0.1:70000", "-c", "SELECT 1" }, .word = "70000" },
+        .{ .args = &.{ "--connect", "grpc://", "-c", "SELECT 1" }, .word = "'grpc://'" },
+        .{ .args = &.{ "--connect", "grpc://127.0.0.1:50051/db", "-c", "SELECT 1" }, .word = "grpc://127.0.0.1:50051/db" },
+        .{ .args = &.{ "--connect", "127.0.0.1:50051", "--data-dir", "d", "-c", "SELECT 1" }, .word = "--data-dir" },
+        .{ .args = &.{ "--connect", "127.0.0.1:50051", "--config", "c.toml", "-c", "SELECT 1" }, .word = "--config" },
+        .{ .args = &.{ "--password", "pw", "-c", "SELECT 1" }, .word = "--connect" },
+        .{ .args = &.{ "--connect", "127.0.0.1:50051", "--password" }, .word = "--password" },
+        .{ .args = &.{ "--connect", "127.0.0.1:50051", "--password=" }, .word = "--password" },
+        // No password from anywhere (stdin not a terminal).
+        .{ .args = &.{ "--connect", "127.0.0.1:50051", "-c", "SELECT 1" }, .word = "SCRATCHDB_PASSWORD" },
+    };
+    for (cases) |case| {
+        var c = try runClientCaptured(case.args, .{});
+        defer c.deinit();
+        if (c.code != 2) std.debug.print("{any}: {s}\n", .{ case.args, c.stderr.written() });
+        try testing.expectEqual(2, c.code);
+        try expectContains(c.stderr.written(), &.{ case.word, "usage:" });
+        try testing.expectEqualStrings("", c.stdout.written());
+    }
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, "d", .{}));
+}
+
+/// A password typed at a prompt: records the prompt, echoes nothing.
+const FakeSecret = struct {
+    out: *std.Io.Writer,
+    answer: ?[]const u8,
+    asked: usize = 0,
+
+    fn source(f: *FakeSecret) shell.SecretSource {
+        return .{ .ctx = f, .readFn = read };
+    }
+
+    fn read(ctx: *anyopaque, prompt: []const u8) shell.ReadError!?[]const u8 {
+        const f: *FakeSecret = @ptrCast(@alignCast(ctx));
+        f.asked += 1;
+        try f.out.writeAll(prompt);
+        try f.out.writeByte('\n');
+        return f.answer;
+    }
+};
+
+test "client mode: where the password comes from" {
+    var r: Remote = undefined;
+    try r.start();
+    defer r.deinit();
+    {
+        // The option wins over the variable.
+        var c = try runClientCaptured(&.{ "--connect", r.uri, "--password", "pw", "-c", "SELECT 1 AS a", "--format", "csv" }, .{ .password = "wrong" });
+        defer c.deinit();
+        try expectOutput(&c, 0, "a\n1\n");
+    }
+    {
+        var c = try runClientCaptured(&.{ "--connect", r.uri, "-c", "SELECT 1 AS a", "--format", "csv" }, .{ .password = "pw" });
+        defer c.deinit();
+        try expectOutput(&c, 0, "a\n1\n");
+    }
+    {
+        // A prompt on a terminal; an empty variable is unset.
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var err: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer err.deinit();
+        var in: std.Io.Reader = .fixed("");
+        var secret: FakeSecret = .{ .out = &out.writer, .answer = "pw" };
+        const code = try run(testing.allocator, &.{ "--connect", r.uri, "-c", "SELECT 1 AS a", "--format", "csv" }, .{ .system = testing.io, .stdin = &in, .stdout = &out.writer, .stderr = &err.writer, .password = "", .secret = secret.source() });
+        try testing.expectEqual(0, code);
+        try testing.expectEqual(@as(usize, 1), secret.asked);
+        const expected = try std.fmt.allocPrint(testing.allocator, "Password for scratchdb at {s}: \na\n1\n", .{r.uri});
+        defer testing.allocator.free(expected);
+        try testing.expectEqualStrings(expected, out.written());
+    }
+    {
+        // A prompt that ends without a line.
+        var c: Captured = .{ .code = 0, .stdout = .init(testing.allocator), .stderr = .init(testing.allocator) };
+        defer c.deinit();
+        var in: std.Io.Reader = .fixed("");
+        var secret: FakeSecret = .{ .out = &c.stdout.writer, .answer = null };
+        c.code = try run(testing.allocator, &.{ "--connect", r.uri, "-c", "SELECT 1" }, .{ .system = testing.io, .stdin = &in, .stdout = &c.stdout.writer, .stderr = &c.stderr.writer, .secret = secret.source() });
+        try testing.expectEqual(2, c.code);
+        try expectContains(c.stderr.written(), &.{ "--password", "SCRATCHDB_PASSWORD" });
+    }
+    {
+        // The data directory variable is ignored.
+        var t = Tmp.init();
+        defer t.deinit();
+        var c = try runClientCaptured(&.{ "--connect", r.uri, "--password", "pw", "-c", "SELECT current_setting('data_dir') IS NULL AS mem", "--format", "csv" }, .{ .data_dir = t.path("other") });
+        defer c.deinit();
+        try expectOutput(&c, 0, "mem\ntrue\n");
+        try testing.expect(!t.exists("other"));
+    }
 }

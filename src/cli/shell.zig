@@ -44,6 +44,18 @@ pub const LineSource = struct {
     }
 };
 
+/// Shows a prompt and reads one line without echoing it (a password;
+/// design D7 of cli-client-mode); null at end of input. The line is valid
+/// until the next read.
+pub const SecretSource = struct {
+    ctx: *anyopaque,
+    readFn: *const fn (ctx: *anyopaque, prompt: []const u8) ReadError!?[]const u8,
+
+    pub fn read(s: SecretSource, text: []const u8) ReadError!?[]const u8 {
+        return s.readFn(s.ctx, text);
+    }
+};
+
 /// Reads lines without editing: the terminal's own line discipline (or no
 /// terminal at all) handles echo and Backspace.
 pub const PlainReader = struct {
@@ -78,14 +90,44 @@ pub const PlainReader = struct {
     }
 };
 
+/// What runs the statements: a session of the CLI's own database, or the
+/// client of a server (design D6 of cli-client-mode).
+pub const Runner = struct {
+    ctx: *anyopaque,
+    executeFn: *const fn (ctx: *anyopaque, text: []const u8) error{OutOfMemory}!session.Outcome,
+
+    pub fn execute(r: Runner, text: []const u8) error{OutOfMemory}!session.Outcome {
+        return r.executeFn(r.ctx, text);
+    }
+
+    /// Statements run in `s`.
+    pub fn local(s: *session.Session) Runner {
+        return .{ .ctx = s, .executeFn = executeLocal };
+    }
+
+    fn executeLocal(ctx: *anyopaque, text: []const u8) error{OutOfMemory}!session.Outcome {
+        const s: *session.Session = @ptrCast(@alignCast(ctx));
+        return s.execute(text);
+    }
+};
+
 /// Runs the shell until `.quit` or end of input and returns the exit code
 /// (always 0: failed statements do not end an interactive session).
 /// `db` is opened by the caller (`openDatabase` in `run.zig`).
 pub fn run(gpa: std.mem.Allocator, db: *session.Database, lines: LineSource, format: output.Format, out: *Writer, err: *Writer) !u8 {
     var s = db.session();
     defer s.deinit();
+    return runWith(gpa, .local(&s), null, lines, format, out, err);
+}
 
-    try out.print("scratchdb {s}\nEnter \".help\" for usage hints.\n", .{root.version});
+/// `run` over `runner`; `connected` (a server's `grpc://` address in
+/// client mode) is named in the first line.
+pub fn runWith(gpa: std.mem.Allocator, runner: Runner, connected: ?[]const u8, lines: LineSource, format: output.Format, out: *Writer, err: *Writer) !u8 {
+    if (connected) |uri| {
+        try out.print("scratchdb {s} (connected to {s})\nEnter \".help\" for usage hints.\n", .{ root.version, uri });
+    } else {
+        try out.print("scratchdb {s}\nEnter \".help\" for usage hints.\n", .{root.version});
+    }
 
     var pending: std.ArrayList(u8) = .empty;
     defer pending.deinit(gpa);
@@ -119,7 +161,7 @@ pub fn run(gpa: std.mem.Allocator, db: *session.Database, lines: LineSource, for
         try pending.appendSlice(gpa, line);
 
         const end = session.completeScript(pending.items);
-        if (end > 0) try runStatements(gpa, &s, pending.items[0..end], format, out, err);
+        if (end > 0) try runStatements(gpa, runner, pending.items[0..end], format, out, err);
 
         // Keep what follows the last complete statement, unless it holds
         // nothing but blanks and comments.
@@ -137,11 +179,11 @@ pub fn run(gpa: std.mem.Allocator, db: *session.Database, lines: LineSource, for
 }
 
 /// Runs the statements of `text` in order; stops at the first failure.
-fn runStatements(gpa: std.mem.Allocator, s: *session.Session, text: []const u8, format: output.Format, out: *Writer, err: *Writer) !void {
+fn runStatements(gpa: std.mem.Allocator, runner: Runner, text: []const u8, format: output.Format, out: *Writer, err: *Writer) !void {
     const statements = try session.splitScript(gpa, text);
     defer gpa.free(statements);
     for (statements) |statement| {
-        var outcome = try s.execute(statement.text(text));
+        var outcome = try runner.execute(statement.text(text));
         defer outcome.deinit();
         switch (outcome) {
             .failure => |*f| {

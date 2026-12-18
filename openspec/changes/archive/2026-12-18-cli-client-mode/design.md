@@ -207,3 +207,20 @@ with `--connect`; a test line source stops the server between two shell
 lines for the lost connection. `server/client.zig` has unit tests of
 `Address.parse` and of the status-message parsing; `ingest.zig` of the
 `Null` type.
+
+## Found during implementation
+
+- A stopped `Server` keeps its listening socket until `Server.deinit`, so
+  a client that connects in between is queued and never accepted; with no
+  connect or read timeout in the client it waits forever. The "No server"
+  test therefore frees the server before connecting (also an `AGENTS.md`
+  pitfall). A timeout for the client is left for when a remote server
+  makes it matter.
+- The scenario "Every format and nested types" first used `DECIMAL
+  '1.50'` and `UUID '...'`, which are no literals in scratchdb; it now
+  uses casts, and the test compares local and remote output of a wider
+  query (every scalar type, nested types, `NULL`, a second row of NULLs)
+  in all three formats byte for byte.
+- Tried by hand against `scratchdb serve --memory` on a pseudo-terminal
+  (`script`): the prompt `Password for scratchdb at grpc://...:` shows,
+  the typed password is not echoed, and the shell names the server.
