@@ -282,7 +282,7 @@ src/exec/             # vectors (list views among them), batches, kernels, expre
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, streaming loads (Parquet files in `loads/` the log references), checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone, the listener list of `serve` (`listen.zig`) (imports: all above)
 src/wire/             # protocols of the server, our own: protobuf and the Flight and Flight SQL messages, HTTP/2 (frames, HPACK with Huffman, connections of both roles, flow control), gRPC (framing, status, trailers), flatbuffers, Arrow IPC (types, schema and batch messages, a reader) (imports: std)
-src/server/           # the Flight SQL server of `scratchdb serve`: listener, connections and call tasks, stop (`server.zig`), results as Arrow arrays (`results.zig`), tokens, sessions, held results and prepared statement handles (`sessions.zig`), parameter values from Arrow arrays (`params.zig`), the Flight SQL calls (`flight_sql.zig`, `sql_info.zig`), the metadata calls as queries over `information_schema` (`metadata.zig`) (imports: session, types, wire)
+src/server/           # the Flight SQL server of `scratchdb serve`: listener, connections and call tasks, stop (`server.zig`), results as Arrow arrays (`results.zig`), tokens, sessions, held results and prepared statement handles (`sessions.zig`), parameter values from Arrow arrays (`params.zig`), the Flight SQL calls (`flight_sql.zig`, `sql_info.zig`), the metadata calls as queries over `information_schema` (`metadata.zig`), bulk ingest's Arrow fields as SQL types and its arrays checked and read (`ingest.zig`) (imports: session, types, wire)
 src/cli/              # argument parsing, output formats, cli.run, `serve` (options, password, signals), interactive shell, line editor, terminal layer (imports: session, types, server)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
@@ -2177,6 +2177,28 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    (`introspection.keyName`: table, columns, `_pkey`/`_key`; the primary
    key first).
 
+41. Bulk ingest (`flight-sql`, change `bulk-ingest`): `DoPut` of
+   `CommandStatementIngest` (`flight_sql.Service.bulkIngest`) refuses a
+   transaction id, `temporary` and missing or `UNSPECIFIED` options
+   first, reads the schema and batches (`readStream`; a dictionary batch
+   or a type the IPC reader lacks is a `type` error), maps the fields to
+   SQL types (`server/ingest.zig`'s `columns`, nested types interned in
+   `db.lists`; `UInt64` as `DECIMAL(20,0)`, `FixedSizeList(n)` as an
+   array, `arrow.uuid` as `UUID`) and checks every array of every batch
+   (`readers`: buffer sizes, offsets, child lengths, values in range,
+   map keys) before building `Node` readers whose `get` cannot fail (a
+   list or map gives a `ListRef` over the child node, a struct a
+   `StructRef`). `Session.ingest` (`RunMode.ingest`, `runIngest`, its own
+   transaction or the open one with mark and restore) copies the
+   batches into a `Version` (`session/ingest.zig`'s `buildStream`),
+   looks the target up (`resolveName`) and runs generated SQL through
+   `ingestStatement`: `DROP TABLE` for `REPLACE`, `CREATE TABLE` with
+   every column's type text, `INSERT INTO <target> (<fields>) SELECT *
+   FROM "ingest stream"`. While that runs, `Session.ingest_stream` is set
+   and `Held.find` resolves the unqualified name `ingest stream` to the
+   version as a system table; targets are always written with catalog
+   and schema, so a user table of that name is never shadowed.
+
 Pitfalls:
 
 - **A database's backing allocator and threads:** parallel regions
@@ -2442,6 +2464,11 @@ What real clients do, independent of the engine. Details in the archived `design
     `FlightData` with an empty header before decoding.
   - ADBC sends a whole ingest batch as one gRPC message; accept messages far
     larger than gRPC's usual 4 MiB default (up to 256 MiB).
+  - ADBC's `adbc_ingest` modes map to the table definition options:
+    `create` is (`CREATE`, `FAIL`), `append` (`FAIL`, `APPEND`),
+    `replace` (`CREATE`, `REPLACE`), `create_append` (`CREATE`,
+    `APPEND`); it sends the schema with the descriptor in the first
+    `FlightData`, then the batches, and no transaction id.
   - An empty catalog filter (`""`) matches nothing ("objects without a
     catalog"); clients that mean any catalog leave the field out (ADBC,
     JDBC with `null`), so the optional fields of metadata commands must

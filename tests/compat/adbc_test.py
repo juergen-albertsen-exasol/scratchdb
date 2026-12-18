@@ -1,9 +1,8 @@
 """flight-sql spec, Client compatibility: the scenario "ADBC from Python".
 
-Steps 16.1, 16.3.2 and 16.4 serve statement queries, parameters and
-update counts ("ADBC parameters") and metadata ("ADBC metadata"). The
-scenario of a later step is kept below as a function that is not called
-yet: "ADBC ingest" (step 16.5).
+Steps 16.1, 16.3.2, 16.4 and 16.5 serve statement queries, parameters
+and update counts ("ADBC parameters"), metadata ("ADBC metadata") and
+bulk ingest ("ADBC ingest").
 
 Run by scripts/compat.sh: python adbc_test.py <port> <password>
 """
@@ -99,7 +98,7 @@ def metadata(conn):
 
 
 def ingest(conn):
-    """Scenario: ADBC ingest (step 16.5)."""
+    """Scenario: ADBC ingest."""
     data = pa.table(
         {
             "id": pa.array([1, 2, 3], pa.int64()),
@@ -126,6 +125,16 @@ def ingest(conn):
             assert "already exists" in str(e), e
         else:
             raise AssertionError("ingest with mode create into an existing table did not fail")
+        nested = pa.table(
+            {
+                "s": pa.array(["x"], pa.large_string()),
+                "l": pa.array([[1, 2]], pa.list_(pa.int64())),
+                "p": pa.array([{"x": 5}], pa.struct([("x", pa.int64())])),
+            }
+        )
+        assert cur.adbc_ingest("nest", nested, mode="create") == 1
+        cur.execute("SELECT * FROM nest")
+        assert cur.fetchall() == [("x", [1, 2], {"x": 5})], "nest"
 
 
 with flight_sql.connect(
@@ -135,6 +144,6 @@ with flight_sql.connect(
     statement_queries(conn)
     parameters(conn)
     metadata(conn)
-    # Not yet: ingest(conn) (step 16.5).
+    ingest(conn)
 
 print("adbc: ok")

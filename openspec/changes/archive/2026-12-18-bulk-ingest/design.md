@@ -74,14 +74,17 @@ into it is `schema "pg_catalog" does not exist`.
 ### D4. Ingest runs as generated SQL over a stream table
 
 `Session.ingest` (`session/ingest.zig`) takes a request: target names,
-the two options, the columns (name, `Shape`, not null) and the batches
+the two options, the columns (name, SQL type, not null) and the batches
 (per column a `Reader`: `get(ctx, row) Value`). It runs under the
 database lock in the statement machinery of `runStatement` (`RunMode
 .ingest`), so it is one statement: its own transaction and commit
 without an open one, a mark and restore inside one.
 
-1. The column shapes are interned into SQL types (`types.ListTypes`
-   under the lock, as the binder interns them).
+1. The server has already mapped the fields to SQL types, interning
+   nested ones in the database's `types.ListTypes` (`db.lists`, which
+   has a mutex of its own), so no intermediate shape is needed. (The
+   proposal had the session intern `Shape`s under the lock; interning
+   needs no database lock, so the simpler form won in implementation.)
 2. The batches are copied into a `Version` of fresh segments in the
    database's accounting allocator (`Segment.create`, `Vector.set`,
    which copies strings, lists and structs), so the stream counts
@@ -128,7 +131,11 @@ non-decreasing and within the child, child lengths, every valid value in
 range (dates, times, timestamps, decimal digits within the precision,
 UTF-8), and for maps that no key is NULL or repeats (compared by
 `types.value.order`). A failure is a `type` error naming the field (a
-map's keys: `execution`, as `MAP {...}` gives it). Only then are the
+map's keys: `execution`, as `MAP {...}` gives it). Buffers that do not fit
+their arrays (a short buffer, decreasing offsets, NULLs without a validity
+buffer) are not a SQL error but a broken message: `INVALID_ARGUMENT`
+with `malformed ingest stream: the buffers of field "<name>" do not fit
+its arrays`. Only then are the
 readers handed to the session, whose `get` cannot fail; a list's value
 is a `ListRef` over the child's reader, a struct's a `StructRef` over
 its fields' readers, so `Vector.set` copies them without an intermediate
@@ -140,12 +147,17 @@ which is why digits beyond the precision must be refused before.
 
 ### D6. Errors before anything is created
 
-The schema is mapped to shapes before the session is called: an
+The schema is mapped to SQL types before the session is called: an
 unsupported field is a `type` error naming it (with its path inside a
 nested field, `s.a`), and nothing was created. A schema the reader
 cannot read at all (a dictionary, a view type, an unknown type id) has
 no names to give: `type` error `the Arrow schema has a field of a type
 that cannot be ingested`, with the list of such types as a hint.
+
+A value that cannot be assigned to an existing column (`Utf8` into an
+`INTEGER` on append) fails as `INSERT ... SELECT` does, at binding:
+`type` error `cannot assign VARCHAR to column "id" of type INTEGER`, not
+per value.
 
 `temporary`, a transaction id and missing or `UNSPECIFIED` options are
 checked before the stream is read.

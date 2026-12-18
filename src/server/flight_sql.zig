@@ -4,8 +4,8 @@
 //! on its own task: `Handshake`, `GetFlightInfo` of a statement query or a
 //! prepared statement (a query is bound there and runs at `DoGet`, which
 //! sends its batches as they come), of `CommandGetSqlInfo` or of a
-//! metadata command (`metadata.zig`), `DoGet` of their tickets, `DoPut` of statement updates, parameter values and
-//! prepared updates, and the actions `CloseSession`,
+//! metadata command (`metadata.zig`), `DoGet` of their tickets, `DoPut` of statement updates, parameter values,
+//! prepared updates and bulk ingest (`ingest.zig`), and the actions `CloseSession`,
 //! `CreatePreparedStatement` and `ClosePreparedStatement`. Everything else
 //! is `UNIMPLEMENTED`.
 const std = @import("std");
@@ -23,6 +23,7 @@ const results = @import("results.zig");
 const sql_info = @import("sql_info.zig");
 const params = @import("params.zig");
 const metadata = @import("metadata.zig");
+const ingest = @import("ingest.zig");
 
 pub const Service = struct {
     gpa: Allocator,
@@ -367,6 +368,10 @@ pub const Service = struct {
                 const q = flight.PreparedStatementHandle.decode(any.value) catch return malformed(call, "CommandPreparedStatementUpdate");
                 try svc.preparedUpdate(a, call, entry, q.handle, datas.items);
             },
+            .CommandStatementIngest => {
+                const q = flight.CommandStatementIngest.decode(any.value) catch return malformed(call, "CommandStatementIngest");
+                try svc.bulkIngest(a, call, entry, q, datas.items);
+            },
             else => try call.finish(.unimplemented, try std.fmt.allocPrint(a, "DoPut with {s} is not supported", .{@tagName(command)})),
         }
     }
@@ -402,6 +407,57 @@ pub const Service = struct {
         const result = try flight.encodeAlloc(a, flight.PreparedStatementHandle{ .handle = handle_bytes });
         try call.send(try flight.encodeAlloc(a, flight.PutResult{ .app_metadata = result }));
         try call.finish(.ok, "");
+    }
+
+    /// Bulk ingest (design D4 to D6 of bulk-ingest): the stream's schema
+    /// mapped to columns and its arrays checked, then loaded by the
+    /// session as one statement.
+    fn bulkIngest(svc: *Service, a: Allocator, call: *grpc.Call, entry: *sessions.Entry, q: flight.CommandStatementIngest, datas: []const flight.FlightData) http2.SendError!void {
+        if (q.transaction_id != null) return call.finish(.unimplemented, "Flight SQL transactions are not supported: use BEGIN and COMMIT in statements");
+        if (q.temporary) return call.finish(.unimplemented, "temporary tables are not supported");
+        const options = q.options orelse return call.finish(.invalid_argument, "CommandStatementIngest needs table definition options");
+        const if_missing: session.ingest.IfMissing = switch (options.if_not_exist) {
+            .create => .create,
+            .fail => .fail,
+            else => return call.finish(.invalid_argument, "the table definition option for a missing table must be CREATE or FAIL"),
+        };
+        const if_exists: session.ingest.IfExists = switch (options.if_exists) {
+            .fail => .fail,
+            .append => .append,
+            .replace => .replace,
+            else => return call.finish(.invalid_argument, "the table definition option for an existing table must be FAIL, APPEND or REPLACE"),
+        };
+        const stream = try readStream(a, call, datas) orelse return;
+        const lists = &svc.registry.db.lists;
+        const columns = switch (try ingest.columns(a, lists, stream.fields)) {
+            .ok => |c| c,
+            .problem => |p| return ingestProblem(a, call, p),
+        };
+        const batches = switch (try ingest.readers(a, stream.fields, columns, stream.batches)) {
+            .ok => |b| b,
+            .problem => |p| return ingestProblem(a, call, p),
+        };
+        const request: session.ingest.Request = .{
+            .catalog = q.catalog,
+            .schema = q.schema,
+            .table = q.table,
+            .columns = columns,
+            .batches = batches,
+            .if_missing = if_missing,
+            .if_exists = if_exists,
+        };
+        var outcome = blk: {
+            entry.call_lock.lockUncancelable(svc.io);
+            defer entry.call_lock.unlock(svc.io);
+            break :blk try entry.session.ingest(&request);
+        };
+        switch (outcome) {
+            .failure => |*f| {
+                defer f.deinit();
+                return call.finish(statusOf(f.category), try std.fmt.allocPrint(a, "{f}", .{f}));
+            },
+            .count => |n| try sendUpdateCount(a, call, n),
+        }
     }
 
     /// A prepared update: the statement once per row of values (once
@@ -454,6 +510,77 @@ pub fn answersEarly(stream: *const http2.Stream) bool {
     if (descriptor.type != .cmd) return false;
     const any = flight.Any.decode(descriptor.cmd) catch return false;
     return any.command() == .CommandStatementUpdate;
+}
+
+const Stream = struct { fields: []const arrow.Field, batches: []const arrow.RecordBatch };
+
+/// The Arrow schema and record batches of an ingest's messages; null after
+/// failing the call (design D6 of bulk-ingest).
+fn readStream(a: Allocator, call: *grpc.Call, datas: []const flight.FlightData) http2.SendError!?Stream {
+    var fields: ?[]arrow.Field = null;
+    var batches: std.ArrayList(arrow.RecordBatch) = .empty;
+    for (datas) |fd| {
+        if (fd.data_header.len == 0) continue;
+        const m = arrow.decodeMessage(fd.data_header, fd.data_body) catch |err| {
+            try streamFailure(a, call, err);
+            return null;
+        };
+        switch (m.header) {
+            .schema => {
+                if (fields != null) {
+                    try call.finish(.invalid_argument, "malformed ingest stream: a second schema");
+                    return null;
+                }
+                fields = arrow.readSchema(a, m) catch |err| {
+                    try streamFailure(a, call, err);
+                    return null;
+                };
+            },
+            .record_batch => {
+                const f = fields orelse {
+                    try call.finish(.invalid_argument, "malformed ingest stream: a record batch before the schema");
+                    return null;
+                };
+                try batches.append(a, arrow.readBatch(a, m, f) catch |err| {
+                    try streamFailure(a, call, err);
+                    return null;
+                });
+            },
+            .dictionary_batch => {
+                try streamFailure(a, call, error.Unsupported);
+                return null;
+            },
+            else => {
+                try call.finish(.invalid_argument, "malformed ingest stream: an unknown Arrow message");
+                return null;
+            },
+        }
+    }
+    const f = fields orelse {
+        try call.finish(.invalid_argument, "malformed ingest stream: no Arrow schema");
+        return null;
+    };
+    return .{ .fields = f, .batches = batches.items };
+}
+
+fn streamFailure(a: Allocator, call: *grpc.Call, err: arrow.Error) http2.SendError!void {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Unsupported => call.finish(statusOf(.type), try std.fmt.allocPrint(a, "Error [{s}]: the Arrow stream has a field of a type that cannot be ingested\nHint: {s}", .{ @tagName(types.Category.type), ingest_unsupported })),
+        error.Malformed => call.finish(.invalid_argument, "malformed ingest stream: not an Arrow IPC schema or record batch"),
+    };
+}
+
+const ingest_unsupported = "dictionary-encoded fields, view types (Utf8View, ListView), run-end encoding, Date64, Duration, intervals other than MONTH_DAY_NANO, Decimal256 and compressed batches are not supported";
+
+fn ingestProblem(a: Allocator, call: *grpc.Call, p: ingest.Problem) http2.SendError!void {
+    return switch (p.kind) {
+        .unsupported => failSql(a, call, .type, "field \"{s}\": the Arrow type {s} has no SQL type", .{ p.path, p.type_name }),
+        .range => failSql(a, call, .type, "field \"{s}\": a value is out of range for its SQL type or not valid UTF-8", .{p.path}),
+        .null_key => failSql(a, call, .execution, "field \"{s}\": map keys cannot be NULL", .{p.path}),
+        .repeated_key => failSql(a, call, .execution, "field \"{s}\": map keys must be unique", .{p.path}),
+        .malformed => call.finish(.invalid_argument, try std.fmt.allocPrint(a, "malformed ingest stream: the buffers of field \"{s}\" do not fit its arrays", .{p.path})),
+    };
 }
 
 /// The parameter rows of a `DoPut`'s messages, `n` columns each; null

@@ -1,5 +1,5 @@
 //! `GetSqlInfo` (flight-sql spec, "Server information"; design D9 of
-//! flight-sql-server): seven values in the schema Flight SQL fixes, built
+//! flight-sql-server): nine values in the schema Flight SQL fixes, built
 //! directly as Arrow arrays since they are no SQL result.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -15,6 +15,8 @@ pub const Id = enum(u32) {
     server_sql = 4,
     server_substrait = 5,
     server_transaction = 8,
+    server_bulk_ingestion = 10,
+    server_ingest_transactions_supported = 11,
 };
 
 /// The version of the Arrow columnar format whose features we write: no
@@ -39,6 +41,10 @@ fn valueOf(id: Id) Value {
         .server_substrait => .{ .boolean = false },
         // SQL_SUPPORTED_TRANSACTION_NONE: no Flight SQL transaction calls.
         .server_transaction => .{ .int32 = 0 },
+        // Bulk ingest (design D8 of bulk-ingest), without Flight SQL
+        // transaction ids.
+        .server_bulk_ingestion => .{ .boolean = true },
+        .server_ingest_transactions_supported => .{ .boolean = false },
     };
 }
 
@@ -162,7 +168,7 @@ test "values by id, in the order asked, through an IPC round trip" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    inline for (.{ .{ &[_]u32{}, 7 }, .{ &[_]u32{ 8, 0 }, 2 }, .{ &[_]u32{ 0, 999999 }, 1 } }) |case| {
+    inline for (.{ .{ &[_]u32{}, 9 }, .{ &[_]u32{ 8, 0 }, 2 }, .{ &[_]u32{ 0, 999999 }, 1 } }) |case| {
         const t = try build(a, case[0]);
         var out: std.ArrayList(u8) = .empty;
         try arrow.writeStream(a, &out, &fields, &.{t.columns}, &.{t.length});
@@ -183,7 +189,7 @@ test "values by id, in the order asked, through an IPC round trip" {
             const strs = union_col.children[0];
             try testing.expectEqual(@as(usize, 3), strs.length);
             try testing.expect(std.mem.indexOf(u8, strs.buffers[2], build_options.version) != null);
-            try testing.expectEqual(@as(usize, 3), union_col.children[1].length);
+            try testing.expectEqual(@as(usize, 5), union_col.children[1].length);
         }
     }
 }

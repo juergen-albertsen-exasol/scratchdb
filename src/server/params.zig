@@ -88,7 +88,7 @@ fn sqlType(f: arrow.Field) ?SqlType {
         .time => .time,
         .timestamp => |t| if (t.zone != null) .timestamptz else .timestamp,
         .interval_month_day_nano => .interval,
-        .list, .fixed_list, .struct_, .map, .dense_union => null,
+        .list, .large_list, .fixed_list, .struct_, .map, .dense_union, .large_utf8, .large_binary => null,
     };
 }
 
@@ -104,6 +104,9 @@ fn typeName(t: arrow.Type) []const u8 {
         .decimal => "Decimal128 of this precision",
         .fixed_binary => "FixedSizeBinary",
         .list => "List",
+        .large_list => "LargeList",
+        .large_utf8 => "LargeUtf8",
+        .large_binary => "LargeBinary",
         .fixed_list => "FixedSizeList",
         .struct_ => "Struct",
         .map => "Map",

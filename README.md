@@ -919,7 +919,21 @@ tables = conn.adbc_get_objects(depth="tables", db_schema_filter="public").read_a
 print(conn.adbc_get_table_schema("p"))  # id: int32, name: string
 ```
 
-Bulk ingest follows in the next roadmap step.
+Bulk ingest loads Arrow tables in one call: ADBC's `adbc_ingest` with the
+modes `create`, `append`, `replace` and `create_append`. Columns are matched
+by name (the spelling is kept, as in a quoted SQL name), values are cast to
+an existing table's types, and nested Arrow types become lists, arrays,
+structs and maps. An ingest is one statement: it changes nothing when it
+fails, and inside `BEGIN` it belongs to the open transaction.
+
+```python
+import pyarrow as pa
+t = pa.table({"id": [1, 2, 3], "tags": [["a"], [], ["b", "c"]]})
+with conn.cursor() as cur:
+    print(cur.adbc_ingest("events", t, mode="create"))  # 3
+    cur.execute("SELECT id, tags FROM events WHERE len(tags) > 0")
+    print(cur.fetchall())  # [(1, ['a']), (3, ['b', 'c'])]
+```
 
 Output formats are `table` (default),
 `csv` and `json`; errors go to stderr as `Error [<category>]: <message>`, with

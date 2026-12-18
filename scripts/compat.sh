@@ -46,6 +46,9 @@ start_server() {
   stop_server
   local label="Arrow Flight SQL"
   local log="$work/serve.log"
+  # Empty the log first: the redirection below happens in the background
+  # job, so the loop could still read the previous server's port.
+  : >"$log"
   SCRATCHDB_PASSWORD=$PASSWORD zig-out/bin/scratchdb serve --memory --listen flight=0 2>"$log" &
   pid=$!
   for _ in $(seq 1 100); do

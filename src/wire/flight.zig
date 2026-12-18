@@ -543,6 +543,66 @@ pub const TicketStatementQuery = struct {
     }
 };
 
+/// `CommandStatementIngest` (design D4, D6 of bulk-ingest): the target,
+/// its table definition options (null when the message has none), and
+/// the flags that are refused. Backend `options` (field 1000) are
+/// skipped.
+pub const CommandStatementIngest = struct {
+    options: ?TableDefinitionOptions = null,
+    table: []const u8 = "",
+    schema: ?[]const u8 = null,
+    catalog: ?[]const u8 = null,
+    temporary: bool = false,
+    transaction_id: ?[]const u8 = null,
+
+    pub const IfNotExist = enum(u32) { unspecified = 0, create = 1, fail = 2, _ };
+    pub const IfExists = enum(u32) { unspecified = 0, fail = 1, append = 2, replace = 3, _ };
+
+    pub const TableDefinitionOptions = struct {
+        if_not_exist: IfNotExist = .unspecified,
+        if_exists: IfExists = .unspecified,
+    };
+
+    pub fn decode(bytes: []const u8) Error!CommandStatementIngest {
+        var c: CommandStatementIngest = .{};
+        var r: Reader = .init(bytes);
+        while (try r.next()) |f| switch (f.number) {
+            1 => {
+                var o: TableDefinitionOptions = .{};
+                var inner: Reader = .init(try f.bytes());
+                while (try inner.next()) |g| switch (g.number) {
+                    1 => o.if_not_exist = @fromBackingInt(@intCast(try g.uint32())),
+                    2 => o.if_exists = @fromBackingInt(@intCast(try g.uint32())),
+                    else => {},
+                };
+                c.options = o;
+            },
+            2 => c.table = try f.bytes(),
+            3 => c.schema = try f.bytes(),
+            4 => c.catalog = try f.bytes(),
+            5 => c.temporary = try f.boolean(),
+            6 => c.transaction_id = try f.bytes(),
+            else => {},
+        };
+        return c;
+    }
+
+    pub fn encode(c: CommandStatementIngest, w: Writer) Allocator.Error!void {
+        if (c.options) |o| {
+            var n = w.begin();
+            errdefer n.deinit();
+            try n.writer().varint(1, @backingInt(o.if_not_exist));
+            try n.writer().varint(2, @backingInt(o.if_exists));
+            try n.end(1);
+        }
+        try w.bytes(2, c.table);
+        if (c.schema) |v| try w.bytesAlways(3, v);
+        if (c.catalog) |v| try w.bytesAlways(4, v);
+        try w.boolean(5, c.temporary);
+        if (c.transaction_id) |t| try w.bytesAlways(6, t);
+    }
+};
+
 /// `CommandStatementUpdate`, and `ActionCreatePreparedStatementRequest`
 /// (the same fields: the text and an optional transaction id).
 pub const CommandStatementUpdate = CommandStatementQuery;
@@ -793,6 +853,16 @@ test "messages round trip" {
     try testing.expectEqual(@as(usize, 2), tables_back.table_types.len);
     try testing.expectEqualStrings("VIEW", tables_back.table_types[1]);
     try testing.expect(tables_back.include_schema);
+    const ingest = try encodeAlloc(gpa, CommandStatementIngest{ .options = .{ .if_not_exist = .create, .if_exists = .append }, .table = "t", .schema = "", .temporary = true });
+    defer gpa.free(ingest);
+    const ingest_back = try CommandStatementIngest.decode(ingest);
+    try testing.expectEqual(CommandStatementIngest.IfNotExist.create, ingest_back.options.?.if_not_exist);
+    try testing.expectEqual(CommandStatementIngest.IfExists.append, ingest_back.options.?.if_exists);
+    try testing.expectEqualStrings("t", ingest_back.table);
+    try testing.expectEqualStrings("", ingest_back.schema.?);
+    try testing.expect(ingest_back.catalog == null and ingest_back.transaction_id == null and ingest_back.temporary);
+    const bare = try CommandStatementIngest.decode(&.{});
+    try testing.expect(bare.options == null);
     const schemas = try encodeAlloc(gpa, CommandGetDbSchemas{ .db_schema_filter_pattern = "p%" });
     defer gpa.free(schemas);
     const schemas_back = try CommandGetDbSchemas.decode(schemas);

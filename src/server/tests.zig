@@ -879,7 +879,7 @@ test "server information and unsupported commands" {
             try flight.encodeSqlInfo(s.ids, w);
         }
     };
-    inline for (.{ .{ &[_]u32{ 0, 8 }, 2 }, .{ &[_]u32{}, 7 }, .{ &[_]u32{ 0, 999999 }, 1 } }) |case| {
+    inline for (.{ .{ &[_]u32{ 0, 8 }, 2 }, .{ &[_]u32{}, 9 }, .{ &[_]u32{ 0, 999999 }, 1 } }) |case| {
         const r = try c.info(c.bearer, .CommandGetSqlInfo, SqlInfo{ .ids = case[0] });
         try testing.expectEqual(grpc.Status.ok, r.status);
         const fi = try flight.FlightInfo.decode(r.messages[0]);
@@ -898,9 +898,9 @@ test "server information and unsupported commands" {
     const begin = try c.call(.DoAction, c.bearer, try flight.encodeAlloc(c.a(), flight.Action{ .type = "BeginTransaction" }));
     try testing.expectEqual(grpc.Status.unimplemented, begin.status);
     try contains(begin.message, "BeginTransaction");
-    const ingest = try c.doPut(.CommandStatementIngest, Empty{}, null);
-    try testing.expectEqual(grpc.Status.unimplemented, ingest.status);
-    try contains(ingest.message, "CommandStatementIngest");
+    const put_catalogs = try c.doPut(.CommandGetCatalogs, Empty{}, null);
+    try testing.expectEqual(grpc.Status.unimplemented, put_catalogs.status);
+    try contains(put_catalogs.message, "CommandGetCatalogs");
     try testing.expectEqual(grpc.Status.unimplemented, (try c.call(.ListFlights, c.bearer, "")).status);
     try testing.expectEqualStrings("1", try c.single("SELECT 1 AS a"));
 }
@@ -1554,4 +1554,394 @@ test "prepared statement errors (flight-sql spec, Prepared statements)" {
     try testing.expectEqual(grpc.Status.not_found, (try c.executeUpdate(theirs, null)).status);
     c.bearer = first;
     try testing.expectEqualStrings("1", try c.executeSingle(theirs));
+}
+
+// --- Bulk ingest (flight-sql spec, "Bulk ingest") ---
+
+const Ingest = flight.CommandStatementIngest;
+
+fn ingestCommand(table: []const u8, if_not_exist: Ingest.IfNotExist, if_exists: Ingest.IfExists) Ingest {
+    return .{ .table = table, .options = .{ .if_not_exist = if_not_exist, .if_exists = if_exists } };
+}
+
+fn mode(table: []const u8, comptime m: enum { create, append, replace, create_append }) Ingest {
+    return switch (m) {
+        .create => ingestCommand(table, .create, .fail),
+        .append => ingestCommand(table, .fail, .append),
+        .replace => ingestCommand(table, .create, .replace),
+        .create_append => ingestCommand(table, .create, .append),
+    };
+}
+
+const Batch = struct { length: usize, columns: []const arrow.Array };
+
+/// `DoPut` with `CommandStatementIngest`: the schema of `fields` with the
+/// descriptor, then each batch.
+fn ingestPut(c: *Client, command: Ingest, fields: []const arrow.Field, batches: []const Batch) !Client.Update {
+    const a = c.a();
+    const cmd = try flight.packAlloc(a, .CommandStatementIngest, command);
+    const descriptor: flight.FlightDescriptor = .{ .type = .cmd, .cmd = cmd };
+    var messages: std.ArrayList([]const u8) = .empty;
+    try messages.append(a, try flight.encodeAlloc(a, flight.FlightData{ .descriptor = descriptor, .data_header = try arrow.schemaMessage(a, fields) }));
+    for (batches) |b| {
+        const batch = try arrow.batchMessage(a, b.length, b.columns);
+        try messages.append(a, try flight.encodeAlloc(a, flight.FlightData{ .data_header = batch.metadata, .data_body = try std.mem.concat(a, u8, batch.parts) }));
+    }
+    const headers: []const grpc.Header = &.{.{ .name = "authorization", .value = c.bearer }};
+    return Client.updateOf(try grpc.callMessages(&c.http, a, flight.Method.DoPut.path(), headers, messages.items));
+}
+
+/// One batch.
+fn ingestOne(c: *Client, command: Ingest, fields: []const arrow.Field, columns: []const arrow.Array) !Client.Update {
+    return ingestPut(c, command, fields, &.{.{ .length = if (columns.len > 0) columns[0].length else 0, .columns = columns }});
+}
+
+fn expectCount(u: Client.Update, n: i64) !void {
+    if (u.status != .ok) {
+        std.debug.print("ingest failed: {s}\n", .{u.message});
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(n, u.count);
+}
+
+fn expectFailed(u: Client.Update, status: grpc.Status, prefix: []const u8, part: []const u8) !void {
+    if (u.status != status) {
+        std.debug.print("expected {s}, got {s}: {s}\n", .{ @tagName(status), @tagName(u.status), u.message });
+        return error.TestUnexpectedResult;
+    }
+    try startsWith(u.message, prefix);
+    try contains(u.message, part);
+}
+
+fn validityOf(a: Allocator, comptime T: type, values: []const ?T) !struct { []u8, usize } {
+    const validity = try a.alloc(u8, (values.len + 7) / 8);
+    @memset(validity, 0);
+    var nulls: usize = 0;
+    for (values, 0..) |v, i| {
+        if (v != null) validity[i / 8] |= @as(u8, 1) << @intCast(i % 8) else nulls += 1;
+    }
+    return .{ validity, nulls };
+}
+
+/// An array of fixed-width little-endian values; null entries are NULL.
+fn fixedArray(a: Allocator, comptime T: type, values: []const ?T) !arrow.Array {
+    const data = try a.alloc(u8, values.len * @sizeOf(T));
+    for (values, 0..) |v, i| {
+        const U = @Int(.unsigned, @bitSizeOf(T));
+        std.mem.writeInt(U, data[i * @sizeOf(T) ..][0..@sizeOf(T)], @bitCast(v orelse std.mem.zeroes(T)), .little);
+    }
+    const validity, const nulls = try validityOf(a, T, values);
+    return .{ .length = values.len, .null_count = nulls, .buffers = try a.dupe([]const u8, &.{ validity, data }) };
+}
+
+fn boolArray(a: Allocator, values: []const ?bool) !arrow.Array {
+    const data = try a.alloc(u8, (values.len + 7) / 8);
+    @memset(data, 0);
+    for (values, 0..) |v, i| if (v orelse false) {
+        data[i / 8] |= @as(u8, 1) << @intCast(i % 8);
+    };
+    const validity, const nulls = try validityOf(a, bool, values);
+    return .{ .length = values.len, .null_count = nulls, .buffers = try a.dupe([]const u8, &.{ validity, data }) };
+}
+
+/// A `Utf8` (or, `large`, `LargeUtf8`) array.
+fn textArray(a: Allocator, values: []const ?[]const u8, large: bool) !arrow.Array {
+    const width: usize = if (large) 8 else 4;
+    const offsets = try a.alloc(u8, (values.len + 1) * width);
+    var data: std.ArrayList(u8) = .empty;
+    for (0..values.len + 1) |i| {
+        if (i > 0) if (values[i - 1]) |text| try data.appendSlice(a, text);
+        if (large) std.mem.writeInt(i64, offsets[i * 8 ..][0..8], @intCast(data.items.len), .little) else std.mem.writeInt(i32, offsets[i * 4 ..][0..4], @intCast(data.items.len), .little);
+    }
+    const validity, const nulls = try validityOf(a, []const u8, values);
+    return .{ .length = values.len, .null_count = nulls, .buffers = try a.dupe([]const u8, &.{ validity, offsets, data.items }) };
+}
+
+/// A list array of `lengths` elements per row (null: a NULL list) over
+/// `child`; `large` writes 64-bit offsets.
+fn listArray(a: Allocator, lengths: []const ?usize, child: arrow.Array, large: bool) !arrow.Array {
+    const width: usize = if (large) 8 else 4;
+    const offsets = try a.alloc(u8, (lengths.len + 1) * width);
+    var at: usize = 0;
+    for (0..lengths.len + 1) |i| {
+        if (i > 0) at += lengths[i - 1] orelse 0;
+        if (large) std.mem.writeInt(i64, offsets[i * 8 ..][0..8], @intCast(at), .little) else std.mem.writeInt(i32, offsets[i * 4 ..][0..4], @intCast(at), .little);
+    }
+    const validity, const nulls = try validityOf(a, usize, lengths);
+    return .{ .length = lengths.len, .null_count = nulls, .buffers = try a.dupe([]const u8, &.{ validity, offsets }), .children = try a.dupe(arrow.Array, &.{child}) };
+}
+
+fn structArray(a: Allocator, length: usize, children: []const arrow.Array) !arrow.Array {
+    return .{ .length = length, .buffers = try a.dupe([]const u8, &.{""}), .children = try a.dupe(arrow.Array, children) };
+}
+
+const int32_t: arrow.Type = .{ .int = .{ .bits = 32, .signed = true } };
+const int64_t: arrow.Type = .{ .int = .{ .bits = 64, .signed = true } };
+
+fn field(name: []const u8, t: arrow.Type) arrow.Field {
+    return .{ .name = name, .type = t };
+}
+
+test "bulk ingest: create (flight-sql spec, Bulk ingest)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connect(f.server.port);
+    defer c.close();
+    _ = try c.handshake(basic);
+    const a = c.a();
+
+    // Create a table from an Arrow schema.
+    const item = [_]arrow.Field{field("item", .utf8)};
+    const people_fields = [_]arrow.Field{
+        .{ .name = "id", .nullable = false, .type = int32_t },
+        field("name", .utf8),
+        field("score", .{ .float = .double }),
+        field("born", .date_day),
+        field("seen", .{ .timestamp = .{ .unit = .microsecond } }),
+        field("price", .{ .decimal = .{ .precision = 5, .scale = 2 } }),
+        field("ok", .bool),
+        .{ .name = "tags", .type = .list, .children = &item },
+    };
+    const seen: i64 = 1704164645 * 1_000_000; // 2024-01-02 03:04:05
+    try expectCount(try ingestOne(&c, mode("people", .create), &people_fields, &.{
+        try fixedArray(a, i32, &.{ 1, 2 }),
+        try textArray(a, &.{ "alice", null }, false),
+        try fixedArray(a, f64, &.{ 1.5, null }),
+        try fixedArray(a, i32, &.{ 19724, null }),
+        try fixedArray(a, i64, &.{ seen, null }),
+        try fixedArray(a, i128, &.{ 125, null }),
+        try boolArray(a, &.{ true, null }),
+        try listArray(a, &.{ 1, null }, try textArray(a, &.{"a"}, false), false),
+    }), 2);
+    try testing.expectEqualStrings(
+        "id INTEGER NO, name VARCHAR YES, score DOUBLE YES, born DATE YES, seen TIMESTAMP YES, price DECIMAL(5,2) YES, ok BOOLEAN YES, tags VARCHAR[] YES",
+        try c.single("SELECT string_agg(column_name || ' ' || data_type || ' ' || is_nullable, ', ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'people'"),
+    );
+    try testing.expectEqualStrings(
+        "1 alice 2024-01-02 03:04:05 ['a'] 1.5 2024-01-02 true; 2 NULL NULL NULL NULL NULL NULL",
+        try c.single("SELECT string_agg(concat_ws(' ', id, coalesce(name, 'NULL'), coalesce(CAST(seen AS VARCHAR), 'NULL'), coalesce(CAST(tags AS VARCHAR), 'NULL'), coalesce(CAST(score AS VARCHAR), 'NULL'), coalesce(CAST(born AS VARCHAR), 'NULL'), coalesce(CAST(ok AS VARCHAR), 'NULL')), '; ' ORDER BY id) FROM people"),
+    );
+
+    // Nested and other types.
+    const xy = [_]arrow.Field{ field("x", int64_t), field("y", .utf8) };
+    const kv = [_]arrow.Field{ .{ .name = "key", .nullable = false, .type = .utf8 }, field("value", int32_t) };
+    const entries = [_]arrow.Field{.{ .name = "entries", .nullable = false, .type = .struct_, .children = &kv }};
+    const f32_item = [_]arrow.Field{field("item", .{ .float = .single })};
+    const i64_item = [_]arrow.Field{field("item", int64_t)};
+    const nested_fields = [_]arrow.Field{
+        .{ .name = "p", .type = .struct_, .children = &xy },
+        .{ .name = "m", .type = .{ .map = .{} }, .children = &entries },
+        .{ .name = "v", .type = .{ .fixed_list = 2 }, .children = &f32_item },
+        .{ .name = "l", .type = .large_list, .children = &i64_item },
+        field("s", .large_utf8),
+        field("u", .{ .int = .{ .bits = 64, .signed = false } }),
+        field("z", .{ .timestamp = .{ .unit = .nanosecond, .zone = "UTC" } }),
+    };
+    try expectCount(try ingestOne(&c, mode("nested", .create), &nested_fields, &.{
+        try structArray(a, 1, &.{ try fixedArray(a, i64, &.{1}), try textArray(a, &.{"a"}, false) }),
+        try listArray(a, &.{1}, try structArray(a, 1, &.{ try textArray(a, &.{"k"}, false), try fixedArray(a, i32, &.{7}) }), false),
+        .{ .length = 1, .buffers = try a.dupe([]const u8, &.{""}), .children = try a.dupe(arrow.Array, &.{try fixedArray(a, f32, &.{ 0.5, 1.5 })}) },
+        try listArray(a, &.{2}, try fixedArray(a, i64, &.{ 1, null }), true),
+        try textArray(a, &.{"é"}, true),
+        try fixedArray(a, u64, &.{std.math.maxInt(u64)}),
+        try fixedArray(a, i64, &.{1500}),
+    }), 1);
+    try testing.expectEqualStrings(
+        "STRUCT(x BIGINT, y VARCHAR), MAP(VARCHAR, INTEGER), REAL[2], BIGINT[], VARCHAR, DECIMAL(20,0), TIMESTAMP WITH TIME ZONE",
+        try c.single("SELECT string_agg(data_type, ', ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'nested'"),
+    );
+    try testing.expectEqualStrings(
+        "a 7 1.5 [1, NULL] é 18446744073709551615 true",
+        try c.single("SELECT concat_ws(' ', p.y, m['k'], v[2], CAST(l AS VARCHAR), s, u, z = TIMESTAMPTZ '1970-01-01 00:00:00.000002+00') FROM nested"),
+    );
+
+    // Empty stream.
+    try expectCount(try ingestPut(&c, mode("empty", .create), &.{field("id", int32_t)}, &.{}), 0);
+    try testing.expectEqualStrings("0", try c.single("SELECT count(*) FROM empty"));
+    try testing.expectEqualStrings("id INTEGER", try c.single("SELECT column_name || ' ' || data_type FROM information_schema.columns WHERE table_name = 'empty'"));
+
+    // Large ingest.
+    const large_values = try a.alloc(?i64, 1_000_000);
+    for (large_values, 1..) |*v, i| v.* = @intCast(i);
+    try expectCount(try ingestOne(&c, mode("large", .create), &.{field("v", int64_t)}, &.{try fixedArray(a, i64, large_values)}), 1_000_000);
+    try testing.expectEqualStrings("500000500000", try c.single("SELECT CAST(sum(v) AS VARCHAR) FROM large"));
+}
+
+test "bulk ingest: modes (flight-sql spec, Bulk ingest)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connect(f.server.port);
+    defer c.close();
+    _ = try c.handshake(basic);
+    const a = c.a();
+    const id_field = [_]arrow.Field{field("id", int64_t)};
+
+    // Create fails when the table exists.
+    _ = try c.updateCount("CREATE TABLE t (id INTEGER)");
+    _ = try c.updateCount("INSERT INTO t VALUES (1)");
+    try expectFailed(try ingestOne(&c, mode("t", .create), &id_field, &.{try fixedArray(a, i64, &.{2})}), .invalid_argument, "Error [binding]:", "already exists");
+    try testing.expectEqualStrings("1", try c.single("SELECT count(*) FROM t"));
+
+    // Append by name.
+    _ = try c.updateCount("CREATE TABLE a (id INTEGER NOT NULL, name VARCHAR, n INTEGER DEFAULT 7)");
+    try expectCount(try ingestOne(&c, mode("a", .append), &.{ field("name", .utf8), field("id", int64_t) }, &.{ try textArray(a, &.{ "x", "y" }, false), try fixedArray(a, i64, &.{ 1, 2 }) }), 2);
+    try testing.expectEqualStrings("1 x 7, 2 y 7", try c.single("SELECT string_agg(concat_ws(' ', id, name, n), ', ' ORDER BY id) FROM a"));
+
+    // Append fails when the table is missing.
+    try expectFailed(try ingestOne(&c, mode("missing", .append), &id_field, &.{try fixedArray(a, i64, &.{1})}), .invalid_argument, "Error [binding]:", "does not exist");
+    try testing.expectEqualStrings("0", try c.single("SELECT count(*) FROM information_schema.tables WHERE table_name = 'missing'"));
+
+    // Replace a table.
+    _ = try c.updateCount("CREATE TABLE r (id INTEGER PRIMARY KEY, x INTEGER DEFAULT 5)");
+    _ = try c.updateCount("INSERT INTO r (id) VALUES (1), (2)");
+    try expectCount(try ingestOne(&c, mode("r", .replace), &.{field("y", .utf8)}, &.{try textArray(a, &.{ "p", "p" }, false)}), 2);
+    try testing.expectEqualStrings("y VARCHAR YES", try c.single("SELECT string_agg(column_name || ' ' || data_type || ' ' || is_nullable, ', ') FROM information_schema.columns WHERE table_name = 'r'"));
+    try testing.expectEqualStrings("p,p", try c.single("SELECT string_agg(y, ',') FROM r"));
+    try testing.expectEqualStrings("0", try c.single("SELECT count(*) FROM information_schema.table_constraints WHERE table_name = 'r'"));
+
+    // Replace creates a missing table; with FAIL for a missing one it fails.
+    try expectCount(try ingestOne(&c, mode("fresh", .replace), &id_field, &.{try fixedArray(a, i64, &.{1})}), 1);
+    try testing.expectEqualStrings("1", try c.single("SELECT id FROM fresh"));
+    try expectFailed(try ingestOne(&c, ingestCommand("nothere", .fail, .replace), &id_field, &.{try fixedArray(a, i64, &.{1})}), .invalid_argument, "Error [binding]:", "does not exist");
+
+    // Create or append.
+    try expectCount(try ingestOne(&c, mode("ca", .create_append), &id_field, &.{try fixedArray(a, i64, &.{1})}), 1);
+    try expectCount(try ingestOne(&c, mode("ca", .create_append), &id_field, &.{try fixedArray(a, i64, &.{2})}), 1);
+    try testing.expectEqualStrings("1,2", try c.single("SELECT string_agg(CAST(id AS VARCHAR), ',' ORDER BY id) FROM ca"));
+}
+
+test "bulk ingest: errors (flight-sql spec, Bulk ingest)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connect(f.server.port);
+    defer c.close();
+    _ = try c.handshake(basic);
+    const a = c.a();
+    _ = try c.updateCount("CREATE TABLE a (id INTEGER NOT NULL, name VARCHAR)");
+
+    // Unknown column, failed cast, NULL into NOT NULL.
+    try expectFailed(try ingestOne(&c, mode("a", .append), &.{ field("id", int32_t), field("extra", .utf8) }, &.{ try fixedArray(a, i32, &.{1}), try textArray(a, &.{"e"}, false) }), .invalid_argument, "Error [binding]:", "extra");
+    try expectFailed(try ingestOne(&c, mode("a", .append), &.{field("id", .utf8)}, &.{try textArray(a, &.{"abc"}, false)}), .invalid_argument, "Error [type]:", "id");
+    try expectFailed(try ingestOne(&c, mode("a", .append), &.{field("name", .utf8)}, &.{try textArray(a, &.{"z"}, false)}), .failed_precondition, "Error [constraint]:", "id");
+    try testing.expectEqualStrings("0", try c.single("SELECT count(*) FROM a"));
+
+    // Constraint violation in a later batch leaves the table unchanged.
+    _ = try c.updateCount("CREATE TABLE k1 (id INTEGER PRIMARY KEY)");
+    _ = try c.updateCount("INSERT INTO k1 VALUES (1)");
+    const k_field = [_]arrow.Field{field("id", int32_t)};
+    try expectFailed(try ingestPut(&c, mode("k1", .append), &k_field, &.{
+        .{ .length = 2, .columns = &.{try fixedArray(a, i32, &.{ 2, 3 })} },
+        .{ .length = 1, .columns = &.{try fixedArray(a, i32, &.{3})} },
+    }), .failed_precondition, "Error [constraint]:", "");
+    try testing.expectEqualStrings("1", try c.single("SELECT count(*) FROM k1"));
+
+    // Unsupported Arrow type; values out of range; a repeated map key.
+    try expectFailed(try ingestOne(&c, mode("bad", .create), &.{ field("id", int32_t), field("h", .{ .float = .half }) }, &.{ try fixedArray(a, i32, &.{1}), try fixedArray(a, u16, &.{0}) }), .invalid_argument, "Error [type]:", "\"h\"");
+    try expectFailed(try ingestOne(&c, mode("bad", .create), &.{field("d", .{ .decimal = .{ .precision = 3, .scale = 0 } })}, &.{try fixedArray(a, i128, &.{12345})}), .invalid_argument, "Error [type]:", "\"d\"");
+    try expectFailed(try ingestOne(&c, mode("bad", .create), &.{field("day", .date_day)}, &.{try fixedArray(a, i32, &.{3_000_000})}), .invalid_argument, "Error [type]:", "\"day\"");
+    const kv = [_]arrow.Field{ .{ .name = "key", .nullable = false, .type = .utf8 }, field("value", int32_t) };
+    const entries = [_]arrow.Field{.{ .name = "entries", .nullable = false, .type = .struct_, .children = &kv }};
+    try expectFailed(try ingestOne(&c, mode("bad", .create), &.{.{ .name = "m", .type = .{ .map = .{} }, .children = &entries }}, &.{
+        try listArray(a, &.{2}, try structArray(a, 2, &.{ try textArray(a, &.{ "k", "k" }, false), try fixedArray(a, i32, &.{ 1, 2 }) }), false),
+    }), .invalid_argument, "Error [execution]:", "unique");
+    try testing.expectEqualStrings("0", try c.single("SELECT count(*) FROM information_schema.tables WHERE table_name = 'bad'"));
+
+    // System schemas and views.
+    const one = [_]arrow.Field{field("id", int64_t)};
+    var sys = mode("x", .create);
+    sys.schema = "information_schema";
+    try expectFailed(try ingestOne(&c, sys, &one, &.{try fixedArray(a, i64, &.{1})}), .invalid_argument, "Error [binding]:", "information_schema");
+    sys.schema = "pg_catalog";
+    try expectFailed(try ingestOne(&c, sys, &one, &.{try fixedArray(a, i64, &.{1})}), .invalid_argument, "Error [binding]:", "pg_catalog");
+    _ = try c.updateCount("CREATE VIEW vw AS SELECT 1 AS id");
+    try expectFailed(try ingestOne(&c, mode("vw", .replace), &one, &.{try fixedArray(a, i64, &.{1})}), .invalid_argument, "Error [binding]:", "vw");
+    try testing.expectEqualStrings("1", try c.single("SELECT id FROM vw"));
+
+    // Temporary tables, transaction ids, options.
+    var temp = mode("tmp", .create);
+    temp.temporary = true;
+    try expectFailed(try ingestOne(&c, temp, &one, &.{try fixedArray(a, i64, &.{1})}), .unimplemented, "", "temporary tables are not supported");
+    var with_tx = mode("tmp", .create);
+    with_tx.transaction_id = "t1";
+    try expectFailed(try ingestOne(&c, with_tx, &one, &.{try fixedArray(a, i64, &.{1})}), .unimplemented, "", "transactions");
+    try testing.expectEqualStrings("0", try c.single("SELECT count(*) FROM information_schema.tables WHERE table_name = 'tmp'"));
+    try expectFailed(try ingestOne(&c, ingestCommand("u", .create, .unspecified), &one, &.{try fixedArray(a, i64, &.{1})}), .invalid_argument, "", "");
+    try expectFailed(try ingestOne(&c, .{ .table = "u" }, &one, &.{try fixedArray(a, i64, &.{1})}), .invalid_argument, "", "");
+    try expectFailed(try ingestOne(&c, mode("", .create), &one, &.{try fixedArray(a, i64, &.{1})}), .invalid_argument, "Error [binding]:", "empty");
+
+    // Malformed buffers: a short data buffer.
+    try expectFailed(try ingestOne(&c, mode("bad", .create), &one, &.{.{ .length = 4, .buffers = try a.dupe([]const u8, &.{ "", "\x01\x00\x00\x00\x00\x00\x00\x00" }) }}), .invalid_argument, "malformed", "id");
+    try testing.expectEqualStrings("1", try c.single("SELECT 1 AS a"));
+}
+
+test "bulk ingest: targets (flight-sql spec, Bulk ingest)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/side", .{tmp.sub_path});
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connect(f.server.port);
+    defer c.close();
+    _ = try c.handshake(basic);
+    const a = c.a();
+    const one = [_]arrow.Field{field("id", int64_t)};
+
+    // Another schema.
+    _ = try c.updateCount("CREATE SCHEMA sales");
+    var daily = mode("daily", .create);
+    daily.schema = "sales";
+    try expectCount(try ingestOne(&c, daily, &one, &.{try fixedArray(a, i64, &.{1})}), 1);
+    try testing.expectEqualStrings("1", try c.single("SELECT id FROM sales.daily"));
+    daily.schema = "nope";
+    try expectFailed(try ingestOne(&c, daily, &one, &.{try fixedArray(a, i64, &.{1})}), .invalid_argument, "Error [binding]:", "nope");
+
+    // An attached catalog; an unknown one.
+    _ = try c.updateCount(try std.fmt.allocPrint(a, "ATTACH '{s}' AS side", .{dir}));
+    var side = mode("t", .create);
+    side.catalog = "side";
+    try expectCount(try ingestOne(&c, side, &one, &.{try fixedArray(a, i64, &.{1})}), 1);
+    try testing.expectEqualStrings("1", try c.single("SELECT id FROM side.public.t"));
+    side.catalog = "other";
+    try expectFailed(try ingestOne(&c, side, &one, &.{try fixedArray(a, i64, &.{1})}), .invalid_argument, "Error [binding]:", "other");
+
+    // Names keep their spelling.
+    try expectCount(try ingestOne(&c, mode("Mixed Case", .create), &.{field("Col A", int64_t)}, &.{try fixedArray(a, i64, &.{1})}), 1);
+    try expectCount(try ingestOne(&c, mode("mixed case", .append), &.{field("col a", int64_t)}, &.{try fixedArray(a, i64, &.{2})}), 1);
+    try testing.expectEqualStrings("Mixed Case", try c.single("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name ILIKE 'mixed%'"));
+    try testing.expectEqualStrings("1,2", try c.single("SELECT string_agg(CAST(\"Col A\" AS VARCHAR), ',' ORDER BY 1) FROM \"Mixed Case\""));
+
+    // In an open transaction.
+    _ = try c.updateCount("BEGIN");
+    try expectCount(try ingestOne(&c, mode("tx", .create), &one, &.{try fixedArray(a, i64, &.{1})}), 1);
+    try testing.expectEqualStrings("1", try c.single("SELECT count(*) FROM tx"));
+    _ = try c.updateCount("ROLLBACK");
+    try testing.expectEqualStrings("0", try c.single("SELECT count(*) FROM information_schema.tables WHERE table_name = 'tx'"));
+}
+
+test "bulk ingest under the memory limit (flight-sql spec, Bulk ingest)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connect(f.server.port);
+    defer c.close();
+    _ = try c.handshake(basic);
+    const a = c.a();
+    _ = try c.updateCount("CREATE TABLE big (id INTEGER)");
+    _ = try c.updateCount("INSERT INTO big VALUES (1)");
+    _ = try c.updateCount("SET GLOBAL memory_limit = '8MiB'");
+    const values = try a.alloc(?i64, 2_000_000);
+    for (values, 0..) |*v, i| v.* = @intCast(i);
+    try expectFailed(try ingestOne(&c, mode("big", .replace), &.{field("v", int64_t)}, &.{try fixedArray(a, i64, values)}), .resource_exhausted, "Error [resources]:", "");
+    _ = try c.updateCount("RESET GLOBAL memory_limit");
+    try testing.expectEqualStrings("1", try c.single("SELECT CAST(id AS VARCHAR) FROM big"));
 }

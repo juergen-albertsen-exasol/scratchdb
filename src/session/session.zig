@@ -33,6 +33,7 @@ const Part = transaction_mod.Part;
 const catalogs = @import("catalogs.zig");
 const introspection = @import("introspection.zig");
 const stream_mod = @import("stream.zig");
+const ingest_mod = @import("ingest.zig");
 const system_memory = @import("system_memory.zig");
 const build_options = @import("build_options");
 const Catalog = catalogs.Catalog;
@@ -752,6 +753,9 @@ pub const Session = struct {
     /// The session's prepared statements (design D4 of
     /// statement-parameters), in the order they were prepared.
     prepared: std.ArrayList(*Prepared) = .empty,
+    /// The stream an ingest's `INSERT` reads, while it runs (design D4 of
+    /// bulk-ingest).
+    ingest_stream: ?IngestStream = null,
 
     /// The zone the session uses: its own, else the database's.
     pub fn timeZone(s: *const Session) Zone {
@@ -833,6 +837,22 @@ pub const Session = struct {
             committed.deinit();
         }
         return .{ .count = total };
+    }
+
+    /// Loads the rows of `req` into its table (design D4 of bulk-ingest):
+    /// one statement that creates, replaces or appends as the options say,
+    /// in the open transaction if there is one. Returns the rows loaded.
+    pub fn ingest(s: *Session, req: *const ingest_mod.Request) error{OutOfMemory}!RowsOutcome {
+        var statement_arena = std.heap.ArenaAllocator.init(s.db.allocator());
+        defer statement_arena.deinit();
+        switch (try s.run("", &statement_arena, null, .{ .ingest = req })) {
+            .failure => |f| return .{ .failure = f },
+            .result => |r| {
+                var result = r;
+                defer result.deinit();
+                return .{ .count = result.count orelse 0 };
+            },
+        }
     }
 
     /// Ends the open transaction without reporting anything.
@@ -958,6 +978,15 @@ const RunMode = union(enum) {
     statement,
     anonymous,
     prepared: struct { p: *const Prepared, values: []const ParameterValue },
+    /// No text: a bulk ingest (`Session.ingest`).
+    ingest: *const ingest_mod.Request,
+};
+
+/// The stream table of an ingest as `Held.find` returns it.
+const IngestStream = struct {
+    version: *exec.table.Version,
+    columns: []const plan.binder.StoredColumn,
+    defaults: []const ?[]const u8,
 };
 
 /// A parameter value given as a typed constant (Flight SQL binding,
@@ -1202,6 +1231,10 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
             db.accounting.resumeLimit(limit);
             return runPreparedValues(s, a, run.p, run.values, d, result, pending);
         },
+        .ingest => |req| {
+            db.accounting.resumeLimit(limit);
+            return runIngest(s, a, req, d, result);
+        },
     };
     db.accounting.resumeLimit(limit);
     const statement = parsed catch |err| switch (err) {
@@ -1273,6 +1306,89 @@ fn runParsed(s: *Session, a: std.mem.Allocator, text: []const u8, statement: sql
     if (own) try db.commit(tx, s.timeZone(), d);
 }
 
+/// A bulk ingest as one statement (design D4 of bulk-ingest): its own
+/// transaction without an open one, else a part of it.
+fn runIngest(s: *Session, a: std.mem.Allocator, req: *const ingest_mod.Request, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+    const db = s.db;
+    const gpa = db.allocator();
+    if (req.table.len == 0) return d.fail(.binding, "the table name is empty", .{});
+    if (req.columns.len == 0) return d.fail(.binding, "the stream has no fields: a table needs at least one column", .{});
+    for (req.columns, 1..) |c, i| {
+        if (c.name.len == 0) return d.fail(.binding, "field {d} of the stream has no name: every column needs one", .{i});
+    }
+    const own = s.transaction == null;
+    const tx = s.transaction orelse try Transaction.begin(gpa, &db.main, clock(db.io));
+    defer if (own) tx.rollback();
+    const mark = try tx.mark();
+    ingestInTransaction(s, tx, a, req, d, result) catch |err| {
+        tx.restore(mark);
+        return err;
+    };
+    tx.forget(mark);
+    if (own) try db.commit(tx, s.timeZone(), d);
+}
+
+fn ingestInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, req: *const ingest_mod.Request, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+    const db = s.db;
+    const gpa = db.allocator();
+    const target: ingest_mod.Target = .{
+        .catalog = nonEmpty(req.catalog) orelse catalog.catalog_name,
+        .schema = nonEmpty(req.schema) orelse catalog.default_schema,
+        .table = req.table,
+    };
+    // The rows first: running out of memory leaves nothing to undo.
+    const column_types = try a.alloc(SqlType, req.columns.len);
+    const stored = try a.alloc(plan.binder.StoredColumn, req.columns.len);
+    const defaults = try a.alloc(?[]const u8, req.columns.len);
+    for (column_types, stored, defaults, req.columns) |*t, *o, *def, c| {
+        t.* = c.type;
+        o.* = .{ .name = c.name, .type = c.type, .not_null = false };
+        def.* = null;
+    }
+    const version = try ingest_mod.buildStream(gpa, column_types, req.batches);
+    defer version.release(gpa);
+
+    const exists = switch (try resolveName(db, tx, .{ .catalog = target.catalog, .schema = target.schema, .name = target.table })) {
+        .found => |f| f.schema.find(target.table) != null,
+        else => false,
+    };
+    var drop = false;
+    var create = false;
+    if (exists) switch (req.if_exists) {
+        // `CREATE TABLE` fails with the message of what is there.
+        .fail => create = true,
+        .append => {},
+        .replace => {
+            drop = true;
+            create = true;
+        },
+    } else if (req.if_missing == .create) create = true;
+    if (drop) try ingestStatement(s, tx, a, try std.fmt.allocPrint(a, "DROP TABLE {f}", .{target}), d, null);
+    if (create) try ingestStatement(s, tx, a, try ingest_mod.createText(a, target, req.columns), d, null);
+    if (exists and req.if_exists == .fail) return d.fail(.binding, "table {f} already exists", .{ingest_mod.quoted(target.table)});
+    s.ingest_stream = .{ .version = version, .columns = stored, .defaults = defaults };
+    defer s.ingest_stream = null;
+    try ingestStatement(s, tx, a, try ingest_mod.insertText(a, target, req.columns), d, result);
+}
+
+/// Runs one statement an ingest generated in `tx`; its result goes to
+/// `result`, if given.
+fn ingestStatement(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: []const u8, d: *types.Diagnostic, result: ?*Result) error{ Sql, OutOfMemory }!void {
+    var failure: sql.parser.Failure = .{};
+    const statement = sql.parser.parse(a, text, &failure) catch |err| switch (err) {
+        error.SyntaxError => return d.fail(.internal, "the ingest's statement does not parse: {s}: {s}", .{ failure.message, text }),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    var scratch: Result = .{ .arena = .init(s.db.allocator()), .columns = &.{}, .batches = &.{}, .row_count = 0 };
+    defer scratch.deinit();
+    return runInTransaction(s, tx, a, text, statement, null, d, result orelse &scratch, null);
+}
+
+fn nonEmpty(name: ?[]const u8) ?[]const u8 {
+    const n = name orelse return null;
+    return if (n.len == 0) null else n;
+}
+
 /// The real clock in microseconds.
 fn clock(io: std.Io) i64 {
     return @intCast(@divFloor(std.Io.Clock.real.now(io).nanoseconds, 1000));
@@ -1324,7 +1440,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
     }
     // The tables the statement reads, held until it ends (design D2 of
     // in-memory-tables), also after a failure.
-    var held: Held = .{ .gpa = gpa, .db = db, .tx = tx, .arena = a, .own = &s.settings, .prepared = s.prepared.items };
+    var held: Held = .{ .gpa = gpa, .db = db, .tx = tx, .arena = a, .own = &s.settings, .prepared = s.prepared.items, .stream = s.ingest_stream };
     defer if (!(pending != null and pending.?.bound)) held.release();
     // The transaction's start and the session's zone (design D5 of
     // time-zones, D7 of transactions): one instant and one zone for every
@@ -1707,6 +1823,9 @@ const Held = struct {
     building_columns: bool = false,
     /// Empty `columns` tables built while `columns` was being built.
     extra: std.ArrayList(*exec.table.Version) = .empty,
+    /// An ingest's stream, found by its unqualified name (design D4 of
+    /// bulk-ingest); owned by the ingest.
+    stream: ?IngestStream = null,
 
     /// An `information_schema` table of the catalog of `part`, built on
     /// first use; `missing` for an unknown name.
@@ -1782,6 +1901,9 @@ const Held = struct {
     /// names are copied into the statement's arena.
     fn find(ctx: *anyopaque, name: plan.binder.ObjectName) error{OutOfMemory}!plan.binder.Lookup {
         const h: *Held = @ptrCast(@alignCast(ctx));
+        if (h.stream) |st| if (name.catalog == null and name.schema == null and std.mem.eql(u8, name.name, ingest_mod.stream_name)) {
+            return .{ .table = .{ .name = ingest_mod.stream_name, .columns = st.columns, .defaults = st.defaults, .version = st.version, .system = true } };
+        };
         const target = switch (try resolveName(h.db, h.tx, name)) {
             .found => |f| f,
             .system => |p| return h.systemTable(p, name.name),
@@ -2357,6 +2479,43 @@ test "Session.prepare: parameter types and result columns, nothing kept (design 
     outcome.prepared.destroy();
     try testing.expectEqual(1, s.prepared.items.len);
     try testing.expectEqualStrings("a", s.prepared.items[0].name);
+}
+
+fn ingestValue(ctx: *const anyopaque, row: u32) Value {
+    const values: *const []const Value = @ptrCast(@alignCast(ctx));
+    return values.*[row];
+}
+
+test "ingest creates, appends, replaces and rolls back (design D4 of bulk-ingest)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    const ids: []const Value = &.{ .{ .int = 1 }, .{ .int = 2 } };
+    const names: []const Value = &.{ .{ .varchar = "a" }, .null };
+    const columns = [_]ingest_mod.Column{ .{ .name = "id", .type = .bigint, .not_null = true }, .{ .name = "Name", .type = .varchar } };
+    const batch: ingest_mod.Batch = .{ .len = 2, .columns = &.{ .{ .ctx = @ptrCast(&ids), .get = ingestValue }, .{ .ctx = @ptrCast(&names), .get = ingestValue } } };
+    var req: ingest_mod.Request = .{ .table = "t", .columns = &columns, .batches = &.{batch}, .if_missing = .create, .if_exists = .fail };
+    try testing.expectEqual(@as(u64, 2), (try s.ingest(&req)).count);
+    try expectText(&s, "SELECT string_agg(column_name || ' ' || data_type || ' ' || is_nullable, ', ') FROM information_schema.columns WHERE table_name = 't'", "id BIGINT NO, Name VARCHAR YES");
+    {
+        var o = try s.ingest(&req);
+        defer o.failure.deinit();
+        try testing.expect(std.mem.indexOf(u8, o.failure.message, "already exists") != null);
+    }
+    req.if_exists = .append;
+    try testing.expectEqual(@as(u64, 2), (try s.ingest(&req)).count);
+    try expectText(&s, "SELECT count(*) FROM t", "4");
+    req.if_exists = .replace;
+    try testing.expectEqual(@as(u64, 2), (try s.ingest(&req)).count);
+    try expectText(&s, "SELECT count(*) FROM t", "2");
+    // In an open transaction: undone by ROLLBACK.
+    try expectOk(&s, "BEGIN");
+    req.table = "u";
+    try testing.expectEqual(@as(u64, 2), (try s.ingest(&req)).count);
+    try expectText(&s, "SELECT count(*) FROM u", "2");
+    try expectOk(&s, "ROLLBACK");
+    try expectFailure(&s, "SELECT * FROM u", .binding, "does not exist");
 }
 
 test "prepared statements with typed values, rows and counts (design D2, D5 to D8 of flight-sql-prepared-statements)" {

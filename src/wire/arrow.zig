@@ -28,6 +28,9 @@ pub const Type = union(enum) {
     decimal: struct { precision: i32, scale: i32 },
     utf8,
     binary,
+    /// `LargeUtf8` and `LargeBinary`: 64-bit offsets.
+    large_utf8,
+    large_binary,
     fixed_binary: i32,
     date_day,
     /// 32 bits for seconds and milliseconds, 64 for the others.
@@ -35,6 +38,8 @@ pub const Type = union(enum) {
     timestamp: struct { unit: TimeUnit, zone: ?[]const u8 = null },
     interval_month_day_nano,
     list,
+    /// `LargeList`: 64-bit offsets.
+    large_list,
     fixed_list: i32,
     struct_,
     map: struct { keys_sorted: bool = false },
@@ -61,7 +66,7 @@ pub const Type = union(enum) {
     pub fn bufferCount(t: Type) usize {
         return switch (t) {
             .null => 0,
-            .utf8, .binary => 3,
+            .utf8, .binary, .large_utf8, .large_binary => 3,
             .fixed_list, .struct_ => 1,
             else => 2,
         };
@@ -131,6 +136,9 @@ const TypeTag = enum(u8) {
     fixed_size_binary = 15,
     fixed_size_list = 16,
     map = 17,
+    large_binary = 19,
+    large_utf8 = 20,
+    large_list = 21,
     _,
 };
 
@@ -175,6 +183,8 @@ fn writeType(b: *fb.Builder, t: Type) Allocator.Error!struct { TypeTag, fb.Ref }
         },
         .utf8 => .utf8,
         .binary => .binary,
+        .large_utf8 => .large_utf8,
+        .large_binary => .large_binary,
         .fixed_binary => |w| blk: {
             try b.add(0, i32, w);
             break :blk .fixed_size_binary;
@@ -193,6 +203,7 @@ fn writeType(b: *fb.Builder, t: Type) Allocator.Error!struct { TypeTag, fb.Ref }
             break :blk .interval;
         },
         .list => .list,
+        .large_list => .large_list,
         .fixed_list => |n| blk: {
             try b.add(0, i32, n);
             break :blk .fixed_size_list;
@@ -440,6 +451,8 @@ fn readField(arena: Allocator, t: fb.Table, depth: usize) Error!Field {
         },
         .utf8 => .utf8,
         .binary => .binary,
+        .large_utf8 => .large_utf8,
+        .large_binary => .large_binary,
         .fixed_size_binary => .{ .fixed_binary = try ty.scalar(0, i32, 0) },
         .date => blk: {
             if (try ty.scalar(0, i16, 1) != 0) return error.Unsupported;
@@ -455,6 +468,7 @@ fn readField(arena: Allocator, t: fb.Table, depth: usize) Error!Field {
             break :blk .interval_month_day_nano;
         },
         .list => .list,
+        .large_list => .large_list,
         .struct_ => .struct_,
         .fixed_size_list => .{ .fixed_list = try ty.scalar(0, i32, 0) },
         .map => .{ .map = .{ .keys_sorted = try ty.scalar(0, bool, false) } },
@@ -472,7 +486,7 @@ fn readField(arena: Allocator, t: fb.Table, depth: usize) Error!Field {
         else => return error.Unsupported,
     };
     const want_children: ?usize = switch (field_type) {
-        .list, .fixed_list, .map => 1,
+        .list, .large_list, .fixed_list, .map => 1,
         .struct_, .dense_union => null,
         else => 0,
     };
@@ -653,6 +667,30 @@ fn expectSameArray(x: Array, y: Array) !void {
     try testing.expectEqual(x.buffers.len, y.buffers.len);
     for (x.buffers, y.buffers) |bx, by| try testing.expectEqualSlices(u8, bx, by);
     for (x.children, y.children) |cx, cy| try expectSameArray(cx, cy);
+}
+
+test "large strings, binaries and lists round trip" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const item = [_]Field{.{ .name = "item", .type = .{ .int = .{ .bits = 64, .signed = true } } }};
+    const fields = [_]Field{
+        .{ .name = "s", .type = .large_utf8 },
+        .{ .name = "b", .type = .large_binary },
+        .{ .name = "l", .type = .large_list, .children = &item },
+    };
+    const offsets = "\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00";
+    const values = "\x07\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00";
+    const columns = [_]Array{
+        .{ .length = 1, .buffers = &.{ "", offsets, "ab" } },
+        .{ .length = 1, .buffers = &.{ "", offsets, "\x00\x01" } },
+        .{ .length = 1, .buffers = &.{ "", offsets }, .children = &.{.{ .length = 2, .buffers = &.{ "", values } }} },
+    };
+    var out: std.ArrayList(u8) = .empty;
+    try writeStream(a, &out, &fields, &.{&columns}, &.{1});
+    const s = try readStream(a, out.items);
+    for (fields, s.fields) |x, y| try testing.expect(x.eql(y));
+    for (columns, s.batches[0].columns) |x, y| try expectSameArray(x, y);
 }
 
 test "the body is the buffers, padded" {
