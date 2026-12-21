@@ -264,10 +264,12 @@ fn open(a: std.mem.Allocator, db: *session.Database, start: run_mod.Start, memor
             db.data_dir_source = .config_file;
         };
     } else if (data_dir) |dir| {
-        try db.loadConfig(try std.fs.path.join(a, &.{ dir, session.config.data_dir_file }), .data_dir, d);
+        if (!run_mod.isMemory(dir)) try db.loadConfig(try std.fs.path.join(a, &.{ dir, session.config.data_dir_file }), .data_dir, d);
     }
+    // `:memory:` from any source counts as --memory (change
+    // memory-data-dir).
     if (data_dir) |dir| {
-        try db.openDirectory(dir, d);
+        if (!run_mod.isMemory(dir)) try db.openDirectory(dir, d);
     } else if (!memory) return error.NoDatabase;
 }
 
@@ -668,4 +670,50 @@ test "TLS: a config file fault" {
     var at_buf: [180]u8 = undefined;
     const at = try std.fmt.bufPrint(&at_buf, "{s}:2:", .{config});
     try expectStartFailure(&.{ "--memory", "--config", config }, .{ .password = "pw" }, 1, &.{ at, "tls_cert" });
+}
+
+// The data directory :memory: (server spec, "Database of the server";
+// change memory-data-dir).
+
+/// `SELECT current_setting('data_dir') IS NULL` on a running server.
+fn expectMemory(port: u16) !void {
+    var c: client.Client = undefined;
+    try c.connect(port);
+    defer c.close();
+    _ = try c.handshake("Basic c2NyYXRjaGRiOnB3");
+    try testing.expectEqualStrings("true", try c.single("SELECT current_setting('data_dir') IS NULL AS mem"));
+}
+
+test "in memory from the config file, the option and the variable" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "s.toml", .data = "data_dir = \":memory:\"\nlisten = \"flight=0\"\n" });
+    var buf: [160]u8 = undefined;
+    const config = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/s.toml", .{tmp.sub_path});
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--config", config }, .{ .password = "pw" });
+        defer s.deinit();
+        try expectMemory(s.port());
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+        try client.contains(s.stderr.written(), "(Arrow Flight SQL)");
+    }
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, ":memory:", .{}));
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--data-dir", ":memory:", "--listen", "flight=0" }, .{ .password = "pw" });
+        defer s.deinit();
+        try expectMemory(s.port());
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+    }
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--listen", "flight=0" }, .{ .password = "pw", .data_dir = ":memory:" });
+        defer s.deinit();
+        try expectMemory(s.port());
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+    }
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, ":memory:", .{}));
+    // --memory with --data-dir stays refused, also for :memory:.
+    try expectStartFailure(&.{ "--memory", "--data-dir", ":memory:" }, .{ .password = "pw" }, 2, &.{ "--memory", "--data-dir" });
 }

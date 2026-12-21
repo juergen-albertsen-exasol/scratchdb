@@ -232,7 +232,10 @@ Every commit (schemas, tables, views, rows) is appended to the
 directory's write-ahead log and synced before it returns, and the next
 start reads the log back into memory; values set with `SET GLOBAL` are
 kept too, while `SET` and loaded extensions are not. `SELECT current_setting('data_dir')` shows the
-directory's absolute path (NULL in memory). One process at a time may
+directory's absolute path (NULL in memory). The data directory
+`:memory:` means a database held in memory, as in SQLite and DuckDB,
+also in the variable and in the config file (a directory of that name is
+`./:memory:`). One process at a time may
 use a directory; a second one fails with an error naming the first
 one's process id. On macOS the sync (`fsync`) protects commits against
 a crash of scratchdb or the operating system, but not necessarily
@@ -713,7 +716,10 @@ name. `--config <file>` (or `SCRATCHDB_CONFIG`) names it; without one,
 `scratchdb.toml` in the data directory is read if it exists. `SET
 GLOBAL` overrides the file's values, and `RESET GLOBAL` returns to them;
 `--data-dir` and `SCRATCHDB_DATA_DIR` win over the file's `data_dir`,
-whose relative path is taken from the file's directory. A key that names
+whose relative path is taken from the file's directory (`data_dir =
+":memory:"` holds the database in memory, also for `serve`). The server
+password never goes into a config file: it comes from
+`SCRATCHDB_PASSWORD` or is generated. A key that names
 no setting, a value a setting does not accept or broken TOML stops
 startup with an error naming the file and the line. The file is read
 once, at start.

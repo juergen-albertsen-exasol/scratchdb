@@ -31,7 +31,9 @@ pub const usage =
     \\  -c <sql>          SQL to run; several statements are separated by ;
     \\  --format <f>      output format: table (default), csv or json
     \\  --data-dir <dir>  keep the database in <dir> (created if missing);
-    \\                    default: $SCRATCHDB_DATA_DIR, else in memory only
+    \\                    default: $SCRATCHDB_DATA_DIR, else in memory only;
+    \\                    :memory: means in memory only, also in the
+    \\                    variable and in data_dir of the config file
     \\  --config <file>   read settings from the TOML file <file>;
     \\                    default: $SCRATCHDB_CONFIG, else
     \\                    <data-dir>/scratchdb.toml if it exists
@@ -53,7 +55,8 @@ pub const usage =
     \\  --listen <list>   listeners, e.g. flight=0 (a free port) or
     \\                    flight=127.0.0.1:50051; default: $SCRATCHDB_LISTEN,
     \\                    else listen in the config file, else flight=50051
-    \\  --memory          hold the database in memory only
+    \\  --memory          hold the database in memory only (as --data-dir
+    \\                    :memory: does)
     \\  --tls-cert <file> speak TLS with the PEM certificate chain in <file>;
     \\                    default: $SCRATCHDB_TLS_CERT, else tls_cert in the
     \\                    config file, else no TLS
@@ -335,9 +338,15 @@ fn open(a: std.mem.Allocator, db: *session.Database, start: Start, d: *types.Dia
             db.data_dir_source = .config_file;
         };
     } else if (data_dir) |dir| {
-        try db.loadConfig(try std.fs.path.join(a, &.{ dir, session.config.data_dir_file }), .data_dir, d);
+        if (!isMemory(dir)) try db.loadConfig(try std.fs.path.join(a, &.{ dir, session.config.data_dir_file }), .data_dir, d);
     }
-    if (data_dir) |dir| try db.openDirectory(dir, d);
+    if (data_dir) |dir| if (!isMemory(dir)) try db.openDirectory(dir, d);
+}
+
+/// The data directory `:memory:`: a database held in memory (change
+/// memory-data-dir).
+pub fn isMemory(dir: []const u8) bool {
+    return std.mem.eql(u8, dir, session.config.memory_dir);
 }
 
 fn usageError(io: Io, comptime fmt: []const u8, args: anytype) !u8 {
@@ -734,6 +743,60 @@ test "the data directory from a named config file" {
         defer c.deinit();
         try expectOutput(&c, 0, "source\nconfig file\n");
     }
+}
+
+// The data directory :memory: (cli-shell spec, "Data directory option";
+// sql-admin spec, "Config file"; change memory-data-dir).
+
+test "the data directory :memory: from the option, the variable and the config file" {
+    var t = Tmp.init();
+    defer t.deinit();
+    const query = "SELECT current_setting('data_dir') IS NULL AS mem";
+    {
+        var c = try runWithEnvironment(&.{ "--data-dir", ":memory:", "-c", query, "--format", "csv" }, "", null, null);
+        defer c.deinit();
+        try expectOutput(&c, 0, "mem\ntrue\n");
+    }
+    {
+        var c = try runWithEnvironment(&.{ "-c", query, "--format", "csv" }, "", ":memory:", null);
+        defer c.deinit();
+        try expectOutput(&c, 0, "mem\ntrue\n");
+    }
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, ":memory:", .{}));
+    // The config file: tables live in memory, nothing is written.
+    const file = try t.write("m.toml", "data_dir = \":memory:\"\ncheckpoint_threshold = \"8MiB\"\n");
+    {
+        var c = try runWithEnvironment(&.{ "--config", file, "-c", "CREATE TABLE t AS SELECT 1 AS a; SELECT current_setting('data_dir') IS NULL AS mem, count(*) AS n FROM t", "--format", "csv" }, "", null, null);
+        defer c.deinit();
+        try expectOutput(&c, 0, "count\n1\n\nmem,n\ntrue,1\n");
+    }
+    {
+        var c = try runWithEnvironment(&.{ "--config", file, "-c", "SELECT current_setting('data_dir') IS NULL AS mem, current_setting('checkpoint_threshold') AS t", "--format", "csv" }, "", null, null);
+        defer c.deinit();
+        try expectOutput(&c, 0, "mem,t\ntrue,8.0 MiB\n");
+    }
+    try testing.expect(!t.exists(":memory:"));
+    // The variable wins over the file's memory, the option over the
+    // variable's.
+    {
+        var c = try runWithEnvironment(&.{ "--config", file, "-c", "SELECT current_setting('data_dir') LIKE '%/db2' AS d", "--format", "csv" }, "", t.path("db2"), null);
+        defer c.deinit();
+        try expectOutput(&c, 0, "d\ntrue\n");
+    }
+    {
+        var c = try runWithEnvironment(&.{ "--data-dir", t.path("db3"), "-c", "SELECT current_setting('data_dir') LIKE '%/db3' AS d", "--format", "csv" }, "", ":memory:", null);
+        defer c.deinit();
+        try expectOutput(&c, 0, "d\ntrue\n");
+    }
+    try testing.expect(t.exists("db2/scratchdb.format"));
+    try testing.expect(t.exists("db3/scratchdb.format"));
+    // A directory named :memory:, spelled with its directory.
+    {
+        var c = try runWithEnvironment(&.{ "--data-dir", t.path(":memory:"), "-c", "SELECT current_setting('data_dir') LIKE '%/:memory:' AS d", "--format", "csv" }, "", null, null);
+        defer c.deinit();
+        try expectOutput(&c, 0, "d\ntrue\n");
+    }
+    try testing.expect(t.exists(":memory:/scratchdb.format"));
 }
 
 test "the data directory's own config file" {

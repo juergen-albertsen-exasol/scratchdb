@@ -17,6 +17,11 @@ pub const max_size = 1 << 20;
 /// The name of the data directory's own config file.
 pub const data_dir_file = "scratchdb.toml";
 
+/// The data directory that means a database held in memory, wherever a
+/// data directory is named (cli-shell spec, "Data directory option";
+/// change memory-data-dir). Never resolved as a path.
+pub const memory_dir = ":memory:";
+
 /// How the file was named: by `--config`, by `SCRATCHDB_CONFIG`, or as
 /// the data directory's `scratchdb.toml` (read only if it exists, and it
 /// may not set `data_dir`).
@@ -110,7 +115,10 @@ pub fn apply(a: std.mem.Allocator, parsing: settings.Parsing, shown: []const u8,
                 if (origin == .data_dir) return d.failHint(.binding, "{s}:{d}: data_dir cannot be set in the data directory's {s}", .{ shown, e.line, data_dir_file }, "set it with --data-dir or SCRATCHDB_DATA_DIR", .{});
                 if (e.value != .string) return d.failHint(.binding, "{s}:{d}: data_dir takes a string", .{ shown, e.line }, "e.g. data_dir = \"/var/lib/scratchdb\"", .{});
                 const base = std.fs.path.dirname(loaded.path) orelse ".";
-                loaded.data_dir = try std.fs.path.resolve(a, &.{ base, e.value.string });
+                loaded.data_dir = if (std.mem.eql(u8, e.value.string, memory_dir))
+                    memory_dir
+                else
+                    try std.fs.path.resolve(a, &.{ base, e.value.string });
             },
             .temp_directory => {
                 if (e.value != .string) return notString(s, shown, e.line, d);
@@ -192,4 +200,24 @@ test "near misses" {
     try testing.expectEqual(Setting.memory_limit, nearest("memory_limt").?);
     try testing.expect(nearest("work_mem") == null);
     try testing.expectEqual(0, distance("TimeZone", "timezone").?);
+}
+
+test "data_dir: :memory: is no path, a relative directory is" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d: Diagnostic = .{ .arena = a };
+    var zones = types.Zones.init(std.testing.allocator, std.testing.io, "/usr/share/zoneinfo");
+    defer zones.deinit();
+    const parsing: settings.Parsing = .{ .zones = &zones };
+    var loaded: Loaded = .{ .path = "/etc/scratchdb/s.toml" };
+    try apply(a, parsing, "s.toml", "data_dir = \":memory:\"\n", .command_line, &loaded, &d);
+    try std.testing.expectEqualStrings(memory_dir, loaded.data_dir.?);
+    loaded = .{ .path = "/etc/scratchdb/s.toml" };
+    try apply(a, parsing, "s.toml", "data_dir = \"db\"\n", .command_line, &loaded, &d);
+    try std.testing.expectEqualStrings("/etc/scratchdb/db", loaded.data_dir.?);
+    // Only the exact text.
+    loaded = .{ .path = "/etc/scratchdb/s.toml" };
+    try apply(a, parsing, "s.toml", "data_dir = \":MEMORY:\"\n", .command_line, &loaded, &d);
+    try std.testing.expectEqualStrings("/etc/scratchdb/:MEMORY:", loaded.data_dir.?);
 }

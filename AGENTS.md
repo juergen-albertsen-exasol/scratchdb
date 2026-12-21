@@ -1403,7 +1403,10 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
 14. Data directory (`persistence`, `src/storage/`): `Database.init` is
    in memory; `Database.openDirectory(path)` (before any session: the
    CLI's `--data-dir`/`SCRATCHDB_DATA_DIR` through `cli/run.zig`'s
-   `openDatabase`, the SLT runner's `load`) runs `storage.Directory.open`:
+   `openDatabase`, the SLT runner's `load`; the data directory `:memory:`,
+   `config.memory_dir`, from the option, the variable or the config file
+   opens none, `cli.run.isMemory`, change `memory-data-dir`) runs
+   `storage.Directory.open`:
    create the path, resolve it (`data_dir` shows the absolute path),
    refuse a directory that is neither empty nor has the marker
    `scratchdb.format`, take `flock` on `scratchdb.lock` (writing the

@@ -451,7 +451,9 @@ start.
 Values SHALL apply in this order:
 - a bootstrap setting (`data_dir`): the command-line option, else the
   environment variable, else the file, else the default; a relative
-  `data_dir` in the file SHALL be taken relative to the file's directory;
+  `data_dir` in the file SHALL be taken relative to the file's directory,
+  except `:memory:`, which SHALL be kept as it is and means a database
+  held in memory (see the `cli-shell` spec, "Data directory option");
 - any other setting: a session's own value (`SET`), else a database-wide
   value (`SET GLOBAL`, also one saved in a data directory), else the
   file's, else the default. `RESET GLOBAL` SHALL make the file's value
@@ -503,6 +505,10 @@ reads `my.cnf`; DuckDB has no server config file (from documentation).
 #### Scenario: Invalid values and syntax
 - **WHEN** a database is started with a file holding, in turn, `TimeZone = "Mars/Olympus"`, `TimeZone = 3`, `checkpoint_threshold = "lots"`, `checkpoint_threshold = -1`, `checkpoint_threshold = true`, `checkpoint_threshold = [1]`, `TimeZone = """UTC"""`, `x = 1 2`, `TimeZone = "UTC"` followed by `timezone = "UTC"`, and `config_file = "x.toml"`
 - **THEN** each fails with a message containing the file's path and the line: the first two with category `binding` (the first containing `time zone`), the next two with category `type` and `checkpoint_threshold`, the fifth with category `binding`, the next three with category `syntax` (the sixth and seventh containing `not supported in a config file`), and the last two with category `binding` (the ninth containing `TimeZone` and the lines 1 and 2)
+
+#### Scenario: data_dir ":memory:" is not a path
+- **WHEN** a database is started with a config file `<tmp>/m.toml` holding `data_dir = ":memory:"` and `checkpoint_threshold = "8MiB"`, and `SELECT current_setting('data_dir') IS NULL AS mem, current_setting('checkpoint_threshold') AS t` is executed
+- **THEN** the row is `(true, '8.0 MiB')`, and `<tmp>` holds only `m.toml`
 
 ### Requirement: Config file setting
 The read-only bootstrap setting `config_file` SHALL hold the absolute
