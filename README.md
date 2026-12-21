@@ -93,6 +93,16 @@ case, an upper-case letter makes it exact), Ctrl-R again for older
 matches, Enter runs the match, Esc or an arrow key keeps it for editing,
 Ctrl-G gives up.
 
+Tab completes the word before the cursor with what fits where it stands:
+statement keywords at the start, tables, views and schemas after `FROM`
+or `JOIN`, the columns of the statement's tables (`o.` for those of the
+table aliased `o`), functions, settings after `SET` and `SHOW`, and
+`.help`/`.quit`. Keywords come out in the case you typed them. When
+several names fit, Tab adds what they have in common; when it cannot add
+anything, it lists them. Names are read from `information_schema` as you
+press Tab, so they include tables created in your open transaction, and
+with `--connect` they are the server's.
+
 A quoted path ending in `.parquet` in `FROM` reads that file (relative
 paths from the working directory); the table is named after the file
 (`people`) unless aliased. `read_parquet('path')` reads a file of any name

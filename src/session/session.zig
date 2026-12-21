@@ -781,6 +781,10 @@ pub fn carriesSecret(text: []const u8) bool {
     return sql.split.carriesSecret(text);
 }
 
+/// For the interactive shell's Tab: the completion context of a buffer
+/// (see `sql.complete`).
+pub const completion = sql.complete;
+
 pub const Session = struct {
     db: *Database,
     /// The session's own values; `SET` changes them for the session's

@@ -187,7 +187,7 @@ cursor on its line.
 - **THEN** the statement run is `SELECT count(*) AS n FROM orders ;` and stdout shows `n\n0\n`
 
 #### Scenario: Complete a column of a table named later in the statement
-- **WHEN** `CREATE TABLE orders (customer VARCHAR, amount INTEGER);` is entered, then the keys `SELECT cu FROM orders;`, Left ×13, Tab, Enter are typed
+- **WHEN** `CREATE TABLE orders (customer VARCHAR, amount INTEGER);` is entered, then the keys `SELECT cus FROM orders;`, Left ×13, Tab, Enter are typed
 - **THEN** the statement run is `SELECT customer FROM orders;`
 
 #### Scenario: Complete a column through an alias

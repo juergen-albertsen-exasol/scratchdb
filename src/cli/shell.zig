@@ -17,8 +17,9 @@ pub const help =
     \\.quit     exit the shell (Ctrl-D does the same)
     \\
     \\Statements end with ";" and may span several lines; Ctrl-C discards
-    \\the statement being typed, Ctrl-R searches earlier statements. They
-    \\are kept in ~/.scratchdb/history unless typed with a leading space.
+    \\the statement being typed, Ctrl-R searches earlier statements, Tab
+    \\completes keywords and names. Statements are kept in
+    \\~/.scratchdb/history unless typed with a leading space.
     \\Everything that inspects or changes the database is SQL: SHOW TABLES,
     \\DESCRIBE <table>, SHOW ALL.
     \\
@@ -40,9 +41,17 @@ pub const LineSource = struct {
     ctx: *anyopaque,
     /// Shows `prompt` and reads one line.
     readLineFn: *const fn (ctx: *anyopaque, prompt: []const u8) ReadError!Line,
+    /// Gets the runner of the shell's statements before the first line
+    /// is read: Tab completion reads names through it (design D7 of
+    /// tab-completion).
+    attachFn: ?*const fn (ctx: *anyopaque, runner: Runner) void = null,
 
     pub fn readLine(s: LineSource, p: []const u8) ReadError!Line {
         return s.readLineFn(s.ctx, p);
+    }
+
+    pub fn attach(s: LineSource, runner: Runner) void {
+        if (s.attachFn) |f| f(s.ctx, runner);
     }
 };
 
@@ -147,6 +156,7 @@ pub fn runWith(gpa: std.mem.Allocator, runner: Runner, connected: ?[]const u8, l
         try out.print("scratchdb {s}\nEnter \".help\" for usage hints.\n", .{root.version});
     }
 
+    lines.attach(runner);
     var pending: std.ArrayList(u8) = .empty;
     defer pending.deinit(gpa);
     while (true) {

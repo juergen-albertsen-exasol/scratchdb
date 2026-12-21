@@ -6,6 +6,7 @@ const std = @import("std");
 const shell = @import("shell.zig");
 const editor = @import("editor.zig");
 const history = @import("history.zig");
+const complete = @import("complete.zig");
 const posix = std.posix;
 const File = std.Io.File;
 
@@ -84,6 +85,8 @@ pub const Interactive = struct {
     editor: editor.Editor,
     file: history.File,
     loaded: bool = false,
+    /// Tab completion's names, read through the shell's runner.
+    names: complete.Names = undefined,
     plain: shell.PlainReader,
     in: *std.Io.Reader,
     out: *std.Io.Writer,
@@ -122,7 +125,13 @@ pub const Interactive = struct {
     }
 
     pub fn source(i: *Interactive) shell.LineSource {
-        return .{ .ctx = i, .readLineFn = readLine };
+        return .{ .ctx = i, .readLineFn = readLine, .attachFn = attach };
+    }
+
+    fn attach(ctx: *anyopaque, runner: shell.Runner) void {
+        const i: *Interactive = @ptrCast(@alignCast(ctx));
+        i.names = .{ .runner = runner };
+        i.editor.completer = i.names.completer();
     }
 
     /// Reads a password: echo off, the terminal's own line editing kept

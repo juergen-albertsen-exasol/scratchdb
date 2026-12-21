@@ -11,6 +11,7 @@ const std = @import("std");
 const session = @import("../session.zig");
 const output = @import("output.zig");
 const shell = @import("shell.zig");
+const editor = @import("editor.zig");
 const serve = @import("serve.zig");
 const types = @import("../types.zig");
 const root = @import("../root.zig");
@@ -1254,6 +1255,28 @@ test "client mode: where the password comes from" {
 // Client mode over TLS (cli-shell spec, "Client mode"; change tls-serve).
 
 const test_ca = "testdata/tls/ca.pem";
+
+test "client mode: Tab completes the server's names" {
+    var r: Remote = undefined;
+    try r.start();
+    defer r.deinit();
+    try expectRemote(&r, &.{ "-c", "CREATE TABLE remote_items (a INTEGER)" }, 0, "");
+    var e: editor.Editor = .init(testing.allocator);
+    defer e.deinit();
+    var keys: std.Io.Reader = .fixed("SELECT count(*) AS n FROM remote_\t;\r");
+    var screen: std.Io.Writer.Discarding = .init(&.{});
+    var lines: editor.Source = .{ .editor = &e, .in = &keys, .out = &screen.writer };
+    var in: std.Io.Reader = .fixed("");
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err.deinit();
+    const code = try run(testing.allocator, &.{ "--connect", r.uri, "--password", "pw", "--format", "csv" }, .{ .system = testing.io, .stdin = &in, .stdout = &out.writer, .stderr = &err.writer, .lines = lines.source() });
+    try testing.expectEqual(0, code);
+    try testing.expectEqualStrings("", err.written());
+    try testing.expect(contains(out.written(), "n\n0\n"));
+    try testing.expectEqualStrings("SELECT count(*) AS n FROM remote_items ;", e.history.items[0]);
+}
 
 test "client mode over TLS: a query, localhost, roots from the variable, the shell" {
     var r: Remote = undefined;

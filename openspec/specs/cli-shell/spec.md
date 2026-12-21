@@ -6,15 +6,15 @@ an interactive shell when stdin is a terminal, whose line editor holds a
 whole statement over its lines (wrapped rows, display widths of wide and
 combining characters), a history per statement kept across sessions in a
 history file (`~/.scratchdb/history`, `SCRATCHDB_HISTORY`) and reverse search
-(Ctrl-R), non-interactive execution from
+(Ctrl-R), and Tab completion of keywords and names read from
+`information_schema` (step 17.3), non-interactive execution from
 `-c` or stdin otherwise, output as table, CSV or JSON, the data directory (`--data-dir`) and the config
 file (`--config`) it opens the database with, client mode (`--connect`,
 `--password`), in which the same shell, `-c` and stdin run on a running
 `scratchdb serve` over Flight SQL, and consistent error output and exit
 codes. Like
 every interface, it only transports SQL; meta commands (`.help`, `.quit`)
-are client-side conveniences. More shell comforts (completion,
-highlighting) are roadmap steps 17.3 and 17.4.
+are client-side conveniences. Syntax highlighting is roadmap step 17.4.
 ## Requirements
 ### Requirement: Single binary
 The system SHALL ship as one executable named `scratchdb`. `scratchdb
@@ -336,7 +336,8 @@ space and differs from the newest history entry SHALL be added to the
 history as one entry, line breaks included; this includes meta commands.
 The history SHALL hold the latest 1,000 entries; it is loaded from and
 saved to the history file (see "History file"). Ctrl-R starts reverse
-search (see "Reverse search"). Without line-editing support the shell
+search (see "Reverse search"), and Tab completes the word before the
+cursor (see "Tab completion"). Without line-editing support the shell
 SHALL still show prompts and read plain lines, each handed to the shell
 when it is entered; it then neither keeps a history nor reads or writes
 the history file.
@@ -897,4 +898,113 @@ Keys while searching:
 #### Scenario: No match
 - **WHEN** no statement was entered and the keys `SELECT 1 AS a;`, Ctrl-R, `zz`, Enter are typed with `--format csv`
 - **THEN** the screen shows `(failed search)'zz': SELECT 1 AS a;` and stdout shows `a\n1\n`
+
+### Requirement: Tab completion
+With line editing, Tab SHALL complete the word before the cursor: the
+characters of an unquoted name (letters, digits, `_`, and every non-ASCII
+character) directly before it, possibly none. Which candidates are
+offered depends on where the word is in its statement (the text after the
+last `;` before it):
+- the statement's first word: statement keywords;
+- a word after `FROM`, `JOIN`, `INTO`, `UPDATE`, `TABLE`, `VIEW` or
+  `DESCRIBE`, or after a comma in a `FROM` list: the tables and views of
+  the schema `public`, the schemas of the main catalog, the attached
+  catalogs and the table functions;
+- a word after `SET` or `RESET` (also after `SET GLOBAL`, `SESSION` or
+  `LOCAL`): setting names; the second word of `SHOW`: setting names and
+  `ALL`, `TABLES`, `SCHEMAS`, `DATABASES`;
+- a word after `q.` or `c.s.`: the tables and views that name would
+  qualify (schema `q`, or catalog `q`'s schema `public`; `c.s`), the
+  schemas of catalog `q`, and, outside `FROM` positions, the columns of
+  the table, view or alias `q` (`c.s`) that the statement names;
+- any other word: the columns of the tables and views the statement
+  names, before or after the cursor, functions and keywords;
+- a buffer that is a meta command: `.help`, `.quit`.
+
+Names SHALL be read through SQL from `information_schema` when Tab is
+pressed, in the shell's session: they include objects created in the
+session's open transaction, and in client mode they are the server's.
+Reading them SHALL NOT add to the history or print anything; when it
+fails, only keywords are offered.
+
+A candidate matches when it starts with the word, ignoring ASCII case. A
+keyword is inserted in lower case when the word has a letter and all its
+letters are lower case, otherwise in upper case. A name is inserted in its
+stored spelling, in double quotes when it is not an unquoted name (it is
+empty, starts with a digit, holds another character than letters, digits
+and `_`, or is a reserved word).
+
+When exactly one candidate matches, it SHALL replace the word; if the
+cursor is then at the end of its line, a space follows it, `(` after a
+function, `.` after a schema or catalog, nothing after a meta command.
+When several match, Tab SHALL extend the word to their longest common
+prefix (ignoring ASCII case) if that adds characters and is an unquoted
+name; otherwise it SHALL list the candidates below the statement, sorted
+ignoring case, in columns fitting the terminal width, at most 100 of them
+followed by `(<n> more)`, and draw the prompt and statement again below
+the list. When none matches, Tab changes nothing.
+
+Tab SHALL change nothing inside a string literal, quoted name or comment,
+in a number, and when the word is empty and only blanks come before the
+cursor on its line.
+
+#### Scenario: Complete a keyword in the case typed
+- **WHEN** the keys `sel`, Tab, `1 AS a;`, Enter are typed, then `SEL`, Tab, `2 AS b;`, Enter, with `--format csv`
+- **THEN** the history holds `select 1 AS a;` and `SELECT 2 AS b;`, and stdout shows `a\n1\n` and `b\n2\n`
+
+#### Scenario: Complete a table after FROM
+- **WHEN** `CREATE TABLE orders (customer VARCHAR, amount INTEGER);` is entered, then the keys `SELECT count(*) AS n FROM ord`, Tab, `;`, Enter are typed with `--format csv`
+- **THEN** the statement run is `SELECT count(*) AS n FROM orders ;` and stdout shows `n\n0\n`
+
+#### Scenario: Complete a column of a table named later in the statement
+- **WHEN** `CREATE TABLE orders (customer VARCHAR, amount INTEGER);` is entered, then the keys `SELECT cus FROM orders;`, Left ×13, Tab, Enter are typed
+- **THEN** the statement run is `SELECT customer FROM orders;`
+
+#### Scenario: Complete a column through an alias
+- **WHEN** `CREATE TABLE orders (customer VARCHAR, amount INTEGER);` is entered, then the keys `SELECT o.am FROM orders o;`, Left ×15, Tab, Enter are typed
+- **THEN** the statement run is `SELECT o.amount FROM orders o;`
+
+#### Scenario: Complete a table of a schema
+- **WHEN** `CREATE SCHEMA sales; CREATE TABLE sales.items (a INTEGER);` is entered, then the keys `SELECT * FROM sal`, Tab, `it`, Tab are typed
+- **THEN** the buffer is `SELECT * FROM sales.items ` (the schema followed by `.`)
+
+#### Scenario: Complete a function
+- **WHEN** the keys `SELECT upp`, Tab, `'a') AS u;`, Enter are typed with `--format csv`
+- **THEN** the statement run is `SELECT upper('a') AS u;` and stdout shows `u\nA\n`
+
+#### Scenario: Complete a setting
+- **WHEN** the keys `SET time`, Tab are typed, and in a second buffer `SHOW tab`, Tab
+- **THEN** the buffers are `SET TimeZone ` and `SHOW tables `
+
+#### Scenario: Several candidates: common prefix, then a list
+- **WHEN** `CREATE TABLE orders (a INTEGER); CREATE TABLE order_lines (a INTEGER);` is entered, then the keys `SELECT * FROM or`, Tab, Tab are typed on a terminal 80 columns wide
+- **THEN** the first Tab makes the buffer `SELECT * FROM order`; the second leaves it unchanged and shows `order_lines  orders` on the row below the statement, followed by the prompt and the statement drawn again
+
+#### Scenario: Only the first 100 candidates are listed
+- **WHEN** 105 tables `t000` to `t104` exist and the keys `SELECT * FROM t`, Tab are typed
+- **THEN** `t000` to `t099` are listed, then `(5 more)`, and the buffer is unchanged
+
+#### Scenario: A name that needs quotes
+- **WHEN** `CREATE TABLE "My Table" (a INTEGER);` is entered, then the keys `SELECT a FROM my`, Tab, `;`, Enter are typed with `--format csv`
+- **THEN** the statement run is `SELECT a FROM "My Table" ;`
+
+#### Scenario: No match, inside a string, at the start of a line
+- **WHEN** the keys `SELECT zzq`, Tab are typed; and in other buffers `SELECT 'sel`, Tab; `SELECT 1 -- sel`, Tab; `SELECT`, Alt-Enter, Tab
+- **THEN** each buffer stays as typed
+
+#### Scenario: Completion sees the open transaction
+- **WHEN** `BEGIN; CREATE TABLE fresh (a INTEGER);` is entered, then the keys `SELECT * FROM fr`, Tab are typed
+- **THEN** the buffer is `SELECT * FROM fresh `
+
+#### Scenario: A meta command
+- **WHEN** the keys `.he`, Tab, Enter are typed
+- **THEN** the help text is printed
+
+#### Scenario: Completion in client mode
+- **WHEN** a server holds the table `remote_items`, and the shell connected to it with `--connect` gets the keys `SELECT count(*) AS n FROM remote_`, Tab, `;`, Enter with `--format csv`
+- **THEN** stdout shows `n\n0\n`
+
+#### Scenario: Completion queries are not in the history
+- **WHEN** the keys `SELECT * FROM o`, Tab, Ctrl-C are typed, then Up
+- **THEN** the buffer stays empty: no history entry was added
 

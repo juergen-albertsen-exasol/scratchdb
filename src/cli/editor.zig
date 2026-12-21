@@ -11,6 +11,7 @@
 //! mode around each statement.
 const std = @import("std");
 const shell = @import("shell.zig");
+const complete = @import("complete.zig");
 const session = @import("../session.zig");
 const types = @import("../types.zig");
 const Reader = std.Io.Reader;
@@ -36,6 +37,33 @@ const SearchStep = enum {
     /// handled as in normal editing.
     pass,
 };
+
+/// A candidate of Tab completion (design D7 of tab-completion).
+pub const Candidate = struct {
+    /// The name as stored, for matching.
+    name: []const u8,
+    /// What replaces the word: the name, quoted where needed.
+    text: []const u8,
+    /// What follows a single candidate at the end of a line.
+    suffix: []const u8,
+};
+
+/// What Tab completes: the word from `start` to the cursor, and the
+/// candidates, matching it, sorted and without repeats.
+pub const Completion = struct {
+    start: usize = 0,
+    candidates: []const Candidate = &.{},
+};
+
+/// Finds the candidates for the cursor; allocates from `arena`, which the
+/// editor resets at the next Tab.
+pub const Completer = struct {
+    ctx: *anyopaque,
+    completeFn: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, text: []const u8, cursor: usize) error{OutOfMemory}!Completion,
+};
+
+/// Candidates listed at most by one Tab.
+pub const max_listed = 100;
 
 /// Whether a buffer is finished, so Enter hands it to the shell.
 pub const Finished = *const fn (gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!bool;
@@ -133,6 +161,10 @@ pub const Editor = struct {
     typed_index: usize = 0,
     /// The search prompt, rebuilt for each redraw.
     search_prompt: std.ArrayList(u8) = .empty,
+    /// Tab completion: what finds the candidates (none: Tab is ignored),
+    /// and the arena of the last Tab's candidates.
+    completer: ?Completer = null,
+    complete_arena: ?std.heap.ArenaAllocator = null,
     /// Where the last redraw left the cursor, and where the buffer ends.
     drawn: Pos = .{ .row = 0, .col = 0 },
     end: Pos = .{ .row = 0, .col = 0 },
@@ -149,6 +181,7 @@ pub const Editor = struct {
         e.search.deinit(e.gpa);
         e.typed.deinit(e.gpa);
         e.search_prompt.deinit(e.gpa);
+        if (e.complete_arena) |*a| a.deinit();
     }
 
     /// Takes `entries` (oldest first, each allocated by `gpa`; the slice
@@ -241,6 +274,7 @@ pub const Editor = struct {
                     try e.refresh(out, try e.searchView(width));
                     continue;
                 },
+                0x09 => try e.tab(out, width), // Tab
                 0x1b => action = escape(in),
                 else => if (c >= 0x20) try e.insert(in, c),
             }
@@ -407,6 +441,79 @@ pub const Editor = struct {
         try e.search_prompt.appendSlice(e.gpa, e.search.items);
         try e.search_prompt.appendSlice(e.gpa, "': ");
         return .init(e.search_prompt.items, width);
+    }
+
+    /// Completes the word before the cursor (cli-shell spec, "Tab
+    /// completion"; design D4 and D6 of tab-completion): one candidate
+    /// replaces it, several extend it to their common prefix, or are listed
+    /// below the statement when that adds nothing.
+    fn tab(e: *Editor, out: *Writer, width: usize) shell.ReadError!void {
+        const completer = e.completer orelse return;
+        if (e.complete_arena == null) e.complete_arena = .init(e.gpa);
+        const arena = &e.complete_arena.?;
+        _ = arena.reset(.retain_capacity);
+        const got = try completer.completeFn(completer.ctx, arena.allocator(), e.buf.items, e.cursor);
+        const cands = got.candidates;
+        if (cands.len == 0 or got.start > e.cursor) return;
+        const word_len = e.cursor - got.start;
+        if (cands.len == 1) {
+            const text = cands[0].text;
+            try e.buf.replaceRange(e.gpa, got.start, word_len, text);
+            e.cursor = got.start + text.len;
+            if (e.cursor == e.lineEnd(e.cursor)) {
+                try e.buf.insertSlice(e.gpa, e.cursor, cands[0].suffix);
+                e.cursor += cands[0].suffix.len;
+            }
+            return;
+        }
+        const word = e.buf.items[got.start..e.cursor];
+        const first = cands[0].text;
+        var common = first.len;
+        for (cands) |cand| {
+            if (!std.ascii.startsWithIgnoreCase(cand.text, word)) {
+                common = 0;
+                break;
+            }
+            var n: usize = 0;
+            while (n < common and n < cand.text.len and std.ascii.toLower(first[n]) == std.ascii.toLower(cand.text[n])) n += 1;
+            common = n;
+        }
+        // Never end inside a character.
+        while (common > word_len and common < first.len and isContinuation(first[common])) common -= 1;
+        if (common > word_len) {
+            const more = first[word_len..common];
+            try e.buf.insertSlice(e.gpa, e.cursor, more);
+            e.cursor += more.len;
+            return;
+        }
+        try e.list(out, cands, width);
+    }
+
+    /// Lists `cands` below the statement in columns (column-major), at
+    /// most `max_listed`; the next redraw draws the statement below them.
+    fn list(e: *Editor, out: *Writer, cands: []const Candidate, width: usize) Writer.Error!void {
+        try e.leave(out, "\r\n");
+        const shown = cands[0..@min(cands.len, max_listed)];
+        var widest: usize = 0;
+        for (shown) |c| widest = @max(widest, types.width.of(c.text));
+        const col_width = widest + 2;
+        const columns = @max(1, (width + 2) / col_width);
+        const rows = (shown.len + columns - 1) / columns;
+        for (0..rows) |row| {
+            var col: usize = 0;
+            while (col < columns) : (col += 1) {
+                const i = col * rows + row;
+                if (i >= shown.len) break;
+                try out.writeAll(shown[i].text);
+                const next = (col + 1) * rows + row;
+                if (col + 1 < columns and next < shown.len) {
+                    try out.splatByteAll(' ', col_width - types.width.of(shown[i].text));
+                }
+            }
+            try out.writeAll("\r\n");
+        }
+        if (cands.len > shown.len) try out.print("({d} more)\r\n", .{cands.len - shown.len});
+        e.drawn = .{ .row = 0, .col = 0 };
     }
 
     fn backspace(e: *Editor) void {
@@ -730,9 +837,16 @@ pub const Source = struct {
     in: *Reader,
     out: *Writer,
     width: usize = 80,
+    names: complete.Names = undefined,
 
     pub fn source(s: *Source) shell.LineSource {
-        return .{ .ctx = s, .readLineFn = readLineFn };
+        return .{ .ctx = s, .readLineFn = readLineFn, .attachFn = attachFn };
+    }
+
+    fn attachFn(ctx: *anyopaque, runner: shell.Runner) void {
+        const s: *Source = @ptrCast(@alignCast(ctx));
+        s.names = .{ .runner = runner };
+        s.editor.completer = s.names.completer();
     }
 
     fn readLineFn(ctx: *anyopaque, prompt: []const u8) shell.ReadError!Line {
@@ -1320,6 +1434,7 @@ fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
     const input = buf[0..smith.slice(&buf)];
     var e: Editor = .init(testing.allocator);
     defer e.deinit();
+    e.completer = Fixed.completer();
     var in: Reader = .fixed(input);
     var screen: Writer.Discarding = .init(&.{});
     while (true) {
@@ -1332,6 +1447,7 @@ fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
     // (more prefixes make long fuzz runs impractically slow).
     var e2: Editor = .init(testing.allocator);
     defer e2.deinit();
+    e2.completer = Fixed.completer();
     for (1..5) |k| {
         var in2: Reader = .fixed(input[0 .. input.len * k / 4]);
         while (true) {
@@ -1358,5 +1474,239 @@ test "fuzz: editing arbitrary keys never panics or leaks" {
         "SELECT 1\rAS a\n\x1b\r\x1b[A\x1b[A\x05\x0b\x01\x15;\r",
         "abcdefghijklmnopqrstuvwxyz\xe6\xbc\xa2\xe5\xad\x97e\xcc\x81\x1b[A\x1b[B\x1b[D\x7f\r",
         "ab\rcd\r\x12a\x12\x7f\x1b\x1b[A\x07\x12x\xc3\x01\r\x12\x03\x12zz\r",
+        "al\t\tSELECT \t\x01\tb\t;x\x1b[D\t\r\t\xc3\xa9\t\n\t",
     } });
+}
+
+// Tab completion (cli-shell spec, "Tab completion") -----------------------
+
+/// A completer over a fixed list of names: words of name characters
+/// before the cursor, candidates whose name starts with the word.
+const Fixed = struct {
+    const names = [_]Candidate{
+        .{ .name = "alpha", .text = "alpha", .suffix = " " },
+        .{ .name = "alpine", .text = "alpine", .suffix = "(" },
+        .{ .name = "My T", .text = "\"My T\"", .suffix = " " },
+        .{ .name = "beta", .text = "beta", .suffix = "." },
+        .{ .name = "\u{e9}t\u{e9}", .text = "\u{e9}t\u{e9}", .suffix = " " },
+        .{ .name = "\u{e9}ta", .text = "\u{e9}ta", .suffix = " " },
+    };
+
+    fn completer() Completer {
+        return .{ .ctx = undefined, .completeFn = completeFn };
+    }
+
+    fn completeFn(_: *anyopaque, arena: std.mem.Allocator, text: []const u8, cursor: usize) error{OutOfMemory}!Completion {
+        var start = cursor;
+        while (start > 0 and session.completion.isNameChar(text[start - 1])) start -= 1;
+        var out: std.ArrayList(Candidate) = .empty;
+        for (names) |n| if (std.ascii.startsWithIgnoreCase(n.name, text[start..cursor])) try out.append(arena, n);
+        return .{ .start = start, .candidates = out.items };
+    }
+};
+
+/// `buffers` of an editor with the fixed completer.
+fn fixedBuffers(keys: []const u8) ![]u8 {
+    var e: Editor = .init(testing.allocator);
+    e.finished = always;
+    e.completer = Fixed.completer();
+    defer e.deinit();
+    var in: Reader = .fixed(keys);
+    var screen: Writer.Discarding = .init(&.{});
+    var result: Writer.Allocating = .init(testing.allocator);
+    errdefer result.deinit();
+    while (true) {
+        const l = try e.readLine(&in, &screen.writer, "> ", 80);
+        switch (l) {
+            .line => |text| try result.writer.print("{s}|", .{text}),
+            .interrupt => try result.writer.writeAll("^C|"),
+            .eof => {
+                try result.writer.writeAll("EOF");
+                return result.toOwnedSlice();
+            },
+        }
+    }
+}
+
+fn expectFixed(keys: []const u8, expected: []const u8) !void {
+    const got = try fixedBuffers(keys);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(expected, got);
+}
+
+test "Tab with a fixed completer" {
+    // One candidate: replaced, its suffix at the end of a line only.
+    try expectFixed("alph\t\r", "alpha |EOF");
+    try expectFixed("ALPI\t\r", "alpine(|EOF");
+    try expectFixed("alpi)" ++ left ++ "\t\r", "alpine)|EOF");
+    try expectFixed("x alpi" ++ alt_enter ++ "y" ++ up ++ "\t\r", "x alpine(\ny|EOF");
+    try expectFixed("be\t\r", "beta.|EOF");
+    try expectFixed("my\t\r", "\"My T\" |EOF");
+    // Several: the common prefix, keeping the typed letters.
+    try expectFixed("a\t\r", "alp|EOF");
+    try expectFixed("AL\t\r", "ALp|EOF");
+    // The common prefix never ends inside a character.
+    try expectFixed("\u{e9}\t\r", "\u{e9}t|EOF");
+    // None, or no completer: nothing changes.
+    try expectFixed("zz\t\r", "zz|EOF");
+    try expectLines("al\tb\r", "alb|EOF");
+}
+
+test "Tab lists candidates it cannot extend" {
+    var e: Editor = .init(testing.allocator);
+    e.finished = always;
+    e.completer = Fixed.completer();
+    defer e.deinit();
+    var in: Reader = .fixed("x alp\t\r");
+    var screen: Writer.Allocating = .init(testing.allocator);
+    defer screen.deinit();
+    const l = try e.readLine(&in, &screen.writer, "> ", 80);
+    try testing.expectEqualStrings("x alp", l.line);
+    // Below the statement: the list, then the statement drawn again.
+    try testing.expect(contains(screen.written(), "\r\nalpha   alpine\r\n\r\x1b[J> x alp\r\x1b[7C"));
+}
+
+test "the list fills columns of the terminal's width" {
+    var cands: [7]Candidate = undefined;
+    const words = [_][]const u8{ "a1", "a2", "a3", "a4", "a5", "a6", "a7" };
+    for (&cands, words) |*c, w| c.* = .{ .name = w, .text = w, .suffix = " " };
+    var e: Editor = .init(testing.allocator);
+    defer e.deinit();
+    var screen: Writer.Allocating = .init(testing.allocator);
+    defer screen.deinit();
+    // 10 columns: three columns 4 wide ("a1" and two spaces, the last
+    // without them), filled column by column.
+    try e.list(&screen.writer, &cands, 10);
+    try testing.expectEqualStrings("\r\r\na1  a4  a7\r\na2  a5\r\na3  a6\r\n", screen.written());
+    // 9 columns: two.
+    screen.clearRetainingCapacity();
+    try e.list(&screen.writer, &cands, 9);
+    try testing.expectEqualStrings("\r\r\na1  a5\r\na2  a6\r\na3  a7\r\na4\r\n", screen.written());
+}
+
+/// An editor over a database in memory whose session ran `setup`, with
+/// Tab completion through that session.
+const Completing = struct {
+    db: session.Database,
+    s: session.Session,
+    names: complete.Names,
+    e: Editor,
+
+    fn init(c: *Completing, setup: []const u8) !void {
+        c.db = session.Database.init(testing.allocator, testing.io, .{});
+        c.s = c.db.session();
+        c.names = .{ .runner = .local(&c.s) };
+        c.e = .init(testing.allocator);
+        c.e.completer = c.names.completer();
+        const statements = try session.splitScript(testing.allocator, setup);
+        defer testing.allocator.free(statements);
+        for (statements) |st| {
+            var o = try c.s.execute(st.text(setup));
+            defer o.deinit();
+            try testing.expect(o == .result);
+        }
+    }
+
+    fn deinit(c: *Completing) void {
+        c.e.deinit();
+        c.s.deinit();
+        c.db.deinit();
+    }
+
+    /// The buffers the keys produce, each followed by `|`, then the screen.
+    fn run(c: *Completing, keys: []const u8, screen: *Writer.Allocating) ![]u8 {
+        var in: Reader = .fixed(keys);
+        var result: Writer.Allocating = .init(testing.allocator);
+        errdefer result.deinit();
+        while (true) {
+            switch (try c.e.readLine(&in, &screen.writer, shell.prompt, 80)) {
+                .line => |text| try result.writer.print("{s}|", .{text}),
+                .interrupt => try result.writer.writeAll("^C|"),
+                .eof => return result.toOwnedSlice(),
+            }
+        }
+    }
+};
+
+fn expectCompleted(setup: []const u8, keys: []const u8, expected: []const u8) !void {
+    var c: Completing = undefined;
+    try c.init(setup);
+    defer c.deinit();
+    var screen: Writer.Allocating = .init(testing.allocator);
+    defer screen.deinit();
+    const got = try c.run(keys, &screen);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(expected, got);
+}
+
+const orders = "CREATE TABLE orders (customer VARCHAR, amount INTEGER)";
+
+test "complete a keyword in the case typed" {
+    const out = try shellOutput("sel\t1 AS a;" ++ enter ++ "SEL\t2 AS b;" ++ enter);
+    defer testing.allocator.free(out);
+    try testing.expect(contains(out, "a\n1\n"));
+    try testing.expect(contains(out, "b\n2\n"));
+    try expectCompleted("", "sel\t1 AS a;" ++ enter ++ "SEL\t2 AS b;" ++ enter, "select 1 AS a;|SELECT 2 AS b;|");
+}
+
+test "complete tables, columns, functions and settings" {
+    try expectCompleted(orders, "SELECT count(*) AS n FROM ord\t;" ++ enter, "SELECT count(*) AS n FROM orders ;|");
+    try expectCompleted(orders, "SELECT cus FROM orders;" ++ (comptime times(left, 13)) ++ "\t" ++ enter, "SELECT customer FROM orders;|");
+    try expectCompleted(orders, "SELECT o.am FROM orders o;" ++ (comptime times(left, 15)) ++ "\t" ++ enter, "SELECT o.amount FROM orders o;|");
+    try expectCompleted("CREATE SCHEMA sales; CREATE TABLE sales.items (a INTEGER)", "SELECT * FROM sal\tit\t;" ++ enter, "SELECT * FROM sales.items ;|");
+    try expectCompleted("", "SELECT upp\t'a') AS u;" ++ enter, "SELECT upper('a') AS u;|");
+    try expectCompleted("", "SET time\t;" ++ enter ++ "SHOW tab\t;" ++ enter, "SET TimeZone ;|SHOW tables ;|");
+    try expectCompleted("CREATE TABLE \"My Table\" (a INTEGER)", "SELECT a FROM my\t;" ++ enter, "SELECT a FROM \"My Table\" ;|");
+    try expectCompleted("BEGIN; CREATE TABLE fresh (a INTEGER)", "SELECT * FROM fr\t;" ++ enter, "SELECT * FROM fresh ;|");
+    const out = try shellOutput("SELECT upp\t'a') AS u;" ++ enter);
+    defer testing.allocator.free(out);
+    try testing.expect(contains(out, "u\nA\n"));
+}
+
+test "no match, inside a string or comment, at the start of a line" {
+    try expectCompleted("", "SELECT zzq\t;" ++ enter, "SELECT zzq;|");
+    try expectCompleted("", "SELECT 'sel\t';" ++ enter, "SELECT 'sel';|");
+    try expectCompleted("", "SELECT 1; -- sel\t" ++ enter, "SELECT 1; -- sel|");
+    try expectCompleted("", "SELECT" ++ alt_enter ++ "\t1;" ++ enter, "SELECT\n1;|");
+}
+
+test "a meta command" {
+    const out = try shellOutput(".he\t" ++ enter);
+    defer testing.allocator.free(out);
+    try testing.expect(contains(out, shell.help));
+}
+
+test "completion queries are not in the history" {
+    try expectCompleted(orders, "SELECT * FROM o\t\x03" ++ up ++ enter, "^C||");
+}
+
+test "several candidates: common prefix, then a list" {
+    var c: Completing = undefined;
+    try c.init("CREATE TABLE orders (a INTEGER); CREATE TABLE order_lines (a INTEGER)");
+    defer c.deinit();
+    var screen: Writer.Allocating = .init(testing.allocator);
+    defer screen.deinit();
+    const got = try c.run("SELECT * FROM or\t\t;" ++ enter, &screen);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("SELECT * FROM order;|", got);
+    try testing.expect(contains(screen.written(), "\r\norder_lines  orders\r\n\r\x1b[Jscratchdb> SELECT * FROM order\r"));
+}
+
+test "only the first 100 candidates are listed" {
+    var setup: Writer.Allocating = .init(testing.allocator);
+    defer setup.deinit();
+    for (0..105) |i| try setup.writer.print("CREATE TABLE t{d:0>3} (a INTEGER);", .{i});
+    var c: Completing = undefined;
+    try c.init(setup.written());
+    defer c.deinit();
+    var screen: Writer.Allocating = .init(testing.allocator);
+    defer screen.deinit();
+    const got = try c.run("SELECT * FROM t\t;" ++ enter, &screen);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("SELECT * FROM t;|", got);
+    const s = screen.written();
+    try testing.expect(contains(s, "t000"));
+    try testing.expect(contains(s, "t099"));
+    try testing.expect(!contains(s, "t100"));
+    try testing.expect(contains(s, "\r\n(5 more)\r\n"));
 }

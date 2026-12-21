@@ -112,6 +112,11 @@ const transaction_options = [_][]const u8{ "isolation", "read", "deferrable", "n
 const later_show = [_][]const u8{ "columns", "functions", "views", "create" };
 const set_operators = [_][]const u8{ "union", "intersect", "except" };
 
+/// Whether `word` is reserved: it names something only when quoted.
+pub fn isReserved(word: []const u8) bool {
+    return isOneOf(word, &reserved);
+}
+
 fn isOneOf(word: []const u8, list: []const []const u8) bool {
     for (list) |w| {
         if (std.ascii.eqlIgnoreCase(word, w)) return true;
