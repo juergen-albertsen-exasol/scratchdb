@@ -83,6 +83,64 @@ pub fn complete(text: []const u8) usize {
     }
 }
 
+/// For the interactive shell's history file (cli-shell spec, "History
+/// file"; design D6 of saved-history): whether a statement of `text`
+/// carries a secret, so the shell never writes it to disk: `CREATE USER`
+/// or `ALTER USER` with the word `PASSWORD`, or `CREATE [OR REPLACE]
+/// [PERSISTENT | TEMPORARY | TEMP] SECRET`. Words are identifier tokens
+/// (strings and comments are none), compared ASCII case-insensitively.
+/// Text that ends inside a string, quoted name or block comment counts as
+/// containing `PASSWORD` from there on.
+pub fn carriesSecret(text: []const u8) bool {
+    var failure: tokenizer.Failure = .{};
+    var t = tokenizer.Tokenizer.init(text, &failure) catch return false;
+    var scan: SecretScan = .{};
+    while (true) {
+        const token = t.next(&failure) catch {
+            if (failure.incomplete) {
+                scan.password = true;
+                return scan.secret();
+            }
+            continue;
+        };
+        switch (token.kind) {
+            .eof => return scan.secret(),
+            .semicolon => {
+                if (scan.secret()) return true;
+                scan = .{};
+            },
+            else => scan.add(if (token.kind == .identifier) token.text(text) else ""),
+        }
+    }
+}
+
+/// The first tokens of one statement (identifiers by their text, others
+/// as ""), and whether a later identifier is `PASSWORD`.
+const SecretScan = struct {
+    words: [5][]const u8 = .{ "", "", "", "", "" },
+    count: usize = 0,
+    password: bool = false,
+
+    fn add(s: *SecretScan, word: []const u8) void {
+        if (s.count > 0 and std.ascii.eqlIgnoreCase(word, "password")) s.password = true;
+        if (s.count < s.words.len) s.words[s.count] = word;
+        s.count += 1;
+    }
+
+    fn is(s: *const SecretScan, i: usize, word: []const u8) bool {
+        return i < s.words.len and std.ascii.eqlIgnoreCase(s.words[i], word);
+    }
+
+    fn secret(s: *const SecretScan) bool {
+        if ((s.is(0, "create") or s.is(0, "alter")) and s.is(1, "user")) return s.password;
+        if (!s.is(0, "create")) return false;
+        var i: usize = 1;
+        if (s.is(i, "or") and s.is(i + 1, "replace")) i += 2;
+        if (s.is(i, "persistent") or s.is(i, "temporary") or s.is(i, "temp")) i += 1;
+        return s.is(i, "secret");
+    }
+};
+
 const testing = std.testing;
 
 fn expectSplit(script: []const u8, expected: []const []const u8) !void {
@@ -146,4 +204,27 @@ test "complete counts semicolons after other tokenizer errors" {
     try testing.expectEqual(10, complete("SELECT \"\";"));
     try testing.expectEqual(9, complete("SELECT \xff;"));
     try testing.expectEqual(0, complete("SELECT \xff"));
+}
+
+test "carriesSecret finds statements with secrets" {
+    try testing.expect(carriesSecret("CREATE USER bob WITH PASSWORD 'x';"));
+    try testing.expect(carriesSecret("alter user bob password 'y'"));
+    try testing.expect(!carriesSecret("CREATE USER bob;"));
+    try testing.expect(carriesSecret("CREATE OR REPLACE PERSISTENT SECRET s (TYPE s3)"));
+    try testing.expect(carriesSecret("create temp secret s (TYPE s3);"));
+    try testing.expect(carriesSecret("CREATE TEMPORARY SECRET s (TYPE s3)"));
+    try testing.expect(carriesSecret("CREATE SECRET (TYPE s3)"));
+    // Strings, comments and quoted names are no words.
+    try testing.expect(!carriesSecret("SELECT 'password' AS p;"));
+    try testing.expect(!carriesSecret("-- create secret s\nSELECT 1;"));
+    try testing.expect(!carriesSecret("CREATE USER bob \"password\";"));
+    try testing.expect(!carriesSecret("CREATE TABLE secret (a INT);"));
+    try testing.expect(!carriesSecret("SELECT password FROM users;"));
+    // Any statement of the buffer counts; PASSWORD belongs to its statement.
+    try testing.expect(carriesSecret("SELECT 1; CREATE USER a PASSWORD 'p'; SELECT 2;"));
+    try testing.expect(!carriesSecret("CREATE USER a; SELECT password FROM t;"));
+    // An unclosed string after the words: PASSWORD may hide in it.
+    try testing.expect(carriesSecret("CREATE USER a WITH 'unclosed"));
+    try testing.expect(!carriesSecret("SELECT 'unclosed"));
+    try testing.expect(!carriesSecret(""));
 }

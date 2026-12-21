@@ -17,8 +17,10 @@ pub const help =
     \\.quit     exit the shell (Ctrl-D does the same)
     \\
     \\Statements end with ";" and may span several lines; Ctrl-C discards
-    \\the statement being typed. Everything that inspects or changes the
-    \\database is SQL: SHOW TABLES, DESCRIBE <table>, SHOW ALL.
+    \\the statement being typed, Ctrl-R searches earlier statements. They
+    \\are kept in ~/.scratchdb/history unless typed with a leading space.
+    \\Everything that inspects or changes the database is SQL: SHOW TABLES,
+    \\DESCRIBE <table>, SHOW ALL.
     \\
 ;
 

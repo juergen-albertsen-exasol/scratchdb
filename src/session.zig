@@ -38,6 +38,7 @@ pub const Batch = session_impl.Batch;
 pub const Statement = session_impl.Statement;
 pub const splitScript = session_impl.splitScript;
 pub const completeScript = session_impl.completeScript;
+pub const carriesSecret = session_impl.carriesSecret;
 
 test {
     _ = accounting;

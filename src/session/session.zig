@@ -775,6 +775,12 @@ pub fn completeScript(text: []const u8) usize {
     return sql.split.complete(text);
 }
 
+/// For the interactive shell's history file: whether `text` holds a
+/// statement that carries a secret (see `sql.split.carriesSecret`).
+pub fn carriesSecret(text: []const u8) bool {
+    return sql.split.carriesSecret(text);
+}
+
 pub const Session = struct {
     db: *Database,
     /// The session's own values; `SET` changes them for the session's

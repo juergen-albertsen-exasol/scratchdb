@@ -17,13 +17,19 @@ pub fn main(init: std.process.Init) !u8 {
     const args = try init.arena.allocator().alloc([]const u8, argv.len - 1);
     for (args, argv[1..]) |*a, arg| a.* = arg;
 
-    // With stdin a terminal, the shell reads lines through the editor.
+    // With stdin a terminal, the shell reads lines through the editor,
+    // with the history file (cli-shell spec, "History file").
     var interactive = try scratchdb.cli.terminal.Interactive.init(
         init.gpa,
         io,
         &stdin.interface,
         &stdout.interface,
         init.environ_map.get("TERM"),
+        .{
+            .home = init.environ_map.get("HOME"),
+            .variable = init.environ_map.get("SCRATCHDB_HISTORY"),
+            .warn = &stderr.interface,
+        },
     );
     defer if (interactive) |*i| i.deinit();
 

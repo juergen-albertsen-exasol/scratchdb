@@ -3,7 +3,9 @@
 //! statement over its lines, Enter hands it to the shell once it is
 //! finished (`shell.finished`) and inserts a line break before, long lines
 //! wrap onto the next screen row, characters take their display width
-//! (`types.width`), and the history keeps whole statements for the session.
+//! (`types.width`), and the history keeps whole statements. Entries added
+//! go to a `Store` (the history file, `history.zig`; change saved-history)
+//! unless they carry a secret, and Ctrl-R searches the history backwards.
 //! It makes no system calls: keys come from a `std.Io.Reader` and the
 //! screen is a `std.Io.Writer`; `terminal.zig` puts the terminal into raw
 //! mode around each statement.
@@ -17,6 +19,23 @@ const Line = shell.Line;
 
 /// History entries kept; older ones are dropped.
 pub const max_history = 1000;
+
+/// Where entries added to the history are saved (the history file).
+pub const Store = struct {
+    ctx: *anyopaque,
+    addFn: *const fn (ctx: *anyopaque, text: []const u8) error{OutOfMemory}!void,
+};
+
+/// What a key does in reverse search.
+const SearchStep = enum {
+    /// The key was a search key; the search goes on.
+    stay,
+    /// The search ended (or was cancelled) and the key is used up.
+    done,
+    /// The search ended with the match in the buffer; the key is then
+    /// handled as in normal editing.
+    pass,
+};
 
 /// Whether a buffer is finished, so Enter hands it to the shell.
 pub const Finished = *const fn (gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!bool;
@@ -100,6 +119,20 @@ pub const Editor = struct {
     /// The buffer being typed, kept while browsing the history.
     saved: std.ArrayList(u8) = .empty,
     finished: Finished = shell.finished,
+    /// Gets every entry added to the history that carries no secret.
+    store: ?Store = null,
+    /// Reverse search (design D8 of saved-history): whether it is on, its
+    /// text, the history entry shown, whether the last step found nothing,
+    /// and the buffer, cursor and history position before it started.
+    searching: bool = false,
+    search: std.ArrayList(u8) = .empty,
+    match: ?usize = null,
+    failed: bool = false,
+    typed: std.ArrayList(u8) = .empty,
+    typed_cursor: usize = 0,
+    typed_index: usize = 0,
+    /// The search prompt, rebuilt for each redraw.
+    search_prompt: std.ArrayList(u8) = .empty,
     /// Where the last redraw left the cursor, and where the buffer ends.
     drawn: Pos = .{ .row = 0, .col = 0 },
     end: Pos = .{ .row = 0, .col = 0 },
@@ -113,6 +146,26 @@ pub const Editor = struct {
         e.history.deinit(e.gpa);
         e.buf.deinit(e.gpa);
         e.saved.deinit(e.gpa);
+        e.search.deinit(e.gpa);
+        e.typed.deinit(e.gpa);
+        e.search_prompt.deinit(e.gpa);
+    }
+
+    /// Takes `entries` (oldest first, each allocated by `gpa`; the slice
+    /// stays the caller's) as the history before the entries added so far,
+    /// keeping the newest `max_history`.
+    pub fn adopt(e: *Editor, entries: []const []u8) error{OutOfMemory}!void {
+        const total = entries.len + e.history.items.len;
+        const drop = total -| max_history;
+        var next: std.ArrayList([]u8) = try .initCapacity(e.gpa, total - drop);
+        for (entries, 0..) |entry, i| {
+            if (i < drop) e.gpa.free(entry) else next.appendAssumeCapacity(entry);
+        }
+        for (e.history.items, entries.len..) |entry, i| {
+            if (i < drop) e.gpa.free(entry) else next.appendAssumeCapacity(entry);
+        }
+        e.history.deinit(e.gpa);
+        e.history = next;
     }
 
     /// Shows `prompt` and edits one statement, reading keys from `in` and
@@ -124,6 +177,7 @@ pub const Editor = struct {
         e.cursor = 0;
         e.index = e.history.items.len;
         e.saved.clearRetainingCapacity();
+        e.searching = false;
         e.drawn = .{ .row = 0, .col = 0 };
         const view: View = .init(prompt, width);
         try e.refresh(out, view);
@@ -132,6 +186,19 @@ pub const Editor = struct {
                 try e.leave(out, "\r\n");
                 return .eof;
             };
+            if (e.searching) {
+                switch (try e.searchKey(in, c)) {
+                    .stay => {
+                        try e.refresh(out, try e.searchView(width));
+                        continue;
+                    },
+                    .done => {
+                        try e.refresh(out, view);
+                        continue;
+                    },
+                    .pass => {},
+                }
+            }
             var action: Action = .none;
             switch (c) {
                 '\r' => {
@@ -168,6 +235,11 @@ pub const Editor = struct {
                 0x0c => { // Ctrl-L
                     try out.writeAll("\x1b[H\x1b[2J");
                     e.drawn = .{ .row = 0, .col = 0 };
+                },
+                0x12 => { // Ctrl-R
+                    try e.startSearch();
+                    try e.refresh(out, try e.searchView(width));
+                    continue;
                 },
                 0x1b => action = escape(in),
                 else => if (c >= 0x20) try e.insert(in, c),
@@ -209,17 +281,132 @@ pub const Editor = struct {
     /// continuation byte, a cut-off or overlong sequence) is inserted as
     /// U+FFFD, so the buffer stays valid UTF-8.
     fn insert(e: *Editor, in: *Reader, c: u8) error{OutOfMemory}!void {
-        var bytes: [4]u8 = .{ c, 0, 0, 0 };
-        const n: usize = std.unicode.utf8ByteSequenceLength(c) catch 1;
-        var len: usize = 1;
-        while (len < n) : (len += 1) {
-            const b = in.peekByte() catch break;
-            if (!isContinuation(b)) break;
-            bytes[len] = in.takeByte() catch break;
-        }
-        const char: []const u8 = if (std.unicode.utf8ValidateSlice(bytes[0..len])) bytes[0..len] else "\u{FFFD}";
+        var bytes: [4]u8 = undefined;
+        const char = readChar(in, c, &bytes);
         try e.buf.insertSlice(e.gpa, e.cursor, char);
         e.cursor += char.len;
+    }
+
+    /// Starts reverse search from the buffer being edited.
+    fn startSearch(e: *Editor) error{OutOfMemory}!void {
+        if (e.index == e.history.items.len) {
+            e.saved.clearRetainingCapacity();
+            try e.saved.appendSlice(e.gpa, e.buf.items);
+        }
+        e.typed.clearRetainingCapacity();
+        try e.typed.appendSlice(e.gpa, e.buf.items);
+        e.typed_cursor = e.cursor;
+        e.typed_index = e.index;
+        e.search.clearRetainingCapacity();
+        e.match = null;
+        e.failed = false;
+        e.searching = true;
+    }
+
+    /// Handles key `c` during reverse search (cli-shell spec, "Reverse
+    /// search").
+    fn searchKey(e: *Editor, in: *Reader, c: u8) error{OutOfMemory}!SearchStep {
+        switch (c) {
+            0x12 => { // Ctrl-R: the next older match
+                if (e.search.items.len == 0) return .stay;
+                const m = e.match orelse return .stay;
+                if (m > 0) {
+                    if (e.find(m - 1)) |older| {
+                        e.match = older;
+                        e.failed = false;
+                        try e.showMatch();
+                        return .stay;
+                    }
+                }
+                e.failed = true;
+                return .stay;
+            },
+            0x07, 0x03 => { // Ctrl-G, Ctrl-C: cancel
+                try e.load(e.typed.items);
+                e.cursor = e.typed_cursor;
+                e.index = e.typed_index;
+                e.searching = false;
+                return .done;
+            },
+            0x08, 0x7f => { // Ctrl-H, Backspace: shorten the text
+                if (e.search.items.len == 0) return .stay;
+                e.search.shrinkRetainingCapacity(prevChar(e.search.items, e.search.items.len));
+                e.match = null;
+                e.failed = false;
+                if (e.search.items.len > 0) try e.research(e.history.items.len);
+                try e.showMatch();
+                return .stay;
+            },
+            0x1b => {
+                // A key sequence arrives in one read; Esc alone has nothing
+                // after it yet.
+                const rest = in.buffered();
+                e.endSearch();
+                if (rest.len > 0 and (rest[0] == '[' or rest[0] == 'O')) return .pass;
+                return .done;
+            },
+            else => {
+                if (c < 0x20) {
+                    e.endSearch();
+                    return .pass;
+                }
+                var bytes: [4]u8 = undefined;
+                try e.search.appendSlice(e.gpa, readChar(in, c, &bytes));
+                try e.research((e.match orelse e.history.items.len -| 1) + 1);
+                try e.showMatch();
+                return .stay;
+            },
+        }
+    }
+
+    /// Looks for the search text from entry `before - 1` towards older
+    /// ones; keeps the old match and sets `failed` when there is none.
+    fn research(e: *Editor, before: usize) error{OutOfMemory}!void {
+        if (before == 0) {
+            e.failed = true;
+            return;
+        }
+        if (e.find(before - 1)) |m| {
+            e.match = m;
+            e.failed = false;
+        } else {
+            e.failed = true;
+        }
+    }
+
+    /// The newest entry at or before `from` that contains the search text,
+    /// ignoring case while the text has no upper-case letter.
+    fn find(e: *const Editor, from: usize) ?usize {
+        const text = e.search.items;
+        if (e.history.items.len == 0) return null;
+        const fold = !hasUpper(text);
+        var i = @min(from, e.history.items.len - 1) + 1;
+        while (i > 0) {
+            i -= 1;
+            if (entryContains(e.history.items[i], text, fold)) return i;
+        }
+        return null;
+    }
+
+    /// Shows the match, else the buffer typed before the search.
+    fn showMatch(e: *Editor) error{OutOfMemory}!void {
+        if (e.match) |m| try e.load(e.history.items[m]) else try e.load(e.typed.items);
+    }
+
+    /// Ends the search with what it shows in the buffer, cursor at its end.
+    fn endSearch(e: *Editor) void {
+        e.searching = false;
+        e.index = e.match orelse e.typed_index;
+        e.cursor = e.buf.items.len;
+    }
+
+    /// The view of a search: its prompt in place of the shell's.
+    fn searchView(e: *Editor, width: usize) error{OutOfMemory}!View {
+        e.search_prompt.clearRetainingCapacity();
+        try e.search_prompt.appendSlice(e.gpa, if (e.failed) "(failed search)'" else "(search)'");
+        try e.search_prompt.appendSlice(e.gpa, e.search.items);
+        try e.search_prompt.appendSlice(e.gpa, "': ");
+        return .init(e.search_prompt.items, width);
     }
 
     fn backspace(e: *Editor) void {
@@ -352,8 +539,11 @@ pub const Editor = struct {
         e.cursor = e.buf.items.len;
     }
 
+    /// Adds a buffer handed to the shell, unless it is empty, starts with
+    /// a space or repeats the newest entry; then saves it unless it carries
+    /// a secret (design D5 of saved-history).
     fn addHistory(e: *Editor, text: []const u8) error{OutOfMemory}!void {
-        if (text.len == 0) return;
+        if (text.len == 0 or text[0] == ' ') return;
         const items = e.history.items;
         if (items.len > 0 and std.mem.eql(u8, items[items.len - 1], text)) return;
         const copy = try e.gpa.dupe(u8, text);
@@ -361,6 +551,9 @@ pub const Editor = struct {
         try e.history.ensureUnusedCapacity(e.gpa, 1);
         if (items.len == max_history) e.gpa.free(e.history.orderedRemove(0));
         e.history.appendAssumeCapacity(copy);
+        if (e.store) |store| {
+            if (!session.carriesSecret(text)) try store.addFn(store.ctx, text);
+        }
     }
 
     /// Redraws prompt and buffer (design D3 of multi-line-editor): up to the
@@ -452,6 +645,61 @@ fn escape(in: *Reader) Action {
         },
         else => return .none,
     }
+}
+
+/// Reads the character starting with byte `c`, taking its UTF-8
+/// continuation bytes from `in`, into `bytes`. Input that is not valid
+/// UTF-8 (a stray continuation byte, a cut-off or overlong sequence) is
+/// U+FFFD.
+fn readChar(in: *Reader, c: u8, bytes: *[4]u8) []const u8 {
+    bytes.* = .{ c, 0, 0, 0 };
+    const n: usize = std.unicode.utf8ByteSequenceLength(c) catch 1;
+    var len: usize = 1;
+    while (len < n) : (len += 1) {
+        const b = in.peekByte() catch break;
+        if (!isContinuation(b)) break;
+        bytes[len] = in.takeByte() catch break;
+    }
+    return if (std.unicode.utf8ValidateSlice(bytes[0..len])) bytes[0..len] else "\u{FFFD}";
+}
+
+/// Whether `text` has a letter that simple case mapping lowers.
+fn hasUpper(text: []const u8) bool {
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = types.utf8.next(text, i);
+        if (c.cp) |cp| if (types.case.lower(cp) != cp) return true;
+        i += c.len;
+    }
+    return false;
+}
+
+/// Whether `entry` contains `text`, comparing lowered code points when
+/// `fold` is set and bytes otherwise.
+fn entryContains(entry: []const u8, text: []const u8, fold: bool) bool {
+    if (!fold) return std.mem.indexOf(u8, entry, text) != null;
+    if (text.len == 0) return true;
+    var i: usize = 0;
+    while (i < entry.len) {
+        if (matchesAt(entry, i, text)) return true;
+        i += types.utf8.next(entry, i).len;
+    }
+    return false;
+}
+
+fn matchesAt(entry: []const u8, start: usize, text: []const u8) bool {
+    var i = start;
+    var j: usize = 0;
+    while (j < text.len) {
+        if (i >= entry.len) return false;
+        const a = types.utf8.next(entry, i);
+        const b = types.utf8.next(text, j);
+        const same = if (a.cp) |ca| (if (b.cp) |cb| types.case.lower(ca) == types.case.lower(cb) else false) else std.mem.eql(u8, entry[i..][0..a.len], text[j..][0..b.len]);
+        if (!same) return false;
+        i += a.len;
+        j += b.len;
+    }
+    return true;
 }
 
 fn isContinuation(b: u8) bool {
@@ -806,6 +1054,169 @@ test "invalid UTF-8 becomes U+FFFD" {
     try expectLines("\xc0\xaf" ++ enter, "\u{FFFD}|EOF");
 }
 
+test "a statement typed with a leading space is not added" {
+    const out = try shellOutput(" SELECT 1 AS a;" ++ enter ++ "SELECT 2 AS b;" ++ enter ++ up ++ up ++ enter);
+    defer testing.allocator.free(out);
+    try testing.expectEqual(1, count(out, "a\n1\n"));
+    try testing.expectEqual(2, count(out, "b\n2\n"));
+}
+
+/// A store that keeps copies of what it gets.
+const Recorder = struct {
+    entries: std.ArrayList([]u8) = .empty,
+
+    fn store(r: *Recorder) Store {
+        return .{ .ctx = r, .addFn = add };
+    }
+
+    fn add(ctx: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+        const r: *Recorder = @ptrCast(@alignCast(ctx));
+        try r.entries.append(testing.allocator, try testing.allocator.dupe(u8, text));
+    }
+
+    fn deinit(r: *Recorder) void {
+        for (r.entries.items) |e| testing.allocator.free(e);
+        r.entries.deinit(testing.allocator);
+    }
+};
+
+test "entries go to the store, secrets do not" {
+    var rec: Recorder = .{};
+    defer rec.deinit();
+    var e: Editor = .init(testing.allocator);
+    defer e.deinit();
+    e.store = rec.store();
+    var in: Reader = .fixed("create user bob with password 'x';" ++ enter ++ "CREATE OR REPLACE SECRET s (TYPE s3);" ++ enter ++
+        "SELECT 'password' AS p;" ++ enter ++ " SELECT 9;" ++ enter ++ "SELECT 'password' AS p;" ++ enter ++ up ++ up ++ enter);
+    var screen: Writer.Discarding = .init(&.{});
+    var last: []const u8 = "";
+    for (0..6) |_| last = (try e.readLine(&in, &screen.writer, "> ", 80)).line;
+    // The session keeps the secret: Up, Up recalls it.
+    try testing.expectEqualStrings("CREATE OR REPLACE SECRET s (TYPE s3);", last);
+    try testing.expectEqual(1, rec.entries.items.len);
+    try testing.expectEqualStrings("SELECT 'password' AS p;", rec.entries.items[0]);
+}
+
+test "adopt keeps the newest entries before the session's own" {
+    var e: Editor = .init(testing.allocator);
+    e.finished = always;
+    defer e.deinit();
+    var in: Reader = .fixed("own1" ++ enter ++ "own2" ++ enter);
+    var screen: Writer.Discarding = .init(&.{});
+    _ = try e.readLine(&in, &screen.writer, "> ", 80);
+    _ = try e.readLine(&in, &screen.writer, "> ", 80);
+    var loaded: [max_history][]u8 = undefined;
+    for (&loaded, 0..) |*l, i| l.* = try std.fmt.allocPrint(testing.allocator, "{d}", .{i});
+    try e.adopt(&loaded);
+    try testing.expectEqual(max_history, e.history.items.len);
+    try testing.expectEqualStrings("2", e.history.items[0]);
+    try testing.expectEqualStrings("999", e.history.items[max_history - 3]);
+    try testing.expectEqualStrings("own2", e.history.items[max_history - 1]);
+}
+
+const ctrl_r = "\x12";
+
+test "find and run an older statement" {
+    const out = try shellOutput("SELECT 1 AS a;" ++ enter ++ "SELECT 2 AS b;" ++ enter ++ "SELECT 3 AS c;" ++ enter ++ ctrl_r ++ "as b" ++ enter);
+    defer testing.allocator.free(out);
+    try testing.expectEqual(1, count(out, "a\n1\n"));
+    try testing.expectEqual(2, count(out, "b\n2\n"));
+    try testing.expectEqual(1, count(out, "c\n3\n"));
+}
+
+test "Ctrl-R steps to older matches" {
+    const out = try shellOutput("SELECT 1 AS x;" ++ enter ++ "SELECT 2 AS x;" ++ enter ++ ctrl_r ++ "x;" ++ ctrl_r ++ enter);
+    defer testing.allocator.free(out);
+    try testing.expectEqual(2, count(out, "x\n1\n"));
+    try testing.expectEqual(1, count(out, "x\n2\n"));
+}
+
+test "smart case" {
+    const out = try shellOutput("SELECT 1 AS up;" ++ enter ++ "select 2 as low;" ++ enter ++ ctrl_r ++ "AS" ++ enter ++ ctrl_r ++ "as" ++ ctrl_r ++ enter);
+    defer testing.allocator.free(out);
+    try testing.expectEqual(2, count(out, "up\n1\n"));
+    try testing.expectEqual(2, count(out, "low\n2\n"));
+}
+
+test "Esc keeps the match for editing" {
+    const out = try shellOutput("SELECT 1 AS a;" ++ enter ++ ctrl_r ++ "1 AS\x1b" ++ backspace_key ++ "b;" ++ enter);
+    defer testing.allocator.free(out);
+    try testing.expectEqual(1, count(out, "a\n1\n"));
+    try testing.expectEqual(1, count(out, "ab\n1\n"));
+}
+
+test "Ctrl-G restores the typed buffer" {
+    const out = try shellOutput("SELECT 1 AS a;" ++ enter ++ "SELECT 2 AS b;" ++ ctrl_r ++ "AS a\x07" ++ enter);
+    defer testing.allocator.free(out);
+    try testing.expectEqual(1, count(out, "a\n1\n"));
+    try testing.expectEqual(1, count(out, "b\n2\n"));
+}
+
+test "no match" {
+    const out = try shellOutput("SELECT 1 AS a;" ++ ctrl_r ++ "zz" ++ enter);
+    defer testing.allocator.free(out);
+    try testing.expectEqual(1, count(out, "a\n1\n"));
+    try expectScreen("SELECT 1 AS a;" ++ ctrl_r ++ "zz", "(failed search)'zz': SELECT 1 AS a;");
+}
+
+/// The whole screen output after feeding `keys` to an editor (as the
+/// shell would, buffer by buffer).
+fn screenOf(keys: []const u8) ![]u8 {
+    var e: Editor = .init(testing.allocator);
+    defer e.deinit();
+    var in: Reader = .fixed(keys);
+    var screen: Writer.Allocating = .init(testing.allocator);
+    errdefer screen.deinit();
+    while (try e.readLine(&in, &screen.writer, shell.prompt, 80) != .eof) {}
+    return screen.toOwnedSlice();
+}
+
+fn expectScreen(keys: []const u8, expected: []const u8) !void {
+    const got = try screenOf(keys);
+    defer testing.allocator.free(got);
+    if (!contains(got, expected)) {
+        std.debug.print("screen: {f}\n", .{std.zig.fmtString(got)});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "the search prompt" {
+    try expectScreen("SELECT 1 AS a;" ++ enter ++ ctrl_r ++ "a;", "(search)'a;': SELECT 1 AS a;");
+    try expectScreen("SELECT 1 AS a;" ++ enter ++ ctrl_r ++ "a;z", "(failed search)'a;z': SELECT 1 AS a;");
+    // Before any text: the typed buffer after the search prompt.
+    try expectScreen("x" ++ ctrl_r, "(search)'': x");
+}
+
+test "a multi-line match" {
+    try expectScreen("SELECT 1" ++ enter ++ "AS a;" ++ enter ++ ctrl_r ++ "as a", "(search)'as a': SELECT 1\r\n" ++ shell.continuation_prompt ++ "AS a;");
+}
+
+test "search keys" {
+    // Backspace shortens the text; a failed step keeps the match.
+    try expectLines("abc" ++ enter ++ "xyz" ++ enter ++ ctrl_r ++ "xyq" ++ backspace_key ++ enter, "abc|xyz|xyz|EOF");
+    try expectLines("abc" ++ enter ++ "xyz" ++ enter ++ ctrl_r ++ "xyq" ++ enter, "abc|xyz|xyz|EOF");
+    // Backspace to an empty text shows the typed buffer again.
+    try expectLines("abc" ++ enter ++ "t" ++ ctrl_r ++ "a" ++ backspace_key ++ enter, "abc|t|EOF");
+    // Ctrl-C cancels the search, not the buffer, and restores the cursor.
+    try expectLines("abc" ++ enter ++ "xy\x01" ++ ctrl_r ++ "ab\x03Z" ++ enter, "abc|Zxy|EOF");
+    // An arrow key leaves with the match and then moves.
+    try expectLines("abc" ++ enter ++ "def" ++ enter ++ ctrl_r ++ "ab" ++ left ++ "X" ++ enter, "abc|def|abXc|EOF");
+    // Ctrl-A leaves and goes to the start.
+    try expectLines("abc" ++ enter ++ ctrl_r ++ "bc\x01X" ++ enter, "abc|Xabc|EOF");
+    // Ctrl-R without text does nothing.
+    try expectLines("abc" ++ enter ++ ctrl_r ++ ctrl_r ++ enter, "abc||EOF");
+    // Multi-byte text; an upper-case letter makes the match exact.
+    try expectLines("héllo" ++ enter ++ "world" ++ enter ++ ctrl_r ++ "hé" ++ enter, "héllo|world|héllo|EOF");
+    try expectLines("héllo" ++ enter ++ ctrl_r ++ "HÉ" ++ enter, "héllo||EOF");
+    try expectLines("HÉLLO" ++ enter ++ ctrl_r ++ "hé" ++ enter, "HÉLLO|HÉLLO|EOF");
+    // After the search, Up goes on from the match.
+    try expectLines("a" ++ enter ++ "b" ++ enter ++ "c" ++ enter ++ ctrl_r ++ "b\x1b" ++ up ++ enter, "a|b|c|a|EOF");
+    // Ctrl-R steps past entries that do not match; at the oldest it fails.
+    try expectLines("ab" ++ enter ++ "x" ++ enter ++ "ab" ++ enter ++ ctrl_r ++ "ab" ++ ctrl_r ++ ctrl_r ++ enter, "ab|x|ab|ab|EOF");
+    // An empty history: the text fails, Enter takes the typed buffer.
+    try expectLines("t" ++ ctrl_r ++ "q" ++ enter, "t|EOF");
+}
+
 /// The screen output of the last redraw after typing `keys` after
 /// `prompt` on a terminal `width` columns wide.
 fn lastRedraw(keys: []const u8, prompt: []const u8, width: usize) ![]u8 {
@@ -946,5 +1357,6 @@ test "fuzz: editing arbitrary keys never panics or leaks" {
         "\x1b[1;5C\x1bOH\x1b[4~\x04\x03\x0c",
         "SELECT 1\rAS a\n\x1b\r\x1b[A\x1b[A\x05\x0b\x01\x15;\r",
         "abcdefghijklmnopqrstuvwxyz\xe6\xbc\xa2\xe5\xad\x97e\xcc\x81\x1b[A\x1b[B\x1b[D\x7f\r",
+        "ab\rcd\r\x12a\x12\x7f\x1b\x1b[A\x07\x12x\xc3\x01\r\x12\x03\x12zz\r",
     } });
 }

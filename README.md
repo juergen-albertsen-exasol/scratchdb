@@ -82,6 +82,17 @@ lines wrap, and wide characters such as `漢字` take two columns. Ctrl-C
 discards the statement being typed, and Ctrl-D (on an empty line) or
 `.quit` exits. `.help` lists the meta commands; everything else is SQL.
 
+The history is kept across sessions in `~/.scratchdb/history` (readable
+by you only; the newest 1,000 statements, one line each). The environment
+variable `SCRATCHDB_HISTORY` names another file, and set to an empty value
+it turns the file off. A statement typed with a leading space is not kept,
+and statements that carry passwords or secrets (`CREATE USER ... PASSWORD`,
+`CREATE SECRET`) are never written to the file. Ctrl-R searches the
+history backwards: type part of a statement (lower case matches either
+case, an upper-case letter makes it exact), Ctrl-R again for older
+matches, Enter runs the match, Esc or an arrow key keeps it for editing,
+Ctrl-G gives up.
+
 A quoted path ending in `.parquet` in `FROM` reads that file (relative
 paths from the working directory); the table is named after the file
 (`people`) unless aliased. `read_parquet('path')` reads a file of any name

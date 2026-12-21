@@ -25,7 +25,9 @@ pub const usage =
     \\                 [--config <file>] [--tls-cert <file> --tls-key <file>]
     \\
     \\Runs SQL given with -c, or read from stdin, and prints each result.
-    \\Without -c and with stdin a terminal, an interactive shell starts.
+    \\Without -c and with stdin a terminal, an interactive shell starts; it
+    \\keeps its history in ~/.scratchdb/history, or in $SCRATCHDB_HISTORY
+    \\(empty: no history file).
     \\
     \\options:
     \\  -c <sql>          SQL to run; several statements are separated by ;
