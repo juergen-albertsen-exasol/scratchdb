@@ -1,6 +1,7 @@
 //! SQL tokenizer. Produces tokens with byte spans into the source text;
 //! keywords are identifiers here and are recognized case-insensitively by the
-//! parser. Comments (`-- ...` and `/* ... */`) and whitespace are skipped.
+//! parser. Comments (`-- ...` and `/* ... */`) and whitespace are skipped,
+//! unless `Tokenizer.comments` asks for comments (the shell's highlighting).
 const std = @import("std");
 
 pub const Kind = enum {
@@ -57,6 +58,9 @@ pub const Kind = enum {
     /// `?` or `$` followed by digits (`$12`): a statement parameter
     /// (design D1 of statement-parameters).
     parameter,
+    /// `-- ...` (without its line break) or `/* ... */`; only with
+    /// `Tokenizer.comments` (design D4 of syntax-highlighting).
+    comment,
     eof,
 };
 
@@ -84,6 +88,8 @@ pub const Error = error{SyntaxError};
 pub const Tokenizer = struct {
     source: []const u8,
     pos: u32 = 0,
+    /// Return comments as `comment` tokens instead of skipping them.
+    comments: bool = false,
 
     /// Fails with a syntax error if `source` is not valid UTF-8.
     pub fn init(source: []const u8, failure: *Failure) Error!Tokenizer {
@@ -101,7 +107,7 @@ pub const Tokenizer = struct {
     }
 
     pub fn next(t: *Tokenizer, failure: *Failure) Error!Token {
-        try t.skipSpaceAndComments(failure);
+        if (try t.skipSpaceAndComments(failure)) |comment| return comment;
         const s = t.source;
         const start = t.pos;
         if (t.pos >= s.len) return .{ .kind = .eof, .start = start, .end = start };
@@ -214,21 +220,26 @@ pub const Tokenizer = struct {
         return failIncomplete(failure, start, message);
     }
 
-    fn skipSpaceAndComments(t: *Tokenizer, failure: *Failure) Error!void {
+    /// Skips blanks and comments; with `comments`, stops after a comment
+    /// and returns it.
+    fn skipSpaceAndComments(t: *Tokenizer, failure: *Failure) Error!?Token {
         const s = t.source;
         while (t.pos < s.len) {
             const c = s[t.pos];
+            const start = t.pos;
             if (c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '\x0b' or c == '\x0c') {
                 t.pos += 1;
+                continue;
             } else if (c == '-' and t.pos + 1 < s.len and s[t.pos + 1] == '-') {
                 while (t.pos < s.len and s[t.pos] != '\n') t.pos += 1;
             } else if (c == '/' and t.pos + 1 < s.len and s[t.pos + 1] == '*') {
-                const start = t.pos;
                 const end = std.mem.indexOfPos(u8, s, t.pos + 2, "*/") orelse
                     return failIncomplete(failure, start, "unterminated comment");
                 t.pos = @intCast(end + 2);
             } else break;
+            if (t.comments) return .{ .kind = .comment, .start = start, .end = t.pos };
         }
+        return null;
     }
 };
 
@@ -341,6 +352,33 @@ test "parameters" {
     var failure: Failure = .{};
     var t = try Tokenizer.init("$123+1", &failure);
     try testing.expectEqualStrings("$123", (try t.next(&failure)).text(t.source));
+}
+
+test "comments as tokens" {
+    var failure: Failure = .{};
+    const source = "SELECT -- a\n 1 /* b */+2--c";
+    var t = try Tokenizer.init(source, &failure);
+    t.comments = true;
+    const expected = [_]struct { Kind, []const u8 }{
+        .{ .identifier, "SELECT" }, .{ .comment, "-- a" }, .{ .integer, "1" },
+        .{ .comment, "/* b */" },   .{ .plus, "+" },       .{ .integer, "2" },
+        .{ .comment, "--c" },
+    };
+    for (expected) |e| {
+        const token = try t.next(&failure);
+        try testing.expectEqual(e[0], token.kind);
+        try testing.expectEqualStrings(e[1], token.text(source));
+    }
+    try testing.expectEqual(Kind.eof, (try t.next(&failure)).kind);
+    // Without the option they are skipped, as before.
+    try expectKinds(source, &.{ .identifier, .integer, .plus, .integer });
+    // An unclosed block comment still fails as incomplete.
+    var u = try Tokenizer.init("1 /* x", &failure);
+    u.comments = true;
+    _ = try u.next(&failure);
+    try testing.expectError(error.SyntaxError, u.next(&failure));
+    try testing.expect(failure.incomplete);
+    try testing.expectEqual(2, failure.position);
 }
 
 test "comments and whitespace" {

@@ -40,6 +40,7 @@ pub const splitScript = session_impl.splitScript;
 pub const completeScript = session_impl.completeScript;
 pub const carriesSecret = session_impl.carriesSecret;
 pub const completion = session_impl.completion;
+pub const highlight = session_impl.highlight;
 
 test {
     _ = accounting;

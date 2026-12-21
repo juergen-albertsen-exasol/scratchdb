@@ -6,6 +6,8 @@
 //! (`types.width`), and the history keeps whole statements. Entries added
 //! go to a `Store` (the history file, `history.zig`; change saved-history)
 //! unless they carry a secret, and Ctrl-R searches the history backwards.
+//! With `colors` on, the buffer is drawn with syntax highlighting
+//! (`session.highlight`; change syntax-highlighting).
 //! It makes no system calls: keys come from a `std.Io.Reader` and the
 //! screen is a `std.Io.Writer`; `terminal.zig` puts the terminal into raw
 //! mode around each statement.
@@ -17,6 +19,7 @@ const types = @import("../types.zig");
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 const Line = shell.Line;
+const highlight = session.highlight;
 
 /// History entries kept; older ones are dropped.
 pub const max_history = 1000;
@@ -165,6 +168,10 @@ pub const Editor = struct {
     /// and the arena of the last Tab's candidates.
     completer: ?Completer = null,
     complete_arena: ?std.heap.ArenaAllocator = null,
+    /// Syntax highlighting (design D3 and D5 of syntax-highlighting):
+    /// whether it is on, and the spans of the last redraw.
+    colors: bool = false,
+    spans: std.ArrayList(highlight.Span) = .empty,
     /// Where the last redraw left the cursor, and where the buffer ends.
     drawn: Pos = .{ .row = 0, .col = 0 },
     end: Pos = .{ .row = 0, .col = 0 },
@@ -181,6 +188,7 @@ pub const Editor = struct {
         e.search.deinit(e.gpa);
         e.typed.deinit(e.gpa);
         e.search_prompt.deinit(e.gpa);
+        e.spans.deinit(e.gpa);
         if (e.complete_arena) |*a| a.deinit();
     }
 
@@ -666,24 +674,51 @@ pub const Editor = struct {
     /// Redraws prompt and buffer (design D3 of multi-line-editor): up to the
     /// statement's first row, clear to the end of the screen, every row
     /// written with its own line break, then the cursor moved into place.
+    /// With `colors`, each span's color code comes before its first
+    /// character and `reset` after its last, and no color is active while a
+    /// row break, a prompt or a cursor movement is written (design D5 of
+    /// syntax-highlighting).
     fn refresh(e: *Editor, out: *Writer, view: View) Writer.Error!void {
         const text = e.buf.items;
+        e.spans.clearRetainingCapacity();
+        if (e.colors and !isMeta(text)) {
+            // Out of memory: drawn plain.
+            highlight.spans(e.gpa, text, &e.spans) catch e.spans.clearRetainingCapacity();
+        }
+        const spans = e.spans.items;
+        // The first span not yet ended, and the span whose color is on.
+        var next: usize = 0;
+        var active: ?usize = null;
         if (e.drawn.row > 0) try out.print("\x1b[{d}A", .{e.drawn.row});
         try out.writeAll("\r\x1b[J");
         try out.writeAll(view.prompt);
         var l: Layout = .init(text, view);
         var cursor = l.pos;
         while (true) {
-            if (l.settle()) try out.writeAll("\r\n");
+            if (l.settle()) {
+                if (active != null) try out.writeAll(reset);
+                active = null;
+                try out.writeAll("\r\n");
+            }
             if (l.i == e.cursor) cursor = l.pos;
             if (l.i >= text.len) break;
+            while (next < spans.len and spans[next].end <= l.i) next += 1;
+            const want: ?usize = if (next < spans.len and spans[next].start <= l.i) next else null;
             if (text[l.i] == '\n') {
+                if (active != null) try out.writeAll(reset);
+                active = null;
                 try out.writeAll("\r\n" ++ shell.continuation_prompt);
             } else {
+                if (want != active) {
+                    if (active != null) try out.writeAll(reset);
+                    if (want) |w| try out.writeAll(colorOf(spans[w].class));
+                    active = want;
+                }
                 try out.writeAll(text[l.i..][0..types.utf8.next(text, l.i).len]);
             }
             l.step();
         }
+        if (active != null) try out.writeAll(reset);
         e.end = l.pos;
         if (e.end.row > cursor.row) try out.print("\x1b[{d}A", .{e.end.row - cursor.row});
         try out.writeAll("\r");
@@ -702,6 +737,24 @@ pub const Editor = struct {
         try out.flush();
     }
 };
+
+/// The SGR codes of syntax highlighting (design D2 of syntax-highlighting).
+const reset = "\x1b[0m";
+
+fn colorOf(class: highlight.Class) []const u8 {
+    return switch (class) {
+        .keyword => "\x1b[1m",
+        .string => "\x1b[32m",
+        .number => "\x1b[36m",
+        .comment => "\x1b[90m",
+    };
+}
+
+/// Whether `text` is a meta command: its first non-blank character is `.`.
+fn isMeta(text: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, text, " \t\r\n");
+    return trimmed.len > 0 and trimmed[0] == '.';
+}
 
 /// Reads the rest of an escape sequence after ESC. Unknown sequences are
 /// consumed and ignored; input ending inside one is left to the caller.
@@ -1448,6 +1501,8 @@ fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
     var e2: Editor = .init(testing.allocator);
     defer e2.deinit();
     e2.completer = Fixed.completer();
+    // The replays draw with syntax highlighting.
+    e2.colors = true;
     for (1..5) |k| {
         var in2: Reader = .fixed(input[0 .. input.len * k / 4]);
         while (true) {
@@ -1470,6 +1525,7 @@ test "fuzz: editing arbitrary keys never panics or leaks" {
         "SELECT 1\x1b[D\x1b[D\x7fx\r",
         "a\rb\r\x1b[A\x1b[A\x1b[B\x0b\x15\x17\r",
         "h\xc3\xa9\xe2\x82\xac\x1b[D\x7f\x1b[3~\xff\x80\r",
+        "SELECT 'a\rb' -- c\r/* d\x1b[A\x1b[D#1\r",
         "\x1b[1;5C\x1bOH\x1b[4~\x04\x03\x0c",
         "SELECT 1\rAS a\n\x1b\r\x1b[A\x1b[A\x05\x0b\x01\x15;\r",
         "abcdefghijklmnopqrstuvwxyz\xe6\xbc\xa2\xe5\xad\x97e\xcc\x81\x1b[A\x1b[B\x1b[D\x7f\r",
@@ -1709,4 +1765,108 @@ test "only the first 100 candidates are listed" {
     try testing.expect(contains(s, "t099"));
     try testing.expect(!contains(s, "t100"));
     try testing.expect(contains(s, "\r\n(5 more)\r\n"));
+}
+
+// Syntax highlighting (change syntax-highlighting) -------------------------
+
+/// The screen of `keys` typed with highlighting on, `width` columns wide.
+fn coloredScreen(keys: []const u8, width: usize) ![]u8 {
+    var e: Editor = .init(testing.allocator);
+    defer e.deinit();
+    e.colors = true;
+    var in: Reader = .fixed(keys);
+    var screen: Writer.Allocating = .init(testing.allocator);
+    errdefer screen.deinit();
+    while (try e.readLine(&in, &screen.writer, shell.prompt, width) != .eof) {}
+    return screen.toOwnedSlice();
+}
+
+/// Checks that the screen of `keys` (highlighting on, 80 columns) ends its
+/// last redraw of the statement with `expected` (`ESC` as `\x1b`) followed
+/// only by cursor movements.
+fn expectColored(keys: []const u8, expected: []const u8) !void {
+    const got = try coloredScreen(keys, 80);
+    defer testing.allocator.free(got);
+    if (!contains(got, expected)) {
+        std.debug.print("screen: {f}\n", .{std.zig.fmtString(got)});
+        return error.TestUnexpectedResult;
+    }
+}
+
+const kw = "\x1b[1m";
+const str = "\x1b[32m";
+const num = "\x1b[36m";
+const com = "\x1b[90m";
+const off = "\x1b[0m";
+
+test "keywords, strings, numbers and comments" {
+    try expectColored("SELECT 'a' AS s, 42 -- note", kw ++ "SELECT" ++ off ++ " " ++ str ++ "'a'" ++ off ++ " " ++ kw ++ "AS" ++ off ++ " s, " ++ num ++ "42" ++ off ++ " " ++ com ++ "-- note" ++ off);
+}
+
+test "keywords in any case and in place of names" {
+    try expectColored("select date, upper(x) from t", kw ++ "select" ++ off ++ " " ++ kw ++ "date" ++ off ++ ", upper(x) " ++ kw ++ "from" ++ off ++ " t");
+}
+
+test "binary strings, decimals, block comments and quoted names" {
+    try expectColored("SELECT X'0a', 1.5e3 /* c */ AS \"Select\"", kw ++ "SELECT" ++ off ++ " " ++ str ++ "X'0a'" ++ off ++ ", " ++ num ++ "1.5e3" ++ off ++ " " ++ com ++ "/* c */" ++ off ++ " " ++ kw ++ "AS" ++ off ++ " \"Select\"");
+}
+
+test "an unclosed string is colored to the end" {
+    try expectColored("SELECT 'ab", kw ++ "SELECT" ++ off ++ " " ++ str ++ "'ab" ++ off ++ "\r");
+}
+
+test "a string over two lines" {
+    try expectColored("SELECT 'a" ++ enter ++ "b';", str ++ "'a" ++ off ++ "\r\n" ++ shell.continuation_prompt ++ str ++ "b'" ++ off ++ ";");
+}
+
+test "an unreadable character" {
+    try expectColored("SELECT # 1", kw ++ "SELECT" ++ off ++ " # " ++ num ++ "1" ++ off);
+}
+
+test "prompts and meta commands stay plain" {
+    const help = try coloredScreen(".help", 80);
+    defer testing.allocator.free(help);
+    try testing.expect(contains(help, shell.prompt ++ ".help"));
+    try testing.expect(!contains(help, "\x1b[1m"));
+    try testing.expect(!contains(help, off));
+    try expectColored("SELECT 1 AS a;" ++ enter ++ ctrl_r ++ "as", "\r\x1b[J(search)'as': " ++ kw ++ "SELECT" ++ off ++ " " ++ num ++ "1" ++ off ++ " " ++ kw ++ "AS" ++ off ++ " a;");
+    // The prompt itself is never inside a color.
+    try expectColored("SELECT 1", "\r\x1b[J" ++ shell.prompt ++ kw ++ "SELECT");
+}
+
+test "a colored token across a wrapped row" {
+    // The narrowest view is 13 columns (the prompt's 11 plus room for a
+    // wide character), so the string wraps after `'a`.
+    const got = try coloredScreen("'abc'", 12);
+    defer testing.allocator.free(got);
+    if (!contains(got, shell.prompt ++ str ++ "'a" ++ off ++ "\r\n" ++ str ++ "bc'" ++ off)) {
+        std.debug.print("screen: {f}\n", .{std.zig.fmtString(got)});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "without colors the screen holds no color code" {
+    const got = try screenOf("SELECT 'a', 1 -- c" ++ enter);
+    defer testing.allocator.free(got);
+    try testing.expect(!contains(got, off));
+    try testing.expect(!contains(got, kw));
+    try testing.expect(!contains(got, str));
+}
+
+test "what runs is the typed text" {
+    var e: Editor = .init(testing.allocator);
+    defer e.deinit();
+    e.colors = true;
+    var in: Reader = .fixed("SELECT 'x' AS a;" ++ enter);
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var err: Writer.Allocating = .init(testing.allocator);
+    defer err.deinit();
+    var src: Source = .{ .editor = &e, .in = &in, .out = &out.writer };
+    var db = session.Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    _ = try shell.run(testing.allocator, &db, src.source(), .csv, &out.writer, &err.writer);
+    try testing.expect(contains(out.written(), "a\nx\n"));
+    try testing.expectEqual(1, e.history.items.len);
+    try testing.expectEqualStrings("SELECT 'x' AS a;", e.history.items[0]);
 }

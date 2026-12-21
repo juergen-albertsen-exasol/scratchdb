@@ -784,6 +784,9 @@ pub fn carriesSecret(text: []const u8) bool {
 /// For the interactive shell's Tab: the completion context of a buffer
 /// (see `sql.complete`).
 pub const completion = sql.complete;
+/// For the interactive shell's syntax highlighting: the colored spans of a
+/// buffer.
+pub const highlight = sql.highlight;
 
 pub const Session = struct {
     db: *Database,

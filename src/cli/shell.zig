@@ -415,4 +415,13 @@ test "plain reader" {
     out.clearRetainingCapacity();
     try testing.expectEqual(0, try runInMemory(p2.source(), .csv, &out.writer, &err.writer));
     try testing.expect(std.mem.endsWith(u8, out.written(), "scratchdb> b\n2\n\nscratchdb> "));
+
+    // A terminal without line editing gets no colors (cli-shell spec,
+    // "Syntax highlighting").
+    var in3: std.Io.Reader = .fixed("SELECT 'a' AS s; -- c\n");
+    var p3: PlainReader = .{ .gpa = testing.allocator, .in = &in3, .out = &out.writer };
+    defer p3.deinit();
+    out.clearRetainingCapacity();
+    try testing.expectEqual(0, try runInMemory(p3.source(), .csv, &out.writer, &err.writer));
+    try testing.expect(std.mem.indexOfScalar(u8, out.written(), 0x1b) == null);
 }

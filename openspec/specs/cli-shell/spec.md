@@ -6,15 +6,17 @@ an interactive shell when stdin is a terminal, whose line editor holds a
 whole statement over its lines (wrapped rows, display widths of wide and
 combining characters), a history per statement kept across sessions in a
 history file (`~/.scratchdb/history`, `SCRATCHDB_HISTORY`) and reverse search
-(Ctrl-R), and Tab completion of keywords and names read from
-`information_schema` (step 17.3), non-interactive execution from
+(Ctrl-R), Tab completion of keywords and names read from
+`information_schema` (step 17.3), and syntax highlighting of keywords,
+strings, numbers and comments in the 16 basic terminal colors, off with
+`NO_COLOR` (step 17.4), non-interactive execution from
 `-c` or stdin otherwise, output as table, CSV or JSON, the data directory (`--data-dir`) and the config
 file (`--config`) it opens the database with, client mode (`--connect`,
 `--password`), in which the same shell, `-c` and stdin run on a running
 `scratchdb serve` over Flight SQL, and consistent error output and exit
 codes. Like
 every interface, it only transports SQL; meta commands (`.help`, `.quit`)
-are client-side conveniences. Syntax highlighting is roadmap step 17.4.
+are client-side conveniences.
 ## Requirements
 ### Requirement: Single binary
 The system SHALL ship as one executable named `scratchdb`. `scratchdb
@@ -1007,4 +1009,84 @@ cursor on its line.
 #### Scenario: Completion queries are not in the history
 - **WHEN** the keys `SELECT * FROM o`, Tab, Ctrl-C are typed, then Up
 - **THEN** the buffer stays empty: no history entry was added
+
+### Requirement: Syntax highlighting
+With line editing, the shell SHALL draw the buffer being edited with
+colors, using the terminal's basic SGR codes (written here with `ESC` for
+the escape character):
+- a keyword: bold, `ESC[1m`;
+- a string literal (`'...'`, `X'...'`): green, `ESC[32m`;
+- a number (`42`, `1.5`, `.5`, `1e3`): cyan, `ESC[36m`;
+- a comment (`-- ...` to the end of its line, `/* ... */`): grey,
+  `ESC[90m`;
+each followed by `ESC[0m` where it ends. Everything else (names, quoted
+names, operators, punctuation, parameters, blanks) SHALL be drawn without
+a color code.
+
+A keyword is a word (an unquoted name) that equals, ignoring ASCII case,
+one of the keywords Tab completion offers: the statement keywords (`ABORT`
+... `WITH`) and the other keywords, type names included (`ALL` ...
+`ZONE`). It is colored wherever it stands, also where it serves as a name
+(`date` in `SELECT date FROM t`). Function names that are not keywords
+(`upper`, `count`) stay plain.
+
+A string literal, quoted name or block comment that is not closed SHALL be
+drawn as what it started (a string or comment colored, a quoted name
+plain) to the end of the buffer. A character the tokenizer cannot read
+(`#`) is drawn plain, and the rest of the buffer is still highlighted.
+
+No color SHALL be active while a prompt is drawn: before every row break
+the editor draws inside a colored token (a line break of the buffer or a
+wrapped row) it SHALL write `ESC[0m`, and it SHALL write the token's code
+again where the token continues. The prompt `scratchdb> `, the
+continuation prompt, the reverse-search prompt and Tab's candidate list
+SHALL be drawn plain; the match shown while searching is highlighted like
+any buffer. A buffer whose first non-blank character is `.` (a meta
+command) SHALL be drawn plain. The text handed to the shell and kept in
+the history SHALL be the typed text, without color codes.
+
+Highlighting SHALL be off when the environment variable `NO_COLOR` is set
+to a non-empty value. Without line editing (stdin or stdout not a
+terminal, `TERM` unset, empty, `dumb`, `cons25` or `emacs`) the shell
+SHALL write no color codes.
+
+#### Scenario: Keywords, strings, numbers and comments
+- **WHEN** the keys `SELECT 'a' AS s, 42 -- note` are typed
+- **THEN** the screen shows `ESC[1mSELECTESC[0m ESC[32m'a'ESC[0m ESC[1mASESC[0m s, ESC[36m42ESC[0m ESC[90m-- noteESC[0m`
+
+#### Scenario: Keywords in any case and in place of names
+- **WHEN** the keys `select date, upper(x) from t` are typed
+- **THEN** the screen shows `ESC[1mselectESC[0m ESC[1mdateESC[0m, upper(x) ESC[1mfromESC[0m t`
+
+#### Scenario: Binary strings, decimals, block comments and quoted names
+- **WHEN** the keys `SELECT X'0a', 1.5e3 /* c */ AS "Select"` are typed
+- **THEN** the screen shows `ESC[1mSELECTESC[0m ESC[32mX'0a'ESC[0m, ESC[36m1.5e3ESC[0m ESC[90m/* c */ESC[0m ESC[1mASESC[0m "Select"`
+
+#### Scenario: An unclosed string is colored to the end
+- **WHEN** the keys `SELECT 'ab` are typed
+- **THEN** the screen shows `ESC[1mSELECTESC[0m ESC[32m'abESC[0m`
+
+#### Scenario: A string over two lines
+- **WHEN** the keys `SELECT 'a`, Enter, `b';` are typed
+- **THEN** the screen shows `ESC[32m'aESC[0m`, a line break, the continuation prompt `     -> ` without a color code before it, and `ESC[32mb'ESC[0m;`
+
+#### Scenario: An unreadable character
+- **WHEN** the keys `SELECT # 1` are typed
+- **THEN** the screen shows `ESC[1mSELECTESC[0m # ESC[36m1ESC[0m`
+
+#### Scenario: Prompts and meta commands stay plain
+- **WHEN** the keys `.help` are typed, and in another buffer `SELECT 1 AS a;`, Enter, Ctrl-R, `as`
+- **THEN** `.help` is drawn without color codes after the prompt `scratchdb> `; the search shows `(search)'as': ESC[1mSELECTESC[0m ESC[36m1ESC[0m ESC[1mASESC[0m a;`, its prompt plain
+
+#### Scenario: What runs is the typed text
+- **WHEN** the keys `SELECT 'x' AS a;`, Enter are typed with `--format csv`
+- **THEN** stdout shows `a\nx\n` and the history holds `SELECT 'x' AS a;`
+
+#### Scenario: NO_COLOR turns highlighting off
+- **WHEN** the shell runs on a terminal with `NO_COLOR=1` and the keys `SELECT 1` are typed
+- **THEN** the screen shows `scratchdb> SELECT 1` with no `ESC[` code but the editor's cursor movements; with `NO_COLOR` set to the empty string, `SELECT` is drawn as `ESC[1mSELECTESC[0m`
+
+#### Scenario: No colors without line editing
+- **WHEN** `SELECT 'a' AS s;` is piped into `scratchdb --format csv`
+- **THEN** stdout is `s\na\n`, without any escape character
 

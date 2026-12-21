@@ -21,6 +21,14 @@ pub fn editingSupported(term: ?[]const u8) bool {
     return true;
 }
 
+/// Whether the editor colors statements (cli-shell spec, "Syntax
+/// highlighting"; design D3 of syntax-highlighting): unless `no_color`, the
+/// `NO_COLOR` environment variable, is set and not empty.
+pub fn colorsWanted(no_color: ?[]const u8) bool {
+    const v = no_color orelse return true;
+    return v.len == 0;
+}
+
 /// Terminal state saved while a line is edited in raw mode.
 const Saved = posix.termios;
 
@@ -99,17 +107,19 @@ pub const Interactive = struct {
         warn: *std.Io.Writer,
     };
 
-    /// Returns null when stdin is not a terminal. `term` is the value of
-    /// the `TERM` environment variable.
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, in: *std.Io.Reader, out: *std.Io.Writer, term: ?[]const u8, hist: History) (std.Io.Cancelable || error{OutOfMemory})!?Interactive {
+    /// Returns null when stdin is not a terminal. `term` and `no_color` are
+    /// the values of the `TERM` and `NO_COLOR` environment variables.
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, in: *std.Io.Reader, out: *std.Io.Writer, term: ?[]const u8, no_color: ?[]const u8, hist: History) (std.Io.Cancelable || error{OutOfMemory})!?Interactive {
         const stdin = File.stdin();
         const stdout = File.stdout();
         if (!try stdin.isTty(io)) return null;
         const editing = (try stdout.isTty(io)) and editingSupported(term);
+        var e: editor.Editor = .init(gpa);
+        e.colors = colorsWanted(no_color);
         return .{
             .terminal = .{ .io = io, .stdin = stdin, .stdout = stdout },
             .editing = editing,
-            .editor = .init(gpa),
+            .editor = e,
             .file = .init(gpa, io, try history.pathOf(gpa, hist.home, hist.variable), hist.warn),
             .plain = .{ .gpa = gpa, .in = in, .out = out },
             .in = in,
@@ -193,6 +203,13 @@ pub fn connect(e: *editor.Editor, file: *history.File) error{OutOfMemory}!void {
 fn addToFile(ctx: *anyopaque, text: []const u8) error{OutOfMemory}!void {
     const file: *history.File = @ptrCast(@alignCast(ctx));
     return file.append(text);
+}
+
+test "NO_COLOR turns highlighting off" {
+    try std.testing.expect(colorsWanted(null));
+    try std.testing.expect(colorsWanted(""));
+    try std.testing.expect(!colorsWanted("1"));
+    try std.testing.expect(!colorsWanted("no"));
 }
 
 test "line editing needs a capable terminal" {

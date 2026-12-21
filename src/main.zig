@@ -18,13 +18,15 @@ pub fn main(init: std.process.Init) !u8 {
     for (args, argv[1..]) |*a, arg| a.* = arg;
 
     // With stdin a terminal, the shell reads lines through the editor,
-    // with the history file (cli-shell spec, "History file").
+    // with the history file (cli-shell spec, "History file") and syntax
+    // highlighting unless NO_COLOR is set ("Syntax highlighting").
     var interactive = try scratchdb.cli.terminal.Interactive.init(
         init.gpa,
         io,
         &stdin.interface,
         &stdout.interface,
         init.environ_map.get("TERM"),
+        init.environ_map.get("NO_COLOR"),
         .{
             .home = init.environ_map.get("HOME"),
             .variable = init.environ_map.get("SCRATCHDB_HISTORY"),

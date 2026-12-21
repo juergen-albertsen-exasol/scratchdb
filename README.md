@@ -103,6 +103,12 @@ anything, it lists them. Names are read from `information_schema` as you
 press Tab, so they include tables created in your open transaction, and
 with `--connect` they are the server's.
 
+The statement you type is colored: keywords bold, strings green, numbers
+cyan, comments grey. A string or comment you have not closed stays
+colored to the end, so a missing `'` shows at once. Set `NO_COLOR` (to
+any non-empty value) to turn colors off; scripts, pipes and `-c` never
+get any.
+
 A quoted path ending in `.parquet` in `FROM` reads that file (relative
 paths from the working directory); the table is named after the file
 (`people`) unless aliased. `read_parquet('path')` reads a file of any name

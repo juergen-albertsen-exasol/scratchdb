@@ -476,6 +476,14 @@ test "statements from -c and stdin" {
     try expectRun(&.{}, "", 0, "");
 }
 
+test "no colors without line editing" {
+    // cli-shell spec, "Syntax highlighting": SQL piped into stdin.
+    var c = try runCaptured(&.{ "--format", "csv" }, "SELECT 'a' AS s;");
+    defer c.deinit();
+    try testing.expectEqualStrings("s\na\n", c.stdout.written());
+    try testing.expect(std.mem.indexOfScalar(u8, c.stdout.written(), 0x1b) == null);
+}
+
 test "an error stops execution" {
     var c = try runCaptured(&.{ "-c", "SELECT 1 AS a; SELEC 2; SELECT 3 AS c", "--format", "csv" }, "");
     defer c.deinit();
