@@ -103,8 +103,9 @@ anything, it lists them. Names are read from `information_schema` as you
 press Tab, so they include tables created in your open transaction, and
 with `--connect` they are the server's.
 
-The statement you type is colored: keywords bold, strings green, numbers
-cyan, comments grey. A string or comment you have not closed stays
+The statement you type is colored with your terminal's basic colors:
+keywords blue, type names dim cyan, strings red, numbers and comments
+green. A string or comment you have not closed stays
 colored to the end, so a missing `'` shows at once. Set `NO_COLOR` (to
 any non-empty value) to turn colors off; scripts, pipes and `-c` never
 get any.

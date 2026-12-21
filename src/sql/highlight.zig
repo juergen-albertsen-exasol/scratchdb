@@ -1,6 +1,6 @@
 //! What the interactive shell colors (cli-shell spec, "Syntax
 //! highlighting"; design D1 and D4 of syntax-highlighting): the spans of
-//! keywords, strings, numbers and comments in a buffer, worked out over
+//! keywords, type names, strings, numbers and comments in a buffer, worked out over
 //! the tokenizer with comments on. A statement being typed is often
 //! unfinished: an unclosed string or comment colors the rest, and a
 //! character the tokenizer cannot read is skipped.
@@ -8,7 +8,22 @@ const std = @import("std");
 const tokenizer = @import("tokenizer.zig");
 const complete = @import("complete.zig");
 
-pub const Class = enum { keyword, string, number, comment };
+pub const Class = enum { keyword, type, string, number, comment };
+
+/// The keywords that name a built-in type, colored apart (design D2 of
+/// highlight-colors).
+const type_names = [_][]const u8{
+    "BIGINT", "BOOLEAN",  "BYTEA", "DATE",      "DECIMAL", "DOUBLE", "INTEGER", "INTERVAL",
+    "REAL",   "SMALLINT", "TIME",  "TIMESTAMP", "TINYINT", "UUID",   "VARCHAR",
+};
+
+/// Whether `word` is a type name, ignoring ASCII case.
+pub fn isTypeName(word: []const u8) bool {
+    for (type_names) |k| {
+        if (std.ascii.eqlIgnoreCase(k, word)) return true;
+    }
+    return false;
+}
 
 pub const Span = struct {
     start: usize,
@@ -55,7 +70,7 @@ pub fn spans(gpa: std.mem.Allocator, text: []const u8, out: *std.ArrayList(Span)
         };
         const class: Class = switch (token.kind) {
             .eof => return,
-            .identifier => if (isKeyword(token.text(text))) .keyword else continue,
+            .identifier => if (isTypeName(token.text(text))) .type else if (isKeyword(token.text(text))) .keyword else continue,
             .string, .binary_string => .string,
             .integer, .decimal, .float => .number,
             .comment => .comment,
@@ -91,12 +106,21 @@ fn expectMarked(text: []const u8, expected: []const u8) !void {
 }
 
 test "keywords in any case, also in place of names" {
-    try expectMarked("select date, upper(x) FROM t", "<keyword:select> <keyword:date>, upper(x) <keyword:FROM> t");
-    try expectMarked("Prepare CHECKPOINT varchar zone", "<keyword:Prepare> <keyword:CHECKPOINT> <keyword:varchar> <keyword:zone>");
+    try expectMarked("select date, upper(x) FROM t", "<keyword:select> <type:date>, upper(x) <keyword:FROM> t");
+    try expectMarked("Prepare CHECKPOINT varchar zone", "<keyword:Prepare> <keyword:CHECKPOINT> <type:varchar> <keyword:zone>");
     // Words of SET and SHOW, functions and names stay plain.
     try expectMarked("global tables count x_1", "global tables count x_1");
     try testing.expect(isKeyword("SeLeCt"));
     try testing.expect(!isKeyword("selec"));
+}
+
+test "type names" {
+    try expectMarked("CAST(x AS Integer), INTERVAL 3 DAY", "<keyword:CAST>(x <keyword:AS> <type:Integer>), <type:INTERVAL> <number:3> DAY");
+    try expectMarked("BIGINT BOOLEAN BYTEA DECIMAL DOUBLE REAL SMALLINT TIME TIMESTAMP TINYINT UUID", "<type:BIGINT> <type:BOOLEAN> <type:BYTEA> <type:DECIMAL> <type:DOUBLE> <type:REAL> <type:SMALLINT> <type:TIME> <type:TIMESTAMP> <type:TINYINT> <type:UUID>");
+    // Constructors and `ZONE` stay keywords; aliases outside the list stay plain.
+    try expectMarked("ARRAY MAP STRUCT ROW ZONE int text", "<keyword:ARRAY> <keyword:MAP> <keyword:STRUCT> <keyword:ROW> <keyword:ZONE> int text");
+    // Every type name is a keyword of completion's list.
+    for (type_names) |t| try testing.expect(isKeyword(t));
 }
 
 test "strings, numbers and comments" {

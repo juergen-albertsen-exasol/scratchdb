@@ -738,15 +738,17 @@ pub const Editor = struct {
     }
 };
 
-/// The SGR codes of syntax highlighting (design D2 of syntax-highlighting).
+/// The SGR codes of syntax highlighting (design D2 of syntax-highlighting,
+/// colors of design D1 of highlight-colors).
 const reset = "\x1b[0m";
 
 fn colorOf(class: highlight.Class) []const u8 {
     return switch (class) {
-        .keyword => "\x1b[1m",
-        .string => "\x1b[32m",
-        .number => "\x1b[36m",
-        .comment => "\x1b[90m",
+        .keyword => "\x1b[34m",
+        .type => "\x1b[2;36m",
+        .string => "\x1b[31m",
+        .number => "\x1b[32m",
+        .comment => "\x1b[32m",
     };
 }
 
@@ -1793,10 +1795,11 @@ fn expectColored(keys: []const u8, expected: []const u8) !void {
     }
 }
 
-const kw = "\x1b[1m";
-const str = "\x1b[32m";
-const num = "\x1b[36m";
-const com = "\x1b[90m";
+const kw = "\x1b[34m";
+const ty = "\x1b[2;36m";
+const str = "\x1b[31m";
+const num = "\x1b[32m";
+const com = "\x1b[32m";
 const off = "\x1b[0m";
 
 test "keywords, strings, numbers and comments" {
@@ -1804,7 +1807,11 @@ test "keywords, strings, numbers and comments" {
 }
 
 test "keywords in any case and in place of names" {
-    try expectColored("select date, upper(x) from t", kw ++ "select" ++ off ++ " " ++ kw ++ "date" ++ off ++ ", upper(x) " ++ kw ++ "from" ++ off ++ " t");
+    try expectColored("select date, upper(x) from t", kw ++ "select" ++ off ++ " " ++ ty ++ "date" ++ off ++ ", upper(x) " ++ kw ++ "from" ++ off ++ " t");
+}
+
+test "type names" {
+    try expectColored("SELECT CAST(x AS integer), INTERVAL 3 DAY", kw ++ "SELECT" ++ off ++ " " ++ kw ++ "CAST" ++ off ++ "(x " ++ kw ++ "AS" ++ off ++ " " ++ ty ++ "integer" ++ off ++ "), " ++ ty ++ "INTERVAL" ++ off ++ " " ++ num ++ "3" ++ off ++ " DAY");
 }
 
 test "binary strings, decimals, block comments and quoted names" {
@@ -1827,7 +1834,7 @@ test "prompts and meta commands stay plain" {
     const help = try coloredScreen(".help", 80);
     defer testing.allocator.free(help);
     try testing.expect(contains(help, shell.prompt ++ ".help"));
-    try testing.expect(!contains(help, "\x1b[1m"));
+    try testing.expect(!contains(help, kw));
     try testing.expect(!contains(help, off));
     try expectColored("SELECT 1 AS a;" ++ enter ++ ctrl_r ++ "as", "\r\x1b[J(search)'as': " ++ kw ++ "SELECT" ++ off ++ " " ++ num ++ "1" ++ off ++ " " ++ kw ++ "AS" ++ off ++ " a;");
     // The prompt itself is never inside a color.

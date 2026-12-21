@@ -50,7 +50,7 @@ SHALL write no color codes.
 
 #### Scenario: Type names
 - **WHEN** the keys `SELECT CAST(x AS integer), INTERVAL 3 DAY` are typed
-- **THEN** the screen shows `ESC[34mSELECTESC[0m CAST(x ESC[34mASESC[0m ESC[2;36mintegerESC[0m), ESC[2;36mINTERVALESC[0m ESC[32m3ESC[0m DAY`
+- **THEN** the screen shows `ESC[34mSELECTESC[0m ESC[34mCASTESC[0m(x ESC[34mASESC[0m ESC[2;36mintegerESC[0m), ESC[2;36mINTERVALESC[0m ESC[32m3ESC[0m DAY`
 
 #### Scenario: Keywords in any case and in place of names
 - **WHEN** the keys `select date, upper(x) from t` are typed

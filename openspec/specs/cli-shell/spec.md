@@ -8,7 +8,7 @@ combining characters), a history per statement kept across sessions in a
 history file (`~/.scratchdb/history`, `SCRATCHDB_HISTORY`) and reverse search
 (Ctrl-R), Tab completion of keywords and names read from
 `information_schema` (step 17.3), and syntax highlighting of keywords,
-strings, numbers and comments in the 16 basic terminal colors, off with
+type names, strings, numbers and comments in the 16 basic terminal colors, off with
 `NO_COLOR` (step 17.4), non-interactive execution from
 `-c` or stdin otherwise, output as table, CSV or JSON, the data directory (`--data-dir`) and the config
 file (`--config`) it opens the database with, client mode (`--connect`,
@@ -1014,11 +1014,12 @@ cursor on its line.
 With line editing, the shell SHALL draw the buffer being edited with
 colors, using the terminal's basic SGR codes (written here with `ESC` for
 the escape character):
-- a keyword: bold, `ESC[1m`;
-- a string literal (`'...'`, `X'...'`): green, `ESC[32m`;
-- a number (`42`, `1.5`, `.5`, `1e3`): cyan, `ESC[36m`;
-- a comment (`-- ...` to the end of its line, `/* ... */`): grey,
-  `ESC[90m`;
+- a keyword: blue, `ESC[34m`;
+- a type name: dim cyan, `ESC[2;36m`;
+- a string literal (`'...'`, `X'...'`): red, `ESC[31m`;
+- a number (`42`, `1.5`, `.5`, `1e3`): green, `ESC[32m`;
+- a comment (`-- ...` to the end of its line, `/* ... */`): green,
+  `ESC[32m`;
 each followed by `ESC[0m` where it ends. Everything else (names, quoted
 names, operators, punctuation, parameters, blanks) SHALL be drawn without
 a color code.
@@ -1026,9 +1027,12 @@ a color code.
 A keyword is a word (an unquoted name) that equals, ignoring ASCII case,
 one of the keywords Tab completion offers: the statement keywords (`ABORT`
 ... `WITH`) and the other keywords, type names included (`ALL` ...
-`ZONE`). It is colored wherever it stands, also where it serves as a name
-(`date` in `SELECT date FROM t`). Function names that are not keywords
-(`upper`, `count`) stay plain.
+`ZONE`). A type name is one of these keywords that names a built-in type:
+`BIGINT`, `BOOLEAN`, `BYTEA`, `DATE`, `DECIMAL`, `DOUBLE`, `INTEGER`,
+`INTERVAL`, `REAL`, `SMALLINT`, `TIME`, `TIMESTAMP`, `TINYINT`, `UUID`,
+`VARCHAR`. Both are colored wherever they stand, also where they serve as
+a name (`date` in `SELECT date FROM t`). Function names that are not
+keywords (`upper`, `count`) stay plain.
 
 A string literal, quoted name or block comment that is not closed SHALL be
 drawn as what it started (a string or comment colored, a quoted name
@@ -1052,31 +1056,35 @@ SHALL write no color codes.
 
 #### Scenario: Keywords, strings, numbers and comments
 - **WHEN** the keys `SELECT 'a' AS s, 42 -- note` are typed
-- **THEN** the screen shows `ESC[1mSELECTESC[0m ESC[32m'a'ESC[0m ESC[1mASESC[0m s, ESC[36m42ESC[0m ESC[90m-- noteESC[0m`
+- **THEN** the screen shows `ESC[34mSELECTESC[0m ESC[31m'a'ESC[0m ESC[34mASESC[0m s, ESC[32m42ESC[0m ESC[32m-- noteESC[0m`
+
+#### Scenario: Type names
+- **WHEN** the keys `SELECT CAST(x AS integer), INTERVAL 3 DAY` are typed
+- **THEN** the screen shows `ESC[34mSELECTESC[0m ESC[34mCASTESC[0m(x ESC[34mASESC[0m ESC[2;36mintegerESC[0m), ESC[2;36mINTERVALESC[0m ESC[32m3ESC[0m DAY`
 
 #### Scenario: Keywords in any case and in place of names
 - **WHEN** the keys `select date, upper(x) from t` are typed
-- **THEN** the screen shows `ESC[1mselectESC[0m ESC[1mdateESC[0m, upper(x) ESC[1mfromESC[0m t`
+- **THEN** the screen shows `ESC[34mselectESC[0m ESC[2;36mdateESC[0m, upper(x) ESC[34mfromESC[0m t`
 
 #### Scenario: Binary strings, decimals, block comments and quoted names
 - **WHEN** the keys `SELECT X'0a', 1.5e3 /* c */ AS "Select"` are typed
-- **THEN** the screen shows `ESC[1mSELECTESC[0m ESC[32mX'0a'ESC[0m, ESC[36m1.5e3ESC[0m ESC[90m/* c */ESC[0m ESC[1mASESC[0m "Select"`
+- **THEN** the screen shows `ESC[34mSELECTESC[0m ESC[31mX'0a'ESC[0m, ESC[32m1.5e3ESC[0m ESC[32m/* c */ESC[0m ESC[34mASESC[0m "Select"`
 
 #### Scenario: An unclosed string is colored to the end
 - **WHEN** the keys `SELECT 'ab` are typed
-- **THEN** the screen shows `ESC[1mSELECTESC[0m ESC[32m'abESC[0m`
+- **THEN** the screen shows `ESC[34mSELECTESC[0m ESC[31m'abESC[0m`
 
 #### Scenario: A string over two lines
 - **WHEN** the keys `SELECT 'a`, Enter, `b';` are typed
-- **THEN** the screen shows `ESC[32m'aESC[0m`, a line break, the continuation prompt `     -> ` without a color code before it, and `ESC[32mb'ESC[0m;`
+- **THEN** the screen shows `ESC[31m'aESC[0m`, a line break, the continuation prompt `     -> ` without a color code before it, and `ESC[31mb'ESC[0m;`
 
 #### Scenario: An unreadable character
 - **WHEN** the keys `SELECT # 1` are typed
-- **THEN** the screen shows `ESC[1mSELECTESC[0m # ESC[36m1ESC[0m`
+- **THEN** the screen shows `ESC[34mSELECTESC[0m # ESC[32m1ESC[0m`
 
 #### Scenario: Prompts and meta commands stay plain
 - **WHEN** the keys `.help` are typed, and in another buffer `SELECT 1 AS a;`, Enter, Ctrl-R, `as`
-- **THEN** `.help` is drawn without color codes after the prompt `scratchdb> `; the search shows `(search)'as': ESC[1mSELECTESC[0m ESC[36m1ESC[0m ESC[1mASESC[0m a;`, its prompt plain
+- **THEN** `.help` is drawn without color codes after the prompt `scratchdb> `; the search shows `(search)'as': ESC[34mSELECTESC[0m ESC[32m1ESC[0m ESC[34mASESC[0m a;`, its prompt plain
 
 #### Scenario: What runs is the typed text
 - **WHEN** the keys `SELECT 'x' AS a;`, Enter are typed with `--format csv`
@@ -1084,7 +1092,7 @@ SHALL write no color codes.
 
 #### Scenario: NO_COLOR turns highlighting off
 - **WHEN** the shell runs on a terminal with `NO_COLOR=1` and the keys `SELECT 1` are typed
-- **THEN** the screen shows `scratchdb> SELECT 1` with no `ESC[` code but the editor's cursor movements; with `NO_COLOR` set to the empty string, `SELECT` is drawn as `ESC[1mSELECTESC[0m`
+- **THEN** the screen shows `scratchdb> SELECT 1` with no `ESC[` code but the editor's cursor movements; with `NO_COLOR` set to the empty string, `SELECT` is drawn as `ESC[34mSELECTESC[0m`
 
 #### Scenario: No colors without line editing
 - **WHEN** `SELECT 'a' AS s;` is piped into `scratchdb --format csv`
