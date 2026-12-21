@@ -2,16 +2,17 @@
 
 ## Purpose
 The `scratchdb` binary as a command-line interface for humans and scripts:
-an interactive shell with line editing and in-session history when stdin is
-a terminal, non-interactive execution from `-c` or stdin otherwise, output
-as table, CSV or JSON, the data directory (`--data-dir`) and the config
+an interactive shell when stdin is a terminal, whose line editor holds a
+whole statement over its lines (wrapped rows, display widths of wide and
+combining characters) with in-session history per statement, non-interactive execution from
+`-c` or stdin otherwise, output as table, CSV or JSON, the data directory (`--data-dir`) and the config
 file (`--config`) it opens the database with, client mode (`--connect`,
 `--password`), in which the same shell, `-c` and stdin run on a running
 `scratchdb serve` over Flight SQL, and consistent error output and exit
 codes. Like
 every interface, it only transports SQL; meta commands (`.help`, `.quit`)
-are client-side conveniences. More shell comforts (multi-line editing, a
-history file, completion) are roadmap step 17.
+are client-side conveniences. More shell comforts (a history file and
+reverse search, completion, highlighting) are roadmap steps 17.2 to 17.4.
 ## Requirements
 ### Requirement: Single binary
 The system SHALL ship as one executable named `scratchdb`. `scratchdb
@@ -99,7 +100,12 @@ Values are written as their value text (see the `query-execution` spec,
   Cells are padded with one space on each side; columns of numeric types
   (see the `sql-types` spec, "Numeric types") are right-aligned, including
   their header, all others (dates, times and intervals among them)
-  left-aligned; widths count Unicode code points.
+  left-aligned; widths count display columns: a character of East Asian
+  Width `W` or `F` (CJK ideographs, fullwidth forms, most emoji) counts 2,
+  a combining mark (general category `Mn` or `Me`), a format character
+  (`Cf`, except U+00AD) and a Hangul medial or final jamo (U+1160 to
+  U+11FF) count 0, every other character, and every byte that is not valid
+  UTF-8, counts 1 (Unicode 17.0.0).
   NULL is shown as `NULL`. A result without rows shows the header between
   its border lines.
 - `csv`: a header line of column names, then one line per row, lines ending
@@ -131,6 +137,18 @@ Values are written as their value text (see the `query-execution` spec,
   | x |
   +---+
   +---+
+  ```
+
+#### Scenario: Table output aligned by display width
+- **WHEN** `scratchdb -c "SELECT '漢字' AS a, 'e' || chr(769) AS b, 'x' AS c UNION ALL SELECT 'ab', 'e', 'y'"` is run
+- **THEN** stdout is (the cell in column `b` of the first row is `e` followed by the combining acute accent):
+  ```
+  +------+---+---+
+  | a    | b | c |
+  +------+---+---+
+  | 漢字 | é | x |
+  | ab   | e | y |
+  +------+---+---+
   ```
 
 #### Scenario: CSV output with NULL, empty string and quoting
@@ -185,6 +203,11 @@ again. A failing statement SHALL print its error to stderr as specified in
 "Error output"; the statements after it in the same input SHALL not run, and
 the shell SHALL continue with a new prompt.
 
+With line editing (see "Line editing and history"), lines are collected in
+the editor's buffer, which the shell receives only once it is finished, so
+the statements of a buffer run together when it is finished, and none of
+them runs before.
+
 A line whose first non-blank character is `.`, entered at the prompt (not
 the continuation prompt), SHALL be a meta command. Meta commands are
 client-side only: `.help` SHALL list the meta commands and point to SQL
@@ -219,8 +242,12 @@ The exit code SHALL be 0 also when statements failed during the session.
 - **THEN** the result for `a` is printed, then the result for `b`
 
 #### Scenario: Text after the last semicolon starts the next statement
-- **WHEN** the lines `SELECT 1 AS a; SELECT 2` and `AS b;` are entered
+- **WHEN** the lines `SELECT 1 AS a; SELECT 2` and `AS b;` are entered without line editing
 - **THEN** the result for `a` is printed after the first line, followed by the continuation prompt, and the result for `b` after the second
+
+#### Scenario: With line editing, a buffer runs when it is finished
+- **WHEN** the keys `SELECT 1 AS a; SELECT 2`, Enter, `AS b;`, Enter are typed with line editing and `--format csv`
+- **THEN** nothing is printed after the first Enter but the continuation prompt `     -> `, and after the second Enter the result for `a` is printed, then the result for `b`
 
 #### Scenario: Empty line
 - **WHEN** an empty line and then a line `-- just a comment` are entered at the prompt
@@ -259,30 +286,58 @@ The exit code SHALL be 0 also when statements failed during the session.
 - **THEN** the exit code is 0
 
 ### Requirement: Line editing and history
-The shell SHALL let the user edit the current line before it is entered
+The shell SHALL let the user edit the statement being typed before it runs
 when stdin and stdout are both terminals and the terminal supports it (on
-macOS and Linux: `TERM` is set and is not `dumb`):
-- Left/Right, Ctrl-B/Ctrl-F move the cursor by one character; Home/End,
-  Ctrl-A/Ctrl-E to the start/end of the line;
+macOS and Linux: `TERM` is set and is not `dumb`). The editor SHALL hold
+the whole statement, over as many lines as it has, in one buffer: the first
+line after the prompt `scratchdb> `, every further line after the
+continuation prompt `     -> `.
+
+The buffer is finished when, after its last `;` outside string literals,
+quoted names and comments, nothing but blanks and comments follows (an
+empty buffer and one of only blanks and comments are finished), or when
+its first non-blank character is `.` (a meta command). Keys:
+- Enter SHALL hand a finished buffer to the shell, wherever the cursor is;
+  in an unfinished buffer it SHALL insert a line break at the cursor.
+- Alt-Enter (Esc followed by Enter) and Ctrl-J SHALL always insert a line
+  break at the cursor.
+- Left/Right, Ctrl-B/Ctrl-F move the cursor by one character, across line
+  breaks; Home/End, Ctrl-A/Ctrl-E to the start/end of the cursor's line;
 - printable characters are inserted at the cursor; Backspace and Ctrl-H
-  delete the character before the cursor, Delete the character at it;
-- Ctrl-K deletes to the end of the line, Ctrl-U to its start, Ctrl-W the word
-  before the cursor;
-- Ctrl-L clears the screen and redraws the prompt and line;
-- Ctrl-D on a non-empty line deletes the character at the cursor;
-- Up/Down (and Ctrl-P/Ctrl-N) replace the line with the previous/next entry
-  of the history; moving past the newest entry restores the line being typed.
+  delete the character before the cursor, Delete the character at it; at
+  the start or end of a line they delete the line break, joining the lines;
+- Ctrl-K deletes to the end of the cursor's line, or the line break when
+  the cursor is at its end; Ctrl-U deletes to the start of the cursor's
+  line, or the line break before it when the cursor is at its start; Ctrl-W
+  deletes the word before the cursor (blanks and line breaks before it
+  first);
+- Ctrl-L clears the screen and redraws the prompt and buffer;
+- Ctrl-D deletes the character at the cursor; on an empty buffer, or with
+  the cursor on an empty last line, it SHALL end input, discarding the
+  buffer;
+- Ctrl-C SHALL discard the buffer;
+- Up/Down (and Ctrl-P/Ctrl-N) move the cursor to the screen row above or
+  below, to the column nearest the one it was in; on the buffer's first row,
+  Up replaces the buffer with the previous entry of the history, and on its
+  last row Down with the next one; moving past the newest entry restores the
+  buffer being typed. A recalled entry shows with the cursor at its end.
 
 A character is a UTF-8 code point: cursor movement and deletion never split
-one. A line longer than the terminal is wide scrolls horizontally so the
-cursor stays visible. Every entered line that is not empty and differs from
-the newest history entry SHALL be added to the history, including meta
-commands and continuation lines. The history SHALL hold the latest 1,000
-lines and SHALL last only for the session; nothing is written to disk. Without
-line-editing support the shell SHALL still show prompts and read plain lines.
+one. Characters take display columns as in the table format (see "Output
+formats": 2 for wide characters, 0 for combining marks, which stay with
+the character before them for cursor movement and deletion). A line longer
+than the terminal is wide SHALL continue on the next screen row; a
+character that does not fit at the end of a row starts the next one.
+
+Every buffer handed to the shell that is not empty and differs from the
+newest history entry SHALL be added to the history as one entry, line
+breaks included; this includes meta commands. The history SHALL hold the
+latest 1,000 entries and SHALL last only for the session; nothing is
+written to disk. Without line-editing support the shell SHALL still show
+prompts and read plain lines, each handed to the shell when it is entered.
 
 #### Scenario: Insert and delete in the middle of a line
-- **WHEN** the keys `SELECT 13 AS x`, Left ×5, Backspace, `2`, Enter, `;`, Enter are typed with `--format csv`
+- **WHEN** the keys `SELECT 13 AS x`, Left ×5, Backspace, `2`, End, `;`, Enter are typed with `--format csv`
 - **THEN** stdout shows `x\n12\n`
 
 #### Scenario: Kill to the start and end of the line
@@ -293,17 +348,57 @@ line-editing support the shell SHALL still show prompts and read plain lines.
 - **WHEN** the keys `SELECT 1 AS wrong`, Ctrl-W, `a;`, Enter are typed with `--format csv`
 - **THEN** stdout shows `a\n1\n`
 
-#### Scenario: Recall a line from history
+#### Scenario: Recall a statement from history
 - **WHEN** `SELECT 1 AS a;` is entered, then the keys Up, Enter are typed
 - **THEN** the result for `a` is printed twice
 
-#### Scenario: Down returns to the line being typed
+#### Scenario: Down returns to the buffer being typed
 - **WHEN** `SELECT 1 AS a;` is entered, then the keys `SELECT 2 AS b;`, Up, Down, Enter are typed
 - **THEN** the result for `a` is printed, then the result for `b`
 
 #### Scenario: Multi-byte characters
 - **WHEN** the keys `SELECT 'hé' AS s;`, Left ×7, Backspace, `e`, Enter are typed with `--format csv`
 - **THEN** stdout shows `s\nhe\n`
+
+#### Scenario: Edit an earlier line of the statement
+- **WHEN** the keys `SELECT 1 AS a,`, Enter, `2 AS b;`, Up, End, Backspace ×2, `x,`, Enter are typed with `--format csv`
+- **THEN** the continuation prompt `     -> ` is shown after the first Enter, and stdout shows `x,b\n1,2\n`
+
+#### Scenario: Enter runs a finished statement wherever the cursor is
+- **WHEN** the keys `SELECT 1`, Alt-Enter, `AS a;`, Ctrl-A, Up, Enter are typed with `--format csv`
+- **THEN** stdout shows `a\n1\n`
+
+#### Scenario: Line breaks on request
+- **WHEN** the keys `SELECT 'x`, Ctrl-J, `y' AS s;`, Enter are typed with `--format csv`
+- **THEN** stdout shows `s\n"x\ny"\n`
+
+#### Scenario: A statement is one history entry
+- **WHEN** the keys `SELECT 1`, Enter, `AS a;`, Enter are typed, then `SELECT 2 AS b;`, Enter, then Up, Up, Enter
+- **THEN** the result for `a` is printed twice and the result for `b` once
+
+#### Scenario: Up moves between lines before reaching the history
+- **WHEN** `SELECT 7 AS a;` is entered, then the keys `SELECT 1`, Enter, `AS b;`, Up, Up, Enter are typed with `--format csv`
+- **THEN** stdout shows `a\n7\n` twice, and `b` is not printed
+
+#### Scenario: Joining lines
+- **WHEN** the keys `SELECT 1`, Enter, `AS a;`, Home, Backspace, ` `, Enter are typed with `--format csv`
+- **THEN** stdout shows `a\n1\n`
+
+#### Scenario: Ctrl-C discards the whole buffer
+- **WHEN** the keys `SELECT 1`, Enter, `AS a`, Ctrl-C, then `SELECT 2 AS b;`, Enter are typed
+- **THEN** only the result for `b` is printed
+
+#### Scenario: Long lines wrap
+- **WHEN** the keys `SELECT 123456789 AS x` are typed on a terminal 20 columns wide
+- **THEN** the screen shows `scratchdb> SELECT 12` on the first row and `3456789 AS x` on the second, with the cursor after `x`
+
+#### Scenario: Wide characters take two columns
+- **WHEN** the keys `漢字` are typed, then Left
+- **THEN** the cursor is 2 columns after the prompt (between `漢` and `字`)
+
+#### Scenario: A wide character that does not fit starts the next row
+- **WHEN** the keys `abcdefgh漢` are typed on a terminal 20 columns wide
+- **THEN** the first row shows `scratchdb> abcdefgh` and `漢` starts the second row
 
 #### Scenario: No line editing on a dumb terminal
 - **WHEN** the shell runs with `TERM=dumb` and `SELECT 1 AS a;` is entered with `--format csv`

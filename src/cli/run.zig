@@ -508,6 +508,16 @@ test "table output" {
     );
 }
 
+test "Table output aligned by display width" {
+    // 漢 and 字 take two columns each, the combining accent after e none.
+    try expectRun(&.{ "-c", "SELECT '漢字' AS a, 'e' || chr(769) AS b, 'x' AS c UNION ALL SELECT 'ab', 'e', 'y'" }, "", 0, "+------+---+---+\n" ++
+        "| a    | b | c |\n" ++
+        "+------+---+---+\n" ++
+        "| 漢字 | e\u{301} | x |\n" ++
+        "| ab   | e | y |\n" ++
+        "+------+---+---+\n");
+}
+
 test "CSV output" {
     try expectRun(&.{ "-c", "SELECT 'x,y' AS s, CAST(NULL AS INTEGER) AS n, '' AS e, 'say \"hi\"' AS q", "--format", "csv" }, "", 0, "s,n,e,q\n\"x,y\",,\"\",\"say \"\"hi\"\"\"\n");
     try expectRun(&.{ "-c", "SELECT ' padded' AS p, 7 / 2 AS d, true AS b", "--format", "csv" }, "", 0, "p,d,b\n\" padded\",3.500000,true\n");

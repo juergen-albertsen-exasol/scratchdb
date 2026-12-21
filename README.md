@@ -72,11 +72,15 @@ scratchdb> SELECT 1
 scratchdb> .quit
 ```
 
-Statements end with `;` and may span several lines. The line can be edited
-(arrow keys, Home/End, Backspace/Delete, Ctrl-A/E/K/U/W, Ctrl-L), ↑/↓
-recall earlier lines of the session, Ctrl-C discards the statement being
-typed, and Ctrl-D or `.quit` exits. `.help` lists the meta commands;
-everything else is SQL.
+Statements end with `;` and may span several lines, which are edited
+together: Enter runs the statement once it ends with `;` (wherever the
+cursor is) and otherwise starts a new line; Alt-Enter or Ctrl-J always
+start a new line. Arrow keys move through the statement's lines, and ↑ on
+its first line (↓ on its last) recalls earlier statements of the session;
+Home/End, Backspace/Delete, Ctrl-A/E/K/U/W and Ctrl-L edit as usual, long
+lines wrap, and wide characters such as `漢字` take two columns. Ctrl-C
+discards the statement being typed, and Ctrl-D (on an empty line) or
+`.quit` exits. `.help` lists the meta commands; everything else is SQL.
 
 A quoted path ending in `.parquet` in `FROM` reads that file (relative
 paths from the working directory); the table is named after the file

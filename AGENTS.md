@@ -272,7 +272,7 @@ build.zig.zon         # package manifest: Zig version, dependencies
 src/root.zig          # scratchdb library: public API (Database, Session, Result)
 src/main.zig          # the single scratchdb binary: calls cli.run
 src/extension/        # the scratchdb-extension package: C boundary to extensions (host function table, Arrow C Data Interface) and the Zig wrapper extension authors use (imports: std)
-src/types/            # SQL types (interned list types), decimal arithmetic, dates and times, UUIDs, time zones (TZif reader, POSIX rules, zone cache), Unicode case table (generated), LIKE matcher, regular expressions (Pike VM), string functions, value text, CSV fields and JSON strings, the TOML parser of config files, scalar casts (imports: std)
+src/types/            # SQL types (interned list types), decimal arithmetic, dates and times, UUIDs, time zones (TZif reader, POSIX rules, zone cache), Unicode case and display width tables (generated), LIKE matcher, regular expressions (Pike VM), string functions, value text, CSV fields and JSON strings, the TOML parser of config files, scalar casts (imports: std)
 src/sql/              # tokenizer, statement splitter, AST, parser (imports: std)
 src/parquet/          # Parquet reader and writer: Thrift compact protocol (read and write), metadata, statistics and type mapping, codecs (Snappy, gzip, zstd, LZ4_RAW, the deprecated LZ4, Brotli with its embedded dictionary), levels, dictionary and delta decoders, column readers (list columns assembled from repetition and definition levels), the writer of `COPY TO` and table files (row groups encoded apart and appended in order, `PLAIN` or dictionary pages, Snappy and LZ4 encoders, statistics) (imports: types)
 src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, deletion vectors (Roaring bitmaps, Puffin files), table metadata, commits that create the next metadata file atomically (imports: types, parquet)
@@ -283,7 +283,7 @@ src/storage/          # data directory (lock, format marker), write-ahead log (w
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone, the listener list of `serve` (`listen.zig`) (imports: all above)
 src/wire/             # protocols of the server, our own: protobuf and the Flight and Flight SQL messages, HTTP/2 (frames, HPACK with Huffman, connections of both roles, flow control), gRPC (framing, status, trailers), flatbuffers, Arrow IPC (types, schema and batch messages, a reader) (imports: std)
 src/server/           # the Flight SQL server of `scratchdb serve`: listener, connections and call tasks, stop (`server.zig`), results as Arrow arrays (`results.zig`), tokens, sessions, held results and prepared statement handles (`sessions.zig`), parameter values from Arrow arrays (`params.zig`), the Flight SQL calls (`flight_sql.zig`, `sql_info.zig`), the metadata calls as queries over `information_schema` (`metadata.zig`), bulk ingest's Arrow fields as SQL types and its arrays checked and read (`ingest.zig`), the Flight SQL client of the CLI's `--connect` (`client.zig`), TLS: certificate and key loaded and checked, handshakes (`tls.zig`) (imports: session, types, wire, tls)
-src/cli/              # argument parsing, output formats, cli.run, client mode (`--connect`, `--password`), `serve` (options, password, signals), interactive shell, line editor, terminal layer (password prompt without echo) (imports: session, types, server)
+src/cli/              # argument parsing, output formats, cli.run, client mode (`--connect`, `--password`), `serve` (options, password, signals), interactive shell, line editor (one buffer per statement, wrapped rows), terminal layer (password prompt without echo) (imports: session, types, server)
 src/slt/              # SQL logic test runner, its own executable (imports: the scratchdb module)
 tests/slt/            # SQL logic tests (*.slt) — the main behavioral test suite
 tests/extensions/     # test extensions (built as .sdbx by zig build test-extensions, not shipped) and the extension scope test
@@ -296,7 +296,7 @@ scripts/check-docs.sh # mechanical doc-drift checks, part of zig build check
 scripts/fixtures.py   # writes the Parquet fixtures in testdata/ (zig build fixtures)
 scripts/writers.py    # writes testdata/writers/ with DuckDB, Polars, DataFusion, arrow-rs, Spark (run by hand; needs uv and a JDK)
 scripts/certs.py      # writes the test certificates and keys in testdata/tls/ (run by hand: uv run scripts/certs.py testdata/tls; commit the result)
-scripts/unicode.py    # writes src/types/unicode_case.zig from the Unicode Character Database (zig build unicode)
+scripts/unicode.py    # writes src/types/unicode_case.zig and unicode_width.zig from the Unicode Character Database (zig build unicode)
 scripts/compat.sh     # client compatibility tests over Flight SQL (zig build compat)
 scripts/conformance.py # external conformance suites: TPC-H, SQLite's sqllogictest corpus, files written by COPY read by DuckDB and pyarrow (zig build conformance)
 scripts/clean.zig     # deletes zig-out and .zig-cache (zig build clean; Zig's build system has no step that removes a directory)
@@ -348,7 +348,7 @@ zig build test-extensions         # build the test extensions into zig-out/test-
 zig build -Dbuild-id=<id>         # override the build id extensions must match (default: version, -dev-, git commit, -dirty)
 zig build fmt                     # format
 zig build fixtures                # regenerate the Parquet fixtures in testdata/ (needs uv; commit the result)
-zig build unicode                 # regenerate the Unicode case table src/types/unicode_case.zig (needs uv and network; commit the result)
+zig build unicode                 # regenerate the Unicode tables src/types/unicode_case.zig and unicode_width.zig (needs uv and network; commit the result)
 zig build check                   # full gate (docs, fmt, tests, openspec); run before calling work done
 zig build dist                    # size-optimized, stripped release builds for every target into zig-out/dist/<target>/bin/ (on demand: size and portability spot checks)
 zig build compat                  # ADBC and Flight SQL JDBC against scratchdb serve (not in check)

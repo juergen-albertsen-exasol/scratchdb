@@ -90,6 +90,22 @@ pub const PlainReader = struct {
     }
 };
 
+/// Whether the line editor's buffer `text` is finished, so Enter hands it
+/// to the shell (cli-shell spec, "Line editing and history"; design D1 of
+/// multi-line-editor): a meta command (first non-blank character `.`), or
+/// nothing but blanks and comments after its last complete statement, the
+/// test `runWith` uses to drop what follows the statements it ran.
+pub fn finished(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!bool {
+    const start = std.mem.trimStart(u8, text, blanks);
+    if (start.len > 0 and start[0] == '.') return true;
+    const end = session.completeScript(text);
+    const statements = try session.splitScript(gpa, std.mem.trimStart(u8, text[end..], blanks));
+    defer gpa.free(statements);
+    return statements.len == 0;
+}
+
+const blanks = " \t\r\n";
+
 /// What runs the statements: a session of the CLI's own database, or the
 /// client of a server (design D6 of cli-client-mode).
 pub const Runner = struct {
@@ -145,7 +161,7 @@ pub fn runWith(gpa: std.mem.Allocator, runner: Runner, connected: ?[]const u8, l
         };
 
         if (pending.items.len == 0) {
-            const trimmed = std.mem.trim(u8, line, " \t\r");
+            const trimmed = std.mem.trim(u8, line, blanks);
             if (trimmed.len > 0 and trimmed[0] == '.') {
                 if (std.mem.eql(u8, trimmed, ".quit")) return 0;
                 if (std.mem.eql(u8, trimmed, ".help")) {
@@ -165,7 +181,7 @@ pub fn runWith(gpa: std.mem.Allocator, runner: Runner, connected: ?[]const u8, l
 
         // Keep what follows the last complete statement, unless it holds
         // nothing but blanks and comments.
-        const rest = std.mem.trimStart(u8, pending.items[end..], " \t\r\n");
+        const rest = std.mem.trimStart(u8, pending.items[end..], blanks);
         const statements = try session.splitScript(gpa, rest);
         const empty = statements.len == 0;
         gpa.free(statements);
@@ -350,6 +366,23 @@ test "exit code after errors" {
     var r = try runScript(&.{ l("SELEC 1;"), l(".quit") }, .csv);
     defer r.deinit();
     try testing.expectEqual(0, r.code);
+}
+
+test "finished buffers" {
+    const cases = [_]struct { []const u8, bool }{
+        .{ "", true },
+        .{ "  \n -- note\n", true },
+        .{ "SELECT 1;", true },
+        .{ "SELECT 1; -- done", true },
+        .{ "SELECT 1\nAS a;\n", true },
+        .{ "SELECT 1 AS a; SELECT 2", false },
+        .{ "SELECT 'x;", false },
+        .{ "SELECT 1", false },
+        .{ ".help", true },
+        .{ "\n  .quit", true },
+        .{ "SELECT\n.5 AS x", false },
+    };
+    for (cases) |c| try testing.expectEqual(c[1], try finished(testing.allocator, c[0]));
 }
 
 test "plain reader" {

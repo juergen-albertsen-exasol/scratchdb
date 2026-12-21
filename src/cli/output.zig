@@ -40,8 +40,9 @@ fn isNumeric(t: types.SqlType) bool {
     return t.family() == .numeric;
 }
 
+/// Display columns of `s` (wide characters 2, combining marks 0).
 fn displayWidth(s: []const u8) usize {
-    return std.unicode.utf8CountCodepoints(s) catch s.len;
+    return types.width.of(s);
 }
 
 fn writeTable(a: std.mem.Allocator, w: *Writer, r: *const Result) Error!void {

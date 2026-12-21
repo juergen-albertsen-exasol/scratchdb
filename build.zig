@@ -420,11 +420,12 @@ pub fn build(b: *std.Build) void {
     fixtures.setCwd(b.path("."));
     b.step("fixtures", "Regenerate the Parquet test fixtures in testdata/ (needs uv)").dependOn(&fixtures.step);
 
-    // zig build unicode: regenerate the Unicode case table (needs uv and
-    // network; not in check, the generated file is committed).
-    const unicode = b.addSystemCommand(&.{ "uv", "run", "--quiet", "--script", "scripts/unicode.py", "src/types/unicode_case.zig" });
+    // zig build unicode: regenerate the Unicode case and display width
+    // tables (needs uv and network; not in check, the generated files are
+    // committed).
+    const unicode = b.addSystemCommand(&.{ "uv", "run", "--quiet", "--script", "scripts/unicode.py", "src/types/unicode_case.zig", "src/types/unicode_width.zig" });
     unicode.setCwd(b.path("."));
-    b.step("unicode", "Regenerate the Unicode case table in src/types/ (needs uv, network)").dependOn(&unicode.step);
+    b.step("unicode", "Regenerate the Unicode case and display width tables in src/types/ (needs uv, network)").dependOn(&unicode.step);
 
     // zig build clean: delete zig-out and .zig-cache in the repository root,
     // never the install prefix (`--prefix ~/.local` would name ~/.local) nor
