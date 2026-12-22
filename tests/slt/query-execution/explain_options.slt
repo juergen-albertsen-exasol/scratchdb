@@ -1,0 +1,57 @@
+# spec: openspec/specs/query-execution/spec.md — Explain options
+
+statement ok
+SET threads = 1
+
+# Scenario: Option list
+statement ok
+CREATE TABLE t (x INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1)
+
+query T nosort
+EXPLAIN (analyze true, timing off) SELECT x FROM t
+----
+table scan  table: public.t; columns: x  [rows: 1]
+total  [rows: 1]
+
+query T nosort
+EXPLAIN (ANALYZE false) SELECT x FROM t
+----
+table scan  table: public.t; columns: x
+
+# Scenario: A query in parentheses
+query T nosort
+EXPLAIN (SELECT 1)
+----
+project  columns: 1
+  one row
+
+# Scenario: JSON
+query T nosort
+EXPLAIN (FORMAT JSON) SELECT 1
+----
+[{"operator":"project","details":{"columns":"1"},"children":[{"operator":"one row","details":{},"children":[]}]}]
+
+# Scenario: JSON with analyze
+query T nosort
+EXPLAIN (ANALYZE, TIMING FALSE, FORMAT JSON) SELECT 1
+----
+[{"operator":"project","details":{"columns":"1"},"executed":true,"rows":1,"children":[{"operator":"one row","details":{},"executed":true,"rows":1,"children":[]}]},{"operator":"total","details":{},"executed":true,"rows":1,"children":[]}]
+
+# Scenario: Wrong options
+statement error Error \[syntax\]: unknown EXPLAIN option "VERBOSE"
+EXPLAIN (VERBOSE) SELECT 1
+
+statement error Error \[syntax\]: unknown EXPLAIN format "xml"
+EXPLAIN (FORMAT xml) SELECT 1
+
+statement error Error \[syntax\]: EXPLAIN option ANALYZE is given twice
+EXPLAIN (ANALYZE, ANALYZE) SELECT 1
+
+statement error Error \[syntax\]: EXPLAIN option TIMING requires ANALYZE
+EXPLAIN (TIMING false) SELECT 1
+
+statement error Error \[syntax\]: invalid value "maybe"
+EXPLAIN (ANALYZE maybe) SELECT 1

@@ -49,13 +49,15 @@ word. An operator's inputs SHALL follow it one level deeper; a join's
 left input first, then its right input (the one its hash table is built
 from). Expressions SHALL appear as the statement wrote them (for a view,
 as the view's text wrote them); a column of a derived table, view or
-`*` as its name. Operators of a query level, from the top:
+`*` as its name. An expression the statement did not write (one the
+engine adds for `MERGE`, an upsert or a correlated subquery) SHALL appear
+as `(generated)`, a column of it as its name or as `#<n>`, a constant as
+its value. Operators of a query level, from the top:
 
 - `limit` (`limit: n`, `offset: n`, as written);
-- `sort` (`keys:` the sort keys, each with `DESC` when descending and
-  with `NULLS FIRST` or `NULLS LAST` only when it differs from its
-  direction's default, NULLS LAST for ascending and NULLS FIRST for
-  descending; `top: n` when only the first `n` rows are kept for a
+- `sort` (`keys:` the sort keys by output name, each with `DESC` when
+  descending and `NULLS FIRST` when NULLs come first, NULLs sorting last
+  in both directions by default; `top: n` when only the first `n` rows are kept for a
   `LIMIT`); `distinct on` (`keys:`) after the sort when the level has
   both;
 - `distinct`, or `distinct on` (`keys:`) when the level has no `ORDER BY`;
@@ -66,7 +68,8 @@ as the view's text wrote them); a column of a derived table, view or
   function calls);
 - `project` (`where:`, `having:` or `qualify:` when it filters, and
   `columns:` its expressions), or `filter` (the condition) when it only
-  filters; no row when it does neither;
+  filters; no row when it does neither (its columns are its input's, in
+  order), as for the inputs of a window;
 - `aggregate` (`keys:`, `aggregates:`, `sets: n` for `GROUPING SETS`,
   `ROLLUP` and `CUBE`, `where:` the `WHERE` condition it applies);
 - the level's source.
@@ -85,7 +88,7 @@ rest of the join condition), `union all`, `intersect`, `intersect all`,
 the recursive part), `working table` (the rows the last run of a
 recursive CTE added), `cte` (`name:`, `materialized` when its rows are
 kept for several references; its query one level deeper, shown at its
-first reference only, later ones showing `shown above`), `domain` (the
+first reference only, later ones adding `shown above`), `domain` (the
 distinct outer values a correlated subquery or LATERAL input runs for),
 and the table functions `generate_series`, `range` and `unnest`
 (`ordinality` with `WITH ORDINALITY`). A derived table or view adds no row
@@ -107,12 +110,12 @@ comparison such as `> all`; `correlated` when it uses outer values; then
 - **THEN** the rows are `project  where: n < 500; columns: n` and `  parquet scan  file: testdata/pruning.parquet; row groups: 1 of 2; columns: n`
 
 #### Scenario: Several threads
-- **WHEN** `SET threads = 4` and then `EXPLAIN SELECT n FROM 'testdata/many_rows.parquet'` are executed
-- **THEN** the rows are `project  columns: n` and `  parquet scan  file: testdata/many_rows.parquet; row groups: 2 of 2; columns: n, s; threads: 2; morsels: 2`
+- **WHEN** `SET threads = 4` and then `EXPLAIN SELECT n, s FROM 'testdata/many_rows.parquet'` are executed
+- **THEN** the rows are `project  columns: n, s` and `  parquet scan  file: testdata/many_rows.parquet; row groups: 2 of 2; columns: n, s; threads: 2; morsels: 2`
 
 #### Scenario: Set operations and CTEs
 - **WHEN** `EXPLAIN WITH c AS MATERIALIZED (SELECT 1 AS x) SELECT x FROM c UNION SELECT x FROM c` is executed
-- **THEN** the rows are `distinct`, `  union all`, `    cte  name: c; materialized`, `      project  columns: 1`, `        one row`, `    cte  name: c; shown above`
+- **THEN** the rows are `distinct`, `  union all`, `    cte  name: c; materialized`, `      project  columns: 1`, `        one row`, `    cte  name: c; materialized; shown above`
 
 #### Scenario: Subqueries
 - **WHEN** `CREATE TABLE t (x INTEGER)` is executed, then `EXPLAIN SELECT x FROM t WHERE x > (SELECT avg(x) FROM t)`
@@ -120,11 +123,11 @@ comparison such as `> all`; `correlated` when it uses outer values; then
 
 #### Scenario: Window functions
 - **WHEN** `CREATE TABLE t (g INTEGER, x INTEGER)` is executed, then `EXPLAIN SELECT g, rank() OVER (PARTITION BY g ORDER BY x) AS r FROM t QUALIFY r = 1`
-- **THEN** the rows are `project  qualify: r = 1; columns: g, r`, `  window  calls: rank() OVER (PARTITION BY g ORDER BY x)`, `    project  columns: g, x`, `      table scan  table: public.t; columns: g, x`
+- **THEN** the rows are `project  qualify: r = 1; columns: g, r`, `  window  calls: rank() OVER (PARTITION BY g ORDER BY x)`, `    table scan  table: public.t; columns: g, x`
 
 ### Requirement: Explaining writes
 `EXPLAIN` of a write SHALL start with a row naming it and its target, the
-plan of the rows it writes one level deeper: `insert` (`table:`; `on
+plan of the rows it writes one level deeper: `insert` (`table:`; the word `on
 conflict do nothing` with `ON CONFLICT DO NOTHING` or `OR IGNORE`),
 `upsert` (`table:`; for `ON CONFLICT DO UPDATE` and `OR REPLACE`),
 `update`, `delete` and `merge` (`table:`), `create table` (`table:` as

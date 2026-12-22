@@ -56,6 +56,9 @@ pub const Spill = struct {
     /// (tests).
     usage: ?*std.atomic.Value(u64) = null,
     cap: Cap = .{ .percent = 90 },
+    /// The bytes the statement's temporary files were written with, for
+    /// `EXPLAIN ANALYZE` (design D4 of explain); null: not counted.
+    written: ?*std.atomic.Value(u64) = null,
 };
 
 /// The buffer of a reader or writer of a temporary file.
@@ -247,11 +250,14 @@ pub const TempFile = struct {
     counted: u64 = 0,
     /// The most bytes all temporary files may hold together.
     limit: u64 = std.math.maxInt(u64),
+    /// The statement's count of bytes written (design D4 of explain).
+    written: ?*std.atomic.Value(u64) = null,
 
     /// A file in `sp.dir` that counts its bytes against `sp.cap`; a
     /// percentage is resolved now (design D3 of temp-file-cap).
     pub fn open(io: std.Io, sp: Spill, d: *Diagnostic) error{ Sql, OutOfMemory }!TempFile {
         var t = try create(io, sp.dir, d);
+        t.written = sp.written;
         const usage = sp.usage orelse return t;
         t.usage = usage;
         t.limit = switch (sp.cap) {
@@ -268,9 +274,13 @@ pub const TempFile = struct {
     /// The file now ends at `end`: counts what it grew by, and fails when
     /// all temporary files together pass the limit (design D2, D4).
     pub fn grow(t: *TempFile, end: u64, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
-        const usage = t.usage orelse return;
         if (end <= t.counted) return;
         const delta = end - t.counted;
+        if (t.written) |w| _ = w.fetchAdd(delta, .monotonic);
+        const usage = t.usage orelse {
+            if (t.written != null) t.counted = end;
+            return;
+        };
         t.counted = end;
         const total = usage.fetchAdd(delta, .monotonic) + delta;
         if (total <= t.limit) return;

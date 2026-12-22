@@ -788,7 +788,7 @@ pub fn remap(a: std.mem.Allocator, q: *const Query, map: []const u32) Error!*Que
         .cte => |cte| blk: {
             if (!correlated(cte.query)) break :blk q.source;
             const copy = try a.create(bound.Cte);
-            copy.* = .{ .query = try remap(a, cte.query, map), .slot = cte.slot, .materialize = false };
+            copy.* = .{ .query = try remap(a, cte.query, map), .slot = cte.slot, .materialize = false, .name = cte.name };
             break :blk .{ .cte = copy };
         },
         .join => |j| blk: {

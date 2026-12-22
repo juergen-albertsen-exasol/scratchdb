@@ -293,7 +293,7 @@ src/parquet/          # Parquet reader and writer: Thrift compact protocol (read
 src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, deletion vectors (Roaring bitmaps, Puffin files), table metadata, commits that create the next metadata file atomically (imports: types, parquet)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically, free disk space (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, the cancellation token a statement's pipelines check (`cancel.zig`), parallel regions (morsels of a source on several threads, the gate that keeps their order, partial aggregations merged in order of first appearance, sorts per thread), tasks and a parallel sort on several threads (`workers.zig`), sort (ties in input order; spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`) and the checks of keys against stored rows, the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) with blocks of a file encoded on several threads and written in order (`writes.zig`), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, the cancellation token a statement's pipelines check (`cancel.zig`), parallel regions (morsels of a source on several threads, the gate that keeps their order, partial aggregations merged in order of first appearance, sorts per thread), tasks and a parallel sort on several threads (`workers.zig`), sort (ties in input order; spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`) and the checks of keys against stored rows, the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) with blocks of a file encoded on several threads and written in order (`writes.zig`), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log, `EXPLAIN`'s plan rows (`explain.zig`) and the counters of `EXPLAIN ANALYZE` (`profile.zig`) (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, streaming loads (Parquet files in `loads/` the log references), checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone, the listener list of `serve` (`listen.zig`), users with their Argon2id hashes and the credential check of sign-in (`users.zig`), the sessions and running statements that `information_schema` lists and `KILL` stops (`activity.zig`), roles, owners, grants and the checks of privileges (`access.zig`), the file-access policy of users who are not admins (`files.zig`), `ALTER TABLE`'s working definition and `SHOW CREATE`'s text (`alter.zig`) (imports: all above)
 src/wire/             # protocols of the server, our own: protobuf and the Flight and Flight SQL messages, HTTP/2 (frames, HPACK with Huffman, connections of both roles, flow control), gRPC (framing, status, trailers), flatbuffers, Arrow IPC (types, schema and batch messages, a reader) (imports: std)
@@ -2558,8 +2558,44 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `defaults` and `keys`; `SHOW CREATE` (`showCreate`) prints
    `alter.createTableText`/`createViewText`.
 
+50. `EXPLAIN` (`query-execution`, change `explain`): `EXPLAIN` is a
+   statement's first word only; `Parser.explain` reads `ANALYZE`, or an
+   option list when the `(` does not start a query (`queryAhead`, or `(`
+   again), then any statement (`ast.Explain`). `runInTransaction` runs
+   `explainStatement`: it binds the inner statement by its kind (a query,
+   `bindInsert`, `bindDelete`, `bindUpdate`, `bindMerge`,
+   `bindCreateTable` with a query, `bindCopy`; anything else is the
+   `binding` error `explainRefused`) and, for a write, makes the
+   `explain.Top` row (`insert`/`upsert`, `delete`, `update`, `merge`,
+   `create table`, `copy`). `exec/explain.zig`'s `build` walks the plan
+   level by level as `runQuery` builds it (limit, sort and `DISTINCT ON`,
+   distinct, the unnest and window stages, the first stage, aggregation,
+   the source; a stage that neither filters nor computes is left out),
+   expressions as their spans (`exprIn`: one without text of its own is
+   `#n`, its input's column name, a constant's value or `(generated)`),
+   names from `bound.TableScan.name`/`names`, `bound.Parquet.names`,
+   `bound.Cte.name`; it predicts a scan's threads from `scan.morsels`/
+   `stored.morsels`. Under `ANALYZE` the session sets
+   `Session.explain_profile` (an `exec.profile.Profile`), which
+   `runInTransaction` puts into `pipeline.Env.profile` and
+   `spill.Spill.written`; a query runs into a counting sink outside the
+   lock, a write through `runInTransaction` with a scratch `Result`.
+   `runQuery`, `runJoin`, `runLateral`, `runSetOperation`,
+   `runRecursive`, the subquery runner and each parallel worker
+   (`workOrFail`) put `profile.Edge`s between operators (`wrap`: none
+   without a profile), counters keyed by (bound object, `Op`); breakers'
+   `finish` and leaf sources time themselves; `Run.region` records threads
+   and morsels on the scan level's counter. `pipeline.run` keeps a copy of
+   the first plan (`Profile.plan`) and its top query's address
+   (`Profile.root`), which the builder maps the copy's top level to.
+
 Pitfalls:
 
+- **A plan on the stack:** callers of `pipeline.run` often hold the
+  `bound.Plan` in a local or a by-value parameter (`changeStatement`'s
+  `DmlPlan`), so anything that keeps the plan past the call keeps a copy
+  of the struct; its parts live in the statement's arena. `EXPLAIN
+  ANALYZE` of a `DELETE` crashed reading a dangling `*const Plan`.
 - **A database's backing allocator and threads:** parallel regions
   allocate from the session's accounting allocator on several threads,
   so the backing allocator must be safe for threads (`std.process.Init.gpa`

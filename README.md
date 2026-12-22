@@ -579,6 +579,29 @@ scratchdb> SELECT table_name, column_name, data_type FROM information_schema.col
 ```
 
 
+`EXPLAIN <statement>` shows how a query or a write would run, one
+operator per row, without running it: sources (`table scan`, `parquet
+scan` with the row groups left after pruning), joins with their keys,
+aggregation, sorts, subqueries, and the threads a scan would use.
+`EXPLAIN ANALYZE` runs the statement (a write writes) and adds the rows
+each operator put out and its own time, then a `total` row with the
+statement's rows, time and the bytes it spilled. `EXPLAIN (ANALYZE,
+TIMING false, FORMAT json)` takes PostgreSQL's options: `TIMING` leaves
+times out, `FORMAT json` returns the tree as one JSON value.
+
+```
+scratchdb> EXPLAIN ANALYZE SELECT id, amount FROM sales.orders WHERE amount > 10 ORDER BY amount DESC LIMIT 1;
++---------------------------------------------------------------------------------------+
+| plan                                                                                  |
++---------------------------------------------------------------------------------------+
+| limit  limit: 1  [rows: 1; time: 0.000 ms]                                            |
+|   sort  keys: amount DESC; top: 1  [rows: 1; time: 0.782 ms]                          |
+|     filter  amount > 10  [rows: 2; time: 0.629 ms]                                    |
+|       table scan  table: sales.orders; columns: id, amount  [rows: 3; time: 0.001 ms] |
+| total  [rows: 1; time: 2.592 ms]                                                      |
++---------------------------------------------------------------------------------------+
+```
+
 A statement can be prepared once and executed many times with different
 values. `PREPARE name AS <statement>` takes parameters `$1`, `$2`, ... or
 `?` (numbered from left to right, never both in one statement) in a

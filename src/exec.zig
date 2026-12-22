@@ -8,7 +8,9 @@
 //! loaded extensions, tables held in memory (versions, segments) or stored
 //! in their data files (with the byte cache of their column chunks), the
 //! catalog of schemas, tables and views, the insert sink, the sink of
-//! `DELETE`, `UPDATE`, upserts and `MERGE`, and the sink of `COPY ... TO` with its CSV, JSON and Parquet rows.
+//! `DELETE`, `UPDATE`, upserts and `MERGE`, the sink of `COPY ... TO` with its CSV, JSON and Parquet rows,
+//! and `EXPLAIN`: a bound plan as operator rows, and the counters of
+//! `EXPLAIN ANALYZE`.
 //! Imports: `types`, `parquet`, `fs`, `plan`, `extension`.
 
 pub const vector = @import("exec/vector.zig");
@@ -39,6 +41,8 @@ pub const cache = @import("exec/cache.zig");
 pub const parallel = @import("exec/parallel.zig");
 pub const workers = @import("exec/workers.zig");
 pub const cancel = @import("exec/cancel.zig");
+pub const profile = @import("exec/profile.zig");
+pub const explain = @import("exec/explain.zig");
 
 test {
     _ = vector;
@@ -69,4 +73,6 @@ test {
     _ = writes;
     _ = workers;
     _ = cancel;
+    _ = profile;
+    _ = explain;
 }

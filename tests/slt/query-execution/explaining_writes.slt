@@ -1,0 +1,73 @@
+# spec: openspec/specs/query-execution/spec.md — Explaining writes
+
+statement ok
+SET threads = 1
+
+statement ok
+CREATE TABLE t (x INTEGER)
+
+# Scenario: Insert
+query T nosort
+EXPLAIN INSERT INTO t VALUES (1), (2)
+----
+insert  table: public.t
+  values  rows: 2
+
+query I
+SELECT count(*) FROM t
+----
+0
+
+# Scenario: Delete
+query T nosort
+EXPLAIN DELETE FROM t WHERE x > 1
+----
+delete  table: public.t
+  project  where: x > 1; columns: position
+    table scan  table: public.t; columns: x; positions
+
+# Scenario: Copy and create table
+query T nosort
+EXPLAIN COPY (SELECT 1 AS a) TO 'missing_dir/out.csv'
+----
+copy  file: missing_dir/out.csv; format: csv
+  project  columns: 1
+    one row
+
+query T nosort
+EXPLAIN CREATE TABLE u AS SELECT 1 AS a
+----
+create table  table: u
+  project  columns: 1
+    one row
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_name = 'u'
+----
+0
+
+# The other writes name their kind and target.
+statement ok
+CREATE TABLE k (id INTEGER PRIMARY KEY, v INTEGER)
+
+query T nosort
+EXPLAIN INSERT INTO k VALUES (1, 1) ON CONFLICT DO NOTHING
+----
+insert  table: public.k; on conflict do nothing
+  values  rows: 1
+
+query T nosort
+EXPLAIN INSERT OR REPLACE INTO k VALUES (1, 1)
+----
+upsert  table: public.k
+  project  columns: position, (generated), (generated)
+    hash join  left; keys: id = id
+      values  rows: 1
+      table scan  table: public.k; columns: id; positions
+
+query T nosort
+EXPLAIN UPDATE k SET v = 2 WHERE id = 1
+----
+update  table: public.k
+  project  where: id = 1; columns: position, id, 2
+    table scan  table: public.k; columns: id; positions

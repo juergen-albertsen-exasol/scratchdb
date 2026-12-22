@@ -81,6 +81,7 @@ const table_mod = @import("table.zig");
 const generate = @import("generate.zig");
 const parallel = @import("parallel.zig");
 const cancel_mod = @import("cancel.zig");
+const profile_mod = @import("profile.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Diagnostic = types.Diagnostic;
@@ -126,6 +127,9 @@ pub const Env = struct {
     /// statement-cancellation), checked between batches; null: never
     /// cancelled.
     cancel: ?*cancel_mod.Cancel = null,
+    /// The counters of `EXPLAIN ANALYZE` (design D3 of explain); null:
+    /// none, and no operator is measured.
+    profile: ?*profile_mod.Profile = null,
 };
 
 pub const default_recursion_limit: u64 = 1_000_000;
@@ -160,6 +164,24 @@ pub const Exec = struct {
         if (x.env.cancel) |c| try c.check(x.d);
     }
 
+    /// The counter of `op` at `at` when profiling (design D3 of explain).
+    pub fn counter(x: *const Exec, at: *const anyopaque, op: profile_mod.Op) error{OutOfMemory}!?*profile_mod.Counter {
+        const p = x.env.profile orelse return null;
+        return try p.counter(at, op);
+    }
+
+    /// A time to measure from: 0 without a profile.
+    pub fn start(x: *const Exec) u64 {
+        const p = x.env.profile orelse return 0;
+        return p.now();
+    }
+
+    /// Adds the time since `t` to `c` when profiling.
+    pub fn since(x: *const Exec, c: ?*profile_mod.Counter, t: u64) void {
+        const p = x.env.profile orelse return;
+        p.since(c, t);
+    }
+
     /// The statement's zone and the zones to look names up in.
     pub fn tz(x: *const Exec) types.timezone.Context {
         return .{ .zone = x.env.time_zone, .zones = x.env.zones };
@@ -173,6 +195,13 @@ pub fn run(gpa: std.mem.Allocator, env: Env, plan: *const bound.Plan, d: *Diagno
     defer runner.deinit();
     const x: Exec = .{ .gpa = gpa, .env = env, .text = plan.text, .d = d, .runner = &runner };
     runner.exec = &x;
+    // The statement's plan is the first one run (design D5 of explain).
+    if (env.profile) |p| {
+        if (p.plan == null) {
+            p.plan = plan.*;
+            p.root = &plan.query;
+        }
+    }
     if (env.cancel == null) return runQuery(&x, &plan.query, sink);
     var checked: Checked = .{ .x = &x, .downstream = sink };
     return runQuery(&x, &plan.query, checked.asSink());
@@ -202,18 +231,49 @@ const Checked = struct {
     }
 };
 
-/// Runs one query of the statement (also a subquery's or a CTE's).
+/// Runs one query of the statement (also a subquery's or a CTE's). With
+/// `Env.profile`, every connection between its operators goes through a
+/// `profile.Edge` (design D3 of explain).
 pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!void {
     const gpa = x.gpa;
+    const pr = x.env.profile;
     const limit = try countValue(x, q.limit, "LIMIT");
     const offset = (try countValue(x, q.offset, "OFFSET")) orelse 0;
 
-    var limit_stage: Limit = .{ .arena = .init(gpa), .key_arena = .init(gpa), .downstream = downstream, .limit = limit, .offset = offset, .groups = q.limit_groups };
+    // The edges between the operators (unused without a profile).
+    var e_limit: profile_mod.Edge = undefined;
+    var e_don: profile_mod.Edge = undefined;
+    var e_sort: profile_mod.Edge = undefined;
+    var e_distinct: profile_mod.Edge = undefined;
+    var e_final: profile_mod.Edge = undefined;
+    var e_expand: profile_mod.Edge = undefined;
+    var e_post: profile_mod.Edge = undefined;
+    var e_window: profile_mod.Edge = undefined;
+    var e_stage: profile_mod.Edge = undefined;
+    var e_source: profile_mod.Edge = undefined;
+    var e_cte: profile_mod.Edge = undefined;
+    var e_top_down: profile_mod.Edge = undefined;
+    var e_top_stage: profile_mod.Edge = undefined;
+    var e_top_aggregate: profile_mod.Edge = undefined;
+    const has_limit = limit != null or offset > 0;
+    const c_limit = if (has_limit) try x.counter(q, .limit) else null;
+    const c_don = if (q.distinct_on.len > 0) try x.counter(q, .distinct_on) else null;
+    const c_sort = if (q.order.len > 0) try x.counter(q, .sort) else null;
+    const c_distinct = if (q.distinct) try x.counter(q, .distinct) else null;
+    const c_final = if (q.unnest != null) try x.counter(q, .final) else null;
+    const c_expand = if (q.unnest != null) try x.counter(q, .expand) else null;
+    const c_post = if (q.window != null) try x.counter(q, .post) else null;
+    const c_window = if (q.window != null) try x.counter(q, .window) else null;
+    const c_stage = try x.counter(q, .stage);
+    const c_aggregate = if (q.aggregation != null) try x.counter(q, .aggregate) else null;
+
+    var limit_stage: Limit = .{ .arena = .init(gpa), .key_arena = .init(gpa), .downstream = profile_mod.wrap(pr, &e_limit, c_limit, null, downstream), .limit = limit, .offset = offset, .groups = q.limit_groups };
     defer {
         limit_stage.arena.deinit();
         limit_stage.key_arena.deinit();
     }
-    const tail = if (limit != null or offset > 0) limit_stage.asSink() else downstream;
+    const tail = if (has_limit) limit_stage.asSink() else downstream;
+    const tail_c = if (has_limit) c_limit else null;
 
     const projected = try gpa.alloc(types.SqlType, q.projections.len);
     defer gpa.free(projected);
@@ -228,14 +288,17 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     defer gpa.free(on_types);
     for (on_types, q.distinct_on) |*t, k| t.* = projected[k];
     var after_sort = tail;
+    var after_sort_c = tail_c;
     if (q.distinct_on.len > 0 and q.order.len > 0) {
-        distinct_on = .initOn(gpa, on_types, q.distinct_on, q.columns.len, tail);
+        distinct_on = .initOn(gpa, on_types, q.distinct_on, q.columns.len, profile_mod.wrap(pr, &e_don, c_don, tail_c, tail));
         after_sort = distinct_on.?.sink();
+        after_sort_c = c_don;
     }
 
     var sort: ?sort_mod.Sort = null;
     defer if (sort) |*so| so.deinit();
     var head = after_sort;
+    var head_c = after_sort_c;
     if (q.order.len > 0) {
         // Top-N keeps limit + offset rows; without a limit, every row.
         // With a limit per group (design D8 of zig-correlated-subqueries)
@@ -246,21 +309,25 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
         if (x.env.spill) |sp| sort.?.spilling = .{ .io = x.env.io, .spill = sp, .d = x.d, .budget = x.env.spill_budget };
         if (x.env.threads > 1) sort.?.workers = parallel.workersOf(x);
         head = sort.?.sink();
+        head_c = c_sort;
     } else if (q.distinct_on.len > 0) {
         // Without ORDER BY the order of the groups is free, so it spills
         // (design D4 of aggregation-spills).
-        distinct_on = .initOn(gpa, on_types, q.distinct_on, q.columns.len, tail);
+        distinct_on = .initOn(gpa, on_types, q.distinct_on, q.columns.len, profile_mod.wrap(pr, &e_don, c_don, tail_c, tail));
         distinct_on.?.spilling = x.spilling();
         head = distinct_on.?.sink();
+        head_c = c_don;
     }
+    const sort_out = profile_mod.wrap(pr, &e_sort, c_sort, after_sort_c, after_sort);
     var distinct: ?distinct_mod.Distinct = null;
     defer if (distinct) |*di| di.deinit();
     if (q.distinct) {
         // Only the output columns decide; hidden sort keys travel along
         // (design D6 of set-operations).
-        distinct = .init(gpa, projected[0..q.columns.len], head);
+        distinct = .init(gpa, projected[0..q.columns.len], profile_mod.wrap(pr, &e_distinct, c_distinct, head_c, head));
         distinct.?.spilling = x.spilling();
         head = distinct.?.sink();
+        head_c = c_distinct;
     }
 
     // Without grouping: filter and projection. With grouping: the filter
@@ -271,21 +338,23 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
     // Select-list unnest (design D3 of unnest-and-series): the level
     // projects the expansion's inputs, the expansion repeats the rows, and
     // the projections run over its row.
-    var final: Stage = .{ .arena = .init(gpa), .filter = null, .projections = q.projections, .x = x, .downstream = head };
+    var final: Stage = .{ .arena = .init(gpa), .filter = null, .projections = q.projections, .x = x, .downstream = profile_mod.wrap(pr, &e_final, c_final, head_c, head) };
     defer final.arena.deinit();
     var expand: ?generate.Expand = null;
     defer if (expand) |*ex| ex.deinit();
     var level_projections = q.projections;
     var projected_head = head;
+    var projected_c = head_c;
     const expanded = try gpa.alloc(types.SqlType, if (q.unnest) |u| u.inputs.len else 0);
     defer gpa.free(expanded);
     if (q.unnest) |u| {
         for (expanded, u.inputs, 0..) |*t, e, i| t.* = if (i < u.lists and e.type == .list) e.type.list.* else e.type;
-        expand = .init(gpa, expanded, u.lists, final.asSink());
+        expand = .init(gpa, expanded, u.lists, profile_mod.wrap(pr, &e_expand, c_expand, c_final, final.asSink()));
         level_projections = u.inputs;
         projected_head = expand.?.sink();
+        projected_c = c_expand;
     }
-    var post: Stage = .{ .arena = .init(gpa), .filter = q.qualify, .projections = level_projections, .x = x, .downstream = projected_head };
+    var post: Stage = .{ .arena = .init(gpa), .filter = q.qualify, .projections = level_projections, .x = x, .downstream = profile_mod.wrap(pr, &e_post, c_post, projected_c, projected_head) };
     defer post.arena.deinit();
     var window: ?window_mod.Window = null;
     defer if (window) |*wi| wi.deinit();
@@ -294,28 +363,40 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
         window.?.spilling = x.spilling();
         if (x.env.threads > 1) window.?.workers = parallel.workersOf(x);
     }
+    const stage_down = if (window) |*wi| wi.sink() else projected_head;
+    const stage_down_c = if (window != null) c_window else projected_c;
     var stage: Stage = .{
         .arena = .init(gpa),
         .filter = if (q.aggregation != null) q.having else q.filter,
         .projections = if (q.window) |w| w.inputs else level_projections,
         .x = x,
-        .downstream = if (window) |*wi| wi.sink() else projected_head,
+        .downstream = profile_mod.wrap(pr, &e_stage, c_stage, stage_down_c, stage_down),
     };
     defer stage.arena.deinit();
     var aggregate: ?aggregate_mod.Aggregate = null;
     defer if (aggregate) |*ag| ag.deinit();
     var sink = stage.asSink();
+    var sink_c = c_stage;
     if (q.aggregation) |g| {
         aggregate = try aggregate_mod.Aggregate.init(gpa, g, q.filter, x.text, x.d, x.runner.access());
         aggregate.?.tz = x.tz();
         aggregate.?.spilling = x.spilling();
         sink = aggregate.?.sink();
+        sink_c = c_aggregate;
     }
     // A source that threads can read runs as a parallel region (design
     // D4 of parallel-scans); otherwise on this thread. When the stage
     // feeds the level's DISTINCT, threads drop repeats first (design D1 of
     // parallel-distinct).
     var top: parallel.Top = .{ .stage = &stage, .aggregate = if (aggregate) |*ag| ag else null };
+    if (pr != null) {
+        // The region's threads count the stage's rows themselves; what
+        // reaches the level's operators is their input (design D3 of
+        // explain).
+        top.downstream = profile_mod.wrap(pr, &e_top_down, null, stage_down_c, stage_down);
+        top.stage_entry = profile_mod.wrap(pr, &e_top_stage, null, c_stage, stage.asSink());
+        if (aggregate) |*ag| top.aggregate_entry = profile_mod.wrap(pr, &e_top_aggregate, null, c_aggregate, ag.sink());
+    }
     if (q.aggregation == null and q.window == null and q.unnest == null) {
         // The stage feeds the sort: threads sort their rows themselves
         // (design D3 of parallel-sort-and-window).
@@ -328,46 +409,81 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
             top.distinct = .{ .key_types = on_types, .key_columns = q.distinct_on };
         }
     }
-    if (!try parallel.tryRun(x, q, top)) switch (q.source) {
-        .one_row => {
-            const batch: Batch = .{ .len = 1, .columns = &.{} };
-            _ = try sink.send(&batch);
-        },
-        .values => |rows| try pushValues(x, rows, q.source_types, sink),
-        .query => |inner| try runQuery(x, inner, sink),
-        .parquet => |p| try scan.push(gpa, .{ .io = x.env.io }, p, q.source_types, q.filter, x.tz(), x.env.brotli, x.d, sink),
-        .table => |table_scan| {
-            // Each held segment as a batch over its own vectors (design D3
-            // of in-memory-tables): operators never write into input
-            // batches. Stored rows are read from their files (design D3 of
-            // tables-from-files); with positions (DML), nothing is pruned.
-            const version: *const table_mod.Version = @ptrCast(@alignCast(table_scan.version));
-            try stored.push(gpa, version, .{ .read = table_scan.read, .filter = q.filter, .positions = table_scan.positions, .tz = x.tz(), .cache = x.env.cache }, x.d, sink);
-        },
-        .join => |j| try runJoin(x, j, sink),
-        .domain => |slot| _ = try sink.send(try x.runner.domain(slot)),
-        .cte => |c| if (c.materialize) {
-            for (try x.runner.cteRows(c)) |*batch| {
-                if (try sink.send(batch) == .stop) break;
-            }
-        } else try runQuery(x, c.query, sink),
-        .set_operation => |so| try runSetOperation(x, q, so, top, sink),
-        .recursive => |r| try runRecursive(x, r, sink),
-        .working => |slot| for (try x.runner.workingRows(slot)) |*batch| {
-            if (try sink.send(batch) == .stop) break;
-        },
-        .generate => |g| {
-            const ctx = x.context(gpa);
-            const domain = if (g.domain) |slot| try x.runner.domain(slot) else null;
-            try generate.push(gpa, &ctx, g, domain, q.source_types, sink);
-        },
+    // The source's counter: a leaf source's own, a CTE's (design D3 of
+    // explain); a source that is a query of its own has its operators'.
+    const source_c: ?*profile_mod.Counter = switch (q.source) {
+        .one_row, .values, .parquet, .table, .domain, .working, .generate => try x.counter(q, .scan),
+        .cte => |c| try x.counter(c, .cte),
+        .query, .join, .set_operation, .recursive => null,
     };
-    if (aggregate) |*ag| try ag.finish(stage.asSink());
-    if (window) |*wi| try wi.finish(post.asSink());
+    const source_sink = profile_mod.wrap(pr, &e_source, source_c, sink_c, sink);
+    const leaf_start = x.start();
+    if (!try parallel.tryRun(x, q, top)) {
+        switch (q.source) {
+            .one_row => {
+                const batch: Batch = .{ .len = 1, .columns = &.{} };
+                _ = try source_sink.send(&batch);
+            },
+            .values => |rows| try pushValues(x, rows, q.source_types, source_sink),
+            .query => |inner| try runQuery(x, inner, source_sink),
+            .parquet => |p| try scan.push(gpa, .{ .io = x.env.io }, p, q.source_types, q.filter, x.tz(), x.env.brotli, x.d, source_sink),
+            .table => |table_scan| {
+                // Each held segment as a batch over its own vectors (design D3
+                // of in-memory-tables): operators never write into input
+                // batches. Stored rows are read from their files (design D3 of
+                // tables-from-files); with positions (DML), nothing is pruned.
+                const version: *const table_mod.Version = @ptrCast(@alignCast(table_scan.version));
+                try stored.push(gpa, version, .{ .read = table_scan.read, .filter = q.filter, .positions = table_scan.positions, .tz = x.tz(), .cache = x.env.cache }, x.d, source_sink);
+            },
+            .join => |j| try runJoin(x, j, source_sink),
+            .domain => |slot| _ = try source_sink.send(try x.runner.domain(slot)),
+            .cte => |c| if (c.materialize) {
+                for (try x.runner.cteRows(c)) |*batch| {
+                    if (try source_sink.send(batch) == .stop) break;
+                }
+            } else try runQuery(x, c.query, profile_mod.wrap(pr, &e_cte, null, source_c, source_sink)),
+            .set_operation => |so| try runSetOperation(x, q, so, top, source_sink),
+            .recursive => |r| try runRecursive(x, r, source_sink),
+            .working => |slot| for (try x.runner.workingRows(slot)) |*batch| {
+                if (try source_sink.send(batch) == .stop) break;
+            },
+            .generate => |g| {
+                const ctx = x.context(gpa);
+                const domain = if (g.domain) |slot| try x.runner.domain(slot) else null;
+                try generate.push(gpa, &ctx, g, domain, q.source_types, source_sink);
+            },
+        }
+        // A leaf source's own time is the whole push minus what it pushed
+        // into (the edge counted that); an inlined CTE's is its edges'.
+        if (q.source != .cte or q.source.cte.materialize) x.since(source_c, leaf_start);
+    }
+    if (aggregate) |*ag| {
+        var e_aggregate_out: profile_mod.Edge = undefined;
+        const t = x.start();
+        try ag.finish(profile_mod.wrap(pr, &e_aggregate_out, c_aggregate, c_stage, stage.asSink()));
+        x.since(c_aggregate, t);
+    }
+    if (window) |*wi| {
+        const t = x.start();
+        try wi.finish(profile_mod.wrap(pr, &e_window, c_window, c_post, post.asSink()));
+        x.since(c_window, t);
+    }
     // Spilled rows of DISTINCT come after everything above has ended.
-    if (distinct) |*di| try di.finish();
-    if (q.order.len == 0) if (distinct_on) |*di| try di.finish();
-    if (sort) |*so| try so.finish(after_sort);
+    if (distinct) |*di| {
+        const t = x.start();
+        try di.finish();
+        x.since(c_distinct, t);
+    }
+    if (q.order.len == 0) if (distinct_on) |*di| {
+        const t = x.start();
+        try di.finish();
+        x.since(c_don, t);
+    };
+    if (sort) |*so| {
+        const t = x.start();
+        try so.finish(sort_out);
+        x.since(c_sort, t);
+    }
 }
 
 /// Runs a set operation (design D7 of set-operations), the source of
@@ -378,28 +494,37 @@ pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!v
 /// regions that end in `q`'s first stage (`top`), the probe of
 /// `INTERSECT` and `EXCEPT` without `ALL` on every thread (design D2, D3
 /// of parallel-distinct).
-fn runSetOperation(x: *const Exec, q: *const bound.Query, so: *const bound.SetOperation, top: parallel.Top, sink: Sink) Error!void {
+fn runSetOperation(x: *const Exec, q: *const bound.Query, so: *const bound.SetOperation, top: parallel.Top, sink_in: Sink) Error!void {
+    const pr = x.env.profile;
+    const c_setop = try x.counter(so, .setop);
+    var e_out: profile_mod.Edge = undefined;
+    var e_left: profile_mod.Edge = undefined;
+    var e_right: profile_mod.Edge = undefined;
+    const sink = profile_mod.wrap(pr, &e_out, c_setop, null, sink_in);
     if (so.op == .@"union") {
         var watch: StopWatch = .{ .downstream = sink };
         if (try parallel.tryRunOperand(x, q, so.left, null, top)) |stopped| {
             if (stopped) return;
         } else {
-            try runQuery(x, so.left, watch.asSink());
+            try runQuery(x, so.left, profile_mod.wrap(pr, &e_left, null, c_setop, watch.asSink()));
             if (watch.stopped) return;
         }
-        if (try parallel.tryRunOperand(x, q, so.right, null, top) == null) try runQuery(x, so.right, watch.asSink());
+        if (try parallel.tryRunOperand(x, q, so.right, null, top) == null) try runQuery(x, so.right, profile_mod.wrap(pr, &e_right, null, c_setop, watch.asSink()));
         return;
     }
     var op = setop_mod.SetOp.init(x.gpa, q.source_types, so.op, so.all, sink);
     defer op.deinit();
     op.spilling = x.spilling();
+    op.counter = c_setop;
     try parallel.buildSetOp(x, so.right, &op);
     if (!op.probeNeeded()) return;
     if (!so.all and !op.frozen) {
         if (try parallel.tryRunOperand(x, q, so.left, &op, top) != null) return;
     }
-    try runQuery(x, so.left, op.probeSink());
+    try runQuery(x, so.left, profile_mod.wrap(pr, &e_left, null, c_setop, op.probeSink()));
+    const t = x.start();
     try op.finish();
+    x.since(c_setop, t);
 }
 
 /// Runs a recursive CTE (design D5 of recursive-ctes): the starting part
@@ -408,7 +533,12 @@ fn runSetOperation(x: *const Exec, q: *const bound.Query, so: *const bound.SetOp
 /// the push that made it, so an inlined CTE stops when its reader says
 /// `stop`. With `UNION`, one `Distinct` over all runs passes on only rows
 /// not seen before.
-fn runRecursive(x: *const Exec, r: *const bound.Recursive, sink: Sink) Error!void {
+fn runRecursive(x: *const Exec, r: *const bound.Recursive, sink_in: Sink) Error!void {
+    const pr = x.env.profile;
+    const c_rec = try x.counter(r, .recursive);
+    var e_out: profile_mod.Edge = undefined;
+    var e_in: profile_mod.Edge = undefined;
+    const sink = profile_mod.wrap(pr, &e_out, c_rec, null, sink_in);
     const column_types = try x.gpa.alloc(types.SqlType, r.anchor.columns.len);
     defer x.gpa.free(column_types);
     for (column_types, r.anchor.columns) |*t, c| t.* = c.type;
@@ -421,6 +551,7 @@ fn runRecursive(x: *const Exec, r: *const bound.Recursive, sink: Sink) Error!voi
         distinct = .init(x.gpa, column_types, head);
         head = distinct.?.sink();
     }
+    head = profile_mod.wrap(pr, &e_in, null, c_rec, head);
     // An outer run of the same CTE (a recursive CTE inside its own
     // recursive part's subtree runs again per outer run) gets its working
     // table back.
@@ -514,8 +645,14 @@ const StopWatch = struct {
 /// Runs a join source (design D5 of zig-joins): the right input into the
 /// join's build side, then the left input through its probe side into
 /// `sink`, then the unmatched build rows of right and full joins.
-fn runJoin(x: *const Exec, j: *const bound.Join, sink: Sink) Error!void {
-    if (j.lateral) |slot| return runLateral(x, j, slot, sink);
+fn runJoin(x: *const Exec, j: *const bound.Join, sink_in: Sink) Error!void {
+    const pr = x.env.profile;
+    const c_join = try x.counter(j, .join);
+    var e_out: profile_mod.Edge = undefined;
+    var e_build: profile_mod.Edge = undefined;
+    var e_probe: profile_mod.Edge = undefined;
+    const sink = profile_mod.wrap(pr, &e_out, c_join, null, sink_in);
+    if (j.lateral) |slot| return runLateral(x, j, slot, sink, c_join);
     // A kept build side is filled by the first run only (design D8 of
     // zig-correlated-subqueries).
     const kept = if (j.keep_build) |slot| try x.runner.keptBuild(slot, j) else null;
@@ -529,29 +666,32 @@ fn runJoin(x: *const Exec, j: *const bound.Join, sink: Sink) Error!void {
     if (!op.buildReady()) {
         // An own build side may be built by several threads (design D3
         // of parallel-joins).
-        if (kept == null) try parallel.buildJoin(x, j, &op) else try runQuery(x, j.right, op.buildSink());
+        if (kept == null) try parallel.buildJoin(x, j, &op, c_join) else try runQuery(x, j.right, profile_mod.wrap(pr, &e_build, null, c_join, op.buildSink()));
         if (kept != null) {
             op.buildDone();
             x.runner.kept_fills += 1;
         }
     }
     try op.startProbe();
-    if (op.probeNeeded()) try runQuery(x, j.left, op.probeSink());
+    if (op.probeNeeded()) try runQuery(x, j.left, profile_mod.wrap(pr, &e_probe, null, c_join, op.probeSink()));
+    const t = x.start();
     try op.finish();
+    x.since(c_join, t);
 }
 
 /// A LATERAL join (design D7 of zig-correlated-subqueries): per batch of
 /// the left input, its distinct parameter tuples (the first `null_safe`
 /// left keys) become the domain of the decorrelated right input, which
 /// runs into a fresh build side; then the batch is probed.
-fn runLateral(x: *const Exec, j: *const bound.Join, slot: u32, sink: Sink) Error!void {
+fn runLateral(x: *const Exec, j: *const bound.Join, slot: u32, sink: Sink, c_join: ?*profile_mod.Counter) Error!void {
     var op = try join_mod.Join.init(x.gpa, j, x.text, x.d, x.runner.access(), sink, null);
     op.tz = x.tz();
     op.cancel = x.env.cancel;
     defer op.deinit();
-    var dep: Dependent = .{ .x = x, .j = j, .slot = slot, .op = &op, .arena = .init(x.gpa) };
+    var dep: Dependent = .{ .x = x, .j = j, .slot = slot, .op = &op, .arena = .init(x.gpa), .counter = c_join };
     defer dep.arena.deinit();
-    try runQuery(x, j.left, dep.asSink());
+    var e_probe: profile_mod.Edge = undefined;
+    try runQuery(x, j.left, profile_mod.wrap(x.env.profile, &e_probe, null, c_join, dep.asSink()));
 }
 
 const Dependent = struct {
@@ -561,6 +701,7 @@ const Dependent = struct {
     op: *join_mod.Join,
     /// Per batch: the parameters and the domain.
     arena: std.heap.ArenaAllocator,
+    counter: ?*profile_mod.Counter = null,
 
     fn asSink(dep: *Dependent) Sink {
         return .{ .ctx = dep, .push = push };
@@ -596,7 +737,11 @@ const Dependent = struct {
         dep.op.b.reset();
         try x.runner.setDomain(dep.slot, .{ .len = fresh, .columns = columns });
         defer x.runner.domains[dep.slot] = null;
+        // The right input runs inside the join's push: its time is its
+        // operators', not the join's own (design D3 of explain).
+        const t = x.start();
         try runQuery(x, dep.j.right, dep.op.buildSink());
+        if (dep.counter) |c| _ = c.down_ns.fetchAdd(x.start() -| t, .monotonic);
         try dep.op.startProbe();
         return dep.op.probeSink().send(batch);
     }

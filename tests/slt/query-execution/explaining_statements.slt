@@ -1,0 +1,65 @@
+# spec: openspec/specs/query-execution/spec.md — Explaining statements
+
+statement ok
+SET threads = 1
+
+statement ok
+CREATE TABLE t (g INTEGER, x INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1, 10), (1, 20), (2, 5), (3, -1)
+
+# Scenario: A query's plan
+query T nosort
+EXPLAIN SELECT g, sum(x) AS s FROM t WHERE x > 0 GROUP BY g ORDER BY s DESC LIMIT 2
+----
+limit  limit: 2
+  sort  keys: s DESC; top: 2
+    aggregate  keys: g; aggregates: sum(x); where: x > 0
+      table scan  table: public.t; columns: g, x
+
+# Scenario: Nothing runs
+query T nosort
+EXPLAIN SELECT 1 / 0
+----
+project  columns: 1 / 0
+  one row
+
+# Scenario: Errors of the statement are EXPLAIN's
+statement error Error \[binding\]: .*missing_table
+EXPLAIN SELECT * FROM missing_table
+
+# Scenario: Statements without a plan
+statement error Error \[binding\]: EXPLAIN
+EXPLAIN SET threads = 2
+
+statement error Error \[binding\]: EXPLAIN
+EXPLAIN CREATE TABLE u (a INTEGER)
+
+statement error Error \[binding\]: EXPLAIN
+EXPLAIN DROP TABLE t
+
+statement error Error \[binding\]: EXPLAIN
+EXPLAIN EXPLAIN SELECT 1
+
+query TT
+SHOW threads
+----
+threads 1
+
+query I
+SELECT count(*) FROM t
+----
+4
+
+# Scenario: Nothing to explain
+statement error Error \[syntax\]:
+EXPLAIN
+
+# Scenario: Privileges of the statement
+statement ok
+CREATE USER alice PASSWORD 'pw'
+
+session @alice
+statement error Error \[permission\]: permission denied for table "t"
+EXPLAIN SELECT * FROM t

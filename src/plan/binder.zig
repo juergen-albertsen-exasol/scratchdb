@@ -619,7 +619,7 @@ pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast
             // schemas-and-views).
             break :blk .{ .query = top, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = b.text };
         },
-        .load, .checkpoint, .attach, .detach, .set, .show, .show_list, .describe, .reset, .create_table, .insert, .delete, .update, .merge, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction, .copy, .prepare, .execute, .deallocate, .create_user, .alter_user, .drop_user, .create_role, .drop_role, .grant, .show_grants, .kill, .alter_table, .show_create => d.fail(.internal, "not a query", .{}),
+        .load, .checkpoint, .attach, .detach, .set, .show, .show_list, .describe, .reset, .create_table, .insert, .delete, .update, .merge, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction, .copy, .prepare, .execute, .deallocate, .create_user, .alter_user, .drop_user, .create_role, .drop_role, .grant, .show_grants, .kill, .alter_table, .show_create, .explain => d.fail(.internal, "not a query", .{}),
     };
 }
 
@@ -2491,7 +2491,7 @@ const Binder = struct {
             inner.* = try b.query(c.query.*);
             const columns = try b.cteColumns(c, inner.columns);
             const cte = try b.arena.create(bound.Cte);
-            cte.* = .{ .query = inner, .slot = b.cte_slots, .materialize = false };
+            cte.* = .{ .query = inner, .slot = b.cte_slots, .materialize = false, .name = c.name.value };
             b.cte_slots += 1;
             try b.ctes.append(b.arena, .{ .name = c.name.value, .columns = columns, .cte = cte, .hint = c.materialized, .depth = b.frames.items.len });
         }
@@ -2521,7 +2521,7 @@ const Binder = struct {
     /// is an ordinary `UNION`.
     fn recursiveCte(b: *Binder, c: ast.Cte) Error!void {
         const cte = try b.arena.create(bound.Cte);
-        cte.* = .{ .query = undefined, .slot = b.cte_slots, .materialize = false };
+        cte.* = .{ .query = undefined, .slot = b.cte_slots, .materialize = false, .name = c.name.value };
         b.cte_slots += 1;
         const index = b.ctes.items.len;
         const q = c.query;
@@ -2671,7 +2671,7 @@ const Binder = struct {
             m.* = idx;
         }
         const copy = try b.arena.create(bound.Cte);
-        copy.* = .{ .query = try decorrelate.remap(b.arena, entry.cte.query, map), .slot = entry.cte.slot, .materialize = false };
+        copy.* = .{ .query = try decorrelate.remap(b.arena, entry.cte.query, map), .slot = entry.cte.slot, .materialize = false, .name = entry.cte.name };
         return copy;
     }
 
@@ -3592,7 +3592,14 @@ const Binder = struct {
                             for (info.keys) |k| for (k.columns) |c| {
                                 if (k.primary) key_marks[c] = .primary else if (key_marks[c] == .none) key_marks[c] = .unique;
                             };
-                            source = .{ .table = .{ .version = info.version, .positions = b.positions_target, .not_null = not_null, .defaults = info.defaults, .keys = key_marks } };
+                            const column_names = try b.arena.alloc([]const u8, info.columns.len);
+                            for (column_names, info.columns) |*o, c| o.* = c.name;
+                            // Shown by EXPLAIN (design D2 of explain).
+                            const display = if (std.ascii.eqlIgnoreCase(info.catalog, main_catalog))
+                                try std.fmt.allocPrint(b.arena, "{s}.{s}", .{ info.schema, info.name })
+                            else
+                                try std.fmt.allocPrint(b.arena, "{s}.{s}.{s}", .{ info.catalog, info.schema, info.name });
+                            source = .{ .table = .{ .version = info.version, .positions = b.positions_target, .not_null = not_null, .defaults = info.defaults, .keys = key_marks, .name = display, .names = column_names } };
                             for (info.columns) |c| {
                                 try names.append(b.arena, c.name);
                                 try column_types.append(b.arena, c.type);
@@ -3795,6 +3802,9 @@ const Binder = struct {
             },
         }
         if (source == .parquet) {
+            const column_names = try b.arena.alloc([]const u8, b.table_columns.items.len);
+            for (column_names, b.table_columns.items) |*o, c| o.* = c.name;
+            source.parquet.names = column_names;
             for (b.table_columns.items, 0..) |c, i| {
                 try names.append(b.arena, c.name);
                 try column_types.append(b.arena, c.type);

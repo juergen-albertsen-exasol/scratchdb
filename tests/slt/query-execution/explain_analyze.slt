@@ -1,0 +1,78 @@
+# spec: openspec/specs/query-execution/spec.md — Explain analyze
+# (Times and spilled bytes: Zig tests in src/session/session.zig.)
+
+statement ok
+SET threads = 1
+
+# Scenario: Rows per operator
+query T nosort
+EXPLAIN (ANALYZE, TIMING false) SELECT n FROM 'testdata/pruning.parquet' WHERE n < 500
+----
+project  where: n < 500; columns: n  [rows: 500]
+  parquet scan  file: testdata/pruning.parquet; row groups: 1 of 2; columns: n  [rows: 1000]
+total  [rows: 500]
+
+# Scenario: Never executed
+statement ok
+CREATE TABLE t (x INTEGER)
+
+query T nosort
+EXPLAIN (ANALYZE, TIMING false) SELECT x FROM t WHERE x > (SELECT avg(x) FROM t)
+----
+filter  x > (SELECT avg(x) FROM t)  [rows: 0]
+  table scan  table: public.t; columns: x  [rows: 0]
+subquery  scalar; sql: (SELECT avg(x) FROM t)  [never executed]
+  aggregate  aggregates: avg(x)  [never executed]
+    table scan  table: public.t; columns: x  [never executed]
+total  [rows: 0]
+
+# Scenario: A write is performed
+query T nosort
+EXPLAIN (ANALYZE, TIMING false) INSERT INTO t VALUES (1), (2)
+----
+insert  table: public.t  [rows: 2]
+  values  rows: 2  [rows: 2]
+total  [rows: 2]
+
+query I
+SELECT count(*) FROM t
+----
+2
+
+# Scenario: Inside a transaction
+statement ok
+INSERT INTO t VALUES (3)
+
+statement ok
+BEGIN
+
+query T nosort
+EXPLAIN (ANALYZE, TIMING false) DELETE FROM t WHERE x > 1
+----
+delete  table: public.t  [rows: 2]
+  project  where: x > 1; columns: position  [rows: 2]
+    table scan  table: public.t; columns: x; positions  [rows: 3]
+total  [rows: 2]
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM t
+----
+3
+
+# Scenario: A failing statement
+statement error Error \[execution\]: .*zero
+EXPLAIN ANALYZE SELECT 1 / x FROM (VALUES (0)) AS v(x)
+
+# Scenario: Threads as run
+statement ok
+SET threads = 4
+
+query T nosort
+EXPLAIN (ANALYZE, TIMING false) SELECT count(*) FROM 'testdata/many_rows.parquet'
+----
+aggregate  aggregates: count(*)  [rows: 1]
+  parquet scan  file: testdata/many_rows.parquet; row groups: 2 of 2; columns: none; threads: 2; morsels: 2  [rows: 5000]
+total  [rows: 1]

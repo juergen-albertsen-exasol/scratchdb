@@ -378,6 +378,8 @@ pub const Cte = struct {
     /// Run once and keep the rows for every reference; otherwise every
     /// reference runs the query.
     materialize: bool,
+    /// Its name (EXPLAIN, design D2 of explain).
+    name: []const u8 = "",
 };
 
 /// An aggregate function (design D1 of zig-aggregation).
@@ -630,6 +632,11 @@ pub const TableScan = struct {
     defaults: []const ?[]const u8 = &.{},
     /// Per table column: whether a key holds it (`DESCRIBE`).
     keys: []const KeyMark = &.{},
+    /// The table's name as EXPLAIN shows it (`schema.name`, with the
+    /// catalog outside the main one) and its columns' names (design D2 of
+    /// explain).
+    name: []const u8 = "",
+    names: []const []const u8 = &.{},
 };
 
 /// `PRI` for a column of the primary key, else `UNI` for a column of a
@@ -795,6 +802,8 @@ pub const Parquet = struct {
     /// The source column that is the virtual `filename` column, if any
     /// (naming only: its values are in each file's `columns`).
     filename: ?u32,
+    /// Per source column: its name (EXPLAIN, design D2 of explain).
+    names: []const []const u8 = &.{},
 };
 
 /// Where a source column's values come from in one file.

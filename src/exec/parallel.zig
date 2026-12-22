@@ -53,6 +53,7 @@ const sort_mod = @import("sort.zig");
 const spill = @import("spill.zig");
 const workers = @import("workers.zig");
 const subquery = @import("subquery.zig");
+const profile = @import("profile.zig");
 const Batch = vector.Batch;
 const Sink = vector.Sink;
 const Flow = vector.Flow;
@@ -212,6 +213,16 @@ pub const Top = struct {
     /// The stage's downstream is the level's sort: threads sort their
     /// rows themselves (design D3 of parallel-sort-and-window).
     sort: ?*Sort = null,
+    /// With `EXPLAIN ANALYZE` (design D3 of explain): the stage's
+    /// downstream, the stage and the aggregation behind edges that count
+    /// only their input (the threads' own edges count the stage's rows).
+    downstream: ?Sink = null,
+    stage_entry: ?Sink = null,
+    aggregate_entry: ?Sink = null,
+
+    fn stageDownstream(t: Top) Sink {
+        return t.downstream orelse t.stage.downstream;
+    }
 };
 
 /// What the threads do at the end of the chain.
@@ -308,15 +319,15 @@ pub fn tryRun(x: *const Exec, q: *const bound.Query, top: Top) Error!bool {
     var sink: Sink = undefined;
     if (top.aggregate) |ag| {
         if (aggregationSafe(ag.aggregation, q.filter)) mode = .partial;
-        sink = ag.sink();
+        sink = top.aggregate_entry orelse ag.sink();
     } else if (top.sort != null and safeOpt(top.stage.filter) and safeAll(top.stage.projections)) {
         mode = .{ .sort = .{ .sort = top.sort.?, .filter = top.stage.filter, .projections = top.stage.projections } };
         sink = nowhere();
     } else if (safeOpt(top.stage.filter) and safeAll(top.stage.projections)) {
         mode = .{ .stage = .{ .filter = top.stage.filter, .projections = top.stage.projections, .distinct = top.distinct } };
-        sink = top.stage.downstream;
+        sink = top.stageDownstream();
     } else {
-        sink = top.stage.asSink();
+        sink = top.stage_entry orelse top.stage.asSink();
     }
     return try runChain(x, a, q, chain, mode, sink, top.aggregate, chain.hasJoins()) != .declined;
 }
@@ -338,7 +349,7 @@ pub fn tryRunOperand(x: *const Exec, q: *const bound.Query, operand: *const boun
     if (probe) |op| try steps.append(a, .{ .setop = op });
     const chain: Chain = .{ .scan_level = below.scan_level, .steps = steps.items };
     const mode: Mode = .{ .stage = .{ .filter = top.stage.filter, .projections = top.stage.projections, .distinct = top.distinct } };
-    const ending = try runChain(x, a, q, chain, mode, top.stage.downstream, null, chain.hasJoins());
+    const ending = try runChain(x, a, q, chain, mode, top.stageDownstream(), null, chain.hasJoins());
     if (ending == .declined) return null;
     if (probe != null) _ = test_setop_probes.fetchAdd(1, .monotonic);
     return ending == .stopped;
@@ -360,13 +371,14 @@ pub fn buildSetOp(x: *const Exec, right: *const bound.Query, op: *SetOp) Error!v
             }
         }
     }
-    try pipeline.runQuery(x, right, op.buildSink());
+    var e: profile.Edge = undefined;
+    try pipeline.runQuery(x, right, profile.wrap(x.env.profile, &e, null, op.counter, op.buildSink()));
 }
 
 /// Builds the right input of `j` into `op` (design D2, D3 of
 /// parallel-joins): on several threads when it is a chain, otherwise as
 /// one thread does. `op` owns its build side.
-pub fn buildJoin(x: *const Exec, j: *const bound.Join, op: *Join) Error!void {
+pub fn buildJoin(x: *const Exec, j: *const bound.Join, op: *Join, counter: ?*profile.Counter) Error!void {
     if (x.env.threads > 1 and op.owned != null and safeAll(j.right_keys) and streaming(j.right)) {
         var arena_state = std.heap.ArenaAllocator.init(x.gpa);
         defer arena_state.deinit();
@@ -375,16 +387,19 @@ pub fn buildJoin(x: *const Exec, j: *const bound.Join, op: *Join) Error!void {
             try op.startCollecting(x.env.threads);
             const mode: Mode = .{ .collect = .{ .join = op, .filter = j.right.filter, .projections = j.right.projections } };
             _ = try runChain(x, a, j.right, chain, mode, nowhere(), null, true);
+            const t = x.start();
             try op.prepareParts();
             if (!op.frozen) {
                 try forEach(x, join_mod.table_parts, op, Join.insertPart);
                 op.partsDone();
             }
+            x.since(counter, t);
             _ = test_parallel_builds.fetchAdd(1, .monotonic);
             return;
         }
     }
-    try pipeline.runQuery(x, j.right, op.buildSink());
+    var e: profile.Edge = undefined;
+    try pipeline.runQuery(x, j.right, profile.wrap(x.env.profile, &e, null, counter, op.buildSink()));
 }
 
 /// A sink nothing reaches: the downstream of a chain's join operators,
@@ -432,7 +447,7 @@ fn runChain(x: *const Exec, a: std.mem.Allocator, q: *const bound.Query, chain: 
         op.tz = x.tz();
         op.cancel = x.env.cancel;
         if (bj.left_keys.len > 0) op.spilling = x.spilling();
-        try buildJoin(x, bj, op);
+        try buildJoin(x, bj, op, try x.counter(bj, .join));
         try op.startProbe();
         try op.ensureSlots(x.env.threads);
         if (!op.probeNeeded()) {
@@ -543,6 +558,10 @@ const Run = struct {
         var arena_state = std.heap.ArenaAllocator.init(x.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
+        // What ran, for `EXPLAIN ANALYZE` (design D3 of explain).
+        if (source.* == .parquet or source.* == .table) {
+            if (try x.counter(run.chain.scan_level, .scan)) |c| c.region(threads, count);
+        }
         var r: Region = .{
             .x = x,
             .q = run.q,
@@ -557,6 +576,7 @@ const Run = struct {
             .base = run.base,
             .threads = threads,
             .scan_types = run.chain.scan_level.source_types,
+            .chain_scan = run.chain.scan_level,
             .ahead = @intCast(2 * threads),
             .buffers = try a.alloc(Buffer, count),
             .done = try a.alloc(bool, count),
@@ -619,8 +639,15 @@ const Run = struct {
             x.d.hint = if (f.hint) |h| try x.d.arena.dupe(u8, h) else null;
             return f.err;
         }
-        if (mode == .partial) try merge(x, run.aggregate.?, r.partials, r.serial_distinct);
-        if (mode == .sort) for (r.sorts) |p| if (p) |so| try mode.sort.sort.adopt(so);
+        const t = x.start();
+        if (mode == .partial) {
+            try merge(x, run.aggregate.?, r.partials, r.serial_distinct);
+            x.since(try x.counter(run.q, .aggregate), t);
+        }
+        if (mode == .sort) {
+            for (r.sorts) |p| if (p) |so| try mode.sort.sort.adopt(so);
+            x.since(try x.counter(run.q, .sort), t);
+        }
         return r.stop_morsel != null;
     }
 };
@@ -658,6 +685,8 @@ const Region = struct {
     threads: usize,
     /// The column types of the scan's source.
     scan_types: []const types.SqlType,
+    /// The level the morsels come from (its `EXPLAIN ANALYZE` counter).
+    chain_scan: *const bound.Query,
 
     /// Guards everything below and every push downstream.
     mutex: std.Io.Mutex = .init,
@@ -1034,8 +1063,13 @@ fn workOrFail(r: *Region, w: usize) Error!void {
     var positioner: ?PositionSink = null;
 
     // The chain's steps, outermost first: each pushes into the one
-    // after it; `entries[i]` is where step `i`'s rows go.
+    // after it; `entries[i]` is where step `i`'s rows go. With
+    // `EXPLAIN ANALYZE`, every connection is an edge of this thread's
+    // (design D3 of explain); `above` is the counter of what `head` is.
     const steps = r.steps;
+    const pr = x.env.profile;
+    const edges = try gpa.alloc(profile.Edge, if (pr != null) steps.len + 2 else 0);
+    defer gpa.free(edges);
     var copy: Steps = .{
         .stages = try gpa.alloc(Stage, steps.len + 1),
         .probes = try gpa.alloc(?join_mod.Probe, steps.len),
@@ -1044,6 +1078,15 @@ fn workOrFail(r: *Region, w: usize) Error!void {
     @memset(copy.probes, null);
     @memset(copy.readers, null);
     defer copy.deinit(gpa);
+    var above: ?*profile.Counter = null;
+    var next_edge: usize = 0;
+    const edgeOf = struct {
+        fn f(es: []profile.Edge, n: *usize) *profile.Edge {
+            if (es.len == 0) return undefined;
+            n.* += 1;
+            return &es[n.* - 1];
+        }
+    }.f;
     var head: Sink = switch (r.mode) {
         .stage => |st| blk: {
             var after = gate.asSink();
@@ -1051,13 +1094,15 @@ fn workOrFail(r: *Region, w: usize) Error!void {
                 local_distinct = distinct_mod.Local.init(gpa, ld.key_types, ld.key_columns, after);
                 after = local_distinct.?.sink();
             }
-            copy.stages[0] = .{ .arena = .init(gpa), .filter = st.filter, .projections = st.projections, .x = &wx, .downstream = after };
+            above = try x.counter(r.q, .stage);
+            copy.stages[0] = .{ .arena = .init(gpa), .filter = st.filter, .projections = st.projections, .x = &wx, .downstream = profile.wrap(pr, edgeOf(edges, &next_edge), above, null, after) };
             copy.built_stages = 1;
             break :blk copy.stages[0].asSink();
         },
         .count => |c| blk: {
             counter = .{ .r = r, .op = c.op, .local = .init(gpa, c.op.rows.column_types) };
-            copy.stages[0] = .{ .arena = .init(gpa), .filter = c.filter, .projections = c.projections, .x = &wx, .downstream = counter.?.asSink() };
+            above = try x.counter(r.q, .stage);
+            copy.stages[0] = .{ .arena = .init(gpa), .filter = c.filter, .projections = c.projections, .x = &wx, .downstream = profile.wrap(pr, edgeOf(edges, &next_edge), above, c.op.counter, counter.?.asSink()) };
             copy.built_stages = 1;
             break :blk copy.stages[0].asSink();
         },
@@ -1067,15 +1112,20 @@ fn workOrFail(r: *Region, w: usize) Error!void {
             r.sorts[w] = so;
             r.unlock();
             positioner = .{ .sort = so, .d = &d };
-            copy.stages[0] = .{ .arena = .init(gpa), .filter = st.filter, .projections = st.projections, .x = &wx, .downstream = positioner.?.asSink() };
+            above = try x.counter(r.q, .stage);
+            copy.stages[0] = .{ .arena = .init(gpa), .filter = st.filter, .projections = st.projections, .x = &wx, .downstream = profile.wrap(pr, edgeOf(edges, &next_edge), above, try x.counter(r.q, .sort), positioner.?.asSink()) };
             copy.built_stages = 1;
             break :blk copy.stages[0].asSink();
         },
         .gate => gate.asSink(),
-        .partial => partial_sink.asSink(),
+        .partial => blk: {
+            above = try x.counter(r.q, .aggregate);
+            break :blk partial_sink.asSink();
+        },
         .collect => |c| blk: {
             collector = join_mod.Collector.init(c.join, &d, w);
-            copy.stages[0] = .{ .arena = .init(gpa), .filter = c.filter, .projections = c.projections, .x = &wx, .downstream = collector.?.sink() };
+            above = try x.counter(r.q, .stage);
+            copy.stages[0] = .{ .arena = .init(gpa), .filter = c.filter, .projections = c.projections, .x = &wx, .downstream = profile.wrap(pr, edgeOf(edges, &next_edge), above, try x.counter(c.join.plan, .join), collector.?.sink()) };
             copy.built_stages = 1;
             break :blk copy.stages[0].asSink();
         },
@@ -1086,23 +1136,34 @@ fn workOrFail(r: *Region, w: usize) Error!void {
         i -= 1;
         switch (steps[i]) {
             .level => |level| {
-                copy.stages[copy.built_stages] = .{ .arena = .init(gpa), .filter = level.filter, .projections = level.projections, .x = &wx, .downstream = head };
+                const c = try x.counter(level, .stage);
+                copy.stages[copy.built_stages] = .{ .arena = .init(gpa), .filter = level.filter, .projections = level.projections, .x = &wx, .downstream = profile.wrap(pr, edgeOf(edges, &next_edge), c, above, head) };
                 head = copy.stages[copy.built_stages].asSink();
                 copy.built_stages += 1;
+                above = c;
             },
-            .join => {
+            .join => |bj| {
                 // A join below an empty one was never built: nothing
                 // reaches it.
                 const op = r.joins[i] orelse continue;
-                copy.probes[i] = try join_mod.Probe.init(op, &d, w, head);
+                const c = try x.counter(bj, .join);
+                copy.probes[i] = try join_mod.Probe.init(op, &d, w, profile.wrap(pr, edgeOf(edges, &next_edge), c, above, head));
                 head = copy.probes[i].?.sink();
+                above = c;
             },
             .setop => |op| {
-                copy.readers[i] = setop_mod.Reader.init(gpa, op, head);
+                copy.readers[i] = setop_mod.Reader.init(gpa, op, profile.wrap(pr, edgeOf(edges, &next_edge), op.counter, above, head));
                 head = copy.readers[i].?.sink();
+                above = op.counter;
             },
         }
     }
+    // The source's rows and time (design D3 of explain).
+    const scan_counter = switch (r.source.*) {
+        .parquet, .table => try x.counter(r.chain_scan, .scan),
+        .partitions, .finishes => null,
+    };
+    head = profile.wrap(pr, edgeOf(edges, &next_edge), scan_counter, above, head);
     var file: ?fs.File = null;
     var file_index: u32 = 0;
     defer if (file) |*h| h.close();
@@ -1118,6 +1179,8 @@ fn workOrFail(r: *Region, w: usize) Error!void {
         }
         partial_sink.batch_no = 0;
         if (collector) |*c| c.startMorsel(r.base + m);
+        const started = x.start();
+        defer x.since(scan_counter, started);
         const result: Error!Flow = switch (r.source.*) {
             .parquet => |p| blk: {
                 if (file != null and file_index != p.list[m].file) {

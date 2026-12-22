@@ -104,7 +104,7 @@ const reserved = [_][]const u8{
 /// Statements and clauses later roadmap steps add; reported as "not
 /// supported yet" rather than as a bare syntax error.
 const later_statements = [_][]const u8{
-    "create", "insert", "drop", "alter", "explain",
+    "create", "insert", "drop", "alter",
 };
 /// Words that open a transaction option after `BEGIN`/`START TRANSACTION`.
 const transaction_options = [_][]const u8{ "isolation", "read", "deferrable", "not" };
@@ -271,9 +271,77 @@ const Parser = struct {
         if (p.isKeyword(first, "execute")) return .{ .execute = try p.execute() };
         if (p.isKeyword(first, "deallocate")) return .{ .deallocate = try p.deallocate() };
         if (p.isKeyword(first, "kill")) return .{ .kill = try p.kill() };
+        if (p.isKeyword(first, "explain")) return .{ .explain = try p.explain() };
         const q = try p.query();
         if (p.peek().kind != .eof) return p.unexpected();
         return .{ .query = q };
+    }
+
+    /// `EXPLAIN [ANALYZE] statement`, `EXPLAIN (option [value], ...)
+    /// statement` (design D1 of explain): a `(` that starts a query is
+    /// the statement's.
+    fn explain(p: *Parser) Error!ast.Explain {
+        const first = p.advance();
+        var analyze: ?bool = null;
+        var timing: ?bool = null;
+        var format: ?ast.Explain.Format = null;
+        if (p.eatKeyword("analyze")) {
+            analyze = true;
+        } else if (p.peek().kind == .lparen and !p.queryAhead(1) and p.peekAt(1).kind != .lparen) {
+            _ = p.advance();
+            while (true) {
+                const option = p.peek();
+                if (option.kind != .identifier) return p.unexpected();
+                _ = p.advance();
+                const word = option.text(p.source);
+                if (std.ascii.eqlIgnoreCase(word, "analyze") or std.ascii.eqlIgnoreCase(word, "timing")) {
+                    const is_analyze = std.ascii.eqlIgnoreCase(word, "analyze");
+                    if ((if (is_analyze) analyze else timing) != null) return p.fail(option.start, "EXPLAIN option {s} is given twice", .{try upper(p.arena, word)});
+                    const value = try p.explainBool();
+                    if (is_analyze) analyze = value else timing = value;
+                } else if (std.ascii.eqlIgnoreCase(word, "format")) {
+                    if (format != null) return p.fail(option.start, "EXPLAIN option FORMAT is given twice", .{});
+                    const v = p.peek();
+                    if (p.isKeyword(v, "text")) {
+                        format = .text;
+                    } else if (p.isKeyword(v, "json")) {
+                        format = .json;
+                    } else if (v.kind == .identifier) {
+                        return p.failHint(v.start, "unknown EXPLAIN format \"{s}\"", .{v.text(p.source)}, "FORMAT takes TEXT or JSON");
+                    } else return p.unexpected();
+                    _ = p.advance();
+                } else {
+                    return p.failHint(option.start, "unknown EXPLAIN option \"{s}\"", .{word}, "EXPLAIN takes the options ANALYZE, TIMING and FORMAT");
+                }
+                if (!p.eat(.comma)) break;
+            }
+            _ = try p.expect(.rparen);
+            if (timing != null and analyze != true) return p.fail(first.start, "EXPLAIN option TIMING requires ANALYZE", .{});
+        }
+        if (p.peek().kind == .eof) return p.unexpected();
+        const inner = try p.arena.create(ast.Statement);
+        inner.* = try p.statement();
+        return .{ .analyze = analyze orelse false, .timing = timing, .format = format orelse .text, .statement = inner, .span = .{ .start = first.start, .end = p.previousEnd() } };
+    }
+
+    /// The value of a boolean `EXPLAIN` option: `TRUE`, `FALSE`, `ON`,
+    /// `OFF`, or none (`TRUE`).
+    fn explainBool(p: *Parser) Error!bool {
+        const v = p.peek();
+        if (v.kind == .comma or v.kind == .rparen) return true;
+        if (v.kind == .identifier) {
+            const w = v.text(p.source);
+            for ([_][]const u8{ "true", "on" }) |t| if (std.ascii.eqlIgnoreCase(w, t)) {
+                _ = p.advance();
+                return true;
+            };
+            for ([_][]const u8{ "false", "off" }) |t| if (std.ascii.eqlIgnoreCase(w, t)) {
+                _ = p.advance();
+                return false;
+            };
+            return p.failHint(v.start, "invalid value \"{s}\" for an EXPLAIN option", .{w}, "use TRUE, FALSE, ON or OFF");
+        }
+        return p.unexpected();
     }
 
     /// `PREPARE name [(type, ...)] AS statement` (design D3 of
@@ -4960,6 +5028,7 @@ test "FILTER clause of calls" {
 test "fuzz: splitting and parsing never panic or leak" {
     try testing.fuzz({}, fuzzOne, .{ .corpus = &.{
         "SELECT 1 + 2 AS three, 'a' || 'b' AS s",
+        "EXPLAIN (ANALYZE true, TIMING off, FORMAT json) SELECT 1; EXPLAIN ANALYZE DELETE FROM t; EXPLAIN (SELECT 1)",
         "SELECT x FROM (VALUES (1), (2)) AS t(x) WHERE x > 1; VALUES (1, 'a')",
         "SELECT CASE WHEN x THEN CAST(1 AS DECIMAL(4,2)) ELSE 2::INT END FROM (SELECT 1 AS x) s",
         "SELECT \"a\"\"b\", 'it''s', 1e20, .5, -- c\n /* d */ 7 // 2 % 3",
@@ -5188,6 +5257,41 @@ test "MERGE (design D1 of merge)" {
     try expectSyntaxError("MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE x", "syntax error at or near \"x\"");
     // The words stay names.
     _ = (try parseStatement(arena, "SELECT merge, matched, source, target FROM merge AS matched")).query;
+}
+
+test "EXPLAIN, EXPLAIN ANALYZE and option lists (design D1 of explain)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var failure: Failure = .{};
+    const plain = (try parse(arena, "EXPLAIN SELECT 1", &failure)).explain;
+    try testing.expect(!plain.analyze);
+    try testing.expectEqual(@as(?bool, null), plain.timing);
+    try testing.expectEqual(ast.Explain.Format.text, plain.format);
+    _ = plain.statement.query;
+    const an = (try parse(arena, "explain analyze INSERT INTO t VALUES (1)", &failure)).explain;
+    try testing.expect(an.analyze);
+    _ = an.statement.insert;
+    const opts = (try parse(arena, "EXPLAIN (analyze, Timing OFF, format JSON) DELETE FROM t", &failure)).explain;
+    try testing.expect(opts.analyze);
+    try testing.expectEqual(@as(?bool, false), opts.timing);
+    try testing.expectEqual(ast.Explain.Format.json, opts.format);
+    _ = opts.statement.delete;
+    const off = (try parse(arena, "EXPLAIN (ANALYZE false) SELECT 1", &failure)).explain;
+    try testing.expect(!off.analyze);
+    // A `(` that starts a query is the statement.
+    _ = (try parse(arena, "EXPLAIN (SELECT 1)", &failure)).explain.statement.query;
+    _ = (try parse(arena, "EXPLAIN ((SELECT 1))", &failure)).explain.statement.query;
+    _ = (try parse(arena, "EXPLAIN (WITH c AS (SELECT 1) SELECT * FROM c)", &failure)).explain.statement.query;
+    try expectSyntaxError("EXPLAIN (VERBOSE) SELECT 1", "unknown EXPLAIN option \"VERBOSE\"");
+    try expectSyntaxError("EXPLAIN (FORMAT xml) SELECT 1", "unknown EXPLAIN format \"xml\"");
+    try expectSyntaxError("EXPLAIN (ANALYZE, ANALYZE) SELECT 1", "EXPLAIN option ANALYZE is given twice");
+    try expectSyntaxError("EXPLAIN (TIMING false) SELECT 1", "EXPLAIN option TIMING requires ANALYZE");
+    try testing.expectError(error.SyntaxError, parse(arena, "EXPLAIN", &failure));
+    try testing.expectError(error.SyntaxError, parse(arena, "EXPLAIN (ANALYZE maybe) SELECT 1", &failure));
+    try testing.expectError(error.SyntaxError, parse(arena, "EXPLAIN (ANALYZE) ", &failure));
+    // Only as a statement's first word.
+    _ = (try parse(arena, "SELECT 1 AS explain", &failure)).query;
 }
 
 test "KILL QUERY and KILL SESSION (design D5 of sessions-and-kill)" {

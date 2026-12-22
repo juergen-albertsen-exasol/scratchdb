@@ -21,6 +21,7 @@ const hash = @import("hash.zig");
 const sort = @import("sort.zig");
 const pipeline = @import("pipeline.zig");
 const join = @import("join.zig");
+const profile = @import("profile.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Sink = vector.Sink;
@@ -179,7 +180,8 @@ pub const Runner = struct {
             r.runs += 1;
             var collector: Collector = .{ .r = r, .sub = sub, .c = c, .arena = .init(r.gpa) };
             defer collector.arena.deinit();
-            try pipeline.runQuery(r.exec, sub.query, collector.sink());
+            var e: profile.Edge = undefined;
+            try pipeline.runQuery(r.exec, sub.query, try r.measured(sub, &e, collector.sink()));
         }
         return .{ .ids = ids, .entries = &c.entries };
     }
@@ -198,12 +200,14 @@ pub const Runner = struct {
         switch (sub.kind) {
             .scalar => {
                 var c: Scalar = .{ .r = r, .sub = sub };
-                try pipeline.runQuery(r.exec, sub.query, c.sink());
+                var e: profile.Edge = undefined;
+                try pipeline.runQuery(r.exec, sub.query, try r.measured(sub, &e, c.sink()));
                 return .{ .value = c.value };
             },
             .exists => {
                 var c: Exists = .{};
-                try pipeline.runQuery(r.exec, sub.query, c.sink());
+                var e: profile.Edge = undefined;
+                try pipeline.runQuery(r.exec, sub.query, try r.measured(sub, &e, c.sink()));
                 return .{ .exists = c.found };
             },
             .in, .quantified => {
@@ -217,10 +221,18 @@ pub const Runner = struct {
                 r.sets.appendAssumeCapacity(set);
                 var c: Set = .{ .r = r, .set = set, .arena = .init(r.gpa) };
                 defer c.arena.deinit();
-                try pipeline.runQuery(r.exec, sub.query, c.sink());
+                var e: profile.Edge = undefined;
+                try pipeline.runQuery(r.exec, sub.query, try r.measured(sub, &e, c.sink()));
                 return .{ .set = set };
             },
         }
+    }
+
+    /// `sink` behind an edge into the subquery's `EXPLAIN ANALYZE` counter
+    /// (design D3 of explain).
+    fn measured(r: *Runner, sub: *const bound.Subquery, e: *profile.Edge, sink: Sink) error{OutOfMemory}!Sink {
+        const p = r.exec.env.profile orelse return sink;
+        return profile.wrapInto(p, e, try p.counter(sub, .subquery), sink);
     }
 
     /// The rows of a materialized CTE, run on first use (design D4). The

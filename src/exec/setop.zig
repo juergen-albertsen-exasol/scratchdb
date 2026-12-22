@@ -53,6 +53,9 @@ pub const SetOp = struct {
     batch_arena: std.heap.ArenaAllocator,
     /// Null: never spills.
     spilling: ?spill.Spilling = null,
+    /// Its `EXPLAIN ANALYZE` counter, for the threads that count or probe
+    /// for it (design D3 of explain).
+    counter: ?*@import("profile.zig").Counter = null,
     /// The bytes the build side may hold; taken at its first push.
     budget: ?usize = null,
     /// The level of partitioning of the spilled rows.

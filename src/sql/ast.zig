@@ -786,6 +786,21 @@ pub const Statement = union(enum) {
     kill: Kill,
     alter_table: AlterTable,
     show_create: ShowCreate,
+    explain: Explain,
+};
+
+/// `EXPLAIN [ANALYZE] statement` or `EXPLAIN (option [value], ...)
+/// statement` (design D1 of explain). Any statement parses after it;
+/// the session refuses those without a plan.
+pub const Explain = struct {
+    analyze: bool,
+    /// `TIMING`; null when not written (then times are shown).
+    timing: ?bool,
+    format: Format,
+    statement: *const Statement,
+    span: Span,
+
+    pub const Format = enum { text, json };
 };
 
 /// `ALTER TABLE [IF EXISTS] name action, ...` (change alter-table).

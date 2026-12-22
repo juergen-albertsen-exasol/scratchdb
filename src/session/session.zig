@@ -1029,6 +1029,9 @@ pub const Session = struct {
     /// The cancellation token of the statement `run` runs, in its arena
     /// (design D1 of statement-cancellation); null between statements.
     cancel: ?*exec.cancel.Cancel = null,
+    /// While `EXPLAIN ANALYZE` runs its statement: the profile everything
+    /// counts into (design D5 of explain).
+    explain_profile: ?*exec.profile.Profile = null,
     /// The deadline of the Flight SQL call that runs the session's
     /// statements, on the awake clock; set by the server around them
     /// (design D1 of flight-sql-limits).
@@ -1165,7 +1168,7 @@ pub const Session = struct {
             error.OutOfMemory => return error.OutOfMemory,
         };
         return switch (statement) {
-            .query, .show, .show_list, .describe, .show_create => true,
+            .query, .show, .show_list, .describe, .show_create, .explain => true,
             .execute => |ex| if (s.findPrepared(ex.name.value)) |i| s.prepared.items[i].columns != null else false,
             else => false,
         };
@@ -1880,8 +1883,15 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         .access = if (rights.admin or s.unchecked) null else .{ .ctx = &held, .allowed = Held.accessAllowed, .files = Held.accessFiles },
     };
     held.env = &env;
-    const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.timeZone(), .zones = &db.zones, .brotli = &db.brotli, .spill = try spillOf(db, a, &s.settings), .cache = db.cacheFor(), .threads = db.view(&s.settings).threads(), .morsel_rows = db.morsel_rows, .gauge = db.gauge(), .cancel = s.cancel };
+    var exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.timeZone(), .zones = &db.zones, .brotli = &db.brotli, .spill = try spillOf(db, a, &s.settings), .cache = db.cacheFor(), .threads = db.view(&s.settings).threads(), .morsel_rows = db.morsel_rows, .gauge = db.gauge(), .cancel = s.cancel };
+    // Under `EXPLAIN ANALYZE`, what runs counts into its profile (design
+    // D5 of explain).
+    if (s.explain_profile) |pr| {
+        exec_env.profile = pr;
+        if (exec_env.spill) |*sp| sp.written = &pr.written;
+    }
     switch (statement) {
+        .explain => |ex| return explainStatement(s, tx, a, env, exec_env, text, ex, params, d, result),
         .create_table => |ct| return createTable(db, tx, rights, a, env, exec_env, text, ct, d, result),
         .alter_table => |at| return alterTable(db, tx, rights, a, env, exec_env, text, at, d),
         .show_create => |sc| return showCreate(a, env, sc, d, result),
@@ -1942,6 +1952,151 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
     try exec.pipeline.run(gpa, exec_env, &p, d, sink.asSink());
     result.batches = sink.batches.items;
 }
+
+/// `EXPLAIN` (design D5 of explain): the statement bound and its plan
+/// written; under `ANALYZE` run first, with every operator counting into a
+/// profile, a query's rows counted and dropped, a write done for real.
+fn explainStatement(s: *Session, tx: *Transaction, a: std.mem.Allocator, env: plan.binder.Env, exec_env: exec.pipeline.Env, text: []const u8, ex: sql.ast.Explain, params: ?*plan.binder.Env.Parameters, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+    const db = s.db;
+    const gpa = db.allocator();
+    const inner = ex.statement.*;
+    // The plan as bound now, and the row a write starts with.
+    var top: ?exec.explain.Top = null;
+    const bound_plan: plan.bound.Plan = switch (inner) {
+        .query => try plan.binder.bind(a, env, text, inner, d),
+        .insert => |ins| blk: {
+            const ip = try plan.binder.bindInsert(a, env, text, ins, d);
+            var details: std.ArrayList(exec.explain.Detail) = .empty;
+            try details.append(a, .{ .key = "table", .value = try tableName(a, ip.table) });
+            if (ip.upsert == null and ip.skip.len > 0) try details.append(a, .{ .key = "on conflict do nothing" });
+            top = .{ .name = if (ip.upsert != null) "upsert" else "insert", .details = details.items };
+            break :blk if (ip.upsert) |up| up.plan else ip.plan;
+        },
+        .delete => |del| blk: {
+            const dp = try plan.binder.bindDelete(a, env, text, del, d);
+            top = .{ .name = "delete", .details = try tableDetail(a, dp.table) };
+            break :blk dp.plan;
+        },
+        .update => |up| blk: {
+            const dp = try plan.binder.bindUpdate(a, env, text, up, d);
+            top = .{ .name = "update", .details = try tableDetail(a, dp.table) };
+            break :blk dp.plan;
+        },
+        .merge => |m| blk: {
+            const mp = try plan.binder.bindMerge(a, env, text, m, d);
+            top = .{ .name = "merge", .details = try tableDetail(a, mp.table) };
+            break :blk mp.plan;
+        },
+        .create_table => |ct| blk: {
+            const def = try plan.binder.bindCreateTable(a, env, text, ct, d);
+            const p = def.plan orelse return explainRefused(d);
+            const details = try a.alloc(exec.explain.Detail, 1);
+            details[0] = .{ .key = "table", .value = def.name };
+            top = .{ .name = "create table", .details = details };
+            break :blk p;
+        },
+        .copy => |c| blk: {
+            const cp = try plan.binder.bindCopy(a, env, text, c, d);
+            const details = try a.alloc(exec.explain.Detail, 2);
+            details[0] = .{ .key = "file", .value = cp.path };
+            details[1] = .{ .key = "format", .value = @tagName(cp.format) };
+            top = .{ .name = "copy", .details = details };
+            break :blk cp.plan;
+        },
+        else => return explainRefused(d),
+    };
+
+    var how: exec.explain.How = .{ .gpa = gpa, .threads = exec_env.threads, .morsel_rows = exec_env.morsel_rows, .tz = .{ .zone = exec_env.time_zone, .zones = exec_env.zones } };
+    var analyze: ?exec.explain.Analyze = null;
+    var profile: exec.profile.Profile = .init(gpa, db.io);
+    defer profile.deinit();
+    var shown = &bound_plan;
+    if (ex.analyze) {
+        const started = profile.now();
+        var rows: u64 = 0;
+        const was = s.explain_profile;
+        s.explain_profile = &profile;
+        defer s.explain_profile = was;
+        if (inner == .query) {
+            var run_env = exec_env;
+            run_env.profile = &profile;
+            if (run_env.spill) |*sp| sp.written = &profile.written;
+            var counting: CountingSink = .{};
+            db.leave();
+            defer db.enter();
+            try exec.pipeline.run(gpa, run_env, &bound_plan, d, counting.asSink());
+            rows = counting.rows;
+        } else {
+            var scratch: Result = .{ .arena = .init(gpa), .columns = &.{}, .batches = &.{}, .row_count = 0 };
+            defer scratch.deinit();
+            try runInTransaction(s, tx, a, text, inner, params, d, &scratch, null);
+            rows = scratch.count orelse 0;
+            if (top) |*t| t.rows = rows;
+        }
+        const elapsed = profile.now() -| started;
+        if (profile.plan) |*p| shown = p;
+        how.profile = &profile;
+        analyze = .{ .profile = &profile, .timing = ex.timing orelse true, .rows = rows, .ns = elapsed, .spilled = profile.written.load(.monotonic) };
+    }
+    const roots = try exec.explain.build(a, shown, how, top);
+
+    const ra = result.arena.allocator();
+    const columns = try ra.alloc(Column, 1);
+    columns[0] = .{ .name = "plan", .type = .varchar };
+    result.columns = columns;
+    const lines: []const []const u8 = switch (ex.format) {
+        .text => try exec.explain.text(a, roots, analyze),
+        .json => blk: {
+            const one = try a.alloc([]const u8, 1);
+            one[0] = try exec.explain.json(a, roots, analyze);
+            break :blk one;
+        },
+    };
+    var batches: std.ArrayList(Batch) = .empty;
+    var at: usize = 0;
+    while (at < lines.len) {
+        const n = @min(lines.len - at, exec.vector.batch_size);
+        const vectors = try ra.alloc(Vector, 1);
+        vectors[0] = try Vector.init(ra, .varchar, n);
+        for (0..n) |i| try vectors[0].set(ra, @intCast(i), .{ .varchar = try ra.dupe(u8, lines[at + i]) });
+        try batches.append(ra, .{ .len = @intCast(n), .columns = vectors });
+        at += n;
+    }
+    result.batches = batches.items;
+    result.row_count = lines.len;
+}
+
+fn explainRefused(d: *types.Diagnostic) error{ Sql, OutOfMemory } {
+    return d.failHint(.binding, "EXPLAIN shows statements with a plan", .{}, "queries, INSERT, UPDATE, DELETE, MERGE, CREATE TABLE ... AS and COPY ... TO have one", .{});
+}
+
+/// A table as `EXPLAIN` names it: with its schema, and its catalog when it
+/// is not the main one.
+fn tableName(a: std.mem.Allocator, t: plan.binder.TableInfo) error{OutOfMemory}![]const u8 {
+    if (!std.mem.eql(u8, t.catalog, plan.binder.main_catalog)) return std.fmt.allocPrint(a, "{s}.{s}.{s}", .{ t.catalog, t.schema, t.name });
+    return std.fmt.allocPrint(a, "{s}.{s}", .{ t.schema, t.name });
+}
+
+fn tableDetail(a: std.mem.Allocator, t: plan.binder.TableInfo) error{OutOfMemory}![]const exec.explain.Detail {
+    const details = try a.alloc(exec.explain.Detail, 1);
+    details[0] = .{ .key = "table", .value = try tableName(a, t) };
+    return details;
+}
+
+/// Counts a query's rows and drops them (`EXPLAIN ANALYZE`).
+const CountingSink = struct {
+    rows: u64 = 0,
+
+    fn asSink(c: *CountingSink) exec.vector.Sink {
+        return .{ .ctx = c, .push = push };
+    }
+
+    fn push(ctx: *anyopaque, batch: *const Batch) error{ Sql, OutOfMemory }!exec.vector.Flow {
+        const c: *CountingSink = @ptrCast(@alignCast(ctx));
+        c.rows += batch.len;
+        return .more;
+    }
+};
 
 /// `SHOW TABLES`, `SHOW SCHEMAS`, `SHOW DATABASES` (design D5 of
 /// introspection): their queries over `information_schema`, run in their
@@ -5909,6 +6064,52 @@ test "The temporary directory: created when needed, unusable, nothing left behin
     // The session goes on; turned off, the sort fails at the limit.
     try expectOk(&s, "SET GLOBAL temp_directory = ''");
     try expectFailure(&s, query, .resources, "memory limit exceeded");
+    try expectOk(&s, "RESET GLOBAL memory_limit");
+}
+
+test "EXPLAIN ANALYZE: times with three decimals, spilled bytes (query-execution spec)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+
+    // Scenario: Times
+    {
+        var outcome = try s.execute("EXPLAIN ANALYZE SELECT 1");
+        defer outcome.deinit();
+        var it = outcome.result.rows();
+        var rows: usize = 0;
+        while (it.next()) : (rows += 1) {
+            const line = it.value(0).varchar;
+            const at = std.mem.indexOf(u8, line, "time: ") orelse return error.TestUnexpectedResult;
+            const number = line[at + "time: ".len .. line.len - " ms]".len];
+            try testing.expect(std.mem.endsWith(u8, line, " ms]"));
+            const dot = std.mem.indexOfScalar(u8, number, '.') orelse return error.TestUnexpectedResult;
+            try testing.expectEqual(3, number.len - dot - 1);
+            _ = try std.fmt.parseFloat(f64, number);
+        }
+        try testing.expectEqual(3, rows);
+    }
+
+    // Scenario: Spilled bytes
+    const dir = try exec.spill.testPath(a, &tmp, "spill");
+    try expectOk(&s, try std.fmt.allocPrint(a, "SET GLOBAL temp_directory = '{s}'", .{dir}));
+    try expectOk(&s, "SET GLOBAL memory_limit = '8MiB'");
+    {
+        var outcome = try s.execute("EXPLAIN (ANALYZE, TIMING false) SELECT generate_series FROM generate_series(1, 2000000) ORDER BY generate_series DESC LIMIT 1 OFFSET 1999999");
+        defer outcome.deinit();
+        var it = outcome.result.rows();
+        var last: []const u8 = "";
+        while (it.next()) last = it.value(0).varchar;
+        try testing.expect(std.mem.startsWith(u8, last, "total  spilled: "));
+        try testing.expect(std.mem.endsWith(u8, last, "  [rows: 1]"));
+        try testing.expect(std.mem.indexOf(u8, last, "MiB") != null);
+    }
     try expectOk(&s, "RESET GLOBAL memory_limit");
 }
 
