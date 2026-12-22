@@ -596,6 +596,12 @@ Error [type]: 'cheap' is not a valid DECIMAL(38,2)
 
 Settings are changed with `SET`, read with `SHOW` or
 `current_setting(...)` and returned to their defaults with `RESET`.
+`SHOW` gives every value as text; `current_setting` gives it in the
+setting's type, so it works in expressions without casts: sizes as
+`BIGINT` bytes (`current_setting('memory_limit') > 1e9`), `threads` and
+`flight_port` as `BIGINT`, the directory lists as `VARCHAR[]`
+(`list_contains(current_setting('file_read_directories'), '/data')`),
+everything else as `VARCHAR`.
 `SET TimeZone = ...` changes the session's own value; `SET GLOBAL` sets
 the value of the whole database, which every session uses unless it set
 its own, and `RESET GLOBAL` returns to the default. Some settings exist

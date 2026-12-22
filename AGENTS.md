@@ -1314,7 +1314,12 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    aggregation, joins and windows) a `timezone.Context`, and the `Result`
    its `time_zone` for output. The clock words (`current_timestamp`,
    `localtimestamp`, `current_date`: names that are no column, checked
-   last in `columnRef`), `now()` and `current_setting` fold to constants.
+   last in `columnRef`), `now()` and `current_setting` fold to constants;
+   `current_setting` in the setting's type (`Setting.sqlKind`,
+   `View.typed`, passed as `binder.Env.SettingValue`; change
+   `typed-current-setting`): a `VARCHAR` or `BIGINT` constant, or a list
+   setting as `list_value` of `VARCHAR` constants (`[]` as a cast of
+   `'[]'`, since `list_value()` is `NULL[]`).
    `TIMESTAMP WITH TIME ZONE` (`SqlType.timestamptz`) is UTC microseconds
    in an `i64`, so compare, sort, hash and join need nothing new; every
    conversion between it and `DATE`/`TIMESTAMP`/`TIME` is an explicit

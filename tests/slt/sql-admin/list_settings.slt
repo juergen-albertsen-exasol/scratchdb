@@ -45,7 +45,7 @@ SHOW file_read_directories
 file_read_directories ['/data', '/exports']
 
 query ?IT
-SELECT l, len(l), l[2] FROM (SELECT current_setting('file_read_directories')::VARCHAR[] AS l)
+SELECT l, len(l), l[2] FROM (SELECT current_setting('file_read_directories') AS l)
 ----
 ['/data', '/exports'] 2 /exports
 

@@ -1,0 +1,116 @@
+# spec: openspec/specs/sql-admin/spec.md — Typed setting values
+
+# Scenario: Sizes as bytes
+statement ok
+SET GLOBAL checkpoint_threshold = '64MiB'
+
+query IT
+SELECT current_setting('checkpoint_threshold') AS c, typeof(current_setting('checkpoint_threshold')) AS t
+----
+67108864 BIGINT
+
+query TT
+SHOW checkpoint_threshold
+----
+checkpoint_threshold 64.0 MiB
+
+statement ok
+RESET GLOBAL checkpoint_threshold
+
+# Scenario: Memory limit as bytes
+statement ok
+SET GLOBAL memory_limit = '1gb'
+
+query I?
+SELECT current_setting('memory_limit') AS m, current_setting('memory_limit') = (SELECT memory_limit FROM scratchdb_memory()) AS same
+----
+1000000000 true
+
+statement ok
+RESET GLOBAL memory_limit
+
+# Scenario: Threads as a number
+statement ok
+SET threads = 3
+
+query IT
+SELECT current_setting('threads') * 2 AS d, typeof(current_setting('threads')) AS t
+----
+6 BIGINT
+
+statement ok
+RESET threads
+
+# Scenario: An empty list is no NULL
+query ?I
+SELECT current_setting('file_write_directories') IS NULL AS n, len(current_setting('file_write_directories')) AS l
+----
+false 0
+
+query T
+SELECT typeof(current_setting('file_write_directories'))
+----
+VARCHAR[]
+
+# Scenario: Old casts keep working
+query ??
+SELECT CAST(current_setting('threads') AS INTEGER) >= 1 AS a, current_setting('file_read_directories')::VARCHAR[] = [] AS b
+----
+true true
+
+# Scenario: A list without a cast
+statement ok
+SET GLOBAL file_read_directories = ['/data', '/exports']
+
+query T?I
+SELECT typeof(current_setting('file_read_directories')) AS t, list_contains(current_setting('file_read_directories'), '/data') AS has, len(current_setting('file_read_directories')) AS n
+----
+VARCHAR[] true 2
+
+# Paths with a quote and a comma come back as they are
+statement ok
+SET GLOBAL file_read_directories = ['/it''s', '/a, b']
+
+query TT
+SELECT current_setting('file_read_directories')[1] AS a, current_setting('file_read_directories')[2] AS b
+----
+/it's /a, b
+
+statement ok
+RESET GLOBAL file_read_directories
+
+# Scenario: Text settings
+statement ok
+SET TimeZone = 'Asia/Tokyo'
+
+query TTTT
+SELECT typeof(current_setting('TimeZone')) AS z, typeof(current_setting('max_temp_directory_size')) AS m, current_setting('max_temp_directory_size') AS v, typeof(current_setting('temp_directory')) AS d
+----
+VARCHAR VARCHAR 90% of available disk space VARCHAR
+
+# Scenario: NULL of the setting's type
+query ?TT
+SELECT current_setting('flight_port') IS NULL AS p, typeof(current_setting('flight_port')) AS t, typeof(current_setting('data_dir')) AS d
+----
+true BIGINT VARCHAR
+
+# Scenario: A size compared with text
+statement error Error \[type\]: .*16\.0 MiB.*BIGINT
+SELECT current_setting('checkpoint_threshold') = '16.0 MiB'
+
+# Scenario: SHOW and information_schema stay text
+statement ok
+SET GLOBAL memory_limit = '2GiB'
+
+query TT
+SHOW memory_limit
+----
+memory_limit 2.0 GiB
+
+query T
+SELECT typeof(value) AS t FROM information_schema.settings WHERE name = 'threads'
+----
+VARCHAR
+
+statement ok
+RESET GLOBAL memory_limit

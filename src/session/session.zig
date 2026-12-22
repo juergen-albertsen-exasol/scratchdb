@@ -2811,11 +2811,16 @@ fn countResult(result: *Result, rows: u64) error{OutOfMemory}!void {
     result.count = rows;
 }
 
-/// `current_setting(name)` for the binder: the value as text, or a
-/// `binding` failure for an unknown name.
-fn settingValue(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, d: *types.Diagnostic) error{ Sql, OutOfMemory }!?[]const u8 {
+/// `current_setting(name)` for the binder: the value in its type, or a
+/// `binding` failure for an unknown name (design D3 of
+/// typed-current-setting).
+fn settingValue(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, d: *types.Diagnostic) error{ Sql, OutOfMemory }!plan.binder.Env.SettingValue {
     const s: *Session = @ptrCast(@alignCast(ctx));
-    return s.db.view(&s.settings).value(a, try settings.findOrFail(name, d));
+    return switch (try s.db.view(&s.settings).typed(a, try settings.findOrFail(name, d))) {
+        .text => |v| .{ .varchar = v },
+        .bigint => |v| .{ .bigint = v },
+        .list => |v| .{ .list = v },
+    };
 }
 
 /// `SHOW name`: one row of the `VARCHAR` columns `name` and `value` (NULL
@@ -4432,7 +4437,7 @@ test "A saved setting survives a restart" {
     try p.open(&t);
     defer p.close(true);
     try expectText(&p.s, "SELECT current_setting('TimeZone')", "Asia/Tokyo");
-    try expectText(&p.s, "SELECT current_setting('checkpoint_threshold')", "1.0 MiB");
+    try expectText(&p.s, "SELECT current_setting('checkpoint_threshold')", "1048576");
     try expectText(&p.s, "SELECT source FROM information_schema.settings WHERE name = 'checkpoint_threshold'", "SET GLOBAL");
     try expectText(&p.s, "SELECT source FROM information_schema.settings WHERE name = 'data_dir'", "command line");
 }
@@ -4455,7 +4460,7 @@ test "Checkpoints keep saved settings, RESET GLOBAL drops them" {
         var p: Phase = undefined;
         try p.open(&t);
         defer p.close(false);
-        try expectText(&p.s, "SELECT current_setting('checkpoint_threshold')", "1.0 MiB");
+        try expectText(&p.s, "SELECT current_setting('checkpoint_threshold')", "1048576");
         try expectText(&p.s, "SELECT current_setting('TimeZone')", "UTC");
         try expectText(&p.s, "SELECT source FROM information_schema.settings WHERE name = 'TimeZone'", "default");
         try expectOk(&p.s, "SET GLOBAL TimeZone = 'Asia/Tokyo'");
@@ -4475,7 +4480,7 @@ test "Checkpoints keep saved settings, RESET GLOBAL drops them" {
     try p.open(&t);
     defer p.close(false);
     try expectText(&p.s, "SELECT current_setting('TimeZone')", "UTC");
-    try expectText(&p.s, "SELECT current_setting('checkpoint_threshold')", "1.0 MiB");
+    try expectText(&p.s, "SELECT current_setting('checkpoint_threshold')", "1048576");
 }
 
 test "Global values are per database" {
@@ -4489,7 +4494,7 @@ test "Global values are per database" {
     defer b.deinit();
     try expectOk(&a, "SET GLOBAL checkpoint_threshold = '1MiB'");
     try expectOk(&a, "SET GLOBAL TimeZone = 'Asia/Tokyo'");
-    try expectText(&b, "SELECT current_setting('checkpoint_threshold')", "16.0 MiB");
+    try expectText(&b, "SELECT current_setting('checkpoint_threshold')", "16777216");
     try expectText(&b, "SELECT current_setting('TimeZone')", "UTC");
     try expectText(&a, "SELECT current_setting('TimeZone')", "Asia/Tokyo");
 }
@@ -4566,9 +4571,9 @@ test "Defaults from the file; SET GLOBAL overrides it, RESET GLOBAL returns to i
     try expectText(&s, "SELECT source FROM information_schema.settings WHERE name = 'config_file'", "command line");
     try expectText(&s, "SELECT source_file IS NULL FROM information_schema.settings WHERE name = 'config_file'", "true");
     try expectOk(&s, "SET GLOBAL checkpoint_threshold = '1MiB'");
-    try expectText(&s, "SELECT current_setting('checkpoint_threshold')", "1.0 MiB");
+    try expectText(&s, "SELECT current_setting('checkpoint_threshold')", "1048576");
     try expectOk(&s, "RESET GLOBAL checkpoint_threshold");
-    try expectText(&s, "SELECT current_setting('checkpoint_threshold')", "64.0 MiB");
+    try expectText(&s, "SELECT current_setting('checkpoint_threshold')", "67108864");
     // A session's own zone over the file's.
     try expectOk(&s, "SET TimeZone = 'UTC'");
     try expectText(&s, "SELECT source FROM information_schema.settings WHERE name = 'TimeZone'", "SET");
@@ -5225,7 +5230,7 @@ test "Limit applies to all sessions; SHOW ALL lists the limit (memory-management
     var b = db.session();
     defer b.deinit();
     try expectOk(&a, "SET GLOBAL memory_limit = '2GiB'");
-    try expectText(&b, "SELECT current_setting('memory_limit')", "2.0 GiB");
+    try expectText(&b, "SELECT current_setting('memory_limit')", "2147483648");
     try testing.expectEqual(@as(usize, 2 << 30), db.accounting.limit.load(.monotonic));
     try expectOk(&b, "SET GLOBAL memory_limit = '3GiB'");
     var outcome = try a.execute("SHOW ALL");
@@ -5259,7 +5264,7 @@ test "Saved and from the config file (memory-management spec)" {
         try testing.expectEqual(@as(usize, 3 << 30), db.accounting.limit.load(.monotonic));
         var s = db.session();
         defer s.deinit();
-        try expectText(&s, "SELECT current_setting('memory_limit')", "3.0 GiB");
+        try expectText(&s, "SELECT current_setting('memory_limit')", "3221225472");
         try expectOk(&s, "SET GLOBAL memory_limit = '1GiB'");
     }
     var db = Database.init(testing.allocator, testing.io, .{});

@@ -76,6 +76,16 @@ pub const Setting = enum {
         return s == .file_read_directories or s == .file_write_directories;
     }
 
+    /// The type `current_setting` returns it in (design D1 of
+    /// typed-current-setting).
+    pub fn sqlKind(s: Setting) SqlKind {
+        return switch (s) {
+            .checkpoint_threshold, .memory_limit, .threads, .flight_port => .bigint,
+            .file_read_directories, .file_write_directories => .list,
+            .time_zone, .data_dir, .config_file, .listen, .max_temp_directory_size, .temp_directory, .tls_cert, .tls_key => .text,
+        };
+    }
+
     pub fn scope(s: Setting) Scope {
         return switch (s) {
             .time_zone, .threads => .session,
@@ -130,6 +140,20 @@ pub fn findOrFail(text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!Se
 }
 
 /// A value of a setting that can be set.
+/// The type of a setting's `current_setting`: `VARCHAR`, `BIGINT` or
+/// `VARCHAR[]` (design D1 of typed-current-setting).
+pub const SqlKind = enum { text, bigint, list };
+
+/// A setting's value as `current_setting` returns it (design D2 of
+/// typed-current-setting); null is SQL NULL.
+pub const Typed = union(SqlKind) {
+    /// As `View.value` shows it.
+    text: ?[]const u8,
+    bigint: ?i64,
+    /// The paths in order; never NULL.
+    list: []const []const u8,
+};
+
 pub const Value = union(enum) {
     zone: Zone,
     size: u64,
@@ -367,6 +391,26 @@ pub const View = struct {
         };
     }
 
+    /// A setting's value in its type (`current_setting`), text allocated
+    /// in `a`.
+    pub fn typed(v: View, a: std.mem.Allocator, s: Setting) error{OutOfMemory}!Typed {
+        return switch (s.sqlKind()) {
+            .text => .{ .text = try v.value(a, s) },
+            .list => .{ .list = switch (s) {
+                .file_read_directories => v.fileReadDirectories(),
+                .file_write_directories => v.fileWriteDirectories(),
+                else => &.{},
+            } },
+            .bigint => .{ .bigint = switch (s) {
+                .checkpoint_threshold => bigint(v.checkpointThreshold()),
+                .memory_limit => bigint(v.memoryLimit()),
+                .threads => v.threads(),
+                .flight_port => if (v.serving) |sv| (if (sv.flight_port) |port| port else null) else null,
+                else => null,
+            } },
+        };
+    }
+
     /// The file a value came from (`source_file`): the config file's path
     /// when it gave the value.
     pub fn sourceFile(v: View, s: Setting) ?[]const u8 {
@@ -390,6 +434,12 @@ pub const View = struct {
         return if (v.globals.has(s)) .set_global else if (v.file.has(s)) .config_file else .default;
     }
 };
+
+/// A size as `BIGINT`: sizes beyond its range are refused when set, so
+/// the bound is only a guard.
+fn bigint(n: u64) i64 {
+    return std.math.cast(i64, n) orelse std.math.maxInt(i64);
+}
 
 fn zoneText(a: std.mem.Allocator, z: Zone) error{OutOfMemory}![]const u8 {
     var buf: [64]u8 = undefined;
@@ -767,4 +817,31 @@ test "max_temp_directory_size: sizes, zero and percentages; shown as DuckDB does
     try testing.expectEqualStrings("50%", try canonical(a, .{ .cap = .{ .percent = 50 } }));
     try testing.expectEqualStrings("12.5%", try canonical(a, .{ .cap = .{ .percent = 12.5 } }));
     try testing.expectEqualStrings("1048576", try canonical(a, .{ .cap = .{ .bytes = 1 << 20 } }));
+}
+
+test "typed values: each kind, NULL without a server, the empty list" {
+    // sql-admin spec, "Typed setting values".
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const own: Settings = .{ .threads = 3 };
+    const paths = [_][]const u8{ "/data", "/it's, b" };
+    const globals: Globals = .{ .checkpoint_threshold = 64 << 20, .file_read_directories = &paths };
+    const file: Globals = .{};
+    const defaults: Defaults = .{ .time_zone = .utc };
+    var v: View = .{ .own = &own, .globals = &globals, .file = &file, .defaults = &defaults, .data_dir = null, .data_dir_source = .default, .config_file = null, .config_source = .default };
+    try testing.expectEqual(@as(?i64, 64 << 20), (try v.typed(a, .checkpoint_threshold)).bigint);
+    try testing.expectEqual(@as(?i64, std.math.maxInt(i64)), (try v.typed(a, .memory_limit)).bigint);
+    try testing.expectEqual(@as(?i64, 3), (try v.typed(a, .threads)).bigint);
+    try testing.expectEqual(@as(?i64, null), (try v.typed(a, .flight_port)).bigint);
+    try testing.expectEqualStrings("UTC", (try v.typed(a, .time_zone)).text.?);
+    try testing.expectEqualStrings("90% of available disk space", (try v.typed(a, .max_temp_directory_size)).text.?);
+    try testing.expectEqual(@as(?[]const u8, null), (try v.typed(a, .data_dir)).text);
+    const list = (try v.typed(a, .file_read_directories)).list;
+    try testing.expectEqual(2, list.len);
+    try testing.expectEqualStrings("/it's, b", list[1]);
+    try testing.expectEqual(0, (try v.typed(a, .file_write_directories)).list.len);
+    v.serving = .{ .listen = "flight=127.0.0.1:0", .flight_port = 6000, .source = .default };
+    try testing.expectEqual(@as(?i64, 6000), (try v.typed(a, .flight_port)).bigint);
+    for (Setting.all) |s| try testing.expectEqual(s.sqlKind(), std.meta.activeTag(try v.typed(a, s)));
 }

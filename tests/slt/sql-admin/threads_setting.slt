@@ -77,7 +77,7 @@ SHOW threads
 ----
 threads 4
 
-query T
+query I
 SELECT current_setting('THREADS')
 ----
 4

@@ -40,10 +40,11 @@ SESSION SET TIMEZONE`, from documentation):
   `TimeZone`; scratchdb returns the `name`/`value` row every setting will
   have (the reference spec's form, so step 12's `SHOW ALL` lists the same
   columns);
-- `current_setting('<name>')` SHALL return the setting's value as
-  `VARCHAR`, as PostgreSQL and DuckDB (tested); the name SHALL be a
-  constant, otherwise the call fails with category `binding` and a
-  message containing `current_setting` and `constant`.
+- `current_setting('<name>')` SHALL return the setting's value in the
+  setting's type (see "Typed setting values"); `current_setting('TimeZone')`
+  SHALL return the zone as `VARCHAR`, as PostgreSQL and DuckDB (tested).
+  The name SHALL be a constant, otherwise the call fails with category
+  `binding` and a message containing `current_setting` and `constant`.
 `SET` and `RESET` SHALL return a result without columns and rows. A new
 value applies from the next statement on; within one statement the zone
 does not change.
@@ -538,7 +539,7 @@ reads `my.cnf`; DuckDB has no server config file (from documentation).
 
 #### Scenario: data_dir ":memory:" is not a path
 - **WHEN** a database is started with a config file `<tmp>/m.toml` holding `data_dir = ":memory:"` and `checkpoint_threshold = "8MiB"`, and `SELECT current_setting('data_dir') IS NULL AS mem, current_setting('checkpoint_threshold') AS t` is executed
-- **THEN** the row is `(true, '8.0 MiB')`, and `<tmp>` holds only `m.toml`
+- **THEN** the row is `(true, 8388608)`, and `<tmp>` holds only `m.toml`
 
 #### Scenario: Arrays
 - **WHEN** a database is started with a config file `<tmp>/c.toml` whose lines are `file_read_directories = [`, `  "/data",   # comment`, `  'in',`, `]` and `file_write_directories = "/exports"`, and `SELECT name, value, source FROM information_schema.settings WHERE name LIKE 'file%' ORDER BY name` is executed
@@ -593,7 +594,7 @@ takes the same values (see "Config file").
 ### Requirement: Bootstrap settings
 The values `scratchdb serve` starts with SHALL be readable through SQL as
 read-only bootstrap settings (scope `bootstrap`, see "Setting scopes"):
-- `flight_port`: the port the Flight SQL listener is bound to, as text;
+- `flight_port`: the port the Flight SQL listener is bound to;
   when `--listen` gave port `0`, the port the operating system chose;
 - `listen`: the listener list in normal form, one entry per protocol
   that is on, `flight=127.0.0.1:<port>` with the port as given or the
@@ -606,7 +607,9 @@ All four SHALL be SQL `NULL` when the process runs no server (shell, `-c`,
 stdin); `tls_cert` and `tls_key` also when the server speaks plaintext. The Postgres wire protocol's `pg_port` of the reference does not
 exist. For each of them:
 - `SHOW <name>` SHALL return one row with the columns `name` and `value`;
-- `current_setting(<name>)` SHALL return the value as `VARCHAR`;
+- `current_setting(<name>)` SHALL return the value as `BIGINT` for
+  `flight_port` and as `VARCHAR` for the others (see "Typed setting
+  values"), and `SHOW` as text;
 - `SHOW ALL` and `information_schema.settings` SHALL contain a row for it;
 - `SET <name> = ...`, `SET GLOBAL <name> = ...`, `RESET <name>` and
   `RESET GLOBAL <name>` SHALL fail with category `binding` and a message
@@ -628,7 +631,7 @@ exist. For each of them:
 
 #### Scenario: The default port
 - **WHEN** `scratchdb serve --memory` listens on port 50051, and a Flight SQL client executes `SELECT current_setting('flight_port') AS p, current_setting('listen') AS l`
-- **THEN** the result is the single row `('50051', 'flight=127.0.0.1:50051')`
+- **THEN** the result is the single row `(50051, 'flight=127.0.0.1:50051')`
 
 #### Scenario: Listed in SHOW ALL
 - **WHEN** `SELECT name FROM information_schema.settings WHERE name IN ('flight_port', 'listen', 'tls_cert', 'tls_key') ORDER BY name` is executed
@@ -666,10 +669,11 @@ The value SHALL fail, leaving the setting unchanged:
 - an empty path (`''`, `['/a', '']`): category `type`, a message
   containing the setting's name and `empty`.
 
-`SHOW`, `information_schema.settings` and `current_setting` SHALL give the
-value as list text, as `SELECT` prints a `VARCHAR[]` (`['/data',
-'/exports']`, `[]` for the empty list), so that
-`current_setting(<name>)::VARCHAR[]` is the list. `RESET GLOBAL <name>`
+`SHOW` and `information_schema.settings` SHALL give the value as list
+text, as `SELECT` prints a `VARCHAR[]` (`['/data', '/exports']`, `[]` for
+the empty list); `current_setting(<name>)` SHALL return it as a
+`VARCHAR[]` (see "Typed setting values"), the empty list when it is
+empty, and `current_setting(<name>)::VARCHAR[]` is the same list. `RESET GLOBAL <name>`
 SHALL return to the config file's value or the empty list. A value set
 with `SET GLOBAL` in a database with a data directory SHALL be saved and
 read back when the database opens again. `SET` without `GLOBAL` SHALL
@@ -682,7 +686,7 @@ writes list settings without brackets, `SET search_path = a, b`, and as
 one quoted string in `postgresql.conf`.
 
 #### Scenario: Setting a list
-- **WHEN** `SET GLOBAL file_read_directories = ['/data', '/exports']`, `SHOW file_read_directories`, `SELECT current_setting('file_read_directories')::VARCHAR[] AS l` and `SELECT value, source FROM information_schema.settings WHERE name = 'file_read_directories'` are executed
+- **WHEN** `SET GLOBAL file_read_directories = ['/data', '/exports']`, `SHOW file_read_directories`, `SELECT current_setting('file_read_directories') AS l` and `SELECT value, source FROM information_schema.settings WHERE name = 'file_read_directories'` are executed
 - **THEN** the results are `('file_read_directories', '[''/data'', ''/exports'']')`, the list `['/data', '/exports']` and `('[''/data'', ''/exports'']', 'SET GLOBAL')`
 
 #### Scenario: Empty, one string, and back to the default
@@ -700,4 +704,71 @@ one quoted string in `postgresql.conf`.
 #### Scenario: Lists are saved
 - **WHEN** a database with a data directory executes `SET GLOBAL file_read_directories = ['/data', '/it''s']`, is closed and opened again, and `SELECT current_setting('file_read_directories')::VARCHAR[] AS l, source FROM information_schema.settings WHERE name = 'file_read_directories'` is executed
 - **THEN** the row is the list `['/data', '/it''s']` and `'SET GLOBAL'`
+
+### Requirement: Typed setting values
+`current_setting(<name>)` SHALL return the value of the setting `<name>`
+the session uses, typed by the setting (decided 2026-12-22):
+
+| Setting | Type | Value |
+|---|---|---|
+| `checkpoint_threshold`, `memory_limit` | `BIGINT` | the number of bytes |
+| `threads` | `BIGINT` | the number of threads |
+| `flight_port` | `BIGINT` | the bound port, NULL without a server |
+| `file_read_directories`, `file_write_directories` | `VARCHAR[]` | the paths in order, `[]` when there are none |
+| `max_temp_directory_size` | `VARCHAR` | the text `SHOW` gives (`'90% of available disk space'`, `'2.0 GiB'`) |
+| `TimeZone`, `data_dir`, `config_file`, `temp_directory`, `listen`, `tls_cert`, `tls_key` | `VARCHAR` | the text `SHOW` gives |
+
+A setting without a value SHALL give SQL `NULL` of its type. `SHOW
+<name>`, `SHOW ALL` and `information_schema.settings` SHALL keep giving
+every value as text. The type SHALL be known when the statement is bound,
+so `typeof(current_setting(<name>))` is the type in the table even when
+the value is `NULL`, and the value is a constant of the statement as
+before.
+
+DuckDB 2.0.1 (tested) returns each setting in its input type (`threads`
+`BIGINT`, `allowed_directories` `VARCHAR[]`, booleans `BOOLEAN`) but
+sizes as text (`memory_limit` → `'38.3 GiB'`); PostgreSQL returns text
+for every setting (from documentation). scratchdb returns sizes as
+numbers of bytes, so they compare and compute without parsing; `SHOW`
+keeps the readable form.
+
+#### Scenario: Sizes as bytes
+- **WHEN** `SET GLOBAL checkpoint_threshold = '64MiB'`, then `SELECT current_setting('checkpoint_threshold') AS c, typeof(current_setting('checkpoint_threshold')) AS t` and `SHOW checkpoint_threshold` are executed
+- **THEN** the results are `(67108864, 'BIGINT')` and `('checkpoint_threshold', '64.0 MiB')`
+
+#### Scenario: Memory limit as bytes
+- **WHEN** `SET GLOBAL memory_limit = '1gb'` and `SELECT current_setting('memory_limit') AS m, current_setting('memory_limit') = (SELECT memory_limit FROM scratchdb_memory()) AS same` are executed
+- **THEN** the row is `(1000000000, true)`
+
+#### Scenario: Threads as a number
+- **WHEN** `SET threads = 3` and `SELECT current_setting('threads') * 2 AS d, typeof(current_setting('threads')) AS t` are executed
+- **THEN** the row is `(6, 'BIGINT')`
+
+#### Scenario: A list without a cast
+- **WHEN** `SET GLOBAL file_read_directories = ['/data', '/exports']`, then `SELECT typeof(current_setting('file_read_directories')) AS t, list_contains(current_setting('file_read_directories'), '/data') AS has, len(current_setting('file_read_directories')) AS n` are executed
+- **THEN** the row is `('VARCHAR[]', true, 2)`
+
+#### Scenario: An empty list is no NULL
+- **WHEN** `SELECT current_setting('file_write_directories') IS NULL AS n, len(current_setting('file_write_directories')) AS l` is executed in a new database
+- **THEN** the row is `(false, 0)`
+
+#### Scenario: Text settings
+- **WHEN** `SET TimeZone = 'Asia/Tokyo'` and `SELECT typeof(current_setting('TimeZone')) AS z, typeof(current_setting('max_temp_directory_size')) AS m, current_setting('max_temp_directory_size') AS v, typeof(current_setting('temp_directory')) AS d` are executed in a new database
+- **THEN** the row is `('VARCHAR', 'VARCHAR', '90% of available disk space', 'VARCHAR')`
+
+#### Scenario: NULL of the setting's type
+- **WHEN** `SELECT current_setting('flight_port') IS NULL AS p, typeof(current_setting('flight_port')) AS t, typeof(current_setting('data_dir')) AS d` is executed in a database held in memory that runs no server
+- **THEN** the row is `(true, 'BIGINT', 'VARCHAR')`
+
+#### Scenario: Old casts keep working
+- **WHEN** `SELECT CAST(current_setting('threads') AS INTEGER) >= 1 AS a, current_setting('file_read_directories')::VARCHAR[] = [] AS b` is executed in a new database
+- **THEN** the row is `(true, true)`
+
+#### Scenario: A size compared with text
+- **WHEN** `SELECT current_setting('checkpoint_threshold') = '16.0 MiB'` is executed
+- **THEN** it fails with category `type`, as any `BIGINT` compared with text that is no number does
+
+#### Scenario: SHOW and information_schema stay text
+- **WHEN** `SET GLOBAL memory_limit = '2GiB'`, `SHOW memory_limit` and `SELECT value, typeof(value) AS t FROM information_schema.settings WHERE name = 'threads'` are executed
+- **THEN** the results are `('memory_limit', '2.0 GiB')` and a row whose `t` is `'VARCHAR'`
 

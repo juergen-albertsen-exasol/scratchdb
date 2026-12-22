@@ -150,8 +150,17 @@ pub const Env = struct {
 
     pub const Settings = struct {
         ctx: *anyopaque,
-        /// The value of the setting `name`; null is SQL NULL.
-        value: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, d: *Diagnostic) Error!?[]const u8,
+        /// The value of the setting `name`, in its type.
+        value: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, d: *Diagnostic) Error!SettingValue,
+    };
+
+    /// A setting's value in its type (design D3 of typed-current-setting);
+    /// null is SQL NULL of the type.
+    pub const SettingValue = union(enum) {
+        varchar: ?[]const u8,
+        bigint: ?i64,
+        /// A `VARCHAR[]`, never NULL.
+        list: []const []const u8,
     };
 
     /// The zone context of conversions.
@@ -6506,15 +6515,27 @@ const Binder = struct {
         return b.newExpr(.{ .type = .timestamptz, .span = span, .kind = .{ .call = .{ .function = .make_timestamptz, .args = args, .zone = zone } } });
     }
 
-    /// `current_setting(name)`: the setting's value now, as `VARCHAR`.
+    /// `current_setting(name)`: the setting's value now, as a constant of
+    /// the setting's type (design D3 of typed-current-setting): `VARCHAR`,
+    /// `BIGINT`, or a `VARCHAR[]` built from its paths.
     fn currentSetting(b: *Binder, name_in: *const bound.Expr, span: ast.Span) Error!*const bound.Expr {
         const name = if (name_in.kind == .constant and name_in.kind.constant == .varchar)
             name_in.kind.constant.varchar
         else
             return b.d.fail(.binding, "function current_setting needs a constant setting name, not {s}", .{b.spanText(name_in.span)});
         const access = b.env.settings orelse return b.d.fail(.binding, "setting \"{s}\" does not exist", .{name});
-        const value = try access.value(access.ctx, b.arena, name, b.d);
-        return b.constant(.varchar, if (value) |v| .{ .varchar = v } else .null, span);
+        return switch (try access.value(access.ctx, b.arena, name, b.d)) {
+            .varchar => |v| b.constant(.varchar, if (v) |text| .{ .varchar = text } else .null, span),
+            .bigint => |v| b.constant(.bigint, if (v) |n| .{ .int = n } else .null, span),
+            .list => |paths| {
+                // `list_value()` without arguments is `NULL[]`: the empty
+                // list is a cast of its text.
+                if (paths.len == 0) return b.explicitCast(try b.constant(.varchar, .{ .varchar = "[]" }, span), try b.listOf(.varchar), span);
+                const args = try b.arena.alloc(*const bound.Expr, paths.len);
+                for (args, paths) |*arg, path| arg.* = try b.constant(.varchar, .{ .varchar = path }, span);
+                return b.listCall(.list_value, "list_value", args, span);
+            },
+        };
     }
 
     /// `date_part(field, x)` (and `EXTRACT(field FROM x)`) and

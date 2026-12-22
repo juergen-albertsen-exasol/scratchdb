@@ -735,24 +735,24 @@ test "a named config file, the variable, and the option wins" {
     {
         var c = try runWithEnvironment(&.{ "--config", a, "-c", query, "--format", "csv" }, "", null, null);
         defer c.deinit();
-        try expectOutput(&c, 0, "t\n64.0 MiB\n");
+        try expectOutput(&c, 0, "t\n67108864\n");
     }
     {
         var c = try runWithEnvironment(&.{ "-c", query, "--format", "csv" }, "", null, a);
         defer c.deinit();
-        try expectOutput(&c, 0, "t\n64.0 MiB\n");
+        try expectOutput(&c, 0, "t\n67108864\n");
     }
     {
         const option = try std.fmt.allocPrint(t.arena_state.allocator(), "--config={s}", .{b});
         var c = try runWithEnvironment(&.{ option, "-c", query, "--format", "csv" }, "", null, a);
         defer c.deinit();
-        try expectOutput(&c, 0, "t\n2.0 MiB\n");
+        try expectOutput(&c, 0, "t\n2097152\n");
     }
     {
         // An empty variable is unset.
         var c = try runWithEnvironment(&.{ "-c", query, "--format", "csv" }, "", null, "");
         defer c.deinit();
-        try expectOutput(&c, 0, "t\n16.0 MiB\n");
+        try expectOutput(&c, 0, "t\n16777216\n");
     }
 }
 
@@ -812,7 +812,7 @@ test "the data directory :memory: from the option, the variable and the config f
     {
         var c = try runWithEnvironment(&.{ "--config", file, "-c", "SELECT current_setting('data_dir') IS NULL AS mem, current_setting('checkpoint_threshold') AS t", "--format", "csv" }, "", null, null);
         defer c.deinit();
-        try expectOutput(&c, 0, "mem,t\ntrue,8.0 MiB\n");
+        try expectOutput(&c, 0, "mem,t\ntrue,8388608\n");
     }
     try testing.expect(!t.exists(":memory:"));
     // The variable wins over the file's memory, the option over the

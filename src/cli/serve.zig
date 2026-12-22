@@ -631,6 +631,8 @@ test "the default port" {
         defer c.close();
         _ = try c.handshake("Basic c2NyYXRjaGRiOnB3");
         const r = try c.query("SELECT current_setting('flight_port') AS p, current_setting('listen') AS l");
+        // A number, not text (sql-admin spec, "Typed setting values").
+        try testing.expect(r.fields[0].type == .int);
         try testing.expectEqualStrings("50051", try client.cell(c.a(), r, 0));
         try testing.expectEqualStrings("flight=127.0.0.1:50051", try client.cell(c.a(), r, 1));
     }

@@ -33,18 +33,18 @@ checkpoint_threshold 16.0 MiB
 statement ok
 SET GLOBAL CHECKPOINT_THRESHOLD TO '2MiB'
 
-query T
+query I
 SELECT current_setting('Checkpoint_Threshold')
 ----
-2.0 MiB
+2097152
 
 statement ok
 SET GLOBAL checkpoint_threshold = DEFAULT
 
-query T
+query I
 SELECT current_setting('checkpoint_threshold')
 ----
-16.0 MiB
+16777216
 
 # Scenario: Unknown and read-only settings
 statement error Error \[binding\]: .*nope\.missing
@@ -163,50 +163,50 @@ SELECT count(*) FROM information_schema.settings WHERE description IS NULL OR de
 statement ok
 SET GLOBAL checkpoint_threshold = '64MiB'
 
-query T
+query I
 SELECT current_setting('checkpoint_threshold')
 ----
-64.0 MiB
+67108864
 
 statement ok
 SET GLOBAL checkpoint_threshold = '1.5 gib'
 
-query T
+query I
 SELECT current_setting('checkpoint_threshold')
 ----
-1.5 GiB
+1610612736
 
 statement ok
 SET GLOBAL checkpoint_threshold = '10KB'
 
-query T
+query I
 SELECT current_setting('checkpoint_threshold')
 ----
-9.7 KiB
+10000
 
 statement ok
 SET GLOBAL checkpoint_threshold = '512'
 
-query T
+query I
 SELECT current_setting('checkpoint_threshold')
 ----
-512 bytes
+512
 
 statement ok
 SET GLOBAL checkpoint_threshold = 0
 
-query T
+query I
 SELECT current_setting('checkpoint_threshold')
 ----
-0 bytes
+0
 
 statement ok
 SET GLOBAL checkpoint_threshold = 2048
 
-query T
+query I
 SELECT current_setting('checkpoint_threshold')
 ----
-2.0 KiB
+2048
 
 # Scenario: Invalid sizes
 statement ok
