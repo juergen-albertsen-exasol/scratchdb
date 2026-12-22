@@ -307,6 +307,9 @@ pub const Connection = struct {
     writer: *Io.Writer,
     limits: Limits,
     handler: Handler,
+    /// The client's address and port as text, for the handler (the
+    /// server's sessions list it); null when unknown.
+    remote: ?[]const u8 = null,
 
     /// Guards everything below except the HPACK decoder (reader only).
     lock: Io.Mutex = .init,

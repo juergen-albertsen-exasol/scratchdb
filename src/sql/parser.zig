@@ -268,6 +268,7 @@ const Parser = struct {
         if (p.isKeyword(first, "prepare")) return .{ .prepare = try p.prepare() };
         if (p.isKeyword(first, "execute")) return .{ .execute = try p.execute() };
         if (p.isKeyword(first, "deallocate")) return .{ .deallocate = try p.deallocate() };
+        if (p.isKeyword(first, "kill")) return .{ .kill = try p.kill() };
         const q = try p.query();
         if (p.peek().kind != .eof) return p.unexpected();
         return .{ .query = q };
@@ -332,6 +333,21 @@ const Parser = struct {
         }
         if (p.peek().kind != .eof) return p.unexpected();
         return .{ .name = n, .values = items.items };
+    }
+
+    /// `KILL {QUERY | SESSION} <integer>` (design D5 of sessions-and-kill).
+    fn kill(p: *Parser) Error!ast.Kill {
+        const first = p.advance();
+        const target: ast.Kill.Target = if (p.eatKeyword("query")) .query else if (p.eatKeyword("session")) .session else {
+            const at = p.peek();
+            return p.failHint(at.start, "KILL needs QUERY or SESSION before the id", .{}, "KILL QUERY <id> stops a statement, KILL SESSION <id> ends a session; the ids are in information_schema.queries and information_schema.sessions");
+        };
+        const at = p.peek();
+        if (at.kind != .integer) return p.fail(at.start, "KILL {s} needs the id as an integer", .{if (target == .query) "QUERY" else "SESSION"});
+        _ = p.advance();
+        const id = std.fmt.parseInt(u64, at.text(p.source), 10) catch return p.fail(at.start, "the id {s} is out of range", .{at.text(p.source)});
+        if (p.peek().kind != .eof) return p.unexpected();
+        return .{ .target = target, .id = id, .span = .{ .start = first.start, .end = p.previousEnd() } };
     }
 
     /// `DEALLOCATE [PREPARE] {name | ALL}`.
@@ -5064,4 +5080,24 @@ test "MERGE (design D1 of merge)" {
     try expectSyntaxError("MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE x", "syntax error at or near \"x\"");
     // The words stay names.
     _ = (try parseStatement(arena, "SELECT merge, matched, source, target FROM merge AS matched")).query;
+}
+
+test "KILL QUERY and KILL SESSION (design D5 of sessions-and-kill)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var failure: Failure = .{};
+    const q = (try parse(arena, "KILL QUERY 7", &failure)).kill;
+    try testing.expectEqual(ast.Kill.Target.query, q.target);
+    try testing.expectEqual(@as(u64, 7), q.id);
+    const s = (try parse(arena, " kill Session 12 ", &failure)).kill;
+    try testing.expectEqual(ast.Kill.Target.session, s.target);
+    try testing.expectEqual(@as(u64, 12), s.id);
+    try expectSyntaxError("KILL 5", "KILL needs QUERY or SESSION before the id");
+    try expectSyntaxError("KILL QUERY", "KILL QUERY needs the id as an integer");
+    try expectSyntaxError("KILL QUERY 'x'", "KILL QUERY needs the id as an integer");
+    try expectSyntaxError("KILL SESSION 99999999999999999999999", "the id 99999999999999999999999 is out of range");
+    try testing.expectError(error.SyntaxError, parse(arena, "KILL QUERY 1 2", &failure));
+    // Only as a statement's first word: elsewhere the words are names.
+    _ = (try parse(arena, "SELECT 1 AS kill, 2 AS query, 3 AS session", &failure)).query;
 }

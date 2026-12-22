@@ -1,0 +1,119 @@
+# spec: openspec/specs/sql-admin/spec.md — Sessions and running statements
+
+# Scenario: The local session and its statement
+query ITTTT
+SELECT session_id, user_name, client_address, protocol, state FROM information_schema.sessions
+----
+1 NULL NULL local active
+
+query ITTI
+SELECT session_id, state, statement, rows FROM information_schema.queries
+----
+1 running SELECT session_id, state, statement, rows FROM information_schema.queries 0
+
+# Ids count up: this is the third statement of the database.
+query IIT
+SELECT query_id, session_id, user_name FROM information_schema.queries
+----
+3 1 NULL
+
+# The columns' types.
+query TT
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'sessions' ORDER BY ordinal_position
+----
+session_id BIGINT
+user_name VARCHAR
+client_address VARCHAR
+protocol VARCHAR
+started_at TIMESTAMP WITH TIME ZONE
+state VARCHAR
+
+query TT
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'queries' ORDER BY ordinal_position
+----
+query_id BIGINT
+session_id BIGINT
+user_name VARCHAR
+started_at TIMESTAMP WITH TIME ZONE
+state VARCHAR
+statement VARCHAR
+rows BIGINT
+memory BIGINT
+
+# Scenario: Idle sessions
+session b
+statement ok
+BEGIN
+
+session c
+statement ok
+SELECT 1
+
+query IT
+SELECT session_id, state FROM information_schema.sessions ORDER BY session_id
+----
+1 active
+2 idle in transaction
+3 idle
+
+session b
+statement ok
+ROLLBACK
+
+query IT
+SELECT session_id, state FROM information_schema.sessions WHERE session_id = 2
+----
+2 idle
+
+# Scenario: Start times
+query I
+SELECT count(*) FROM information_schema.sessions AS s JOIN information_schema.queries AS q USING (session_id) WHERE q.started_at >= s.started_at AND q.started_at <= now()
+----
+1
+
+# The same in every catalog's information_schema.
+query I
+SELECT count(*) FROM scratchdb.information_schema.sessions
+----
+3
+
+# Scenario: What a user sees
+statement ok
+CREATE USER alice PASSWORD 'a'
+
+statement ok
+CREATE USER bob PASSWORD 'b'
+
+session @alice
+statement ok
+SELECT 1
+
+session @bob
+statement ok
+SELECT 1
+
+session @alice
+query T
+SELECT user_name FROM information_schema.sessions
+----
+alice
+
+session @alice
+query T
+SELECT user_name FROM information_schema.queries
+----
+alice
+
+query I
+SELECT count(*) FROM information_schema.sessions
+----
+5
+
+query T rowsort
+SELECT coalesce(user_name, '(none)') FROM information_schema.sessions
+----
+(none)
+(none)
+(none)
+alice
+bob

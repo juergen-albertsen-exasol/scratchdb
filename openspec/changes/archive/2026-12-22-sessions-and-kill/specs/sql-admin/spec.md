@@ -30,7 +30,8 @@ it. The statement that reads `queries` is one of them. Columns:
   client has not asked for its results yet, or has stopped reading them
   while they wait for room; else `running`;
 - `statement` (`VARCHAR`): its text as the session received it (an
-  `EXECUTE` and a Flight SQL prepared statement show the prepared text,
+  `EXECUTE` shows its own text, a Flight SQL prepared statement the
+  prepared text,
   a bulk ingest `bulk ingest into <table>`);
 - `rows` (`BIGINT`): rows it has produced so far: sent towards its
   client, or for `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY` and
@@ -64,7 +65,7 @@ ClickHouse lists running queries in `system.processes`; MySQL in
 - **THEN** the count is `1`
 
 #### Scenario: Rows and memory of a running statement
-- **WHEN** session A runs `SELECT x FROM range(10000000) AS t(x) ORDER BY x DESC` as a streamed query whose client reads nothing, and session B then executes `SELECT state, rows > 0, memory > 1000000 FROM information_schema.queries WHERE statement LIKE '%ORDER BY x DESC'`
+- **WHEN** session A runs `SELECT x FROM range(1000000) AS t(x) ORDER BY x DESC` as a streamed query whose client reads nothing, and session B then executes `SELECT state, rows > 0, memory > 1000000 FROM information_schema.queries WHERE statement LIKE '%ORDER BY x DESC'`
 - **THEN** the row is `('waiting for client', true, true)`
 
 #### Scenario: What a user sees

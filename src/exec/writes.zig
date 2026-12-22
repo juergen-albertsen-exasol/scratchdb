@@ -25,6 +25,7 @@ const types = @import("../types.zig");
 const vector = @import("vector.zig");
 const sort = @import("sort.zig");
 const spill = @import("spill.zig");
+const cancel = @import("cancel.zig");
 
 const Diagnostic = types.Diagnostic;
 const Vector = vector.Vector;
@@ -63,7 +64,12 @@ pub fn Ahead(comptime Ctx: type, comptime Block: type) type {
             in_place: bool = true,
 
             /// Encodes the block's parts and seals it (on a task).
+            /// The statement of the thread that started the task.
+            token: ?*cancel.Cancel = null,
+
             fn run(s: *Slot, ctx: *const Ctx) Error!void {
+                const prev = cancel.adopt(s.token);
+                defer cancel.current = prev;
                 for (s.parts.items) |p| try s.block.encode(ctx, p.columns, p.from, p.n, &s.d);
                 try s.block.seal(ctx, &s.d);
             }
@@ -202,6 +208,7 @@ pub fn Ahead(comptime Ctx: type, comptime Block: type) type {
                 self.peak = @max(self.peak, s.counter.bytes);
                 return self.emitOldest(d);
             }
+            s.token = cancel.current;
             s.future = self.io.concurrent(Slot.run, .{ s, self.ctx }) catch blk: {
                 s.result = s.run(self.ctx);
                 break :blk null;

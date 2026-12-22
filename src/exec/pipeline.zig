@@ -193,6 +193,9 @@ const Checked = struct {
     fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
         const c: *Checked = @ptrCast(@alignCast(ctx));
         try c.x.check();
+        // The rows of `information_schema.queries` (design D2 of
+        // sessions-and-kill).
+        if (c.x.env.cancel) |token| _ = token.rows.fetchAdd(batch.len, .monotonic);
         const flow = try c.downstream.send(batch);
         if (flow == .stop) try c.x.check();
         return flow;

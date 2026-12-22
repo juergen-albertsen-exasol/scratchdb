@@ -27,33 +27,47 @@ statement history, `KILL ... WHERE`).
 `sessions.Entry`), so the database cannot keep pointers to them. A new
 file `session/activity.zig` holds:
 
-- `SessionRecord`, allocated through the database's allocator with the
-  memory limit suspended (as the token is): id, user (copy), client
+- `SessionRecord`, allocated through `AccountingAllocator.unlimited`
+  (below): id, user (copy), client
   address (copy), protocol, start time (real clock, microseconds),
   `killed` and `in_transaction` (atomic). `Session.record` points to it.
-- `StatementRecord`, in the statement's arena: id, its session record,
-  text (copied into the arena), start time, the token, and the stream
-  buffer of a streamed query (`buffer`, for `waiting for client` and for
-  waking it on `KILL`).
+- `StatementRecord`, allocated the same way and owned by the statement
+  (or its bound query): id, its session record, a copy of its text,
+  start time, the token itself (moved out of the statement's arena),
+  and the stream buffer of a streamed query (`buffer`, for `waiting for
+  client` and for waking it on `KILL`).
+
+The records must exist before a statement can fail with the memory
+limit's message. Step 19.1 made the token with the limit suspended
+(`suspendLimit`), which lifts it for the whole database: found while
+testing, a statement of another session that ran during the window
+passed the limit (`The memory limit with other sessions`). So the
+accounting allocator gets a second view, `unlimited()`, that counts
+every byte but never refuses; the records and the activity lists use
+it, and nothing suspends the limit for them.
 - `Activity` in `Database`: a mutex of its own (`std.Io.Mutex`, never
   held while taking the database lock), the two id counters and the two
   lists, in id order (records are appended; removal keeps order).
 
 `Database.session()` stays infallible: it registers a record and, out of
 memory, leaves `record` null; `Session.run` registers one then (fallible)
-before anything else. `sessionAs` and the new `sessionFor(user, client,
+before anything else. A session's record counts in `bytesUsed`, so a new
+database with one session no longer uses 0 bytes (the test "statement
+memory is released" allows it). `sessionAs` and the new `sessionFor(user, client,
 protocol)` (the server's) register at once. `Session.deinit` removes and
 frees the record. Statement records are added at the start of
 `Session.run` (before the database lock, so a statement waiting for it is
-listed) and removed at its end, unless the statement became a bound
-`Query`: then `Query` takes the record (`Query.record`) and removes it in
-`deinit`, before its arena is freed.
+listed; the deadline is set once the lock is held, `Cancel.setTimeout`,
+keeping a `KILL` that came first) and ended at its end
+(`Database.endStatement`), unless the statement became a bound `Query`:
+then `Query` takes the record (`Query.record`) and ends it in `deinit`,
+before its buffer is freed.
 
 The text of a statement record: the statement's text for statements;
-the prepared statement's text for `EXECUTE` of a Flight SQL prepared
-statement (`RunMode.prepared`); `bulk ingest into <table>` for an ingest.
-A `Prepared` may be closed while its query streams, so the text is
-always copied into the statement's arena.
+the prepared statement's text for a Flight SQL prepared statement
+(`RunMode.prepared`); `bulk ingest into <table>` for an ingest. A
+`Prepared` may be closed while its query streams, so the record keeps a
+copy.
 
 ### D2. Rows and memory through the token
 
@@ -72,7 +86,9 @@ workers (from `x.env.cancel`), `workers.Workers` tasks and `writes.Ahead`
 slots (captured when they are started). Memory freed by a statement that
 it did not allocate subtracts, so the column shows `max(0, memory)`. A
 counter only read for display needs no exactness: the counters use
-monotonic atomics.
+monotonic atomics. A chunk a streamed query hands to its consumer leaves
+the count (`Buffer.next` subtracts its bytes): the consumer frees it on a
+thread that does not count for the query.
 
 ### D3. States
 

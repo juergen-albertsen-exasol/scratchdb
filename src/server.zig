@@ -276,6 +276,10 @@ pub const Server = struct {
         defer if (s.tls_pair != null) secure.close() catch {};
         c.http = .init(s.gpa, s.io, input, output, .{}, .{ .ctx = &c, .request = Connection.onRequest, .early = Connection.early });
         defer c.http.deinit();
+        // The client's address, as `information_schema.sessions` lists it
+        // (design D6 of sessions-and-kill).
+        var remote_buffer: [64]u8 = undefined;
+        c.http.remote = std.fmt.bufPrint(&remote_buffer, "{f}", .{stream.socket.address}) catch null;
         {
             s.lock.lockUncancelable(s.io);
             defer s.lock.unlock(s.io);

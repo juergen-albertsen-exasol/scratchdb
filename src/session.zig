@@ -5,8 +5,9 @@
 //! attached data directories), transactions (snapshot isolation over the
 //! catalogs' snapshots, one statement at a time per database), the
 //! file-access policy of users who are not admins (`files`),
-//! the operating system's time zone, and queries bound now and run later
-//! into a bounded buffer (`open`, `Query`, `stream`). Every interface goes
+//! the operating system's time zone, queries bound now and run later
+//! into a bounded buffer (`open`, `Query`, `stream`), and the sessions and
+//! running statements `KILL` stops (`activity`). Every interface goes
 //! through it.
 //! Imports: `types`, `sql`, `plan`, `exec`.
 
@@ -36,6 +37,7 @@ pub const stream = @import("session/stream.zig");
 pub const ingest = @import("session/ingest.zig");
 pub const users = @import("session/users.zig");
 pub const files = @import("session/files.zig");
+pub const activity = @import("session/activity.zig");
 pub const Column = session_impl.Column;
 pub const Batch = session_impl.Batch;
 pub const Statement = session_impl.Statement;
@@ -58,6 +60,7 @@ test {
     _ = session_impl;
     _ = stream;
     _ = ingest;
+    _ = activity;
     _ = users;
     _ = files;
     _ = @import("session/access.zig");

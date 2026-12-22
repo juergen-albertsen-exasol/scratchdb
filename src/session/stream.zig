@@ -80,6 +80,9 @@ pub const Buffer = struct {
     failure: ?Failure = null,
     cancelled: bool = false,
     waited: bool = false,
+    /// Set while the producer waits for room: `information_schema.queries`
+    /// shows `waiting for client` (design D3 of sessions-and-kill).
+    waiting: std.atomic.Value(bool) = .init(false),
 
     pub fn init(gpa: Allocator, io: Io, draining: *const std.atomic.Value(u32)) Buffer {
         return .{ .gpa = gpa, .io = io, .draining = draining };
@@ -122,6 +125,8 @@ pub const Buffer = struct {
                 if (b.full_hook) |h| h.run(h.ctx);
             }
             const deadline = if (b.token) |t| t.deadline else null;
+            b.waiting.store(true, .monotonic);
+            defer b.waiting.store(false, .monotonic);
             if (deadline) |dl| {
                 // A timeout or a wake-up: the loop looks again.
                 b.cond.waitTimeout(b.io, &b.mutex, .{ .deadline = dl }) catch {};
@@ -166,6 +171,10 @@ pub const Buffer = struct {
             const c = b.chunks.items[b.head];
             b.head += 1;
             b.queued -= c.bytes();
+            // The consumer holds it from now on, and frees it on a thread
+            // that does not count for the query (design D2 of
+            // sessions-and-kill).
+            if (b.token) |t| _ = t.memory.fetchSub(@intCast(c.bytes()), .monotonic);
             if (b.head == b.chunks.items.len) {
                 b.chunks.clearRetainingCapacity();
                 b.head = 0;
@@ -189,7 +198,8 @@ pub const Buffer = struct {
         b.cond.broadcast(b.io);
     }
 
-    /// Wakes a producer waiting for room (draining has started).
+    /// Wakes a producer waiting for room (draining has started, or `KILL`
+    /// requested its stop).
     pub fn wake(b: *Buffer) void {
         b.mutex.lockUncancelable(b.io);
         defer b.mutex.unlock(b.io);

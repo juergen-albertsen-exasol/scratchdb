@@ -201,7 +201,7 @@ pub const Registry = struct {
     /// Checks Basic credentials against the database's users and makes a
     /// new session signed in as the user; `a` holds the failure's
     /// message.
-    pub fn handshake(r: *Registry, a: Allocator, authorization: ?[]const u8) Allocator.Error!HandshakeResult {
+    pub fn handshake(r: *Registry, a: Allocator, authorization: ?[]const u8, client: ?[]const u8) Allocator.Error!HandshakeResult {
         const header = authorization orelse return unauthenticated("the handshake needs an authorization header with Basic credentials");
         const encoded = std.mem.trim(u8, afterScheme(header, "Basic") orelse return unauthenticated("the handshake needs Basic credentials"), " ");
         var buf: [1024]u8 = undefined;
@@ -222,7 +222,7 @@ pub const Registry = struct {
         r.io.randomSecure(&raw) catch return .{ .failure = .{ .status = .internal, .message = "no secure random source for a token" } };
         const token = std.fmt.bytesToHex(raw, .lower);
         const e = try r.gpa.create(Entry);
-        e.* = .{ .token = token, .session = r.db.sessionAs(signed_in) catch |err| {
+        e.* = .{ .token = token, .session = r.db.sessionFor(signed_in, client, .flight) catch |err| {
             r.gpa.destroy(e);
             return err;
         } };
@@ -347,16 +347,16 @@ test "handshakes, tokens, held results and closing" {
     const a = arena_state.allocator();
 
     const basic = "Basic c2NyYXRjaGRiOnB3"; // scratchdb:pw
-    const one = (try r.handshake(a, basic)).token;
-    const two = (try r.handshake(a, "basic c2NyYXRjaGRiOnB3")).token;
+    const one = (try r.handshake(a, basic, null)).token;
+    const two = (try r.handshake(a, "basic c2NyYXRjaGRiOnB3", null)).token;
     try testing.expect(!std.mem.eql(u8, &one, &two));
     try testing.expectEqual(@as(usize, 2), r.count());
 
-    try testing.expectEqualStrings("password authentication failed for user \"scratchdb\"", (try r.handshake(a, "Basic c2NyYXRjaGRiOndyb25n")).failure.message); // scratchdb:wrong
-    try testing.expectEqualStrings("password authentication failed for user \"postgres\"", (try r.handshake(a, "Basic cG9zdGdyZXM6cHc=")).failure.message); // postgres:pw
-    try testing.expectEqual(grpc.Status.unauthenticated, (try r.handshake(a, null)).failure.status);
-    try testing.expectEqual(grpc.Status.unauthenticated, (try r.handshake(a, "Basic !!!")).failure.status);
-    try testing.expectEqual(grpc.Status.unauthenticated, (try r.handshake(a, "Bearer abc")).failure.status);
+    try testing.expectEqualStrings("password authentication failed for user \"scratchdb\"", (try r.handshake(a, "Basic c2NyYXRjaGRiOndyb25n", null)).failure.message); // scratchdb:wrong
+    try testing.expectEqualStrings("password authentication failed for user \"postgres\"", (try r.handshake(a, "Basic cG9zdGdyZXM6cHc=", null)).failure.message); // postgres:pw
+    try testing.expectEqual(grpc.Status.unauthenticated, (try r.handshake(a, null, null)).failure.status);
+    try testing.expectEqual(grpc.Status.unauthenticated, (try r.handshake(a, "Basic !!!", null)).failure.status);
+    try testing.expectEqual(grpc.Status.unauthenticated, (try r.handshake(a, "Bearer abc", null)).failure.status);
 
     var header: [7 + 64]u8 = undefined;
     _ = try std.fmt.bufPrint(&header, "Bearer {s}", .{&one});

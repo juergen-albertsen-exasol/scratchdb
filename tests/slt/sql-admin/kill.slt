@@ -1,0 +1,120 @@
+# spec: openspec/specs/sql-admin/spec.md — Stopping statements and sessions
+
+# Scenario: Unknown ids
+statement error Error \[execution\]: no running statement has id 999
+KILL QUERY 999
+
+statement error Error \[execution\]: no open session has id 999
+KILL SESSION 999
+
+# Scenario: The own session
+statement error Error \[execution\]: KILL SESSION cannot end the session it runs in
+KILL SESSION 1
+
+query I
+SELECT 1
+----
+1
+
+# Scenario: Syntax
+statement error Error \[syntax\]: KILL needs QUERY or SESSION before the id
+KILL 5
+
+statement error Error \[syntax\]: KILL QUERY needs the id as an integer
+KILL QUERY
+
+statement error Error \[syntax\]: KILL QUERY needs the id as an integer
+KILL QUERY 'x'
+
+# The words stay names elsewhere.
+query III
+SELECT 1 AS kill, 2 AS query, 3 AS session
+----
+1 2 3
+
+# Scenario: Inside a transaction
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement error Error \[execution\]: no running statement has id 999
+KILL QUERY 999
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM t
+----
+1
+
+# Scenario: Ending a session
+session b
+statement ok
+BEGIN
+
+session b
+statement ok
+CREATE TABLE u (a INTEGER)
+
+query IT
+SELECT session_id, state FROM information_schema.sessions WHERE session_id = 2
+----
+2 idle in transaction
+
+statement ok
+KILL SESSION 2
+
+query I
+SELECT count(*) FROM information_schema.sessions WHERE session_id = 2
+----
+0
+
+session b
+statement error Error \[cancelled\]: the session was ended by KILL
+SELECT 1
+
+session b
+statement error Error \[cancelled\]: the session was ended by KILL
+COMMIT
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_name = 'u'
+----
+0
+
+statement error Error \[execution\]: no open session has id 2
+KILL SESSION 2
+
+# Scenario: Other users' sessions
+statement ok
+CREATE USER alice PASSWORD 'a'
+
+statement ok
+CREATE USER bob PASSWORD 'b'
+
+session @bob
+query I
+SELECT session_id FROM information_schema.sessions
+----
+3
+
+session @alice
+statement error Error \[execution\]: no open session has id 3
+KILL SESSION 3
+
+session @alice
+statement error Error \[execution\]: no running statement has id 1
+KILL QUERY 1
+
+statement ok
+KILL SESSION 3
+
+session @bob
+statement error Error \[cancelled\]: the session was ended by KILL
+SELECT 1

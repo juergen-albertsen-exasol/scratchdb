@@ -35,6 +35,7 @@
 //! its own stages, probes, arenas and diagnostic, freed when the region
 //! ends. Join operators of a chain live until the chain has run.
 const std = @import("std");
+const cancel_mod = @import("cancel.zig");
 const types = @import("../types.zig");
 const fs = @import("../fs.zig");
 const parquet = @import("../parquet.zig");
@@ -1002,6 +1003,10 @@ const CountSink = struct {
 
 /// One thread's loop: take a morsel, push it through the chain, repeat.
 fn work(r: *Region, w: usize) void {
+    // The statement's memory counts what workers allocate (design D2 of
+    // sessions-and-kill).
+    const prev = cancel_mod.adopt(r.x.env.cancel);
+    defer cancel_mod.current = prev;
     workOrFail(r, w) catch |err| {
         r.lock();
         defer r.unlock();

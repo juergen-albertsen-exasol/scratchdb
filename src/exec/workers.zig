@@ -14,6 +14,7 @@
 //! Memory: the buffer comes from the allocator given to `sort`; when it
 //! cannot be had, the slice is sorted on the calling thread instead.
 const std = @import("std");
+const cancel = @import("cancel.zig");
 
 /// Below this many items a sort runs on one thread.
 pub const min_parallel: usize = 16_384;
@@ -31,8 +32,12 @@ pub const Workers = struct {
             n: usize,
             next: std.atomic.Value(usize) = .init(0),
             failed: std.atomic.Value(bool) = .init(false),
+            /// The statement of the thread that started the tasks.
+            token: ?*cancel.Cancel,
 
             fn loop(s: *@This()) void {
+                const prev = cancel.adopt(s.token);
+                defer cancel.current = prev;
                 while (!s.failed.load(.monotonic)) {
                     const i = s.next.fetchAdd(1, .monotonic);
                     if (i >= s.n) return;
@@ -43,7 +48,7 @@ pub const Workers = struct {
                 }
             }
         };
-        var state: State = .{ .ctx = ctx, .n = n };
+        var state: State = .{ .ctx = ctx, .n = n, .token = cancel.current };
         var group: std.Io.Group = .init;
         const threads = @min(wk.threads, n);
         for (1..threads) |_| {

@@ -295,7 +295,7 @@ src/fs/               # file access: positional reads of byte ranges, glob match
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
 src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, the cancellation token a statement's pipelines check (`cancel.zig`), parallel regions (morsels of a source on several threads, the gate that keeps their order, partial aggregations merged in order of first appearance, sorts per thread), tasks and a parallel sort on several threads (`workers.zig`), sort (ties in input order; spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`) and the checks of keys against stored rows, the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) with blocks of a file encoded on several threads and written in order (`writes.zig`), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, streaming loads (Parquet files in `loads/` the log references), checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
-src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone, the listener list of `serve` (`listen.zig`), users with their Argon2id hashes and the credential check of sign-in (`users.zig`), roles, owners, grants and the checks of privileges (`access.zig`), the file-access policy of users who are not admins (`files.zig`) (imports: all above)
+src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone, the listener list of `serve` (`listen.zig`), users with their Argon2id hashes and the credential check of sign-in (`users.zig`), the sessions and running statements that `information_schema` lists and `KILL` stops (`activity.zig`), roles, owners, grants and the checks of privileges (`access.zig`), the file-access policy of users who are not admins (`files.zig`) (imports: all above)
 src/wire/             # protocols of the server, our own: protobuf and the Flight and Flight SQL messages, HTTP/2 (frames, HPACK with Huffman, connections of both roles, flow control), gRPC (framing, status, trailers), flatbuffers, Arrow IPC (types, schema and batch messages, a reader) (imports: std)
 src/server/           # the Flight SQL server of `scratchdb serve`: listener, connections and call tasks, stop (`server.zig`), results as Arrow arrays (`results.zig`), tokens, sessions, held results and prepared statement handles (`sessions.zig`), parameter values from Arrow arrays (`params.zig`), the Flight SQL calls (`flight_sql.zig`, `sql_info.zig`), the metadata calls as queries over `information_schema` (`metadata.zig`), bulk ingest's Arrow fields as SQL types and its arrays checked and read (`ingest.zig`), the Flight SQL client of the CLI's `--connect` (`client.zig`), TLS: certificate and key loaded and checked, handshakes (`tls.zig`) (imports: session, types, wire, tls)
 src/cli/              # argument parsing, output formats, cli.run, client mode (`--connect`, `--password`), `serve` (options, password, signals), interactive shell, line editor (one buffer per statement, wrapped rows, reverse search, Tab completion), the history file (`history.zig`), completion candidates read from `information_schema` through the shell's runner (`complete.zig`), terminal layer (password prompt without echo) (imports: session, types, server)
@@ -2437,8 +2437,9 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `client`) and an optional deadline on the awake clock; `requested`
    turns a passed deadline into `timeout`, `check` into the `cancelled`
    failure. `Session.run` reads the clock before taking the lock and
-   makes the token in the statement's arena (beyond the memory limit,
-   as parsing) with the session's `statement_timeout`
+   makes the token in the statement's activity record (item 47) and,
+   once it holds the lock, sets its deadline from the session's
+   `statement_timeout` (`setTimeout`)
    (`settings.View.statementTimeout`, milliseconds; `parseTimeout`,
    `cancel.formatMillis`), as `Session.cancel` while it runs;
    `runInTransaction` checks it on entry and puts it into
@@ -2452,6 +2453,35 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    grants, transaction statements) are not checked, and nothing checks
    after it returns, so a commit is never stopped. Flight SQL answers
    `cancelled` with `CANCELLED`.
+
+47. Sessions, running statements and `KILL` (`sql-admin`, change
+   `sessions-and-kill`): `Database.activity` (`session/activity.zig`)
+   lists `SessionRecord`s (`Session.record`, made by `Database.session`,
+   `sessionAs` and `sessionFor`, the server's, with the client's address
+   from `http2.Connection.remote`; out of memory by the first statement)
+   and `StatementRecord`s, each owning its statement's `Cancel` token
+   and a copy of its text; records and the lists are allocated through
+   `AccountingAllocator.unlimited`, which counts but never refuses, so a
+   statement under a used up limit still gets its limit failure.
+   `Session.run` adds the record before taking the database lock
+   (`addStatement`) and ends it at its end (`Database.endStatement`),
+   unless the statement became a bound `Query`, which ends it in
+   `deinit`; the record points to the query's buffer (`waiting` while
+   `put` waits) and is `unstarted` until `Query.stream`. The activity's
+   mutex is taken under the database lock, never the other way round,
+   and a buffer's mutex under it. The token counts rows (the `Checked`
+   sink) and memory: `exec.cancel.current` (thread-local) is set by
+   `Session.run`, `Query.produce` and every task a statement starts
+   (`parallel`'s workers, `workers.Workers`, `writes.Ahead` slots), and
+   the accounting allocator adds each allocation's size to it; a chunk
+   handed to a consumer leaves the count. `KILL` (`ast.Kill`, a
+   statement's first word) runs before any transaction
+   (`killStatement`): `Activity.kill` treats an id the viewer does not
+   see as unknown, requests `.killed` and wakes the buffer, or for a
+   session sets `killed`, unlists it and stops its statements;
+   `Session.run` then rolls the transaction back and fails every
+   statement. Flight SQL's `dispatch` closes the token of a killed
+   session and answers `UNAUTHENTICATED`.
 
 Pitfalls:
 

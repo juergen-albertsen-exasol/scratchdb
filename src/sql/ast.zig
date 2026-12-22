@@ -783,6 +783,16 @@ pub const Statement = union(enum) {
     drop_role: DropRole,
     grant: Grant,
     show_grants: ShowGrants,
+    kill: Kill,
+};
+
+/// `KILL QUERY id` or `KILL SESSION id` (design D5 of sessions-and-kill).
+pub const Kill = struct {
+    target: Target,
+    id: u64,
+    span: Span,
+
+    pub const Target = enum { query, session };
 };
 
 /// `CREATE USER [IF NOT EXISTS] name [WITH] PASSWORD 'pw'` (design D1 of

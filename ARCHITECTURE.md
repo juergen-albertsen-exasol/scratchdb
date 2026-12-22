@@ -360,11 +360,23 @@ sequenceDiagram
   written and in its real form (symbolic links followed) with the
   allowed directories by whole components, and refuses the data
   directories and the temporary directory.
+- **Activity** (`src/session/activity.zig`, step 19.2): `Database.activity`
+  lists every session (a `SessionRecord` the session owns: id, user,
+  client address, protocol) and every running statement (a
+  `StatementRecord` that owns the statement's `Cancel` token, from before
+  the database lock until the statement ends, or until a streamed query's
+  `Query.deinit`), under a mutex of its own. `information_schema.sessions`
+  and `queries` copy them; `KILL QUERY` requests the token's stop and
+  wakes a streamed query's buffer, `KILL SESSION` marks the session
+  record, whose next statement rolls back and fails. The token counts the
+  rows its `Checked` sink passed and the memory the statement's threads
+  allocated: `exec.cancel.current`, a thread-local the session and every
+  task a statement starts set, is read by the accounting allocator.
 - **Introspection** (`src/session/introspection.zig`): a name in the
   schema `information_schema` resolves to a table built for the
   statement from the snapshots it sees (every catalog's schemas, tables,
-  views, columns, and the function names), from the database (users)
-  and from its session (settings, prepared statements), as a `Version` of fresh
+  views, columns, and the function names), from the database (users,
+  sessions, running statements) and from its session (settings, prepared statements), as a `Version` of fresh
   segments that the binder gets like any table's (`TableInfo.system`
   refuses writes). The columns of views come from binding `SELECT * FROM`
   each view. `SHOW TABLES`, `SHOW SCHEMAS` and `SHOW DATABASES` run fixed
@@ -1319,14 +1331,15 @@ statement stopped while it ran), `resources` and `internal`. Input from SQL, fil
 that is a bug.
 
 A statement can be cancelled (`exec/cancel.zig`): `Session.run` makes one
-`Cancel` token per statement in its arena, with a deadline when
+`Cancel` token per statement in its activity record, with a deadline when
 `statement_timeout` is set (counted from before the database lock), and
 `pipeline.Env.cancel` hands it to every pipeline of the statement,
 subqueries and parallel workers included. Each query level's `Stage`, the
 `Checked` sink in front of the statement's sink, each run of a recursive
 part, the join's buffers of candidate pairs and a streamed query waiting
 for its consumer check it and fail with `cancelled`. Nothing checks it
-once the commit begins.
+once the commit begins. Besides the timeout, `KILL QUERY` and `KILL
+SESSION` request the stop (see "Activity").
 
 ## Extensions
 
@@ -1373,7 +1386,6 @@ the engine" in [`roadmap/extensions.md`](roadmap/extensions.md).
 |---|---|---|
 | 18.4 | Typed `current_setting` | `Binder` folds `current_setting` to a constant of the setting's type through `Env.settings`; `session/settings.zig` gives each setting its type |
 | 18.5 | Listening beyond localhost | `session/listen.zig` and `Server.init` take other addresses; `cli/serve.zig` refuses plaintext there |
-| 19.2 | Sessions, queries and `KILL` | a registry of sessions and running statements in `Database`, read by `introspection.zig`; `KILL` requests the statement's `Cancel` |
 | 19.3 | Flight SQL limits | expiry in `server/sessions.zig`, `grpc-timeout` and `CancelFlightInfo` request the statement's `Cancel` in the call tasks |
 | 20 | `ALTER TABLE` | new `exec/catalog.zig` changes, logged by `storage/changes.zig`, checkpointed as Iceberg schema evolution |
 | 21 | `EXPLAIN` | a text rendering of the bound plan after `plan/joins.zig`; `ANALYZE` counts in the pipeline operators |

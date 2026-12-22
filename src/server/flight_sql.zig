@@ -56,6 +56,12 @@ pub const Service = struct {
         const entry = svc.registry.acquire(authorization) orelse
             return call.finish(.unauthenticated, "this call needs authorization: Bearer <token> from a Handshake");
         defer svc.registry.release(entry);
+        // `KILL SESSION` ended it: the token goes (design D6 of
+        // sessions-and-kill).
+        if (entry.session.killed()) {
+            svc.registry.close(entry);
+            return call.finish(.unauthenticated, "the session was ended by KILL: sign in again with a Handshake");
+        }
         // A stream of messages (design D4 of flight-sql-prepared-statements).
         if (method == .DoPut) {
             // An early statement update: only its first message counts.
@@ -76,7 +82,7 @@ pub const Service = struct {
     }
 
     fn handshake(svc: *Service, a: Allocator, call: *grpc.Call, authorization: ?[]const u8) http2.SendError!void {
-        switch (try svc.registry.handshake(a, authorization)) {
+        switch (try svc.registry.handshake(a, authorization, call.conn.remote)) {
             .failure => |f| return call.fail(f),
             .token => |token| {
                 const bearer = try std.fmt.allocPrint(a, "Bearer {s}", .{&token});

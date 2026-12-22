@@ -13,6 +13,7 @@ const SqlType = types.SqlType;
 const Value = types.Value;
 const functions = plan.functions;
 const settings = @import("settings.zig");
+const activity = @import("activity.zig");
 
 /// The schema's name, matched ASCII case-insensitively.
 pub const schema_name = "information_schema";
@@ -38,6 +39,8 @@ pub const Table = enum {
     role_members,
     grants,
     table_privileges,
+    sessions,
+    queries,
 
     /// The table `name` names, case-insensitively.
     pub fn find(name: []const u8) ?Table {
@@ -48,7 +51,7 @@ pub const Table = enum {
     }
 
     /// In the order `information_schema.tables` lists them (by name).
-    pub const all = [_]Table{ .catalogs, .columns, .grants, .key_column_usage, .prepared_statement_parameters, .prepared_statements, .role_members, .roles, .routines, .schemata, .settings, .table_constraints, .table_privileges, .tables, .users, .views };
+    pub const all = [_]Table{ .catalogs, .columns, .grants, .key_column_usage, .prepared_statement_parameters, .prepared_statements, .queries, .role_members, .roles, .routines, .schemata, .sessions, .settings, .table_constraints, .table_privileges, .tables, .users, .views };
 
     pub fn columnList(t: Table) []const Column {
         return switch (t) {
@@ -68,6 +71,8 @@ pub const Table = enum {
             .role_members => &role_members_columns,
             .grants => &grants_columns,
             .table_privileges => &table_privileges_columns,
+            .sessions => &sessions_columns,
+            .queries => &queries_columns,
         };
     }
 };
@@ -93,6 +98,8 @@ const roles_columns = [_]Column{vc("role_name")};
 const role_members_columns = [_]Column{ vc("role_name"), vc("member_name"), vc("member_type") };
 const grants_columns = [_]Column{ vc("grantee"), vc("object_type"), vc("object_catalog"), vc("object_schema"), vc("object_name"), vc("privilege_type") };
 const table_privileges_columns = [_]Column{ vc("grantor"), vc("grantee"), vc("table_catalog"), vc("table_schema"), vc("table_name"), vc("privilege_type"), vc("is_grantable") };
+const sessions_columns = [_]Column{ .{ .name = "session_id", .type = .bigint }, vc("user_name"), vc("client_address"), vc("protocol"), .{ .name = "started_at", .type = .timestamptz }, vc("state") };
+const queries_columns = [_]Column{ .{ .name = "query_id", .type = .bigint }, .{ .name = "session_id", .type = .bigint }, vc("user_name"), .{ .name = "started_at", .type = .timestamptz }, vc("state"), vc("statement"), .{ .name = "rows", .type = .bigint }, .{ .name = "memory", .type = .bigint } };
 const settings_columns = [_]Column{ vc("name"), vc("value"), vc("scope"), vc("source"), vc("source_file"), vc("description") };
 
 /// A catalog as the statement sees it.
@@ -121,6 +128,9 @@ pub const Source = struct {
     roles: []const []const u8 = &.{},
     members: []const Member = &.{},
     grants: []const Grant = &.{},
+    /// The sessions and running statements the session sees (design D4
+    /// of sessions-and-kill).
+    activity: activity.Snapshot = .{ .sessions = &.{}, .queries = &.{} },
     /// Owners and what the session sees; without it everything, no
     /// owners.
     access: ?Access = null,
@@ -205,6 +215,11 @@ const Rows = struct {
 
 fn text(s: []const u8) Value {
     return .{ .varchar = s };
+}
+
+/// A count as a `BIGINT` value (ids, rows, bytes).
+fn count(n: u64) Value {
+    return .{ .int = std.math.cast(i64, n) orelse std.math.maxInt(i64) };
 }
 
 fn optionalText(s: ?[]const u8) Value {
@@ -298,6 +313,12 @@ pub fn build(gpa: std.mem.Allocator, a: std.mem.Allocator, src: Source, t: Table
         .table_privileges => for (src.grants) |g| {
             if (g.name == null) continue;
             try rows.add(&.{ optionalText(g.owner), text(g.grantee), text(g.catalog), optionalText(g.schema), optionalText(g.name), text(g.privilege), text("NO") });
+        },
+        .sessions => for (src.activity.sessions) |r| {
+            try rows.add(&.{ count(r.id), optionalText(r.user), optionalText(r.client), text(@tagName(r.protocol)), .{ .int = r.started }, text(r.state) });
+        },
+        .queries => for (src.activity.queries) |q| {
+            try rows.add(&.{ count(q.id), count(q.session), optionalText(q.user), .{ .int = q.started }, text(q.state), text(q.text), count(q.rows), count(q.memory) });
         },
         .prepared_statements => for (src.prepared) |p| {
             try rows.add(&.{ text(p.name), text(p.statement) });

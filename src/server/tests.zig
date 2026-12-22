@@ -1085,6 +1085,42 @@ test "cancelled statements as CANCELLED (flight-sql spec, Errors as gRPC status)
     try testing.expectEqualStrings("1", try c.single("SELECT 1 AS a"));
 }
 
+test "sessions listed with their address, ended by KILL (flight-sql spec, Sessions ended by KILL)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connect(f.server.port);
+    defer c.close();
+    var d: Client = undefined;
+    try d.connect(f.server.port);
+    defer d.close();
+    _ = try c.handshake(basic);
+    _ = try d.handshake(basic);
+    // Scenario: Listed with its address.
+    try testing.expectEqualStrings("2", try c.single("SELECT count(*) FROM information_schema.sessions WHERE protocol = 'flight' AND user_name = 'scratchdb' AND client_address LIKE '127.0.0.1:%'"));
+    // Scenario: A stream of a killed statement.
+    const ticket = try c.ticketOf("SELECT range FROM range(100000000)");
+    try testing.expectEqualStrings("waiting for client", try d.single("SELECT state FROM information_schema.queries WHERE statement LIKE '%range(100000000)'"));
+    const query_id = try d.single("SELECT query_id FROM information_schema.queries WHERE statement LIKE '%range(100000000)'");
+    try d.exec(try std.fmt.allocPrint(d.a(), "KILL QUERY {s}", .{query_id}));
+    const killed = try c.doGet(ticket);
+    try testing.expectEqual(grpc.Status.cancelled, killed.status);
+    try contains(killed.message, "the statement was cancelled by KILL");
+    // Scenario: The token of a killed session.
+    const session_id = try c.single("SELECT session_id FROM information_schema.queries WHERE statement LIKE '%session_id FROM%'");
+    try d.exec(try std.fmt.allocPrint(d.a(), "KILL SESSION {s}", .{session_id}));
+    const refused = try c.query("SELECT 1");
+    try testing.expectEqual(grpc.Status.unauthenticated, refused.status);
+    try contains(refused.message, "the session was ended by KILL");
+    // The token is gone; a new handshake signs in again.
+    const again = try c.query("SELECT 1");
+    try testing.expectEqual(grpc.Status.unauthenticated, again.status);
+    _ = try c.handshake(basic);
+    try testing.expectEqualStrings("1", try c.single("SELECT 1 AS a"));
+    try testing.expectEqualStrings("2", try d.single("SELECT count(*) FROM information_schema.sessions WHERE protocol = 'flight'"));
+}
+
 test "server information and unsupported commands" {
     var f: Fixture = undefined;
     try f.start();

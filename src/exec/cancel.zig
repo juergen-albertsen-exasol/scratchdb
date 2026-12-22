@@ -3,7 +3,9 @@
 //! shared by every pipeline of it (subqueries, CTEs, parallel workers, a
 //! streamed query's task), which any thread may set and execution checks
 //! between batches. A deadline (`statement_timeout`) turns into the
-//! reason `timeout` at the first check after it.
+//! reason `timeout` at the first check after it. The token also counts
+//! the statement's rows and memory for `information_schema.queries`
+//! (design D2 of sessions-and-kill).
 const std = @import("std");
 const types = @import("../types.zig");
 const Diagnostic = types.Diagnostic;
@@ -26,6 +28,11 @@ pub const Cancel = struct {
     deadline: ?std.Io.Clock.Timestamp = null,
     /// The timeout as set, for the message.
     timeout_ms: u64 = 0,
+    /// Rows the statement's sink got so far (`pipeline.run`'s `Checked`).
+    rows: std.atomic.Value(u64) = .init(0),
+    /// Bytes allocated minus bytes freed by threads while `current` named
+    /// this token (the accounting allocator counts them).
+    memory: std.atomic.Value(i64) = .init(0),
 
     /// A token whose deadline is `timeout_ms` after `start` (0: none).
     pub fn init(io: std.Io, start: std.Io.Clock.Timestamp, timeout_ms: u64) Cancel {
@@ -35,6 +42,14 @@ pub const Cancel = struct {
             c.deadline = start.addDuration(.{ .raw = .{ .nanoseconds = ns }, .clock = start.clock });
         }
         return c;
+    }
+
+    /// Sets the deadline to `timeout_ms` after `start` (0: none), keeping
+    /// a reason requested already; before the statement runs.
+    pub fn setTimeout(c: *Cancel, start: std.Io.Clock.Timestamp, timeout_ms: u64) void {
+        const t: Cancel = .init(c.io, start, timeout_ms);
+        c.deadline = t.deadline;
+        c.timeout_ms = t.timeout_ms;
     }
 
     /// The statement's start, as `init` takes it.
@@ -73,6 +88,29 @@ pub const Cancel = struct {
         }
     }
 };
+
+/// The token of the statement the calling thread runs: set by the
+/// session for its thread and by every task a statement starts, read by
+/// the accounting allocator (design D2 of sessions-and-kill).
+pub threadlocal var current: ?*Cancel = null;
+
+/// Makes `token` the calling thread's statement and returns the one
+/// before it, which the caller puts back (`current = prev`).
+pub fn adopt(token: ?*Cancel) ?*Cancel {
+    const prev = current;
+    current = token;
+    return prev;
+}
+
+/// Counts `bytes` (negative: freed) for the calling thread's statement.
+pub fn countMemory(bytes: i64) void {
+    if (current) |c| _ = c.memory.fetchAdd(bytes, .monotonic);
+}
+
+/// The memory a token counted, never below 0.
+pub fn memoryOf(c: *const Cancel) u64 {
+    return @intCast(@max(0, c.memory.load(.monotonic)));
+}
 
 /// A number of milliseconds as `SHOW statement_timeout` shows it: `0`, or
 /// the number in the largest of `d`, `h`, `min`, `s`, `ms` that divides it

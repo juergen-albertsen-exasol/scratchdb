@@ -37,6 +37,7 @@ const ingest_mod = @import("ingest.zig");
 const users_mod = @import("users.zig");
 const access_mod = @import("access.zig");
 const files_mod = @import("files.zig");
+const activity_mod = @import("activity.zig");
 const system_memory = @import("system_memory.zig");
 const build_options = @import("build_options");
 const Catalog = catalogs.Catalog;
@@ -141,6 +142,9 @@ pub const Database = struct {
     cache: exec.cache.Cache = .{},
     /// Sessions not yet ended; `deinit` requires none.
     sessions: std.atomic.Value(usize) = .init(0),
+    /// The sessions and their running statements (design D1 of
+    /// sessions-and-kill).
+    activity: activity_mod.Activity = .{},
     /// Whether `deinit` writes a checkpoint; tests turn it off to stand
     /// for a process that stops.
     checkpoint_at_close: bool = true,
@@ -567,6 +571,7 @@ pub const Database = struct {
         db.streams.deinit(gpa);
         db.main.deinitMain(gpa);
         db.memory_users.deinit(gpa);
+        db.activity.deinit(gpa);
         // After the catalogs, whose data files drop their entries.
         db.accounting.reclaimer = null;
         db.cache.deinit();
@@ -594,18 +599,41 @@ pub const Database = struct {
         return db.accounting.bytesUsed();
     }
 
-    /// A new session; end it with `Session.deinit`.
+    /// A new session of the local CLI, signed in as no one; end it with
+    /// `Session.deinit`. Out of memory, its record is made by its first
+    /// statement (design D1 of sessions-and-kill).
     pub fn session(db: *Database) Session {
         _ = db.sessions.fetchAdd(1, .monotonic);
-        return .{ .db = db, .settings = .{} };
+        return .{ .db = db, .settings = .{}, .record = db.openRecord(null, null, .local) catch null };
     }
 
     /// A new session signed in as `user` (the stored spelling, copied).
     pub fn sessionAs(db: *Database, user: []const u8) error{OutOfMemory}!Session {
-        const owned = try db.allocator().dupe(u8, user);
-        var s = db.session();
-        s.user = owned;
-        return s;
+        return db.sessionFor(user, null, .local);
+    }
+
+    /// A new session signed in as `user` from `client` (an address and
+    /// port, copied) over `protocol`, as `information_schema.sessions`
+    /// lists it.
+    pub fn sessionFor(db: *Database, user: ?[]const u8, client: ?[]const u8, protocol: activity_mod.Protocol) error{OutOfMemory}!Session {
+        const gpa = db.allocator();
+        const owned = if (user) |u| try gpa.dupe(u8, u) else null;
+        errdefer if (owned) |u| gpa.free(u);
+        const record = try db.openRecord(user, client, protocol);
+        _ = db.sessions.fetchAdd(1, .monotonic);
+        return .{ .db = db, .settings = .{}, .user = owned, .record = record };
+    }
+
+    /// Takes a statement off the activity list and frees its record.
+    fn endStatement(db: *Database, r: *activity_mod.StatementRecord) void {
+        db.activity.removeStatement(db.io, r);
+        r.destroy(db.accounting.unlimited());
+    }
+
+    /// A session's record, made beyond the memory limit (as a statement's
+    /// token is).
+    fn openRecord(db: *Database, user: ?[]const u8, client: ?[]const u8, protocol: activity_mod.Protocol) error{OutOfMemory}!*activity_mod.SessionRecord {
+        return db.activity.openSession(db.accounting.unlimited(), db.io, user, client, protocol, clock(db.io));
     }
 
     /// The users: the main data directory's, else the database's own
@@ -977,6 +1005,15 @@ pub const Session = struct {
     /// The cancellation token of the statement `run` runs, in its arena
     /// (design D1 of statement-cancellation); null between statements.
     cancel: ?*exec.cancel.Cancel = null,
+    /// The session's entry in `Database.activity` (owned; design D1 of
+    /// sessions-and-kill); null only when memory ran out for it.
+    record: ?*activity_mod.SessionRecord = null,
+
+    /// Whether `KILL SESSION` ended the session.
+    pub fn killed(s: *const Session) bool {
+        const r = s.record orelse return false;
+        return r.killed.load(.acquire);
+    }
 
     /// The zone the session uses: its own, else the database's.
     pub fn timeZone(s: *const Session) Zone {
@@ -992,6 +1029,7 @@ pub const Session = struct {
         for (s.prepared.items) |p| p.destroy();
         s.prepared.deinit(db.allocator());
         if (s.user) |u| db.allocator().free(u);
+        if (s.record) |r| db.activity.closeSession(db.accounting.unlimited(), db.io, r);
         _ = db.sessions.fetchSub(1, .monotonic);
         s.* = undefined;
     }
@@ -1161,28 +1199,67 @@ pub const Session = struct {
         return null;
     }
 
+    /// Lists a new statement of the session in `Database.activity` with
+    /// its token (design D1 of sessions-and-kill); end it with
+    /// `Database.endStatement`.
+    fn addStatement(s: *Session, text: []const u8, mode: RunMode, start: std.Io.Clock.Timestamp) error{OutOfMemory}!*activity_mod.StatementRecord {
+        const db = s.db;
+        const gpa = db.accounting.unlimited();
+        if (s.record == null) s.record = try db.openRecord(s.user, null, .local);
+        var buf: [256]u8 = undefined;
+        const shown = switch (mode) {
+            .statement, .anonymous => text,
+            .prepared => |pv| pv.p.text,
+            .ingest => |req| std.fmt.bufPrint(&buf, "bulk ingest into {s}", .{req.table}) catch "bulk ingest",
+        };
+        const record = try activity_mod.StatementRecord.create(gpa, s.record.?, shown, clock(db.io), .init(db.io, start, 0));
+        db.activity.addStatement(gpa, db.io, record) catch |err| {
+            record.destroy(gpa);
+            return err;
+        };
+        return record;
+    }
+
     fn run(s: *Session, text: []const u8, statement_arena: *std.heap.ArenaAllocator, pending: ?*Query, mode: RunMode) error{OutOfMemory}!Outcome {
         const db = s.db;
+        const gpa = db.allocator();
         // The statement's time counts from here, waiting for the lock
         // included (design D5 of statement-cancellation).
         const start = exec.cancel.Cancel.now(db.io);
-        db.lock.lockUncancelable(db.io);
-        defer db.lock.unlock(db.io);
-        const gpa = db.allocator();
+        // A session `KILL SESSION` ended runs nothing more (design D5 of
+        // sessions-and-kill).
+        if (s.killed()) {
+            db.lock.lockUncancelable(db.io);
+            defer db.lock.unlock(db.io);
+            if (s.transaction) |tx| tx.rollback();
+            s.transaction = null;
+            return fail(gpa, .cancelled, "the session was ended by KILL", null);
+        }
         const a = statement_arena.allocator();
         var d: types.Diagnostic = .{ .arena = a };
-        // In the statement's arena: a streamed query keeps it (design D1).
-        // Beyond the memory limit, as parsing, so a statement under a used
-        // up limit still fails with the limit's message.
-        const limit = db.accounting.suspendLimit();
-        const token = a.create(exec.cancel.Cancel) catch |err| {
-            db.accounting.resumeLimit(limit);
-            return err;
-        };
-        db.accounting.resumeLimit(limit);
-        token.* = .init(db.io, start, db.view(&s.settings).statementTimeout());
+        // The statement's record with its token (design D1 of
+        // statement-cancellation and of sessions-and-kill), listed before
+        // the lock is taken, so a statement waiting for it is listed.
+        // Beyond the memory limit, so a statement under a used up limit
+        // still fails with the limit's message.
+        const record = try s.addStatement(text, mode, start);
+        // A bound query takes the record over and ends it with itself.
+        defer if (pending == null or !pending.?.bound) db.endStatement(record);
+        if (pending) |q| {
+            q.record = record;
+            record.buffer = &q.buffer;
+        }
+        const token = &record.token;
         s.cancel = token;
         defer s.cancel = null;
+        // What the statement's thread allocates counts as its memory
+        // (design D2 of sessions-and-kill).
+        const prev = exec.cancel.adopt(token);
+        defer exec.cancel.current = prev;
+        db.lock.lockUncancelable(db.io);
+        defer db.lock.unlock(db.io);
+        defer if (s.record) |r| r.in_transaction.store(s.transaction != null, .monotonic);
+        token.setTimeout(start, db.view(&s.settings).statementTimeout());
 
         var result: Result = .{ .arena = .init(gpa), .columns = &.{}, .batches = &.{}, .row_count = 0, .time_zone = s.timeZone() };
         var ok = false;
@@ -1297,6 +1374,9 @@ pub const Query = struct {
     time_zone: Zone = .utc,
     future: ?std.Io.Future(void) = null,
     started: bool = false,
+    /// The statement's entry in `Database.activity`, with its token;
+    /// ended by `deinit` (design D1 of sessions-and-kill).
+    record: ?*activity_mod.StatementRecord = null,
 
     /// Starts the query on a task of its own; `next` takes its batches.
     /// Without a task to be had, it runs here first with no bound on the
@@ -1304,6 +1384,7 @@ pub const Query = struct {
     pub fn stream(q: *Query) void {
         std.debug.assert(!q.started);
         q.started = true;
+        if (q.record) |r| r.unstarted.store(false, .monotonic);
         q.buffer.full_hook = if (q.db.test_stream_full) |h| .{ .ctx = h.ctx, .run = h.run } else null;
         q.future = q.db.io.concurrent(produce, .{q}) catch blk: {
             q.buffer.limit = std.math.maxInt(usize);
@@ -1329,6 +1410,8 @@ pub const Query = struct {
         q.held.release();
         if (q.own) |tx| tx.rollback();
         db.lock.unlock(db.io);
+        // Before the buffer it points to.
+        if (q.record) |r| db.endStatement(r);
         q.buffer.deinit();
         q.arena.deinit();
         gpa.destroy(q);
@@ -1337,6 +1420,8 @@ pub const Query = struct {
     fn produce(q: *Query) void {
         const db = q.db;
         const gpa = db.allocator();
+        const prev = exec.cancel.adopt(q.exec_env.cancel);
+        defer exec.cancel.current = prev;
         const failure = q.runPipeline() catch |err| switch (err) {
             // Reporting must not allocate: memory has just run out.
             error.OutOfMemory => limitFailure(gpa).failure,
@@ -1486,6 +1571,26 @@ fn runStatement(s: *Session, a: std.mem.Allocator, text: []const u8, d: *types.D
 
 /// Runs a parsed statement; `params` are the parameters of a prepared
 /// statement `EXECUTE` runs (design D6 of statement-parameters).
+/// `KILL QUERY id` or `KILL SESSION id` (sql-admin spec, "Stopping
+/// statements and sessions"; design D5 of sessions-and-kill): an id the
+/// user does not see is unknown.
+fn killStatement(s: *Session, rights: access_mod.Rights, k: sql.ast.Kill, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    const db = s.db;
+    const viewer: activity_mod.Viewer = .{ .admin = rights.admin, .user = s.user, .own = s.record };
+    const target: activity_mod.Target = switch (k.target) {
+        .query => .query,
+        .session => .session,
+    };
+    switch (db.activity.kill(db.io, target, k.id, viewer)) {
+        .done => {},
+        .unknown => return switch (k.target) {
+            .query => d.failHint(.execution, "no running statement has id {d}", .{k.id}, "information_schema.queries lists the running statements you may stop", .{}),
+            .session => d.failHint(.execution, "no open session has id {d}", .{k.id}, "information_schema.sessions lists the sessions you may end", .{}),
+        },
+        .own_session => return d.failHint(.execution, "KILL SESSION cannot end the session it runs in", .{}, "close the connection to end it; KILL QUERY stops one of its statements", .{}),
+    }
+}
+
 fn runParsed(s: *Session, a: std.mem.Allocator, text: []const u8, statement: sql.ast.Statement, params: ?*plan.binder.Env.Parameters, d: *types.Diagnostic, result: *Result, pending: ?*Query) error{ Sql, OutOfMemory }!void {
     const db = s.db;
     const gpa = db.allocator();
@@ -1527,6 +1632,8 @@ fn runParsed(s: *Session, a: std.mem.Allocator, text: []const u8, statement: sql
         .create_role => |cr| return access_mod.createRole(db, a, rights, cr, d),
         .drop_role => |dr| return access_mod.dropRole(db, a, rights, dr, d),
         .grant => |g| return grantStatement(db, a, rights, g, d),
+        // Outside transactions, at once (design D5 of sessions-and-kill).
+        .kill => |k| return killStatement(s, rights, k, d),
         .attach => |at| return db.attach(at, d),
         .detach => |dt| return db.detach(dt, d),
         // With the limit lifted, so that raising it works with no memory
@@ -1772,6 +1879,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         q.columns = columns;
         q.time_zone = s.timeZone();
         q.bound = true;
+        if (q.record) |r| r.unstarted.store(true, .monotonic);
         return;
     }
     const ra = result.arena.allocator();
@@ -2269,6 +2377,7 @@ const Held = struct {
             .roles = try access_mod.roleNames(h.db, h.arena),
             .members = member_rows,
             .grants = grant_rows,
+            .activity = try h.db.activity.snapshot(h.arena, h.db.io, .{ .admin = h.rights.admin, .user = h.user }),
             .access = .{ .ctx = h, .owner = ownerOf, .visible = visible },
             .ctx = h,
             .view_columns = viewColumns,
@@ -3380,7 +3489,9 @@ test "statement memory is released" {
     defer db.deinit();
     var s = db.session();
     defer s.deinit();
-    try testing.expectEqual(0, db.bytesUsed());
+    // Only the session's entry in the activity list (design D1 of
+    // sessions-and-kill).
+    try testing.expect(db.bytesUsed() < 1024);
     // The first statement makes the catalog's first snapshot.
     try expectOk(&s, "SELECT 1");
     const catalog_bytes = db.bytesUsed();
@@ -6724,4 +6835,133 @@ test "statement_timeout from the config file (sql-admin spec)" {
 
     try c.expectFailure("statement_timeout = \"-1s\"\n", .type, &.{ "v.toml:1:", "statement_timeout" }, null);
     try c.expectFailure("statement_timeout = true\n", .binding, &.{ "v.toml:1:", "statement_timeout" }, null);
+}
+
+// Sessions, running statements and KILL (sql-admin spec, "Sessions and
+// running statements", "Stopping statements and sessions"; design D1 to
+// D5 of sessions-and-kill).
+
+/// The first column of the first row of `text` as an integer; null
+/// without rows.
+fn firstInt(s: *Session, text: []const u8) !?i64 {
+    var outcome = try s.execute(text);
+    defer outcome.deinit();
+    switch (outcome) {
+        .failure => |f| {
+            std.debug.print("{s}: {f}\n", .{ text, &f });
+            return error.TestUnexpectedResult;
+        },
+        .result => |*r| {
+            var it = r.rows();
+            if (!it.next()) return null;
+            return switch (it.value(0)) {
+                .int => |v| v,
+                else => error.TestUnexpectedResult,
+            };
+        },
+    }
+}
+
+/// Waits up to 10 s for a running statement whose text contains
+/// `fragment` (and is no query of `information_schema`); its column
+/// `column` (`query_id` or `session_id`).
+fn waitForStatement(s: *Session, column: []const u8, fragment: []const u8) !i64 {
+    var buf: [256]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, "SELECT {s} FROM information_schema.queries WHERE strpos(statement, '{s}') > 0 AND strpos(statement, 'information_schema') = 0", .{ column, fragment });
+    for (0..2_000) |_| {
+        if (try firstInt(s, text)) |id| return id;
+        std.Io.sleep(testing.io, .fromMilliseconds(5), .awake) catch {};
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "KILL QUERY stops a running statement (sql-admin spec, Stopping statements and sessions)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    var b: Background = .{ .db = &db, .texts = &.{"SELECT count(*) FROM range(10000000000)"}, .gate = null };
+    defer b.deinit();
+    try b.start();
+    const id = waitForStatement(&s, "query_id", "range(10000000000)") catch |err| {
+        // Ends the statement anyway, or the test would wait for it.
+        b.join();
+        return err;
+    };
+    var buf: [64]u8 = undefined;
+    try expectOk(&s, try std.fmt.bufPrint(&buf, "KILL QUERY {d}", .{id}));
+    b.join();
+    try b.expectFailure(.cancelled, "the statement was cancelled by KILL");
+    // Gone from the list once it ended.
+    try expectText(&s, "SELECT count(*) FROM information_schema.queries", "1");
+}
+
+test "KILL SESSION ends a session while its statement runs (sql-admin spec, Stopping statements and sessions)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    var b: Background = .{ .db = &db, .texts = &.{ "BEGIN", "CREATE TABLE t (a INTEGER)", "SELECT count(*) FROM range(10000000000)" }, .gate = null };
+    defer b.deinit();
+    try b.start();
+    const id = waitForStatement(&s, "session_id", "range(10000000000)") catch |err| {
+        b.join();
+        return err;
+    };
+    var buf: [64]u8 = undefined;
+    try expectOk(&s, try std.fmt.bufPrint(&buf, "KILL SESSION {d}", .{id}));
+    b.join();
+    try b.expectFailure(.cancelled, "the statement was cancelled by KILL");
+    try expectText(&s, "SELECT count(*) FROM information_schema.sessions", "1");
+    try expectText(&s, "SELECT count(*) FROM information_schema.tables WHERE table_name = 't'", "0");
+}
+
+test "rows and memory of a streamed query waiting for its client (sql-admin spec, Sessions and running statements)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    var other = db.session();
+    defer other.deinit();
+    var full: StreamFull = .{};
+    db.test_stream_full = full.hook();
+    const q = try openQuery(&s, "SELECT x FROM range(1000000) AS t(x) ORDER BY x DESC");
+    defer q.deinit();
+    const where = "FROM information_schema.queries WHERE statement LIKE '%ORDER BY x DESC'";
+    // Bound, not asked for yet.
+    try expectText(&other, "SELECT state || ' ' || rows " ++ where, "waiting for client 0");
+    q.stream();
+    try testing.expect(full.await());
+    try expectText(&other, "SELECT state " ++ where, "waiting for client");
+    try expectText(&other, "SELECT rows > 0 AND memory > 1000000 " ++ where, "true");
+    try expectText(&other, "SELECT session_id " ++ where, "1");
+    // KILL QUERY ends it at the client's next read.
+    const id = (try firstInt(&other, "SELECT query_id " ++ where)).?;
+    var buf: [64]u8 = undefined;
+    try expectOk(&other, try std.fmt.bufPrint(&buf, "KILL QUERY {d}", .{id}));
+    var d = drain(q);
+    defer d.deinit();
+    const f = d.failure orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(Category.cancelled, f.category);
+    try testing.expect(std.mem.indexOf(u8, f.message, "cancelled by KILL") != null);
+}
+
+test "a statement's memory counts what its threads allocate (design D2 of sessions-and-kill)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var token: exec.cancel.Cancel = .init(db.io, exec.cancel.Cancel.now(db.io), 0);
+    const gpa = db.allocator();
+    const prev = exec.cancel.adopt(&token);
+    const block = try gpa.alloc(u8, 1000);
+    const grown = gpa.realloc(block, 3000) catch block;
+    exec.cancel.current = prev;
+    try testing.expectEqual(@as(u64, grown.len), exec.cancel.memoryOf(&token));
+    // Freed elsewhere, it no longer counts for the token.
+    gpa.free(grown);
+    try testing.expectEqual(@as(u64, grown.len), exec.cancel.memoryOf(&token));
+    _ = exec.cancel.adopt(&token);
+    const again = try gpa.alloc(u8, 10);
+    gpa.free(again);
+    exec.cancel.current = prev;
+    try testing.expectEqual(@as(u64, grown.len), exec.cancel.memoryOf(&token));
 }

@@ -990,6 +990,25 @@ management, `SET GLOBAL`, `LOAD`, `ATTACH`, `DETACH` and `CHECKPOINT`
 need an admin. Grants take effect at once, also inside a transaction,
 and last as long as their object.
 
+**Sessions and running statements.** `information_schema.sessions` lists
+every open session (the local CLI's with protocol `local`, Flight SQL
+clients with their user and address), `information_schema.queries` every
+running statement with its text, the rows it produced so far and the
+memory it holds. `KILL QUERY <id>` stops a statement (it fails with
+`Error [cancelled]: the statement was cancelled by KILL`), `KILL SESSION
+<id>` ends a session, rolling back its open transaction; its client gets
+an error on its next call. Admins see and stop everything, other users
+only their own sessions.
+
+```sql
+SELECT session_id, user_name, client_address, state FROM information_schema.sessions;
+SELECT query_id, user_name, started_at, state, rows, memory, statement
+FROM information_schema.queries
+ORDER BY started_at;
+KILL QUERY 42;
+KILL SESSION 7;
+```
+
 **File access.** Users who are not admins read files (`FROM '<file>'`,
 `read_parquet`) and write them (`COPY ... TO`) only in the directories an
 admin opens; none are open by default:
