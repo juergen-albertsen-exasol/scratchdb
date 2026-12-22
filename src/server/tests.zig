@@ -55,7 +55,16 @@ const Fixture = struct {
             var d: @import("../types.zig").Diagnostic = .{ .arena = arena_state.allocator() };
             try f.db.openDirectory(path, &d);
         }
-        f.server = try Server.init(testing.allocator, testing.io, &f.db, password, 0, pair);
+        // Light hashes: tests sign in many times in debug builds (design
+        // D5 of users-and-sign-in).
+        f.db.password_params = session.users.test_params;
+        if (!f.db.hasUsers()) {
+            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena_state.deinit();
+            var d: @import("../types.zig").Diagnostic = .{ .arena = arena_state.allocator() };
+            try f.db.firstAdmin(password, &d);
+        }
+        f.server = try Server.init(testing.allocator, testing.io, &f.db, 0, pair);
         f.run = try testing.io.concurrent(Server.run, .{&f.server});
     }
 
@@ -755,6 +764,79 @@ pub fn contains(text: []const u8, part: []const u8) !void {
     }
 }
 
+/// `Basic <base64(user:password)>` in the client's arena.
+fn basicOf(c: *Client, user: []const u8, pw: []const u8) ![]const u8 {
+    const plain = try std.fmt.allocPrint(c.a(), "{s}:{s}", .{ user, pw });
+    const enc = std.base64.standard.Encoder;
+    const out = try c.a().alloc(u8, enc.calcSize(plain.len));
+    return std.fmt.allocPrint(c.a(), "Basic {s}", .{enc.encode(out, plain)});
+}
+
+/// A client signed in as `user`.
+fn signIn(c: *Client, port: u16, user: []const u8, pw: []const u8) !void {
+    try c.connect(port);
+    errdefer c.close();
+    const r = try c.handshake(try basicOf(c, user, pw));
+    if (r.status != .ok) {
+        std.debug.print("sign-in as {s}: {s}\n", .{ user, r.message });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "users sign in (users spec; flight-sql spec, Handshake and bearer tokens)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var admin: Client = undefined;
+    try signIn(&admin, f.server.port, "scratchdb", password);
+    defer admin.close();
+    _ = try admin.updateCount("CREATE USER alice PASSWORD 'apw'");
+    _ = try admin.updateCount("CREATE USER bob PASSWORD 'a:b'");
+
+    // Another user, any spelling; current_user is the stored spelling.
+    var alice: Client = undefined;
+    try signIn(&alice, f.server.port, "ALICE", "apw");
+    defer alice.close();
+    try testing.expectEqualStrings("alice", try alice.single("SELECT current_user AS u"));
+    try testing.expectEqualStrings("alice", try alice.single("SELECT session_user AS s"));
+    try testing.expectEqualStrings("scratchdb", try admin.single("SELECT current_user AS u"));
+    // A password with ':'.
+    var bob: Client = undefined;
+    try signIn(&bob, f.server.port, "bob", "a:b");
+    bob.close();
+
+    // Not the user one is signed in as.
+    const own = try alice.update("DROP USER alice");
+    try testing.expect(own.status != .ok);
+    try contains(own.message, "cannot drop the current user");
+
+    // Every user may do everything (until step 18.2).
+    _ = try alice.updateCount("CREATE TABLE t (a INTEGER)");
+    try testing.expectEqual(@as(i64, 1), try alice.updateCount("INSERT INTO t VALUES (1)"));
+    _ = try alice.updateCount("CREATE USER carol PASSWORD 'c'");
+
+    // A dropped user cannot sign in; its open session goes on.
+    _ = try admin.updateCount("DROP USER alice");
+    var again: Client = undefined;
+    try again.connect(f.server.port);
+    defer again.close();
+    const refused = try again.handshake(try basicOf(&again, "alice", "apw"));
+    try testing.expectEqual(grpc.Status.unauthenticated, refused.status);
+    try contains(refused.message, "password authentication failed");
+    try testing.expectEqualStrings("1", try alice.single("SELECT 1 AS a"));
+
+    // A changed password: only the new one signs in.
+    _ = try alice.updateCount("ALTER USER carol PASSWORD 'new'");
+    const old = try again.handshake(try basicOf(&again, "carol", "c"));
+    try testing.expectEqual(grpc.Status.unauthenticated, old.status);
+    const new = try again.handshake(try basicOf(&again, "carol", "new"));
+    try testing.expectEqual(grpc.Status.ok, new.status);
+    try testing.expectEqualStrings("carol", try again.single("SELECT current_user AS u"));
+    // Even the admin may be dropped by another user.
+    _ = try again.updateCount("DROP USER scratchdb");
+    try testing.expectEqualStrings("bob,carol", try again.single("SELECT string_agg(user_name, ',') FROM information_schema.users"));
+}
+
 test "handshakes and bearer tokens" {
     var f: Fixture = undefined;
     try f.start();
@@ -781,7 +863,8 @@ test "handshakes and bearer tokens" {
     try contains(wrong.message, "password authentication failed");
     const postgres = try c.handshake("Basic cG9zdGdyZXM6Y29tcGF0LXB3"); // postgres:compat-pw
     try testing.expectEqual(grpc.Status.unauthenticated, postgres.status);
-    try contains(postgres.message, "scratchdb");
+    try contains(postgres.message, "password authentication failed for user \"postgres\"");
+    try contains(wrong.message, "password authentication failed for user \"scratchdb\"");
     try testing.expectEqual(grpc.Status.unauthenticated, (try c.handshake(null)).status);
     try testing.expectEqual(grpc.Status.unauthenticated, (try c.handshake("Basic !!!")).status);
     c.bearer = first;

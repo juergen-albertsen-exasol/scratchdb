@@ -1,0 +1,66 @@
+# spec: openspec/specs/users/spec.md — Users in a data directory
+
+control substitution on
+
+# Scenario: Users survive a restart
+load $__TEST_DIR__/db
+
+statement ok
+CREATE USER alice PASSWORD 'a'
+
+statement ok
+CREATE USER bob PASSWORD 'b'
+
+statement ok
+ALTER USER bob PASSWORD 'c'
+
+statement ok
+DROP USER alice
+
+restart
+
+query T
+SELECT user_name FROM information_schema.users
+----
+bob
+
+statement ok
+CHECKPOINT
+
+restart
+
+query T
+SHOW USERS
+----
+bob
+
+# Scenario: Users of an attached directory
+load $__TEST_DIR__/d2
+
+statement ok
+CREATE USER carol PASSWORD 'c'
+
+load $__TEST_DIR__/db
+
+statement ok
+ATTACH '$__TEST_DIR__/d2' AS other
+
+query T
+SELECT user_name FROM information_schema.users
+----
+bob
+
+query T
+SELECT user_name FROM other.information_schema.users
+----
+bob
+
+statement ok
+DETACH other
+
+load $__TEST_DIR__/d2
+
+query T
+SHOW USERS
+----
+carol

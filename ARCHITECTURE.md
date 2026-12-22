@@ -64,7 +64,8 @@ ports, config file), decided for steps 10.2.2.1, 12 and 16.
 `scratchdb serve` (step 16.1) runs the Flight SQL server in the
 foreground: one task accepts connections on 127.0.0.1, one task per
 connection reads its HTTP/2 frames, and one task per call runs it. A
-call finds its session by its bearer token (a `Handshake` creates both),
+call finds its session by its bearer token (a `Handshake` creates both,
+after checking the user's password against the database's users),
 opens its one statement with `Session.open`: a query is only bound and
 kept as a `Query` under the ticket, any other statement runs and its
 collected `Result` is kept. `DoGet` of a query starts it on a task of its
@@ -210,7 +211,7 @@ flowchart TD
 | `plan` | Binding an AST into a typed `bound.Plan`: names, types, coercion, output names, Parquet file sets and Hive partitions, join pushdown, the registry of extension functions | how plans run |
 | `exec` | Columnar vectors and batches, expression evaluation, push pipelines, parallel regions (morsels on several threads, a gate that keeps their order, partial aggregations, join builds and probes, per-thread `DISTINCT`, set operation operands and `DISTINCT` aggregate pairs, per-thread sorts) and tasks on several threads (`workers.zig`: a parallel sort) and their operators (sort with its spilled runs and their merge, distinct, hash aggregation (both spilling to hash partitions), window functions (spilling by hash partitions of their `PARTITION BY` values), hash joins (a grace hash join when the build side does not fit), `INTERSECT`/`EXCEPT`, table functions and the select-list `unnest` expansion), subqueries and CTE buffers, the Parquet scan and pruning, calls into extensions; tables held in memory (`table.zig`: versions, segments, key indexes) or stored in their data files (`stored.zig`: a data file's footer and column mapping, reading runs of stored rows with pruning, a cursor that loads stored segments) and the byte cache of their column chunks (`cache.zig`: segmented LRU, pinning, reclaim at the limit), the catalog of schemas, tables and views as immutable snapshots, and the merge of a commit (`catalog.zig`), the insert sink (`insert.zig`), the checks of keys against stored rows (`keycheck.zig`), the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (`dml.zig`: row positions, new rows, the next version), and the sink of `COPY ... TO` (`copy.zig`: CSV and JSON lines, Parquet row groups), blocks of a file encoded on several threads and written in order (`writes.zig`); temporary files (`spill.zig`) and the encoding of types and row chunks shared by spilled runs and the write-ahead log (`encoding.zig`) | SQL text, sessions |
 | `storage` | The data directory (`directory.zig`: setting it up in a safe order, the `flock` on `scratchdb.lock`, the format marker), the write-ahead log (`log.zig`: framing, appending with `fsync`, cutting back a failed write, reading records and telling a torn tail from damage), the difference between two snapshots (`changes.zig`) and the encoding of definitions (rows through `exec`'s `encoding.zig`), replay into a snapshot at startup (`replay.zig`), checkpoints (`checkpoint.zig`: writing and restoring the catalog), the catalog file (`catalog_file.zig`) and tables as Iceberg tables (`tables.zig`: writing new rows as a data file and a version, loading them back, settling interrupted checkpoints) | SQL, sessions, plans (snapshots and tables come from `exec`, Iceberg tables from `iceberg`) |
-| `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`, `open` with its `Query`); the buffer between a streamed query and its consumer (`stream.zig`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` and the setting values a session uses (`settings.zig`); the accounting allocator and its limit (`accounting.zig`) with the total memory it defaults from (`system_memory.zig`); the config file (`config.zig`); the tables of `information_schema`, built per statement (`introspection.zig`); the operating system's zone for the binary (`local_zone.zig`); turning `error.Sql` into a `Failure` | presentation |
+| `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`, `open` with its `Query`); the buffer between a streamed query and its consumer (`stream.zig`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` and the setting values a session uses (`settings.zig`); the accounting allocator and its limit (`accounting.zig`) with the total memory it defaults from (`system_memory.zig`); the config file (`config.zig`); the tables of `information_schema`, built per statement (`introspection.zig`); the operating system's zone for the binary (`local_zone.zig`); users and their password hashes, the credential check of sign-in (`users.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `wire` | The protocols of the server, our own: protobuf and the Flight and Flight SQL messages (`protobuf.zig`, `flight.zig`), HTTP/2 with HPACK and Huffman, connections of both roles, flow control and limits (`http2.zig`, `hpack.zig`, `huffman.zig`), gRPC framing, status and trailers (`grpc.zig`), flatbuffers and Arrow IPC messages, writer and reader (`flatbuffers.zig`, `arrow.zig`) | SQL, sessions (imports `std` only) |
 | `server` | The Flight SQL server: the listener, connection and call tasks, stop with a grace (`server.zig`); tokens, a `Session` per token, held results, queries, tickets and prepared statement handles (`sessions.zig`); results as Arrow arrays cut into batches (`results.zig`); parameter values from Arrow arrays (`params.zig`); bulk ingest's Arrow fields and arrays (`ingest.zig`); the Flight SQL calls, server information and metadata (`flight_sql.zig`, `sql_info.zig`, `metadata.zig`: queries over `information_schema`); the client of `--connect` (`client.zig`); TLS certificates, keys and handshakes over the dependency `tls.zig` (`tls.zig`) | the command line, signals |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor (`editor.zig`: one buffer per statement over its lines, wrapped rows, redrawn whole after every key with syntax highlighting unless `NO_COLOR`, reverse search with Ctrl-R, Tab completion through a `Completer`: common prefix, then a list), Tab completion's candidates (`complete.zig`: one query over `information_schema` per Tab through the shell's `Runner`, so it works over `--connect` too; keyword case, quoting, suffixes), the history file (`history.zig`: `~/.scratchdb/history`, loaded at the first edited line, one line appended per entry under a lock, trimmed by an atomic rewrite), terminal raw mode and signal handlers of `serve` (the only platform code there), `serve` (`serve.zig`: options, data directory rule, listener list, password, startup lines) | engine internals |
@@ -302,7 +303,8 @@ sequenceDiagram
   as written. The statement kinds are queries, `CREATE TABLE`, `INSERT`,
   `DELETE`, `UPDATE`, `DROP TABLE`, `CREATE VIEW`, `DROP VIEW`, `CREATE SCHEMA`, `DROP
   SCHEMA`, `COPY ... TO`, `LOAD`, `SET`, `SHOW` and `RESET` of a setting,
-  `SHOW TABLES`/`SCHEMAS`/`DATABASES`, `DESCRIBE`, the
+  `CREATE USER`, `ALTER USER`, `DROP USER`,
+  `SHOW TABLES`/`SCHEMAS`/`DATABASES`/`USERS`, `DESCRIBE`, the
   transaction statements (`BEGIN`, `COMMIT`, `ROLLBACK` and their
   synonyms), and `PREPARE`, `EXECUTE` and `DEALLOCATE`. Parameters
   (`$1`, `?`) parse only inside a prepared statement; `EXECUTE` parses
@@ -327,11 +329,21 @@ sequenceDiagram
   statement starts) and the session's zone; both travel with it (binder `Env`, pipeline
   `Env`, `eval.Context`, the `Result`), so every part of a statement sees
   one instant and one zone, and clock functions are folded at bind time.
+- **Users** (`src/session/users.zig`, step 18.1): `CREATE USER`, `ALTER
+  USER` and `DROP USER` run outside transactions, as `SET GLOBAL` does.
+  Users belong to the main catalog's data directory (in memory without
+  one): a map of name to Argon2id hash in PHC form, saved through the
+  write-ahead log (change `user`) and the catalog file (`users`), like
+  saved settings. The server's `Handshake` checks a name and password
+  with `users.Credentials` (an unknown user costs a hash of a dummy, so
+  it takes as long as a wrong password) and opens the session with
+  `Database.sessionAs`; `current_user` folds the session's user at bind
+  time. Every user may do everything until privileges (step 18.2).
 - **Introspection** (`src/session/introspection.zig`): a name in the
   schema `information_schema` resolves to a table built for the
   statement from the snapshots it sees (every catalog's schemas, tables,
-  views, columns, and the function names) and from its session (settings,
-  prepared statements), as a `Version` of fresh
+  views, columns, and the function names), from the database (users)
+  and from its session (settings, prepared statements), as a `Version` of fresh
   segments that the binder gets like any table's (`TableInfo.system`
   refuses writes). The columns of views come from binding `SELECT * FROM`
   each view. `SHOW TABLES`, `SHOW SCHEMAS` and `SHOW DATABASES` run fixed
@@ -1327,7 +1339,8 @@ the engine" in `ROADMAP.md`.
 
 | Step | What it adds | Where it attaches |
 |---|---|---|
-| 18 | Users and permissions | permissions checked in `session`/`plan` |
+| 18.2, 18.3 | Privileges, roles, file access | privileges checked in `session`/`plan` for `Session.user`; roles and grants kept next to the users (`storage/saved.zig` maps, the change `user`'s neighbours in `changes.zig`, the catalog file) |
+| 18.4 | Listening beyond localhost | `session/listen.zig` and `Server.init` take other addresses; `cli/serve.zig` refuses plaintext there |
 | 19 | Server limits | expiry and cancellation in `server/sessions.zig` and the call tasks; a statement timeout checked by the pipeline between pushes |
 | 20 | `ALTER TABLE` | new `exec/catalog.zig` changes, logged by `storage/changes.zig`, checkpointed as Iceberg schema evolution |
 | 21 | `EXPLAIN` | a text rendering of the bound plan after `plan/joins.zig`; `ANALYZE` counts in the pipeline operators |

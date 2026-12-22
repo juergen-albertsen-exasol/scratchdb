@@ -171,7 +171,9 @@ these tables, whose columns are `VARCHAR` except `ordinal_position`
 - `key_column_usage`: `constraint_catalog`, `constraint_schema`,
   `constraint_name`, `table_catalog`, `table_schema`, `table_name`,
   `column_name`, `ordinal_position` (the column's position in the key,
-  from 1), one row per column of every key.
+  from 1), one row per column of every key;
+- `users`: `user_name`, one row per user of the database, ordered by name
+  (see the `users` spec, "Listing users").
 
 A key's name is generated, as DuckDB generates it: the table's name and
 the key's columns in key order, joined by `_`, then `_pkey` for a primary
@@ -179,8 +181,8 @@ key or `_key` for a `UNIQUE` key (`orders_id_pkey`, `k_a_b_pkey`,
 `u_x_key`). A key's catalog and schema are its table's. `NOT NULL` is no
 row of `table_constraints`.
 
-The prepared statements are the session's own whichever catalog's
-`information_schema` is named. The other listings SHALL cover every catalog, whichever catalog's
+The prepared statements are the session's own and the users the
+database's, whichever catalog's `information_schema` is named. The other listings SHALL cover every catalog, whichever catalog's
 `information_schema` is named, and SHALL show the catalog as the
 statement sees it: its own transaction's changes included. The schema
 name is matched case-insensitively. `information_schema.<name>` refers
@@ -243,6 +245,10 @@ SHALL fail with category `binding` and a message containing
 #### Scenario: A table without keys
 - **WHEN** `CREATE TABLE n (x INTEGER NOT NULL)` and `SELECT count(*) FROM information_schema.table_constraints WHERE table_name = 'n'` are executed
 - **THEN** the count is `0`
+
+#### Scenario: Users are listed in every catalog
+- **WHEN** `CREATE USER alice PASSWORD 'pw'`, `ATTACH '<dir>' AS att`, `SELECT user_name FROM information_schema.users` and `SELECT user_name FROM att.information_schema.users` are executed
+- **THEN** both return the single row `('alice')`
 
 ### Requirement: Listing statements
 `SHOW TABLES` SHALL return the columns `table_catalog`, `table_schema`,

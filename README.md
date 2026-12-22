@@ -750,8 +750,8 @@ GLOBAL` overrides the file's values, and `RESET GLOBAL` returns to them;
 `--data-dir` and `SCRATCHDB_DATA_DIR` win over the file's `data_dir`,
 whose relative path is taken from the file's directory (`data_dir =
 ":memory:"` holds the database in memory, also for `serve`). The server
-password never goes into a config file: it comes from
-`SCRATCHDB_PASSWORD` or is generated. A key that names
+password never goes into a config file: users and their passwords are
+kept in the data directory (see "Users" below). A key that names
 no setting, a value a setting does not accept or broken TOML stops
 startup with an error naming the file and the line. The file is read
 once, at start.
@@ -903,9 +903,10 @@ at its end. It needs `--data-dir` (or `SCRATCHDB_DATA_DIR`, or
 `data_dir` in the config file) or `--memory`, so a server never loses
 its data silently. It listens on 127.0.0.1 only, on port 50051 unless
 `--listen` says otherwise (`flight=0` picks a free port; also
-`SCRATCHDB_LISTEN` or `listen` in the config file). Clients log in as
-`scratchdb` with the password of `SCRATCHDB_PASSWORD`, or with one
-generated at start and printed:
+`SCRATCHDB_LISTEN` or `listen` in the config file). Clients sign in as
+one of the database's users. On a database without users (a new data
+directory, or `--memory`) `serve` creates the user `scratchdb` with the
+password of `SCRATCHDB_PASSWORD`, or with one generated and printed:
 
 ```
 $ scratchdb serve --memory --listen flight=0
@@ -913,10 +914,32 @@ listening on 127.0.0.1:62313 (Arrow Flight SQL)
 connect: grpc://127.0.0.1:62313 (user scratchdb, password DhuFsomFIFJVLofYO4jnb7s2)
 ```
 
+**Users.** Users are made, changed and dropped with SQL, by any user
+for now (privileges come with step 18.2), and kept in the data
+directory, so the next start of `serve` on it signs in the same users
+with the same passwords and ignores `SCRATCHDB_PASSWORD`:
+
+```sql
+CREATE USER alice PASSWORD 'correct horse';
+ALTER USER alice PASSWORD 'battery staple';
+SHOW USERS;                        -- alice, scratchdb
+SELECT current_user;               -- the signed-in user (NULL in the local CLI)
+DROP USER IF EXISTS alice;
+```
+
+Names match in any case (`ALICE` signs in as `alice`). Passwords are
+stored only as Argon2id hashes; `information_schema.users` lists the
+names, never a hash. User statements take effect at once, also inside a
+transaction, which cannot roll them back. A dropped user's open sessions
+go on; it cannot sign in again. Users can be made before a server runs,
+with `scratchdb --data-dir <dir> -c "CREATE USER ..."`; then `serve`
+creates no `scratchdb`.
+
 The CLI connects to a running server with `--connect` and the address
 `serve` printed (`host:port` alone works too; the port defaults to
 50051). `-c`, SQL from stdin and the interactive shell then run on the
-server, and results print exactly as they do locally. The password comes
+server, and results print exactly as they do locally. The user is
+`--user`, else `SCRATCHDB_USER`, else `scratchdb`; the password comes
 from `--password`, else `SCRATCHDB_PASSWORD`, else a prompt that does not
 echo it; one run is one server session, closed when the CLI ends:
 

@@ -21,6 +21,9 @@ pub const Control = struct {
     stop: std.atomic.Value(bool) = .init(false),
     /// The bound port, once the startup lines are written (tests).
     port: std.atomic.Value(u16) = .init(0),
+    /// Light password hashes, for tests in debug builds (design D5 of
+    /// users-and-sign-in).
+    light_hashes: bool = false,
 };
 
 /// The control signal handlers reach.
@@ -184,21 +187,38 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: run_mod.Io) !u8
         };
     }
 
-    var password_buf: [24]u8 = undefined;
-    const from_env = if (io.password) |p| p.len > 0 else false;
-    const password: []const u8 = if (from_env) io.password.? else blk: {
-        password_buf = server_mod.sessions.generatePassword(io.system) catch {
-            try io.stderr.writeAll("Error [internal]: no secure random source for the server password\n");
-            return 1;
-        };
-        break :blk &password_buf;
+    if (io.control) |c| if (c.light_hashes) {
+        db.password_params = session.users.test_params;
     };
-
-    var server = server_mod.Server.init(gpa, io.system, &db, password, port, if (pair) |*p| p else null) catch |err| {
-        try io.stderr.print("Error [io]: cannot listen on 127.0.0.1:{d}: {s}; choose another port with --listen\n", .{ port, @errorName(err) });
+    var server = server_mod.Server.init(gpa, io.system, &db, port, if (pair) |*p| p else null) catch |err| {
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NoSecureRandom => try io.stderr.writeAll("Error [internal]: no secure random source\n"),
+            else => try io.stderr.print("Error [io]: cannot listen on 127.0.0.1:{d}: {s}; choose another port with --listen\n", .{ port, @errorName(err) }),
+        }
         return 1;
     };
     defer server.deinit();
+
+    // The first admin of a database without users (design D8 of
+    // users-and-sign-in); a database with users keeps them.
+    const from_env = if (io.password) |p| p.len > 0 else false;
+    var password_buf: [24]u8 = undefined;
+    var admin: enum { generated, from_env, none } = .none;
+    if (!db.hasUsers()) {
+        const password: []const u8 = if (from_env) io.password.? else blk: {
+            password_buf = server_mod.sessions.generatePassword(io.system) catch {
+                try io.stderr.writeAll("Error [internal]: no secure random source for the server password\n");
+                return 1;
+            };
+            break :blk &password_buf;
+        };
+        db.firstAdmin(password, &d) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Sql => return failure(io, &d),
+        };
+        admin = if (from_env) .from_env else .generated;
+    }
     try db.startServing(chosen, listen_source, server.port, serving_tls);
 
     // Handlers before the announcement (AGENTS.md, "Client protocol notes").
@@ -214,10 +234,13 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: run_mod.Io) !u8
     const over_tls = if (pair != null) " over TLS" else "";
     const scheme = if (pair != null) "grpc+tls" else "grpc";
     try io.stderr.print("listening on 127.0.0.1:{d} (Arrow Flight SQL{s})\n", .{ server.port, over_tls });
-    if (from_env) {
-        try io.stderr.print("connect: {s}://127.0.0.1:{d} (user scratchdb, password from SCRATCHDB_PASSWORD)\n", .{ scheme, server.port });
-    } else {
-        try io.stderr.print("connect: {s}://127.0.0.1:{d} (user scratchdb, password {s})\n", .{ scheme, server.port, password });
+    switch (admin) {
+        .from_env => try io.stderr.print("connect: {s}://127.0.0.1:{d} (user scratchdb, password from SCRATCHDB_PASSWORD)\n", .{ scheme, server.port }),
+        .generated => try io.stderr.print("connect: {s}://127.0.0.1:{d} (user scratchdb, password {s})\n", .{ scheme, server.port, &password_buf }),
+        .none => {
+            try io.stderr.print("connect: {s}://127.0.0.1:{d} (users of the data directory)\n", .{ scheme, server.port });
+            if (from_env) try io.stderr.writeAll("note: SCRATCHDB_PASSWORD is ignored: the data directory has users; they sign in with their own passwords\n");
+        },
     }
     try io.stderr.flush();
     control.port.store(server.port, .release);
@@ -318,7 +341,7 @@ const Served = struct {
     const Env = struct { data_dir: ?[]const u8 = null, password: ?[]const u8 = null, tls_cert: ?[]const u8 = null, tls_key: ?[]const u8 = null };
 
     fn start(s: *Served, args: []const []const u8, env: Env) !void {
-        s.* = .{ .stderr = .init(testing.allocator), .stdout = .init(testing.allocator) };
+        s.* = .{ .control = .{ .light_hashes = true }, .stderr = .init(testing.allocator), .stdout = .init(testing.allocator) };
         s.task = try testing.io.concurrent(runIt, .{ s, args, env });
         // Until the startup lines are out, or `run` ended early.
         while (s.control.port.load(.acquire) == 0) try std.Io.sleep(testing.io, .fromMilliseconds(5), .awake);
@@ -439,6 +462,135 @@ test "the data directory from the variable, and --memory wins over it" {
         try testing.expectEqual(@as(u8, 0), try s.stop());
         try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "other", .{}));
     }
+}
+
+/// Signs in to the server of `s` as `user`; the status of the handshake.
+fn signInStatus(s: *Served, user: []const u8, pw: []const u8) !@import("../wire.zig").grpc.Status {
+    var c: client.Client = undefined;
+    try c.connect(s.port());
+    defer c.close();
+    const plain = try std.fmt.allocPrint(c.a(), "{s}:{s}", .{ user, pw });
+    const enc = std.base64.standard.Encoder;
+    const out = try c.a().alloc(u8, enc.calcSize(plain.len));
+    return (try c.handshake(try std.fmt.allocPrint(c.a(), "Basic {s}", .{enc.encode(out, plain)}))).status;
+}
+
+/// Runs `text` on the server of `s`, signed in as `user`.
+fn runAs(s: *Served, user: []const u8, pw: []const u8, text: []const u8) ![]const u8 {
+    var c: client.Client = undefined;
+    try c.connect(s.port());
+    defer c.close();
+    const plain = try std.fmt.allocPrint(c.a(), "{s}:{s}", .{ user, pw });
+    const enc = std.base64.standard.Encoder;
+    const out = try c.a().alloc(u8, enc.calcSize(plain.len));
+    try testing.expectEqual(@import("../wire.zig").grpc.Status.ok, (try c.handshake(try std.fmt.allocPrint(c.a(), "Basic {s}", .{enc.encode(out, plain)}))).status);
+    return testing.allocator.dupe(u8, try c.single(text));
+}
+
+test "the first admin is stored; a data directory with users keeps them (users spec, The first admin; server spec)" {
+    const ok = @import("../wire.zig").grpc.Status.ok;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const db_dir = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/db", .{tmp.sub_path});
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--listen", "flight=0" }, .{ .data_dir = db_dir, .password = "first" });
+        defer s.deinit();
+        try testing.expectEqual(ok, try signInStatus(&s, "scratchdb", "first"));
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+        try client.contains(s.stderr.written(), "(user scratchdb, password from SCRATCHDB_PASSWORD)");
+    }
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--listen", "flight=0" }, .{ .data_dir = db_dir, .password = "second" });
+        defer s.deinit();
+        try testing.expectEqual(ok, try signInStatus(&s, "scratchdb", "first"));
+        try testing.expect(try signInStatus(&s, "scratchdb", "second") != ok);
+        const r = try runAs(&s, "scratchdb", "first", "SELECT count(*) FROM information_schema.users");
+        defer testing.allocator.free(r);
+        try testing.expectEqualStrings("1", r);
+        // A changed admin password lasts.
+        const changed = try runAs(&s, "scratchdb", "first", "SELECT 1 AS a");
+        testing.allocator.free(changed);
+        {
+            var c: client.Client = undefined;
+            try c.connect(s.port());
+            defer c.close();
+            _ = try c.handshake("Basic c2NyYXRjaGRiOmZpcnN0"); // scratchdb:first
+            _ = try c.updateCount("ALTER USER scratchdb PASSWORD 'changed'");
+        }
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+        const err = s.stderr.written();
+        try client.contains(err, "(users of the data directory)");
+        try client.contains(err, "SCRATCHDB_PASSWORD is ignored");
+        try testing.expect(std.mem.indexOf(u8, err, "second") == null);
+    }
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--listen", "flight=0" }, .{ .data_dir = db_dir });
+        defer s.deinit();
+        try testing.expectEqual(ok, try signInStatus(&s, "scratchdb", "changed"));
+        try testing.expect(try signInStatus(&s, "scratchdb", "first") != ok);
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+        try testing.expect(std.mem.indexOf(u8, s.stderr.written(), "SCRATCHDB_PASSWORD") == null);
+    }
+}
+
+test "a generated password is printed once (server spec, Server password)" {
+    const ok = @import("../wire.zig").grpc.Status.ok;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const db_dir = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/db", .{tmp.sub_path});
+    var password: [24]u8 = undefined;
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--listen", "flight=0" }, .{ .data_dir = db_dir });
+        defer s.deinit();
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+        const err = s.stderr.written();
+        const at = std.mem.indexOf(u8, err, "(user scratchdb, password ").? + "(user scratchdb, password ".len;
+        password = err[at..][0..24].*;
+    }
+    var s: Served = undefined;
+    try s.start(&.{ "--listen", "flight=0" }, .{ .data_dir = db_dir });
+    defer s.deinit();
+    try testing.expectEqual(ok, try signInStatus(&s, "scratchdb", &password));
+    try testing.expectEqual(@as(u8, 0), try s.stop());
+    const err = s.stderr.written();
+    try client.contains(err, "(users of the data directory)");
+    try testing.expect(std.mem.indexOf(u8, err, &password) == null);
+}
+
+test "users made before serve starts (users spec, The first admin)" {
+    const ok = @import("../wire.zig").grpc.Status.ok;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const db_dir = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/db", .{tmp.sub_path});
+    {
+        var db = session.Database.init(testing.allocator, testing.io, .{});
+        defer db.deinit();
+        db.password_params = session.users.test_params;
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var d: types.Diagnostic = .{ .arena = arena.allocator() };
+        try db.openDirectory(db_dir, &d);
+        var se = db.session();
+        defer se.deinit();
+        var outcome = try se.execute("CREATE USER alice PASSWORD 'pw'");
+        defer outcome.deinit();
+        try testing.expect(outcome == .result);
+    }
+    var s: Served = undefined;
+    try s.start(&.{ "--listen", "flight=0" }, .{ .data_dir = db_dir, .password = "x" });
+    defer s.deinit();
+    try testing.expect(try signInStatus(&s, "scratchdb", "x") != ok);
+    const users = try runAs(&s, "alice", "pw", "SELECT string_agg(user_name, ',') FROM information_schema.users");
+    defer testing.allocator.free(users);
+    try testing.expectEqualStrings("alice", users);
+    try testing.expectEqual(@as(u8, 0), try s.stop());
 }
 
 test "a port already taken" {

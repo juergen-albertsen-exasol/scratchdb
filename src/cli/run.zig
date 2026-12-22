@@ -20,8 +20,8 @@ const server = @import("../server.zig");
 pub const usage =
     \\usage: scratchdb [-c <sql>] [--format table|csv|json] [--data-dir <dir>]
     \\                 [--config <file>]
-    \\       scratchdb --connect <uri> [--password <pw>] [--tls-ca <file>]
-    \\                 [-c <sql>] [--format table|csv|json]
+    \\       scratchdb --connect <uri> [--user <name>] [--password <pw>]
+    \\                 [--tls-ca <file>] [-c <sql>] [--format table|csv|json]
     \\       scratchdb serve [--listen <list>] [--memory | --data-dir <dir>]
     \\                 [--config <file>] [--tls-cert <file> --tls-key <file>]
     \\
@@ -46,9 +46,10 @@ pub const usage =
     \\  --tls-ca <file>   with grpc+tls://, trust the PEM certificates in
     \\                    <file>; default: $SCRATCHDB_TLS_CA, else the
     \\                    system's trusted roots
-    \\  --password <pw>   the password of the user scratchdb on that server;
-    \\                    default: $SCRATCHDB_PASSWORD, else asked for
-    \\                    when stdin is a terminal
+    \\  --user <name>     the user to sign in as on that server; default:
+    \\                    $SCRATCHDB_USER, else scratchdb
+    \\  --password <pw>   that user's password; default: $SCRATCHDB_PASSWORD,
+    \\                    else asked for when stdin is a terminal
     \\  --version         print the version
     \\  --help            print this help
     \\
@@ -66,8 +67,10 @@ pub const usage =
     \\  --tls-key <file>  the private key of that certificate (PKCS #8 or
     \\                    SEC 1 PEM); default: $SCRATCHDB_TLS_KEY, else
     \\                    tls_key in the config file
-    \\The password of the user scratchdb is $SCRATCHDB_PASSWORD, else one
-    \\generated at start and printed to stderr.
+    \\On a database without users (a new data directory, or --memory), serve
+    \\creates the user scratchdb with the password $SCRATCHDB_PASSWORD, else
+    \\one generated and printed to stderr; users are kept with the data
+    \\directory and managed with CREATE USER, ALTER USER and DROP USER.
     \\
 ;
 
@@ -101,6 +104,9 @@ pub const Io = struct {
     /// counts as unset.
     password: ?[]const u8 = null,
     listen: ?[]const u8 = null,
+    /// `SCRATCHDB_USER` for `--connect` (change users-and-sign-in); empty
+    /// counts as unset.
+    user: ?[]const u8 = null,
     /// `SCRATCHDB_TLS_CERT` and `SCRATCHDB_TLS_KEY` for `serve`, and
     /// `SCRATCHDB_TLS_CA` for `--connect` (change tls-serve); empty counts
     /// as unset.
@@ -136,6 +142,7 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
     var start: Start = .{};
     var connect: ?[]const u8 = null;
     var password: ?[]const u8 = null;
+    var user: ?[]const u8 = null;
     var tls_ca: ?[]const u8 = null;
     // Named on the command line (not by a variable): refused with --connect.
     var local_option: ?[]const u8 = null;
@@ -212,6 +219,14 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
             };
             if (value.len == 0) return usageError(io, "option --password needs a value", .{});
             password = value;
+        } else if (std.mem.eql(u8, arg, "--user") or std.mem.startsWith(u8, arg, "--user=")) {
+            const value = if (std.mem.startsWith(u8, arg, "--user=")) arg["--user=".len..] else blk: {
+                i += 1;
+                if (i == args.len) return usageError(io, "option --user needs a value: the user to sign in as", .{});
+                break :blk args[i];
+            };
+            if (value.len == 0) return usageError(io, "option --user needs a value: the user to sign in as", .{});
+            user = value;
         } else if (serveOnly(arg)) |name| {
             return usageError(io, "option {s} needs the subcommand serve first: scratchdb serve {s} ...", .{ name, name });
         } else if (std.mem.eql(u8, arg, "serve")) {
@@ -223,10 +238,11 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
 
     if (connect) |uri| {
         if (local_option) |name| return usageError(io, "option {s} cannot be used with --connect: the server opens its own database", .{name});
-        return runClient(gpa, uri, password, tls_ca, command, format, io);
+        return runClient(gpa, uri, user, password, tls_ca, command, format, io);
     }
     if (tls_ca != null) return usageError(io, "option --tls-ca needs --connect grpc+tls://<host>:<port>: it is the trusted roots of a server's certificate", .{});
     if (password != null) return usageError(io, "option --password needs --connect <uri>: it is the password of a server", .{});
+    if (user != null) return usageError(io, "option --user needs --connect <uri>: it is the user to sign in as on a server", .{});
 
     var db = session.Database.init(gpa, io.system, io.database);
     defer db.deinit();
@@ -253,7 +269,7 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: Io) !u8 {
 
 /// Client mode (cli-shell spec, "Client mode" and "Password in client
 /// mode"): `-c`, stdin or the shell run on the server at `uri`.
-fn runClient(gpa: std.mem.Allocator, uri: []const u8, option_password: ?[]const u8, option_ca: ?[]const u8, command: ?[]const u8, format: output.Format, io: Io) !u8 {
+fn runClient(gpa: std.mem.Allocator, uri: []const u8, option_user: ?[]const u8, option_password: ?[]const u8, option_ca: ?[]const u8, command: ?[]const u8, format: output.Format, io: Io) !u8 {
     const address = switch (server.client.Address.parse(uri)) {
         .ok => |a| a,
         .problem => |p| {
@@ -268,15 +284,17 @@ fn runClient(gpa: std.mem.Allocator, uri: []const u8, option_password: ?[]const 
     // The variable counts only for TLS (and empty as unset).
     const env_ca: ?[]const u8 = if (io.tls_ca) |p| (if (p.len > 0) p else null) else null;
     const ca: ?[]const u8 = if (address.tls) option_ca orelse env_ca else null;
+    const env_user: ?[]const u8 = if (io.user) |u| (if (u.len > 0) u else null) else null;
+    const user = option_user orelse env_user orelse server.client.default_user;
     const env_password: ?[]const u8 = if (io.password) |p| (if (p.len > 0) p else null) else null;
     const password = option_password orelse env_password orelse blk: {
         const secret = io.secret orelse return usageError(io, "--connect needs the server's password: give --password <pw> or set SCRATCHDB_PASSWORD", .{});
-        const prompt = try std.fmt.allocPrint(gpa, "Password for {s} at {f}: ", .{ server.client.user, address });
+        const prompt = try std.fmt.allocPrint(gpa, "Password for {s} at {f}: ", .{ user, address });
         defer gpa.free(prompt);
         const line = (try secret.read(prompt)) orelse return usageError(io, "--connect needs the server's password: give --password <pw> or set SCRATCHDB_PASSWORD", .{});
         break :blk line;
     };
-    var client = switch (try server.Client.connect(gpa, io.system, address, password, io.database.zoneinfo_dir, ca)) {
+    var client = switch (try server.Client.connect(gpa, io.system, address, user, password, io.database.zoneinfo_dir, ca)) {
         .client => |c| c,
         .failure => |failure| {
             var f = failure;
@@ -891,7 +909,7 @@ test "help names serve and its options" {
         var c = try runCaptured(args, "");
         defer c.deinit();
         try testing.expectEqual(0, c.code);
-        for ([_][]const u8{ "serve", "--listen", "--memory", "SCRATCHDB_PASSWORD", "SCRATCHDB_DATA_DIR", "interactive", "--connect", "--password", "--tls-cert", "--tls-key", "SCRATCHDB_TLS_CERT", "--tls-ca", "SCRATCHDB_TLS_CA", "grpc+tls://" }) |word| try testing.expect(contains(c.stdout.written(), word));
+        for ([_][]const u8{ "serve", "--listen", "--memory", "SCRATCHDB_PASSWORD", "SCRATCHDB_DATA_DIR", "interactive", "--connect", "--password", "--user", "SCRATCHDB_USER", "--tls-cert", "--tls-key", "SCRATCHDB_TLS_CERT", "--tls-ca", "SCRATCHDB_TLS_CA", "grpc+tls://" }) |word| try testing.expect(contains(c.stdout.written(), word));
     }
 }
 
@@ -961,7 +979,14 @@ const Remote = struct {
             r.pair = try server.tls.load(testing.allocator, testing.io, try std.fmt.allocPrint(a, "testdata/tls/{s}.pem", .{name}), try std.fmt.allocPrint(a, "testdata/tls/{s}.key", .{name}), &d);
         }
         errdefer if (r.pair) |*p| p.deinit(testing.allocator);
-        r.server = try server.Server.init(testing.allocator, testing.io, &r.db, "pw", 0, if (r.pair) |*p| p else null);
+        r.db.password_params = session.users.test_params;
+        {
+            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena_state.deinit();
+            var d: types.Diagnostic = .{ .arena = arena_state.allocator() };
+            try r.db.firstAdmin("pw", &d);
+        }
+        r.server = try server.Server.init(testing.allocator, testing.io, &r.db, 0, if (r.pair) |*p| p else null);
         r.task = try testing.io.concurrent(server.Server.run, .{&r.server});
         const scheme = if (tls_name != null) "grpc+tls" else "grpc";
         r.uri = try std.fmt.bufPrint(&r.uri_buf, "{s}://127.0.0.1:{d}", .{ scheme, r.server.port });
@@ -986,6 +1011,7 @@ const Remote = struct {
 const ClientEnv = struct {
     stdin: []const u8 = "",
     password: ?[]const u8 = null,
+    user: ?[]const u8 = null,
     data_dir: ?[]const u8 = null,
     secret: ?shell.SecretSource = null,
     lines: ?shell.LineSource = null,
@@ -996,7 +1022,7 @@ fn runClientCaptured(args: []const []const u8, env: ClientEnv) !Captured {
     var c: Captured = .{ .code = 0, .stdout = .init(testing.allocator), .stderr = .init(testing.allocator) };
     errdefer c.deinit();
     var in: std.Io.Reader = .fixed(env.stdin);
-    c.code = try run(testing.allocator, args, .{ .system = testing.io, .stdin = &in, .stdout = &c.stdout.writer, .stderr = &c.stderr.writer, .password = env.password, .data_dir = env.data_dir, .secret = env.secret, .lines = env.lines, .tls_ca = env.tls_ca });
+    c.code = try run(testing.allocator, args, .{ .system = testing.io, .stdin = &in, .stdout = &c.stdout.writer, .stderr = &c.stderr.writer, .password = env.password, .user = env.user, .data_dir = env.data_dir, .secret = env.secret, .lines = env.lines, .tls_ca = env.tls_ca });
     return c;
 }
 
@@ -1176,6 +1202,9 @@ test "client mode: usage errors" {
         .{ .args = &.{ "--password", "pw", "-c", "SELECT 1" }, .word = "--connect" },
         .{ .args = &.{ "--connect", "127.0.0.1:50051", "--password" }, .word = "--password" },
         .{ .args = &.{ "--connect", "127.0.0.1:50051", "--password=" }, .word = "--password" },
+        .{ .args = &.{ "--user", "alice", "-c", "SELECT 1" }, .word = "--user" },
+        .{ .args = &.{ "--connect", "127.0.0.1:50051", "--user=", "--password", "pw", "-c", "SELECT 1" }, .word = "--user" },
+        .{ .args = &.{ "--connect", "127.0.0.1:50051", "--password", "pw", "--user" }, .word = "--user" },
         // No password from anywhere (stdin not a terminal).
         .{ .args = &.{ "--connect", "127.0.0.1:50051", "-c", "SELECT 1" }, .word = "SCRATCHDB_PASSWORD" },
     };
@@ -1208,6 +1237,54 @@ const FakeSecret = struct {
         return f.answer;
     }
 };
+
+test "client mode: another user (cli-shell spec, Password in client mode)" {
+    var r: Remote = undefined;
+    try r.start();
+    defer r.deinit();
+    {
+        var c = try runClientCaptured(&.{ "--connect", r.uri, "--password", "pw", "-c", "CREATE USER alice PASSWORD 'apw'" }, .{});
+        defer c.deinit();
+        try testing.expectEqual(0, c.code);
+    }
+    {
+        var c = try runClientCaptured(&.{ "--connect", r.uri, "--user", "alice", "--password", "apw", "-c", "SELECT current_user AS u", "--format", "csv" }, .{ .user = "nobody" });
+        defer c.deinit();
+        try expectOutput(&c, 0, "u\nalice\n");
+    }
+    {
+        var c = try runClientCaptured(&.{ "--connect", r.uri, "--password", "apw", "-c", "SELECT current_user AS u", "--format", "csv" }, .{ .user = "alice" });
+        defer c.deinit();
+        try expectOutput(&c, 0, "u\nalice\n");
+    }
+    {
+        // An empty variable is unset: scratchdb.
+        var c = try runClientCaptured(&.{ "--connect", r.uri, "--password", "pw", "-c", "SELECT current_user AS u", "--format", "csv" }, .{ .user = "" });
+        defer c.deinit();
+        try expectOutput(&c, 0, "u\nscratchdb\n");
+    }
+    {
+        // The prompt names the user.
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var err: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer err.deinit();
+        var in: std.Io.Reader = .fixed("");
+        var secret: FakeSecret = .{ .out = &out.writer, .answer = "apw" };
+        const code = try run(testing.allocator, &.{ "--connect", r.uri, "--user=alice", "-c", "SELECT 1 AS a", "--format", "csv" }, .{ .system = testing.io, .stdin = &in, .stdout = &out.writer, .stderr = &err.writer, .secret = secret.source() });
+        try testing.expectEqual(0, code);
+        const expected = try std.fmt.allocPrint(testing.allocator, "Password for alice at {s}: \na\n1\n", .{r.uri});
+        defer testing.allocator.free(expected);
+        try testing.expectEqualStrings(expected, out.written());
+    }
+    {
+        // A refused user.
+        var c = try runClientCaptured(&.{ "--connect", r.uri, "--user", "mallory", "--password", "pw", "-c", "SELECT 1" }, .{});
+        defer c.deinit();
+        try testing.expectEqual(1, c.code);
+        try expectContains(c.stderr.written(), &.{ "Error [io]:", r.uri, "password authentication failed for user \"mallory\"" });
+    }
+}
 
 test "client mode: where the password comes from" {
     var r: Remote = undefined;

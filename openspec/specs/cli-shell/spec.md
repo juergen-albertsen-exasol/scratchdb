@@ -23,7 +23,7 @@ The system SHALL ship as one executable named `scratchdb`. `scratchdb
 --version` SHALL print `scratchdb <version>` and exit with code 0. `scratchdb
 --help` SHALL print a usage message to stdout listing `-c`, `--format` with
 its values `table`, `csv` and `json`, `--data-dir`, `--connect`,
-`--password`, `--version` and `--help`, the subcommand `serve` with its
+`--password`, `--user`, `--version` and `--help`, the subcommand `serve` with its
 options `--listen` and `--memory` (see the `server` spec), and stating that
 without `-c` SQL is read from stdin, or an interactive shell starts when
 stdin is a terminal; it SHALL exit with code 0. `scratchdb serve --help`
@@ -37,7 +37,7 @@ to stderr and exit with code 2.
 
 #### Scenario: Help
 - **WHEN** `scratchdb --help` is run
-- **THEN** stdout contains `-c`, `--format`, `table`, `csv`, `json`, `--data-dir`, `SCRATCHDB_DATA_DIR`, `interactive`, `serve`, `--listen`, `--memory`, `SCRATCHDB_PASSWORD`, `--connect` and `--password`, and the exit code is 0
+- **THEN** stdout contains `-c`, `--format`, `table`, `csv`, `json`, `--data-dir`, `SCRATCHDB_DATA_DIR`, `interactive`, `serve`, `--listen`, `--memory`, `SCRATCHDB_PASSWORD`, `--connect`, `--password`, `--user` and `SCRATCHDB_USER`, and the exit code is 0
 
 #### Scenario: Help of serve
 - **WHEN** `scratchdb serve --help` is run
@@ -611,8 +611,8 @@ ignored for `grpc://`. A `grpc://` URI of a server speaking TLS, and a
 `grpc+tls://` URI of a plaintext server, SHALL fail as a connection that
 cannot be made (`io`, naming the URI).
 
-The CLI SHALL authenticate as the user `scratchdb` (see "Password in client
-mode") before running anything. All statements of one run (a script, `-c`,
+The CLI SHALL authenticate as the user and with the password of "Password
+in client mode" before running anything. All statements of one run (a script, `-c`,
 or a whole shell session) SHALL run in one server session, so session
 settings, an open transaction and prepared statements carry over from one
 statement to the next; the session SHALL be closed when the CLI ends,
@@ -731,16 +731,19 @@ followed by the second line and prompt "Interactive shell" specifies.
 - **THEN** stdout begins with `scratchdb <version> (connected to grpc+tls://127.0.0.1:<p>)`
 
 ### Requirement: Password in client mode
-In client mode the CLI SHALL take the password of the user `scratchdb`
+In client mode the CLI SHALL sign in as the user named by `--user <name>`
+(also `--user=<name>`), else by the environment variable `SCRATCHDB_USER`
+(empty counts as unset), else as `scratchdb`. It SHALL take the password
 from `--password <pw>` (also `--password=<pw>`), else from the environment
 variable `SCRATCHDB_PASSWORD` (the variable `serve` reads; empty counts as
 unset), else, when stdin is a terminal, from a prompt `Password for
-scratchdb at <uri>: ` on stdout that reads one line without echoing it.
+<user> at <uri>: ` on stdout that reads one line without echoing it.
 Without any of them the CLI SHALL write a usage message that names
 `--password` and `SCRATCHDB_PASSWORD` and exit with code 2. `--password`
-without `--connect`, and `--password` with an empty value, SHALL be usage
-errors. A password the server refuses SHALL be an `io` error naming the
-URI and the server's reason, and the exit code SHALL be 1.
+or `--user` without `--connect`, and either with an empty value, SHALL be
+usage errors naming the option. A user or password the server refuses
+SHALL be an `io` error naming the URI and the server's reason, and the exit
+code SHALL be 1.
 
 #### Scenario: Password from the option
 - **WHEN** `scratchdb --connect grpc://127.0.0.1:<p> --password pw -c "SELECT 1 AS a" --format csv` is run against a server with the password `pw`, with `SCRATCHDB_PASSWORD` set to `wrong`
@@ -765,6 +768,18 @@ URI and the server's reason, and the exit code SHALL be 1.
 #### Scenario: --password without --connect
 - **WHEN** `scratchdb --password pw -c "SELECT 1"` is run
 - **THEN** stderr contains `--password`, `--connect` and a usage message, and the exit code is 2
+
+#### Scenario: Another user
+- **WHEN** the server has the user `alice` with the password `apw`, and `scratchdb --connect grpc://127.0.0.1:<p> --user alice --password apw -c "SELECT current_user AS u" --format csv` is run, and then the same with `SCRATCHDB_USER=alice` instead of `--user alice`
+- **THEN** stdout is `u\nalice\n` both times and the exit code is 0
+
+#### Scenario: The prompt names the user
+- **WHEN** `scratchdb --connect grpc://127.0.0.1:<p> --user alice -c "SELECT 1"` is run on a terminal without `SCRATCHDB_PASSWORD`
+- **THEN** stdout shows `Password for alice at grpc://127.0.0.1:<p>: `
+
+#### Scenario: --user without --connect, or empty
+- **WHEN** `scratchdb --user alice -c "SELECT 1"` and `scratchdb --connect grpc://127.0.0.1:<p> --user= --password pw -c "SELECT 1"` are run
+- **THEN** both write a usage message containing `--user` to stderr, nothing is executed, and the exit code is 2
 
 ### Requirement: History file
 With line editing, the shell SHALL keep its history in a history file

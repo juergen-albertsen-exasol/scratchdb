@@ -1,0 +1,36 @@
+# spec: openspec/specs/users/spec.md — Changing a password
+
+statement ok
+CREATE USER alice PASSWORD 'old'
+
+statement ok
+ALTER USER Alice WITH PASSWORD 'new'
+
+# Scenario: An unknown user
+statement error Error \[binding\]: user "nobody" does not exist
+ALTER USER nobody PASSWORD 'pw'
+
+statement error Error \[binding\]: a password cannot be empty
+ALTER USER alice PASSWORD ''
+
+# Scenario: Other forms
+statement error Error \[syntax\]:
+ALTER USER alice RENAME TO bob
+
+# spec: openspec/specs/users/spec.md — Dropping users
+
+# Scenario: Drop a user
+statement ok
+DROP USER ALICE
+
+query I
+SELECT count(*) FROM information_schema.users
+----
+0
+
+# Scenario: Unknown users
+statement error Error \[binding\]: user "nobody" does not exist
+DROP USER nobody
+
+statement ok
+DROP USER IF EXISTS nobody

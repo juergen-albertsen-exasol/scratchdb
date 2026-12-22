@@ -33,6 +33,7 @@ pub const Table = enum {
     prepared_statement_parameters,
     table_constraints,
     key_column_usage,
+    users,
 
     /// The table `name` names, case-insensitively.
     pub fn find(name: []const u8) ?Table {
@@ -43,7 +44,7 @@ pub const Table = enum {
     }
 
     /// In the order `information_schema.tables` lists them (by name).
-    pub const all = [_]Table{ .catalogs, .columns, .key_column_usage, .prepared_statement_parameters, .prepared_statements, .routines, .schemata, .settings, .table_constraints, .tables, .views };
+    pub const all = [_]Table{ .catalogs, .columns, .key_column_usage, .prepared_statement_parameters, .prepared_statements, .routines, .schemata, .settings, .table_constraints, .tables, .users, .views };
 
     pub fn columnList(t: Table) []const Column {
         return switch (t) {
@@ -58,6 +59,7 @@ pub const Table = enum {
             .prepared_statement_parameters => &prepared_statement_parameters_columns,
             .table_constraints => &table_constraints_columns,
             .key_column_usage => &key_column_usage_columns,
+            .users => &users_columns,
         };
     }
 };
@@ -78,6 +80,7 @@ const prepared_statements_columns = [_]Column{ vc("name"), vc("statement") };
 const prepared_statement_parameters_columns = [_]Column{ vc("statement_name"), .{ .name = "ordinal_position", .type = .integer }, vc("parameter_name"), vc("data_type") };
 const table_constraints_columns = [_]Column{ vc("constraint_catalog"), vc("constraint_schema"), vc("constraint_name"), vc("table_catalog"), vc("table_schema"), vc("table_name"), vc("constraint_type") };
 const key_column_usage_columns = [_]Column{ vc("constraint_catalog"), vc("constraint_schema"), vc("constraint_name"), vc("table_catalog"), vc("table_schema"), vc("table_name"), vc("column_name"), .{ .name = "ordinal_position", .type = .integer } };
+const users_columns = [_]Column{vc("user_name")};
 const settings_columns = [_]Column{ vc("name"), vc("value"), vc("scope"), vc("source"), vc("source_file"), vc("description") };
 
 /// A catalog as the statement sees it.
@@ -98,6 +101,9 @@ pub const Source = struct {
     /// The prepared statements of the statement's session (design D8 of
     /// statement-parameters).
     prepared: []const PreparedStatement = &.{},
+    /// The database's user names, sorted (design D10 of
+    /// users-and-sign-in).
+    users: []const []const u8 = &.{},
     ctx: *anyopaque,
     /// A view's columns, bound now; null when its query no longer binds
     /// (design D3).
@@ -225,6 +231,7 @@ pub fn build(gpa: std.mem.Allocator, a: std.mem.Allocator, src: Source, t: Table
             const source = src.settings.source(it);
             try rows.add(&.{ text(it.name()), optionalText(try src.settings.value(a, it)), text(@tagName(it.scope())), text(source.text()), optionalText(src.settings.sourceFile(it)), text(it.description()) });
         },
+        .users => for (src.users) |u| try rows.add(&.{text(u)}),
         .prepared_statements => for (src.prepared) |p| {
             try rows.add(&.{ text(p.name), text(p.statement) });
         },

@@ -58,6 +58,9 @@ pub const Start = struct {
     /// The saved settings, which `setting` changes update (design D4 of
     /// settings).
     saved: ?*Saved = null,
+    /// The users, which `user` changes update (design D4 of
+    /// users-and-sign-in).
+    users: ?*Saved = null,
     /// The data directory (absolute), whose `loads/` holds load files.
     root: []const u8 = "",
 };
@@ -65,7 +68,7 @@ pub const Start = struct {
 /// Replays the log `file` of `size` bytes onto `start`. `where` names the
 /// data directory in messages. Fails with `io` when the log is damaged.
 pub fn replay(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, size: u64, lists: *types.ListTypes, where: []const u8, start_at: Start, d: *Diagnostic) error{ Sql, OutOfMemory }!Replayed {
-    var st: State = .{ .gpa = gpa, .lists = lists, .snap = start_at.snapshot, .max_id = start_at.max_id, .scratch = .init(gpa), .saved = start_at.saved, .root = start_at.root, .io = io, .d = d };
+    var st: State = .{ .gpa = gpa, .lists = lists, .snap = start_at.snapshot, .max_id = start_at.max_id, .scratch = .init(gpa), .saved = start_at.saved, .users = start_at.users, .root = start_at.root, .io = io, .d = d };
     defer st.scratch.deinit();
     errdefer st.snap.release(gpa);
     errdefer {
@@ -136,6 +139,7 @@ const State = struct {
     /// What made the last record damaged.
     why: []const u8 = "cannot be decoded",
     saved: ?*Saved = null,
+    users: ?*Saved = null,
     /// For failures to read the rows of stored segments.
     d: *Diagnostic,
     root: []const u8 = "",
@@ -219,6 +223,11 @@ const State = struct {
                 const name = try dec.string(a);
                 const value = if (try dec.boolean()) try dec.string(a) else null;
                 if (st.saved) |saved| try saved.put(gpa, name, value);
+            },
+            .user => {
+                const name = try dec.string(a);
+                const hash = if (try dec.boolean()) try dec.string(a) else null;
+                if (st.users) |users| try users.put(gpa, name, hash);
             },
         }
     }

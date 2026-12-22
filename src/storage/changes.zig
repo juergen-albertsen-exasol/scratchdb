@@ -34,6 +34,9 @@ pub const Tag = enum(u8) {
     setting = 8,
     /// Rows of a load file (design D4 of streaming-loads).
     load = 9,
+    /// A user created, given a new password or dropped (design D4 of
+    /// users-and-sign-in).
+    user = 10,
 };
 
 /// The kind byte of a rewrite's run; never renumber.
@@ -69,6 +72,9 @@ pub const Change = union(Tag) {
     setting: struct { name: []const u8, value: ?[]const u8 },
     /// Rows `first .. first + count` of a load file.
     load: struct { table: *const Table, file: *const exec.stored.File, first: u64, count: u64 },
+    /// A user's password hash (a PHC string), or null when the user is
+    /// dropped; never computed from snapshots.
+    user: struct { name: []const u8, hash: ?[]const u8 },
 };
 
 /// Frees a list `compute` returned.
@@ -401,6 +407,11 @@ pub fn write(e: *encoding.Encoder, scratch: std.mem.Allocator, c: Change) WriteE
             try e.int(u8, @intFromBool(st.value != null));
             if (st.value) |v| try e.string(v);
         },
+        .user => |u| {
+            try e.string(u.name);
+            try e.int(u8, @intFromBool(u.hash != null));
+            if (u.hash) |h| try e.string(h);
+        },
         .rewrite => |rw| {
             try e.int(u64, rw.table.id);
             // Adjacent pieces of held new rows are one run of several
@@ -556,6 +567,7 @@ fn describe(a: std.mem.Allocator, old: *const Snapshot, next: *const Snapshot) !
             .insert => |ins| try out.print(a, "insert {d} {d}", .{ ins.table.id, ins.to - ins.from }),
             .load => |l| try out.print(a, "load {d} {d}+{d}", .{ l.table.id, l.first, l.count }),
             .setting => |st| try out.print(a, "setting {s}", .{st.name}),
+            .user => |u| try out.print(a, "user {s}", .{u.name}),
             .rewrite => |rw| {
                 try out.print(a, "rewrite {d}", .{rw.table.id});
                 for (rw.runs) |r| switch (r) {

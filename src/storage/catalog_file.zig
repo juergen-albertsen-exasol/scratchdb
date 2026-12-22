@@ -23,9 +23,13 @@ pub const Catalog = struct {
     /// Saved settings, name and value text (design D4 of settings); a
     /// file without the key `settings` has none.
     settings: []const Setting = &.{},
+    /// Users, name and password hash (a PHC string; design D4 of
+    /// users-and-sign-in); a file without the key `users` has none.
+    users: []const User = &.{},
 };
 
 pub const Setting = struct { name: []const u8, value: []const u8 };
+pub const User = struct { name: []const u8, hash: []const u8 };
 
 pub const Schema = struct {
     id: u64,
@@ -130,6 +134,11 @@ pub fn write(a: std.mem.Allocator, c: Catalog) error{OutOfMemory}![]const u8 {
         for (c.settings) |st| try so.put(a, st.name, .{ .string = st.value });
         try root.put(a, "settings", .{ .object = so });
     }
+    if (c.users.len > 0) {
+        var uo: std.json.ObjectMap = .empty;
+        for (c.users) |u| try uo.put(a, u.name, .{ .string = u.hash });
+        try root.put(a, "users", .{ .object = uo });
+    }
     return std.json.Stringify.valueAlloc(a, std.json.Value{ .object = root }, .{ .whitespace = .indent_2 });
 }
 
@@ -220,7 +229,16 @@ pub fn parse(a: std.mem.Allocator, text: []const u8, lists: *types.ListTypes) Pa
             else => return error.Damaged,
         } });
     }
-    return .{ .commit = try unsigned(root, "commit"), .next_id = try unsigned(root, "next_id"), .schemas = schemas, .settings = settings.items };
+    var users: std.ArrayList(User) = .empty;
+    if (root.get("users")) |uv| {
+        const uo = try object(uv);
+        var it = uo.iterator();
+        while (it.next()) |e| try users.append(a, .{ .name = e.key_ptr.*, .hash = switch (e.value_ptr.*) {
+            .string => |x| x,
+            else => return error.Damaged,
+        } });
+    }
+    return .{ .commit = try unsigned(root, "commit"), .next_id = try unsigned(root, "next_id"), .schemas = schemas, .settings = settings.items, .users = users.items };
 }
 
 /// A table's location must stay inside the data directory: relative,
@@ -515,18 +533,23 @@ test "the catalog file round-trips; damage is refused" {
             .{ .name = "price", .type = .{ .decimal = .{ .precision = 10, .scale = 2 } }, .not_null = false, .default = "0" },
         }, .keys = &.{.{ .primary = true, .columns = &.{0} }} } },
         .{ .view = .{ .name = "v", .query = "SELECT 1", .columns = &.{"one"} } },
-    } }}, .settings = &.{ .{ .name = "TimeZone", .value = "Asia/Tokyo" }, .{ .name = "checkpoint_threshold", .value = "1024" } } };
+    } }}, .settings = &.{ .{ .name = "TimeZone", .value = "Asia/Tokyo" }, .{ .name = "checkpoint_threshold", .value = "1024" } }, .users = &.{.{ .name = "Alice", .hash = "$argon2id$v=19$m=64,t=1,p=1$c2FsdA$aGFzaA" }} };
     const text = try write(a, c);
     const back = try parse(a, text, &lists);
     try testing.expectEqualStrings(text, try write(a, back));
     try testing.expectEqual(42, back.commit);
     try testing.expectEqual(2, back.settings.len);
     try testing.expectEqualStrings("Asia/Tokyo", back.settings[0].value);
+    try testing.expectEqual(1, back.users.len);
+    try testing.expectEqualStrings("Alice", back.users[0].name);
+    try testing.expectEqualStrings("$argon2id$v=19$m=64,t=1,p=1$c2FsdA$aGFzaA", back.users[0].hash);
     // Without settings, the key is left out, and a file without it has none.
     var plain = c;
     plain.settings = &.{};
+    plain.users = &.{};
     const plain_text = try write(a, plain);
     try testing.expect(std.mem.indexOf(u8, plain_text, "settings") == null);
+    try testing.expect(std.mem.indexOf(u8, plain_text, "users") == null);
     try testing.expectEqual(0, (try parse(a, plain_text, &lists)).settings.len);
     try testing.expectError(error.Damaged, parse(a, try std.mem.replaceOwned(u8, a, text, "\"1024\"", "1024"), &lists));
     for ([_][]const u8{ "{", "[]", "{\"format\":2}", "{\"format\":1,\"commit\":-1,\"next_id\":1,\"schemas\":[]}" }) |bad| {

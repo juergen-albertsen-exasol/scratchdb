@@ -34,6 +34,7 @@ const catalogs = @import("catalogs.zig");
 const introspection = @import("introspection.zig");
 const stream_mod = @import("stream.zig");
 const ingest_mod = @import("ingest.zig");
+const users_mod = @import("users.zig");
 const system_memory = @import("system_memory.zig");
 const build_options = @import("build_options");
 const Catalog = catalogs.Catalog;
@@ -143,6 +144,13 @@ pub const Database = struct {
     /// The rows of held segments a morsel of a parallel scan takes
     /// (design D3 of parallel-scans); tests lower it.
     morsel_rows: u32 = exec.pipeline.default_morsel_rows,
+    /// The users of a database without a data directory (design D4 of
+    /// users-and-sign-in); with one, its `Directory.users`. Under the
+    /// lock.
+    memory_users: storage.saved.Saved = .{},
+    /// The Argon2id parameters of new password hashes (design D5 of
+    /// users-and-sign-in); tests lower them.
+    password_params: std.crypto.pwhash.argon2.Params = users_mod.default_params,
 
     /// How a database is opened (design D4 of time-zones).
     pub const Options = struct {
@@ -475,6 +483,7 @@ pub const Database = struct {
         db.attached.deinit(gpa);
         db.streams.deinit(gpa);
         db.main.deinitMain(gpa);
+        db.memory_users.deinit(gpa);
         // After the catalogs, whose data files drop their entries.
         db.accounting.reclaimer = null;
         db.cache.deinit();
@@ -506,6 +515,64 @@ pub const Database = struct {
     pub fn session(db: *Database) Session {
         _ = db.sessions.fetchAdd(1, .monotonic);
         return .{ .db = db, .settings = .{} };
+    }
+
+    /// A new session signed in as `user` (the stored spelling, copied).
+    pub fn sessionAs(db: *Database, user: []const u8) error{OutOfMemory}!Session {
+        const owned = try db.allocator().dupe(u8, user);
+        var s = db.session();
+        s.user = owned;
+        return s;
+    }
+
+    /// The users: the main data directory's, else the database's own
+    /// (design D4 of users-and-sign-in). Under the lock.
+    pub fn users(db: *Database) *storage.saved.Saved {
+        return if (db.main.directory) |dir| &dir.users else &db.memory_users;
+    }
+
+    /// Stores `hash` for `name`, or drops the user (null); durable with a
+    /// data directory. Under the lock.
+    pub fn saveUser(db: *Database, name: []const u8, hash: ?[]const u8, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+        if (db.main.directory) |dir| return dir.saveUser(db.allocator(), name, hash, d);
+        try db.memory_users.put(db.allocator(), name, hash);
+    }
+
+    pub const UserHash = struct { name: []u8, hash: []u8 };
+
+    /// A copy of the user `name`'s stored spelling and hash, allocated
+    /// with `gpa`; null for an unknown user. Takes the lock.
+    pub fn userHash(db: *Database, gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?UserHash {
+        db.lock.lockUncancelable(db.io);
+        defer db.lock.unlock(db.io);
+        const all = db.users();
+        const stored = users_mod.find(all, name) orelse return null;
+        const n = try gpa.dupe(u8, stored);
+        errdefer gpa.free(n);
+        return .{ .name = n, .hash = try gpa.dupe(u8, all.map.get(stored).?) };
+    }
+
+    /// Whether the database has users. Takes the lock.
+    pub fn hasUsers(db: *Database) bool {
+        db.lock.lockUncancelable(db.io);
+        defer db.lock.unlock(db.io);
+        return db.users().map.count() > 0;
+    }
+
+    /// The first admin of `serve` (design D8 of users-and-sign-in): the
+    /// user `scratchdb` with `password`, stored as any user. Takes the
+    /// lock.
+    pub fn firstAdmin(db: *Database, password: []const u8, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+        db.lock.lockUncancelable(db.io);
+        defer db.lock.unlock(db.io);
+        try users_mod.checkPassword(password, d);
+        const gpa = db.allocator();
+        const phc = users_mod.hash(gpa, db.io, db.password_params, password) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Failed => return d.fail(.internal, "cannot hash the password", .{}),
+        };
+        defer gpa.free(phc);
+        try db.saveUser(users_mod.admin, phc, d);
     }
 
     /// `CHECKPOINT [name]` (design D6 of checkpoints, D8 of attach):
@@ -801,6 +868,9 @@ pub const Session = struct {
     /// The stream an ingest's `INSERT` reads, while it runs (design D4 of
     /// bulk-ingest).
     ingest_stream: ?IngestStream = null,
+    /// The user the session signed in as (owned; design D7 of
+    /// users-and-sign-in); null for the local CLI.
+    user: ?[]u8 = null,
 
     /// The zone the session uses: its own, else the database's.
     pub fn timeZone(s: *const Session) Zone {
@@ -815,6 +885,7 @@ pub const Session = struct {
         db.lock.unlock(db.io);
         for (s.prepared.items) |p| p.destroy();
         s.prepared.deinit(db.allocator());
+        if (s.user) |u| db.allocator().free(u);
         _ = db.sessions.fetchSub(1, .monotonic);
         s.* = undefined;
     }
@@ -1313,6 +1384,11 @@ fn runParsed(s: *Session, a: std.mem.Allocator, text: []const u8, statement: sql
             return db.extensions.load(gpa, io, l.path, d);
         },
         .checkpoint => |c| return db.checkpoint(c, d),
+        // Outside transactions, durable at once (design D3 of
+        // users-and-sign-in).
+        .create_user => |cu| return users_mod.create(db, cu, d),
+        .alter_user => |au| return users_mod.alter(db, au, d),
+        .drop_user => |du| return users_mod.drop(db, du, s.user, d),
         .attach => |at| return db.attach(at, d),
         .detach => |dt| return db.detach(dt, d),
         // With the limit lifted, so that raising it works with no memory
@@ -1498,6 +1574,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         .zones = &db.zones,
         .lists = &db.lists,
         .now = tx.now,
+        .user = s.user,
         .settings = .{ .ctx = s, .value = settingValue },
         .tables = .{ .ctx = &held, .find = Held.find },
         .version = build_options.version,
@@ -1582,6 +1659,7 @@ fn showListQuery(kind: sql.ast.ShowList.Kind) []const u8 {
         .schemas => "SELECT catalog_name, schema_name FROM information_schema.schemata WHERE schema_name <> 'information_schema' ORDER BY 1, 2",
         .databases => "SELECT catalog_name AS database_name, data_dir FROM information_schema.catalogs",
         .all => "SELECT name, value, source FROM information_schema.settings ORDER BY lower(name)",
+        .users => "SELECT user_name FROM information_schema.users ORDER BY lower(user_name), user_name",
     };
 }
 
@@ -1919,7 +1997,7 @@ const Held = struct {
         }
         const prepared = try h.arena.alloc(introspection.PreparedStatement, h.prepared.len);
         for (prepared, h.prepared) |*o, p| o.* = .{ .name = p.name, .statement = p.text, .types = p.types };
-        return .{ .catalogs = list.items, .functions = &h.db.extensions.registry, .settings = h.db.view(h.own), .prepared = prepared, .ctx = h, .view_columns = viewColumns };
+        return .{ .catalogs = list.items, .functions = &h.db.extensions.registry, .settings = h.db.view(h.own), .prepared = prepared, .users = try users_mod.sortedNames(h.arena, h.db.users()), .ctx = h, .view_columns = viewColumns };
     }
 
     /// A view's columns, by binding `SELECT * FROM` it; null when it does
@@ -5971,4 +6049,117 @@ test "a streamed query given up by its consumer ends" {
     db.lock.unlock(db.io);
     try testing.expectEqual(@as(usize, 0), running);
     try expectOk(&s, "CHECKPOINT");
+}
+
+/// Whether `outcome` signed `name` in as `expected` (users spec).
+fn expectSignIn(c: *const users_mod.Credentials, name: []const u8, password: []const u8, expected: ?[]const u8) !void {
+    const outcome = try c.check(testing.allocator, name, password);
+    switch (outcome) {
+        .user => |u| {
+            defer testing.allocator.free(u);
+            try testing.expectEqualStrings(expected orelse return error.TestUnexpectedResult, u);
+        },
+        .refused => try testing.expect(expected == null),
+    }
+}
+
+test "users: sign-in, any spelling, changed and dropped users (users spec)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    db.password_params = users_mod.test_params;
+    var creds = try users_mod.Credentials.init(&db);
+    defer creds.deinit();
+    var s = db.session();
+    defer s.deinit();
+    try expectOk(&s, "CREATE USER \"Alice\" PASSWORD 'apw'");
+    try expectSignIn(&creds, "Alice", "apw", "Alice");
+    try expectSignIn(&creds, "ALICE", "apw", "Alice");
+    try expectSignIn(&creds, "alice", "wrong", null);
+    try expectSignIn(&creds, "nobody", "apw", null);
+    // IF NOT EXISTS changes nothing, also not the password.
+    try expectOk(&s, "CREATE USER IF NOT EXISTS alice PASSWORD 'other'");
+    try expectSignIn(&creds, "alice", "other", null);
+    try expectSignIn(&creds, "alice", "apw", "Alice");
+    // A new password replaces the old one.
+    try expectOk(&s, "ALTER USER alice PASSWORD 'new'");
+    try expectSignIn(&creds, "alice", "apw", null);
+    try expectSignIn(&creds, "alice", "new", "Alice");
+    // A password with ':' is just a password.
+    try expectOk(&s, "CREATE USER bob PASSWORD 'a:b'");
+    try expectSignIn(&creds, "bob", "a:b", "bob");
+
+    // The session of a user sees its name, cannot drop itself, and
+    // outlives its user.
+    var as_alice = try db.sessionAs("Alice");
+    defer as_alice.deinit();
+    try expectText(&as_alice, "SELECT current_user || '/' || session_user", "Alice/Alice");
+    try expectFailure(&as_alice, "DROP USER alice", .binding, "cannot drop the current user");
+    try expectOk(&as_alice, "CREATE TABLE t (a INTEGER)");
+    try expectOk(&as_alice, "DROP USER bob");
+    try expectSignIn(&creds, "bob", "a:b", null);
+    try expectOk(&s, "DROP USER alice");
+    try expectSignIn(&creds, "alice", "new", null);
+    try expectText(&as_alice, "SELECT current_user", "Alice");
+    try expectText(&s, "SELECT count(*) FROM information_schema.users", "0");
+}
+
+test "users: hashes in the data directory, no password in its files, a crash keeps users (users spec)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    {
+        var db = Database.init(testing.allocator, testing.io, .{});
+        defer db.deinit();
+        try t.open(&db);
+        var s = db.session();
+        defer s.deinit();
+        // Default parameters: what the catalog file holds is checked.
+        try expectOk(&s, "CREATE USER alice PASSWORD 's3cret-pw'");
+        try expectOk(&s, "CHECKPOINT");
+        // A failed log write changes nothing.
+        db.main.directory.?.log.fail_next = .write;
+        try expectFailure(&s, "CREATE USER carol PASSWORD 'c'", .io, "scratchdb.wal");
+        try expectText(&s, "SELECT count(*) FROM information_schema.users", "1");
+        // Then a crash: no checkpoint at close.
+        db.password_params = users_mod.test_params;
+        try expectOk(&s, "CREATE USER bob PASSWORD 'b'");
+        db.checkpoint_at_close = false;
+    }
+    var dir = try t.tmp.dir.openDir(testing.io, "db", .{ .iterate = true });
+    defer dir.close(testing.io);
+    const text = try dir.readFileAlloc(testing.io, "scratchdb.catalog", testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "\"alice\": \"$argon2id$v=19$m=19456,t=2,p=1$") != null);
+    var walker = try dir.walk(testing.allocator);
+    defer walker.deinit();
+    while (try walker.next(testing.io)) |e| {
+        if (e.kind != .file) continue;
+        const bytes = try dir.readFileAlloc(testing.io, e.path, testing.allocator, .limited(1 << 24));
+        defer testing.allocator.free(bytes);
+        try testing.expect(std.mem.indexOf(u8, bytes, "s3cret-pw") == null);
+    }
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    try t.open(&db);
+    var creds = try users_mod.Credentials.init(&db);
+    defer creds.deinit();
+    var s = db.session();
+    defer s.deinit();
+    try expectText(&s, "SELECT string_agg(user_name, ',' ORDER BY user_name) FROM information_schema.users", "alice,bob");
+    try expectSignIn(&creds, "bob", "b", "bob");
+    try expectSignIn(&creds, "alice", "s3cret-pw", "alice");
+}
+
+test "users: the first admin (users spec, The first admin)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    db.password_params = users_mod.test_params;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var d: types.Diagnostic = .{ .arena = arena.allocator() };
+    try testing.expect(!db.hasUsers());
+    try db.firstAdmin("first", &d);
+    try testing.expect(db.hasUsers());
+    var creds = try users_mod.Credentials.init(&db);
+    defer creds.deinit();
+    try expectSignIn(&creds, "scratchdb", "first", "scratchdb");
 }

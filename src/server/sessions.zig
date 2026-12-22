@@ -4,15 +4,17 @@
 //! server's database, and the results its statements left for `DoGet`.
 //! Calls carry the token; `CloseSession` ends it. An entry also keeps the
 //! prepared statements its token created and their bound values (design
-//! D1 of flight-sql-prepared-statements). The password is held here as a
-//! digest only, never by the database.
+//! D1 of flight-sql-prepared-statements). Sign-in checks the database's
+//! users through `session.users.Credentials` (design D6 of
+//! users-and-sign-in).
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const session = @import("../session.zig");
 const grpc = @import("../wire.zig").grpc;
 
-pub const user = "scratchdb";
+/// The user `serve` creates on a database without users.
+pub const user = session.users.admin;
 
 /// The bytes of a token; sent as 64 hex digits.
 pub const token_bytes = 32;
@@ -171,12 +173,16 @@ pub const Registry = struct {
     gpa: Allocator,
     io: Io,
     db: *session.Database,
-    password_digest: [32]u8,
+    credentials: session.users.Credentials,
     lock: Io.Mutex = .init,
     entries: std.AutoHashMapUnmanaged(Token, *Entry) = .empty,
 
-    pub fn init(gpa: Allocator, io: Io, db: *session.Database, password: []const u8) Registry {
-        return .{ .gpa = gpa, .io = io, .db = db, .password_digest = digest(password) };
+    pub fn init(gpa: Allocator, io: Io, db: *session.Database) error{ OutOfMemory, NoSecureRandom }!Registry {
+        const credentials = session.users.Credentials.init(db) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Failed => return error.NoSecureRandom,
+        };
+        return .{ .gpa = gpa, .io = io, .db = db, .credentials = credentials };
     }
 
     /// Ends every session; no call may run any more.
@@ -184,6 +190,7 @@ pub const Registry = struct {
         var it = r.entries.valueIterator();
         while (it.next()) |e| e.*.destroy(r.gpa);
         r.entries.deinit(r.gpa);
+        r.credentials.deinit();
     }
 
     pub const HandshakeResult = union(enum) {
@@ -191,25 +198,34 @@ pub const Registry = struct {
         failure: grpc.Failure,
     };
 
-    /// Checks Basic credentials and makes a new session.
-    pub fn handshake(r: *Registry, authorization: ?[]const u8) Allocator.Error!HandshakeResult {
+    /// Checks Basic credentials against the database's users and makes a
+    /// new session signed in as the user; `a` holds the failure's
+    /// message.
+    pub fn handshake(r: *Registry, a: Allocator, authorization: ?[]const u8) Allocator.Error!HandshakeResult {
         const header = authorization orelse return unauthenticated("the handshake needs an authorization header with Basic credentials");
         const encoded = std.mem.trim(u8, afterScheme(header, "Basic") orelse return unauthenticated("the handshake needs Basic credentials"), " ");
-        var buf: [512]u8 = undefined;
+        var buf: [1024]u8 = undefined;
         const decoded = decodeBase64(encoded, &buf) orelse return unauthenticated("malformed Basic credentials");
         const colon = std.mem.indexOfScalar(u8, decoded, ':') orelse return unauthenticated("malformed Basic credentials: no ':' between user and password");
         const name = decoded[0..colon];
         const password = decoded[colon + 1 ..];
-        // Compared in constant time, over digests of equal length.
-        const ok = std.crypto.timing_safe.eql([32]u8, digest(password), r.password_digest);
-        if (!std.mem.eql(u8, name, user)) return .{ .failure = .{ .status = .unauthenticated, .message = "unknown user: the only user is scratchdb" } };
-        if (!ok) return .{ .failure = .{ .status = .unauthenticated, .message = "password authentication failed for user scratchdb" } };
+        // A wrong password and an unknown user get the same answer, after
+        // the same work (design D6 of users-and-sign-in).
+        const signed_in = switch (r.credentials.check(r.gpa, name, password) catch
+            return .{ .failure = .{ .status = .resource_exhausted, .message = "not enough memory to check the password" } }) {
+            .user => |u| u,
+            .refused => return .{ .failure = .{ .status = .unauthenticated, .message = try std.fmt.allocPrint(a, "password authentication failed for user \"{s}\"", .{name}) } },
+        };
+        defer r.gpa.free(signed_in);
 
         var raw: [token_bytes]u8 = undefined;
         r.io.randomSecure(&raw) catch return .{ .failure = .{ .status = .internal, .message = "no secure random source for a token" } };
         const token = std.fmt.bytesToHex(raw, .lower);
         const e = try r.gpa.create(Entry);
-        e.* = .{ .token = token, .session = r.db.session() };
+        e.* = .{ .token = token, .session = r.db.sessionAs(signed_in) catch |err| {
+            r.gpa.destroy(e);
+            return err;
+        } };
         r.lock.lockUncancelable(r.io);
         defer r.lock.unlock(r.io);
         r.entries.put(r.gpa, token, e) catch |err| {
@@ -259,12 +275,6 @@ pub const Registry = struct {
 
 fn unauthenticated(message: []const u8) Registry.HandshakeResult {
     return .{ .failure = .{ .status = .unauthenticated, .message = message } };
-}
-
-fn digest(password: []const u8) [32]u8 {
-    var out: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(password, &out, .{});
-    return out;
 }
 
 /// The rest of `header` after `scheme` and a space (scheme case-insensitive).
@@ -323,20 +333,30 @@ test "generated passwords" {
 test "handshakes, tokens, held results and closing" {
     var db = session.Database.init(testing.allocator, testing.io, .{});
     defer db.deinit();
-    var r: Registry = .init(testing.allocator, testing.io, &db, "pw");
+    db.password_params = session.users.test_params;
+    {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var d: @import("../types.zig").Diagnostic = .{ .arena = arena_state.allocator() };
+        try db.firstAdmin("pw", &d);
+    }
+    var r: Registry = try .init(testing.allocator, testing.io, &db);
     defer r.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
 
     const basic = "Basic c2NyYXRjaGRiOnB3"; // scratchdb:pw
-    const one = (try r.handshake(basic)).token;
-    const two = (try r.handshake("basic c2NyYXRjaGRiOnB3")).token;
+    const one = (try r.handshake(a, basic)).token;
+    const two = (try r.handshake(a, "basic c2NyYXRjaGRiOnB3")).token;
     try testing.expect(!std.mem.eql(u8, &one, &two));
     try testing.expectEqual(@as(usize, 2), r.count());
 
-    try testing.expectEqualStrings("password authentication failed for user scratchdb", (try r.handshake("Basic c2NyYXRjaGRiOndyb25n")).failure.message); // scratchdb:wrong
-    try testing.expect(std.mem.indexOf(u8, (try r.handshake("Basic cG9zdGdyZXM6cHc=")).failure.message, "scratchdb") != null); // postgres:pw
-    try testing.expectEqual(grpc.Status.unauthenticated, (try r.handshake(null)).failure.status);
-    try testing.expectEqual(grpc.Status.unauthenticated, (try r.handshake("Basic !!!")).failure.status);
-    try testing.expectEqual(grpc.Status.unauthenticated, (try r.handshake("Bearer abc")).failure.status);
+    try testing.expectEqualStrings("password authentication failed for user \"scratchdb\"", (try r.handshake(a, "Basic c2NyYXRjaGRiOndyb25n")).failure.message); // scratchdb:wrong
+    try testing.expectEqualStrings("password authentication failed for user \"postgres\"", (try r.handshake(a, "Basic cG9zdGdyZXM6cHc=")).failure.message); // postgres:pw
+    try testing.expectEqual(grpc.Status.unauthenticated, (try r.handshake(a, null)).failure.status);
+    try testing.expectEqual(grpc.Status.unauthenticated, (try r.handshake(a, "Basic !!!")).failure.status);
+    try testing.expectEqual(grpc.Status.unauthenticated, (try r.handshake(a, "Bearer abc")).failure.status);
 
     var header: [7 + 64]u8 = undefined;
     _ = try std.fmt.bufPrint(&header, "Bearer {s}", .{&one});

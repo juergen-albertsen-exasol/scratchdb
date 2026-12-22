@@ -40,6 +40,9 @@ pub const Env = struct {
     zones: ?*types.Zones = null,
     /// The statement's start, microseconds since 1970-01-01 UTC.
     now: i64 = 0,
+    /// The user the session signed in as (`current_user`, design D7 of
+    /// users-and-sign-in); null: no one.
+    user: ?[]const u8 = null,
     /// `current_setting`; without it every name is unknown.
     settings: ?Settings = null,
     /// The database's catalog; without it every table name is unknown.
@@ -479,7 +482,7 @@ pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast
             // schemas-and-views).
             break :blk .{ .query = top, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = b.text };
         },
-        .load, .checkpoint, .attach, .detach, .set, .show, .show_list, .describe, .reset, .create_table, .insert, .delete, .update, .merge, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction, .copy, .prepare, .execute, .deallocate => d.fail(.internal, "not a query", .{}),
+        .load, .checkpoint, .attach, .detach, .set, .show, .show_list, .describe, .reset, .create_table, .insert, .delete, .update, .merge, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction, .copy, .prepare, .execute, .deallocate, .create_user, .alter_user, .drop_user => d.fail(.internal, "not a query", .{}),
     };
 }
 
@@ -3879,13 +3882,18 @@ const Binder = struct {
 
     /// `current_date`, `current_timestamp`, `localtimestamp` as a name that
     /// is no column (query-execution spec, "Clock functions"): the
-    /// statement's start, folded (design D5 of time-zones).
+    /// statement's start, folded (design D5 of time-zones);
+    /// `current_user` and `session_user` the session's user (design D7 of
+    /// users-and-sign-in).
     fn clockWord(b: *Binder, name: []const u8, span: ast.Span) Error!?*const bound.Expr {
         const now = b.env.now;
         if (std.ascii.eqlIgnoreCase(name, "current_timestamp")) return try b.constant(.timestamptz, .{ .int = now }, span);
         const local = b.env.time_zone.toLocal(now);
         if (std.ascii.eqlIgnoreCase(name, "localtimestamp")) return try b.constant(.timestamp, .{ .int = local }, span);
         if (std.ascii.eqlIgnoreCase(name, "current_date")) return try b.constant(.date, .{ .int = types.datetime.timestampDate(local) }, span);
+        if (std.ascii.eqlIgnoreCase(name, "current_user") or std.ascii.eqlIgnoreCase(name, "session_user")) {
+            return try b.constant(.varchar, if (b.env.user) |u| .{ .varchar = u } else .null, span);
+        }
         return null;
     }
 

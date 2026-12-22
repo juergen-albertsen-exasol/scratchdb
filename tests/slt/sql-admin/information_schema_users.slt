@@ -1,0 +1,25 @@
+# spec: openspec/specs/sql-admin/spec.md — information_schema
+
+control substitution on
+
+# Scenario: Users are listed in every catalog
+statement ok
+CREATE USER alice PASSWORD 'pw'
+
+statement ok
+ATTACH '$__TEST_DIR__/att' AS att
+
+query T
+SELECT user_name FROM information_schema.users
+----
+alice
+
+query T
+SELECT user_name FROM att.information_schema.users
+----
+alice
+
+query T
+SELECT table_name FROM information_schema.tables WHERE table_catalog = 'scratchdb' AND table_schema = 'information_schema' AND table_name = 'users'
+----
+users

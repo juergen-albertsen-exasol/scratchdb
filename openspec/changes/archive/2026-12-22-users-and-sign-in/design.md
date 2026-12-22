@@ -134,8 +134,10 @@ PostgreSQL, until step 19 can list and end sessions.
 
 ### D8. The first admin in `serve`
 
-After the database is open and before binding the listener, `serve`
-calls `Database.firstAdmin(password)` when `users()` is empty: it hashes
+After the database is open and the listener is bound (`Server.init`
+first, so a port already taken fails before any user is stored, and the
+credential check's dummy hash is made there), `serve` calls
+`Database.firstAdmin(password)` when `hasUsers()` is false: it hashes
 and saves `scratchdb` (through the log with a data directory). The
 password is the one `serve` takes today (variable or generated); with
 users, no password is taken or generated, the hint reads `(users of the
@@ -145,6 +147,17 @@ sign in with their own passwords`. A data directory whose users were all
 dropped in the local CLI gets a new `scratchdb` at the next start: the
 way back for a forgotten password, besides `ALTER USER` in the local CLI
 (which needs the files, so it grants nothing new).
+
+Decided 2026-12-22 (from `ROADMAP.md`'s "Decided" table): a database in
+memory does this at every start; the local CLI signs in as no one (the
+process holds the files and acts as the admin). Compared (from
+documentation): the official PostgreSQL Docker image uses
+`POSTGRES_PASSWORD` only when it initializes the directory; MySQL's
+`--initialize` prints a random root password once; ClickHouse's `default`
+user is defined in its config files; PostgreSQL's local connections
+default to `trust`, and DuckDB has no users. Rejected: a built-in admin
+whose password comes from the environment at every start and cannot be
+changed through SQL.
 
 ### D9. Users of attached directories
 

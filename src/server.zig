@@ -58,19 +58,25 @@ pub const Server = struct {
     test_max_encrypt_seq: ?u64 = null,
 
     pub const BindError = Io.net.IpAddress.ListenError;
+    /// Binding, or setting up the credential check (design D6 of
+    /// users-and-sign-in).
+    pub const InitError = BindError || error{ OutOfMemory, NoSecureRandom };
 
     /// Binds 127.0.0.1:`port` (0: a free port), speaking TLS with
     /// `tls_pair` when it is given (the caller keeps it until `deinit`).
     /// The server must not move once `run` starts (`service` points to
-    /// `registry`).
-    pub fn init(gpa: Allocator, io: Io, db: *session.Database, password: []const u8, port: u16, tls_pair: ?*tls.Pair) BindError!Server {
+    /// `registry`). Clients sign in as users of `db` (change
+    /// users-and-sign-in).
+    pub fn init(gpa: Allocator, io: Io, db: *session.Database, port: u16, tls_pair: ?*tls.Pair) InitError!Server {
+        var registry = try sessions.Registry.init(gpa, io, db);
+        errdefer registry.deinit();
         const address: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
         const listener = try address.listen(io, .{ .reuse_address = true });
         return .{
             .gpa = gpa,
             .io = io,
             .db = db,
-            .registry = .init(gpa, io, db, password),
+            .registry = registry,
             .service = undefined,
             .listener = listener,
             .port = listener.socket.address.getPort(),

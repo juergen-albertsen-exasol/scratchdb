@@ -27,6 +27,7 @@ schemata VIEW
 settings VIEW
 table_constraints VIEW
 tables VIEW
+users VIEW
 views VIEW
 
 # Names are case-insensitive, and a catalog may be named.

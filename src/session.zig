@@ -33,6 +33,7 @@ pub const ParameterValue = session_impl.ParameterValue;
 pub const RowsOutcome = session_impl.RowsOutcome;
 pub const stream = @import("session/stream.zig");
 pub const ingest = @import("session/ingest.zig");
+pub const users = @import("session/users.zig");
 pub const Column = session_impl.Column;
 pub const Batch = session_impl.Batch;
 pub const Statement = session_impl.Statement;
@@ -55,5 +56,6 @@ test {
     _ = session_impl;
     _ = stream;
     _ = ingest;
+    _ = users;
     _ = @import("session/introspection.zig");
 }

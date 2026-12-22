@@ -551,13 +551,14 @@ pub const SettingName = struct {
 };
 
 /// `SHOW TABLES`, `SHOW SCHEMAS`, `SHOW DATABASES` (design D5 of
-/// introspection) and `SHOW ALL` (design D3 of settings): run as queries
-/// over `information_schema`.
+/// introspection), `SHOW ALL` (design D3 of settings) and `SHOW USERS`
+/// (design D10 of users-and-sign-in): run as queries over
+/// `information_schema`.
 pub const ShowList = struct {
     kind: Kind,
     span: Span,
 
-    pub const Kind = enum { tables, schemas, databases, all };
+    pub const Kind = enum { tables, schemas, databases, all, users };
 };
 
 /// `DESCRIBE <from item | query>` (design D6 of introspection): a `FROM`
@@ -775,6 +776,33 @@ pub const Statement = union(enum) {
     prepare: Prepare,
     execute: Execute,
     deallocate: Deallocate,
+    create_user: CreateUser,
+    alter_user: AlterUser,
+    drop_user: DropUser,
+};
+
+/// `CREATE USER [IF NOT EXISTS] name [WITH] PASSWORD 'pw'` (design D1 of
+/// users-and-sign-in).
+pub const CreateUser = struct {
+    name: Name,
+    /// The string literal's value (quotes removed).
+    password: []const u8,
+    if_not_exists: bool,
+    span: Span,
+};
+
+/// `ALTER USER name [WITH] PASSWORD 'pw'`.
+pub const AlterUser = struct {
+    name: Name,
+    password: []const u8,
+    span: Span,
+};
+
+/// `DROP USER [IF EXISTS] name`.
+pub const DropUser = struct {
+    name: Name,
+    if_exists: bool,
+    span: Span,
 };
 
 /// `PREPARE name [(type, ...)] AS statement` (design D3 of

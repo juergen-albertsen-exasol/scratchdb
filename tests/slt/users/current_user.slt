@@ -1,0 +1,18 @@
+# spec: openspec/specs/users/spec.md — The current user
+
+# Scenario: In the local CLI
+query ??
+SELECT current_user IS NULL AS a, session_user IS NULL AS b
+----
+true true
+
+query T
+SELECT typeof(current_user)
+----
+VARCHAR
+
+# Scenario: A column named current_user
+query I
+SELECT current_user FROM (VALUES (1)) AS t(current_user)
+----
+1

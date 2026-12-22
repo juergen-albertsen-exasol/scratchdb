@@ -26,8 +26,9 @@ const arrow = wire.arrow;
 /// The port when `--connect` names none: `serve`'s default listener.
 pub const default_port: u16 = 50051;
 
-/// The user every client signs in as (until step 18).
-pub const user = "scratchdb";
+/// The user a client signs in as unless told otherwise (change
+/// users-and-sign-in).
+pub const default_user = "scratchdb";
 
 /// A server named by `--connect` (design D9).
 pub const Address = struct {
@@ -149,7 +150,7 @@ pub const Client = struct {
     /// With `grpc+tls://`, the server's certificate must lead to a root
     /// of the PEM file `ca` (else the system's roots) and name the host.
     /// `zoneinfo_dir` must outlive the client.
-    pub fn connect(gpa: Allocator, io: std.Io, address: Address, password: []const u8, zoneinfo_dir: []const u8, ca: ?[]const u8) Allocator.Error!Connected {
+    pub fn connect(gpa: Allocator, io: std.Io, address: Address, user: []const u8, password: []const u8, zoneinfo_dir: []const u8, ca: ?[]const u8) Allocator.Error!Connected {
         const uri = try std.fmt.allocPrint(gpa, "{f}", .{address});
         errdefer gpa.free(uri);
         // The roots first: a bad file connects to nothing.
@@ -190,7 +191,7 @@ pub const Client = struct {
             output = &c.cwriter.interface;
         }
         c.http = .init(gpa, input, output);
-        const refused = c.handshake(password) catch |err| {
+        const refused = c.handshake(user, password) catch |err| {
             c.lost = true;
             c.close();
             return err;
@@ -246,7 +247,7 @@ pub const Client = struct {
 
     /// Sends the `Handshake` with Basic credentials and keeps the bearer
     /// token; the failure, if any.
-    fn handshake(c: *Client, password: []const u8) Allocator.Error!?session.Failure {
+    fn handshake(c: *Client, user: []const u8, password: []const u8) Allocator.Error!?session.Failure {
         var arena_state = std.heap.ArenaAllocator.init(c.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();

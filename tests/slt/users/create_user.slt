@@ -1,0 +1,112 @@
+# spec: openspec/specs/users/spec.md — Creating users
+
+# Scenario: No users
+query T
+SHOW USERS
+----
+
+# Scenario: Create a user
+statement ok
+CREATE USER alice PASSWORD 'correct horse'
+
+query T
+SELECT user_name FROM information_schema.users ORDER BY 1
+----
+alice
+
+# Scenario: A user exists already
+statement error Error \[binding\]: user "alice" already exists
+CREATE USER ALICE PASSWORD 'b'
+
+# Scenario: IF NOT EXISTS
+statement ok
+CREATE USER IF NOT EXISTS Alice PASSWORD 'b'
+
+query I
+SELECT count(*) FROM information_schema.users
+----
+1
+
+# Scenario: WITH and quoted names keep their spelling
+statement ok
+CREATE USER "Bob" WITH PASSWORD 'pw'
+
+query T
+SELECT user_name FROM information_schema.users WHERE user_name <> 'alice'
+----
+Bob
+
+# Scenario: Passwords that are refused
+statement error Error \[binding\]: a password cannot be empty
+CREATE USER carol PASSWORD ''
+
+statement error Error \[binding\]: a password has at most 256 bytes
+CREATE USER carol PASSWORD 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+
+query I
+SELECT count(*) FROM information_schema.users WHERE user_name = 'carol'
+----
+0
+
+# Scenario: Names that are refused
+statement error Error \[binding\]: a user name cannot contain ':'
+CREATE USER "a:b" PASSWORD 'pw'
+
+statement error Error \[syntax\]: empty quoted name
+CREATE USER "" PASSWORD 'pw'
+
+# Scenario: PASSWORD is required
+statement error Error \[syntax\]: CREATE USER needs PASSWORD
+CREATE USER carol
+
+statement error Error \[syntax\]: PASSWORD takes the password as a string in single quotes
+CREATE USER carol PASSWORD pw
+
+statement error Error \[syntax\]: PASSWORD takes the password as a string in single quotes
+CREATE USER carol PASSWORD NULL
+
+# spec: openspec/specs/users/spec.md — Listing users
+
+# Scenario: SHOW USERS
+statement ok
+CREATE USER carol PASSWORD 'c'
+
+query T
+SHOW USERS
+----
+alice
+Bob
+carol
+
+# spec: openspec/specs/users/spec.md — Users outside transactions
+
+# Scenario: ROLLBACK keeps a user
+statement ok
+BEGIN
+
+statement ok
+CREATE USER dave PASSWORD 'pw'
+
+statement ok
+ROLLBACK
+
+query T
+SELECT user_name FROM information_schema.users WHERE user_name = 'dave'
+----
+dave
+
+# spec: openspec/specs/users/spec.md — Passwords are stored as hashes
+
+# Scenario: Nothing shows a password or a hash
+statement ok
+CREATE USER erin PASSWORD 's3cret-pw'
+
+query I
+SELECT count(*) FROM information_schema.settings WHERE value LIKE '%s3cret-pw%' OR value LIKE '%$argon2id%'
+----
+0
+
+query I
+SELECT count(*) FROM information_schema.users WHERE user_name LIKE '%s3cret-pw%' OR user_name LIKE '%$argon2id%'
+----
+0

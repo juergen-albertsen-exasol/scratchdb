@@ -64,6 +64,9 @@ pub const Directory = struct {
     stop: checkpoint_mod.Stop = .none,
     /// The saved database-wide settings (design D4 of settings).
     saved: Saved = .{},
+    /// The users: names and password hashes (PHC strings), design D4 of
+    /// users-and-sign-in.
+    users: Saved = .{},
     /// The load files the log references, one reference each (design D3
     /// of streaming-loads): kept until a checkpoint has taken their rows.
     loads: std.ArrayList(*exec.stored.File) = .empty,
@@ -108,7 +111,9 @@ pub const Directory = struct {
         errdefer checkpoint_mod.freeStored(gpa, &stored);
         var saved: Saved = .{};
         errdefer saved.deinit(gpa);
-        const restored = try checkpoint_mod.restore(gpa, io, dir, root, path, lists, &stored, &saved, d);
+        var users: Saved = .{};
+        errdefer users.deinit(gpa);
+        const restored = try checkpoint_mod.restore(gpa, io, dir, root, path, lists, &stored, &saved, &users, d);
         const wal = dir.openFile(io, log_mod.file_name, .{ .mode = .read_write }) catch |err| {
             restored.snapshot.release(gpa);
             return failOpen(d, path, err);
@@ -118,7 +123,7 @@ pub const Directory = struct {
             restored.snapshot.release(gpa);
             return failOpen(d, path, err);
         };
-        var replayed = try replay_mod.replay(gpa, io, wal, size, lists, path, .{ .snapshot = restored.snapshot, .max_id = restored.max_id, .after = restored.commit, .saved = &saved, .root = root }, d);
+        var replayed = try replay_mod.replay(gpa, io, wal, size, lists, path, .{ .snapshot = restored.snapshot, .max_id = restored.max_id, .after = restored.commit, .saved = &saved, .users = &users, .root = root }, d);
         errdefer replayed.snapshot.release(gpa);
         errdefer releaseLoads(gpa, &replayed.loads);
         // Load files no record references were left by a crash.
@@ -145,6 +150,7 @@ pub const Directory = struct {
             .stored = stored,
             .checkpointed = restored.commit,
             .saved = saved,
+            .users = users,
             .loads = replayed.loads,
         };
         for (self.loads.items) |f| f.load.?.delete = true;
@@ -170,7 +176,7 @@ pub const Directory = struct {
         const last = self.log.next_commit - 1;
         const stop = self.stop;
         self.stop = .none;
-        try checkpoint_mod.write(self.gpa, self.io, self.dir, self.path, snapshot, &self.stored, &self.retired, &self.saved, last, self.checkpointed, next_id, stop, writing, d);
+        try checkpoint_mod.write(self.gpa, self.io, self.dir, self.path, snapshot, &self.stored, &self.retired, &self.saved, &self.users, last, self.checkpointed, next_id, stop, writing, d);
         self.checkpointed = last;
         // The tables hold the loaded rows now: a load file goes when no
         // open transaction reads it (design D3 of streaming-loads).
@@ -191,6 +197,7 @@ pub const Directory = struct {
         checkpoint_mod.freeStored(gpa, &self.stored);
         checkpoint_mod.freeRetired(gpa, &self.retired);
         self.saved.deinit(gpa);
+        self.users.deinit(gpa);
         self.lock.close(io);
         self.dir.close(io);
         gpa.free(self.path);
@@ -210,6 +217,18 @@ pub const Directory = struct {
             return err;
         };
         self.saved.apply(gpa, prepared);
+    }
+
+    /// Saves a user's password hash, or drops the user (null): one log
+    /// record, durable when this returns (design D4 of
+    /// users-and-sign-in). On failure nothing changes.
+    pub fn saveUser(self: *Directory, gpa: std.mem.Allocator, name: []const u8, hash: ?[]const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+        const prepared = try self.users.prepare(gpa, name, hash);
+        self.log.append(gpa, &.{.{ .user = .{ .name = name, .hash = hash } }}, d) catch |err| {
+            prepared.discard(gpa);
+            return err;
+        };
+        self.users.apply(gpa, prepared);
     }
 
     /// Writes the changes from `old` to `next` to the log as one commit

@@ -14,8 +14,9 @@ It SHALL fail with category `binding`:
   the password;
 - for an empty password (message containing `password`) or one longer
   than 256 bytes;
-- for an empty name, a name longer than 256 bytes, or a name containing
-  `:` (message containing `:`), which Basic credentials cannot carry.
+- for a name longer than 256 bytes, or a name containing `:` (message
+  containing `:`), which Basic credentials cannot carry (an empty quoted
+  name `""` is a `syntax` error, as everywhere).
 
 A statement without `PASSWORD`, or with anything but a string literal
 after it, SHALL be a `syntax` error. No failure message SHALL contain the
@@ -43,7 +44,7 @@ password.
 
 #### Scenario: Names that are refused
 - **WHEN** `CREATE USER "a:b" PASSWORD 'pw'` and `CREATE USER "" PASSWORD 'pw'` are executed
-- **THEN** both fail with category `binding`, the first with a message containing `:`
+- **THEN** the first fails with category `binding` and a message containing `:`, the second with category `syntax`
 
 #### Scenario: PASSWORD is required
 - **WHEN** `CREATE USER alice`, `CREATE USER alice PASSWORD pw` and `CREATE USER alice PASSWORD NULL` are executed

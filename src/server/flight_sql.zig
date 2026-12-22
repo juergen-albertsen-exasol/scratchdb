@@ -76,7 +76,7 @@ pub const Service = struct {
     }
 
     fn handshake(svc: *Service, a: Allocator, call: *grpc.Call, authorization: ?[]const u8) http2.SendError!void {
-        switch (try svc.registry.handshake(authorization)) {
+        switch (try svc.registry.handshake(a, authorization)) {
             .failure => |f| return call.fail(f),
             .token => |token| {
                 const bearer = try std.fmt.allocPrint(a, "Bearer {s}", .{&token});

@@ -230,6 +230,7 @@ const Parser = struct {
         if (p.isKeyword(first, "merge")) return .{ .merge = try p.merge() };
         if (p.isKeyword(first, "drop")) return p.drop();
         if (p.isKeyword(first, "copy")) return .{ .copy = try p.copyStatement() };
+        if (p.isKeyword(first, "alter") and p.isKeyword(p.peekAt(1), "user")) return .{ .alter_user = try p.alterUser() };
         if (first.kind == .identifier and isOneOf(first.text(p.source), &transaction_words)) {
             return .{ .transaction = try p.transaction() };
         }
@@ -438,6 +439,7 @@ const Parser = struct {
         if (std.ascii.eqlIgnoreCase(word, "schemas")) return .schemas;
         if (std.ascii.eqlIgnoreCase(word, "databases")) return .databases;
         if (std.ascii.eqlIgnoreCase(word, "all")) return .all;
+        if (std.ascii.eqlIgnoreCase(word, "users")) return .users;
         return null;
     }
 
@@ -663,6 +665,10 @@ const Parser = struct {
         if (p.isKeyword(p.peekAt(1), "or") and p.isKeyword(p.peekAt(2), "replace")) or_replace = true;
         const word = p.peekAt(if (or_replace) 3 else 1);
         if (p.isKeyword(word, "view")) return .{ .create_view = try p.createView() };
+        if (p.isKeyword(word, "user")) {
+            if (or_replace) return p.fail(p.peekAt(1).start, "CREATE USER takes no OR REPLACE; use ALTER USER to change a password", .{});
+            return .{ .create_user = try p.createUser() };
+        }
         if (p.isKeyword(word, "schema")) {
             if (or_replace) return p.fail(p.peekAt(1).start, "CREATE SCHEMA takes no OR REPLACE", .{});
             p.i += 2;
@@ -678,6 +684,14 @@ const Parser = struct {
     fn drop(p: *Parser) Error!ast.Statement {
         const first = p.peek();
         const word = p.peekAt(1);
+        if (p.isKeyword(word, "user")) {
+            p.i += 2;
+            const if_exists = p.ifExists(false);
+            const n = try p.name();
+            if (p.peek().kind == .comma) return p.fail(p.peek().start, "DROP USER drops one user; write one DROP USER statement per user", .{});
+            if (p.peek().kind != .eof) return p.unexpected();
+            return .{ .drop_user = .{ .name = n, .if_exists = if_exists, .span = .{ .start = first.start, .end = p.previousEnd() } } };
+        }
         if (p.isKeyword(word, "view")) {
             p.i += 2;
             const if_exists = p.ifExists(false);
@@ -727,6 +741,44 @@ const Parser = struct {
         if (p.peek().kind != .eof) return p.unexpected();
         const end = p.previousEnd();
         return .{ .name = n, .columns = columns, .or_replace = or_replace, .if_not_exists = if_not_exists, .query = q, .query_span = .{ .start = start, .end = end }, .span = .{ .start = first.start, .end = end } };
+    }
+
+    /// `CREATE USER [IF NOT EXISTS] name [WITH] PASSWORD 'pw'` (design D1
+    /// of users-and-sign-in).
+    fn createUser(p: *Parser) Error!ast.CreateUser {
+        const first = p.advance();
+        _ = p.advance(); // USER
+        const if_not_exists = p.ifExists(true);
+        const n = try p.name();
+        const password = try p.passwordClause("CREATE USER");
+        return .{ .name = n, .password = password, .if_not_exists = if_not_exists, .span = .{ .start = first.start, .end = p.previousEnd() } };
+    }
+
+    /// `ALTER USER name [WITH] PASSWORD 'pw'`.
+    fn alterUser(p: *Parser) Error!ast.AlterUser {
+        const first = p.advance();
+        _ = p.advance(); // USER
+        const n = try p.name();
+        const password = try p.passwordClause("ALTER USER");
+        return .{ .name = n, .password = password, .span = .{ .start = first.start, .end = p.previousEnd() } };
+    }
+
+    /// `[WITH] PASSWORD 'pw'` and the statement's end; a failure never
+    /// quotes what stands after `PASSWORD`, which may be a password.
+    fn passwordClause(p: *Parser, statement_name: []const u8) Error![]const u8 {
+        const with = p.peek();
+        _ = p.eatKeyword("with");
+        if (!p.eatKeyword("password")) {
+            const at = p.peek();
+            if (at.kind == .eof) return p.fail(at.start, "{s} needs PASSWORD '<password>'", .{statement_name});
+            if (at.start == with.start) return p.fail(at.start, "{s} takes PASSWORD '<password>' after the user name, nothing else", .{statement_name});
+            return p.fail(at.start, "{s} takes PASSWORD '<password>' after WITH", .{statement_name});
+        }
+        const token = p.peek();
+        if (token.kind != .string) return p.fail(token.start, "PASSWORD takes the password as a string in single quotes", .{});
+        _ = p.advance();
+        if (p.peek().kind != .eof) return p.fail(p.peek().start, "{s} ends after the password", .{statement_name});
+        return tokenizer.unquote(p.arena, token.text(p.source));
     }
 
     /// `IF NOT EXISTS` (`not` false: `IF EXISTS`), consumed if present.
@@ -3779,6 +3831,39 @@ test "GROUP BY, HAVING and DISTINCT or ALL in calls" {
     try expectSyntaxError("SELECT x FROM t GROUP x", "syntax error at or near \"GROUP\"");
     try expectSyntaxError("SELECT x FROM t GROUP BY", "syntax error at end of input");
     try expectSyntaxError("SELECT x FROM t HAVING", "syntax error at end of input");
+}
+
+test "CREATE, ALTER, DROP and SHOW USERS" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var failure: Failure = .{};
+    const c = (try parse(arena, "CREATE USER alice PASSWORD 'it''s'", &failure)).create_user;
+    try testing.expectEqualStrings("alice", c.name.value);
+    try testing.expectEqualStrings("it's", c.password);
+    try testing.expect(!c.if_not_exists);
+    const c2 = (try parse(arena, "create user if not exists \"Bob\" with password 'pw'", &failure)).create_user;
+    try testing.expect(c2.if_not_exists);
+    try testing.expect(c2.name.quoted);
+    const al = (try parse(arena, "ALTER USER alice WITH PASSWORD 'new'", &failure)).alter_user;
+    try testing.expectEqualStrings("new", al.password);
+    const dr = (try parse(arena, "DROP USER IF EXISTS alice", &failure)).drop_user;
+    try testing.expect(dr.if_exists);
+    try testing.expectEqualStrings("alice", dr.name.value);
+    try testing.expectEqual(ast.ShowList.Kind.users, (try parse(arena, "SHOW USERS", &failure)).show_list.kind);
+    // `user` stays a name elsewhere.
+    _ = (try parse(arena, "SELECT user FROM t", &failure)).query;
+    _ = (try parse(arena, "CREATE TABLE user (a INTEGER)", &failure)).create_table;
+
+    try expectSyntaxError("CREATE USER alice", "CREATE USER needs PASSWORD '<password>'");
+    try expectSyntaxError("CREATE USER alice PASSWORD pw", "PASSWORD takes the password as a string in single quotes");
+    try expectSyntaxError("CREATE USER alice PASSWORD NULL", "PASSWORD takes the password as a string in single quotes");
+    try expectSyntaxError("CREATE USER alice PASSWORD 'pw' 'x'", "CREATE USER ends after the password");
+    try expectSyntaxError("CREATE USER alice WITH LOGIN", "CREATE USER takes PASSWORD '<password>' after WITH");
+    try expectSyntaxError("CREATE OR REPLACE USER alice PASSWORD 'x'", "CREATE USER takes no OR REPLACE; use ALTER USER to change a password");
+    try expectSyntaxError("ALTER USER alice RENAME TO bob", "ALTER USER takes PASSWORD '<password>' after the user name, nothing else");
+    try expectSyntaxError("DROP USER a, b", "DROP USER drops one user; write one DROP USER statement per user");
+    try expectSyntaxError("ALTER TABLE t ADD COLUMN a INTEGER", "ALTER statements are not supported yet");
 }
 
 test "SHOW TABLES, SCHEMAS, DATABASES and DESCRIBE" {
