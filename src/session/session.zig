@@ -974,6 +974,9 @@ pub const Session = struct {
     /// schema, never run: no privilege checks (design D18 of
     /// privileges-and-roles).
     unchecked: bool = false,
+    /// The cancellation token of the statement `run` runs, in its arena
+    /// (design D1 of statement-cancellation); null between statements.
+    cancel: ?*exec.cancel.Cancel = null,
 
     /// The zone the session uses: its own, else the database's.
     pub fn timeZone(s: *const Session) Zone {
@@ -1160,11 +1163,26 @@ pub const Session = struct {
 
     fn run(s: *Session, text: []const u8, statement_arena: *std.heap.ArenaAllocator, pending: ?*Query, mode: RunMode) error{OutOfMemory}!Outcome {
         const db = s.db;
+        // The statement's time counts from here, waiting for the lock
+        // included (design D5 of statement-cancellation).
+        const start = exec.cancel.Cancel.now(db.io);
         db.lock.lockUncancelable(db.io);
         defer db.lock.unlock(db.io);
         const gpa = db.allocator();
         const a = statement_arena.allocator();
         var d: types.Diagnostic = .{ .arena = a };
+        // In the statement's arena: a streamed query keeps it (design D1).
+        // Beyond the memory limit, as parsing, so a statement under a used
+        // up limit still fails with the limit's message.
+        const limit = db.accounting.suspendLimit();
+        const token = a.create(exec.cancel.Cancel) catch |err| {
+            db.accounting.resumeLimit(limit);
+            return err;
+        };
+        db.accounting.resumeLimit(limit);
+        token.* = .init(db.io, start, db.view(&s.settings).statementTimeout());
+        s.cancel = token;
+        defer s.cancel = null;
 
         var result: Result = .{ .arena = .init(gpa), .columns = &.{}, .batches = &.{}, .row_count = 0, .time_zone = s.timeZone() };
         var ok = false;
@@ -1669,6 +1687,9 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
     const db = s.db;
     const gpa = db.allocator();
     const io = db.io;
+    // A statement that waited past its deadline for the lock fails here
+    // (design D5 of statement-cancellation).
+    if (s.cancel) |c| try c.check(d);
     const rights = try access_mod.rightsOf(db, a, s.user);
     switch (statement) {
         // Run against the catalog without binding (design D6 of
@@ -1707,7 +1728,7 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         .access = if (rights.admin or s.unchecked) null else .{ .ctx = &held, .allowed = Held.accessAllowed, .files = Held.accessFiles },
     };
     held.env = &env;
-    const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.timeZone(), .zones = &db.zones, .brotli = &db.brotli, .spill = try spillOf(db, a, &s.settings), .cache = db.cacheFor(), .threads = db.view(&s.settings).threads(), .morsel_rows = db.morsel_rows, .gauge = db.gauge() };
+    const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.timeZone(), .zones = &db.zones, .brotli = &db.brotli, .spill = try spillOf(db, a, &s.settings), .cache = db.cacheFor(), .threads = db.view(&s.settings).threads(), .morsel_rows = db.morsel_rows, .gauge = db.gauge(), .cancel = s.cancel };
     switch (statement) {
         .create_table => |ct| return createTable(db, tx, rights, a, env, exec_env, text, ct, d, result),
         .create_view => |cv| return createView(db, tx, rights, a, env, text, cv, d),
@@ -1745,6 +1766,9 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         q.held = held;
         q.plan = p;
         q.exec_env = exec_env;
+        // Waiting for its consumer ends at the deadline (design D5 of
+        // statement-cancellation).
+        q.buffer.token = exec_env.cancel;
         q.columns = columns;
         q.time_zone = s.timeZone();
         q.bound = true;
@@ -6624,4 +6648,80 @@ test "privileges: a role cannot sign in; a user is checked (query-execution spec
     try expectFailure(&as_alice, "SELECT * FROM t", .permission, "permission denied for table \"t\"");
     // The session goes on.
     try expectText(&as_alice, "SELECT 1", "1");
+}
+
+// Cancelling statements (query-execution spec, "Cancelling statements";
+// design D5 of statement-cancellation).
+
+test "Waiting for the lock counts toward statement_timeout (query-execution spec)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    try expectOk(&s, "SET GLOBAL statement_timeout = '50ms'");
+    // Another holder keeps the lock for 300 ms.
+    db.lock.lockUncancelable(db.io);
+    var b: Background = .{ .db = &db, .texts = &.{"SELECT 1"}, .gate = null };
+    defer b.deinit();
+    b.start() catch |err| {
+        db.lock.unlock(db.io);
+        return err;
+    };
+    std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
+    db.lock.unlock(db.io);
+    b.join();
+    const o = b.outcome orelse return error.TestUnexpectedResult;
+    try testing.expect(o == .failure);
+    try testing.expectEqual(Category.cancelled, o.failure.category);
+    try testing.expect(std.mem.indexOf(u8, o.failure.message, "statement timeout") != null);
+    // Without anyone holding the lock, the same statement runs.
+    try expectText(&s, "SELECT 1", "1");
+}
+
+test "A streamed query whose consumer reads nothing ends at its deadline (statement-cancellation)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    var s = db.session();
+    defer s.deinit();
+    var full: StreamFull = .{};
+    db.test_stream_full = full.hook();
+    try expectOk(&s, "SET statement_timeout = '200ms'");
+    const q = try openQuery(&s, "SELECT x AS v FROM generate_series(1, 100000000) AS g(x)");
+    defer q.deinit();
+    q.stream();
+    try testing.expect(full.await());
+    std.Io.sleep(testing.io, .fromMilliseconds(400), .awake) catch {};
+    var d = drain(q);
+    defer d.deinit();
+    try testing.expect(d.rows > 0 and d.rows < 100_000_000);
+    const f = d.failure orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(Category.cancelled, f.category);
+    try testing.expect(std.mem.indexOf(u8, f.message, "statement timeout") != null);
+    // The session goes on.
+    try expectOk(&s, "RESET statement_timeout");
+    try expectText(&s, "SELECT 2", "2");
+}
+
+test "statement_timeout from the config file (sql-admin spec)" {
+    var c = ConfigDir.init();
+    defer c.deinit();
+    const file = try c.write("t.toml", "statement_timeout = \"2min\"\n");
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    try loadConfigOk(&db, file, .command_line);
+    var s = db.session();
+    defer s.deinit();
+    try expectText(&s, "SELECT value || ' ' || scope || ' ' || source FROM information_schema.settings WHERE name = 'statement_timeout'", "2min session config file");
+    try expectText(&s, "SELECT current_setting('statement_timeout')", "120000");
+
+    const ms = try c.write("m.toml", "statement_timeout = 1500\n");
+    var db2 = Database.init(testing.allocator, testing.io, .{});
+    defer db2.deinit();
+    try loadConfigOk(&db2, ms, .command_line);
+    var s2 = db2.session();
+    defer s2.deinit();
+    try expectText(&s2, "SELECT value FROM information_schema.settings WHERE name = 'statement_timeout'", "1500ms");
+
+    try c.expectFailure("statement_timeout = \"-1s\"\n", .type, &.{ "v.toml:1:", "statement_timeout" }, null);
+    try c.expectFailure("statement_timeout = true\n", .binding, &.{ "v.toml:1:", "statement_timeout" }, null);
 }

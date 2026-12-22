@@ -1,6 +1,7 @@
 //! Execution: vectors and batches, kernels, the expression evaluator, push
 //! pipelines and their operators (sort, distinct, hash aggregation, window
 //! functions, hash and nested-loop joins, `INTERSECT`/`EXCEPT`, limit), the statement's subqueries and CTE buffers,
+//! the cancellation token every pipeline of a statement checks,
 //! hashing, the Parquet scan and its pruning, parallel regions (morsels
 //! read by several threads, their order kept by a gate), work spread over
 //! threads (tasks and a parallel sort), calls of functions from
@@ -37,6 +38,7 @@ pub const spill = @import("exec/spill.zig");
 pub const cache = @import("exec/cache.zig");
 pub const parallel = @import("exec/parallel.zig");
 pub const workers = @import("exec/workers.zig");
+pub const cancel = @import("exec/cancel.zig");
 
 test {
     _ = vector;
@@ -66,4 +68,5 @@ test {
     _ = parallel;
     _ = writes;
     _ = workers;
+    _ = cancel;
 }

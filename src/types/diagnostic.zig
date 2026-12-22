@@ -16,6 +16,9 @@ pub const Category = enum {
     /// A privilege, ownership or the admin attribute the session's user
     /// lacks (design D9 of privileges-and-roles).
     permission,
+    /// A statement stopped while it ran: its timeout, `KILL`, its client
+    /// (design D3 of statement-cancellation).
+    cancelled,
     resources,
     internal,
 };

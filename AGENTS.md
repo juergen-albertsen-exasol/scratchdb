@@ -293,7 +293,7 @@ src/parquet/          # Parquet reader and writer: Thrift compact protocol (read
 src/iceberg/          # Iceberg tables (step 10.1 spike; the tables of checkpoints since step 10.2.2.2): Avro reader and writer, table schema with field ids and bounds, manifests and manifest lists, deletion vectors (Roaring bitmaps, Puffin files), table metadata, commits that create the next metadata file atomically (imports: types, parquet)
 src/fs/               # file access: positional reads of byte ranges, glob matching and expansion, files written atomically, free disk space (imports: types)
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
-src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, parallel regions (morsels of a source on several threads, the gate that keeps their order, partial aggregations merged in order of first appearance, sorts per thread), tasks and a parallel sort on several threads (`workers.zig`), sort (ties in input order; spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`) and the checks of keys against stored rows, the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) with blocks of a file encoded on several threads and written in order (`writes.zig`), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
+src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, the cancellation token a statement's pipelines check (`cancel.zig`), parallel regions (morsels of a source on several threads, the gate that keeps their order, partial aggregations merged in order of first appearance, sorts per thread), tasks and a parallel sort on several threads (`workers.zig`), sort (ties in input order; spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`) and the checks of keys against stored rows, the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) with blocks of a file encoded on several threads and written in order (`writes.zig`), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, streaming loads (Parquet files in `loads/` the log references), checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
 src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone, the listener list of `serve` (`listen.zig`), users with their Argon2id hashes and the credential check of sign-in (`users.zig`), roles, owners, grants and the checks of privileges (`access.zig`), the file-access policy of users who are not admins (`files.zig`) (imports: all above)
 src/wire/             # protocols of the server, our own: protobuf and the Flight and Flight SQL messages, HTTP/2 (frames, HPACK with Huffman, connections of both roles, flow control), gRPC (framing, status, trailers), flatbuffers, Arrow IPC (types, schema and batch messages, a reader) (imports: std)
@@ -641,7 +641,7 @@ benchmark data is generated, never committed.
   unreachable`, `.?` or `@panic` where input (SQL, files, wire messages) can
   reach; return an error. A panic is a bug.
 - **Errors carry a category** (syntax, binding, type, execution, io,
-  constraint, resources, internal) and a message. Zig errors carry no payload,
+  constraint, conflict, permission, cancelled, resources, internal) and a message. Zig errors carry no payload,
   so the message travels in a diagnostic next to the error; specs reference the
   category and a stable message fragment.
 - **Integer arithmetic on user data is checked** (`std.math.add`, `@addWithOverflow`,
@@ -2430,6 +2430,28 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    path through its longest existing ancestor, dangling links followed),
    by whole components. `Env.access` is null for admins and the local
    CLI, so they are never checked.
+
+46. Cancelling statements (`query-execution`, change
+   `statement-cancellation`): `exec/cancel.zig`'s `Cancel` holds a
+   `Reason` (atomic, the first request wins: `timeout`, `killed`,
+   `client`) and an optional deadline on the awake clock; `requested`
+   turns a passed deadline into `timeout`, `check` into the `cancelled`
+   failure. `Session.run` reads the clock before taking the lock and
+   makes the token in the statement's arena (beyond the memory limit,
+   as parsing) with the session's `statement_timeout`
+   (`settings.View.statementTimeout`, milliseconds; `parseTimeout`,
+   `cancel.formatMillis`), as `Session.cancel` while it runs;
+   `runInTransaction` checks it on entry and puts it into
+   `pipeline.Env.cancel`. Checks (`Exec.check`): `Stage.push`, the
+   `Checked` sink `pipeline.run` puts in front of the statement's sink
+   (also when it answers `stop`), each run of `runRecursive`, and
+   `join.Probe.flush` (`Join.cancel`, set where joins are made). A
+   streamed query's `stream.Buffer.token` makes `put` wait with
+   `waitTimeout` until the deadline and stop. Statements that never
+   reach `runInTransaction` (`SET`, `SHOW`, `LOAD`, `CHECKPOINT`, users,
+   grants, transaction statements) are not checked, and nothing checks
+   after it returns, so a commit is never stopped. Flight SQL answers
+   `cancelled` with `CANCELLED`.
 
 Pitfalls:
 

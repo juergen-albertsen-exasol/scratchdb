@@ -44,6 +44,7 @@
 //! If every row held at freezing lands in one partition (one key), the
 //! join does not freeze and keeps building in memory.
 const std = @import("std");
+const cancel_mod = @import("cancel.zig");
 const builtin = @import("builtin");
 const types = @import("../types.zig");
 const bound = @import("../plan/bound.zig");
@@ -257,6 +258,10 @@ pub const Join = struct {
     subqueries: ?eval_mod.Subqueries,
     /// The statement's zone; set by the pipeline.
     tz: types.timezone.Context = .{},
+    /// The statement's cancellation token, checked per buffer of
+    /// candidate pairs, so a large nested loop stops (design D2 of
+    /// statement-cancellation).
+    cancel: ?*cancel_mod.Cancel = null,
     downstream: Sink,
     left_types: []SqlType,
     right_types: []SqlType,
@@ -579,6 +584,7 @@ pub const Join = struct {
         var sub = try Join.init(j.gpa, j.plan, j.text, d, j.subqueries, downstream, null);
         defer sub.deinit();
         sub.tz = j.tz;
+        sub.cancel = j.cancel;
         if (j.spilling) |sp| {
             var own = sp;
             own.d = d;
@@ -1025,6 +1031,7 @@ pub const Probe = struct {
         const j = p.j;
         const n = p.pairs;
         if (n == 0) return .more;
+        if (j.cancel) |c| try c.check(p.d);
         p.pairs = 0;
         _ = p.flush_arena.reset(.retain_capacity);
         const a = p.flush_arena.allocator();

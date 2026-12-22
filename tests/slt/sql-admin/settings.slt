@@ -115,6 +115,7 @@ flight_port NULL default
 listen NULL default
 max_temp_directory_size 90% of available disk space default
 memory_limit 1.0 GiB SET GLOBAL
+statement_timeout 0 default
 temp_directory /var/tmp/spill SET GLOBAL
 threads 4 SET
 TimeZone Asia/Tokyo SET
@@ -146,6 +147,7 @@ file_write_directories [] global default
 flight_port NULL bootstrap default
 listen NULL bootstrap default
 max_temp_directory_size 90% of available disk space global default
+statement_timeout 0 session default
 TimeZone UTC session default
 tls_cert NULL bootstrap default
 tls_key NULL bootstrap default

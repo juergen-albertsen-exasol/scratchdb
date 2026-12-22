@@ -1,0 +1,173 @@
+# spec: openspec/specs/sql-admin/spec.md — Statement timeout setting
+
+# Scenario: Values and how they are shown
+statement ok
+SET statement_timeout = '30s'
+
+query TT
+SHOW statement_timeout
+----
+statement_timeout 30s
+
+statement ok
+SET statement_timeout = 1500
+
+query TT
+SHOW statement_timeout
+----
+statement_timeout 1500ms
+
+statement ok
+SET statement_timeout = '1.5s'
+
+query TT
+SHOW statement_timeout
+----
+statement_timeout 1500ms
+
+statement ok
+SET statement_timeout = '5 MIN'
+
+query TT
+SHOW statement_timeout
+----
+statement_timeout 5min
+
+statement ok
+SET statement_timeout = '90s'
+
+query TT
+SHOW statement_timeout
+----
+statement_timeout 90s
+
+statement ok
+SET statement_timeout = 60000
+
+query TT
+SHOW statement_timeout
+----
+statement_timeout 1min
+
+statement ok
+SET statement_timeout = '2h'
+
+query TT
+SHOW statement_timeout
+----
+statement_timeout 2h
+
+statement ok
+SET statement_timeout = '1d'
+
+query TT
+SHOW statement_timeout
+----
+statement_timeout 1d
+
+statement ok
+SET statement_timeout = '250'
+
+query TT
+SHOW statement_timeout
+----
+statement_timeout 250ms
+
+statement ok
+SET statement_timeout = 0
+
+query TT
+SHOW statement_timeout
+----
+statement_timeout 0
+
+# Scenario: Invalid values
+statement error Error \[type\]: .*statement_timeout
+SET statement_timeout = -1
+
+statement error Error \[type\]: .*statement_timeout
+SET statement_timeout = 'lots'
+
+statement error Error \[type\]: .*statement_timeout
+SET statement_timeout = '5 parsecs'
+
+statement error Error \[type\]: .*statement_timeout
+SET statement_timeout = '25d'
+
+statement error Error \[type\]: .*statement_timeout
+SET statement_timeout = '-5s'
+
+query TT
+SHOW statement_timeout
+----
+statement_timeout 0
+
+# Scenario: Session and global values
+statement ok
+SET GLOBAL statement_timeout = '1min'
+
+statement ok
+SET statement_timeout = '10s'
+
+session b
+query TT
+SHOW statement_timeout
+----
+statement_timeout 1min
+
+query TT
+SHOW statement_timeout
+----
+statement_timeout 10s
+
+statement ok
+RESET statement_timeout
+
+query TT
+SHOW statement_timeout
+----
+statement_timeout 1min
+
+statement ok
+RESET GLOBAL statement_timeout
+
+# Scenario: Milliseconds in current_setting
+statement ok
+SET statement_timeout = '30s'
+
+query IT
+SELECT current_setting('statement_timeout') AS t, typeof(current_setting('statement_timeout')) AS k
+----
+30000 BIGINT
+
+# Scenario: A fast statement is not affected
+statement ok
+SET statement_timeout = '10s'
+
+query I
+SELECT 42 AS a
+----
+42
+
+# Scenario: Setting statements are not cancelled
+statement ok
+SET statement_timeout = '1ms'
+
+query TT
+SHOW statement_timeout
+----
+statement_timeout 1ms
+
+statement ok
+RESET statement_timeout
+
+query TT
+SHOW statement_timeout
+----
+statement_timeout 0
+
+# The settings table describes it.
+query TTT
+SELECT value, scope, source FROM information_schema.settings WHERE name = 'statement_timeout'
+----
+0 session default

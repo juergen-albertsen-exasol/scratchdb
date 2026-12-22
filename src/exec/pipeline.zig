@@ -50,6 +50,10 @@
 //! operator passes it upstream, and sources stop producing (the Parquet scan
 //! before its next row group or file).
 //!
+//! A statement can be cancelled (design D2 of statement-cancellation):
+//! every stage, the statement's sink and each run of a recursive part
+//! check its token (`Env.cancel`) and fail with `cancelled`.
+//!
 //! Memory: each stage has an arena that is reset (keeping its capacity) at
 //! the start of every batch, so working vectors are reused across batches.
 //! A batch pushed downstream is valid only during the push; sinks copy what
@@ -76,6 +80,7 @@ const hash = @import("hash.zig");
 const table_mod = @import("table.zig");
 const generate = @import("generate.zig");
 const parallel = @import("parallel.zig");
+const cancel_mod = @import("cancel.zig");
 const Vector = vector.Vector;
 const Batch = vector.Batch;
 const Diagnostic = types.Diagnostic;
@@ -117,6 +122,10 @@ pub const Env = struct {
     /// fewer blocks in flight when it leaves little (design D3 of
     /// parallel-writes); null: no limit.
     gauge: ?spill_mod.Gauge = null,
+    /// The statement's cancellation token (design D1 of
+    /// statement-cancellation), checked between batches; null: never
+    /// cancelled.
+    cancel: ?*cancel_mod.Cancel = null,
 };
 
 pub const default_recursion_limit: u64 = 1_000_000;
@@ -145,6 +154,12 @@ pub const Exec = struct {
         return .{ .io = x.env.io, .spill = sp, .d = x.d, .budget = x.env.spill_budget };
     }
 
+    /// Fails with `cancelled` when the statement should stop (design D2
+    /// of statement-cancellation).
+    pub fn check(x: *const Exec) Error!void {
+        if (x.env.cancel) |c| try c.check(x.d);
+    }
+
     /// The statement's zone and the zones to look names up in.
     pub fn tz(x: *const Exec) types.timezone.Context {
         return .{ .zone = x.env.time_zone, .zones = x.env.zones };
@@ -158,8 +173,31 @@ pub fn run(gpa: std.mem.Allocator, env: Env, plan: *const bound.Plan, d: *Diagno
     defer runner.deinit();
     const x: Exec = .{ .gpa = gpa, .env = env, .text = plan.text, .d = d, .runner = &runner };
     runner.exec = &x;
-    return runQuery(&x, &plan.query, sink);
+    if (env.cancel == null) return runQuery(&x, &plan.query, sink);
+    var checked: Checked = .{ .x = &x, .downstream = sink };
+    return runQuery(&x, &plan.query, checked.asSink());
 }
+
+/// The statement's sink behind a check (design D2 of
+/// statement-cancellation): before each batch, and when the sink says
+/// `stop`, so that a consumer stopped by the deadline fails the statement
+/// instead of ending it with fewer rows.
+const Checked = struct {
+    x: *const Exec,
+    downstream: Sink,
+
+    fn asSink(c: *Checked) Sink {
+        return .{ .ctx = c, .push = push };
+    }
+
+    fn push(ctx: *anyopaque, batch: *const Batch) Error!Flow {
+        const c: *Checked = @ptrCast(@alignCast(ctx));
+        try c.x.check();
+        const flow = try c.downstream.send(batch);
+        if (flow == .stop) try c.x.check();
+        return flow;
+    }
+};
 
 /// Runs one query of the statement (also a subquery's or a CTE's).
 pub fn runQuery(x: *const Exec, q: *const bound.Query, downstream: Sink) Error!void {
@@ -397,6 +435,7 @@ fn runRecursive(x: *const Exec, r: *const bound.Recursive, sink: Sink) Error!voi
     step_exec.env.threads = 1;
     var runs: u64 = 0;
     while (!rounds.stopped and rounds.batches[rounds.next].items.len > 0) {
+        try x.check();
         if (runs == x.env.recursion_limit) {
             return x.d.failHint(.execution, "recursive query \"{s}\" did not end after {d} runs of its recursive part", .{ r.name, runs }, "add a condition to its recursive part that stops it, e.g. WHERE n < 100", .{});
         }
@@ -479,6 +518,7 @@ fn runJoin(x: *const Exec, j: *const bound.Join, sink: Sink) Error!void {
     const kept = if (j.keep_build) |slot| try x.runner.keptBuild(slot, j) else null;
     var op = try join_mod.Join.init(x.gpa, j, x.text, x.d, x.runner.access(), sink, kept);
     op.tz = x.tz();
+    op.cancel = x.env.cancel;
     defer op.deinit();
     // Joins with keys and a build side of their own spill (design D1 of
     // join-spills).
@@ -504,6 +544,7 @@ fn runJoin(x: *const Exec, j: *const bound.Join, sink: Sink) Error!void {
 fn runLateral(x: *const Exec, j: *const bound.Join, slot: u32, sink: Sink) Error!void {
     var op = try join_mod.Join.init(x.gpa, j, x.text, x.d, x.runner.access(), sink, null);
     op.tz = x.tz();
+    op.cancel = x.env.cancel;
     defer op.deinit();
     var dep: Dependent = .{ .x = x, .j = j, .slot = slot, .op = &op, .arena = .init(x.gpa) };
     defer dep.arena.deinit();
@@ -620,6 +661,7 @@ pub const Stage = struct {
 
     fn push(ctx: *anyopaque, input: *const Batch) Error!Flow {
         const s: *Stage = @ptrCast(@alignCast(ctx));
+        try s.x.check();
         _ = s.arena.reset(.retain_capacity);
         const a = s.arena.allocator();
         const ec = s.x.context(a);

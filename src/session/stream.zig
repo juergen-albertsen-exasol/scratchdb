@@ -62,6 +62,10 @@ pub const Buffer = struct {
     limit: usize = default_limit,
     /// Runs once, when the producer first waits for room (tests).
     full_hook: ?Hook = null,
+    /// The query's cancellation token: the producer stops waiting for
+    /// room when it says so, at the deadline at the latest (design D5 of
+    /// statement-cancellation).
+    token: ?*exec.cancel.Cancel = null,
 
     mutex: Io.Mutex = .init,
     /// Broadcast when a chunk is put or taken, at the end, at
@@ -97,8 +101,8 @@ pub const Buffer = struct {
     }
 
     /// Producer: queues `chunk` (taking it over), then waits while the
-    /// buffer is full, unless draining. False when the consumer cancelled:
-    /// the producer should stop.
+    /// buffer is full, unless draining. False when the consumer cancelled
+    /// or the token says to stop: the producer should stop.
     pub fn put(b: *Buffer, chunk: *Chunk) Allocator.Error!bool {
         b.mutex.lockUncancelable(b.io);
         defer b.mutex.unlock(b.io);
@@ -112,14 +116,23 @@ pub const Buffer = struct {
         };
         b.queued += chunk.bytes();
         b.cond.broadcast(b.io);
-        while (!b.cancelled and b.queued >= b.limit and b.head < b.chunks.items.len and b.draining.load(.acquire) == 0) {
+        while (!b.cancelled and !b.stopRequested() and b.queued >= b.limit and b.head < b.chunks.items.len and b.draining.load(.acquire) == 0) {
             if (!b.waited) {
                 b.waited = true;
                 if (b.full_hook) |h| h.run(h.ctx);
             }
-            b.cond.waitUncancelable(b.io, &b.mutex);
+            const deadline = if (b.token) |t| t.deadline else null;
+            if (deadline) |dl| {
+                // A timeout or a wake-up: the loop looks again.
+                b.cond.waitTimeout(b.io, &b.mutex, .{ .deadline = dl }) catch {};
+            } else b.cond.waitUncancelable(b.io, &b.mutex);
         }
-        return !b.cancelled;
+        return !b.cancelled and !b.stopRequested();
+    }
+
+    fn stopRequested(b: *Buffer) bool {
+        const t = b.token orelse return false;
+        return t.requested() != .none;
     }
 
     /// Whether the consumer cancelled (the producer may stop early).

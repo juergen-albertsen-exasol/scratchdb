@@ -1057,6 +1057,34 @@ test "errors as gRPC status" {
     try testing.expectEqualStrings("1", try c.single("SELECT 1 AS a"));
 }
 
+test "cancelled statements as CANCELLED (flight-sql spec, Errors as gRPC status)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connect(f.server.port);
+    defer c.close();
+    _ = try c.handshake(basic);
+    // Scenario: Cancelled errors.
+    try c.exec("SET statement_timeout = '50ms'");
+    const r = try c.query("SELECT count(*) FROM range(10000000000)");
+    try testing.expectEqual(grpc.Status.cancelled, r.status);
+    try startsWith(r.message, "Error [cancelled]:");
+    try contains(r.message, "statement timeout");
+    try c.exec("RESET statement_timeout");
+    try testing.expectEqualStrings("1", try c.single("SELECT 1 AS a"));
+    // Scenario: A stream its client does not read. The deadline counts
+    // from GetFlightInfo, so the stream read a second later fails.
+    try c.exec("SET statement_timeout = '200ms'");
+    const ticket = try c.ticketOf("SELECT range FROM range(100000000)");
+    std.Io.sleep(testing.io, .fromSeconds(1), .awake) catch {};
+    const late = try c.doGet(ticket);
+    try testing.expectEqual(grpc.Status.cancelled, late.status);
+    try contains(late.message, "statement timeout");
+    try c.exec("RESET statement_timeout");
+    try testing.expectEqualStrings("1", try c.single("SELECT 1 AS a"));
+}
+
 test "server information and unsupported commands" {
     var f: Fixture = undefined;
     try f.start();

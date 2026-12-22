@@ -682,6 +682,7 @@ pub fn statusOf(c: types.Category) grpc.Status {
         .constraint => .failed_precondition,
         .conflict => .aborted,
         .permission => .permission_denied,
+        .cancelled => .cancelled,
         .resources => .resource_exhausted,
         .internal => .internal,
     };

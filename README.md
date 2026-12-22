@@ -599,7 +599,7 @@ Settings are changed with `SET`, read with `SHOW` or
 `SHOW` gives every value as text; `current_setting` gives it in the
 setting's type, so it works in expressions without casts: sizes as
 `BIGINT` bytes (`current_setting('memory_limit') > 1e9`), `threads` and
-`flight_port` as `BIGINT`, the directory lists as `VARCHAR[]`
+`flight_port` as `BIGINT`, `statement_timeout` as `BIGINT` milliseconds, the directory lists as `VARCHAR[]`
 (`list_contains(current_setting('file_read_directories'), '/data')`),
 everything else as `VARCHAR`.
 `SET TimeZone = ...` changes the session's own value; `SET GLOBAL` sets
@@ -626,10 +626,28 @@ scratchdb> SHOW ALL;
 | data_dir                | /var/lib/sdb                | command line |
 | max_temp_directory_size | 90% of available disk space | default      |
 | memory_limit            | 38.4 GiB                    | default      |
+| statement_timeout       | 0                           | default      |
 | temp_directory          | /var/lib/sdb/tmp            | default      |
 | threads                 | 12                          | default      |
 | TimeZone                | Asia/Tokyo                  | SET          |
 +-------------------------+-----------------------------+--------------+
+```
+
+`statement_timeout` stops a statement that runs longer than it allows,
+as in PostgreSQL: `SET statement_timeout = '30s'` for the session, `SET
+GLOBAL` for every session, a number of milliseconds or a time with the
+units `ms`, `s`, `min`, `h` and `d`; `0`, the default, turns it off. The
+time counts from the moment the session starts the statement, waiting for
+other sessions' writes included. A statement it stops fails with `Error
+[cancelled]: statement timeout: ...`, returns no rows and changes
+nothing; inside `BEGIN` the transaction stays open. A commit that has
+begun is never stopped.
+
+```
+scratchdb> SET statement_timeout = '2s';
+scratchdb> SELECT count(*) FROM range(10000000000);
+Error [cancelled]: statement timeout: the statement ran longer than 2s
+Hint: SET statement_timeout = '<longer>' allows more time; 0 turns the timeout off
 ```
 
 Queries use every core: scans of Parquet files and tables, filters,

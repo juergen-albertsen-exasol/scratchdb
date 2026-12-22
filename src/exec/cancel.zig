@@ -1,0 +1,152 @@
+//! Cancelling a statement (query-execution spec, "Cancelling statements";
+//! design D1 to D3 of statement-cancellation): one token per statement,
+//! shared by every pipeline of it (subqueries, CTEs, parallel workers, a
+//! streamed query's task), which any thread may set and execution checks
+//! between batches. A deadline (`statement_timeout`) turns into the
+//! reason `timeout` at the first check after it.
+const std = @import("std");
+const types = @import("../types.zig");
+const Diagnostic = types.Diagnostic;
+
+/// Why a statement stops; the first reason requested wins.
+pub const Reason = enum(u8) {
+    none,
+    /// `statement_timeout` passed.
+    timeout,
+    /// `KILL QUERY` or `KILL SESSION` (step 19.2).
+    killed,
+    /// The client gave the statement up (step 19.3).
+    client,
+};
+
+pub const Cancel = struct {
+    io: std.Io,
+    reason: std.atomic.Value(u8) = .init(@backingInt(Reason.none)),
+    /// When the statement times out, on the awake clock; null: never.
+    deadline: ?std.Io.Clock.Timestamp = null,
+    /// The timeout as set, for the message.
+    timeout_ms: u64 = 0,
+
+    /// A token whose deadline is `timeout_ms` after `start` (0: none).
+    pub fn init(io: std.Io, start: std.Io.Clock.Timestamp, timeout_ms: u64) Cancel {
+        var c: Cancel = .{ .io = io, .timeout_ms = timeout_ms };
+        if (timeout_ms > 0) {
+            const ns: i96 = @as(i96, timeout_ms) * std.time.ns_per_ms;
+            c.deadline = start.addDuration(.{ .raw = .{ .nanoseconds = ns }, .clock = start.clock });
+        }
+        return c;
+    }
+
+    /// The statement's start, as `init` takes it.
+    pub fn now(io: std.Io) std.Io.Clock.Timestamp {
+        return .now(io, .awake);
+    }
+
+    /// Asks the statement to stop for `r`, unless it was asked already.
+    pub fn request(c: *Cancel, r: Reason) void {
+        std.debug.assert(r != .none);
+        _ = c.reason.cmpxchgStrong(@backingInt(Reason.none), @backingInt(r), .acq_rel, .acquire);
+    }
+
+    /// Why the statement should stop: the reason requested, else
+    /// `timeout` once the deadline has passed, else `none`.
+    pub fn requested(c: *Cancel) Reason {
+        const r: Reason = @fromBackingInt(@intCast(c.reason.load(.acquire)));
+        if (r != .none) return r;
+        const deadline = c.deadline orelse return .none;
+        if (Cancel.now(c.io).compare(.lt, deadline)) return .none;
+        c.request(.timeout);
+        return @fromBackingInt(@intCast(c.reason.load(.acquire)));
+    }
+
+    /// Fails with `cancelled` when the statement should stop (design D3).
+    pub fn check(c: *Cancel, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+        switch (c.requested()) {
+            .none => {},
+            .timeout => {
+                var buf: [32]u8 = undefined;
+                const shown = formatMillis(&buf, c.timeout_ms);
+                return d.failHint(.cancelled, "statement timeout: the statement ran longer than {s}", .{shown}, "SET statement_timeout = '<longer>' allows more time; 0 turns the timeout off", .{});
+            },
+            .killed => return d.fail(.cancelled, "the statement was cancelled by KILL", .{}),
+            .client => return d.fail(.cancelled, "the statement was cancelled by its client", .{}),
+        }
+    }
+};
+
+/// A number of milliseconds as `SHOW statement_timeout` shows it: `0`, or
+/// the number in the largest of `d`, `h`, `min`, `s`, `ms` that divides it
+/// (design D4 of statement-cancellation).
+pub fn formatMillis(buf: []u8, ms: u64) []const u8 {
+    if (ms == 0) return "0";
+    const units = [_]struct { u64, []const u8 }{
+        .{ std.time.ms_per_day, "d" },
+        .{ std.time.ms_per_hour, "h" },
+        .{ std.time.ms_per_min, "min" },
+        .{ std.time.ms_per_s, "s" },
+    };
+    for (units) |u| {
+        if (ms % u[0] == 0) return std.fmt.bufPrint(buf, "{d}{s}", .{ ms / u[0], u[1] }) catch buf[0..0];
+    }
+    return std.fmt.bufPrint(buf, "{d}ms", .{ms}) catch buf[0..0];
+}
+
+const testing = std.testing;
+
+test "the first reason wins" {
+    var c: Cancel = .{ .io = testing.io };
+    try testing.expectEqual(Reason.none, c.requested());
+    c.request(.killed);
+    c.request(.client);
+    try testing.expectEqual(Reason.killed, c.requested());
+}
+
+test "a passed deadline becomes timeout; none never times out" {
+    const io = testing.io;
+    var none: Cancel = .init(io, Cancel.now(io), 0);
+    try testing.expect(none.deadline == null);
+    try testing.expectEqual(Reason.none, none.requested());
+
+    var later: Cancel = .init(io, Cancel.now(io), 60_000);
+    try testing.expectEqual(Reason.none, later.requested());
+
+    // Started a second ago, with a timeout of a millisecond.
+    const start = Cancel.now(io).subDuration(.{ .raw = .{ .nanoseconds = std.time.ns_per_s }, .clock = .awake });
+    var past: Cancel = .init(io, start, 1);
+    try testing.expectEqual(Reason.timeout, past.requested());
+    // A later request does not change it.
+    past.request(.killed);
+    try testing.expectEqual(Reason.timeout, past.requested());
+}
+
+test "check fails with cancelled and names the timeout" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var d: Diagnostic = .{ .arena = arena.allocator() };
+    const io = testing.io;
+    var ok: Cancel = .init(io, Cancel.now(io), 0);
+    try ok.check(&d);
+
+    const start = Cancel.now(io).subDuration(.{ .raw = .{ .nanoseconds = std.time.ns_per_s }, .clock = .awake });
+    var past: Cancel = .init(io, start, 50);
+    try testing.expectError(error.Sql, past.check(&d));
+    try testing.expectEqual(types.Category.cancelled, d.category);
+    try testing.expectEqualStrings("statement timeout: the statement ran longer than 50ms", d.message);
+    try testing.expect(std.mem.indexOf(u8, d.hint.?, "statement_timeout") != null);
+
+    var killed: Cancel = .{ .io = io };
+    killed.request(.killed);
+    try testing.expectError(error.Sql, killed.check(&d));
+    try testing.expectEqual(types.Category.cancelled, d.category);
+}
+
+test "milliseconds as SHOW shows them" {
+    var buf: [32]u8 = undefined;
+    const cases = [_]struct { u64, []const u8 }{
+        .{ 0, "0" },           .{ 1, "1ms" },                   .{ 250, "250ms" },
+        .{ 1500, "1500ms" },   .{ 30_000, "30s" },              .{ 90_000, "90s" },
+        .{ 60_000, "1min" },   .{ 300_000, "5min" },            .{ 7_200_000, "2h" },
+        .{ 86_400_000, "1d" }, .{ 2147483647, "2147483647ms" },
+    };
+    for (cases) |c| try testing.expectEqualStrings(c[1], formatMillis(&buf, c[0]));
+}

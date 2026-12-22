@@ -80,6 +80,11 @@ not computation, and the pipeline's tasks are not all `Io` tasks).
   batches a breaker emits straight into the statement's sink (a sort's
   `finish` pushing millions of sorted rows into a result, `COPY`,
   `INSERT`).
+- `join.Probe.flush`, per buffer of 2,048 candidate pairs (`Join.cancel`,
+  set where `pipeline` and `parallel` make joins). Found while testing: a
+  nested-loop join pairs each probe batch with every build row before it
+  pushes anything, so a cross join of a million rows with a filter that
+  matches nothing ran for minutes between two stage checks.
 - `runRecursive`, before each run of the recursive part: a run that adds
   rows but outputs nothing to a level would otherwise only be checked by
   the stages of the next run.

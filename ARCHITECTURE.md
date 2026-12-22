@@ -1314,8 +1314,19 @@ Every layer fills a `types.Diagnostic` (category, message, optional hint)
 and returns `error.Sql`; the session turns it into a `Failure`, and
 interfaces render `Error [<category>]: <message>`. The categories are
 `syntax`, `binding`, `type`, `execution`, `io`, `constraint`, `conflict`
-(a concurrent transaction's change: retry), `resources` and `internal`. Input from SQL, files or extensions never reaches a panic:
+(a concurrent transaction's change: retry), `permission`, `cancelled` (a
+statement stopped while it ran), `resources` and `internal`. Input from SQL, files or extensions never reaches a panic:
 that is a bug.
+
+A statement can be cancelled (`exec/cancel.zig`): `Session.run` makes one
+`Cancel` token per statement in its arena, with a deadline when
+`statement_timeout` is set (counted from before the database lock), and
+`pipeline.Env.cancel` hands it to every pipeline of the statement,
+subqueries and parallel workers included. Each query level's `Stage`, the
+`Checked` sink in front of the statement's sink, each run of a recursive
+part, the join's buffers of candidate pairs and a streamed query waiting
+for its consumer check it and fail with `cancelled`. Nothing checks it
+once the commit begins.
 
 ## Extensions
 
@@ -1362,7 +1373,8 @@ the engine" in [`roadmap/extensions.md`](roadmap/extensions.md).
 |---|---|---|
 | 18.4 | Typed `current_setting` | `Binder` folds `current_setting` to a constant of the setting's type through `Env.settings`; `session/settings.zig` gives each setting its type |
 | 18.5 | Listening beyond localhost | `session/listen.zig` and `Server.init` take other addresses; `cli/serve.zig` refuses plaintext there |
-| 19 | Server limits | expiry and cancellation in `server/sessions.zig` and the call tasks; a statement timeout checked by the pipeline between pushes |
+| 19.2 | Sessions, queries and `KILL` | a registry of sessions and running statements in `Database`, read by `introspection.zig`; `KILL` requests the statement's `Cancel` |
+| 19.3 | Flight SQL limits | expiry in `server/sessions.zig`, `grpc-timeout` and `CancelFlightInfo` request the statement's `Cancel` in the call tasks |
 | 20 | `ALTER TABLE` | new `exec/catalog.zig` changes, logged by `storage/changes.zig`, checkpointed as Iceberg schema evolution |
 | 21 | `EXPLAIN` | a text rendering of the bound plan after `plan/joins.zig`; `ANALYZE` counts in the pipeline operators |
 | 22.1, 22.2 | Reading CSV and JSON files | sources next to the Parquet scan, bound like Parquet file sets in `plan` |

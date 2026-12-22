@@ -15,6 +15,7 @@ const ast = sql.ast;
 const Zone = types.Zone;
 const Zones = types.Zones;
 const Diagnostic = types.Diagnostic;
+const cancel = @import("../exec.zig").cancel;
 
 pub const Scope = enum {
     /// `SET` for the session, `SET GLOBAL` for every session without its
@@ -37,6 +38,7 @@ pub const Setting = enum {
     listen,
     max_temp_directory_size,
     memory_limit,
+    statement_timeout,
     temp_directory,
     threads,
     time_zone,
@@ -44,7 +46,7 @@ pub const Setting = enum {
     tls_key,
 
     /// Every setting, ordered by name ignoring case (`SHOW ALL`).
-    pub const all = [_]Setting{ .allow_plaintext, .checkpoint_threshold, .config_file, .data_dir, .file_read_directories, .file_write_directories, .flight_port, .listen, .max_temp_directory_size, .memory_limit, .temp_directory, .threads, .time_zone, .tls_cert, .tls_key };
+    pub const all = [_]Setting{ .allow_plaintext, .checkpoint_threshold, .config_file, .data_dir, .file_read_directories, .file_write_directories, .flight_port, .listen, .max_temp_directory_size, .memory_limit, .statement_timeout, .temp_directory, .threads, .time_zone, .tls_cert, .tls_key };
 
     /// The name `SHOW` and messages use.
     pub fn name(s: Setting) []const u8 {
@@ -60,6 +62,7 @@ pub const Setting = enum {
             .checkpoint_threshold => "checkpoint_threshold",
             .max_temp_directory_size => "max_temp_directory_size",
             .memory_limit => "memory_limit",
+            .statement_timeout => "statement_timeout",
             .temp_directory => "temp_directory",
             .threads => "threads",
             .tls_cert => "tls_cert",
@@ -72,6 +75,11 @@ pub const Setting = enum {
         return s == .checkpoint_threshold or s == .memory_limit or s == .max_temp_directory_size;
     }
 
+    /// Whether `SET` takes an integer literal for it.
+    pub fn takesInteger(s: Setting) bool {
+        return s.isSize() or s == .threads or s == .statement_timeout;
+    }
+
     /// Whether its value is a list of directories (design D10 of
     /// file-access).
     pub fn isList(s: Setting) bool {
@@ -82,7 +90,7 @@ pub const Setting = enum {
     /// typed-current-setting).
     pub fn sqlKind(s: Setting) SqlKind {
         return switch (s) {
-            .checkpoint_threshold, .memory_limit, .threads, .flight_port => .bigint,
+            .checkpoint_threshold, .memory_limit, .threads, .flight_port, .statement_timeout => .bigint,
             .file_read_directories, .file_write_directories => .list,
             .allow_plaintext => .boolean,
             .time_zone, .data_dir, .config_file, .listen, .max_temp_directory_size, .temp_directory, .tls_cert, .tls_key => .text,
@@ -91,7 +99,7 @@ pub const Setting = enum {
 
     pub fn scope(s: Setting) Scope {
         return switch (s) {
-            .time_zone, .threads => .session,
+            .time_zone, .threads, .statement_timeout => .session,
             .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .allow_plaintext => .bootstrap,
             .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size, .file_read_directories, .file_write_directories => .global,
         };
@@ -112,6 +120,7 @@ pub const Setting = enum {
             .temp_directory => "The directory of temporary files, written when a query spills; '' turns spilling off",
             .max_temp_directory_size => "The most bytes the temporary files of all statements hold together: a size, or a percentage of the disk space available to them",
             .threads => "The most threads one query uses (parallel execution)",
+            .statement_timeout => "The longest time a statement may run before it is cancelled; 0 means no limit",
             .tls_cert => "The certificate file scratchdb serve speaks TLS with, or NULL without TLS or without a server (--tls-cert)",
             .tls_key => "The private key file scratchdb serve speaks TLS with, or NULL without TLS or without a server (--tls-key)",
         };
@@ -174,6 +183,8 @@ pub const Value = union(enum) {
     /// A list setting's absolute paths (design D10 of file-access);
     /// allocated by whoever parsed it, as `path`.
     paths: []const []const u8,
+    /// `statement_timeout` (design D4 of statement-cancellation).
+    millis: u64,
 };
 
 /// `max_temp_directory_size`: bytes, or a percentage of the disk space
@@ -190,6 +201,7 @@ pub const default_temp_cap: TempCap = .{ .percent = 90 };
 pub const Settings = struct {
     time_zone: ?Zone = null,
     threads: ?u32 = null,
+    statement_timeout: ?u64 = null,
 };
 
 /// The database-wide values (`SET GLOBAL`), also those of the config file;
@@ -202,6 +214,7 @@ pub const Globals = struct {
     temp_directory: ?[]const u8 = null,
     max_temp_directory_size: ?TempCap = null,
     threads: ?u32 = null,
+    statement_timeout: ?u64 = null,
     /// Not owned, as `temp_directory`.
     file_read_directories: ?[]const []const u8 = null,
     file_write_directories: ?[]const []const u8 = null,
@@ -216,6 +229,7 @@ pub const Globals = struct {
             .temp_directory => g.temp_directory = if (v) |x| x.path else null,
             .max_temp_directory_size => g.max_temp_directory_size = if (v) |x| x.cap else null,
             .threads => g.threads = if (v) |x| x.threads else null,
+            .statement_timeout => g.statement_timeout = if (v) |x| x.millis else null,
             .file_read_directories => g.file_read_directories = if (v) |x| x.paths else null,
             .file_write_directories => g.file_write_directories = if (v) |x| x.paths else null,
             .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .allow_plaintext => {},
@@ -230,6 +244,7 @@ pub const Globals = struct {
             .temp_directory => g.temp_directory != null,
             .max_temp_directory_size => g.max_temp_directory_size != null,
             .threads => g.threads != null,
+            .statement_timeout => g.statement_timeout != null,
             .file_read_directories => g.file_read_directories != null,
             .file_write_directories => g.file_write_directories != null,
             .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .allow_plaintext => false,
@@ -347,6 +362,11 @@ pub const View = struct {
         return v.own.threads orelse v.globals.threads orelse v.file.threads orelse v.defaults.threads;
     }
 
+    /// The statement timeout in milliseconds; 0: none.
+    pub fn statementTimeout(v: View) u64 {
+        return v.own.statement_timeout orelse v.globals.statement_timeout orelse v.file.statement_timeout orelse 0;
+    }
+
     pub fn checkpointThreshold(v: View) u64 {
         return v.globals.checkpoint_threshold orelse v.file.checkpoint_threshold orelse v.defaults.checkpoint_threshold;
     }
@@ -394,6 +414,10 @@ pub const View = struct {
             .memory_limit => try formatSize(a, v.memoryLimit()),
             .temp_directory => try a.dupe(u8, try v.tempDirectory(a)),
             .threads => try std.fmt.allocPrint(a, "{d}", .{v.threads()}),
+            .statement_timeout => blk: {
+                var buf: [32]u8 = undefined;
+                break :blk try a.dupe(u8, cancel.formatMillis(&buf, v.statementTimeout()));
+            },
             .file_read_directories => try listText(a, v.fileReadDirectories()),
             .file_write_directories => try listText(a, v.fileWriteDirectories()),
             .max_temp_directory_size => switch (v.maxTempDirectorySize()) {
@@ -417,6 +441,7 @@ pub const View = struct {
                 .checkpoint_threshold => bigint(v.checkpointThreshold()),
                 .memory_limit => bigint(v.memoryLimit()),
                 .threads => v.threads(),
+                .statement_timeout => bigint(v.statementTimeout()),
                 .flight_port => if (v.serving) |sv| (if (sv.flight_port) |port| port else null) else null,
                 else => null,
             } },
@@ -443,6 +468,7 @@ pub const View = struct {
             .allow_plaintext => if (v.serving) |sv| sv.allow_plaintext_source else .default,
             .time_zone => if (v.own.time_zone != null) .set else v.globalSource(s),
             .threads => if (v.own.threads != null) .set else v.globalSource(s),
+            .statement_timeout => if (v.own.statement_timeout != null) .set else v.globalSource(s),
             .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size, .file_read_directories, .file_write_directories => v.globalSource(s),
         };
     }
@@ -496,6 +522,7 @@ pub fn set(a: std.mem.Allocator, p: Parsing, own: *Settings, statement: ast.Set,
     switch (s) {
         .time_zone => own.time_zone = if (v) |x| x.zone else null,
         .threads => own.threads = if (v) |x| x.threads else null,
+        .statement_timeout => own.statement_timeout = if (v) |x| x.millis else null,
         .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .allow_plaintext, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size, .file_read_directories, .file_write_directories => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
@@ -513,6 +540,7 @@ pub fn reset(own: *Settings, statement: ast.SettingName, d: *Diagnostic) error{ 
     switch (s) {
         .time_zone => own.time_zone = null,
         .threads => own.threads = null,
+        .statement_timeout => own.statement_timeout = null,
         .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .allow_plaintext, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size, .file_read_directories, .file_write_directories => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
@@ -524,8 +552,8 @@ fn parseExpr(a: std.mem.Allocator, p: Parsing, s: Setting, e: *const ast.Expr, d
     if (s.isList()) return parseListExpr(a, p, s, e, d);
     const text: []const u8 = switch (e.kind) {
         .string => |t| t,
-        .integer => |t| if (s.isSize() or s == .threads) t else return notString(s, d),
-        .unary => |u| if ((s.isSize() or s == .threads) and u.op == .neg and u.operand.kind == .integer) try std.fmt.allocPrint(a, "-{s}", .{u.operand.kind.integer}) else return notString(s, d),
+        .integer => |t| if (s.takesInteger()) t else return notString(s, d),
+        .unary => |u| if (s.takesInteger() and u.op == .neg and u.operand.kind == .integer) try std.fmt.allocPrint(a, "-{s}", .{u.operand.kind.integer}) else return notString(s, d),
         else => return notString(s, d),
     };
     return parseText(p, s, text, d);
@@ -536,6 +564,7 @@ fn notString(s: Setting, d: *Diagnostic) error{ Sql, OutOfMemory } {
         .time_zone => d.failHint(.binding, "SET {s} takes a string literal", .{s.name()}, "e.g. SET {s} = 'Europe/Berlin'", .{s.name()}),
         .temp_directory => d.failHint(.binding, "SET {s} takes a string literal", .{s.name()}, "e.g. SET GLOBAL {s} = '/var/tmp/scratchdb', or '' to turn spilling off", .{s.name()}),
         .threads => d.failHint(.type, "invalid value for threads: {s} is no integer", .{s.name()}, "a number of threads from 1 to {d}", .{max_threads}),
+        .statement_timeout => invalidTimeout("", d),
         else => d.failHint(.binding, "SET {s} takes a string literal", .{s.name()}, "e.g. SET GLOBAL {s} = '64MiB'", .{s.name()}),
     };
 }
@@ -614,6 +643,7 @@ pub fn parseText(p: Parsing, s: Setting, text: []const u8, d: *Diagnostic) error
         .temp_directory => .{ .path = try parsePath(p, text, d) },
         .max_temp_directory_size => .{ .cap = try parseTempCap(text, d) },
         .threads => .{ .threads = try parseThreads(text, d) },
+        .statement_timeout => .{ .millis = try parseTimeout(text, d) },
         .file_read_directories, .file_write_directories => .{ .paths = try readListText(s, text, d) },
         .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .allow_plaintext => readOnly(s, d),
     };
@@ -684,6 +714,46 @@ fn parseThreads(text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!u32 
     return n;
 }
 
+/// The longest `statement_timeout`: PostgreSQL's (`INT_MAX`
+/// milliseconds, about 24.8 days).
+pub const max_timeout_ms: u64 = std.math.maxInt(i32);
+
+fn invalidTimeout(text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory } {
+    return d.failHint(.type, "invalid value for statement_timeout: \"{s}\"", .{text}, "a time such as '30s', '5min', '2h' or a number of milliseconds, at most 24 days; 0 turns it off", .{});
+}
+
+/// A statement timeout (design D4 of statement-cancellation): a number
+/// (fractions allowed) with an optional unit `ms`, `s`, `min`, `h`, `d`,
+/// case-insensitive, an optional space between; milliseconds without one;
+/// rounded to whole milliseconds, at most `max_timeout_ms`.
+pub fn parseTimeout(text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!u64 {
+    const t = std.mem.trim(u8, text, " ");
+    var end: usize = 0;
+    while (end < t.len and (std.ascii.isDigit(t[end]) or t[end] == '.')) end += 1;
+    const number = t[0..end];
+    if (std.mem.indexOfAny(u8, number, "0123456789") == null) return invalidTimeout(text, d);
+    const unit = std.mem.trim(u8, t[end..], " ");
+    const units = [_]struct { []const u8, u64 }{
+        .{ "", 1 },                     .{ "ms", 1 },
+        .{ "s", std.time.ms_per_s },    .{ "min", std.time.ms_per_min },
+        .{ "h", std.time.ms_per_hour }, .{ "d", std.time.ms_per_day },
+    };
+    const factor = for (units) |u| {
+        if (std.ascii.eqlIgnoreCase(unit, u[0])) break u[1];
+    } else return invalidTimeout(text, d);
+    const ms: u64 = if (std.mem.indexOfScalar(u8, number, '.') == null) blk: {
+        const n = std.fmt.parseInt(u64, number, 10) catch return invalidTimeout(text, d);
+        break :blk std.math.mul(u64, n, factor) catch return invalidTimeout(text, d);
+    } else blk: {
+        const x = std.fmt.parseFloat(f64, number) catch return invalidTimeout(text, d);
+        const r = @round(x * @as(f64, @floatFromInt(factor)));
+        if (!(r >= 0) or r > @as(f64, @floatFromInt(max_timeout_ms))) return invalidTimeout(text, d);
+        break :blk @intFromFloat(r);
+    };
+    if (ms > max_timeout_ms) return invalidTimeout(text, d);
+    return ms;
+}
+
 /// The text `parseText` reads back as `v`.
 fn canonical(a: std.mem.Allocator, v: Value) error{OutOfMemory}![]const u8 {
     return switch (v) {
@@ -696,6 +766,7 @@ fn canonical(a: std.mem.Allocator, v: Value) error{OutOfMemory}![]const u8 {
         .path => |t| a.dupe(u8, t),
         .threads => |n| std.fmt.allocPrint(a, "{d}", .{n}),
         .paths => |list| listText(a, list),
+        .millis => |n| std.fmt.allocPrint(a, "{d}", .{n}),
     };
 }
 
@@ -861,4 +932,27 @@ test "typed values: each kind, NULL without a server, the empty list" {
     v.serving = .{ .listen = "flight=127.0.0.1:0", .flight_port = 6000, .source = .default };
     try testing.expectEqual(@as(?i64, 6000), (try v.typed(a, .flight_port)).bigint);
     for (Setting.all) |s| try testing.expectEqual(s.sqlKind(), std.meta.activeTag(try v.typed(a, s)));
+}
+
+test "statement timeouts: units, rounding, limits (design D4 of statement-cancellation)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var d: Diagnostic = .{ .arena = arena.allocator() };
+    const ok = [_]struct { []const u8, u64 }{
+        .{ "0", 0 },          .{ "250", 250 },           .{ "250ms", 250 },
+        .{ "30s", 30_000 },   .{ " 1.5 S ", 1500 },      .{ "5min", 300_000 },
+        .{ "2h", 7_200_000 }, .{ "1d", 86_400_000 },     .{ "0.4ms", 0 },
+        .{ "0.5ms", 1 },      .{ "24d", 2_073_600_000 }, .{ "2147483647", 2147483647 },
+    };
+    for (ok) |c| try testing.expectEqual(c[1], try parseTimeout(c[0], &d));
+    for ([_][]const u8{ "", "-1", "-5s", "lots", "5 parsecs", "25d", "2147483648", ".", "1.2.3s", "s", "99999999999999999999" }) |bad| {
+        try testing.expectError(error.Sql, parseTimeout(bad, &d));
+        try testing.expectEqual(types.Category.type, d.category);
+        try testing.expect(std.mem.indexOf(u8, d.message, "statement_timeout") != null);
+    }
+    // What SHOW prints reads back.
+    var buf: [32]u8 = undefined;
+    for ([_]u64{ 1, 1500, 90_000, 60_000, 7_200_000, 86_400_000, 2147483647 }) |ms| {
+        try testing.expectEqual(ms, try parseTimeout(cancel.formatMillis(&buf, ms), &d));
+    }
 }

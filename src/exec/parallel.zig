@@ -429,6 +429,7 @@ fn runChain(x: *const Exec, a: std.mem.Allocator, q: *const bound.Query, chain: 
         };
         joins[i] = op;
         op.tz = x.tz();
+        op.cancel = x.env.cancel;
         if (bj.left_keys.len > 0) op.spilling = x.spilling();
         try buildJoin(x, bj, op);
         try op.startProbe();

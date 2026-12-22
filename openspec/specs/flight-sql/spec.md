@@ -361,6 +361,8 @@ determined by the category:
 - `permission` → `PERMISSION_DENIED`;
 - `conflict` → `ABORTED` (a concurrent transaction's change: retrying may
   succeed; the category did not exist when the reference was written);
+- `cancelled` → `CANCELLED` (a statement stopped while it ran: by its
+  timeout, and with later steps by `KILL QUERY` or the client);
 - `resources` → `RESOURCE_EXHAUSTED`;
 - `internal` → `INTERNAL`.
 
@@ -385,6 +387,14 @@ Errors SHALL NOT end the session.
 #### Scenario: Permission errors
 - **WHEN** a client signed in as `scratchdb` executes `CREATE USER alice PASSWORD 'pw'` and `CREATE TABLE t (a INTEGER)`, and a client signed in as `alice` executes `SELECT * FROM t`, then `SELECT 1 AS a`
 - **THEN** the query fails with `PERMISSION_DENIED` and a message starting with `Error [permission]:` and containing `t`, and `SELECT 1 AS a` returns the single row `1`
+
+#### Scenario: Cancelled errors
+- **WHEN** a client executes `SET statement_timeout = '50ms'` and `SELECT count(*) FROM range(10000000000)`, then `RESET statement_timeout` and `SELECT 1 AS a`
+- **THEN** the query fails with `CANCELLED` and a message starting with `Error [cancelled]:` and containing `statement timeout`, and `SELECT 1 AS a` returns the single row `1`
+
+#### Scenario: A stream its client does not read
+- **WHEN** a client executes `SET statement_timeout = '200ms'`, asks for `SELECT range FROM range(100000000)` with `GetFlightInfo`, waits one second, and then reads its ticket with `DoGet`
+- **THEN** the stream ends with `CANCELLED` and a message containing `statement timeout`, after the batches sent before the timeout
 
 ### Requirement: Server information
 The server SHALL answer `GetFlightInfo` with `CommandGetSqlInfo`, and
