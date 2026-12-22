@@ -24,6 +24,7 @@ pub const usage =
     \\                 [--tls-ca <file>] [-c <sql>] [--format table|csv|json]
     \\       scratchdb serve [--listen <list>] [--memory | --data-dir <dir>]
     \\                 [--config <file>] [--tls-cert <file> --tls-key <file>]
+    \\                 [--allow-plaintext]
     \\
     \\Runs SQL given with -c, or read from stdin, and prints each result.
     \\Without -c and with stdin a terminal, an interactive shell starts; it
@@ -53,12 +54,15 @@ pub const usage =
     \\  --version         print the version
     \\  --help            print this help
     \\
-    \\serve: serves the database over Arrow Flight SQL on 127.0.0.1 until
-    \\SIGINT (Ctrl-C) or SIGTERM. It needs --data-dir (or SCRATCHDB_DATA_DIR,
-    \\or data_dir in the config file) or --memory.
-    \\  --listen <list>   listeners, e.g. flight=0 (a free port) or
-    \\                    flight=127.0.0.1:50051; default: $SCRATCHDB_LISTEN,
-    \\                    else listen in the config file, else flight=50051
+    \\serve: serves the database over Arrow Flight SQL (on 127.0.0.1 unless
+    \\--listen says otherwise) until SIGINT (Ctrl-C) or SIGTERM. It needs
+    \\--data-dir (or SCRATCHDB_DATA_DIR, or data_dir in the config file) or
+    \\--memory.
+    \\  --listen <list>   listeners, comma-separated, e.g. flight=0 (a free
+    \\                    port), flight=0.0.0.0:50051 (every IPv4 address),
+    \\                    flight=[::]:50051 (every IPv6 address); default:
+    \\                    $SCRATCHDB_LISTEN, else listen in the config file,
+    \\                    else flight=127.0.0.1:50051
     \\  --memory          hold the database in memory only (as --data-dir
     \\                    :memory: does)
     \\  --tls-cert <file> speak TLS with the PEM certificate chain in <file>;
@@ -67,6 +71,12 @@ pub const usage =
     \\  --tls-key <file>  the private key of that certificate (PKCS #8 or
     \\                    SEC 1 PEM); default: $SCRATCHDB_TLS_KEY, else
     \\                    tls_key in the config file
+    \\  --allow-plaintext listen beyond localhost without TLS (passwords
+    \\                    travel in clear text), for a trusted network or
+    \\                    a TLS proxy in front; default:
+    \\                    $SCRATCHDB_ALLOW_PLAINTEXT, else allow_plaintext in
+    \\                    the config file; without it, a listener beyond
+    \\                    localhost needs --tls-cert and --tls-key
     \\On a database without users (a new data directory, or --memory), serve
     \\creates the user scratchdb with the password $SCRATCHDB_PASSWORD, else
     \\one generated and printed to stderr; users are kept with the data
@@ -81,6 +91,7 @@ fn serveOnly(arg: []const u8) ?[]const u8 {
         if (std.mem.startsWith(u8, arg, name) and arg.len > name.len and arg[name.len] == '=') return name;
     }
     if (std.mem.eql(u8, arg, "--memory")) return "--memory";
+    if (std.mem.eql(u8, arg, "--allow-plaintext") or std.mem.startsWith(u8, arg, "--allow-plaintext=")) return "--allow-plaintext";
     return null;
 }
 
@@ -113,6 +124,9 @@ pub const Io = struct {
     tls_cert: ?[]const u8 = null,
     tls_key: ?[]const u8 = null,
     tls_ca: ?[]const u8 = null,
+    /// `SCRATCHDB_ALLOW_PLAINTEXT` for `serve` (change
+    /// listen-beyond-localhost); empty counts as unset.
+    allow_plaintext: ?[]const u8 = null,
     /// For in-process tests of `serve`: how they stop it and learn its
     /// port. Null: signal handlers stop it.
     control: ?*serve.Control = null,
@@ -909,7 +923,7 @@ test "help names serve and its options" {
         var c = try runCaptured(args, "");
         defer c.deinit();
         try testing.expectEqual(0, c.code);
-        for ([_][]const u8{ "serve", "--listen", "--memory", "SCRATCHDB_PASSWORD", "SCRATCHDB_DATA_DIR", "interactive", "--connect", "--password", "--user", "SCRATCHDB_USER", "--tls-cert", "--tls-key", "SCRATCHDB_TLS_CERT", "--tls-ca", "SCRATCHDB_TLS_CA", "grpc+tls://" }) |word| try testing.expect(contains(c.stdout.written(), word));
+        for ([_][]const u8{ "serve", "--listen", "--memory", "SCRATCHDB_PASSWORD", "SCRATCHDB_DATA_DIR", "interactive", "--connect", "--password", "--user", "SCRATCHDB_USER", "--tls-cert", "--tls-key", "SCRATCHDB_TLS_CERT", "--tls-ca", "SCRATCHDB_TLS_CA", "grpc+tls://", "--allow-plaintext", "SCRATCHDB_ALLOW_PLAINTEXT", "0.0.0.0" }) |word| try testing.expect(contains(c.stdout.written(), word));
     }
 }
 
@@ -921,18 +935,30 @@ test "serve: usage errors" {
     try expectServeError(&.{ "--memory", "-c", "SELECT 1" }, 2, &.{ "--memory", "usage:" });
     try expectServeError(&.{ "--tls-cert", "c.pem", "-c", "SELECT 1" }, 2, &.{ "--tls-cert", "usage:" });
     try expectServeError(&.{ "--tls-key=k.pem", "-c", "SELECT 1" }, 2, &.{ "--tls-key", "usage:" });
+    try expectServeError(&.{ "--allow-plaintext", "-c", "SELECT 1" }, 2, &.{ "--allow-plaintext", "usage:" });
+    try expectServeError(&.{ "serve", "--memory", "--allow-plaintext=yes" }, 2, &.{ "--allow-plaintext", "no value" });
     try expectServeError(&.{ "serve", "--memory", "now" }, 2, &.{ "now", "usage:" });
     try expectServeError(&.{"serve"}, 2, &.{ "--data-dir", "--memory" });
     // The listener list.
     try expectServeError(&.{ "serve", "--memory", "--listen", "flight=off" }, 2, &.{"at least one"});
     try expectServeError(&.{ "serve", "--memory", "--listen", "pg=5433" }, 2, &.{ "pg", "flight" });
-    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=0,flight=off" }, 2, &.{"flight"});
+    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=0,flight=off" }, 2, &.{ "flight", "off" });
+    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=6000,flight=127.0.0.1:6000" }, 2, &.{ "twice", "flight=127.0.0.1:6000" });
+    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=localhost:6001,flight=6001" }, 2, &.{ "twice", "flight=6001" });
+    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=0,flight=0,flight=0,flight=0,flight=0,flight=0,flight=0,flight=0,flight=0,flight=0,flight=0,flight=0,flight=0,flight=0,flight=0,flight=0,flight=0" }, 2, &.{"16"});
     try expectServeError(&.{ "serve", "--memory", "--listen", "flight=70000" }, 2, &.{"flight=70000"});
     try expectServeError(&.{ "serve", "--memory", "--listen", "flight=abc" }, 2, &.{"flight=abc"});
     try expectServeError(&.{ "serve", "--memory", "--listen", "flight=0," }, 2, &.{});
     try expectServeError(&.{ "serve", "--memory", "--listen", "" }, 2, &.{});
-    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=0.0.0.0:50051" }, 2, &.{"127.0.0.1"});
-    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=localhost:0" }, 2, &.{"127.0.0.1"});
+    // Hosts (server spec, "Listen addresses").
+    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=db.example.com:6000" }, 2, &.{ "db.example.com", "IP address" });
+    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=::1:6000" }, 2, &.{ "flight=::1:6000", "[" });
+    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=[fe80::1%en0]:6000" }, 2, &.{"zone"});
+    // Beyond localhost only with TLS (server spec, "TLS beyond
+    // localhost"): refused before anything is bound.
+    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=0.0.0.0:0" }, 2, &.{ "0.0.0.0:0", "--tls-cert", "--allow-plaintext" });
+    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=0,flight=[::]:6000" }, 2, &.{ "[::]:6000", "--tls-cert", "--allow-plaintext" });
+    try expectServeError(&.{ "serve", "--memory", "--listen", "flight=10.0.0.5:6000" }, 2, &.{ "10.0.0.5:6000", "--allow-plaintext" });
 }
 
 test "serve: --memory with --data-dir, and a fault in the config key listen" {
@@ -986,7 +1012,7 @@ const Remote = struct {
             var d: types.Diagnostic = .{ .arena = arena_state.allocator() };
             try r.db.firstAdmin("pw", &d);
         }
-        r.server = try server.Server.init(testing.allocator, testing.io, &r.db, 0, if (r.pair) |*p| p else null);
+        r.server = try server.Server.init(testing.allocator, testing.io, &r.db, &.{.{ .ip4 = .loopback(0) }}, if (r.pair) |*p| p else null, null);
         r.task = try testing.io.concurrent(server.Server.run, .{&r.server});
         const scheme = if (tls_name != null) "grpc+tls" else "grpc";
         r.uri = try std.fmt.bufPrint(&r.uri_buf, "{s}://127.0.0.1:{d}", .{ scheme, r.server.port });

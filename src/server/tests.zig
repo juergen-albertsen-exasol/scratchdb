@@ -64,7 +64,7 @@ const Fixture = struct {
             var d: @import("../types.zig").Diagnostic = .{ .arena = arena_state.allocator() };
             try f.db.firstAdmin(password, &d);
         }
-        f.server = try Server.init(testing.allocator, testing.io, &f.db, 0, pair);
+        f.server = try Server.init(testing.allocator, testing.io, &f.db, &.{.{ .ip4 = .loopback(0) }}, pair, null);
         f.run = try testing.io.concurrent(Server.run, .{&f.server});
     }
 
@@ -145,7 +145,11 @@ pub const Client = struct {
     /// 65,535 bytes at least), so that a client that stops reading stops
     /// the server's sending soon.
     pub fn connectWindow(c: *Client, port: u16, window: ?u32) !void {
-        const to: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+        return c.connectAt(.{ .ip4 = .loopback(port) }, window);
+    }
+
+    /// To the address `to` (change listen-beyond-localhost).
+    pub fn connectAt(c: *Client, to: std.Io.net.IpAddress, window: ?u32) !void {
         c.* = .{ .stream = try to.connect(testing.io, .{ .mode = .stream }), .arena = .init(testing.allocator) };
         c.reader = c.stream.reader(testing.io, &c.rbuf);
         c.writer = c.stream.writer(testing.io, &c.wbuf);

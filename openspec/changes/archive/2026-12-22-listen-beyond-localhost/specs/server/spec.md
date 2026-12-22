@@ -230,8 +230,9 @@ address. The host of an entry SHALL be one of:
 `0.0.0.0` SHALL accept connections on every IPv4 address of the machine,
 and `[::]` on every IPv6 address, and on IPv4 addresses too where the
 operating system makes such sockets accept both (Linux and macOS do by
-default, so `0.0.0.0` and `[::]` with the same port conflict). An address
-the machine does not have SHALL fail when it is bound.
+default). Whether `0.0.0.0` and `[::]` can share a port, and which of
+them then accepts IPv4 connections, is the operating system's choice. An
+address the machine does not have SHALL fail when it is bound.
 
 These hosts SHALL be refused as a listener list fault (exit code 2, or
 the config file's error for its key `listen`):

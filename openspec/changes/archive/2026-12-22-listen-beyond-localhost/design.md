@@ -93,11 +93,14 @@ hint, in-process tests); `Server.ports()` gives all.
 ### D6. `[::]` is whatever the operating system makes it
 
 Zig 0.17's `IpAddress.ListenOptions` has no `IPV6_V6ONLY`; Linux and
-macOS default to dual-stack sockets, so `[::]` also accepts IPv4 and
-`0.0.0.0` plus `[::]` on one port conflicts (`AddressInUse`, reported as
-any taken port). Setting the option ourselves would mean platform code
-for sockets outside `std.Io`; PostgreSQL sets it so that `*` can bind
-both. Not needed now: `[::]` alone serves both families.
+macOS default to dual-stack sockets, so `[::]` also accepts IPv4.
+Listeners are bound with `reuse_address`, which sets `SO_REUSEPORT` too,
+so on macOS `flight=0.0.0.0:6123,flight=[::]:6123` binds both (found
+while implementing) and the system picks which accepts an IPv4 client;
+on Linux the second bind may fail as a taken port. The spec leaves this
+to the operating system. Setting the option ourselves would mean
+platform code for sockets outside `std.Io`; PostgreSQL sets it so that
+`*` can bind both. Not needed now: `[::]` alone serves both families.
 
 ### D7. Startup lines and the hint
 

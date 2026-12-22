@@ -5,15 +5,17 @@
 //! `sql_info.zig`, `metadata.zig`), parameter values from Arrow
 //! (`params.zig`), bulk ingest's Arrow arrays (`ingest.zig`), the client
 //! of the CLI's client mode (`client.zig`, change cli-client-mode), TLS
-//! (`tls.zig`, change tls-serve), and here the listener, its connections
-//! and shutdown (design D2 and D10).
+//! (`tls.zig`, change tls-serve), and here the listeners, their
+//! connections and shutdown (design D2 and D10; D5 of
+//! listen-beyond-localhost).
 //! Imports `session` and below, and `wire` for the protocols; `cli`
 //! imports it for `serve` and `--connect`.
 //!
-//! `Server.run` accepts on the caller's task; each connection runs on a
-//! task of `connections`, each request on a task of its connection's
-//! `calls`. `stop` (from a signal's watcher, or a test) closes the
-//! listener, sends `GOAWAY` everywhere, gives running calls up to a second,
+//! `Server.start` starts a task of `acceptors` for every listener after
+//! the first; `Server.run` accepts the first's connections on the
+//! caller's task. Each connection runs on a task of `connections`, each
+//! request on a task of its connection's `calls`. `stop` (from a signal's
+//! watcher, or a test) wakes every listener's `accept`, sends `GOAWAY` everywhere, gives running calls up to a second,
 //! then shuts every socket down, which ends the connections' readers.
 //! With TLS, a connection's handshake runs on its own task before HTTP/2
 //! starts (design D2 of tls-serve); a connection is in `open` from its
@@ -45,9 +47,18 @@ pub const Server = struct {
     db: *session.Database,
     registry: sessions.Registry,
     service: flight_sql.Service,
-    listener: Io.net.Server,
-    /// The port the listener is bound to.
+    /// One per address, in the order given; `count` of them bound.
+    listeners: [session.listen.max_entries]Io.net.Server,
+    count: usize,
+    /// The port the first listener is bound to.
     port: u16,
+    /// The accept loops of the listeners after the first.
+    acceptors: Io.Group = .init,
+    /// Whether `start` ran.
+    started: bool = false,
+    /// Set by `run` (or `stop`): the loops `start` made begin accepting,
+    /// so that no connection is accepted before `serve` announces them.
+    go: Io.Event = .unset,
     connections: Io.Group = .init,
     lock: Io.Mutex = .init,
     open: std.ArrayList(*Connection) = .empty,
@@ -62,40 +73,83 @@ pub const Server = struct {
     /// users-and-sign-in).
     pub const InitError = BindError || error{ OutOfMemory, NoSecureRandom };
 
-    /// Binds 127.0.0.1:`port` (0: a free port), speaking TLS with
-    /// `tls_pair` when it is given (the caller keeps it until `deinit`).
-    /// The server must not move once `run` starts (`service` points to
-    /// `registry`). Clients sign in as users of `db` (change
-    /// users-and-sign-in).
-    pub fn init(gpa: Allocator, io: Io, db: *session.Database, port: u16, tls_pair: ?*tls.Pair) InitError!Server {
+    /// Binds every address of `addresses` (1 to `listen.max_entries`; port
+    /// 0: a free port) in order, speaking TLS with `tls_pair` when it is
+    /// given (the caller keeps it until `deinit`). When one cannot be
+    /// bound, those bound before it are closed and `failed` (if given) is
+    /// set to its index. The server must not move once `start` or `run`
+    /// ran (`service` points to `registry`, tasks to the server). Clients
+    /// sign in as users of `db` (change users-and-sign-in).
+    pub fn init(gpa: Allocator, io: Io, db: *session.Database, addresses: []const Io.net.IpAddress, tls_pair: ?*tls.Pair, failed: ?*usize) InitError!Server {
+        std.debug.assert(addresses.len >= 1 and addresses.len <= session.listen.max_entries);
         var registry = try sessions.Registry.init(gpa, io, db);
         errdefer registry.deinit();
-        const address: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
-        const listener = try address.listen(io, .{ .reuse_address = true });
+        var listeners: [session.listen.max_entries]Io.net.Server = undefined;
+        var count: usize = 0;
+        errdefer for (listeners[0..count]) |*l| l.deinit(io);
+        for (addresses, 0..) |a, i| {
+            listeners[i] = a.listen(io, .{ .reuse_address = true }) catch |err| {
+                if (failed) |f| f.* = i;
+                return err;
+            };
+            count += 1;
+        }
         return .{
             .gpa = gpa,
             .io = io,
             .db = db,
             .registry = registry,
             .service = undefined,
-            .listener = listener,
-            .port = listener.socket.address.getPort(),
+            .listeners = listeners,
+            .count = count,
+            .port = listeners[0].socket.address.getPort(),
             .tls_pair = tls_pair,
         };
     }
 
+    /// The address listener `i` is bound to, with its port.
+    pub fn address(s: *const Server, i: usize) Io.net.IpAddress {
+        return s.listeners[i].socket.address;
+    }
+
     /// Ends every session; after `run` returned.
     pub fn deinit(s: *Server) void {
-        s.listener.deinit(s.io);
+        for (s.listeners[0..s.count]) |*l| l.deinit(s.io);
         s.registry.deinit();
         s.open.deinit(s.gpa);
     }
 
-    /// Accepts until `stop`, then waits for every connection to end.
-    pub fn run(s: *Server) void {
+    /// Makes a task for every listener after the first, which accepts once
+    /// `run` begins (design D5 of listen-beyond-localhost); `serve` calls
+    /// it before announcing them, so a listener without a task is a failed
+    /// start, not a silent one.
+    pub fn start(s: *Server) Io.ConcurrentError!void {
+        std.debug.assert(!s.started);
         s.service = .{ .gpa = s.gpa, .io = s.io, .registry = &s.registry };
+        s.started = true;
+        for (1..s.count) |i| s.acceptors.concurrent(s.io, acceptLoop, .{ s, i }) catch |err| {
+            s.stop();
+            s.acceptors.await(s.io) catch {};
+            return err;
+        };
+    }
+
+    /// Accepts on the first listener (`start` first, if not done) until
+    /// `stop`, then waits for every listener's loop and every connection
+    /// to end.
+    pub fn run(s: *Server) void {
+        if (!s.started) s.start() catch {};
+        s.go.set(s.io);
+        s.acceptLoop(0);
+        s.acceptors.await(s.io) catch {};
+        s.connections.await(s.io) catch {};
+    }
+
+    fn acceptLoop(s: *Server, i: usize) void {
+        if (i > 0) s.go.waitUncancelable(s.io);
+        const listener = &s.listeners[i];
         while (true) {
-            const stream = s.listener.accept(s.io) catch |err| {
+            const stream = listener.accept(s.io) catch |err| {
                 if (s.isStopping()) break;
                 switch (err) {
                     // Too many connections or a client that left: go on.
@@ -107,12 +161,16 @@ pub const Server = struct {
                 stream.close(s.io);
                 break;
             }
-            s.connections.concurrent(s.io, serveConnection, .{ s, stream }) catch {
+            // Loops of several listeners spawn into one group: one at a
+            // time.
+            s.lock.lockUncancelable(s.io);
+            const spawned = s.connections.concurrent(s.io, serveConnection, .{ s, stream });
+            s.lock.unlock(s.io);
+            spawned catch {
                 // No task for it: refuse the connection.
                 stream.close(s.io);
             };
         }
-        s.connections.await(s.io) catch {};
     }
 
     fn isStopping(s: *Server) bool {
@@ -130,14 +188,18 @@ pub const Server = struct {
         }
         s.stopping = true;
         s.lock.unlock(s.io);
-        // Wakes a blocked `accept` by connecting to it (`shutdown` of a
-        // listening socket does not on macOS); `run` sees `stopping`.
-        const self: Io.net.IpAddress = .{ .ip4 = .loopback(s.port) };
-        if (self.connect(s.io, .{ .mode = .stream })) |wake| wake.close(s.io) else |_| {}
+        s.go.set(s.io);
+        // Wakes every blocked `accept` by connecting to it (`shutdown` of a
+        // listening socket does not on macOS), a wildcard through its
+        // loopback address; each loop sees `stopping`.
+        for (0..s.count) |i| {
+            const self = session.listen.reachable(s.address(i));
+            if (self.connect(s.io, .{ .mode = .stream })) |wake| wake.close(s.io) else |_| {}
+        }
         s.forEach(goAway);
         // Up to a second for the calls that run.
-        const start = Io.Clock.awake.now(s.io).nanoseconds;
-        while (s.callsRunning() and Io.Clock.awake.now(s.io).nanoseconds - start < grace_ns) {
+        const began = Io.Clock.awake.now(s.io).nanoseconds;
+        while (s.callsRunning() and Io.Clock.awake.now(s.io).nanoseconds - began < grace_ns) {
             Io.sleep(s.io, .fromMilliseconds(10), .awake) catch break;
         }
         s.forEach(shutdownSocket);

@@ -27,6 +27,7 @@ pub const Scope = enum {
 };
 
 pub const Setting = enum {
+    allow_plaintext,
     checkpoint_threshold,
     config_file,
     data_dir,
@@ -43,12 +44,13 @@ pub const Setting = enum {
     tls_key,
 
     /// Every setting, ordered by name ignoring case (`SHOW ALL`).
-    pub const all = [_]Setting{ .checkpoint_threshold, .config_file, .data_dir, .file_read_directories, .file_write_directories, .flight_port, .listen, .max_temp_directory_size, .memory_limit, .temp_directory, .threads, .time_zone, .tls_cert, .tls_key };
+    pub const all = [_]Setting{ .allow_plaintext, .checkpoint_threshold, .config_file, .data_dir, .file_read_directories, .file_write_directories, .flight_port, .listen, .max_temp_directory_size, .memory_limit, .temp_directory, .threads, .time_zone, .tls_cert, .tls_key };
 
     /// The name `SHOW` and messages use.
     pub fn name(s: Setting) []const u8 {
         return switch (s) {
             .time_zone => "TimeZone",
+            .allow_plaintext => "allow_plaintext",
             .data_dir => "data_dir",
             .config_file => "config_file",
             .file_read_directories => "file_read_directories",
@@ -82,6 +84,7 @@ pub const Setting = enum {
         return switch (s) {
             .checkpoint_threshold, .memory_limit, .threads, .flight_port => .bigint,
             .file_read_directories, .file_write_directories => .list,
+            .allow_plaintext => .boolean,
             .time_zone, .data_dir, .config_file, .listen, .max_temp_directory_size, .temp_directory, .tls_cert, .tls_key => .text,
         };
     }
@@ -89,7 +92,7 @@ pub const Setting = enum {
     pub fn scope(s: Setting) Scope {
         return switch (s) {
             .time_zone, .threads => .session,
-            .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key => .bootstrap,
+            .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .allow_plaintext => .bootstrap,
             .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size, .file_read_directories, .file_write_directories => .global,
         };
     }
@@ -101,8 +104,9 @@ pub const Setting = enum {
             .config_file => "The config file read when the database was opened, or NULL (--config)",
             .file_read_directories => "The directories users who are not admins may read files from (FROM '<file>', read_parquet)",
             .file_write_directories => "The directories users who are not admins may write files into (COPY TO)",
-            .flight_port => "The port the Arrow Flight SQL listener of scratchdb serve is bound to, or NULL without a server (--listen)",
-            .listen => "The listeners of scratchdb serve, one entry per protocol, or NULL without a server (--listen)",
+            .flight_port => "The port the first Arrow Flight SQL listener of scratchdb serve is bound to, or NULL without a server (--listen)",
+            .listen => "The listeners of scratchdb serve, one entry per listener with its address and port, or NULL without a server (--listen)",
+            .allow_plaintext => "Whether scratchdb serve may listen beyond localhost without TLS, or NULL without a server (--allow-plaintext)",
             .checkpoint_threshold => "The size of the write-ahead log at which a commit is followed by a checkpoint",
             .memory_limit => "The most memory the database holds for tables, statements and results",
             .temp_directory => "The directory of temporary files, written when a query spills; '' turns spilling off",
@@ -121,6 +125,7 @@ pub const Setting = enum {
             .flight_port, .listen => "--listen",
             .tls_cert => "--tls-cert",
             .tls_key => "--tls-key",
+            .allow_plaintext => "--allow-plaintext",
             else => "",
         };
     }
@@ -140,9 +145,10 @@ pub fn findOrFail(text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!Se
 }
 
 /// A value of a setting that can be set.
-/// The type of a setting's `current_setting`: `VARCHAR`, `BIGINT` or
-/// `VARCHAR[]` (design D1 of typed-current-setting).
-pub const SqlKind = enum { text, bigint, list };
+/// The type of a setting's `current_setting`: `VARCHAR`, `BIGINT`,
+/// `VARCHAR[]` (design D1 of typed-current-setting) or `BOOLEAN` (design
+/// D8 of listen-beyond-localhost).
+pub const SqlKind = enum { text, bigint, list, boolean };
 
 /// A setting's value as `current_setting` returns it (design D2 of
 /// typed-current-setting); null is SQL NULL.
@@ -152,6 +158,7 @@ pub const Typed = union(SqlKind) {
     bigint: ?i64,
     /// The paths in order; never NULL.
     list: []const []const u8,
+    boolean: ?bool,
 };
 
 pub const Value = union(enum) {
@@ -211,7 +218,7 @@ pub const Globals = struct {
             .threads => g.threads = if (v) |x| x.threads else null,
             .file_read_directories => g.file_read_directories = if (v) |x| x.paths else null,
             .file_write_directories => g.file_write_directories = if (v) |x| x.paths else null,
-            .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key => {},
+            .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .allow_plaintext => {},
         }
     }
 
@@ -225,7 +232,7 @@ pub const Globals = struct {
             .threads => g.threads != null,
             .file_read_directories => g.file_read_directories != null,
             .file_write_directories => g.file_write_directories != null,
-            .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key => false,
+            .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .allow_plaintext => false,
         };
     }
 };
@@ -308,6 +315,10 @@ pub const Serving = struct {
     tls_cert_source: Source = .default,
     tls_key: ?[]const u8 = null,
     tls_key_source: Source = .default,
+    /// Whether plaintext beyond localhost was allowed, and where that
+    /// came from (design D1 of listen-beyond-localhost).
+    allow_plaintext: bool = false,
+    allow_plaintext_source: Source = .default,
 };
 
 /// Everything a setting's value depends on, for one session.
@@ -378,6 +389,7 @@ pub const View = struct {
             .listen => if (v.serving) |sv| try a.dupe(u8, sv.listen) else null,
             .tls_cert => if (v.serving) |sv| (if (sv.tls_cert) |p| try a.dupe(u8, p) else null) else null,
             .tls_key => if (v.serving) |sv| (if (sv.tls_key) |p| try a.dupe(u8, p) else null) else null,
+            .allow_plaintext => if (v.serving) |sv| try a.dupe(u8, if (sv.allow_plaintext) "true" else "false") else null,
             .checkpoint_threshold => try formatSize(a, v.checkpointThreshold()),
             .memory_limit => try formatSize(a, v.memoryLimit()),
             .temp_directory => try a.dupe(u8, try v.tempDirectory(a)),
@@ -408,6 +420,10 @@ pub const View = struct {
                 .flight_port => if (v.serving) |sv| (if (sv.flight_port) |port| port else null) else null,
                 else => null,
             } },
+            .boolean => .{ .boolean = switch (s) {
+                .allow_plaintext => if (v.serving) |sv| sv.allow_plaintext else null,
+                else => null,
+            } },
         };
     }
 
@@ -424,6 +440,7 @@ pub const View = struct {
             .flight_port, .listen => if (v.serving) |sv| sv.source else .default,
             .tls_cert => if (v.serving) |sv| (if (sv.tls_cert != null) sv.tls_cert_source else .default) else .default,
             .tls_key => if (v.serving) |sv| (if (sv.tls_key != null) sv.tls_key_source else .default) else .default,
+            .allow_plaintext => if (v.serving) |sv| sv.allow_plaintext_source else .default,
             .time_zone => if (v.own.time_zone != null) .set else v.globalSource(s),
             .threads => if (v.own.threads != null) .set else v.globalSource(s),
             .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size, .file_read_directories, .file_write_directories => v.globalSource(s),
@@ -479,7 +496,7 @@ pub fn set(a: std.mem.Allocator, p: Parsing, own: *Settings, statement: ast.Set,
     switch (s) {
         .time_zone => own.time_zone = if (v) |x| x.zone else null,
         .threads => own.threads = if (v) |x| x.threads else null,
-        .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size, .file_read_directories, .file_write_directories => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
+        .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .allow_plaintext, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size, .file_read_directories, .file_write_directories => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
 }
@@ -496,7 +513,7 @@ pub fn reset(own: *Settings, statement: ast.SettingName, d: *Diagnostic) error{ 
     switch (s) {
         .time_zone => own.time_zone = null,
         .threads => own.threads = null,
-        .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size, .file_read_directories, .file_write_directories => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
+        .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .allow_plaintext, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size, .file_read_directories, .file_write_directories => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
 }
@@ -598,7 +615,7 @@ pub fn parseText(p: Parsing, s: Setting, text: []const u8, d: *Diagnostic) error
         .max_temp_directory_size => .{ .cap = try parseTempCap(text, d) },
         .threads => .{ .threads = try parseThreads(text, d) },
         .file_read_directories, .file_write_directories => .{ .paths = try readListText(s, text, d) },
-        .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key => readOnly(s, d),
+        .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .allow_plaintext => readOnly(s, d),
     };
 }
 

@@ -28,7 +28,11 @@ const Proc = struct {
     /// Everything read from stderr (the startup lines, or all of it when
     /// the process ended first).
     stderr: std.ArrayList(u8) = .empty,
+    /// The port of the first `listening on` line, whatever its address.
     port: u16 = 0,
+    /// The ports of every `listening on` line, in order.
+    ports: [16]u16 = undefined,
+    listeners: usize = 0,
     /// The generated password the hint shows, if any.
     password: ?[]const u8 = null,
 
@@ -47,9 +51,13 @@ const Proc = struct {
         while (true) {
             const line = p.reader.interface.takeDelimiterInclusive('\n') catch break;
             try p.stderr.appendSlice(gpa, line);
-            if (std.mem.indexOf(u8, line, "listening on 127.0.0.1:")) |at| {
-                const rest = line[at + "listening on 127.0.0.1:".len ..];
-                p.port = try std.fmt.parseInt(u16, rest[0..std.mem.indexOfScalar(u8, rest, ' ').?], 10);
+            if (std.mem.indexOf(u8, line, "listening on ")) |at| {
+                const rest = line[at + "listening on ".len ..];
+                const address = rest[0..std.mem.indexOfScalar(u8, rest, ' ').?];
+                const port = try std.fmt.parseInt(u16, address[std.mem.lastIndexOfScalar(u8, address, ':').? + 1 ..], 10);
+                if (p.listeners == 0) p.port = port;
+                p.ports[p.listeners] = port;
+                p.listeners += 1;
             }
             if (std.mem.indexOf(u8, line, "(user scratchdb, password ")) |at| {
                 const rest = line[at + "(user scratchdb, password ".len ..];
@@ -103,7 +111,10 @@ const Client = struct {
     bearer: []const u8 = "",
 
     fn connect(c: *Client, port: u16) !void {
-        const to: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+        return c.connectAt(.{ .ip4 = .loopback(port) });
+    }
+
+    fn connectAt(c: *Client, to: Io.net.IpAddress) !void {
         c.* = .{ .stream = try to.connect(io, .{ .mode = .stream }), .arena = .init(gpa) };
         c.reader = c.stream.reader(io, &c.rbuf);
         c.writer = c.stream.writer(io, &c.wbuf);
@@ -170,8 +181,12 @@ fn needDefaultPort() !void {
 }
 
 fn queryOnce(port: u16, password: []const u8, text: []const u8) ![]const u8 {
+    return queryAt(.{ .ip4 = .loopback(port) }, password, text);
+}
+
+fn queryAt(to: Io.net.IpAddress, password: []const u8, text: []const u8) ![]const u8 {
     var c: Client = undefined;
-    try c.connect(port);
+    try c.connectAt(to);
     defer c.close();
     try testing.expectEqual(grpc.Status.ok, try c.handshake(password));
     return gpa.dupe(u8, try c.single(text));
@@ -398,4 +413,71 @@ test "TLS: a missing key file stops the start" {
     try p.expectStderr("Error [io]:");
     try p.expectStderr("/nonexistent/none.key");
     try testing.expect(std.mem.indexOf(u8, p.stderr.items, "listening on") == null);
+}
+
+// Listening beyond localhost (server spec, "Listener selection", "Listen
+// addresses", "TLS beyond localhost"; change listen-beyond-localhost):
+// wildcards are reached through loopback, so no traffic from other
+// machines is needed.
+
+test "Several listeners: a client on each, then a stop" {
+    var p: Proc = undefined;
+    try p.start(&.{ "serve", "--memory", "--listen", "flight=0,flight=[::1]:0" }, &.{pw});
+    defer p.deinit();
+    try testing.expectEqual(@as(usize, 2), p.listeners);
+    const one = try queryAt(.{ .ip4 = .loopback(p.ports[0]) }, "pw", "SELECT 1 AS a");
+    defer gpa.free(one);
+    try testing.expectEqualStrings("1", one);
+    const two = try queryAt(.{ .ip6 = .loopback(p.ports[1]) }, "pw", "SELECT current_setting('listen')");
+    defer gpa.free(two);
+    try testing.expectEqualStrings("flight=127.0.0.1:0,flight=[::1]:0", two);
+    try expectExit(try p.signal(.TERM), 0);
+}
+
+test "Every address of the machine: refused without TLS, served with --allow-plaintext or TLS" {
+    {
+        var p: Proc = undefined;
+        try p.start(&.{ "serve", "--memory", "--listen", "flight=0.0.0.0:0" }, &.{pw});
+        defer p.deinit();
+        try expectExit(try p.wait(), 2);
+        try p.expectStderr("--allow-plaintext");
+        try testing.expect(std.mem.indexOf(u8, p.stderr.items, "listening on") == null);
+    }
+    {
+        var p: Proc = undefined;
+        try p.start(&.{ "serve", "--memory", "--listen", "flight=0.0.0.0:0", "--allow-plaintext" }, &.{pw});
+        defer p.deinit();
+        try p.expectStderr("warning:");
+        try p.expectStderr("listening on 0.0.0.0:");
+        const one = try queryOnce(p.port, "pw", "SELECT current_setting('allow_plaintext')");
+        defer gpa.free(one);
+        try testing.expectEqualStrings("true", one);
+        try expectExit(try p.signal(.TERM), 0);
+    }
+    {
+        var p: Proc = undefined;
+        try p.start(&.{ "serve", "--memory", "--listen", "flight=[::]:0", "--allow-plaintext" }, &.{pw});
+        defer p.deinit();
+        try p.expectStderr("listening on [::]:");
+        const one = try queryAt(.{ .ip6 = .loopback(p.port) }, "pw", "SELECT 1 AS a");
+        defer gpa.free(one);
+        try testing.expectEqualStrings("1", one);
+        try expectExit(try p.signal(.TERM), 0);
+    }
+    {
+        var p: Proc = undefined;
+        try p.start(&.{ "serve", "--memory", "--listen", "flight=0.0.0.0:0", "--tls-cert", "testdata/tls/server-ec.pem", "--tls-key", "testdata/tls/server-ec.key" }, &.{pw});
+        defer p.deinit();
+        try p.expectStderr("listening on 0.0.0.0:");
+        try p.expectStderr("(Arrow Flight SQL over TLS)");
+        try testing.expect(std.mem.indexOf(u8, p.stderr.items, "warning:") == null);
+        var buf: [64]u8 = undefined;
+        const uri = try std.fmt.bufPrint(&buf, "grpc+tls://localhost:{d}", .{p.port});
+        const r = try std.process.run(gpa, io, .{ .argv = &.{ options.binary, "--connect", uri, "--tls-ca", "testdata/tls/ca.pem", "--password", "pw", "-c", "SELECT 1 AS a", "--format", "csv" } });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try expectExit(r.term, 0);
+        try testing.expectEqualStrings("a\n1\n", r.stdout);
+        try expectExit(try p.signal(.TERM), 0);
+    }
 }

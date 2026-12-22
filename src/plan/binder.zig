@@ -161,6 +161,8 @@ pub const Env = struct {
         bigint: ?i64,
         /// A `VARCHAR[]`, never NULL.
         list: []const []const u8,
+        /// A `BOOLEAN` (design D8 of listen-beyond-localhost).
+        boolean: ?bool,
     };
 
     /// The zone context of conversions.
@@ -6517,7 +6519,7 @@ const Binder = struct {
 
     /// `current_setting(name)`: the setting's value now, as a constant of
     /// the setting's type (design D3 of typed-current-setting): `VARCHAR`,
-    /// `BIGINT`, or a `VARCHAR[]` built from its paths.
+    /// `BIGINT`, `BOOLEAN`, or a `VARCHAR[]` built from its paths.
     fn currentSetting(b: *Binder, name_in: *const bound.Expr, span: ast.Span) Error!*const bound.Expr {
         const name = if (name_in.kind == .constant and name_in.kind.constant == .varchar)
             name_in.kind.constant.varchar
@@ -6527,6 +6529,7 @@ const Binder = struct {
         return switch (try access.value(access.ctx, b.arena, name, b.d)) {
             .varchar => |v| b.constant(.varchar, if (v) |text| .{ .varchar = text } else .null, span),
             .bigint => |v| b.constant(.bigint, if (v) |n| .{ .int = n } else .null, span),
+            .boolean => |v| b.constant(.boolean, if (v) |x| .{ .boolean = x } else .null, span),
             .list => |paths| {
                 // `list_value()` without arguments is `NULL[]`: the empty
                 // list is a cast of its text.

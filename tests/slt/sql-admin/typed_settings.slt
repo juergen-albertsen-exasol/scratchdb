@@ -114,3 +114,9 @@ VARCHAR
 
 statement ok
 RESET GLOBAL memory_limit
+
+# Scenario: A boolean setting
+query T?
+SELECT typeof(current_setting('allow_plaintext')) AS t, current_setting('allow_plaintext') IS NULL AS n
+----
+BOOLEAN true

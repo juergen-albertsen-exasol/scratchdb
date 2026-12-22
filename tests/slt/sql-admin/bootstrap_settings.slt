@@ -1,6 +1,7 @@
 # spec: openspec/specs/sql-admin/spec.md — Bootstrap settings
-# ("Ports of the running server" and "The default port" need a server:
-# tests in src/server/tests.zig)
+# ("Ports of the running server", "The default port", "Several listeners
+# and plaintext" and "Plaintext not allowed" need a server: tests in
+# src/cli/serve.zig)
 
 # Scenario: No listener
 query TT
@@ -23,6 +24,16 @@ SHOW tls_key
 ----
 tls_key NULL
 
+query TT
+SHOW allow_plaintext
+----
+allow_plaintext NULL
+
+query ?
+SELECT current_setting('allow_plaintext') IS NULL AS b
+----
+true
+
 query ?
 SELECT current_setting('flight_port') IS NULL AS a
 ----
@@ -35,8 +46,9 @@ true
 
 # Scenario: Listed in SHOW ALL
 query T
-SELECT name FROM information_schema.settings WHERE name IN ('flight_port', 'listen', 'tls_cert', 'tls_key') ORDER BY name
+SELECT name FROM information_schema.settings WHERE name IN ('allow_plaintext', 'flight_port', 'listen', 'tls_cert', 'tls_key') ORDER BY name
 ----
+allow_plaintext
 flight_port
 listen
 tls_cert
@@ -64,6 +76,12 @@ SET tls_cert = 'c.pem'
 statement error Error \[binding\]: .*tls_key.*read-only.*--tls-key
 RESET GLOBAL tls_key
 
+statement error Error \[binding\]: .*allow_plaintext.*read-only.*--allow-plaintext
+SET GLOBAL allow_plaintext = 'true'
+
+statement error Error \[binding\]: .*allow_plaintext.*read-only.*--allow-plaintext
+SET allow_plaintext = 'false'
+
 query TT
 SHOW flight_port
 ----
@@ -78,3 +96,8 @@ query TT
 SHOW tls_cert
 ----
 tls_cert NULL
+
+query TT
+SHOW allow_plaintext
+----
+allow_plaintext NULL

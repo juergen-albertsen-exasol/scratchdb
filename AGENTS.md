@@ -2126,12 +2126,25 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `serve`, opens the database as the CLI does (`--memory` or a data
    directory is required), takes the listener list (`--listen`, else
    `SCRATCHDB_LISTEN`, else the config key `listen`; `session/listen.zig`
-   parses all three) and the password, binds through `server.Server.init`
-   (127.0.0.1 only), sets `Database.serving` (read by the settings
-   `listen` and `flight_port`, and by `LOAD`, refused while serving),
-   installs the SIGINT/SIGTERM handlers (they set an atomic flag that a
-   watcher task polls) and writes the two startup lines. `Server.run`
-   accepts on the caller's task; each connection runs `http2.Connection`
+   parses all three into up to 16 `Entry`s, each a protocol and an
+   `IpAddress`; change `listen-beyond-localhost`) and the password,
+   refuses a listener that is not loopback (`listen.isLocal`) without a
+   certificate unless plaintext is allowed (`--allow-plaintext`,
+   `SCRATCHDB_ALLOW_PLAINTEXT`, the config key `allow_plaintext`), binds
+   every entry through `server.Server.init` (one `Io.net.Server` each, in
+   order; on a failure the earlier ones are closed and `failed` names
+   the address), calls `Server.start` (a task of `acceptors` per listener
+   after the first, waiting on the `go` event until `run`), sets
+   `Database.serving` (read by the settings `listen`, `flight_port`, the
+   first listener's port, and `allow_plaintext`, and by `LOAD`, refused
+   while serving), installs the SIGINT/SIGTERM handlers (they set an
+   atomic flag that a watcher task polls) and writes a warning per
+   plaintext listener beyond localhost, a `listening on` line per
+   listener and the hint (the first listener, a wildcard as loopback:
+   `listen.reachable`). `Server.run` sets `go` and accepts the first
+   listener's connections on the caller's task, each other listener on
+   its acceptor task (spawning into `connections` under `Server.lock`);
+   each connection runs `http2.Connection`
    on a task of its own (its reader on that task, frames written under
    `write_lock`), and each complete request (`END_STREAM`) goes to a call
    task: `flight_sql.Service.handle`. A call checks the gRPC request,
@@ -2151,7 +2164,8 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    too long for Arrow (`checkIntervals`) first; a failed send returns,
    and `Query.deinit` cancels the query. Failures become a
    status by category (`flight_sql.statusOf`) with the CLI's text.
-   `Server.stop` wakes `accept` by connecting to its own port, sends
+   `Server.stop` wakes every listener's `accept` by connecting to it (a
+   wildcard through `listen.reachable`), sends
    `GOAWAY`, waits up to a second for running calls, then shuts the
    sockets down. With TLS (change `tls-serve`): `cli/serve.zig` takes
    `--tls-cert`/`--tls-key` (else `SCRATCHDB_TLS_CERT`/`_KEY`, else the
@@ -2422,6 +2436,12 @@ Pitfalls:
   client that connects in between gets a connection that nobody accepts,
   and the client (which has no timeout) waits forever. A test of "no
   server" frees the server first.
+- **`reuse_address` is also `SO_REUSEPORT`:** `IpAddress.listen` with
+  `.reuse_address = true` sets both on POSIX, so two of our own
+  listeners may bind one port (on macOS `0.0.0.0:p` and `[::]:p` both
+  succeed); a port taken by another process still fails. `listen.parse`
+  refuses an entry repeated with the same address and port for that
+  reason.
 - **`createDirPath` and symbolic links:** `std.Io.Dir.createDirPath`
   checks an existing part of the path without following symbolic links,
   so it fails with `NotDir` for `/tmp` on macOS (a link to

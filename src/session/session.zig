@@ -90,6 +90,8 @@ pub const Database = struct {
     /// tls-serve).
     config_tls_cert: ?[]const u8 = null,
     config_tls_key: ?[]const u8 = null,
+    /// The config file's `allow_plaintext` (change listen-beyond-localhost).
+    config_allow_plaintext: ?bool = null,
     /// Set by `scratchdb serve` once it listens (design D10 of
     /// flight-sql-server); its `listen` text is owned. Read by the
     /// settings `flight_port` and `listen`, and `LOAD` refuses to run.
@@ -465,6 +467,7 @@ pub const Database = struct {
         db.config_listen = loaded.listen;
         db.config_tls_cert = if (loaded.tls_cert) |p| try gpa.dupe(u8, p) else null;
         db.config_tls_key = if (loaded.tls_key) |p| try gpa.dupe(u8, p) else null;
+        db.config_allow_plaintext = loaded.allow_plaintext;
         db.config_path = owned_path;
         db.config_source = origin.source();
         var values = loaded.values;
@@ -487,14 +490,21 @@ pub const Database = struct {
         key_source: settings.Source,
     };
 
+    /// Whether plaintext beyond localhost was allowed, and by what
+    /// (change listen-beyond-localhost).
+    pub const Plaintext = struct {
+        allowed: bool = false,
+        source: settings.Source = .default,
+    };
+
     /// Marks the database as held by `scratchdb serve`, listening as `l`
-    /// with the Flight SQL listener bound to `flight_port` (design D10 of
-    /// flight-sql-server), speaking TLS with `tls` when given.
-    pub fn startServing(db: *Database, l: listen.Listen, source: settings.Source, flight_port: ?u16, tls: ?ServingTls) error{OutOfMemory}!void {
+    /// with the first Flight SQL listener bound to `flight_port` (design
+    /// D10 of flight-sql-server), speaking TLS with `tls` when given.
+    pub fn startServing(db: *Database, l: listen.Listen, source: settings.Source, flight_port: ?u16, tls: ?ServingTls, plaintext: Plaintext) error{OutOfMemory}!void {
         const gpa = db.allocator();
         const text = try listen.normal(gpa, l);
         errdefer gpa.free(text);
-        var next: settings.Serving = .{ .listen = text, .flight_port = flight_port, .source = source };
+        var next: settings.Serving = .{ .listen = text, .flight_port = flight_port, .source = source, .allow_plaintext = plaintext.allowed, .allow_plaintext_source = plaintext.source };
         if (tls) |t| {
             next.tls_cert = try gpa.dupe(u8, t.cert);
             errdefer gpa.free(next.tls_cert.?);
@@ -2820,6 +2830,7 @@ fn settingValue(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, d: *typ
         .text => |v| .{ .varchar = v },
         .bigint => |v| .{ .bigint = v },
         .list => |v| .{ .list = v },
+        .boolean => |v| .{ .boolean = v },
     };
 }
 
@@ -4653,22 +4664,29 @@ test "The listener list of the config file, and a database that serves" {
     {
         var db = Database.init(testing.allocator, testing.io, .{});
         defer db.deinit();
-        try loadConfigOk(&db, try c.write("l.toml", "listen = \"flight=0\"\n"), .command_line);
-        try testing.expectEqual(@as(?u16, 0), db.config_listen.?.flight);
+        try loadConfigOk(&db, try c.write("l.toml", "listen = \"flight=0,flight=0.0.0.0:7\"\nallow_plaintext = true\n"), .command_line);
+        const entries = db.config_listen.?.entries();
+        try testing.expectEqual(@as(usize, 2), entries.len);
+        try testing.expectEqual(@as(u16, 0), entries[0].address.getPort());
+        try testing.expectEqual(@as(?bool, true), db.config_allow_plaintext);
         // Serving: the bootstrap settings show it, and LOAD is refused
         // before the file is touched (server spec, "Extensions are not
         // loaded by the server").
-        try db.startServing(db.config_listen.?, .config_file, 41234, null);
+        try db.startServing(db.config_listen.?, .config_file, 41234, null, .{ .allowed = true, .source = .config_file });
         var s = db.session();
         defer s.deinit();
         try expectText(&s, "SELECT current_setting('flight_port')", "41234");
-        try expectText(&s, "SELECT current_setting('listen')", "flight=127.0.0.1:0");
+        try expectText(&s, "SELECT current_setting('listen')", "flight=127.0.0.1:0,flight=0.0.0.0:7");
+        try expectText(&s, "SELECT current_setting('allow_plaintext')", "true");
+        try expectText(&s, "SELECT typeof(current_setting('allow_plaintext'))", "BOOLEAN");
+        try expectText(&s, "SELECT source FROM information_schema.settings WHERE name = 'allow_plaintext'", "config file");
         try expectText(&s, "SELECT source FROM information_schema.settings WHERE name = 'listen'", "config file");
         try expectFailure(&s, "LOAD '/does/not/exist.sdbx'", .binding, "LOAD is not allowed on the server");
         try expectText(&s, "SELECT 1", "1");
     }
     try c.expectFailure("listen = \"pg=5433\"\n", .binding, &.{ "v.toml:1:", "pg" }, "the only protocol is flight");
-    try c.expectFailure("\nlisten = \"flight=0.0.0.0:1\"\n", .binding, &.{ "v.toml:2:", "127.0.0.1" }, null);
+    try c.expectFailure("\nlisten = \"flight=db.example.com:1\"\n", .binding, &.{ "v.toml:2:", "db.example.com", "IP address" }, null);
+    try c.expectFailure("allow_plaintext = \"yes\"\n", .binding, &.{ "v.toml:1:", "allow_plaintext" }, null);
     try c.expectFailure("listen = 5\n", .binding, &.{ "v.toml:1:", "listen takes a string" }, null);
     try c.expectFailure("flight_port = \"6000\"\n", .binding, &.{ "v.toml:1:", "flight_port cannot be set" }, null);
 }

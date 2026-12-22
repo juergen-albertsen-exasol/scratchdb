@@ -775,6 +775,7 @@ $ scratchdb --config /srv/scratchdb.toml -c "SHOW ALL"
 +-------------------------+-----------------------------+--------------+
 | name                    | value                       | source       |
 +-------------------------+-----------------------------+--------------+
+| allow_plaintext         | NULL                        | default      |
 | checkpoint_threshold    | 64.0 MiB                    | config file  |
 | config_file             | /srv/scratchdb.toml         | command line |
 | data_dir                | /srv/sales-db               | config file  |
@@ -907,9 +908,10 @@ scratchdb -c "LOAD 'hello.sdbx'; SELECT longest(s) FROM (VALUES ('a'), ('ccc'), 
 Arrow Flight SQL until Ctrl-C or SIGTERM, which close it as the CLI does
 at its end. It needs `--data-dir` (or `SCRATCHDB_DATA_DIR`, or
 `data_dir` in the config file) or `--memory`, so a server never loses
-its data silently. It listens on 127.0.0.1 only, on port 50051 unless
+its data silently. It listens on 127.0.0.1, port 50051, unless
 `--listen` says otherwise (`flight=0` picks a free port; also
-`SCRATCHDB_LISTEN` or `listen` in the config file). Clients sign in as
+`SCRATCHDB_LISTEN` or `listen` in the config file; other addresses under
+"Beyond localhost" below). Clients sign in as
 one of the database's users. On a database without users (a new data
 directory, or `--memory`) `serve` creates the user `scratchdb` with the
 password of `SCRATCHDB_PASSWORD`, or with one generated and printed:
@@ -1045,6 +1047,42 @@ Other clients need the same authority: ADBC takes its PEM text as
 certificates (`ca.pem` and `server-ec.pem` with `server-ec.key`, for
 `localhost` and `127.0.0.1`); they are public, so never use them for
 anything but tests.
+
+**Beyond localhost.** `--listen` takes a comma-separated list of
+listeners, each an IP address and a port: `flight=0.0.0.0:50051` (every
+IPv4 address of the machine), `flight=[::]:50051` (every IPv6 address,
+and IPv4 too where the system allows), `flight=10.0.0.5:50051`,
+`flight=[fd00::5]:6000`, `flight=localhost:6000`; a host without a port
+takes 50051. Host names other than `localhost` are not accepted. An
+address that is not a loopback address (`127.x.x.x`, `::1`) needs TLS,
+since Flight SQL clients send their passwords with every sign-in;
+without a certificate `serve` refuses to start:
+
+```
+$ scratchdb serve --memory --listen flight=0.0.0.0:0
+scratchdb serve: --listen: flight=0.0.0.0:0 listens beyond localhost without TLS, so passwords would travel in clear text; give a certificate and key (--tls-cert and --tls-key), or --allow-plaintext for a trusted network or a TLS proxy in front
+$ scratchdb serve --memory --listen flight=0.0.0.0:0 --tls-cert server.pem --tls-key server.key
+listening on 0.0.0.0:57809 (Arrow Flight SQL over TLS)
+connect: grpc+tls://127.0.0.1:57809 (user scratchdb, password RKFEydXya6qQmwkIKbRgtXtp)
+```
+
+`--allow-plaintext` (or `SCRATCHDB_ALLOW_PLAINTEXT=true`, or
+`allow_plaintext = true` in the config file) allows plaintext for a
+trusted network or a TLS proxy in front, with a warning per listener:
+
+```
+$ scratchdb serve --memory --listen 'flight=0.0.0.0:0,flight=[::]:0' --allow-plaintext
+warning: flight=0.0.0.0:0 listens without TLS: passwords and data travel in clear text
+warning: flight=[::]:0 listens without TLS: passwords and data travel in clear text
+listening on 0.0.0.0:57804 (Arrow Flight SQL)
+listening on [::]:57805 (Arrow Flight SQL)
+connect: grpc://127.0.0.1:57804 (user scratchdb, password IOxqtiYHbNI2Fr1mf3l1x2FM)
+```
+
+`SHOW listen` lists the listeners, `SHOW allow_plaintext` whether
+plaintext was allowed. The server has no limits yet on idle sessions,
+unread results or sign-in attempts (step 19 in `ROADMAP.md`), so keep it
+behind a firewall that admits only the clients you expect.
 
 Each login is a session of its own (its settings, its transaction);
 tables, views and `SET GLOBAL` are shared. Results arrive as Arrow

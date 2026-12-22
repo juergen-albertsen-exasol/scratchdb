@@ -3,8 +3,11 @@
 //! directory), the listener list (`--listen`, else `SCRATCHDB_LISTEN`, else
 //! the config key `listen`), the password (`SCRATCHDB_PASSWORD`, else
 //! generated), TLS (`--tls-cert`/`--tls-key`, else `SCRATCHDB_TLS_CERT`/
-//! `SCRATCHDB_TLS_KEY`, else the config keys; change tls-serve), the
-//! startup lines, and a stop on SIGINT or SIGTERM.
+//! `SCRATCHDB_TLS_KEY`, else the config keys; change tls-serve), the rule
+//! that listeners beyond localhost need TLS unless plaintext is allowed
+//! (`--allow-plaintext`, else `SCRATCHDB_ALLOW_PLAINTEXT`, else the config
+//! key; change listen-beyond-localhost), the startup lines, and a stop on
+//! SIGINT or SIGTERM.
 //!
 //! Signal handlers only set an atomic flag (async-signal-safe); a watcher
 //! task polls it and calls `Server.stop`. In-process tests pass their own
@@ -80,6 +83,14 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: run_mod.Io) !u8
         tls_key = p;
         tls_key_source = .environment;
     };
+    // Plaintext beyond localhost: from the highest source that says so.
+    var allow_plaintext: ?bool = null;
+    var allow_plaintext_source: session.settings.Source = .default;
+    if (io.allow_plaintext) |text| if (text.len > 0) {
+        allow_plaintext = parseBool(text) orelse
+            return usageError(io, "SCRATCHDB_ALLOW_PLAINTEXT is \"{s}\": it takes true, false, 1 or 0", .{text});
+        allow_plaintext_source = .environment;
+    };
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -89,6 +100,11 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: run_mod.Io) !u8
             return 0;
         } else if (std.mem.eql(u8, arg, "--memory")) {
             memory = true;
+        } else if (std.mem.eql(u8, arg, "--allow-plaintext")) {
+            allow_plaintext = true;
+            allow_plaintext_source = .command_line;
+        } else if (std.mem.startsWith(u8, arg, "--allow-plaintext=")) {
+            return usageError(io, "option --allow-plaintext takes no value", .{});
         } else if (optionValue(args, &i, "--listen")) |value| {
             listen_text = value orelse return usageError(io, "option --listen needs a value", .{});
             listen_source = .command_line;
@@ -153,9 +169,13 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: run_mod.Io) !u8
         listen = l;
         listen_source = .config_file;
     };
-    const chosen = listen orelse session.listen.Listen{};
     // `parse` refuses a list with every protocol off.
-    const port = chosen.flight orelse return usageError(io, "at least one protocol must listen", .{});
+    const chosen = listen orelse session.listen.Listen.default;
+    if (allow_plaintext == null) if (db.config_allow_plaintext) |b| {
+        allow_plaintext = b;
+        allow_plaintext_source = .config_file;
+    };
+    const plaintext: session.Database.Plaintext = .{ .allowed = allow_plaintext orelse false, .source = allow_plaintext_source };
 
     // TLS: both or neither (design D5 of tls-serve), then the files.
     if (tls_cert == null) if (db.config_tls_cert) |p| {
@@ -170,6 +190,12 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: run_mod.Io) !u8
         const given = if (tls_cert != null) "a certificate" else "a key";
         return usageError(io, "TLS needs both --tls-cert and --tls-key (or SCRATCHDB_TLS_CERT and SCRATCHDB_TLS_KEY, or tls_cert and tls_key in the config file); only {s} was given", .{given});
     }
+    // Beyond localhost only with TLS, unless allowed (server spec, "TLS
+    // beyond localhost"; design D3 of listen-beyond-localhost).
+    if (tls_cert == null and !plaintext.allowed) for (chosen.entries()) |e| {
+        if (session.listen.isLocal(e.address)) continue;
+        return usageError(io, "--listen: {s}={f} listens beyond localhost without TLS, so passwords would travel in clear text; give a certificate and key (--tls-cert and --tls-key), or --allow-plaintext for a trusted network or a TLS proxy in front", .{ e.protocol.name(), e.address });
+    };
     var pair: ?server_mod.tls.Pair = null;
     defer if (pair) |*p| p.deinit(gpa);
     var serving_tls: ?session.Database.ServingTls = null;
@@ -190,15 +216,22 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: run_mod.Io) !u8
     if (io.control) |c| if (c.light_hashes) {
         db.password_params = session.users.test_params;
     };
-    var server = server_mod.Server.init(gpa, io.system, &db, port, if (pair) |*p| p else null) catch |err| {
+    var addresses: [session.listen.max_entries]std.Io.net.IpAddress = undefined;
+    for (chosen.entries(), 0..) |e, k| addresses[k] = e.address;
+    var failed: usize = 0;
+    var server = server_mod.Server.init(gpa, io.system, &db, addresses[0..chosen.len], if (pair) |*p| p else null, &failed) catch |err| {
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NoSecureRandom => try io.stderr.writeAll("Error [internal]: no secure random source\n"),
-            else => try io.stderr.print("Error [io]: cannot listen on 127.0.0.1:{d}: {s}; choose another port with --listen\n", .{ port, @errorName(err) }),
+            else => try io.stderr.print("Error [io]: cannot listen on {f}: {s}; choose another address or port with --listen\n", .{ addresses[failed], @errorName(err) }),
         }
         return 1;
     };
     defer server.deinit();
+    server.start() catch {
+        try io.stderr.writeAll("Error [resources]: no task to accept connections on every listener\n");
+        return 1;
+    };
 
     // The first admin of a database without users (design D8 of
     // users-and-sign-in); a database with users keeps them.
@@ -219,7 +252,7 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: run_mod.Io) !u8
         };
         admin = if (from_env) .from_env else .generated;
     }
-    try db.startServing(chosen, listen_source, server.port, serving_tls);
+    try db.startServing(chosen, listen_source, server.port, serving_tls, plaintext);
 
     // Handlers before the announcement (AGENTS.md, "Client protocol notes").
     const control = io.control orelse blk: {
@@ -231,14 +264,22 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, io: run_mod.Io) !u8
         const now = std.Io.Clock.real.now(io.system).toSeconds();
         if (p.warning(now, &buf)) |line| try io.stderr.print("{s}\n", .{line});
     }
+    // One warning per listener beyond localhost without TLS (design D7 of
+    // listen-beyond-localhost).
+    if (pair == null) for (chosen.entries()) |e| {
+        if (session.listen.isLocal(e.address)) continue;
+        try io.stderr.print("warning: {s}={f} listens without TLS: passwords and data travel in clear text\n", .{ e.protocol.name(), e.address });
+    };
     const over_tls = if (pair != null) " over TLS" else "";
     const scheme = if (pair != null) "grpc+tls" else "grpc";
-    try io.stderr.print("listening on 127.0.0.1:{d} (Arrow Flight SQL{s})\n", .{ server.port, over_tls });
+    for (0..server.count) |k| try io.stderr.print("listening on {f} (Arrow Flight SQL{s})\n", .{ server.address(k), over_tls });
+    // The hint names the first listener, a wildcard as loopback.
+    const hint = session.listen.reachable(server.address(0));
     switch (admin) {
-        .from_env => try io.stderr.print("connect: {s}://127.0.0.1:{d} (user scratchdb, password from SCRATCHDB_PASSWORD)\n", .{ scheme, server.port }),
-        .generated => try io.stderr.print("connect: {s}://127.0.0.1:{d} (user scratchdb, password {s})\n", .{ scheme, server.port, &password_buf }),
+        .from_env => try io.stderr.print("connect: {s}://{f} (user scratchdb, password from SCRATCHDB_PASSWORD)\n", .{ scheme, hint }),
+        .generated => try io.stderr.print("connect: {s}://{f} (user scratchdb, password {s})\n", .{ scheme, hint, &password_buf }),
         .none => {
-            try io.stderr.print("connect: {s}://127.0.0.1:{d} (users of the data directory)\n", .{ scheme, server.port });
+            try io.stderr.print("connect: {s}://{f} (users of the data directory)\n", .{ scheme, hint });
             if (from_env) try io.stderr.writeAll("note: SCRATCHDB_PASSWORD is ignored: the data directory has users; they sign in with their own passwords\n");
         },
     }
@@ -262,6 +303,13 @@ fn watch(io: std.Io, control: *Control, server: *server_mod.Server, done: *std.a
         }
         std.Io.sleep(io, .fromMilliseconds(poll_ms), .awake) catch return;
     }
+}
+
+/// `true`, `false`, `1` or `0` in any case; null for anything else.
+fn parseBool(text: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(text, "true") or std.mem.eql(u8, text, "1")) return true;
+    if (std.ascii.eqlIgnoreCase(text, "false") or std.mem.eql(u8, text, "0")) return false;
+    return null;
 }
 
 /// `--name value` or `--name=value`: null when `args[i]` is another
@@ -338,7 +386,7 @@ const Served = struct {
     in: std.Io.Reader = .fixed(""),
     task: std.Io.Future(anyerror!u8) = undefined,
 
-    const Env = struct { data_dir: ?[]const u8 = null, password: ?[]const u8 = null, tls_cert: ?[]const u8 = null, tls_key: ?[]const u8 = null };
+    const Env = struct { data_dir: ?[]const u8 = null, password: ?[]const u8 = null, tls_cert: ?[]const u8 = null, tls_key: ?[]const u8 = null, allow_plaintext: ?[]const u8 = null };
 
     fn start(s: *Served, args: []const []const u8, env: Env) !void {
         s.* = .{ .control = .{ .light_hashes = true }, .stderr = .init(testing.allocator), .stdout = .init(testing.allocator) };
@@ -348,7 +396,7 @@ const Served = struct {
     }
 
     fn runIt(s: *Served, args: []const []const u8, env: Env) anyerror!u8 {
-        const code = try run(testing.allocator, args, .{ .system = testing.io, .stdin = &s.in, .stdout = &s.stdout.writer, .stderr = &s.stderr.writer, .data_dir = env.data_dir, .password = env.password, .tls_cert = env.tls_cert, .tls_key = env.tls_key, .control = &s.control });
+        const code = try run(testing.allocator, args, .{ .system = testing.io, .stdin = &s.in, .stdout = &s.stdout.writer, .stderr = &s.stderr.writer, .data_dir = env.data_dir, .password = env.password, .tls_cert = env.tls_cert, .tls_key = env.tls_key, .allow_plaintext = env.allow_plaintext, .control = &s.control });
         // `start` waits for a port; a failed start sets one too.
         if (s.control.port.load(.acquire) == 0) s.control.port.store(1, .release);
         return code;
@@ -606,7 +654,9 @@ test "a port already taken" {
     try testing.expectEqual(@as(u8, 1), try s.task.await(testing.io));
     const err = s.stderr.written();
     try client.startsWith(err, "Error [io]:");
-    try client.contains(err, entry[7..]);
+    const shown = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{port});
+    defer testing.allocator.free(shown);
+    try client.contains(err, shown);
     try client.contains(err, "--listen");
     try testing.expect(std.mem.indexOf(u8, err, "listening on") == null);
 }
@@ -870,4 +920,253 @@ test "in memory from the config file, the option and the variable" {
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, ":memory:", .{}));
     // --memory with --data-dir stays refused, also for :memory:.
     try expectStartFailure(&.{ "--memory", "--data-dir", ":memory:" }, .{ .password = "pw" }, 2, &.{ "--memory", "--data-dir" });
+}
+
+// Listening beyond localhost (server spec, "Listener selection", "Listen
+// addresses", "TLS beyond localhost"; sql-admin spec, "Bootstrap
+// settings"; change listen-beyond-localhost). Wildcards are reached
+// through loopback, so no traffic from other machines is needed.
+
+/// The ports of the `listening on` lines of `err`, in order.
+fn listenerPorts(err: []const u8, out: []u16) ![]u16 {
+    var n: usize = 0;
+    var rest = err;
+    while (std.mem.indexOf(u8, rest, "listening on ")) |at| {
+        const line = rest[at..][0..std.mem.indexOfScalar(u8, rest[at..], '\n').?];
+        const close = std.mem.indexOf(u8, line, " (").?;
+        const colon = std.mem.lastIndexOfScalar(u8, line[0..close], ':').?;
+        out[n] = try std.fmt.parseInt(u16, line[colon + 1 .. close], 10);
+        n += 1;
+        rest = rest[at + line.len ..];
+    }
+    return out[0..n];
+}
+
+/// Signs in as scratchdb with `pw` at `to`, runs `text`, returns its
+/// single value (allocated).
+fn queryAt(to: std.Io.net.IpAddress, text: []const u8) ![]const u8 {
+    var c: client.Client = undefined;
+    try c.connectAt(to, null);
+    defer c.close();
+    _ = try c.handshake("Basic c2NyYXRjaGRiOnB3"); // scratchdb:pw
+    return testing.allocator.dupe(u8, try c.single(text));
+}
+
+fn expectQueryAt(to: std.Io.net.IpAddress, text: []const u8, expected: []const u8) !void {
+    const got = try queryAt(to, text);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(expected, got);
+}
+
+fn count(haystack: []const u8, needle: []const u8) usize {
+    return std.mem.count(u8, haystack, needle);
+}
+
+test "several listeners: a client on each, in order, stopped together" {
+    var s: Served = undefined;
+    try s.start(&.{ "--memory", "--listen", "flight=0,flight=[::1]:0" }, .{ .password = "pw" });
+    defer s.deinit();
+    var buf: [4]u16 = undefined;
+    const ports = try listenerPorts(s.stderr.written(), &buf);
+    try testing.expectEqual(@as(usize, 2), ports.len);
+    try testing.expectEqual(s.port(), ports[0]);
+    try expectQueryAt(.{ .ip4 = .loopback(ports[0]) }, "SELECT 1 AS a", "1");
+    try expectQueryAt(.{ .ip6 = .loopback(ports[1]) }, "SELECT 1 AS a", "1");
+    // sql-admin spec, "Bootstrap settings": every entry, the first port.
+    try expectQueryAt(.{ .ip6 = .loopback(ports[1]) }, "SELECT current_setting('listen')", "flight=127.0.0.1:0,flight=[::1]:0");
+    const first = try std.fmt.allocPrint(testing.allocator, "SELECT current_setting('flight_port') = {d}", .{ports[0]});
+    defer testing.allocator.free(first);
+    try expectQueryAt(.{ .ip4 = .loopback(ports[0]) }, first, "true");
+    try expectQueryAt(.{ .ip4 = .loopback(ports[0]) }, "SELECT current_setting('allow_plaintext')", "false");
+    try testing.expectEqual(@as(u8, 0), try s.stop());
+    const err = s.stderr.written();
+    const lines = try std.fmt.allocPrint(testing.allocator, "listening on 127.0.0.1:{d} (Arrow Flight SQL)\nlistening on [::1]:{d} (Arrow Flight SQL)\nconnect: grpc://127.0.0.1:{d} (user scratchdb, password from SCRATCHDB_PASSWORD)\n", .{ ports[0], ports[1], ports[0] });
+    defer testing.allocator.free(lines);
+    try client.contains(err, lines);
+    try testing.expect(std.mem.indexOf(u8, err, "warning:") == null);
+}
+
+test "two free ports on one address; LOCALHOST; the normal form of an IPv6 address" {
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--memory", "--listen", "flight=0,flight=0" }, .{ .password = "pw" });
+        defer s.deinit();
+        var buf: [4]u16 = undefined;
+        const ports = try listenerPorts(s.stderr.written(), &buf);
+        try testing.expectEqual(@as(usize, 2), ports.len);
+        try testing.expect(ports[0] != ports[1]);
+        try testing.expectEqual(@as(usize, 2), count(s.stderr.written(), "listening on 127.0.0.1:"));
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+    }
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--memory", "--listen", "flight=LOCALHOST:0" }, .{ .password = "pw" });
+        defer s.deinit();
+        try client.contains(s.stderr.written(), "listening on 127.0.0.1:");
+        // sql-admin spec, "Plaintext not allowed".
+        try expectQueryAt(.{ .ip4 = .loopback(s.port()) }, "SELECT current_setting('allow_plaintext') || ' ' || current_setting('listen')", "false flight=127.0.0.1:0");
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+    }
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--memory", "--listen", "flight=[0:0:0:0:0:0:0:1]:0" }, .{ .password = "pw" });
+        defer s.deinit();
+        const line = try std.fmt.allocPrint(testing.allocator, "listening on [::1]:{d} (Arrow Flight SQL)", .{s.port()});
+        defer testing.allocator.free(line);
+        try client.contains(s.stderr.written(), line);
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+    }
+}
+
+test "a host without a port takes the default port" {
+    // Skipped (the runner counts it) when [::1]:50051 is taken.
+    const address: std.Io.net.IpAddress = .{ .ip6 = .loopback(session.listen.default_flight_port) };
+    var probe = address.listen(testing.io, .{}) catch return error.SkipZigTest;
+    probe.deinit(testing.io);
+    var s: Served = undefined;
+    try s.start(&.{ "--memory", "--listen", "flight=[::1]" }, .{ .password = "pw" });
+    defer s.deinit();
+    if (s.port() != session.listen.default_flight_port) {
+        _ = try s.task.await(testing.io);
+        return error.SkipZigTest;
+    }
+    try testing.expectEqual(@as(u8, 0), try s.stop());
+    try client.contains(s.stderr.written(), "listening on [::1]:50051 (Arrow Flight SQL)");
+}
+
+test "every address of the machine, with --allow-plaintext and a warning" {
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--memory", "--listen", "flight=0,flight=0.0.0.0:0", "--allow-plaintext" }, .{ .password = "pw" });
+        defer s.deinit();
+        var buf: [4]u16 = undefined;
+        const ports = try listenerPorts(s.stderr.written(), &buf);
+        try testing.expectEqual(@as(usize, 2), ports.len);
+        try expectQueryAt(.{ .ip4 = .loopback(ports[1]) }, "SELECT 1 AS a", "1");
+        try expectQueryAt(.{ .ip4 = .loopback(ports[1]) }, "SELECT current_setting('allow_plaintext') AND typeof(current_setting('allow_plaintext')) = 'BOOLEAN'", "true");
+        try expectQueryAt(.{ .ip4 = .loopback(ports[1]) }, "SELECT source FROM information_schema.settings WHERE name = 'allow_plaintext'", "command line");
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+        const err = s.stderr.written();
+        try testing.expectEqual(@as(usize, 1), count(err, "warning:"));
+        const warning = std.mem.indexOf(u8, err, "warning:").?;
+        const line = err[warning..][0..std.mem.indexOfScalar(u8, err[warning..], '\n').?];
+        try client.contains(line, "0.0.0.0:0");
+        try client.contains(line, "clear text");
+        try testing.expect(warning < std.mem.indexOf(u8, err, "listening on").?);
+        const shown = try std.fmt.allocPrint(testing.allocator, "listening on 0.0.0.0:{d} (Arrow Flight SQL)", .{ports[1]});
+        defer testing.allocator.free(shown);
+        try client.contains(err, shown);
+    }
+    {
+        // A wildcard first: the hint names loopback.
+        var s: Served = undefined;
+        try s.start(&.{ "--memory", "--listen", "flight=[::]:0", "--allow-plaintext" }, .{ .password = "pw" });
+        defer s.deinit();
+        try expectQueryAt(.{ .ip6 = .loopback(s.port()) }, "SELECT 1 AS a", "1");
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+        const lines = try std.fmt.allocPrint(testing.allocator, "listening on [::]:{d} (Arrow Flight SQL)\nconnect: grpc://[::1]:{d} (user scratchdb", .{ s.port(), s.port() });
+        defer testing.allocator.free(lines);
+        try client.contains(s.stderr.written(), lines);
+    }
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--memory", "--listen", "flight=0.0.0.0:0", "--allow-plaintext" }, .{ .password = "pw" });
+        defer s.deinit();
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+        const hint = try std.fmt.allocPrint(testing.allocator, "connect: grpc://127.0.0.1:{d} (user scratchdb", .{s.port()});
+        defer testing.allocator.free(hint);
+        try client.contains(s.stderr.written(), hint);
+    }
+    {
+        // The hint names the first listener.
+        var s: Served = undefined;
+        try s.start(&.{ "--memory", "--listen", "flight=[::1]:0,flight=0" }, .{ .password = "pw" });
+        defer s.deinit();
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+        const hint = try std.fmt.allocPrint(testing.allocator, "connect: grpc://[::1]:{d} (user scratchdb, password from SCRATCHDB_PASSWORD)", .{s.port()});
+        defer testing.allocator.free(hint);
+        try client.contains(s.stderr.written(), hint);
+    }
+}
+
+test "local listeners need no permission; with TLS beyond localhost no warning" {
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--memory", "--listen", "flight=0,flight=[::1]:0", "--allow-plaintext" }, .{ .password = "pw" });
+        defer s.deinit();
+        try expectQueryAt(.{ .ip4 = .loopback(s.port()) }, "SELECT current_setting('allow_plaintext')", "true");
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+        try testing.expect(std.mem.indexOf(u8, s.stderr.written(), "warning:") == null);
+    }
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--memory", "--listen", "flight=0.0.0.0:0" }, .{ .password = "pw", .tls_cert = ec_cert, .tls_key = ec_key });
+        defer s.deinit();
+        try queryTls(s.port());
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+        const err = s.stderr.written();
+        const line = try std.fmt.allocPrint(testing.allocator, "listening on 0.0.0.0:{d} (Arrow Flight SQL over TLS)", .{s.port()});
+        defer testing.allocator.free(line);
+        try client.contains(err, line);
+        try testing.expect(std.mem.indexOf(u8, err, "warning:") == null);
+    }
+}
+
+test "plaintext allowed by the variable and the config file; the variable wins; bad values" {
+    try expectStartFailure(&.{ "--memory", "--listen", "flight=0.0.0.0:0" }, .{ .password = "pw" }, 2, &.{ "0.0.0.0:0", "--tls-cert", "--allow-plaintext" });
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--memory", "--listen", "flight=0.0.0.0:0" }, .{ .password = "pw", .allow_plaintext = "TRUE" });
+        defer s.deinit();
+        try expectQueryAt(.{ .ip4 = .loopback(s.port()) }, "SELECT source FROM information_schema.settings WHERE name = 'allow_plaintext'", "environment");
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+        try client.contains(s.stderr.written(), "listening on 0.0.0.0:");
+    }
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "s.toml", .data = "listen = \"flight=0.0.0.0:0\"\nallow_plaintext = true\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.toml", .data = "allow_plaintext = \"yes\"\n" });
+    var buf: [160]u8 = undefined;
+    const config = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/s.toml", .{tmp.sub_path});
+    var bad_buf: [160]u8 = undefined;
+    const bad = try std.fmt.bufPrint(&bad_buf, ".zig-cache/tmp/{s}/bad.toml", .{tmp.sub_path});
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--memory", "--config", config }, .{ .password = "pw" });
+        defer s.deinit();
+        try expectQueryAt(.{ .ip4 = .loopback(s.port()) }, "SELECT source FROM information_schema.settings WHERE name = 'allow_plaintext'", "config file");
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+        try client.contains(s.stderr.written(), "listening on 0.0.0.0:");
+    }
+    // An empty variable counts as unset: the file allows it.
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--memory", "--config", config }, .{ .password = "pw", .allow_plaintext = "" });
+        defer s.deinit();
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+        try client.contains(s.stderr.written(), "listening on 0.0.0.0:");
+    }
+    try expectStartFailure(&.{ "--memory", "--config", config }, .{ .password = "pw", .allow_plaintext = "0" }, 2, &.{"--allow-plaintext"});
+    try expectStartFailure(&.{ "--memory", "--listen", "flight=0" }, .{ .password = "pw", .allow_plaintext = "yes" }, 2, &.{"SCRATCHDB_ALLOW_PLAINTEXT"});
+    try expectStartFailure(&.{ "--memory", "--config", bad }, .{ .password = "pw" }, 1, &.{ "bad.toml:1:", "allow_plaintext" });
+    // The option wins over the variable.
+    {
+        var s: Served = undefined;
+        try s.start(&.{ "--memory", "--listen", "flight=0.0.0.0:0", "--allow-plaintext" }, .{ .password = "pw", .allow_plaintext = "false" });
+        defer s.deinit();
+        try testing.expectEqual(@as(u8, 0), try s.stop());
+        try client.contains(s.stderr.written(), "listening on 0.0.0.0:");
+    }
+}
+
+test "the second listener cannot be bound" {
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var taken = try address.listen(testing.io, .{});
+    defer taken.deinit(testing.io);
+    const port = taken.socket.address.getPort();
+    var buf: [48]u8 = undefined;
+    const list = try std.fmt.bufPrint(&buf, "flight=[::1]:0,flight={d}", .{port});
+    var shown_buf: [32]u8 = undefined;
+    const shown = try std.fmt.bufPrint(&shown_buf, "127.0.0.1:{d}", .{port});
+    try expectStartFailure(&.{ "--memory", "--listen", list }, .{ .password = "pw" }, 1, &.{ "Error [io]:", shown, "--listen" });
 }

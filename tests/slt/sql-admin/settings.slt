@@ -105,6 +105,7 @@ SET threads = 4
 query TTT
 SHOW ALL
 ----
+allow_plaintext NULL default
 checkpoint_threshold 16.0 MiB default
 config_file NULL default
 data_dir NULL default
@@ -136,6 +137,7 @@ SET GLOBAL checkpoint_threshold = 1024
 query TTTT
 SELECT name, value, scope, source FROM information_schema.settings WHERE name NOT IN ('memory_limit', 'temp_directory', 'threads') ORDER BY lower(name)
 ----
+allow_plaintext NULL bootstrap default
 checkpoint_threshold 1.0 KiB global SET GLOBAL
 config_file NULL bootstrap default
 data_dir NULL bootstrap default

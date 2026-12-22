@@ -77,8 +77,7 @@ statement or function changes.
 - Host names other than `localhost` (no name resolution at startup).
 - IPv6 addresses with a scope id (`fe80::1%en0`).
 - Turning `IPV6_V6ONLY` on or off: `[::]` behaves as the operating
-  system does (on Linux and macOS it accepts IPv4 too, so `0.0.0.0` and
-  `[::]` on one port conflict).
+  system does (on Linux and macOS it accepts IPv4 too).
 - Client certificates (mutual TLS), and limits on sessions, streams and
   sign-in attempts (step 19).
 - Listeners added or removed while the server runs.
