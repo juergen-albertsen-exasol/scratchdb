@@ -181,7 +181,8 @@ openspec/
 Design and SQL-dialect decisions belong to the project owner. Put them like
 this:
 
-- **One decision at a time**, short, with a recommended option.
+- **All open decisions at once**, each short, with a recommended option,
+  so the owner answers them together.
 - **Explain the concept** with a concrete example first.
 - **Say how other databases do it:** always PostgreSQL and DuckDB, plus
   others where known (SQLite, ClickHouse, MySQL, Snowflake, HyPer/Umbra,

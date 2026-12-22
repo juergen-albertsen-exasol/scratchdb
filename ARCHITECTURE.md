@@ -1353,7 +1353,8 @@ the engine" in `ROADMAP.md`.
 | Step | What it adds | Where it attaches |
 |---|---|---|
 | 18.2, 18.3 | Privileges, roles, file access | privileges checked in `session`/`plan` for `Session.user`; roles and grants kept next to the users (`storage/saved.zig` maps, the change `user`'s neighbours in `changes.zig`, the catalog file) |
-| 18.4 | Listening beyond localhost | `session/listen.zig` and `Server.init` take other addresses; `cli/serve.zig` refuses plaintext there |
+| 18.4 | Typed `current_setting` | `Binder` folds `current_setting` to a constant of the setting's type through `Env.settings`; `session/settings.zig` gives each setting its type |
+| 18.5 | Listening beyond localhost | `session/listen.zig` and `Server.init` take other addresses; `cli/serve.zig` refuses plaintext there |
 | 19 | Server limits | expiry and cancellation in `server/sessions.zig` and the call tasks; a statement timeout checked by the pipeline between pushes |
 | 20 | `ALTER TABLE` | new `exec/catalog.zig` changes, logged by `storage/changes.zig`, checkpointed as Iceberg schema evolution |
 | 21 | `EXPLAIN` | a text rendering of the bound plan after `plan/joins.zig`; `ANALYZE` counts in the pipeline operators |
