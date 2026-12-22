@@ -4,9 +4,14 @@
 //! Imports: the `scratchdb` library module.
 //!
 //! Usage: `scratchdb-slt [--extension-dir <dir>] [--dialect sqlite]
-//! [--threads <n>] [--morsel-rows <n>] <path> [path filter]` runs every `.slt` file under the directory whose path
-//! contains the filter (or the one file `<path>`), prints failures and a
-//! summary, and exits with 1 if any record failed. `__EXTENSION_DIR__` in a
+//! [--threads <n>] [--morsel-rows <n>] [--shard <k>/<n>] <path> [path filter]`
+//! (after `--quiet`, which writes the report to stderr and only when the run
+//! fails)
+//! runs every `.slt` file under the directory whose path contains the filter
+//! (or the one file `<path>`), prints failures and a summary, and exits with
+//! 1 if any record failed or no file matched. `--shard k/n` runs only every
+//! n-th of the matching files in path order, starting with the k-th, so that
+//! `zig build slt` runs the suite as several processes side by side. `__EXTENSION_DIR__` in a
 //! record's SQL stands for `<dir>`, the directory of the built test
 //! extensions. `--dialect sqlite` runs SQLite's sqllogictest corpus (its
 //! `.test` files) as SQLite's runner does (design D11 of in-memory-tables).
@@ -17,6 +22,7 @@
 //! parallel scan takes (design D3 of parallel-scans), so that small test
 //! tables take the parallel paths.
 const std = @import("std");
+const builtin = @import("builtin");
 const scratchdb = @import("scratchdb");
 
 pub const regex = @import("slt/regex.zig");
@@ -24,20 +30,41 @@ pub const parser = @import("slt/parser.zig");
 pub const runner = @import("slt/runner.zig");
 
 pub fn main(init: std.process.Init) !u8 {
-    const gpa = init.gpa;
+    // Zig's default allocator in debug builds records 7 stack frames per
+    // allocation, about 30 µs each on macOS, which made the suite several
+    // times slower; leaks, double frees and writes after free are still
+    // caught without them (as by std's, leaks do not change the exit
+    // code). Other build modes keep std's allocator.
+    var safe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
+    defer if (builtin.mode == .debug) {
+        _ = safe.deinit();
+    };
+    const gpa = if (builtin.mode == .debug) safe.allocator() else init.gpa;
     const io = init.io;
     var args = try init.minimal.args.toSlice(init.arena.allocator());
 
+    // `--quiet` (only as the first option): the report is kept and written
+    // to stderr only when the run fails. `zig build slt` captures the output
+    // of its processes and shows a process's stderr, also after success.
+    const quiet = args.len >= 2 and std.mem.eql(u8, args[1], "--quiet");
+    if (quiet) args = args[1..];
     var out_buffer: [4096]u8 = undefined;
-    var out_file = std.Io.File.stdout().writerStreaming(io, &out_buffer);
-    const out = &out_file.interface;
-    defer out.flush() catch {};
+    var out_file = (if (quiet) std.Io.File.stderr() else std.Io.File.stdout()).writerStreaming(io, &out_buffer);
+    var kept: std.Io.Writer.Allocating = .init(gpa);
+    defer kept.deinit();
+    var passed = false;
+    defer {
+        if (quiet and !passed) out_file.interface.writeAll(kept.written()) catch {};
+        out_file.interface.flush() catch {};
+    }
+    const out = if (quiet) &kept.writer else &out_file.interface;
 
-    const usage = "usage: scratchdb-slt [--extension-dir <dir>] [--dialect sqlite] [--threads <n>] [--morsel-rows <n>] <path> [path filter]\n";
+    const usage = "usage: scratchdb-slt [--extension-dir <dir>] [--dialect sqlite] [--threads <n>] [--morsel-rows <n>] [--shard <k>/<n>] <path> [path filter]\n";
     var extension_dir: ?[]const u8 = null;
     var dialect: parser.Dialect = .scratchdb;
     var threads: ?u32 = null;
     var morsel_rows: ?u32 = null;
+    var shard: Shard = .{};
     while (args.len >= 3) {
         if (std.mem.eql(u8, args[1], "--extension-dir")) {
             extension_dir = args[2];
@@ -53,6 +80,11 @@ pub fn main(init: std.process.Init) !u8 {
                 return 2;
             }
             if (args[1][2] == 't') threads = n else morsel_rows = n;
+        } else if (std.mem.eql(u8, args[1], "--shard")) {
+            shard = Shard.parse(args[2]) orelse {
+                try out.writeAll(usage);
+                return 2;
+            };
         } else break;
         args = args[2..];
     }
@@ -69,15 +101,50 @@ pub fn main(init: std.process.Init) !u8 {
     var r: runner.Runner = .{ .gpa = gpa, .io = io, .engine = engine_state.engine(), .out = out, .extension_dir = extension_dir, .dialect = dialect };
     // Runs with other options at the same time get other temporary
     // directories.
-    const tmp_root = try std.fmt.allocPrint(init.arena.allocator(), ".zig-cache/slt-tmp-{d}-{d}", .{ threads orelse 0, morsel_rows orelse 0 });
-    try runDirectory(&r, args[1], filter, tmp_root);
+    const tmp_root = try std.fmt.allocPrint(init.arena.allocator(), ".zig-cache/slt-tmp-{d}-{d}-{d}", .{ threads orelse 0, morsel_rows orelse 0, shard.k });
+    const matched = try runDirectory(&r, args[1], filter, shard, tmp_root);
     try runner.writeSummary(r.stats, out);
-    return if (r.stats.failed == 0 and r.stats.files > 0) 0 else 1;
+    passed = r.stats.failed == 0 and matched > 0;
+    return if (passed) 0 else 1;
 }
 
-/// Runs every `.slt` file under `path` whose path contains `filter`, in path
-/// order, each with its own temporary directory for `$__TEST_DIR__`.
-fn runDirectory(r: *runner.Runner, path: []const u8, filter: []const u8, tmp_root: []const u8) !void {
+/// The part of the matching files one process runs: those whose index in
+/// path order is `k - 1` modulo `n`.
+const Shard = struct {
+    k: u32 = 1,
+    n: u32 = 1,
+
+    fn parse(text: []const u8) ?Shard {
+        const slash = std.mem.indexOfScalar(u8, text, '/') orelse return null;
+        const k = std.fmt.parseInt(u32, text[0..slash], 10) catch return null;
+        const n = std.fmt.parseInt(u32, text[slash + 1 ..], 10) catch return null;
+        if (n == 0 or k == 0 or k > n) return null;
+        return .{ .k = k, .n = n };
+    }
+
+    fn takes(s: Shard, index: usize) bool {
+        return index % s.n == s.k - 1;
+    }
+};
+
+test "Shard: every file in exactly one shard" {
+    try std.testing.expectEqual(@as(?Shard, null), Shard.parse("0/2"));
+    try std.testing.expectEqual(@as(?Shard, null), Shard.parse("3/2"));
+    try std.testing.expectEqual(@as(?Shard, null), Shard.parse("1/0"));
+    try std.testing.expectEqual(@as(?Shard, null), Shard.parse("1"));
+    const shards = [_]Shard{ Shard.parse("1/3").?, Shard.parse("2/3").?, Shard.parse("3/3").? };
+    for (0..10) |i| {
+        var count: usize = 0;
+        for (shards) |s| count += @intFromBool(s.takes(i));
+        try std.testing.expectEqual(1, count);
+    }
+    try std.testing.expect((Shard{}).takes(7));
+}
+
+/// Runs every `.slt` file under `path` whose path contains `filter` and
+/// that `shard` takes, in path order, each with its own temporary directory
+/// for `$__TEST_DIR__`. Returns how many files matched, in any shard.
+fn runDirectory(r: *runner.Runner, path: []const u8, filter: []const u8, shard: Shard, tmp_root: []const u8) !usize {
     const io = r.io;
     var arena_state = std.heap.ArenaAllocator.init(r.gpa);
     defer arena_state.deinit();
@@ -87,8 +154,11 @@ fn runDirectory(r: *runner.Runner, path: []const u8, filter: []const u8, tmp_roo
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
         // One file.
         error.NotDir => {
-            const source = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
-            return r.runSource(path, source, tmp_root);
+            if (shard.takes(0)) {
+                const source = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
+                try r.runSource(path, source, tmp_root);
+            }
+            return 1;
         },
         else => |e| return e,
     };
@@ -104,6 +174,7 @@ fn runDirectory(r: *runner.Runner, path: []const u8, filter: []const u8, tmp_roo
     std.mem.sort([]const u8, files.items, {}, lessThan);
 
     for (files.items, 0..) |file, i| {
+        if (!shard.takes(i)) continue;
         const source = try dir.readFileAlloc(io, file, arena, .unlimited);
         const test_dir = try std.fmt.allocPrint(arena, "{s}/{d}", .{ tmp_root, i });
         std.Io.Dir.cwd().deleteTree(io, test_dir) catch {};
@@ -112,6 +183,7 @@ fn runDirectory(r: *runner.Runner, path: []const u8, filter: []const u8, tmp_roo
         const name = try std.fmt.allocPrint(arena, "{s}/{s}", .{ path, file });
         try r.runSource(name, source, test_dir);
     }
+    return files.items.len;
 }
 
 fn lessThan(_: void, a: []const u8, b: []const u8) bool {

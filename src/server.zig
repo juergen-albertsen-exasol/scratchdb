@@ -252,6 +252,7 @@ test {
     _ = params;
     _ = ingest;
     _ = client;
+    _ = metadata;
     _ = @import("server/tests.zig");
     _ = @import("server/tls.zig");
 }

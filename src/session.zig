@@ -55,4 +55,5 @@ test {
     _ = session_impl;
     _ = stream;
     _ = ingest;
+    _ = @import("session/introspection.zig");
 }

@@ -57,11 +57,13 @@ test {
     _ = insert;
     _ = keycheck;
     _ = stored;
+    _ = subquery;
     _ = dml;
     _ = copy;
     _ = encoding;
     _ = spill;
     _ = cache;
     _ = parallel;
+    _ = writes;
     _ = workers;
 }

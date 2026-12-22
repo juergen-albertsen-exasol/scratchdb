@@ -16,4 +16,5 @@ test {
     _ = partition;
     _ = functions;
     _ = joins;
+    _ = @import("plan/decorrelate.zig");
 }

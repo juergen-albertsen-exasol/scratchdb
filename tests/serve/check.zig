@@ -278,12 +278,19 @@ test "Ports: a chosen one, the explicit host, from the variable and the config f
         const one = try queryOnce(p.port, "pw", "SELECT 1 AS a");
         defer gpa.free(one);
         try testing.expectEqualStrings("1", one);
-        // Not reachable on other addresses.
-        const other: Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 2 }, .port = p.port } };
-        if (other.connect(io, .{ .mode = .stream })) |s| {
-            s.close(io);
-            return error.TestUnexpectedResult;
-        } else |_| {}
+        // Not reachable on other addresses. Linux routes all of 127/8 to
+        // the loopback interface, so a server bound to 127.0.0.1 refuses
+        // 127.0.0.2 at once and one bound to 0.0.0.0 accepts it. macOS
+        // has only 127.0.0.1 configured: a connect to 127.0.0.2 waits for
+        // the 75-second connect timeout (std.Io has no connect timeout
+        // yet), so the check runs on Linux only, as on every CI push.
+        if (builtin.os.tag == .linux) {
+            const other: Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 2 }, .port = p.port } };
+            if (other.connect(io, .{ .mode = .stream })) |s| {
+                s.close(io);
+                return error.TestUnexpectedResult;
+            } else |_| {}
+        }
         try expectExit(try p.signal(.TERM), 0);
     }
 }

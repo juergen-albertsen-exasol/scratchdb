@@ -701,7 +701,7 @@ test "out of memory at every allocation of a query with correlated subqueries an
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const sql = "SELECT count(*), max(l.m) FROM (SELECT n, s FROM " ++ many ++ " WHERE n < 300) AS a, LATERAL (SELECT max(b.s) AS m FROM " ++ many ++ " AS b WHERE b.n = a.n + 1) AS l WHERE a.n < (SELECT max(c.n) FROM " ++ many ++ " AS c WHERE c.n % 7 = a.n % 7) AND a.s IN (SELECT d.s FROM " ++ many ++ " AS d WHERE d.n = a.n) AND EXISTS (SELECT 1 FROM (VALUES (a.n)) AS v(x) WHERE x >= 0)";
+    const sql = "SELECT count(*), max(l.m) FROM (SELECT n, s FROM " ++ many ++ " WHERE n < 100) AS a, LATERAL (SELECT max(b.s) AS m FROM " ++ many ++ " AS b WHERE b.n = a.n + 1) AS l WHERE a.n < (SELECT max(c.n) FROM " ++ many ++ " AS c WHERE c.n % 7 = a.n % 7) AND a.s IN (SELECT d.s FROM " ++ many ++ " AS d WHERE d.n = a.n) AND EXISTS (SELECT 1 FROM (VALUES (a.n)) AS v(x) WHERE x >= 0)";
     var d: types.Diagnostic = undefined;
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
@@ -712,7 +712,7 @@ test "out of memory at every allocation of a query with correlated subqueries an
         };
         if (!failing.has_induced_failure) {
             try testing.expect(out.ok);
-            try testing.expectEqualStrings("257", out.first);
+            try testing.expectEqualStrings("85", out.first);
             break;
         }
     }

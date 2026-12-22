@@ -203,16 +203,26 @@ pub fn build(b: *std.Build) void {
     });
 
     // zig build unit: unit tests of the library, the binary and the runner.
-    // LLVM always: Zig's own x86_64 backend (the debug default on x86_64)
-    // ignores -ffuzz, so `--fuzz` would run without coverage instrumentation.
+    // Every test binary uses Zig's test runner without allocation stack
+    // traces (scripts/test_runner.zig), unless -Dalloc-traces.
+    const alloc_traces = b.option(bool, "alloc-traces", "Unit tests record a stack trace per allocation, for leak reports that name the allocation (Zig's own test runner; several times slower)") orelse false;
+    const t: Tests = .{ .b = b, .runner = if (alloc_traces) null else testRunner(b) };
     const unit_step = b.step("unit", "Run unit tests only");
     // -Dtest-filter=<text>: only the library's tests whose names contain
     // <text> (repeatable), for a quick look while working.
     const test_filters = b.option([]const []const u8, "test-filter", "Run only the library's unit tests whose names contain this text (zig build unit)") orelse &.{};
-    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native.lib, .use_llvm = true, .filters = test_filters })).step);
-    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native.ext, .use_llvm = true })).step);
-    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.root_module, .use_llvm = true })).step);
-    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = slt_exe.root_module, .use_llvm = true })).step);
+    if (test_filters.len > 0) {
+        unit_step.dependOn(t.run(.{ .root_module = native.lib, .filters = test_filters }));
+    } else {
+        // The library's tests as several test binaries side by side, one
+        // per shard of its source files (see `unit_shards`).
+        for (libraryShards(b)) |shard| {
+            unit_step.dependOn(t.run(.{ .name = b.fmt("library {s}", .{shard.name}), .root_module = native.lib, .filters = shard.filters }));
+        }
+    }
+    unit_step.dependOn(t.run(.{ .root_module = native.ext }));
+    unit_step.dependOn(t.run(.{ .root_module = exe.root_module }));
+    unit_step.dependOn(t.run(.{ .root_module = slt_exe.root_module }));
 
     // zig build focus: the quick loop while working. Only the unit tests of
     // the .zig files changed against HEAD (tracked or not), or of
@@ -225,12 +235,11 @@ pub fn build(b: *std.Build) void {
     const focus_step = b.step("focus", "Unit tests of the changed .zig files only (against HEAD), or of -Dtest-filter; one test binary per filter, in parallel");
     const focus = if (test_filters.len > 0) Focus{ .filters = test_filters } else changedFiles(b);
     for (focus.filters) |filter| {
-        const t = b.addTest(.{ .name = b.fmt("focus {s}", .{filter}), .root_module = native.lib, .use_llvm = true, .filters = b.dupeStrings(&.{filter}) });
-        focus_step.dependOn(&b.addRunArtifact(t).step);
+        focus_step.dependOn(t.run(.{ .name = b.fmt("focus {s}", .{filter}), .root_module = native.lib, .filters = b.dupeStrings(&.{filter}) }));
     }
-    if (focus.ext) focus_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native.ext, .use_llvm = true })).step);
-    if (focus.exe) focus_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.root_module, .use_llvm = true })).step);
-    if (focus.slt) focus_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = slt_exe.root_module, .use_llvm = true })).step);
+    if (focus.ext) focus_step.dependOn(t.run(.{ .root_module = native.ext }));
+    if (focus.exe) focus_step.dependOn(t.run(.{ .root_module = exe.root_module }));
+    if (focus.slt) focus_step.dependOn(t.run(.{ .root_module = slt_exe.root_module }));
     if (focus.filters.len == 0 and !focus.ext and !focus.exe and !focus.slt)
         focus_step.dependOn(&b.addFail("focus: no .zig file under src/ changed against HEAD; name the tests with -Dtest-filter=<text>").step);
     // The Iceberg tool of the table format spike (tests/iceberg/) is run
@@ -319,7 +328,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "scratchdb", .module = native.lib }},
     });
     scope_module.addOptions("scope_options", scope_options);
-    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = scope_module, .use_llvm = true })).step);
+    unit_step.dependOn(t.run(.{ .root_module = scope_module }));
     // server spec: process checks of `scratchdb serve` against the built
     // binary (tests/serve/check.zig; change flight-sql-server).
     const serve_options = b.addOptions();
@@ -333,26 +342,36 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "scratchdb", .module = native.lib }},
     });
     serve_module.addOptions("serve_options", serve_options);
-    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = serve_module, .use_llvm = true })).step);
+    unit_step.dependOn(t.run(.{ .root_module = serve_module }));
 
-    // zig build slt [-- <path filter>]: SQL logic tests under tests/slt/.
-    const slt_run = b.addRunArtifact(slt_exe);
-    slt_run.setCwd(b.path("."));
-    slt_run.addArg("--extension-dir");
-    slt_run.addDirectoryArg(test_extensions);
-    slt_run.addArgs(&.{ "--threads", "1", "tests/slt" });
-    slt_run.addPassthruArgs();
+    // zig build slt [-- <path filter>]: SQL logic tests under tests/slt/,
+    // on 1 thread, and once more on 4 threads with a morsel per table
+    // segment, so small test tables take the parallel paths (design D3 of
+    // parallel-scans). Each run is split into `slt_shards` processes
+    // (`--shard k/n`: every n-th file), which run side by side.
     const slt_step = b.step("slt", "Run SQL logic tests (tests/slt) at 1 and at 4 threads, optionally filtered by path after --");
-    slt_step.dependOn(&slt_run.step);
-    // Once more on 4 threads, with a morsel per table segment, so small
-    // test tables take the parallel paths (design D3 of parallel-scans).
-    const slt_parallel = b.addRunArtifact(slt_exe);
-    slt_parallel.setCwd(b.path("."));
-    slt_parallel.addArg("--extension-dir");
-    slt_parallel.addDirectoryArg(test_extensions);
-    slt_parallel.addArgs(&.{ "--threads", "4", "--morsel-rows", "2048", "tests/slt" });
-    slt_parallel.addPassthruArgs();
-    slt_step.dependOn(&slt_parallel.step);
+    const slt_runs = [_][]const []const u8{
+        &.{ "--threads", "1" },
+        &.{ "--threads", "4", "--morsel-rows", "2048" },
+    };
+    for (slt_runs) |run_args| {
+        for (1..slt_shards + 1) |k| {
+            const slt_run = b.addRunArtifact(slt_exe);
+            slt_run.setName(b.fmt("slt {s} {d}/{d}", .{ run_args[1], k, slt_shards }));
+            slt_run.setCwd(b.path("."));
+            slt_run.addArgs(&.{ "--quiet", "--extension-dir" });
+            slt_run.addDirectoryArg(test_extensions);
+            slt_run.addArgs(run_args);
+            slt_run.addArgs(&.{ "--shard", b.fmt("{d}/{d}", .{ k, slt_shards }), "tests/slt" });
+            slt_run.addPassthruArgs();
+            // Output captured, not inherited: a step that inherits the
+            // terminal holds a global lock, so no other step would run
+            // beside it. Always run, since the .slt files are no inputs.
+            slt_run.expectExitCode(0);
+            slt_run.has_side_effects = true;
+            slt_step.dependOn(&slt_run.step);
+        }
+    }
 
     // zig build bench: kernel benchmark; pass -Doptimize to compare modes.
     const bench_exe = b.addExecutable(.{
@@ -556,6 +575,91 @@ fn devBuildId(b: *std.Build) []const u8 {
     const status = git(b, &.{ "git", "-C", root, "status", "--porcelain" }) orelse "";
     return b.fmt("{s}-dev-{s}{s}", .{ zon.version, commit, if (status.len > 0) "-dirty" else "" });
 }
+
+/// Processes each run of `zig build slt` is split into: the longest file
+/// takes about a sixth of a run's time.
+const slt_shards = 4;
+
+/// How the library's unit tests are split into test binaries that run side
+/// by side (one test binary runs its tests one after another). Each source
+/// file goes to the first shard that names it or a part its dotted name
+/// starts with (`exec/subquery.zig` is `exec.subquery`, in `exec`), every
+/// other file to `rest`. The shards of one file hold the slowest tests. A
+/// directory's root file stays with the directory: filters match anywhere
+/// in a test's name, so `session.test` also matches the tests of
+/// `session.session`, which must not run in a second shard.
+const unit_shards = [_][]const u8{ "exec.subquery", "exec.parallel", "exec", "session" };
+
+const Shard = struct { name: []const u8, filters: []const []const u8 };
+
+/// One test filter per library source file (`<dotted name>.test`: a test's
+/// name starts with its file's), grouped by `unit_shards`. A file's tests
+/// are compiled into a filtered test binary only when its directory's root
+/// file references the file in its `test` block, which
+/// scripts/check-docs.sh checks.
+fn libraryShards(b: *std.Build) []const Shard {
+    // The file list changes as files are added; the configuration cache
+    // is off anyway (see `changedFiles`).
+    b.graph.poisonCache();
+    const io = b.graph.io;
+    const root = b.root.toString(b.allocator) catch @panic("OOM");
+    var lists: [unit_shards.len + 1]std.ArrayList([]const u8) = @splat(.empty);
+    var src = std.Io.Dir.cwd().openDir(io, b.pathJoin(&.{ root, "src" }), .{ .iterate = true }) catch |err|
+        std.debug.panic("unable to open src/: {t}", .{err});
+    defer src.close(io);
+    var walker = src.walk(b.allocator) catch @panic("OOM");
+    defer walker.deinit();
+    while (walker.next(io) catch |err| std.debug.panic("unable to list src/: {t}", .{err})) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        const dotted = b.allocator.dupe(u8, entry.path[0 .. entry.path.len - ".zig".len]) catch @panic("OOM");
+        std.mem.replaceScalar(u8, dotted, std.fs.path.sep, '.');
+        const shard = for (unit_shards, 0..) |name, i| {
+            if (std.mem.startsWith(u8, dotted, name) and (dotted.len == name.len or dotted[name.len] == '.')) break i;
+        } else unit_shards.len;
+        lists[shard].append(b.allocator, b.fmt("{s}.test", .{dotted})) catch @panic("OOM");
+    }
+    const shards = b.allocator.alloc(Shard, lists.len) catch @panic("OOM");
+    for (shards, &lists, 0..) |*shard, *list, i| {
+        std.mem.sort([]const u8, list.items, {}, struct {
+            fn less(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.order(u8, x, y) == .lt;
+            }
+        }.less);
+        shard.* = .{ .name = if (i < unit_shards.len) unit_shards[i] else "rest", .filters = list.items };
+    }
+    return shards;
+}
+
+/// Zig's test runner without allocation stack traces, written by
+/// scripts/test_runner.zig from the runner of the Zig running the build.
+fn testRunner(b: *std.Build) std.Build.Step.Compile.TestRunner {
+    const writer = b.addExecutable(.{
+        .name = "test-runner-writer",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("scripts/test_runner.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }),
+    });
+    const run = b.addRunArtifact(writer);
+    run.addFileArg(std.Build.LazyPath.zig_lib.path(b, "compiler/test_runner.zig"));
+    return .{ .path = run.addOutputFileArg("test_runner.zig"), .mode = .server };
+}
+
+/// Makes the unit test binaries: always with LLVM (Zig's own x86_64
+/// backend, the debug default on x86_64, ignores -ffuzz, so `--fuzz` would
+/// run without coverage instrumentation), with the chosen test runner.
+const Tests = struct {
+    b: *std.Build,
+    runner: ?std.Build.Step.Compile.TestRunner,
+
+    fn run(t: Tests, options: std.Build.TestOptions) *std.Build.Step {
+        var o = options;
+        o.use_llvm = true;
+        o.test_runner = t.runner;
+        return &t.b.addRunArtifact(t.b.addTest(o)).step;
+    }
+};
 
 /// What `zig build focus` tests: filters for the library's test binary,
 /// and the other test binaries whose sources changed.

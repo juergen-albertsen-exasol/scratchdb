@@ -40,6 +40,20 @@ for dep in $(sed -n '/^    \.dependencies = \.{/,/^    },/p' build.zig.zon | gre
   grep -q "^| \`$dep\` |" AGENTS.md || fail "dependency '$dep' missing from 'Dependencies' in AGENTS.md"
 done
 
+# Every file with tests under src/<dir>/ is referenced in the `test` block
+# of src/<dir>.zig (`_ = name;` of its import, or `_ = @import(...)`).
+# Without it, a filtered test binary (the shards of `zig build unit`,
+# `zig build focus`) compiles none of the file's tests.
+for file in $(grep -rl '^test ' src/*/ | sort); do
+  rel=${file#src/}
+  root="src/${rel%%/*}.zig"
+  tests=$(awk '/^test \{/ {on=1} on {print} on && /^\}/ {on=0}' "$root")
+  grep -qF "_ = @import(\"$rel\");" <<<"$tests" && continue
+  name=$({ grep -oE "const [A-Za-z0-9_]+ = @import\(\"$rel\"\)" "$root" || true; } | head -1 | awk '{print $2}')
+  [[ -n "$name" ]] && grep -qE "^    _ = $name;" <<<"$tests" && continue
+  fail "tests of $file not referenced in the test block of $root (filtered test runs would skip them)"
+done
+
 if (( missing )); then
   echo "docs: update the files above (see 'Keeping docs current' in AGENTS.md)" >&2
   exit 1

@@ -294,7 +294,8 @@ tests/serve/          # process checks of scratchdb serve against the built bina
 tests/compat/         # client compatibility programs (ADBC, Flight SQL JDBC), run by zig build compat
 tests/conformance/    # known failures per conformance suite (zig build conformance)
 testdata/             # small, checked-in fixtures (see testdata/README.md)
-scripts/check-docs.sh # mechanical doc-drift checks, part of zig build check
+scripts/check-docs.sh # mechanical doc-drift checks (and that every file's tests are referenced from its directory's root file), part of zig build check
+scripts/test_runner.zig # writes Zig's test runner without allocation stack traces, the one every unit test binary uses (see "Building and testing")
 scripts/fixtures.py   # writes the Parquet fixtures in testdata/ (zig build fixtures)
 scripts/writers.py    # writes testdata/writers/ with DuckDB, Polars, DataFusion, arrow-rs, Spark (run by hand; needs uv and a JDK)
 scripts/certs.py      # writes the test certificates and keys in testdata/tls/ (run by hand: uv run scripts/certs.py testdata/tls; commit the result)
@@ -309,7 +310,10 @@ openspec/             # specs, reference specs and changes (see above)
 Directories under `src/` are introduced by an OpenSpec change whose
 `design.md` explains the boundary, and listed here. Don't split speculatively.
 Each directory `src/<name>/` has a root file `src/<name>.zig` (the Zig
-standard library's convention) with the `//!` doc comment and the exports.
+standard library's convention) with the `//!` doc comment and the exports,
+and whose `test` block references every file of the directory that has
+tests (`_ = name;`), or filtered test binaries skip them
+(`scripts/check-docs.sh` checks it).
 Imports point one way: `types` ← `sql`, `parquet`, `fs` ← `plan` ← `exec`
 ← `storage` ← `session` ← `server` ← `cli`, and `session` ← `slt`; `iceberg`
 imports `types` and `parquet`, and `storage` imports it; `wire` imports only
@@ -341,10 +345,11 @@ platform.
 ```sh
 zig build                         # debug build (zig-out/bin/scratchdb)
 zig build test                    # all tests: unit tests and SQL logic tests (--summary all: every test with its result)
-zig build unit                    # unit tests only (library, extension package, binary, SLT runner, extension scope test, CLI checks, serve process checks)
-zig build unit -Dtest-filter=TLS  # only the library's unit tests whose names contain the text (repeatable); the other test binaries still run
+zig build unit                    # unit tests only (library in 5 shards side by side, extension package, binary, SLT runner, extension scope test, CLI checks, serve process checks)
+zig build unit -Dtest-filter=TLS  # only the library's unit tests whose names contain the text (repeatable), as one test binary; the other test binaries still run
+zig build unit -Dalloc-traces     # with a stack trace per allocation, so a leak report names where the leaked memory was allocated (Zig's own test runner; several times slower)
 zig build focus                   # while working: unit tests of the .zig files changed against HEAD, or of -Dtest-filter; one test binary per filter, in parallel (not in check)
-zig build slt                     # SQL logic tests at 1 and at 4 threads; zig build slt -- <path substring> runs matching files
+zig build slt                     # SQL logic tests at 1 and at 4 threads, each in 4 processes side by side; zig build slt -- <path substring> runs matching files
 zig build bench -Doptimize=safe   # kernel benchmark over ~10 million values (compare build modes)
 zig build run -- -c "SELECT 1"    # run the binary
 zig build test-extensions         # build the test extensions into zig-out/test-extensions/ (zig build slt and unit build them anyway)
@@ -365,10 +370,35 @@ zig build clean                   # start from scratch: delete zig-out and .zig-
 output and fails the step. The docs check and `zig build compat` are bash
 scripts, so they need a Unix shell.
 
+**How the gate stays fast** (about 80 seconds after a change, half of it
+compiling). Everything runs side by side, one test binary or process
+per part:
+
+- **Shards of the library's unit tests.** A test binary runs its tests
+  one after another, so `zig build unit` splits the library's tests into
+  five test binaries (`unit_shards` in `build.zig`: the slowest files
+  alone, `exec`, `session`, the rest), each filtered to its files' tests.
+  Filters match test names, which start with the file's dotted path, so
+  a file's tests exist in a filtered binary only when its directory's root
+  file references it (see "Repository layout").
+- **Shards of the SQL logic tests.** `zig build slt` runs each of its two
+  runs as 4 processes (`scratchdb-slt --shard k/4`: every fourth file).
+  Their output is captured and shown only for a failing shard: a run step
+  that inherits the terminal holds a lock that keeps every other step
+  waiting.
+- **No allocation stack traces.** Zig's allocator records 7 stack frames
+  per allocation in debug builds, about 30 µs each on macOS, which made
+  some tests 45 times slower. Every unit test binary uses Zig's test
+  runner with that turned off (`scripts/test_runner.zig` writes it from
+  the installed Zig's own), and the SLT runner turns it off for itself.
+  Leaks, double frees and writes after free are still caught; for the
+  site of a leak run `zig build unit -Dalloc-traces`.
+
+A test that takes more than a few seconds (most do in milliseconds) gets a
+look: the slowest decide the gate's time.
+
 **While working, test only what you touch; run the gate once, before
-archiving.** `zig build unit` takes about 8 minutes, nearly all of it
-running tests (the library's take 7, the `serve` process checks 5, side
-by side), not compiling. So:
+archiving.** So:
 
 1. After an edit, `zig build focus` (seconds): every changed `.zig` file
    under `src/` (tracked or not) becomes a filter on the library's tests,
@@ -462,8 +492,10 @@ The runner (`src/slt/`, executable `scratchdb-slt`) is written in Zig and
 calls the session layer in-process. `zig build slt` runs the suite twice,
 at the same time: with `--threads 1`, and with `--threads 4
 --morsel-rows 2048` (one held table segment per morsel), so tables of
-more than 2,048 rows take the parallel paths; each run has its own
-temporary directories (`.zig-cache/slt-tmp-<threads>-<morsel rows>`).
+more than 2,048 rows take the parallel paths; each run is split into 4
+processes (`--shard k/4`; `--quiet` prints a process's report only when
+it fails), each with its own temporary directories
+(`.zig-cache/slt-tmp-<threads>-<morsel rows>-<k>`).
 A record whose result would differ between the two (a `DOUBLE` sum over
 many rows) rounds it. It gives each file a fresh session of a fresh
 database (so `SET GLOBAL` does not leak between files), with the repository
@@ -493,7 +525,8 @@ iterations; plain test runs, `zig build check` included, use only their
 seed inputs. Long fuzz runs belong to CI (nightly), not to local work: a
 run of 200K iterations takes about 10 minutes on the CI runner, keeps a
 core busy and prints nothing until it ends. The fuzz tests share one test
-binary and are fuzzed as one run; its report names only the first test,
+binary (the library's shard `rest`; a fuzz test in a file of another shard
+would make a second fuzz run) and are fuzzed as one run; its report names only the first test,
 but its run count and coverage cover them all, and CI keeps the
 coverage between runs in its cache. So a change's `tasks.md` asks for new fuzz tests
 with seed inputs, never for a long local fuzz run; the next nightly CI run
@@ -2479,7 +2512,14 @@ Pitfalls:
   from the session allocator took 0.3 ms per run in debug (2 µs in
   release), so 1,000,000 runs took minutes; it now allocates from an
   arena reset per run. Code that runs a pipeline many times per statement
-  should do the same.
+  should do the same. The unit tests and the SLT runner record no stack
+  traces (see "How the gate stays fast"), so a test does not show this.
+- **Connecting to 127.0.0.2 on macOS:** only 127.0.0.1 is configured on
+  macOS's loopback interface, so a connect to 127.0.0.2 waits for the
+  75-second connect timeout (Linux routes all of 127/8 to loopback and
+  refuses at once); `std.Io` has no connect timeout yet (it panics with a
+  TODO). The serve process checks test "not reachable on other addresses"
+  on Linux only.
 - **A kept build side outlives the join that fills it:** `join.Build`'s
   lists grow with the build's own `gpa` (the runner's), never the join's,
   which may be a per-run arena.
