@@ -15,6 +15,11 @@ allow or block client addresses, for the whole server or per user or
 role, kept in the catalog and visible in `information_schema`. The
 listeners themselves stay process bootstrap (see "Decided").
 
+## Depends on
+
+- Nothing after step 26: users and roles (steps 18.1 and 18.2) and listening beyond localhost (step 18.5) are done. Step 19's limits on what a remote client may hold come before it in the numbered roadmap.
+- Not to be confused with [extensions](extensions.md)' authentication providers (LDAP, OIDC, Kerberos), which decide who someone is, while network rules decide where they may sign in from; neither needs the other.
+
 ## Decided
 
 - Listeners stay bootstrap; network rules come through SQL (decided

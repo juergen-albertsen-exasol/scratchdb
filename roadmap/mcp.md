@@ -11,6 +11,12 @@ Until 2026-12-22 this was step 31.
 
 An MCP server for tool-calling agents, as an extension (services point, installed with `INSTALL`); the system tables for sessions and running queries and `KILL QUERY` it uses come with step 19
 
+## Depends on
+
+- [Extensions](extensions.md), required: the MCP server is an extension on the services point.
+- [Object storage](object-storage.md), for distribution only: the decision says it is installed with `INSTALL`, which comes with object storage. Before that it can be built and loaded by path or from `extension_directory`.
+- Step 19, in the numbered roadmap: the system tables of sessions and running queries and `KILL QUERY` that it uses.
+
 ## Decided
 
 - MCP server as an extension (decided 2026-12-02): the MCP server is an extension using the services point, installed with `INSTALL`; the system tables for sessions and running queries and `KILL QUERY` stay core (step 19). DuckDB has MCP only as community extensions (`duckdb_mcp`), ClickHouse as a separate `mcp-clickhouse` server, PostgreSQL through external servers (all from documentation). Rejected: a built-in `scratchdb mcp`; shipping the extension with each release

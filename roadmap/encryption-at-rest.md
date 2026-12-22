@@ -12,6 +12,10 @@ Encrypting table files, data directories and exported Parquet files;
 keys through secrets ([object storage](object-storage.md) brings
 `CREATE SECRET`) or a key-management extension.
 
+## Depends on
+
+- Depends on the option chosen. With keys through secrets, it needs `CREATE SECRET`, which comes with [object storage](object-storage.md) and could be brought forward on its own. With a key-management extension, it needs [extensions](extensions.md). Encrypting files with a key given directly (as DuckDB's `ENCRYPTION_KEY`) needs neither.
+
 ## Open questions
 
 Its decide-by step (8) passed without a decision; it now waits for this topic.

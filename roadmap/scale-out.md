@@ -11,6 +11,11 @@ Until 2026-12-22 this was step 32.
 
 Several nodes over shared storage running distributed plans; system tables for nodes, `ALTER SYSTEM` for cluster membership
 
+## Depends on
+
+- [Object storage](object-storage.md), required: nodes share data through object storage, and its cache tiers are each node's hot tier. Through it, scale-out also depends on [extensions](extensions.md), unless object storage decides that table storage on S3 gets a file system in core.
+- A distributed catalog and commits on shared storage (conditional puts on the catalog, see object storage's "Catalog" decision).
+
 ## Related
 
 - Hot and cold data through caching ([object storage](object-storage.md)):

@@ -13,6 +13,10 @@ Step 24 (the SQL completeness audit) reviews these questions with the
 gaps it finds, so each one is built before the testing round, planned
 for later or left out.
 
+## Depends on
+
+- Nothing. Step 24's audit reviews these questions.
+
 ## Open questions
 
 | Question | Options | Decide by |

@@ -134,23 +134,49 @@ from the reference" below).
 
 ## Later, by topic
 
+Dependencies between the topics (derived from their decisions on
+2026-12-22; each file's "Depends on" says why). A dashed arrow holds only
+for one option of an open question or for what follows the topic.
+
+```mermaid
+flowchart LR
+    ext[Extensions]
+    obj[Object storage]
+    mcp[MCP]
+    scale[Scale-out]
+    comp[Column compression]
+    gpu[Apple GPU spike]
+    enc[Encryption at rest]
+    obj --> ext
+    mcp --> ext
+    mcp -.->|INSTALL| obj
+    scale --> obj
+    comp -.->|zstd as an extension| ext
+    gpu -.->|execution providers| ext
+    enc -.->|CREATE SECRET| obj
+    enc -.->|key-management extension| ext
+```
+
+Platforms, SQL dialect, Flight SQL request streaming and network rules
+depend on no other topic.
+
 Topics beyond step 26, in no particular order; each file holds the
 topic's description, its decisions and its open questions (moved there
 from this file on 2026-12-22). Steps 27 to 32 became the first six.
 
-| Topic | What | Former step |
-|---|---|---|
-| [Column compression](roadmap/column-compression.md) | Encodings and codecs chosen per column, SQL overrides, Parquet write settings | 27 |
-| [Apple GPU spike](roadmap/apple-gpu.md) | Whether Metal on Apple Silicon pays off for scans and aggregates | 28 |
-| [Extensions](roadmap/extensions.md) | `LOAD <name>`, the registries opened to extensions, every extension decision | 29 |
-| [Object storage](roadmap/object-storage.md) | `https://` and `s3://` paths, secrets, `INSTALL`, tables on object storage, tiered caching | 30 |
-| [MCP](roadmap/mcp.md) | An MCP server for tool-calling agents, as an extension | 31 |
-| [Scale-out](roadmap/scale-out.md) | Several nodes over shared storage, distributed plans | 32 |
-| [Platforms](roadmap/platforms.md) | Linux arm64 and native Windows as release targets | — |
-| [SQL dialect, later](roadmap/sql-dialect.md) | `PIVOT`, `SEARCH`/`CYCLE`, correlated recursive CTEs, `regexp_matches`, date patterns, step 1.1's small choices (step 24 reviews them) | — |
-| [Flight SQL request streaming](roadmap/flight-sql-streaming.md) | `DoPut` bodies read batch by batch | — |
-| [Encryption at rest](roadmap/encryption-at-rest.md) | Encrypted table files and Parquet exports | — |
-| [Network rules](roadmap/network-rules.md) | Who may sign in from where, through SQL; listeners stay bootstrap (decided 2026-12-22) | — |
+| Topic | What | Former step | Depends on |
+|---|---|---|---|
+| [Column compression](roadmap/column-compression.md) | Encodings and codecs chosen per column, SQL overrides, Parquet write settings | 27 | step 26; extensions only for a zstd codec extension |
+| [Apple GPU spike](roadmap/apple-gpu.md) | Whether Metal on Apple Silicon pays off for scans and aggregates | 28 | —; extensions for what follows a win |
+| [Extensions](roadmap/extensions.md) | `LOAD <name>`, the registries opened to extensions, every extension decision | 29 | — |
+| [Object storage](roadmap/object-storage.md) | `https://` and `s3://` paths, secrets, `INSTALL`, tables on object storage, tiered caching | 30 | extensions |
+| [MCP](roadmap/mcp.md) | An MCP server for tool-calling agents, as an extension | 31 | extensions; object storage for `INSTALL` |
+| [Scale-out](roadmap/scale-out.md) | Several nodes over shared storage, distributed plans | 32 | object storage |
+| [Platforms](roadmap/platforms.md) | Linux arm64 and native Windows as release targets | — | — |
+| [SQL dialect, later](roadmap/sql-dialect.md) | `PIVOT`, `SEARCH`/`CYCLE`, correlated recursive CTEs, `regexp_matches`, date patterns, step 1.1's small choices (step 24 reviews them) | — | — |
+| [Flight SQL request streaming](roadmap/flight-sql-streaming.md) | `DoPut` bodies read batch by batch | — | — |
+| [Encryption at rest](roadmap/encryption-at-rest.md) | Encrypted table files and Parquet exports | — | object storage (`CREATE SECRET`) or extensions, by option |
+| [Network rules](roadmap/network-rules.md) | Who may sign in from where, through SQL; listeners stay bootstrap (decided 2026-12-22) | — | — |
 
 ## Open questions
 
