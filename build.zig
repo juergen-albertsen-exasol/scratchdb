@@ -213,6 +213,26 @@ pub fn build(b: *std.Build) void {
     unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native.ext, .use_llvm = true })).step);
     unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.root_module, .use_llvm = true })).step);
     unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = slt_exe.root_module, .use_llvm = true })).step);
+
+    // zig build focus: the quick loop while working. Only the unit tests of
+    // the .zig files changed against HEAD (tracked or not), or of
+    // -Dtest-filter when given; one test binary per filter, so they
+    // compile and run side by side. Tests are named after their file
+    // (`sql.highlight.test.…`), so src/sql/highlight.zig becomes the
+    // filter `sql.highlight.test.`. The full gate (zig build check) still
+    // runs before a change is archived: focus misses the tests of code
+    // that uses a changed file.
+    const focus_step = b.step("focus", "Unit tests of the changed .zig files only (against HEAD), or of -Dtest-filter; one test binary per filter, in parallel");
+    const focus = if (test_filters.len > 0) Focus{ .filters = test_filters } else changedFiles(b);
+    for (focus.filters) |filter| {
+        const t = b.addTest(.{ .name = b.fmt("focus {s}", .{filter}), .root_module = native.lib, .use_llvm = true, .filters = b.dupeStrings(&.{filter}) });
+        focus_step.dependOn(&b.addRunArtifact(t).step);
+    }
+    if (focus.ext) focus_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native.ext, .use_llvm = true })).step);
+    if (focus.exe) focus_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.root_module, .use_llvm = true })).step);
+    if (focus.slt) focus_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = slt_exe.root_module, .use_llvm = true })).step);
+    if (focus.filters.len == 0 and !focus.ext and !focus.exe and !focus.slt)
+        focus_step.dependOn(&b.addFail("focus: no .zig file under src/ changed against HEAD; name the tests with -Dtest-filter=<text>").step);
     // The Iceberg tool of the table format spike (tests/iceberg/) is run
     // by zig build conformance; compiling it here keeps it current.
     unit_step.dependOn(&b.addExecutable(.{
@@ -535,6 +555,51 @@ fn devBuildId(b: *std.Build) []const u8 {
         return b.fmt("{s}-dev", .{zon.version});
     const status = git(b, &.{ "git", "-C", root, "status", "--porcelain" }) orelse "";
     return b.fmt("{s}-dev-{s}{s}", .{ zon.version, commit, if (status.len > 0) "-dirty" else "" });
+}
+
+/// What `zig build focus` tests: filters for the library's test binary,
+/// and the other test binaries whose sources changed.
+const Focus = struct {
+    filters: []const []const u8 = &.{},
+    ext: bool = false,
+    exe: bool = false,
+    slt: bool = false,
+};
+
+/// The .zig files under src/ that differ from HEAD (staged, unstaged or
+/// untracked; deleted ones left out), as `zig build focus` tests them.
+fn changedFiles(b: *std.Build) Focus {
+    // The answer changes with every edit, so the configuration cannot be
+    // cached (about 0.15 s more per zig build).
+    b.graph.poisonCache();
+    const root = b.root.toString(b.allocator) catch @panic("OOM");
+    const status = git(b, &.{ "git", "-C", root, "status", "--porcelain", "--untracked-files=all", "--no-renames" }) orelse return .{};
+    var focus: Focus = .{};
+    var filters: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, status, '\n');
+    while (lines.next()) |line| {
+        // "XY path"; git trims the first line's leading space with the rest.
+        const trimmed = std.mem.trimEnd(u8, line, "\r");
+        if (trimmed.len < 4) continue;
+        const code = trimmed[0..2];
+        if (code[0] == 'D' or code[1] == 'D') continue;
+        const path = std.mem.trimStart(u8, trimmed[2..], " ");
+        if (!std.mem.startsWith(u8, path, "src/") or !std.mem.endsWith(u8, path, ".zig")) continue;
+        const name = path["src/".len .. path.len - ".zig".len];
+        if (std.mem.eql(u8, name, "main")) {
+            focus.exe = true;
+        } else if (std.mem.eql(u8, name, "slt") or std.mem.startsWith(u8, name, "slt/")) {
+            focus.slt = true;
+        } else if (std.mem.eql(u8, name, "extension") or std.mem.startsWith(u8, name, "extension/")) {
+            focus.ext = true;
+        } else {
+            const dotted = b.allocator.dupe(u8, name) catch @panic("OOM");
+            std.mem.replaceScalar(u8, dotted, '/', '.');
+            filters.append(b.allocator, b.fmt("{s}.test.", .{dotted})) catch @panic("OOM");
+        }
+    }
+    focus.filters = filters.items;
+    return focus;
 }
 
 fn git(b: *std.Build, argv: []const []const u8) ?[]const u8 {

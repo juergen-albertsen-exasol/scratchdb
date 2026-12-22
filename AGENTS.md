@@ -206,7 +206,9 @@ several next steps approves only the first.
 3. `ROADMAP.md`: mark the step done with the archive link, mark the next step
    `next`, remove captured decisions from the "Decided" table.
 4. Go through "Keeping docs current" below and update what the change affected.
-5. `zig build check`.
+5. `openspec validate --all --strict` and `bash scripts/check-docs.sh`: the
+   gate (`zig build check`) passed before archiving; run it again only if
+   code changed since (see "Building and testing").
 6. One Conventional Commit for the change (`feat!:` plus a `BREAKING CHANGE:`
    footer when observable behavior changed incompatibly), then push.
    Checkpoint commits made while applying (`wip(<change>): ...`) are
@@ -341,6 +343,7 @@ zig build                         # debug build (zig-out/bin/scratchdb)
 zig build test                    # all tests: unit tests and SQL logic tests (--summary all: every test with its result)
 zig build unit                    # unit tests only (library, extension package, binary, SLT runner, extension scope test, CLI checks, serve process checks)
 zig build unit -Dtest-filter=TLS  # only the library's unit tests whose names contain the text (repeatable); the other test binaries still run
+zig build focus                   # while working: unit tests of the .zig files changed against HEAD, or of -Dtest-filter; one test binary per filter, in parallel (not in check)
 zig build slt                     # SQL logic tests at 1 and at 4 threads; zig build slt -- <path substring> runs matching files
 zig build bench -Doptimize=safe   # kernel benchmark over ~10 million values (compare build modes)
 zig build run -- -c "SELECT 1"    # run the binary
@@ -361,6 +364,31 @@ zig build clean                   # start from scratch: delete zig-out and .zig-
 `zig build check` runs its parts in parallel; a failing part prints its
 output and fails the step. The docs check and `zig build compat` are bash
 scripts, so they need a Unix shell.
+
+**While working, test only what you touch; run the gate once, before
+archiving.** `zig build unit` takes about 8 minutes, nearly all of it
+running tests (the library's take 7, the `serve` process checks 5, side
+by side), not compiling. So:
+
+1. After an edit, `zig build focus` (seconds): every changed `.zig` file
+   under `src/` (tracked or not) becomes a filter on the library's tests,
+   which are named after their file (`src/sql/highlight.zig` →
+   `sql.highlight.test.`), each compiled and run as a test binary of its
+   own; a changed `src/main.zig`, `src/slt/` or `src/extension/` runs that
+   binary's tests. It misses the tests of code that uses a changed file:
+   after changing something many directories build on (`types`, the
+   tokenizer, the vector layout), name them too (`zig build focus
+   -Dtest-filter=sql. -Dtest-filter=plan.`; given filters replace the
+   changed files). The step reads `git status` while configuring, so
+   Zig's configuration cache is off for every `zig build` (about 0.15 s).
+2. For SQL logic tests a change adds or touches, `zig build slt --
+   <file>`.
+3. Before archiving: `zig build fmt`, then `zig build check` once, with
+   its output and exit code in the same command (`zig build check 2>&1 |
+   tail -40; echo "exit ${pipestatus[1]}"`), so it never runs again just
+   for its result. Again only after fixing a failure.
+4. After archiving and doc edits, `openspec validate --all --strict` and
+   `bash scripts/check-docs.sh`, not the gate.
 
 **CI** (`.github/workflows/ci.yml`, GitHub Actions): every push to `main`
 and every pull request runs `zig build check` on Linux. Nightly and on
