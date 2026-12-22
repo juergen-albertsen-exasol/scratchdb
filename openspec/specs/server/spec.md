@@ -279,7 +279,8 @@ On a database that `serve` holds, `LOAD '<path>'` SHALL fail with
 category `binding` and a message containing `LOAD` and `server`, without
 opening the file, and the session SHALL stay usable. The CLI keeps `LOAD`
 (see the `extensions` spec). Reason: any client with the password could
-otherwise load native code into the server process; step 29 brings the
+otherwise load native code into the server process; the extensions topic
+(`roadmap/extensions.md`) brings the
 setting `allow_extension_loading`, off for `serve`. PostgreSQL allows
 `LOAD` to superusers only, MySQL's `INSTALL PLUGIN` needs privileges and
 loads from `plugin_dir` only, ClickHouse loads no native code through

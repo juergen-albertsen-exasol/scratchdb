@@ -6,7 +6,7 @@ const zon = @import("build.zig.zon");
 
 /// Release targets built by `zig build dist` (on demand, not part of `check`):
 /// for now Linux x86_64 and macOS arm64; Linux arm64 and Windows x86_64
-/// come later, Intel Macs never (see "Platforms" in ROADMAP.md). Linux
+/// come later, Intel Macs never (see roadmap/platforms.md). Linux
 /// builds link glibc 2.28 dynamically, so extensions can be loaded with
 /// `dlopen`.
 const dist_targets = [_][]const u8{

@@ -503,7 +503,7 @@ const Parser = struct {
         }
     }
 
-    /// `LOAD '<path>'`; loading by name comes later (step 29).
+    /// `LOAD '<path>'`; loading by name comes later (`roadmap/extensions.md`).
     fn load(p: *Parser) Error!ast.Load {
         const first = p.advance();
         const token = p.peek();

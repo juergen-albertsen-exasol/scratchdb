@@ -181,7 +181,7 @@ pub const Outcome = union(enum) {
     refused,
 };
 
-/// The one place sign-in asks (design D6); step 29 adds providers here.
+/// The one place sign-in asks (design D6); authentication providers (`roadmap/extensions.md`) attach here.
 pub const Credentials = struct {
     db: *Database,
     /// A hash of nothing anyone knows, checked for unknown users so that

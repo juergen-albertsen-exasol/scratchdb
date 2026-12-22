@@ -49,7 +49,7 @@ pub const Encoder = struct {
     pub const Error = error{
         WriteFailed,
         OutOfMemory,
-        /// A type added at runtime: not stored before step 29.
+        /// A type added at runtime: not stored until extensions add types (`roadmap/extensions.md`).
         AddedType,
         /// A constant vector, which tables never hold.
         ConstantVector,

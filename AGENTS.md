@@ -48,7 +48,8 @@ vector indexes; vector types and distance functions are core), external
 systems (object storage, other databases, MCP) and heavy third-party code.
 When the extension architecture cannot express such
 an extension, the architecture grows rather than the feature moving into
-core. Extension points and which roadmap items are extensions: `ROADMAP.md`.
+core. Extension points and which roadmap items are extensions:
+[`roadmap/extensions.md`](roadmap/extensions.md).
 
 ## Starting a session
 
@@ -56,7 +57,9 @@ Everything needed to continue lives in the repository; nothing should depend on
 an earlier conversation. In a fresh session:
 
 1. Read this file, then [`ROADMAP.md`](ROADMAP.md): step status, the next step,
-   decisions already made for planned steps, and open questions. For the
+   decisions already made for planned steps, and open questions. Steps up
+   to 26 lead to the first viable state; work beyond it is in topic files
+   under [`roadmap/`](roadmap/), read when a task touches that topic. For the
    code's structure, read [`ARCHITECTURE.md`](ARCHITECTURE.md).
 2. `openspec list` shows changes in flight. If one exists, `openspec status
    --change <name>` and read its `proposal.md`, `design.md`, delta specs and
@@ -73,7 +76,8 @@ an earlier conversation. In a fresh session:
 
 Before a session ends, everything it decided or learned goes into the
 repository, so that a new session can continue from the repository alone:
-decisions for planned steps into `ROADMAP.md`; decisions for a change, and
+decisions for planned steps into `ROADMAP.md`, for later topics into their
+file under `roadmap/`; decisions for a change, and
 anything implementation revealed (spec corrections, pitfalls), into its
 `design.md` and delta specs; progress into `tasks.md` (ticked boxes, and a
 note under the first open task when work stopped on a blocker or a question);
@@ -121,8 +125,9 @@ extensions, and where planned steps attach.
    stays portable to every release target; `zig build dist` builds them all
    on demand.
 
-Roadmap and open questions: [`ROADMAP.md`](ROADMAP.md), the only authoritative
-plan.
+Roadmap and open questions: [`ROADMAP.md`](ROADMAP.md) (the numbered steps up
+to the first viable state) and its topic files under [`roadmap/`](roadmap/)
+(everything after), the only authoritative plan.
 
 ## How we work: spec-driven with OpenSpec
 
@@ -157,7 +162,10 @@ openspec/
 
 1. **Explore** (optional) — `/opsx:explore` to think through an idea without writing code.
    Record decisions that no change holds yet in the "Decided, not yet in a
-   change" table of `ROADMAP.md`; split large steps into sub-steps there,
+   change" table of `ROADMAP.md` (for a step up to 26, or every step) or in
+   the topic's file under `roadmap/` (work after step 26, a new topic
+   getting a file of its own and a row under "Later, by topic"); split
+   large steps into sub-steps in `ROADMAP.md`,
    numbered with dots (`4.4.1`, `4.4.2`), never letters (rule at the top of
    `ROADMAP.md`).
    See "Making decisions" below for how to put a decision to the owner.
@@ -192,7 +200,8 @@ this:
   option inside the option itself, since a question dialog may hide the
   surrounding text.
 - Record the decision with its reasons and the comparison in `ROADMAP.md`
-  ("Decided" table) or the change's `design.md`.
+  ("Decided" table), the topic's file under `roadmap/`, or the change's
+  `design.md`.
 
 Ask before starting a new roadmap step or a new change, even when an
 earlier answer seemed to cover it: a "yes" to a question that bundles
@@ -234,7 +243,7 @@ change, check each row that applies:
 | adds a `zig build` step, tool or prerequisite | `build.zig`, "Building and testing", prerequisites |
 | adds a dependency to `build.zig.zon`, or upgrades Zig | "Dependencies" |
 | implements a feature an `onlyif` label stands for | `SessionEngine.supported` in `src/slt.zig`, the `onlyif` lines, and the label list under "Building and testing" |
-| makes, defers or raises a decision | `ROADMAP.md` ("Decided" table, open questions) |
+| makes, defers or raises a decision | `ROADMAP.md` ("Decided" table, open questions), or the topic's file under `roadmap/` for work after step 26 |
 | changes user-facing usage | `README.md` |
 | establishes a new convention | this file |
 
@@ -271,6 +280,8 @@ missing from the layout or from the module table in `ARCHITECTURE.md`,
 
 ```
 ARCHITECTURE.md       # how the code is built today, with diagrams; kept current with every change
+ROADMAP.md            # the numbered steps up to the first viable state (step 26), their decisions and open questions
+roadmap/              # topics after step 26, one file each, with their decisions and open questions
 build.zig             # build graph: library module, binary, test step
 build.zig.zon         # package manifest: Zig version, dependencies
 src/root.zig          # scratchdb library: public API (Database, Session, Result)
@@ -441,7 +452,7 @@ tool, needs the owner's confirmation.
 Release targets (`zig build dist`, not part of the gate), for now:
 `x86_64-linux-gnu.2.28` and `aarch64-macos`. Linux arm64 and Windows
 x86_64 (native, not through WSL) are later targets, Intel Macs are none
-(see "Platforms" in `ROADMAP.md`). Linux builds link glibc 2.28 dynamically, so extensions
+(see [`roadmap/platforms.md`](roadmap/platforms.md)). Linux builds link glibc 2.28 dynamically, so extensions
 load through `dlopen` (static builds cannot load libraries); Zig
 cross-compiles against that glibc version without a sysroot.
 
