@@ -288,6 +288,12 @@ pub const Stream = struct {
     recv_unacked: u32 = 0,
     /// Where the next gRPC message's length prefix starts in `body`.
     grpc_next: usize = 0,
+    /// The longest a send waits for flow-control window before the stream
+    /// is reset; 0: no limit (design D3 of flight-sql-limits). Set by the
+    /// call that answers the stream.
+    stall_ns: u64 = 0,
+    /// No send waits beyond it (a call's deadline); null: none.
+    deadline: ?Io.Clock.Timestamp = null,
 
     /// The value of request header `name`.
     pub fn header(s: *const Stream, name: []const u8) ?[]const u8 {
@@ -796,7 +802,10 @@ pub const Connection = struct {
         c.writer.flush() catch return c.writeFailed();
     }
 
-    /// Sends `parts` as DATA frames, waiting for window as needed.
+    /// Sends `parts` as DATA frames, waiting for window as needed: at
+    /// most `s.stall_ns` at a time and never beyond `s.deadline`, after
+    /// which the stream is reset with `CANCEL` (design D3 of
+    /// flight-sql-limits).
     pub fn sendData(c: *Connection, s: *Stream, parts: []const []const u8, end_stream: bool) SendError!void {
         var total: usize = 0;
         for (parts) |p| total += p.len;
@@ -805,13 +814,26 @@ pub const Connection = struct {
         var sent: usize = 0;
         while (true) {
             c.lock.lockUncancelable(c.io);
+            // Each wait for window counts from its start.
+            const give_up = waitLimit(c.io, s.stall_ns, s.deadline);
             while (true) {
                 c.sendable(s) catch |err| {
                     c.lock.unlock(c.io);
                     return err;
                 };
                 if (sent == total or (c.send_window > 0 and s.send_window > 0)) break;
-                c.changed.waitUncancelable(c.io, &c.lock);
+                if (give_up) |at| {
+                    c.changed.waitTimeout(c.io, &c.lock, .{ .deadline = at }) catch {};
+                    if (!Io.Clock.Timestamp.now(c.io, .awake).compare(.lt, at) and !(c.send_window > 0 and s.send_window > 0)) {
+                        const unfinished = !s.reset and !c.closed;
+                        s.reset = true;
+                        const id = s.id;
+                        c.changed.broadcast(c.io);
+                        c.lock.unlock(c.io);
+                        if (unfinished) c.writeLocked(.rst_stream, 0, id, &windowUpdate(@backingInt(ErrorCode.cancel))) catch {};
+                        return error.StreamClosed;
+                    }
+                } else c.changed.waitUncancelable(c.io, &c.lock);
             }
             const room: usize = @intCast(@min(c.send_window, s.send_window));
             const n = @min(total - sent, room, c.peer.max_frame_size);
@@ -848,6 +870,15 @@ pub const Connection = struct {
                 return;
             }
         }
+    }
+
+    /// When a wait for window that starts now gives up: after `stall_ns`
+    /// (0: never), and no later than `deadline`.
+    fn waitLimit(io: Io, stall_ns: u64, deadline: ?Io.Clock.Timestamp) ?Io.Clock.Timestamp {
+        const stall: ?Io.Clock.Timestamp = if (stall_ns == 0) null else Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .{ .nanoseconds = stall_ns }, .clock = .awake });
+        const a = stall orelse return deadline;
+        const b = deadline orelse return a;
+        return if (a.compare(.lte, b)) a else b;
     }
 
     fn writeFailed(c: *Connection) SendError {
@@ -1197,6 +1228,50 @@ test "a request reaches the handler" {
     try testing.expectEqual(flag.ack, out[2].header.flags);
     try testing.expectEqual(FrameType.ping, out[3].header.type);
     try testing.expectEqualStrings("12345678", out[3].payload);
+}
+
+test "a send that waits too long for window resets the stream" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const block = try headerBlock(a, &.{ .{ .name = ":method", .value = "POST" }, .{ .name = ":path", .value = "/x" } });
+    // A peer that grants no window to streams (INITIAL_WINDOW_SIZE 0).
+    const input = try requestBytes(a, &.{
+        .{ .settings, 0, 0, "\x00\x04\x00\x00\x00\x00" },
+        .{ .headers, flag.end_headers | flag.end_stream, 1, block },
+    });
+    const Answer = struct {
+        var outcome: ?SendError = null;
+        var waited_ns: i96 = 0;
+        fn onRequest(ctx: *anyopaque, conn: *Connection, s: *Stream) void {
+            _ = ctx;
+            defer conn.release(s);
+            s.stall_ns = 50 * std.time.ns_per_ms;
+            const start = Io.Clock.Timestamp.now(testing.io, .awake);
+            conn.sendData(s, &.{"hello"}, false) catch |err| {
+                outcome = err;
+            };
+            waited_ns = start.durationTo(Io.Clock.Timestamp.now(testing.io, .awake)).raw.nanoseconds;
+        }
+    };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var reader: std.Io.Reader = .fixed(input);
+    var conn: Connection = .init(testing.allocator, testing.io, &reader, &out.writer, .{ .grpc_message_limit = null }, .{ .ctx = undefined, .request = Answer.onRequest });
+    defer conn.deinit();
+    try testing.expectError(error.EndOfStream, conn.serve());
+    try testing.expectEqual(@as(?SendError, error.StreamClosed), Answer.outcome);
+    try testing.expect(Answer.waited_ns >= 50 * std.time.ns_per_ms);
+    var r: std.Io.Reader = .fixed(out.written());
+    var reset = false;
+    while (readFrame(&r, 1 << 24)) |f| {
+        if (f.header.type == .rst_stream and f.header.stream == 1) {
+            reset = true;
+            try testing.expectEqual(@as(u32, @backingInt(ErrorCode.cancel)), std.mem.readInt(u32, f.payload[0..4], .big));
+        }
+        try testing.expect(f.header.type != .data);
+    } else |_| {}
+    try testing.expect(reset);
 }
 
 test "protocol errors end the connection with GOAWAY" {

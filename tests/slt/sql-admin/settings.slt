@@ -112,12 +112,16 @@ data_dir NULL default
 file_read_directories [] default
 file_write_directories [] default
 flight_port NULL default
+idle_session_timeout 1h default
 listen NULL default
+max_sessions 100 default
 max_temp_directory_size 90% of available disk space default
 memory_limit 1.0 GiB SET GLOBAL
 statement_timeout 0 default
+stream_timeout 5min default
 temp_directory /var/tmp/spill SET GLOBAL
 threads 4 SET
+ticket_timeout 5min default
 TimeZone Asia/Tokyo SET
 tls_cert NULL default
 tls_key NULL default
@@ -145,9 +149,13 @@ data_dir NULL bootstrap default
 file_read_directories [] global default
 file_write_directories [] global default
 flight_port NULL bootstrap default
+idle_session_timeout 1h global default
 listen NULL bootstrap default
+max_sessions 100 global default
 max_temp_directory_size 90% of available disk space global default
 statement_timeout 0 session default
+stream_timeout 5min global default
+ticket_timeout 5min global default
 TimeZone UTC session default
 tls_cert NULL bootstrap default
 tls_key NULL bootstrap default

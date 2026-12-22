@@ -93,6 +93,22 @@ SIGINT or SIGTERM stop the server: no new connections,
 `GOAWAY` to every client, a second's grace for running calls, then the
 database closes as at the CLI's end.
 
+The server's limits (step 19.3): a task of the server runs
+`Registry.expire` four times a second, which drops tickets older than
+`ticket_timeout`, ends sessions without a call for
+`idle_session_timeout` and forgets sign-in failures older than 10
+minutes; the settings reach it as atomics in `Database.limits`, so it
+never waits for the database lock. Each call's stream carries
+`stream_timeout` as the longest wait for HTTP/2 window (`http2.Stream.stall_ns`)
+and the `grpc-timeout` deadline, which `sendData` gives up at with a
+`RST_STREAM`; the deadline also goes into the statement's `Cancel`
+token through `Session.call_deadline` (or `Query.limitTo` for a stream).
+`CancelFlightInfo` drops a held ticket or requests `client` on the
+token of a query being streamed (`Entry.streaming`). A `Handshake`
+checks `max_sessions` first, waits when its address failed three times
+lately (`Registry.attempts`), and checks the password under a
+semaphore of four permits.
+
 With `--tls-cert` and `--tls-key` (step 16.7) the server speaks TLS 1.3
 on its port: `server/tls.zig` loads and checks the certificate chain and
 key at startup (any fault stops the start), and each connection task
@@ -213,7 +229,7 @@ flowchart TD
 | `storage` | The data directory (`directory.zig`: setting it up in a safe order, the `flock` on `scratchdb.lock`, the format marker), the write-ahead log (`log.zig`: framing, appending with `fsync`, cutting back a failed write, reading records and telling a torn tail from damage), the difference between two snapshots (`changes.zig`) and the encoding of definitions (rows through `exec`'s `encoding.zig`), replay into a snapshot at startup (`replay.zig`), checkpoints (`checkpoint.zig`: writing and restoring the catalog), the catalog file (`catalog_file.zig`) and tables as Iceberg tables (`tables.zig`: writing new rows as a data file and a version, loading them back, settling interrupted checkpoints) | SQL, sessions, plans (snapshots and tables come from `exec`, Iceberg tables from `iceberg`) |
 | `session` | `Database` (allocator, I/O, extensions, zones, default settings, the main and the attached catalogs, the lock) and `Session` (its settings, its open transaction, `execute`, `open` with its `Query`); the buffer between a streamed query and its consumer (`stream.zig`); catalogs (`catalogs.zig`: snapshot, identities and data directory of each); transactions (`transaction.zig`: a part per catalog used); `SET`/`SHOW`/`RESET` and the setting values a session uses (`settings.zig`); the accounting allocator and its limit (`accounting.zig`) with the total memory it defaults from (`system_memory.zig`); the config file (`config.zig`); the tables of `information_schema`, built per statement (`introspection.zig`); the operating system's zone for the binary (`local_zone.zig`); users and their password hashes, the credential check of sign-in (`users.zig`); roles, owners, grants and the rights of a statement (`access.zig`); the file-access policy of users who are not admins (`files.zig`); turning `error.Sql` into a `Failure` | presentation |
 | `wire` | The protocols of the server, our own: protobuf and the Flight and Flight SQL messages (`protobuf.zig`, `flight.zig`), HTTP/2 with HPACK and Huffman, connections of both roles, flow control and limits (`http2.zig`, `hpack.zig`, `huffman.zig`), gRPC framing, status and trailers (`grpc.zig`), flatbuffers and Arrow IPC messages, writer and reader (`flatbuffers.zig`, `arrow.zig`) | SQL, sessions (imports `std` only) |
-| `server` | The Flight SQL server: the listener, connection and call tasks, stop with a grace (`server.zig`); tokens, a `Session` per token, held results, queries, tickets and prepared statement handles (`sessions.zig`); results as Arrow arrays cut into batches (`results.zig`); parameter values from Arrow arrays (`params.zig`); bulk ingest's Arrow fields and arrays (`ingest.zig`); the Flight SQL calls, server information and metadata (`flight_sql.zig`, `sql_info.zig`, `metadata.zig`: queries over `information_schema`); the client of `--connect` (`client.zig`); TLS certificates, keys and handshakes over the dependency `tls.zig` (`tls.zig`) | the command line, signals |
+| `server` | The Flight SQL server: the listener, connection and call tasks, stop with a grace (`server.zig`); tokens, a `Session` per token, held results, queries, tickets and prepared statement handles, their expiry and the sign-in limits (`sessions.zig`); results as Arrow arrays cut into batches (`results.zig`); parameter values from Arrow arrays (`params.zig`); bulk ingest's Arrow fields and arrays (`ingest.zig`); the Flight SQL calls, server information and metadata (`flight_sql.zig`, `sql_info.zig`, `metadata.zig`: queries over `information_schema`); the client of `--connect` (`client.zig`); TLS certificates, keys and handshakes over the dependency `tls.zig` (`tls.zig`) | the command line, signals |
 | `cli` | Command line, `-c`/stdin/interactive shell, table/CSV/JSON output, line editor (`editor.zig`: one buffer per statement over its lines, wrapped rows, redrawn whole after every key with syntax highlighting unless `NO_COLOR`, reverse search with Ctrl-R, Tab completion through a `Completer`: common prefix, then a list), Tab completion's candidates (`complete.zig`: one query over `information_schema` per Tab through the shell's `Runner`, so it works over `--connect` too; keyword case, quoting, suffixes), the history file (`history.zig`: `~/.scratchdb/history`, loaded at the first edited line, one line appended per entry under a lock, trimmed by an atomic rewrite), terminal raw mode and signal handlers of `serve` (the only platform code there), `serve` (`serve.zig`: options, data directory rule, listener list, password, startup lines) | engine internals |
 | `extension` | The C boundary to extensions (`abi`: function table, Arrow C Data Interface) and the Zig wrapper extension authors use | the engine (a leaf like `types`) |
 | `slt` | The `.slt` parser, a small regex matcher for error expectations, the runner | engine internals (uses the public `scratchdb` module) |
@@ -1386,7 +1402,6 @@ the engine" in [`roadmap/extensions.md`](roadmap/extensions.md).
 |---|---|---|
 | 18.4 | Typed `current_setting` | `Binder` folds `current_setting` to a constant of the setting's type through `Env.settings`; `session/settings.zig` gives each setting its type |
 | 18.5 | Listening beyond localhost | `session/listen.zig` and `Server.init` take other addresses; `cli/serve.zig` refuses plaintext there |
-| 19.3 | Flight SQL limits | expiry in `server/sessions.zig`, `grpc-timeout` and `CancelFlightInfo` request the statement's `Cancel` in the call tasks |
 | 20 | `ALTER TABLE` | new `exec/catalog.zig` changes, logged by `storage/changes.zig`, checkpointed as Iceberg schema evolution |
 | 21 | `EXPLAIN` | a text rendering of the bound plan after `plan/joins.zig`; `ANALYZE` counts in the pipeline operators |
 | 22.1, 22.2 | Reading CSV and JSON files | sources next to the Parquet scan, bound like Parquet file sets in `plan` |

@@ -65,6 +65,8 @@ pub const Server = struct {
     stopping: bool = false,
     /// The certificate and key of TLS; null: plaintext.
     tls_pair: ?*tls.Pair,
+    /// Set by `stop`: ends the expiry task's wait.
+    ended: Io.Event = .unset,
     /// Tests: key updates after this many records the server sends.
     test_max_encrypt_seq: ?u64 = null,
 
@@ -132,6 +134,24 @@ pub const Server = struct {
             s.acceptors.await(s.io) catch {};
             return err;
         };
+        s.acceptors.concurrent(s.io, expireLoop, .{s}) catch |err| {
+            s.stop();
+            s.acceptors.await(s.io) catch {};
+            return err;
+        };
+    }
+
+    /// How often `expireLoop` looks (design D4 of flight-sql-limits).
+    pub const expire_interval_ns: u64 = 250 * std.time.ns_per_ms;
+
+    /// Ends tickets, sessions and sign-in records that expired, four
+    /// times a second, until `stop`.
+    fn expireLoop(s: *Server) void {
+        s.go.waitUncancelable(s.io);
+        while (!s.isStopping()) {
+            s.registry.expire();
+            s.ended.waitTimeout(s.io, .{ .duration = .{ .raw = .{ .nanoseconds = expire_interval_ns }, .clock = .awake } }) catch {};
+        }
     }
 
     /// Accepts on the first listener (`start` first, if not done) until
@@ -189,6 +209,7 @@ pub const Server = struct {
         s.stopping = true;
         s.lock.unlock(s.io);
         s.go.set(s.io);
+        s.ended.set(s.io);
         // Wakes every blocked `accept` by connecting to it (`shutdown` of a
         // listening socket does not on macOS), a wildcard through its
         // loopback address; each loop sees `stopping`.

@@ -1117,9 +1117,44 @@ connect: grpc://127.0.0.1:57804 (user scratchdb, password IOxqtiYHbNI2Fr1mf3l1x2
 ```
 
 `SHOW listen` lists the listeners, `SHOW allow_plaintext` whether
-plaintext was allowed. The server has no limits yet on idle sessions,
-unread results or sign-in attempts (step 19 in `ROADMAP.md`), so keep it
-behind a firewall that admits only the clients you expect.
+plaintext was allowed.
+
+**Limits.** The server ends what clients leave behind and slows down
+password guessing, with four global settings (`SET GLOBAL`, or the config
+file) that are on by default:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `ticket_timeout` | `5min` | a result fetched with `GetFlightInfo` but never read with `DoGet` is dropped |
+| `stream_timeout` | `5min` | a result whose client stops reading is reset and its statement stops |
+| `idle_session_timeout` | `1h` | a session without a call ends; its open transaction is rolled back |
+| `max_sessions` | `100` | a sign-in beyond this many sessions fails with `RESOURCE_EXHAUSTED` |
+
+A timeout of `0` turns it off. A client's `grpc-timeout` deadline stops
+its statement like `statement_timeout` (gRPC `DEADLINE_EXCEEDED`), and
+`CancelFlightInfo` drops a ticket or stops its stream. After three failed
+sign-ins from an address within 10 minutes, every further attempt from
+it waits first: 1 second, then twice as long after each failure, at most
+30 seconds; a successful sign-in resets it. No user is ever locked out.
+At most four passwords are checked at once.
+
+```
+scratchdb> SELECT name, value, scope FROM information_schema.settings
+       ... WHERE name IN ('ticket_timeout', 'stream_timeout', 'idle_session_timeout', 'max_sessions')
+       ... ORDER BY name;
++----------------------+-------+--------+
+| name                 | value | scope  |
++----------------------+-------+--------+
+| idle_session_timeout | 1h    | global |
+| max_sessions         | 100   | global |
+| stream_timeout       | 5min  | global |
+| ticket_timeout       | 5min  | global |
++----------------------+-------+--------+
+scratchdb> SET GLOBAL idle_session_timeout = '15min';
+scratchdb> SET GLOBAL max_sessions = 0;
+Error [type]: invalid value for max_sessions: "0"
+Hint: a number of sessions from 1 to 1000000
+```
 
 Each login is a session of its own (its settings, its transaction);
 tables, views and `SET GLOBAL` are shared. Results arrive as Arrow

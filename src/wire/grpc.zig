@@ -170,9 +170,30 @@ const response_headers = [_]Header{
 /// The server's side of one call: headers go out with the first message;
 /// `finish` sends the trailers, or a trailers-only response when no
 /// message was sent.
+/// The nanoseconds of a `grpc-timeout` value: 1 to 8 digits and a unit
+/// `H`, `M`, `S`, `m`, `u` or `n`; null when malformed.
+pub fn parseTimeout(value: []const u8) ?u64 {
+    if (value.len < 2 or value.len > 9) return null;
+    const digits = value[0 .. value.len - 1];
+    for (digits) |c| if (!std.ascii.isDigit(c)) return null;
+    const n = std.fmt.parseInt(u64, digits, 10) catch return null;
+    const unit: u64 = switch (value[value.len - 1]) {
+        'H' => std.time.ns_per_hour,
+        'M' => std.time.ns_per_min,
+        'S' => std.time.ns_per_s,
+        'm' => std.time.ns_per_ms,
+        'u' => std.time.ns_per_us,
+        'n' => 1,
+        else => return null,
+    };
+    return std.math.mul(u64, n, unit) catch std.math.maxInt(u64);
+}
+
 pub const Call = struct {
     conn: *http2.Connection,
     stream: *http2.Stream,
+    /// The deadline `grpc-timeout` gave, on the awake clock; null: none.
+    deadline: ?std.Io.Clock.Timestamp = null,
     headers_sent: bool = false,
     /// Sent with the response headers (the handshake's `authorization`).
     extra_headers: []const Header = &.{},
@@ -283,7 +304,11 @@ pub fn end(client: *http2.Client, arena: Allocator, st: *http2.Client.State) Cal
     const r = try client.response(arena, st);
     var messages: std.ArrayList([]const u8) = .empty;
     var it: Messages = .{ .body = r.body };
-    while (it.next() catch return error.MalformedReply) |m| try messages.append(arena, m);
+    while (it.next() catch {
+        // A reset may cut a message off.
+        if (r.reset != null) return .{ .status = .unavailable, .message = "stream reset", .messages = messages.items, .response = r };
+        return error.MalformedReply;
+    }) |m| try messages.append(arena, m);
     const code_text = r.header("grpc-status") orelse {
         if (r.reset != null) return .{ .status = .unavailable, .message = "stream reset", .messages = messages.items, .response = r };
         return error.MalformedReply;
@@ -298,6 +323,15 @@ pub fn end(client: *http2.Client, arena: Allocator, st: *http2.Client.State) Cal
 }
 
 const testing = std.testing;
+
+test "grpc-timeout values" {
+    try std.testing.expectEqual(@as(?u64, 100 * std.time.ns_per_ms), parseTimeout("100m"));
+    try std.testing.expectEqual(@as(?u64, 2 * std.time.ns_per_hour), parseTimeout("2H"));
+    try std.testing.expectEqual(@as(?u64, 5), parseTimeout("5n"));
+    try std.testing.expectEqual(@as(?u64, 99999999 * std.time.ns_per_s), parseTimeout("99999999S"));
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), parseTimeout("99999999H"));
+    for ([_][]const u8{ "", "S", "10", "soon", "1s", "-1S", "123456789S", "1.5S" }) |bad| try std.testing.expect(parseTimeout(bad) == null);
+}
 
 test "message framing" {
     var body: std.ArrayList(u8) = .empty;

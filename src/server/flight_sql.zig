@@ -43,8 +43,27 @@ pub const Service = struct {
         };
     }
 
+    /// Takes the session of `entry` for `call`: its statements stop at the
+    /// call's deadline (design D1 of flight-sql-limits).
+    fn lockFor(svc: *Service, entry: *sessions.Entry, call: *const grpc.Call) void {
+        entry.call_lock.lockUncancelable(svc.io);
+        entry.session.call_deadline = call.deadline;
+    }
+
+    fn unlockFor(svc: *Service, entry: *sessions.Entry) void {
+        entry.session.call_deadline = null;
+        entry.call_lock.unlock(svc.io);
+    }
+
     fn dispatch(svc: *Service, a: Allocator, call: *grpc.Call) http2.SendError!void {
         const stream = call.stream;
+        // The call's deadline, and how long its sends wait for a client
+        // that reads nothing (design D1, D3 of flight-sql-limits).
+        if (stream.header("grpc-timeout")) |t| if (grpc.parseTimeout(t)) |ns| {
+            call.deadline = Io.Clock.Timestamp.now(svc.io, .awake).addDuration(.{ .raw = .{ .nanoseconds = ns }, .clock = .awake });
+        };
+        stream.deadline = call.deadline;
+        stream.stall_ns = svc.registry.db.limits.stream_ms.load(.monotonic) * std.time.ns_per_ms;
         if (grpc.checkRequest(stream)) |f| return call.fail(f);
         if (stream.oversize) return call.fail(grpc.messageFailure(error.TooLarge));
         const path = stream.header(":path") orelse "";
@@ -54,7 +73,7 @@ pub const Service = struct {
         if (method == .Handshake) return svc.handshake(a, call, authorization);
 
         const entry = svc.registry.acquire(authorization) orelse
-            return call.finish(.unauthenticated, "this call needs authorization: Bearer <token> from a Handshake");
+            return call.finish(.unauthenticated, "this call needs authorization: Bearer <token> from a Handshake; a token whose session has ended (idle_session_timeout, CloseSession) is unknown: sign in again with a Handshake");
         defer svc.registry.release(entry);
         // `KILL SESSION` ended it: the token goes (design D6 of
         // sessions-and-kill).
@@ -133,8 +152,8 @@ pub const Service = struct {
         // A query is only bound here and runs at `DoGet`; other statements
         // run now (design D1, D2 of streamed-results).
         const opened = blk: {
-            entry.call_lock.lockUncancelable(svc.io);
-            defer entry.call_lock.unlock(svc.io);
+            svc.lockFor(entry, call);
+            defer svc.unlockFor(entry);
             break :blk try entry.session.open(statement);
         };
         try svc.replyOpened(a, call, entry, descriptor, opened);
@@ -145,8 +164,8 @@ pub const Service = struct {
     /// query is.
     fn preparedQuery(svc: *Service, a: Allocator, call: *grpc.Call, entry: *sessions.Entry, descriptor: flight.FlightDescriptor, handle_bytes: []const u8) http2.SendError!void {
         const opened = blk: {
-            entry.call_lock.lockUncancelable(svc.io);
-            defer entry.call_lock.unlock(svc.io);
+            svc.lockFor(entry, call);
+            defer svc.unlockFor(entry);
             const h = entry.findHandle(handle_bytes) orelse return handleNotFound(call);
             const p = h.prepared;
             const values: []const session.ParameterValue = if (h.bound) |b| b.values else if (p.types.len == 0) &.{} else {
@@ -164,7 +183,7 @@ pub const Service = struct {
         var held: sessions.Held = switch (opened) {
             .failure => |*f| {
                 defer f.deinit();
-                return call.finish(statusOf(f.category), try std.fmt.allocPrint(a, "{f}", .{f}));
+                return call.finish(statusIn(call, f.category), try std.fmt.allocPrint(a, "{f}", .{f}));
             },
             .result => |r| .{ .result = r },
             .query => |q| .{ .query = q },
@@ -201,7 +220,15 @@ pub const Service = struct {
                         try svc.sendBatches(call, r.columns, r.batches);
                         try call.finish(.ok, "");
                     },
-                    .query => |q| try svc.streamQuery(a, call, q),
+                    .query => |q| {
+                        // Before the query is released (defers run in
+                        // reverse).
+                        defer entry.endStream(svc.io, t.statement_handle);
+                        // `DoGet`'s deadline, not its `GetFlightInfo`'s
+                        // (design D1 of flight-sql-limits).
+                        q.limitTo(call.deadline);
+                        try svc.streamQuery(a, call, q);
+                    },
                 }
             },
             .CommandGetSqlInfo => {
@@ -217,12 +244,12 @@ pub const Service = struct {
                     error.Malformed => return notFound(call),
                 } orelse return notFound(call);
                 const answer = blk: {
-                    entry.call_lock.lockUncancelable(svc.io);
-                    defer entry.call_lock.unlock(svc.io);
+                    svc.lockFor(entry, call);
+                    defer svc.unlockFor(entry);
                     break :blk try metadata.answer(a, &entry.session, request);
                 };
                 const rows = switch (answer) {
-                    .failure => |f| return call.finish(statusOf(f.category), f.message),
+                    .failure => |f| return call.finish(statusIn(call, f.category), f.message),
                     .rows => |r| r,
                 };
                 try sendSchemaFields(a, call, rows.fields);
@@ -256,7 +283,7 @@ pub const Service = struct {
                 .end => return call.finish(.ok, ""),
                 .failure => |*f| {
                     defer f.deinit();
-                    return call.finish(statusOf(f.category), try std.fmt.allocPrint(a, "{f}", .{f}));
+                    return call.finish(statusIn(call, f.category), try std.fmt.allocPrint(a, "{f}", .{f}));
                 },
             }
         }
@@ -288,11 +315,37 @@ pub const Service = struct {
         const action = flight.Action.decode(message) catch return malformed(call, "Action");
         if (std.mem.eql(u8, action.type, "CreatePreparedStatement")) return svc.createPrepared(a, call, entry, action.body);
         if (std.mem.eql(u8, action.type, "ClosePreparedStatement")) return svc.closePrepared(call, entry, action.body);
+        if (std.mem.eql(u8, action.type, "CancelFlightInfo")) return svc.cancelFlightInfo(a, call, entry, action.body);
         if (!std.mem.eql(u8, action.type, "CloseSession"))
             return call.finish(.unimplemented, try std.fmt.allocPrint(a, "{s} is not supported", .{action.type}));
         svc.registry.close(entry);
         const body = try flight.encodeAlloc(a, flight.CloseSessionResult{ .status = .closed });
         try call.send(try flight.encodeAlloc(a, flight.ActionResult{ .body = body }));
+        try call.finish(.ok, "");
+    }
+
+    /// `CancelFlightInfo` (design D2 of flight-sql-limits): drops a held
+    /// ticket or stops its stream.
+    fn cancelFlightInfo(svc: *Service, a: Allocator, call: *grpc.Call, entry: *sessions.Entry, body: []const u8) http2.SendError!void {
+        const request = flight.CancelFlightInfoRequest.decode(body) catch return malformed(call, "CancelFlightInfoRequest");
+        const ticket_bytes = request.info.ticket orelse return notFound(call);
+        const any = flight.Any.decode(ticket_bytes) catch return notFound(call);
+        const command = any.command() orelse return notFound(call);
+        const status: flight.CancelStatus = switch (command) {
+            .TicketStatementQuery => blk: {
+                const t = flight.TicketStatementQuery.decode(any.value) catch return notFound(call);
+                break :blk switch (entry.cancelTicket(svc.io, t.statement_handle)) {
+                    .dropped => .cancelled,
+                    .stopping => .cancelling,
+                    .unknown => return notFound(call),
+                };
+            },
+            // Nothing is held or runs for these (the ticket is the
+            // command).
+            else => if (command == .CommandGetSqlInfo or (metadata.Request.decode(a, command, any.value) catch null) != null) .not_cancellable else return notFound(call),
+        };
+        const result = try flight.encodeAlloc(a, flight.CancelFlightInfoResult{ .status = status });
+        try call.send(try flight.encodeAlloc(a, flight.ActionResult{ .body = result }));
         try call.finish(.ok, "");
     }
 
@@ -305,13 +358,13 @@ pub const Service = struct {
         const request = flight.ActionCreatePreparedStatementRequest.decode(any.value) catch return malformed(call, "ActionCreatePreparedStatementRequest");
         if (request.transaction_id != null) return call.finish(.unimplemented, "Flight SQL transactions are not supported: use BEGIN and COMMIT in statements");
         const statement = try oneStatement(a, call, request.query) orelse return;
-        entry.call_lock.lockUncancelable(svc.io);
-        defer entry.call_lock.unlock(svc.io);
+        svc.lockFor(entry, call);
+        defer svc.unlockFor(entry);
         var outcome = try entry.session.prepare(statement);
         const p = switch (outcome) {
             .failure => |*f| {
                 defer f.deinit();
-                return call.finish(statusOf(f.category), try std.fmt.allocPrint(a, "{f}", .{f}));
+                return call.finish(statusIn(call, f.category), try std.fmt.allocPrint(a, "{f}", .{f}));
             },
             .prepared => |p| p,
         };
@@ -338,8 +391,8 @@ pub const Service = struct {
         const any = flight.Any.decode(body) catch return malformed(call, "ActionClosePreparedStatementRequest");
         if (any.command() != .ActionClosePreparedStatementRequest) return malformed(call, "ActionClosePreparedStatementRequest");
         const request = flight.PreparedStatementHandle.decode(any.value) catch return malformed(call, "ActionClosePreparedStatementRequest");
-        entry.call_lock.lockUncancelable(svc.io);
-        defer entry.call_lock.unlock(svc.io);
+        svc.lockFor(entry, call);
+        defer svc.unlockFor(entry);
         if (!entry.closeHandle(svc.gpa, request.handle)) return handleNotFound(call);
         try call.finish(.ok, "");
     }
@@ -387,22 +440,22 @@ pub const Service = struct {
     fn statementUpdate(svc: *Service, a: Allocator, call: *grpc.Call, entry: *sessions.Entry, text: []const u8) http2.SendError!void {
         const statement = try oneStatement(a, call, text) orelse return;
         var outcome = blk: {
-            entry.call_lock.lockUncancelable(svc.io);
-            defer entry.call_lock.unlock(svc.io);
+            svc.lockFor(entry, call);
+            defer svc.unlockFor(entry);
             if (try entry.session.returnsRows(statement)) return returnsRows(a, call);
             break :blk try entry.session.execute(statement);
         };
         defer outcome.deinit();
         switch (outcome) {
-            .failure => |*f| return call.finish(statusOf(f.category), try std.fmt.allocPrint(a, "{f}", .{f})),
+            .failure => |*f| return call.finish(statusIn(call, f.category), try std.fmt.allocPrint(a, "{f}", .{f})),
             .result => |r| try sendUpdateCount(a, call, r.count orelse 0),
         }
     }
 
     /// Parameter values bound to a handle for its next executions.
     fn bindValues(svc: *Service, a: Allocator, call: *grpc.Call, entry: *sessions.Entry, handle_bytes: []const u8, datas: []const flight.FlightData) http2.SendError!void {
-        entry.call_lock.lockUncancelable(svc.io);
-        defer entry.call_lock.unlock(svc.io);
+        svc.lockFor(entry, call);
+        defer svc.unlockFor(entry);
         const h = entry.findHandle(handle_bytes) orelse return handleNotFound(call);
         const n = h.prepared.types.len;
         const rows = try readParameters(a, call, datas, n) orelse return;
@@ -453,14 +506,14 @@ pub const Service = struct {
             .if_exists = if_exists,
         };
         var outcome = blk: {
-            entry.call_lock.lockUncancelable(svc.io);
-            defer entry.call_lock.unlock(svc.io);
+            svc.lockFor(entry, call);
+            defer svc.unlockFor(entry);
             break :blk try entry.session.ingest(&request);
         };
         switch (outcome) {
             .failure => |*f| {
                 defer f.deinit();
-                return call.finish(statusOf(f.category), try std.fmt.allocPrint(a, "{f}", .{f}));
+                return call.finish(statusIn(call, f.category), try std.fmt.allocPrint(a, "{f}", .{f}));
             },
             .count => |n| try sendUpdateCount(a, call, n),
         }
@@ -471,8 +524,8 @@ pub const Service = struct {
     /// flight-sql-prepared-statements).
     fn preparedUpdate(svc: *Service, a: Allocator, call: *grpc.Call, entry: *sessions.Entry, handle_bytes: []const u8, datas: []const flight.FlightData) http2.SendError!void {
         var outcome = blk: {
-            entry.call_lock.lockUncancelable(svc.io);
-            defer entry.call_lock.unlock(svc.io);
+            svc.lockFor(entry, call);
+            defer svc.unlockFor(entry);
             const h = entry.findHandle(handle_bytes) orelse return handleNotFound(call);
             const p = h.prepared;
             if (p.columns != null) return returnsRows(a, call);
@@ -486,7 +539,7 @@ pub const Service = struct {
         switch (outcome) {
             .failure => |*f| {
                 defer f.deinit();
-                return call.finish(statusOf(f.category), try std.fmt.allocPrint(a, "{f}", .{f}));
+                return call.finish(statusIn(call, f.category), try std.fmt.allocPrint(a, "{f}", .{f}));
             },
             .count => |n| try sendUpdateCount(a, call, n),
         }
@@ -572,7 +625,7 @@ fn readStream(a: Allocator, call: *grpc.Call, datas: []const flight.FlightData) 
 fn streamFailure(a: Allocator, call: *grpc.Call, err: arrow.Error) http2.SendError!void {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.Unsupported => call.finish(statusOf(.type), try std.fmt.allocPrint(a, "Error [{s}]: the Arrow stream has a field of a type that cannot be ingested\nHint: {s}", .{ @tagName(types.Category.type), ingest_unsupported })),
+        error.Unsupported => call.finish(statusIn(call, .type), try std.fmt.allocPrint(a, "Error [{s}]: the Arrow stream has a field of a type that cannot be ingested\nHint: {s}", .{ @tagName(types.Category.type), ingest_unsupported })),
         error.Malformed => call.finish(.invalid_argument, "malformed ingest stream: not an Arrow IPC schema or record batch"),
     };
 }
@@ -654,7 +707,7 @@ fn arrowFailure(a: Allocator, call: *grpc.Call, err: arrow.Error) http2.SendErro
 /// Fails the call as a statement failing with `category` would.
 fn failSql(a: Allocator, call: *grpc.Call, category: types.Category, comptime fmt: []const u8, args: anytype) http2.SendError!void {
     const message = try std.fmt.allocPrint(a, "Error [{s}]: " ++ fmt, .{@tagName(category)} ++ args);
-    return call.finish(statusOf(category), message);
+    return call.finish(statusIn(call, category), message);
 }
 
 fn plural(n: usize) []const u8 {
@@ -682,6 +735,16 @@ fn encapsulatedSchema(a: Allocator, fields: []const arrow.Field) Allocator.Error
 }
 
 /// The status of a failure's category (design D8).
+/// The status of a failure of `category` in `call`: `cancelled` once the
+/// call's deadline has passed is `DEADLINE_EXCEEDED` (design D1 of
+/// flight-sql-limits).
+fn statusIn(call: *const grpc.Call, category: types.Category) grpc.Status {
+    if (category == .cancelled) if (call.deadline) |dl| {
+        if (!Io.Clock.Timestamp.now(call.conn.io, .awake).compare(.lt, dl)) return .deadline_exceeded;
+    };
+    return statusOf(category);
+}
+
 pub fn statusOf(c: types.Category) grpc.Status {
     return switch (c) {
         .syntax, .binding, .type, .execution, .io => .invalid_argument,

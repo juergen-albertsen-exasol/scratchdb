@@ -342,7 +342,7 @@ test "statements, settings and meta commands" {
     try f.expect("SET g|", "global ");
     try f.expect("RESET th|", "threads ");
     try f.expect("SHOW tab|", "tables ");
-    try f.expect("SHOW t|", "tables ,temp_directory ,threads ,TimeZone ,tls_cert ,tls_key ");
+    try f.expect("SHOW t|", "tables ,temp_directory ,threads ,ticket_timeout ,TimeZone ,tls_cert ,tls_key ");
     try f.expect(".he|", ".help");
     try f.expect(".|", ".help,.quit");
     try f.expect("SELECT 'sel|", "");

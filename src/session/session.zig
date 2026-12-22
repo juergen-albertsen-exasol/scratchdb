@@ -51,6 +51,14 @@ pub const Value = types.Value;
 pub const Category = types.Category;
 pub const Zone = types.Zone;
 
+/// See `Database.limits`.
+pub const ServerLimits = struct {
+    ticket_ms: std.atomic.Value(u64) = .init(settings.default_ticket_timeout),
+    stream_ms: std.atomic.Value(u64) = .init(settings.default_stream_timeout),
+    idle_ms: std.atomic.Value(u64) = .init(settings.default_idle_session_timeout),
+    max_sessions: std.atomic.Value(u32) = .init(settings.default_max_sessions),
+};
+
 pub const Database = struct {
     accounting: AccountingAllocator,
     /// File access (Parquet files in `FROM`).
@@ -137,6 +145,10 @@ pub const Database = struct {
     streams_lock: std.Io.Mutex = .init,
     /// Runs when a streamed query first waits for its consumer (tests).
     test_stream_full: ?Hook = null,
+    /// The Flight SQL server's limits as the settings give them, for
+    /// tasks that must not wait for the lock (design D5 of
+    /// flight-sql-limits); 0 milliseconds: no limit.
+    limits: ServerLimits = .{},
     /// Column chunks of tables' data files (change table-byte-cache);
     /// installed by the first statement that reads under a memory limit.
     cache: exec.cache.Cache = .{},
@@ -329,6 +341,17 @@ pub const Database = struct {
         db.accounting.setLimit(if (limit >= settings.no_memory_limit) AccountingAllocator.no_limit else @intCast(limit));
         // A lowered limit trims the cache (design D1 of table-byte-cache).
         db.accounting.trim();
+        // Wherever global values change (design D5 of flight-sql-limits).
+        db.applyServerLimits();
+    }
+
+    /// Copies the server's limits into `limits`.
+    fn applyServerLimits(db: *Database) void {
+        const v = db.view(&.{});
+        db.limits.ticket_ms.store(v.ticketTimeout(), .monotonic);
+        db.limits.stream_ms.store(v.streamTimeout(), .monotonic);
+        db.limits.idle_ms.store(v.idleSessionTimeout(), .monotonic);
+        db.limits.max_sessions.store(v.maxSessions(), .monotonic);
     }
 
     /// The bytes committed table data holds in every catalog (design D4
@@ -1005,6 +1028,10 @@ pub const Session = struct {
     /// The cancellation token of the statement `run` runs, in its arena
     /// (design D1 of statement-cancellation); null between statements.
     cancel: ?*exec.cancel.Cancel = null,
+    /// The deadline of the Flight SQL call that runs the session's
+    /// statements, on the awake clock; set by the server around them
+    /// (design D1 of flight-sql-limits).
+    call_deadline: ?std.Io.Clock.Timestamp = null,
     /// The session's entry in `Database.activity` (owned; design D1 of
     /// sessions-and-kill); null only when memory ran out for it.
     record: ?*activity_mod.SessionRecord = null,
@@ -1260,6 +1287,7 @@ pub const Session = struct {
         defer db.lock.unlock(db.io);
         defer if (s.record) |r| r.in_transaction.store(s.transaction != null, .monotonic);
         token.setTimeout(start, db.view(&s.settings).statementTimeout());
+        token.call_deadline = s.call_deadline;
 
         var result: Result = .{ .arena = .init(gpa), .columns = &.{}, .batches = &.{}, .row_count = 0, .time_zone = s.timeZone() };
         var ok = false;
@@ -1391,6 +1419,22 @@ pub const Query = struct {
             produce(q);
             break :blk null;
         };
+    }
+
+    /// Stops the query at `deadline` (a call's, design D1 of
+    /// flight-sql-limits); before `stream`.
+    pub fn limitTo(q: *Query, deadline: ?std.Io.Clock.Timestamp) void {
+        std.debug.assert(!q.started);
+        if (q.record) |r| r.token.call_deadline = deadline;
+    }
+
+    /// Its client gave it up (`CancelFlightInfo`, design D2 of
+    /// flight-sql-limits): it stops at its next check; any thread.
+    pub fn cancelByClient(q: *Query) void {
+        if (q.record) |r| {
+            r.token.request(.client);
+            q.buffer.wake();
+        }
     }
 
     /// The next batch, then the end or the failure (after every batch).
@@ -6835,6 +6879,31 @@ test "statement_timeout from the config file (sql-admin spec)" {
 
     try c.expectFailure("statement_timeout = \"-1s\"\n", .type, &.{ "v.toml:1:", "statement_timeout" }, null);
     try c.expectFailure("statement_timeout = true\n", .binding, &.{ "v.toml:1:", "statement_timeout" }, null);
+}
+
+test "the server's limits from the config file (sql-admin spec, Flight SQL limit settings)" {
+    var c = ConfigDir.init();
+    defer c.deinit();
+    const file = try c.write("t.toml", "max_sessions = 20\nidle_session_timeout = \"10min\"\n");
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    try loadConfigOk(&db, file, .command_line);
+    var s = db.session();
+    defer s.deinit();
+    try expectText(&s, "SELECT string_agg(name || ' ' || value || ' ' || source, ', ' ORDER BY name) FROM information_schema.settings WHERE name IN ('max_sessions', 'idle_session_timeout')", "idle_session_timeout 10min config file, max_sessions 20 config file");
+    // The server reads them without the lock (design D5 of
+    // flight-sql-limits).
+    try testing.expectEqual(@as(u32, 20), db.limits.max_sessions.load(.monotonic));
+    try testing.expectEqual(@as(u64, 600_000), db.limits.idle_ms.load(.monotonic));
+    try testing.expectEqual(@as(u64, 300_000), db.limits.ticket_ms.load(.monotonic));
+    try expectText(&s, "SELECT 'x' FROM (SELECT 1) WHERE false UNION ALL SELECT 'ok'", "ok");
+    var r = try s.execute("SET GLOBAL ticket_timeout = '1s'");
+    r.deinit();
+    try testing.expectEqual(@as(u64, 1000), db.limits.ticket_ms.load(.monotonic));
+
+    try c.expectFailure("max_sessions = 0\n", .type, &.{ "v.toml:1:", "max_sessions" }, null);
+    try c.expectFailure("max_sessions = true\n", .binding, &.{ "v.toml:1:", "max_sessions" }, null);
+    try c.expectFailure("stream_timeout = \"later\"\n", .type, &.{ "v.toml:1:", "stream_timeout" }, null);
 }
 
 // Sessions, running statements and KILL (sql-admin spec, "Sessions and

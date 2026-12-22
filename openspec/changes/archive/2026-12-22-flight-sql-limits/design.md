@@ -96,8 +96,10 @@ started by `start` with the acceptors, ended by `stop` through an
 Entries are collected with a reference under the registry's lock and
 handled after it, so no lock is held while a query is released.
 Expiry is therefore at most about a quarter second late. A call with
-an expired token gets `UNAUTHENTICATED` with "the token is unknown or
-its session has ended: sign in again with a Handshake".
+an expired token gets `UNAUTHENTICATED` with the message of an unknown
+token, which now says that a token whose session has ended is unknown
+and to sign in again with a `Handshake`. `Entry.closing` marks the idle
+entries during the pass, so that each entry is referenced once.
 
 ### D5. Settings (decision 14, 19)
 
@@ -171,8 +173,12 @@ its session, so an idle session's handles end with it.
   not cover that wait (std's blocking socket writes treat `EAGAIN` from
   a send timeout as a bug, so `SO_SNDTIMEO` cannot be used). Clients
   grant at most a few MiB (grpc-go grows its window up to 16 MiB), so
-  the producer still stops at the buffer limit, and `KILL SESSION` and
-  `idle_session_timeout` do not end a connection. Recorded as an open
-  point under "Server limits" in `ROADMAP.md`.
+  the producer still stops at the buffer limit. Neither `KILL SESSION`
+  nor `idle_session_timeout` closes a connection, only its sessions.
+  Recorded as an open point under "Server limits" in `ROADMAP.md`.
+- **A reset cuts a message.** Found while testing: a stream reset in the
+  middle of a gRPC message made our client's `grpc.end` fail with
+  `MalformedReply`; it now answers `UNAVAILABLE` ("stream reset") with
+  the messages before the cut, as for a reset without trailers.
 - **Delays by address.** Clients behind one NAT share a record; one of
   them guessing slows the others' sign-ins, never their sessions.

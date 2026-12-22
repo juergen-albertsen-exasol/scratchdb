@@ -1,0 +1,134 @@
+# spec: openspec/specs/sql-admin/spec.md — Flight SQL limit settings
+
+# Scenario: Defaults
+query TT
+SHOW ticket_timeout
+----
+ticket_timeout 5min
+
+query TT
+SHOW stream_timeout
+----
+stream_timeout 5min
+
+query TT
+SHOW idle_session_timeout
+----
+idle_session_timeout 1h
+
+query TT
+SHOW max_sessions
+----
+max_sessions 100
+
+# Scenario: Changed and reset
+statement ok
+SET GLOBAL ticket_timeout = '30s'
+
+statement ok
+SET GLOBAL idle_session_timeout = 0
+
+statement ok
+SET GLOBAL max_sessions = 5
+
+query TT
+SHOW ticket_timeout
+----
+ticket_timeout 30s
+
+query TT
+SHOW idle_session_timeout
+----
+idle_session_timeout 0
+
+query TT
+SHOW max_sessions
+----
+max_sessions 5
+
+statement ok
+RESET GLOBAL max_sessions
+
+query TT
+SHOW max_sessions
+----
+max_sessions 100
+
+statement ok
+SET GLOBAL max_sessions = '7'
+
+query TT
+SHOW max_sessions
+----
+max_sessions 7
+
+statement ok
+RESET GLOBAL max_sessions
+
+statement ok
+RESET GLOBAL ticket_timeout
+
+statement ok
+RESET GLOBAL idle_session_timeout
+
+# Scenario: Global only
+statement error Error \[binding\]: .*SET GLOBAL
+SET stream_timeout = '1min'
+
+statement error Error \[binding\]: .*RESET GLOBAL
+RESET max_sessions
+
+# Scenario: Invalid values
+statement error Error \[type\]: invalid value for max_sessions
+SET GLOBAL max_sessions = 0
+
+statement error Error \[type\]: invalid value for max_sessions
+SET GLOBAL max_sessions = 'many'
+
+statement error Error \[type\]: invalid value for max_sessions
+SET GLOBAL max_sessions = 2000000
+
+statement error Error \[type\]: invalid value for max_sessions
+SET GLOBAL max_sessions = -3
+
+statement error Error \[type\]: invalid value for stream_timeout
+SET GLOBAL stream_timeout = '5 parsecs'
+
+statement error Error \[type\]: invalid value for idle_session_timeout
+SET GLOBAL idle_session_timeout = '25d'
+
+query TT
+SHOW max_sessions
+----
+max_sessions 100
+
+query TT
+SHOW stream_timeout
+----
+stream_timeout 5min
+
+# Scenario: As numbers
+statement ok
+SET GLOBAL stream_timeout = '2min'
+
+query IIT
+SELECT current_setting('stream_timeout') AS s, current_setting('max_sessions') AS m, typeof(current_setting('ticket_timeout')) AS t
+----
+120000 100 BIGINT
+
+query I
+SELECT current_setting('idle_session_timeout')
+----
+3600000
+
+statement ok
+RESET GLOBAL stream_timeout
+
+# Described, global
+query TT
+SELECT name, scope FROM information_schema.settings WHERE name IN ('ticket_timeout', 'stream_timeout', 'idle_session_timeout', 'max_sessions') AND description <> '' ORDER BY name
+----
+idle_session_timeout global
+max_sessions global
+stream_timeout global
+ticket_timeout global

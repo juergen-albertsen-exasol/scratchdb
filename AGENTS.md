@@ -2483,6 +2483,34 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    statement. Flight SQL's `dispatch` closes the token of a killed
    session and answers `UNAUTHENTICATED`.
 
+48. Flight SQL limits (`flight-sql`, `sql-admin`, change
+   `flight-sql-limits`): the global settings `ticket_timeout`,
+   `stream_timeout`, `idle_session_timeout` (timeouts as
+   `statement_timeout`, `Setting.isTimeout`) and `max_sessions`
+   (`Value.count`) are copied into `Database.limits` (atomics) by
+   `applyServerLimits`, which `applyMemoryLimit` calls wherever globals
+   change. `dispatch` parses `grpc-timeout` (`grpc.parseTimeout`) into
+   `grpc.Call.deadline` and sets the request stream's `stall_ns` and
+   `deadline`; `http2.Connection.sendData` waits for window at most
+   until the earlier of "now + `stall_ns`" (per wait) and the deadline,
+   then resets the stream with `CANCEL` (`error.StreamClosed`). Every
+   `call_lock` is taken through `Service.lockFor`, which sets
+   `Session.call_deadline`; `Session.run` copies it into
+   `Cancel.call_deadline` (reason `deadline`; `Cancel.wakeAt` is the
+   earlier of both deadlines, which `stream.Buffer.put` waits for), and
+   `DoGet` moves a bound query's to its own call (`Query.limitTo`).
+   `statusIn` answers `cancelled` after the call's deadline as
+   `DEADLINE_EXCEEDED`. `Entry.take` lists a query in `Entry.streaming`
+   until `endStream`; `cancelTicket` (`CancelFlightInfo`) drops a held
+   ticket or calls `Query.cancelByClient`. Held results keep `since`,
+   entries `last_active` (set by `acquire` and `release`);
+   `Server.expireLoop` (a task in `acceptors`, ended by the event
+   `ended`) runs `Registry.expire` every 250 ms. `Registry.handshake`
+   checks `max_sessions` before and when adding the entry, sleeps
+   `delayFor(failures) × delay_unit_ns` for its host (`hostOf`,
+   `attempts`), and checks the password under `checks`, a semaphore of
+   `max_checks` (4) permits.
+
 Pitfalls:
 
 - **A database's backing allocator and threads:** parallel regions
@@ -2494,6 +2522,10 @@ Pitfalls:
   preface `PRI * HTTP/2.0` as a record header announcing 8,264 bytes and
   waits for them while the client waits for an answer; the server peeks
   at the first bytes and closes unless they start a handshake record.
+- **Blocking socket writes cannot time out:** std's threaded `Io`
+  treats `EAGAIN` from a blocking socket write as a bug (`errnoBug`), so
+  `SO_SNDTIMEO` cannot bound a write; `stream_timeout` bounds only the
+  wait for HTTP/2 window (change `flight-sql-limits`).
 - **A stopped server still listens:** `Server.stop` ends the accept
   loop, but the listening socket stays bound until `Server.deinit`; a
   client that connects in between gets a connection that nobody accepts,

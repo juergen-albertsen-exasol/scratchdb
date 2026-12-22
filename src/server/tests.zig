@@ -174,6 +174,29 @@ pub const Client = struct {
         return grpc.call(&c.http, c.a(), method.path(), headers, request);
     }
 
+    /// A call with the bearer token and `extra` headers.
+    fn callWith(c: *Client, method: flight.Method, extra: []const grpc.Header, request: []const u8) !grpc.Reply {
+        const headers = try std.mem.concat(c.a(), grpc.Header, &.{ &.{.{ .name = "authorization", .value = c.bearer }}, extra });
+        return grpc.call(&c.http, c.a(), method.path(), headers, request);
+    }
+
+    /// `GetFlightInfo` of a statement query with `extra` headers.
+    fn infoWith(c: *Client, text: []const u8, extra: []const grpc.Header) !grpc.Reply {
+        const cmd = try flight.packAlloc(c.a(), .CommandStatementQuery, flight.CommandStatementQuery{ .query = text });
+        return c.callWith(.GetFlightInfo, extra, try flight.encodeAlloc(c.a(), flight.FlightDescriptor{ .type = .cmd, .cmd = cmd }));
+    }
+
+    /// The action `CancelFlightInfo` of the `FlightInfo` in `info_bytes`:
+    /// the reply, and the status it answered when it succeeded.
+    fn cancelInfo(c: *Client, info_bytes: []const u8) !struct { grpc.Reply, flight.CancelStatus } {
+        const body = try flight.encodeAlloc(c.a(), flight.CancelFlightInfoRequest{ .info = try flight.FlightInfo.decode(info_bytes) });
+        const r = try c.callWith(.DoAction, &.{}, try flight.encodeAlloc(c.a(), flight.Action{ .type = "CancelFlightInfo", .body = body }));
+        if (r.status != .ok) return .{ r, .unspecified };
+        try testing.expectEqual(@as(usize, 1), r.messages.len);
+        const result = try flight.ActionResult.decode(r.messages[0]);
+        return .{ r, (try flight.CancelFlightInfoResult.decode(result.body)).status };
+    }
+
     pub fn handshake(c: *Client, authorization: ?[]const u8) !grpc.Reply {
         const r = try c.call(.Handshake, authorization, try flight.encodeAlloc(c.a(), flight.Handshake{}));
         if (r.status == .ok) c.bearer = r.response.header("authorization") orelse "";
@@ -242,7 +265,12 @@ pub const Client = struct {
 
     /// Sends a `DoGet` without reading its reply.
     fn startGet(c: *Client, ticket: []const u8) !http2.Client.State {
-        const headers: []const grpc.Header = &.{.{ .name = "authorization", .value = c.bearer }};
+        return c.startGetWith(ticket, &.{});
+    }
+
+    /// With `extra` headers.
+    fn startGetWith(c: *Client, ticket: []const u8, extra: []const grpc.Header) !http2.Client.State {
+        const headers = try std.mem.concat(c.a(), grpc.Header, &.{ &.{.{ .name = "authorization", .value = c.bearer }}, extra });
         return grpc.begin(&c.http, c.a(), flight.Method.DoGet.path(), headers, try flight.encodeAlloc(c.a(), flight.Ticket{ .ticket = ticket }));
     }
 
@@ -1119,6 +1147,208 @@ test "sessions listed with their address, ended by KILL (flight-sql spec, Sessio
     _ = try c.handshake(basic);
     try testing.expectEqualStrings("1", try c.single("SELECT 1 AS a"));
     try testing.expectEqualStrings("2", try d.single("SELECT count(*) FROM information_schema.sessions WHERE protocol = 'flight'"));
+}
+
+fn elapsedMs(start: std.Io.Clock.Timestamp) i64 {
+    return @intCast(@divTrunc(start.durationTo(std.Io.Clock.Timestamp.now(testing.io, .awake)).raw.nanoseconds, std.time.ns_per_ms));
+}
+
+fn sleepMs(ms: i64) void {
+    std.Io.sleep(testing.io, .fromMilliseconds(ms), .awake) catch {};
+}
+
+/// Waits up to two seconds until `information_schema.queries` lists a
+/// statement containing `part` in `state` (or, for null, none).
+fn awaitQuery(c: *Client, part: []const u8, state: ?[]const u8) !bool {
+    for (0..200) |_| {
+        const n = try c.single(try std.fmt.allocPrint(c.a(), "SELECT count(*) FROM information_schema.queries WHERE strpos(statement, '{s}') > 0 AND strpos(statement, 'information_schema') = 0{s}{s}{s}", .{ part, if (state != null) " AND state = '" else "", state orelse "", if (state != null) "'" else "" }));
+        if (std.mem.eql(u8, n, if (state == null) "0" else "1")) return true;
+        sleepMs(10);
+    }
+    return false;
+}
+
+test "call deadlines (flight-sql spec, Call deadlines)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connect(f.server.port);
+    defer c.close();
+    _ = try c.handshake(basic);
+    const create = "CREATE TABLE t AS SELECT range AS a FROM range(10000000000)";
+    // Scenario: A call's deadline stops its statement.
+    const stopped = try c.infoWith(create, &.{.{ .name = "grpc-timeout", .value = "100m" }});
+    try testing.expectEqual(grpc.Status.deadline_exceeded, stopped.status);
+    try contains(stopped.message, "the call's deadline passed (grpc-timeout)");
+    try testing.expectEqualStrings("0", try c.single("SELECT count(*) FROM information_schema.tables WHERE table_name = 't'"));
+    // Scenario: A stream's deadline.
+    var get = try c.startGetWith(try c.ticketOf("SELECT count(*) FROM range(10000000000)"), &.{.{ .name = "grpc-timeout", .value = "100m" }});
+    const streamed = try c.finishGet(&get);
+    try testing.expectEqual(grpc.Status.deadline_exceeded, streamed.status);
+    // Scenario: The earlier of the two wins.
+    try c.exec("SET statement_timeout = '50ms'");
+    const earlier = try c.infoWith(create, &.{.{ .name = "grpc-timeout", .value = "1M" }});
+    try testing.expectEqual(grpc.Status.cancelled, earlier.status);
+    try contains(earlier.message, "statement timeout");
+    try c.exec("RESET statement_timeout");
+    // Scenario: A generous deadline changes nothing.
+    const generous = try c.infoWith("SELECT 42 AS a", &.{.{ .name = "grpc-timeout", .value = "10S" }});
+    try testing.expectEqual(grpc.Status.ok, generous.status);
+    var get42 = try c.startGetWith((try flight.FlightInfo.decode(generous.messages[0])).ticket.?, &.{.{ .name = "grpc-timeout", .value = "10S" }});
+    const rows42 = try c.finishGet(&get42);
+    try testing.expectEqual(grpc.Status.ok, rows42.status);
+    try testing.expectEqualStrings("42", try cell(c.a(), rows42, 0));
+    // Scenario: A malformed deadline is ignored.
+    const malformed = try c.infoWith("SELECT 42 AS a", &.{.{ .name = "grpc-timeout", .value = "soon" }});
+    try testing.expectEqual(grpc.Status.ok, malformed.status);
+}
+
+test "CancelFlightInfo (flight-sql spec, Cancelling a FlightInfo)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connect(f.server.port);
+    defer c.close();
+    _ = try c.handshake(basic);
+    // Scenario: Dropping a ticket.
+    const held = try c.infoWith("SELECT 1 AS a", &.{});
+    const dropped = try c.cancelInfo(held.messages[0]);
+    try testing.expectEqual(flight.CancelStatus.cancelled, dropped[1]);
+    const gone = try c.doGet((try flight.FlightInfo.decode(held.messages[0])).ticket.?);
+    try testing.expectEqual(grpc.Status.not_found, gone.status);
+    // Scenario: Stopping a stream: a second connection with the same token.
+    var d: Client = undefined;
+    try d.connect(f.server.port);
+    defer d.close();
+    d.bearer = c.bearer;
+    var e: Client = undefined;
+    try e.connect(f.server.port);
+    defer e.close();
+    _ = try e.handshake(basic);
+    const long = try c.infoWith("SELECT count(*) FROM range(10000000000)", &.{});
+    var get = try c.startGet((try flight.FlightInfo.decode(long.messages[0])).ticket.?);
+    try testing.expect(try awaitQuery(&e, "range(10000000000)", "running"));
+    const stopping = try d.cancelInfo(long.messages[0]);
+    try testing.expectEqual(flight.CancelStatus.cancelling, stopping[1]);
+    const ended = try c.finishGet(&get);
+    try testing.expectEqual(grpc.Status.cancelled, ended.status);
+    try contains(ended.message, "the statement was cancelled by its client");
+    // Scenario: Nothing to cancel.
+    const SqlInfo = struct {
+        ids: []const u32,
+        pub fn encode(x: @This(), w: wire.protobuf.Writer) !void {
+            try flight.encodeSqlInfo(x.ids, w);
+        }
+    };
+    const info = try c.info(c.bearer, .CommandGetSqlInfo, SqlInfo{ .ids = &.{0} });
+    try testing.expectEqual(flight.CancelStatus.not_cancellable, (try c.cancelInfo(info.messages[0]))[1]);
+    const done = try c.infoWith("SELECT 1 AS a", &.{});
+    _ = try c.doGet((try flight.FlightInfo.decode(done.messages[0])).ticket.?);
+    try testing.expectEqual(grpc.Status.not_found, (try c.cancelInfo(done.messages[0]))[0].status);
+    // A body that is no request.
+    const bad = try c.callWith(.DoAction, &.{}, try flight.encodeAlloc(c.a(), flight.Action{ .type = "CancelFlightInfo", .body = "" }));
+    try testing.expectEqual(grpc.Status.invalid_argument, bad.status);
+}
+
+test "tickets, streams and sessions expire (flight-sql spec, Expiring tickets, streams and sessions)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var c: Client = undefined;
+    try c.connectWindow(f.server.port, 65535);
+    defer c.close();
+    var d: Client = undefined;
+    try d.connect(f.server.port);
+    defer d.close();
+    _ = try c.handshake(basic);
+    _ = try d.handshake(basic);
+    // Scenario: A ticket never redeemed.
+    try d.exec("SET GLOBAL ticket_timeout = '200ms'");
+    const ticket = try c.ticketOf("SELECT 1 AS a");
+    sleepMs(1000);
+    try testing.expectEqual(grpc.Status.not_found, (try c.doGet(ticket)).status);
+    try d.exec("RESET GLOBAL ticket_timeout");
+    // Scenario: A stream nobody reads.
+    try d.exec("SET GLOBAL stream_timeout = '200ms'");
+    var get = try c.startGet(try c.ticketOf("SELECT range FROM range(100000000)"));
+    try testing.expect(try awaitQuery(&d, "range(100000000)", "waiting for client"));
+    try testing.expect(try awaitQuery(&d, "range(100000000)", null));
+    const reply = try grpc.end(&c.http, c.a(), &get);
+    try testing.expectEqual(@as(?http2.ErrorCode, .cancel), reply.response.reset);
+    try d.exec("RESET GLOBAL stream_timeout");
+    // Scenario: A session in use does not expire.
+    try d.exec("CREATE TABLE t (a BIGINT)");
+    try d.exec("SET GLOBAL idle_session_timeout = '500ms'");
+    for (0..10) |_| {
+        try testing.expectEqualStrings("1", try c.single("SELECT 1 AS a"));
+        try testing.expectEqualStrings("1", try d.single("SELECT 1 AS a"));
+        sleepMs(200);
+    }
+    // Scenario: An idle session.
+    try d.exec("SET GLOBAL idle_session_timeout = '200ms'");
+    try c.exec("BEGIN");
+    try testing.expectEqual(@as(i64, 1), try c.updateCount("INSERT INTO t VALUES (1)"));
+    sleepMs(1000);
+    const refused = try c.query("SELECT 1 AS a");
+    try testing.expectEqual(grpc.Status.unauthenticated, refused.status);
+    try contains(refused.message, "sign in again");
+    // D was idle too.
+    _ = try d.handshake(basic);
+    try testing.expectEqualStrings("0", try d.single("SELECT count(*) FROM t"));
+    try d.exec("RESET GLOBAL idle_session_timeout");
+}
+
+test "sign-in limits (flight-sql spec, Sign-in limits)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    // A unit of 300 ms instead of a second.
+    f.server.registry.delay_unit_ns = 300 * std.time.ns_per_ms;
+    const wrong = "Basic c2NyYXRjaGRiOndyb25n"; // scratchdb:wrong
+    var c: Client = undefined;
+    try c.connect(f.server.port);
+    defer c.close();
+    // Scenario: A success clears the count.
+    for ([_][]const u8{ wrong, wrong, basic, wrong, wrong }) |credentials| {
+        const start = std.Io.Clock.Timestamp.now(testing.io, .awake);
+        _ = try c.handshake(credentials);
+        try testing.expect(elapsedMs(start) < 250);
+    }
+    // Scenario: Failures slow an address down: the third failure is
+    // answered at once, the fourth after a unit, the fifth after two.
+    const third_start = std.Io.Clock.Timestamp.now(testing.io, .awake);
+    try testing.expectEqual(grpc.Status.unauthenticated, (try c.handshake(wrong)).status);
+    try testing.expect(elapsedMs(third_start) < 250);
+    const fourth_start = std.Io.Clock.Timestamp.now(testing.io, .awake);
+    try testing.expectEqual(grpc.Status.unauthenticated, (try c.handshake(wrong)).status);
+    try testing.expect(elapsedMs(fourth_start) >= 300);
+    // Even the right password waits now; then the count is cleared.
+    const fifth_start = std.Io.Clock.Timestamp.now(testing.io, .awake);
+    try testing.expectEqual(grpc.Status.ok, (try c.handshake(basic)).status);
+    try testing.expect(elapsedMs(fifth_start) >= 600);
+    const after = std.Io.Clock.Timestamp.now(testing.io, .awake);
+    try testing.expectEqual(grpc.Status.unauthenticated, (try c.handshake(wrong)).status);
+    try testing.expect(elapsedMs(after) < 250);
+
+    // Scenario: Too many sessions.
+    try c.exec("SET GLOBAL max_sessions = 3");
+    var d: Client = undefined;
+    try d.connect(f.server.port);
+    defer d.close();
+    var e: Client = undefined;
+    try e.connect(f.server.port);
+    defer e.close();
+    // C holds two sessions (its two successful sign-ins); D the third.
+    _ = try d.handshake(basic);
+    const full = try e.handshake(basic);
+    try testing.expectEqual(grpc.Status.resource_exhausted, full.status);
+    try contains(full.message, "max_sessions");
+    const closed = try d.callWith(.DoAction, &.{}, try flight.encodeAlloc(d.a(), flight.Action{ .type = "CloseSession" }));
+    try testing.expectEqual(grpc.Status.ok, closed.status);
+    try testing.expectEqual(grpc.Status.ok, (try e.handshake(basic)).status);
+    try e.exec("RESET GLOBAL max_sessions");
 }
 
 test "server information and unsupported commands" {

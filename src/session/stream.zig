@@ -124,7 +124,7 @@ pub const Buffer = struct {
                 b.waited = true;
                 if (b.full_hook) |h| h.run(h.ctx);
             }
-            const deadline = if (b.token) |t| t.deadline else null;
+            const deadline = if (b.token) |t| t.wakeAt() else null;
             b.waiting.store(true, .monotonic);
             defer b.waiting.store(false, .monotonic);
             if (deadline) |dl| {

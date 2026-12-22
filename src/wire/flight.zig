@@ -300,6 +300,54 @@ pub const CloseSessionResult = struct {
     }
 };
 
+/// `CancelStatus` of `CancelFlightInfoResult`.
+pub const CancelStatus = enum(u32) { unspecified = 0, cancelled = 1, cancelling = 2, not_cancellable = 3, _ };
+
+/// The body of the action `CancelFlightInfo`: the `FlightInfo` to cancel.
+pub const CancelFlightInfoRequest = struct {
+    info: FlightInfo = .{},
+
+    pub fn decode(bytes: []const u8) Error!CancelFlightInfoRequest {
+        var c: CancelFlightInfoRequest = .{};
+        var r: Reader = .init(bytes);
+        var seen = false;
+        while (try r.next()) |f| switch (f.number) {
+            1 => {
+                c.info = try FlightInfo.decode(try f.bytes());
+                seen = true;
+            },
+            else => {},
+        };
+        if (!seen) return error.Malformed;
+        return c;
+    }
+
+    pub fn encode(c: CancelFlightInfoRequest, w: Writer) Allocator.Error!void {
+        var info = w.begin();
+        errdefer info.deinit();
+        try c.info.encode(info.writer());
+        try info.end(1);
+    }
+};
+
+pub const CancelFlightInfoResult = struct {
+    status: CancelStatus = .unspecified,
+
+    pub fn decode(bytes: []const u8) Error!CancelFlightInfoResult {
+        var c: CancelFlightInfoResult = .{};
+        var r: Reader = .init(bytes);
+        while (try r.next()) |f| switch (f.number) {
+            1 => c.status = @fromBackingInt(@intCast(try f.uint32())),
+            else => {},
+        };
+        return c;
+    }
+
+    pub fn encode(c: CancelFlightInfoResult, w: Writer) Allocator.Error!void {
+        try w.varint(1, @backingInt(c.status));
+    }
+};
+
 /// `google.protobuf.Any`, which Flight SQL packs its commands into.
 pub const Any = struct {
     type_url: []const u8 = "",
@@ -810,6 +858,14 @@ test "messages round trip" {
     const back_descriptor = try FlightData.decode(with_descriptor);
     try testing.expectEqualStrings("cmd", back_descriptor.descriptor.?.cmd);
     try testing.expectEqualStrings("head", back_descriptor.data_header);
+
+    const cancel = try encodeAlloc(gpa, CancelFlightInfoRequest{ .info = .{ .ticket = "t1" } });
+    defer gpa.free(cancel);
+    try testing.expectEqualStrings("t1", (try CancelFlightInfoRequest.decode(cancel)).info.ticket.?);
+    try testing.expectError(error.Malformed, CancelFlightInfoRequest.decode(""));
+    const cancelled = try encodeAlloc(gpa, CancelFlightInfoResult{ .status = .cancelling });
+    defer gpa.free(cancelled);
+    try testing.expectEqual(CancelStatus.cancelling, (try CancelFlightInfoResult.decode(cancelled)).status);
 
     const update = try packAlloc(gpa, .CommandPreparedStatementUpdate, PreparedStatementHandle{ .handle = "h1" });
     defer gpa.free(update);
