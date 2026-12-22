@@ -115,7 +115,7 @@ pub const Writer = struct {
         const a = arena_state.allocator();
         const summaries = try a.alloc(parquet.writer.Summary, self.table.columns.len);
         for (summaries, 0..) |*s, i| s.* = w.summary(i);
-        const f = try exec.stored.File.open(self.gpa, self.io, self.path, self.name, try self.table.columnTypes(a), try tables.readTypes(a, self.table), d);
+        const f = try exec.stored.File.open(self.gpa, self.io, self.path, self.name, try self.table.columnTypes(a), try tables.readTypes(a, self.table), try self.table.fieldIds(a), d);
         errdefer f.release(self.gpa);
         try f.setLoad(summaries);
         return f;

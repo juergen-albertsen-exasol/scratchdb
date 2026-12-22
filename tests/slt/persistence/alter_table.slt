@@ -1,0 +1,107 @@
+# spec: openspec/specs/persistence/spec.md — Altered tables are durable
+
+# Scenario: An altered table after a restart (with checkpoints at close;
+# the restart without one is a session test)
+load $__TEST_DIR__/altered
+
+statement ok
+CREATE TABLE t (a INTEGER PRIMARY KEY, b VARCHAR, c INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1, '10', 3), (2, '20', 4)
+
+statement ok
+CHECKPOINT
+
+statement ok
+ALTER TABLE t DROP COLUMN c, ALTER b TYPE INTEGER, ADD COLUMN d VARCHAR DEFAULT 'n'
+
+statement ok
+ALTER TABLE t RENAME COLUMN a TO id, RENAME TO items
+
+restart
+
+query IIT
+SELECT id, b, d FROM items ORDER BY id
+----
+1 10 n
+2 20 n
+
+query T
+SELECT typeof(b) FROM items LIMIT 1
+----
+INTEGER
+
+statement error Error \[constraint\]: duplicate key
+INSERT INTO items (id, b) VALUES (2, 0)
+
+statement ok
+INSERT INTO items (id, b) VALUES (3, 30)
+
+query T
+SHOW CREATE TABLE items
+----
+CREATE TABLE items (id INTEGER NOT NULL, b INTEGER, d VARCHAR DEFAULT 'n', PRIMARY KEY (id))
+
+restart
+
+query IIT
+SELECT id, b, d FROM items ORDER BY id
+----
+1 10 n
+2 20 n
+3 30 n
+
+# Keys, NOT NULL and defaults changed without rewriting
+statement ok
+ALTER TABLE items DROP CONSTRAINT items_id_pkey, ALTER d SET NOT NULL, ALTER b SET DEFAULT 0, ADD UNIQUE (b)
+
+restart
+
+statement ok
+INSERT INTO items (id) VALUES (3)
+
+statement error Error \[constraint\]: duplicate key \(b\) = \(0\)
+INSERT INTO items (id) VALUES (4)
+
+statement error Error \[constraint\]: NULL value in column "d"
+INSERT INTO items VALUES (5, 5, NULL)
+
+query T
+SHOW CREATE TABLE items
+----
+CREATE TABLE items (id INTEGER NOT NULL, b INTEGER DEFAULT 0, d VARCHAR NOT NULL DEFAULT 'n', UNIQUE (b))
+
+# Views rewritten by a rename survive
+statement ok
+CREATE VIEW v AS SELECT b FROM items
+
+statement ok
+ALTER TABLE items RENAME COLUMN b TO bee
+
+restart
+
+query T
+SHOW CREATE VIEW v
+----
+CREATE VIEW v AS SELECT bee AS b FROM items
+
+# A table rebuilt by ALTER TABLE with more rows than a load holds: its
+# rows stream into a load file the log references
+statement ok
+CREATE TABLE big AS SELECT i AS a FROM range(200000) AS r(i)
+
+statement ok
+ALTER TABLE big ADD COLUMN b INTEGER DEFAULT 1, ALTER a TYPE INTEGER
+
+restart
+
+query IIT
+SELECT count(*), sum(b), typeof(min(a)) FROM big
+----
+200000 200000 INTEGER
+
+query T
+SELECT CAST(sum(a) = 199999 * 200000 / 2 AS VARCHAR) FROM big
+----
+true

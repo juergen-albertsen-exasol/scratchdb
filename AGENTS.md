@@ -295,7 +295,7 @@ src/fs/               # file access: positional reads of byte ranges, glob match
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
 src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, the cancellation token a statement's pipelines check (`cancel.zig`), parallel regions (morsels of a source on several threads, the gate that keeps their order, partial aggregations merged in order of first appearance, sorts per thread), tasks and a parallel sort on several threads (`workers.zig`), sort (ties in input order; spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`) and the checks of keys against stored rows, the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) with blocks of a file encoded on several threads and written in order (`writes.zig`), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, streaming loads (Parquet files in `loads/` the log references), checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
-src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone, the listener list of `serve` (`listen.zig`), users with their Argon2id hashes and the credential check of sign-in (`users.zig`), the sessions and running statements that `information_schema` lists and `KILL` stops (`activity.zig`), roles, owners, grants and the checks of privileges (`access.zig`), the file-access policy of users who are not admins (`files.zig`) (imports: all above)
+src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone, the listener list of `serve` (`listen.zig`), users with their Argon2id hashes and the credential check of sign-in (`users.zig`), the sessions and running statements that `information_schema` lists and `KILL` stops (`activity.zig`), roles, owners, grants and the checks of privileges (`access.zig`), the file-access policy of users who are not admins (`files.zig`), `ALTER TABLE`'s working definition and `SHOW CREATE`'s text (`alter.zig`) (imports: all above)
 src/wire/             # protocols of the server, our own: protobuf and the Flight and Flight SQL messages, HTTP/2 (frames, HPACK with Huffman, connections of both roles, flow control), gRPC (framing, status, trailers), flatbuffers, Arrow IPC (types, schema and batch messages, a reader) (imports: std)
 src/server/           # the Flight SQL server of `scratchdb serve`: listener, connections and call tasks, stop (`server.zig`), results as Arrow arrays (`results.zig`), tokens, sessions, held results and prepared statement handles (`sessions.zig`), parameter values from Arrow arrays (`params.zig`), the Flight SQL calls (`flight_sql.zig`, `sql_info.zig`), the metadata calls as queries over `information_schema` (`metadata.zig`), bulk ingest's Arrow fields as SQL types and its arrays checked and read (`ingest.zig`), the Flight SQL client of the CLI's `--connect` (`client.zig`), TLS: certificate and key loaded and checked, handshakes (`tls.zig`) (imports: session, types, wire, tls)
 src/cli/              # argument parsing, output formats, cli.run, client mode (`--connect`, `--password`), `serve` (options, password, signals), interactive shell, line editor (one buffer per statement, wrapped rows, reverse search, Tab completion), the history file (`history.zig`), completion candidates read from `information_schema` through the shell's runner (`complete.zig`), terminal layer (password prompt without echo) (imports: session, types, server)
@@ -597,7 +597,10 @@ checkpoints a data directory (`CREATE TABLE ... AS`, `INSERT`, `UPDATE`,
 `DELETE`, `CHECKPOINT`) and pyiceberg and DuckDB must read its table as
 scratchdb does, as they must a checkpointed table of repeated values,
 whose data file pyarrow must find `LZ4_RAW` (pyarrow says `LZ4`) with
-dictionary pages. A case is a step and a reader. A new suite is a function in `SUITES` plus its
+dictionary pages, and a table altered after checkpoints (a column
+dropped, retyped and added, then one renamed and a row added; case
+`altered`), whose columns they must find by field id. A case is a step
+and a reader. A new suite is a function in `SUITES` plus its
 known-failures file, named in the step's `design.md`.
 
 **Pending scenarios.** The `.slt` files were written ahead of the engine, so some
@@ -2510,6 +2513,50 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `delayFor(failures) × delay_unit_ns` for its host (`hostOf`,
    `attempts`), and checks the password under `checks`, a semaphore of
    `max_checks` (4) permits.
+
+49. `ALTER TABLE` (`table-storage`, `catalog`, `persistence`, change
+   `alter-table`): `ast.AlterTable` holds the name, `if_exists` and its
+   `ast.AlterAction`s (`ALTER` is read only before `TABLE` or `USER`;
+   `RENAME TO x` is a table rename unless `to TO name` follows, a
+   column named `to`). `runInTransaction` runs `alterTable` with the
+   statement's binder and pipeline `Env`s: `targetOf`, `mustOwn`,
+   `writable`, then `session/alter.zig`'s `Working` applies the actions
+   to a copy of the old definition (each column's source: `old` index,
+   `converted` expression text, or `added`; defaults checked by
+   `binder.checkDefault`, types by `binder.bindTypeName`; a retyped old
+   column takes `next_field_id`). Columns carry Iceberg field ids
+   (`exec.table.Column.field_id`, 0 in a `Definition` meaning "by
+   position"; `Table.next_field_id`), which `stored.File.open`,
+   `tables.columnSpecs`, `tables.open` and the catalog file use. With
+   `keepsLayout` (same field ids in order) `checkKeptRows` runs
+   generated queries (`firstRow`) for tightened `NOT NULL` columns and
+   added keys, `buildKeys` fills the new table's indexes, and the new
+   `Table` (same id, `committed` false) takes the old version; otherwise
+   `rebuildQuery` (`SELECT "a", CAST((expr) AS <type>) ... FROM
+   "c"."s"."t"`, types written by `{f}`) is bound and run by
+   `insertRows` into an empty version, `type` failures prefixed with the
+   converted columns. The old name is removed from the work first. Views
+   (`viewsBefore`): with renames, every view of the catalog is bound
+   (`SELECT * FROM` it, access off) with `binder.Env.watch` (a
+   `binder.Watch`), whose `tableRef`/`findColumn` record edits inside
+   the watched view's text (a table name as `new AS old`, a bare select
+   item as `new AS old`, other references as `new`); `Watch.apply`
+   rewrites the text and `viewsAfter` puts new `View`s in, then binds
+   every view that bound before (a failure is `binding`, "would fail").
+   `access.commitPairs` copies a renamed table's owner and grants
+   (`renamedFrom`, by id). `changes.compute` finds a table of an old id
+   under a new object and logs `alter_table` (tag 12: the definition
+   with field ids, `next_field_id`, keys, `keep_rows`) after the old
+   name's `drop_entry`, then the rows (a difference with `keep_rows`,
+   else all); a table created and altered in one commit gets
+   `create_table` then `alter_table`. Replay keeps the tables dropped in
+   a record (`State.dropped`) for `alterTable`. Checkpoints write a table
+   whose `tables.shapeOf` (field ids, names, `NOT NULL`, types) changed:
+   `tables.write` commits `schemaOf` and `sqlTypes` as the new schema and
+   properties, without a snapshot when no file changed
+   (`iceberg.Change.snapshot`). `DESCRIBE` reads `bound.TableScan`'s
+   `defaults` and `keys`; `SHOW CREATE` (`showCreate`) prints
+   `alter.createTableText`/`createViewText`.
 
 Pitfalls:
 

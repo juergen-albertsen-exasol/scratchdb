@@ -19,11 +19,11 @@ SELECT a FROM big
 statement ok
 CREATE VIEW v AS SELECT a, a * 2 FROM t
 
-query TTT
+query TTTTT
 DESCRIBE v
 ----
-a INTEGER YES
-a * 2 BIGINT YES
+a INTEGER YES NULL NULL
+a * 2 BIGINT YES NULL NULL
 
 query T
 SELECT table_type FROM information_schema.tables WHERE table_name = 'v'

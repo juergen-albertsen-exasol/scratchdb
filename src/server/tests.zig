@@ -1873,7 +1873,7 @@ test "prepared statements: schemas, binding, reuse (flight-sql spec, Prepared st
     try testing.expectEqual(@as(usize, 0), insert.dataset.len);
 
     // Schemas of SHOW and DESCRIBE.
-    inline for (.{ .{ "SHOW threads", "value", 2 }, .{ "SHOW TABLES", "table_type", 4 }, .{ "DESCRIBE p", "is_nullable", 3 } }) |case| {
+    inline for (.{ .{ "SHOW threads", "value", 2 }, .{ "SHOW TABLES", "table_type", 4 }, .{ "DESCRIBE p", "default", 5 } }) |case| {
         const shown = try c.prepare(case[0]);
         try testing.expectEqual(@as(usize, case[2]), shown.dataset.len);
         try testing.expectEqualStrings(case[1], shown.dataset[case[2] - 1].name);

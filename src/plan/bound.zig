@@ -625,7 +625,16 @@ pub const TableScan = struct {
     /// Per table column: whether it is `NOT NULL` (`DESCRIBE`, design D6
     /// of introspection).
     not_null: []const bool = &.{},
+    /// Per table column: its default's text (`DESCRIBE`, design D10 of
+    /// alter-table).
+    defaults: []const ?[]const u8 = &.{},
+    /// Per table column: whether a key holds it (`DESCRIBE`).
+    keys: []const KeyMark = &.{},
 };
+
+/// `PRI` for a column of the primary key, else `UNI` for a column of a
+/// unique key (`DESCRIBE`, design D10 of alter-table).
+pub const KeyMark = enum { none, primary, unique };
 
 pub const Source = union(enum) {
     /// One row without columns (`SELECT` without `FROM`).

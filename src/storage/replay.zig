@@ -150,6 +150,9 @@ const State = struct {
     io: std.Io,
     /// The load files opened so far.
     loads: std.ArrayList(*exec.stored.File) = .empty,
+    /// The tables the current record dropped, for its `alter_table`
+    /// changes (design D7 of alter-table); one reference each.
+    dropped: std.ArrayList(catalog.TableEntry) = .empty,
 
     const Error = Decoder.Error || error{Sql};
 
@@ -163,8 +166,18 @@ const State = struct {
         st.why = "cannot be decoded";
         // A change takes at least its tag and an identity.
         const n = try dec.count(u32, 9);
+        defer st.releaseDropped();
         for (0..n) |_| try st.change(dec);
         if (dec.remaining != 0) return st.bad("has bytes after its last change");
+    }
+
+    fn releaseDropped(st: *State) void {
+        for (st.dropped.items) |e| {
+            e.version.release(st.gpa);
+            e.table.release(st.gpa);
+        }
+        st.dropped.deinit(st.gpa);
+        st.dropped = .empty;
     }
 
     /// `snap` replaced by `next` (owned).
@@ -203,6 +216,7 @@ const State = struct {
                 st.set(try st.snap.with(gpa, id, null));
             },
             .create_table => try st.createTable(dec, a),
+            .alter_table => try st.alterTable(dec, a),
             .create_view => {
                 const s = try st.schema(try dec.int(u64));
                 const name = try dec.string(a);
@@ -218,6 +232,12 @@ const State = struct {
                 const s = try st.schema(try dec.int(u64));
                 const name = try dec.string(a);
                 const e = s.find(name) orelse return st.bad("drops a table or view that does not exist");
+                if (e == .table) {
+                    try st.dropped.ensureUnusedCapacity(gpa, 1);
+                    e.table.table.retain();
+                    e.table.version.retain();
+                    st.dropped.appendAssumeCapacity(e.table);
+                }
                 st.set(try st.snap.withEntry(gpa, s.id, e.name(), null));
             },
             .insert => try st.insert(dec, a),
@@ -253,6 +273,7 @@ const State = struct {
             c.name = try dec.string(a);
             c.type = try dec.sqlType(st.lists);
             c.not_null = try dec.boolean();
+            c.field_id = 0;
             default.* = if (try dec.boolean()) try dec.string(a) else null;
         }
         const keys = try a.alloc(exec.table.Definition.KeyDefinition, try dec.count(u32, 5));
@@ -274,6 +295,84 @@ const State = struct {
         const empty = try exec.table.Version.create(gpa, &.{});
         defer empty.release(gpa);
         st.set(try st.snap.withEntry(gpa, s.id, t.name, .{ .table = .{ .table = t, .version = empty } }));
+        st.seen(id);
+    }
+
+    /// A table's new definition (design D7 of alter-table): the table of
+    /// its identity, dropped earlier in the record or still in the
+    /// snapshot, replaced under the new name, with its rows or empty.
+    fn alterTable(st: *State, dec: *Decoder, a: std.mem.Allocator) Error!void {
+        const gpa = st.gpa;
+        const s = try st.schema(try dec.int(u64));
+        const id = try dec.int(u64);
+        const name = try dec.string(a);
+        // A column takes at least a name length, a type, two flags and a
+        // field id.
+        const columns = try a.alloc(exec.table.Column, try dec.count(u32, 11));
+        const defaults = try a.alloc(?[]const u8, columns.len);
+        for (columns, defaults) |*c, *default| {
+            c.name = try dec.string(a);
+            c.type = try dec.sqlType(st.lists);
+            c.not_null = try dec.boolean();
+            default.* = if (try dec.boolean()) try dec.string(a) else null;
+            c.field_id = try dec.int(u32);
+            if (c.field_id == 0) return st.bad("holds a column without a field id");
+        }
+        const next_field_id = try dec.int(u32);
+        for (columns) |c| if (c.field_id >= next_field_id) return st.bad("holds a field id beyond its table's next");
+        const keys = try a.alloc(exec.table.Definition.KeyDefinition, try dec.count(u32, 5));
+        for (keys) |*k| {
+            k.primary = try dec.boolean();
+            const cols = try a.alloc(u16, try dec.count(u32, 2));
+            if (cols.len == 0) return st.bad("holds a key without columns");
+            for (cols) |*c| {
+                c.* = try dec.int(u16);
+                if (c.* >= columns.len) return st.bad("holds a key column that does not exist");
+            }
+            k.columns = cols;
+        }
+        const keep_rows = try dec.boolean();
+        // The old table: dropped in this record, or still listed.
+        var old: ?catalog.TableEntry = null;
+        for (st.dropped.items, 0..) |e, i| if (e.table.id == id) {
+            old = e;
+            _ = st.dropped.swapRemove(i);
+            break;
+        };
+        if (old == null) {
+            const found = st.findTable(id) orelse return st.bad("alters a table that does not exist");
+            if (found.schema != s.id) return st.bad("alters a table of another schema");
+            found.entry.table.retain();
+            found.entry.version.retain();
+            old = found.entry;
+            st.set(try st.snap.withEntry(gpa, s.id, found.entry.table.name, null));
+        }
+        const before = old.?;
+        defer {
+            before.version.release(gpa);
+            before.table.release(gpa);
+        }
+        if (keep_rows) {
+            if (before.table.columns.len != columns.len) return st.bad("keeps the rows of a table of other columns");
+            for (before.table.columns, columns) |o, c| if (o.field_id != c.field_id) return st.bad("keeps the rows of a table of other columns");
+        }
+        if (s.find(name) != null) return st.bad("alters a table into a name that is taken");
+        const t = try Table.create(gpa, .{ .id = id, .name = name, .columns = columns, .defaults = defaults, .keys = keys, .next_field_id = next_field_id });
+        defer t.release(gpa);
+        t.committed = true;
+        const v = if (keep_rows) before.version else try exec.table.Version.create(gpa, &.{});
+        defer if (!keep_rows) v.release(gpa);
+        // Keys of held rows; stored rows are probed (design D1 of
+        // keys-from-files).
+        if (t.keys.len > 0 and v.rows > 0) {
+            const indexes = try a.alloc(exec.hash.GroupTable, t.keys.len);
+            if (try exec.table.buildKeys(gpa, t, v, indexes, st.d) != null) return st.bad("breaks a constraint of its table");
+            for (t.keys, indexes) |*k, *index| {
+                std.mem.swap(exec.hash.GroupTable, &k.index, index);
+                index.deinit();
+            }
+        }
+        st.set(try st.snap.withEntry(gpa, s.id, t.name, .{ .table = .{ .table = t, .version = v } }));
         st.seen(id);
     }
 
@@ -381,7 +480,7 @@ const State = struct {
         const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ s.name, t.name });
         const path = try std.fs.path.join(a, &.{ st.root, loads_mod.dir_name, ref.name });
         try st.loads.ensureUnusedCapacity(st.gpa, 1);
-        const f = try exec.stored.File.open(st.gpa, st.io, path, name, try t.columnTypes(a), try tables.readTypes(a, t), st.d);
+        const f = try exec.stored.File.open(st.gpa, st.io, path, name, try t.columnTypes(a), try tables.readTypes(a, t), try t.fieldIds(a), st.d);
         // Replay never deletes a file the log names; the directory lets
         // them go once it holds them.
         f.setLoad(ref.summaries) catch |err| {

@@ -121,8 +121,8 @@ explicit `CAST` (decided 2026-12-22, as DuckDB, tested; PostgreSQL uses
 assignment rules and asks for `USING` otherwise, from documentation), or
 SHALL set it to `CAST(<expr> AS <type>)` of each row when `USING` is
 given, where `<expr>` may use every column of the row. A value that does
-not convert SHALL fail with category `execution` and a message containing
-the column's name; the table stays as it was. An unknown type SHALL fail
+not convert SHALL fail as that `CAST` fails (category `type`), with a
+message that also contains the column's name; the table stays as it was. An unknown type SHALL fail
 with category `binding`. `NOT NULL`, keys and the default stay; a default
 SHALL still convert to the new type (assignment rules), or the action fails
 with category `type`.
@@ -133,7 +133,7 @@ with category `type`.
 
 #### Scenario: A value that does not convert
 - **WHEN** `CREATE TABLE t (b VARCHAR)`, `INSERT INTO t VALUES ('1'), ('x')`, `ALTER TABLE t ALTER b TYPE INTEGER` and `SELECT typeof(b), count(*) FROM t GROUP BY 1` are executed
-- **THEN** the alter fails with category `execution` and a message containing `b`, and the select returns `('VARCHAR', 2)`
+- **THEN** the alter fails with category `type` and a message containing `b` and `'x'`, and the select returns `('VARCHAR', 2)`
 
 #### Scenario: USING
 - **WHEN** `CREATE TABLE t (a INTEGER, b VARCHAR)`, `INSERT INTO t VALUES (1, '7')`, `ALTER TABLE t ALTER b TYPE BIGINT USING b::INTEGER * 10 + a` and `SELECT b, typeof(b) FROM t` are executed

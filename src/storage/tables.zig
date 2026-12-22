@@ -97,6 +97,8 @@ pub const Stored = struct {
     /// The version's data files in row order, one reference each (design
     /// D5 of tables-from-files); owned by the directory.
     files: []const *exec.stored.File = &.{},
+    /// `shapeOf` the table written (design D8 of alter-table).
+    shape: u64 = 0,
 };
 
 /// Releases `files` and frees the list.
@@ -241,19 +243,34 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []c
         // A directory of this id was left by a checkpoint that never
         // finished: nothing refers to it.
         std.Io.Dir.cwd().deleteTree(io, dir) catch |err| return fail(d, dir, err);
-        const columns = try a.alloc(iceberg.schema.Column, t.columns.len);
-        var sql_types: std.json.Array = .init(a);
-        for (columns, t.columns, 0..) |*c, col, i| {
-            c.* = .{ .id = @intCast(i + 1), .name = col.name, .required = col.not_null, .type = icebergType(col.type) };
-            try sql_types.append(.{ .string = try std.fmt.allocPrint(a, "{f}", .{col.type}) });
-        }
         const properties = [_]iceberg.table.Property{
-            .{ .key = types_property, .value = try std.json.Stringify.valueAlloc(a, std.json.Value{ .array = sql_types }, .{}) },
+            .{ .key = types_property, .value = try sqlTypes(a, t) },
             .{ .key = id_property, .value = try std.fmt.allocPrint(a, "{d}", .{t.id}) },
         };
-        break :blk try iceberg.Table.createWith(gpa, io, dir, columns, &properties, d);
+        break :blk try iceberg.Table.createWith(gpa, io, dir, try schemaOf(a, t), &properties, d);
     };
     defer ice.deinit();
+    // A table altered since (design D8 of alter-table): its new schema
+    // and SQL types go with the commit.
+    var new_schema: ?[]const iceberg.schema.Column = null;
+    var new_properties: []const iceberg.table.Property = &.{};
+    if (prev != null) {
+        const columns = try schemaOf(a, t);
+        if (!(iceberg.schema.Schema{ .id = ice.schema.id, .columns = columns }).sameColumns(ice.schema)) new_schema = columns;
+        const want = try sqlTypes(a, t);
+        const have: ?[]const u8 = switch (ice.meta.get("properties") orelse std.json.Value.null) {
+            .object => |o| switch (o.get(types_property) orelse std.json.Value.null) {
+                .string => |s| s,
+                else => null,
+            },
+            else => null,
+        };
+        if (have == null or !std.mem.eql(u8, have.?, want)) {
+            const list = try a.alloc(iceberg.table.Property, 1);
+            list[0] = .{ .key = types_property, .value = want };
+            new_properties = list;
+        }
+    }
     const stored_files: []const *exec.stored.File = if (prev) |p| p.files else &.{};
     // The stored files as Iceberg lists them, in row order.
     const files = try inRowOrder(a, ice.files);
@@ -367,13 +384,14 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []c
     }
     const owned_kept = try gpa.dupe(usize, kept.items);
     errdefer gpa.free(owned_kept);
-    if (add.items.len == 0 and remove.items.len == 0 and deletes.items.len == 0) {
+    const files_changed = add.items.len > 0 or remove.items.len > 0 or deletes.items.len > 0;
+    if (!files_changed and new_schema == null and new_properties.len == 0) {
         committed = true;
         return .{ .version = ice.version, .kept = owned_kept, .from = version.rows };
     }
     const summary = [_]iceberg.table.Property{.{ .key = commit_field, .value = try std.fmt.allocPrint(a, "{d}", .{commit}) }};
     const operation: iceberg.table.Operation = if (remove.items.len == 0 and deletes.items.len == 0) .append else if (add.items.len > 0) .overwrite else .delete;
-    ice.commit(.{ .operation = operation, .add = add.items, .remove = remove.items, .deletes = deletes.items, .summary = &summary, .retry = false, .keep_snapshots = kept_versions }, d) catch |err| {
+    ice.commit(.{ .operation = operation, .add = add.items, .remove = remove.items, .deletes = deletes.items, .schema = new_schema, .properties = new_properties, .snapshot = files_changed, .summary = &summary, .retry = false, .keep_snapshots = kept_versions }, d) catch |err| {
         if (err == error.Sql and d.category == .conflict) return changedByOthers(d, name, ice.version + 1);
         return err;
     };
@@ -389,6 +407,41 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, root: []const u8, location: []c
         done += 1;
     }
     return .{ .version = ice.version, .kept = owned_kept, .from = from, .paths = paths };
+}
+
+/// The Iceberg schema of `t`'s columns, by field id (design D8 of
+/// alter-table).
+pub fn schemaOf(a: std.mem.Allocator, t: *const Table) error{OutOfMemory}![]iceberg.schema.Column {
+    const columns = try a.alloc(iceberg.schema.Column, t.columns.len);
+    for (columns, t.columns) |*c, col| c.* = .{ .id = @intCast(col.field_id), .name = col.name, .required = col.not_null, .type = icebergType(col.type) };
+    return columns;
+}
+
+/// The value of the property `scratchdb.sql-types`: the columns' SQL
+/// types as a JSON array of strings.
+pub fn sqlTypes(a: std.mem.Allocator, t: *const Table) error{OutOfMemory}![]const u8 {
+    var list: std.json.Array = .init(a);
+    for (t.columns) |col| try list.append(.{ .string = try std.fmt.allocPrint(a, "{f}", .{col.type}) });
+    return std.json.Stringify.valueAlloc(a, std.json.Value{ .array = list }, .{});
+}
+
+/// A hash of what a checkpoint writes of `t`'s definition into its
+/// Iceberg table (schema and SQL types): a checkpoint writes a table
+/// whose shape changed even when its rows did not (design D8 of
+/// alter-table).
+pub fn shapeOf(t: *const Table) u64 {
+    var h = std.hash.Wyhash.init(0);
+    for (t.columns) |col| {
+        h.update(std.mem.asBytes(&col.field_id));
+        h.update(col.name);
+        h.update(&.{ 0, @intFromBool(col.not_null) });
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        w.print("{f}", .{col.type}) catch {};
+        h.update(w.buffered());
+        h.update(&.{0});
+    }
+    return h.final();
 }
 
 /// Writes `vectors` into one new Puffin file of the table (design D6 of
@@ -467,8 +520,8 @@ fn linkDataFile(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, ice: *
     };
     const l = f.load.?;
     const stats = try a.alloc(iceberg.manifest.ColumnStats, t.columns.len);
-    for (stats, t.columns, l.summaries, 0..) |*s, col, sum, i| {
-        s.* = .{ .id = @intCast(i + 1), .size = sum.size, .values = sum.values, .nulls = sum.nulls, .bounds = try iceberg.schema.bounds(a, icebergType(col.type), sum) };
+    for (stats, t.columns, l.summaries) |*s, col, sum| {
+        s.* = .{ .id = @intCast(col.field_id), .size = sum.size, .values = sum.values, .nulls = sum.nulls, .bounds = try iceberg.schema.bounds(a, icebergType(col.type), sum) };
     }
     return .{ .path = path, .record_count = @intCast(f.rows), .size = @intCast(f.footer.size), .columns = stats };
 }
@@ -532,7 +585,7 @@ fn writeDataFile(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, ice: 
     const stats = try a.alloc(iceberg.manifest.ColumnStats, t.columns.len);
     for (stats, t.columns, 0..) |*s, col, i| {
         const sum = w.summary(i);
-        s.* = .{ .id = @intCast(i + 1), .size = sum.size, .values = sum.values, .nulls = sum.nulls, .bounds = try iceberg.schema.bounds(a, icebergType(col.type), sum) };
+        s.* = .{ .id = @intCast(col.field_id), .size = sum.size, .values = sum.values, .nulls = sum.nulls, .bounds = try iceberg.schema.bounds(a, icebergType(col.type), sum) };
     }
     return .{ .path = path, .record_count = @intCast(to - from), .size = @intCast(w.pos), .columns = stats };
 }
@@ -614,7 +667,7 @@ fn isNested(t: SqlType) bool {
 /// `1 ..`.
 pub fn columnSpecs(a: std.mem.Allocator, t: *const Table) error{OutOfMemory}![]parquet.writer.ColumnSpec {
     const specs = try a.alloc(parquet.writer.ColumnSpec, t.columns.len);
-    for (specs, t.columns, 0..) |*s, col, i| s.* = .{ .name = col.name, .type = icebergType(col.type).writeType(), .field_id = @intCast(i + 1) };
+    for (specs, t.columns) |*s, col| s.* = .{ .name = col.name, .type = icebergType(col.type).writeType(), .field_id = @intCast(col.field_id) };
     return specs;
 }
 
@@ -668,7 +721,11 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, root: []const u8, stored: Stored
     for (ice.files) |f| rows += @intCast(f.liveRows());
     if (rows != stored.rows) return damaged(d, name, "its Iceberg table does not hold the rows the catalog file names");
     const read_types = try a.alloc(SqlType, t.columns.len);
-    for (read_types, ice.schema.columns, t.columns) |*rt, ic, col| {
+    for (read_types, t.columns) |*rt, col| {
+        // By field id (design D2 of alter-table).
+        const ic = for (ice.schema.columns) |c| {
+            if (c.id == col.field_id) break c;
+        } else return damaged(d, name, "its Iceberg schema does not match its columns");
         if (!ic.type.eql(icebergType(col.type))) return damaged(d, name, "its Iceberg schema does not match its columns");
         rt.* = readType(ic.type);
     }
@@ -687,7 +744,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, root: []const u8, stored: Stored
     }
     for (sorted) |df| {
         try files.ensureUnusedCapacity(gpa, 1);
-        const f = try exec.stored.File.open(gpa, io, df.path, name, declared, read_types, d);
+        const f = try exec.stored.File.open(gpa, io, df.path, name, declared, read_types, try t.fieldIds(a), d);
         files.appendAssumeCapacity(f);
         if (f.rows != @as(u64, @intCast(df.record_count))) return damaged(d, name, try std.fmt.allocPrint(d.arena, "its data file \"{s}\" does not hold the rows its manifest names", .{df.path}));
         // The file's deleted rows (design D7 of deletion-vectors).

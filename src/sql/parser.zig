@@ -109,7 +109,7 @@ const later_statements = [_][]const u8{
 /// Words that open a transaction option after `BEGIN`/`START TRANSACTION`.
 const transaction_options = [_][]const u8{ "isolation", "read", "deferrable", "not" };
 /// Words after `SHOW` that a later step gives a meaning (step 12).
-const later_show = [_][]const u8{ "columns", "functions", "views", "create" };
+const later_show = [_][]const u8{ "columns", "functions", "views" };
 const set_operators = [_][]const u8{ "union", "intersect", "except" };
 
 /// Whether `word` is reserved: it names something only when quoted.
@@ -231,6 +231,7 @@ const Parser = struct {
         if (p.isKeyword(first, "drop")) return p.drop();
         if (p.isKeyword(first, "copy")) return .{ .copy = try p.copyStatement() };
         if (p.isKeyword(first, "alter") and p.isKeyword(p.peekAt(1), "user")) return .{ .alter_user = try p.alterUser() };
+        if (p.isKeyword(first, "alter") and p.isKeyword(p.peekAt(1), "table")) return .{ .alter_table = try p.alterTable() };
         if (p.isKeyword(first, "grant") or p.isKeyword(first, "revoke")) return .{ .grant = try p.grant() };
         if (first.kind == .identifier and isOneOf(first.text(p.source), &transaction_words)) {
             return .{ .transaction = try p.transaction() };
@@ -255,6 +256,7 @@ const Parser = struct {
                 if (p.peek().kind != .eof) return p.unexpected();
                 return .{ .show_grants = .{ .name = n, .span = .{ .start = first.start, .end = p.previousEnd() } } };
             }
+            if (p.isKeyword(p.peekAt(1), "create")) return .{ .show_create = try p.showCreate() };
             if (p.showList()) |kind| {
                 _ = p.advance();
                 _ = p.advance();
@@ -802,6 +804,112 @@ const Parser = struct {
     }
 
     const UserOptions = struct { password: ?[]const u8 = null, admin: ?bool = null };
+
+    /// `SHOW CREATE TABLE name` or `SHOW CREATE VIEW name`.
+    fn showCreate(p: *Parser) Error!ast.ShowCreate {
+        const first = p.advance();
+        _ = p.advance(); // CREATE
+        const kind: ast.ShowCreate.Kind = if (p.eatKeyword("table")) .table else if (p.eatKeyword("view")) .view else return p.unexpected();
+        const n = try p.tableName();
+        if (p.peek().kind != .eof) return p.unexpected();
+        return .{ .kind = kind, .name = n, .span = .{ .start = first.start, .end = p.previousEnd() } };
+    }
+
+    /// `ALTER TABLE [IF EXISTS] name action [, action ...]` (change
+    /// alter-table).
+    fn alterTable(p: *Parser) Error!ast.AlterTable {
+        const first = p.advance();
+        _ = p.advance(); // TABLE
+        const if_exists = p.ifExists(false);
+        const n = try p.tableName();
+        var actions: std.ArrayList(ast.AlterAction) = .empty;
+        while (true) {
+            try actions.append(p.arena, try p.alterAction());
+            if (!p.eat(.comma)) break;
+        }
+        if (p.peek().kind != .eof) return p.unexpected();
+        return .{ .name = n, .if_exists = if_exists, .actions = actions.items, .span = .{ .start = first.start, .end = p.previousEnd() } };
+    }
+
+    fn alterAction(p: *Parser) Error!ast.AlterAction {
+        const token = p.peek();
+        if (p.eatKeyword("add")) {
+            const at = p.peek();
+            if (p.atKeyword("primary") and p.isKeyword(p.peekAt(1), "key") and p.peekAt(2).kind == .lparen) {
+                p.i += 2;
+                return .{ .add_key = .{ .primary = true, .columns = try p.nameList(), .span = .{ .start = at.start, .end = p.previousEnd() } } };
+            }
+            if (p.atKeyword("unique") and p.peekAt(1).kind == .lparen) {
+                _ = p.advance();
+                return .{ .add_key = .{ .primary = false, .columns = try p.nameList(), .span = .{ .start = at.start, .end = p.previousEnd() } } };
+            }
+            if (at.kind == .identifier and (p.atKeyword("constraint") or p.atKeyword("check") or (p.atKeyword("foreign") and p.isKeyword(p.peekAt(1), "key")))) {
+                return p.unsupportedConstraint(at);
+            }
+            _ = p.eatKeyword("column");
+            const if_not_exists = p.ifExists(true);
+            return .{ .add_column = .{ .column = try p.columnDef(), .if_not_exists = if_not_exists } };
+        }
+        if (p.isKeyword(token, "drop")) {
+            _ = p.advance();
+            if (p.eatKeyword("constraint")) {
+                const if_exists = p.ifExists(false);
+                return .{ .drop_constraint = .{ .name = try p.name(), .if_exists = if_exists } };
+            }
+            _ = p.eatKeyword("column");
+            const if_exists = p.ifExists(false);
+            return .{ .drop_column = .{ .name = try p.name(), .if_exists = if_exists } };
+        }
+        if (p.eatKeyword("rename")) {
+            // `RENAME TO x`; `RENAME to TO x` renames a column `to`.
+            const column_to = p.isKeyword(p.peekAt(1), "to") and p.peekAt(2).kind != .eof and p.peekAt(2).kind != .comma;
+            if (p.atKeyword("to") and !column_to) {
+                _ = p.advance();
+                return .{ .rename_table = try p.name() };
+            }
+            _ = p.eatKeyword("column");
+            const from = try p.name();
+            try p.expectKeyword("to");
+            return .{ .rename_column = .{ .name = from, .to = try p.name() } };
+        }
+        if (p.isKeyword(token, "alter")) {
+            _ = p.advance();
+            _ = p.eatKeyword("column");
+            const col = try p.name();
+            if (p.atKeyword("set") and p.isKeyword(p.peekAt(1), "data")) {
+                p.i += 2;
+                try p.expectKeyword("type");
+                return p.setType(col);
+            }
+            if (p.eatKeyword("type")) return p.setType(col);
+            if (p.eatKeyword("set")) {
+                if (p.eatKeyword("default")) return .{ .set_default = .{ .name = col, .default = try p.expr(0) } };
+                if (p.eatKeyword("not")) {
+                    try p.expectKeyword("null");
+                    return .{ .set_not_null = col };
+                }
+                return p.unexpected();
+            }
+            if (p.eatKeyword("drop")) {
+                if (p.eatKeyword("default")) return .{ .drop_default = col };
+                if (p.eatKeyword("not")) {
+                    try p.expectKeyword("null");
+                    return .{ .drop_not_null = col };
+                }
+                return p.unexpected();
+            }
+            return p.unexpected();
+        }
+        return p.unexpected();
+    }
+
+    /// The rest of `ALTER COLUMN name [SET DATA] TYPE`: a type and an
+    /// optional `USING expr`.
+    fn setType(p: *Parser, col: ast.Name) Error!ast.AlterAction {
+        const type_name = try p.typeName();
+        const using: ?*const ast.Expr = if (p.eatKeyword("using")) try p.expr(0) else null;
+        return .{ .set_type = .{ .name = col, .type_name = type_name, .using = using } };
+    }
 
     /// `[WITH] <option> ...` up to the statement's end, in any order:
     /// `PASSWORD 'pw'`, `ADMIN`, `NOADMIN`, `SUPERUSER`, `NOSUPERUSER`
@@ -4029,7 +4137,7 @@ test "CREATE, ALTER, DROP and SHOW USERS" {
     try testing.expectEqual(false, an.admin.?);
     try testing.expect(an.password == null);
     try expectSyntaxError("DROP USER a, b", "DROP USER drops one user; write one DROP USER statement per user");
-    try expectSyntaxError("ALTER TABLE t ADD COLUMN a INTEGER", "ALTER statements are not supported yet");
+    try expectSyntaxError("ALTER VIEW v RENAME TO w", "ALTER statements are not supported yet");
 }
 
 test "roles, GRANT, REVOKE, SHOW ROLES and SHOW GRANTS" {
@@ -5100,4 +5208,56 @@ test "KILL QUERY and KILL SESSION (design D5 of sessions-and-kill)" {
     try testing.expectError(error.SyntaxError, parse(arena, "KILL QUERY 1 2", &failure));
     // Only as a statement's first word: elsewhere the words are names.
     _ = (try parse(arena, "SELECT 1 AS kill, 2 AS query, 3 AS session", &failure)).query;
+}
+
+test "ALTER TABLE and its actions (design D5 of alter-table)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var failure: Failure = .{};
+    const source = "ALTER TABLE IF EXISTS s.t ADD COLUMN IF NOT EXISTS b INTEGER NOT NULL DEFAULT 1, ADD c VARCHAR, " ++
+        "DROP COLUMN IF EXISTS d, DROP e, RENAME COLUMN f TO g, RENAME h TO i, RENAME TO u, " ++
+        "ALTER COLUMN j SET DATA TYPE BIGINT, ALTER k TYPE INTEGER USING length(k), ALTER l SET DEFAULT 2, " ++
+        "ALTER l DROP DEFAULT, ALTER m SET NOT NULL, ALTER m DROP NOT NULL, ADD PRIMARY KEY (a, b), ADD UNIQUE (c), " ++
+        "DROP CONSTRAINT IF EXISTS t_c_key";
+    const at = (try parse(arena, source, &failure)).alter_table;
+    try testing.expect(at.if_exists);
+    try testing.expectEqualStrings("s", at.name.schema.?.value);
+    try testing.expectEqualStrings("t", at.name.name.value);
+    const kinds = [_]std.meta.Tag(ast.AlterAction){ .add_column, .add_column, .drop_column, .drop_column, .rename_column, .rename_column, .rename_table, .set_type, .set_type, .set_default, .drop_default, .set_not_null, .drop_not_null, .add_key, .add_key, .drop_constraint };
+    try testing.expectEqual(kinds.len, at.actions.len);
+    for (kinds, at.actions) |k, action| try testing.expectEqual(k, std.meta.activeTag(action));
+    const add = at.actions[0].add_column;
+    try testing.expect(add.if_not_exists and add.column.not_null);
+    try testing.expectEqualStrings("1", add.column.default.?.span.text(source));
+    try testing.expect(at.actions[2].drop_column.if_exists and !at.actions[3].drop_column.if_exists);
+    try testing.expectEqualStrings("g", at.actions[4].rename_column.to.value);
+    try testing.expectEqualStrings("i", at.actions[5].rename_column.to.value);
+    try testing.expectEqualStrings("u", at.actions[6].rename_table.value);
+    try testing.expect(at.actions[7].set_type.using == null);
+    try testing.expectEqualStrings("length(k)", at.actions[8].set_type.using.?.span.text(source));
+    try testing.expect(at.actions[13].add_key.primary and at.actions[13].add_key.columns.len == 2);
+    try testing.expect(!at.actions[14].add_key.primary);
+    try testing.expect(at.actions[15].drop_constraint.if_exists);
+    // `RENAME TO to` renames the table to `to`; `RENAME to TO x` a column.
+    try testing.expectEqualStrings("to", (try parse(arena, "ALTER TABLE t RENAME TO to", &failure)).alter_table.actions[0].rename_table.value);
+    try testing.expectEqualStrings("x", (try parse(arena, "ALTER TABLE t RENAME to TO x", &failure)).alter_table.actions[0].rename_column.to.value);
+    try expectSyntaxError("ALTER TABLE t", "syntax error at end of input");
+    try expectSyntaxError("ALTER TABLE t RENAME TO s.u", "syntax error at or near \".\"");
+    try expectSyntaxError("ALTER TABLE t ADD CHECK (a > 0)", "CHECK constraints are not supported");
+    try expectSyntaxError("ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES u (b)", "FOREIGN KEY constraints are not supported");
+    try expectSyntaxError("ALTER TABLE t DROP COLUMN a CASCADE", "syntax error at or near \"CASCADE\"");
+}
+
+test "SHOW CREATE TABLE and SHOW CREATE VIEW (design D10 of alter-table)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var failure: Failure = .{};
+    const st = (try parse(arena, "SHOW CREATE TABLE c.s.t", &failure)).show_create;
+    try testing.expectEqual(.table, st.kind);
+    try testing.expectEqualStrings("c", st.name.catalog.?.value);
+    const sv = (try parse(arena, "show create view v", &failure)).show_create;
+    try testing.expectEqual(.view, sv.kind);
+    try expectSyntaxError("SHOW CREATE t", "syntax error at or near \"t\"");
 }

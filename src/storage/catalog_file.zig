@@ -54,6 +54,9 @@ pub const Table = struct {
     rows: u64,
     columns: []const Column,
     keys: []const Key,
+    /// The field id the next added column gets (design D8 of
+    /// alter-table); 0 when the file has none (one above the largest).
+    next_field_id: u32 = 0,
 };
 
 pub const Column = struct {
@@ -61,6 +64,8 @@ pub const Column = struct {
     type: SqlType,
     not_null: bool,
     default: ?[]const u8,
+    /// 0 when the file has none: the column's position + 1.
+    field_id: u32 = 0,
 };
 
 pub const Key = struct {
@@ -89,6 +94,7 @@ pub fn write(a: std.mem.Allocator, c: Catalog) error{OutOfMemory}![]const u8 {
                     try o.put(a, "location", .{ .string = t.location });
                     try o.put(a, "version", .{ .integer = t.version });
                     try o.put(a, "rows", try int(t.rows));
+                    if (t.next_field_id != 0) try o.put(a, "next_field_id", .{ .integer = t.next_field_id });
                     var columns: std.json.Array = .init(a);
                     for (t.columns) |col| {
                         var co: std.json.ObjectMap = .empty;
@@ -96,6 +102,7 @@ pub fn write(a: std.mem.Allocator, c: Catalog) error{OutOfMemory}![]const u8 {
                         try co.put(a, "type", .{ .string = try typeName(a, col.type) });
                         try co.put(a, "not_null", .{ .bool = col.not_null });
                         try co.put(a, "default", if (col.default) |text| .{ .string = text } else .null);
+                        if (col.field_id != 0) try co.put(a, "field_id", .{ .integer = col.field_id });
                         try columns.append(.{ .object = co });
                     }
                     try o.put(a, "columns", .{ .array = columns });
@@ -198,6 +205,7 @@ pub fn parse(a: std.mem.Allocator, text: []const u8, lists: *types.ListTypes) Pa
                         .string => |x| x,
                         else => return error.Damaged,
                     },
+                    .field_id = try optionalId(co, "field_id"),
                 };
             }
             const keys_json = try array(eo, "keys");
@@ -224,6 +232,7 @@ pub fn parse(a: std.mem.Allocator, text: []const u8, lists: *types.ListTypes) Pa
                 .rows = try unsigned(eo, "rows"),
                 .columns = columns,
                 .keys = keys,
+                .next_field_id = try optionalId(eo, "next_field_id"),
             } };
         }
         s.* = .{ .id = try unsigned(so, "id"), .name = try string(so, "name"), .entries = entries };
@@ -297,6 +306,15 @@ fn integer(o: std.json.ObjectMap, key: []const u8) ParseError!i64 {
         .integer => |x| x,
         else => error.Damaged,
     };
+}
+
+/// A field id, or 0 when the key is absent (files written before
+/// alter-table).
+fn optionalId(o: std.json.ObjectMap, key: []const u8) ParseError!u32 {
+    if (o.get(key) == null) return 0;
+    const v = std.math.cast(u32, try integer(o, key)) orelse return error.Damaged;
+    if (v == 0) return error.Damaged;
+    return v;
 }
 
 fn unsigned(o: std.json.ObjectMap, key: []const u8) ParseError!u64 {

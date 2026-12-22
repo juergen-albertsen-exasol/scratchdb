@@ -45,7 +45,8 @@ Suites:
         a concurrent removal of the same file must fail with a conflict;
         pyiceberg must prune data files by our statistics; a table of a
         data directory checkpointed by scratchdb (step 10.2.2.2) must read
-        the same in pyiceberg and DuckDB; and a table that pyiceberg wrote
+        the same in pyiceberg and DuckDB, also after ALTER TABLE (step 20:
+        columns read by field id); and a table that pyiceberg wrote
         (appends and a delete) must read the same in scratchdb. A case is a
         step and a reader.
 """
@@ -614,6 +615,7 @@ def suite_iceberg(args):
     yield from iceberg_dictionary(args, directory, readers)
     yield from iceberg_load(args, directory, readers)
     yield from iceberg_deletes(args, directory, readers)
+    yield from iceberg_altered(args, directory, readers)
 
     # A table pyiceberg wrote: two appends and a delete, read by scratchdb.
     yield from iceberg_foreign(args, con, directory, tool, fetch)
@@ -729,6 +731,34 @@ def iceberg_deletes(args, directory, readers):
              "sum(CASE WHEN s = 'changed' THEN x END) AS changed, min(s) AS low, max(s) AS high, "
              "CAST(sum(length(s)) AS VARCHAR) AS chars FROM {src}")
     yield from readers("deletes", tables[0], want, check=check, which=("pyiceberg", "duckdb"))
+
+
+def iceberg_altered(args, directory, readers):
+    """A checkpointed table altered twice (step 20, change alter-table):
+    first a column dropped, one retyped and one added with a default
+    (its rows rewritten under a new schema), then a column renamed and a
+    row added (the earlier data file kept, its Parquet column still named
+    as before, so readers map columns by field id). pyiceberg and DuckDB
+    read it as scratchdb does."""
+    data = directory / "datadir-altered"
+    start = time.monotonic()
+    for sql in ("CREATE TABLE t (a INTEGER, b VARCHAR, c INTEGER, d VARCHAR); "
+                "INSERT INTO t VALUES (1, '10', 100, 'x'), (2, '20', 200, NULL); CHECKPOINT",
+                "ALTER TABLE t DROP COLUMN c, ALTER b TYPE INTEGER, ADD COLUMN e VARCHAR DEFAULT 'n'; CHECKPOINT",
+                "ALTER TABLE t RENAME COLUMN d TO label, RENAME COLUMN a TO id; INSERT INTO t VALUES (3, 30, 'z', 'm'); CHECKPOINT"):
+        proc = subprocess.run([args.scratchdb, "--data-dir", str(data), "-c", sql],
+                              capture_output=True, text=True, timeout=args.timeout, cwd=ROOT)
+        if proc.returncode != 0:
+            yield Outcome("altered", False, (proc.stderr or proc.stdout).strip(), time.monotonic() - start)
+            return
+    tables = sorted((data / "tables" / "public").glob("t-*"))
+    if len(tables) != 1:
+        yield Outcome("altered", False, f"expected one table directory, found {tables}", time.monotonic() - start)
+        return
+    want = ("SELECT 1 AS id, 10 AS b, 'x' AS label, 'n' AS e UNION ALL SELECT 2, 20, NULL, 'n' "
+            "UNION ALL SELECT 3, 30, 'z', 'm'")
+    check = ("SELECT CAST(id AS VARCHAR) AS id, CAST(b AS VARCHAR) AS b, label, e FROM {src} ORDER BY id")
+    yield from readers("altered", tables[0], want, check=check, which=("pyiceberg", "duckdb"))
 
 
 def iceberg_foreign(args, con, directory, tool, fetch):

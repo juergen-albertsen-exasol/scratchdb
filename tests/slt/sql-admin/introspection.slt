@@ -230,19 +230,19 @@ statement ok
 DETACH att
 
 # Scenario: Describe a file
-query TTT
+query TTTTT
 DESCRIBE 'testdata/people.parquet'
 ----
-id INTEGER NO
-name VARCHAR YES
-age INTEGER YES
+id INTEGER NO NULL NULL
+name VARCHAR YES NULL NULL
+age INTEGER YES NULL NULL
 
 # Scenario: Describe a glob
-query TTT
+query TTTTT
 DESCRIBE read_parquet('testdata/sales/*.parquet')
 ----
-region VARCHAR YES
-amount INTEGER YES
+region VARCHAR YES NULL NULL
+amount INTEGER YES NULL NULL
 
 # Scenario: Describe a missing file
 query error Error \[io\]: .*does_not_exist\.parquet
@@ -252,19 +252,30 @@ DESCRIBE 'testdata/does_not_exist.parquet'
 statement ok
 CREATE TABLE items (id INTEGER NOT NULL, name VARCHAR, price DECIMAL(10,2) DEFAULT 0)
 
-query TTT
+query TTTTT
 DESCRIBE items
 ----
-id INTEGER NO
-name VARCHAR YES
-price DECIMAL(10,2) YES
+id INTEGER NO NULL NULL
+name VARCHAR YES NULL NULL
+price DECIMAL(10,2) YES NULL 0
 
-query TTT
+query TTTTT
 DESCRIBE public.items
 ----
-id INTEGER NO
-name VARCHAR YES
-price DECIMAL(10,2) YES
+id INTEGER NO NULL NULL
+name VARCHAR YES NULL NULL
+price DECIMAL(10,2) YES NULL 0
+
+# Scenario: Describe keys and defaults
+statement ok
+CREATE TABLE k (a INTEGER, b INTEGER, c VARCHAR UNIQUE DEFAULT 'x' || 'y', PRIMARY KEY (a, b))
+
+query TTTTT
+DESCRIBE k
+----
+a INTEGER NO PRI NULL
+b INTEGER NO PRI NULL
+c VARCHAR YES UNI 'x' || 'y'
 
 # Scenario: Describe a table made from a query
 statement ok
@@ -278,32 +289,32 @@ name VARCHAR
 age INTEGER
 
 # Scenario: Describe an information_schema table
-query TTT
+query TTTTT
 DESCRIBE information_schema.tables
 ----
-table_catalog VARCHAR YES
-table_schema VARCHAR YES
-table_name VARCHAR YES
-table_type VARCHAR YES
-table_owner VARCHAR YES
+table_catalog VARCHAR YES NULL NULL
+table_schema VARCHAR YES NULL NULL
+table_name VARCHAR YES NULL NULL
+table_type VARCHAR YES NULL NULL
+table_owner VARCHAR YES NULL NULL
 
 # Scenario: Describe a query
-query TTT
+query TTTTT
 DESCRIBE SELECT 1 AS x, 'a' || 'b' AS y
 ----
-x BIGINT YES
-y VARCHAR YES
+x BIGINT YES NULL NULL
+y VARCHAR YES NULL NULL
 
-query TTT
+query TTTTT
 DESCRIBE VALUES (1, 'a')
 ----
-column1 BIGINT YES
-column2 VARCHAR YES
+column1 BIGINT YES NULL NULL
+column2 VARCHAR YES NULL NULL
 
-query TTT
+query TTTTT
 DESCRIBE generate_series(1, 3)
 ----
-generate_series BIGINT YES
+generate_series BIGINT YES NULL NULL
 
 # Scenario: Describe an unknown table
 query error Error \[binding\]: .*no_such_table

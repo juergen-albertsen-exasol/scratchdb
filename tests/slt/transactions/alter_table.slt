@@ -1,0 +1,84 @@
+# spec: openspec/specs/transactions/spec.md — Conflicts of ALTER TABLE
+
+# Scenario: Insert while another transaction alters
+session a
+statement ok
+CREATE TABLE t (a INTEGER)
+
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+ALTER TABLE t ADD COLUMN b INTEGER
+
+session b
+statement ok
+INSERT INTO t VALUES (1)
+
+session a
+statement error Error \[conflict\]: .*"t".*concurrent
+COMMIT
+
+query I
+SELECT * FROM t
+----
+1
+
+statement ok
+DROP TABLE t
+
+# Scenario: Alter while another transaction inserts
+session a
+statement ok
+CREATE TABLE t (a INTEGER)
+
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+INSERT INTO t VALUES (1)
+
+session b
+statement ok
+ALTER TABLE t RENAME COLUMN a TO x
+
+session a
+statement error Error \[conflict\]: .*"t".*concurrent
+COMMIT
+
+query I
+SELECT x FROM t
+----
+
+statement ok
+DROP TABLE t
+
+# A renamed table's new name counts as created
+session a
+statement ok
+CREATE TABLE t (a INTEGER)
+
+session a
+statement ok
+BEGIN
+
+session a
+statement ok
+ALTER TABLE t RENAME TO u
+
+session b
+statement ok
+CREATE TABLE u (b INTEGER)
+
+session a
+statement error Error \[conflict\]: .*"u"
+COMMIT
+
+query T
+SELECT string_agg(table_name, ',' ORDER BY table_name) FROM information_schema.tables WHERE table_schema = 'public'
+----
+t,u

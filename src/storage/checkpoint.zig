@@ -153,12 +153,12 @@ pub fn restore(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []cons
                 const columns = try a.alloc(exec.table.Column, ct.columns.len);
                 const defaults = try a.alloc(?[]const u8, ct.columns.len);
                 for (columns, defaults, ct.columns) |*col, *def, cc| {
-                    col.* = .{ .name = cc.name, .type = cc.type, .not_null = cc.not_null };
+                    col.* = .{ .name = cc.name, .type = cc.type, .not_null = cc.not_null, .field_id = cc.field_id };
                     def.* = cc.default;
                 }
                 const keys = try a.alloc(exec.table.Definition.KeyDefinition, ct.keys.len);
                 for (keys, ct.keys) |*k, ck| k.* = .{ .primary = ck.primary, .columns = ck.columns };
-                const t = try exec.table.Table.create(gpa, .{ .id = ct.id, .name = ct.name, .columns = columns, .defaults = defaults, .keys = keys });
+                const t = try exec.table.Table.create(gpa, .{ .id = ct.id, .name = ct.name, .columns = columns, .defaults = defaults, .keys = keys, .next_field_id = ct.next_field_id });
                 defer t.release(gpa);
                 t.committed = true;
                 const s: tables.Stored = .{ .location = ct.location, .version = ct.version, .rows = ct.rows };
@@ -182,7 +182,7 @@ pub fn restore(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []cons
                     tables.releaseFiles(gpa, opened.files);
                     return err;
                 };
-                stored.put(gpa, ct.id, .{ .location = location, .version = ct.version, .rows = ct.rows, .layout = layout, .files = opened.files }) catch |err| {
+                stored.put(gpa, ct.id, .{ .location = location, .version = ct.version, .rows = ct.rows, .layout = layout, .files = opened.files, .shape = tables.shapeOf(t) }) catch |err| {
                     gpa.free(location);
                     gpa.free(layout);
                     tables.releaseFiles(gpa, opened.files);
@@ -256,7 +256,8 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
                 // (design D10 of delete-and-update).
                 const unchanged = if (prev) |p| tables.unchangedRows(p.layout, te.version) else 0;
                 var files: []*exec.stored.File = &.{};
-                if (prev == null or prev.?.rows != te.version.rows or unchanged != prev.?.rows) {
+                const shape = tables.shapeOf(t);
+                if (prev == null or prev.?.rows != te.version.rows or unchanged != prev.?.rows or prev.?.shape != shape) {
                     if (prev) |p| try tables.settle(gpa, io, root, location, p.version, after, name, d);
                     try touched.append(a, .{ .location = location, .name = name, .prev = if (prev) |p| p.version else null });
                     const w = try tables.write(gpa, io, root, location, prev, unchanged, t, te.version, commit, name, writing, d);
@@ -278,17 +279,17 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
                     tables.releaseFiles(gpa, files);
                     return err;
                 };
-                next.put(gpa, t.id, .{ .location = owned, .version = now.version, .rows = now.rows, .layout = layout, .files = files }) catch |err| {
+                next.put(gpa, t.id, .{ .location = owned, .version = now.version, .rows = now.rows, .layout = layout, .files = files, .shape = shape }) catch |err| {
                     gpa.free(owned);
                     gpa.free(layout);
                     tables.releaseFiles(gpa, files);
                     return err;
                 };
                 const columns = try a.alloc(catalog_file.Column, t.columns.len);
-                for (columns, t.columns, t.defaults) |*cc, col, def| cc.* = .{ .name = col.name, .type = col.type, .not_null = col.not_null, .default = def };
+                for (columns, t.columns, t.defaults) |*cc, col, def| cc.* = .{ .name = col.name, .type = col.type, .not_null = col.not_null, .default = def, .field_id = col.field_id };
                 const keys = try a.alloc(catalog_file.Key, t.keys.len);
                 for (keys, t.keys) |*k, key| k.* = .{ .primary = key.primary, .columns = key.columns };
-                ce.* = .{ .table = .{ .id = t.id, .name = t.name, .location = location, .version = now.version, .rows = now.rows, .columns = columns, .keys = keys } };
+                ce.* = .{ .table = .{ .id = t.id, .name = t.name, .location = location, .version = now.version, .rows = now.rows, .columns = columns, .keys = keys, .next_field_id = t.next_field_id } };
             },
         };
         cs.* = .{ .id = s.id, .name = s.name, .entries = entries };
@@ -366,8 +367,9 @@ fn newFiles(gpa: std.mem.Allocator, io: std.Io, old: []const *exec.stored.File, 
         const a = arena_state.allocator();
         const declared = try t.columnTypes(a);
         const read_types = try tables.readTypes(a, t);
+        const field_ids = try t.fieldIds(a);
         for (paths) |p| {
-            files[kept.len + opened] = try exec.stored.File.open(gpa, io, p, name, declared, read_types, d);
+            files[kept.len + opened] = try exec.stored.File.open(gpa, io, p, name, declared, read_types, field_ids, d);
             opened += 1;
         }
     }

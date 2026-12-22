@@ -1,0 +1,58 @@
+# spec: openspec/specs/table-storage/spec.md — Who may alter a table
+
+# Scenario: Only the owner alters
+statement ok
+CREATE USER alice PASSWORD 'a'
+
+statement ok
+CREATE USER bob PASSWORD 'b'
+
+statement ok
+GRANT CREATE ON SCHEMA public TO alice
+
+session @alice
+statement ok
+CREATE TABLE mine (a INTEGER)
+
+session @alice
+statement ok
+GRANT SELECT ON mine TO bob
+
+session @bob
+statement error Error \[permission\]: must be the owner of table "mine"
+ALTER TABLE mine ADD COLUMN b INTEGER
+
+session @alice
+statement ok
+ALTER TABLE mine RENAME TO ours
+
+session @bob
+query I
+SELECT count(*) FROM ours
+----
+0
+
+query T
+SELECT table_owner FROM information_schema.tables WHERE table_name = 'ours'
+----
+alice
+
+# The grant follows to the new name, the old name has none
+query TT
+SELECT table_name, privilege_type FROM information_schema.table_privileges WHERE grantee = 'bob'
+----
+ours SELECT
+
+# SHOW CREATE needs a privilege on the object
+statement ok
+CREATE TABLE secret (a INTEGER)
+
+session @bob
+statement error Error \[permission\]: permission denied for table "secret"
+SHOW CREATE TABLE secret
+
+session @bob
+query T
+SHOW CREATE TABLE ours
+----
+CREATE TABLE ours (a INTEGER)

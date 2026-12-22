@@ -379,18 +379,47 @@ pub fn createdSince(base: *const Snapshot, schema: []const u8, name: ?[]const u8
 /// The entries a commit from `current` to `next` of `cat` sets (design
 /// D15): the owner `user` of every schema, table and view that is new by
 /// name, and the removal of the entries of every object gone. In `a`.
+/// The name under which `before` (a committed schema) holds the table of
+/// identity `id`, when `next` (the schema after the commit) no longer
+/// has that name.
+fn renamedFrom(before: *const exec.catalog.Schema, next: *const exec.catalog.Schema, id: u64) ?[]const u8 {
+    for (before.entries) |e| {
+        if (e != .table or e.table.table.id != id) continue;
+        if (next.find(e.name()) != null) return null;
+        return e.name();
+    }
+    return null;
+}
+
 pub fn commitPairs(a: std.mem.Allocator, cat: *Catalog, current: *const Snapshot, next: *const Snapshot, user: ?[]const u8) error{OutOfMemory}![]const AccessPair {
     var pairs: std.ArrayList(AccessPair) = .empty;
     if (current == next) return &.{};
-    if (user) |u| for (next.schemas) |s| {
+    for (next.schemas) |s| {
         const before = current.schema(s.name);
-        if (before == null) try pairs.append(a, .{ .key = try key(a, "owner/schema", &.{s.name}), .value = u });
+        if (before == null) if (user) |u| try pairs.append(a, .{ .key = try key(a, "owner/schema", &.{s.name}), .value = u });
         if (before) |b| if (b == s) continue;
         for (s.entries) |e| {
             if (before) |b| if (b.find(e.name()) != null) continue;
-            try pairs.append(a, .{ .key = try key(a, "owner/object", &.{ s.name, e.name() }), .value = u });
+            // A table renamed by `ALTER TABLE` keeps its owner and grants
+            // (design D9 of alter-table).
+            if (e == .table) if (before) |b| if (renamedFrom(b, s, e.table.table.id)) |old| {
+                const old_key = try key(a, "x", &.{ s.name, old });
+                const old_part = decode(old_key).?.parts[1];
+                for (store(cat).map.keys(), store(cat).map.values()) |k, v| {
+                    const dk = decode(k) orelse continue;
+                    if (!(dk.is("owner", "object") or dk.is("grant", "object"))) continue;
+                    if (!std.mem.eql(u8, dk.parts[0], decode(old_key).?.parts[0]) or !std.mem.eql(u8, dk.parts[1], old_part)) continue;
+                    const nk = if (dk.is("owner", "object"))
+                        try key(a, "owner/object", &.{ s.name, e.name() })
+                    else
+                        try key(a, "grant/object", &.{ s.name, e.name(), dk.parts[2] });
+                    try pairs.append(a, .{ .key = nk, .value = v });
+                }
+                continue;
+            };
+            if (user) |u| try pairs.append(a, .{ .key = try key(a, "owner/object", &.{ s.name, e.name() }), .value = u });
         }
-    };
+    }
     for (store(cat).map.keys()) |k| {
         const dk = decode(k) orelse continue;
         const gone = if (dk.is("owner", "schema") or dk.is("grant", "schema"))

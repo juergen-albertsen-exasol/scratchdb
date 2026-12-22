@@ -784,6 +784,53 @@ pub const Statement = union(enum) {
     grant: Grant,
     show_grants: ShowGrants,
     kill: Kill,
+    alter_table: AlterTable,
+    show_create: ShowCreate,
+};
+
+/// `ALTER TABLE [IF EXISTS] name action, ...` (change alter-table).
+pub const AlterTable = struct {
+    name: QualifiedName,
+    if_exists: bool,
+    /// At least one, applied in order.
+    actions: []const AlterAction,
+    span: Span,
+};
+
+/// One action of `ALTER TABLE`.
+pub const AlterAction = union(enum) {
+    /// `ADD [COLUMN] [IF NOT EXISTS] column definition`.
+    add_column: struct { column: ColumnDef, if_not_exists: bool },
+    /// `DROP [COLUMN] [IF EXISTS] name`.
+    drop_column: struct { name: Name, if_exists: bool },
+    /// `RENAME [COLUMN] name TO name`.
+    rename_column: struct { name: Name, to: Name },
+    /// `RENAME TO name`.
+    rename_table: Name,
+    /// `ALTER [COLUMN] name [SET DATA] TYPE type [USING expr]`.
+    set_type: struct { name: Name, type_name: TypeName, using: ?*const Expr },
+    /// `ALTER [COLUMN] name SET DEFAULT expr`.
+    set_default: struct { name: Name, default: *const Expr },
+    /// `ALTER [COLUMN] name DROP DEFAULT`.
+    drop_default: Name,
+    /// `ALTER [COLUMN] name SET NOT NULL`.
+    set_not_null: Name,
+    /// `ALTER [COLUMN] name DROP NOT NULL`.
+    drop_not_null: Name,
+    /// `ADD PRIMARY KEY (columns)` or `ADD UNIQUE (columns)`.
+    add_key: TableKey,
+    /// `DROP CONSTRAINT [IF EXISTS] name`.
+    drop_constraint: struct { name: Name, if_exists: bool },
+};
+
+/// `SHOW CREATE TABLE name` or `SHOW CREATE VIEW name` (change
+/// alter-table).
+pub const ShowCreate = struct {
+    kind: Kind,
+    name: QualifiedName,
+    span: Span,
+
+    pub const Kind = enum { table, view };
 };
 
 /// `KILL QUERY id` or `KILL SESSION id` (design D5 of sessions-and-kill).

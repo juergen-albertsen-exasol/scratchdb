@@ -1,0 +1,170 @@
+# spec: openspec/specs/catalog/spec.md — Views under ALTER TABLE
+
+# Scenario: A renamed column
+statement ok
+CREATE TABLE t (a INTEGER, b INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1, 2)
+
+statement ok
+CREATE VIEW v AS SELECT b, t.b + 1 AS c FROM t WHERE b > 0
+
+statement ok
+ALTER TABLE t RENAME COLUMN b TO x
+
+query II
+SELECT * FROM v
+----
+2 3
+
+query T
+SELECT string_agg(column_name, ',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'v'
+----
+b,c
+
+query T
+SHOW CREATE VIEW v
+----
+CREATE VIEW v AS SELECT x AS b, t.x + 1 AS c FROM t WHERE x > 0
+
+statement ok
+DROP VIEW v
+
+statement ok
+DROP TABLE t
+
+# Scenario: A renamed table
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+INSERT INTO t VALUES (5)
+
+statement ok
+CREATE VIEW v AS SELECT t.a FROM t
+
+statement ok
+ALTER TABLE t RENAME TO u
+
+query I
+SELECT a FROM v
+----
+5
+
+query T
+SHOW CREATE VIEW v
+----
+CREATE VIEW v AS SELECT t.a FROM u AS t
+
+# Both at once, and a view over the view
+statement ok
+CREATE VIEW w AS SELECT a + 1 AS b FROM v
+
+statement ok
+ALTER TABLE u RENAME COLUMN a TO z, RENAME TO r
+
+query II
+SELECT (SELECT a FROM v), (SELECT b FROM w)
+----
+5 6
+
+statement ok
+DROP VIEW w
+
+statement ok
+DROP VIEW v
+
+statement ok
+DROP TABLE r
+
+# Scenario: A dropped column a view reads
+statement ok
+CREATE TABLE t (a INTEGER, b INTEGER)
+
+statement ok
+CREATE VIEW v AS SELECT a, b FROM t
+
+statement error Error \[binding\]: cannot alter table "t": view "v" would fail: column "b" does not exist
+ALTER TABLE t DROP COLUMN b
+
+query T
+SELECT string_agg(column_name, ',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 't'
+----
+a,b
+
+statement ok
+DROP VIEW v
+
+statement ok
+DROP TABLE t
+
+# Scenario: A star view and an unrelated drop
+statement ok
+CREATE TABLE t (a INTEGER, b INTEGER)
+
+statement ok
+CREATE VIEW v AS SELECT * FROM t
+
+statement ok
+ALTER TABLE t DROP COLUMN b
+
+statement ok
+ALTER TABLE t ADD COLUMN c INTEGER
+
+statement ok
+INSERT INTO t VALUES (1, 2)
+
+query II
+SELECT * FROM v
+----
+1 2
+
+query T
+SELECT string_agg(column_name, ',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'v'
+----
+a,c
+
+statement ok
+DROP VIEW v
+
+statement ok
+DROP TABLE t
+
+# Scenario: A type the view cannot take
+statement ok
+CREATE TABLE t (a VARCHAR)
+
+statement ok
+CREATE VIEW v AS SELECT upper(a) AS u FROM t
+
+statement error Error \[binding\]: cannot alter table "t": view "v"
+ALTER TABLE t ALTER a TYPE INTEGER USING length(a)
+
+statement ok
+DROP VIEW v
+
+statement ok
+DROP TABLE t
+
+# Scenario: A view that was broken already
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+CREATE TABLE w (x INTEGER)
+
+statement ok
+CREATE VIEW broken AS SELECT x FROM w
+
+statement ok
+DROP TABLE w
+
+statement ok
+ALTER TABLE t ADD COLUMN b INTEGER
+
+statement ok
+DROP VIEW broken
+
+statement ok
+DROP TABLE t

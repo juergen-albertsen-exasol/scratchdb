@@ -14,6 +14,7 @@ const decorrelate = @import("decorrelate.zig");
 const parquet = @import("../parquet.zig");
 const fs = @import("../fs.zig");
 const parser_mod = @import("../sql/parser.zig");
+const complete_mod = @import("../sql/complete.zig");
 const SqlType = types.SqlType;
 /// Argument kinds of the functions the binder checks by signature.
 const ArgKind = enum { text, int, any };
@@ -56,6 +57,9 @@ pub const Env = struct {
     /// The parameters of a prepared statement (design D5, D6 of
     /// statement-parameters); without them a parameter is an error.
     parameters: ?*Parameters = null,
+    /// Records the references of a view to a table that `ALTER TABLE`
+    /// renames (design D6 of alter-table).
+    watch: ?*Watch = null,
     /// The privilege checks (design D16 of privileges-and-roles); without
     /// them everything is allowed.
     access: ?Access = null,
@@ -179,6 +183,73 @@ pub const StoredColumn = struct {
     type: SqlType,
     not_null: bool,
 };
+
+/// What a view's text says about a table that `ALTER TABLE` renames or
+/// whose columns it renames (design D6 of alter-table): binding the view
+/// with it set records an edit of the view's text per reference.
+pub const Watch = struct {
+    /// The view whose text is watched.
+    view: ViewKey,
+    /// The table.
+    table: ViewKey,
+    /// The table's columns as named before.
+    old_names: []const []const u8,
+    /// Per table column: its new name, or null when it keeps its name.
+    renames: []const ?[]const u8,
+    /// The table's new name, or null.
+    new_name: ?[]const u8,
+    /// Where the view's text lies in the binder's text, once bound.
+    start: ?usize = null,
+    end: usize = 0,
+    /// Replacements of byte ranges of the view's text (from its start).
+    edits: std.ArrayList(Edit) = .empty,
+
+    pub const Edit = struct { start: usize, end: usize, text: []const u8 };
+
+    fn within(w: *const Watch, span: ast.Span) bool {
+        const s = w.start orelse return false;
+        return span.start >= s and span.end <= w.end;
+    }
+
+    fn add(w: *Watch, a: std.mem.Allocator, span: ast.Span, text: []const u8) error{OutOfMemory}!void {
+        const s = w.start.?;
+        for (w.edits.items) |e| if (e.start == span.start - s) return;
+        try w.edits.append(a, .{ .start = span.start - s, .end = span.end - s, .text = text });
+    }
+
+    /// The view's text with every edit applied.
+    pub fn apply(w: *const Watch, a: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+        const edits = try a.dupe(Edit, w.edits.items);
+        std.mem.sort(Edit, edits, {}, struct {
+            fn less(_: void, x: Edit, y: Edit) bool {
+                return x.start < y.start;
+            }
+        }.less);
+        var out: std.ArrayList(u8) = .empty;
+        var at: usize = 0;
+        for (edits) |e| {
+            if (e.start < at) continue;
+            try out.appendSlice(a, text[at..e.start]);
+            try out.appendSlice(a, e.text);
+            at = e.end;
+        }
+        try out.appendSlice(a, text[at..]);
+        return out.items;
+    }
+};
+
+/// A name as SQL text: quoted when it needs quotes.
+pub fn nameText(a: std.mem.Allocator, name: []const u8) error{OutOfMemory}![]const u8 {
+    if (!complete_mod.needsQuotes(name)) return name;
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(a, '"');
+    for (name) |c| {
+        if (c == '"') try out.append(a, '"');
+        try out.append(a, c);
+    }
+    try out.append(a, '"');
+    return out.items;
+}
 
 /// A table's or view's name as written, qualified or not (design D3 of
 /// schemas-and-views).
@@ -320,6 +391,13 @@ pub fn bindCreateView(arena: std.mem.Allocator, env: Env, text: []const u8, cv: 
     var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
     if (!std.ascii.eqlIgnoreCase(catalog, main_catalog)) b.default_catalog = catalog;
     return b.createView(cv, catalog, schema);
+}
+
+/// Checks a column's `DEFAULT` as `CREATE TABLE` does (design D5 of
+/// alter-table): bound once, converted to the column's type.
+pub fn checkDefault(arena: std.mem.Allocator, env: Env, text: []const u8, e: *const ast.Expr, column: StoredColumn, d: *Diagnostic) Error!void {
+    var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
+    _ = try b.defaultExpr(e, column);
 }
 
 /// Binds `INSERT` (design D4 of in-memory-tables).
@@ -541,7 +619,7 @@ pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast
             // schemas-and-views).
             break :blk .{ .query = top, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = b.text };
         },
-        .load, .checkpoint, .attach, .detach, .set, .show, .show_list, .describe, .reset, .create_table, .insert, .delete, .update, .merge, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction, .copy, .prepare, .execute, .deallocate, .create_user, .alter_user, .drop_user, .create_role, .drop_role, .grant, .show_grants, .kill => d.fail(.internal, "not a query", .{}),
+        .load, .checkpoint, .attach, .detach, .set, .show, .show_list, .describe, .reset, .create_table, .insert, .delete, .update, .merge, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction, .copy, .prepare, .execute, .deallocate, .create_user, .alter_user, .drop_user, .create_role, .drop_role, .grant, .show_grants, .kill, .alter_table, .show_create => d.fail(.internal, "not a query", .{}),
     };
 }
 
@@ -565,6 +643,9 @@ const ScopeColumn = struct {
     unsupported: ?[]const u8 = null,
     /// Not part of `*` (the `filename` column of Parquet files).
     virtual: bool = false,
+    /// The column of the table `Env.watch` names that it stands for
+    /// (design D6 of alter-table).
+    watched: ?u16 = null,
 };
 
 /// A column of a star before `EXCLUDE`/`REPLACE`: of this query's scope,
@@ -1203,12 +1284,12 @@ fn readsWorking(q: *const bound.Query, open: []const OpenRecursion) ?[]const u8 
 
 /// A view by catalog, schema and name (as created), compared
 /// case-insensitively.
-const ViewKey = struct {
+pub const ViewKey = struct {
     catalog: []const u8 = main_catalog,
     schema: []const u8,
     name: []const u8,
 
-    fn matches(k: ViewKey, catalog: []const u8, schema: []const u8, name: []const u8) bool {
+    pub fn matches(k: ViewKey, catalog: []const u8, schema: []const u8, name: []const u8) bool {
         return std.ascii.eqlIgnoreCase(k.catalog, catalog) and std.ascii.eqlIgnoreCase(k.schema, schema) and std.ascii.eqlIgnoreCase(k.name, name);
     }
 };
@@ -1318,6 +1399,9 @@ const Binder = struct {
     /// creates): a reference to one of them is a cycle (design D4 of
     /// schemas-and-views).
     expanding: std.ArrayList(ViewKey) = .empty,
+    /// The start of the name of a select item that is a bare column
+    /// reference, while it is bound (design D6 of alter-table).
+    watch_item: ?usize = null,
     /// The catalog of unqualified names; null for the main one (design
     /// D4 of attach).
     default_catalog: ?[]const u8 = null,
@@ -2872,7 +2956,11 @@ const Binder = struct {
                 try b.expandStar(list.items, star, qs.modifiers, qs.span, scope, keep_untyped, &projections, &columns);
             },
             .expr => |e| {
-                var bound_expr = try b.expr(e.expr, scope);
+                b.watch_item = if (e.alias == null and e.expr.kind == .column) e.expr.kind.column.name.span.start else null;
+                var bound_expr = blk: {
+                    defer b.watch_item = null;
+                    break :blk try b.expr(e.expr, scope);
+                };
                 if (bound_expr.untyped and !keep_untyped) bound_expr = try b.coerce(bound_expr, .varchar);
                 const name = if (e.alias) |alias|
                     alias.value
@@ -3429,6 +3517,8 @@ const Binder = struct {
         var column_types: std.ArrayList(SqlType) = .empty;
         var unsupported: std.ArrayList(struct { index: usize, type: []const u8 }) = .empty;
         var default_alias: ?[]const u8 = null;
+        // The columns of the watched table (design D6 of alter-table).
+        var watched: usize = 0;
         // The schema of a table or view (design D3 of schemas-and-views).
         var schema_name: ?[]const u8 = null;
         var catalog_name: ?[]const u8 = null;
@@ -3497,7 +3587,12 @@ const Binder = struct {
                             if (!b.positions_target and !info.system) try b.checkAccess(qn, "table", info.catalog, info.schema, info.name, .{ .select = true });
                             const not_null = try b.arena.alloc(bool, info.columns.len);
                             for (not_null, info.columns) |*o, c| o.* = c.not_null;
-                            source = .{ .table = .{ .version = info.version, .positions = b.positions_target, .not_null = not_null } };
+                            const key_marks = try b.arena.alloc(bound.KeyMark, info.columns.len);
+                            @memset(key_marks, .none);
+                            for (info.keys) |k| for (k.columns) |c| {
+                                if (k.primary) key_marks[c] = .primary else if (key_marks[c] == .none) key_marks[c] = .unique;
+                            };
+                            source = .{ .table = .{ .version = info.version, .positions = b.positions_target, .not_null = not_null, .defaults = info.defaults, .keys = key_marks } };
                             for (info.columns) |c| {
                                 try names.append(b.arena, c.name);
                                 try column_types.append(b.arena, c.type);
@@ -3512,6 +3607,13 @@ const Binder = struct {
                             default_alias = n.value;
                             schema_name = info.schema;
                             catalog_name = info.catalog;
+                            if (b.env.watch) |w| if (w.within(n.span) and w.table.matches(info.catalog, info.schema, info.name)) {
+                                watched = info.columns.len;
+                                if (w.new_name) |new| {
+                                    const as_old = if (ref.alias == null) try std.fmt.allocPrint(b.arena, " AS {s}", .{b.spanText(n.span)}) else "";
+                                    try w.add(b.arena, n.span, try std.mem.concat(b.arena, u8, &.{ try nameText(b.arena, new), as_old }));
+                                }
+                            };
                             break :table_ref;
                         },
                         .view => |info| {
@@ -3720,6 +3822,11 @@ const Binder = struct {
         const schema: ?[]const u8 = if (ref.alias == null) schema_name else null;
         const catalog: ?[]const u8 = if (ref.alias == null) catalog_name else null;
         for (columns, names.items, column_types.items[hidden..], 0..) |*c, n, t, i| c.* = .{ .name = n, .qualifier = alias, .schema = schema, .catalog = catalog, .type = t, .index = @intCast(hidden + i) };
+        // A column renamed by `FROM t AS x(...)` is no longer the table's
+        // name for it (design D6 of alter-table).
+        for (columns[0..@min(watched, columns.len)], 0..) |*c, i| {
+            if (i >= ref.columns.len) c.watched = @intCast(i);
+        }
         for (unsupported.items) |u| columns[u.index].unsupported = u.type;
         if (virtual) |i| columns[i].virtual = true;
         return .{ .source = source, .columns = columns, .types = column_types.items, .lateral = lateral };
@@ -3754,6 +3861,10 @@ const Binder = struct {
         q.* = parser_mod.parseQuery(b.arena, source, &failure) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.SyntaxError => return b.d.fail(.internal, "the query of view \"{s}\" does not parse: {s}", .{ display, failure.message }),
+        };
+        if (b.env.watch) |w| if (w.start == null and w.view.matches(info.catalog, info.schema, info.name)) {
+            w.start = b.text.len;
+            w.end = combined.len;
         };
         b.text = combined;
         try b.expanding.append(b.arena, .{ .catalog = info.catalog, .schema = info.schema, .name = info.name });
@@ -4237,6 +4348,18 @@ const Binder = struct {
     /// spelling first, else case-insensitively); null if none. An
     /// unqualified name skips the `USING` columns merged away.
     fn findColumn(b: *Binder, ref: ast.ColumnRef, columns: []const ScopeColumn) Error!?ScopeColumn {
+        const found = try b.findColumnIn(ref, columns) orelse return null;
+        if (b.env.watch) |w| if (found.watched) |i| if (w.renames[i]) |new| if (w.within(ref.name.span)) {
+            // A bare select item keeps its output name (design D6 of
+            // alter-table).
+            const item = b.watch_item != null and b.watch_item.? == ref.name.span.start;
+            const text = if (item) try std.fmt.allocPrint(b.arena, "{s} AS {s}", .{ try nameText(b.arena, new), try nameText(b.arena, w.old_names[i]) }) else try nameText(b.arena, new);
+            try w.add(b.arena, ref.name.span, text);
+        };
+        return found;
+    }
+
+    fn findColumnIn(b: *Binder, ref: ast.ColumnRef, columns: []const ScopeColumn) Error!?ScopeColumn {
         const name = ref.name;
         var candidates: std.ArrayList(u32) = .empty;
         for (columns, 0..) |c, i| {

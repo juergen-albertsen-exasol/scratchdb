@@ -87,8 +87,15 @@ pub const Change = struct {
     deletes: []const NewDv = &.{},
     /// A replace: the files in `remove` must be all the table has.
     remove_all: bool = false,
-    /// A new schema (a replace); its columns' ids from `assignIds`.
+    /// A new schema: its columns with their ids (from `assignIds`, or
+    /// given, as `ALTER TABLE` keeps them; design D8 of alter-table).
     schema: ?[]const Column = null,
+    /// Table properties set (added or replaced) by the change.
+    properties: []const Property = &.{},
+    /// False for a change of the schema or properties alone: a new
+    /// metadata version without a new snapshot (`add`, `remove` and
+    /// `deletes` must be empty).
+    snapshot: bool = true,
     /// More fields of the snapshot's summary.
     summary: []const Property = &.{},
     /// When another writer created the next version first: try again on
@@ -466,6 +473,25 @@ pub const Table = struct {
                 for (columns) |c| last_column = @max(last_column, c.id);
                 try meta.put(a, "last-column-id", .{ .integer = last_column });
             }
+        }
+        if (change.properties.len > 0) {
+            var props: std.json.ObjectMap = switch (t.meta.get("properties") orelse std.json.Value{ .object = .empty }) {
+                .object => |o| try o.clone(a),
+                else => .empty,
+            };
+            for (change.properties) |p| try props.put(a, p.key, .{ .string = p.value });
+            try meta.put(a, "properties", .{ .object = props });
+        }
+        if (!change.snapshot) {
+            // Metadata alone: the current snapshot stays.
+            const now_ms = nowMs(io);
+            var entry: std.json.ObjectMap = .empty;
+            try entry.put(a, "timestamp-ms", .{ .integer = schema_mod.integerField(t.meta, "last-updated-ms") orelse now_ms });
+            try entry.put(a, "metadata-file", .{ .string = t.metadata_path });
+            try meta.put(a, "metadata-log", .{ .array = try appended(a, t.meta, "metadata-log", .{ .object = entry }) });
+            if (change.keep_snapshots) |keep| try expire(a, &meta, @max(keep, 1));
+            try meta.put(a, "last-updated-ms", .{ .integer = now_ms });
+            return std.json.Stringify.valueAlloc(a, std.json.Value{ .object = meta }, .{ .whitespace = .indent_2 });
         }
         const schema_text = try std.json.Stringify.valueAlloc(a, try schema.toJson(a), .{});
         const schema_id = try std.fmt.allocPrint(a, "{d}", .{schema.id});

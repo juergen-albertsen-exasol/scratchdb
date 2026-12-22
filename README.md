@@ -510,11 +510,39 @@ Hint: DROP SCHEMA sales CASCADE drops its tables and views too
 scratchdb> DROP SCHEMA sales CASCADE;
 ```
 
+`ALTER TABLE` changes a table's definition: `ADD [COLUMN]` (with a
+default and `NOT NULL`), `DROP [COLUMN]`, `RENAME [COLUMN] a TO b`,
+`RENAME TO`, `ALTER [COLUMN] c [SET DATA] TYPE t [USING expr]`, `SET`/`DROP
+DEFAULT`, `SET`/`DROP NOT NULL`, `ADD PRIMARY KEY (...)`, `ADD UNIQUE
+(...)` and `DROP CONSTRAINT <name>` (the names `information_schema`
+gives keys, such as `orders_id_pkey`). Several actions separated by commas
+run as one: all or nothing. Only the table's owner may alter it. Views
+follow renames and keep their column names; a change that would break a
+view is refused and names it. `SHOW CREATE TABLE` and `SHOW CREATE VIEW`
+give the statement that creates an object as it is now.
+
+```
+scratchdb> CREATE TABLE sales.orders (id INTEGER PRIMARY KEY, amount DECIMAL(10,2));
+scratchdb> CREATE VIEW sales.big_orders AS SELECT id, amount FROM sales.orders WHERE amount > 100;
+scratchdb> ALTER TABLE sales.orders RENAME COLUMN amount TO total, ADD COLUMN status VARCHAR NOT NULL DEFAULT 'open';
+scratchdb> SHOW CREATE VIEW sales.big_orders;
++------------------------------------------------------------------------------------------------+
+| sql                                                                                            |
++------------------------------------------------------------------------------------------------+
+| CREATE VIEW sales.big_orders AS SELECT id, total AS amount FROM sales.orders WHERE total > 100 |
++------------------------------------------------------------------------------------------------+
+
+scratchdb> ALTER TABLE sales.orders DROP COLUMN total;
+Error [binding]: cannot alter table "sales.orders": view "sales.big_orders" would fail: column "total" does not exist
+Hint: change or drop the view first
+```
+
 What a database holds can be asked in SQL. `SHOW TABLES`, `SHOW SCHEMAS`
 and `SHOW DATABASES` list tables and views, schemas and catalogs (of every
 catalog, attached ones included). `DESCRIBE` lists the columns of a table,
-a view, a Parquet file, `read_parquet(...)` or a query, with their types
-and whether they may be NULL. The read-only schema `information_schema`
+a view, a Parquet file, `read_parquet(...)` or a query, with their types,
+whether they may be NULL, and a table column's key (`PRI`, `UNI`) and
+default. The read-only schema `information_schema`
 has the tables `catalogs`, `schemata`, `tables`, `columns`, `views`,
 `routines` (every function name), `settings`, the keys of tables
 (`table_constraints`, `key_column_usage`, with generated names such as
@@ -532,12 +560,12 @@ scratchdb> SHOW TABLES;
 +---------------+--------------+------------+------------+
 
 scratchdb> DESCRIBE sales.orders;
-+-------------+---------------+-------------+
-| column_name | data_type     | is_nullable |
-+-------------+---------------+-------------+
-| id          | INTEGER       | NO          |
-| amount      | DECIMAL(10,2) | YES         |
-+-------------+---------------+-------------+
++-------------+---------------+-------------+------+---------+
+| column_name | data_type     | is_nullable | key  | default |
++-------------+---------------+-------------+------+---------+
+| id          | INTEGER       | NO          | NULL | NULL    |
+| amount      | DECIMAL(10,2) | YES         | NULL | NULL    |
++-------------+---------------+-------------+------+---------+
 
 scratchdb> SELECT table_name, column_name, data_type FROM information_schema.columns
      -> WHERE table_schema = 'sales' ORDER BY table_name, ordinal_position;

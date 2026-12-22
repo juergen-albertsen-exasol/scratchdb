@@ -41,6 +41,10 @@ pub const Tag = enum(u8) {
     /// memberships, admins, owners and grants (design D14 of
     /// privileges-and-roles).
     access = 11,
+    /// A table's new definition under its identity (design D7 of
+    /// alter-table): name, columns with field ids, keys, and whether it
+    /// keeps its rows.
+    alter_table = 12,
 };
 
 /// The kind byte of a rewrite's run; never renumber.
@@ -82,6 +86,10 @@ pub const Change = union(Tag) {
     /// An access entry's value, or null when it is dropped; never
     /// computed from snapshots.
     access: struct { key: []const u8, value: ?[]const u8 },
+    /// `table` replaces the table of its id (dropped earlier in the
+    /// record, or still in the snapshot), under its name in `schema`;
+    /// with `keep_rows` the old table's rows stay, else it starts empty.
+    alter_table: struct { schema: u64, table: *const Table, keep_rows: bool },
 };
 
 /// Frees a list `compute` returned.
@@ -119,6 +127,12 @@ pub fn compute(gpa: std.mem.Allocator, old: *const Snapshot, next: *const Snapsh
             if (!sameObject(oe, ne)) try list.append(gpa, .{ .drop_entry = .{ .schema = n.id, .name = oe.name() } });
         }
         for (n.entries) |ne| {
+            // An altered table: the same identity, a new object (design
+            // D7 of alter-table).
+            if (ne == .table) if (tableById(o, ne.table.table.id)) |ot| if (ot.table != ne.table.table) {
+                try altered(gpa, &list, n.id, ot, ne.table);
+                continue;
+            };
             if (o.find(ne.name())) |b| if (sameObject(b, ne)) {
                 // The same table with new rows: appended, or rewritten.
                 if (ne == .table and b.table.version != ne.table.version) {
@@ -347,6 +361,48 @@ pub fn readFileRef(dec: *encoding.Decoder, a: std.mem.Allocator) encoding.Decode
 }
 
 /// The same table or view object, whatever its rows.
+/// The table of identity `id` in `s`, if any.
+fn tableById(s: *const Schema, id: u64) ?catalog.TableEntry {
+    for (s.entries) |e| if (e == .table and e.table.table.id == id) return e.table;
+    return null;
+}
+
+/// Whether `new` keeps `old`'s rows as they are: the same columns, in
+/// order, by field id (design D3 of alter-table).
+fn sameLayout(old: *const Table, new: *const Table) bool {
+    if (old.columns.len != new.columns.len) return false;
+    for (old.columns, new.columns) |a, b| if (a.field_id != b.field_id) return false;
+    return true;
+}
+
+/// Whether `t`'s field ids are those `create_table` gives on replay:
+/// `1..n`, the next `n + 1`.
+fn plainIds(t: *const Table) bool {
+    for (t.columns, 1..) |c, i| if (c.field_id != i) return false;
+    return t.next_field_id == t.columns.len + 1;
+}
+
+/// A table altered since `old`: its new definition, then its rows (the
+/// difference to the old rows when it kept them, else all of them).
+fn altered(gpa: std.mem.Allocator, list: *std.ArrayList(Change), schema: u64, old: catalog.TableEntry, new: catalog.TableEntry) error{OutOfMemory}!void {
+    const keep = sameLayout(old.table, new.table);
+    try list.append(gpa, .{ .alter_table = .{ .schema = schema, .table = new.table, .keep_rows = keep } });
+    if (!keep) {
+        if (new.version.rows > 0) try appendRows(gpa, list, new.table, new.version, 0);
+        return;
+    }
+    const ov = old.version;
+    const nv = new.version;
+    if (ov == nv) return;
+    if (!exec.table.appended(ov, nv)) {
+        const runs = try runsOf(gpa, ov, nv);
+        errdefer gpa.free(runs);
+        try list.append(gpa, .{ .rewrite = .{ .table = new.table, .runs = runs } });
+    } else if (nv.rows > ov.rows) {
+        try appendRows(gpa, list, new.table, nv, ov.rows);
+    }
+}
+
 fn sameObject(a: catalog.Entry, b: catalog.Entry) bool {
     return switch (a) {
         .table => |t| b == .table and b.table.table == t.table,
@@ -359,6 +415,9 @@ fn created(gpa: std.mem.Allocator, list: *std.ArrayList(Change), schema: u64, e:
     switch (e) {
         .table => |t| {
             try list.append(gpa, .{ .create_table = .{ .schema = schema, .table = t.table } });
+            // Created and altered before the commit: its field ids follow
+            // (design D7 of alter-table).
+            if (!plainIds(t.table)) try list.append(gpa, .{ .alter_table = .{ .schema = schema, .table = t.table, .keep_rows = true } });
             if (t.version.rows > 0) try appendRows(gpa, list, t.table, t.version, 0);
         },
         .view => |v| try list.append(gpa, .{ .create_view = .{ .schema = schema, .view = v } }),
@@ -397,6 +456,29 @@ pub fn write(e: *encoding.Encoder, scratch: std.mem.Allocator, c: Change) WriteE
                 try e.int(u32, @intCast(k.columns.len));
                 for (k.columns) |col| try e.int(u16, col);
             }
+        },
+        .alter_table => |at| {
+            const t = at.table;
+            try e.int(u64, at.schema);
+            try e.int(u64, t.id);
+            try e.string(t.name);
+            try e.int(u32, @intCast(t.columns.len));
+            for (t.columns, t.defaults) |col, default| {
+                try e.string(col.name);
+                try e.sqlType(col.type);
+                try e.int(u8, @intFromBool(col.not_null));
+                try e.int(u8, @intFromBool(default != null));
+                if (default) |text| try e.string(text);
+                try e.int(u32, col.field_id);
+            }
+            try e.int(u32, t.next_field_id);
+            try e.int(u32, @intCast(t.keys.len));
+            for (t.keys) |k| {
+                try e.int(u8, @intFromBool(k.primary));
+                try e.int(u32, @intCast(k.columns.len));
+                for (k.columns) |col| try e.int(u16, col);
+            }
+            try e.int(u8, @intFromBool(at.keep_rows));
         },
         .create_view => |cv| {
             try e.int(u64, cv.schema);
@@ -581,6 +663,7 @@ fn describe(a: std.mem.Allocator, old: *const Snapshot, next: *const Snapshot) !
             .setting => |st| try out.print(a, "setting {s}", .{st.name}),
             .user => |u| try out.print(a, "user {s}", .{u.name}),
             .access => |ac| try out.print(a, "access {s}", .{ac.key}),
+            .alter_table => |at| try out.print(a, "alter_table {d} {d} {s} keep={}", .{ at.schema, at.table.id, at.table.name, at.keep_rows }),
             .rewrite => |rw| {
                 try out.print(a, "rewrite {d}", .{rw.table.id});
                 for (rw.runs) |r| switch (r) {
@@ -830,4 +913,51 @@ test "masked stored segments as keep runs and load runs (deletion-vectors)" {
         .mask => |mk| try out.print(a, "mask {d}+{d} ", .{ mk.first, mk.old.len }),
     };
     try testing.expectEqualStrings(try std.fmt.allocPrint(a, "keep 0+2 load 0+1 load 2+{d} load {d}+2 ", .{ bs, bs + 3 }), out.items);
+}
+
+/// `t` altered: a new table object of the same identity, under `name`,
+/// its one column with field id `field_id` (design D1, D2 of alter-table).
+fn alteredTable(gpa: std.mem.Allocator, snap: *Snapshot, old_name: []const u8, name: []const u8, field_id: u32, version: *Version) !*Snapshot {
+    const t = try Table.create(gpa, .{ .id = 1, .name = name, .columns = &.{.{ .name = "b", .type = .integer, .not_null = false, .field_id = field_id }}, .defaults = &.{null}, .keys = &.{}, .next_field_id = field_id + 1 });
+    defer t.release(gpa);
+    const without = try put(gpa, snap, catalog.public_id, old_name, null);
+    return put(gpa, without, catalog.public_id, name, .{ .table = .{ .table = t, .version = version } });
+}
+
+test "an altered table: its definition, then its rows when they were rebuilt (alter-table)" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var base = try Snapshot.initial(gpa);
+    defer base.release(gpa);
+    base = try withTable(gpa, base, catalog.public_id, 1, "t", 3);
+    const old = base.schemaById(catalog.public_id).?.findTable("t").?;
+
+    // Renamed, the rows kept: no rows logged.
+    base.retain();
+    const renamed = try alteredTable(gpa, base, "t", "items", 1, old.version);
+    defer renamed.release(gpa);
+    try testing.expectEqualStrings("drop_entry 0 t\nalter_table 0 1 items keep=true\n", try describe(a, base, renamed));
+
+    // Kept rows with more appended: only the new ones.
+    const more = try addRows(gpa, old.version, 2);
+    defer more.release(gpa);
+    base.retain();
+    const grown = try alteredTable(gpa, base, "t", "t", 1, more);
+    defer grown.release(gpa);
+    try testing.expectEqualStrings("drop_entry 0 t\nalter_table 0 1 t keep=true\ninsert 1 2\n", try describe(a, base, grown));
+
+    // Rebuilt (a new field id): every row.
+    const rebuilt_rows = try addRows(gpa, old.version, 0);
+    defer rebuilt_rows.release(gpa);
+    base.retain();
+    const rebuilt = try alteredTable(gpa, base, "t", "t", 2, rebuilt_rows);
+    defer rebuilt.release(gpa);
+    try testing.expectEqualStrings("drop_entry 0 t\nalter_table 0 1 t keep=false\ninsert 1 3\n", try describe(a, base, rebuilt));
+
+    // Created and altered in one commit: field ids follow the creation.
+    var empty = try Snapshot.initial(gpa);
+    defer empty.release(gpa);
+    try testing.expectEqualStrings("create_table 0 1 t\nalter_table 0 1 t keep=true\ninsert 1 3\n", try describe(a, empty, rebuilt));
 }

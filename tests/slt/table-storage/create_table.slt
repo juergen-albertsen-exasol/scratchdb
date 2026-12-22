@@ -14,12 +14,12 @@ SELECT typeof(id), typeof(name), typeof(price), price FROM items
 ----
 INTEGER VARCHAR DECIMAL(10,2) 1.50
 
-query TTT
+query TTTTT
 DESCRIBE items
 ----
-id INTEGER NO
-name VARCHAR YES
-price DECIMAL(10,2) YES
+id INTEGER NO NULL NULL
+name VARCHAR YES NULL NULL
+price DECIMAL(10,2) YES NULL 0
 
 # Scenario: Empty table
 statement ok
@@ -61,10 +61,10 @@ query T
 SELECT b FROM t
 ----
 
-query TTT
+query TTTTT
 DESCRIBE t
 ----
-b VARCHAR YES
+b VARCHAR YES NULL NULL
 
 # Scenario: Both IF NOT EXISTS and OR REPLACE
 statement error Error \[syntax\]: .*OR REPLACE or IF NOT EXISTS

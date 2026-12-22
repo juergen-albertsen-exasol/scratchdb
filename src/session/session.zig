@@ -38,6 +38,7 @@ const users_mod = @import("users.zig");
 const access_mod = @import("access.zig");
 const files_mod = @import("files.zig");
 const activity_mod = @import("activity.zig");
+const alter_mod = @import("alter.zig");
 const system_memory = @import("system_memory.zig");
 const build_options = @import("build_options");
 const Catalog = catalogs.Catalog;
@@ -1164,7 +1165,7 @@ pub const Session = struct {
             error.OutOfMemory => return error.OutOfMemory,
         };
         return switch (statement) {
-            .query, .show, .show_list, .describe => true,
+            .query, .show, .show_list, .describe, .show_create => true,
             .execute => |ex| if (s.findPrepared(ex.name.value)) |i| s.prepared.items[i].columns != null else false,
             else => false,
         };
@@ -1882,6 +1883,8 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
     const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.timeZone(), .zones = &db.zones, .brotli = &db.brotli, .spill = try spillOf(db, a, &s.settings), .cache = db.cacheFor(), .threads = db.view(&s.settings).threads(), .morsel_rows = db.morsel_rows, .gauge = db.gauge(), .cancel = s.cancel };
     switch (statement) {
         .create_table => |ct| return createTable(db, tx, rights, a, env, exec_env, text, ct, d, result),
+        .alter_table => |at| return alterTable(db, tx, rights, a, env, exec_env, text, at, d),
+        .show_create => |sc| return showCreate(a, env, sc, d, result),
         .create_view => |cv| return createView(db, tx, rights, a, env, text, cv, d),
         .insert => |ins| {
             const ip = try plan.binder.bindInsert(a, env, text, ins, d);
@@ -2042,6 +2045,7 @@ fn bindPrepared(a: std.mem.Allocator, env: plan.binder.Env, text: []const u8, st
         // checked only when executed.
         .show => return &show_columns,
         .describe => return &describe_columns,
+        .show_create => return &show_create_columns,
         .show_list => |sl| {
             const query_text = showListQuery(sl.kind);
             var failure: sql.parser.Failure = .{};
@@ -2059,7 +2063,8 @@ fn bindPrepared(a: std.mem.Allocator, env: plan.binder.Env, text: []const u8, st
 
 /// The columns of `SHOW <setting>` and of `DESCRIBE`.
 const show_columns = [_]Column{ .{ .name = "name", .type = .varchar }, .{ .name = "value", .type = .varchar } };
-const describe_columns = [_]Column{ .{ .name = "column_name", .type = .varchar }, .{ .name = "data_type", .type = .varchar }, .{ .name = "is_nullable", .type = .varchar } };
+const show_create_columns = [_]Column{.{ .name = "sql", .type = .varchar }};
+const describe_columns = [_]Column{ .{ .name = "column_name", .type = .varchar }, .{ .name = "data_type", .type = .varchar }, .{ .name = "is_nullable", .type = .varchar }, .{ .name = "key", .type = .varchar }, .{ .name = "default", .type = .varchar } };
 
 /// `EXECUTE` (design D6 of statement-parameters): the prepared statement
 /// parsed again and run in its place with the values bound.
@@ -2156,16 +2161,13 @@ fn deallocate(s: *Session, da: sql.ast.Deallocate, d: *types.Diagnostic) error{ 
 fn describe(a: std.mem.Allocator, env: plan.binder.Env, text: []const u8, ds: sql.ast.Describe, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
     const p = try plan.binder.bind(a, env, text, .{ .query = ds.query.* }, d);
     const ra = result.arena.allocator();
-    const columns = try ra.alloc(Column, 3);
-    columns[0] = .{ .name = "column_name", .type = .varchar };
-    columns[1] = .{ .name = "data_type", .type = .varchar };
-    columns[2] = .{ .name = "is_nullable", .type = .varchar };
+    const columns = try ra.dupe(Column, &describe_columns);
     const out = p.query.columns;
     var batches: std.ArrayList(Batch) = .empty;
     var first: usize = 0;
     while (first < out.len) {
         const n: u32 = @intCast(@min(out.len - first, exec.vector.batch_size));
-        const vectors = try ra.alloc(Vector, 3);
+        const vectors = try ra.alloc(Vector, describe_columns.len);
         for (vectors) |*v| v.* = try Vector.init(ra, .varchar, n);
         for (0..n) |k| {
             const i: u32 = @intCast(k);
@@ -2173,6 +2175,17 @@ fn describe(a: std.mem.Allocator, env: plan.binder.Env, text: []const u8, ds: sq
             try vectors[0].set(ra, i, .{ .varchar = c.name });
             try vectors[1].set(ra, i, .{ .varchar = try introspection.typeName(a, c.type) });
             try vectors[2].set(ra, i, .{ .varchar = if (notNull(&p.query, first + k)) "NO" else "YES" });
+            // Keys and defaults of a table's columns (design D10 of
+            // alter-table).
+            const info = tableColumn(&p.query, first + k);
+            const key: Value = if (info) |tc| switch (tc.scan.keys[tc.column]) {
+                .primary => .{ .varchar = "PRI" },
+                .unique => .{ .varchar = "UNI" },
+                .none => .null,
+            } else .null;
+            try vectors[3].set(ra, i, key);
+            const default: Value = if (info) |tc| (if (tc.scan.defaults[tc.column]) |dflt| .{ .varchar = dflt } else .null) else .null;
+            try vectors[4].set(ra, i, default);
         }
         try batches.append(ra, .{ .len = n, .columns = vectors });
         first += n;
@@ -2180,6 +2193,20 @@ fn describe(a: std.mem.Allocator, env: plan.binder.Env, text: []const u8, ds: sq
     result.columns = columns;
     result.batches = batches.items;
     result.row_count = out.len;
+}
+
+/// The table column output column `i` of `q` is, when it is a plain
+/// column of a table scan (with its keys and defaults).
+fn tableColumn(q: *const plan.bound.Query, i: usize) ?struct { scan: plan.bound.TableScan, column: usize } {
+    if (q.aggregation != null or q.window != null or q.unnest != null) return null;
+    const c = switch (q.projections[i].kind) {
+        .column => |c| c,
+        else => return null,
+    };
+    return switch (q.source) {
+        .table => |ts| if (c < ts.keys.len and c < ts.defaults.len) .{ .scan = ts, .column = c } else null,
+        else => null,
+    };
 }
 
 /// Whether output column `i` of `q` is certain to be non-NULL: a plain
@@ -2805,6 +2832,269 @@ fn createTable(db: *Database, tx: *Transaction, rights: access_mod.Rights, a: st
     }
 }
 
+/// `ALTER TABLE` (change alter-table): the actions applied to a working
+/// definition (design D5), the views' references to renamed names
+/// recorded (D6), the new table built with the old identity, its rows
+/// kept and checked (D3, D4) or rebuilt by a query, the old name
+/// removed (D1), and every view that bound before bound again.
+fn alterTable(db: *Database, tx: *Transaction, rights: access_mod.Rights, a: std.mem.Allocator, env: plan.binder.Env, exec_env: exec.pipeline.Env, text: []const u8, at: sql.ast.AlterTable, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    const gpa = tx.gpa;
+    const target = targetOf(db, tx, at.name, d) catch |err| {
+        if (err == error.Sql and at.if_exists and d.category == .binding and !std.mem.endsWith(u8, d.message, "read-only")) return;
+        return err;
+    };
+    const part = target.part;
+    const schema = target.schema;
+    const entry = schema.find(at.name.name.value) orelse {
+        if (at.if_exists) return;
+        return d.fail(.binding, "table \"{s}\" does not exist", .{try displayName(a, schema, at.name.name.value)});
+    };
+    if (entry == .view) return d.failHint(.binding, "\"{s}\" is a view", .{try displayName(a, schema, entry.name())}, "ALTER TABLE works on tables; to change a view, use CREATE OR REPLACE VIEW", .{});
+    try mustOwn(a, rights, target, entry, d);
+    try tx.writable(part, d);
+    const old = entry.table;
+    var w = try alter_mod.Working.init(a, old.table);
+    for (at.actions) |action| try w.apply(action, env, text, d);
+    if (schema.find(w.name)) |other| {
+        const itself = other == .table and other.table.table == old.table;
+        if (!itself) return alreadyExists(a, schema, other, d);
+    }
+    // The old table as the generated queries name it.
+    const from = try std.fmt.allocPrint(a, "{f}.{f}.{f}", .{ quoted(part.catalog.name), quoted(schema.name), quoted(old.table.name) });
+    // Views see nothing of access checks while bound for the check
+    // (design D6), as `information_schema.columns` binds them.
+    var view_env = env;
+    view_env.access = null;
+    view_env.parameters = null;
+    const views = try viewsBefore(a, part, view_env, &w, old.table, schema, d);
+
+    const t = try exec.table.Table.create(gpa, try w.definition(old.table.id));
+    defer t.release(gpa);
+    if (w.keepsLayout()) {
+        try checkKeptRows(a, gpa, env, exec_env, &w, t, from, d);
+        // The keys of the held rows; stored rows were checked by query
+        // (design D4).
+        if (t.keys.len > 0) {
+            const indexes = try a.alloc(exec.hash.GroupTable, t.keys.len);
+            if (try exec.table.buildKeys(gpa, t, old.version, indexes, d)) |dup| {
+                return exec.insert.duplicateValues(d, t, &t.keys[dup.key], dup.values, env.time_zone);
+            }
+            for (t.keys, indexes) |*k, *index| {
+                std.mem.swap(exec.hash.GroupTable, &k.index, index);
+                index.deinit();
+            }
+        }
+        const without = try part.work.withEntry(gpa, schema.id, old.table.name, null);
+        defer without.release(gpa);
+        tx.setWork(part, try without.withEntry(gpa, schema.id, t.name, .{ .table = .{ .table = t, .version = old.version } }));
+    } else {
+        // The rows rebuilt by a query over the old table (design D3).
+        const query_text = try w.rebuildQuery(from);
+        var failure: sql.parser.Failure = .{};
+        const statement = sql.parser.parse(a, query_text, &failure) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SyntaxError => return d.fail(.internal, "the query that rebuilds table \"{s}\" does not parse: {s}", .{ old.table.name, failure.message }),
+        };
+        const converted = try w.convertedNames(a);
+        const p = plan.binder.bind(a, env, query_text, statement, d) catch |err| return convertFailure(err, converted, d);
+        for (p.query.columns, t.columns) |c, tc| {
+            if (!c.type.eql(tc.type)) return d.fail(.internal, "the query that rebuilds table \"{s}\" gives column \"{s}\" the type {f}", .{ old.table.name, tc.name, c.type });
+        }
+        const without = try part.work.withEntry(gpa, schema.id, old.table.name, null);
+        tx.setWork(part, without);
+        const empty = try exec.table.Version.create(gpa, &.{});
+        defer empty.release(gpa);
+        _ = insertRows(tx, part, schema.id, .{ .table = t, .version = empty }, exec_env, &p, &.{}, d) catch |err| return convertFailure(err, converted, d);
+    }
+    try viewsAfter(a, gpa, tx, part, view_env, views, try displayName(a, schema, old.table.name), d);
+}
+
+/// A failure while the rows are converted names the converted columns.
+fn convertFailure(err: error{ Sql, OutOfMemory }, converted: []const u8, d: *types.Diagnostic) error{ Sql, OutOfMemory } {
+    if (err == error.Sql and d.category == .type and converted.len > 0) try d.prefix("column {s}: ", .{converted});
+    return err;
+}
+
+/// The rows of a table whose layout `ALTER TABLE` keeps, checked by
+/// query against what the actions tightened (design D4): no NULL in a
+/// column made `NOT NULL`, no duplicate of a key added.
+fn checkKeptRows(a: std.mem.Allocator, gpa: std.mem.Allocator, env: plan.binder.Env, exec_env: exec.pipeline.Env, w: *const alter_mod.Working, t: *const exec.table.Table, from: []const u8, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    for (w.tightened.items) |c| {
+        const name = w.old.columns[c].name;
+        const q = try std.fmt.allocPrint(a, "SELECT 1 FROM {s} WHERE {s} IS NULL LIMIT 1", .{ from, try plan.binder.nameText(a, name) });
+        if (try firstRow(a, gpa, env, exec_env, q, d) != null) {
+            return d.fail(.constraint, "NULL value in column \"{s}\" of table \"{s}\" violates NOT NULL", .{ t.columns[c].name, t.name });
+        }
+    }
+    for (w.added_keys.items) |k| {
+        const key = w.keys.items[k];
+        var cols: std.ArrayList(u8) = .empty;
+        var cond: std.ArrayList(u8) = .empty;
+        for (key.columns, 0..) |c, i| {
+            const name = try plan.binder.nameText(a, w.old.columns[c].name);
+            if (i > 0) {
+                try cols.appendSlice(a, ", ");
+                try cond.appendSlice(a, " AND ");
+            }
+            try cols.appendSlice(a, name);
+            try cond.print(a, "{s} IS NOT NULL", .{name});
+        }
+        const q = try std.fmt.allocPrint(a, "SELECT {s} FROM {s} WHERE {s} GROUP BY {s} HAVING count(*) > 1 LIMIT 1", .{ cols.items, from, cond.items, cols.items });
+        if (try firstRow(a, gpa, env, exec_env, q, d)) |values| {
+            const index = for (t.keys, 0..) |tk, i| {
+                if (tk.primary == key.primary and std.mem.eql(u16, tk.columns, key.columns)) break i;
+            } else return d.fail(.internal, "a key added to table \"{s}\" vanished", .{t.name});
+            return exec.insert.duplicateValues(d, t, &t.keys[index], values, env.time_zone);
+        }
+    }
+}
+
+/// The first row of a generated query's result, or null without one.
+fn firstRow(a: std.mem.Allocator, gpa: std.mem.Allocator, env: plan.binder.Env, exec_env: exec.pipeline.Env, q: []const u8, d: *types.Diagnostic) error{ Sql, OutOfMemory }!?[]const Value {
+    var failure: sql.parser.Failure = .{};
+    const statement = sql.parser.parse(a, q, &failure) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SyntaxError => return d.fail(.internal, "a query of ALTER TABLE does not parse: {s}", .{failure.message}),
+    };
+    const p = try plan.binder.bind(a, env, q, statement, d);
+    var result: Result = .{ .arena = .init(a), .columns = &.{}, .batches = &.{}, .row_count = 0 };
+    const columns = try a.alloc(Column, p.query.columns.len);
+    for (columns, p.query.columns) |*c, src| c.* = .{ .name = src.name, .type = src.type };
+    result.columns = columns;
+    var sink: ResultSink = .{ .result = &result };
+    try exec.pipeline.run(gpa, exec_env, &p, d, sink.asSink());
+    for (sink.batches.items) |b| {
+        if (b.len == 0) continue;
+        const values = try a.alloc(Value, b.columns.len);
+        for (values, b.columns) |*v, *col| v.* = col.get(0);
+        return values;
+    }
+    return null;
+}
+
+/// A view of the altered table's catalog and whether `ALTER TABLE`
+/// changes its text (design D6).
+const ViewState = struct { schema: u64, schema_name: []const u8, name: []const u8, columns: []const []const u8, text: ?[]const u8 };
+
+/// Every view of `part`'s catalog that binds before the change, with its
+/// text rewritten where it names a renamed column or the renamed table.
+fn viewsBefore(a: std.mem.Allocator, part: *Part, env_in: plan.binder.Env, w: *const alter_mod.Working, old: *const exec.table.Table, table_schema: *const catalog.Schema, d: *types.Diagnostic) error{ Sql, OutOfMemory }![]const ViewState {
+    _ = d;
+    const renames = try a.alloc(?[]const u8, old.columns.len);
+    @memset(renames, null);
+    var renamed = !std.mem.eql(u8, w.name, old.name);
+    for (w.columns.items) |c| switch (c.source) {
+        .old => |o| if (!std.mem.eql(u8, c.name, old.columns[o].name)) {
+            renames[o] = c.name;
+            renamed = true;
+        },
+        else => {},
+    };
+    const old_names = try a.alloc([]const u8, old.columns.len);
+    for (old_names, old.columns) |*n, c| n.* = c.name;
+    var out: std.ArrayList(ViewState) = .empty;
+    for (part.work.schemas) |s| for (s.entries) |e| {
+        const v = switch (e) {
+            .view => |v| v,
+            else => continue,
+        };
+        var watch: plan.binder.Watch = .{
+            .view = .{ .catalog = part.catalog.name, .schema = s.name, .name = v.name },
+            .table = .{ .catalog = part.catalog.name, .schema = table_schema.name, .name = old.name },
+            .old_names = old_names,
+            .renames = renames,
+            .new_name = if (std.mem.eql(u8, w.name, old.name)) null else w.name,
+        };
+        var env = env_in;
+        if (renamed) env.watch = &watch;
+        if (!try viewBinds(a, env, part.catalog.name, s.name, v.name, null)) continue;
+        const text = if (watch.edits.items.len > 0) try watch.apply(a, v.text) else null;
+        try out.append(a, .{ .schema = s.id, .schema_name = s.name, .name = try a.dupe(u8, v.name), .columns = v.columns, .text = text });
+    };
+    return out.items;
+}
+
+/// Whether `SELECT * FROM` the view binds; its failure into `failed`.
+fn viewBinds(a: std.mem.Allocator, env: plan.binder.Env, catalog_name: []const u8, schema: []const u8, view: []const u8, failed: ?*types.Diagnostic) error{OutOfMemory}!bool {
+    const q = try std.fmt.allocPrint(a, "SELECT * FROM {f}.{f}.{f}", .{ quoted(catalog_name), quoted(schema), quoted(view) });
+    var failure: sql.parser.Failure = .{};
+    const statement = sql.parser.parse(a, q, &failure) catch |err| switch (err) {
+        error.SyntaxError => return false,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    var vd: types.Diagnostic = .{ .arena = a };
+    _ = plan.binder.bind(a, env, q, statement, failed orelse &vd) catch |err| switch (err) {
+        error.Sql => return false,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return true;
+}
+
+/// Puts the rewritten views into the working snapshot, then binds every
+/// view that bound before; the first that no longer binds fails the
+/// `ALTER TABLE` (design D6).
+fn viewsAfter(a: std.mem.Allocator, gpa: std.mem.Allocator, tx: *Transaction, part: *Part, env: plan.binder.Env, views: []const ViewState, table: []const u8, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    for (views) |v| {
+        const text = v.text orelse continue;
+        const nv = try catalog.View.create(gpa, v.name, text, v.columns);
+        defer nv.release(gpa);
+        tx.setWork(part, try part.work.withEntry(gpa, v.schema, v.name, .{ .view = nv }));
+    }
+    for (views) |v| {
+        var vd: types.Diagnostic = .{ .arena = a };
+        if (try viewBinds(a, env, part.catalog.name, v.schema_name, v.name, &vd)) continue;
+        const display = if (std.ascii.eqlIgnoreCase(v.schema_name, catalog.default_schema)) v.name else try std.fmt.allocPrint(a, "{s}.{s}", .{ v.schema_name, v.name });
+        const prefix = try std.fmt.allocPrint(a, "view \"{s}\": ", .{display});
+        const inner = if (std.mem.startsWith(u8, vd.message, prefix)) vd.message[prefix.len..] else vd.message;
+        return d.failHint(.binding, "cannot alter table \"{s}\": view \"{s}\" would fail: {s}", .{ table, display, inner }, "change or drop the view first", .{});
+    }
+}
+
+/// `SHOW CREATE TABLE` and `SHOW CREATE VIEW` (design D10): one row of
+/// the column `sql`.
+fn showCreate(a: std.mem.Allocator, env: plan.binder.Env, sc: sql.ast.ShowCreate, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+    const qn = sc.name;
+    const name: plan.binder.ObjectName = .{ .catalog = if (qn.catalog) |c| c.value else null, .schema = if (qn.schema) |s| s.value else null, .name = qn.name.value };
+    const found = try env.tables.?.find(env.tables.?.ctx, name);
+    const display = if (qn.schema) |s| try std.fmt.allocPrint(a, "{s}.{s}", .{ s.value, qn.name.value }) else qn.name.value;
+    const kind = if (sc.kind == .table) "table" else "view";
+    const sql_text = switch (found) {
+        .table => |info| blk: {
+            if (info.system) return d.fail(.binding, "\"{s}\" is a table of information_schema", .{display});
+            if (sc.kind == .view) return d.failHint(.binding, "\"{s}\" is a table", .{display}, "SHOW CREATE TABLE shows tables", .{});
+            try checkShowAccess(env, info.catalog, info.schema, info.name, "table", display, d);
+            break :blk try alter_mod.createTableText(a, info.schema, info);
+        },
+        .view => |info| blk: {
+            try checkShowAccess(env, info.catalog, info.schema, info.name, "view", display, d);
+            break :blk try alter_mod.createViewText(a, info.schema, info);
+        },
+        .no_catalog => return noCatalog(d, qn.catalog.?.value),
+        .no_schema => return d.fail(.binding, "schema \"{s}\" does not exist", .{qn.schema.?.value}),
+        .ambiguous => return d.fail(.binding, "\"{s}\" is ambiguous: a schema and a catalog", .{qn.schema.?.value}),
+        .missing => return d.fail(.binding, "{s} \"{s}\" does not exist", .{ kind, display }),
+    };
+    const ra = result.arena.allocator();
+    const columns = try ra.alloc(Column, 1);
+    columns[0] = .{ .name = "sql", .type = .varchar };
+    const vectors = try ra.alloc(Vector, 1);
+    vectors[0] = try Vector.init(ra, .varchar, 1);
+    try vectors[0].set(ra, 0, .{ .varchar = try ra.dupe(u8, sql_text) });
+    const batches = try ra.alloc(Batch, 1);
+    batches[0] = .{ .len = 1, .columns = vectors };
+    result.columns = columns;
+    result.batches = batches;
+    result.row_count = 1;
+}
+
+/// `SHOW CREATE` reads an object: a user who is no admin needs a
+/// privilege on it (design D10).
+fn checkShowAccess(env: plan.binder.Env, catalog_name: []const u8, schema: []const u8, name: []const u8, kind: []const u8, display: []const u8, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    const access = env.access orelse return;
+    if (try access.allowed(access.ctx, .session, catalog_name, schema, name, .{ .select = true })) return;
+    return d.fail(.permission, "permission denied for {s} \"{s}\"", .{ kind, display });
+}
+
 /// `CREATE VIEW` (design D5 of schemas-and-views): the existence checks,
 /// then the query bound once for its errors and column names, then the
 /// text stored.
@@ -3216,7 +3506,7 @@ test "prepared statements with typed values, rows and counts (design D2, D5 to D
     try testing.expect(!(try s.returnsRows("EXECUTE nope")));
 
     // Prepared SHOW and DESCRIBE report their columns.
-    inline for (.{ .{ "SHOW threads", "value" }, .{ "SHOW TABLES", "table_type" }, .{ "DESCRIBE p", "is_nullable" } }) |case| {
+    inline for (.{ .{ "SHOW threads", "value" }, .{ "SHOW TABLES", "table_type" }, .{ "DESCRIBE p", "default" } }) |case| {
         const outcome = try s.prepare(case[0]);
         const p = outcome.prepared;
         defer p.destroy();
@@ -3379,7 +3669,7 @@ test "introspection: version() and the columns of the listing statements (sql-ad
     try expectColumns(&s, "SHOW TABLES", "table_catalog VARCHAR | table_schema VARCHAR | table_name VARCHAR | table_type VARCHAR");
     try expectColumns(&s, "SHOW SCHEMAS", "catalog_name VARCHAR | schema_name VARCHAR");
     try expectColumns(&s, "SHOW DATABASES", "database_name VARCHAR | data_dir VARCHAR");
-    try expectColumns(&s, "DESCRIBE SELECT 1 AS x", "column_name VARCHAR | data_type VARCHAR | is_nullable VARCHAR");
+    try expectColumns(&s, "DESCRIBE SELECT 1 AS x", "column_name VARCHAR | data_type VARCHAR | is_nullable VARCHAR | key VARCHAR | default VARCHAR");
     try expectColumns(&s, "SELECT * FROM information_schema.columns", "table_catalog VARCHAR | table_schema VARCHAR | table_name VARCHAR | column_name VARCHAR | ordinal_position INTEGER | column_default VARCHAR | is_nullable VARCHAR | data_type VARCHAR");
     // A view over `columns` is listed in `columns` itself (design D3).
     var outcome = try s.execute("CREATE VIEW cv AS SELECT column_name FROM information_schema.columns");
@@ -7033,4 +7323,104 @@ test "a statement's memory counts what its threads allocate (design D2 of sessio
     gpa.free(again);
     exec.cancel.current = prev;
     try testing.expectEqual(@as(u64, grown.len), exec.cancel.memoryOf(&token));
+}
+
+// ALTER TABLE (change alter-table): durable through the log and through
+// checkpoints, as Iceberg schema evolution.
+
+/// The current schema of the Iceberg table at `sub` of `t`'s temporary
+/// directory as `name:id` joined by spaces, then `last=<last-column-id>`
+/// and the current snapshot's data files.
+fn icebergColumns(a: std.mem.Allocator, t: *DataDir, sub: []const u8) ![]const u8 {
+    var d: types.Diagnostic = .{ .arena = a };
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/{s}", .{ t.tmp.sub_path, sub });
+    var ice = try iceberg_mod.Table.open(testing.allocator, testing.io, dir, &d);
+    defer ice.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    for (ice.schema.columns) |c| try out.print(a, "{s}:{d} ", .{ c.name, c.id });
+    try out.print(a, "last={d} snapshot={d} files=", .{ ice.meta.get("last-column-id").?.integer, ice.meta.get("current-snapshot-id").?.integer });
+    for (ice.files) |f| try out.print(a, "{s};", .{std.fs.path.basename(f.path)});
+    return out.items;
+}
+
+test "An altered table after a restart without a checkpoint (alter-table, persistence spec)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(true);
+        try expectOk(&p.s, "CREATE TABLE t (a INTEGER PRIMARY KEY, b VARCHAR, c INTEGER)");
+        try expectOk(&p.s, "INSERT INTO t VALUES (1, '10', 3), (2, '20', 4)");
+        try expectOk(&p.s, "CHECKPOINT");
+        try expectOk(&p.s, "ALTER TABLE t DROP COLUMN c, ALTER b TYPE INTEGER, ADD COLUMN d VARCHAR DEFAULT 'n'");
+        try expectOk(&p.s, "ALTER TABLE t RENAME COLUMN a TO id, RENAME TO items");
+        // Created and altered before any checkpoint, rows kept.
+        try expectOk(&p.s, "CREATE TABLE u (x INTEGER)");
+        try expectOk(&p.s, "INSERT INTO u VALUES (7)");
+        try expectOk(&p.s, "ALTER TABLE u ADD COLUMN y INTEGER DEFAULT 8, ADD UNIQUE (x)");
+    }
+    {
+        var p: Phase = undefined;
+        try p.open(&t);
+        defer p.close(false);
+        try expectText(&p.s, "SELECT string_agg(id || ':' || b || ':' || d, ',' ORDER BY id) FROM items", "1:10:n,2:20:n");
+        try expectText(&p.s, "SELECT typeof(b) FROM items LIMIT 1", "INTEGER");
+        try expectFailure(&p.s, "INSERT INTO items (id, b) VALUES (2, 0)", .constraint, "duplicate key");
+        try expectFailure(&p.s, "SELECT * FROM t", .binding, "does not exist");
+        try expectText(&p.s, "SELECT x || ':' || y FROM u", "7:8");
+        try expectFailure(&p.s, "INSERT INTO u VALUES (7, 0)", .constraint, "duplicate key");
+        try expectOk(&p.s, "CHECKPOINT");
+    }
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    try expectText(&p.s, "SELECT string_agg(id || ':' || b || ':' || d, ',' ORDER BY id) FROM items", "1:10:n,2:20:n");
+    try expectFailure(&p.s, "INSERT INTO items (id, b) VALUES (2, 0)", .constraint, "duplicate key");
+    try expectText(&p.s, "SELECT x || ':' || y FROM u", "7:8");
+    // Field ids continue after those the catalog file kept; the table
+    // keeps the directory of its first checkpoint.
+    try expectOk(&p.s, "ALTER TABLE items ADD COLUMN e INTEGER");
+    try expectOk(&p.s, "CHECKPOINT");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const cols = try icebergColumns(a, &t, try tableSub(a, &t, "t"));
+    try testing.expect(std.mem.startsWith(u8, cols, "id:1 b:4 d:5 e:6 last=6 "));
+}
+
+test "Field ids and data files of altered tables in their Iceberg tables (alter-table, persistence spec)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var p: Phase = undefined;
+    try p.open(&t);
+    defer p.close(false);
+    // Scenario: Field ids after a checkpoint.
+    try expectOk(&p.s, "CREATE TABLE t (a INTEGER, b INTEGER, c INTEGER)");
+    try expectOk(&p.s, "INSERT INTO t VALUES (1, 2, 3)");
+    try expectOk(&p.s, "CHECKPOINT");
+    const sub = try tableSub(a, &t, "t");
+    try expectOk(&p.s, "ALTER TABLE t DROP COLUMN b, ALTER c TYPE BIGINT, ADD COLUMN d INTEGER, RENAME COLUMN a TO x");
+    try expectOk(&p.s, "CHECKPOINT");
+    const after = try icebergColumns(a, &t, sub);
+    try testing.expect(std.mem.startsWith(u8, after, "x:1 c:4 d:5 last=5 "));
+    try testing.expectEqualStrings(sub, try tableSub(a, &t, "t"));
+    try expectText(&p.s, "SELECT x || ':' || c || ':' || coalesce(d, 0) FROM t", "1:3:0");
+
+    // Scenario: Renames keep the data files (and the directory).
+    try expectOk(&p.s, "CREATE TABLE r (a INTEGER)");
+    try expectOk(&p.s, "INSERT INTO r VALUES (1)");
+    try expectOk(&p.s, "CHECKPOINT");
+    const r_sub = try tableSub(a, &t, "r");
+    const before = try icebergColumns(a, &t, r_sub);
+    try testing.expect(std.mem.startsWith(u8, before, "a:1 last=1 "));
+    try expectOk(&p.s, "ALTER TABLE r RENAME COLUMN a TO b, ALTER b SET DEFAULT 5, RENAME TO renamed");
+    try expectOk(&p.s, "CHECKPOINT");
+    const renamed = try icebergColumns(a, &t, r_sub);
+    try testing.expectEqualStrings(before[std.mem.indexOf(u8, before, "last=").?..], renamed[std.mem.indexOf(u8, renamed, "last=").?..]);
+    try testing.expect(std.mem.startsWith(u8, renamed, "b:1 last=1 "));
+    try expectText(&p.s, "SELECT b FROM renamed", "1");
 }

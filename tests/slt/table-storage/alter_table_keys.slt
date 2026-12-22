@@ -1,0 +1,105 @@
+# spec: openspec/specs/table-storage/spec.md — Add and drop keys
+
+# Scenario: Add a primary key after loading
+statement ok
+CREATE TABLE t (a INTEGER, b VARCHAR)
+
+statement ok
+INSERT INTO t VALUES (1, 'x'), (2, 'y')
+
+statement ok
+ALTER TABLE t ADD PRIMARY KEY (a)
+
+statement error Error \[constraint\]: duplicate key \(a\) = \(2\)
+INSERT INTO t VALUES (2, 'z')
+
+query T
+SELECT is_nullable FROM information_schema.columns WHERE table_name = 't' AND column_name = 'a'
+----
+NO
+
+statement ok
+DROP TABLE t
+
+# Scenario: Rows that break the key
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1), (1), (NULL)
+
+statement error Error \[constraint\]: duplicate key \(a\) = \(1\)
+ALTER TABLE t ADD UNIQUE (a)
+
+statement ok
+CREATE TABLE u (a INTEGER)
+
+statement ok
+INSERT INTO u VALUES (1), (NULL), (NULL)
+
+statement ok
+ALTER TABLE u ADD UNIQUE (a)
+
+statement error Error \[constraint\]: NULL value
+ALTER TABLE u ADD PRIMARY KEY (a)
+
+statement error Error \[constraint\]: duplicate key \(a\) = \(1\)
+INSERT INTO u VALUES (1)
+
+statement ok
+DROP TABLE t
+
+statement ok
+DROP TABLE u
+
+# Scenario: Drop a key
+statement ok
+CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER UNIQUE)
+
+statement ok
+ALTER TABLE t DROP CONSTRAINT t_b_key
+
+statement ok
+INSERT INTO t VALUES (1, 5), (2, 5)
+
+statement error Error \[binding\]: constraint "nope" of table "t" does not exist
+ALTER TABLE t DROP CONSTRAINT nope
+
+statement ok
+ALTER TABLE t DROP CONSTRAINT IF EXISTS nope
+
+statement error Error \[binding\]: table "t" already has a primary key
+ALTER TABLE t ADD PRIMARY KEY (b)
+
+statement error Error \[binding\]: column "z" of UNIQUE does not exist
+ALTER TABLE t ADD UNIQUE (z)
+
+statement ok
+ALTER TABLE t DROP CONSTRAINT T_A_PKEY
+
+query T
+SELECT is_nullable FROM information_schema.columns WHERE table_name = 't' AND column_name = 'a'
+----
+NO
+
+statement ok
+INSERT INTO t VALUES (1, 6)
+
+statement ok
+DROP TABLE t
+
+# A key added with a column, checked on the rebuilt rows
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1), (2)
+
+statement error Error \[constraint\]: duplicate key \(b\) = \(0\)
+ALTER TABLE t ADD COLUMN b INTEGER DEFAULT 0 UNIQUE
+
+statement ok
+ALTER TABLE t ADD COLUMN b INTEGER UNIQUE
+
+statement ok
+DROP TABLE t

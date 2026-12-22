@@ -184,6 +184,10 @@ pub const Column = struct {
     name: []const u8,
     type: SqlType,
     not_null: bool,
+    /// The column's Iceberg field id, kept under any name for as long as
+    /// the column exists (design D2 of alter-table); 0 in a `Definition`
+    /// means its position + 1.
+    field_id: u32 = 0,
 };
 
 /// A `PRIMARY KEY` or `UNIQUE` key and its index (design D8): the key of
@@ -204,6 +208,9 @@ pub const Definition = struct {
     /// Per column: the default's SQL text (design D5), or none.
     defaults: []const ?[]const u8,
     keys: []const KeyDefinition,
+    /// The field id the next added column gets; 0 means one above the
+    /// largest column's (design D2 of alter-table).
+    next_field_id: u32 = 0,
 
     pub const KeyDefinition = struct { primary: bool, columns: []const u16 };
 };
@@ -222,6 +229,9 @@ pub const Table = struct {
     /// (design D4 of transactions); while the table is private to the
     /// transaction that created it, the keys of that transaction's rows.
     keys: []Key,
+    /// The field id the next added column gets (Iceberg's
+    /// `last-column-id` + 1; design D2 of alter-table).
+    next_field_id: u32 = 1,
     /// False until the transaction that created the table commits: until
     /// then inserts go straight into the key indexes.
     committed: bool = false,
@@ -236,7 +246,13 @@ pub const Table = struct {
         const a = t.arena.allocator();
         t.name = try a.dupe(u8, def.name);
         t.columns = try a.alloc(Column, def.columns.len);
-        for (t.columns, def.columns) |*dst, src| dst.* = .{ .name = try a.dupe(u8, src.name), .type = src.type, .not_null = src.not_null };
+        var largest: u32 = 0;
+        for (t.columns, def.columns, 0..) |*dst, src, i| {
+            const id: u32 = if (src.field_id != 0) src.field_id else @intCast(i + 1);
+            largest = @max(largest, id);
+            dst.* = .{ .name = try a.dupe(u8, src.name), .type = src.type, .not_null = src.not_null, .field_id = id };
+        }
+        t.next_field_id = @max(def.next_field_id, largest + 1);
         t.defaults = try a.alloc(?[]const u8, def.defaults.len);
         for (t.defaults, def.defaults) |*dst, src| dst.* = if (src) |text| try a.dupe(u8, text) else null;
         const keys = try a.alloc(Key, def.keys.len);
@@ -285,6 +301,13 @@ pub const Table = struct {
     pub fn columnTypes(t: *const Table, a: std.mem.Allocator) error{OutOfMemory}![]SqlType {
         const out = try a.alloc(SqlType, t.columns.len);
         for (out, t.columns) |*o, c| o.* = c.type;
+        return out;
+    }
+
+    /// The columns' Iceberg field ids (design D2 of alter-table).
+    pub fn fieldIds(t: *const Table, a: std.mem.Allocator) error{OutOfMemory}![]u32 {
+        const out = try a.alloc(u32, t.columns.len);
+        for (out, t.columns) |*o, c| o.* = c.field_id;
         return out;
     }
 };

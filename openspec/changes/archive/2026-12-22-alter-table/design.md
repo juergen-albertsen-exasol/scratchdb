@@ -65,8 +65,8 @@ columns in the old order with the same field ids (renames, defaults,
 `NOT NULL`, keys). Then the new table gets the old `Version` as it is
 (segments shared, stored segments untouched, no row copied).
 
-Otherwise (`ADD COLUMN`, `DROP COLUMN`, `SET DATA TYPE`) the binder
-generates the query that computes the new rows from the old table,
+Otherwise (`ADD COLUMN`, `DROP COLUMN`, `SET DATA TYPE`) the session
+(`alter.Working.rebuildQuery`) generates the query that computes the new rows from the old table,
 
 ```sql
 SELECT "a", CAST(("b") AS INTEGER) AS "b", CAST((<default>) AS T) AS "c"
@@ -79,9 +79,15 @@ NULL), binds it, and the session runs it through the insert sink into an
 empty version of the new table (`insertRows`, as `CREATE TABLE ... AS`),
 so `NOT NULL` and keys are checked per row, large results stream into load
 files, and the memory limit and spilling apply. The query text is
-generated (no new plan node), its literals and the user's `DEFAULT`/
-`USING` texts copied into it, so error spans point into it. A
-conversion failure is an `execution` error prefixed `column "<name>": `.
+generated (no new plan node), the user's `DEFAULT`/`USING` texts copied
+into it, so error spans point into it. Implementation: the casts are part
+of the text, the type written by `SqlType`'s formatter (`{f}`, the SQL
+name `SHOW CREATE` prints too, which the registry parses back, nested
+types included); the session checks that every bound column has the new
+column's type (`internal` otherwise). A column retyped twice in one
+statement nests the casts. A conversion failure keeps the `CAST`'s
+failure (category `type`, as `CAST('x' AS INTEGER)` fails), prefixed
+`column "<name>": ` (the retyped columns' names).
 
 Rejected for now: keeping stored files for `ADD COLUMN` (Iceberg
 `initial-default`) and `DROP COLUMN` (unmapped field ids). It needs
@@ -102,15 +108,19 @@ and held rows alike. A hit fails with the insert's `constraint` messages
 built over the held rows (`table.buildKeys`), keeping the invariant of
 keys-from-files (indexes hold held rows' keys; stored rows are probed).
 
-### D5. Binding: `Binder.bindAlterTable`
+### D5. The working definition: `session/alter.zig`
 
-`plan/binder.zig` gains `bindAlterTable(arena, env, text, ast.AlterTable,
-d) → AlterPlan`: the table (`TableInfo`, now with `field_ids` and
-`next_field_id`), and, applying the actions in order to a working
-definition: per new column its name, type, `NOT NULL`, default text,
+Implementation (changed from a planned `Binder.bindAlterTable`: the work
+needs the table object, its version and the transaction's snapshot, which
+only the session holds, and runs several generated queries, so it lives
+in the session; the binder contributes `checkDefault`, `bindTypeName`,
+`nameText` and the watch of D6). `session/alter.zig`'s `Working` starts
+from the old `exec.table.Table` and applies the actions in order to a
+working definition: per new column its name, type, `NOT NULL`, default text,
 field id and source (`old` index, `converted` from an expression text, or
-`added`); the keys; the new name; and either the rebuild plan (D3) or the
-check plans (D4). Names in actions resolve against the working
+`added`); the keys; the new name; the columns tightened to `NOT NULL` and the keys
+added (for D4). `keepsLayout` decides between D3 and D4, `definition`
+gives the new table's `Definition`, `rebuildQuery` the query of D3. Names in actions resolve against the working
 definition (`ADD c ..., ALTER c SET DEFAULT 1` works); `USING` and
 `DEFAULT` expressions read the table as it was before the statement.
 Defaults are checked as `CREATE TABLE` checks them (bound once, assignment
@@ -143,7 +153,8 @@ Then every view of the catalog that bound before the change is bound
 again (as `SELECT * FROM <view>`, with access checks off, as
 `information_schema.columns` does); the first that fails makes the
 `ALTER TABLE` fail with category `binding`, the message `cannot alter
-table "<t>": view "<v>" <inner message without its prefix>` and the hint
+table "<t>": view "<v>" would fail: <inner message without its prefix>`
+and the hint
 `change or drop the view first`. A view that did not bind before is left
 alone. Cost: two bindings of every view of the catalog per `ALTER`, which
 catalogs of hundreds of views afford.
@@ -166,7 +177,10 @@ table that kept its object (appended or rewritten); otherwise all rows of
 the new version (`insert`/`load`). Replay takes the table of that id from
 the dropped ones of the record, or else from the snapshot (removing its
 entry), builds the new table (committed) with the old version or an empty
-one, and indexes its held rows (`table.indexHeld`). A renaming cycle in
+one, and indexes its held rows (`table.buildKeys`). Pitfall found while
+implementing: the replay of `create_table` filled columns field by field
+and left `field_id` undefined; every decoder of columns sets it (0 means
+"by position"). A renaming cycle in
 one transaction (`a` to `b`, `b` to `a`) replays, since both old names are
 dropped first.
 

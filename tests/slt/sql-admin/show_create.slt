@@ -1,0 +1,64 @@
+# spec: openspec/specs/sql-admin/spec.md — Show a definition as SQL
+
+# Scenario: Show a table
+statement ok
+CREATE TABLE t (a INTEGER PRIMARY KEY, "Mixed Case" VARCHAR NOT NULL DEFAULT 'x', d DECIMAL(10,2), UNIQUE (d))
+
+query T
+SHOW CREATE TABLE t
+----
+CREATE TABLE t (a INTEGER NOT NULL, "Mixed Case" VARCHAR NOT NULL DEFAULT 'x', d DECIMAL(10,2), PRIMARY KEY (a), UNIQUE (d))
+
+# Scenario: Show an altered table in a schema
+statement ok
+CREATE SCHEMA s
+
+statement ok
+CREATE TABLE s.t (a INTEGER)
+
+statement ok
+ALTER TABLE s.t ADD COLUMN b VARCHAR[], RENAME COLUMN a TO id
+
+query T
+SHOW CREATE TABLE s.t
+----
+CREATE TABLE s.t (id INTEGER, b VARCHAR[])
+
+# Scenario: Show a view
+statement ok
+CREATE VIEW v (x) AS SELECT a FROM t WHERE a > 1
+
+query T
+SHOW CREATE VIEW v
+----
+CREATE VIEW v (x) AS SELECT a FROM t WHERE a > 1
+
+query T
+SHOW CREATE TABLE v
+----
+CREATE VIEW v (x) AS SELECT a FROM t WHERE a > 1
+
+# Scenario: Wrong kind and unknown names
+statement error Error \[binding\]: "t" is a table
+SHOW CREATE VIEW t
+
+statement error Error \[binding\]: table "nope" does not exist
+SHOW CREATE TABLE nope
+
+statement error Error \[binding\]: view "s.nope" does not exist
+SHOW CREATE VIEW s.nope
+
+# A statement that creates the object again
+statement ok
+DROP VIEW v
+
+statement ok
+DROP TABLE t
+
+statement ok
+CREATE TABLE t (a INTEGER NOT NULL, "Mixed Case" VARCHAR NOT NULL DEFAULT 'x', d DECIMAL(10,2), PRIMARY KEY (a), UNIQUE (d))
+
+query T
+SHOW CREATE TABLE t
+----
+CREATE TABLE t (a INTEGER NOT NULL, "Mixed Case" VARCHAR NOT NULL DEFAULT 'x', d DECIMAL(10,2), PRIMARY KEY (a), UNIQUE (d))

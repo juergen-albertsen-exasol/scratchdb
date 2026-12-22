@@ -120,8 +120,9 @@ pub const File = struct {
     }
 
     /// Reads the footer of the data file at `path` (absolute) and maps
-    /// the table's columns to it by field id (`1 ..`).
-    pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8, name: []const u8, declared: []const SqlType, read_types: []const SqlType, d: *Diagnostic) Error!*File {
+    /// the table's columns to it by their field ids (design D2 of
+    /// alter-table).
+    pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8, name: []const u8, declared: []const SqlType, read_types: []const SqlType, field_ids: []const u32, d: *Diagnostic) Error!*File {
         const f = try gpa.create(File);
         errdefer gpa.destroy(f);
         f.* = .{ .arena = .init(gpa), .id = next_file_id.fetchAdd(1, .monotonic), .io = io, .path = undefined, .name = undefined, .footer = undefined, .fills = undefined, .read_types = undefined, .declared = undefined, .starts = undefined, .rows = 0 };
@@ -133,8 +134,8 @@ pub const File = struct {
         f.read_types = try a.dupe(SqlType, read_types);
         f.footer = try readFooter(a, io, f.path, d);
         const fills = try a.alloc(bound.Fill, declared.len);
-        for (fills, 0..) |*fill, i| {
-            const want: i32 = @intCast(i + 1);
+        for (fills, field_ids) |*fill, id| {
+            const want: i32 = @intCast(id);
             const at = for (f.footer.columns, 0..) |c, k| {
                 if (c.field_id == want and c.kind == .supported and c.kind.supported.list == null and c.kind.supported.fields == null) break k;
             } else return damaged(d, name, try std.fmt.allocPrint(d.arena, "its data file \"{s}\" has no column with field id {d}", .{ path, want }));
