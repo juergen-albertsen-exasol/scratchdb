@@ -415,11 +415,11 @@ per setting, ordered by name ignoring case.
 
 #### Scenario: SHOW ALL
 - **WHEN** `SET GLOBAL memory_limit = '1GiB'`, `SET GLOBAL temp_directory = '/var/tmp/spill'`, `SET TimeZone = 'Asia/Tokyo'`, `SET threads = 4` and `SHOW ALL` are executed in a database held in memory whose default zone is `UTC`
-- **THEN** the columns are `name`, `value`, `source` and the rows `('checkpoint_threshold', '16.0 MiB', 'default')`, `('config_file', NULL, 'default')`, `('data_dir', NULL, 'default')`, `('flight_port', NULL, 'default')`, `('listen', NULL, 'default')`, `('max_temp_directory_size', '90% of available disk space', 'default')`, `('memory_limit', '1.0 GiB', 'SET GLOBAL')`, `('temp_directory', '/var/tmp/spill', 'SET GLOBAL')`, `('threads', '4', 'SET')`, `('TimeZone', 'Asia/Tokyo', 'SET')`, `('tls_cert', NULL, 'default')`, `('tls_key', NULL, 'default')`
+- **THEN** the columns are `name`, `value`, `source` and the rows `('checkpoint_threshold', '16.0 MiB', 'default')`, `('config_file', NULL, 'default')`, `('data_dir', NULL, 'default')`, `('file_read_directories', '[]', 'default')`, `('file_write_directories', '[]', 'default')`, `('flight_port', NULL, 'default')`, `('listen', NULL, 'default')`, `('max_temp_directory_size', '90% of available disk space', 'default')`, `('memory_limit', '1.0 GiB', 'SET GLOBAL')`, `('temp_directory', '/var/tmp/spill', 'SET GLOBAL')`, `('threads', '4', 'SET')`, `('TimeZone', 'Asia/Tokyo', 'SET')`, `('tls_cert', NULL, 'default')`, `('tls_key', NULL, 'default')`
 
 #### Scenario: Sources and scopes
 - **WHEN** `SET GLOBAL checkpoint_threshold = 1024` and `SELECT name, value, scope, source FROM information_schema.settings WHERE name NOT IN ('memory_limit', 'temp_directory', 'threads') ORDER BY lower(name)` are executed in a database held in memory whose default zone is `UTC`
-- **THEN** the rows are `('checkpoint_threshold', '1.0 KiB', 'global', 'SET GLOBAL')`, `('config_file', NULL, 'bootstrap', 'default')`, `('data_dir', NULL, 'bootstrap', 'default')`, `('flight_port', NULL, 'bootstrap', 'default')`, `('listen', NULL, 'bootstrap', 'default')`, `('max_temp_directory_size', '90% of available disk space', 'global', 'default')`, `('TimeZone', 'UTC', 'session', 'default')`, `('tls_cert', NULL, 'bootstrap', 'default')`, `('tls_key', NULL, 'bootstrap', 'default')`
+- **THEN** the rows are `('checkpoint_threshold', '1.0 KiB', 'global', 'SET GLOBAL')`, `('config_file', NULL, 'bootstrap', 'default')`, `('data_dir', NULL, 'bootstrap', 'default')`, `('file_read_directories', '[]', 'global', 'default')`, `('file_write_directories', '[]', 'global', 'default')`, `('flight_port', NULL, 'bootstrap', 'default')`, `('listen', NULL, 'bootstrap', 'default')`, `('max_temp_directory_size', '90% of available disk space', 'global', 'default')`, `('TimeZone', 'UTC', 'session', 'default')`, `('tls_cert', NULL, 'bootstrap', 'default')`, `('tls_key', NULL, 'bootstrap', 'default')`
 
 #### Scenario: The memory limit's row
 - **WHEN** `SELECT scope, source FROM information_schema.settings WHERE name = 'memory_limit'` is executed in a new database held in memory
@@ -468,7 +468,10 @@ config file when one is read (which file: see the `cli-shell` spec,
 ASCII case-insensitively: `checkpoint_threshold = "64MiB"` at the top
 level, or `a = ...` under `[s]` for a setting `s.a`. A value SHALL be
 accepted where `SET` accepts it: a string as the setting's text, an
-integer as a number of bytes for a size. The file SHALL be read once, at
+integer as a number of bytes for a size, and for a list setting (see
+"List settings") an array of strings, or a string as a list of one; a
+relative path in a list setting SHALL be taken relative to the file's
+directory. The file SHALL be read once, at
 start.
 
 Values SHALL apply in this order:
@@ -484,10 +487,13 @@ Values SHALL apply in this order:
 
 The parser SHALL read comments, bare and quoted keys, dotted keys,
 tables (`[name]`), basic and literal strings, integers (decimal, `0x`,
-`0o`, `0b`, with `_` between digits), floats and booleans, as TOML 1.0
-defines them. Multi-line strings, arrays, inline tables, arrays of tables
+`0o`, `0b`, with `_` between digits), floats, booleans and arrays of
+these, as TOML 1.0 defines them; an array MAY span lines, with comments
+and newlines between its values and a comma after the last one.
+Multi-line strings, inline tables, arrays of tables, arrays inside arrays
 and date-time values SHALL be refused with category `syntax` and a
-message containing `not supported in a config file`.
+message containing `not supported in a config file`; an array that is
+not closed SHALL fail with category `syntax`.
 
 Any problem SHALL stop startup before the data directory is opened, with
 a message that starts with the file's path and the line, `<path>:<line>:`:
@@ -500,7 +506,8 @@ a message that starts with the file's path and the line, `<path>:<line>:`:
   containing the setting and both lines;
 - `config_file` as a key, category `binding`;
 - a value the setting does not accept, the category and message `SET`
-  gives for it.
+  gives for it; an array for a setting that takes no list, category
+  `binding` and a message containing the setting.
 
 PostgreSQL reads `postgresql.conf` and refuses unknown names; MySQL
 reads `my.cnf`; DuckDB has no server config file (from documentation).
@@ -527,11 +534,19 @@ reads `my.cnf`; DuckDB has no server config file (from documentation).
 
 #### Scenario: Invalid values and syntax
 - **WHEN** a database is started with a file holding, in turn, `TimeZone = "Mars/Olympus"`, `TimeZone = 3`, `checkpoint_threshold = "lots"`, `checkpoint_threshold = -1`, `checkpoint_threshold = true`, `checkpoint_threshold = [1]`, `TimeZone = """UTC"""`, `x = 1 2`, `TimeZone = "UTC"` followed by `timezone = "UTC"`, and `config_file = "x.toml"`
-- **THEN** each fails with a message containing the file's path and the line: the first two with category `binding` (the first containing `time zone`), the next two with category `type` and `checkpoint_threshold`, the fifth with category `binding`, the next three with category `syntax` (the sixth and seventh containing `not supported in a config file`), and the last two with category `binding` (the ninth containing `TimeZone` and the lines 1 and 2)
+- **THEN** each fails with a message containing the file's path and the line: the first two with category `binding` (the first containing `time zone`), the next two with category `type` and `checkpoint_threshold`, the fifth and sixth with category `binding` (the sixth containing `checkpoint_threshold`), the next two with category `syntax` (the seventh containing `not supported in a config file`), and the last two with category `binding` (the ninth containing `TimeZone` and the lines 1 and 2)
 
 #### Scenario: data_dir ":memory:" is not a path
 - **WHEN** a database is started with a config file `<tmp>/m.toml` holding `data_dir = ":memory:"` and `checkpoint_threshold = "8MiB"`, and `SELECT current_setting('data_dir') IS NULL AS mem, current_setting('checkpoint_threshold') AS t` is executed
 - **THEN** the row is `(true, '8.0 MiB')`, and `<tmp>` holds only `m.toml`
+
+#### Scenario: Arrays
+- **WHEN** a database is started with a config file `<tmp>/c.toml` whose lines are `file_read_directories = [`, `  "/data",   # comment`, `  'in',`, `]` and `file_write_directories = "/exports"`, and `SELECT name, value, source FROM information_schema.settings WHERE name LIKE 'file%' ORDER BY name` is executed
+- **THEN** the rows are `('file_read_directories', ['/data', '<tmp>/in'] as list text, 'config file')` and `('file_write_directories', ['/exports'] as list text, 'config file')`
+
+#### Scenario: Arrays the parser refuses
+- **WHEN** a database is started with a file holding, in turn, `file_read_directories = [["/a"]]`, `file_read_directories = ["/a"` (not closed), `file_read_directories = [1]` and `file_read_directories = ["/a", ""]`
+- **THEN** the first two fail with category `syntax` (the first containing `not supported in a config file`), the third with category `binding` and a message containing `file_read_directories`, and the fourth with category `type` and a message containing `file_read_directories` and `empty`
 
 ### Requirement: Config file setting
 The read-only bootstrap setting `config_file` SHALL hold the absolute
@@ -630,4 +645,59 @@ exist. For each of them:
 #### Scenario: A plaintext server
 - **WHEN** `scratchdb serve --memory --listen flight=0` runs and a client executes `SHOW tls_cert`
 - **THEN** the result is the single row `('tls_cert', NULL)`
+
+### Requirement: List settings
+A list setting SHALL hold a list of directories: `file_read_directories`
+and `file_write_directories` (see the `privileges` spec, "File access
+directories"). `SET GLOBAL <name> = <value>` SHALL take a list literal of
+string literals (`['/data', '/exports']`, also `ARRAY['/data']`), the
+empty list `[]`, or a single string literal, which SHALL mean a list of
+that one path. Each path SHALL be made absolute when it is set: a
+relative path against the working directory of the process (against the
+config file's directory for a value from the file), `.` and `..`
+resolved without touching the file system; the path need not exist.
+Paths SHALL keep their order; a repeated path SHALL be kept.
+
+The value SHALL fail, leaving the setting unchanged:
+- a value that is neither a string literal nor a list literal of string
+  literals (`1`, `[1]`, `[NULL]`, `[['/a']]`, `['/a' || 'b']`): category
+  `binding`, a message containing the setting's name and `list`, with a
+  hint showing a list literal;
+- an empty path (`''`, `['/a', '']`): category `type`, a message
+  containing the setting's name and `empty`.
+
+`SHOW`, `information_schema.settings` and `current_setting` SHALL give the
+value as list text, as `SELECT` prints a `VARCHAR[]` (`['/data',
+'/exports']`, `[]` for the empty list), so that
+`current_setting(<name>)::VARCHAR[]` is the list. `RESET GLOBAL <name>`
+SHALL return to the config file's value or the empty list. A value set
+with `SET GLOBAL` in a database with a data directory SHALL be saved and
+read back when the database opens again. `SET` without `GLOBAL` SHALL
+fail as for every global setting (see "Setting scopes").
+
+DuckDB 2.0.1 (tested) takes `allowed_directories` as a list literal,
+refuses a plain string ("can't be cast to the destination type
+VARCHAR[]") and shows `[/a/, '/b, c/']`; PostgreSQL (from documentation)
+writes list settings without brackets, `SET search_path = a, b`, and as
+one quoted string in `postgresql.conf`.
+
+#### Scenario: Setting a list
+- **WHEN** `SET GLOBAL file_read_directories = ['/data', '/exports']`, `SHOW file_read_directories`, `SELECT current_setting('file_read_directories')::VARCHAR[] AS l` and `SELECT value, source FROM information_schema.settings WHERE name = 'file_read_directories'` are executed
+- **THEN** the results are `('file_read_directories', '[''/data'', ''/exports'']')`, the list `['/data', '/exports']` and `('[''/data'', ''/exports'']', 'SET GLOBAL')`
+
+#### Scenario: Empty, one string, and back to the default
+- **WHEN** `SHOW file_write_directories`, `SET GLOBAL file_write_directories = '/out'`, `SHOW file_write_directories`, `SET GLOBAL file_write_directories = []`, `SHOW file_write_directories`, `SET GLOBAL file_write_directories = ARRAY['/a']`, `RESET GLOBAL file_write_directories` and `SHOW file_write_directories` are executed
+- **THEN** the shows return the values `[]`, `['/out']`, `[]` and `[]`
+
+#### Scenario: Paths are made absolute
+- **WHEN** `SET GLOBAL file_read_directories = ['testdata', '/a/./b/../c', 'x, y']` and `SHOW file_read_directories` are executed with the repository root `<root>` as working directory
+- **THEN** the value is `['<root>/testdata', '/a/c', '<root>/x, y']`
+
+#### Scenario: Values a list setting refuses
+- **WHEN** `SET GLOBAL file_read_directories = 1`, `SET GLOBAL file_read_directories = [1]`, `SET GLOBAL file_read_directories = [NULL]`, `SET GLOBAL file_read_directories = ['/a' || 'b']`, `SET GLOBAL file_read_directories = ['/a', '']`, `SET file_read_directories = ['/a']` and `SHOW file_read_directories` are executed
+- **THEN** the first four fail with category `binding` and a message containing `file_read_directories` and `list`, the fifth with category `type` and a message containing `empty`, the sixth with category `binding` and a message containing `SET GLOBAL`, and the value is `[]`
+
+#### Scenario: Lists are saved
+- **WHEN** a database with a data directory executes `SET GLOBAL file_read_directories = ['/data', '/it''s']`, is closed and opened again, and `SELECT current_setting('file_read_directories')::VARCHAR[] AS l, source FROM information_schema.settings WHERE name = 'file_read_directories'` is executed
+- **THEN** the row is the list `['/data', '/it''s']` and `'SET GLOBAL'`
 

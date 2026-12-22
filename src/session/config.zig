@@ -131,6 +131,29 @@ pub fn apply(a: std.mem.Allocator, parsing: settings.Parsing, shown: []const u8,
                 };
                 loaded.values.put(s, v);
             },
+            .file_read_directories, .file_write_directories => {
+                // An array of strings or one string, relative to the
+                // file's directory (design D11 of file-access).
+                const items: []const []const u8 = switch (e.value) {
+                    .string => |t| try a.dupe([]const u8, &.{t}),
+                    .array => |values| blk: {
+                        const items = try a.alloc([]const u8, values.len);
+                        for (items, values) |*o, v| o.* = switch (v) {
+                            .string => |t| t,
+                            else => return d.failHint(.binding, "{s}:{d}: {s} takes a list of paths", .{ shown, e.line, s.name() }, "e.g. {s} = [\"/data\", \"/exports\"]", .{s.name()}),
+                        };
+                        break :blk items;
+                    },
+                    else => return d.failHint(.binding, "{s}:{d}: {s} takes a list of paths", .{ shown, e.line, s.name() }, "e.g. {s} = [\"/data\", \"/exports\"]", .{s.name()}),
+                };
+                var p = parsing;
+                p.base_dir = std.fs.path.dirname(loaded.path) orelse ".";
+                const v = settings.parseList(p, s, items, d) catch |err| {
+                    if (err == error.Sql) try d.prefix("{s}:{d}: ", .{ shown, e.line });
+                    return err;
+                };
+                loaded.values.put(s, v);
+            },
             .time_zone, .checkpoint_threshold, .memory_limit, .max_temp_directory_size, .threads => {
                 const value_text: []const u8 = switch (e.value) {
                     .string => |t| t,

@@ -56,8 +56,8 @@ superusers and members of `pg_read_server_files` /
 - **THEN** the first returns `true` and the second fails with category `permission` and a message containing `outside the directories users may read`
 
 #### Scenario: Reading and writing are separate
-- **WHEN** the local CLI executes `CREATE USER alice PASSWORD 'pw'`, `SET GLOBAL file_read_directories = ['$__TEST_DIR__/in']` and `SET GLOBAL file_write_directories = ['$__TEST_DIR__/out']`, and `alice` executes `COPY (SELECT 1 AS a) TO '$__TEST_DIR__/in/a.parquet'`, `COPY (SELECT 1 AS a) TO '$__TEST_DIR__/out/b.parquet'` and `SELECT count(*) FROM '$__TEST_DIR__/out/b.parquet'`
-- **THEN** the first fails with category `permission` and a message containing `outside the directories users may write`, the second returns the count `1`, and the third fails with category `permission` and a message containing `outside the directories users may read`
+- **WHEN** the local CLI executes `CREATE USER alice PASSWORD 'pw'`, `SET GLOBAL file_read_directories = ['testdata']` and `SET GLOBAL file_write_directories = ['<tmp>']`, and `alice` executes `COPY (SELECT 1 AS a) TO 'testdata/a.parquet'`, `COPY (SELECT 1 AS a) TO '<tmp>/b.parquet'` and `SELECT count(*) FROM '<tmp>/b.parquet'`
+- **THEN** the first fails with category `permission` and a message containing `outside the directories users may write` and writes no file, the second returns the count `1`, and the third fails with category `permission` and a message containing `outside the directories users may read`
 
 #### Scenario: Admins and the local CLI are not restricted
 - **WHEN** the local CLI executes `CREATE USER root PASSWORD 'r' ADMIN` and `SELECT count(*) AS n FROM 'testdata/people.parquet'`, and `root` executes the same query and `COPY (SELECT 1 AS a) TO '$__TEST_DIR__/r.csv'`, with both settings at their default

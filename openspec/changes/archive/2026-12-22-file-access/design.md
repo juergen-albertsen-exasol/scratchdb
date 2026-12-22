@@ -108,11 +108,15 @@ All in the statement arena.
 2. If it is under a protected directory (lexical): `protected`. If it is
    under no allowed directory (lexical or real form): `outside`, without
    touching the path itself.
-3. Resolve its real form: `realPathFileAlloc` on the path; if it does not
-   exist, on the longest existing ancestor with the remaining components
-   appended (so a missing file inside resolves, and a `COPY` target is
-   checked by its directory, and a missing file behind a link out is
-   still `outside`).
+3. Resolve its real form (`files.realOf`): `realPathFileAlloc` on the
+   path; if it does not exist, on the longest existing ancestor with the
+   remaining components appended (so a missing file inside resolves, a
+   `COPY` target is checked by its directory, and a missing file behind a
+   link out is still `outside`). A dangling symbolic link on the way
+   (`realpath` fails, `readlink` succeeds) is followed to its target, at
+   most 40 links: found in implementation, a `COPY` target that is a
+   dangling link out would otherwise resolve to its own directory and be
+   allowed, and the write would create the file outside.
 4. Under a protected directory (real): `protected`; under an allowed
    directory's real form: `allowed`; else `outside`.
 
@@ -124,10 +128,15 @@ Cost: one `realpath` per file a statement opens (plus one per allowed
 directory per statement); a glob over 10,000 files adds 10,000 calls, small
 next to reading their footers.
 
-**D14. Fixed directory of a glob.** `fs.glob` gains `fixedPrefix(pattern)`:
-the segments before the first one with a wildcard, the parse it already
-does. `'testdata/writers/../*.parquet'` has the fixed directory
-`testdata/writers/..`, which normalizes to `testdata` and is refused.
+**D14. Fixed directory of a glob.** `fs.glob.parse` already gives it
+(`Pattern.dir`: the segments before the first one with a wildcard), so
+nothing new is needed in `fs`; the path helpers stay in
+`session/files.zig`, the one place that uses them.
+`'testdata/writers/../*.parquet'` has the fixed directory
+`testdata/writers/..`, which normalizes to `testdata` and is refused. A
+pattern whose fixed directory is a parent of an allowed directory
+(`/data*/x.parquet` with `/data1` allowed) is refused as a whole, as
+DuckDB does.
 
 ## Risks / Trade-offs
 

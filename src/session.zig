@@ -3,7 +3,8 @@
 //! total memory it defaults from, the extension loader, session
 //! settings (`SET`, `SHOW`, `RESET`) and the config file, catalogs (the main one and the
 //! attached data directories), transactions (snapshot isolation over the
-//! catalogs' snapshots, one statement at a time per database),
+//! catalogs' snapshots, one statement at a time per database), the
+//! file-access policy of users who are not admins (`files`),
 //! the operating system's time zone, and queries bound now and run later
 //! into a bounded buffer (`open`, `Query`, `stream`). Every interface goes
 //! through it.
@@ -34,6 +35,7 @@ pub const RowsOutcome = session_impl.RowsOutcome;
 pub const stream = @import("session/stream.zig");
 pub const ingest = @import("session/ingest.zig");
 pub const users = @import("session/users.zig");
+pub const files = @import("session/files.zig");
 pub const Column = session_impl.Column;
 pub const Batch = session_impl.Batch;
 pub const Statement = session_impl.Statement;
@@ -57,6 +59,7 @@ test {
     _ = stream;
     _ = ingest;
     _ = users;
+    _ = files;
     _ = @import("session/access.zig");
     _ = @import("session/introspection.zig");
 }

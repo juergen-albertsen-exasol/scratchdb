@@ -30,6 +30,8 @@ pub const Setting = enum {
     checkpoint_threshold,
     config_file,
     data_dir,
+    file_read_directories,
+    file_write_directories,
     flight_port,
     listen,
     max_temp_directory_size,
@@ -41,7 +43,7 @@ pub const Setting = enum {
     tls_key,
 
     /// Every setting, ordered by name ignoring case (`SHOW ALL`).
-    pub const all = [_]Setting{ .checkpoint_threshold, .config_file, .data_dir, .flight_port, .listen, .max_temp_directory_size, .memory_limit, .temp_directory, .threads, .time_zone, .tls_cert, .tls_key };
+    pub const all = [_]Setting{ .checkpoint_threshold, .config_file, .data_dir, .file_read_directories, .file_write_directories, .flight_port, .listen, .max_temp_directory_size, .memory_limit, .temp_directory, .threads, .time_zone, .tls_cert, .tls_key };
 
     /// The name `SHOW` and messages use.
     pub fn name(s: Setting) []const u8 {
@@ -49,6 +51,8 @@ pub const Setting = enum {
             .time_zone => "TimeZone",
             .data_dir => "data_dir",
             .config_file => "config_file",
+            .file_read_directories => "file_read_directories",
+            .file_write_directories => "file_write_directories",
             .flight_port => "flight_port",
             .listen => "listen",
             .checkpoint_threshold => "checkpoint_threshold",
@@ -66,11 +70,17 @@ pub const Setting = enum {
         return s == .checkpoint_threshold or s == .memory_limit or s == .max_temp_directory_size;
     }
 
+    /// Whether its value is a list of directories (design D10 of
+    /// file-access).
+    pub fn isList(s: Setting) bool {
+        return s == .file_read_directories or s == .file_write_directories;
+    }
+
     pub fn scope(s: Setting) Scope {
         return switch (s) {
             .time_zone, .threads => .session,
             .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key => .bootstrap,
-            .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => .global,
+            .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size, .file_read_directories, .file_write_directories => .global,
         };
     }
 
@@ -79,6 +89,8 @@ pub const Setting = enum {
             .time_zone => "The time zone TIMESTAMP WITH TIME ZONE values are read, shown, cast and taken apart in",
             .data_dir => "The data directory of the database, or NULL for a database held in memory (--data-dir)",
             .config_file => "The config file read when the database was opened, or NULL (--config)",
+            .file_read_directories => "The directories users who are not admins may read files from (FROM '<file>', read_parquet)",
+            .file_write_directories => "The directories users who are not admins may write files into (COPY TO)",
             .flight_port => "The port the Arrow Flight SQL listener of scratchdb serve is bound to, or NULL without a server (--listen)",
             .listen => "The listeners of scratchdb serve, one entry per protocol, or NULL without a server (--listen)",
             .checkpoint_threshold => "The size of the write-ahead log at which a commit is followed by a checkpoint",
@@ -128,6 +140,9 @@ pub const Value = union(enum) {
     path: []const u8,
     /// `threads` (design D2 of parallel-scans).
     threads: u32,
+    /// A list setting's absolute paths (design D10 of file-access);
+    /// allocated by whoever parsed it, as `path`.
+    paths: []const []const u8,
 };
 
 /// `max_temp_directory_size`: bytes, or a percentage of the disk space
@@ -156,6 +171,9 @@ pub const Globals = struct {
     temp_directory: ?[]const u8 = null,
     max_temp_directory_size: ?TempCap = null,
     threads: ?u32 = null,
+    /// Not owned, as `temp_directory`.
+    file_read_directories: ?[]const []const u8 = null,
+    file_write_directories: ?[]const []const u8 = null,
 
     /// Sets (or, for null, drops) the value of a session or global setting.
     /// A path is not copied.
@@ -167,6 +185,8 @@ pub const Globals = struct {
             .temp_directory => g.temp_directory = if (v) |x| x.path else null,
             .max_temp_directory_size => g.max_temp_directory_size = if (v) |x| x.cap else null,
             .threads => g.threads = if (v) |x| x.threads else null,
+            .file_read_directories => g.file_read_directories = if (v) |x| x.paths else null,
+            .file_write_directories => g.file_write_directories = if (v) |x| x.paths else null,
             .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key => {},
         }
     }
@@ -179,6 +199,8 @@ pub const Globals = struct {
             .temp_directory => g.temp_directory != null,
             .max_temp_directory_size => g.max_temp_directory_size != null,
             .threads => g.threads != null,
+            .file_read_directories => g.file_read_directories != null,
+            .file_write_directories => g.file_write_directories != null,
             .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key => false,
         };
     }
@@ -303,6 +325,17 @@ pub const View = struct {
         return v.globals.max_temp_directory_size orelse v.file.max_temp_directory_size orelse default_temp_cap;
     }
 
+    /// The directories users who are not admins may read files from
+    /// (design D10 of file-access); empty by default.
+    pub fn fileReadDirectories(v: View) []const []const u8 {
+        return v.globals.file_read_directories orelse v.file.file_read_directories orelse &.{};
+    }
+
+    /// The directories they may write files into.
+    pub fn fileWriteDirectories(v: View) []const []const u8 {
+        return v.globals.file_write_directories orelse v.file.file_write_directories orelse &.{};
+    }
+
     /// The temporary directory, in `a` when it is the data directory's
     /// `tmp`; `''`: spilling is off.
     pub fn tempDirectory(v: View, a: std.mem.Allocator) error{OutOfMemory}![]const u8 {
@@ -325,6 +358,8 @@ pub const View = struct {
             .memory_limit => try formatSize(a, v.memoryLimit()),
             .temp_directory => try a.dupe(u8, try v.tempDirectory(a)),
             .threads => try std.fmt.allocPrint(a, "{d}", .{v.threads()}),
+            .file_read_directories => try listText(a, v.fileReadDirectories()),
+            .file_write_directories => try listText(a, v.fileWriteDirectories()),
             .max_temp_directory_size => switch (v.maxTempDirectorySize()) {
                 .bytes => |n| try formatSize(a, n),
                 .percent => |p| try std.fmt.allocPrint(a, "{d}% of available disk space", .{p}),
@@ -347,7 +382,7 @@ pub const View = struct {
             .tls_key => if (v.serving) |sv| (if (sv.tls_key != null) sv.tls_key_source else .default) else .default,
             .time_zone => if (v.own.time_zone != null) .set else v.globalSource(s),
             .threads => if (v.own.threads != null) .set else v.globalSource(s),
-            .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => v.globalSource(s),
+            .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size, .file_read_directories, .file_write_directories => v.globalSource(s),
         };
     }
 
@@ -394,7 +429,7 @@ pub fn set(a: std.mem.Allocator, p: Parsing, own: *Settings, statement: ast.Set,
     switch (s) {
         .time_zone => own.time_zone = if (v) |x| x.zone else null,
         .threads => own.threads = if (v) |x| x.threads else null,
-        .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
+        .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size, .file_read_directories, .file_write_directories => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
 }
@@ -411,7 +446,7 @@ pub fn reset(own: *Settings, statement: ast.SettingName, d: *Diagnostic) error{ 
     switch (s) {
         .time_zone => own.time_zone = null,
         .threads => own.threads = null,
-        .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
+        .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key, .checkpoint_threshold, .memory_limit, .temp_directory, .max_temp_directory_size, .file_read_directories, .file_write_directories => return d.fail(.internal, "{s} is not a session setting", .{s.name()}),
     }
     return null;
 }
@@ -419,6 +454,7 @@ pub fn reset(own: *Settings, statement: ast.SettingName, d: *Diagnostic) error{ 
 /// The value an expression of `SET` gives: a string literal, or for sizes
 /// an integer literal (bytes); `-n` is read as text, and fails.
 fn parseExpr(a: std.mem.Allocator, p: Parsing, s: Setting, e: *const ast.Expr, d: *Diagnostic) error{ Sql, OutOfMemory }!Value {
+    if (s.isList()) return parseListExpr(a, p, s, e, d);
     const text: []const u8 = switch (e.kind) {
         .string => |t| t,
         .integer => |t| if (s.isSize() or s == .threads) t else return notString(s, d),
@@ -437,6 +473,71 @@ fn notString(s: Setting, d: *Diagnostic) error{ Sql, OutOfMemory } {
     };
 }
 
+/// A list setting's value from `SET` (design D10 of file-access): a
+/// string literal (one path) or a list literal of string literals.
+fn parseListExpr(a: std.mem.Allocator, p: Parsing, s: Setting, e: *const ast.Expr, d: *Diagnostic) error{ Sql, OutOfMemory }!Value {
+    switch (e.kind) {
+        .string => |t| return parseList(p, s, &.{t}, d),
+        .call => |c| {
+            if (!std.ascii.eqlIgnoreCase(c.name.value, "list_value") or c.star) return notList(s, d);
+            const items = try a.alloc([]const u8, c.args.len);
+            for (items, c.args) |*o, arg| o.* = switch (arg.kind) {
+                .string => |t| t,
+                else => return notList(s, d),
+            };
+            return parseList(p, s, items, d);
+        },
+        else => return notList(s, d),
+    }
+}
+
+fn notList(s: Setting, d: *Diagnostic) error{ Sql, OutOfMemory } {
+    return d.failHint(.binding, "SET GLOBAL {s} takes a list of paths", .{s.name()}, "e.g. SET GLOBAL {s} = ['/data', '/exports'], or [] for none", .{s.name()});
+}
+
+/// A list setting's value from its paths (`SET`, the config file): each
+/// made absolute as `parsePath` does, none empty; in `d.arena`.
+pub fn parseList(p: Parsing, s: Setting, items: []const []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!Value {
+    const paths = try d.arena.alloc([]const u8, items.len);
+    for (paths, items) |*o, item| {
+        if (item.len == 0) return d.failHint(.type, "invalid value for {s}: an empty path", .{s.name()}, "name each directory, e.g. ['/data']", .{});
+        o.* = try parsePath(p, item, d);
+    }
+    return .{ .paths = paths };
+}
+
+/// A list as `SELECT` prints a `VARCHAR[]`: `['/a', 'it''s']`.
+pub fn listText(a: std.mem.Allocator, items: []const []const u8) error{OutOfMemory}![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    const w = &out.writer;
+    w.writeByte('[') catch return error.OutOfMemory;
+    for (items, 0..) |item, i| {
+        if (i > 0) w.writeAll(", ") catch return error.OutOfMemory;
+        w.writeByte('\'') catch return error.OutOfMemory;
+        for (item) |c| {
+            if (c == '\'') w.writeByte('\'') catch return error.OutOfMemory;
+            w.writeByte(c) catch return error.OutOfMemory;
+        }
+        w.writeByte('\'') catch return error.OutOfMemory;
+    }
+    w.writeByte(']') catch return error.OutOfMemory;
+    return out.toOwnedSlice() catch error.OutOfMemory;
+}
+
+/// The paths of list text `listText` wrote (a saved value), in `d.arena`.
+fn readListText(s: Setting, text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }![]const []const u8 {
+    const elements = types.text.splitList(d.arena, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidText => return d.fail(.type, "invalid value for {s}: \"{s}\"", .{ s.name(), text }),
+    };
+    const paths = try d.arena.alloc([]const u8, elements.len);
+    for (paths, elements) |*o, e| o.* = switch (e) {
+        .text => |t| t,
+        .null => return d.fail(.type, "invalid value for {s}: \"{s}\"", .{ s.name(), text }),
+    };
+    return paths;
+}
+
 /// A setting's value from its text (a `SET` literal or a saved value).
 pub fn parseText(p: Parsing, s: Setting, text: []const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!Value {
     return switch (s) {
@@ -446,6 +547,7 @@ pub fn parseText(p: Parsing, s: Setting, text: []const u8, d: *Diagnostic) error
         .temp_directory => .{ .path = try parsePath(p, text, d) },
         .max_temp_directory_size => .{ .cap = try parseTempCap(text, d) },
         .threads => .{ .threads = try parseThreads(text, d) },
+        .file_read_directories, .file_write_directories => .{ .paths = try readListText(s, text, d) },
         .data_dir, .config_file, .flight_port, .listen, .tls_cert, .tls_key => readOnly(s, d),
     };
 }
@@ -526,6 +628,7 @@ fn canonical(a: std.mem.Allocator, v: Value) error{OutOfMemory}![]const u8 {
         },
         .path => |t| a.dupe(u8, t),
         .threads => |n| std.fmt.allocPrint(a, "{d}", .{n}),
+        .paths => |list| listText(a, list),
     };
 }
 

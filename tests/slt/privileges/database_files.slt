@@ -1,0 +1,50 @@
+# spec: openspec/specs/privileges/spec.md — Database files stay protected
+# An attached data directory is checked by the Zig tests in src/session/files.zig.
+
+control substitution on
+
+load $__TEST_DIR__/db
+
+statement ok
+CREATE USER alice PASSWORD 'pw'
+
+statement ok
+CREATE TABLE t AS SELECT 1 AS a
+
+statement ok
+CHECKPOINT
+
+statement ok
+SET GLOBAL file_read_directories = ['$__TEST_DIR__']
+
+# Scenario: Table files are not files to read
+session @alice
+statement error Error \[permission\]: permission denied: ".*/db/tables/\*\*/\*\.parquet" belongs to the database.*Hint: .*admins
+SELECT count(*) FROM '$__TEST_DIR__/db/tables/**/*.parquet'
+
+session @alice
+statement error Error \[permission\]: .*belongs to the database
+SELECT count(*) FROM '$__TEST_DIR__/*/tables/**/*.parquet'
+
+# Scenario: Admins read table files
+query I
+SELECT count(*) AS n FROM '$__TEST_DIR__/db/tables/**/*.parquet'
+----
+1
+
+# Scenario: The temporary directory
+statement ok
+SET GLOBAL temp_directory = '$__TEST_DIR__/tmp'
+
+statement ok
+SET GLOBAL file_write_directories = ['$__TEST_DIR__']
+
+session @alice
+statement error Error \[permission\]: .*belongs to the database
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/tmp/x.csv'
+
+session @alice
+query I
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/y.csv'
+----
+1

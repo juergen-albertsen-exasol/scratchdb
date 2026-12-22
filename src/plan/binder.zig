@@ -70,9 +70,13 @@ pub const Env = struct {
         /// Whether `who` holds every privilege of `need` (`Need` bits) on
         /// the table or view.
         allowed: *const fn (ctx: *anyopaque, who: Acting, catalog: []const u8, schema: []const u8, name: []const u8, need: Need) error{OutOfMemory}!bool,
-        /// Whether `who` may read files.
-        files: *const fn (ctx: *anyopaque, who: Acting) error{OutOfMemory}!bool,
+        /// Whether `who` may read or write the file `path` (design D12 of
+        /// file-access).
+        files: *const fn (ctx: *anyopaque, who: Acting, path: []const u8, mode: FileMode) error{OutOfMemory}!FileVerdict,
     };
+
+    pub const FileMode = enum { read, write };
+    pub const FileVerdict = enum { allowed, outside, protected };
 
     /// Privileges on a table or view, as `session.access.Privileges` has
     /// them.
@@ -446,6 +450,7 @@ pub fn bindCopy(arena: std.mem.Allocator, env: Env, text: []const u8, c: ast.Cop
         if (seen[@backingInt(Option.delimiter)] != null) return d.fail(.binding, "COPY option DELIMITER applies to CSV only, not to {s}", .{formatName(format)});
     }
     var b: Binder = .{ .arena = arena, .env = env, .text = text, .d = d };
+    try b.checkFile(c.path, c.path, .write);
     const top = try b.query(c.query.*);
     if (format == .parquet) for (top.columns) |col| {
         if (col.type.isListLike()) return d.failHint(.type, "list column \"{s}\" cannot be written to Parquet yet", .{col.name}, "write it to JSON, or CAST it to VARCHAR", .{});
@@ -1333,12 +1338,22 @@ const Binder = struct {
         }
     }
 
-    /// Fails with `permission` unless the acting user may read files
-    /// (design D11 of privileges-and-roles).
-    fn checkFiles(b: *Binder) Error!void {
+    /// Fails with `permission` unless the acting user may read or write
+    /// `path` (design D12 of file-access); `shown` names it in messages
+    /// (a glob pattern whose directory is checked).
+    fn checkFile(b: *Binder, path: []const u8, shown: []const u8, mode: Env.FileMode) Error!void {
         const access = b.env.access orelse return;
-        if (try access.files(access.ctx, b.acting)) return;
-        return b.d.failHint(.permission, "permission denied: reading files needs an admin", .{}, "file access for other users comes with step 18.3; until then an admin can make a view over the file and GRANT SELECT on it", .{});
+        switch (try access.files(access.ctx, b.acting, path, mode)) {
+            .allowed => {},
+            .outside => {
+                const verb, const setting = switch (mode) {
+                    .read => .{ "read", "file_read_directories" },
+                    .write => .{ "write", "file_write_directories" },
+                };
+                return b.d.failHint(.permission, "permission denied: \"{s}\" is outside the directories users may {s}", .{ shown, verb }, "an admin can open its directory: SET GLOBAL {s} = ['<directory>', ...]", .{setting});
+            },
+            .protected => return b.d.failHint(.permission, "permission denied: \"{s}\" belongs to the database", .{shown}, "the files of data directories and of the temporary directory are for admins only", .{}),
+        }
     }
 
     fn newExpr(b: *Binder, e: bound.Expr) Error!*const bound.Expr {
@@ -3829,12 +3844,19 @@ const Binder = struct {
     /// they form (design D2, D5, D6 of zig-parquet-file-sets); the table's
     /// columns are left in `table_columns`.
     fn parquetFiles(b: *Binder, patterns: []const []const u8) Error!bound.Parquet {
-        try b.checkFiles();
         var all: std.ArrayList([]const u8) = .empty;
         for (patterns) |path| {
             if (fs.glob.isPattern(path)) {
-                try all.appendSlice(b.arena, try fs.glob.expand(b.arena, b.env.io, path, b.d));
-            } else try all.append(b.arena, path);
+                // The pattern's directory before anything is listed, then
+                // every file it matched (design D14 of file-access).
+                if (b.env.access != null) try b.checkFile((try fs.glob.parse(b.arena, path)).dir, path, .read);
+                const matched = try fs.glob.expand(b.arena, b.env.io, path, b.d);
+                for (matched) |f| try b.checkFile(f, f, .read);
+                try all.appendSlice(b.arena, matched);
+            } else {
+                try b.checkFile(path, path, .read);
+                try all.append(b.arena, path);
+            }
         }
         const paths = all.items;
         const files = try b.arena.alloc(bound.ParquetFile, paths.len);

@@ -1,0 +1,77 @@
+# spec: openspec/specs/privileges/spec.md — Paths under an allowed directory
+# Symbolic links are checked by the Zig tests in src/session/files.zig.
+
+control substitution on
+
+statement ok
+CREATE USER alice PASSWORD 'pw'
+
+statement ok
+SET GLOBAL file_read_directories = ['testdata/writers']
+
+# Scenario: `..` cannot climb out
+session @alice
+statement error Error \[permission\]: permission denied: "testdata/writers/\.\./people\.parquet" is outside the directories users may read
+SELECT count(*) FROM 'testdata/writers/../people.parquet'
+
+# Scenario: Globs
+session @alice
+query ?
+SELECT count(*) > 0 AS some FROM 'testdata/writers/duckdb_*.parquet'
+----
+true
+
+session @alice
+statement error Error \[permission\]: permission denied: "testdata/\*\.parquet" is outside the directories users may read
+SELECT count(*) FROM 'testdata/*.parquet'
+
+session @alice
+statement error Error \[permission\]: .*outside the directories users may read
+SELECT count(*) FROM 'testdata/writers/../*.parquet'
+
+session @alice
+statement error Error \[permission\]: .*outside the directories users may read
+SELECT count(*) FROM read_parquet(['testdata/writers/duckdb_snappy.parquet', 'testdata/people.parquet'])
+
+# Scenario: Whole components
+statement ok
+SET GLOBAL file_read_directories = ['testdata/writer']
+
+session @alice
+statement error Error \[permission\]: .*outside the directories users may read
+SELECT count(*) FROM 'testdata/writers/duckdb_snappy.parquet'
+
+# Scenario: A missing file inside and outside
+statement ok
+SET GLOBAL file_read_directories = ['testdata']
+
+session @alice
+statement error Error \[io\]:
+SELECT * FROM 'testdata/missing.parquet'
+
+session @alice
+statement error Error \[permission\]: .*outside the directories users may read
+SELECT * FROM '/nonexistent-dir/missing.parquet'
+
+# Scenario: A COPY target
+statement ok
+SET GLOBAL file_write_directories = ['$__TEST_DIR__']
+
+session @alice
+query I
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/new.csv'
+----
+1
+
+session @alice
+query I
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/new.csv' (OVERWRITE)
+----
+1
+
+session @alice
+statement error Error \[permission\]: .*outside the directories users may write
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/../escape.parquet'
+
+statement error Error \[io\]:
+SELECT * FROM '$__TEST_DIR__/../escape.parquet'

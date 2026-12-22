@@ -1,0 +1,110 @@
+# spec: openspec/specs/sql-admin/spec.md — List settings
+
+control substitution on
+
+# Scenario: Empty, one string, and back to the default
+query TT
+SHOW file_write_directories
+----
+file_write_directories []
+
+statement ok
+SET GLOBAL file_write_directories = '/out'
+
+query TT
+SHOW file_write_directories
+----
+file_write_directories ['/out']
+
+statement ok
+SET GLOBAL file_write_directories = []
+
+query TT
+SHOW file_write_directories
+----
+file_write_directories []
+
+statement ok
+SET GLOBAL file_write_directories = ARRAY['/a']
+
+statement ok
+RESET GLOBAL file_write_directories
+
+query TT
+SHOW file_write_directories
+----
+file_write_directories []
+
+# Scenario: Setting a list
+statement ok
+SET GLOBAL file_read_directories = ['/data', '/exports']
+
+query TT
+SHOW file_read_directories
+----
+file_read_directories ['/data', '/exports']
+
+query ?IT
+SELECT l, len(l), l[2] FROM (SELECT current_setting('file_read_directories')::VARCHAR[] AS l)
+----
+['/data', '/exports'] 2 /exports
+
+query TT
+SELECT value, source FROM information_schema.settings WHERE name = 'file_read_directories'
+----
+['/data', '/exports'] SET GLOBAL
+
+# Scenario: Paths are made absolute
+statement ok
+SET GLOBAL file_read_directories = ['testdata', '/a/./b/../c', 'x, y']
+
+query ???
+SELECT l[1] LIKE '/%/testdata' AS a, l[2] = '/a/c' AS b, l[3] LIKE '/%/x, y' AS c FROM (SELECT current_setting('file_read_directories')::VARCHAR[] AS l)
+----
+true true true
+
+# Scenario: Values a list setting refuses
+statement ok
+RESET GLOBAL file_read_directories
+
+statement error Error \[binding\]: SET GLOBAL file_read_directories takes a list of paths.*Hint: .*\['/data', '/exports'\]
+SET GLOBAL file_read_directories = 1
+
+statement error Error \[binding\]: .*file_read_directories takes a list
+SET GLOBAL file_read_directories = [1]
+
+statement error Error \[binding\]: .*file_read_directories takes a list
+SET GLOBAL file_read_directories = [NULL]
+
+statement error Error \[binding\]: .*file_read_directories takes a list
+SET GLOBAL file_read_directories = ['/a' || 'b']
+
+statement error Error \[binding\]: .*file_read_directories takes a list
+SET GLOBAL file_read_directories = [['/a']]
+
+statement error Error \[type\]: invalid value for file_read_directories: an empty path
+SET GLOBAL file_read_directories = ['/a', '']
+
+statement error Error \[type\]: .*empty
+SET GLOBAL file_read_directories = ''
+
+statement error Error \[binding\]: .*SET GLOBAL
+SET file_read_directories = ['/a']
+
+query TT
+SHOW file_read_directories
+----
+file_read_directories []
+
+# Scenario: Lists are saved
+load $__TEST_DIR__/db
+
+statement ok
+SET GLOBAL file_read_directories = ['/data', '/it''s']
+
+restart
+
+query TT
+SELECT (current_setting('file_read_directories')::VARCHAR[])[2] AS second, source FROM information_schema.settings WHERE name = 'file_read_directories'
+----
+/it's SET GLOBAL

@@ -1,10 +1,11 @@
 //! The TOML of a config file (sql-admin spec, "Config file"; design D1 of
 //! config-file): TOML 1.0 as far as the settings need it. Read: comments,
 //! bare, quoted and dotted keys, tables, single-line basic and literal
-//! strings, integers, floats and booleans. Refused with "not supported in
-//! a config file": multi-line strings, arrays, inline tables, arrays of
-//! tables and date-time values. Since none of the forms read spans lines,
-//! the parser works line by line. It allocates in the caller's arena and
+//! strings, integers, floats, booleans and arrays of these (design D11 of
+//! file-access). Refused with "not supported in a config file":
+//! multi-line strings, inline tables, arrays of tables, arrays inside
+//! arrays and date-time values. The parser works line by line; only an
+//! array reads on into the next lines. It allocates in the caller's arena and
 //! reports the first error with its line and column.
 const std = @import("std");
 
@@ -13,6 +14,8 @@ pub const Value = union(enum) {
     integer: i64,
     float: f64,
     boolean: bool,
+    /// Values of any kind but `array`.
+    array: []const Value,
 };
 
 /// A key's value: the key's full path (table and dotted parts), its line.
@@ -48,12 +51,8 @@ pub fn parse(a: std.mem.Allocator, text: []const u8, failure: *Failure) Error![]
         p.line = line;
         return p.failAt(1, "invalid UTF-8", .{});
     }
-    var lines = std.mem.splitScalar(u8, body, '\n');
-    while (lines.next()) |raw| {
-        p.line += 1;
-        const line = if (std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
-        try p.parseLine(line);
-    }
+    p.lines = std.mem.splitScalar(u8, body, '\n');
+    while (p.nextLine()) try p.parseLine();
     return p.entries.toOwnedSlice(a);
 }
 
@@ -64,6 +63,7 @@ const Kind = enum { value, table, dotted_table, implicit_table };
 const Parser = struct {
     a: std.mem.Allocator,
     failure: *Failure,
+    lines: std.mem.SplitIterator(u8, .scalar) = undefined,
     line: u32 = 0,
     text: []const u8 = "",
     pos: usize = 0,
@@ -102,9 +102,16 @@ const Parser = struct {
         }
     }
 
-    fn parseLine(p: *Parser, line: []const u8) Error!void {
-        p.text = line;
+    /// Moves to the next line; false at the end of the text.
+    fn nextLine(p: *Parser) bool {
+        const raw = p.lines.next() orelse return false;
+        p.line += 1;
+        p.text = if (std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
         p.pos = 0;
+        return true;
+    }
+
+    fn parseLine(p: *Parser) Error!void {
         p.skipSpace();
         const c = p.peek() orelse return;
         if (c == '#') return p.comment();
@@ -120,16 +127,17 @@ const Parser = struct {
             return p.lineEnd();
         }
         const start: u32 = @intCast(p.pos + 1);
+        const key_line = p.line;
         const parts = try p.key();
         if (p.peek() != '=') return p.fail("expected \"=\" after the key", .{});
         p.pos += 1;
         p.skipSpace();
-        const v = try p.value();
         const full = try p.a.alloc([]const u8, p.table.len + parts.len);
         @memcpy(full[0..p.table.len], p.table);
         @memcpy(full[p.table.len..], parts);
         try p.defineValue(full, p.table.len, start);
-        try p.entries.append(p.a, .{ .key = full, .value = v, .line = p.line });
+        const v = try p.value();
+        try p.entries.append(p.a, .{ .key = full, .value = v, .line = key_line });
         try p.lineEnd();
     }
 
@@ -230,7 +238,7 @@ const Parser = struct {
                 if (p.startsWith("'''")) return p.unsupported("multi-line strings");
                 return .{ .string = try p.literalString() };
             },
-            '[' => return p.unsupported("arrays"),
+            '[' => return p.array(),
             '{' => return p.unsupported("inline tables"),
             else => {},
         }
@@ -245,6 +253,40 @@ const Parser = struct {
         if (std.mem.eql(u8, token, "false")) return .{ .boolean = false };
         if (isDate(token)) return p.failAt(@intCast(start + 1), "dates and times are not supported in a config file", .{});
         return number(token) orelse p.failAt(@intCast(start + 1), "invalid value \"{s}\"", .{token});
+    }
+
+    /// An array at `pos` (its `[`): values separated by commas, with
+    /// spaces, comments and line ends between them and a comma allowed
+    /// after the last.
+    fn array(p: *Parser) Error!Value {
+        p.pos += 1;
+        var items: std.ArrayList(Value) = .empty;
+        while (true) {
+            try p.arraySpace();
+            if (p.peek() == ']') break;
+            if (p.peek() == '[') return p.unsupported("arrays inside arrays");
+            try items.append(p.a, try p.value());
+            try p.arraySpace();
+            const c = p.peek() orelse return p.fail("expected a value", .{});
+            if (c == ']') break;
+            if (c != ',') return p.fail("expected \",\" or \"]\" in an array", .{});
+            p.pos += 1;
+        }
+        p.pos += 1;
+        return .{ .array = try items.toOwnedSlice(p.a) };
+    }
+
+    /// Spaces, comments and line ends inside an array, up to the next
+    /// character; fails at the end of the text.
+    fn arraySpace(p: *Parser) Error!void {
+        while (true) {
+            p.skipSpace();
+            if (p.peek()) |c| {
+                if (c != '#') return;
+                try p.comment();
+            }
+            if (!p.nextLine()) return p.fail("an array without its closing \"]\"", .{});
+        }
     }
 
     /// A basic string at `pos` (its opening quote), escapes decoded.
@@ -527,7 +569,8 @@ test "strings, numbers and booleans" {
 }
 
 test "forms a config file does not support" {
-    try expectFailure("a = 1\nb = [1, 2]", 2, "arrays are not supported in a config file");
+    try expectFailure("a = 1\nb = [1, [2]]", 2, "arrays inside arrays are not supported in a config file");
+    try expectFailure("b = [{ x = 1 }]", 1, "inline tables are not supported");
     try expectFailure("b = { x = 1 }", 1, "inline tables are not supported");
     try expectFailure("[[t]]", 1, "arrays of tables are not supported");
     try expectFailure("s = \"\"\"x\"\"\"", 1, "multi-line strings are not supported");
@@ -535,6 +578,47 @@ test "forms a config file does not support" {
     try expectFailure("d = 1979-05-27", 1, "dates and times are not supported");
     try expectFailure("d = 1979-05-27T07:32:00Z", 1, "dates and times are not supported");
     try expectFailure("t = 07:32:00", 1, "dates and times are not supported");
+}
+
+test "arrays" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var failure: Failure = .{};
+    const entries = try parse(a,
+        \\e = []
+        \\one = ["/data"]
+        \\mixed = [1, 2.5, true, 'x', "y",]
+        \\long = [ # opens
+        \\  "/a",   # first
+        \\
+        \\  '/b',
+        \\]
+        \\after = 1
+    , &failure);
+    try testing.expectEqual(5, entries.len);
+    try testing.expectEqual(0, entries[0].value.array.len);
+    try testing.expectEqualStrings("/data", entries[1].value.array[0].string);
+    const mixed = entries[2].value.array;
+    try testing.expectEqual(5, mixed.len);
+    try testing.expectEqual(1, mixed[0].integer);
+    try testing.expectEqual(2.5, mixed[1].float);
+    try testing.expect(mixed[2].boolean);
+    try testing.expectEqualStrings("x", mixed[3].string);
+    try testing.expectEqualStrings("y", mixed[4].string);
+    try testing.expectEqual(4, entries[3].line);
+    try testing.expectEqual(2, entries[3].value.array.len);
+    try testing.expectEqualStrings("/b", entries[3].value.array[1].string);
+    try testing.expectEqual(9, entries[4].line);
+}
+
+test "errors inside arrays" {
+    try expectFailure("a = [\n  \"/a\"\n", 3, "an array without its closing \"]\"");
+    try expectFailure("a = [\"/a\" \"/b\"]", 1, "expected \",\" or \"]\"");
+    try expectFailure("a = [\n1,\n,]", 3, "expected a value");
+    try expectFailure("a = [\n\"/a\", 12x]", 2, "invalid value");
+    try expectFailure("a = [1]\na = [2]", 2, "\"a\" is defined twice");
+    try expectFailure("a = [1] b", 1, "unexpected text after the value");
 }
 
 test "TOML errors name the line" {
@@ -579,7 +663,7 @@ test "the column of an error" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var failure: Failure = .{};
-    try testing.expectError(error.Syntax, parse(arena_state.allocator(), "key = [1]", &failure));
+    try testing.expectError(error.Syntax, parse(arena_state.allocator(), "key = {}", &failure));
     try testing.expectEqual(7, failure.column);
 }
 
@@ -605,6 +689,7 @@ test "fuzz: config files parse or fail with a position" {
         "n = -1_000.5e+3\nb = true\ns = \"\\u00e9\\U0001F600\"\n",
         "[a.b]\n[a]\nc = inf\n",
         "x = [1]\n",
+        "a = [\n  \"/a\", # c\n  '/b',\n]\nb = 2\n",
         "a = 1\na = 2\n",
     } });
 }

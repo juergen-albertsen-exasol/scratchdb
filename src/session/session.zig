@@ -36,6 +36,7 @@ const stream_mod = @import("stream.zig");
 const ingest_mod = @import("ingest.zig");
 const users_mod = @import("users.zig");
 const access_mod = @import("access.zig");
+const files_mod = @import("files.zig");
 const system_memory = @import("system_memory.zig");
 const build_options = @import("build_options");
 const Catalog = catalogs.Catalog;
@@ -93,10 +94,9 @@ pub const Database = struct {
     /// flight-sql-server); its `listen` text is owned. Read by the
     /// settings `flight_port` and `listen`, and `LOAD` refuses to run.
     serving: ?settings.Serving = null,
-    /// The copies `globals.temp_directory` and `file.temp_directory`
-    /// point to.
-    globals_temp_directory: ?[]u8 = null,
-    file_temp_directory: ?[]u8 = null,
+    /// The copies the paths of `globals` and `file` point to.
+    globals_owned: OwnedValues = .{},
+    file_owned: OwnedValues = .{},
     /// The bytes the temporary files of every statement hold (design D2
     /// of temp-file-cap).
     temp_bytes: std.atomic.Value(u64) = .init(0),
@@ -207,14 +207,58 @@ pub const Database = struct {
         return .{ .zones = &db.zones, .total_memory = db.defaults.total_memory, .io = db.io };
     }
 
-    /// Puts `v` into `g`, a path as a copy that `owned` keeps.
-    fn putOwned(db: *Database, g: *settings.Globals, owned: *?[]u8, s: settings.Setting, v: ?settings.Value) error{OutOfMemory}!void {
-        if (s != .temp_directory) return g.put(s, v);
+    /// The copies of path values a `Globals` points to.
+    const OwnedValues = struct {
+        temp_directory: ?[]u8 = null,
+        file_read_directories: ?[]const []const u8 = null,
+        file_write_directories: ?[]const []const u8 = null,
+
+        fn deinit(o: *OwnedValues, gpa: std.mem.Allocator) void {
+            if (o.temp_directory) |p| gpa.free(p);
+            if (o.file_read_directories) |l| freeList(gpa, l);
+            if (o.file_write_directories) |l| freeList(gpa, l);
+        }
+    };
+
+    fn dupeList(gpa: std.mem.Allocator, list: []const []const u8) error{OutOfMemory}![]const []const u8 {
+        const out = try gpa.alloc([]const u8, list.len);
+        var done: usize = 0;
+        errdefer {
+            for (out[0..done]) |x| gpa.free(x);
+            gpa.free(out);
+        }
+        for (out, list) |*o, x| {
+            o.* = try gpa.dupe(u8, x);
+            done += 1;
+        }
+        return out;
+    }
+
+    fn freeList(gpa: std.mem.Allocator, list: []const []const u8) void {
+        for (list) |x| gpa.free(x);
+        gpa.free(list);
+    }
+
+    /// Puts `v` into `g`, a path or a list of paths as a copy that
+    /// `owned` keeps.
+    fn putOwned(db: *Database, g: *settings.Globals, owned: *OwnedValues, s: settings.Setting, v: ?settings.Value) error{OutOfMemory}!void {
         const gpa = db.allocator();
-        const copy: ?[]u8 = if (v) |x| try gpa.dupe(u8, x.path) else null;
-        if (owned.*) |old| gpa.free(old);
-        owned.* = copy;
-        g.temp_directory = copy;
+        switch (s) {
+            .temp_directory => {
+                const copy: ?[]u8 = if (v) |x| try gpa.dupe(u8, x.path) else null;
+                if (owned.temp_directory) |old| gpa.free(old);
+                owned.temp_directory = copy;
+                g.temp_directory = copy;
+            },
+            .file_read_directories, .file_write_directories => {
+                const copy: ?[]const []const u8 = if (v) |x| try dupeList(gpa, x.paths) else null;
+                const slot = if (s == .file_read_directories) &owned.file_read_directories else &owned.file_write_directories;
+                if (slot.*) |old| freeList(gpa, old);
+                slot.* = copy;
+                g.put(s, if (copy) |c| .{ .paths = c } else null);
+            },
+            else => g.put(s, v),
+        }
     }
 
     /// The memory the limit leaves (design D7 of sort-spills), with the
@@ -377,7 +421,7 @@ pub const Database = struct {
             const s = settings.find(e.key_ptr.*) orelse continue;
             if (s.scope() == .bootstrap) continue;
             const v = settings.parseText(db.parsing(), s, e.value_ptr.*, &ignored) catch continue;
-            try db.putOwned(&db.globals, &db.globals_temp_directory, s, v);
+            try db.putOwned(&db.globals, &db.globals_owned, s, v);
         }
         try db.migrateAccess(d);
     }
@@ -425,8 +469,12 @@ pub const Database = struct {
         db.config_source = origin.source();
         var values = loaded.values;
         values.temp_directory = null;
+        values.file_read_directories = null;
+        values.file_write_directories = null;
         db.file = values;
-        if (loaded.values.temp_directory) |dir| try db.putOwned(&db.file, &db.file_temp_directory, .temp_directory, .{ .path = dir });
+        if (loaded.values.temp_directory) |dir| try db.putOwned(&db.file, &db.file_owned, .temp_directory, .{ .path = dir });
+        if (loaded.values.file_read_directories) |l| try db.putOwned(&db.file, &db.file_owned, .file_read_directories, .{ .paths = l });
+        if (loaded.values.file_write_directories) |l| try db.putOwned(&db.file, &db.file_owned, .file_write_directories, .{ .paths = l });
         db.applyMemoryLimit();
     }
 
@@ -484,7 +532,7 @@ pub const Database = struct {
             }
         }
         if (db.main.directory) |dir| try dir.saveSetting(db.allocator(), change.setting.name(), change.text, d);
-        try db.putOwned(&db.globals, &db.globals_temp_directory, change.setting, change.value);
+        try db.putOwned(&db.globals, &db.globals_owned, change.setting, change.value);
     }
 
     /// The absolute path of the data directory; null in memory.
@@ -522,8 +570,8 @@ pub const Database = struct {
         if (db.serving) |sv| freeServing(gpa, sv);
         if (db.config_tls_cert) |p| gpa.free(p);
         if (db.config_tls_key) |p| gpa.free(p);
-        if (db.globals_temp_directory) |p| gpa.free(p);
-        if (db.file_temp_directory) |p| gpa.free(p);
+        db.globals_owned.deinit(gpa);
+        db.file_owned.deinit(gpa);
         db.* = undefined;
     }
 
@@ -1621,7 +1669,6 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         .drop_schema => |ds| return dropSchema(db, tx, rights, ds, d),
         .show_list => |sl| return showList(s, tx, a, sl.kind, d, result, pending),
         .show_grants => |sg| return showGrants(s, tx, a, sg, d, result, pending),
-        .copy => try access_mod.requireAdmin(rights, "COPY TO", d),
         else => {},
     }
     // The tables the statement reads, held until it ends (design D2 of
@@ -2037,6 +2084,9 @@ const Held = struct {
     /// What the session's user may do, and the user (design D16, D18 of
     /// privileges-and-roles).
     rights: access_mod.Rights = .everything,
+    /// The file-access policy, built at the first file check (design
+    /// D13 of file-access).
+    files: ?files_mod.Policy = null,
     user: ?[]const u8 = null,
 
     /// The transaction's part of the catalog `name`.
@@ -2058,13 +2108,39 @@ const Held = struct {
         return access_mod.allowed(h.arena, r, part.catalog, schema, name, @bitCast(bits));
     }
 
-    /// `Env.Access.files`: only admins (design D11).
-    fn accessFiles(ctx: *anyopaque, who: plan.binder.Env.Acting) error{OutOfMemory}!bool {
+    /// `Env.Access.files` (design D12, D13 of file-access): admins, and
+    /// views of admins or of no one, reach every file; anyone else what
+    /// the policy allows.
+    fn accessFiles(ctx: *anyopaque, who: plan.binder.Env.Acting, path: []const u8, mode: plan.binder.Env.FileMode) error{OutOfMemory}!plan.binder.Env.FileVerdict {
         const h: *Held = @ptrCast(@alignCast(ctx));
-        return switch (who) {
+        const admin = switch (who) {
             .session => h.rights.admin,
             .owner => |o| if (o) |u| try access_mod.isAdmin(h.db, h.arena, u) else true,
         };
+        if (admin) return .allowed;
+        const policy = h.files orelse blk: {
+            const p = try h.filePolicy();
+            h.files = p;
+            break :blk p;
+        };
+        return switch (try policy.check(h.arena, path, if (mode == .read) .read else .write)) {
+            .allowed => .allowed,
+            .outside => .outside,
+            .protected => .protected,
+        };
+    }
+
+    /// The statement's file-access policy: the settings' directories and
+    /// the directories of the database (data directories, temporary
+    /// directory).
+    fn filePolicy(h: *Held) error{OutOfMemory}!files_mod.Policy {
+        const v = h.db.view(h.own);
+        var protected: std.ArrayList([]const u8) = .empty;
+        if (h.db.main.directory) |dir| try protected.append(h.arena, dir.path);
+        for (h.db.attached.items) |c| if (c.directory) |dir| try protected.append(h.arena, dir.path);
+        const tmp = try v.tempDirectory(h.arena);
+        if (tmp.len > 0) try protected.append(h.arena, tmp);
+        return files_mod.Policy.init(h.arena, h.db.io, v.fileReadDirectories(), v.fileWriteDirectories(), protected.items);
     }
 
     /// `introspection.Access.owner`: as recorded, or the session's user
@@ -4606,7 +4682,7 @@ test "Unknown keys, invalid values and syntax in the config file" {
     try c.expectFailure("checkpoint_threshold = -1", .type, &.{ "v.toml:1:", "checkpoint_threshold" }, null);
     try c.expectFailure("checkpoint_threshold = true", .binding, &.{ "v.toml:1:", "checkpoint_threshold" }, null);
     try c.expectFailure("checkpoint_threshold = 1.5", .binding, &.{ "v.toml:1:", "checkpoint_threshold" }, null);
-    try c.expectFailure("checkpoint_threshold = [1]", .syntax, &.{ "v.toml:1:", "not supported in a config file" }, null);
+    try c.expectFailure("checkpoint_threshold = [1]", .binding, &.{ "v.toml:1:", "checkpoint_threshold" }, null);
     try c.expectFailure("TimeZone = \"\"\"UTC\"\"\"", .syntax, &.{ "v.toml:1:", "not supported in a config file" }, null);
     try c.expectFailure("x = 1 2", .syntax, &.{"v.toml:1:"}, null);
     try c.expectFailure("TimeZone = \"UTC\"\ntimezone = \"UTC\"", .binding, &.{ "v.toml:2:", "TimeZone", "lines 1 and 2" }, null);
@@ -4618,6 +4694,39 @@ test "Unknown keys, invalid values and syntax in the config file" {
     defer db.deinit();
     try loadConfigOk(&db, file, .command_line);
     try testing.expectEqual(2048, db.file.checkpoint_threshold.?);
+}
+
+test "Arrays in the config file (sql-admin spec, Config file: Arrays)" {
+    var c = ConfigDir.init();
+    defer c.deinit();
+    const file = try c.write("c.toml", "file_read_directories = [\n  \"/data\",   # comment\n  'in',\n]\nfile_write_directories = \"/exports\"\n");
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    try loadConfigOk(&db, file, .command_line);
+    var s = db.session();
+    defer s.deinit();
+    const dir = std.fs.path.dirname(db.config_path.?).?;
+    const a = c.arena_state.allocator();
+    try expectText(&s, "SELECT current_setting('file_read_directories')", try std.fmt.allocPrint(a, "['/data', '{s}/in']", .{dir}));
+    try expectText(&s, "SELECT current_setting('file_write_directories')", "['/exports']");
+    try expectText(&s, "SELECT source FROM information_schema.settings WHERE name = 'file_read_directories'", "config file");
+    // SET GLOBAL overrides the file, RESET GLOBAL returns to it.
+    try expectOk(&s, "SET GLOBAL file_write_directories = []");
+    try expectText(&s, "SELECT current_setting('file_write_directories')", "[]");
+    try expectOk(&s, "RESET GLOBAL file_write_directories");
+    try expectText(&s, "SELECT current_setting('file_write_directories')", "['/exports']");
+}
+
+test "Arrays the config file refuses" {
+    var c = ConfigDir.init();
+    defer c.deinit();
+    try c.expectFailure("file_read_directories = [[\"/a\"]]", .syntax, &.{ "v.toml:1:", "not supported in a config file" }, null);
+    try c.expectFailure("file_read_directories = [\"/a\"\n", .syntax, &.{"v.toml:"}, null);
+    try c.expectFailure("file_read_directories = [1]", .binding, &.{ "v.toml:1:", "file_read_directories" }, null);
+    try c.expectFailure("file_read_directories = 1", .binding, &.{ "v.toml:1:", "file_read_directories" }, null);
+    try c.expectFailure("file_read_directories = [\"/a\", \"\"]", .type, &.{ "v.toml:1:", "file_read_directories", "empty" }, null);
+    try c.expectFailure("TimeZone = [\"UTC\"]", .binding, &.{ "v.toml:1:", "TimeZone" }, null);
+    try c.expectFailure("temp_directory = [\"/x\"]", .binding, &.{ "v.toml:1:", "temp_directory" }, null);
 }
 
 test "A format-1 directory is upgraded" {

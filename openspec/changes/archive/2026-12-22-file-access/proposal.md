@@ -85,8 +85,8 @@ None.
 - `src/session/access.zig`, `session.zig` (`Held`): the policy check
   (resolved directories, protected directories); `COPY TO` no longer
   calls `requireAdmin`.
-- `src/fs/`: a function that resolves a path's real form (and a missing
-  file's through its directory).
+- `src/session/files.zig` (new): the policy and the real-path helper (a
+  missing file resolved through its directory, dangling links followed).
 - Tests: `tests/slt/privileges/`, `tests/slt/sql-admin/` (settings lists,
   config file), unit tests of the TOML parser and path checks.
 - No new dependency.

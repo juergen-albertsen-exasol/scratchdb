@@ -284,7 +284,7 @@ src/fs/               # file access: positional reads of byte ranges, glob match
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
 src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, parallel regions (morsels of a source on several threads, the gate that keeps their order, partial aggregations merged in order of first appearance, sorts per thread), tasks and a parallel sort on several threads (`workers.zig`), sort (ties in input order; spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`) and the checks of keys against stored rows, the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) with blocks of a file encoded on several threads and written in order (`writes.zig`), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, streaming loads (Parquet files in `loads/` the log references), checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
-src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone, the listener list of `serve` (`listen.zig`), users with their Argon2id hashes and the credential check of sign-in (`users.zig`), roles, owners, grants and the checks of privileges (`access.zig`) (imports: all above)
+src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone, the listener list of `serve` (`listen.zig`), users with their Argon2id hashes and the credential check of sign-in (`users.zig`), roles, owners, grants and the checks of privileges (`access.zig`), the file-access policy of users who are not admins (`files.zig`) (imports: all above)
 src/wire/             # protocols of the server, our own: protobuf and the Flight and Flight SQL messages, HTTP/2 (frames, HPACK with Huffman, connections of both roles, flow control), gRPC (framing, status, trailers), flatbuffers, Arrow IPC (types, schema and batch messages, a reader) (imports: std)
 src/server/           # the Flight SQL server of `scratchdb serve`: listener, connections and call tasks, stop (`server.zig`), results as Arrow arrays (`results.zig`), tokens, sessions, held results and prepared statement handles (`sessions.zig`), parameter values from Arrow arrays (`params.zig`), the Flight SQL calls (`flight_sql.zig`, `sql_info.zig`), the metadata calls as queries over `information_schema` (`metadata.zig`), bulk ingest's Arrow fields as SQL types and its arrays checked and read (`ingest.zig`), the Flight SQL client of the CLI's `--connect` (`client.zig`), TLS: certificate and key loaded and checked, handshakes (`tls.zig`) (imports: session, types, wire, tls)
 src/cli/              # argument parsing, output formats, cli.run, client mode (`--connect`, `--password`), `serve` (options, password, signals), interactive shell, line editor (one buffer per statement, wrapped rows, reverse search, Tab completion), the history file (`history.zig`), completion candidates read from `information_schema` through the shell's runner (`complete.zig`), terminal layer (password prompt without echo) (imports: session, types, server)
@@ -1273,7 +1273,12 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    runs them. It describes every setting once (`Setting`: name, scope
    `session`/`global`/`bootstrap`, description, `parseText`, shown by
    `View.value`; names case-insensitive; `SET` takes a string literal,
-   an integer for sizes, or `DEFAULT`, `LOCAL` for `SET TIME ZONE`).
+   an integer for sizes, or `DEFAULT`, `LOCAL` for `SET TIME ZONE`; a
+   list setting (`Setting.isList`, `Value.paths`, change `file-access`)
+   a list literal of strings, which the parser made a `list_value` call,
+   or one string, shown and saved as list text (`settings.listText`,
+   read back through `types.text.splitList`)). The database keeps its
+   own copies of path values (`Database.putOwned`, `OwnedValues`).
    A session's value is `Session.settings` (its own, optionals), else
    `Database.globals` (`SET GLOBAL`), else `Database.defaults`
    (`settings.View` combines them; `Session.timeZone()`). `settings.set`
@@ -1290,7 +1295,8 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    session's settings) gives `introspection.build`. The config file
    (`session/config.zig`, change `config-file`) is read by
    `Database.loadConfig` before `openDirectory`: `types/toml.zig` parses
-   it line by line into entries (dotted key parts, value, line), each
+   it line by line into entries (dotted key parts, value, line; only an
+   array reads on into the next lines, `Parser.arraySpace`), each
    key's joined path is looked up with `settings.find`, and values go
    through `settings.parseText` as `SET`'s do, into `Database.file` (a
    `Globals`, the level between `globals` and `defaults` in
@@ -2379,6 +2385,21 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    (owners, `visible`); `Held.source` lists roles, memberships and the
    grants the rights see (`access.grants`). `SHOW GRANTS` and `SHOW
    ROLES` are queries over `information_schema`.
+
+45. File access (`privileges`, change `file-access`): the binder checks
+   every file it opens through `Env.Access.files(who, path, mode)`
+   (`Binder.checkFile`): `parquetFiles` checks a glob's fixed directory
+   (`fs.glob.parse(...).dir`) before listing and every matched file
+   after, `bindCopy` the target. `Held.accessFiles` allows admins and
+   views of admins or of no one; for anyone else it builds a
+   `files.Policy` once per statement (the directories of
+   `file_read_directories`/`file_write_directories` and the protected
+   ones, every open catalog's `Directory.path` and `temp_directory`, each
+   lexical and real) and `Policy.check` compares the path as written
+   (absolute, normalized), then its real form (`files.realOf`: a missing
+   path through its longest existing ancestor, dangling links followed),
+   by whole components. `Env.access` is null for admins and the local
+   CLI, so they are never checked.
 
 Pitfalls:
 

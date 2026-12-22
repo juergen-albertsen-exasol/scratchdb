@@ -1,0 +1,160 @@
+# spec: openspec/specs/privileges/spec.md — File access directories
+
+control substitution on
+
+statement ok
+CREATE USER alice PASSWORD 'pw'
+
+statement ok
+CREATE USER bob PASSWORD 'b'
+
+statement ok
+CREATE USER root PASSWORD 'r' ADMIN
+
+# Scenario: Nothing is open by default
+session @alice
+statement error Error \[permission\]: permission denied: "testdata/people.parquet" is outside the directories users may read.*Hint: .*file_read_directories
+SELECT count(*) FROM 'testdata/people.parquet'
+
+session @alice
+statement error Error \[permission\]: .*"testdata/people.parquet" is outside the directories users may read
+SELECT count(*) FROM read_parquet('testdata/people.parquet')
+
+session @alice
+statement error Error \[permission\]: permission denied: ".*/x.parquet" is outside the directories users may write.*Hint: .*file_write_directories
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/x.parquet'
+
+# Nothing was written: the local CLI cannot read the file either.
+statement error Error \[io\]:
+SELECT * FROM '$__TEST_DIR__/x.parquet'
+
+# Scenario: Admins and the local CLI are not restricted
+query I
+SELECT count(*) AS n FROM 'testdata/people.parquet'
+----
+3
+
+session @root
+query I
+SELECT count(*) AS n FROM 'testdata/people.parquet'
+----
+3
+
+session @root
+query I
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/r.csv'
+----
+1
+
+# Scenario: A view of an admin over a file
+statement ok
+GRANT CREATE ON SCHEMA public TO alice
+
+session @root
+statement ok
+CREATE VIEW people AS SELECT * FROM 'testdata/people.parquet'
+
+session @root
+statement ok
+GRANT SELECT ON people TO alice
+
+session @alice
+query I
+SELECT count(*) AS n FROM people
+----
+3
+
+session @alice
+statement error Error \[permission\]: .*outside the directories users may read
+CREATE VIEW mine AS SELECT * FROM 'testdata/people.parquet'
+
+# Scenario: An open directory
+statement ok
+SET GLOBAL file_read_directories = ['testdata']
+
+session @alice
+query I
+SELECT count(*) AS n FROM 'testdata/people.parquet'
+----
+3
+
+session @alice
+query I
+SELECT count(*) AS n FROM read_parquet('testdata/people.parquet')
+----
+3
+
+# Scenario: A view of a user follows the settings
+session @alice
+statement ok
+CREATE VIEW mine AS SELECT * FROM 'testdata/people.parquet'
+
+session @alice
+statement ok
+GRANT SELECT ON mine TO bob
+
+session @bob
+query I
+SELECT count(*) AS n FROM mine
+----
+3
+
+statement ok
+RESET GLOBAL file_read_directories
+
+session @bob
+statement error Error \[permission\]: view "mine": .*outside the directories users may read
+SELECT count(*) AS n FROM mine
+
+# Scenario: A directory contains its subdirectories, not its parent
+statement ok
+SET GLOBAL file_read_directories = ['testdata/writers']
+
+session @alice
+query ?
+SELECT count(*) > 0 AS some FROM 'testdata/writers/duckdb_snappy.parquet'
+----
+true
+
+session @alice
+statement error Error \[permission\]: .*outside the directories users may read
+SELECT count(*) FROM 'testdata/people.parquet'
+
+# Scenario: Reading and writing are separate
+statement ok
+SET GLOBAL file_read_directories = ['testdata']
+
+statement ok
+SET GLOBAL file_write_directories = ['$__TEST_DIR__']
+
+session @alice
+statement error Error \[permission\]: .*outside the directories users may write
+COPY (SELECT 1 AS a) TO 'testdata/a.parquet'
+
+statement error Error \[io\]:
+SELECT * FROM 'testdata/a.parquet'
+
+session @alice
+query I
+COPY (SELECT 1 AS a) TO '$__TEST_DIR__/b.parquet'
+----
+1
+
+session @alice
+statement error Error \[permission\]: .*outside the directories users may read
+SELECT count(*) FROM '$__TEST_DIR__/b.parquet'
+
+# Scenario: ATTACH and LOAD stay admin-only
+statement ok
+SET GLOBAL file_read_directories = ['$__TEST_DIR__']
+
+statement ok
+SET GLOBAL file_write_directories = ['$__TEST_DIR__']
+
+session @alice
+statement error Error \[permission\]: .*needs an admin
+ATTACH '$__TEST_DIR__/db' AS x
+
+session @alice
+statement error Error \[permission\]: .*needs an admin
+LOAD '$__TEST_DIR__/x.sdbx'

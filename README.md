@@ -960,9 +960,24 @@ Privileges are `SELECT`, `INSERT`, `UPDATE` and `DELETE` on tables,
 a view exposes only what it selects. A refused statement fails with
 `Error [permission]:` (gRPC `PERMISSION_DENIED`), and
 `information_schema` lists only what the user may use. User and role
-management, `SET GLOBAL`, `LOAD`, `ATTACH`, `DETACH`, `CHECKPOINT`,
-`COPY ... TO` and reading files need an admin. Grants take effect at
-once, also inside a transaction, and last as long as their object.
+management, `SET GLOBAL`, `LOAD`, `ATTACH`, `DETACH` and `CHECKPOINT`
+need an admin. Grants take effect at once, also inside a transaction,
+and last as long as their object.
+
+**File access.** Users who are not admins read files (`FROM '<file>'`,
+`read_parquet`) and write them (`COPY ... TO`) only in the directories an
+admin opens; none are open by default:
+
+```sql
+SET GLOBAL file_read_directories = ['/data/lake', '/data/shared'];
+SET GLOBAL file_write_directories = ['/data/exports'];
+```
+
+or in the config file, `file_read_directories = ["/data/lake"]`. Paths
+are compared after resolving `..` and symbolic links, so a link inside an
+open directory cannot lead out of it, and the files of the database
+itself (data directories, temporary files) stay closed. Admins reach
+every file, and a view of an admin over a file can be granted to anyone.
 
 The CLI connects to a running server with `--connect` and the address
 `serve` printed (`host:port` alone works too; the port defaults to
