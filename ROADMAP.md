@@ -176,7 +176,7 @@ from this file on 2026-12-22). Steps 27 to 32 became the first six.
 | [SQL dialect, later](roadmap/sql-dialect.md) | `PIVOT`, `SEARCH`/`CYCLE`, correlated recursive CTEs, `regexp_matches`, date patterns, step 1.1's small choices (step 24 reviews them) | — | — |
 | [Flight SQL request streaming](roadmap/flight-sql-streaming.md) | `DoPut` bodies read batch by batch | — | — |
 | [Encryption at rest](roadmap/encryption-at-rest.md) | Encrypted table files and Parquet exports | — | object storage (`CREATE SECRET`) or extensions, by option |
-| [Network rules](roadmap/network-rules.md) | Who may sign in from where, through SQL; listeners stay bootstrap (decided 2026-12-22) | — | — |
+| [Network rules](roadmap/network-rules.md) | Who may sign in from where, through SQL, and reloading the TLS certificate without a restart; listeners stay bootstrap; nothing of it before step 26 (both decided 2026-12-22) | — | — |
 
 ## Open questions
 

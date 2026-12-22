@@ -22,6 +22,11 @@ listeners themselves stay process bootstrap (see "Decided").
 
 ## Decided
 
+- Not before the first viable state (decided 2026-12-22): neither network
+  rules nor reloading the TLS certificate join the numbered roadmap up to
+  step 26. Until this topic is taken in, a server's certificate is replaced
+  by restarting `serve`, and a firewall limits which addresses reach it (as
+  `README.md` advises).
 - Listeners stay bootstrap; network rules come through SQL (decided
   2026-12-22). Where `serve` listens (`--listen`, `SCRATCHDB_LISTEN`,
   `listen` in the config file) and its TLS options (`--tls-cert`,
