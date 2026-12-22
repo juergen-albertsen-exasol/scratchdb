@@ -35,6 +35,7 @@ const introspection = @import("introspection.zig");
 const stream_mod = @import("stream.zig");
 const ingest_mod = @import("ingest.zig");
 const users_mod = @import("users.zig");
+const access_mod = @import("access.zig");
 const system_memory = @import("system_memory.zig");
 const build_options = @import("build_options");
 const Catalog = catalogs.Catalog;
@@ -378,6 +379,30 @@ pub const Database = struct {
             const v = settings.parseText(db.parsing(), s, e.value_ptr.*, &ignored) catch continue;
             try db.putOwned(&db.globals, &db.globals_temp_directory, s, v);
         }
+        try db.migrateAccess(d);
+    }
+
+    /// The users of a data directory written before privileges become
+    /// admins (design D7 of privileges-and-roles): once, when users exist
+    /// and the access store has no `format`.
+    fn migrateAccess(db: *Database, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+        const dir = db.main.directory orelse return;
+        if (dir.access.map.contains("format") or dir.users.map.count() == 0) return;
+        var arena = std.heap.ArenaAllocator.init(db.allocator());
+        defer arena.deinit();
+        const a = arena.allocator();
+        var pairs: std.ArrayList(storage.directory.AccessPair) = .empty;
+        try pairs.append(a, .{ .key = "format", .value = "1" });
+        for (dir.users.map.keys()) |u| try pairs.append(a, .{ .key = try access_mod.key(a, "admin", &.{u}), .value = "" });
+        try dir.saveAccess(db.allocator(), pairs.items, d);
+    }
+
+    /// Marks the main access store as written by this version (design
+    /// D7), before the first user is stored, so that opening it again
+    /// does not take its users for those of an older version.
+    pub fn markAccess(db: *Database, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+        if (access_mod.mainStore(db).map.contains("format")) return;
+        try access_mod.save(db, &db.main, &.{.{ .key = "format", .value = "1" }}, d);
     }
 
     /// Reads the config file `path` (design D3 and D6 of config-file):
@@ -572,7 +597,12 @@ pub const Database = struct {
             error.Failed => return d.fail(.internal, "cannot hash the password", .{}),
         };
         defer gpa.free(phc);
+        try db.markAccess(d);
         try db.saveUser(users_mod.admin, phc, d);
+        // An admin (design D7 of privileges-and-roles).
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        try access_mod.save(db, &db.main, &.{.{ .key = try access_mod.key(arena.allocator(), "admin", &.{users_mod.admin}), .value = "" }}, d);
     }
 
     /// `CHECKPOINT [name]` (design D6 of checkpoints, D8 of attach):
@@ -728,19 +758,30 @@ pub const Database = struct {
     /// its changes are written to the log first; then its snapshot becomes
     /// the catalog's current one. Under the lock; the caller frees `tx`
     /// afterwards.
-    fn commit(db: *Database, tx: *Transaction, zone: Zone, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    fn commit(db: *Database, tx: *Transaction, user: ?[]const u8, zone: Zone, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
         const gpa = db.allocator();
         const p = tx.changedPart() orelse return;
         const cat = p.catalog;
         if (cat.detached) return d.failHint(.conflict, "catalog \"{s}\" was detached", .{cat.name}, "ATTACH it again and retry the transaction", .{});
         const current = try cat.snapshot(gpa);
         var c = try tx.commit(p, current, zone, d) orelse return;
+        // Owners of new objects, entries of dropped ones (design D15 of
+        // privileges-and-roles), in the commit's own record.
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const pairs = access_mod.commitPairs(arena.allocator(), cat, current, c.next, user) catch |err| {
+            c.undo();
+            return err;
+        };
         if (cat.directory) |dir| {
-            dir.commit(gpa, current, c.next, d) catch |err| {
+            dir.commit(gpa, current, c.next, pairs, d) catch |err| {
                 c.undo();
                 return err;
             };
-        }
+        } else access_mod.apply(gpa, &cat.memory_access, pairs) catch |err| {
+            c.undo();
+            return err;
+        };
         const next = c.finish();
         current.release(gpa);
         cat.current = next;
@@ -871,6 +912,10 @@ pub const Session = struct {
     /// The user the session signed in as (owned; design D7 of
     /// users-and-sign-in); null for the local CLI.
     user: ?[]u8 = null,
+    /// Set while Flight SQL's metadata binds an object only for its
+    /// schema, never run: no privilege checks (design D18 of
+    /// privileges-and-roles).
+    unchecked: bool = false,
 
     /// The zone the session uses: its own, else the database's.
     pub fn timeZone(s: *const Session) Zone {
@@ -1369,6 +1414,18 @@ fn runParsed(s: *Session, a: std.mem.Allocator, text: []const u8, statement: sql
     const db = s.db;
     const gpa = db.allocator();
     const io = db.io;
+    // What the session's user may do (design D6, D17 of
+    // privileges-and-roles).
+    const rights = try access_mod.rightsOf(db, a, s.user);
+    switch (statement) {
+        .load => try access_mod.requireAdmin(rights, "LOAD", d),
+        .checkpoint => try access_mod.requireAdmin(rights, "CHECKPOINT", d),
+        .attach => try access_mod.requireAdmin(rights, "ATTACH", d),
+        .detach => try access_mod.requireAdmin(rights, "DETACH", d),
+        .set => |set| if (set.global) try access_mod.requireAdmin(rights, "SET GLOBAL", d),
+        .reset => |r| if (r.global) try access_mod.requireAdmin(rights, "RESET GLOBAL", d),
+        else => {},
+    }
     switch (statement) {
         // The session's, not the catalog's (design D4 of
         // statement-parameters).
@@ -1386,9 +1443,14 @@ fn runParsed(s: *Session, a: std.mem.Allocator, text: []const u8, statement: sql
         .checkpoint => |c| return db.checkpoint(c, d),
         // Outside transactions, durable at once (design D3 of
         // users-and-sign-in).
-        .create_user => |cu| return users_mod.create(db, cu, d),
-        .alter_user => |au| return users_mod.alter(db, au, d),
-        .drop_user => |du| return users_mod.drop(db, du, s.user, d),
+        .create_user => |cu| return users_mod.create(db, rights, cu, d),
+        .alter_user => |au| return users_mod.alter(db, rights, au, d),
+        .drop_user => |du| return users_mod.drop(db, rights, du, s.user, d),
+        // Outside transactions too, seeing the committed catalogs (design
+        // D12 of privileges-and-roles).
+        .create_role => |cr| return access_mod.createRole(db, a, rights, cr, d),
+        .drop_role => |dr| return access_mod.dropRole(db, a, rights, dr, d),
+        .grant => |g| return grantStatement(db, a, rights, g, d),
         .attach => |at| return db.attach(at, d),
         .detach => |dt| return db.detach(dt, d),
         // With the limit lifted, so that raising it works with no memory
@@ -1424,7 +1486,7 @@ fn runParsed(s: *Session, a: std.mem.Allocator, text: []const u8, statement: sql
         if (own) q.own = tx;
         return;
     };
-    if (own) try db.commit(tx, s.timeZone(), d);
+    if (own) try db.commit(tx, s.user, s.timeZone(), d);
 }
 
 /// A bulk ingest as one statement (design D4 of bulk-ingest): its own
@@ -1446,7 +1508,7 @@ fn runIngest(s: *Session, a: std.mem.Allocator, req: *const ingest_mod.Request, 
         return err;
     };
     tx.forget(mark);
-    if (own) try db.commit(tx, s.timeZone(), d);
+    if (own) try db.commit(tx, s.user, s.timeZone(), d);
 }
 
 fn ingestInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, req: *const ingest_mod.Request, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
@@ -1533,7 +1595,7 @@ fn transactionStatement(s: *Session, t: sql.ast.Transaction, d: *types.Diagnosti
                 tx.rollback();
                 s.transaction = null;
             }
-            if (t.kind == .commit) try db.commit(tx, s.timeZone(), d);
+            if (t.kind == .commit) try db.commit(tx, s.user, s.timeZone(), d);
         },
         .unsupported => {
             if (std.mem.eql(u8, t.what, "transaction options")) {
@@ -1549,19 +1611,22 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
     const db = s.db;
     const gpa = db.allocator();
     const io = db.io;
+    const rights = try access_mod.rightsOf(db, a, s.user);
     switch (statement) {
         // Run against the catalog without binding (design D6 of
         // schemas-and-views).
-        .drop_table => |dt| return dropObject(db, tx, dt.name, dt.if_exists, .table, d),
-        .drop_view => |dv| return dropObject(db, tx, dv.name, dv.if_exists, .view, d),
-        .create_schema => |cs| return createSchema(db, tx, cs, d),
-        .drop_schema => |ds| return dropSchema(db, tx, ds, d),
+        .drop_table => |dt| return dropObject(db, tx, rights, dt.name, dt.if_exists, .table, d),
+        .drop_view => |dv| return dropObject(db, tx, rights, dv.name, dv.if_exists, .view, d),
+        .create_schema => |cs| return createSchema(db, tx, rights, cs, d),
+        .drop_schema => |ds| return dropSchema(db, tx, rights, ds, d),
         .show_list => |sl| return showList(s, tx, a, sl.kind, d, result, pending),
+        .show_grants => |sg| return showGrants(s, tx, a, sg, d, result, pending),
+        .copy => try access_mod.requireAdmin(rights, "COPY TO", d),
         else => {},
     }
     // The tables the statement reads, held until it ends (design D2 of
     // in-memory-tables), also after a failure.
-    var held: Held = .{ .gpa = gpa, .db = db, .tx = tx, .arena = a, .own = &s.settings, .prepared = s.prepared.items, .stream = s.ingest_stream };
+    var held: Held = .{ .gpa = gpa, .db = db, .tx = tx, .arena = a, .own = &s.settings, .prepared = s.prepared.items, .stream = s.ingest_stream, .rights = rights, .user = s.user };
     defer if (!(pending != null and pending.?.bound)) held.release();
     // The transaction's start and the session's zone (design D5 of
     // time-zones, D7 of transactions): one instant and one zone for every
@@ -1580,12 +1645,15 @@ fn runInTransaction(s: *Session, tx: *Transaction, a: std.mem.Allocator, text: [
         .version = build_options.version,
         .memory = .{ .ctx = db, .read = Database.readMemory, .cache = Database.cacheRows, .cache_stats = Database.cacheStats },
         .parameters = params,
+        // Checked only for a signed-in user who is no admin (design D16 of
+        // privileges-and-roles).
+        .access = if (rights.admin or s.unchecked) null else .{ .ctx = &held, .allowed = Held.accessAllowed, .files = Held.accessFiles },
     };
     held.env = &env;
     const exec_env: exec.pipeline.Env = .{ .io = io, .time_zone = s.timeZone(), .zones = &db.zones, .brotli = &db.brotli, .spill = try spillOf(db, a, &s.settings), .cache = db.cacheFor(), .threads = db.view(&s.settings).threads(), .morsel_rows = db.morsel_rows, .gauge = db.gauge() };
     switch (statement) {
-        .create_table => |ct| return createTable(db, tx, a, env, exec_env, text, ct, d, result),
-        .create_view => |cv| return createView(db, tx, a, env, text, cv, d),
+        .create_table => |ct| return createTable(db, tx, rights, a, env, exec_env, text, ct, d, result),
+        .create_view => |cv| return createView(db, tx, rights, a, env, text, cv, d),
         .insert => |ins| {
             const ip = try plan.binder.bindInsert(a, env, text, ins, d);
             const part = tx.partNamed(ip.table.catalog) orelse return d.fail(.internal, "catalog \"{s}\" vanished", .{ip.table.catalog});
@@ -1652,6 +1720,22 @@ fn showList(s: *Session, tx: *Transaction, a: std.mem.Allocator, kind: sql.ast.S
     return runInTransaction(s, tx, a, query_text, statement, null, d, result, pending);
 }
 
+/// `SHOW GRANTS [FOR name]` (design D13 of privileges-and-roles): a query
+/// over `information_schema.grants`.
+fn showGrants(s: *Session, tx: *Transaction, a: std.mem.Allocator, sg: sql.ast.ShowGrants, d: *types.Diagnostic, result: *Result, pending: ?*Query) error{ Sql, OutOfMemory }!void {
+    const filter = if (sg.name) |n| blk: {
+        const escaped = try std.mem.replaceOwned(u8, a, n.value, "'", "''");
+        break :blk try std.fmt.allocPrint(a, " WHERE lower(grantee) = lower('{s}')", .{escaped});
+    } else "";
+    const query_text = try std.fmt.allocPrint(a, "SELECT * FROM information_schema.grants{s} ORDER BY ALL", .{filter});
+    var failure: sql.parser.Failure = .{};
+    const statement = sql.parser.parse(a, query_text, &failure) catch |err| switch (err) {
+        error.SyntaxError => return d.fail(.internal, "SHOW GRANTS: {s}", .{failure.message}),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return runInTransaction(s, tx, a, query_text, statement, null, d, result, pending);
+}
+
 /// The query a `SHOW` list runs.
 fn showListQuery(kind: sql.ast.ShowList.Kind) []const u8 {
     return switch (kind) {
@@ -1660,6 +1744,7 @@ fn showListQuery(kind: sql.ast.ShowList.Kind) []const u8 {
         .databases => "SELECT catalog_name AS database_name, data_dir FROM information_schema.catalogs",
         .all => "SELECT name, value, source FROM information_schema.settings ORDER BY lower(name)",
         .users => "SELECT user_name FROM information_schema.users ORDER BY lower(user_name), user_name",
+        .roles => "SELECT role_name FROM information_schema.roles ORDER BY lower(role_name), role_name",
     };
 }
 
@@ -1949,6 +2034,61 @@ const Held = struct {
     /// An ingest's stream, found by its unqualified name (design D4 of
     /// bulk-ingest); owned by the ingest.
     stream: ?IngestStream = null,
+    /// What the session's user may do, and the user (design D16, D18 of
+    /// privileges-and-roles).
+    rights: access_mod.Rights = .everything,
+    user: ?[]const u8 = null,
+
+    /// The transaction's part of the catalog `name`.
+    fn partOf(h: *Held, name: []const u8) ?*Part {
+        return h.tx.partNamed(name);
+    }
+
+    /// `Env.Access.allowed`: the session's rights, or a view owner's.
+    fn accessAllowed(ctx: *anyopaque, who: plan.binder.Env.Acting, catalog_name: []const u8, schema: []const u8, name: []const u8, need: plan.binder.Env.Need) error{OutOfMemory}!bool {
+        const h: *Held = @ptrCast(@alignCast(ctx));
+        const r = switch (who) {
+            .session => h.rights,
+            .owner => |o| if (o) |u| try access_mod.rightsOf(h.db, h.arena, u) else return true,
+        };
+        if (r.admin) return true;
+        const part = h.partOf(catalog_name) orelse return false;
+        if (access_mod.createdSince(part.base, schema, name)) return true;
+        const bits: u8 = @bitCast(need);
+        return access_mod.allowed(h.arena, r, part.catalog, schema, name, @bitCast(bits));
+    }
+
+    /// `Env.Access.files`: only admins (design D11).
+    fn accessFiles(ctx: *anyopaque, who: plan.binder.Env.Acting) error{OutOfMemory}!bool {
+        const h: *Held = @ptrCast(@alignCast(ctx));
+        return switch (who) {
+            .session => h.rights.admin,
+            .owner => |o| if (o) |u| try access_mod.isAdmin(h.db, h.arena, u) else true,
+        };
+    }
+
+    /// `introspection.Access.owner`: as recorded, or the session's user
+    /// for what its transaction created.
+    fn ownerOf(ctx: *anyopaque, catalog_name: []const u8, schema: []const u8, name: ?[]const u8) error{OutOfMemory}!?[]const u8 {
+        const h: *Held = @ptrCast(@alignCast(ctx));
+        const part = h.partOf(catalog_name) orelse return null;
+        if (access_mod.createdSince(part.base, schema, name)) return h.user;
+        return access_mod.ownerOf(h.arena, part.catalog, schema, name);
+    }
+
+    /// `introspection.Access.visible` (design D18).
+    fn visible(ctx: *anyopaque, catalog_name: []const u8, schema: *const catalog.Schema, name: ?[]const u8) error{OutOfMemory}!bool {
+        const h: *Held = @ptrCast(@alignCast(ctx));
+        if (h.rights.admin) return true;
+        const part = h.partOf(catalog_name) orelse return false;
+        if (access_mod.createdSince(part.base, schema.name, name)) return true;
+        if (try access_mod.visible(h.arena, h.rights, part.catalog, schema.name, name)) return true;
+        if (name != null) return false;
+        for (schema.entries) |e| {
+            if (try access_mod.visible(h.arena, h.rights, part.catalog, schema.name, e.name())) return true;
+        }
+        return false;
+    }
 
     /// An `information_schema` table of the catalog of `part`, built on
     /// first use; `missing` for an unknown name.
@@ -1997,7 +2137,32 @@ const Held = struct {
         }
         const prepared = try h.arena.alloc(introspection.PreparedStatement, h.prepared.len);
         for (prepared, h.prepared) |*o, p| o.* = .{ .name = p.name, .statement = p.text, .types = p.types };
-        return .{ .catalogs = list.items, .functions = &h.db.extensions.registry, .settings = h.db.view(h.own), .prepared = prepared, .users = try users_mod.sortedNames(h.arena, h.db.users()), .ctx = h, .view_columns = viewColumns };
+        const names = try users_mod.sortedNames(h.arena, h.db.users());
+        const user_rows = try h.arena.alloc(introspection.User, names.len);
+        for (user_rows, names) |*o, n| o.* = .{ .name = n, .admin = try access_mod.isAdmin(h.db, h.arena, n) };
+        const member_list = try access_mod.members(h.db, h.arena);
+        const member_rows = try h.arena.alloc(introspection.Member, member_list.len);
+        for (member_rows, member_list) |*o, m| o.* = .{ .role = m.role, .member = m.member, .is_user = m.is_user };
+        var grant_list: std.ArrayList(access_mod.Grant) = .empty;
+        for (list.items) |c| {
+            const part = h.partOf(c.name) orelse continue;
+            try access_mod.grants(h.db, h.arena, h.rights, part.catalog, c.name, c.snapshot, &grant_list);
+        }
+        const grant_rows = try h.arena.alloc(introspection.Grant, grant_list.items.len);
+        for (grant_rows, grant_list.items) |*o, g| o.* = .{ .grantee = g.grantee, .catalog = g.catalog, .schema = g.schema, .name = g.name, .view = g.view, .privilege = g.privilege, .owner = g.owner };
+        return .{
+            .catalogs = list.items,
+            .functions = &h.db.extensions.registry,
+            .settings = h.db.view(h.own),
+            .prepared = prepared,
+            .users = user_rows,
+            .roles = try access_mod.roleNames(h.db, h.arena),
+            .members = member_rows,
+            .grants = grant_rows,
+            .access = .{ .ctx = h, .owner = ownerOf, .visible = visible },
+            .ctx = h,
+            .view_columns = viewColumns,
+        };
     }
 
     /// A view's columns, by binding `SELECT * FROM` it; null when it does
@@ -2051,12 +2216,18 @@ const Held = struct {
             .view => |v| {
                 const columns = try h.arena.alloc([]const u8, v.columns.len);
                 for (columns, v.columns) |*o, c| o.* = try h.arena.dupe(u8, c);
+                // Read with its owner's privileges (design D10 of
+                // privileges-and-roles).
+                const owner = if (access_mod.createdSince(target.part.base, schema.name, v.name))
+                    h.user
+                else if (try access_mod.ownerOf(h.arena, target.part.catalog, schema.name, v.name)) |o| try h.arena.dupe(u8, o) else null;
                 return .{ .view = .{
                     .catalog = catalog_name,
                     .schema = try h.arena.dupe(u8, schema.name),
                     .name = try h.arena.dupe(u8, v.name),
                     .text = try h.arena.dupe(u8, v.text),
                     .columns = columns,
+                    .owner = owner,
                 } };
             },
         }
@@ -2336,16 +2507,18 @@ fn alreadyExists(a: std.mem.Allocator, schema: *const catalog.Schema, entry: cat
 
 /// `CREATE TABLE` (design D4, D7, D9 of in-memory-tables; D6 of
 /// schemas-and-views), into `tx`'s snapshot.
-fn createTable(db: *Database, tx: *Transaction, a: std.mem.Allocator, env: plan.binder.Env, exec_env: exec.pipeline.Env, text: []const u8, ct: sql.ast.CreateTable, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
+fn createTable(db: *Database, tx: *Transaction, rights: access_mod.Rights, a: std.mem.Allocator, env: plan.binder.Env, exec_env: exec.pipeline.Env, text: []const u8, ct: sql.ast.CreateTable, d: *types.Diagnostic, result: *Result) error{ Sql, OutOfMemory }!void {
     const gpa = tx.gpa;
     const target = try targetOf(db, tx, ct.name, d);
     const part = target.part;
     const schema = target.schema;
+    try mayCreate(a, rights, target, d);
     if (schema.find(ct.name.name.value)) |existing| {
         // IF NOT EXISTS: nothing runs.
         if (ct.if_not_exists) return if (ct.query != null) countResult(result, 0);
         if (!ct.or_replace) return alreadyExists(a, schema, existing, d);
         if (existing == .view) return wrongKind(a, schema, existing, "CREATE OR REPLACE TABLE", d);
+        try mustOwn(a, rights, target, existing, d);
     }
     try tx.writable(part, d);
     const schema_id = schema.id;
@@ -2372,15 +2545,17 @@ fn createTable(db: *Database, tx: *Transaction, a: std.mem.Allocator, env: plan.
 /// `CREATE VIEW` (design D5 of schemas-and-views): the existence checks,
 /// then the query bound once for its errors and column names, then the
 /// text stored.
-fn createView(db: *Database, tx: *Transaction, a: std.mem.Allocator, env: plan.binder.Env, text: []const u8, cv: sql.ast.CreateView, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+fn createView(db: *Database, tx: *Transaction, rights: access_mod.Rights, a: std.mem.Allocator, env: plan.binder.Env, text: []const u8, cv: sql.ast.CreateView, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
     const gpa = tx.gpa;
     const target = try targetOf(db, tx, cv.name, d);
     const part = target.part;
     const schema = target.schema;
+    try mayCreate(a, rights, target, d);
     if (schema.find(cv.name.name.value)) |existing| {
         if (cv.if_not_exists) return;
         if (!cv.or_replace) return alreadyExists(a, schema, existing, d);
         if (existing == .table) return wrongKind(a, schema, existing, "CREATE OR REPLACE VIEW", d);
+        try mustOwn(a, rights, target, existing, d);
     }
     try tx.writable(part, d);
     const def = try plan.binder.bindCreateView(a, env, text, cv, part.catalog.name, schema.name, d);
@@ -2392,7 +2567,7 @@ fn createView(db: *Database, tx: *Transaction, a: std.mem.Allocator, env: plan.b
 /// `DROP TABLE` and `DROP VIEW` (design D6 of schemas-and-views): `IF
 /// EXISTS` skips only names (and schemas) that do not exist, never the
 /// other kind.
-fn dropObject(db: *Database, tx: *Transaction, name: sql.ast.QualifiedName, if_exists: bool, kind: std.meta.Tag(catalog.Entry), d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+fn dropObject(db: *Database, tx: *Transaction, rights: access_mod.Rights, name: sql.ast.QualifiedName, if_exists: bool, kind: std.meta.Tag(catalog.Entry), d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
     const word = if (kind == .table) "table" else "view";
     const target = targetOf(db, tx, name, d) catch |err| {
         if (err == error.Sql and if_exists and d.category == .binding) return;
@@ -2404,15 +2579,20 @@ fn dropObject(db: *Database, tx: *Transaction, name: sql.ast.QualifiedName, if_e
         return d.fail(.binding, "{s} \"{s}\" does not exist", .{ word, try displayName(d.arena, schema, name.name.value) });
     };
     if (entry != kind) return wrongKind(d.arena, schema, entry, if (kind == .table) "DROP TABLE" else "DROP VIEW", d);
+    try mustOwn(d.arena, rights, target, entry, d);
     try tx.writable(target.part, d);
     tx.setWork(target.part, try target.part.work.withEntry(tx.gpa, schema.id, entry.name(), null));
 }
 
 /// `CREATE SCHEMA` (design D6 of schemas-and-views).
-fn createSchema(db: *Database, tx: *Transaction, cs: sql.ast.CreateSchema, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+fn createSchema(db: *Database, tx: *Transaction, rights: access_mod.Rights, cs: sql.ast.CreateSchema, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
     const catalog_name = if (cs.catalog) |c| c.value else catalog.catalog_name;
     if (introspection.isSchema(cs.name.value)) return reserved(d);
     const part = try catalogPart(db, tx, catalog_name) orelse return noCatalog(d, catalog_name);
+    // CREATE on the catalog (design D1 of privileges-and-roles).
+    if (!try access_mod.allowed(d.arena, rights, part.catalog, null, null, .{ .create = true })) {
+        return d.failHint(.permission, "permission denied for catalog \"{s}\"", .{part.catalog.name}, "CREATE SCHEMA needs CREATE on the catalog", .{});
+    }
     if (part.work.schema(cs.name.value)) |existing| {
         if (cs.if_not_exists) return;
         return d.fail(.binding, "schema \"{s}\" already exists", .{existing.name});
@@ -2426,7 +2606,7 @@ fn createSchema(db: *Database, tx: *Transaction, cs: sql.ast.CreateSchema, d: *t
 
 /// `DROP SCHEMA` (design D6 of schemas-and-views): never `public`; a
 /// schema with tables or views only with `CASCADE`.
-fn dropSchema(db: *Database, tx: *Transaction, ds: sql.ast.DropSchema, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+fn dropSchema(db: *Database, tx: *Transaction, rights: access_mod.Rights, ds: sql.ast.DropSchema, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
     const catalog_name = if (ds.catalog) |c| c.value else catalog.catalog_name;
     if (introspection.isSchema(ds.name.value)) return reserved(d);
     const part = try catalogPart(db, tx, catalog_name) orelse {
@@ -2440,11 +2620,103 @@ fn dropSchema(db: *Database, tx: *Transaction, ds: sql.ast.DropSchema, d: *types
         if (ds.if_exists) return;
         return d.fail(.binding, "schema \"{s}\" does not exist", .{ds.name.value});
     };
+    try mustOwnSchema(d.arena, rights, part, schema, d);
     if (!ds.cascade and !schema.empty()) {
         return d.failHint(.binding, "schema \"{s}\" is not empty", .{schema.name}, "DROP SCHEMA {s} CASCADE drops its tables and views too", .{schema.name});
     }
     try tx.writable(part, d);
     tx.setWork(part, try part.work.with(tx.gpa, schema.id, null));
+}
+
+/// Fails with `permission` unless `rights` may create in the target's
+/// schema: CREATE on it or its catalog, its owner, or a schema the
+/// transaction created (design D1, D3 of privileges-and-roles).
+fn mayCreate(a: std.mem.Allocator, rights: access_mod.Rights, target: Target, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    if (rights.admin or access_mod.createdSince(target.part.base, target.schema.name, null)) return;
+    if (try access_mod.allowed(a, rights, target.part.catalog, target.schema.name, null, .{ .create = true })) return;
+    return d.failHint(.permission, "permission denied for schema \"{s}\"", .{target.schema.name}, "creating a table or view needs CREATE on its schema", .{});
+}
+
+/// Fails with `permission` unless `rights` owns `entry` of the target's
+/// schema (or the schema), or the transaction created it (design D3).
+fn mustOwn(a: std.mem.Allocator, rights: access_mod.Rights, target: Target, entry: catalog.Entry, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    if (rights.admin or access_mod.createdSince(target.part.base, target.schema.name, entry.name())) return;
+    if (try access_mod.owns(a, rights, target.part.catalog, target.schema.name, entry.name())) return;
+    return d.fail(.permission, "must be the owner of {s} \"{s}\"", .{ entry.kind(), try displayName(a, target.schema, entry.name()) });
+}
+
+fn mustOwnSchema(a: std.mem.Allocator, rights: access_mod.Rights, part: *Part, schema: *const catalog.Schema, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    if (rights.admin or access_mod.createdSince(part.base, schema.name, null)) return;
+    if (try access_mod.owns(a, rights, part.catalog, schema.name, null)) return;
+    return d.fail(.permission, "must be the owner of schema \"{s}\"", .{schema.name});
+}
+
+/// `GRANT` and `REVOKE` (design D4, D12 of privileges-and-roles): of
+/// roles, or of privileges on objects as committed, each object's grants
+/// kept in its catalog.
+fn grantStatement(db: *Database, a: std.mem.Allocator, rights: access_mod.Rights, g: sql.ast.Grant, d: *types.Diagnostic) error{ Sql, OutOfMemory }!void {
+    if (g.roles.len > 0) return access_mod.grantRoles(db, a, rights, g, d);
+    const verb = if (g.revoke) "REVOKE" else "GRANT";
+    for (g.grantees) |m| _ = try access_mod.grantee(db, a, m.value, d);
+    // The committed catalogs: a transaction of its own, never committed.
+    const tx = try Transaction.begin(db.allocator(), &db.main, 0);
+    defer tx.rollback();
+    const Change = struct { cat: *catalogs.Catalog, prefix: []const []const u8, head: []const u8, privileges: access_mod.Privileges };
+    var changes: std.ArrayList(Change) = .empty;
+    var asked: access_mod.Privileges = .none;
+    for (g.privileges) |p| asked = asked.join(switch (p) {
+        .select => .{ .select = true },
+        .insert => .{ .insert = true },
+        .update => .{ .update = true },
+        .delete => .{ .delete = true },
+        .create => .{ .create = true },
+    });
+    for (g.objects) |o| switch (o) {
+        .catalog => |c| {
+            const part = try catalogPart(db, tx, c.value) orelse return noCatalog(d, c.value);
+            try access_mod.requireAdmin(rights, try std.fmt.allocPrint(a, "{s} ON CATALOG", .{verb}), d);
+            try changes.append(a, .{ .cat = part.catalog, .prefix = &.{}, .head = "grant/catalog", .privileges = if (g.all) .all else asked });
+        },
+        .schema => |sc| {
+            const catalog_name = if (sc.catalog) |c| c.value else catalog.catalog_name;
+            if (introspection.isSchema(sc.name.value)) return d.fail(.binding, "information_schema is read-only", .{});
+            const part = try catalogPart(db, tx, catalog_name) orelse return noCatalog(d, catalog_name);
+            const schema = part.work.schema(sc.name.value) orelse return d.fail(.binding, "schema \"{s}\" does not exist", .{sc.name.value});
+            try mustOwnSchema(a, rights, part, schema, d);
+            const prefix = try a.dupe([]const u8, &.{schema.name});
+            try changes.append(a, .{ .cat = part.catalog, .prefix = prefix, .head = "grant/schema", .privileges = if (g.all) .all else asked });
+        },
+        .table => |qn| {
+            const target = try targetOf(db, tx, qn, d);
+            const entry = target.schema.find(qn.name.value) orelse return d.fail(.binding, "table \"{s}\" does not exist", .{try displayName(a, target.schema, qn.name.value)});
+            const fits: access_mod.Privileges = if (entry == .view) .view else .table;
+            if (!fits.covers(asked)) {
+                const extra = asked.without(fits).first();
+                if (entry == .view) return d.failHint(.binding, "{s} cannot be granted on view \"{s}\"", .{ extra, try displayName(a, target.schema, entry.name()) }, "views are read with SELECT only", .{});
+                return d.failHint(.binding, "{s} cannot be granted on table \"{s}\"", .{ extra, try displayName(a, target.schema, entry.name()) }, "CREATE is granted on schemas and catalogs", .{});
+            }
+            try mustOwn(a, rights, target, entry, d);
+            const prefix = try a.dupe([]const u8, &.{ target.schema.name, entry.name() });
+            try changes.append(a, .{ .cat = target.part.catalog, .prefix = prefix, .head = "grant/object", .privileges = if (g.all) fits else asked });
+        },
+    };
+    // Per catalog, one change of every grantee's entry.
+    for (changes.items) |c| {
+        const store = access_mod.store(c.cat);
+        var pairs: std.ArrayList(storage.directory.AccessPair) = .empty;
+        for (g.grantees) |m| {
+            var parts: std.ArrayList([]const u8) = .empty;
+            try parts.appendSlice(a, c.prefix);
+            try parts.append(a, m.value);
+            const k = try access_mod.key(a, c.head, parts.items);
+            const before: access_mod.Privileges = if (store.map.get(k)) |v| .parse(v) else .none;
+            const after = if (g.revoke) before.without(c.privileges) else before.join(c.privileges);
+            if (after == before) continue;
+            const buf = try a.create([5]u8);
+            try pairs.append(a, .{ .key = k, .value = if (after.isEmpty()) null else try a.dupe(u8, after.text(buf)) });
+        }
+        try access_mod.save(db, c.cat, pairs.items, d);
+    }
 }
 
 /// One row of the `BIGINT` column `count`.
@@ -6071,7 +6343,7 @@ test "users: sign-in, any spelling, changed and dropped users (users spec)" {
     defer creds.deinit();
     var s = db.session();
     defer s.deinit();
-    try expectOk(&s, "CREATE USER \"Alice\" PASSWORD 'apw'");
+    try expectOk(&s, "CREATE USER \"Alice\" PASSWORD 'apw' ADMIN");
     try expectSignIn(&creds, "Alice", "apw", "Alice");
     try expectSignIn(&creds, "ALICE", "apw", "Alice");
     try expectSignIn(&creds, "alice", "wrong", null);
@@ -6097,6 +6369,9 @@ test "users: sign-in, any spelling, changed and dropped users (users spec)" {
     try expectOk(&as_alice, "CREATE TABLE t (a INTEGER)");
     try expectOk(&as_alice, "DROP USER bob");
     try expectSignIn(&creds, "bob", "a:b", null);
+    // An owner is dropped after what it owns (privileges spec, Owners).
+    try expectFailure(&s, "DROP USER alice", .binding, "owns scratchdb.public.t");
+    try expectOk(&s, "DROP TABLE t");
     try expectOk(&s, "DROP USER alice");
     try expectSignIn(&creds, "alice", "new", null);
     try expectText(&as_alice, "SELECT current_user", "Alice");
@@ -6162,4 +6437,59 @@ test "users: the first admin (users spec, The first admin)" {
     var creds = try users_mod.Credentials.init(&db);
     defer creds.deinit();
     try expectSignIn(&creds, "scratchdb", "first", "scratchdb");
+}
+
+test "privileges: a step 18.1 data directory makes its users admins, once (users spec, The first admin)" {
+    var t: DataDir = .{ .tmp = testing.tmpDir(.{}) };
+    defer t.tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var d: types.Diagnostic = .{ .arena = arena_state.allocator() };
+    {
+        // As step 18.1 left it: a user and no access entries.
+        var db = Database.init(testing.allocator, testing.io, .{});
+        defer db.deinit();
+        try t.open(&db);
+        const phc = try users_mod.hash(testing.allocator, testing.io, users_mod.test_params, "pw");
+        defer testing.allocator.free(phc);
+        try db.saveUser("Old", phc, &d);
+        try testing.expectEqual(@as(usize, 0), db.main.directory.?.access.map.count());
+    }
+    {
+        var db = Database.init(testing.allocator, testing.io, .{});
+        defer db.deinit();
+        db.password_params = users_mod.test_params;
+        try t.open(&db);
+        var s = db.session();
+        defer s.deinit();
+        try expectText(&s, "SELECT is_admin FROM information_schema.users WHERE user_name = 'Old'", "YES");
+        try expectOk(&s, "CREATE USER new PASSWORD 'pw'");
+    }
+    // Opened again, a user of this version stays what it was.
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    try t.open(&db);
+    var s = db.session();
+    defer s.deinit();
+    try expectText(&s, "SELECT string_agg(user_name || '=' || is_admin, ',' ORDER BY user_name) FROM information_schema.users", "Old=YES,new=NO");
+}
+
+test "privileges: a role cannot sign in; a user is checked (query-execution spec, Permission)" {
+    var db = Database.init(testing.allocator, testing.io, .{});
+    defer db.deinit();
+    db.password_params = users_mod.test_params;
+    var creds = try users_mod.Credentials.init(&db);
+    defer creds.deinit();
+    var s = db.session();
+    defer s.deinit();
+    try expectOk(&s, "CREATE ROLE r");
+    try expectSignIn(&creds, "r", "", null);
+    try expectSignIn(&creds, "r", "r", null);
+    try expectOk(&s, "CREATE USER alice PASSWORD 'pw'");
+    try expectOk(&s, "CREATE TABLE t (a INTEGER)");
+    var as_alice = try db.sessionAs("alice");
+    defer as_alice.deinit();
+    try expectFailure(&as_alice, "SELECT * FROM t", .permission, "permission denied for table \"t\"");
+    // The session goes on.
+    try expectText(&as_alice, "SELECT 1", "1");
 }

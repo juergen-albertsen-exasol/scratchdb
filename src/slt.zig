@@ -127,6 +127,22 @@ const Shard = struct {
     }
 };
 
+test "session @user signs the session in as the user (design D19 of privileges-and-roles)" {
+    const testing = std.testing;
+    var e: SessionEngine = .{ .gpa = testing.allocator, .io = testing.io };
+    defer e.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try testing.expect(try SessionEngine.reset(&e, a, null) == null);
+    _ = try SessionEngine.execute(&e, a, "", "CREATE USER alice PASSWORD 'pw'");
+    const signed = try SessionEngine.execute(&e, a, "@alice", "SELECT current_user");
+    try testing.expectEqualStrings("alice", signed.rows.rows[0][0].?);
+    // Any other name is a session of no one.
+    const plain = try SessionEngine.execute(&e, a, "other", "SELECT current_user");
+    try testing.expect(plain.rows.rows[0][0] == null);
+}
+
 test "Shard: every file in exactly one shard" {
     try std.testing.expectEqual(@as(?Shard, null), Shard.parse("0/2"));
     try std.testing.expectEqual(@as(?Shard, null), Shard.parse("3/2"));
@@ -235,6 +251,8 @@ const SessionEngine = struct {
         e.deinit();
         const db = try e.gpa.create(scratchdb.Database);
         db.* = .init(e.gpa, e.io, .{});
+        // Cheap hashes: files create many users in debug builds.
+        db.password_params = scratchdb.session.users.test_params;
         if (e.threads) |n| db.defaults.threads = n;
         if (e.morsel_rows) |n| db.morsel_rows = n;
         if (data_dir) |path| {
@@ -260,7 +278,11 @@ const SessionEngine = struct {
         const db = e.db orelse return error.NoDatabase;
         const owned = try e.gpa.dupe(u8, name);
         errdefer e.gpa.free(owned);
-        try e.sessions.append(e.gpa, .{ .name = owned, .session = db.session() });
+        // `session @alice` signs in as `alice`, as a client that gave the
+        // right password would (design D19 of privileges-and-roles).
+        var s = if (name.len > 1 and name[0] == '@') try db.sessionAs(name[1..]) else db.session();
+        errdefer s.deinit();
+        try e.sessions.append(e.gpa, .{ .name = owned, .session = s });
         return &e.sessions.items[e.sessions.items.len - 1].session;
     }
 

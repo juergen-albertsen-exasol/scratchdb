@@ -914,8 +914,8 @@ listening on 127.0.0.1:62313 (Arrow Flight SQL)
 connect: grpc://127.0.0.1:62313 (user scratchdb, password DhuFsomFIFJVLofYO4jnb7s2)
 ```
 
-**Users.** Users are made, changed and dropped with SQL, by any user
-for now (privileges come with step 18.2), and kept in the data
+**Users.** Users are made, changed and dropped with SQL by an admin,
+and kept in the data
 directory, so the next start of `serve` on it signs in the same users
 with the same passwords and ignores `SCRATCHDB_PASSWORD`:
 
@@ -932,8 +932,37 @@ stored only as Argon2id hashes; `information_schema.users` lists the
 names, never a hash. User statements take effect at once, also inside a
 transaction, which cannot roll them back. A dropped user's open sessions
 go on; it cannot sign in again. Users can be made before a server runs,
-with `scratchdb --data-dir <dir> -c "CREATE USER ..."`; then `serve`
+with `scratchdb --data-dir <dir> -c "CREATE USER ... ADMIN"`; then `serve`
 creates no `scratchdb`.
+
+**Privileges and roles.** The local CLI may do everything, and so may
+admins (`CREATE USER ... ADMIN`, `ALTER USER alice ADMIN`; the user
+`serve` creates is one). Any other user starts with no privileges and
+gets them by `GRANT`, directly or through roles. Who creates a table,
+view or schema owns it, and only its owner or an admin drops, replaces
+or grants it:
+
+```sql
+CREATE ROLE analysts;
+GRANT analysts TO alice;
+GRANT SELECT ON sales.orders TO analysts;     -- a table or view
+GRANT SELECT, INSERT ON SCHEMA sales TO bob;  -- everything in it, also later
+GRANT CREATE ON SCHEMA sales TO bob;          -- may create tables and views
+GRANT SELECT ON sales.orders TO PUBLIC;       -- every user
+REVOKE INSERT ON SCHEMA sales FROM bob;
+SHOW GRANTS FOR alice;                         -- the grants made to alice by name
+SHOW ROLES;
+```
+
+Privileges are `SELECT`, `INSERT`, `UPDATE` and `DELETE` on tables,
+`SELECT` on views, `CREATE` on schemas and catalogs (`ON DATABASE`), and
+`ALL`. A view reads its tables with its owner's privileges, so granting
+a view exposes only what it selects. A refused statement fails with
+`Error [permission]:` (gRPC `PERMISSION_DENIED`), and
+`information_schema` lists only what the user may use. User and role
+management, `SET GLOBAL`, `LOAD`, `ATTACH`, `DETACH`, `CHECKPOINT`,
+`COPY ... TO` and reading files need an admin. Grants take effect at
+once, also inside a transaction, and last as long as their object.
 
 The CLI connects to a running server with `--connect` and the address
 `serve` printed (`host:port` alone works too; the port defaults to

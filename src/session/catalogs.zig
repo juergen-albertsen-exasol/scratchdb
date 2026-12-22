@@ -31,6 +31,9 @@ pub const Catalog = struct {
     directory: ?*storage.Directory = null,
     /// Set by `DETACH`: commits into the catalog fail (design D6).
     detached: bool = false,
+    /// The access store without a data directory (design D14 of
+    /// privileges-and-roles); with one, `directory.access`.
+    memory_access: storage.saved.Saved = .{},
 
     /// An attached catalog named `name` (copied) over an opened data
     /// directory.
@@ -58,6 +61,7 @@ pub const Catalog = struct {
         if (c.refs > 0 or !c.heap) return;
         std.debug.assert(c.directory == null);
         if (c.current) |s| s.release(gpa);
+        c.memory_access.deinit(gpa);
         gpa.free(c.name);
         gpa.destroy(c);
     }
@@ -68,6 +72,7 @@ pub const Catalog = struct {
         c.directory = null;
         if (c.current) |s| s.release(gpa);
         c.current = null;
+        c.memory_access.deinit(gpa);
     }
 
     /// The current snapshot, made on first use. Under the database's lock.

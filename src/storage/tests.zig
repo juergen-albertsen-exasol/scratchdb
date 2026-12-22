@@ -93,7 +93,12 @@ const Db = struct {
     /// Logs the change to `next` (owned) and makes it current; on failure
     /// releases it.
     fn commit(db: *Db, next: *Snapshot) !void {
-        db.dir.commit(gpa, db.current, next, db.d) catch |err| {
+        return db.commitWith(next, &.{});
+    }
+
+    /// `commit` with access entries in the same record.
+    fn commitWith(db: *Db, next: *Snapshot, access: []const directory.AccessPair) !void {
+        db.dir.commit(gpa, db.current, next, access, db.d) catch |err| {
             next.release(gpa);
             return err;
         };
@@ -544,4 +549,40 @@ test "saved settings round-trip through the log and the catalog file" {
     defer db.close();
     try testing.expectEqual(1, db.dir.saved.map.count());
     try testing.expectEqualStrings("Asia/Tokyo", db.dir.saved.map.get("TimeZone").?);
+}
+
+test "access entries round-trip through the log and the catalog file (design D14 of privileges-and-roles)" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    {
+        var db = try f.open();
+        defer db.close();
+        try db.dir.saveAccess(gpa, &.{ .{ .key = "role/1:r", .value = "R" }, .{ .key = "admin/5:alice", .value = "" }, .{ .key = "gone", .value = "x" } }, &f.d);
+        try db.dir.saveAccess(gpa, &.{.{ .key = "gone", .value = null }}, &f.d);
+        // A failed write changes nothing.
+        db.dir.log.fail_next = .write;
+        try testing.expectError(error.Sql, db.dir.saveAccess(gpa, &.{ .{ .key = "role/1:r", .value = null }, .{ .key = "new", .value = "y" } }, &f.d));
+        try testing.expectEqual(2, db.dir.access.map.count());
+        // A commit carries entries in its own record.
+        db.current.retain();
+        try db.commitWith(db.current, &.{.{ .key = "owner/schema/1:s", .value = "alice" }});
+        try testing.expectEqualStrings("alice", db.dir.access.map.get("owner/schema/1:s").?);
+    }
+    {
+        // From the log.
+        var db = try f.open();
+        defer db.close();
+        try testing.expectEqual(3, db.dir.access.map.count());
+        try testing.expectEqualStrings("R", db.dir.access.map.get("role/1:r").?);
+        try testing.expectEqualStrings("", db.dir.access.map.get("admin/5:alice").?);
+        try testing.expectEqualStrings("alice", db.dir.access.map.get("owner/schema/1:s").?);
+        try db.dir.checkpoint(db.current, db.next_id, .{}, &f.d);
+        try db.dir.saveAccess(gpa, &.{.{ .key = "role/1:r", .value = null }}, &f.d);
+    }
+    // From the catalog file, then the log's removal.
+    var db = try f.open();
+    defer db.close();
+    try testing.expectEqual(2, db.dir.access.map.count());
+    try testing.expect(db.dir.access.map.get("role/1:r") == null);
 }

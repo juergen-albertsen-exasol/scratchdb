@@ -1,0 +1,166 @@
+# spec: openspec/specs/privileges/spec.md — Admins
+
+# Scenario: An admin may do everything
+statement ok
+CREATE USER root PASSWORD 'pw' ADMIN
+
+statement ok
+CREATE TABLE t (a INTEGER)
+
+session @root
+query I
+SELECT count(*) FROM t
+----
+0
+
+session @root
+statement ok
+CREATE USER bob PASSWORD 'b'
+
+session @root
+statement ok
+SET GLOBAL threads = 2
+
+session @root
+statement ok
+RESET GLOBAL threads
+
+session @root
+statement ok
+DROP TABLE t
+
+# Scenario: Admin-only statements
+statement ok
+CREATE USER alice PASSWORD 'pw'
+
+statement ok
+CREATE ROLE r
+
+session @alice
+statement error Error \[permission\]: permission denied: CREATE USER needs an admin
+CREATE USER carol PASSWORD 'c'
+
+session @alice
+statement error Error \[permission\]: .*needs an admin
+CREATE ROLE r2
+
+session @alice
+statement error Error \[permission\]: .*needs an admin
+DROP ROLE r
+
+session @alice
+statement error Error \[permission\]: .*needs an admin
+GRANT r TO alice
+
+session @alice
+statement error Error \[permission\]: .*needs an admin
+REVOKE r FROM alice
+
+session @alice
+statement error Error \[permission\]: .*needs an admin
+DROP USER bob
+
+session @alice
+statement error Error \[permission\]: .*needs an admin
+SET GLOBAL threads = 2
+
+session @alice
+statement error Error \[permission\]: .*needs an admin
+RESET GLOBAL threads
+
+session @alice
+statement error Error \[permission\]: .*needs an admin
+CHECKPOINT
+
+session @alice
+statement error Error \[permission\]: .*needs an admin
+ATTACH 'x' AS x
+
+session @alice
+statement error Error \[permission\]: .*needs an admin
+DETACH x
+
+session @alice
+statement error Error \[permission\]: .*needs an admin
+LOAD 'x.sdbx'
+
+# A session setting stays allowed.
+session @alice
+statement ok
+SET threads = 1
+
+# Scenario: Changing one's own password
+session @alice
+statement ok
+ALTER USER alice PASSWORD 'new'
+
+session @alice
+statement error Error \[permission\]: .*needs an admin
+ALTER USER alice ADMIN
+
+session @alice
+statement error Error \[permission\]: .*needs an admin
+ALTER USER bob PASSWORD 'x'
+
+# Scenario: Making and unmaking admins
+statement ok
+CREATE USER ann WITH SUPERUSER PASSWORD 'pw'
+
+statement ok
+CREATE USER ben PASSWORD 'b'
+
+statement ok
+ALTER USER ben ADMIN
+
+statement ok
+ALTER USER ann NOADMIN
+
+query TT
+SELECT user_name, is_admin FROM information_schema.users WHERE user_name IN ('ann', 'ben') ORDER BY 1
+----
+ann NO
+ben YES
+
+# Scenario: Conflicting options
+statement error Error \[syntax\]:
+CREATE USER carol PASSWORD 'a' ADMIN NOADMIN
+
+statement error Error \[syntax\]:
+ALTER USER alice
+
+# spec: openspec/specs/privileges/spec.md — Files until file access
+
+# Scenario: Files need an admin
+session @alice
+statement error Error \[permission\]: permission denied: reading files needs an admin
+SELECT count(*) FROM 'testdata/people.parquet'
+
+session @alice
+statement error Error \[permission\]: permission denied: reading files needs an admin.*Hint: .*file access
+SELECT count(*) FROM read_parquet('testdata/people.parquet')
+
+session @alice
+statement error Error \[permission\]: permission denied: COPY TO needs an admin
+COPY (SELECT 1) TO 'x.csv'
+
+# Scenario: A view over a file
+statement ok
+GRANT CREATE ON SCHEMA public TO alice
+
+session @root
+statement ok
+CREATE VIEW people AS SELECT * FROM 'testdata/people.parquet'
+
+session @root
+statement ok
+GRANT SELECT ON people TO alice
+
+session @alice
+query ?
+SELECT count(*) > 0 AS some FROM people
+----
+true
+
+session @alice
+statement error Error \[permission\]: permission denied: reading files needs an admin
+CREATE VIEW mine AS SELECT * FROM 'testdata/people.parquet'

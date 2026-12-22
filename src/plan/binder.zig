@@ -56,6 +56,33 @@ pub const Env = struct {
     /// The parameters of a prepared statement (design D5, D6 of
     /// statement-parameters); without them a parameter is an error.
     parameters: ?*Parameters = null,
+    /// The privilege checks (design D16 of privileges-and-roles); without
+    /// them everything is allowed.
+    access: ?Access = null,
+
+    /// Who a check is for: the session's user, or inside a view the
+    /// view's owner (design D10 of privileges-and-roles; null: nobody,
+    /// who may do everything).
+    pub const Acting = union(enum) { session, owner: ?[]const u8 };
+
+    pub const Access = struct {
+        ctx: *anyopaque,
+        /// Whether `who` holds every privilege of `need` (`Need` bits) on
+        /// the table or view.
+        allowed: *const fn (ctx: *anyopaque, who: Acting, catalog: []const u8, schema: []const u8, name: []const u8, need: Need) error{OutOfMemory}!bool,
+        /// Whether `who` may read files.
+        files: *const fn (ctx: *anyopaque, who: Acting) error{OutOfMemory}!bool,
+    };
+
+    /// Privileges on a table or view, as `session.access.Privileges` has
+    /// them.
+    pub const Need = packed struct(u8) {
+        select: bool = false,
+        insert: bool = false,
+        update: bool = false,
+        delete: bool = false,
+        _: u4 = 0,
+    };
 
     /// The parameters `$1`, `$2`, ... of a statement being prepared or
     /// executed.
@@ -162,6 +189,19 @@ pub const ObjectName = struct {
 /// The main catalog's name.
 pub const main_catalog = "scratchdb";
 
+/// Whether an expression reads no column and no table: literals,
+/// parameters and operators over them.
+fn constantAst(e: *const ast.Expr) bool {
+    return switch (e.kind) {
+        .integer, .decimal, .float, .string, .bytes, .boolean, .null, .parameter => true,
+        .unary => |u| constantAst(u.operand),
+        .binary => |bin| constantAst(bin.left) and constantAst(bin.right),
+        .cast => |c| constantAst(c.operand),
+        .interval => |i| constantAst(i.operand),
+        else => false,
+    };
+}
+
 /// What a name stands for in the catalog.
 pub const Lookup = union(enum) {
     table: TableInfo,
@@ -185,6 +225,9 @@ pub const ViewInfo = struct {
     text: []const u8,
     /// `CREATE VIEW name (columns)`: names for the leading columns.
     columns: []const []const u8,
+    /// The view's owner, whose privileges its query reads with (design
+    /// D10 of privileges-and-roles); null: nobody, who may do everything.
+    owner: ?[]const u8 = null,
 };
 
 /// A table as the binder sees it.
@@ -482,7 +525,7 @@ pub fn bind(arena: std.mem.Allocator, env: Env, text: []const u8, statement: ast
             // schemas-and-views).
             break :blk .{ .query = top, .subqueries = b.subqueries.items, .ctes = b.cte_slots, .domains = b.domains, .kept_builds = b.kept_builds, .text = b.text };
         },
-        .load, .checkpoint, .attach, .detach, .set, .show, .show_list, .describe, .reset, .create_table, .insert, .delete, .update, .merge, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction, .copy, .prepare, .execute, .deallocate, .create_user, .alter_user, .drop_user => d.fail(.internal, "not a query", .{}),
+        .load, .checkpoint, .attach, .detach, .set, .show, .show_list, .describe, .reset, .create_table, .insert, .delete, .update, .merge, .drop_table, .create_schema, .drop_schema, .create_view, .drop_view, .transaction, .copy, .prepare, .execute, .deallocate, .create_user, .alter_user, .drop_user, .create_role, .drop_role, .grant, .show_grants => d.fail(.internal, "not a query", .{}),
     };
 }
 
@@ -1262,6 +1305,41 @@ const Binder = struct {
     /// The catalog of unqualified names; null for the main one (design
     /// D4 of attach).
     default_catalog: ?[]const u8 = null,
+    /// Whose privileges count: the session's, or inside a view its
+    /// owner's (design D16 of privileges-and-roles).
+    acting: Env.Acting = .session,
+
+    /// Fails with `permission` unless the acting user holds `need` on the
+    /// table or view `qn` (written so) names (design D16).
+    fn checkAccess(b: *Binder, qn: ast.QualifiedName, kind: []const u8, catalog: []const u8, schema: []const u8, name: []const u8, need: Env.Need) Error!void {
+        const access = b.env.access orelse return;
+        if (try access.allowed(access.ctx, b.acting, catalog, schema, name, need)) return;
+        var names: std.ArrayList(u8) = .empty;
+        inline for (.{ "select", "insert", "update", "delete" }) |f| {
+            if (@field(need, f)) {
+                if (names.items.len > 0) try names.appendSlice(b.arena, ", ");
+                try names.appendSlice(b.arena, comptime upper(f));
+            }
+        }
+        return b.d.failHint(.permission, "permission denied for {s} \"{s}\"", .{ kind, try qualifiedText(b.arena, qn) }, "this needs {s} on it; its owner or an admin can GRANT it", .{names.items});
+    }
+
+    fn upper(comptime s: []const u8) []const u8 {
+        comptime {
+            var out: [s.len]u8 = undefined;
+            for (&out, s) |*o, c| o.* = std.ascii.toUpper(c);
+            const final = out;
+            return &final;
+        }
+    }
+
+    /// Fails with `permission` unless the acting user may read files
+    /// (design D11 of privileges-and-roles).
+    fn checkFiles(b: *Binder) Error!void {
+        const access = b.env.access orelse return;
+        if (try access.files(access.ctx, b.acting)) return;
+        return b.d.failHint(.permission, "permission denied: reading files needs an admin", .{}, "file access for other users comes with step 18.3; until then an admin can make a view over the file and GRANT SELECT on it", .{});
+    }
 
     fn newExpr(b: *Binder, e: bound.Expr) Error!*const bound.Expr {
         const p = try b.arena.create(bound.Expr);
@@ -1474,6 +1552,10 @@ const Binder = struct {
             else => |r| return b.lookupError(ins.table, r),
         };
         if (info.system) return b.readOnly();
+        // An upsert that updates reads and changes the table too (design
+        // D1 of privileges-and-roles).
+        const updates = (ins.or_action == .replace) or (if (ins.on_conflict) |oc| oc.action == .update else false);
+        try b.checkAccess(ins.table, "table", info.catalog, info.schema, info.name, .{ .insert = true, .update = updates, .select = updates });
         const width = info.columns.len;
         const position = try b.columnPositions(info, ins.columns);
         const given = if (ins.columns.len == 0) width else ins.columns.len;
@@ -1759,6 +1841,14 @@ const Binder = struct {
             else => |r| return b.lookupError(m.table, r),
         };
         if (info.system) return b.readOnly();
+        var need: Env.Need = .{ .select = true };
+        for (m.clauses) |c| switch (c.action) {
+            .update => need.update = true,
+            .delete => need.delete = true,
+            .insert => need.insert = true,
+            .nothing => {},
+        };
+        try b.checkAccess(m.table, "table", info.catalog, info.schema, info.name, need);
         const width = info.columns.len;
         var not_matched = false;
         var by_source = false;
@@ -1920,6 +2010,15 @@ const Binder = struct {
             else => |r| return b.lookupError(target, r),
         };
         if (info.system) return b.readOnly();
+        // Reading the rows needs SELECT: a filter, further items, or a
+        // value that is no constant (design D1 of privileges-and-roles).
+        var reads = where != null or items.len > 0;
+        if (set) |assignments| for (assignments) |as| {
+            if (as.value) |v| if (!constantAst(v)) {
+                reads = true;
+            };
+        };
+        try b.checkAccess(target, "table", info.catalog, info.schema, info.name, .{ .select = reads, .update = set != null, .delete = set == null });
         const width = info.columns.len;
         // Per table column: its assignment, if any.
         const assignment = try b.assignmentsOf(info, set orelse &.{});
@@ -3368,6 +3467,8 @@ const Binder = struct {
                     const found = try b.lookup(qn);
                     switch (found) {
                         .table => |info| {
+                            // A DML target is checked by its statement.
+                            if (!b.positions_target and !info.system) try b.checkAccess(qn, "table", info.catalog, info.schema, info.name, .{ .select = true });
                             const not_null = try b.arena.alloc(bool, info.columns.len);
                             for (not_null, info.columns) |*o, c| o.* = c.not_null;
                             source = .{ .table = .{ .version = info.version, .positions = b.positions_target, .not_null = not_null } };
@@ -3388,6 +3489,7 @@ const Binder = struct {
                             break :table_ref;
                         },
                         .view => |info| {
+                            try b.checkAccess(qn, "view", info.catalog, info.schema, info.name, .{ .select = true });
                             const inner = try b.viewQuery(info);
                             source = .{ .query = inner };
                             for (inner.columns) |c| {
@@ -3635,8 +3737,12 @@ const Binder = struct {
         const saved_catalog = b.default_catalog;
         defer b.default_catalog = saved_catalog;
         b.default_catalog = if (std.ascii.eqlIgnoreCase(info.catalog, main_catalog)) null else info.catalog;
+        // With its owner's privileges (design D10 of privileges-and-roles).
+        const saved_acting = b.acting;
+        defer b.acting = saved_acting;
+        b.acting = .{ .owner = info.owner };
         const inner = b.isolatedQuery(q) catch |err| {
-            if (err == error.Sql and (b.d.category == .binding or b.d.category == .type)) try b.d.prefix("view \"{s}\": ", .{display});
+            if (err == error.Sql and (b.d.category == .binding or b.d.category == .type or b.d.category == .permission)) try b.d.prefix("view \"{s}\": ", .{display});
             return err;
         };
         return b.renameColumns(inner, info.columns, display);
@@ -3723,6 +3829,7 @@ const Binder = struct {
     /// they form (design D2, D5, D6 of zig-parquet-file-sets); the table's
     /// columns are left in `table_columns`.
     fn parquetFiles(b: *Binder, patterns: []const []const u8) Error!bound.Parquet {
+        try b.checkFiles();
         var all: std.ArrayList([]const u8) = .empty;
         for (patterns) |path| {
             if (fs.glob.isPattern(path)) {

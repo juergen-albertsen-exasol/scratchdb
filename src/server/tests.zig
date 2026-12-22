@@ -648,6 +648,30 @@ test "catalog metadata (flight-sql spec, Catalog metadata)" {
     try expectLines(&.{"att|public|t3|TABLE"}, try c.metaText(.CommandGetTables, flight.CommandGetTables{ .catalog = "att", .table_types = &.{"TABLE"} }, 4));
 }
 
+test "metadata of a user who is no admin (privileges spec, What a user sees)" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.stop();
+    var admin: Client = undefined;
+    try signIn(&admin, f.server.port, "scratchdb", password);
+    defer admin.close();
+    try metadataSetup(&admin);
+    _ = try admin.updateCount("CREATE USER dave PASSWORD 'd'");
+    _ = try admin.updateCount("GRANT INSERT ON sales.orders TO dave");
+    var dave: Client = undefined;
+    try signIn(&dave, f.server.port, "dave", "d");
+    defer dave.close();
+    const user_types: []const []const u8 = &.{ "TABLE", "VIEW" };
+    try expectLines(&.{"scratchdb|sales|orders|TABLE"}, try dave.metaText(.CommandGetTables, flight.CommandGetTables{ .table_types = user_types }, 4));
+    try expectLines(&.{ "scratchdb|information_schema", "scratchdb|sales" }, try dave.metaText(.CommandGetDbSchemas, flight.CommandGetDbSchemas{}, 2));
+    // The schema of a table dave may only insert into.
+    const orders = try dave.meta(.CommandGetTables, flight.CommandGetTables{ .table_name_filter_pattern = "orders", .include_schema = true });
+    try testing.expectEqual(@as(usize, 3), (try tableSchemaOf(dave.a(), orders, 0)).len);
+    // Reading it is refused with PERMISSION_DENIED.
+    const read = try dave.query("SELECT * FROM sales.orders");
+    try testing.expectEqual(grpc.Status.permission_denied, read.status);
+}
+
 test "metadata follows DDL and the own transaction (flight-sql spec, Catalog metadata)" {
     var f: Fixture = undefined;
     try f.start();
@@ -790,7 +814,7 @@ test "users sign in (users spec; flight-sql spec, Handshake and bearer tokens)" 
     var admin: Client = undefined;
     try signIn(&admin, f.server.port, "scratchdb", password);
     defer admin.close();
-    _ = try admin.updateCount("CREATE USER alice PASSWORD 'apw'");
+    _ = try admin.updateCount("CREATE USER alice PASSWORD 'apw' ADMIN");
     _ = try admin.updateCount("CREATE USER bob PASSWORD 'a:b'");
 
     // Another user, any spelling; current_user is the stored spelling.
@@ -810,12 +834,14 @@ test "users sign in (users spec; flight-sql spec, Handshake and bearer tokens)" 
     try testing.expect(own.status != .ok);
     try contains(own.message, "cannot drop the current user");
 
-    // Every user may do everything (until step 18.2).
+    // An admin may do everything.
     _ = try alice.updateCount("CREATE TABLE t (a INTEGER)");
     try testing.expectEqual(@as(i64, 1), try alice.updateCount("INSERT INTO t VALUES (1)"));
     _ = try alice.updateCount("CREATE USER carol PASSWORD 'c'");
 
-    // A dropped user cannot sign in; its open session goes on.
+    // A dropped user cannot sign in; its open session goes on. What it
+    // owns goes first.
+    _ = try admin.updateCount("DROP TABLE t");
     _ = try admin.updateCount("DROP USER alice");
     var again: Client = undefined;
     try again.connect(f.server.port);
@@ -826,13 +852,22 @@ test "users sign in (users spec; flight-sql spec, Handshake and bearer tokens)" 
     try testing.expectEqualStrings("1", try alice.single("SELECT 1 AS a"));
 
     // A changed password: only the new one signs in.
-    _ = try alice.updateCount("ALTER USER carol PASSWORD 'new'");
+    // The dropped user's session keeps nothing it could do.
+    const gone = try alice.update("ALTER USER carol PASSWORD 'x'");
+    try testing.expectEqual(grpc.Status.permission_denied, gone.status);
+    _ = try admin.updateCount("ALTER USER carol PASSWORD 'new'");
     const old = try again.handshake(try basicOf(&again, "carol", "c"));
     try testing.expectEqual(grpc.Status.unauthenticated, old.status);
     const new = try again.handshake(try basicOf(&again, "carol", "new"));
     try testing.expectEqual(grpc.Status.ok, new.status);
     try testing.expectEqualStrings("carol", try again.single("SELECT current_user AS u"));
-    // Even the admin may be dropped by another user.
+    // A user who is no admin is refused with PERMISSION_DENIED
+    // (privileges spec, Admins; flight-sql spec, Errors as gRPC status).
+    const denied = try again.update("DROP USER scratchdb");
+    try testing.expectEqual(grpc.Status.permission_denied, denied.status);
+    try contains(denied.message, "Error [permission]: permission denied: DROP USER needs an admin");
+    // Even the first admin may be dropped by another admin.
+    _ = try admin.updateCount("ALTER USER carol ADMIN");
     _ = try again.updateCount("DROP USER scratchdb");
     try testing.expectEqualStrings("bob,carol", try again.single("SELECT string_agg(user_name, ',') FROM information_schema.users"));
 }

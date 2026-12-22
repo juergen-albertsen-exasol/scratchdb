@@ -264,7 +264,14 @@ fn tableSchema(a: Allocator, s: *session.Session, catalog: []const u8, schema: [
         try quoteName(a, &text, part);
     }
     var fields: []arrow.Field = &.{};
-    var opened = try s.open(text.items);
+    // Bound for its schema only, never run: what the listing shows is
+    // what the user sees (design D18 of privileges-and-roles).
+    s.unchecked = true;
+    var opened = s.open(text.items) catch |err| {
+        s.unchecked = false;
+        return err;
+    };
+    s.unchecked = false;
     switch (opened) {
         .failure => |*f| f.deinit(),
         .result => |*r| r.deinit(),

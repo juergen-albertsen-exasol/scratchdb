@@ -262,7 +262,7 @@ missing from the layout or from the module table in `ARCHITECTURE.md`,
   `parquet-reader`, `sql-admin`, `sql-types`, `cli-shell`, `catalog`, `table-storage`,
   `data-export`, `memory-management`, `mcp-server`, `server`, `flight-sql`,
   `extensions`, `transactions`, `persistence`, `prepared-statements`,
-  `users`, …
+  `users`, `privileges`, …
 - Useful commands: `openspec list`, `openspec list --specs`, `openspec show <item>`,
   `openspec view`, `openspec validate --all --strict`.
 
@@ -283,7 +283,7 @@ src/fs/               # file access: positional reads of byte ranges, glob match
 src/plan/             # binder: names, types, coercion, column names, Parquet file sets and their combined schema, Hive partition columns, FROM lists and join scopes; set operations (UNION BY NAME, ORDER BY over output columns); outer references, outer aggregates and LATERAL; bound plans; join pushdown and join conditions; decorrelation of correlated subqueries and LATERAL inputs; registry of extension functions (imports: types, sql, parquet, fs, extension)
 src/exec/             # vectors (list views among them), batches, kernels, expression evaluator, push pipelines, parallel regions (morsels of a source on several threads, the gate that keeps their order, partial aggregations merged in order of first appearance, sorts per thread), tasks and a parallel sort on several threads (`workers.zig`), sort (ties in input order; spilling runs to temporary files and merging them), distinct, hash aggregation (with a mask; both spilling to hash partitions, as `INTERSECT`/`EXCEPT` do), window functions (spilling by hash partitions), hash joins (spilling as a grace hash join) and nested-loop joins (kept and null-safe build sides, LATERAL), `INTERSECT`/`EXCEPT`, per-group limits, subqueries (correlated ones per parameter tuple) and CTE buffers, table functions (`unnest`, series) and the select-list `unnest` expansion, Parquet scan and row-group pruning, calls of extension functions, tables held in memory (versions, segments, key indexes) or stored in their data files (stored segments read by runs with pruning, a cursor that loads them), the byte cache of their column chunks (segmented LRU), the catalog of schemas, tables and views as immutable snapshots (with the merge of a commit), the insert sink (with a skip mode for `ON CONFLICT DO NOTHING`) and the checks of keys against stored rows, the sink of `DELETE`, `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE` (row positions, new rows, rewritten versions), and the sink of `COPY TO` (CSV, JSON, Parquet) with blocks of a file encoded on several threads and written in order (`writes.zig`), temporary files, the encoding of row chunks shared by spilled runs and the write-ahead log (imports: types, parquet, fs, plan, extension)
 src/storage/          # data directory (lock, format marker), write-ahead log (writer and reader), encoding of catalog changes (rows through `exec`'s encoding), replay at startup, streaming loads (Parquet files in `loads/` the log references), checkpoints into Iceberg tables and the catalog file `scratchdb.catalog` (imports: types, parquet, fs, plan, exec, iceberg)
-src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone, the listener list of `serve` (`listen.zig`), users with their Argon2id hashes and the credential check of sign-in (`users.zig`) (imports: all above)
+src/session/          # Database (with the main catalog and the attached ones: each a current snapshot, identities and a data directory; the lock), Session, Result, diagnostics, accounting allocator with the memory limit and the total memory it defaults from, transactions, extension loader, settings (SET/SHOW/RESET), the config file, the tables of `information_schema`, the operating system's time zone, the listener list of `serve` (`listen.zig`), users with their Argon2id hashes and the credential check of sign-in (`users.zig`), roles, owners, grants and the checks of privileges (`access.zig`) (imports: all above)
 src/wire/             # protocols of the server, our own: protobuf and the Flight and Flight SQL messages, HTTP/2 (frames, HPACK with Huffman, connections of both roles, flow control), gRPC (framing, status, trailers), flatbuffers, Arrow IPC (types, schema and batch messages, a reader) (imports: std)
 src/server/           # the Flight SQL server of `scratchdb serve`: listener, connections and call tasks, stop (`server.zig`), results as Arrow arrays (`results.zig`), tokens, sessions, held results and prepared statement handles (`sessions.zig`), parameter values from Arrow arrays (`params.zig`), the Flight SQL calls (`flight_sql.zig`, `sql_info.zig`), the metadata calls as queries over `information_schema` (`metadata.zig`), bulk ingest's Arrow fields as SQL types and its arrays checked and read (`ingest.zig`), the Flight SQL client of the CLI's `--connect` (`client.zig`), TLS: certificate and key loaded and checked, handshakes (`tls.zig`) (imports: session, types, wire, tls)
 src/cli/              # argument parsing, output formats, cli.run, client mode (`--connect`, `--password`), `serve` (options, password, signals), interactive shell, line editor (one buffer per statement, wrapped rows, reverse search, Tab completion), the history file (`history.zig`), completion candidates read from `information_schema` through the shell's runner (`complete.zig`), terminal layer (password prompt without echo) (imports: session, types, server)
@@ -507,7 +507,11 @@ with `--extension-dir`; a record using it fails without one), as in `LOAD
 (in any order with its `onlyif`/`skipif` conditions) runs it in the
 session `<name>` of the file's database, created on first use; records
 without one run in the default session, and all end with the file. Tests
-of several sessions (transactions, snapshot reads) use it. A `load
+of several sessions (transactions, snapshot reads) use it. A name starting
+with `@` signs its session in as that user (`session @alice`: as
+`Database.sessionAs("alice")`, without a password), so privilege tests
+run as users; the default session is the local CLI's, signed in as no
+one. The runner's databases hash passwords with `users.test_params`. A `load
 <path>` line (the rest of the line is the path; `$__TEST_DIR__` stands
 for a fresh directory of the run, under `.zig-cache/tmp/`) ends every
 session, closes the database and opens a new one on the data directory
@@ -2337,6 +2341,43 @@ How a statement runs (`src/session/session.zig`, `Session.execute`):
    `scratchdb`, with `SCRATCHDB_PASSWORD` or a generated password) only
    when `hasUsers()` is false; `--connect` signs in as `--user`, else
    `SCRATCHDB_USER`, else `scratchdb` (`server.client.default_user`).
+
+44. Privileges and roles (`privileges`, change `privileges-and-roles`):
+   everything lives in access stores (`session/access.zig`), one
+   `storage.saved.Saved` map per catalog: `Directory.access` (log change
+   `access`, tag 11; the catalog file's `access` object), or
+   `Catalog.memory_access` without a data directory. Keys are a kind and
+   lower-cased, length-prefixed parts (`access.key`, `access.decode`):
+   `role/`, `admin/`, `member/<role>/<member>` (main catalog only),
+   `owner/schema/`, `owner/object/`, `grant/catalog|schema|object/.../
+   <grantee>` with the letters `siudc` as value; `format` marks a store
+   written by this version (`Database.markAccess` before the first user
+   or role; `migrateAccess` makes the users of a store without it admins
+   at opening). `access.rightsOf` gives a statement's `Rights` (null user:
+   everything; an admin; else the lower-cased names whose grants count:
+   the user, `public`, the closure of its memberships). `runParsed`
+   refuses admin-only statements first (`requireAdmin`); user and role
+   statements, `GRANT` and `REVOKE` run outside transactions
+   (`grantStatement` resolves objects in a `Transaction` of its own,
+   never committed, so they see the committed catalogs; each object's
+   entries go to its own catalog's store). `Database.commit` takes the
+   session's user: `access.commitPairs` gives owners of names new in the
+   next snapshot and drops the entries of names gone, written in the
+   commit's own log record (`Directory.commit`'s `access`). An object
+   the transaction created (absent from its part's `base`,
+   `access.createdSince`) is the session's. DDL checks are in
+   `session.zig` (`mayCreate`, `mustOwn`, `mustOwnSchema`); reads and
+   writes in the binder through `Env.access` (null for admins, and while
+   `Session.unchecked` is set, which Flight SQL's `include_schema` uses):
+   `checkAccess` in `tableRef` (not for a DML target, `positions_target`;
+   not for system tables), `insert`, `dml`, `merge`, and `checkFiles` in
+   `parquetFiles`. `Binder.acting` is `.owner` of a view while
+   `viewQuery` binds it (`ViewInfo.owner`, null for a view of no one: an
+   admin's rights), and a `permission` error inside gets the view's
+   prefix. `Held` implements the callbacks and `introspection.Access`
+   (owners, `visible`); `Held.source` lists roles, memberships and the
+   grants the rights see (`access.grants`). `SHOW GRANTS` and `SHOW
+   ROLES` are queries over `information_schema`.
 
 Pitfalls:
 

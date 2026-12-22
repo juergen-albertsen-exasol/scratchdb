@@ -13,9 +13,30 @@ ALTER USER nobody PASSWORD 'pw'
 statement error Error \[binding\]: a password cannot be empty
 ALTER USER alice PASSWORD ''
 
+# Scenario: The admin attribute alone
+statement ok
+ALTER USER alice SUPERUSER
+
+query T
+SELECT is_admin FROM information_schema.users
+----
+YES
+
 # Scenario: Other forms
 statement error Error \[syntax\]:
 ALTER USER alice RENAME TO bob
+
+statement error Error \[syntax\]:
+ALTER USER alice
+
+statement ok
+CREATE ROLE r
+
+statement error Error \[binding\]: user "r" does not exist
+ALTER USER r PASSWORD 'x'
+
+statement ok
+DROP ROLE r
 
 # spec: openspec/specs/users/spec.md — Dropping users
 

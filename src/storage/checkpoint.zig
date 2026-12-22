@@ -108,7 +108,7 @@ pub const Restored = struct {
 /// The catalog of the last checkpoint in the data directory `root`
 /// (absolute; `dir` open on it), with every table loaded; the empty
 /// catalog without a catalog file. Fills `stored`.
-pub fn restore(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const u8, where: []const u8, lists: *types.ListTypes, stored: *Stored, saved: *Saved, users: *Saved, d: *Diagnostic) Error!Restored {
+pub fn restore(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const u8, where: []const u8, lists: *types.ListTypes, stored: *Stored, saved: *Saved, users: *Saved, access: *Saved, d: *Diagnostic) Error!Restored {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -201,6 +201,7 @@ pub fn restore(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []cons
     removeUnlisted(a, io, root, &listed);
     for (c.settings) |st| try saved.put(gpa, st.name, st.value);
     for (c.users) |u| try users.put(gpa, u.name, u.hash);
+    for (c.access) |e| try access.put(gpa, e.name, e.value);
     return .{
         .snapshot = try Snapshot.create(gpa, schemas),
         .max_id = max_id,
@@ -227,7 +228,7 @@ const Touched = struct {
 /// tables, then the catalog file. `after` is the commit of the last
 /// checkpoint; `stored` is replaced by what this one wrote, only on
 /// success. On failure, what it wrote is removed (D7).
-pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const u8, snapshot: *const Snapshot, stored: *Stored, retired: *Retired, saved: *const Saved, users: *const Saved, commit: u64, after: u64, next_id: u64, stop: Stop, writing: exec.writes.Writing, d: *Diagnostic) Error!void {
+pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const u8, snapshot: *const Snapshot, stored: *Stored, retired: *Retired, saved: *const Saved, users: *const Saved, access: *const Saved, commit: u64, after: u64, next_id: u64, stop: Stop, writing: exec.writes.Writing, d: *Diagnostic) Error!void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -298,7 +299,9 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, root: []const 
     for (settings, saved.map.keys(), saved.map.values()) |*o, k, v| o.* = .{ .name = k, .value = v };
     const user_list = try a.alloc(catalog_file.User, users.map.count());
     for (user_list, users.map.keys(), users.map.values()) |*o, k, v| o.* = .{ .name = k, .hash = v };
-    const text = try catalog_file.write(a, .{ .commit = commit, .next_id = next_id, .schemas = schemas, .settings = settings, .users = user_list });
+    const access_list = try a.alloc(catalog_file.Setting, access.map.count());
+    for (access_list, access.map.keys(), access.map.values()) |*o, k, v| o.* = .{ .name = k, .value = v };
+    const text = try catalog_file.write(a, .{ .commit = commit, .next_id = next_id, .schemas = schemas, .settings = settings, .users = user_list, .access = access_list });
     writeCatalog(io, dir, text) catch |err| return d.fail(.io, "cannot write {s} in \"{s}\": {s}", .{ catalog_file.file_name, root, @errorName(err) });
 
     ok = true;

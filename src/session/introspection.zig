@@ -34,6 +34,10 @@ pub const Table = enum {
     table_constraints,
     key_column_usage,
     users,
+    roles,
+    role_members,
+    grants,
+    table_privileges,
 
     /// The table `name` names, case-insensitively.
     pub fn find(name: []const u8) ?Table {
@@ -44,7 +48,7 @@ pub const Table = enum {
     }
 
     /// In the order `information_schema.tables` lists them (by name).
-    pub const all = [_]Table{ .catalogs, .columns, .key_column_usage, .prepared_statement_parameters, .prepared_statements, .routines, .schemata, .settings, .table_constraints, .tables, .users, .views };
+    pub const all = [_]Table{ .catalogs, .columns, .grants, .key_column_usage, .prepared_statement_parameters, .prepared_statements, .role_members, .roles, .routines, .schemata, .settings, .table_constraints, .table_privileges, .tables, .users, .views };
 
     pub fn columnList(t: Table) []const Column {
         return switch (t) {
@@ -60,6 +64,10 @@ pub const Table = enum {
             .table_constraints => &table_constraints_columns,
             .key_column_usage => &key_column_usage_columns,
             .users => &users_columns,
+            .roles => &roles_columns,
+            .role_members => &role_members_columns,
+            .grants => &grants_columns,
+            .table_privileges => &table_privileges_columns,
         };
     }
 };
@@ -71,8 +79,8 @@ fn vc(name: []const u8) Column {
 }
 
 const catalogs_columns = [_]Column{ vc("catalog_name"), vc("data_dir") };
-const schemata_columns = [_]Column{ vc("catalog_name"), vc("schema_name") };
-const tables_columns = [_]Column{ vc("table_catalog"), vc("table_schema"), vc("table_name"), vc("table_type") };
+const schemata_columns = [_]Column{ vc("catalog_name"), vc("schema_name"), vc("schema_owner") };
+const tables_columns = [_]Column{ vc("table_catalog"), vc("table_schema"), vc("table_name"), vc("table_type"), vc("table_owner") };
 const columns_columns = [_]Column{ vc("table_catalog"), vc("table_schema"), vc("table_name"), vc("column_name"), .{ .name = "ordinal_position", .type = .integer }, vc("column_default"), vc("is_nullable"), vc("data_type") };
 const views_columns = [_]Column{ vc("table_catalog"), vc("table_schema"), vc("table_name"), vc("view_definition") };
 const routines_columns = [_]Column{ vc("routine_name"), vc("routine_type"), vc("function_type"), vc("extension") };
@@ -80,7 +88,11 @@ const prepared_statements_columns = [_]Column{ vc("name"), vc("statement") };
 const prepared_statement_parameters_columns = [_]Column{ vc("statement_name"), .{ .name = "ordinal_position", .type = .integer }, vc("parameter_name"), vc("data_type") };
 const table_constraints_columns = [_]Column{ vc("constraint_catalog"), vc("constraint_schema"), vc("constraint_name"), vc("table_catalog"), vc("table_schema"), vc("table_name"), vc("constraint_type") };
 const key_column_usage_columns = [_]Column{ vc("constraint_catalog"), vc("constraint_schema"), vc("constraint_name"), vc("table_catalog"), vc("table_schema"), vc("table_name"), vc("column_name"), .{ .name = "ordinal_position", .type = .integer } };
-const users_columns = [_]Column{vc("user_name")};
+const users_columns = [_]Column{ vc("user_name"), vc("is_admin") };
+const roles_columns = [_]Column{vc("role_name")};
+const role_members_columns = [_]Column{ vc("role_name"), vc("member_name"), vc("member_type") };
+const grants_columns = [_]Column{ vc("grantee"), vc("object_type"), vc("object_catalog"), vc("object_schema"), vc("object_name"), vc("privilege_type") };
+const table_privileges_columns = [_]Column{ vc("grantor"), vc("grantee"), vc("table_catalog"), vc("table_schema"), vc("table_name"), vc("privilege_type"), vc("is_grantable") };
 const settings_columns = [_]Column{ vc("name"), vc("value"), vc("scope"), vc("source"), vc("source_file"), vc("description") };
 
 /// A catalog as the statement sees it.
@@ -101,14 +113,56 @@ pub const Source = struct {
     /// The prepared statements of the statement's session (design D8 of
     /// statement-parameters).
     prepared: []const PreparedStatement = &.{},
-    /// The database's user names, sorted (design D10 of
+    /// The database's users, sorted by name (design D10 of
     /// users-and-sign-in).
-    users: []const []const u8 = &.{},
+    users: []const User = &.{},
+    /// Roles, memberships and grants (design D18 of
+    /// privileges-and-roles); grants only those the session may see.
+    roles: []const []const u8 = &.{},
+    members: []const Member = &.{},
+    grants: []const Grant = &.{},
+    /// Owners and what the session sees; without it everything, no
+    /// owners.
+    access: ?Access = null,
     ctx: *anyopaque,
     /// A view's columns, bound now; null when its query no longer binds
     /// (design D3).
     view_columns: *const fn (ctx: *anyopaque, catalog_name: []const u8, schema: []const u8, view: []const u8) error{OutOfMemory}!?[]const plan.bound.Column,
 };
+
+pub const User = struct { name: []const u8, admin: bool };
+pub const Member = struct { role: []const u8, member: []const u8, is_user: bool };
+/// One privilege granted: on a catalog (`schema` null), a schema (`name`
+/// null), a table or a view.
+pub const Grant = struct {
+    grantee: []const u8,
+    catalog: []const u8,
+    schema: ?[]const u8,
+    name: ?[]const u8,
+    view: bool = false,
+    privilege: []const u8,
+    /// The object's owner (`table_privileges.grantor`).
+    owner: ?[]const u8 = null,
+};
+
+pub const Access = struct {
+    ctx: *anyopaque,
+    /// The owner of a schema (`name` null) or of a table or view.
+    owner: *const fn (ctx: *anyopaque, catalog_name: []const u8, schema: []const u8, name: ?[]const u8) error{OutOfMemory}!?[]const u8,
+    /// Whether the session sees the schema (`name` null) or the table or
+    /// view (design D18 of privileges-and-roles).
+    visible: *const fn (ctx: *anyopaque, catalog_name: []const u8, schema: *const catalog.Schema, name: ?[]const u8) error{OutOfMemory}!bool,
+};
+
+fn ownerOf(src: Source, c: []const u8, s: []const u8, n: ?[]const u8) error{OutOfMemory}!Value {
+    const ac = src.access orelse return .null;
+    return optionalText(try ac.owner(ac.ctx, c, s, n));
+}
+
+fn sees(src: Source, c: []const u8, s: *const catalog.Schema, n: ?[]const u8) error{OutOfMemory}!bool {
+    const ac = src.access orelse return true;
+    return ac.visible(ac.ctx, c, s, n);
+}
 
 /// A prepared statement as `information_schema` lists it.
 pub const PreparedStatement = struct {
@@ -168,27 +222,30 @@ pub fn build(gpa: std.mem.Allocator, a: std.mem.Allocator, src: Source, t: Table
     if (!empty) switch (t) {
         .catalogs => for (src.catalogs) |c| try rows.add(&.{ text(c.name), optionalText(c.data_dir) }),
         .schemata => for (src.catalogs) |c| {
-            for (c.snapshot.schemas) |s| try rows.add(&.{ text(c.name), text(s.name) });
-            try rows.add(&.{ text(c.name), text(schema_name) });
+            for (c.snapshot.schemas) |s| {
+                if (try sees(src, c.name, s, null)) try rows.add(&.{ text(c.name), text(s.name), try ownerOf(src, c.name, s.name, null) });
+            }
+            try rows.add(&.{ text(c.name), text(schema_name), .null });
         },
         .tables => for (src.catalogs) |c| {
             for (c.snapshot.schemas) |s| {
                 for (try sortedEntries(a, s)) |e| {
-                    try rows.add(&.{ text(c.name), text(s.name), text(e.name()), text(if (e == .table) "BASE TABLE" else "VIEW") });
+                    if (!try sees(src, c.name, s, e.name())) continue;
+                    try rows.add(&.{ text(c.name), text(s.name), text(e.name()), text(if (e == .table) "BASE TABLE" else "VIEW"), try ownerOf(src, c.name, s.name, e.name()) });
                 }
             }
-            for (Table.all) |it| try rows.add(&.{ text(c.name), text(schema_name), text(@tagName(it)), text("VIEW") });
+            for (Table.all) |it| try rows.add(&.{ text(c.name), text(schema_name), text(@tagName(it)), text("VIEW"), .null });
         },
         .views => for (src.catalogs) |c| {
             for (c.snapshot.schemas) |s| {
                 for (try sortedEntries(a, s)) |e| {
-                    if (e == .view) try rows.add(&.{ text(c.name), text(s.name), text(e.name()), text(e.view.text) });
+                    if (e == .view and try sees(src, c.name, s, e.name())) try rows.add(&.{ text(c.name), text(s.name), text(e.name()), text(e.view.text) });
                 }
             }
         },
         .columns => for (src.catalogs) |c| {
             for (c.snapshot.schemas) |s| {
-                for (try sortedEntries(a, s)) |e| switch (e) {
+                for (try sortedEntries(a, s)) |e| if (try sees(src, c.name, s, e.name())) switch (e) {
                     .table => |te| for (te.table.columns, te.table.defaults, 0..) |col, default, i| {
                         try rows.add(&.{ text(c.name), text(s.name), text(e.name()), text(col.name), .{ .int = @intCast(i + 1) }, optionalText(default), text(if (col.not_null) "NO" else "YES"), text(try typeName(a, col.type)) });
                     },
@@ -209,7 +266,7 @@ pub fn build(gpa: std.mem.Allocator, a: std.mem.Allocator, src: Source, t: Table
         .table_constraints, .key_column_usage => for (src.catalogs) |c| {
             for (c.snapshot.schemas) |s| {
                 for (try sortedEntries(a, s)) |e| {
-                    if (e != .table) continue;
+                    if (e != .table or !try sees(src, c.name, s, e.name())) continue;
                     const tbl = e.table.table;
                     // The primary key first, then the others in order.
                     for ([_]bool{ true, false }) |primary| for (tbl.keys) |key| {
@@ -231,7 +288,17 @@ pub fn build(gpa: std.mem.Allocator, a: std.mem.Allocator, src: Source, t: Table
             const source = src.settings.source(it);
             try rows.add(&.{ text(it.name()), optionalText(try src.settings.value(a, it)), text(@tagName(it.scope())), text(source.text()), optionalText(src.settings.sourceFile(it)), text(it.description()) });
         },
-        .users => for (src.users) |u| try rows.add(&.{text(u)}),
+        .users => for (src.users) |u| try rows.add(&.{ text(u.name), text(if (u.admin) "YES" else "NO") }),
+        .roles => for (src.roles) |r| try rows.add(&.{text(r)}),
+        .role_members => for (src.members) |m| try rows.add(&.{ text(m.role), text(m.member), text(if (m.is_user) "USER" else "ROLE") }),
+        .grants => for (src.grants) |g| {
+            const kind = if (g.schema == null) "CATALOG" else if (g.name == null) "SCHEMA" else if (g.view) "VIEW" else "TABLE";
+            try rows.add(&.{ text(g.grantee), text(kind), text(g.catalog), optionalText(g.schema), optionalText(g.name), text(g.privilege) });
+        },
+        .table_privileges => for (src.grants) |g| {
+            if (g.name == null) continue;
+            try rows.add(&.{ optionalText(g.owner), text(g.grantee), text(g.catalog), optionalText(g.schema), optionalText(g.name), text(g.privilege), text("NO") });
+        },
         .prepared_statements => for (src.prepared) |p| {
             try rows.add(&.{ text(p.name), text(p.statement) });
         },

@@ -42,6 +42,10 @@ const marker_prefix = "scratchdb data directory\nformat ";
 /// The data directory's config file (`session/config.zig` reads it).
 const config_file = "scratchdb.toml";
 
+/// An access entry to set (a value) or drop (null) (design D14 of
+/// privileges-and-roles).
+pub const AccessPair = struct { key: []const u8, value: ?[]const u8 };
+
 pub const Directory = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -67,6 +71,9 @@ pub const Directory = struct {
     /// The users: names and password hashes (PHC strings), design D4 of
     /// users-and-sign-in.
     users: Saved = .{},
+    /// The access entries of the catalog: roles, memberships, admins,
+    /// owners and grants (design D14 of privileges-and-roles).
+    access: Saved = .{},
     /// The load files the log references, one reference each (design D3
     /// of streaming-loads): kept until a checkpoint has taken their rows.
     loads: std.ArrayList(*exec.stored.File) = .empty,
@@ -113,7 +120,9 @@ pub const Directory = struct {
         errdefer saved.deinit(gpa);
         var users: Saved = .{};
         errdefer users.deinit(gpa);
-        const restored = try checkpoint_mod.restore(gpa, io, dir, root, path, lists, &stored, &saved, &users, d);
+        var access: Saved = .{};
+        errdefer access.deinit(gpa);
+        const restored = try checkpoint_mod.restore(gpa, io, dir, root, path, lists, &stored, &saved, &users, &access, d);
         const wal = dir.openFile(io, log_mod.file_name, .{ .mode = .read_write }) catch |err| {
             restored.snapshot.release(gpa);
             return failOpen(d, path, err);
@@ -123,7 +132,7 @@ pub const Directory = struct {
             restored.snapshot.release(gpa);
             return failOpen(d, path, err);
         };
-        var replayed = try replay_mod.replay(gpa, io, wal, size, lists, path, .{ .snapshot = restored.snapshot, .max_id = restored.max_id, .after = restored.commit, .saved = &saved, .users = &users, .root = root }, d);
+        var replayed = try replay_mod.replay(gpa, io, wal, size, lists, path, .{ .snapshot = restored.snapshot, .max_id = restored.max_id, .after = restored.commit, .saved = &saved, .users = &users, .access = &access, .root = root }, d);
         errdefer replayed.snapshot.release(gpa);
         errdefer releaseLoads(gpa, &replayed.loads);
         // Load files no record references were left by a crash.
@@ -151,6 +160,7 @@ pub const Directory = struct {
             .checkpointed = restored.commit,
             .saved = saved,
             .users = users,
+            .access = access,
             .loads = replayed.loads,
         };
         for (self.loads.items) |f| f.load.?.delete = true;
@@ -176,7 +186,7 @@ pub const Directory = struct {
         const last = self.log.next_commit - 1;
         const stop = self.stop;
         self.stop = .none;
-        try checkpoint_mod.write(self.gpa, self.io, self.dir, self.path, snapshot, &self.stored, &self.retired, &self.saved, &self.users, last, self.checkpointed, next_id, stop, writing, d);
+        try checkpoint_mod.write(self.gpa, self.io, self.dir, self.path, snapshot, &self.stored, &self.retired, &self.saved, &self.users, &self.access, last, self.checkpointed, next_id, stop, writing, d);
         self.checkpointed = last;
         // The tables hold the loaded rows now: a load file goes when no
         // open transaction reads it (design D3 of streaming-loads).
@@ -198,6 +208,7 @@ pub const Directory = struct {
         checkpoint_mod.freeRetired(gpa, &self.retired);
         self.saved.deinit(gpa);
         self.users.deinit(gpa);
+        self.access.deinit(gpa);
         self.lock.close(io);
         self.dir.close(io);
         gpa.free(self.path);
@@ -231,12 +242,57 @@ pub const Directory = struct {
         self.users.apply(gpa, prepared);
     }
 
+    /// Sets or drops access entries (design D14 of privileges-and-roles):
+    /// one log record, durable when this returns. On failure nothing
+    /// changes.
+    pub fn saveAccess(self: *Directory, gpa: std.mem.Allocator, pairs: []const AccessPair, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+        if (pairs.len == 0) return;
+        const list = try gpa.alloc(changes.Change, pairs.len);
+        defer gpa.free(list);
+        for (list, pairs) |*o, p| o.* = .{ .access = .{ .key = p.key, .value = p.value } };
+        const prepared = try self.prepareAccess(gpa, pairs);
+        defer gpa.free(prepared);
+        self.log.append(gpa, list, d) catch |err| {
+            for (prepared) |p| p.discard(gpa);
+            return err;
+        };
+        for (prepared) |p| self.access.apply(gpa, p);
+    }
+
+    fn prepareAccess(self: *Directory, gpa: std.mem.Allocator, pairs: []const AccessPair) error{OutOfMemory}![]Saved.Prepared {
+        try self.access.map.ensureUnusedCapacity(gpa, pairs.len);
+        const prepared = try gpa.alloc(Saved.Prepared, pairs.len);
+        var n: usize = 0;
+        errdefer {
+            for (prepared[0..n]) |p| p.discard(gpa);
+            gpa.free(prepared);
+        }
+        for (pairs) |p| {
+            prepared[n] = try self.access.prepare(gpa, p.key, p.value);
+            n += 1;
+        }
+        return prepared;
+    }
+
     /// Writes the changes from `old` to `next` to the log as one commit
-    /// (design D7); nothing when nothing changed.
-    pub fn commit(self: *Directory, gpa: std.mem.Allocator, old: *const Snapshot, next: *const Snapshot, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
-        const list = try changes.compute(gpa, old, next);
-        defer changes.free(gpa, list);
+    /// (design D7), with `access` entries set in the same record (owners
+    /// of new objects, entries of dropped ones; design D15 of
+    /// privileges-and-roles); nothing when nothing changed.
+    pub fn commit(self: *Directory, gpa: std.mem.Allocator, old: *const Snapshot, next: *const Snapshot, access: []const AccessPair, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+        const computed = try changes.compute(gpa, old, next);
+        defer changes.free(gpa, computed);
+        const list = if (access.len == 0) computed else blk: {
+            const all = try gpa.alloc(changes.Change, computed.len + access.len);
+            @memcpy(all[0..computed.len], computed);
+            for (all[computed.len..], access) |*o, p| o.* = .{ .access = .{ .key = p.key, .value = p.value } };
+            break :blk all;
+        };
+        defer if (access.len > 0) gpa.free(list);
         if (list.len == 0) return;
+        const prepared = try self.prepareAccess(gpa, access);
+        defer gpa.free(prepared);
+        var applied = false;
+        defer if (!applied) for (prepared) |p| p.discard(gpa);
         // A durable record never names a file a crash could lose (design
         // D4 of streaming-loads): the files are synced, their names too.
         const files = try changes.loadFiles(gpa, list);
@@ -248,6 +304,8 @@ pub const Directory = struct {
         }
         try self.loads.ensureUnusedCapacity(gpa, files.len);
         try self.log.append(gpa, list, d);
+        applied = true;
+        for (prepared) |p| self.access.apply(gpa, p);
         for (files) |f| {
             if (std.mem.indexOfScalar(*exec.stored.File, self.loads.items, f) != null) continue;
             f.retain();

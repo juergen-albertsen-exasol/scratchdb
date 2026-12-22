@@ -558,7 +558,7 @@ pub const ShowList = struct {
     kind: Kind,
     span: Span,
 
-    pub const Kind = enum { tables, schemas, databases, all, users };
+    pub const Kind = enum { tables, schemas, databases, all, users, roles };
 };
 
 /// `DESCRIBE <from item | query>` (design D6 of introspection): a `FROM`
@@ -779,6 +779,10 @@ pub const Statement = union(enum) {
     create_user: CreateUser,
     alter_user: AlterUser,
     drop_user: DropUser,
+    create_role: CreateRole,
+    drop_role: DropRole,
+    grant: Grant,
+    show_grants: ShowGrants,
 };
 
 /// `CREATE USER [IF NOT EXISTS] name [WITH] PASSWORD 'pw'` (design D1 of
@@ -787,14 +791,71 @@ pub const CreateUser = struct {
     name: Name,
     /// The string literal's value (quotes removed).
     password: []const u8,
+    /// `ADMIN`/`SUPERUSER` (true), `NOADMIN`/`NOSUPERUSER` (false), or
+    /// neither (design D5 of privileges-and-roles).
+    admin: ?bool = null,
     if_not_exists: bool,
     span: Span,
 };
 
-/// `ALTER USER name [WITH] PASSWORD 'pw'`.
+/// `ALTER USER name [WITH] <options>`: at least one of a password and an
+/// admin option.
 pub const AlterUser = struct {
     name: Name,
-    password: []const u8,
+    password: ?[]const u8,
+    admin: ?bool = null,
+    span: Span,
+};
+
+/// `CREATE ROLE [IF NOT EXISTS] name` (design D8 of privileges-and-roles).
+pub const CreateRole = struct {
+    name: Name,
+    if_not_exists: bool,
+    span: Span,
+};
+
+/// `DROP ROLE [IF EXISTS] name`.
+pub const DropRole = struct {
+    name: Name,
+    if_exists: bool,
+    span: Span,
+};
+
+/// A privilege of `GRANT` and `REVOKE` (design D1 of
+/// privileges-and-roles).
+pub const Privilege = enum { select, insert, update, delete, create };
+
+/// What `GRANT ... ON` names.
+pub const GrantObject = union(enum) {
+    /// `[TABLE] name`: a table or a view.
+    table: QualifiedName,
+    /// `SCHEMA [catalog.]name`.
+    schema: struct { catalog: ?Name, name: Name },
+    /// `CATALOG name` or `DATABASE name`.
+    catalog: Name,
+};
+
+/// `GRANT <privileges> ON <objects> TO <grantees>`, `GRANT <roles> TO
+/// <grantees>`, and the same with `REVOKE ... FROM` (design D4, D8 of
+/// privileges-and-roles).
+pub const Grant = struct {
+    revoke: bool,
+    /// The privileges named; empty for a role grant or `ALL`.
+    privileges: []const Privilege = &.{},
+    /// `ALL [PRIVILEGES]`.
+    all: bool = false,
+    /// Empty for a role grant.
+    objects: []const GrantObject = &.{},
+    /// The roles of a role grant; empty otherwise.
+    roles: []const Name = &.{},
+    /// Users and roles; the unquoted or quoted name `public` is everyone.
+    grantees: []const Name,
+    span: Span,
+};
+
+/// `SHOW GRANTS [FOR name]` (design D13 of privileges-and-roles).
+pub const ShowGrants = struct {
+    name: ?Name,
     span: Span,
 };
 

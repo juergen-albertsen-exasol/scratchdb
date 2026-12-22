@@ -10,6 +10,7 @@ const types = @import("../types.zig");
 const sql = @import("../sql.zig");
 const Saved = @import("../storage.zig").saved.Saved;
 const session_mod = @import("session.zig");
+const access = @import("access.zig");
 const Database = session_mod.Database;
 const Diagnostic = types.Diagnostic;
 
@@ -86,27 +87,42 @@ pub fn checkPassword(password: []const u8, d: *Diagnostic) error{ Sql, OutOfMemo
     if (password.len > max_password) return d.fail(.binding, "a password has at most {d} bytes", .{max_password});
 }
 
-/// `CREATE USER`; under the database lock.
-pub fn create(db: *Database, cu: sql.ast.CreateUser, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+/// `CREATE USER`; under the database lock. Only admins (design D6 of
+/// privileges-and-roles); `ADMIN` makes an admin.
+pub fn create(db: *Database, r: access.Rights, cu: sql.ast.CreateUser, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+    try access.requireAdmin(r, "CREATE USER", d);
     try checkName(cu.name.value, d);
     if (find(db.users(), cu.name.value)) |existing| {
         if (cu.if_not_exists) return;
         return d.fail(.binding, "user \"{s}\" already exists", .{existing});
     }
+    try access.checkNewName(db, d.arena, cu.name.value, d);
     try checkPassword(cu.password, d);
+    try db.markAccess(d);
     try save(db, cu.name.value, cu.password, d);
+    if (cu.admin orelse false) try setAdmin(db, cu.name.value, true, d);
 }
 
-/// `ALTER USER ... PASSWORD`; under the database lock.
-pub fn alter(db: *Database, au: sql.ast.AlterUser, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+/// `ALTER USER`; under the database lock. A user may change its own
+/// password; everything else needs an admin (design D6).
+pub fn alter(db: *Database, r: access.Rights, au: sql.ast.AlterUser, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+    const own = au.admin == null and r.isUser(au.name.value);
+    if (!own) try access.requireAdmin(r, "ALTER USER", d);
     const name = find(db.users(), au.name.value) orelse return d.fail(.binding, "user \"{s}\" does not exist", .{au.name.value});
-    try checkPassword(au.password, d);
-    try save(db, name, au.password, d);
+    if (au.password) |pw| try checkPassword(pw, d);
+    if (au.password) |pw| try save(db, name, pw, d);
+    if (au.admin) |a| try setAdmin(db, name, a, d);
+}
+
+fn setAdmin(db: *Database, name: []const u8, on: bool, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+    try access.save(db, &db.main, &.{.{ .key = try access.key(d.arena, "admin", &.{name}), .value = if (on) "" else null }}, d);
 }
 
 /// `DROP USER`; `current` is the user the statement's session signed in
-/// as. Under the database lock.
-pub fn drop(db: *Database, du: sql.ast.DropUser, current: ?[]const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+/// as. Under the database lock. An owner is not dropped; its memberships
+/// and the grants to it go with it (design D3 of privileges-and-roles).
+pub fn drop(db: *Database, r: access.Rights, du: sql.ast.DropUser, current: ?[]const u8, d: *Diagnostic) error{ Sql, OutOfMemory }!void {
+    try access.requireAdmin(r, "DROP USER", d);
     const name = find(db.users(), du.name.value) orelse {
         if (du.if_exists) return;
         return d.fail(.binding, "user \"{s}\" does not exist", .{du.name.value});
@@ -114,8 +130,31 @@ pub fn drop(db: *Database, du: sql.ast.DropUser, current: ?[]const u8, d: *Diagn
     if (current) |c| if (std.ascii.eqlIgnoreCase(c, name)) {
         return d.failHint(.binding, "cannot drop the current user \"{s}\"", .{name}, "sign in as another user to drop it", .{});
     };
+    // Everything the user owns, named in one message.
+    var owned_list: std.ArrayList([]const u8) = .empty;
+    for (try access.catalogs(db, d.arena)) |cat| {
+        const store = access.store(cat);
+        for (store.map.keys(), store.map.values()) |k, v| {
+            if (!std.mem.startsWith(u8, k, "owner/") or !std.ascii.eqlIgnoreCase(v, name)) continue;
+            const dk = access.decode(k) orelse continue;
+            try owned_list.append(d.arena, if (dk.is("owner", "schema"))
+                try std.fmt.allocPrint(d.arena, "schema {s}.{s}", .{ cat.name, dk.parts[0] })
+            else
+                try std.fmt.allocPrint(d.arena, "{s}.{s}.{s}", .{ cat.name, dk.parts[0], dk.parts[1] }));
+        }
+    }
+    if (owned_list.items.len > 0) {
+        std.mem.sort([]const u8, owned_list.items, {}, struct {
+            fn less(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.less);
+        const list = try std.mem.join(d.arena, ", ", owned_list.items);
+        return d.failHint(.binding, "user \"{s}\" owns {s}", .{ name, list }, "drop these first, or have an admin drop them", .{});
+    }
     // A copy: the stored name is freed by the change.
     const owned = try d.arena.dupe(u8, name);
+    try access.forget(db, d.arena, owned, false, d);
     try db.saveUser(owned, null, d);
 }
 

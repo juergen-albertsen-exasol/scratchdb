@@ -13,6 +13,9 @@ pub const Category = enum {
     /// A concurrent transaction's change: retrying may succeed (design D11
     /// of transactions).
     conflict,
+    /// A privilege, ownership or the admin attribute the session's user
+    /// lacks (design D9 of privileges-and-roles).
+    permission,
     resources,
     internal,
 };

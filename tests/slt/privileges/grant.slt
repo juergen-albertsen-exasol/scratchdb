@@ -1,0 +1,240 @@
+# spec: openspec/specs/privileges/spec.md — Who is checked
+
+# The default session signs in as no one (the local CLI); `session @x`
+# signs in as the user x.
+
+# Scenario: The local CLI may do everything
+statement ok
+CREATE USER alice PASSWORD 'pw'
+
+statement ok
+CREATE USER bob PASSWORD 'b'
+
+statement ok
+CREATE TABLE t (a INTEGER)
+
+query I
+SELECT count(*) FROM t
+----
+0
+
+# Scenario: A new user may do nothing
+session @alice
+statement error Error \[permission\]: permission denied for table "t"
+SELECT * FROM t
+
+session @alice
+statement error Error \[permission\]: permission denied for table "t"
+INSERT INTO t VALUES (1)
+
+session @alice
+statement error Error \[permission\]: permission denied for schema "public"
+CREATE TABLE u (a INTEGER)
+
+# Scenario: Queries that read no table
+session @alice
+query I
+SELECT 1 + 1 AS two
+----
+2
+
+session @alice
+query I
+SELECT count(*) FROM generate_series(1, 3)
+----
+3
+
+# spec: openspec/specs/privileges/spec.md — Granting privileges
+
+# Scenario: Grant SELECT on a table
+statement ok
+INSERT INTO t VALUES (1)
+
+statement ok
+GRANT SELECT ON t TO alice
+
+session @alice
+query I
+SELECT a FROM t
+----
+1
+
+session @alice
+statement error Error \[permission\]: permission denied for table "t"
+INSERT INTO t VALUES (2)
+
+# Scenario: A schema grant covers later tables
+statement ok
+CREATE SCHEMA sales
+
+statement ok
+GRANT SELECT, INSERT ON SCHEMA sales TO alice
+
+statement ok
+CREATE TABLE sales.orders (id INTEGER)
+
+session @alice
+statement ok
+INSERT INTO sales.orders VALUES (7)
+
+session @alice
+query I
+SELECT id FROM sales.orders
+----
+7
+
+# Scenario: A catalog grant covers every schema
+statement ok
+CREATE SCHEMA s
+
+statement ok
+CREATE TABLE s.t (a INTEGER)
+
+session @bob
+statement error Error \[permission\]: permission denied for table "s.t"
+SELECT count(*) FROM s.t
+
+statement ok
+GRANT SELECT ON DATABASE scratchdb TO bob
+
+session @bob
+query I
+SELECT count(*) FROM s.t
+----
+0
+
+statement ok
+REVOKE SELECT ON CATALOG scratchdb FROM bob
+
+# Scenario: PUBLIC and lists
+statement ok
+CREATE TABLE u1 (a INTEGER)
+
+statement ok
+CREATE TABLE u2 (a INTEGER)
+
+statement ok
+GRANT SELECT ON TABLE u1, u2 TO public
+
+session @alice
+query I
+SELECT count(*) FROM u2
+----
+0
+
+session @bob
+query I
+SELECT count(*) FROM u1
+----
+0
+
+# Scenario: ALL PRIVILEGES
+statement ok
+CREATE TABLE every (a INTEGER)
+
+statement ok
+GRANT ALL PRIVILEGES ON TABLE every TO bob
+
+session @bob
+statement ok
+INSERT INTO every VALUES (1)
+
+session @bob
+statement ok
+UPDATE every SET a = 2
+
+session @bob
+statement ok
+DELETE FROM every WHERE a = 2
+
+session @bob
+query I
+SELECT count(*) FROM every
+----
+0
+
+# Scenario: Grants that are refused
+statement ok
+CREATE VIEW v AS SELECT 1 AS one
+
+statement error Error \[binding\]: table "nope" does not exist
+GRANT SELECT ON nope TO alice
+
+statement error Error \[binding\]: role "nobody" does not exist
+GRANT SELECT ON t TO nobody
+
+statement error Error \[binding\]: .*INSERT
+GRANT INSERT ON v TO alice
+
+statement error Error \[binding\]: .*CREATE
+GRANT CREATE ON t TO alice
+
+statement error Error \[binding\]: information_schema is read-only
+GRANT SELECT ON information_schema.tables TO alice
+
+statement error Error \[binding\]: schema "nope" does not exist
+GRANT CREATE ON SCHEMA nope TO alice
+
+statement error Error \[binding\]: catalog "nope" does not exist
+GRANT CREATE ON CATALOG nope TO alice
+
+statement error Error \[syntax\]:
+GRANT SELECT ON t TO alice WITH GRANT OPTION
+
+statement error Error \[syntax\]:
+GRANT SELECT (a) ON t TO alice
+
+statement error Error \[syntax\]:
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO alice
+
+statement error Error \[syntax\]:
+GRANT SELECT ON t
+
+# Scenario: Only owners and admins grant
+session @alice
+statement error Error \[permission\]: must be the owner of table "t"
+GRANT SELECT ON t TO bob
+
+session @alice
+statement error Error \[permission\]: .*needs an admin
+GRANT SELECT ON CATALOG scratchdb TO bob
+
+# spec: openspec/specs/privileges/spec.md — Revoking privileges
+
+# Scenario: Revoke SELECT
+statement ok
+CREATE TABLE r (a INTEGER)
+
+statement ok
+GRANT SELECT, INSERT ON r TO alice
+
+statement ok
+REVOKE SELECT ON r FROM alice
+
+session @alice
+statement ok
+INSERT INTO r VALUES (1)
+
+session @alice
+statement error Error \[permission\]: permission denied for table "r"
+SELECT * FROM r
+
+# Revoking what was not granted changes nothing.
+statement ok
+REVOKE DELETE ON r FROM alice, bob
+
+# Scenario: A schema grant outlives a table revoke
+statement ok
+GRANT SELECT ON SCHEMA public TO alice
+
+statement ok
+REVOKE SELECT ON r FROM alice
+
+session @alice
+query I
+SELECT count(*) FROM r
+----
+1
+
+statement error Error \[binding\]: role "nobody" does not exist
+REVOKE SELECT ON r FROM nobody

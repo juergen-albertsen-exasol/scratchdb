@@ -1,0 +1,163 @@
+# spec: openspec/specs/privileges/spec.md — Grants and owners last as long as their objects
+
+control substitution on
+
+# Scenario: Grants survive a restart
+load $__TEST_DIR__/db
+
+statement ok
+CREATE USER alice PASSWORD 'pw'
+
+statement ok
+CREATE USER root PASSWORD 'r' ADMIN
+
+statement ok
+CREATE ROLE r
+
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+GRANT SELECT ON t TO r
+
+statement ok
+GRANT r TO alice
+
+statement ok
+GRANT CREATE ON SCHEMA public TO alice
+
+session @alice
+statement ok
+CREATE TABLE mine (a INTEGER)
+
+restart
+
+session @alice
+query I
+SELECT count(*) FROM t
+----
+0
+
+query TT
+SELECT user_name, is_admin FROM information_schema.users ORDER BY 1
+----
+alice NO
+root YES
+
+query T
+SELECT table_owner FROM information_schema.tables WHERE table_name = 'mine'
+----
+alice
+
+statement ok
+CHECKPOINT
+
+restart
+
+session @alice
+query I
+SELECT count(*) FROM t
+----
+0
+
+query T
+SELECT table_owner FROM information_schema.tables WHERE table_name = 'mine'
+----
+alice
+
+query T
+SHOW ROLES
+----
+r
+
+# Scenario: A dropped table takes its grants
+statement ok
+DROP TABLE t
+
+statement ok
+CREATE TABLE t (a INTEGER)
+
+session @alice
+statement error Error \[permission\]: permission denied for table "t"
+SELECT * FROM t
+
+restart
+
+session @alice
+statement error Error \[permission\]: permission denied for table "t"
+SELECT * FROM t
+
+# Scenario: CREATE OR REPLACE keeps grants
+statement ok
+CREATE VIEW v AS SELECT 1 AS a
+
+statement ok
+GRANT SELECT ON v TO alice
+
+statement ok
+CREATE OR REPLACE VIEW v AS SELECT 2 AS a
+
+session @alice
+query I
+SELECT a FROM v
+----
+2
+
+# Scenario: A rolled back drop keeps grants
+statement ok
+CREATE TABLE kept (a INTEGER)
+
+statement ok
+GRANT SELECT ON kept TO alice
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE kept
+
+statement ok
+ROLLBACK
+
+session @alice
+query I
+SELECT count(*) FROM kept
+----
+0
+
+# Scenario: Grants of an attached directory
+statement ok
+ATTACH '$__TEST_DIR__/other' AS a1
+
+statement ok
+CREATE TABLE a1.t (x INTEGER)
+
+statement ok
+GRANT SELECT ON a1.t TO alice
+
+statement ok
+DETACH a1
+
+statement ok
+ATTACH '$__TEST_DIR__/other' AS a2
+
+session @alice
+query I
+SELECT count(*) FROM a2.t
+----
+0
+
+statement ok
+DETACH a2
+
+# Grants on a catalog are kept by the catalog.
+statement ok
+GRANT SELECT ON CATALOG scratchdb TO alice
+
+restart
+
+session @alice
+query I
+SELECT count(*) FROM kept
+----
+0

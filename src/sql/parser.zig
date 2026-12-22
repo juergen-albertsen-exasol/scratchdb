@@ -231,6 +231,7 @@ const Parser = struct {
         if (p.isKeyword(first, "drop")) return p.drop();
         if (p.isKeyword(first, "copy")) return .{ .copy = try p.copyStatement() };
         if (p.isKeyword(first, "alter") and p.isKeyword(p.peekAt(1), "user")) return .{ .alter_user = try p.alterUser() };
+        if (p.isKeyword(first, "grant") or p.isKeyword(first, "revoke")) return .{ .grant = try p.grant() };
         if (first.kind == .identifier and isOneOf(first.text(p.source), &transaction_words)) {
             return .{ .transaction = try p.transaction() };
         }
@@ -248,6 +249,12 @@ const Parser = struct {
         if (p.isKeyword(first, "detach")) return .{ .detach = try p.detach() };
         if (p.isKeyword(first, "set")) return .{ .set = try p.set() };
         if (p.isKeyword(first, "show")) {
+            if (p.isKeyword(p.peekAt(1), "grants")) {
+                p.i += 2;
+                const n = if (p.eatKeyword("for")) try p.name() else null;
+                if (p.peek().kind != .eof) return p.unexpected();
+                return .{ .show_grants = .{ .name = n, .span = .{ .start = first.start, .end = p.previousEnd() } } };
+            }
             if (p.showList()) |kind| {
                 _ = p.advance();
                 _ = p.advance();
@@ -440,6 +447,7 @@ const Parser = struct {
         if (std.ascii.eqlIgnoreCase(word, "databases")) return .databases;
         if (std.ascii.eqlIgnoreCase(word, "all")) return .all;
         if (std.ascii.eqlIgnoreCase(word, "users")) return .users;
+        if (std.ascii.eqlIgnoreCase(word, "roles")) return .roles;
         return null;
     }
 
@@ -669,6 +677,10 @@ const Parser = struct {
             if (or_replace) return p.fail(p.peekAt(1).start, "CREATE USER takes no OR REPLACE; use ALTER USER to change a password", .{});
             return .{ .create_user = try p.createUser() };
         }
+        if (p.isKeyword(word, "role")) {
+            if (or_replace) return p.fail(p.peekAt(1).start, "CREATE ROLE takes no OR REPLACE", .{});
+            return .{ .create_role = try p.createRole() };
+        }
         if (p.isKeyword(word, "schema")) {
             if (or_replace) return p.fail(p.peekAt(1).start, "CREATE SCHEMA takes no OR REPLACE", .{});
             p.i += 2;
@@ -691,6 +703,14 @@ const Parser = struct {
             if (p.peek().kind == .comma) return p.fail(p.peek().start, "DROP USER drops one user; write one DROP USER statement per user", .{});
             if (p.peek().kind != .eof) return p.unexpected();
             return .{ .drop_user = .{ .name = n, .if_exists = if_exists, .span = .{ .start = first.start, .end = p.previousEnd() } } };
+        }
+        if (p.isKeyword(word, "role")) {
+            p.i += 2;
+            const if_exists = p.ifExists(false);
+            const n = try p.name();
+            if (p.peek().kind == .comma) return p.fail(p.peek().start, "DROP ROLE drops one role; write one DROP ROLE statement per role", .{});
+            if (p.peek().kind != .eof) return p.unexpected();
+            return .{ .drop_role = .{ .name = n, .if_exists = if_exists, .span = .{ .start = first.start, .end = p.previousEnd() } } };
         }
         if (p.isKeyword(word, "view")) {
             p.i += 2;
@@ -750,35 +770,156 @@ const Parser = struct {
         _ = p.advance(); // USER
         const if_not_exists = p.ifExists(true);
         const n = try p.name();
-        const password = try p.passwordClause("CREATE USER");
-        return .{ .name = n, .password = password, .if_not_exists = if_not_exists, .span = .{ .start = first.start, .end = p.previousEnd() } };
+        const o = try p.userOptions("CREATE USER");
+        const password = o.password orelse return p.fail(p.peek().start, "CREATE USER needs PASSWORD '<password>'", .{});
+        return .{ .name = n, .password = password, .admin = o.admin, .if_not_exists = if_not_exists, .span = .{ .start = first.start, .end = p.previousEnd() } };
     }
 
-    /// `ALTER USER name [WITH] PASSWORD 'pw'`.
+    /// `ALTER USER name [WITH] <options>`.
     fn alterUser(p: *Parser) Error!ast.AlterUser {
         const first = p.advance();
         _ = p.advance(); // USER
         const n = try p.name();
-        const password = try p.passwordClause("ALTER USER");
-        return .{ .name = n, .password = password, .span = .{ .start = first.start, .end = p.previousEnd() } };
+        const o = try p.userOptions("ALTER USER");
+        if (o.password == null and o.admin == null) return p.fail(p.peek().start, "ALTER USER needs PASSWORD '<password>', ADMIN or NOADMIN", .{});
+        return .{ .name = n, .password = o.password, .admin = o.admin, .span = .{ .start = first.start, .end = p.previousEnd() } };
     }
 
-    /// `[WITH] PASSWORD 'pw'` and the statement's end; a failure never
-    /// quotes what stands after `PASSWORD`, which may be a password.
-    fn passwordClause(p: *Parser, statement_name: []const u8) Error![]const u8 {
-        const with = p.peek();
-        _ = p.eatKeyword("with");
-        if (!p.eatKeyword("password")) {
+    const UserOptions = struct { password: ?[]const u8 = null, admin: ?bool = null };
+
+    /// `[WITH] <option> ...` up to the statement's end, in any order:
+    /// `PASSWORD 'pw'`, `ADMIN`, `NOADMIN`, `SUPERUSER`, `NOSUPERUSER`
+    /// (design D5 of privileges-and-roles). A failure never quotes what
+    /// stands after `PASSWORD`, which may be a password.
+    fn userOptions(p: *Parser, statement_name: []const u8) Error!UserOptions {
+        const with = p.eatKeyword("with");
+        var o: UserOptions = .{};
+        var any = false;
+        while (p.peek().kind != .eof) : (any = true) {
             const at = p.peek();
-            if (at.kind == .eof) return p.fail(at.start, "{s} needs PASSWORD '<password>'", .{statement_name});
-            if (at.start == with.start) return p.fail(at.start, "{s} takes PASSWORD '<password>' after the user name, nothing else", .{statement_name});
-            return p.fail(at.start, "{s} takes PASSWORD '<password>' after WITH", .{statement_name});
+            if (p.eatKeyword("password")) {
+                if (o.password != null) return p.fail(at.start, "PASSWORD is given twice", .{});
+                const token = p.peek();
+                if (token.kind != .string) return p.fail(token.start, "PASSWORD takes the password as a string in single quotes", .{});
+                _ = p.advance();
+                o.password = try tokenizer.unquote(p.arena, token.text(p.source));
+                continue;
+            }
+            const admin: ?bool = if (p.isKeyword(at, "admin") or p.isKeyword(at, "superuser"))
+                true
+            else if (p.isKeyword(at, "noadmin") or p.isKeyword(at, "nosuperuser"))
+                false
+            else
+                null;
+            if (admin) |value| {
+                if (o.admin != null) return p.fail(at.start, "ADMIN, NOADMIN, SUPERUSER and NOSUPERUSER: give one of them", .{});
+                _ = p.advance();
+                o.admin = value;
+                continue;
+            }
+            if (any) return p.fail(at.start, "{s} takes PASSWORD '<password>', ADMIN or NOADMIN, nothing else", .{statement_name});
+            if (with) return p.fail(at.start, "{s} takes PASSWORD '<password>', ADMIN or NOADMIN after WITH", .{statement_name});
+            return p.fail(at.start, "{s} takes PASSWORD '<password>', ADMIN or NOADMIN after the user name, nothing else", .{statement_name});
         }
-        const token = p.peek();
-        if (token.kind != .string) return p.fail(token.start, "PASSWORD takes the password as a string in single quotes", .{});
-        _ = p.advance();
-        if (p.peek().kind != .eof) return p.fail(p.peek().start, "{s} ends after the password", .{statement_name});
-        return tokenizer.unquote(p.arena, token.text(p.source));
+        return o;
+    }
+
+    /// `CREATE ROLE [IF NOT EXISTS] name` (design D8 of
+    /// privileges-and-roles).
+    fn createRole(p: *Parser) Error!ast.CreateRole {
+        const first = p.advance();
+        _ = p.advance(); // ROLE
+        const if_not_exists = p.ifExists(true);
+        const n = try p.name();
+        if (p.peek().kind != .eof) return p.failHint(p.peek().start, "CREATE ROLE takes a name only", .{}, "a role cannot sign in; CREATE USER makes someone who signs in");
+        return .{ .name = n, .if_not_exists = if_not_exists, .span = .{ .start = first.start, .end = p.previousEnd() } };
+    }
+
+    /// `GRANT ... TO ...` and `REVOKE ... FROM ...` (design D4, D8 of
+    /// privileges-and-roles): privileges on objects when `ON` follows the
+    /// list, else roles.
+    fn grant(p: *Parser) Error!ast.Grant {
+        const first = p.advance();
+        const revoke = p.isKeyword(first, "revoke");
+        const verb = if (revoke) "REVOKE" else "GRANT";
+        var all = false;
+        var words: std.ArrayList(ast.Name) = .empty;
+        while (true) {
+            if (p.atKeyword("all")) {
+                _ = p.advance();
+                _ = p.eatKeyword("privileges");
+                all = true;
+            } else {
+                const token = p.peek();
+                if (token.kind == .identifier and isOneOf(token.text(p.source), &.{ "select", "insert", "create" })) {
+                    _ = p.advance();
+                    try words.append(p.arena, .{ .value = token.text(p.source), .quoted = false, .span = .{ .start = token.start, .end = token.end } });
+                } else try words.append(p.arena, try p.name());
+            }
+            if (p.peek().kind == .lparen) return p.fail(p.peek().start, "{s} takes no column list: privileges are granted on whole tables", .{verb});
+            if (!p.eat(.comma)) break;
+        }
+        var g: ast.Grant = .{ .revoke = revoke, .all = all, .grantees = &.{}, .span = undefined };
+        if (p.eatKeyword("on")) {
+            const privileges = try p.arena.alloc(ast.Privilege, words.items.len);
+            for (privileges, words.items) |*o, w| {
+                o.* = (if (w.quoted) null else std.meta.stringToEnum(ast.Privilege, try std.ascii.allocLowerString(p.arena, w.value))) orelse
+                    return p.fail(w.span.start, "unknown privilege \"{s}\": SELECT, INSERT, UPDATE, DELETE, CREATE or ALL", .{w.value});
+            }
+            if (all and privileges.len > 0) return p.fail(words.items[0].span.start, "ALL stands alone: it means every privilege", .{});
+            g.privileges = privileges;
+            g.objects = try p.grantObjects(verb);
+        } else {
+            if (all) return p.unexpected();
+            g.roles = words.items;
+        }
+        try p.expectKeyword(if (revoke) "from" else "to");
+        g.grantees = try p.nameList0();
+        if (p.atKeyword("with")) return p.fail(p.peek().start, "{s} takes no WITH options: owners and admins grant, and nothing else is granted on", .{verb});
+        if (p.peek().kind != .eof) return p.unexpected();
+        g.span = .{ .start = first.start, .end = p.previousEnd() };
+        return g;
+    }
+
+    /// The objects after `ON`: one kind word (`TABLE`, `SCHEMA`, `CATALOG`,
+    /// `DATABASE`, or none for tables), then a list of names.
+    fn grantObjects(p: *Parser, verb: []const u8) Error![]const ast.GrantObject {
+        var kind: enum { table, schema, catalog } = .table;
+        const after = p.peekAt(1);
+        const word_follows = (after.kind == .identifier or after.kind == .quoted_identifier) and !p.isKeyword(after, "to") and !p.isKeyword(after, "from");
+        if (p.atKeyword("all")) return p.failHint(p.peek().start, "{s} ... ON ALL TABLES IN SCHEMA is not supported", .{verb}, "a grant ON SCHEMA covers every table and view in it, also later ones");
+        if (word_follows) {
+            if (p.eatKeyword("table")) {
+                kind = .table;
+            } else if (p.eatKeyword("schema")) {
+                kind = .schema;
+            } else if (p.eatKeyword("catalog") or p.eatKeyword("database")) {
+                kind = .catalog;
+            }
+        }
+        var list: std.ArrayList(ast.GrantObject) = .empty;
+        while (true) {
+            switch (kind) {
+                .table => try list.append(p.arena, .{ .table = try p.tableName() }),
+                .schema => {
+                    const n = try p.schemaName();
+                    try list.append(p.arena, .{ .schema = .{ .catalog = n.catalog, .name = n.name } });
+                },
+                .catalog => try list.append(p.arena, .{ .catalog = try p.name() }),
+            }
+            if (!p.eat(.comma)) break;
+        }
+        return list.items;
+    }
+
+    /// One or more names separated by commas, without parentheses.
+    fn nameList0(p: *Parser) Error![]const ast.Name {
+        var list: std.ArrayList(ast.Name) = .empty;
+        while (true) {
+            try list.append(p.arena, try p.name());
+            if (!p.eat(.comma)) break;
+        }
+        return list.items;
     }
 
     /// `IF NOT EXISTS` (`not` false: `IF EXISTS`), consumed if present.
@@ -3846,7 +3987,7 @@ test "CREATE, ALTER, DROP and SHOW USERS" {
     try testing.expect(c2.if_not_exists);
     try testing.expect(c2.name.quoted);
     const al = (try parse(arena, "ALTER USER alice WITH PASSWORD 'new'", &failure)).alter_user;
-    try testing.expectEqualStrings("new", al.password);
+    try testing.expectEqualStrings("new", al.password.?);
     const dr = (try parse(arena, "DROP USER IF EXISTS alice", &failure)).drop_user;
     try testing.expect(dr.if_exists);
     try testing.expectEqualStrings("alice", dr.name.value);
@@ -3858,12 +3999,65 @@ test "CREATE, ALTER, DROP and SHOW USERS" {
     try expectSyntaxError("CREATE USER alice", "CREATE USER needs PASSWORD '<password>'");
     try expectSyntaxError("CREATE USER alice PASSWORD pw", "PASSWORD takes the password as a string in single quotes");
     try expectSyntaxError("CREATE USER alice PASSWORD NULL", "PASSWORD takes the password as a string in single quotes");
-    try expectSyntaxError("CREATE USER alice PASSWORD 'pw' 'x'", "CREATE USER ends after the password");
-    try expectSyntaxError("CREATE USER alice WITH LOGIN", "CREATE USER takes PASSWORD '<password>' after WITH");
+    try expectSyntaxError("CREATE USER alice PASSWORD 'pw' 'x'", "CREATE USER takes PASSWORD '<password>', ADMIN or NOADMIN, nothing else");
+    try expectSyntaxError("CREATE USER alice WITH LOGIN", "CREATE USER takes PASSWORD '<password>', ADMIN or NOADMIN after WITH");
     try expectSyntaxError("CREATE OR REPLACE USER alice PASSWORD 'x'", "CREATE USER takes no OR REPLACE; use ALTER USER to change a password");
-    try expectSyntaxError("ALTER USER alice RENAME TO bob", "ALTER USER takes PASSWORD '<password>' after the user name, nothing else");
+    try expectSyntaxError("ALTER USER alice RENAME TO bob", "ALTER USER takes PASSWORD '<password>', ADMIN or NOADMIN after the user name, nothing else");
+    try expectSyntaxError("ALTER USER alice", "ALTER USER needs PASSWORD '<password>', ADMIN or NOADMIN");
+    try expectSyntaxError("CREATE USER alice ADMIN", "CREATE USER needs PASSWORD '<password>'");
+    try expectSyntaxError("CREATE USER alice PASSWORD 'a' PASSWORD 'b'", "PASSWORD is given twice");
+    try expectSyntaxError("CREATE USER alice PASSWORD 'a' ADMIN NOSUPERUSER", "ADMIN, NOADMIN, SUPERUSER and NOSUPERUSER: give one of them");
+    const ca = (try parse(arena, "CREATE USER root WITH SUPERUSER PASSWORD 'pw'", &failure)).create_user;
+    try testing.expectEqual(true, ca.admin.?);
+    const an = (try parse(arena, "ALTER USER root NOADMIN", &failure)).alter_user;
+    try testing.expectEqual(false, an.admin.?);
+    try testing.expect(an.password == null);
     try expectSyntaxError("DROP USER a, b", "DROP USER drops one user; write one DROP USER statement per user");
     try expectSyntaxError("ALTER TABLE t ADD COLUMN a INTEGER", "ALTER statements are not supported yet");
+}
+
+test "roles, GRANT, REVOKE, SHOW ROLES and SHOW GRANTS" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var failure: Failure = .{};
+    const cr = (try parse(arena, "CREATE ROLE IF NOT EXISTS analyst", &failure)).create_role;
+    try testing.expect(cr.if_not_exists);
+    try testing.expectEqualStrings("analyst", cr.name.value);
+    try testing.expect((try parse(arena, "DROP ROLE IF EXISTS r", &failure)).drop_role.if_exists);
+    const g = (try parse(arena, "GRANT SELECT, insert ON TABLE s.t, u TO alice, public", &failure)).grant;
+    try testing.expect(!g.revoke);
+    try testing.expectEqualSlices(ast.Privilege, &.{ .select, .insert }, g.privileges);
+    try testing.expectEqual(2, g.objects.len);
+    try testing.expectEqualStrings("t", g.objects[0].table.name.value);
+    try testing.expectEqual(2, g.grantees.len);
+    const gs = (try parse(arena, "GRANT ALL PRIVILEGES ON SCHEMA c.s TO r", &failure)).grant;
+    try testing.expect(gs.all);
+    try testing.expectEqualStrings("c", gs.objects[0].schema.catalog.?.value);
+    const gc = (try parse(arena, "REVOKE CREATE ON DATABASE scratchdb FROM r", &failure)).grant;
+    try testing.expect(gc.revoke);
+    try testing.expectEqualStrings("scratchdb", gc.objects[0].catalog.value);
+    const gr = (try parse(arena, "GRANT analyst, reader TO alice", &failure)).grant;
+    try testing.expectEqual(2, gr.roles.len);
+    try testing.expectEqual(0, gr.objects.len);
+    // A table named `schema`.
+    try testing.expectEqualStrings("schema", (try parse(arena, "GRANT SELECT ON schema TO a", &failure)).grant.objects[0].table.name.value);
+    try testing.expectEqual(ast.ShowList.Kind.roles, (try parse(arena, "SHOW ROLES", &failure)).show_list.kind);
+    try testing.expectEqualStrings("alice", (try parse(arena, "SHOW GRANTS FOR alice", &failure)).show_grants.name.?.value);
+    try testing.expect((try parse(arena, "show grants", &failure)).show_grants.name == null);
+    // `grant`, `revoke` and `role` stay names elsewhere.
+    _ = (try parse(arena, "SELECT grant, revoke, role FROM t", &failure)).query;
+
+    try expectSyntaxError("GRANT SELECT ON t TO a WITH GRANT OPTION", "GRANT takes no WITH options: owners and admins grant, and nothing else is granted on");
+    try expectSyntaxError("GRANT SELECT (a) ON t TO a", "GRANT takes no column list: privileges are granted on whole tables");
+    try expectSyntaxError("GRANT SELECT ON ALL TABLES IN SCHEMA public TO a", "GRANT ... ON ALL TABLES IN SCHEMA is not supported");
+    try expectSyntaxError("GRANT usage ON SCHEMA s TO a", "unknown privilege \"usage\": SELECT, INSERT, UPDATE, DELETE, CREATE or ALL");
+    try expectSyntaxError("GRANT ALL, SELECT ON t TO a", "ALL stands alone: it means every privilege");
+    try expectSyntaxError("GRANT SELECT ON t", "syntax error at end of input");
+    try expectSyntaxError("REVOKE r TO a", "syntax error at or near \"TO\"");
+    try expectSyntaxError("CREATE ROLE r WITH LOGIN", "CREATE ROLE takes a name only");
+    try expectSyntaxError("DROP ROLE a, b", "DROP ROLE drops one role; write one DROP ROLE statement per role");
+    try expectSyntaxError("SHOW GRANTS FOR", "syntax error at end of input");
 }
 
 test "SHOW TABLES, SCHEMAS, DATABASES and DESCRIBE" {

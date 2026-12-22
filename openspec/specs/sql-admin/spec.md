@@ -137,11 +137,13 @@ these tables, whose columns are `VARCHAR` except `ordinal_position`
   NULL for one held in memory), one row per catalog, the main catalog
   `scratchdb` first, then the attached ones in the order they were
   attached;
-- `schemata`: `catalog_name`, `schema_name`, one row per schema,
+- `schemata`: `catalog_name`, `schema_name`, `schema_owner` (the user
+  who created the schema, NULL without one), one row per schema,
   `information_schema` included;
 - `tables`: `table_catalog`, `table_schema`, `table_name`, `table_type`
   (`'BASE TABLE'` for a table, `'VIEW'` for a view and for
-  `information_schema`'s own tables);
+  `information_schema`'s own tables), `table_owner` (the user who
+  created the table or view, NULL without one);
 - `columns`: `table_catalog`, `table_schema`, `table_name`,
   `column_name`, `ordinal_position` (from 1), `column_default` (the
   default's SQL text, else NULL), `is_nullable` (`'YES'` or `'NO'`),
@@ -172,8 +174,10 @@ these tables, whose columns are `VARCHAR` except `ordinal_position`
   `constraint_name`, `table_catalog`, `table_schema`, `table_name`,
   `column_name`, `ordinal_position` (the column's position in the key,
   from 1), one row per column of every key;
-- `users`: `user_name`, one row per user of the database, ordered by name
-  (see the `users` spec, "Listing users").
+- `users`: `user_name`, `is_admin`, one row per user of the database,
+  ordered by name (see the `users` spec, "Listing users");
+- `roles`, `role_members`, `grants`, `table_privileges`: see the
+  `privileges` spec, "Listing grants and roles".
 
 A key's name is generated, as DuckDB generates it: the table's name and
 the key's columns in key order, joined by `_`, then `_pkey` for a primary
@@ -181,10 +185,12 @@ key or `_key` for a `UNIQUE` key (`orders_id_pkey`, `k_a_b_pkey`,
 `u_x_key`). A key's catalog and schema are its table's. `NOT NULL` is no
 row of `table_constraints`.
 
-The prepared statements are the session's own and the users the
-database's, whichever catalog's `information_schema` is named. The other listings SHALL cover every catalog, whichever catalog's
+The prepared statements are the session's own and the users, roles and
+memberships the database's, whichever catalog's `information_schema` is named. The other listings SHALL cover every catalog, whichever catalog's
 `information_schema` is named, and SHALL show the catalog as the
-statement sees it: its own transaction's changes included. The schema
+statement sees it: its own transaction's changes included. For a user who is not an admin,
+the listings of schemas, tables, views, columns, keys and grants hold only
+what the `privileges` spec, "What a user sees", allows. The schema
 name is matched case-insensitively. `information_schema.<name>` refers
 to the default catalog's schema and `<catalog>.information_schema.<name>`
 to that catalog's. An unknown table name in it SHALL fail with category
@@ -250,6 +256,10 @@ SHALL fail with category `binding` and a message containing
 - **WHEN** `CREATE USER alice PASSWORD 'pw'`, `ATTACH '<dir>' AS att`, `SELECT user_name FROM information_schema.users` and `SELECT user_name FROM att.information_schema.users` are executed
 - **THEN** both return the single row `('alice')`
 
+#### Scenario: Owners are listed
+- **WHEN** the local CLI executes `CREATE USER alice PASSWORD 'pw'` and `GRANT CREATE ON CATALOG scratchdb TO alice`, and a session signed in as `alice` executes `CREATE SCHEMA s`, `CREATE TABLE s.t (a INTEGER)`, `SELECT schema_owner FROM information_schema.schemata WHERE schema_name = 's'` and `SELECT table_owner FROM information_schema.tables WHERE table_name = 't'`
+- **THEN** both queries return `alice`
+
 ### Requirement: Listing statements
 `SHOW TABLES` SHALL return the columns `table_catalog`, `table_schema`,
 `table_name` and `table_type` with one row per table and view of every
@@ -258,7 +268,10 @@ schema and name. `SHOW SCHEMAS` SHALL return `catalog_name` and
 `schema_name` per schema (not `information_schema`), ordered by both.
 `SHOW DATABASES` SHALL return `database_name` and `data_dir` per
 catalog, in the order of `information_schema.catalogs`. Each SHALL take
-nothing after its keyword (else category `syntax`).
+nothing after its keyword (else category `syntax`). `SHOW ROLES` and
+`SHOW GRANTS [FOR <name>]` are specified in the `privileges` spec,
+"Listing grants and roles"; all of them list only what the session's user
+sees.
 
 #### Scenario: SHOW TABLES
 - **WHEN** `CREATE SCHEMA s`, `CREATE TABLE s.b (x INTEGER)`, `CREATE TABLE a (x INTEGER)`, `CREATE VIEW v AS SELECT 1 AS one` and `SHOW TABLES` are executed
@@ -275,6 +288,10 @@ nothing after its keyword (else category `syntax`).
 #### Scenario: Trailing words
 - **WHEN** `SHOW TABLES x` is executed
 - **THEN** it fails with category `syntax`
+
+#### Scenario: SHOW ROLES
+- **WHEN** `CREATE ROLE writer`, `CREATE ROLE analyst` and `SHOW ROLES` are executed
+- **THEN** the column is `role_name` and the rows are `analyst`, `writer`
 
 ### Requirement: Describe
 The system SHALL accept `DESCRIBE` followed by a table or view name

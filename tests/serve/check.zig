@@ -58,6 +58,8 @@ const Proc = struct {
                 if (!std.mem.startsWith(u8, rest, "from ")) p.password = p.stderr.items[start_at..][0..end];
                 break;
             }
+            // A data directory with users: no password line follows.
+            if (std.mem.indexOf(u8, line, "(users of the data directory)") != null) break;
         }
     }
 
@@ -256,6 +258,26 @@ test "The data directory is closed at the end; held by another process" {
     defer gpa.free(r.stderr);
     try expectExit(r.term, 0);
     try testing.expectEqualStrings("a\n42\n", r.stdout);
+}
+
+test "Users made in the CLI: an admin made with ADMIN reads every table (privileges spec, Admins)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const db = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/db", .{tmp.sub_path});
+    const r = try std.process.run(gpa, io, .{ .argv = &.{ options.binary, "--data-dir", db, "-c", "CREATE USER scratchdb PASSWORD 'cli-pw' ADMIN; CREATE TABLE t AS SELECT 7 AS a" } });
+    defer gpa.free(r.stdout);
+    defer gpa.free(r.stderr);
+    try expectExit(r.term, 0);
+    // With users, serve makes no first admin: the CLI's signs in.
+    var p: Proc = undefined;
+    try p.start(&.{ "serve", "--data-dir", db, "--listen", "flight=0" }, &.{pw});
+    defer p.deinit();
+    try p.expectStderr("(users of the data directory)");
+    const a = try queryOnce(p.port, "cli-pw", "SELECT a FROM t");
+    defer gpa.free(a);
+    try testing.expectEqualStrings("7", a);
+    try expectExit(try p.signal(.TERM), 0);
 }
 
 test "Ports: a chosen one, the explicit host, from the variable and the config file" {

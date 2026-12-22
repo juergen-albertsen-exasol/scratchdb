@@ -26,6 +26,9 @@ pub const Catalog = struct {
     /// Users, name and password hash (a PHC string; design D4 of
     /// users-and-sign-in); a file without the key `users` has none.
     users: []const User = &.{},
+    /// Access entries, key and value (design D14 of privileges-and-roles);
+    /// a file without the key `access` has none.
+    access: []const Setting = &.{},
 };
 
 pub const Setting = struct { name: []const u8, value: []const u8 };
@@ -139,6 +142,11 @@ pub fn write(a: std.mem.Allocator, c: Catalog) error{OutOfMemory}![]const u8 {
         for (c.users) |u| try uo.put(a, u.name, .{ .string = u.hash });
         try root.put(a, "users", .{ .object = uo });
     }
+    if (c.access.len > 0) {
+        var ao: std.json.ObjectMap = .empty;
+        for (c.access) |e| try ao.put(a, e.name, .{ .string = e.value });
+        try root.put(a, "access", .{ .object = ao });
+    }
     return std.json.Stringify.valueAlloc(a, std.json.Value{ .object = root }, .{ .whitespace = .indent_2 });
 }
 
@@ -238,7 +246,16 @@ pub fn parse(a: std.mem.Allocator, text: []const u8, lists: *types.ListTypes) Pa
             else => return error.Damaged,
         } });
     }
-    return .{ .commit = try unsigned(root, "commit"), .next_id = try unsigned(root, "next_id"), .schemas = schemas, .settings = settings.items, .users = users.items };
+    var access: std.ArrayList(Setting) = .empty;
+    if (root.get("access")) |av| {
+        const ao = try object(av);
+        var it = ao.iterator();
+        while (it.next()) |e| try access.append(a, .{ .name = e.key_ptr.*, .value = switch (e.value_ptr.*) {
+            .string => |x| x,
+            else => return error.Damaged,
+        } });
+    }
+    return .{ .commit = try unsigned(root, "commit"), .next_id = try unsigned(root, "next_id"), .schemas = schemas, .settings = settings.items, .users = users.items, .access = access.items };
 }
 
 /// A table's location must stay inside the data directory: relative,
@@ -533,8 +550,9 @@ test "the catalog file round-trips; damage is refused" {
             .{ .name = "price", .type = .{ .decimal = .{ .precision = 10, .scale = 2 } }, .not_null = false, .default = "0" },
         }, .keys = &.{.{ .primary = true, .columns = &.{0} }} } },
         .{ .view = .{ .name = "v", .query = "SELECT 1", .columns = &.{"one"} } },
-    } }}, .settings = &.{ .{ .name = "TimeZone", .value = "Asia/Tokyo" }, .{ .name = "checkpoint_threshold", .value = "1024" } }, .users = &.{.{ .name = "Alice", .hash = "$argon2id$v=19$m=64,t=1,p=1$c2FsdA$aGFzaA" }} };
+    } }}, .settings = &.{ .{ .name = "TimeZone", .value = "Asia/Tokyo" }, .{ .name = "checkpoint_threshold", .value = "1024" } }, .users = &.{.{ .name = "Alice", .hash = "$argon2id$v=19$m=64,t=1,p=1$c2FsdA$aGFzaA" }}, .access = &.{ .{ .name = "admin/5:alice", .value = "" }, .{ .name = "grant/catalog/6:public", .value = "s" } } };
     const text = try write(a, c);
+    try testing.expectEqual(2, (try parse(a, text, &lists)).access.len);
     const back = try parse(a, text, &lists);
     try testing.expectEqualStrings(text, try write(a, back));
     try testing.expectEqual(42, back.commit);

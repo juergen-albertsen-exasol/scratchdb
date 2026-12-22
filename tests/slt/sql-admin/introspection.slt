@@ -19,13 +19,17 @@ SELECT table_name, table_type FROM information_schema.tables WHERE table_schema 
 ----
 catalogs VIEW
 columns VIEW
+grants VIEW
 key_column_usage VIEW
 prepared_statement_parameters VIEW
 prepared_statements VIEW
+role_members VIEW
+roles VIEW
 routines VIEW
 schemata VIEW
 settings VIEW
 table_constraints VIEW
+table_privileges VIEW
 tables VIEW
 users VIEW
 views VIEW
@@ -279,6 +283,7 @@ table_catalog VARCHAR YES
 table_schema VARCHAR YES
 table_name VARCHAR YES
 table_type VARCHAR YES
+table_owner VARCHAR YES
 
 # Scenario: Describe a query
 query TTT

@@ -275,6 +275,31 @@ signed in). Other session names stay sessions of no one. So privilege
 scenarios are SQL logic tests, each file creating its users in the
 default session, which is the local CLI's.
 
+### D20. What implementation settled
+
+- **"Created by this transaction"** compares with the transaction
+  part's `base` (`access.createdSince`): a name absent from the
+  snapshot the part started from is the session's until commit, so the
+  creator may insert into, drop or grant its own table before `COMMIT`
+  although no owner entry exists yet.
+- **An object without an owner** (made before step 18.2, or by the local
+  CLI, whose user is null) is owned by no one: only admins drop, replace
+  or grant it, and a view of no one reads its tables with an admin's
+  rights (`ViewInfo.owner` null).
+- **`CREATE` on a catalog** covers creating schemas and creating tables
+  and views in every schema of it (D2 applied to `CREATE`).
+- **`DROP USER` of an owner** lists everything the user owns, as
+  `catalog.schema.name` sorted and joined by `, `, with the hint "drop
+  these first, or have an admin drop them".
+- **A dropped user's open session** keeps running but has no rights:
+  its rights are computed per statement, and the user no longer exists,
+  so it is neither admin nor member of anything.
+- **Flight SQL `include_schema`** sets `Session.unchecked` while it binds
+  `SELECT * FROM` the object, so a listed table the user may only insert
+  into still gets its schema (D18); the query is never run.
+- **The first admin's key** is built in an arena: a fixed 64-byte buffer
+  was too small once the store's list grew (every server test failed).
+
 ## Risks / Trade-offs
 
 - [A detached directory keeps grants to a user dropped while it was not

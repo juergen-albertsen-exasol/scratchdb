@@ -1,0 +1,198 @@
+# spec: openspec/specs/privileges/spec.md — Owners
+
+statement ok
+CREATE USER alice PASSWORD 'a'
+
+statement ok
+CREATE USER bob PASSWORD 'b'
+
+# Scenario: The creator owns a table
+statement ok
+GRANT CREATE ON SCHEMA public TO alice, bob
+
+session @alice
+statement ok
+CREATE TABLE mine (a INTEGER)
+
+session @alice
+statement ok
+INSERT INTO mine VALUES (1)
+
+session @alice
+query I
+SELECT count(*) FROM mine
+----
+1
+
+session @alice
+query T
+SELECT table_owner FROM information_schema.tables WHERE table_name = 'mine'
+----
+alice
+
+# The owner grants.
+session @alice
+statement ok
+GRANT SELECT ON mine TO bob
+
+session @bob
+query I
+SELECT count(*) FROM mine
+----
+1
+
+# Scenario: Only the owner drops
+session @bob
+statement error Error \[permission\]: must be the owner of table "mine"
+DROP TABLE mine
+
+session @bob
+statement error Error \[permission\]: must be the owner of table "mine"
+CREATE OR REPLACE TABLE mine (b INTEGER)
+
+session @alice
+statement ok
+CREATE OR REPLACE TABLE mine (c INTEGER)
+
+query T
+SELECT table_owner FROM information_schema.tables WHERE table_name = 'mine'
+----
+alice
+
+session @alice
+statement ok
+DROP TABLE mine
+
+# Views too.
+session @alice
+statement ok
+CREATE VIEW av AS SELECT 1 AS one
+
+session @bob
+statement error Error \[permission\]: must be the owner of view "av"
+DROP VIEW av
+
+statement ok
+DROP VIEW av
+
+# Scenario: A schema's owner
+statement ok
+GRANT CREATE ON DATABASE scratchdb TO alice, bob
+
+session @alice
+statement ok
+CREATE SCHEMA a_s
+
+# A grant on the catalog would cover the schema (design D2).
+statement ok
+REVOKE CREATE ON DATABASE scratchdb FROM bob
+
+session @bob
+statement error Error \[permission\]: permission denied for schema "a_s"
+CREATE TABLE a_s.t (x INTEGER)
+
+session @alice
+statement ok
+GRANT CREATE ON SCHEMA a_s TO bob
+
+session @bob
+statement ok
+CREATE TABLE a_s.t (x INTEGER)
+
+session @alice
+query I
+SELECT count(*) FROM a_s.t
+----
+0
+
+session @alice
+statement ok
+DROP TABLE a_s.t
+
+query T
+SELECT schema_owner FROM information_schema.schemata WHERE schema_name = 'a_s'
+----
+alice
+
+# Scenario: Objects of the own transaction
+statement ok
+REVOKE CREATE ON DATABASE scratchdb FROM alice, bob
+
+session @alice
+statement ok
+BEGIN
+
+session @alice
+statement ok
+CREATE TABLE tx (a INTEGER)
+
+session @alice
+statement ok
+INSERT INTO tx VALUES (1)
+
+session @alice
+query I
+SELECT count(*) FROM tx
+----
+1
+
+session @alice
+statement ok
+COMMIT
+
+query T
+SELECT table_owner FROM information_schema.tables WHERE table_name = 'tx'
+----
+alice
+
+# Scenario: Objects without an owner
+statement ok
+CREATE TABLE t (a INTEGER)
+
+query T
+SELECT table_owner FROM information_schema.tables WHERE table_name = 't'
+----
+NULL
+
+# spec: openspec/specs/privileges/spec.md — Creating objects
+
+# Scenario: CREATE SCHEMA needs CREATE on the catalog
+statement ok
+CREATE USER carol PASSWORD 'c'
+
+session @carol
+statement error Error \[permission\]: permission denied for catalog "scratchdb"
+CREATE SCHEMA cs
+
+statement ok
+GRANT CREATE ON CATALOG scratchdb TO carol
+
+session @carol
+statement ok
+CREATE SCHEMA cs
+
+session @carol
+statement ok
+CREATE TABLE cs.t (a INTEGER)
+
+# Scenario: DROP SCHEMA CASCADE by its owner
+session @carol
+statement ok
+GRANT CREATE ON SCHEMA cs TO bob
+
+session @bob
+statement ok
+CREATE TABLE cs.b (a INTEGER)
+
+session @bob
+statement error Error \[permission\]: must be the owner of schema "cs"
+DROP SCHEMA cs CASCADE
+
+session @carol
+statement ok
+DROP SCHEMA cs CASCADE
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_schema = 'cs'
+----
+0

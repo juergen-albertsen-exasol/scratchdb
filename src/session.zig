@@ -57,5 +57,6 @@ test {
     _ = stream;
     _ = ingest;
     _ = users;
+    _ = @import("session/access.zig");
     _ = @import("session/introspection.zig");
 }

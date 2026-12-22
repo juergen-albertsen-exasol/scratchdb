@@ -1,0 +1,138 @@
+# spec: openspec/specs/privileges/spec.md — Checks of reads and writes
+
+statement ok
+CREATE USER alice PASSWORD 'pw'
+
+# Scenario: UPDATE with WHERE needs SELECT
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement ok
+GRANT UPDATE ON t TO alice
+
+session @alice
+query I
+UPDATE t SET a = 2
+----
+1
+
+session @alice
+statement error Error \[permission\]: permission denied for table "t".*Hint: .*SELECT
+UPDATE t SET a = 3 WHERE a = 2
+
+session @alice
+statement error Error \[permission\]: permission denied for table "t"
+UPDATE t SET a = a + 1
+
+# Scenario: DELETE without WHERE
+statement ok
+CREATE TABLE d (a INTEGER)
+
+statement ok
+INSERT INTO d VALUES (1), (2)
+
+statement ok
+GRANT DELETE ON d TO alice
+
+session @alice
+statement error Error \[permission\]: permission denied for table "d"
+DELETE FROM d WHERE a = 1
+
+session @alice
+query I
+DELETE FROM d
+----
+2
+
+# Scenario: Upserts
+statement ok
+CREATE TABLE k (id INTEGER PRIMARY KEY, v INTEGER)
+
+statement ok
+GRANT INSERT ON k TO alice
+
+session @alice
+statement ok
+INSERT INTO k VALUES (1, 1) ON CONFLICT DO NOTHING
+
+session @alice
+statement ok
+INSERT OR IGNORE INTO k VALUES (1, 1)
+
+session @alice
+statement error Error \[permission\]: permission denied for table "k"
+INSERT INTO k VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = excluded.v
+
+session @alice
+statement error Error \[permission\]: permission denied for table "k"
+INSERT OR REPLACE INTO k VALUES (1, 2)
+
+# Scenario: MERGE needs the privileges of its clauses
+statement ok
+CREATE TABLE m (id INTEGER, v INTEGER)
+
+statement ok
+GRANT SELECT, INSERT ON m TO alice
+
+session @alice
+query I
+MERGE INTO m USING (VALUES (1, 1)) AS s(id, v) ON m.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)
+----
+1
+
+session @alice
+statement error Error \[permission\]: permission denied for table "m"
+MERGE INTO m USING (VALUES (1, 5)) AS s(id, v) ON m.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v
+
+# Scenario: Reading another table in a write
+statement ok
+CREATE TABLE src (a INTEGER)
+
+statement ok
+CREATE TABLE dst (a INTEGER)
+
+statement ok
+GRANT INSERT ON dst TO alice
+
+session @alice
+statement error Error \[permission\]: permission denied for table "src"
+INSERT INTO dst SELECT a FROM src
+
+session @alice
+statement error Error \[permission\]: permission denied for table "src"
+INSERT INTO dst SELECT * FROM (SELECT 1) AS x(a) WHERE EXISTS (SELECT 1 FROM src)
+
+session @alice
+statement error Error \[permission\]: permission denied for table "src"
+WITH c AS (SELECT * FROM src) SELECT count(*) FROM c
+
+session @alice
+statement error Error \[permission\]: permission denied for table "src"
+DESCRIBE src
+
+# Scenario: Prepared statements are checked when executed
+statement ok
+CREATE TABLE p (a INTEGER)
+
+statement ok
+GRANT SELECT ON p TO alice
+
+session @alice
+statement ok
+PREPARE q AS SELECT count(*) FROM p
+
+session @alice
+query I
+EXECUTE q
+----
+0
+
+statement ok
+REVOKE SELECT ON p FROM alice
+
+session @alice
+statement error Error \[permission\]: permission denied for table "p"
+EXECUTE q

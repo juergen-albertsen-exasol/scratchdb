@@ -1,0 +1,446 @@
+# spec: openspec/specs/privileges/spec.md — Roles
+
+statement ok
+CREATE USER alice PASSWORD 'a'
+
+statement ok
+CREATE USER bob PASSWORD 'b'
+
+# Scenario: Privileges through a role
+statement ok
+CREATE ROLE analyst
+
+statement ok
+CREATE TABLE t (a INTEGER)
+
+statement ok
+GRANT SELECT ON t TO analyst
+
+statement ok
+GRANT analyst TO alice
+
+session @alice
+query I
+SELECT count(*) FROM t
+----
+0
+
+statement ok
+REVOKE analyst FROM alice
+
+session @alice
+statement error Error \[permission\]: permission denied for table "t"
+SELECT count(*) FROM t
+
+# Scenario: Nested roles
+statement ok
+CREATE ROLE reader
+
+statement ok
+CREATE TABLE n (a INTEGER)
+
+statement ok
+GRANT SELECT ON n TO reader
+
+statement ok
+GRANT reader TO analyst
+
+statement ok
+GRANT analyst TO alice
+
+session @alice
+query I
+SELECT count(*) FROM n
+----
+0
+
+# Granting a membership twice changes nothing.
+statement ok
+GRANT analyst TO alice
+
+# Scenario: Roles and users share names
+statement error Error \[binding\]: user "alice" already exists
+CREATE ROLE ALICE
+
+statement ok
+CREATE ROLE r
+
+statement error Error \[binding\]: role "r" already exists
+CREATE ROLE R
+
+statement error Error \[binding\]: "public" is reserved
+CREATE ROLE public
+
+statement ok
+CREATE ROLE IF NOT EXISTS r
+
+# Scenario: Refused memberships
+statement ok
+CREATE ROLE a
+
+statement ok
+CREATE ROLE b
+
+statement ok
+GRANT a TO b
+
+statement error Error \[binding\]: .*cycle
+GRANT b TO a
+
+statement error Error \[binding\]: .*cycle
+GRANT a TO a
+
+statement error Error \[binding\]: "alice" is a user
+GRANT alice TO bob
+
+statement error Error \[binding\]:
+GRANT a TO public
+
+statement error Error \[binding\]: role "nope" does not exist
+GRANT nope TO bob
+
+statement error Error \[binding\]: role "nope" does not exist
+GRANT a TO nope
+
+# Revoking a membership that does not exist changes nothing.
+statement ok
+REVOKE a FROM bob
+
+# Scenario: Dropping a role
+statement ok
+CREATE ROLE gone
+
+statement ok
+CREATE TABLE g (a INTEGER)
+
+statement ok
+GRANT SELECT ON g TO gone
+
+statement ok
+GRANT gone TO alice
+
+statement ok
+DROP ROLE gone
+
+statement ok
+DROP ROLE IF EXISTS gone
+
+statement error Error \[binding\]: role "gone" does not exist
+DROP ROLE gone
+
+query I
+SELECT count(*) FROM information_schema.role_members WHERE role_name = 'gone'
+----
+0
+
+query I
+SELECT count(*) FROM information_schema.grants WHERE grantee = 'gone'
+----
+0
+
+# spec: openspec/specs/privileges/spec.md — Views read with their owner's privileges
+
+# Scenario: A view exposes part of a table
+statement ok
+CREATE TABLE salaries (name VARCHAR, amount INTEGER)
+
+statement ok
+INSERT INTO salaries VALUES ('a', 1), ('b', 2)
+
+statement ok
+CREATE VIEW names AS SELECT name FROM salaries
+
+statement ok
+GRANT SELECT ON names TO bob
+
+session @bob
+query T
+SELECT name FROM names ORDER BY 1
+----
+a
+b
+
+session @bob
+statement error Error \[permission\]: permission denied for table "salaries"
+SELECT * FROM salaries
+
+# Scenario: The owner's privileges count
+statement ok
+CREATE USER carol PASSWORD 'c'
+
+statement ok
+CREATE TABLE base (a INTEGER)
+
+statement ok
+GRANT SELECT ON base TO carol
+
+statement ok
+GRANT CREATE ON SCHEMA public TO carol
+
+session @carol
+statement ok
+CREATE VIEW cv AS SELECT a FROM base
+
+session @carol
+statement ok
+GRANT SELECT ON cv TO bob
+
+session @bob
+query I
+SELECT count(*) FROM cv
+----
+0
+
+statement ok
+REVOKE SELECT ON base FROM carol
+
+session @bob
+statement error Error \[permission\]: view "cv": permission denied for table "base"
+SELECT count(*) FROM cv
+
+# spec: openspec/specs/privileges/spec.md — What a user sees
+
+# Scenario: Only what one may use is listed
+statement ok
+CREATE USER dave PASSWORD 'd'
+
+statement ok
+CREATE SCHEMA hidden
+
+statement ok
+CREATE TABLE hidden.h (a INTEGER)
+
+statement ok
+CREATE TABLE open (a INTEGER)
+
+statement ok
+GRANT INSERT ON open TO dave
+
+session @dave
+query TTTT
+SHOW TABLES
+----
+scratchdb public open BASE TABLE
+
+session @dave
+query TT
+SHOW SCHEMAS
+----
+scratchdb public
+
+session @dave
+query I
+SELECT count(*) FROM information_schema.columns WHERE table_name IN ('h', 't')
+----
+0
+
+# Scenario: Admins see everything
+statement ok
+CREATE USER root PASSWORD 'r' ADMIN
+
+session @root
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_name = 'h'
+----
+1
+
+# spec: openspec/specs/privileges/spec.md — Grants and roles outside transactions
+
+# Scenario: ROLLBACK keeps a grant
+statement ok
+CREATE TABLE rb (a INTEGER)
+
+statement ok
+BEGIN
+
+statement ok
+GRANT SELECT ON rb TO dave
+
+statement ok
+ROLLBACK
+
+session @dave
+query I
+SELECT count(*) FROM rb
+----
+0
+
+# A table of the open transaction is unknown to GRANT.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE fresh (a INTEGER)
+
+statement error Error \[binding\]: table "fresh" does not exist
+GRANT SELECT ON fresh TO dave
+
+statement ok
+ROLLBACK
+
+# Scenario: Another session's next statement
+statement ok
+CREATE TABLE ns (a INTEGER)
+
+session @dave
+statement error Error \[permission\]: permission denied for table "ns"
+SELECT count(*) FROM ns
+
+statement ok
+GRANT SELECT ON ns TO dave
+
+session @dave
+query I
+SELECT count(*) FROM ns
+----
+0
+
+# spec: openspec/specs/privileges/spec.md — Listing grants and roles
+
+# Scenario: Grants are listed
+statement ok
+CREATE USER erin PASSWORD 'e'
+
+statement ok
+CREATE ROLE er
+
+statement ok
+CREATE SCHEMA es
+
+statement ok
+CREATE TABLE et (a INTEGER)
+
+statement ok
+GRANT SELECT, INSERT ON et TO erin
+
+statement ok
+GRANT CREATE ON SCHEMA es TO er
+
+statement ok
+GRANT er TO erin
+
+query TTTTTT
+SELECT grantee, object_type, object_catalog, object_schema, object_name, privilege_type FROM information_schema.grants WHERE grantee IN ('erin', 'er') ORDER BY ALL
+----
+er SCHEMA scratchdb es NULL CREATE
+erin TABLE scratchdb public et INSERT
+erin TABLE scratchdb public et SELECT
+
+# Scenario: SHOW GRANTS FOR and roles
+statement ok
+GRANT SELECT ON et TO public
+
+query TTTTTT
+SHOW GRANTS FOR ERIN
+----
+erin TABLE scratchdb public et INSERT
+erin TABLE scratchdb public et SELECT
+
+query TTTTTT
+SHOW GRANTS FOR public
+----
+PUBLIC TABLE scratchdb public et SELECT
+
+query TTT
+SELECT role_name, member_name, member_type FROM information_schema.role_members WHERE role_name = 'er'
+----
+er erin USER
+
+query TTT
+SELECT role_name, member_name, member_type FROM information_schema.role_members WHERE role_name = 'reader'
+----
+reader analyst ROLE
+
+# Scenario: SHOW ROLES (sql-admin, Listing statements)
+query T
+SHOW ROLES
+----
+a
+analyst
+b
+er
+r
+reader
+
+# SHOW GRANTS of a user who is no admin: the grants to them, PUBLIC and
+# their roles.
+session @erin
+query TTTTTT
+SHOW GRANTS
+----
+PUBLIC TABLE scratchdb public et SELECT
+er SCHEMA scratchdb es NULL CREATE
+erin TABLE scratchdb public et INSERT
+erin TABLE scratchdb public et SELECT
+
+# Scenario: table_privileges
+statement ok
+CREATE TABLE tp (a INTEGER)
+
+statement ok
+GRANT DELETE ON tp TO erin
+
+query TTTTT
+SELECT grantor, grantee, table_name, privilege_type, is_grantable FROM information_schema.table_privileges WHERE table_name = 'tp'
+----
+NULL erin tp DELETE NO
+
+# spec: openspec/specs/users/spec.md — Dropping users
+
+# Scenario: Grants go with the user
+statement ok
+DROP USER erin
+
+query I
+SELECT count(*) FROM information_schema.grants WHERE grantee = 'erin'
+----
+0
+
+query I
+SELECT count(*) FROM information_schema.role_members WHERE member_name = 'erin'
+----
+0
+
+# Scenario: An owner is not dropped
+session @carol
+statement ok
+CREATE TABLE mine (a INTEGER)
+
+statement error Error \[binding\]: user "carol" owns .*mine
+DROP USER carol
+
+statement ok
+DROP TABLE mine
+
+statement ok
+DROP VIEW cv
+
+statement ok
+DROP USER carol
+
+# spec: openspec/specs/sql-admin/spec.md — information_schema
+
+# Scenario: Owners are listed
+statement ok
+CREATE USER fred PASSWORD 'f'
+
+statement ok
+GRANT CREATE ON CATALOG scratchdb TO fred
+
+session @fred
+statement ok
+CREATE SCHEMA fs
+
+session @fred
+statement ok
+CREATE TABLE fs.t (a INTEGER)
+
+query T
+SELECT schema_owner FROM information_schema.schemata WHERE schema_name = 'fs'
+----
+fred
+
+query T
+SELECT table_owner FROM information_schema.tables WHERE table_schema = 'fs'
+----
+fred

@@ -588,7 +588,7 @@ NULL in its own way.
 ### Requirement: Categorized errors
 Every failed statement SHALL produce an error with exactly one category from
 `syntax`, `binding`, `type`, `execution`, `io`, `constraint`, `conflict`,
-`resources`, `internal`, and a message, and MAY carry a hint that says how to avoid the
+`permission`, `resources`, `internal`, and a message, and MAY carry a hint that says how to avoid the
 error. Messages that concern a named object (table, column, function, type)
 SHALL contain that name. A failed statement SHALL NOT
 return a partial result. Running out of memory, and reaching the memory limit (capability
@@ -596,7 +596,9 @@ return a partial result. Running out of memory, and reaching the memory limit (c
 `internal` rather than ending the process where it can be caught. A
 transaction that cannot commit because of a concurrent transaction's change
 SHALL fail with category `conflict` (capability `transactions`), which means
-that retrying the transaction may succeed.
+that retrying the transaction may succeed. A statement that needs a
+privilege, ownership or the admin attribute the session's user lacks
+SHALL fail with category `permission` (capability `privileges`).
 
 #### Scenario: Syntax error
 - **WHEN** the statement `SELEC 1` is executed
@@ -629,6 +631,10 @@ that retrying the transaction may succeed.
 #### Scenario: Memory limit exceeded
 - **WHEN** `SET GLOBAL memory_limit = '8MiB'` and `SELECT array_length(array_agg(generate_series)) FROM generate_series(1, 5000000)` are executed
 - **THEN** the query fails with category `resources` and a message containing `memory limit`
+
+#### Scenario: Permission
+- **WHEN** the local CLI executes `CREATE USER alice PASSWORD 'pw'` and `CREATE TABLE t (a INTEGER)`, and a session signed in as `alice` executes `SELECT * FROM t`
+- **THEN** it fails with category `permission` and a message containing `t`
 
 ### Requirement: Shared session layer
 All interfaces SHALL execute SQL through one session layer, so that the same

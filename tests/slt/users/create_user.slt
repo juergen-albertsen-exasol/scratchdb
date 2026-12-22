@@ -65,6 +65,44 @@ CREATE USER carol PASSWORD pw
 statement error Error \[syntax\]: PASSWORD takes the password as a string in single quotes
 CREATE USER carol PASSWORD NULL
 
+statement error Error \[syntax\]: CREATE USER needs PASSWORD
+CREATE USER carol ADMIN
+
+statement error Error \[syntax\]: PASSWORD is given twice
+CREATE USER carol PASSWORD 'a' PASSWORD 'b'
+
+# Scenario: An admin, options in any order
+statement ok
+CREATE USER root WITH ADMIN PASSWORD 'pw'
+
+statement ok
+CREATE USER plain PASSWORD 'pw' NOSUPERUSER
+
+query TT
+SELECT user_name, is_admin FROM information_schema.users WHERE user_name IN ('root', 'plain') ORDER BY 1
+----
+plain NO
+root YES
+
+statement ok
+DROP USER root
+
+statement ok
+DROP USER plain
+
+# Scenario: Names that are refused (public and role names)
+statement error Error \[binding\]: "public" is reserved
+CREATE USER public PASSWORD 'pw'
+
+statement ok
+CREATE ROLE r
+
+statement error Error \[binding\]: role "r" already exists
+CREATE USER R PASSWORD 'pw'
+
+statement ok
+DROP ROLE r
+
 # spec: openspec/specs/users/spec.md — Listing users
 
 # Scenario: SHOW USERS
